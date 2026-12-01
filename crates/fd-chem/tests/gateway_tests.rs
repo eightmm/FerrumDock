@@ -1564,3 +1564,147 @@ fn adapter_requests_are_validated_before_keying() {
         );
     }
 }
+
+// ------------------------------------------------- review-gate regressions
+
+#[test]
+fn pdb_truncated_coordinate_field_is_rejected() {
+    let line = pdb_atom(
+        "ATOM",
+        1,
+        " N  ",
+        ' ',
+        "GLY",
+        'A',
+        1,
+        [1.0, 2.0, 36.895],
+        1.0,
+        "N",
+        "",
+    );
+    assert_eq!(&line[46..54], "  36.895");
+    assert!(parse_pdb_raw_records(line.as_bytes(), PdbDialect::Pdb).is_ok());
+    // Cut mid-z (byte 53): must not silently become 36.89.
+    let error = parse_pdb_raw_records(line[..53].as_bytes(), PdbDialect::Pdb).unwrap_err();
+    assert!(matches!(
+        error.kind,
+        PdbErrorKind::MissingField { field: "z" }
+    ));
+    // Trailing optional columns may still be absent.
+    assert!(parse_pdb_raw_records(line[..54].as_bytes(), PdbDialect::Pdb).is_ok());
+}
+
+fn pdbqt_atom_with_charge(charge: f64) -> String {
+    let prefix = pdb_atom(
+        "ATOM",
+        1,
+        " C  ",
+        ' ',
+        "GLY",
+        'A',
+        1,
+        [1.0, 2.0, 3.0],
+        1.0,
+        "",
+        "",
+    );
+    format!("{}  {charge:>8.5} C ", &prefix[..66])
+}
+
+#[test]
+fn pdbqt_eight_column_charge_matches_importer() {
+    let line = pdbqt_atom_with_charge(-0.12345);
+    assert_eq!(&line[68..76], aligned(&line));
+    assert!(fd_chem::parse_atom_record(&line).is_ok());
+    let detection = detect_input_format(Path::new("rec.pdbqt"), line.as_bytes()).unwrap();
+    assert_eq!(detection.format, InputFormat::PreparedPdbqtFdmol);
+    let records = parse_pdb_raw_records(line.as_bytes(), PdbDialect::PdbqtCoordinatesOnly).unwrap();
+    assert_eq!(records.atoms.len(), 1);
+}
+
+fn aligned(line: &str) -> &str {
+    assert_eq!(line.len(), 79);
+    "-0.12345"
+}
+
+#[test]
+fn pdb_conect_is_scoped_to_its_model() {
+    let atom = |serial, x| {
+        pdb_atom(
+            "ATOM",
+            serial,
+            " C  ",
+            ' ',
+            "GLY",
+            'A',
+            1,
+            [x, 0.0, 0.0],
+            1.0,
+            "C",
+            "",
+        )
+    };
+    let text = [
+        "MODEL        1".to_owned(),
+        atom(1, 0.0),
+        atom(2, 1.0),
+        atom(3, 2.0),
+        conect(1, &[2]),
+        "ENDMDL".to_owned(),
+        "MODEL        2".to_owned(),
+        atom(1, 0.0),
+        atom(2, 1.0),
+        atom(3, 2.0),
+        conect(1, &[3]),
+        "ENDMDL".to_owned(),
+        "END".to_owned(),
+    ]
+    .join("\n");
+    let records = parse_pdb_raw_records(text.as_bytes(), PdbDialect::Pdb).unwrap();
+    let pairs = |model| {
+        let state =
+            ChemicalState::from_pdb_records(&records, PdbModelSelection::Model(model)).unwrap();
+        state
+            .bonds
+            .iter()
+            .map(|bond| (bond.first.0, bond.second.0))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(pairs(1), [(1, 2)]);
+    assert_eq!(pairs(2), [(4, 6)]);
+}
+
+#[test]
+fn policy_rejects_empty_retained_state() {
+    let water = [
+        pdb_atom(
+            "HETATM", 1, " O  ", ' ', "HOH", 'A', 1, [0.0; 3], 1.0, "O", "",
+        ),
+        "END".to_owned(),
+    ]
+    .join("\n");
+    let state = pdb_state(&water);
+    let base = PreparationPolicy::unspecified(PreparationMode::Auto, "empty-v1");
+    let remove_water = PreparationPolicy {
+        hetero: HeteroPolicy::Explicit {
+            keep: BTreeSet::new(),
+            remove: BTreeSet::from(["HOH".to_owned()]),
+        },
+        ..base.clone()
+    };
+    let error = apply_preparation_policy(&state, &remove_water).unwrap_err();
+    assert!(issue_choices(&error).contains(&PolicyChoice::Hetero));
+
+    let no_chain = PreparationPolicy {
+        chains: ChainPolicy::Only(BTreeSet::new()),
+        ..base.clone()
+    };
+    let error = apply_preparation_policy(&state, &no_chain).unwrap_err();
+    assert!(issue_choices(&error).contains(&PolicyChoice::Chains));
+
+    let unmatched = PreparationPolicy {
+        chains: ChainPolicy::Only(BTreeSet::from(['Z'])),
+        ..base
+    };
+    assert!(apply_preparation_policy(&state, &unmatched).is_err());
+}

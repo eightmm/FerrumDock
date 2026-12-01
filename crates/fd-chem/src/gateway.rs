@@ -285,8 +285,8 @@ pub fn detect_input_format(path: &Path, bytes: &[u8]) -> Result<FormatDetection,
 /// markers of that format validate: MOL2 needs `@<TRIPOS>MOLECULE` first;
 /// SDF needs a counts line with numeric counts and a `V2000`/`V3000` tag;
 /// PDB/PDBQT need only known record names, at least one ATOM/HETATM record,
-/// and every atom record in one column layout (PDBQT: blank columns 67-70, a
-/// numeric partial charge in 71-76 and a type in 78-79; PDB: blank 67-72).
+/// and every atom record in one column layout (PDBQT: blank columns 67-68, a
+/// numeric partial charge in 69-76 and a type in 78-79; PDB: blank 67-72).
 /// Torsion-tree records imply PDBQT. SMILES needs every line's first token to
 /// pass [`is_smiles_token`].
 fn sniff_content(bytes: &[u8]) -> ContentGuess {
@@ -402,8 +402,9 @@ fn is_smiles_token(token: &str) -> bool {
 }
 
 fn has_pdbqt_atom_tail(line: &[u8]) -> bool {
-    let gap = columns(line, 66, 70).is_some_and(|text| text.trim().is_empty());
-    let charge = columns(line, 70, 76).and_then(parse_finite).is_some();
+    // Same columns as `parse_atom_record` in lib.rs: gap 67-68, charge 69-76.
+    let gap = columns(line, 66, 68).is_some_and(|text| text.trim().is_empty());
+    let charge = line.len() >= 76 && columns(line, 68, 76).and_then(parse_finite).is_some();
     let ad_type = columns(line, 77, 79).is_some_and(|text| !text.trim().is_empty());
     gap && charge && ad_type
 }
@@ -1341,6 +1342,8 @@ pub struct PdbAtomRecord {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PdbConect {
     pub line: usize,
+    /// Serial of the enclosing MODEL block; `None` for a top-level CONECT.
+    pub model: Option<i64>,
     pub serial: i64,
     pub bonded: Vec<i64>,
 }
@@ -1528,6 +1531,11 @@ fn pdb_required_int(text: &str, field: &'static str) -> Result<i64, PdbErrorKind
 }
 
 fn pdb_coordinate(line: &[u8], start: usize, field: &'static str) -> Result<f64, PdbErrorKind> {
+    // Mandatory fixed columns must be complete: a truncated line would
+    // otherwise parse a silently shortened number (e.g. `36.89` for `36.895`).
+    if line.len() < start + 8 {
+        return Err(PdbErrorKind::MissingField { field });
+    }
     let text = pdb_field(line, start, start + 8, field)?;
     if text.trim().is_empty() {
         return Err(PdbErrorKind::MissingField { field });
@@ -1693,7 +1701,11 @@ fn parse_pdb_atom(
     })
 }
 
-fn parse_conect(line: &[u8], line_number: usize) -> Result<PdbConect, PdbErrorKind> {
+fn parse_conect(
+    line: &[u8],
+    line_number: usize,
+    model: Option<i64>,
+) -> Result<PdbConect, PdbErrorKind> {
     let serial = pdb_required_int(pdb_field(line, 6, 11, "CONECT serial")?, "CONECT serial")?;
     let mut bonded = Vec::new();
     for start in [11, 16, 21, 26] {
@@ -1711,6 +1723,7 @@ fn parse_conect(line: &[u8], line_number: usize) -> Result<PdbConect, PdbErrorKi
         }
         Ok(PdbConect {
             line: line_number,
+            model,
             serial,
             bonded,
         })
@@ -1816,7 +1829,8 @@ pub fn parse_pdb_raw_records(bytes: &[u8], dialect: PdbDialect) -> Result<PdbRec
                 });
             }
             RecordKind::Conect => {
-                conect.push(parse_conect(line.bytes, line.number).map_err(error)?)
+                let model = open_model.map(|(serial, _)| serial);
+                conect.push(parse_conect(line.bytes, line.number, model).map_err(error)?)
             }
             RecordKind::Annotation | RecordKind::Declaration | RecordKind::TorsionTree => {
                 let class = match kind {
@@ -2259,7 +2273,13 @@ impl ChemicalState {
             .map(|atom| (atom.info.serial, AtomId(atom.ordinal)))
             .collect();
         let mut pairs: BTreeMap<(AtomId, AtomId), (usize, usize)> = BTreeMap::new();
-        for record in &records.conect {
+        // A model-local CONECT belongs only to its own MODEL; top-level CONECT
+        // records resolve against the selected model.
+        for record in records
+            .conect
+            .iter()
+            .filter(|record| record.model.is_none() || record.model == selected_model)
+        {
             let lookup = |serial| {
                 by_serial
                     .get(&serial)
@@ -2933,6 +2953,14 @@ pub fn apply_preparation_policy(
         }
     }
 
+    if retained.is_empty() {
+        let choice = match removed.values().next() {
+            Some(RemovalReason::ChainNotSelected) => PolicyChoice::Chains,
+            Some(RemovalReason::AlternateLocationNotSelected) => PolicyChoice::Altloc,
+            _ => PolicyChoice::Hetero,
+        };
+        run.rejected(choice, "policy leaves no retained atoms".to_owned());
+    }
     if mode == PreparationMode::Prepared && !removed.is_empty() {
         run.rejected(
             PolicyChoice::Mode,
