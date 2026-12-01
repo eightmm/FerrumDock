@@ -1,6 +1,6 @@
 # Compatibility and validation specification
 
-Status: proposed gates; current evidence covers reference components only. Updated 2026-12-01.
+Status: proposed gates; current evidence covers CPU reference components and one stored-reference score comparison ([section 9](#9-fd-00304-stored-vina-reference-comparison)). Updated 2026-12-02.
 
 This document defines what “compatible,” “correct,” and “faster” must mean for FerrumDock. It complements [benchmarks.md](benchmarks.md) rather than replacing its workload/timing protocol. Current executed checks are recorded in [bootstrap-validation.md](bootstrap-validation.md), and canonical unfinished work is tracked in [implementation-backlog.md](implementation-backlog.md).
 
@@ -8,18 +8,18 @@ This document defines what “compatible,” “correct,” and “faster” mus
 
 | Area | Current support | Target to validate |
 | --- | --- | --- |
-| PDBQT atom fields | Strict raw atom-record subset | Whole prepared molecule/container semantics and atom identity |
-| AD4/XS types | Explicit label/parameter registries | Topology-dependent assignment on declared preparation profiles |
+| PDBQT atom fields | Strict atom records and whole `fdmol-v1` ligand/rigid-receptor documents | Further input formats and preparation profiles |
+| AD4/XS types | Explicit registries and contextual assignment from a declared graph (`vina-xs-bb64e5e-v1`) | Upstream agreement of assigned types on declared preparation profiles |
 | Pair energy | Independent FP64 five-term Vina reference | Pinned upstream formulas/settings over supported typed pairs |
-| Molecular objective | Not implemented | Pair membership, internal terms, boundaries and reporting references |
-| Grids | Not implemented | Declared grid construction/interpolation and its derivative |
-| Geometry gradients | Not implemented | Rigid/torsion transforms and Cartesian-to-parameter derivatives |
-| Local optimization | Generic Euclidean BFGS tested on synthetic functions | Molecular CPU/CUDA baseline under matched objectives and starting poses |
+| Molecular objective | CPU direct objective, exclusions and score-only/docking reporting forms | Per-term and gradient references from a pinned upstream |
+| Grids | CPU FP64 trilinear `ReceptorGrid` and its derivative | Comparison with upstream grid construction/interpolation |
+| Geometry gradients | CPU rigid/torsion transforms, projection and fixed local chart | CPU/CUDA agreement |
+| Local optimization | Euclidean references; CPU BFGS runs on the molecular objective through `FixedChartObjective` | Molecular CPU/CUDA baseline under matched objectives and starting poses |
 | Search/docking | Not implemented | Valid poses and statistically characterized quality/time |
-| CUDA | Explicit unavailable backend | Numerical and execution/resource validation on real hardware |
+| CUDA | Pair and grid pose-evaluation prototypes (FD-004a); CLI reports docking unavailable; no live GPU run recorded here | Numerical and execution/resource validation on real hardware |
 | Upstream replacement | Not established | Precisely scoped version/preparation/feature compatibility report |
 
-The authored atom-record fixture and synthetic quadratic/Rosenbrock tests are development evidence. They are not prepared receptor–ligand datasets, measured docking accuracy, or GPU performance evidence. Registered atom labels and planned CLI options do not expand the support matrix by themselves.
+The authored atom-record fixture and synthetic quadratic/Rosenbrock tests are development evidence. They are not measured docking accuracy or GPU performance evidence. The four [prepared RCSB complexes](../fixtures/pdb_complexes/README.md) (10GS, 3PTB, 1STP, 1HSG) are inputs with stored Vina scores, not docking results. Registered atom labels and planned CLI options do not expand the support matrix by themselves.
 
 ## 2. Compatibility profiles
 
@@ -169,3 +169,112 @@ For early local/GPU prototypes, report the absence of end-to-end docking outcome
 Every gate records commands actually run, artifact locations/hashes, pass/fail and unsupported cases, numerical policy, and remaining limitations. If a GPU or an upstream binary was unavailable, state that the relevant gate is unexecuted. Mocked driver tests may validate wrapper behavior but cannot replace actual kernel measurements.
 
 The permitted release claim is the narrowest one supported by these artifacts: reference component, experimental molecular execution, validated GPU component, or a specified compatible docking profile. No single passing test or headline throughput number establishes all four.
+
+## 9. FD-003.04 stored Vina reference comparison
+
+Date: 2026-12-02. This is a **partial** FD-003.04 report: three score values at
+one pose per complex. It does not establish Vina compatibility.
+
+### Profile and method
+
+- Reference: `vina_reference.json` `score_only` (`total`, `lig_inter`,
+  `lig_intra`), produced by the PyPI package AutoDock Vina 1.2.7 (`sf_name
+  vina`, seed 0, `compute_vina_maps` with default spacing, `no_refine=False`)
+  and stored with three decimals. Vina was **not** re-run for this report.
+  Whether that package corresponds to the formula pin
+  `bb64e5e26b520569a86360d69248069b5e665b3f` was not checked.
+- Same inputs: `prepare.py` gives Vina the committed `receptor.pdbqt`,
+  `ligand.pdbqt` and `box.json` center/size. FerrumDock reads those PDBQT files
+  through the `fdmol-v1` manifests, which add the declared bond graph used for
+  XS typing and exclusions. Vina derives its own connectivity and types; they
+  were not compared atom by atom.
+- FerrumDock: crystal identity pose, FP64, analytic five-term pairs with the
+  8 A hard cutoff, `ScoreOnly` reporting. `direct` evaluates receptor-ligand
+  pairs analytically; `grid` interpolates them at 0.375 A. Intramolecular pairs
+  are analytic in both. Box stiffness 1000; every box penalty is zero.
+- Test: `crates/fd-chem/tests/real_pdb_scoring.rs`. It asserts FerrumDock's
+  accounting, finiteness and zero penalty, and only prints the Vina difference.
+
+```bash
+cargo test -p fd-chem --test real_pdb_scoring --locked --offline -- --nocapture
+```
+
+### Observed values (kcal/mol)
+
+Differences are computed from unrounded FerrumDock values.
+
+| Complex | Term | direct | grid | Vina | direct − Vina | grid − Vina | grid − direct |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10GS | inter | -12.3307 | -11.3122 | -12.328 | -0.0027 | 1.0158 | 1.0185 |
+| 10GS | intra | -1.5632 | -1.5632 | -1.564 | 0.0008 | 0.0008 | 0.0000 |
+| 10GS | total | -6.6737 | -6.1224 | -6.672 | -0.0017 | 0.5496 | 0.5512 |
+| 3PTB | inter | -6.1459 | -5.8015 | -6.145 | -0.0009 | 0.3435 | 0.3444 |
+| 3PTB | intra | -0.0435 | -0.0435 | -0.043 | -0.0005 | -0.0005 | 0.0000 |
+| 3PTB | total | -5.8064 | -5.4810 | -5.806 | -0.0004 | 0.3250 | 0.3254 |
+| 1STP | inter | -9.7493 | -9.0166 | -9.742 | -0.0073 | 0.7254 | 0.7327 |
+| 1STP | intra | -0.1864 | -0.1864 | -0.186 | -0.0004 | -0.0004 | 0.0000 |
+| 1STP | total | -7.3773 | -6.8229 | -7.372 | -0.0053 | 0.5491 | 0.5544 |
+| 1HSG | inter | -19.2815 | -18.3745 | -19.271 | -0.0105 | 0.8965 | 0.9070 |
+| 1HSG | intra | -1.6747 | -1.6747 | -1.674 | -0.0007 | -0.0007 | 0.0000 |
+| 1HSG | total | -10.9555 | -10.4402 | -10.950 | -0.0055 | 0.5098 | 0.5153 |
+
+| Complex | Receptor / ligand XS sites | Intra pairs | N_eff | FerrumDock divisor | Vina `lig_inter/total` | Closest ligand-heavy to receptor heavy / H (A) |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| 10GS | 3262 / 33 | 403 | 14.5 | 1.8477 | 1.8477 | 2.660 / 1.709 |
+| 3PTB | 1630 / 9 | 6 | 1 | 1.0585 | 1.0584 | 2.815 / 3.290 |
+| 1STP | 1802 / 16 | 55 | 5.5 | 1.3215 | 1.3215 | 2.585 / 2.001 |
+| 1HSG | 1514 / 45 | 786 | 13 | 1.7600 | 1.7599 | 2.626 / 2.244 |
+
+### What explains the differences
+
+**`direct` against Vina** stays within 0.0105 (inter), 0.0008 (intra) and
+0.0055 (total). The divisors agree to the precision that three-decimal
+reference values allow, so no `N_eff` mismatch is visible. Some intermolecular
+residuals exceed the 0.0005 rounding of the stored values. Their cause is
+**unverified**. One candidate is upstream's precomputed pair tables against
+FerrumDock's analytic formula; no per-pair or per-term upstream values exist to
+test it. Agreement of sums can also hide compensating differences.
+
+**`grid` against Vina** exceeds 0.1 kcal/mol on `intermolecular` for all four
+complexes. This comes from FerrumDock's own interpolation: it equals the
+`grid − direct` gap. A one-off release-build probe on 2026-12-02 (not
+committed as a test) rebuilt FerrumDock grids at finer spacing and measured the
+intermolecular `grid − direct` gap:
+
+| Spacing (A) | 10GS | 3PTB | 1STP | 1HSG |
+| --- | ---: | ---: | ---: | ---: |
+| 0.375 | 1.0185 | 0.3444 | 0.7327 | 0.9070 |
+| 0.25 | 0.4502 | 0.1383 | 0.2524 | 0.3677 |
+| 0.1875 | 0.1953 | 0.0940 | 0.2032 | 0.2283 |
+
+Halving the spacing shrinks the gap 3.6 to 5.2 times, as expected of a
+resolution error of roughly second order; the decrease is not a clean power law
+because lattice alignment changes with spacing. At 0.375 A most ligand sites
+are too high (for example 16/16 in 1STP and 35/45 in 1HSG). A likely reason,
+not separately tested, is that linear interpolation overestimates a convex well
+and refined crystal contacts sit near pair minima. At 0.1875 A the gap is still
+0.09 to 0.23.
+
+Because `direct` nearly reproduces the stored Vina values, it is **inferred**
+that this Vina `score()` path does not carry an interpolation error of this
+size, for example by scoring with non-grid pairs. The Vina source path was not
+inspected. These numbers therefore say nothing about how FerrumDock's grid
+compares with Vina's maps. `grid` values must not be presented as matching
+Vina.
+
+**Hydrogens and singularities.** XS typing creates no site for `H`/`HD` on
+either side, so ligand-to-receptor-hydrogen distances (down to 1.709 A) enter
+no pair. No evaluation hit `r == 0`, and the closest heavy-atom contact is
+2.585 A.
+
+**Preparation.** Both programs read the same prepared files, so the
+[fixture limitations](../fixtures/pdb_complexes/README.md#chemistry-and-its-limits)
+(neutral CCD ligand forms beside template-charged receptor side chains, removed
+waters, `HIE` histidines, non-physiological chain ends) are shared. They limit
+the chemical meaning of both numbers and were not varied.
+
+### Not covered
+
+Per-term values, pair membership against upstream, upstream gradients, Vina's
+grid maps, `optimize()` results, poses other than the crystal pose, atom-by-atom
+type comparison, other complexes and CUDA evaluation. No tolerance is frozen.

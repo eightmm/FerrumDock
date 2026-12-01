@@ -8,9 +8,9 @@ input validation, data preparation contracts and scheduling; CUDA C++ will own
 the computational kernels. AI rescoring is a later extension, not a dependency
 of the initial docking engine.
 
-현재는 **설계 문서와 실행 가능한 CPU 수치 기준 코드**를 마련한 단계입니다.
-원자 타입과 준비된 분자 입력의 규칙을 정의하고, 작은 CUDA energy/gradient
-prototype으로 가속 가능성을 확인한 뒤 도킹 탐색을 구현합니다.
+현재는 **CPU 기준 구현** 단계입니다. 준비된 분자 입력(`fdmol-v1`), pose
+변환과 gradient, receptor grid를 포함한 분자 objective를 CPU에서 계산하고,
+CUDA pair/grid 평가 prototype이 있습니다. 도킹 탐색과 pose 출력은 아직 없습니다.
 
 ## Current status
 
@@ -21,18 +21,20 @@ docking-accuracy claim.
 | Capability | Status |
 | --- | --- |
 | Rust workspace, explicit errors, CLI, CPU CI | Implemented |
-| Analytic Vina pair terms and Cartesian derivatives | Implemented in FP64; isolated pair reference |
-| Generic Euclidean BFGS with bounded Armijo backtracking | Implemented and tested on synthetic objectives |
-| PDBQT atom-record parsing and explicit type registry | Initial inspection/reference layer; see chemistry specification |
-| Full molecule preparation, atom typing from chemical topology, torsion construction | Planned |
+| Analytic Vina pair terms and Cartesian derivatives | Implemented in FP64 |
+| Prepared molecules (`fdmol-v1`): declared graph, torsion tree, XS typing, provenance (FD-001) | Implemented for that profile; preparation and chemical perception stay external |
+| Pose transforms, gradient projection, fixed local chart (FD-002) | CPU reference |
+| Direct and grid molecular objective, reporting forms, `score-complex` (FD-003) | CPU reference |
+| Prepared 10GS, 3PTB, 1STP, 1HSG complexes with stored Vina 1.2.7 scores | Crystal-pose [comparison](docs/compatibility-and-validation.md#9-fd-00304-stored-vina-reference-comparison): `direct` totals within 0.006 kcal/mol; the 0.375 A grid is 0.33–0.55 higher |
 | Complete Vina/GNINA scoring agreement | Not established |
-| CUDA energy/gradient, Monte Carlo search, real molecular docking | Not implemented |
-| L-BFGS, alternate line searches, ADADELTA | Defined comparison experiments; not implemented |
-| AI rescoring, model adapters, multi-GPU | Deferred |
+| BFGS, L-BFGS, cautious L-BFGS, ADADELTA | CPU Euclidean references; no docking comparison. BFGS also runs on the molecular objective through the chart |
+| CUDA pair and grid pose evaluation (FD-004a) | [Prototype](kernels/README.md); not validated acceleration |
+| Monte Carlo search, pose output, real molecular docking | Not implemented |
+| Alternate line-search research (CLS), AI rescoring, model adapters, multi-GPU | Deferred |
 
 `ferrumdock dock` deliberately returns an error. `plan` prints a design-only
-configuration. Neither generates poses. The pair scorer and optimizer demo are
-development references, not docking benchmarks.
+configuration. Neither generates poses. `score-complex` scores only the input
+pose; its output is not an established Vina affinity.
 
 ## Build and run
 
@@ -82,7 +84,7 @@ behavior, detailed design drafts, remaining work and unresolved choices.
 | [Architecture](docs/architecture.md) | Rust/CUDA boundaries and future extension contracts |
 | [CUDA backend specification](docs/cuda-backend-spec.md) | Device layout, ABI, stream/buffer ownership, errors and profiling |
 | [Scoring extension specification](docs/scoring-extension-spec.md) | Native empirical profiles and deferred model adapter capabilities |
-| [Implementation plan](docs/implementation-plan.md) / [detailed backlog](docs/implementation-backlog.md) | Milestone status and 60 remaining work items with dependencies and completion evidence |
+| [Implementation plan](docs/implementation-plan.md) / [detailed backlog](docs/implementation-backlog.md) | Milestone status and detailed work items with dependencies and completion evidence |
 | [Optimizer experiments](docs/optimizers.md) | BFGS baseline, L-BFGS, line search and first-order candidates |
 | [Compatibility and validation](docs/compatibility-and-validation.md) / [benchmark protocol](docs/benchmarks.md) | Support boundaries, numerical agreement and equal-time/equal-quality comparisons |
 | [CLI and artifacts](docs/cli-and-artifacts.md) | Command responsibilities, configuration, outputs and complete task accounting |
@@ -96,22 +98,21 @@ behavior, detailed design drafts, remaining work and unresolved choices.
 
 | Crate | Current responsibility |
 | --- | --- |
-| `fd-core` | Vectors, numerical objective contract, score metadata and errors |
-| `fd-chem` | Initial prepared-input inspection and explicit atom-type definitions |
-| `fd-scoring` | Five Vina pair terms, analytic gradients and a synthetic objective |
-| `fd-optim` | Generic CPU BFGS + Armijo reference and termination accounting |
-| `fd-cuda` | Explicit unavailable-backend boundary; no CUDA kernels yet |
-| `fd-cli` | Status, proposed configurations and reference demonstrations |
+| `fd-core` | Vectors, objective contract, errors, poses, torsion kinematics and local chart |
+| `fd-chem` | Prepared-input import, atom typing, provenance and molecular-system construction |
+| `fd-scoring` | Vina pair terms, molecular objective, receptor grid and reporting forms |
+| `fd-optim` | Generic CPU optimizer references and termination accounting |
+| `fd-cuda` | CUDA driver wrappers and evaluation prototypes; docking unavailable |
+| `fd-cli` | Status, proposed configurations, input inspection, scoring and demonstrations |
 
-The next full milestone is **FD-001: prepared molecular inputs and provenance**.
-Its next increment is **FD-001.01: prepared schema and stable atom maps**, using
-the [prepared-input draft](docs/prepared-input-spec.md).
-Atom records alone are insufficient: bonds, hydrogen policy, typing rules,
-torsion ownership, exclusions and stable atom identity must be defined before
-device scoring can be trusted. FD-004 then builds a small CUDA evaluation
-prototype; FD-005 records whether the measurements justify implementing the
-complete device search loop. A full independent CPU docking engine is not a
-prerequisite for that experiment.
+FD-001 and FD-002 are implemented within their documented CPU profiles. FD-003
+is implemented as a CPU reference, with its upstream comparison
+(**FD-003.04**) only partly done: no per-term or gradient references yet.
+FD-004a prototype code exists, but the FD-004 items still need their completion
+evidence, including recorded real-GPU validation. FD-005 then records whether
+the measurements justify the device search loop. A full independent CPU docking
+engine is not a prerequisite. See the
+[implementation plan](docs/implementation-plan.md).
 
 ## Relationship to existing tools
 

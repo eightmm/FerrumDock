@@ -1,6 +1,6 @@
 # FerrumDock documentation map
 
-Updated 2026-12-01. **The executable is a CPU reference bootstrap, not a docking
+Updated 2026-12-02. **The executable is a set of CPU references, not a docking
 engine.** This documentation describes both that implemented subset and the
 work required to build a measured CUDA docking engine. A proposed schema,
 algorithm, command or release gate is not evidence of implementation.
@@ -19,9 +19,9 @@ algorithm, command or release gate is not evidence of implementation.
    evidence; do not silently turn a draft assumption into a compatibility claim.
 5. Use [the Korean CLI handoff](cli-handoff.md) to start the next coding session.
 
-The next concrete increment is **FD-001.01: prepared-molecule schema and atom
-maps**, followed by the parser, chemistry validation and contextual typing
-items in FD-001. The existing record parser does not satisfy those tasks.
+FD-001 through FD-003 have CPU implementations and FD-004a has prototype code.
+The next work is the remainder of FD-003.04 and the FD-004 completion evidence;
+see the [milestone plan](implementation-plan.md#task-graph).
 
 ## Detailed contracts
 
@@ -43,7 +43,7 @@ items in FD-001. The existing record parser does not satisfy those tasks.
 | Document | Source of truth |
 | --- | --- |
 | [Implementation plan](implementation-plan.md) | Milestone order and coarse implementation status |
-| [Implementation backlog](implementation-backlog.md) | Canonical detailed task IDs, dependencies and acceptance evidence; 60 remaining work items |
+| [Implementation backlog](implementation-backlog.md) | Canonical detailed task IDs, dependencies, status and acceptance evidence |
 | [Decisions](decisions.md) | Founding scope and accepted direction |
 | [Open decisions](open-decisions.md) | Draft defaults, choices still to settle and when evidence is needed |
 | [References](references.md) | Primary sources and pinned upstream revisions |
@@ -59,10 +59,10 @@ rather than editing them to imply that later checks were already run.
 
 ## Scope boundaries
 
-FD-000 is complete. FD-001 has raw atom-record and registry foundations only.
-Full molecular input, automatic contextual typing, molecular optimization,
-CUDA evaluation, Monte Carlo search and real pose output remain unfinished.
-This documentation expansion promotes none of those milestones.
+FD-000 is complete. Prepared input (`fdmol-v1`), CPU pose geometry and the CPU
+molecular objective exist within documented limits. A validated molecular
+optimization baseline, validated CUDA evaluation, Monte Carlo search and real
+pose output remain unfinished.
 
 The critical path is prepared chemistry → pose/reference math → small CUDA
 evaluation → a measured feasibility decision → optimizer/search → real docking

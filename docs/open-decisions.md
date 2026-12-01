@@ -1,6 +1,6 @@
 # Open decisions and implementation risks
 
-Status: implementation decision register, updated 2026-12-01. Accepted scope is
+Status: implementation decision register, updated 2026-12-02. Accepted scope is
 recorded in [decisions.md](decisions.md). The recommendations below are working
 defaults for implementation, not claims that the options were benchmarked,
 implemented or approved as permanent scientific behavior.
@@ -18,7 +18,7 @@ require a new permission request for every field or algorithm parameter.
 | Q-002 | Whether and when to support bare PDBQT connectivity inference | Keep it a separately named, pinned compatibility profile; do not make it the strict profile's silent fallback | Before implementing that profile: upstream bond/type fixtures and documented limitations; not required for the first strict importer |
 | Q-003 | Preparation adapter, protonation, hydrogens and charge provenance | Keep preparation external; record the actual producer/version/options and preserve unknown states; do not invent a default pH or repair missing chemistry in the importer | FD-001.03/.06: explicit/merged hydrogen and formal/partial charge fixtures; exact preparation tool selection remains open |
 | Q-004 | First ordinary-atom compatibility profile and supported exceptions | Use the pinned Vina ordinary-atom reference with explicit unsupported pseudoatoms/chemistries; GNINA default settings must not be assumed identical | FD-001.04 and FD-003.04: label/type/parameter and complete-objective comparison reports |
-| Q-005 | Pose anchor, rotation chart and quasi-Newton history | Fixed root-heavy-atom centroid, scalar-first Hamilton quaternion storage, world tangent increments and fixed local chart per solve; reset history when a chart changes | FD-002: rigid/nested-torsion fixtures and finite differences at nonzero rotations; [pose specification](search-and-pose-spec.md) gives the draft equations |
+| Q-005 | Pose anchor, rotation chart and quasi-Newton history | Fixed root-heavy-atom centroid, scalar-first Hamilton quaternion storage, world tangent increments and fixed local chart per solve; reset history when a chart changes | **Resolved for the CPU reference** ([record](#q-005-resolution)) |
 | Q-006 | Molecular exclusions and reporting reference state | Derive pair mobility/exclusions from authoritative topology; distinguish raw TORSDOF, active torsions and effective Vina reporting torsions | FD-003.01/.02: independently expected pair lists and score-only versus docking-reference examples |
 | Q-007 | Grid size/spacing, interpolation, cutoff, box penalty and final direct refinement | Exact derivative of the chosen interpolated energy; name any clamped-grid/soft-penalty policy; keep final hard feasibility separate | FD-003.03/.04: edges, nodes, cutoff cases, resolution errors and upstream differences; no generic Vina parity until those choices match |
 
@@ -26,6 +26,26 @@ An authoritative graph establishes input connectivity; it does not certify
 that the molecule was prepared correctly. A fixed input graph also does not
 provide missing stereochemical output annotations automatically. Preserve what
 is supplied and reject an output capability whose required information is absent.
+
+### Q-005 resolution
+
+2026-12-02, task `fd-002-003-spec-align` (commit pending owner admission).
+
+- **Anchor:** `c0` is the unweighted centroid of root-fragment heavy atoms.
+  The earlier code averaged all root atoms, so retained root hydrogens moved
+  the anchor, and an empty root list silently selected every atom. Both are
+  fixed; invalid roots are errors. This changes the pose parameterization of
+  ligands with root hydrogens; identity-pose coordinates are unchanged.
+- **Chart:** scalar-first Hamilton quaternions, world-frame left increments and
+  one fixed `LocalChart` per solve with `||phi|| < pi`. Out-of-chart trials are
+  rejected by the line search. History stays within one chart, so no transport
+  is needed. A restart at a new base is not implemented.
+- **Alternative not taken:** optimizing tangent increments with retraction
+  after every step, which needs a defined history transport.
+- **Representation:** `Pose::translation` is `t - c0`; torsions wrap to
+  `(-pi, pi]`. Revisit before serialized poses or a device layout depend on it.
+- **Evidence:** [pose specification section 3.2](search-and-pose-spec.md#32-cpu-implementation-status).
+  CUDA layouts have not adopted this chart.
 
 ## 2. Device execution and search
 

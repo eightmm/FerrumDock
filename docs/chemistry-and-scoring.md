@@ -254,7 +254,7 @@ The docking reporting path uses an intramolecular reference from the selected be
 
 Keep three fields distinct in prepared/run data: `active_torsion_count` for pose updates, `reported_torsdof` from the input, and `vina_effective_torsions` for this reporting profile. A full parser should validate `TORSDOF` syntax/range; a mismatch with the number of branches is not, by itself, proof of a malformed molecule.
 
-`active_torsion_count`, `reported_torsdof` and `vina_effective_torsions` are computed during preparation. The score transformation is a verified specification, not current executable functionality. Implementing the transformation and its mode-specific reference fixtures is part of FD-003.
+`active_torsion_count`, `reported_torsdof` and `vina_effective_torsions` are computed during preparation. `fd_scoring::report_score` implements the transformation with score-only and docking references. Its score-only form has been compared with stored Vina 1.2.7 totals at four crystal poses only ([comparison](compatibility-and-validation.md#9-fd-00304-stored-vina-reference-comparison)); the docking reference has no upstream comparison.
 
 For extension, keep at least these named outputs separable: intermolecular energy, intramolecular energy, intramolecular reference, boundary/constraint penalties, conformational correction, final reported score, and its ranking direction. AI affinity or pose probability will use additional named fields later; no arbitrary sum with empirical energy is implied.
 

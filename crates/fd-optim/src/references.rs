@@ -260,6 +260,15 @@ pub fn minimize_lbfgs<O: Objective + ?Sized>(
     lbfgs(objective, initial, options, None)
 }
 /// Minimize with cautious updates and a bounded weak-Wolfe bracketing search.
+///
+/// **Armijo fallback:** if the search ends (step-count, evaluation budget,
+/// step bounds or an exhausted bracket) without a trial meeting both the
+/// Armijo and weak-Wolfe curvature conditions, the lowest-energy trial that
+/// met Armijo is accepted. Such a step carries no curvature guarantee; its
+/// pair enters the history only if it passes the cautious test
+/// `s'y > cautious_eps * ||g|| * ||s||^2`. This is therefore not a pure
+/// weak-Wolfe method. Without any Armijo trial the solve stops with
+/// `LineSearchFailed` or `MaximumEvaluations`.
 pub fn minimize_cautious_lbfgs<O: Objective + ?Sized>(
     objective: &O,
     initial: &[f64],
@@ -330,7 +339,7 @@ fn lbfgs<O: Objective + ?Sized>(
                             }
                         }
                     }
-                    Err(EvalError::NonFinite(_)) => {}
+                    Err(EvalError::NonFinite(_) | EvalError::OutOfDomain(_)) => {}
                     Err(error) => return Err(error.into()),
                 }
             }
@@ -390,8 +399,18 @@ fn lbfgs<O: Objective + ?Sized>(
     }
 }
 
-/// ADADELTA retains the last accepted finite state; an invalid candidate stops
-/// with `LineSearchFailed` for non-finite candidates; other objective errors propagate.
+/// Minimize with ADADELTA and a step-norm cap. It has no line search, so the
+/// energy may increase between iterates; the update sequence continues from
+/// the current iterate, while the **returned** point, energy, gradient and
+/// gradient norm all belong to the best valid state seen: the lowest energy,
+/// ties broken by the smaller gradient norm. The result is therefore never
+/// above the initial energy.
+///
+/// `iterations` and `evaluations` count the whole trajectory. The gradient
+/// tolerance is tested on the current iterate; if it is met there but not by
+/// the returned best state, the termination is `BestStateNotConverged`. A
+/// non-finite or out-of-domain candidate stops with `LineSearchFailed`; other
+/// objective errors, including accumulator overflow, return no state.
 pub fn minimize_adadelta<O: Objective + ?Sized>(
     objective: &O,
     initial: &[f64],
@@ -399,17 +418,17 @@ pub fn minimize_adadelta<O: Objective + ?Sized>(
 ) -> Result<OptimizationResult, OptimizeError> {
     options.validate()?;
     let mut state = initialize(objective, initial)?;
+    let mut best = state.clone();
     let mut eg = vec![0.0; initial.len()];
     let mut edx = vec![0.0_f64; initial.len()];
-    loop {
+    let termination = loop {
         if let Some(reason) = stopping(
             &state,
             options.gradient_tolerance,
             options.max_iterations,
             options.max_evaluations,
         )? {
-            state.termination = reason;
-            return Ok(state);
+            break reason;
         }
         let mut delta = Vec::with_capacity(initial.len());
         for i in 0..initial.len() {
@@ -426,8 +445,7 @@ pub fn minimize_adadelta<O: Objective + ?Sized>(
         }
         let size = norm(&delta);
         if !size.is_finite() {
-            state.termination = Termination::LineSearchFailed;
-            return Ok(state);
+            break Termination::LineSearchFailed;
         }
         if size > options.max_step_norm {
             for d in &mut delta {
@@ -436,16 +454,14 @@ pub fn minimize_adadelta<O: Objective + ?Sized>(
         }
         let trial: Vec<_> = state.point.iter().zip(&delta).map(|(x, d)| x + d).collect();
         if !trial.iter().all(|v| v.is_finite()) || trial == state.point {
-            state.termination = Termination::LineSearchFailed;
-            return Ok(state);
+            break Termination::LineSearchFailed;
         }
         let mut grad = vec![0.0; initial.len()];
         state.evaluations += 1;
         let energy = match evaluate_checked(objective, &trial, &mut grad) {
             Ok(energy) => energy,
-            Err(EvalError::NonFinite(_)) => {
-                state.termination = Termination::LineSearchFailed;
-                return Ok(state);
+            Err(EvalError::NonFinite(_) | EvalError::OutOfDomain(_)) => {
+                break Termination::LineSearchFailed;
             }
             Err(error) => return Err(error.into()),
         };
@@ -462,5 +478,22 @@ pub fn minimize_adadelta<O: Objective + ?Sized>(
         state.energy = energy;
         state.gradient_norm = norm(&state.gradient);
         state.iterations += 1;
-    }
+        if state.energy < best.energy
+            || (state.energy == best.energy && state.gradient_norm < best.gradient_norm)
+        {
+            best = state.clone();
+        }
+    };
+    best.iterations = state.iterations;
+    best.evaluations = state.evaluations;
+    best.termination = if termination == Termination::GradientConverged
+        && best.gradient_norm > options.gradient_tolerance
+    {
+        Termination::BestStateNotConverged
+    } else if best.gradient_norm <= options.gradient_tolerance {
+        Termination::GradientConverged
+    } else {
+        termination
+    };
+    Ok(best)
 }

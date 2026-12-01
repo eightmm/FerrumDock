@@ -1,14 +1,25 @@
 # Implementation backlog
 
-Updated 2026-12-01. This is the canonical detailed task list. The parent
+Updated 2026-12-02. This is the canonical detailed task list. The parent
 [implementation plan](implementation-plan.md) owns milestone ordering; these
-items define reviewable increments and completion evidence. All items below are
-**planned**, except where an existing foundation is stated. Documentation of an
+items define reviewable increments and completion evidence. Items are
+**planned** unless the status table below says otherwise. Documentation of an
 algorithm, schema or command does not mark its implementation complete.
 
-The verified starting point is the [bootstrap](bootstrap-validation.md): six
-Rust crates, strict atom-record inspection, explicit AD/XS registries, pair
-math, generic CPU BFGS and 26 tests. It is not a molecular docking engine.
+The historical starting point is the [bootstrap](bootstrap-validation.md).
+
+### Recorded status (2026-12-02)
+
+| Items | Status | Evidence and limits |
+| --- | --- | --- |
+| FD-001.01–.06 | Implemented for `fdmol-v1` | [Completion note](implementation-plan.md#fd-001-completion-note); external preparation, no chemical perception |
+| FD-002.01–.04 | Implemented, CPU | [Completion note](implementation-plan.md#fd-002-completion-note), including the alignment follow-up |
+| FD-003.01–.03 | Implemented, CPU | [Completion note](implementation-plan.md#fd-003-completion-note); analytic pairs, FP64 grid |
+| FD-003.04 | **Partial** | [Crystal-pose inter/intra/total comparison](compatibility-and-validation.md#9-fd-00304-stored-vina-reference-comparison). Open: upstream per-term, pair-membership and gradient references, upstream grid comparison, explanation of the remaining direct residuals |
+| FD-004a (prototype slice of FD-004) | Code in repository (`24f3888`) | [Kernel notes](../kernels/README.md). No FD-004.01–.05 item is marked complete; no live GPU run was made for this status update |
+| Real-PDB inputs (10GS, 3PTB, 1STP, 1HSG) | Committed (`cceaed6`) | [Fixtures](../fixtures/pdb_complexes/README.md); integrity and scoring tests. Not docking evidence |
+
+All other items are planned or deferred.
 
 ## 1. Priority and work rules
 
@@ -34,9 +45,7 @@ configuration field was added. GPU tasks require actual GPU evidence.
 ### FD-001 — Prepared molecular input
 
 Specification: [prepared input](prepared-input-spec.md) and
-[chemistry/scoring](chemistry-and-scoring.md). Foundation: raw PDBQT atom records
-and explicit AD/XS type registries are already implemented. The tasks here
-complete the molecular layer.
+[chemistry/scoring](chemistry-and-scoring.md). Status is recorded above.
 
 | ID | Depends on | Work and likely location | Completion evidence |
 | --- | --- | --- | --- |
@@ -226,11 +235,12 @@ The profile and adapter contracts are in
 
 ## 6. Next-session instruction
 
-Start at FD-001.01 after reading [the document index](README.md),
-[prepared-input-spec.md](prepared-input-spec.md) and [open-decisions.md](open-decisions.md).
-Confirm the actual code status first. Adopt or revise the prepared-schema draft
-with a recorded reason, implement the smallest coherent increment, verify its
-invariants, and update only the task statuses demonstrated by that work.
+Read [the document index](README.md), the status table above and
+[open-decisions.md](open-decisions.md), and confirm the actual code status
+first. Eligible next work is the open part of FD-003.04 and the FD-004 items in
+dependency order, starting with FD-004.01 evidence for the existing prototype.
+Implement the smallest coherent increment, verify its invariants, and update
+only the task statuses demonstrated by that work.
 
 The draft schemas and proposed CUDA/search conventions may be refined during
 implementation. A necessary routine design choice can be resolved within the
