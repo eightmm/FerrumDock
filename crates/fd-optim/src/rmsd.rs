@@ -558,7 +558,7 @@ pub fn validate_pose_geometry(
             }
         }
         let q = p.orientation;
-        let qn = q.w.hypot(q.x).hypot(q.y).hypot(q.z);
+        let qn = q.w().hypot(q.x()).hypot(q.y()).hypot(q.z());
         if !qn.is_finite() || (qn - 1.0).abs() > 1e-12 {
             violations.push(GeometryViolation::InvalidQuaternion);
         }

@@ -11,7 +11,10 @@ use crate::{
     minimize, minimize_adadelta, minimize_cautious_lbfgs, minimize_lbfgs, AdadeltaOptions,
     BfgsOptions, CautiousLbfgsOptions, LbfgsOptions, OptimizeError, Termination,
 };
-use fd_core::{validate_buffers, wrap_angle_pi, EvalError, Objective, Pose, UnitQuaternion, Vec3};
+use fd_core::{
+    left_jacobian_transpose_mul, validate_buffers, wrap_angle_pi, EvalError, Objective, Pose,
+    UnitQuaternion, Vec3,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::f64::consts::{PI, TAU};
@@ -236,6 +239,7 @@ impl PoseEnergy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LocalTermination {
     GradientConverged,
+    BestStateNotConverged,
     MaximumIterations,
     MaximumEvaluations,
     LineSearchFailed,
@@ -255,6 +259,7 @@ impl From<Termination> for LocalTermination {
     fn from(t: Termination) -> Self {
         match t {
             Termination::GradientConverged => Self::GradientConverged,
+            Termination::BestStateNotConverged => Self::BestStateNotConverged,
             Termination::MaximumIterations => Self::MaximumIterations,
             Termination::MaximumEvaluations => Self::MaximumEvaluations,
             Termination::LineSearchFailed => Self::LineSearchFailed,
@@ -765,21 +770,7 @@ pub trait PoseSearchEvaluator {
 /// Compute `J_left(phi)^T * g_omega` for the fixed rotational chart
 /// `Q(phi) = Exp(phi) * Q0` (`docs/search-and-pose-spec.md` section 3.1).
 pub fn left_jacobian_transpose(phi: Vec3, g_omega: Vec3) -> Vec3 {
-    let r = phi.norm();
-    let (c1, c2) = if r < 1e-4 {
-        let r2 = r * r;
-        let r4 = r2 * r2;
-        (
-            0.5 - r2 / 24.0 + r4 / 720.0,
-            1.0 / 6.0 - r2 / 120.0 + r4 / 5040.0,
-        )
-    } else {
-        let r2 = r * r;
-        ((1.0 - r.cos()) / r2, (r - r.sin()) / (r2 * r))
-    };
-    let k_g = phi.cross(g_omega);
-    let k2_g = phi.cross(k_g);
-    g_omega - k_g * c1 + k2_g * c2
+    left_jacobian_transpose_mul(phi, g_omega)
 }
 
 type EvalCacheEntry = (Vec<f64>, PoseEnergy, Vec<Vec3>);
@@ -791,6 +782,7 @@ struct FixedChartObjective<'a, E: PoseSearchEvaluator + ?Sized> {
     cache_limit: usize,
     evaluator_calls: Cell<usize>,
     eval_cache: RefCell<VecDeque<EvalCacheEntry>>,
+    best_eval: RefCell<Option<(EvalCacheEntry, f64)>>,
 }
 
 impl<E: PoseSearchEvaluator + ?Sized> FixedChartObjective<'_, E> {
@@ -798,7 +790,7 @@ impl<E: PoseSearchEvaluator + ?Sized> FixedChartObjective<'_, E> {
         let phi = Vec3::new(z[3], z[4], z[5]);
         let r = phi.norm();
         if !r.is_finite() || r >= self.rotation_chart_radius {
-            return Err(EvalError::NonFinite("rotation chart radius exceeded"));
+            return Err(EvalError::OutOfDomain("rotation chart radius exceeded"));
         }
         let translation = self.base_pose.translation + Vec3::new(z[0], z[1], z[2]);
         let orientation = UnitQuaternion::from_rotation_vector(phi)?
@@ -853,11 +845,27 @@ impl<E: PoseSearchEvaluator + ?Sized> Objective for FixedChartObjective<'_, E> {
         grad[5] = g_phi.z;
         grad[6..].copy_from_slice(&eval.param_gradient[6..]);
 
+        let grad_norm = grad.iter().fold(0.0_f64, |acc, v| acc.hypot(*v));
+        let entry: EvalCacheEntry = (z.to_vec(), eval.energy, eval.atom_coords);
+        {
+            let mut best = self.best_eval.borrow_mut();
+            let replace = match best.as_ref() {
+                None => true,
+                Some(((_, prev_e, _), prev_gn)) => {
+                    eval.energy.search_objective < prev_e.search_objective
+                        || (eval.energy.search_objective == prev_e.search_objective
+                            && grad_norm < *prev_gn)
+                }
+            };
+            if replace {
+                *best = Some((entry.clone(), grad_norm));
+            }
+        }
         let mut cache = self.eval_cache.borrow_mut();
         if cache.len() >= self.cache_limit {
             cache.pop_front();
         }
-        cache.push_back((z.to_vec(), eval.energy, eval.atom_coords));
+        cache.push_back(entry);
         Ok(eval.energy.search_objective)
     }
 }
@@ -889,6 +897,7 @@ pub fn optimize_pose_local<E: PoseSearchEvaluator + ?Sized>(
         cache_limit: config.max_line_search_steps + 4,
         evaluator_calls: Cell::new(0),
         eval_cache: RefCell::new(VecDeque::with_capacity(config.max_line_search_steps + 4)),
+        best_eval: RefCell::new(None),
     };
     let zeros = vec![0.0; dim];
     let opt_res = match config.variant {
@@ -914,6 +923,13 @@ pub fn optimize_pose_local<E: PoseSearchEvaluator + ?Sized>(
         .rev()
         .find(|(z, _, _)| *z == opt_res.point)
         .map(|(_, e, coords)| (*e, coords.clone()))
+        .or_else(|| {
+            obj.best_eval
+                .borrow()
+                .as_ref()
+                .filter(|((z, _, _), _)| *z == opt_res.point)
+                .map(|((_, e, coords), _)| (*e, coords.clone()))
+        })
         .ok_or(SearchError::EvaluatorMismatch(
             "accepted local-opt point missing from evaluation cache",
         ))?;
@@ -1416,7 +1432,7 @@ mod tests {
 
     impl PoseSearchEvaluator for MolecularTestEvaluator {
         fn active_torsions(&self) -> usize {
-            self.system.kinematics.joints.len()
+            self.system.kinematics.joints().len()
         }
         fn heavy_atom_indices(&self) -> &[usize] {
             &self.heavy_indices
@@ -1486,6 +1502,7 @@ mod tests {
             cache_limit: 8,
             evaluator_calls: Cell::new(0),
             eval_cache: RefCell::new(VecDeque::new()),
+            best_eval: RefCell::new(None),
         };
         // Non-zero chart point phi = (0.7, -0.5, 0.4) tests J_left(phi)^T != I.
         let z = [0.2, -0.1, 0.15, 0.7, -0.5, 0.4, -0.25];
