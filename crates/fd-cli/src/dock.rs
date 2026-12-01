@@ -9,15 +9,15 @@ use std::path::Path;
 use std::time::Instant;
 
 use fd_chem::{build_molecular_system, load_prepared_molecule, Element, PreparedMolecule};
-use fd_core::{wrap_angle_pi, EvalError, Objective, Pose, UnitQuaternion, Vec3};
+use fd_core::{wrap_angle_pi, Objective, Pose, UnitQuaternion, Vec3};
 use fd_optim::{
     minimize, minimize_adadelta, minimize_cautious_lbfgs, minimize_lbfgs, AdadeltaOptions,
     BfgsOptions, CautiousLbfgsOptions, LbfgsOptions, OptimizationResult, OptimizeError,
     Termination, MAX_BFGS_DIMENSION,
 };
 use fd_scoring::{
-    report_score, EnergyBreakdown, MolecularSystem, PoseObjective, ReceptorGrid, ReportingMode,
-    SearchBox, TorsionAccounting, VinaPairScorer, VINA_ROTATIONAL_WEIGHT,
+    report_score, EnergyBreakdown, FixedChartObjective, MolecularSystem, ReceptorGrid,
+    ReportingMode, SearchBox, TorsionAccounting, VinaPairScorer, VINA_ROTATIONAL_WEIGHT,
 };
 
 use crate::manifest::{
@@ -35,7 +35,6 @@ const DEFAULT_LOCAL_EVALS: usize = 128;
 const DEFAULT_RMSD_CUTOFF_ANGSTROM: f64 = 2.0;
 const DEFAULT_MC_TEMP_KCAL_MOL: f64 = 1.2;
 const FEASIBILITY_BOX_TOLERANCE_ANGSTROM: f64 = 1e-3;
-const ROTATION_CHART_RADIUS_LIMIT: f64 = PI - 1e-4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OptimizerVariant {
@@ -566,93 +565,6 @@ fn extract_json_vec3(text: &str, key: &str) -> Option<Vec3> {
     v.is_finite().then_some(v)
 }
 
-/// Fixed local chart adapter mapping Euclidean optimizer variables
-/// `z = (delta_t, phi, eta)` around a base pose `(t0, Q0, theta0)` to `Pose`.
-struct PoseChartObjective<'a> {
-    objective: PoseObjective<'a>,
-    base: &'a Pose,
-}
-
-impl<'a> PoseChartObjective<'a> {
-    fn new(system: &'a MolecularSystem, grid: &'a ReceptorGrid, base: &'a Pose) -> Self {
-        Self {
-            objective: PoseObjective::grid(system, grid),
-            base,
-        }
-    }
-
-    fn pose_at(&self, z: &[f64]) -> Result<Pose, EvalError> {
-        if z.len() != self.objective.dimension() {
-            return Err(EvalError::Dimension {
-                expected: self.objective.dimension(),
-                actual: z.len(),
-            });
-        }
-        if !z.iter().all(|v| v.is_finite()) {
-            return Err(EvalError::NonFinite("chart parameters"));
-        }
-        let phi = Vec3::new(z[3], z[4], z[5]);
-        if phi.norm() >= ROTATION_CHART_RADIUS_LIMIT {
-            return Err(EvalError::NonFinite("rotation chart radius exceeded"));
-        }
-        let translation = self.base.translation + Vec3::new(z[0], z[1], z[2]);
-        let orientation = UnitQuaternion::from_rotation_vector(phi)?.mul(self.base.orientation);
-        let torsions = self
-            .base
-            .torsions
-            .iter()
-            .zip(&z[6..])
-            .map(|(a, b)| wrap_angle_pi(a + b))
-            .collect::<Result<Vec<_>, _>>()?;
-        let pose = Pose {
-            translation,
-            orientation,
-            torsions,
-        };
-        pose.validate()?;
-        Ok(pose)
-    }
-}
-
-impl Objective for PoseChartObjective<'_> {
-    fn dimension(&self) -> usize {
-        self.objective.dimension()
-    }
-
-    fn evaluate(&self, point: &[f64], gradient: &mut [f64]) -> Result<f64, EvalError> {
-        let pose = self.pose_at(point)?;
-        let energy = self.objective.evaluate_pose(&pose, gradient)?;
-        let phi = Vec3::new(point[3], point[4], point[5]);
-        let g_omega = Vec3::new(gradient[3], gradient[4], gradient[5]);
-        let g_phi = left_jacobian_transpose(phi, g_omega);
-        if !g_phi.is_finite() {
-            return Err(EvalError::NonFinite("chart rotation gradient"));
-        }
-        gradient[3] = g_phi.x;
-        gradient[4] = g_phi.y;
-        gradient[5] = g_phi.z;
-        Ok(energy)
-    }
-}
-
-/// Apply `J_left(phi)^T` to world-frame rotational derivative `g_omega`.
-///
-/// With `K*v = phi x v` and `r = ||phi||`:
-/// `J_left(phi)^T = I - ((1 - cos r)/r^2) K + ((r - sin r)/r^3) K^2`.
-fn left_jacobian_transpose(phi: Vec3, g: Vec3) -> Vec3 {
-    let r = phi.norm();
-    let (c1, c2) = if r < 1e-6 {
-        let r2 = r * r;
-        (0.5 - r2 / 24.0, 1.0 / 6.0 - r2 / 120.0)
-    } else {
-        let r2 = r * r;
-        ((1.0 - r.cos()) / r2, (r - r.sin()) / (r2 * r))
-    };
-    let k_g = phi.cross(g);
-    let k2_g = phi.cross(k_g);
-    g - k_g * c1 + k2_g * c2
-}
-
 /// Deterministic SplitMix64 PRNG.
 struct SplitMix64 {
     state: u64,
@@ -740,7 +652,7 @@ struct SearchSummary {
 }
 
 fn run_local_minimize(
-    chart: &PoseChartObjective<'_>,
+    chart: &FixedChartObjective<'_>,
     variant: OptimizerVariant,
     local_evals: usize,
 ) -> Result<OptimizationResult, OptimizeError> {
@@ -822,7 +734,7 @@ fn random_pose_in_box(rng: &mut SplitMix64, system: &MolecularSystem, num_torsio
         rng.next_uniform(min_c.y + inset.y, max_c.y - inset.y),
         rng.next_uniform(min_c.z + inset.z, max_c.z - inset.z),
     );
-    let translation = anchor - system.kinematics.pivot_ref;
+    let translation = anchor - system.kinematics.pivot_ref();
     let orientation = rng.next_quaternion();
     let torsions = (0..num_torsions)
         .map(|_| rng.next_uniform(-PI, PI))
@@ -897,7 +809,8 @@ fn run_mc_search(
     for chain_id in 0..cfg.exhaustiveness {
         let mut rng = SplitMix64::from_seed(cfg.seed, &ligand.provenance.input_sha256, chain_id);
         let init_pose = random_pose_in_box(&mut rng, system, num_torsions);
-        let init_chart = PoseChartObjective::new(system, grid, &init_pose);
+        let init_chart =
+            FixedChartObjective::grid(system, grid, init_pose.clone()).map_err(exec_err)?;
         total_local_solves += 1;
         let (mut current_pose, mut current_energy) =
             match run_local_minimize(&init_chart, cfg.optimizer, cfg.local_evals) {
@@ -914,7 +827,8 @@ fn run_mc_search(
                         } else {
                             truncated_local_solves += 1;
                         }
-                        let solved_pose = init_chart.pose_at(&res.point).map_err(exec_err)?;
+                        let solved_pose =
+                            init_chart.chart().pose_at(&res.point).map_err(exec_err)?;
                         let eval = system.evaluate_grid(grid, &solved_pose).map_err(exec_err)?;
                         let viol = max_box_violation(&system.search_box, system, &eval.atom_coords);
                         let feasible = viol <= FEASIBILITY_BOX_TOLERANCE_ANGSTROM;
@@ -944,7 +858,10 @@ fn run_mc_search(
         for proposal_index in 1..=cfg.mc_steps {
             proposals_completed += 1;
             let trial_start = mutate_pose(&mut rng, &current_pose);
-            let trial_chart = PoseChartObjective::new(system, grid, &trial_start);
+            let Ok(trial_chart) = FixedChartObjective::grid(system, grid, trial_start) else {
+                failed_local_solves += 1;
+                continue;
+            };
             total_local_solves += 1;
             let Ok(res) = run_local_minimize(&trial_chart, cfg.optimizer, cfg.local_evals) else {
                 failed_local_solves += 1;
@@ -960,7 +877,7 @@ fn run_mc_search(
             } else {
                 truncated_local_solves += 1;
             }
-            let Ok(trial_pose) = trial_chart.pose_at(&res.point) else {
+            let Ok(trial_pose) = trial_chart.chart().pose_at(&res.point) else {
                 failed_local_solves += 1;
                 continue;
             };
@@ -1073,7 +990,7 @@ mod tests {
             orientation: UnitQuaternion::from_rotation_vector(Vec3::new(0.4, -0.3, 0.2)).unwrap(),
             torsions: vec![0.35],
         };
-        let chart = PoseChartObjective::new(&system, &grid, &base);
+        let chart = FixedChartObjective::grid(&system, &grid, base).unwrap();
         let z = [0.12, -0.08, 0.05, 0.35, -0.22, 0.19, -0.27];
         let mut grad = vec![0.0; chart.dimension()];
         chart.evaluate(&z, &mut grad).unwrap();
