@@ -1,0 +1,25 @@
+# Synthetic FerrumDock test fixture; not a benchmark molecule.
+schema_version fdmol-v1
+molecule_id synthetic-mini-receptor
+role receptor
+pdbqt mini_receptor.pdbqt
+input_sha256 cd6d8d79a9dd7a68bcde59421f572fdba603bcaa18ede4f8710266d4fc1e6e0a
+coordinate_unit angstrom
+charge_unit elementary_charge
+preparation_tool hand-authored-synthetic
+preparation_version 1
+preparation_options coordinates, charges and graph written by hand
+typing_policy vina-xs-bb64e5e-v1
+hydrogen_policy united-nonpolar-polar-retained
+bond_source authoritative-graph
+# The three-atom histidine piece is a truncated typing fragment, not a full ring.
+# The zinc has no covalent bond; coordination is not modeled.
+bond 101 102 single aromatic=false rotatable=false
+bond 101 103 single aromatic=false rotatable=false
+bond 103 104 single aromatic=false rotatable=false
+bond 104 105 double aromatic=false rotatable=false
+bond 103 106 single aromatic=false rotatable=false
+bond 106 107 single aromatic=false rotatable=false
+bond 107 108 single aromatic=false rotatable=false
+bond 120 121 aromatic aromatic=true rotatable=false
+bond 121 122 aromatic aromatic=true rotatable=false

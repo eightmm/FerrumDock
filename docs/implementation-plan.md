@@ -1,6 +1,6 @@
 # Implementation plan and CLI handoff
 
-Status: M0 bootstrap complete; FD-001 has raw-record/registry foundations, with complete prepared input still unfinished. Updated 2026-12-01.
+Status: M0 bootstrap complete; FD-001 implemented for the `fdmol-v1` profile and awaiting owner review (evidence below). FD-002 and later are not started. Updated 2026-12-02.
 
 Executed checks and current limitations are recorded in [bootstrap-validation.md](bootstrap-validation.md).
 
@@ -20,7 +20,7 @@ The synthetic optimizer demo and pair-scoring command check development plumbing
 
 ### Suggested next instruction for a CLI coding agent
 
-> Read AGENTS.md, docs/chemistry-and-scoring.md, and docs/implementation-plan.md. Complete FD-001, building on fd-chem's raw PDBQT atom-record parser and separate AD4/XS registries. Define a small, explicit prepared-molecule fixture contract and provenance manifest; implement whole-molecule structural validation and topology-dependent typing, preserving atom maps and hydrogen/preparation policies. Add rigid and one-torsion fixtures without introducing a chemistry-preparation toolkit. Do not infer molecular chemistry from a parsed atom label alone. Record unsupported input states. Run the relevant checks and update the task's evidence and status. Stop at the task boundary; do not claim docking or CUDA support and do not start AI integration. If FD-001 is already demonstrably complete, proceed to the next eligible task in the dependency table.
+> Read AGENTS.md, docs/chemistry-and-scoring.md, and docs/implementation-plan.md. Confirm that FD-001 has been accepted, then implement FD-002 pose transforms and gradient projection on the prepared fixtures: use the declared branch axes and moving subtrees, preserve atom identity, and check gradients by finite differences. Run the relevant checks and update the task's evidence and status. Stop at the task boundary; do not claim docking or CUDA support and do not start AI integration.
 
 Task completion requires source, tests, and evidence recorded together. A task is not complete because its future interface is declared. A later session should update this document with a commit or report link, rather than silently changing a checkbox.
 
@@ -31,7 +31,7 @@ All paths marked *planned* are proposed destinations, not existing implementatio
 | ID | Task | Dependencies | Primary implementation area | Status |
 | --- | --- | --- | --- | --- |
 | FD-000 | Workspace, CPU reference components, truthful CLI, design docs | None | Existing six crates and docs | Complete: [validation](bootstrap-validation.md) |
-| FD-001 | Prepared input fixtures, chemistry typing, and provenance contract | FD-000 | `fd-chem`, `fd-core`; molecule fixtures (planned) | Partial: raw records and registries only |
+| FD-001 | Prepared input fixtures, chemistry typing, and provenance contract | FD-000 | `fd-chem`, `fd-cli`; `fixtures/` | Implemented, awaiting owner review: [evidence](#fd-001-completion-note) |
 | FD-002 | Pose transforms and molecular gradient projection | FD-001 | `fd-core`; reference tests | Planned |
 | FD-003 | CPU molecular objective and grid reference | FD-001, FD-002 | `fd-scoring` | Planned |
 | FD-004 | Small CUDA energy/gradient prototype | FD-002, FD-003 | `fd-cuda`; `kernels/` (planned) | Planned |
@@ -52,7 +52,7 @@ FD-009 and FD-010 can proceed independently once the shared baseline is stable. 
 
 Define a minimal prepared input contract containing atoms, coordinates, types, bonds/torsion ownership, exclusions, and identifiers. Keep preparation external initially. Include valid and rejected synthetic fixtures with documented provenance. Fixture licenses and redistribution rights must be explicit before incorporating external structures.
 
-Existing work: strict per-atom PDBQT parsing and explicit AD4/XS registries. Remaining work: full file/tree handling, prepared graph and hydrogen policy, topology-dependent XS assignment, complete atom maps, and molecule-level fixtures. Parsing one record must not satisfy the entire milestone. Use the precise contracts and golden-fixture list in [chemistry-and-scoring.md](chemistry-and-scoring.md).
+Parsing one record must not satisfy the entire milestone. Use the precise contracts and golden-fixture list in [chemistry-and-scoring.md](chemistry-and-scoring.md).
 
 Acceptance:
 
@@ -62,6 +62,15 @@ Acceptance:
 - `TORSDOF`, active pose torsions, and effective Vina reporting torsions remain separate quantities.
 - Unsupported/unknown atom labels and missing preparation data cannot silently become default carbon types or zero charges.
 - The format does not imply that atom typing, protonation, or torsions were inferred by FerrumDock.
+
+#### FD-001 completion note
+
+1. **Revision and files:** uncommitted changes on base `06acd8057b31bbee73928db68d70ac0b743bcee4`, pending owner admission. `crates/fd-chem` (`document`, `manifest`, `molecule`, `typing`, `sha256` modules and `prepared_tests`), `crates/fd-cli` (`inspect-prepared`, status/help, integration tests), `fixtures/`, and docs. `fd-core` is unchanged; no external dependency was added.
+2. **Supported subset and limits:** see [the profile](chemistry-and-scoring.md#implemented-prepared-input-profile-fdmol-v1). Not supported: multi-model files, flexible receptors, macrocycles/cyclic torsions, SDF/MOL input, chemical perception, valence/stereochemistry/protonation checks, interpretation of SMILES remarks, and pose export. Complete fixed-distance intramolecular pair lists are left to FD-003. A ligand with disconnected components is rejected.
+3. **Commands (2026-12-02, Rust 1.85.1):** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and `cargo test --workspace --locked --offline` passed: 43 tests (fd-chem 20, fd-cli 11, fd-optim 8, fd-scoring 4).
+4. **References and fixtures:** typing and effective-torsion rules follow the [chemistry specification](chemistry-and-scoring.md), which pins AutoDock Vina `bb64e5e26b520569a86360d69248069b5e665b3f`. Upstream was not executed or re-inspected for this task, and no parity is claimed. Fixtures are [synthetic](../fixtures/README.md). Effective torsion expectations (0, 1.0, 1.5) are exact hand calculations.
+5. **GPU:** not applicable.
+6. **Next eligible task:** FD-002, after owner acceptance.
 
 ### FD-002 — Pose geometry
 

@@ -212,3 +212,146 @@ fn atom_record_inspection_preserves_type_distinctions_without_claiming_import() 
     std::fs::remove_file(&bad).unwrap();
     std::fs::remove_dir(directory).unwrap();
 }
+
+#[test]
+fn status_separates_prepared_import_from_unimplemented_stages() {
+    let output = run(&["status"]);
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    for line in [
+        "Prepared-molecule import (.fdmol + PDBQT, declared chemistry only): available",
+        "Contextual AD4 -> Vina XS typing from a declared graph: available",
+        "SE(3)-torsion kinematics: not implemented",
+        "Molecular scoring / grids: not implemented",
+        "Full empirical scoring / global search / molecular docking: not implemented",
+        "CUDA implementation: not implemented",
+    ] {
+        assert!(text.lines().any(|found| found == line), "{line}");
+    }
+}
+
+fn fixture(name: &str) -> String {
+    format!("{}/../../fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+#[test]
+fn inspect_prepared_reports_all_golden_fixtures() {
+    // name, role, atoms, active, TORSDOF, effective, (serial, AD, XS) row
+    for (name, role, atoms, active, torsdof, effective, row) in [
+        ("rigid_ligand", "ligand", 13, 0, "0", "0.0", "18\tNA\tN_DA"),
+        (
+            "one_torsion_ligand",
+            "ligand",
+            5,
+            1,
+            "1",
+            "1.0",
+            "11\tOA\tO_DA",
+        ),
+        (
+            "two_torsion_ligand",
+            "ligand",
+            5,
+            2,
+            "1",
+            "1.5",
+            "19\tC\tC_P",
+        ),
+        (
+            "mini_receptor",
+            "receptor",
+            12,
+            0,
+            "not_applicable",
+            "0.0",
+            "200\tZn\tMet_D",
+        ),
+    ] {
+        let output = run(&["inspect-prepared", &fixture(&format!("{name}.fdmol"))]);
+        assert!(
+            output.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        let manifest = std::fs::read_to_string(fixture(&format!("{name}.fdmol"))).unwrap();
+        let hash = text
+            .lines()
+            .find_map(|line| line.strip_prefix("input_sha256 = "))
+            .unwrap();
+        assert!(
+            manifest.contains(&format!("input_sha256 {hash}\n")),
+            "{name}"
+        );
+        for expected in [
+            format!("molecule_id = synthetic-{}", name.replace('_', "-")),
+            format!("role = {role}"),
+            "preparation_tool = hand-authored-synthetic".to_owned(),
+            "preparation_version = 1".to_owned(),
+            "typing_policy = vina-xs-bb64e5e-v1".to_owned(),
+            format!("atom_count = {atoms}"),
+            "serial_round_trip = ok".to_owned(),
+            format!("active_torsion_count = {active}"),
+            format!("reported_torsdof = {torsdof}"),
+            format!("vina_effective_torsions = {effective}"),
+        ] {
+            assert!(
+                text.lines().any(|line| line == expected),
+                "{name}: {expected}"
+            );
+        }
+        assert!(text.contains("hydrogen_policy = "));
+        assert!(text.contains(row), "{name}: {row}");
+        assert!(text.contains("docking and CUDA remain unimplemented"));
+    }
+}
+
+#[test]
+fn inspect_prepared_rejects_malformed_inputs_without_partial_output() {
+    let directory =
+        std::env::temp_dir().join(format!("ferrumdock-prepared-test-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let manifest_path = directory.join("case.fdmol");
+    let pdbqt_path = directory.join("one_torsion_ligand.pdbqt");
+    let manifest = std::fs::read_to_string(fixture("one_torsion_ligand.fdmol")).unwrap();
+    let pdbqt = std::fs::read_to_string(fixture("one_torsion_ligand.pdbqt")).unwrap();
+    let unhashed: String = manifest
+        .lines()
+        .filter(|line| !line.starts_with("input_sha256 "))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for (manifest, pdbqt, expected) in [
+        ("not a manifest\n".to_owned(), pdbqt.clone(), "manifest"),
+        (
+            manifest.clone(),
+            format!("{pdbqt}REMARK altered\n"),
+            "input_sha256 mismatch",
+        ),
+        (
+            unhashed.clone(),
+            pdbqt.replace("TORSDOF 1", ""),
+            "missing TORSDOF",
+        ),
+        (
+            format!("{unhashed}\nbond 2 11 single aromatic=false rotatable=false\n"),
+            pdbqt.clone(),
+            "UnsupportedCyclicTorsion",
+        ),
+    ] {
+        std::fs::write(&manifest_path, manifest).unwrap();
+        std::fs::write(&pdbqt_path, pdbqt).unwrap();
+        let output = run(&["inspect-prepared", manifest_path.to_str().unwrap()]);
+        assert_eq!(output.status.code(), Some(2), "{expected}");
+        assert!(output.stdout.is_empty(), "{expected}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(expected), "{expected}: {error}");
+    }
+    std::fs::remove_file(&pdbqt_path).unwrap();
+    std::fs::write(&manifest_path, manifest).unwrap();
+    let missing = run(&["inspect-prepared", manifest_path.to_str().unwrap()]);
+    assert_eq!(missing.status.code(), Some(1));
+    assert!(missing.stdout.is_empty());
+    assert_eq!(run(&["inspect-prepared"]).status.code(), Some(2));
+    std::fs::remove_file(&manifest_path).unwrap();
+    std::fs::remove_dir(directory).unwrap();
+}

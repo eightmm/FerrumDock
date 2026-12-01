@@ -1,10 +1,14 @@
-//! Strict PDBQT **atom-record** parsing and explicit atom-type registries.
+//! Prepared-PDBQT parsing, explicit atom-type registries and prepared-molecule
+//! import with declared chemistry and provenance.
 //!
-//! This is not a molecular importer: ROOT/BRANCH/TORSDOF, covalent connectivity,
-//! bond order, aromaticity perception, protonation, and AD-to-XS assignment are
-//! not implemented. Parsing an AD label does not determine its Vina XS type.
-//! For example, C/A hydrophobicity depends on bonded heteroatoms; N/O donor
-//! status depends on bonded HD. Atom names are not element identifiers.
+//! [`parse_atom_record`] reads one record and the whole-file parsers read the
+//! declared record tree; neither establishes chemistry. A [`PreparedMolecule`]
+//! additionally requires an `fdmol-v1` manifest ([`manifest`]) supplying the
+//! authoritative covalent graph, hydrogen policy and preparation provenance.
+//! FerrumDock does not perceive bonds, aromaticity or protonation, and parsing
+//! an AD label alone does not determine its Vina XS type: use
+//! [`assign_xs_types`] with a declared graph. Atom names are not element
+//! identifiers. Pose kinematics, molecular scoring and docking are not here.
 //!
 //! Field locations, supported labels, Vina XS radii, and feature flags were
 //! checked against AutoDock Vina commit
@@ -12,6 +16,27 @@
 //! `src/lib/atom_constants.h`. The parser intentionally rejects a blank charge
 //! rather than adopting upstream's zero default. Macrocycle glue atoms, hydrated
 //! ligand types, non-AD metal aliases, and Se aliases are outside this profile.
+
+pub mod document;
+pub mod manifest;
+pub mod molecule;
+mod sha256;
+pub mod typing;
+
+pub use document::{
+    parse_ligand_pdbqt, parse_receptor_pdbqt, DocumentError, PdbqtBranch, RawPdbqtLigand,
+    RawPdbqtReceptor,
+};
+pub use manifest::{
+    parse_manifest, AtomMetadata, Manifest, ManifestBond, ManifestError, ManifestErrorKind,
+    PreparationProvenance, SCHEMA_VERSION,
+};
+pub use molecule::{
+    load_prepared_molecule, prepare_molecule, Bond, BondOrder, BondSource, HydrogenPolicy,
+    MoleculeRole, PrepareError, PreparedAtom, PreparedMolecule,
+};
+pub use sha256::sha256_hex;
+pub use typing::{assign_xs_types, TypingError, TYPING_POLICY};
 
 use fd_core::{EvalError, Vec3};
 use fd_scoring::AtomSite;
@@ -388,13 +413,29 @@ pub struct RawPdbqtAtom {
 pub enum ParseError {
     NonAscii,
     ControlCharacter,
-    Truncated { minimum: usize, actual: usize },
+    Truncated {
+        minimum: usize,
+        actual: usize,
+    },
     UnsupportedRecord(String),
     MissingField(&'static str),
-    InvalidField { field: &'static str, value: String },
+    InvalidField {
+        field: &'static str,
+        value: String,
+    },
     NonFinite(&'static str),
     UnknownAdType(String),
     UnknownXsType(String),
+    /// A field-level error located at a 1-based line of a whole document.
+    Line {
+        line: usize,
+        error: Box<ParseError>,
+    },
+    /// A document structure error; `line` is 0 when no single line applies.
+    Document {
+        line: usize,
+        error: DocumentError,
+    },
 }
 
 impl fmt::Display for ParseError {
@@ -409,6 +450,9 @@ impl fmt::Display for ParseError {
             Self::NonFinite(field) => write!(f, "non-finite PDBQT {field}"),
             Self::UnknownAdType(code) => write!(f, "unsupported AD atom type {code:?}; labels are case-sensitive and no fallback is permitted"),
             Self::UnknownXsType(code) => write!(f, "unsupported explicit Vina XS atom type {code:?}; AD labels and XS labels are different namespaces"),
+            Self::Line { line, error } => write!(f, "PDBQT line {line}: {error}"),
+            Self::Document { line: 0, error } => write!(f, "PDBQT: {error}"),
+            Self::Document { line, error } => write!(f, "PDBQT line {line}: {error}"),
         }
     }
 }
@@ -506,6 +550,9 @@ fn parse_finite_field(value: &str, field: &'static str) -> Result<f64, ParseErro
     }
     Ok(parsed)
 }
+
+#[cfg(test)]
+mod prepared_tests;
 
 #[cfg(test)]
 mod tests {

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
 publish = false
-description = "Strict PDBQT atom records and explicit atom-type registries"
+description = "Strict prepared-PDBQT import, atom typing and provenance"
 
 [dependencies]
 fd-core = { path = "../fd-core" }

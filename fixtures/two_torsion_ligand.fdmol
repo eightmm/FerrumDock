@@ -1,0 +1,18 @@
+# Synthetic FerrumDock test fixture; not a benchmark molecule.
+schema_version fdmol-v1
+molecule_id synthetic-two-torsion-ligand
+role ligand
+pdbqt two_torsion_ligand.pdbqt
+input_sha256 aa77fc01df654bb5fd82f87e0ddfdb978f458e568ddf8692b0c983d583f901a9
+coordinate_unit angstrom
+charge_unit elementary_charge
+preparation_tool hand-authored-synthetic
+preparation_version 1
+preparation_options coordinates, charges and graph written by hand
+typing_policy vina-xs-bb64e5e-v1
+hydrogen_policy united-nonpolar-polar-retained
+bond_source authoritative-graph
+bond 40 7 single aromatic=false rotatable=false
+bond 7 19 single aromatic=false rotatable=true
+bond 19 3 single aromatic=false rotatable=true
+bond 3 25 single aromatic=false rotatable=false

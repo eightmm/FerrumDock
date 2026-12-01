@@ -1,0 +1,19 @@
+# Synthetic FerrumDock test fixture; not a benchmark molecule.
+schema_version fdmol-v1
+molecule_id synthetic-one-torsion-ligand
+role ligand
+pdbqt one_torsion_ligand.pdbqt
+input_sha256 6248ee42b0e385fdae0cc9e8200fe476f7acac283ec95ddf9c0856ca71d8eae3
+coordinate_unit angstrom
+charge_unit elementary_charge
+preparation_tool hand-authored-synthetic
+preparation_version 1
+preparation_options coordinates, charges and graph written by hand
+typing_policy vina-xs-bb64e5e-v1
+hydrogen_policy united-nonpolar-polar-retained
+bond_source authoritative-graph
+atom 12 retained_parent=11
+bond 2 5 single aromatic=false rotatable=false
+bond 5 8 single aromatic=false rotatable=true
+bond 8 11 single aromatic=false rotatable=false
+bond 11 12 single aromatic=false rotatable=false

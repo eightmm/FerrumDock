@@ -1,0 +1,2 @@
+# Fixture bytes are hashed; keep line endings exactly as committed.
+*.pdbqt -text

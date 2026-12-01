@@ -13,7 +13,7 @@ The initial workspace supplies small CPU numerical references, contracts, and a 
 | Component | Bootstrap status | Intended next responsibility |
 | --- | --- | --- |
 | `fd-core` | Basic numerical types and validation | Prepared molecular data, pose state, identifiers, explicit units |
-| `fd-chem` | Strict raw PDBQT atom-record parser; separate AD4/XS registries | Prepared topology, atom mapping, and validated molecule-level typing |
+| `fd-chem` | Strict PDBQT record/document parsers; AD4/XS registries; `fdmol-v1` prepared import with declared topology, atom maps, typing and provenance | Further input formats and chemistry profiles |
 | `fd-scoring` | CPU Vina pair-term reference | Objective evaluation, energy/coordinate derivatives, score metadata |
 | `fd-optim` | Generic CPU BFGS reference | Molecular local minimization and controlled optimizer experiments |
 | `fd-cuda` | Explicit unavailable-backend boundary | Device resources, kernel launches, native device algorithms |

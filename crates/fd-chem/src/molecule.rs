@@ -1,0 +1,645 @@
+//! Pairing of a parsed PDBQT document with its authoritative covalent graph.
+//!
+//! A [`PreparedMolecule`] is produced only after identity, graph, torsion tree,
+//! hydrogen and typing checks all pass. No bond, hydrogen, charge or
+//! aromaticity is inferred, and valence is not checked: the completeness of the
+//! declared graph (including `explicit-all` hydrogens) is the preparer's claim.
+
+use crate::document::{
+    parse_ligand_pdbqt, parse_receptor_pdbqt, PdbqtBranch, RawPdbqtLigand, RawPdbqtReceptor,
+};
+use crate::manifest::{
+    parse_manifest, AtomMetadata, Manifest, ManifestError, PreparationProvenance,
+};
+use crate::sha256::sha256_hex;
+use crate::typing::{assign_xs_types, TypingError};
+use crate::{Element, ParseError, RawPdbqtAtom, XsAtomType};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
+use std::fs;
+use std::path::{Component, Path};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoleculeRole {
+    Receptor,
+    Ligand,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HydrogenPolicy {
+    /// Every hydrogen is declared as an explicit atom.
+    ExplicitAll,
+    /// Carbon-bound hydrogens are merged into their carbon by the external
+    /// preparation; polar hydrogens are retained.
+    UnitedNonpolarPolarRetained,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BondSource {
+    AuthoritativeGraph,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BondOrder {
+    Single,
+    Double,
+    Triple,
+    Aromatic,
+}
+
+/// A covalent bond between indices into the atom array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bond {
+    pub atom_a: usize,
+    pub atom_b: usize,
+    pub order: BondOrder,
+    pub aromatic: bool,
+    pub rotatable: bool,
+}
+
+/// One atom with retained input identity.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreparedAtom {
+    pub raw: RawPdbqtAtom,
+    pub element: Element,
+    pub formal_charge: Option<i8>,
+    pub isotope: Option<u16>,
+    /// As declared; `None` is not filled in from the graph.
+    pub retained_parent_serial: Option<u32>,
+    /// `None` only for `H`/`HD`, which are not ordinary XS pair sites.
+    pub xs_type: Option<XsAtomType>,
+    /// Connected component after removing rotatable bonds, numbered by the
+    /// first atom of each component in input order.
+    pub rigid_fragment: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreparedMolecule {
+    pub provenance: PreparationProvenance,
+    /// Exact PDBQT input order.
+    pub atoms: Vec<PreparedAtom>,
+    pub serial_to_index: BTreeMap<u32, usize>,
+    pub remarks: Vec<String>,
+    pub bonds: Vec<Bond>,
+    pub branches: Vec<PdbqtBranch>,
+    /// Number of pose torsions: `branches.len()`.
+    pub active_torsion_count: usize,
+    /// The PDBQT `TORSDOF`; `None` for a rigid receptor, which has no record.
+    pub reported_torsdof: Option<usize>,
+    /// `0.5 * sum atom_rotors(i)` over heavy atoms (specification section 6).
+    pub vina_effective_torsions: f64,
+    /// Pairs `(i, j)`, `i < j`, mapped to their shortest bond-path length 1..=3
+    /// (1-2, 1-3 and 1-4). Fixed-distance pairs beyond that are not listed;
+    /// derive them from `rigid_fragment` and the branch axes.
+    pub bonded_exclusions: BTreeMap<(usize, usize), u8>,
+}
+
+/// Why a manifest and PDBQT could not become a prepared molecule.
+#[derive(Debug)]
+pub enum PrepareError {
+    Io {
+        path: String,
+        error: std::io::Error,
+    },
+    Manifest(ManifestError),
+    Pdbqt(ParseError),
+    Typing(TypingError),
+    MissingPdbqtPath,
+    /// The `pdbqt` path is absolute or contains `..`.
+    UnsafePdbqtPath(String),
+    HashMismatch {
+        declared: String,
+        computed: String,
+    },
+    UnknownSerial(u32),
+    SelfBond(u32),
+    DuplicateBond(u32, u32),
+    /// Bond order, aromatic and rotatable flags contradict each other.
+    InconsistentBond(u32, u32),
+    ReceptorRotatableBond(u32, u32),
+    BranchWithoutBond {
+        parent_serial: u32,
+        child_serial: u32,
+    },
+    BranchBondNotRotatable {
+        parent_serial: u32,
+        child_serial: u32,
+    },
+    RotatableBondWithoutBranch(u32, u32),
+    DisconnectedLigand {
+        serial: u32,
+    },
+    /// Another bond path joins the moving atoms to the branch parent.
+    UnsupportedCyclicTorsion {
+        parent_serial: u32,
+        child_serial: u32,
+    },
+    /// The graph component beyond a branch edge differs from the PDBQT subtree.
+    BranchSubtreeMismatch {
+        parent_serial: u32,
+        child_serial: u32,
+    },
+    /// A hydrogen does not have exactly one bond, to a non-hydrogen atom.
+    InvalidHydrogenBonding {
+        serial: u32,
+    },
+    /// A carbon-bound hydrogen contradicts the united-nonpolar policy.
+    HydrogenPolicyViolation {
+        serial: u32,
+    },
+    /// `retained_parent` is on a non-hydrogen or is not its bonded heavy atom.
+    InvalidRetainedParent {
+        serial: u32,
+        parent_serial: u32,
+    },
+}
+
+impl fmt::Display for PrepareError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, error } => write!(f, "cannot read {path}: {error}"),
+            Self::Manifest(error) => error.fmt(f),
+            Self::Pdbqt(error) => error.fmt(f),
+            Self::Typing(error) => error.fmt(f),
+            Self::MissingPdbqtPath => f.write_str("manifest has no 'pdbqt' path"),
+            Self::UnsafePdbqtPath(path) => write!(
+                f,
+                "pdbqt path {path:?} must be relative to the manifest directory without '..'"
+            ),
+            Self::HashMismatch { declared, computed } => write!(
+                f,
+                "input_sha256 mismatch: manifest declares {declared}, PDBQT is {computed}"
+            ),
+            Self::UnknownSerial(serial) => {
+                write!(f, "manifest refers to unknown atom serial {serial}")
+            }
+            Self::SelfBond(serial) => write!(f, "self-bond on serial {serial}"),
+            Self::DuplicateBond(a, b) => write!(f, "duplicate bond between serials {a} and {b}"),
+            Self::InconsistentBond(a, b) => write!(
+                f,
+                "bond {a}-{b}: aromatic order requires aromatic=true, and a rotatable bond \
+                 must be non-aromatic single"
+            ),
+            Self::ReceptorRotatableBond(a, b) => write!(
+                f,
+                "bond {a}-{b} is rotatable; flexible receptors are unsupported"
+            ),
+            Self::BranchWithoutBond {
+                parent_serial,
+                child_serial,
+            } => write!(
+                f,
+                "BRANCH {parent_serial} {child_serial} has no bond in the authoritative graph"
+            ),
+            Self::BranchBondNotRotatable {
+                parent_serial,
+                child_serial,
+            } => write!(
+                f,
+                "BRANCH {parent_serial} {child_serial} bond is not marked rotatable"
+            ),
+            Self::RotatableBondWithoutBranch(a, b) => {
+                write!(f, "rotatable bond {a}-{b} has no PDBQT BRANCH")
+            }
+            Self::DisconnectedLigand { serial } => write!(
+                f,
+                "ligand graph is disconnected: serial {serial} is unreachable from the first atom"
+            ),
+            Self::UnsupportedCyclicTorsion {
+                parent_serial,
+                child_serial,
+            } => write!(
+                f,
+                "UnsupportedCyclicTorsion: a ring closure crosses BRANCH {parent_serial} \
+                 {child_serial}"
+            ),
+            Self::BranchSubtreeMismatch {
+                parent_serial,
+                child_serial,
+            } => write!(
+                f,
+                "BRANCH {parent_serial} {child_serial} subtree disagrees with the bond graph"
+            ),
+            Self::InvalidHydrogenBonding { serial } => write!(
+                f,
+                "hydrogen serial {serial} must have exactly one bond, to a non-hydrogen atom"
+            ),
+            Self::HydrogenPolicyViolation { serial } => write!(
+                f,
+                "carbon-bound hydrogen serial {serial} contradicts \
+                 united-nonpolar-polar-retained"
+            ),
+            Self::InvalidRetainedParent {
+                serial,
+                parent_serial,
+            } => write!(
+                f,
+                "retained_parent {parent_serial} is not the bonded heavy parent of hydrogen \
+                 serial {serial}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PrepareError {}
+
+impl From<ManifestError> for PrepareError {
+    fn from(error: ManifestError) -> Self {
+        Self::Manifest(error)
+    }
+}
+
+impl From<ParseError> for PrepareError {
+    fn from(error: ParseError) -> Self {
+        Self::Pdbqt(error)
+    }
+}
+
+impl From<TypingError> for PrepareError {
+    fn from(error: TypingError) -> Self {
+        Self::Typing(error)
+    }
+}
+
+/// Read a `.fdmol` file and the PDBQT it names relative to its directory.
+/// The path check is lexical; symbolic links are followed.
+pub fn load_prepared_molecule(manifest_path: &Path) -> Result<PreparedMolecule, PrepareError> {
+    let io = |path: &Path| {
+        let path = path.display().to_string();
+        move |error| PrepareError::Io { path, error }
+    };
+    let text = fs::read_to_string(manifest_path).map_err(io(manifest_path))?;
+    let manifest = parse_manifest(&text)?;
+    let relative = manifest
+        .pdbqt_path
+        .as_deref()
+        .ok_or(PrepareError::MissingPdbqtPath)?;
+    let safe = Path::new(relative)
+        .components()
+        .all(|part| matches!(part, Component::Normal(_) | Component::CurDir));
+    if !safe {
+        return Err(PrepareError::UnsafePdbqtPath(relative.to_owned()));
+    }
+    let pdbqt_path = manifest_path
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .join(relative);
+    let bytes = fs::read(&pdbqt_path).map_err(io(&pdbqt_path))?;
+    prepare_from_bytes(manifest, &bytes)
+}
+
+/// Prepare from in-memory manifest and PDBQT text. A `pdbqt` path in the
+/// manifest, if any, is not read.
+pub fn prepare_molecule(
+    manifest_text: &str,
+    pdbqt_text: &str,
+) -> Result<PreparedMolecule, PrepareError> {
+    prepare_from_bytes(parse_manifest(manifest_text)?, pdbqt_text.as_bytes())
+}
+
+fn prepare_from_bytes(manifest: Manifest, bytes: &[u8]) -> Result<PreparedMolecule, PrepareError> {
+    let computed = sha256_hex(bytes);
+    if let Some(declared) = &manifest.declared_sha256 {
+        if *declared != computed {
+            return Err(PrepareError::HashMismatch {
+                declared: declared.clone(),
+                computed,
+            });
+        }
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| ParseError::NonAscii)?;
+    let mut provenance = manifest.provenance;
+    provenance.input_sha256 = computed;
+    let role = provenance.role;
+    let (raw_atoms, serial_to_index, remarks, branches, reported_torsdof) = match role {
+        MoleculeRole::Receptor => {
+            let RawPdbqtReceptor {
+                atoms,
+                serial_to_index,
+                remarks,
+            } = parse_receptor_pdbqt(text)?;
+            (atoms, serial_to_index, remarks, Vec::new(), None)
+        }
+        MoleculeRole::Ligand => {
+            let RawPdbqtLigand {
+                atoms,
+                serial_to_index,
+                remarks,
+                branches,
+                torsdof,
+                root_atom_indices: _,
+            } = parse_ligand_pdbqt(text)?;
+            (atoms, serial_to_index, remarks, branches, Some(torsdof))
+        }
+    };
+
+    let index_of = |serial: u32| {
+        serial_to_index
+            .get(&serial)
+            .copied()
+            .ok_or(PrepareError::UnknownSerial(serial))
+    };
+    let mut bonds = Vec::with_capacity(manifest.bonds.len());
+    let mut bond_by_pair = BTreeMap::new();
+    let mut adjacency = vec![Vec::new(); raw_atoms.len()];
+    for declared in &manifest.bonds {
+        let (serial_a, serial_b) = (declared.serial_a, declared.serial_b);
+        let atom_a = index_of(serial_a)?;
+        let atom_b = index_of(serial_b)?;
+        if atom_a == atom_b {
+            return Err(PrepareError::SelfBond(serial_a));
+        }
+        if bond_by_pair
+            .insert(ordered(atom_a, atom_b), declared.rotatable)
+            .is_some()
+        {
+            return Err(PrepareError::DuplicateBond(serial_a, serial_b));
+        }
+        let missing_aromatic = declared.order == BondOrder::Aromatic && !declared.aromatic;
+        let bad_rotor =
+            declared.rotatable && (declared.order != BondOrder::Single || declared.aromatic);
+        if missing_aromatic || bad_rotor {
+            return Err(PrepareError::InconsistentBond(serial_a, serial_b));
+        }
+        if declared.rotatable && role == MoleculeRole::Receptor {
+            return Err(PrepareError::ReceptorRotatableBond(serial_a, serial_b));
+        }
+        adjacency[atom_a].push(atom_b);
+        adjacency[atom_b].push(atom_a);
+        bonds.push(Bond {
+            atom_a,
+            atom_b,
+            order: declared.order,
+            aromatic: declared.aromatic,
+            rotatable: declared.rotatable,
+        });
+    }
+    for &serial in manifest.atom_metadata.keys() {
+        index_of(serial)?;
+    }
+
+    // Unknown connectivity or hydrogen state stops here, before any check that
+    // would otherwise read an empty graph as complete.
+    let ad_types: Vec<_> = raw_atoms.iter().map(|atom| atom.ad_type).collect();
+    let xs_types = assign_xs_types(
+        &ad_types,
+        &bonds,
+        provenance.bond_source,
+        provenance.hydrogen_policy,
+    )?;
+
+    check_torsion_tree(
+        &raw_atoms,
+        &adjacency,
+        &bonds,
+        &bond_by_pair,
+        &branches,
+        role,
+    )?;
+
+    let element = |index: usize| raw_atoms[index].ad_type.element();
+    for (index, atom) in raw_atoms.iter().enumerate() {
+        let metadata = manifest
+            .atom_metadata
+            .get(&atom.serial)
+            .copied()
+            .unwrap_or_default();
+        let parent = match adjacency[index][..] {
+            [parent] if element(parent) != Element::H => Some(parent),
+            _ => None,
+        };
+        let is_hydrogen = element(index) == Element::H;
+        if is_hydrogen {
+            let parent = parent.ok_or(PrepareError::InvalidHydrogenBonding {
+                serial: atom.serial,
+            })?;
+            if provenance.hydrogen_policy == HydrogenPolicy::UnitedNonpolarPolarRetained
+                && element(parent) == Element::C
+            {
+                return Err(PrepareError::HydrogenPolicyViolation {
+                    serial: atom.serial,
+                });
+            }
+        }
+        if let Some(declared) = metadata.retained_parent_serial {
+            if !is_hydrogen || parent.map(|index| raw_atoms[index].serial) != Some(declared) {
+                return Err(PrepareError::InvalidRetainedParent {
+                    serial: atom.serial,
+                    parent_serial: declared,
+                });
+            }
+        }
+    }
+
+    let vina_effective_torsions = effective_torsions(&raw_atoms, &adjacency, &bond_by_pair);
+    let fragments = rigid_fragments(&adjacency, &bond_by_pair);
+    let bonded_exclusions = bonded_exclusions(&adjacency);
+    let atoms = raw_atoms
+        .into_iter()
+        .zip(xs_types)
+        .zip(fragments)
+        .map(|((raw, xs_type), rigid_fragment)| {
+            let AtomMetadata {
+                formal_charge,
+                isotope,
+                retained_parent_serial,
+            } = manifest
+                .atom_metadata
+                .get(&raw.serial)
+                .copied()
+                .unwrap_or_default();
+            PreparedAtom {
+                element: raw.ad_type.element(),
+                raw,
+                formal_charge,
+                isotope,
+                retained_parent_serial,
+                xs_type,
+                rigid_fragment,
+            }
+        })
+        .collect();
+
+    Ok(PreparedMolecule {
+        provenance,
+        atoms,
+        serial_to_index,
+        remarks,
+        bonds,
+        active_torsion_count: branches.len(),
+        branches,
+        reported_torsdof,
+        vina_effective_torsions,
+        bonded_exclusions,
+    })
+}
+
+fn ordered(a: usize, b: usize) -> (usize, usize) {
+    (a.min(b), a.max(b))
+}
+
+/// Atoms reachable from `start` along edges accepted by `allow`.
+fn reachable(
+    adjacency: &[Vec<usize>],
+    start: usize,
+    allow: impl Fn(usize, usize) -> bool,
+) -> BTreeSet<usize> {
+    let mut seen = BTreeSet::from([start]);
+    let mut pending = vec![start];
+    while let Some(atom) = pending.pop() {
+        for &next in &adjacency[atom] {
+            if allow(atom, next) && seen.insert(next) {
+                pending.push(next);
+            }
+        }
+    }
+    seen
+}
+
+fn check_torsion_tree(
+    atoms: &[RawPdbqtAtom],
+    adjacency: &[Vec<usize>],
+    bonds: &[Bond],
+    bond_by_pair: &BTreeMap<(usize, usize), bool>,
+    branches: &[PdbqtBranch],
+    role: MoleculeRole,
+) -> Result<(), PrepareError> {
+    let mut axes = BTreeSet::new();
+    for branch in branches {
+        let (parent_serial, child_serial) = (branch.parent_serial, branch.child_serial);
+        let axis = ordered(branch.parent_atom_index, branch.child_atom_index);
+        match bond_by_pair.get(&axis) {
+            None => {
+                return Err(PrepareError::BranchWithoutBond {
+                    parent_serial,
+                    child_serial,
+                })
+            }
+            Some(false) => {
+                return Err(PrepareError::BranchBondNotRotatable {
+                    parent_serial,
+                    child_serial,
+                })
+            }
+            Some(true) => {
+                axes.insert(axis);
+            }
+        }
+    }
+    if let Some(bond) = bonds
+        .iter()
+        .find(|bond| bond.rotatable && !axes.contains(&ordered(bond.atom_a, bond.atom_b)))
+    {
+        return Err(PrepareError::RotatableBondWithoutBranch(
+            atoms[bond.atom_a].serial,
+            atoms[bond.atom_b].serial,
+        ));
+    }
+    if role == MoleculeRole::Ligand {
+        let connected = reachable(adjacency, 0, |_, _| true);
+        if let Some(index) = (0..atoms.len()).find(|index| !connected.contains(index)) {
+            return Err(PrepareError::DisconnectedLigand {
+                serial: atoms[index].serial,
+            });
+        }
+    }
+    // Check every ring closure before comparing subtrees, so that a cycle is
+    // not reported as a mere mismatch of an enclosing branch.
+    let mut components = Vec::with_capacity(branches.len());
+    for branch in branches {
+        let axis = ordered(branch.parent_atom_index, branch.child_atom_index);
+        let component = reachable(adjacency, branch.child_atom_index, |a, b| {
+            ordered(a, b) != axis
+        });
+        if component.contains(&branch.parent_atom_index) {
+            return Err(PrepareError::UnsupportedCyclicTorsion {
+                parent_serial: branch.parent_serial,
+                child_serial: branch.child_serial,
+            });
+        }
+        components.push(component);
+    }
+    for (branch, component) in branches.iter().zip(components) {
+        if !component.iter().eq(branch.subtree_atom_indices.iter()) {
+            return Err(PrepareError::BranchSubtreeMismatch {
+                parent_serial: branch.parent_serial,
+                child_serial: branch.child_serial,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn effective_torsions(
+    atoms: &[RawPdbqtAtom],
+    adjacency: &[Vec<usize>],
+    bond_by_pair: &BTreeMap<(usize, usize), bool>,
+) -> f64 {
+    let heavy = |index: usize| atoms[index].ad_type.element() != Element::H;
+    let heavy_degree: Vec<usize> = adjacency
+        .iter()
+        .map(|neighbors| neighbors.iter().filter(|&&next| heavy(next)).count())
+        .collect();
+    let rotors: usize = (0..atoms.len())
+        .filter(|&i| heavy(i))
+        .map(|i| {
+            adjacency[i]
+                .iter()
+                .filter(|&&j| {
+                    bond_by_pair.get(&ordered(i, j)) == Some(&true)
+                        && heavy(j)
+                        && heavy_degree[j] > 1
+                })
+                .count()
+        })
+        .sum();
+    0.5 * rotors as f64
+}
+
+fn rigid_fragments(
+    adjacency: &[Vec<usize>],
+    bond_by_pair: &BTreeMap<(usize, usize), bool>,
+) -> Vec<usize> {
+    let mut fragments: Vec<Option<usize>> = vec![None; adjacency.len()];
+    let mut count = 0;
+    for start in 0..adjacency.len() {
+        if fragments[start].is_some() {
+            continue;
+        }
+        for atom in reachable(adjacency, start, |a, b| {
+            bond_by_pair.get(&ordered(a, b)) != Some(&true)
+        }) {
+            fragments[atom] = Some(count);
+        }
+        count += 1;
+    }
+    fragments.into_iter().flatten().collect()
+}
+
+fn bonded_exclusions(adjacency: &[Vec<usize>]) -> BTreeMap<(usize, usize), u8> {
+    let mut pairs = BTreeMap::new();
+    for source in 0..adjacency.len() {
+        let mut distance = BTreeMap::from([(source, 0_u8)]);
+        let mut pending = VecDeque::from([(source, 0_u8)]);
+        while let Some((atom, depth)) = pending.pop_front() {
+            if depth == 3 {
+                continue;
+            }
+            for &next in &adjacency[atom] {
+                distance.entry(next).or_insert_with(|| {
+                    pending.push_back((next, depth + 1));
+                    depth + 1
+                });
+            }
+        }
+        pairs.extend(
+            distance
+                .into_iter()
+                .filter(|&(target, _)| target > source)
+                .map(|(target, depth)| ((source, target), depth)),
+        );
+    }
+    pairs
+}

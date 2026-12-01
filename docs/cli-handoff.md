@@ -36,6 +36,12 @@ Rust toolchain 설치에는 네트워크가 필요할 수 있다. 설치 후 wor
 
 ## 다음 세션에 전달할 작업 지시문
 
+> 2026-12-02: FD-001은 `fdmol-v1` 범위에서 구현했고 owner 검토를 기다린다
+> ([근거](implementation-plan.md#fd-001-completion-note)).
+> `cargo run -p fd-cli -- inspect-prepared fixtures/two_torsion_ligand.fdmol`로
+> 확인한다. 아래 지시문은 FD-001의 원래 작업 지시로 남긴다. 승인 후 다음 작업은
+> FD-002이며, 지시문은 [implementation-plan.md](implementation-plan.md)를 따른다.
+
 ```text
 FerrumDock의 AGENTS.md, README.md, docs/chemistry-and-scoring.md,
 docs/architecture.md, docs/implementation-plan.md를 읽고 현재 코드를 확인해라.

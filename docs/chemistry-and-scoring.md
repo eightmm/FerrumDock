@@ -1,6 +1,6 @@
 # Chemistry, atom typing, parsing, and scoring contract
 
-Status: implementation specification with a deliberately small implemented subset. Updated 2026-12-01.
+Status: implementation specification with a deliberately small implemented subset. Updated 2026-12-02.
 
 **A fast scorer is useful only when the parser and chemical representation supply the intended atoms, types, topology, and parameters.** This document defines that path explicitly. It is the detailed input/scoring companion to [architecture.md](architecture.md).
 
@@ -8,11 +8,11 @@ Status: implementation specification with a deliberately small implemented subse
 
 ## 1. Implementation boundary
 
-| Layer | Bootstrap behavior | Still required before molecular docking |
+| Layer | Current behavior | Still required before molecular docking |
 | --- | --- | --- |
-| Raw atom record | Strict prepared-PDBQT atom-record parsing in `fd-chem` | Complete file/container handling and all structural records |
-| Type registry | Separate supported AD4-label and Vina/XS metadata registries; no automatic resolver | Topology-dependent molecule typing and compatibility fixtures |
-| Molecular graph | No complete ligand importer | Bonds, aromaticity/protonation provenance, torsion tree, exclusions |
+| Raw record and document | Strict atom records; rigid-receptor and single-ligand tree parsing | Multi-model, flexible-receptor and macrocycle support (rejected today) |
+| Type registry | Separate registries; section 4 table applied to a declared graph; synthetic golden fixtures | Compatibility comparison with the pinned upstream executable |
+| Molecular graph | `fdmol-v1` authoritative graph, provenance, torsion tree checks, 1–2/1–3/1–4 sets, rigid fragments | Pose transforms; fixed-distance and receptor/ligand interaction lists |
 | Pair calculation | Five analytic Vina-style pair terms and Cartesian derivatives | Molecular pair construction, grids, intramolecular terms, corrections |
 | Search objective | No molecular docking objective | Intermolecular + intramolecular + boundary/constraint accounting |
 | Reported score | Pair contribution only | Reference-state convention and conformational correction |
@@ -20,19 +20,20 @@ Status: implementation specification with a deliberately small implemented subse
 
 A parsed `ATOM` line is not a `PreparedMolecule`. A valid pair score is not a binding affinity. A recognized atom label is not proof that the whole molecule is supported. The CLI must keep these distinctions visible.
 
-The current `fd_chem::parse_atom_record(&str)` returns a `RawPdbqtAtom` containing record kind, serial, the original four-column atom name, Cartesian position, partial charge, raw AD4 token, parsed AD4 enum, and the original record text. The input is ASCII and the required numerical fields are finite. `XsAtomType` provides explicit radius/interaction metadata and conversion to an explicitly selected pair-scoring site; the caller selecting an XS type does not establish that chemical typing was performed. There is intentionally no atom-label-only AD4-to-XS resolver.
+`fd_chem::parse_atom_record(&str)` returns a `RawPdbqtAtom` containing record kind, serial, the original four-column atom name, Cartesian position, partial charge, raw AD4 token, parsed AD4 enum, and the original record text. The input is ASCII and the required numerical fields are finite. `XsAtomType` provides explicit radius/interaction metadata and conversion to an explicitly selected pair-scoring site; the caller selecting an XS type does not establish that chemical typing was performed. There is intentionally no atom-label-only AD4-to-XS resolver; `assign_xs_types` requires a declared graph and hydrogen policy.
 
-The implemented prepared-label subset is `C`, `A`, `N`, `O`, `P`, `S`, `H`, `F`, `I`, `NA`, `OA`, `SA`, `HD`, `Mg`, `Mn`, `Zn`, `Ca`, `Fe`, `Cl`, `Br`, `Si`, and `At`. Macrocycle/water pseudoatoms and additional aliases or metals are rejected rather than approximated. The registry contains 19 XS categories; molecular typing remains unimplemented.
+The implemented prepared-label subset is `C`, `A`, `N`, `O`, `P`, `S`, `H`, `F`, `I`, `NA`, `OA`, `SA`, `HD`, `Mg`, `Mn`, `Zn`, `Ca`, `Fe`, `Cl`, `Br`, `Si`, and `At`. Macrocycle/water pseudoatoms and additional aliases or metals are rejected rather than approximated. The registry contains 19 XS categories.
 
 The CLI exposes this limited scope directly:
 
 ```bash
 cargo run -p fd-cli -- atom-types
 cargo run -p fd-cli -- inspect-pdbqt path/to/prepared.pdbqt
+cargo run -p fd-cli -- inspect-prepared path/to/molecule.fdmol
 cargo run -p fd-cli -- score-pair --distance 3.4 --xs-a N_D --xs-b O_A
 ```
 
-`inspect-pdbqt` inspects atom records and rejects duplicate serials and unsupported `MODEL/ENDMDL` containers. It does not validate a complete torsion tree or create a prepared molecular graph. `score-pair` with explicit XS types obtains the radii/flags from the registry; it does not infer types from an input molecule. Explicit XS selection and manual radius/feature flags are mutually exclusive.
+`inspect-pdbqt` inspects atom records and rejects duplicate serials and unsupported `MODEL/ENDMDL` containers. It does not validate a complete torsion tree or create a prepared molecular graph; `inspect-prepared` does, for the profile in section 3. `score-pair` with explicit XS types obtains the radii/flags from the registry; it does not infer types from an input molecule. Explicit XS selection and manual radius/feature flags are mutually exclusive.
 
 ## 2. Data flow and invariants
 
@@ -78,7 +79,20 @@ Unknown information stays unknown until an explicitly selected preparation proce
 
 For PDBQT, `ROOT`, `BRANCH`, and `TORSDOF` are essential preparation metadata but do not contain a complete bond-order graph. Reconstructing additional bonds by the pinned upstream distance/type procedure is a possible compatibility path, not an invisible universal chemistry algorithm. An alternative is to retain an authoritative prepared graph alongside PDBQT and verify the atom map. That choice must be declared in the input contract and benchmark manifest. Meeko's PDBQT output can preserve SMILES and index-mapping remarks for export; those remarks must not be discarded if the chosen preparation/export path depends on them [R9](references.md#r9--meeko-preparation-and-export).
 
-The bootstrap parser handles individual raw atom records only. Full handling of `ROOT/ENDROOT`, nested `BRANCH/ENDBRANCH`, `TORSDOF`, `MODEL/ENDMDL`, flex-residue records, and molecule-level consistency remains FD-001 work. Record-level acceptance must not be advertised as full PDBQT import support.
+Record-level acceptance is not PDBQT import support. `parse_receptor_pdbqt` and `parse_ligand_pdbqt` implement the whole-document profile below; `MODEL/ENDMDL` and flex-residue records are rejected.
+
+### Implemented prepared-input profile (`fdmol-v1`)
+
+A `PreparedMolecule` pairs one PDBQT with a strict line-based manifest. The grammar is documented in `crates/fd-chem/src/manifest.rs` and [fixtures/README.md](../fixtures/README.md). The manifest declares provenance (schema, molecule ID, role, units, preparation tool/version/options, typing policy, hydrogen policy, bond source), optional per-serial formal charge, isotope and retained hydrogen parent, and covalent bonds with order, aromaticity and rotatability. The SHA-256 of the raw PDBQT bytes is always stored and verified when declared.
+
+- Receptor documents accept `ATOM`, `HETATM`, `TER`, `REMARK` and blank lines. Ligands accept one `ROOT`, nested `BRANCH` blocks, one `TORSDOF` after the tree (only `REMARK`/blank may follow), atoms and `REMARK`; `TER` is rejected. A branch parent must be an earlier atom directly in the enclosing block, and the child a direct atom of its own block. Remarks are retained verbatim but not interpreted.
+- Atom order is the input order. Serials are mapped explicitly and need not be contiguous or increasing.
+- Unknown bonds or an unknown hydrogen state may be declared, but no `PreparedMolecule` is produced: typing returns `NeedsConnectivity` or `NeedsHydrogenState`. `bond` lines with `bond_source unknown` are contradictory.
+- Rotatable bonds and `BRANCH` edges correspond one to one. A rotatable bond must be a non-aromatic single bond; receptors may have none. Bond order `aromatic` requires `aromatic=true`.
+- Removing a branch bond must separate the child from the parent, otherwise `UnsupportedCyclicTorsion`. The remaining child component must equal the declared PDBQT subtree. A ligand graph must be connected; receptors need not be.
+- Every `H`/`HD` has exactly one bond, to a non-hydrogen atom. `united-nonpolar-polar-retained` rejects carbon-bound hydrogen. A declared retained parent must match the bond. Under `explicit-all`, completeness is the preparer's claim: valence, protonation and aromaticity are not checked.
+- `reported_torsdof` is absent (not zero) for a receptor.
+- Output includes 1–2/1–3/1–4 pairs by shortest bond path, and rigid-fragment IDs (components after removing rotatable bonds). **These are not the complete intramolecular exclusion list**: FD-003 must still derive fixed-distance pairs, including those involving torsion-axis atoms across fragments.
 
 ### PDBQT atom-record fields
 
@@ -134,7 +148,9 @@ The AD4-to-XS mapping is not always a lookup by label. In the pinned Vina implem
 For the initial ordinary-atom profile, implement the contextual assignment with
 the following explicit table after validating the complete prepared adjacency
 and retained hydrogen state. This table is a specification; the current
-`fd-chem` registry does not yet perform the assignment.
+`fd_chem::assign_xs_types` implements it as profile `vina-xs-bb64e5e-v1`.
+Here a heteroatom is any element other than C and H, including registered
+metals. Agreement with the pinned upstream executable has not been tested.
 
 | Raw AD label | Context condition | Assigned XS type |
 | --- | --- | --- |
@@ -151,8 +167,8 @@ and retained hydrogen state. This table is a specification; the current
 | `Mg`, `Mn`, `Zn`, `Ca`, `Fe` | Registered generic metal profile | `Met_D` |
 | `H`, `HD` | Preserve for typing and identity | No ordinary XS pair site |
 
-If adjacency or the prepared hydrogen state is unknown, return an explicit
-`NeedsConnectivity`/`NeedsHydrogenState` result in the future typing API. An empty
+If adjacency or the prepared hydrogen state is unknown, the typing API
+returns an explicit `NeedsConnectivity`/`NeedsHydrogenState` error. An empty
 unknown neighbor list must not be treated as a complete list with no donor or
 heteroatom neighbors. Keep that failure separate from an unsupported raw label.
 Use the pinned source's heteroatom predicate and golden fixtures; a new chemical
@@ -233,7 +249,7 @@ The docking reporting path uses an intramolecular reference from the selected be
 
 Keep three fields distinct in prepared/run data: `active_torsion_count` for pose updates, `reported_torsdof` from the input, and `vina_effective_torsions` for this reporting profile. A full parser should validate `TORSDOF` syntax/range; a mismatch with the number of branches is not, by itself, proof of a malformed molecule.
 
-These reporting rules are a verified specification, not current executable functionality. Implementing the transformation and its mode-specific reference fixtures is part of FD-003.
+`active_torsion_count`, `reported_torsdof` and `vina_effective_torsions` are computed during preparation. The score transformation is a verified specification, not current executable functionality. Implementing the transformation and its mode-specific reference fixtures is part of FD-003.
 
 For extension, keep at least these named outputs separable: intermolecular energy, intramolecular energy, intramolecular reference, boundary/constraint penalties, conformational correction, final reported score, and its ranking direction. AI affinity or pose probability will use additional named fields later; no arbitrary sum with empirical energy is implied.
 
@@ -283,7 +299,7 @@ Fixtures should be small, authored or redistributable, and include expected inte
 
 Implementation order remains narrow:
 
-1. **FD-001, partially started:** raw-record parser and registry exist; finish full prepared topology, provenance, typing, identity maps, and fixtures.
+1. **FD-001, implemented:** prepared topology, provenance, typing, identity maps and synthetic fixtures for the profile in section 3.
 2. **FD-002:** implement pose transforms and gradient projection using those fixtures.
 3. **FD-003:** build the molecular objective, interaction lists, reported-score transformation, and grid reference.
 4. **FD-004:** upload only validated normalized data and compare CUDA energy/gradient calculations to the CPU reference.

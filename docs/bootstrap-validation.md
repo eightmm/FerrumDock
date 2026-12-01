@@ -48,3 +48,6 @@ FD-000 is complete as an initial reference scaffold. FD-001 has only its raw
 record and explicit registry foundation; prepared topology, contextual typing,
 torsion trees, complete atom maps and provenance remain the next implementation
 work. See [the implementation plan](implementation-plan.md).
+
+The paragraph above records the 2026-12-01 state. For the 2026-12-02 FD-001
+changes, see the [FD-001 completion note](implementation-plan.md#fd-001-completion-note).

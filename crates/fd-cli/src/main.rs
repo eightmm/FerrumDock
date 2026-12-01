@@ -3,9 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
+use std::path::Path;
 use std::process::ExitCode;
 
-use fd_chem::{parse_atom_record, AdAtomType, XsAtomType};
+use fd_chem::{
+    load_prepared_molecule, parse_atom_record, AdAtomType, BondSource, HydrogenPolicy,
+    MoleculeRole, PrepareError, XsAtomType,
+};
 use fd_core::Vec3;
 use fd_optim::{minimize, BfgsOptions};
 use fd_scoring::{AtomSite, Quadratic, VinaPairScorer};
@@ -16,6 +20,7 @@ USAGE:
   ferrumdock status
   ferrumdock atom-types
   ferrumdock inspect-pdbqt PATH
+  ferrumdock inspect-prepared PATH
   ferrumdock plan [--backend cpu|cuda] [--scoring vina]
                   [--optimizer bfgs|lbfgs|adadelta] [--seed N]
                   [--chains N] [--max-evaluations N]
@@ -28,13 +33,17 @@ USAGE:
 status      Show implemented capabilities; does not probe CUDA hardware.
 atom-types  List raw AD labels and explicit Vina XS parameters separately.
 inspect-pdbqt  Inspect atom records only; does not validate molecular topology.
+inspect-prepared  Import a .fdmol manifest with its PDBQT: validate the declared
+            graph, torsion tree and provenance, and report assigned Vina XS types.
 plan        Validate and print a proposed docking configuration; never executes it.
 score-pair  Evaluate five analytic Vina pair terms on two explicitly typed sites.
 demo        Minimize a synthetic quadratic with CPU BFGS + Armijo.
 dock        Reserved: exits with an error until real molecular docking is implemented.
 
-This build cannot dock molecules, import complete molecules, or execute CUDA.
-PDBQT inspection does not infer connectivity, chemical preparation, or XS types.
+This build cannot dock molecules or execute CUDA. SE(3)-torsion kinematics,
+molecular scoring and grids are not implemented.
+Prepared import requires externally declared chemistry; nothing is perceived.
+inspect-pdbqt reads atom records only and does not infer connectivity or XS types.
 Pair scoring and the synthetic demo do not establish Vina/GNINA compatibility.
 See docs/cli-handoff.md for the next implementation task.
 ";
@@ -94,6 +103,7 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         "status" => status(rest),
         "atom-types" => atom_types(rest),
         "inspect-pdbqt" => inspect_pdbqt(rest),
+        "inspect-prepared" => inspect_prepared(rest),
         "plan" => plan(rest),
         "score-pair" => score_pair(rest),
         "demo" => demo(rest),
@@ -115,9 +125,10 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("CPU analytic Vina pair terms + Cartesian derivatives: available");
     println!("CPU generic BFGS + Armijo and synthetic demonstration: available");
     println!("PDBQT atom-record inspection / explicit AD and XS type registry: available");
-    println!(
-        "Complete molecule import / contextual typing / SE(3)-torsion kinematics: not implemented"
-    );
+    println!("Prepared-molecule import (.fdmol + PDBQT, declared chemistry only): available");
+    println!("Contextual AD4 -> Vina XS typing from a declared graph: available");
+    println!("SE(3)-torsion kinematics: not implemented");
+    println!("Molecular scoring / grids: not implemented");
     println!("Full empirical scoring / global search / molecular docking: not implemented");
     println!(
         "CUDA implementation: {}",
@@ -215,6 +226,94 @@ fn inspect_pdbqt(args: &[String]) -> Result<(), CliError> {
         "Connectivity, ROOT/BRANCH/TORSDOF, protonation and XS assignment were not validated."
     );
     println!("Partial charge sum does not determine formal charge or correct preparation.");
+    Ok(())
+}
+
+fn inspect_prepared(args: &[String]) -> Result<(), CliError> {
+    if args.len() != 1 || args[0].starts_with('-') {
+        return Err(CliError::usage(
+            "inspect-prepared requires one .fdmol manifest PATH",
+        ));
+    }
+    let path = &args[0];
+    // Everything is validated before the first line of output.
+    let molecule = load_prepared_molecule(Path::new(path)).map_err(|error| {
+        let message = format!("{path}: {error}");
+        if matches!(error, PrepareError::Io { .. }) {
+            CliError::execution(message)
+        } else {
+            CliError::usage(message)
+        }
+    })?;
+    let round_trip =
+        molecule.serial_to_index.len() == molecule.atoms.len()
+            && molecule.atoms.iter().enumerate().all(|(index, atom)| {
+                molecule.serial_to_index.get(&atom.raw.serial) == Some(&index)
+            });
+    if !round_trip {
+        return Err(CliError::execution(format!(
+            "{path}: atom serial round-trip failed"
+        )));
+    }
+    let provenance = &molecule.provenance;
+    println!("Prepared-molecule inspection — declared chemistry, not a docking result");
+    println!("molecule_id = {}", provenance.molecule_id);
+    println!(
+        "role = {}",
+        match provenance.role {
+            MoleculeRole::Receptor => "receptor",
+            MoleculeRole::Ligand => "ligand",
+        }
+    );
+    println!("schema_version = {}", provenance.schema_version);
+    println!("input_sha256 = {}", provenance.input_sha256);
+    println!("preparation_tool = {}", provenance.preparation_tool);
+    println!("preparation_version = {}", provenance.preparation_version);
+    println!("preparation_options = {}", provenance.preparation_options);
+    println!("typing_policy = {}", provenance.typing_policy);
+    println!(
+        "hydrogen_policy = {}",
+        match provenance.hydrogen_policy {
+            HydrogenPolicy::ExplicitAll => "explicit-all",
+            HydrogenPolicy::UnitedNonpolarPolarRetained => "united-nonpolar-polar-retained",
+            HydrogenPolicy::Unknown => "unknown",
+        }
+    );
+    println!(
+        "bond_source = {}",
+        match provenance.bond_source {
+            BondSource::AuthoritativeGraph => "authoritative-graph",
+            BondSource::Unknown => "unknown",
+        }
+    );
+    println!("atom_count = {}", molecule.atoms.len());
+    println!("bond_count = {}", molecule.bonds.len());
+    println!("serial_round_trip = ok");
+    println!("active_torsion_count = {}", molecule.active_torsion_count);
+    match molecule.reported_torsdof {
+        Some(torsdof) => println!("reported_torsdof = {torsdof}"),
+        None => println!("reported_torsdof = not_applicable"),
+    }
+    println!(
+        "vina_effective_torsions = {:.1}",
+        molecule.vina_effective_torsions
+    );
+    println!(
+        "bonded_exclusion_pairs_1_2_to_1_4 = {}",
+        molecule.bonded_exclusions.len()
+    );
+    println!("\nindex\tserial\tad_type\txs_type\trigid_fragment");
+    for (index, atom) in molecule.atoms.iter().enumerate() {
+        println!(
+            "{index}\t{}\t{}\t{}\t{}",
+            atom.raw.serial,
+            atom.raw.ad_type,
+            atom.xs_type.map_or("none", XsAtomType::code),
+            atom.rigid_fragment
+        );
+    }
+    println!("\nValence, protonation and graph completeness are the preparer's declarations.");
+    println!("Molecular docking and CUDA remain unimplemented; no energy was computed.");
     Ok(())
 }
 

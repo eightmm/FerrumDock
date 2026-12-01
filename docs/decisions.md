@@ -20,7 +20,7 @@ Updated 2026-12-01. These records summarize the project's founding conversation 
 | D-014 | Delay heterogeneous receptors and multi-GPU scheduling until a useful single-GPU path exists | Initial order | Prevent early scheduling work from obscuring the primary compute question |
 | D-015 | Do not adopt a license or copy upstream implementation code implicitly | Open licensing decision | Repository ownership, upstream code, dependencies, model weights, and datasets have distinct licensing requirements |
 | D-016 | Separate raw parsing, prepared topology, and scorer-specific typing | Accepted | PDBQT atom labels alone cannot resolve topology-dependent XS types; unknown chemistry must not be silently defaulted |
-| D-017 | Start chemistry support with strict raw PDBQT records and explicit AD4/XS registries | Implemented subset | Full molecular import, hydrogen/topology validation, and AD4-to-XS assignment remain FD-001 work |
+| D-017 | Start chemistry support with strict raw PDBQT records and explicit AD4/XS registries | Implemented subset | FD-001 adds `fdmol-v1` prepared import with declared graph, hydrogen/topology validation and AD4-to-XS assignment; chemical perception stays external |
 | D-018 | Separate the search objective from reported affinity/reference corrections | Accepted | Vina's torsional normalization and internal reference are not additive raw pair terms; torsion counts have distinct meanings |
 
 ## What the conversation did not establish

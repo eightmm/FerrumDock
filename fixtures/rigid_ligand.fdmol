@@ -1,0 +1,29 @@
+# Synthetic FerrumDock test fixture; not a benchmark molecule.
+schema_version fdmol-v1
+molecule_id synthetic-rigid-ligand
+role ligand
+pdbqt rigid_ligand.pdbqt
+input_sha256 f82c7e19f1aa3002e2dc4d0bae47849540f167ea3f5044c356e323cf2e2a6691
+coordinate_unit angstrom
+charge_unit elementary_charge
+preparation_tool hand-authored-synthetic
+preparation_version 1
+preparation_options coordinates, charges and graph written by hand
+typing_policy vina-xs-bb64e5e-v1
+hydrogen_policy explicit-all
+bond_source authoritative-graph
+atom 10 isotope=13
+atom 15 formal_charge=0
+atom 21 retained_parent=18
+bond 10 12 single aromatic=false rotatable=false
+bond 12 15 double aromatic=false rotatable=false
+bond 12 18 single aromatic=false rotatable=false
+bond 18 21 single aromatic=false rotatable=false
+bond 18 24 single aromatic=false rotatable=false
+bond 24 27 single aromatic=false rotatable=false
+bond 27 29 single aromatic=false rotatable=false
+bond 10 31 single aromatic=false rotatable=false
+bond 10 33 single aromatic=false rotatable=false
+bond 10 35 single aromatic=false rotatable=false
+bond 27 40 single aromatic=false rotatable=false
+bond 27 41 single aromatic=false rotatable=false
