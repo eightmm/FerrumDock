@@ -178,3 +178,7 @@ Canonical status and ownership live in [implementation-backlog.md](implementatio
 | FD-010–011 | Batching, heterogeneous receptors, and multi-GPU evidence after the baseline |
 
 Unresolved choices include the binding/shim implementation, minimum supported CUDA environment, device index width, persistent versus split execution, allocator policy, and device optimizer storage. Resolve them with small measurements and explicit decision records.
+
+## 12. Streaming runtime companion
+
+[Streaming CPU–GPU pipeline](streaming-pipeline-spec.md) refines FD-010/011 with bounded admission, ready-queue dispatch, per-device worker ownership, result-capacity reservation and event-owned slots. Start with a validated one-slot path, then measure overlap. It does not change FD-004/005 or imply current GPU support.

@@ -98,3 +98,7 @@ Do not fill unknown fields with invented values. Record unavailable profiling or
 Each report should identify its question, setup, baseline, measurements, uncertainty, and limitations. Include raw per-task results or a reproducible artifact location alongside aggregate tables. A “speedup” needs both numerator and denominator and a statement of scientific comparability.
 
 The initial go/no-go report is FD-005 in [implementation-plan.md](implementation-plan.md). The first full docking-quality report is FD-008. Optimization promotion requires both numerical evidence and the relevant end-to-end measurements.
+
+## Streaming pipeline experiments
+
+Use the [streaming runtime specification](streaming-pipeline-spec.md) for sequential versus one-slot streaming versus measured overlap experiments, stage queue/idle metrics, first committed-result latency, cold/warm cache and slow-writer stress cases. Compare the same scientific task budgets and preparation settings; include all attempts and preparation/output wall time.

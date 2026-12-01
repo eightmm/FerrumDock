@@ -183,3 +183,7 @@ per-task restart/identity checks if retries are supported.
 A fresh checkout should reproduce the documented small prepared-input example
 on a declared supported environment. Examples must say whether they are synthetic
 numerical fixtures, prepared molecular fixtures or empirical benchmark data.
+
+## Streaming batch execution companion
+
+[Streaming CPU–GPU pipeline](streaming-pipeline-spec.md) refines FD-010/011 scheduling and ownership, with proposed operational CLI controls distinct from scientific configuration. Finite input identity preflight does not require preparing the full dataset before launch. Result publication and ledger accounting remain required even when batches complete out of order.

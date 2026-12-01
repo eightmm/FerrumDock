@@ -133,3 +133,7 @@ complete command/output behavior. FD-010/011 own bounded batching, retries and
 multi-device behavior. FD-013 owns the first supported release's packaging,
 toolchain matrix and documentation gates. See [implementation-backlog.md](implementation-backlog.md)
 for exact tasks and dependencies.
+
+## Streaming execution companion
+
+[Streaming CPU–GPU pipeline](streaming-pipeline-spec.md) defines bounded preparation/dispatch/output, CPU allocation and process-pool limits, resource credits and cancellation/drain semantics for FD-010/011. Raw preparation is an optional producer (PR #3), not a dependency of prepared-only execution. Operational tuning must not change per-task scientific effort.
