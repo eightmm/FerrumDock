@@ -192,6 +192,21 @@ pub struct GpuReceptorGrid {
     header: crate::CudaBuffer<FdGridHeaderF32>,
     info: crate::CudaDeviceInfo,
 }
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+impl GpuReceptorGrid {
+    pub(crate) fn context(&self) -> &std::sync::Arc<crate::CudaContext> {
+        &self.context
+    }
+    pub(crate) fn values(&self) -> &crate::CudaBuffer<f32> {
+        &self.values
+    }
+    pub(crate) fn header(&self) -> &crate::CudaBuffer<FdGridHeaderF32> {
+        &self.header
+    }
+    pub(crate) fn info(&self) -> &crate::CudaDeviceInfo {
+        &self.info
+    }
+}
 #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
 pub struct GpuReceptorGrid {
     _private: (),
