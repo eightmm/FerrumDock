@@ -1632,6 +1632,9 @@ fn parse_pdb_atom(
     } else {
         AtomRecordKind::Atom
     };
+    if line.len() < 11 {
+        return Err(PdbErrorKind::MissingField { field: "serial" });
+    }
     let serial = pdb_required_int(pdb_field(line, 6, 11, "serial")?, "serial")?;
     let name = pdb_field(line, 12, 16, "atom name")?.trim();
     if name.is_empty() {
@@ -1706,9 +1709,20 @@ fn parse_conect(
     line_number: usize,
     model: Option<i64>,
 ) -> Result<PdbConect, PdbErrorKind> {
+    // A serial cut mid-field would parse as a different atom (`23` -> `2`).
+    if line.len() < 11 {
+        return Err(PdbErrorKind::MissingField {
+            field: "CONECT serial",
+        });
+    }
     let serial = pdb_required_int(pdb_field(line, 6, 11, "CONECT serial")?, "CONECT serial")?;
     let mut bonded = Vec::new();
     for start in [11, 16, 21, 26] {
+        if line.len() > start && line.len() < start + 5 {
+            return Err(PdbErrorKind::MissingField {
+                field: "CONECT partner",
+            });
+        }
         let text = pdb_field(line, start, start + 5, "CONECT partner")?;
         if !text.trim().is_empty() {
             bonded.push(pdb_required_int(text, "CONECT partner")?);
@@ -2657,7 +2671,16 @@ pub fn apply_preparation_policy(
         }
     };
     match (require_3d, state.dimensionality) {
-        (Some(true), Dimensionality::Declared3d) | (None, _) => {}
+        (None, _) => {}
+        (Some(true), Dimensionality::Declared3d) => {
+            // Unspecified (non-strict) already recorded its decision above.
+            if matches!(policy.coordinates, CoordinatePolicy::Require3d) {
+                run.decide(
+                    PolicyChoice::Coordinates,
+                    "required declared 3D coordinates; source is Declared3d".to_owned(),
+                );
+            }
+        }
         (Some(true), other) => run.rejected(
             PolicyChoice::Coordinates,
             format!("3D coordinates required but source is {other:?}; coordinates are never generated"),

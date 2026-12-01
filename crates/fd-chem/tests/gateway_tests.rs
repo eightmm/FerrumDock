@@ -1708,3 +1708,53 @@ fn policy_rejects_empty_retained_state() {
     };
     assert!(apply_preparation_policy(&state, &unmatched).is_err());
 }
+
+#[test]
+fn pdb_truncated_conect_serial_is_rejected() {
+    let mut text = String::new();
+    for serial in [1u32, 2, 23] {
+        text.push_str(&pdb_atom(
+            "ATOM",
+            serial,
+            " CA ",
+            ' ',
+            "GLY",
+            'A',
+            serial as i32,
+            [0.0, 0.0, f64::from(serial)],
+            1.0,
+            "C",
+            "",
+        ));
+        text.push('\n');
+    }
+    let full = format!("{text}{}\n", conect(1, &[23]));
+    assert!(parse_pdb_raw_records(full.as_bytes(), PdbDialect::Pdb).is_ok());
+    // `CONECT    1   2` is `CONECT    1   23` cut mid-serial.
+    let truncated = format!("{text}{}\n", &conect(1, &[23])[..15]);
+    assert_eq!(truncated.lines().last().unwrap(), "CONECT    1   2");
+    let error = parse_pdb_raw_records(truncated.as_bytes(), PdbDialect::Pdb).unwrap_err();
+    assert!(matches!(
+        error.kind,
+        PdbErrorKind::MissingField {
+            field: "CONECT partner"
+        }
+    ));
+    let short_base = format!("{text}CONECT  1\n");
+    assert!(parse_pdb_raw_records(short_base.as_bytes(), PdbDialect::Pdb).is_err());
+}
+
+#[test]
+fn explicit_require_3d_records_coordinates_decision() {
+    let state = pdb_state(&synthetic_pdb());
+    let policy = PreparationPolicy {
+        altloc: AltlocPolicy::Select('A'),
+        ..explicit_policy(PreparationMode::Auto)
+    };
+    let derived = apply_preparation_policy(&state, &policy).unwrap();
+    assert!(derived
+        .provenance
+        .decisions
+        .iter()
+        .any(|d| d.choice == PolicyChoice::Coordinates));
+}
