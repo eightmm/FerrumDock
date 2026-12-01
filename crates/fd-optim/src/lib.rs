@@ -13,6 +13,7 @@ pub mod rmsd;
 pub mod scheduler;
 
 mod references;
+pub mod streaming;
 pub use references::{
     minimize_adadelta, minimize_cautious_lbfgs, minimize_lbfgs, AdadeltaOptions,
     CautiousLbfgsOptions, LbfgsOptions,
