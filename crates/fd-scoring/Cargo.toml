@@ -1,0 +1,13 @@
+[package]
+name = "fd-scoring"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+description = "CPU pair-potential references; not a complete molecular scorer"
+
+[dependencies]
+fd-core = { path = "../fd-core" }
+
+[lints.rust]
+unsafe_code = "forbid"

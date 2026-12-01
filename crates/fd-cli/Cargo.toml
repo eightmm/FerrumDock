@@ -1,0 +1,19 @@
+[package]
+name = "fd-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "FerrumDock bootstrap CLI: plans and numerical reference demonstrations"
+
+[[bin]]
+name = "ferrumdock"
+path = "src/main.rs"
+
+[dependencies]
+fd-core = { path = "../fd-core" }
+fd-chem = { path = "../fd-chem" }
+fd-scoring = { path = "../fd-scoring" }
+fd-optim = { path = "../fd-optim" }
+fd-cuda = { path = "../fd-cuda" }

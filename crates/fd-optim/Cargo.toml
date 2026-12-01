@@ -1,0 +1,16 @@
+[package]
+name = "fd-optim"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+description = "Bounded CPU BFGS reference for numerical fixtures"
+
+[dependencies]
+fd-core = { path = "../fd-core" }
+
+[dev-dependencies]
+fd-scoring = { path = "../fd-scoring" }
+
+[lints.rust]
+unsafe_code = "forbid"

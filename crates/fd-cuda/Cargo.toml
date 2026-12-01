@@ -1,0 +1,8 @@
+[package]
+name = "fd-cuda"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Explicit availability boundary for the planned FerrumDock CUDA backend"

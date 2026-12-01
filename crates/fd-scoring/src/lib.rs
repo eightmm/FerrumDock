@@ -1,0 +1,390 @@
+//! Analytic f64 references for five Vina pair terms and a synthetic objective.
+//!
+//! This is **not** Vina/GNINA scoring parity. Atom typing, chemical preparation,
+//! intramolecular exclusions, torsional normalization, receptor grids, and full
+//! molecular scoring are not implemented. Inputs are already typed atom sites.
+//! The functional forms and default weights are documented in AutoDock Vina:
+//! <https://github.com/forlilab/AutoDock-Vina/blob/bb64e5e26b520569a86360d69248069b5e665b3f/src/lib/potentials.h>
+//! and `src/lib/vina.h`. This code independently implements those equations.
+
+use fd_core::{
+    validate_buffers, EvalError, GradientSupport, Objective, ScoreDirection, ScoreMetadata,
+    ScoreUnit, Vec3,
+};
+
+/// Atom radius and features must come from a separately validated typing step.
+/// Element identity alone is insufficient to assign these values correctly.
+#[derive(Clone, Copy, Debug)]
+pub struct AtomSite {
+    pub position: Vec3,
+    pub radius_angstrom: f64,
+    pub hydrophobic: bool,
+    pub donor: bool,
+    pub acceptor: bool,
+}
+
+impl AtomSite {
+    pub fn validate(&self) -> Result<(), EvalError> {
+        if !self.position.is_finite() {
+            return Err(EvalError::NonFinite("atom coordinates"));
+        }
+        if !self.radius_angstrom.is_finite() || self.radius_angstrom <= 0.0 {
+            return Err(EvalError::InvalidInput(
+                "atom radius must be finite and positive",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PairTerms {
+    pub gauss1: f64,
+    pub gauss2: f64,
+    pub repulsion: f64,
+    pub hydrophobic: f64,
+    pub hydrogen_bond: f64,
+}
+
+impl PairTerms {
+    fn weighted_sum(self, weights: VinaWeights) -> f64 {
+        self.gauss1 * weights.gauss1
+            + self.gauss2 * weights.gauss2
+            + self.repulsion * weights.repulsion
+            + self.hydrophobic * weights.hydrophobic
+            + self.hydrogen_bond * weights.hydrogen_bond
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct VinaWeights {
+    pub gauss1: f64,
+    pub gauss2: f64,
+    pub repulsion: f64,
+    pub hydrophobic: f64,
+    pub hydrogen_bond: f64,
+}
+
+impl Default for VinaWeights {
+    fn default() -> Self {
+        Self {
+            gauss1: -0.035579,
+            gauss2: -0.005156,
+            repulsion: 0.840245,
+            hydrophobic: -0.035069,
+            hydrogen_bond: -0.587439,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VinaPairScorer {
+    pub weights: VinaWeights,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PairEvaluation {
+    /// Weighted pair contribution in kcal/mol, not a binding free energy.
+    pub energy: f64,
+    /// Radial derivative dE/dr in kcal/(mol angstrom).
+    pub d_energy_dr: f64,
+    /// Derivatives with respect to each Cartesian position; not forces.
+    pub gradient_left: Vec3,
+    pub gradient_right: Vec3,
+    /// Unweighted pair terms for inspection and fixture construction.
+    pub terms: PairTerms,
+}
+
+impl VinaPairScorer {
+    pub const CUTOFF_ANGSTROM: f64 = 8.0;
+
+    pub const METADATA: ScoreMetadata = ScoreMetadata {
+        name: "vina-pair-reference",
+        direction: ScoreDirection::LowerIsBetter,
+        unit: ScoreUnit::KcalPerMol,
+        gradient: GradientSupport::Cartesian,
+    };
+
+    /// Evaluate a single radial interaction at center distance `r`.
+    ///
+    /// Uses surface distance `d = r - radius_left - radius_right`. At r >= 8 A
+    /// all terms are zero (a hard, generally discontinuous cutoff). The gradient
+    /// at an exact hydrophobic/H-bond kink uses its adjacent plateau's zero
+    /// derivative; no unique classical derivative exists at those kinks.
+    /// Coincident centers are rejected because their radial Cartesian gradient
+    /// is undefined. Analytic gradients are not upstream grid-interpolated ones.
+    pub fn evaluate(&self, left: &AtomSite, right: &AtomSite) -> Result<PairEvaluation, EvalError> {
+        left.validate()?;
+        right.validate()?;
+        if ![
+            self.weights.gauss1,
+            self.weights.gauss2,
+            self.weights.repulsion,
+            self.weights.hydrophobic,
+            self.weights.hydrogen_bond,
+        ]
+        .iter()
+        .all(|w| w.is_finite())
+        {
+            return Err(EvalError::NonFinite("pair weights"));
+        }
+
+        let displacement = left.position - right.position;
+        let r = displacement.norm();
+        if !r.is_finite() {
+            return Err(EvalError::NonFinite("pair distance"));
+        }
+        if r == 0.0 {
+            return Err(EvalError::SingularGeometry(
+                "coincident atom centers have no defined radial Cartesian gradient",
+            ));
+        }
+        if r >= Self::CUTOFF_ANGSTROM {
+            return Ok(PairEvaluation {
+                energy: 0.0,
+                d_energy_dr: 0.0,
+                gradient_left: Vec3::ZERO,
+                gradient_right: Vec3::ZERO,
+                terms: PairTerms::default(),
+            });
+        }
+
+        let d = r - left.radius_angstrom - right.radius_angstrom;
+        if !d.is_finite() {
+            return Err(EvalError::NonFinite("surface distance"));
+        }
+        let gauss1 = (-(d / 0.5).powi(2)).exp();
+        let gauss2 = (-((d - 3.0) / 2.0).powi(2)).exp();
+        let (repulsion, repulsion_grad) = if d < 0.0 {
+            (d * d, 2.0 * d)
+        } else {
+            (0.0, 0.0)
+        };
+        let (hydrophobic, hydrophobic_grad) = if left.hydrophobic && right.hydrophobic {
+            descending_ramp(d, 0.5, 1.5)
+        } else {
+            (0.0, 0.0)
+        };
+        let (hydrogen_bond, hydrogen_bond_grad) =
+            if (left.donor && right.acceptor) || (right.donor && left.acceptor) {
+                descending_ramp(d, -0.7, 0.0)
+            } else {
+                (0.0, 0.0)
+            };
+        let terms = PairTerms {
+            gauss1,
+            gauss2,
+            repulsion,
+            hydrophobic,
+            hydrogen_bond,
+        };
+        let derivatives = PairTerms {
+            gauss1: -8.0 * d * gauss1,
+            gauss2: -0.5 * (d - 3.0) * gauss2,
+            repulsion: repulsion_grad,
+            hydrophobic: hydrophobic_grad,
+            hydrogen_bond: hydrogen_bond_grad,
+        };
+        let energy = terms.weighted_sum(self.weights);
+        let d_energy_dr = derivatives.weighted_sum(self.weights);
+        // Divide components first; dE/dr divided by a tiny r could overflow even
+        // when the final Cartesian derivative is representable.
+        let unit = Vec3::new(displacement.x / r, displacement.y / r, displacement.z / r);
+        let gradient_left = unit * d_energy_dr;
+        if !energy.is_finite() || !d_energy_dr.is_finite() || !gradient_left.is_finite() {
+            return Err(EvalError::NonFinite("pair energy or gradient"));
+        }
+        Ok(PairEvaluation {
+            energy,
+            d_energy_dr,
+            gradient_left,
+            gradient_right: -gradient_left,
+            terms,
+        })
+    }
+}
+
+fn descending_ramp(x: f64, full: f64, zero: f64) -> (f64, f64) {
+    if x <= full {
+        (1.0, 0.0)
+    } else if x >= zero {
+        (0.0, 0.0)
+    } else {
+        ((zero - x) / (zero - full), -1.0 / (zero - full))
+    }
+}
+
+/// Synthetic positive diagonal quadratic: E = 0.5 sum w_i (x_i - c_i)^2.
+/// Only for optimizer verification; it is not a molecular scoring function.
+#[derive(Clone, Debug)]
+pub struct Quadratic {
+    center: Vec<f64>,
+    weights: Vec<f64>,
+}
+
+impl Quadratic {
+    pub fn new(center: Vec<f64>, weights: Vec<f64>) -> Result<Self, EvalError> {
+        if center.is_empty() {
+            return Err(EvalError::InvalidInput(
+                "quadratic dimension must be positive",
+            ));
+        }
+        if weights.len() != center.len() {
+            return Err(EvalError::Dimension {
+                expected: center.len(),
+                actual: weights.len(),
+            });
+        }
+        if !center.iter().all(|x| x.is_finite()) {
+            return Err(EvalError::NonFinite("quadratic center"));
+        }
+        if !weights.iter().all(|w| w.is_finite() && *w > 0.0) {
+            return Err(EvalError::InvalidInput(
+                "quadratic weights must be finite and positive",
+            ));
+        }
+        Ok(Self { center, weights })
+    }
+}
+
+impl Objective for Quadratic {
+    fn dimension(&self) -> usize {
+        self.center.len()
+    }
+
+    fn evaluate(&self, point: &[f64], gradient: &mut [f64]) -> Result<f64, EvalError> {
+        validate_buffers(point, gradient, self.dimension())?;
+        let mut energy = 0.0;
+        for (((x, center), weight), g) in point
+            .iter()
+            .zip(&self.center)
+            .zip(&self.weights)
+            .zip(gradient.iter_mut())
+        {
+            let delta = x - center;
+            *g = weight * delta;
+            energy += 0.5 * delta * *g;
+        }
+        if !energy.is_finite() || !gradient.iter().all(|g| g.is_finite()) {
+            return Err(EvalError::NonFinite("quadratic energy or gradient"));
+        }
+        Ok(energy)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn atom(position: Vec3) -> AtomSite {
+        AtomSite {
+            position,
+            radius_angstrom: 1.9,
+            hydrophobic: true,
+            donor: true,
+            acceptor: true,
+        }
+    }
+
+    #[test]
+    fn contact_terms_match_independent_values() {
+        let left = atom(Vec3::ZERO);
+        let right = atom(Vec3::new(3.8, 0.0, 0.0));
+        let value = VinaPairScorer::default().evaluate(&left, &right).unwrap();
+        assert!((value.terms.gauss1 - 1.0).abs() < 1e-14);
+        assert!((value.terms.gauss2 - (-2.25_f64).exp()).abs() < 1e-14);
+        let expected = -0.035579 - 0.005156 * (-2.25_f64).exp() - 0.035069;
+        assert!((value.energy - expected).abs() < 1e-13);
+        assert_eq!(value.terms.repulsion, 0.0);
+        assert_eq!(value.terms.hydrogen_bond, 0.0);
+    }
+
+    #[test]
+    fn analytic_cartesian_gradient_matches_finite_differences() {
+        let scorer = VinaPairScorer::default();
+        // Interior samples cover overlap, the H-bond ramp, hydrophobic ramp,
+        // Gaussian tails, and inactive features; avoid non-differentiable knots.
+        for distance in [2.9, 3.45, 4.1, 4.8, 6.2] {
+            for features in [false, true] {
+                let mut left = atom(Vec3::new(0.2, -0.4, 0.7));
+                let right = atom(left.position + Vec3::new(distance * 0.6, distance * 0.8, 0.0));
+                left.hydrophobic = features;
+                left.donor = features;
+                left.acceptor = features;
+                let result = scorer.evaluate(&left, &right).unwrap();
+                let expected = [
+                    result.gradient_left.x,
+                    result.gradient_left.y,
+                    result.gradient_left.z,
+                ];
+                for (axis, analytical) in expected.iter().enumerate() {
+                    let mut plus = left;
+                    let mut minus = left;
+                    let epsilon = 1e-6;
+                    match axis {
+                        0 => {
+                            plus.position.x += epsilon;
+                            minus.position.x -= epsilon;
+                        }
+                        1 => {
+                            plus.position.y += epsilon;
+                            minus.position.y -= epsilon;
+                        }
+                        _ => {
+                            plus.position.z += epsilon;
+                            minus.position.z -= epsilon;
+                        }
+                    }
+                    let numerical = (scorer.evaluate(&plus, &right).unwrap().energy
+                        - scorer.evaluate(&minus, &right).unwrap().energy)
+                        / (2.0 * epsilon);
+                    assert!(
+                        (analytical - numerical).abs() < 1e-7,
+                        "distance={distance}, axis={axis}"
+                    );
+                }
+                assert_eq!(result.gradient_right, -result.gradient_left);
+                let swapped = scorer.evaluate(&right, &left).unwrap();
+                assert_eq!(swapped.energy, result.energy);
+                assert_eq!(swapped.gradient_left, result.gradient_right);
+            }
+        }
+    }
+
+    #[test]
+    fn cutoffs_kinks_and_coincident_centers_are_explicit() {
+        let scorer = VinaPairScorer::default();
+        let left = atom(Vec3::ZERO);
+        for distance in [8.0, 9.0] {
+            let value = scorer
+                .evaluate(&left, &atom(Vec3::new(distance, 0.0, 0.0)))
+                .unwrap();
+            assert_eq!(value.energy, 0.0);
+            assert_eq!(value.gradient_left, Vec3::ZERO);
+        }
+        assert_eq!(descending_ramp(-0.7, -0.7, 0.0), (1.0, 0.0));
+        assert_eq!(descending_ramp(0.0, -0.7, 0.0), (0.0, 0.0));
+        assert_eq!(descending_ramp(0.5, 0.5, 1.5), (1.0, 0.0));
+        assert_eq!(descending_ramp(1.5, 0.5, 1.5), (0.0, 0.0));
+        assert!(matches!(
+            scorer.evaluate(&left, &left),
+            Err(EvalError::SingularGeometry(_))
+        ));
+    }
+
+    #[test]
+    fn invalid_inputs_fail_without_nan_results() {
+        let scorer = VinaPairScorer::default();
+        let left = atom(Vec3::ZERO);
+        let mut right = atom(Vec3::new(2.0, 0.0, 0.0));
+        right.radius_angstrom = f64::NAN;
+        assert!(scorer.evaluate(&left, &right).is_err());
+        right.radius_angstrom = 1.9;
+        right.position.x = f64::INFINITY;
+        assert!(scorer.evaluate(&left, &right).is_err());
+        assert!(Quadratic::new(vec![0.0], vec![-1.0]).is_err());
+        let objective = Quadratic::new(vec![0.0], vec![1.0]).unwrap();
+        assert!(objective.evaluate(&[1.0, 2.0], &mut [0.0]).is_err());
+        assert!(objective.evaluate(&[f64::MAX], &mut [0.0]).is_err());
+    }
+}

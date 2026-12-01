@@ -1,0 +1,38 @@
+name: Rust reference checks
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reference-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  reference:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install 1.85.1 --profile minimal --component rustfmt,clippy
+      - name: Formatting
+        run: cargo fmt --all -- --check
+      - name: Lint
+        run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+      - name: CPU numerical and CLI tests
+        run: cargo test --workspace --locked --offline
+      - name: Build CLI
+        run: cargo build --release --locked --offline -p fd-cli
+      - name: Reference smoke checks
+        run: |
+          ./target/release/ferrumdock status
+          ./target/release/ferrumdock atom-types
+          ./target/release/ferrumdock inspect-pdbqt examples/atom-records.pdbqt
+          ./target/release/ferrumdock plan --backend cuda --optimizer bfgs
+          ./target/release/ferrumdock demo
+          ./target/release/ferrumdock score-pair --distance 4.0 --hydrophobic
+          ./target/release/ferrumdock score-pair --distance 3.4 --xs-a N_D --xs-b O_A
