@@ -8,9 +8,12 @@ input validation, data preparation contracts and scheduling; CUDA C++ will own
 the computational kernels. AI rescoring is a later extension, not a dependency
 of the initial docking engine.
 
-현재는 **CPU 기준 구현** 단계입니다. 준비된 분자 입력(`fdmol-v1`), pose
-변환과 gradient, receptor grid를 포함한 분자 objective를 CPU에서 계산하고,
-CUDA pair/grid 평가 prototype이 있습니다. 도킹 탐색과 pose 출력은 아직 없습니다.
+현재는 **실험적 단일 복합체 도킹** 단계입니다. 준비된 분자 입력(`fdmol-v1`)에 대해
+CPU/CUDA Monte Carlo + 국소 최적화 도킹(`dock`), 단일 장치 배치 도킹(`screen`),
+Vina/Vinardo 해석적 scoring, 원시 입력 점검(`inspect-input`)이 동작합니다. 점수는
+upstream Vina/GNINA와 동일하지 않으며(해석적 pair 항, 격자 보간 오차 포함), 다중 GPU
+확장과 AI rescoring은 아직 없습니다. 최적화기 비교 결과는
+[FD-009 보고서](benchmarks/fd009_optimizer_report.md)를 참고하세요.
 
 ## Current status
 
@@ -23,17 +26,21 @@ across a large benchmark set.
 | Capability | Status |
 | --- | --- |
 | Rust workspace, explicit errors, CLI, CPU CI | Implemented (zero external Cargo deps) |
-| Analytic Vina pair terms and Cartesian derivatives | Implemented in FP64; analytic rather than spline tables |
+| Analytic Vina and Vinardo pair terms and Cartesian derivatives | Implemented in FP64; analytic rather than spline tables |
 | Prepared molecules (`fdmol-v1`): declared graph, torsion tree, XS typing, provenance (FD-001) | Implemented for that profile; preparation and chemical perception stay external |
+| Raw-input gateway and `inspect-input` (PDB, PDBQT, SDF V2000) | Inspection and policy checks only; nothing is prepared and no external adapter runs |
 | Pose transforms, gradient projection, fixed local chart (FD-002) | Implemented (`fd-core`, `fd-scoring`) |
-| Direct and grid molecular objective, reporting forms, `score-complex` (FD-003) | CPU reference; crystal-pose [comparison](docs/compatibility-and-validation.md#9-fd-00304-stored-vina-reference-comparison) |
-| CPU grid MC search, RMSD/automorphism clustering, batch scheduler & streaming (`fd-optim`) | Implemented (`mc_search`, `rmsd`, `scheduler`, `streaming`); `opt00`–`opt03` |
-| CUDA pair/grid evaluation & batched fixed-chart BFGS (`local_opt`, `opt00`) | Validated on NVIDIA RTX PRO 6000 Blackwell (`fd-cuda` live GPU tests & `fd005_profile`) |
-| `ferrumdock dock` single-complex CLI + PDBQT/SDF/TSV/JSON writers | Implemented (`--backend cpu` `opt00`–`opt03`; `--backend cuda` `opt00`, never falls back to CPU) |
-| Multi-receptor streaming CLI, CUDA `opt01`–`opt03`, AI rescoring, full Vina/GNINA parity | Not implemented in CLI / deferred |
+| Direct and grid molecular objective, `score-complex --scoring vina\|vinardo` (FD-003, FD-014) | CPU reference; crystal-pose comparisons for [Vina](docs/compatibility-and-validation.md#9-fd-00304-stored-vina-reference-comparison) and [Vinardo](docs/compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison); grid totals are 0.31-0.67 kcal/mol above direct at 0.375 A |
+| CPU grid MC search, RMSD/automorphism clustering, batch scheduler & streaming (`fd-optim`) | Implemented (`mc_search`, `rmsd`, `scheduler`, `streaming`); `opt00`-`opt03` |
+| CUDA: device receptor-grid build, batched fixed-chart local optimizers `opt00`-`opt03` | Validated on NVIDIA RTX PRO 6000 Blackwell Max-Q (`fd-cuda` live GPU tests, `fd005_profile`, FD-009 benchmark); other GPUs untested |
+| `ferrumdock dock` single-complex CLI + PDBQT/SDF/TSV/JSON writers | Implemented: `--backend cpu\|cuda`, `--optimizer opt00`-`opt03`, `--scoring vina\|vinardo`; CUDA never falls back to CPU |
+| `ferrumdock screen` batch CLI | Single-device streaming with a receptor-grid cache; no multi-GPU routing |
+| Optimizer comparison (FD-009) | Measured on four complexes; no promotion, `opt00` stays the default ([report](benchmarks/fd009_optimizer_report.md)) |
+| Multi-GPU live scaling, upstream spline-table parity, AI rescoring, project license (`D-015`) | Not implemented / open |
 
-`ferrumdock dock --backend cuda` probes and executes on a real CUDA driver/device
-and fails explicitly if unavailable. See [docs/release-checklist.md](docs/release-checklist.md)
+`ferrumdock dock --backend cuda` and `screen --backend cuda` probe and execute on a real
+CUDA driver/device and fail explicitly if unavailable. The checked-in PTX is JIT-compiled by the
+driver; `nvcc` is not required. See [docs/release-checklist.md](docs/release-checklist.md)
 for the verified environment matrix and [docs/implementation-plan.md](docs/implementation-plan.md)
 for milestone evidence.
 
@@ -55,7 +62,16 @@ cargo run -p fd-cli -- plan --backend cuda --scoring vina --optimizer bfgs
 cargo run -p fd-cli -- score-pair --distance 4.0 --hydrophobic
 cargo run -p fd-cli -- score-pair --distance 3.4 --xs-a N_D --xs-b O_A
 cargo run -p fd-cli -- demo
+cargo run -p fd-cli -- inspect-input fixtures/pdb_complexes/3ptb/receptor.pdbqt --format pdbqt
+cargo run -p fd-cli -- score-complex --receptor fixtures/pdb_complexes/3ptb/receptor.fdmol \
+  --ligand fixtures/pdb_complexes/3ptb/ligand.fdmol --scoring vinardo
+cargo run --release -p fd-cli -- dock --receptor fixtures/pdb_complexes/3ptb/receptor.fdmol \
+  --ligand fixtures/pdb_complexes/3ptb/ligand.fdmol --box-json fixtures/pdb_complexes/3ptb/box.json \
+  --out-dir /tmp/fd-dock-3ptb --backend cpu --optimizer opt00   # add --backend cuda on a CUDA host
 ```
+
+`screen --manifest PATH --out-dir DIR` batch-docks a JSON task manifest on one device; see
+`ferrumdock --help` for the full option list.
 
 The `--offline` commands work after the pinned toolchain is installed. They do
 not install Rust itself. To build a standalone development CLI:
@@ -93,23 +109,25 @@ behavior, detailed design drafts, remaining work and unresolved choices.
 | [Decisions](docs/decisions.md) / [open decisions](docs/open-decisions.md) | Accepted scope, draft defaults and choices that need evidence |
 | [References](docs/references.md) | Primary sources and pinned upstream versions |
 | [Contributor guide](CONTRIBUTING.md) | Local checks, evidence and change discipline |
-| [Bootstrap validation](docs/bootstrap-validation.md) | Commands actually run, 26 passing tests and current limits |
+| [Bootstrap validation](docs/bootstrap-validation.md) | Commands actually run for the bootstrap, and its limits |
 
 ## Code map
 
 | Crate | Current responsibility |
 | --- | --- |
 | `fd-core` | Vectors, objective contract, errors, poses, torsion kinematics and `LocalChart` |
-| `fd-chem` | Prepared-input import, atom typing, provenance and molecular-system construction |
+| `fd-chem` | Prepared-input import, atom typing, provenance, molecular-system construction and the raw-input gateway |
 | `fd-scoring` | Vina pair terms, molecular objective, receptor grid, `FixedChartObjective` and reporting forms |
 | `fd-optim` | CPU BFGS/L-BFGS/cautious-L-BFGS/ADADELTA, MC search, RMSD clustering, batch scheduler & streaming |
-| `fd-cuda` | CUDA driver wrappers, pair/grid evaluation kernels, batched fixed-chart BFGS (`local_opt`) |
-| `fd-cli` | `dock` (`--backend cpu|cuda`), PDBQT/SDF/TSV/JSON writers, `inspect-prepared`, `score-complex`, `status` |
+| `fd-cuda` | CUDA driver wrappers, pair/grid evaluation kernels, device grid builder, batched fixed-chart `opt00`-`opt03` (`local_opt`), `fd009_optimizer_bench` example |
+| `fd-cli` | `dock`, `screen` (`--backend cpu\|cuda`, `--scoring vina\|vinardo`), PDBQT/SDF/TSV/JSON writers, `inspect-input`, `inspect-prepared`, `score-complex`, `status` |
 
-FD-001 through FD-011 and FD-013 checklist foundations are implemented for the
-single-complex prepared-input scope (`3ptb` and `10gs` E2E CPU and CUDA tests
-verified). Multi-receptor streaming CLI, CUDA `opt01`–`opt03`, AI rescoring, and
-full Vina/GNINA parity remain outside current CLI scope. See
+FD-001 through FD-011, FD-013 and the Vinardo part of FD-014 are implemented for the
+single-complex and single-device prepared-input scope (four real-PDB complexes: `3ptb`,
+`1stp`, `1hsg`, `10gs`). Latest verification: `cargo test --workspace --locked --offline`
+passes 235 tests (13 live-GPU tests ignored by default; they pass on an RTX PRO 6000 Blackwell
+Max-Q, CC 12.0, driver 580.178.04). Multi-GPU scaling, upstream spline-table parity, AI
+rescoring and the project license (`D-015`) remain open. See
 [docs/implementation-plan.md](docs/implementation-plan.md) and
 [docs/release-checklist.md](docs/release-checklist.md).
 

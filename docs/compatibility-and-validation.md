@@ -1,6 +1,6 @@
 # Compatibility and validation specification
 
-Status: proposed gates; current evidence covers CPU reference components and one stored-reference score comparison ([section 9](#9-fd-00304-stored-vina-reference-comparison)). Updated 2026-12-02.
+Status: proposed gates; current evidence covers CPU reference components, stored-reference crystal-pose comparisons for Vina and Vinardo 1.2.7 ([section 9](#9-fd-00304-stored-vina-reference-comparison), [9.2](#92-vinardo-127-crystal-pose-comparison)), single-complex CPU/CUDA docking runs ([section 10](#10-phase-c-end-to-end-docking-observations-3ptb-and-10gs-2026-12-02)) and the four-complex FD-009 Blackwell measurements ([section 11](#11-fd-009-four-complex-cuda-docking-and-grid-observations-2026-12-02)). Updated 2026-12-02.
 
 This document defines what “compatible,” “correct,” and “faster” must mean for FerrumDock. It complements [benchmarks.md](benchmarks.md) rather than replacing its workload/timing protocol. Current executed checks are recorded in [bootstrap-validation.md](bootstrap-validation.md), and canonical unfinished work is tracked in [implementation-backlog.md](implementation-backlog.md).
 
@@ -12,14 +12,14 @@ This document defines what “compatible,” “correct,” and “faster” mus
 | AD4/XS types | Explicit registries and contextual assignment from a declared graph (`vina-xs-bb64e5e-v1`) | Upstream agreement of assigned types on declared preparation profiles |
 | Pair energy | Independent FP64 five-term Vina reference | Pinned upstream formulas/settings over supported typed pairs |
 | Molecular objective | CPU direct objective, exclusions and score-only/docking reporting forms | Per-term and gradient references from a pinned upstream |
-| Grids | CPU FP64 trilinear `ReceptorGrid` and its derivative | Comparison with upstream grid construction/interpolation |
+| Grids | CPU FP64 trilinear `ReceptorGrid` and its derivative; device grid builder (FP64 accumulation, FP32 storage) agreeing with the CPU reference to 2e-5 (Vinardo) / 4.4e-3 (Vina) at 0.375 A; `grid` totals are 0.31-0.67 kcal/mol above `direct` | Comparison with upstream grid construction/interpolation; finer-spacing or higher-order interpolation study |
 | Geometry gradients | CPU rigid/torsion transforms, projection and fixed local chart | CPU/CUDA agreement |
-| Local optimization | Euclidean references; CPU BFGS runs on the molecular objective through `FixedChartObjective` | Molecular CPU/CUDA baseline under matched objectives and starting poses |
-| Search/docking | Not implemented | Valid poses and statistically characterized quality/time |
-| CUDA | Pair and grid pose-evaluation prototypes (FD-004a); CLI reports docking unavailable; no live GPU run recorded here | Numerical and execution/resource validation on real hardware |
+| Local optimization | CPU `opt00`-`opt03` on the molecular objective through `FixedChartObjective`; CUDA FP32 `opt00`-`opt03` | Wider matched-start CPU/CUDA comparison; FD-009 compares only the CUDA variants |
+| Search/docking | Experimental single-complex (`dock`) and single-device batch (`screen`) Monte Carlo + local search, CPU and CUDA; Vina and Vinardo analytic scoring; four-complex smoke measurements | Statistically characterized quality/time against pinned upstream docking executables |
+| CUDA | Pair/grid evaluation, device grid builder, `opt00`-`opt03` local optimizers and CUDA docking; live runs on one RTX PRO 6000 Blackwell (CC 12.0) | Other GPU architectures, multi-GPU, resource-exhaustion/OOM matrix |
 | Upstream replacement | Not established | Precisely scoped version/preparation/feature compatibility report |
 
-The authored atom-record fixture and synthetic quadratic/Rosenbrock tests are development evidence. They are not measured docking accuracy or GPU performance evidence. The four [prepared RCSB complexes](../fixtures/pdb_complexes/README.md) (10GS, 3PTB, 1STP, 1HSG) are inputs with stored Vina scores, not docking results. Registered atom labels and planned CLI options do not expand the support matrix by themselves.
+The authored atom-record fixture and synthetic quadratic/Rosenbrock tests are development evidence. They are not measured docking accuracy or GPU performance evidence. The four [prepared RCSB complexes](../fixtures/pdb_complexes/README.md) (10GS, 3PTB, 1STP, 1HSG) are inputs with stored Vina (and test-embedded Vinardo) crystal-pose scores; they are also the docking inputs of sections 10 and 11, whose poses are not accuracy evidence. Registered atom labels and planned CLI options do not expand the support matrix by themselves.
 
 ## 2. Compatibility profiles
 
@@ -278,6 +278,60 @@ the chemical meaning of both numbers and were not varied.
 Per-term values, pair membership against upstream, upstream gradients, Vina's
 grid maps, `optimize()` results, atom-by-atom type comparison, other complexes,
 and large-dataset statistical Vina/GNINA docking-quality benchmarks. No tolerance is frozen.
+The Vinardo counterpart is [section 9.2](#92-vinardo-127-crystal-pose-comparison).
+
+### 9.2 Vinardo 1.2.7 crystal-pose comparison
+
+Date: 2026-12-02. Same inputs, boxes, pose, FerrumDock modes and caveats as the
+Vina comparison above, with `ScoringProfileId::Vinardo` (analytic Vinardo-form
+terms at the same 8 A cutoff and the Vinardo XS radii). Reference: PyPI AutoDock
+Vina 1.2.7 with `sf_name="vinardo"`, `spacing=0.375`, `seed=0`, crystal-pose
+`score_only`, three decimals. Unlike the Vina numbers, these upstream values are
+not stored in `vina_reference.json`; they are constants in
+`crates/fd-chem/tests/real_pdb_scoring.rs` (`VINARDO_REFERENCES`), recorded by
+the task owner. Vina was **not** re-run for this report, and the test only
+prints the differences. Run (release build used for the table below):
+
+```bash
+cargo test --release -p fd-chem --test real_pdb_scoring --locked --offline -- --nocapture --test-threads=1
+```
+
+| Complex | Term | direct | grid | Vinardo 1.2.7 | direct − ref | grid − ref | grid − direct |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10GS | inter | -11.0156 | -9.8887 | -11.013 | -0.0026 | 1.1243 | 1.1269 |
+| 10GS | intra | -1.8393 | -1.8393 | -1.841 | 0.0017 | 0.0017 | 0.0000 |
+| 10GS | total | -5.9619 | -5.3520 | -5.960 | -0.0019 | 0.6080 | 0.6099 |
+| 3PTB | inter | -5.8295 | -5.4115 | -5.827 | -0.0025 | 0.4155 | 0.4180 |
+| 3PTB | intra | -0.0878 | -0.0878 | -0.088 | 0.0002 | 0.0002 | 0.0000 |
+| 3PTB | total | -5.5076 | -5.1126 | -5.505 | -0.0026 | 0.3924 | 0.3950 |
+| 1STP | inter | -7.8256 | -6.9414 | -7.821 | -0.0046 | 0.8796 | 0.8842 |
+| 1STP | intra | -0.1694 | -0.1694 | -0.169 | -0.0004 | -0.0004 | 0.0000 |
+| 1STP | total | -5.9216 | -5.2525 | -5.918 | -0.0036 | 0.6655 | 0.6691 |
+| 1HSG | inter | -14.1380 | -13.1776 | -14.141 | 0.0030 | 0.9634 | 0.9604 |
+| 1HSG | intra | -1.7065 | -1.7065 | -1.707 | 0.0005 | 0.0005 | 0.0000 |
+| 1HSG | total | -8.0331 | -7.4874 | -8.035 | 0.0019 | 0.5476 | 0.5457 |
+
+Reading both profiles together (sections 9 and 9.2):
+
+- `direct` agrees with the pinned upstream value within 0.0105 (Vina inter) and
+  0.0046 (Vinardo inter); totals within 0.0055 (Vina) and 0.0036 (Vinardo). A few
+  residuals exceed the 0.0005 rounding of the stored values; their cause is
+  unverified.
+- `grid` at 0.375 A is **too high (less negative) by 0.33-1.13 kcal/mol on
+  intermolecular energy and 0.31-0.67 kcal/mol on total** for every complex and both
+  profiles; the gap is FerrumDock's own interpolation error (`grid − direct`), not an
+  upstream difference. Vinardo's gap is as large as Vina's (1.13 vs 1.02 on 10GS, 0.88 vs 0.73 on 1STP). Section 9's finer-spacing probe
+  was run for Vina only; the same mechanism is presumed for Vinardo but was not measured.
+- The GPU grid builder (`CudaSession::build_grid_on_device`) reproduces the CPU
+  FP64 reference grid to 2e-5 (Vinardo) and 4.4e-3 (Vina) absolute at 0.375 A on
+  these four receptors ([FD-009 Part A](../benchmarks/fd009_optimizer_report.md#part-a-device-grid-build-vs-fp64-cpu-reference-0375-a));
+  it inherits the interpolation gap above.
+- Docking runs score on the grid (`evaluation_mode grid`), so their reported scores carry the
+  same bias relative to `direct`/upstream; do not compare them with upstream
+  `score_only` or `dock` values.
+- Not covered, as in section 9: upstream per-term values, pair membership,
+  gradients and grid maps, `optimize()` results, other complexes. Neither profile
+  is claimed to match upstream beyond these twelve sums.
 
 ## 10. Phase C end-to-end docking observations (`3ptb` and `10gs`, 2026-12-02)
 
@@ -297,3 +351,23 @@ These runs establish end-to-end prepared-input docking execution, exact atom
 identity/bond/serial preservation, and live GPU execution within this single-complex
 scope. They do not establish full Vina/GNINA affinity parity or statistical
 benchmark superiority across a full dataset.
+
+## 11. FD-009 four-complex CUDA docking and grid observations (2026-12-02)
+
+Recorded in [fd009_optimizer_report.md](../benchmarks/fd009_optimizer_report.md)
+with raw data in [fd009_manifest.json](../benchmarks/fd009_manifest.json)
+(RTX PRO 6000 Blackwell Max-Q, CC 12.0, driver 580.178.04, bundled PTX, release
+build). Scope: `3ptb`, `1stp`, `1hsg`, `10gs`; exhaustiveness 8, 16 Monte Carlo
+steps, 128 local evaluations, 0.375 A grid; seeds 42-44.
+
+- All 30 seed-42 dock processes completed (the report's 40 table rows repeat some of them). Best-score heavy-atom RMSD to the crystal
+  ligand (receptor frame, atom order, **no symmetry correction**) with `opt00`
+  and Vina scoring was 1.91 A (`3ptb`), 0.92 A (`1stp`), 5.01 A (`1hsg`) and
+  8.77 A (`10gs`); the minimum over written modes was 1.91, 0.92, 4.00 and
+  5.21 A. This is a smoke-level pose-quality observation of an unconverged
+  search, not a docking-accuracy claim, and no upstream docking comparator was
+  run.
+- The GPU grid agrees with the FP64 CPU reference grid as stated in section 9.2
+  and inherits the grid-vs-direct gap recorded there.
+- Optimizer comparison results and the promotion decision (none) are in
+  [optimizers.md](optimizers.md#7-fd-009-live-blackwell-cuda-opt-00opt-03-findings).

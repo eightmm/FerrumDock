@@ -16,10 +16,24 @@ The historical starting point is the [bootstrap](bootstrap-validation.md).
 | FD-002.01–.04 | Implemented, CPU | [Completion note](implementation-plan.md#fd-002-completion-note), including the alignment follow-up |
 | FD-003.01–.03 | Implemented, CPU | [Completion note](implementation-plan.md#fd-003-completion-note); analytic pairs, FP64 grid |
 | FD-003.04 | **Partial** | [Crystal-pose inter/intra/total comparison](compatibility-and-validation.md#9-fd-00304-stored-vina-reference-comparison). Open: upstream per-term, pair-membership and gradient references, upstream grid comparison, explanation of the remaining direct residuals |
-| FD-004a (prototype slice of FD-004) | Code in repository (`24f3888`) | [Kernel notes](../kernels/README.md). No FD-004.01–.05 item is marked complete; no live GPU run was made for this status update |
-| Real-PDB inputs (10GS, 3PTB, 1STP, 1HSG) | Committed (`cceaed6`) | [Fixtures](../fixtures/pdb_complexes/README.md); integrity and scoring tests. Not docking evidence |
+| FD-004 / FD-005 | Implemented & GPU-verified (`24f3888`, `a51b8d4`, `caf4741`) | [Kernel notes](../kernels/README.md), [FD-005 report](../benchmarks/fd005_blackwell_report.md): PROCEED on RTX PRO 6000 Blackwell |
+| Real-PDB inputs (10GS, 3PTB, 1STP, 1HSG) | Committed (`cceaed6`) | [Fixtures](../fixtures/pdb_complexes/README.md); integrity, scoring and (now) docking inputs |
+| FD-006 | Implemented & GPU-verified | CUDA fixed-chart local optimizer: `opt00` BFGS (`921e476`, `70f8574`), `opt01` L-BFGS, `opt02` cautious L-BFGS, `opt03` ADADELTA (`91ba1e4`); FP32 with tolerance-based agreement to the FP64 CPU reference |
+| GPU receptor-grid builder | Implemented & GPU-verified (`91ba1e4`) | `CudaSession::build_grid_on_device`, Vina and Vinardo, FP64 accumulation; FD-009 measured 5-16x vs a single-thread CPU reference at 0.375 A, max abs difference 4.4e-3 (Vina, an 8 A cutoff-boundary effect, inferred) and 2.3e-5 (Vinardo) |
+| FD-007 | Implemented (`4f2cdda`, `988fa87`) | CPU MC search + RMSD; device used for batched local solves only |
+| FD-008 | Implemented for one complex (`cefc5c3`, `b3c7a3a`, `d79c623`) | `dock` CPU/CUDA, `opt00`-`opt03`, Vina/Vinardo; FD-008.04 upstream docking comparison **not done** |
+| FD-009 | **Measured, no promotion** | [Report](../benchmarks/fd009_optimizer_report.md), [manifest](../benchmarks/fd009_manifest.json). `opt00` stays baseline; `opt01` is a candidate (3-seed average: equal score, lower RMSD, about 12% less GPU time) pending more seeds/complexes, symmetry-corrected RMSD and a `local_evals`/history sweep. `opt03` rejected at default parameters; `opt02` not promoted |
+| FD-010 | Implemented, single device (`531c7e2`, `d79c623`) | Streaming library and `ferrumdock screen`; no cross-ligand kernel batching, no throughput benchmark, FD-010.02 bucketing experiments open |
+| FD-011 | Library only | Scheduler/streaming unit-tested; **live multi-GPU scaling open** (one GPU available) |
+| FD-013 | Checklist current | [Release checklist](release-checklist.md); license `D-015`, packaging and CI matrix open |
+| FD-014 (Vinardo) | Implemented (`17c6001`, `dca3b3d`, `91ba1e4`, `d79c623`) | CPU profile + oracle, CPU/CUDA grids, `score-complex`/`dock`/`screen --scoring vinardo`; [Vinardo 1.2.7 crystal-pose comparison](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison). AD4 and custom terms planned |
+| Raw-input gateway (PR #3-#5) | Foundation implemented (`dca3b3d` and fixes) | `fd-chem::gateway` and `ferrumdock inspect-input` (PDB, PDBQT, SDF V2000 inspection, preparation policy). It prepares nothing and runs no external adapter |
 
-All other items are planned or deferred.
+Open or deferred (not implemented): **`D-015` project license**, **live multi-GPU
+scaling (FD-011.03/.04)**, **upstream Vina/GNINA spline-table and per-term
+parity (FD-003.04 remainder)**, **external AI rescoring (FD-012)**, AD4 and custom
+scorer terms (FD-014.03/.04), device-resident Monte Carlo search, and an upstream
+docking-quality comparison (FD-008.04). All other items are planned or deferred.
 
 ## 1. Priority and work rules
 
@@ -114,13 +128,15 @@ small reference components and version-pinned upstream executables where useful.
 
 ## 3. P1 — Device local optimization and real docking
 
-## 3. P1 — Device local optimization and real docking (Phase C status note, 2026-12-02)
+## 3. P1 — Device local optimization and real docking (status note, 2026-12-02)
 
 - **FD-004 / FD-005 (`caf4741`)**: Pair and grid PTX prototypes validated on NVIDIA RTX PRO 6000 Blackwell (`fd-cuda` live tests + `fd005_profile` PROCEED report).
-- **FD-006 (`921e476`)**: Batched CUDA fixed-chart BFGS + Armijo (`fd_cuda::local_opt`) validated vs FP64 CPU on synthetic, `3ptb`, and `10gs`.
-- **FD-007 / FD-009 / FD-010 / FD-011 (`4f2cdda`, `531c7e2`)**: Deterministic SplitMix64/PCG64 MC search (`mc_search`), receptor-frame & automorphism RMSD clustering (`rmsd`), multi-device receptor-grouped scheduler (`scheduler`), and streaming pipeline (`streaming`) implemented in `fd-optim`.
-- **FD-008 / FD-013 (`swarm/fd008-dock-cli`)**: `ferrumdock dock --backend cpu|cuda` wired to `fd_optim::mc_search`, `fd_optim::rmsd`, and `fd_cuda::local_opt`, with PDBQT/SDF V2000 writers, `manifest.json`/`scores.tsv` accounting, [release-checklist.md](release-checklist.md), and `dock_real_pdb` E2E tests (`3ptb` GPU RMSD 1.102 A, `10gs` GPU RMSD 6.335 A; CPU `opt00`–`opt03` comparison).
-- **Remaining gaps**: CUDA `opt01`–`opt03` kernels, multi-receptor streaming CLI exposure, live multi-GPU hardware benchmark, full Vina/GNINA spline-table parity comparison, and project license selection (`D-015`).
+- **FD-006 (`921e476`, `91ba1e4`)**: Batched CUDA fixed-chart local optimizers `opt00`-`opt03` (`fd_cuda::local_opt`) and the device receptor-grid builder, validated vs FP64 CPU on synthetic, `3ptb` and `10gs` inputs.
+- **FD-007 / FD-010 / FD-011 (`4f2cdda`, `531c7e2`)**: Deterministic SplitMix64/PCG64 MC search (`mc_search`), receptor-frame & automorphism RMSD clustering (`rmsd`), multi-device receptor-grouped scheduler (`scheduler`) and streaming pipeline (`streaming`) in `fd-optim`; exposed single-device as `ferrumdock screen` (`d79c623`).
+- **FD-008 / FD-013 (`cefc5c3`, `b3c7a3a`, `d79c623`)**: `ferrumdock dock --backend cpu|cuda --optimizer opt00..opt03 --scoring vina|vinardo` wired to `fd_optim::mc_search`, `fd_optim::rmsd` and `fd_cuda::local_opt`, with PDBQT/SDF V2000 writers, `manifest.json`/`scores.tsv` accounting, [release-checklist.md](release-checklist.md) and `dock_real_pdb` E2E tests.
+- **FD-009**: [report](../benchmarks/fd009_optimizer_report.md) on all four real-PDB complexes; baseline retained.
+- **FD-014 / PR #3-#5**: Vinardo profile (CPU, CUDA, CLI) and the raw-input gateway with `inspect-input`.
+- **Remaining gaps**: live multi-GPU hardware benchmark, full Vina/GNINA spline-table parity comparison, an upstream docking comparator run (FD-008.04), external AI rescoring, and project license selection (`D-015`).
 
 ### FD-006 — Local optimizer baseline
 
@@ -166,10 +182,10 @@ These tasks do not promote a method to default in advance.
 
 | ID | Depends on | Work | Completion evidence |
 | --- | --- | --- | --- |
-| FD-009.01 | FD-008 | Reproducible full-BFGS/Armijo baseline and evaluation counters | Baseline includes local quality and end-to-end docking outcomes, not iteration counts alone |
-| FD-009.02 | .01 | L-BFGS under the same objective and line search | History-size ablation separates memory/direction changes from other algorithm changes |
-| FD-009.03 | .02 | Separate line-search/cautious-update comparison | Pin the reproduced method; do not label a partial implementation RILC-BFGS without its full contract |
-| FD-009.04 | .01 | ADADELTA comparison and promotion decision | Same prepared starts/profile; equal-time/equal-quality outcomes; retain baseline when no measured advantage exists |
+| FD-009.01 | FD-008 | Reproducible full-BFGS/Armijo baseline and evaluation counters | Baseline includes local quality and end-to-end docking outcomes, not iteration counts alone. **Done** in the [FD-009 report](../benchmarks/fd009_optimizer_report.md) (matched-start and four-complex docking) |
+| FD-009.02 | .01 | L-BFGS under the same objective and line search | History-size ablation separates memory/direction changes from other algorithm changes. **Partial:** `opt01` measured at the default history 7; no history ablation yet |
+| FD-009.03 | .02 | Separate line-search/cautious-update comparison | Pin the reproduced method; do not label a partial implementation RILC-BFGS without its full contract. **Partial:** `opt02` measured as one combined variant, not separated |
+| FD-009.04 | .01 | ADADELTA comparison and promotion decision | Same prepared starts/profile; equal-time/equal-quality outcomes; retain baseline when no measured advantage exists. **Done at default parameters:** baseline retained, no re-tuning performed |
 
 ### FD-010 — One-receptor batch screening
 
@@ -245,8 +261,10 @@ The profile and adapter contracts are in
 
 Read [the document index](README.md), the status table above and
 [open-decisions.md](open-decisions.md), and confirm the actual code status
-first. Eligible next work is the open part of FD-003.04 and the FD-004 items in
-dependency order, starting with FD-004.01 evidence for the existing prototype.
+first. Eligible next work: the open part of FD-003.04; an FD-009 follow-up
+(more seeds/complexes, symmetry-corrected RMSD, `opt01` history/budget sweep,
+separately re-tuned ADADELTA); FD-008.04 against a pinned upstream comparator;
+FD-010.02 bucketing/throughput measurements; FD-011 on a multi-GPU host.
 Implement the smallest coherent increment, verify its invariants, and update
 only the task statuses demonstrated by that work.
 

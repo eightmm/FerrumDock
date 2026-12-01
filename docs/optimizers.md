@@ -1,6 +1,6 @@
 # Local optimization strategy
 
-Status: experiment design with CPU references; no fast optimizer is selected. Updated 2026-12-02.
+Status: experiment design with CPU references and CUDA `OPT-00`..`OPT-03` kernels; the FD-009 live Blackwell comparison ([findings](#7-fd-009-live-blackwell-cuda-opt-00opt-03-findings)) promotes no optimizer, so `OPT-00` remains the baseline. Updated 2026-12-02.
 
 The `fd-optim` implementations are generic Euclidean numerical references. CPU BFGS can minimize the molecular search objective through the [fixed local chart](search-and-pose-spec.md#31-fixed-local-chart-for-the-first-molecular-bfgs) (`fd_scoring::FixedChartObjective`); this is not a validated molecular baseline or a verified reproduction of GNINA. The first molecular/GPU implementation must establish a baseline before changing optimizer families.
 
@@ -48,8 +48,12 @@ Nonfinite proposals should never be accepted as improvements. A failure should r
 ### Implemented CPU reference behavior
 
 OPT-00 through OPT-03 exist as FP64 CPU references (`minimize`,
-`minimize_lbfgs`, `minimize_cautious_lbfgs`, `minimize_adadelta`). Only BFGS has
-been run on molecular objectives. None of this is a comparison between them.
+`minimize_lbfgs`, `minimize_cautious_lbfgs`, `minimize_adadelta`). All four
+are reachable on molecular objectives through `ferrumdock dock --backend cpu`
+(a single-complex `3ptb` smoke run is recorded in
+[compatibility-and-validation.md](compatibility-and-validation.md#10-phase-c-end-to-end-docking-observations-3ptb-and-10gs-2026-12-02));
+that smoke run is not a controlled comparison. The CUDA FP32 kernels of the same
+four variants are compared in section 7.
 
 **Trial rejection.** A non-finite or `OutOfDomain` trial (for example a chart
 rotation of `pi` or more) is rejected: line searches shorten the step, ADADELTA
@@ -110,4 +114,55 @@ First compare fixed starting poses using final energy/gradient distributions, va
 
 In basin-hopping-style search, partial minimization or early candidate pruning changes global search behavior. Diversity preservation helps but does not restore the original algorithm. Evaluate these as algorithm changes with multiple seeds and actual pose-quality metrics.
 
-Promote an optimizer only when it improves the relevant workload's time/quality tradeoff without hiding failures. Maintain a baseline mode for regression and reproducibility. No optimizer is currently designated the production fast mode.
+Promote an optimizer only when it improves the relevant workload's time/quality tradeoff without hiding failures. Maintain a baseline mode for regression and reproducibility. No optimizer is currently designated the production fast mode; the [FD-009 Blackwell comparison](#7-fd-009-live-blackwell-cuda-opt-00opt-03-findings) kept `OPT-00` as the baseline.
+
+## 7. FD-009 live Blackwell CUDA OPT-00..OPT-03 findings
+
+Date: 2026-12-02. Full methods, tables, limitations and raw data:
+[fd009_optimizer_report.md](../benchmarks/fd009_optimizer_report.md) and
+[fd009_manifest.json](../benchmarks/fd009_manifest.json), produced by
+`crates/fd-cuda/examples/fd009_optimizer_bench.rs` on an NVIDIA RTX PRO 6000
+Blackwell Max-Q (CC 12.0, driver 580.178.04), bundled PTX (NVRTC 12.8.93,
+`compute_75` JIT-compiled by the driver, default math), release build. One GPU
+and one session only.
+
+All four variants run as CUDA kernels on the same fixed chart, objective and
+budgets (`fd_cuda::CudaLocalOptimizerVariant`; OPT-02 keeps the Armijo fallback
+described in section 3; OPT-03 returns its best valid state).
+
+**Matched-start local optimization** (64 seeded starts per complex, same starts
+for every optimizer, `max_evaluations = 128`, Vina on `3ptb`, `1stp`, `1hsg`,
+`10gs` and Vinardo on `3ptb`, `10gs`):
+
+- No solve reached the gradient tolerance within 128 evaluations. Terminations
+  were `maximum-evaluations` or `line-search-failed`; no `numerical-failure`.
+- OPT-01 and OPT-02 take 1.1-1.7x less kernel time per batch than OPT-00 in
+  every case, using more of the evaluation budget (mean 108-128 vs 101-112
+  evaluations). Median final energy is better or similar on `1hsg`/`10gs`,
+  worse on `1stp`, similar on `3ptb`.
+- OPT-03 is 4-7x faster per batch but spends the whole budget on every pose and
+  its median final energy is positive (35-192) where the line-search methods
+  reach about -7 to +5. At the default ADADELTA parameters it is not a
+  competitive local minimizer.
+
+**End-to-end `ferrumdock dock --backend cuda`** (4 complexes; exhaustiveness 8,
+`local_evals` 128; seeds 42/43/44 averaged over complexes):
+
+- Matched budget (`mc_steps 16`): OPT-01 matches OPT-00 on reported score
+  (-6.99 vs -6.96 kcal/mol) with lower heavy-atom RMSD to the crystal pose
+  (top-1 3.1 vs 4.4 A) and about 12% less GPU kernel time; OPT-02 (-6.46, 5.3 A)
+  and OPT-03 (-5.68, 7.0 A) are worse.
+- Calibrated equal GPU time (`mc_steps` scaled from OPT-00's kernel time; OPT-03
+  receives 44-53 steps instead of 16): OPT-01 -7.00 / 3.0 A, OPT-02 -6.56 /
+  5.2 A, OPT-03 -6.20 / 6.4 A. Extra cheap ADADELTA steps do not make up the
+  quality gap.
+
+**Promotion status: none promoted.** OPT-00 stays the default and the
+regression baseline. OPT-01 is the only candidate that looks like a frontier
+improvement, but the evidence is 3 seeds x 4 complexes x 8 chains at one
+evaluation budget with RMSD that is not symmetry-corrected; it needs more
+seeds and complexes, a `local_evals`/history sweep and matched-quality timing
+before promotion. OPT-02 and OPT-03 are not promoted at their current settings;
+re-tuning ADADELTA is a separate one-factor experiment. These are analytic
+Vina/Vinardo-form scores, not upstream Vina/GNINA parity. No Nsight profile was
+captured, so the cause of the per-batch speed differences is unmeasured.

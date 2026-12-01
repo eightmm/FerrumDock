@@ -1,9 +1,14 @@
 # Implementation plan and CLI handoff
 
-Status: M0 bootstrap complete. FD-001 through FD-003 are implemented within the
-CPU reference scope described below, with the FD-003 upstream comparison only
-partial. FD-004a prototype code exists; FD-004 is not complete. Updated
-2026-12-02.
+Status: M0 bootstrap complete. FD-001 through FD-011 and FD-013/FD-014 (Vinardo)
+are implemented for the single-complex and single-device scope recorded in the
+[task graph](#task-graph) and [completion notes](#completion-notes-fd-005--fd-014),
+including CPU and CUDA docking (`opt00`-`opt03`), the Vinardo profile, the raw-input
+gateway, and the streaming `screen` CLI. The FD-003 upstream comparison is
+partial. The FD-009 Blackwell comparison
+([report](../benchmarks/fd009_optimizer_report.md)) promoted no optimizer.
+Open: `D-015` license, live multi-GPU scaling, upstream spline-table parity and
+external rescoring. Updated 2026-12-02.
 
 Executed checks and current limitations are recorded in [bootstrap-validation.md](bootstrap-validation.md).
 
@@ -35,7 +40,7 @@ The synthetic optimizer demo and pair-scoring command check development plumbing
 
 ### Suggested next instruction for a CLI coding agent
 
-> Read AGENTS.md, docs/README.md and the status table in docs/implementation-backlog.md. Confirm the code status, then take the next eligible item: the open part of FD-003.04, or FD-004.01 evidence for the existing FD-004a prototype and later FD-004 items in dependency order. Record real device, driver and toolchain evidence for any GPU claim. Do not claim docking support, Vina parity or speedup, and do not start AI integration.
+> Read AGENTS.md, docs/README.md and the status table in docs/implementation-backlog.md. Confirm the code status, then take the next eligible item: the open part of FD-003.04 (upstream per-term/gradient/grid comparison), an FD-009 follow-up (more seeds/complexes and a symmetry-corrected RMSD before reconsidering OPT-01), or the FD-011 live multi-GPU run when a multi-GPU host exists. Record real device, driver and toolchain evidence for any GPU claim. Do not claim Vina/GNINA parity, and do not start AI integration.
 
 Task completion requires source, tests, and evidence recorded together. A task is not complete because its future interface is declared. A later session should update this document with a commit or report link, rather than silently changing a checkbox.
 
@@ -51,15 +56,21 @@ All paths marked *planned* are proposed destinations, not existing implementatio
 | FD-003 | CPU molecular objective and grid reference | FD-001, FD-002 | `fd-scoring`, `fd-chem`, `fd-cli` | [Implemented](#fd-003-completion-note) as a CPU reference. `FD-003.04` is [partial](compatibility-and-validation.md#9-fd-00304-stored-vina-reference-comparison): stored Vina crystal-pose scores only. |
 | FD-004 | Small CUDA energy/gradient prototype | FD-002, FD-003 | `fd-cuda`; `kernels/` | Implemented & GPU-verified (`24f3888`, `a51b8d4`) |
 | FD-005 | CUDA prototype decision report | FD-004 | `benchmarks/`, `fd005_profile` | Complete (`caf4741`): PROCEED to device local opt on RTX PRO 6000 Blackwell |
-| FD-006 | Device local optimizer baseline | Proceed decision from FD-005 | `fd-cuda` (`local_opt`), `kernels/vina_local_opt.cu` | Implemented & GPU-verified (`921e476`) |
-| FD-007 | Monte Carlo search and candidate output | FD-006 | `fd-optim` (`mc_search`, `rmsd`) | Implemented (`4f2cdda`): CPU MC + generic `PoseSearchEvaluator` batched trait |
-| FD-008 | Real docking CLI and baseline validation | FD-007 | `fd-cli` (`dock`, `writer`, `manifest`), `dock_real_pdb` | Implemented for single-complex CPU (`opt00`–`opt03`) & CUDA (`opt00`) E2E (`3ptb`, `10gs`) |
-| FD-009 | Controlled optimizer comparisons | FD-008 | `fd-optim`, `fd-cli` (`dock_real_pdb`) | CPU `opt00`–`opt03` comparison smoke on `3ptb`; equal-time/full-dataset ablation open |
-| FD-010 | Batched screening and scheduling | FD-008 | `fd-optim` (`scheduler`, `streaming`) | Library implemented & tested (`531c7e2`); multi-ligand streaming CLI deferred |
-| FD-011 | Receptor heterogeneity and multi-GPU | FD-010 | `fd-optim` (`scheduler`, `streaming`) | Library implemented & unit-tested; live multi-GPU hardware run open |
+| FD-006 | Device local optimizer baseline | Proceed decision from FD-005 | `fd-cuda` (`local_opt`), `kernels/vina_local_opt.cu` | Implemented & GPU-verified: `opt00` BFGS (`921e476`, `70f8574`); `opt01`-`opt03` kernels (`91ba1e4`) |
+| FD-007 | Monte Carlo search and candidate output | FD-006 | `fd-optim` (`mc_search`, `rmsd`) | Implemented (`4f2cdda`, `988fa87`): CPU MC + generic `PoseSearchEvaluator` batched trait |
+| FD-008 | Real docking CLI and baseline validation | FD-007 | `fd-cli` (`dock`, `writer`, `manifest`), `dock_real_pdb` | Implemented for single-complex CPU and CUDA, `opt00`-`opt03`, Vina and Vinardo (`cefc5c3`, `b3c7a3a`, `d79c623`); four real-PDB complexes benchmarked in FD-009. No upstream Vina/GNINA docking comparison |
+| FD-009 | Controlled optimizer comparisons | FD-008 | `fd-cuda` (`fd009_optimizer_bench`), `benchmarks/` | Measured on Blackwell: [report](../benchmarks/fd009_optimizer_report.md). No promotion; `opt00` stays baseline, `opt01` is a candidate needing more seeds |
+| FD-010 | Batched screening and scheduling | FD-008 | `fd-optim` (`scheduler`, `streaming`), `fd-cli` (`screen`) | Library (`531c7e2`) and single-device `screen` CLI (`d79c623`) implemented; no cross-ligand kernel batching, no throughput benchmark |
+| FD-011 | Receptor heterogeneity and multi-GPU | FD-010 | `fd-optim` (`scheduler`, `streaming`) | Library implemented & unit-tested; `screen` is single-device; live multi-GPU hardware run open |
 | FD-012 | External rescoring adapter design/implementation | FD-008; separately prioritized | Future adapter modules | Deferred |
-| FD-013 | Initial supported release, environment matrix and packaging | FD-008; toolchain work begins with FD-004 | `docs/release-checklist.md`, CI | Checklist drafted; license selection (`D-015`) & packaging open |
-| FD-014 | Additional empirical scorer profiles and native extension mechanism | FD-008; separately prioritized | `fd-scoring`, profile typing and CUDA variants | Planned, optional extension |
+| FD-013 | Initial supported release, environment matrix and packaging | FD-008; toolchain work begins with FD-004 | `docs/release-checklist.md`, CI | Checklist current; license selection (`D-015`) & packaging open |
+| FD-014 | Additional empirical scorer profiles and native extension mechanism | FD-008; separately prioritized | `fd-scoring`, profile typing and CUDA variants | Vinardo implemented on CPU (`17c6001`, oracle `dca3b3d`), CUDA (`91ba1e4`) and CLI (`d79c623`); AD4/custom terms planned |
+
+PR #3-#5 (raw-input gateway `fd-chem::gateway`, `inspect-input`, Vinardo profile
+oracle; commit `dca3b3d` and its review fixes) and PR #6 (streaming pipeline;
+`531c7e2`) are recorded in the [completion notes](#completion-notes-fd-005--fd-014).
+The commit message of `dca3b3d` labels part of that work FD-015 to FD-017; those
+IDs are not defined in the backlog.
 
 FD-009 and FD-010 can proceed independently once the shared baseline is stable. FD-012 is a preserved extension point, not a dependency of docking acceleration.
 FD-013 turns a validated subset into a supported distribution. FD-014 records
@@ -206,6 +217,10 @@ Acceptance is the first end-to-end benchmark report: throughput and latency alon
 
 Run the four initial experiments defined in [optimizers.md](optimizers.md), changing one factor at a time. Maintain the baseline until a candidate improves the relevant time/quality frontier. Do not introduce a composite geometric/CLS/hybrid optimizer as the default without separate ablations.
 
+First live measurement: [FD-009 Blackwell report](../benchmarks/fd009_optimizer_report.md)
+(matched-start local optimization, equal-evaluation and calibrated equal-GPU-time
+docking, Vina vs Vinardo). Outcome: baseline retained; see the note below.
+
 ### FD-010 and FD-011 — Scaling
 
 First optimize multiple ligands against one receptor, with grid reuse, memory budgeting, and atom/torsion bucketing where justified. Then measure heterogeneous receptors and multiple GPUs separately. Include preparation and output throughput to expose new host bottlenecks. Device count alone is not a scaling result.
@@ -230,6 +245,65 @@ validated Vinardo, AD4 or custom-term profiles. Each owns its typing, parameters
 derivatives, exclusions and reporting rules. A new name or coefficient table is
 not sufficient evidence of a complete scorer. See
 [scoring-extension-spec.md](scoring-extension-spec.md).
+
+## Completion notes (FD-005 – FD-014)
+
+Condensed notes for the work after FD-004; earlier notes above are unchanged.
+Common environment: Linux x86_64, Rust 1.85.1, NVIDIA RTX PRO 6000 Blackwell
+Max-Q (CC 12.0, driver 580.178.04, CUDA driver API 13.0), checked-in PTX (NVRTC
+12.8.93, `compute_75`, JIT by the driver, default math). Verification of this
+revision: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
+--locked --offline -- -D warnings` and `cargo test --workspace --locked --offline`
+passed with 235 passing tests and 13 ignored live-GPU tests (the ignored `fd-cuda` and `fd-cli` GPU tests were also run and passed: 29/29 and 4/4) (see [release-checklist.md](release-checklist.md)). None of
+these claims is Vina/GNINA parity: scoring is analytic Vina/Vinardo-form, and
+upstream comparisons are limited to the [stored crystal-pose scores](compatibility-and-validation.md#9-fd-00304-stored-vina-reference-comparison).
+
+- **FD-005 (`caf4741`, `89a1304`)**: `fd005_profile` and
+  [report](../benchmarks/fd005_blackwell_report.md); decision PROCEED.
+- **FD-006 (`921e476`, `70f8574`, `91ba1e4`)**: batched fixed-chart device local
+  optimization, FP32. `opt00` BFGS + Armijo, `opt01` L-BFGS (history <= 7),
+  `opt02` cautious L-BFGS with weak-Wolfe + Armijo fallback, `opt03` ADADELTA
+  returning the best valid state; one termination vocabulary on host and device.
+  Validated against the FP64 CPU reference on synthetic and real-PDB inputs with
+  tolerances, not bitwise identity. Limit: 7-entry L-BFGS history cap (CPU
+  default is 10); dense BFGS has a dimension limit and `dock` directs larger
+  ligands to `opt01`-`opt03`.
+- **FD-007 (`4f2cdda`, `988fa87`)**: deterministic CPU MC search, RMSD with
+  automorphism handling, candidate retention. Search itself runs on the host and
+  calls the device for batched local solves; there is no device-resident MC.
+- **FD-008 (`cefc5c3`, `b3c7a3a`, `bebbdb7`, `d79c623`)**: `ferrumdock dock` with
+  CPU/CUDA backends, `opt00`-`opt03`, `--scoring vina|vinardo`, PDBQT/SDF/TSV/JSON
+  writers and a run manifest; the CUDA backend builds the receptor grid on the
+  device (`CudaSession::build_grid_on_device`) and never falls back to the CPU.
+  Evidence: `dock_real_pdb` tests, the [Phase C record](compatibility-and-validation.md#10-phase-c-end-to-end-docking-observations-3ptb-and-10gs-2026-12-02)
+  and the four-complex FD-009 runs. Docking quality is poor on `1hsg` and `10gs`
+  at small budgets; no upstream docking comparator has been run.
+- **FD-009 (this revision)**: `fd009_optimizer_bench`, [manifest](../benchmarks/fd009_manifest.json)
+  and [report](../benchmarks/fd009_optimizer_report.md): device vs FP64 CPU grid build
+  (5-16x on a single-thread reference; agreement 2e-5 Vinardo, 4.4e-3 Vina),
+  matched-start local optimization, equal-evaluation and calibrated equal-GPU-time
+  docking, Vina vs Vinardo. Decision: no promotion; `opt00` remains the baseline.
+  Limits: one GPU, three seeds for the dock comparison, no Nsight profile,
+  RMSD without symmetry correction.
+- **FD-010 / PR #6 (`531c7e2`, `d79c623`)**: bounded streaming pipeline
+  (admission credits, receptor-grid cache keyed by receptor/box/spacing/scoring/
+  backend, terminal accounting) and the `ferrumdock screen` single-device CLI over a
+  JSON task manifest. Tasks run one at a time; no cross-ligand kernel batching and
+  no throughput study yet.
+- **FD-011**: scheduler/streaming library with unit tests; the CLI is
+  single-device. Live multi-GPU scaling is **not** measured (one visible GPU).
+- **FD-013 (`cefc5c3`)**: [release checklist](release-checklist.md) kept in sync
+  with the verified CLI surface and environment matrix. License selection
+  (`D-015`) and packaging remain open; `publish = false`.
+- **FD-014 / PR #3-#5 (`17c6001`, `dca3b3d`, `7f9346d`, `2f0f900`, `99ba10f`,
+  `cf80929`, `91ba1e4`, `d79c623`)**: Vinardo (CPU profile with oracle, grids,
+  `score-complex --scoring vinardo`, device profile, `dock`/`screen`
+  `--scoring vinardo`) and the raw-input gateway (`fd-chem::gateway`,
+  `inspect-input`: format detection and policy-checked inspection of PDB, PDBQT
+  and SDF V2000; it prepares nothing and runs no external adapter). Vinardo
+  matches pinned upstream values only for crystal-pose `score_only` on four
+  complexes (see the [comparison](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison)).
+  AD4 and custom terms are not implemented.
 
 ## Required completion note
 
