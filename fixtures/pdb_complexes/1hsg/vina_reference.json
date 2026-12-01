@@ -1,0 +1,41 @@
+{
+  "pdb_id": "1HSG",
+  "vina_version": "1.2.7",
+  "sf_name": "vina",
+  "seed": 0,
+  "units": "kcal/mol",
+  "columns_source": "docstring of vina.Vina.score and vina.Vina.optimize (Vina/Vinardo FF)",
+  "columns": [
+    "total",
+    "lig_inter",
+    "flex_inter",
+    "other_inter",
+    "flex_intra",
+    "lig_intra",
+    "torsions",
+    "lig_intra_best_pose"
+  ],
+  "score_only": [
+    -10.95,
+    -19.271,
+    0.0,
+    0.0,
+    0.0,
+    -1.674,
+    8.322,
+    -1.674
+  ],
+  "total": -10.95,
+  "local_optimize": [
+    -11.385,
+    -20.037,
+    0.0,
+    0.0,
+    0.0,
+    -1.869,
+    8.652,
+    -1.869
+  ],
+  "local_optimize_max_steps": 0,
+  "notes": "score_only is the deposited ligand pose. local_optimize starts from that pose in a separate Vina object; the optimized coordinates are not stored. Default grid spacing and no_refine=False."
+}

@@ -1,0 +1,15 @@
+{
+  "pdb_id": "1STP",
+  "center": [
+    11.4195,
+    2.371,
+    -11.3725
+  ],
+  "size": [
+    20.0,
+    20.0,
+    20.0
+  ],
+  "padding_angstrom": 8.0,
+  "min_size_angstrom": 20.0
+}

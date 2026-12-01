@@ -1,0 +1,41 @@
+{
+  "pdb_id": "3PTB",
+  "vina_version": "1.2.7",
+  "sf_name": "vina",
+  "seed": 0,
+  "units": "kcal/mol",
+  "columns_source": "docstring of vina.Vina.score and vina.Vina.optimize (Vina/Vinardo FF)",
+  "columns": [
+    "total",
+    "lig_inter",
+    "flex_inter",
+    "other_inter",
+    "flex_intra",
+    "lig_intra",
+    "torsions",
+    "lig_intra_best_pose"
+  ],
+  "score_only": [
+    -5.806,
+    -6.145,
+    0.0,
+    0.0,
+    0.0,
+    -0.043,
+    0.339,
+    -0.043
+  ],
+  "total": -5.806,
+  "local_optimize": [
+    -5.839,
+    -6.18,
+    0.0,
+    0.0,
+    0.0,
+    -0.044,
+    0.341,
+    -0.044
+  ],
+  "local_optimize_max_steps": 0,
+  "notes": "score_only is the deposited ligand pose. local_optimize starts from that pose in a separate Vina object; the optimized coordinates are not stored. Default grid spacing and no_refine=False."
+}

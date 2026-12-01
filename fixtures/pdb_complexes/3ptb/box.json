@@ -1,0 +1,15 @@
+{
+  "pdb_id": "3PTB",
+  "center": [
+    -1.8555,
+    14.366,
+    16.748
+  ],
+  "size": [
+    20.0,
+    20.0,
+    20.0
+  ],
+  "padding_angstrom": 8.0,
+  "min_size_angstrom": 20.0
+}

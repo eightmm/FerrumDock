@@ -1,0 +1,15 @@
+{
+  "pdb_id": "1HSG",
+  "center": [
+    11.634,
+    22.47,
+    5.8585
+  ],
+  "size": [
+    22.854,
+    20.0,
+    20.0
+  ],
+  "padding_angstrom": 8.0,
+  "min_size_angstrom": 20.0
+}

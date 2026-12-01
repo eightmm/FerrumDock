@@ -1,0 +1,452 @@
+[
+  {
+    "serial": 1,
+    "atom_name": "C11",
+    "element": "C",
+    "coords": [
+      14.203,
+      24.064,
+      5.078
+    ]
+  },
+  {
+    "serial": 2,
+    "atom_name": "C10",
+    "element": "C",
+    "coords": [
+      13.083,
+      24.963,
+      4.552
+    ]
+  },
+  {
+    "serial": 3,
+    "atom_name": "N3",
+    "element": "N",
+    "coords": [
+      11.819,
+      24.282,
+      4.355
+    ]
+  },
+  {
+    "serial": 4,
+    "atom_name": "N1",
+    "element": "N",
+    "coords": [
+      9.28,
+      23.763,
+      3.004
+    ]
+  },
+  {
+    "serial": 5,
+    "atom_name": "C1",
+    "element": "C",
+    "coords": [
+      9.498,
+      23.983,
+      4.459
+    ]
+  },
+  {
+    "serial": 6,
+    "atom_name": "C9",
+    "element": "C",
+    "coords": [
+      10.44,
+      23.182,
+      2.493
+    ]
+  },
+  {
+    "serial": 7,
+    "atom_name": "C2",
+    "element": "C",
+    "coords": [
+      10.591,
+      24.905,
+      4.962
+    ]
+  },
+  {
+    "serial": 8,
+    "atom_name": "C8",
+    "element": "C",
+    "coords": [
+      11.753,
+      23.776,
+      2.961
+    ]
+  },
+  {
+    "serial": 9,
+    "atom_name": "C31",
+    "element": "C",
+    "coords": [
+      8.033,
+      23.1,
+      2.604
+    ]
+  },
+  {
+    "serial": 10,
+    "atom_name": "C32",
+    "element": "C",
+    "coords": [
+      6.666,
+      23.739,
+      2.876
+    ]
+  },
+  {
+    "serial": 11,
+    "atom_name": "C33",
+    "element": "C",
+    "coords": [
+      6.158,
+      24.808,
+      2.124
+    ]
+  },
+  {
+    "serial": 12,
+    "atom_name": "C36",
+    "element": "C",
+    "coords": [
+      5.905,
+      23.211,
+      3.897
+    ]
+  },
+  {
+    "serial": 13,
+    "atom_name": "N5",
+    "element": "N",
+    "coords": [
+      4.911,
+      25.43,
+      2.3
+    ]
+  },
+  {
+    "serial": 14,
+    "atom_name": "C35",
+    "element": "C",
+    "coords": [
+      4.654,
+      23.774,
+      4.136
+    ]
+  },
+  {
+    "serial": 15,
+    "atom_name": "C34",
+    "element": "C",
+    "coords": [
+      4.207,
+      24.839,
+      3.348
+    ]
+  },
+  {
+    "serial": 16,
+    "atom_name": "C3",
+    "element": "C",
+    "coords": [
+      10.591,
+      24.864,
+      6.466
+    ]
+  },
+  {
+    "serial": 17,
+    "atom_name": "O1",
+    "element": "O",
+    "coords": [
+      10.937,
+      23.849,
+      7.057
+    ]
+  },
+  {
+    "serial": 18,
+    "atom_name": "N2",
+    "element": "N",
+    "coords": [
+      10.193,
+      25.953,
+      7.094
+    ]
+  },
+  {
+    "serial": 20,
+    "atom_name": "C4",
+    "element": "C",
+    "coords": [
+      10.145,
+      26.25,
+      8.49
+    ]
+  },
+  {
+    "serial": 21,
+    "atom_name": "C5",
+    "element": "C",
+    "coords": [
+      9.379,
+      27.577,
+      8.641
+    ]
+  },
+  {
+    "serial": 22,
+    "atom_name": "C6",
+    "element": "C",
+    "coords": [
+      11.398,
+      26.347,
+      9.074
+    ]
+  },
+  {
+    "serial": 23,
+    "atom_name": "C7",
+    "element": "C",
+    "coords": [
+      9.364,
+      25.283,
+      9.268
+    ]
+  },
+  {
+    "serial": 24,
+    "atom_name": "O2",
+    "element": "O",
+    "coords": [
+      15.242,
+      24.884,
+      4.634
+    ]
+  },
+  {
+    "serial": 26,
+    "atom_name": "C12",
+    "element": "C",
+    "coords": [
+      14.44,
+      23.761,
+      6.569
+    ]
+  },
+  {
+    "serial": 27,
+    "atom_name": "C13",
+    "element": "C",
+    "coords": [
+      15.573,
+      22.821,
+      7.005
+    ]
+  },
+  {
+    "serial": 28,
+    "atom_name": "C14",
+    "element": "C",
+    "coords": [
+      15.644,
+      22.664,
+      8.534
+    ]
+  },
+  {
+    "serial": 29,
+    "atom_name": "C15",
+    "element": "C",
+    "coords": [
+      16.733,
+      21.75,
+      8.961
+    ]
+  },
+  {
+    "serial": 30,
+    "atom_name": "C16",
+    "element": "C",
+    "coords": [
+      18.058,
+      21.916,
+      8.553
+    ]
+  },
+  {
+    "serial": 31,
+    "atom_name": "C20",
+    "element": "C",
+    "coords": [
+      16.374,
+      20.687,
+      9.772
+    ]
+  },
+  {
+    "serial": 32,
+    "atom_name": "C17",
+    "element": "C",
+    "coords": [
+      19.037,
+      21.016,
+      8.947
+    ]
+  },
+  {
+    "serial": 33,
+    "atom_name": "C19",
+    "element": "C",
+    "coords": [
+      17.347,
+      19.773,
+      10.176
+    ]
+  },
+  {
+    "serial": 34,
+    "atom_name": "C18",
+    "element": "C",
+    "coords": [
+      18.673,
+      19.939,
+      9.758
+    ]
+  },
+  {
+    "serial": 35,
+    "atom_name": "C21",
+    "element": "C",
+    "coords": [
+      15.447,
+      21.44,
+      6.373
+    ]
+  },
+  {
+    "serial": 36,
+    "atom_name": "O3",
+    "element": "O",
+    "coords": [
+      14.367,
+      20.831,
+      6.397
+    ]
+  },
+  {
+    "serial": 37,
+    "atom_name": "N4",
+    "element": "N",
+    "coords": [
+      16.583,
+      20.913,
+      5.924
+    ]
+  },
+  {
+    "serial": 39,
+    "atom_name": "C22",
+    "element": "C",
+    "coords": [
+      16.692,
+      19.5,
+      5.604
+    ]
+  },
+  {
+    "serial": 40,
+    "atom_name": "C23",
+    "element": "C",
+    "coords": [
+      18.067,
+      18.945,
+      5.936
+    ]
+  },
+  {
+    "serial": 41,
+    "atom_name": "C30",
+    "element": "C",
+    "coords": [
+      16.504,
+      19.061,
+      4.128
+    ]
+  },
+  {
+    "serial": 42,
+    "atom_name": "C24",
+    "element": "C",
+    "coords": [
+      18.226,
+      17.726,
+      5.057
+    ]
+  },
+  {
+    "serial": 43,
+    "atom_name": "C25",
+    "element": "C",
+    "coords": [
+      17.476,
+      17.904,
+      3.76
+    ]
+  },
+  {
+    "serial": 44,
+    "atom_name": "C29",
+    "element": "C",
+    "coords": [
+      15.683,
+      19.479,
+      3.129
+    ]
+  },
+  {
+    "serial": 45,
+    "atom_name": "C26",
+    "element": "C",
+    "coords": [
+      17.5,
+      17.363,
+      2.496
+    ]
+  },
+  {
+    "serial": 46,
+    "atom_name": "C28",
+    "element": "C",
+    "coords": [
+      15.722,
+      18.906,
+      1.865
+    ]
+  },
+  {
+    "serial": 47,
+    "atom_name": "C27",
+    "element": "C",
+    "coords": [
+      16.613,
+      17.872,
+      1.541
+    ]
+  },
+  {
+    "serial": 48,
+    "atom_name": "O4",
+    "element": "O",
+    "coords": [
+      19.061,
+      19.938,
+      5.729
+    ]
+  }
+]

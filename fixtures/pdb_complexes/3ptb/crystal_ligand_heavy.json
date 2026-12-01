@@ -1,0 +1,92 @@
+[
+  {
+    "serial": 1,
+    "atom_name": "C",
+    "element": "C",
+    "coords": [
+      -2.193,
+      13.627,
+      15.496
+    ]
+  },
+  {
+    "serial": 2,
+    "atom_name": "N1",
+    "element": "N",
+    "coords": [
+      -2.797,
+      14.235,
+      14.491
+    ]
+  },
+  {
+    "serial": 3,
+    "atom_name": "N2",
+    "element": "N",
+    "coords": [
+      -1.762,
+      12.391,
+      15.309
+    ]
+  },
+  {
+    "serial": 7,
+    "atom_name": "C1",
+    "element": "C",
+    "coords": [
+      -1.853,
+      14.311,
+      16.658
+    ]
+  },
+  {
+    "serial": 8,
+    "atom_name": "C2",
+    "element": "C",
+    "coords": [
+      -2.107,
+      15.653,
+      16.758
+    ]
+  },
+  {
+    "serial": 9,
+    "atom_name": "C6",
+    "element": "C",
+    "coords": [
+      -1.257,
+      13.634,
+      17.708
+    ]
+  },
+  {
+    "serial": 10,
+    "atom_name": "C3",
+    "element": "C",
+    "coords": [
+      -1.774,
+      16.341,
+      17.932
+    ]
+  },
+  {
+    "serial": 11,
+    "atom_name": "C5",
+    "element": "C",
+    "coords": [
+      -0.914,
+      14.295,
+      18.885
+    ]
+  },
+  {
+    "serial": 12,
+    "atom_name": "C4",
+    "element": "C",
+    "coords": [
+      -1.175,
+      15.662,
+      19.005
+    ]
+  }
+]

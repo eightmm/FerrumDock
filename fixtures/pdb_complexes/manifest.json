@@ -1,0 +1,491 @@
+{
+  "schema": "fd-pdb-complexes-v1",
+  "tools": {
+    "rdkit": "2026.9.3",
+    "meeko": "0.8.0",
+    "scipy": "1.18.1",
+    "gemmi": "0.7.5",
+    "vina": "1.2.7",
+    "numpy": "2.5.5"
+  },
+  "python": "3.12.12",
+  "attribution": "Structures: RCSB Protein Data Bank (https://www.rcsb.org), PDB entries 10GS, 3PTB, 1STP, 1HSG and Chemical Component Dictionary entries VWW, BEN, BTN, MK1. PDB archive data are available under CC0 1.0.",
+  "complexes": {
+    "10gs": {
+      "pdb_id": "10GS",
+      "url": "https://files.rcsb.org/download/10GS.pdb",
+      "downloaded_utc": "2026-12-01T18:54:17Z",
+      "raw_pdb_sha256": "e2d345885651fbfd908d26c936242cc7ffc1defb69ebfcd8072158ea1df62d03",
+      "ccd_url": "https://files.rcsb.org/ligands/download/VWW.cif",
+      "ccd_sha256": "8a783adbc5fa73c302c25a609ca08ad5765311c0d5e95a5bb6f1c5a806b5b071",
+      "ligand": {
+        "resname": "VWW",
+        "chain": "A",
+        "resseq": 210,
+        "heavy_atoms": 33,
+        "pdbqt_atoms": 39,
+        "active_torsions": 16,
+        "formal_charge": 0,
+        "stereocenters": {
+          "CA": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "CA1": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          },
+          "CA2": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          }
+        }
+      },
+      "receptor": {
+        "deposited_chains": [
+          "A",
+          "B"
+        ],
+        "symmetry_mates": {},
+        "retained_ions": [],
+        "pdbqt_atoms": 3972,
+        "residues": 416,
+        "formal_charge": -8,
+        "non_default_residue_templates": {
+          "A:71": "HIE",
+          "A:162": "HIE",
+          "A:209": "CGLN",
+          "B:71": "HIE",
+          "B:162": "HIE",
+          "B:209": "CGLN"
+        },
+        "disulfide_bonds": [],
+        "inter_residue_bonds": 414
+      },
+      "ligand_contacts_8A_by_biomt_operator": {
+        "1": {
+          "A": {
+            "residues": 39,
+            "min_distance_angstrom": 2.66
+          },
+          "B": {
+            "residues": 4,
+            "min_distance_angstrom": 2.949
+          }
+        }
+      },
+      "stripped_hetatm_or_atom_counts": {
+        "HOH:A": 93,
+        "HOH:B": 76,
+        "MES:A": 12,
+        "MES:B": 12,
+        "VWW:B": 33
+      },
+      "stripped_water_count": 169,
+      "altloc_records": 0,
+      "remark_465_missing_residues": [
+        "PRO A 1",
+        "PRO B 1"
+      ],
+      "files": {
+        "box.json": {
+          "sha256": "6d7e42f79f9aa01edb3f7a3551d01fbfc1c096d8220fb1b9a2fbf0af302f798d",
+          "bytes": 181
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "5ba563e735b9077b434df87b98eee9076c5727ea2fd6cd22c7760fe8bc19d909",
+          "bytes": 4333
+        },
+        "ligand.fdmol": {
+          "sha256": "c52bb81610e77dee16866a48902097a27f3f764041d0b2fbd99c98be35007068",
+          "bytes": 2677
+        },
+        "ligand.pdbqt": {
+          "sha256": "6028cf676a7fe37e14cee8af5df0cec2e37e8c6aa78ce9de2da9803077107ff2",
+          "bytes": 4058
+        },
+        "receptor.fdmol": {
+          "sha256": "5b7e9d3de1bb2dda3e56cbee46cedd5aed2186131665f2e0fb11aed7217a6cf4",
+          "bytes": 234345
+        },
+        "receptor.pdbqt": {
+          "sha256": "86d6c3be226b77154e558e65a680bbd5add89a0baae9ae33d8cb24d38ef0a697",
+          "bytes": 317760
+        },
+        "vina_reference.json": {
+          "sha256": "3cc67896436e3c086df559919445664988cdb6e5bf767ed56b197bd8d2810df5",
+          "bytes": 840
+        }
+      }
+    },
+    "3ptb": {
+      "pdb_id": "3PTB",
+      "url": "https://files.rcsb.org/download/3PTB.pdb",
+      "downloaded_utc": "2026-12-01T18:54:20Z",
+      "raw_pdb_sha256": "288f7954d4d013fa8eab3808e1037e2958e2dcd12c9eca65a3f1014404a9f9a2",
+      "ccd_url": "https://files.rcsb.org/ligands/download/BEN.cif",
+      "ccd_sha256": "a7ce813cbbac599168d4772f635ae23d7c6edb4d83a9891ebabcbe9e8bb66849",
+      "ligand": {
+        "resname": "BEN",
+        "chain": "A",
+        "resseq": 1,
+        "heavy_atoms": 9,
+        "pdbqt_atoms": 12,
+        "active_torsions": 1,
+        "formal_charge": 0,
+        "stereocenters": {}
+      },
+      "receptor": {
+        "deposited_chains": [
+          "A"
+        ],
+        "symmetry_mates": {},
+        "retained_ions": [
+          "CA"
+        ],
+        "pdbqt_atoms": 2010,
+        "residues": 224,
+        "formal_charge": 7,
+        "non_default_residue_templates": {
+          "A:22": "CYX",
+          "A:40": "HIE",
+          "A:42": "CYX",
+          "A:57": "HIE",
+          "A:58": "CYX",
+          "A:91": "HIE",
+          "A:128": "CYX",
+          "A:136": "CYX",
+          "A:157": "CYX",
+          "A:168": "CYX",
+          "A:182": "CYX",
+          "A:191": "CYX",
+          "A:201": "CYX",
+          "A:220": "CYX",
+          "A:232": "CYX",
+          "A:245": "CASN"
+        },
+        "disulfide_bonds": [
+          "A:128-A:232",
+          "A:136-A:201",
+          "A:168-A:182",
+          "A:191-A:220",
+          "A:22-A:157",
+          "A:42-A:58"
+        ],
+        "inter_residue_bonds": 228
+      },
+      "ligand_contacts_8A_by_biomt_operator": {
+        "1": {
+          "A": {
+            "residues": 32,
+            "min_distance_angstrom": 2.815
+          }
+        }
+      },
+      "stripped_hetatm_or_atom_counts": {
+        "HOH:A": 62
+      },
+      "stripped_water_count": 62,
+      "altloc_records": 0,
+      "remark_465_missing_residues": [],
+      "files": {
+        "box.json": {
+          "sha256": "651902b6cfa523b112b740b491f8c9e4f5aa81a56c57e595e45daa2ab49cc0fb",
+          "bytes": 180
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "ba5a97aae427954fa782598cda26b66f0d757525b74a36129872b05bb6b56617",
+          "bytes": 1193
+        },
+        "ligand.fdmol": {
+          "sha256": "31f336a8d3458bc766e9d9b3e1a75fcbbe079f101c6022dd471ba308d1c53d86",
+          "bytes": 1233
+        },
+        "ligand.pdbqt": {
+          "sha256": "f267a051be815192071562817bb3e49659f96d3fed12a1be05e0b7601b7a91de",
+          "bytes": 1136
+        },
+        "receptor.fdmol": {
+          "sha256": "77a9a716ac5dec41c9d2bb6ba29c422c6188b33d282b1c3ee7afcf2cdb249a6b",
+          "bytes": 118276
+        },
+        "receptor.pdbqt": {
+          "sha256": "b9d4a18532748c5bf061fb6d01a33a10ece8416636f31a9df0b669d246f1b297",
+          "bytes": 160800
+        },
+        "vina_reference.json": {
+          "sha256": "3c60594f7bea909914e28687627c68eec475146724d0a331e11997efc0aec510",
+          "bytes": 838
+        }
+      }
+    },
+    "1stp": {
+      "pdb_id": "1STP",
+      "url": "https://files.rcsb.org/download/1STP.pdb",
+      "downloaded_utc": "2026-12-01T18:54:21Z",
+      "raw_pdb_sha256": "6fbb3d5c324e717fe7284703426e74ea58191431720daab1b2faa0bbb6430f30",
+      "ccd_url": "https://files.rcsb.org/ligands/download/BTN.cif",
+      "ccd_sha256": "9fff069dc9e0387d49c3ef62cab0867a10dae56274931a779fb87f377b9c11ea",
+      "ligand": {
+        "resname": "BTN",
+        "chain": "A",
+        "resseq": 300,
+        "heavy_atoms": 16,
+        "pdbqt_atoms": 19,
+        "active_torsions": 6,
+        "formal_charge": 0,
+        "stereocenters": {
+          "C2": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "C5": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          },
+          "C4": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          }
+        }
+      },
+      "receptor": {
+        "deposited_chains": [
+          "A"
+        ],
+        "symmetry_mates": {
+          "B": {
+            "source_chain": "A",
+            "biomt": 3,
+            "matrix": [
+              [
+                -1.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                -1.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                1.0,
+                0.0
+              ]
+            ]
+          }
+        },
+        "retained_ions": [],
+        "pdbqt_atoms": 2224,
+        "residues": 242,
+        "formal_charge": -4,
+        "non_default_residue_templates": {
+          "A:87": "HIE",
+          "A:127": "HIE",
+          "B:87": "HIE",
+          "B:127": "HIE"
+        },
+        "disulfide_bonds": [],
+        "inter_residue_bonds": 240
+      },
+      "ligand_contacts_8A_by_biomt_operator": {
+        "1": {
+          "A": {
+            "residues": 46,
+            "min_distance_angstrom": 2.585
+          }
+        },
+        "3": {
+          "A": {
+            "residues": 2,
+            "min_distance_angstrom": 3.697
+          }
+        }
+      },
+      "stripped_hetatm_or_atom_counts": {
+        "HOH:A": 84
+      },
+      "stripped_water_count": 84,
+      "altloc_records": 0,
+      "remark_465_missing_residues": [
+        "ASP A 1",
+        "PRO A 2",
+        "SER A 3",
+        "LYS A 4",
+        "ASP A 5",
+        "SER A 6",
+        "LYS A 7",
+        "ALA A 8",
+        "GLN A 9",
+        "VAL A 10",
+        "SER A 11",
+        "ALA A 12",
+        "LYS A 134",
+        "PRO A 135",
+        "SER A 136",
+        "ALA A 137",
+        "ALA A 138",
+        "SER A 139",
+        "ILE A 140",
+        "ASP A 141",
+        "ALA A 142",
+        "ALA A 143",
+        "LYS A 144",
+        "LYS A 145",
+        "ALA A 146",
+        "GLY A 147",
+        "VAL A 148",
+        "ASN A 149",
+        "ASN A 150",
+        "GLY A 151",
+        "ASN A 152",
+        "PRO A 153",
+        "LEU A 154",
+        "ASP A 155",
+        "ALA A 156",
+        "VAL A 157",
+        "GLN A 158",
+        "GLN A 159"
+      ],
+      "files": {
+        "box.json": {
+          "sha256": "2ce4d569a7bb5982d850b1054a9bdb977c0b2469f531c159c6449dc9d85334ad",
+          "bytes": 181
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "607fcb2b9cf36dcbb0235da19347c948e2ced72042d5ddfc76210b558006099c",
+          "bytes": 2120
+        },
+        "ligand.fdmol": {
+          "sha256": "2b2ae9eb305ca36c1c1c3d6e9ee2f9835d99098613b86259b55aa4bea56f6f44",
+          "bytes": 1618
+        },
+        "ligand.pdbqt": {
+          "sha256": "4cabeede73bb53b0b1547791ab520a6ecefe0a8db658c5d3b72b8b2fdd5d07a1",
+          "bytes": 1944
+        },
+        "receptor.fdmol": {
+          "sha256": "d9f862e56a17fee6cad8a2b89a438c5982a0ed2c1e19183b7c00819585b91259",
+          "bytes": 131430
+        },
+        "receptor.pdbqt": {
+          "sha256": "9245f3fcb45cb29a8b7c53ab5fcc50fdd7ea99bb9f66a0fbcae3d70617575a10",
+          "bytes": 177920
+        },
+        "vina_reference.json": {
+          "sha256": "8a065eade2dbc5aad7761b3059ea4d969339ec90ebf43320e27c86157a7c5a57",
+          "bytes": 839
+        }
+      }
+    },
+    "1hsg": {
+      "pdb_id": "1HSG",
+      "url": "https://files.rcsb.org/download/1HSG.pdb",
+      "downloaded_utc": "2026-12-01T18:54:23Z",
+      "raw_pdb_sha256": "d430675c358060808ef614002cfdcfcfa824714d89f1240adf5749d2ba60fed2",
+      "ccd_url": "https://files.rcsb.org/ligands/download/MK1.cif",
+      "ccd_sha256": "c1d46b02c24a3f7e6c089762a365c094078d9a00aee824131d75768d2805141a",
+      "ligand": {
+        "resname": "MK1",
+        "chain": "B",
+        "resseq": 902,
+        "heavy_atoms": 45,
+        "pdbqt_atoms": 49,
+        "active_torsions": 14,
+        "formal_charge": 0,
+        "stereocenters": {
+          "C2": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "C11": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "C13": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          },
+          "C22": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "C23": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          }
+        }
+      },
+      "receptor": {
+        "deposited_chains": [
+          "A",
+          "B"
+        ],
+        "symmetry_mates": {},
+        "retained_ions": [],
+        "pdbqt_atoms": 1842,
+        "residues": 198,
+        "formal_charge": 4,
+        "non_default_residue_templates": {
+          "A:69": "HIE",
+          "B:69": "HIE"
+        },
+        "disulfide_bonds": [],
+        "inter_residue_bonds": 196
+      },
+      "ligand_contacts_8A_by_biomt_operator": {
+        "1": {
+          "A": {
+            "residues": 29,
+            "min_distance_angstrom": 2.773
+          },
+          "B": {
+            "residues": 33,
+            "min_distance_angstrom": 2.626
+          }
+        }
+      },
+      "stripped_hetatm_or_atom_counts": {
+        "HOH:A": 44,
+        "HOH:B": 83
+      },
+      "stripped_water_count": 127,
+      "altloc_records": 0,
+      "remark_465_missing_residues": [],
+      "files": {
+        "box.json": {
+          "sha256": "9d28c632cf7898bd03331962fc9580f56b4216095a10b3ebc40d2032580504aa",
+          "bytes": 180
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "aca9f5c71bf215df0c4b6bea9467c373a2ba6de9e2eb0a8ab9a18469b4674e39",
+          "bytes": 5934
+        },
+        "ligand.fdmol": {
+          "sha256": "a1540b00ea367904769460b421c18274583dc6c91a44ab9caac440418161e6b8",
+          "bytes": 3270
+        },
+        "ligand.pdbqt": {
+          "sha256": "74b9793863cb9a34c51f8e642c21aab0c3f7a47be74335228a3cc57512f95508",
+          "bytes": 4896
+        },
+        "receptor.fdmol": {
+          "sha256": "2c3365eb2994e018827cbb43e68624902f48468f8a10bc152a612d9d8b7c56b0",
+          "bytes": 107199
+        },
+        "receptor.pdbqt": {
+          "sha256": "13125c72942cf3ae4d2ad71ac0571a72ac54ee04eb5f01f4b2dfa2f1e3c37d4d",
+          "bytes": 147360
+        },
+        "vina_reference.json": {
+          "sha256": "9d1d8bbb425dff6511c79c48c48c26964155cb8b1f447d55464efd3c611210d0",
+          "bytes": 842
+        }
+      }
+    }
+  }
+}
