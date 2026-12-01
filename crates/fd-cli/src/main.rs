@@ -25,7 +25,7 @@ const DEFAULT_GRID_SPACING: f64 = 0.375;
 /// Margin on each side of the ligand for the default search box.
 const DEFAULT_BOX_MARGIN: f64 = 4.0;
 
-const HELP: &str = "FerrumDock 0.1.0 — numerical reference bootstrap
+const HELP: &str = "FerrumDock 0.1.0 — experimental empirical docking CLI
 
 USAGE:
   ferrumdock status
@@ -44,8 +44,9 @@ USAGE:
   ferrumdock dock --receptor PATH --ligand PATH
                   (--box-json PATH | --center X,Y,Z --size X,Y,Z) --out-dir PATH
                   [--seed N] [--exhaustiveness N] [--num-modes N]
+                  [--mc-steps N] [--local-evals N]
                   [--optimizer opt00|opt01|opt02|opt03] [--backend cpu|cuda]
-                  [--spacing ANGSTROM] [--overwrite]
+                  [--device-ordinal N] [--spacing ANGSTROM] [--overwrite]
 
 status      Show implemented capabilities; does not probe CUDA hardware.
 atom-types  List raw AD labels and explicit Vina XS parameters separately.
@@ -61,14 +62,14 @@ score-complex  Score the identity pose (input coordinates) of a prepared recepto
 plan        Validate and print a proposed docking configuration; never executes it.
 score-pair  Evaluate five analytic Vina pair terms on two explicitly typed sites.
 demo        Minimize a synthetic quadratic with CPU BFGS + Armijo.
-dock        Run CPU Monte Carlo + local docking on prepared .fdmol inputs into --out-dir; --backend cuda fails explicitly.
+dock        Run single-complex MC + local docking on prepared .fdmol inputs into --out-dir
+            (CPU opt00..opt03, or CUDA batched opt00 BFGS with explicit device failure).
 
-This build cannot dock molecules or execute CUDA. Molecular scoring and grids
-are CPU references; no search or pose optimization of molecules is performed.
 Prepared import requires externally declared chemistry; nothing is perceived.
 inspect-pdbqt reads atom records only and does not infer connectivity or XS types.
-Pair scoring and the synthetic demo do not establish Vina/GNINA compatibility.
-See docs/cli-handoff.md for the next implementation task.
+dock uses analytic Vina-form pair terms (not upstream spline tables) and does not
+claim full Vina/GNINA parity, multi-receptor streaming CLI, or AI rescoring.
+See docs/release-checklist.md for the verified support matrix.
 ";
 
 #[derive(Debug)]
@@ -141,29 +142,25 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
 fn status(args: &[String]) -> Result<(), CliError> {
     Options::parse(args, &[], &[])?;
     let cuda = fd_cuda::status();
-    println!("FerrumDock: numerical reference bootstrap");
+    println!("FerrumDock: experimental empirical docking CLI");
     println!("CPU analytic Vina pair terms + Cartesian derivatives: available");
-    println!("CPU generic BFGS + Armijo and synthetic demonstration: available");
+    println!("CPU generic BFGS / L-BFGS / cautious L-BFGS / ADADELTA: available");
     println!("PDBQT atom-record inspection / explicit AD and XS type registry: available");
     println!("Prepared-molecule import (.fdmol + PDBQT, declared chemistry only): available");
     println!("Contextual AD4 -> Vina XS typing from a declared graph: available");
-    println!("SE(3)-torsion kinematics: available");
+    println!("SE(3)-torsion kinematics and LocalChart: available");
     println!("Molecular scoring / grids: available");
-    println!("Full empirical scoring / global search / molecular docking: not implemented");
+    println!("CPU grid MC + local molecular docking (opt00..opt03): available");
     println!(
-        "CUDA implementation: {}",
-        if cuda.implemented {
-            "available"
-        } else {
-            "not implemented"
-        }
+        "CUDA grid + batched BFGS local opt (--backend cuda --optimizer opt00): available (requires CUDA driver/GPU; never falls back to CPU)"
     );
-    println!("CUDA hardware probed: {}", cuda.hardware_probed);
+    println!("CUDA hardware probed by status: {}", cuda.hardware_probed);
     println!(
-        "CPU Euclidean L-BFGS / cautious L-BFGS / ADADELTA references: library only, not compared for docking"
+        "CUDA opt01/opt02/opt03, multi-receptor streaming CLI, external AI rescoring: not implemented in CLI"
     );
-    println!("Model rescoring / multi-GPU: planned, not implemented");
-    println!("Vina/GNINA parity and speedup: not established");
+    println!(
+        "Analytic pair potential (not upstream spline tables); full Vina/GNINA parity not claimed"
+    );
     Ok(())
 }
 
@@ -329,7 +326,7 @@ fn inspect_prepared(args: &[String]) -> Result<(), CliError> {
         );
     }
     println!("\nValence, protonation and graph completeness are the preparer's declarations.");
-    println!("Molecular docking and CUDA remain unimplemented; no energy was computed.");
+    println!("Prepared chemistry validated; no docking energy was computed by inspect-prepared.");
     Ok(())
 }
 

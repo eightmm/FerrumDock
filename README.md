@@ -14,27 +14,28 @@ CUDA pair/grid 평가 prototype이 있습니다. 도킹 탐색과 pose 출력은
 
 ## Current status
 
-This repository is an initial reference implementation, **not a working GPU
-docking application or a GNINA-compatible replacement**. It makes no speedup or
-docking-accuracy claim.
+This repository provides **experimental CPU and CUDA single-complex empirical docking**
+(`ferrumdock dock --backend cpu|cuda`) on externally prepared `.fdmol` + PDBQT inputs.
+It is **not** a GNINA-compatible replacement, does not include chemical perception or
+AI rescoring, and has not been benchmarked end-to-end against external docking executables
+across a large benchmark set.
 
 | Capability | Status |
 | --- | --- |
-| Rust workspace, explicit errors, CLI, CPU CI | Implemented |
-| Analytic Vina pair terms and Cartesian derivatives | Implemented in FP64 |
+| Rust workspace, explicit errors, CLI, CPU CI | Implemented (zero external Cargo deps) |
+| Analytic Vina pair terms and Cartesian derivatives | Implemented in FP64; analytic rather than spline tables |
 | Prepared molecules (`fdmol-v1`): declared graph, torsion tree, XS typing, provenance (FD-001) | Implemented for that profile; preparation and chemical perception stay external |
-| Pose transforms, gradient projection, fixed local chart (FD-002) | CPU reference |
-| Direct and grid molecular objective, reporting forms, `score-complex` (FD-003) | CPU reference |
-| Prepared 10GS, 3PTB, 1STP, 1HSG complexes with stored Vina 1.2.7 scores | Crystal-pose [comparison](docs/compatibility-and-validation.md#9-fd-00304-stored-vina-reference-comparison): `direct` totals within 0.006 kcal/mol; the 0.375 A grid is 0.33–0.55 higher |
-| Complete Vina/GNINA scoring agreement | Not established |
-| BFGS, L-BFGS, cautious L-BFGS, ADADELTA | CPU Euclidean references; no docking comparison. BFGS also runs on the molecular objective through the chart |
-| CUDA pair and grid pose evaluation (FD-004a) | [Prototype](kernels/README.md); not validated acceleration |
-| Monte Carlo search, pose output, real molecular docking | Not implemented |
-| Alternate line-search research (CLS), AI rescoring, model adapters, multi-GPU | Deferred |
+| Pose transforms, gradient projection, fixed local chart (FD-002) | Implemented (`fd-core`, `fd-scoring`) |
+| Direct and grid molecular objective, reporting forms, `score-complex` (FD-003) | CPU reference; crystal-pose [comparison](docs/compatibility-and-validation.md#9-fd-00304-stored-vina-reference-comparison) |
+| CPU grid MC search, RMSD/automorphism clustering, batch scheduler & streaming (`fd-optim`) | Implemented (`mc_search`, `rmsd`, `scheduler`, `streaming`); `opt00`–`opt03` |
+| CUDA pair/grid evaluation & batched fixed-chart BFGS (`local_opt`, `opt00`) | Validated on NVIDIA RTX PRO 6000 Blackwell (`fd-cuda` live GPU tests & `fd005_profile`) |
+| `ferrumdock dock` single-complex CLI + PDBQT/SDF/TSV/JSON writers | Implemented (`--backend cpu` `opt00`–`opt03`; `--backend cuda` `opt00`, never falls back to CPU) |
+| Multi-receptor streaming CLI, CUDA `opt01`–`opt03`, AI rescoring, full Vina/GNINA parity | Not implemented in CLI / deferred |
 
-`ferrumdock dock` deliberately returns an error. `plan` prints a design-only
-configuration. Neither generates poses. `score-complex` scores only the input
-pose; its output is not an established Vina affinity.
+`ferrumdock dock --backend cuda` probes and executes on a real CUDA driver/device
+and fails explicitly if unavailable. See [docs/release-checklist.md](docs/release-checklist.md)
+for the verified environment matrix and [docs/implementation-plan.md](docs/implementation-plan.md)
+for milestone evidence.
 
 ## Build and run
 
@@ -98,21 +99,19 @@ behavior, detailed design drafts, remaining work and unresolved choices.
 
 | Crate | Current responsibility |
 | --- | --- |
-| `fd-core` | Vectors, objective contract, errors, poses, torsion kinematics and local chart |
+| `fd-core` | Vectors, objective contract, errors, poses, torsion kinematics and `LocalChart` |
 | `fd-chem` | Prepared-input import, atom typing, provenance and molecular-system construction |
-| `fd-scoring` | Vina pair terms, molecular objective, receptor grid and reporting forms |
-| `fd-optim` | Generic CPU optimizer references and termination accounting |
-| `fd-cuda` | CUDA driver wrappers and evaluation prototypes; docking unavailable |
-| `fd-cli` | Status, proposed configurations, input inspection, scoring and demonstrations |
+| `fd-scoring` | Vina pair terms, molecular objective, receptor grid, `FixedChartObjective` and reporting forms |
+| `fd-optim` | CPU BFGS/L-BFGS/cautious-L-BFGS/ADADELTA, MC search, RMSD clustering, batch scheduler & streaming |
+| `fd-cuda` | CUDA driver wrappers, pair/grid evaluation kernels, batched fixed-chart BFGS (`local_opt`) |
+| `fd-cli` | `dock` (`--backend cpu|cuda`), PDBQT/SDF/TSV/JSON writers, `inspect-prepared`, `score-complex`, `status` |
 
-FD-001 and FD-002 are implemented within their documented CPU profiles. FD-003
-is implemented as a CPU reference, with its upstream comparison
-(**FD-003.04**) only partly done: no per-term or gradient references yet.
-FD-004a prototype code exists, but the FD-004 items still need their completion
-evidence, including recorded real-GPU validation. FD-005 then records whether
-the measurements justify the device search loop. A full independent CPU docking
-engine is not a prerequisite. See the
-[implementation plan](docs/implementation-plan.md).
+FD-001 through FD-011 and FD-013 checklist foundations are implemented for the
+single-complex prepared-input scope (`3ptb` and `10gs` E2E CPU and CUDA tests
+verified). Multi-receptor streaming CLI, CUDA `opt01`–`opt03`, AI rescoring, and
+full Vina/GNINA parity remain outside current CLI scope. See
+[docs/implementation-plan.md](docs/implementation-plan.md) and
+[docs/release-checklist.md](docs/release-checklist.md).
 
 ## Relationship to existing tools
 

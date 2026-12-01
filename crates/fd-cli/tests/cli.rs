@@ -221,10 +221,11 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
     for line in [
         "Prepared-molecule import (.fdmol + PDBQT, declared chemistry only): available",
         "Contextual AD4 -> Vina XS typing from a declared graph: available",
-        "SE(3)-torsion kinematics: available",
+        "SE(3)-torsion kinematics and LocalChart: available",
         "Molecular scoring / grids: available",
-        "Full empirical scoring / global search / molecular docking: not implemented",
-        "CUDA implementation: not implemented",
+        "CPU grid MC + local molecular docking (opt00..opt03): available",
+        "CUDA grid + batched BFGS local opt (--backend cuda --optimizer opt00): available (requires CUDA driver/GPU; never falls back to CPU)",
+        "CUDA opt01/opt02/opt03, multi-receptor streaming CLI, external AI rescoring: not implemented in CLI",
     ] {
         assert!(text.lines().any(|found| found == line), "{line}");
     }
@@ -302,7 +303,7 @@ fn inspect_prepared_reports_all_golden_fixtures() {
         }
         assert!(text.contains("hydrogen_policy = "));
         assert!(text.contains(row), "{name}: {row}");
-        assert!(text.contains("docking and CUDA remain unimplemented"));
+        assert!(text.contains("no docking energy was computed by inspect-prepared"));
     }
 }
 

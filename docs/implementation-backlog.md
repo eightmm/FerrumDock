@@ -114,6 +114,14 @@ small reference components and version-pinned upstream executables where useful.
 
 ## 3. P1 — Device local optimization and real docking
 
+## 3. P1 — Device local optimization and real docking (Phase C status note, 2026-12-02)
+
+- **FD-004 / FD-005 (`caf4741`)**: Pair and grid PTX prototypes validated on NVIDIA RTX PRO 6000 Blackwell (`fd-cuda` live tests + `fd005_profile` PROCEED report).
+- **FD-006 (`921e476`)**: Batched CUDA fixed-chart BFGS + Armijo (`fd_cuda::local_opt`) validated vs FP64 CPU on synthetic, `3ptb`, and `10gs`.
+- **FD-007 / FD-009 / FD-010 / FD-011 (`4f2cdda`, `531c7e2`)**: Deterministic SplitMix64/PCG64 MC search (`mc_search`), receptor-frame & automorphism RMSD clustering (`rmsd`), multi-device receptor-grouped scheduler (`scheduler`), and streaming pipeline (`streaming`) implemented in `fd-optim`.
+- **FD-008 / FD-013 (`swarm/fd008-dock-cli`)**: `ferrumdock dock --backend cpu|cuda` wired to `fd_optim::mc_search`, `fd_optim::rmsd`, and `fd_cuda::local_opt`, with PDBQT/SDF V2000 writers, `manifest.json`/`scores.tsv` accounting, [release-checklist.md](release-checklist.md), and `dock_real_pdb` E2E tests (`3ptb` GPU RMSD 1.102 A, `10gs` GPU RMSD 6.335 A; CPU `opt00`–`opt03` comparison).
+- **Remaining gaps**: CUDA `opt01`–`opt03` kernels, multi-receptor streaming CLI exposure, live multi-GPU hardware benchmark, full Vina/GNINA spline-table parity comparison, and project license selection (`D-015`).
+
 ### FD-006 — Local optimizer baseline
 
 Specification: [search/pose](search-and-pose-spec.md), [optimizers](optimizers.md),
