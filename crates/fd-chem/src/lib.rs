@@ -21,6 +21,7 @@
 #![forbid(unsafe_code)]
 
 pub mod document;
+pub mod gateway;
 pub mod manifest;
 pub mod molecule;
 

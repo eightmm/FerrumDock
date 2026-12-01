@@ -11,6 +11,7 @@
 
 pub mod grid;
 pub mod molecular;
+pub mod profiles;
 pub mod reporting;
 
 pub use grid::{GridCacheKey, ReceptorGrid};
