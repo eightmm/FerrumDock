@@ -49,16 +49,16 @@ All paths marked *planned* are proposed destinations, not existing implementatio
 | FD-001 | Prepared input fixtures, chemistry typing, and provenance contract | FD-000 | `fd-chem`, `fd-cli`; `fixtures/` | [Implemented](#fd-001-completion-note) for `fdmol-v1`. Code gate passed (`task-232`). |
 | FD-002 | Pose transforms and molecular gradient projection | FD-001 | `fd-core`, `fd-chem`; reference tests | [Implemented](#fd-002-completion-note) for the CPU reference, with review fixes and the fixed local chart (`fd-002-003-spec-align`, pending owner admission). |
 | FD-003 | CPU molecular objective and grid reference | FD-001, FD-002 | `fd-scoring`, `fd-chem`, `fd-cli` | [Implemented](#fd-003-completion-note) as a CPU reference. `FD-003.04` is [partial](compatibility-and-validation.md#9-fd-00304-stored-vina-reference-comparison): stored Vina crystal-pose scores only. |
-| FD-004 | Small CUDA energy/gradient prototype | FD-002, FD-003 | `fd-cuda`; `kernels/` | Not complete. The FD-004a pair and grid PTX [prototypes](../kernels/README.md) are in the repository (`24f3888`). |
-| FD-005 | CUDA prototype decision report | FD-004 | `benchmarks/` (planned), docs | Planned |
-| FD-006 | Device local optimizer baseline | Proceed decision from FD-005 | `fd-cuda`, `fd-optim` | Planned |
-| FD-007 | Device Monte Carlo search and candidate output | FD-006 | `fd-cuda`; search module (planned) | Planned |
-| FD-008 | Real docking CLI and baseline validation | FD-007 | `fd-cli`, output writer, benchmark runner | Planned |
-| FD-009 | Controlled optimizer comparisons | FD-008 | `fd-optim`, kernels, benchmarks | Planned |
-| FD-010 | Batched screening and scheduling | FD-008 | `fd-cuda`, host scheduling | Planned |
-| FD-011 | Receptor heterogeneity and multi-GPU | FD-010 | Scheduling and buffer management | Planned |
+| FD-004 | Small CUDA energy/gradient prototype | FD-002, FD-003 | `fd-cuda`; `kernels/` | Implemented & GPU-verified (`24f3888`, `a51b8d4`) |
+| FD-005 | CUDA prototype decision report | FD-004 | `benchmarks/`, `fd005_profile` | Complete (`caf4741`): PROCEED to device local opt on RTX PRO 6000 Blackwell |
+| FD-006 | Device local optimizer baseline | Proceed decision from FD-005 | `fd-cuda` (`local_opt`), `kernels/vina_local_opt.cu` | Implemented & GPU-verified (`921e476`) |
+| FD-007 | Monte Carlo search and candidate output | FD-006 | `fd-optim` (`mc_search`, `rmsd`) | Implemented (`4f2cdda`): CPU MC + generic `PoseSearchEvaluator` batched trait |
+| FD-008 | Real docking CLI and baseline validation | FD-007 | `fd-cli` (`dock`, `writer`, `manifest`), `dock_real_pdb` | Implemented for single-complex CPU (`opt00`–`opt03`) & CUDA (`opt00`) E2E (`3ptb`, `10gs`) |
+| FD-009 | Controlled optimizer comparisons | FD-008 | `fd-optim`, `fd-cli` (`dock_real_pdb`) | CPU `opt00`–`opt03` comparison smoke on `3ptb`; equal-time/full-dataset ablation open |
+| FD-010 | Batched screening and scheduling | FD-008 | `fd-optim` (`scheduler`, `streaming`) | Library implemented & tested (`531c7e2`); multi-ligand streaming CLI deferred |
+| FD-011 | Receptor heterogeneity and multi-GPU | FD-010 | `fd-optim` (`scheduler`, `streaming`) | Library implemented & unit-tested; live multi-GPU hardware run open |
 | FD-012 | External rescoring adapter design/implementation | FD-008; separately prioritized | Future adapter modules | Deferred |
-| FD-013 | Initial supported release, environment matrix and packaging | FD-008; toolchain work begins with FD-004 | CI, packaging, version policy and release docs | Planned |
+| FD-013 | Initial supported release, environment matrix and packaging | FD-008; toolchain work begins with FD-004 | `docs/release-checklist.md`, CI | Checklist drafted; license selection (`D-015`) & packaging open |
 | FD-014 | Additional empirical scorer profiles and native extension mechanism | FD-008; separately prioritized | `fd-scoring`, profile typing and CUDA variants | Planned, optional extension |
 
 FD-009 and FD-010 can proceed independently once the shared baseline is stable. FD-012 is a preserved extension point, not a dependency of docking acceleration.

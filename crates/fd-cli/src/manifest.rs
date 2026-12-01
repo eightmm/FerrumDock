@@ -103,6 +103,20 @@ pub struct ArtifactRecord {
 }
 
 #[derive(Clone, Debug)]
+pub struct CudaExecutionSummary {
+    pub device_ordinal: i32,
+    pub device_name: String,
+    pub driver_version: i32,
+    pub compute_capability: (i32, i32),
+    pub ptx_source: String,
+    pub batches_executed: usize,
+    pub grid_upload_ms: f64,
+    pub htod_ms: f64,
+    pub kernel_ms: f64,
+    pub dtoh_ms: f64,
+}
+
+#[derive(Clone, Debug)]
 pub struct RunManifestInput {
     pub status: RunStatus,
     pub exit_code: u8,
@@ -120,6 +134,7 @@ pub struct RunManifestInput {
     pub ligand: MoleculeInputSummary,
     pub effort: EffortSummary,
     pub timing_ms: TimingSummaryMs,
+    pub cuda_execution: Option<CudaExecutionSummary>,
     pub poses: Vec<PoseOutputRecord>,
     pub artifacts: Vec<ArtifactRecord>,
     pub diagnostics: Option<String>,
@@ -447,6 +462,42 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
     let _ = writeln!(out, "    \"write_ms\": {:.3},", write_ms);
     let _ = writeln!(out, "    \"total_ms\": {:.3}", total_ms);
     let _ = writeln!(out, "  }},");
+
+    match &input.cuda_execution {
+        Some(cuda) => {
+            let upload_ms = check_finite(cuda.grid_upload_ms, "cuda.grid_upload_ms")?;
+            let htod_ms = check_finite(cuda.htod_ms, "cuda.htod_ms")?;
+            let kernel_ms = check_finite(cuda.kernel_ms, "cuda.kernel_ms")?;
+            let dtoh_ms = check_finite(cuda.dtoh_ms, "cuda.dtoh_ms")?;
+            let _ = writeln!(out, "  \"cuda_execution\": {{");
+            let _ = writeln!(out, "    \"device_ordinal\": {},", cuda.device_ordinal);
+            let _ = writeln!(
+                out,
+                "    \"device_name\": {},",
+                json_escape(&cuda.device_name)
+            );
+            let _ = writeln!(out, "    \"driver_version\": {},", cuda.driver_version);
+            let _ = writeln!(
+                out,
+                "    \"compute_capability\": [{}, {}],",
+                cuda.compute_capability.0, cuda.compute_capability.1
+            );
+            let _ = writeln!(
+                out,
+                "    \"ptx_source\": {},",
+                json_escape(&cuda.ptx_source)
+            );
+            let _ = writeln!(out, "    \"batches_executed\": {},", cuda.batches_executed);
+            let _ = writeln!(out, "    \"grid_upload_ms\": {:.3},", upload_ms);
+            let _ = writeln!(out, "    \"htod_ms\": {:.3},", htod_ms);
+            let _ = writeln!(out, "    \"kernel_ms\": {:.3},", kernel_ms);
+            let _ = writeln!(out, "    \"dtoh_ms\": {:.3}", dtoh_ms);
+            let _ = writeln!(out, "  }},");
+        }
+        None => {
+            let _ = writeln!(out, "  \"cuda_execution\": null,");
+        }
+    }
 
     let _ = writeln!(out, "  \"poses\": [");
     for (idx, pose) in input.poses.iter().enumerate() {

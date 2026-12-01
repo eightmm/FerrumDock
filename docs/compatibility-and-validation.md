@@ -276,5 +276,24 @@ the chemical meaning of both numbers and were not varied.
 ### Not covered
 
 Per-term values, pair membership against upstream, upstream gradients, Vina's
-grid maps, `optimize()` results, poses other than the crystal pose, atom-by-atom
-type comparison, other complexes and CUDA evaluation. No tolerance is frozen.
+grid maps, `optimize()` results, atom-by-atom type comparison, other complexes,
+and large-dataset statistical Vina/GNINA docking-quality benchmarks. No tolerance is frozen.
+
+## 10. Phase C end-to-end docking observations (`3ptb` and `10gs`, 2026-12-02)
+
+Recorded from `crates/fd-cli/tests/dock_real_pdb.rs` on Linux x86_64 (Rust 1.85.1)
+and NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition (CC 12.0, driver 13000, bundled PTX):
+
+- **CUDA E2E (`--backend cuda --optimizer opt00`, `live_gpu_dock_3ptb_and_10gs_end_to_end`):**
+  - `3ptb` (`--seed 42 --exhaustiveness 8 --mc-steps 16 --local-evals 128 --num-modes 9 --spacing 0.375`): `best_reported = -5.932113 kcal/mol`, heavy-atom crystal RMSD `1.102 A`, `gpu_kernel_ms = 111.190 ms`, `total_evaluations = 16817`.
+  - `10gs` (`--seed 7 --exhaustiveness 4 --mc-steps 8 --local-evals 128 --num-modes 5 --spacing 0.5`): `best_reported = -5.730811 kcal/mol`, heavy-atom crystal RMSD `6.335 A`, `gpu_kernel_ms = 554.909 ms`, `total_evaluations = 4600`.
+- **CPU `OPT-00..03` comparison on `3ptb` (`--seed 42 --exhaustiveness 2 --mc-steps 4 --local-evals 64 --spacing 0.75`, debug build):**
+  - `opt00` (BFGS): `-3.2293 kcal/mol`, RMSD `6.132 A`, `evals = 533`, `total_ms = 3468.216`
+  - `opt01` (L-BFGS): `-2.5681 kcal/mol`, RMSD `6.456 A`, `evals = 513`, `total_ms = 3464.156`
+  - `opt02` (Cautious L-BFGS): `-3.6320 kcal/mol`, RMSD `3.900 A`, `evals = 574`, `total_ms = 3483.247`
+  - `opt03` (ADADELTA, `adadelta_eps=1e-3`, `max_step_norm=0.5`): `-2.0292 kcal/mol`, RMSD `9.646 A`, `evals = 640`, `total_ms = 3531.980`
+
+These runs establish end-to-end prepared-input docking execution, exact atom
+identity/bond/serial preservation, and live GPU execution within this single-complex
+scope. They do not establish full Vina/GNINA affinity parity or statistical
+benchmark superiority across a full dataset.

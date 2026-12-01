@@ -12,27 +12,18 @@ boundaries; detailed work and evidence live in [the backlog](implementation-back
 
 ## 1. What exists now
 
-The workspace supplies CPU references for prepared input (FD-001), pose geometry
-(FD-002) and the molecular objective with a receptor grid (FD-003), plus CUDA
-pair and grid-evaluation prototypes (FD-004a). None of this is molecular
-docking: there is no search and no pose output.
+The workspace supplies prepared input (`fdmol-v1`, FD-001), pose geometry (`LocalChart`, FD-002), direct/grid molecular scoring (FD-003), CUDA pair/grid evaluation and batched fixed-chart BFGS (`local_opt`, FD-004/005/006), CPU MC search/RMSD/scheduler/streaming (`fd-optim`, FD-007/009/010/011), and single-complex docking CLI + PDBQT/SDF/TSV/JSON writers (`ferrumdock dock --backend cpu|cuda`, FD-008/013).
 
-| Component | Current status | Intended next responsibility |
+| Component | Current status | Remaining scope |
 | --- | --- | --- |
-| `fd-core` | Vectors, errors, `Objective`; poses, torsion kinematics, gradient projection and `LocalChart` | Task identifiers and device-facing layouts |
+| `fd-core` | Vectors, errors, `Objective`; poses, torsion kinematics, gradient projection and `LocalChart` | Multi-ligand / flexible-receptor geometry (deferred) |
 | `fd-chem` | Strict PDBQT record/document parsers; AD4/XS registries; `fdmol-v1` prepared import with declared topology, atom maps, typing, provenance and system construction | Further input formats and chemistry profiles |
-| `fd-scoring` | Vina pair terms; direct and trilinear-grid molecular objective, reporting forms, `FixedChartObjective` | Upstream per-term references; grid persistence |
-| `fd-optim` | Generic CPU BFGS, L-BFGS, cautious L-BFGS and ADADELTA references | Molecular local-minimization baseline and controlled experiments |
-| `fd-cuda` | Driver wrappers and pair/grid pose-evaluation prototypes; docking reports unavailable | FD-004 validation, then device search |
-| `fd-cli` | Status, planning, synthetic demo, pair scoring, `inspect-prepared`, `score-complex` | Validated real docking commands and reproducible run manifests |
+| `fd-scoring` | Vina pair terms; direct and trilinear-grid molecular objective, reporting forms, `FixedChartObjective` | Upstream spline-table parity mode; grid persistence |
+| `fd-optim` | CPU BFGS/L-BFGS/cautious-L-BFGS/ADADELTA, MC search (`mc_search`), receptor-frame/automorphism RMSD (`rmsd`), batch scheduler & streaming (`scheduler`, `streaming`) | Controlled equal-time/quality benchmark ablations |
+| `fd-cuda` | Driver wrappers, pair/grid kernels, and batched fixed-chart BFGS (`local_opt`) validated on RTX PRO 6000 Blackwell | CUDA `opt01`–`opt03` kernels; device-resident MC loop |
+| `fd-cli` | Single-complex `dock` (`--backend cpu` `opt00`–`opt03`; `--backend cuda` `opt00`), PDBQT/SDF/TSV/JSON writers, `inspect-prepared`, `score-complex`, `status`, `plan` | Multi-receptor streaming CLI exposure; external rescoring adapter |
 
-There is no chemical perception or preparation, established Vina parity, Monte
-Carlo docking, GNINA compatibility guarantee, or AI model execution. CUDA
-prototypes are not validated acceleration; their live GPU tests are opt-in and
-this document records no live run. A request to run unimplemented docking must
-fail with a clear error. Synthetic demonstrations must not emit molecular poses
-or docking-success claims. Four prepared RCSB complexes (10GS, 3PTB, 1STP,
-1HSG) have a [partial score comparison](compatibility-and-validation.md#9-fd-00304-stored-vina-reference-comparison).
+There is no chemical perception or preparation, established full Vina/GNINA parity, multi-receptor streaming CLI command, CUDA `opt01`–`opt03` support, or AI model execution. `--backend cuda` fails explicitly if CUDA driver/device initialization fails and never falls back to CPU. Four prepared RCSB complexes (10GS, 3PTB, 1STP, 1HSG) have a [partial crystal-pose comparison](compatibility-and-validation.md#9-fd-00304-stored-vina-reference-comparison) and end-to-end smoke runs on `3ptb` and `10gs`.
 
 The six-crate split separates chemistry preparation contracts from numerical computation. Search, batching, and Python bindings need not become separate crates until real code establishes a useful boundary. [chemistry-and-scoring.md](chemistry-and-scoring.md) defines input fields, typing policies, pair formulas, molecular accounting, and reporting requirements.
 
