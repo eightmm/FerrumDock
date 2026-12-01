@@ -18,12 +18,16 @@ pub fn wrap_angle_pi(angle: f64) -> Result<f64, EvalError> {
     })
 }
 
+/// A canonical unit quaternion `(w, x, y, z)` with Hamilton multiplication.
+///
+/// The fields are private: every constructor yields a finite quaternion of unit
+/// norm (up to roundoff) whose first nonzero component is positive.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct UnitQuaternion {
-    pub w: f64,
-    pub x: f64,
-    pub y: f64,
-    pub z: f64,
+    w: f64,
+    x: f64,
+    y: f64,
+    z: f64,
 }
 impl UnitQuaternion {
     pub const IDENTITY: Self = Self {
@@ -32,6 +36,23 @@ impl UnitQuaternion {
         y: 0.0,
         z: 0.0,
     };
+    pub const fn w(&self) -> f64 {
+        self.w
+    }
+    pub const fn x(&self) -> f64 {
+        self.x
+    }
+    pub const fn y(&self) -> f64 {
+        self.y
+    }
+    pub const fn z(&self) -> f64 {
+        self.z
+    }
+    /// `[w, x, y, z]`.
+    pub const fn as_array(&self) -> [f64; 4] {
+        [self.w, self.x, self.y, self.z]
+    }
+    /// Choose the sign that makes the first nonzero component positive.
     pub fn canonicalize(self) -> Self {
         let a = [self.w + 0.0, self.x + 0.0, self.y + 0.0, self.z + 0.0];
         let sign = if a.iter().find(|&&v| v != 0.0).is_some_and(|v| *v < 0.0) {
@@ -54,15 +75,24 @@ impl UnitQuaternion {
         if scale == 0.0 {
             return Err(EvalError::SingularGeometry("zero quaternion"));
         }
-        let (w, x, y, z) = (w / scale, x / scale, y / scale, z / scale);
+        Ok(Self::unit_from([
+            w / scale,
+            x / scale,
+            y / scale,
+            z / scale,
+        ]))
+    }
+    /// Normalize and canonicalize finite components whose squared norm neither
+    /// overflows nor underflows.
+    fn unit_from([w, x, y, z]: [f64; 4]) -> Self {
         let n = (w * w + x * x + y * y + z * z).sqrt();
-        Ok(Self {
+        Self {
             w: w / n,
             x: x / n,
             y: y / n,
             z: z / n,
         }
-        .canonicalize())
+        .canonicalize()
     }
     pub fn from_rotation_vector(omega: Vec3) -> Result<Self, EvalError> {
         if !omega.is_finite() {
@@ -83,17 +113,10 @@ impl UnitQuaternion {
         };
         Self::new_normalized(w, omega.x * s, omega.y * s, omega.z * s)
     }
+    /// The rotation vector of norm at most `pi`. `q` and `-q` give the same
+    /// vector, also for half turns where `w == 0`.
     pub fn to_rotation_vector(&self) -> Vec3 {
-        let q = if self.w < 0.0 {
-            Self {
-                w: -self.w,
-                x: -self.x,
-                y: -self.y,
-                z: -self.z,
-            }
-        } else {
-            *self
-        };
+        let q = self.canonicalize();
         let v = Vec3::new(q.x, q.y, q.z);
         let n = v.norm();
         if n < 1e-12 {
@@ -104,13 +127,14 @@ impl UnitQuaternion {
     }
     #[allow(clippy::should_implement_trait)]
     pub fn mul(self, rhs: Self) -> Self {
-        Self::new_normalized(
+        // Both factors are unit quaternions, so the product has norm one up to
+        // roundoff and can be renormalized without a failure path.
+        Self::unit_from([
             self.w * rhs.w - self.x * rhs.x - self.y * rhs.y - self.z * rhs.z,
             self.w * rhs.x + self.x * rhs.w + self.y * rhs.z - self.z * rhs.y,
             self.w * rhs.y - self.x * rhs.z + self.y * rhs.w + self.z * rhs.x,
             self.w * rhs.z + self.x * rhs.y - self.y * rhs.x + self.z * rhs.w,
-        )
-        .expect("unit quaternions must be valid")
+        ])
     }
     pub fn conjugate(self) -> Self {
         Self {
@@ -160,6 +184,14 @@ impl Pose {
         }
         Ok(())
     }
+    /// Apply the tangent increment `[dt (angstrom), domega (radian, world
+    /// frame), dtheta (radian)]` of length [`Self::dof`]: translation and
+    /// torsions add, orientation becomes `Exp(domega) * Q`, and torsions are
+    /// wrapped into `(-pi, pi]`.
+    ///
+    /// A gradient from [`MolecularKinematics::project_gradient`] is the
+    /// derivative with respect to this increment at zero, and is valid only for
+    /// coordinates satisfying `current_coords == apply_pose(self)`.
     pub fn retract(&self, delta: &[f64]) -> Result<Self, EvalError> {
         self.validate()?;
         dimension(self.dof(), delta.len())?;
@@ -203,25 +235,37 @@ impl Pose {
         Ok(d)
     }
 }
+/// When a quasi-Newton optimizer working in world-frame tangent coordinates
+/// should discard its history. No molecular optimizer here uses it yet: a
+/// [`LocalChart`] solve keeps one fixed coordinate system and needs no transport.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum HistoryTransportPolicy {
-    ResetOnLargeRotation { threshold_rad: f64 },
+    /// Reset when the rotational step is longer than `threshold_rad`.
+    ResetOnLargeRotation {
+        threshold_rad: f64,
+    },
     AlwaysReset,
+    /// Keep history for every finite step.
     EuclideanTangent,
 }
+/// Whether history should be discarded after a rotational step `delta_rot`
+/// (radians). A non-finite step, or a negative or non-finite threshold, always
+/// resets.
 pub fn should_reset_history(delta_rot: Vec3, policy: HistoryTransportPolicy) -> bool {
+    if !delta_rot.is_finite() {
+        return true;
+    }
     match policy {
         HistoryTransportPolicy::AlwaysReset => true,
         HistoryTransportPolicy::EuclideanTangent => false,
         HistoryTransportPolicy::ResetOnLargeRotation { threshold_rad } => {
-            !delta_rot.is_finite()
-                || !threshold_rad.is_finite()
-                || threshold_rad < 0.0
-                || delta_rot.norm() > threshold_rad
+            !threshold_rad.is_finite() || threshold_rad < 0.0 || delta_rot.norm() > threshold_rad
         }
     }
 }
-/// World-frame tangent coordinates share the same axes at every pose; no body-frame rotation is required. Resetting for a large step is an optional optimizer policy.
+/// World-frame tangent coordinates share the same axes at every pose, so a
+/// rotational gradient is transported unchanged under every policy. Resetting
+/// for a large step is an optional optimizer policy.
 pub fn transport_tangent_gradient(
     _delta_rot: Vec3,
     grad_rot: Vec3,
@@ -230,17 +274,160 @@ pub fn transport_tangent_gradient(
     grad_rot
 }
 
+/// Below this rotation angle (radians) the Jacobian coefficients use Taylor
+/// series; the closed forms lose relative accuracy like `epsilon / r^2`.
+const JACOBIAN_SERIES_RADIUS: f64 = 1e-2;
+
+/// `a = (1 - cos r) / r^2` and `b = (r - sin r) / r^3`.
+fn left_jacobian_coefficients(r: f64) -> (f64, f64) {
+    if r < JACOBIAN_SERIES_RADIUS {
+        let p = r * r;
+        (
+            0.5 - p / 24.0 + p * p / 720.0,
+            1.0 / 6.0 - p / 120.0 + p * p / 5040.0,
+        )
+    } else {
+        // 1 - cos r = 2 sin^2(r/2), without cancellation.
+        let half = (0.5 * r).sin() / r;
+        (2.0 * half * half, (r - r.sin()) / (r * r * r))
+    }
+}
+
+/// `J_left(phi) v = v + a (phi x v) + b phi x (phi x v)`.
+fn left_jacobian_mul(phi: Vec3, v: Vec3) -> Vec3 {
+    let (a, b) = left_jacobian_coefficients(phi.norm());
+    let kv = phi.cross(v);
+    v + kv * a + phi.cross(kv) * b
+}
+
+/// Rows of the SO(3) left Jacobian
+/// `I + ((1 - cos r)/r^2) K + ((r - sin r)/r^3) K^2`, where `K v = phi x v` and
+/// `r = ||phi||`. It satisfies
+/// `Exp(phi + e d) = Exp(e J_left(phi) d) Exp(phi) + O(e^2)`.
+///
+/// Non-finite input gives non-finite output.
+pub fn left_jacobian_so3(phi: Vec3) -> [Vec3; 3] {
+    // Row i of J is J^T e_i.
+    [
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+        Vec3::new(0.0, 0.0, 1.0),
+    ]
+    .map(|axis| left_jacobian_transpose_mul(phi, axis))
+}
+
+/// `J_left(phi)^T v`, which equals `J_left(-phi) v` because `K` is skew. It
+/// pulls a derivative with respect to a world-frame tangent rotation back to a
+/// derivative with respect to the rotation vector `phi`.
+pub fn left_jacobian_transpose_mul(phi: Vec3, v: Vec3) -> Vec3 {
+    left_jacobian_mul(-phi, v)
+}
+
+/// Fixed Euclidean coordinates around a base pose `(t0, Q0, theta0)`.
+///
+/// Coordinates are `z = [delta_t (angstrom), phi (radian), eta (radian)]` with
+/// `t = t0 + delta_t`, `Q = Exp(phi) * Q0` and `theta = theta0 + eta`. They are
+/// never wrapped, so differences of two chart points are meaningful optimizer
+/// steps; only the torsions of the resulting [`Pose`] are wrapped. The chart is
+/// restricted to `||phi|| < pi`. Here `t` is [`Pose::translation`], the offset
+/// of the pivot from its reference position.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalChart {
+    base: Pose,
+}
+impl LocalChart {
+    /// Exclusive bound on `||phi||` in radians.
+    pub const ROTATION_RADIUS: f64 = PI;
+
+    pub fn new(base: Pose) -> Result<Self, EvalError> {
+        base.validate()?;
+        Ok(Self { base })
+    }
+    pub fn base(&self) -> &Pose {
+        &self.base
+    }
+    pub fn dimension(&self) -> usize {
+        self.base.dof()
+    }
+    /// The rotation part of `z`, after checking length, finiteness and radius.
+    fn rotation(&self, z: &[f64]) -> Result<Vec3, EvalError> {
+        dimension(self.dimension(), z.len())?;
+        if !z.iter().all(|v| v.is_finite()) {
+            return Err(EvalError::NonFinite("chart coordinates"));
+        }
+        let phi = Vec3::new(z[3], z[4], z[5]);
+        if phi.norm() >= Self::ROTATION_RADIUS {
+            return Err(EvalError::OutOfDomain(
+                "chart rotation must have norm below pi",
+            ));
+        }
+        Ok(phi)
+    }
+    /// The pose at `z`. [`EvalError::OutOfDomain`] for `||phi|| >= pi`.
+    pub fn pose_at(&self, z: &[f64]) -> Result<Pose, EvalError> {
+        let phi = self.rotation(z)?;
+        let torsions = self
+            .base
+            .torsions
+            .iter()
+            .zip(&z[6..])
+            .map(|(base, eta)| wrap_angle_pi(base + eta))
+            .collect::<Result<_, _>>()?;
+        let pose = Pose {
+            translation: self.base.translation + Vec3::new(z[0], z[1], z[2]),
+            orientation: UnitQuaternion::from_rotation_vector(phi)?.mul(self.base.orientation),
+            torsions,
+        };
+        pose.validate()?;
+        Ok(pose)
+    }
+    /// Convert the derivative with respect to a [`Pose::retract`] increment at
+    /// `pose_at(z)` into the derivative with respect to `z`:
+    /// `g_delta_t = g_t`, `g_phi = J_left(phi)^T g_omega`, `g_eta = g_theta`.
+    /// `out` is left unchanged on error.
+    pub fn pullback_gradient(
+        &self,
+        z: &[f64],
+        tangent_gradient: &[f64],
+        out: &mut [f64],
+    ) -> Result<(), EvalError> {
+        let phi = self.rotation(z)?;
+        dimension(self.dimension(), tangent_gradient.len())?;
+        dimension(self.dimension(), out.len())?;
+        if !tangent_gradient.iter().all(|v| v.is_finite()) {
+            return Err(EvalError::NonFinite("tangent gradient"));
+        }
+        let rotational = left_jacobian_transpose_mul(
+            phi,
+            Vec3::new(
+                tangent_gradient[3],
+                tangent_gradient[4],
+                tangent_gradient[5],
+            ),
+        );
+        if !rotational.is_finite() {
+            return Err(EvalError::NonFinite("chart gradient"));
+        }
+        out.copy_from_slice(tangent_gradient);
+        out[3..6].copy_from_slice(&[rotational.x, rotational.y, rotational.z]);
+        Ok(())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct TorsionJoint {
     pub parent_atom: usize,
     pub child_atom: usize,
     pub moving_atoms: Vec<usize>,
 }
+/// Reference geometry and torsion tree of one molecule. The fields are private
+/// so that the invariants checked by [`Self::new`] (index bounds, distinct and
+/// separated axis atoms, parent-before-child laminar subtrees) always hold.
 #[derive(Clone, Debug, PartialEq)]
 pub struct MolecularKinematics {
-    pub reference_coords: Vec<Vec3>,
-    pub pivot_ref: Vec3,
-    pub joints: Vec<TorsionJoint>,
+    reference_coords: Vec<Vec3>,
+    pivot_ref: Vec3,
+    joints: Vec<TorsionJoint>,
 }
 fn dimension(expected: usize, actual: usize) -> Result<(), EvalError> {
     if expected != actual {
@@ -310,6 +497,18 @@ impl MolecularKinematics {
             joints,
         })
     }
+    /// Reference positions in prepared atom order.
+    pub fn reference_coords(&self) -> &[Vec3] {
+        &self.reference_coords
+    }
+    /// The fixed rotation anchor `c0`.
+    pub fn pivot_ref(&self) -> Vec3 {
+        self.pivot_ref
+    }
+    /// Joints in parent-before-child order.
+    pub fn joints(&self) -> &[TorsionJoint] {
+        &self.joints
+    }
     pub fn apply_pose(&self, pose: &Pose, out_coords: &mut [Vec3]) -> Result<(), EvalError> {
         pose.validate()?;
         dimension(self.joints.len(), pose.torsions.len())?;
@@ -339,6 +538,14 @@ impl MolecularKinematics {
         }
         Ok(())
     }
+    /// Convert Cartesian derivatives (not forces) into the derivative with
+    /// respect to a [`Pose::retract`] increment at zero, laid out as
+    /// `[translation (per angstrom), world rotation (per radian), torsions
+    /// (per radian)]`.
+    ///
+    /// Precondition: `current_coords == apply_pose(pose)`. Only lengths and
+    /// finiteness are checked; coordinates from another pose give a wrong
+    /// gradient without an error.
     pub fn project_gradient(
         &self,
         pose: &Pose,
@@ -511,6 +718,7 @@ mod tests {
         a.torsions[0] = PI - 0.01;
         let mut b = a.clone();
         b.torsions[0] = -PI + 0.01;
+        // Constructed directly to bypass canonicalization.
         b.orientation = UnitQuaternion {
             w: -1.0,
             x: -0.0,
@@ -541,5 +749,192 @@ mod tests {
             k.joints
         )
         .is_err());
+    }
+
+    #[test]
+    fn antipodal_half_turns_have_one_rotation_vector() {
+        for axis in [
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.0, -0.6, 0.8],
+        ] {
+            let [x, y, z] = axis;
+            let q = UnitQuaternion { w: 0.0, x, y, z };
+            let negated = UnitQuaternion {
+                w: -0.0,
+                x: -x,
+                y: -y,
+                z: -z,
+            };
+            let a = q.to_rotation_vector();
+            assert_eq!(a, negated.to_rotation_vector(), "{axis:?}");
+            assert!((a.norm() - PI).abs() < 1e-12);
+            // Through the public constructor, up to renormalization roundoff.
+            let public = UnitQuaternion::new_normalized(0.0, -x, -y, -z).unwrap();
+            assert!((public.to_rotation_vector() - a).norm() < 1e-14);
+        }
+    }
+
+    #[test]
+    fn products_stay_unit_and_accessors_agree() {
+        let step = UnitQuaternion::from_rotation_vector(Vec3::new(0.7, -1.9, 0.4)).unwrap();
+        let mut q = UnitQuaternion::IDENTITY;
+        for _ in 0..10_000 {
+            q = step.mul(q);
+            assert!(q.valid());
+        }
+        assert_eq!(q.as_array(), [q.w(), q.x(), q.y(), q.z()]);
+    }
+
+    #[test]
+    fn history_policies_reset_safely() {
+        use HistoryTransportPolicy::{AlwaysReset, EuclideanTangent, ResetOnLargeRotation};
+        let small = Vec3::new(0.1, 0.0, 0.0);
+        let large = Vec3::new(0.0, 0.6, 0.0);
+        let limited = ResetOnLargeRotation { threshold_rad: 0.5 };
+        assert!(should_reset_history(small, AlwaysReset));
+        assert!(!should_reset_history(large, EuclideanTangent));
+        assert!(!should_reset_history(small, limited));
+        assert!(should_reset_history(large, limited));
+        assert!(!should_reset_history(Vec3::new(0.5, 0.0, 0.0), limited));
+        for bad in [f64::NAN, f64::INFINITY] {
+            for policy in [AlwaysReset, EuclideanTangent, limited] {
+                assert!(should_reset_history(Vec3::new(0.0, bad, 0.0), policy));
+            }
+        }
+        for threshold_rad in [-1.0, f64::NAN, f64::INFINITY] {
+            assert!(should_reset_history(
+                small,
+                ResetOnLargeRotation { threshold_rad }
+            ));
+        }
+        let gradient = Vec3::new(1.5, -2.0, 0.25);
+        for policy in [AlwaysReset, EuclideanTangent, limited] {
+            assert_eq!(
+                transport_tangent_gradient(large, gradient, policy),
+                gradient
+            );
+        }
+    }
+
+    fn matrix_mul(rows: [Vec3; 3], v: Vec3) -> Vec3 {
+        Vec3::new(rows[0].dot(v), rows[1].dot(v), rows[2].dot(v))
+    }
+
+    /// `Exp(phi + h d) Exp(phi)^-1 = Exp(h J d) + O(h^2)`, and the transpose
+    /// helper is the adjoint of the same matrix.
+    #[test]
+    fn left_jacobian_matches_the_exponential_map() {
+        let direction = Vec3::new(-0.3, 0.8, 0.5);
+        let other = Vec3::new(1.1, 0.2, -0.7);
+        for r in [0.0, 1e-9, 9.99e-3, 1.001e-2, 0.7, 2.4, 3.1] {
+            let phi = Vec3::new(2.0, -1.0, 2.0) * (r / 3.0);
+            let rows = left_jacobian_so3(phi);
+            let h = 1e-6;
+            let at = |s: f64| UnitQuaternion::from_rotation_vector(phi + direction * s).unwrap();
+            let base = at(0.0).conjugate();
+            let numerical = (at(h).mul(base).to_rotation_vector()
+                - at(-h).mul(base).to_rotation_vector())
+                * (0.5 / h);
+            let analytic = matrix_mul(rows, direction);
+            assert!(
+                (numerical - analytic).norm() < 1e-8,
+                "{r}: {numerical:?} {analytic:?}"
+            );
+            let transposed = left_jacobian_transpose_mul(phi, other);
+            assert!((transposed.dot(direction) - other.dot(analytic)).abs() < 1e-14);
+        }
+        assert_eq!(left_jacobian_transpose_mul(Vec3::ZERO, other), other);
+    }
+
+    /// Series and closed forms must meet at the switching radius.
+    #[test]
+    fn left_jacobian_coefficients_are_continuous() {
+        let below = left_jacobian_coefficients(JACOBIAN_SERIES_RADIUS * (1.0 - 1e-12));
+        let above = left_jacobian_coefficients(JACOBIAN_SERIES_RADIUS);
+        assert!((below.0 - above.0).abs() < 1e-13);
+        // The closed form of b carries about 6 epsilon / r^2 of roundoff.
+        assert!((below.1 - above.1).abs() < 1e-11);
+        assert_eq!(left_jacobian_coefficients(0.0), (0.5, 1.0 / 6.0));
+    }
+
+    #[test]
+    fn local_chart_gradient_matches_finite_differences() {
+        let k = geometry(2);
+        let base = Pose {
+            translation: Vec3::new(0.4, -0.3, 0.2),
+            orientation: UnitQuaternion::from_rotation_vector(Vec3::new(1.0, 0.5, -0.8)).unwrap(),
+            torsions: vec![PI - 0.05, -1.2],
+        };
+        let chart = LocalChart::new(base.clone()).unwrap();
+        assert_eq!(chart.dimension(), 8);
+        assert_eq!(chart.pose_at(&[0.0; 8]).unwrap(), base);
+        // ||phi|| = 0.7, and the first torsion crosses the wrap.
+        let z = [0.3, -0.2, 0.5, 0.2, -0.3, 0.6, 0.15, -0.4];
+        let value = |z: &[f64]| {
+            let mut x = vec![Vec3::ZERO; 5];
+            k.apply_pose(&chart.pose_at(z).unwrap(), &mut x).unwrap();
+            energy(&x)
+        };
+        let pose = chart.pose_at(&z).unwrap();
+        let mut x = vec![Vec3::ZERO; 5];
+        k.apply_pose(&pose, &mut x).unwrap();
+        let cartesian: Vec<_> = x
+            .iter()
+            .enumerate()
+            .map(|(i, v)| *v - Vec3::new(i as f64 * 0.3, -0.4, 0.7))
+            .collect();
+        let mut tangent = [0.0; 8];
+        k.project_gradient(&pose, &x, &cartesian, &mut tangent)
+            .unwrap();
+        let mut gradient = [0.0; 8];
+        chart
+            .pullback_gradient(&z, &tangent, &mut gradient)
+            .unwrap();
+        let h = 1e-6;
+        for i in 0..8 {
+            let (mut plus, mut minus) = (z, z);
+            plus[i] += h;
+            minus[i] -= h;
+            let numerical = (value(&plus) - value(&minus)) / (2.0 * h);
+            assert!(
+                (numerical - gradient[i]).abs() < 1e-7,
+                "{i}: {numerical} != {}",
+                gradient[i]
+            );
+        }
+        // The check discriminates against skipping the Jacobian.
+        assert!((3..6).any(|i| (tangent[i] - gradient[i]).abs() > 1e-2));
+    }
+
+    #[test]
+    fn local_chart_rejects_points_outside_its_domain() {
+        let chart = LocalChart::new(Pose::identity(1)).unwrap();
+        let mut out = [7.0; 7];
+        for phi in [PI, PI + 0.1, 100.0] {
+            let z = [0.0, 0.0, 0.0, 0.0, phi, 0.0, 0.0];
+            assert!(matches!(chart.pose_at(&z), Err(EvalError::OutOfDomain(_))));
+            assert!(matches!(
+                chart.pullback_gradient(&z, &[0.0; 7], &mut out),
+                Err(EvalError::OutOfDomain(_))
+            ));
+        }
+        assert!(chart
+            .pose_at(&[0.0, 0.0, 0.0, PI - 1e-9, 0.0, 0.0, 0.0])
+            .is_ok());
+        for index in 0..7 {
+            let mut z = [0.0; 7];
+            z[index] = f64::NAN;
+            assert!(matches!(chart.pose_at(&z), Err(EvalError::NonFinite(_))));
+        }
+        let mut bad = [0.0; 7];
+        bad[6] = f64::INFINITY;
+        assert!(chart.pullback_gradient(&[0.0; 7], &bad, &mut out).is_err());
+        assert_eq!(out, [7.0; 7]);
+        assert!(chart.pose_at(&[0.0; 6]).is_err());
+        let mut invalid = Pose::identity(0);
+        invalid.translation.x = f64::NAN;
+        assert!(LocalChart::new(invalid).is_err());
     }
 }

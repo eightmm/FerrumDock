@@ -1,8 +1,8 @@
 # Local optimization strategy
 
-Status: experiment design, not a selected fast optimizer. Updated 2026-12-01.
+Status: experiment design with CPU references; no fast optimizer is selected. Updated 2026-12-02.
 
-The bootstrap BFGS implementation is a generic Euclidean numerical reference. It is not yet a molecular minimizer or a verified reproduction of GNINA. The first molecular/GPU implementation must establish a baseline before changing optimizer families.
+The `fd-optim` implementations are generic Euclidean numerical references. CPU BFGS can minimize the molecular search objective through the [fixed local chart](search-and-pose-spec.md#31-fixed-local-chart-for-the-first-molecular-bfgs) (`fd_scoring::FixedChartObjective`); this is not a validated molecular baseline or a verified reproduction of GNINA. The first molecular/GPU implementation must establish a baseline before changing optimizer families.
 
 ## 1. What should be optimized
 
@@ -44,6 +44,35 @@ Each implementation must declare and test:
 - Convergence, evaluation-budget exhaustion, and failed line search as distinct terminations.
 
 Nonfinite proposals should never be accepted as improvements. A failure should retain a known valid state and carry a reason, not fabricate convergence. Gradients and energies must represent the same declared objective, including its boundary and interpolation treatment.
+
+### Implemented CPU reference behavior
+
+OPT-00 through OPT-03 exist as FP64 CPU references (`minimize`,
+`minimize_lbfgs`, `minimize_cautious_lbfgs`, `minimize_adadelta`). Only BFGS has
+been run on molecular objectives. None of this is a comparison between them.
+
+**Trial rejection.** A non-finite or `OutOfDomain` trial (for example a chart
+rotation of `pi` or more) is rejected: line searches shorten the step, ADADELTA
+stops with `LineSearchFailed`. At the initial point either is an error. Other
+objective errors, including `SingularGeometry`, abort the solve.
+
+**OPT-02 Armijo fallback.** The cautious L-BFGS search brackets for a step
+meeting both Armijo and the weak-Wolfe curvature condition. If it ends without
+one (line-search step count, evaluation budget, minimum/maximum step or an
+exhausted bracket), it accepts the **lowest-energy Armijo-satisfying trial** it
+saw. That step has no curvature guarantee. Its `(s, y)` pair is stored only if
+it passes the cautious test `s'y > cautious_eps * ||g|| * ||s||^2`. With no
+Armijo trial, the solve ends with `LineSearchFailed` or `MaximumEvaluations`.
+OPT-02 is therefore not a pure weak-Wolfe method, and this fallback must be
+part of any description of its results.
+
+**OPT-03 best state.** ADADELTA has no line search, so energy can rise. The
+update sequence continues from the current iterate, but the returned point,
+energy, gradient and gradient norm are those of the lowest-energy valid state
+(ties: smaller gradient norm). Iteration and evaluation counts cover the whole
+trajectory. Convergence is tested on the current iterate; if that iterate meets
+the tolerance but the returned state does not, termination is
+`BestStateNotConverged`, never `GradientConverged`.
 
 ## 4. Later candidates
 

@@ -159,7 +159,7 @@ fn receptors_and_ligands_load_with_expected_topology() {
         assert_eq!(ligand.reported_torsdof, Some(torsions), "{id}");
         assert_eq!(ligand.to_scoring_sites().len(), heavy, "{id}");
         let kinematics = ligand.to_kinematics().expect(id);
-        assert_eq!(kinematics.joints.len(), torsions);
+        assert_eq!(kinematics.joints().len(), torsions);
         let mut moved = vec![Vec3::ZERO; ligand_atoms];
         kinematics
             .apply_pose(&Pose::identity(torsions), &mut moved)

@@ -98,7 +98,11 @@ impl BfgsOptions {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Termination {
+    /// The returned state satisfies the gradient tolerance.
     GradientConverged,
+    /// ADADELTA only: the last iterate met the gradient tolerance, but an
+    /// earlier state with lower energy, which does not meet it, is returned.
+    BestStateNotConverged,
     MaximumIterations,
     MaximumEvaluations,
     LineSearchFailed,
@@ -108,6 +112,7 @@ impl fmt::Display for Termination {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::GradientConverged => "gradient-converged",
+            Self::BestStateNotConverged => "best-state-not-converged",
             Self::MaximumIterations => "maximum-iterations",
             Self::MaximumEvaluations => "maximum-evaluations",
             Self::LineSearchFailed => "line-search-failed",
@@ -117,7 +122,10 @@ impl fmt::Display for Termination {
 
 #[derive(Clone, Debug)]
 pub struct OptimizationResult {
-    /// Last accepted point; rejected trial points are never returned as results.
+    /// Best valid state. For the line-search methods, whose accepted energies
+    /// never increase, this is the last accepted point; ADADELTA returns its
+    /// lowest-energy evaluated point. Rejected line-search trials are never
+    /// returned.
     pub point: Vec<f64>,
     pub energy: f64,
     pub gradient: Vec<f64>,
@@ -177,7 +185,8 @@ impl From<EvalError> for OptimizeError {
 /// Armijo backtracking does not guarantee positive BFGS curvature. When the
 /// curvature pair is unsuitable or the matrix update overflows, this reference
 /// resets to the identity rather than using a non-descent matrix. Non-finite
-/// trial evaluations are rejected; a non-finite initial evaluation is an error.
+/// and [`EvalError::OutOfDomain`] trial evaluations are rejected and the step
+/// is shortened; the same failure at the initial point is an error.
 /// Budget exhaustion and failed line search are returned with a distinct
 /// termination reason, never labelled convergence.
 pub fn minimize<O: Objective + ?Sized>(
@@ -274,7 +283,7 @@ pub fn minimize<O: Objective + ?Sized>(
                             break;
                         }
                     }
-                    Err(EvalError::NonFinite(_)) => {}
+                    Err(EvalError::NonFinite(_) | EvalError::OutOfDomain(_)) => {}
                     Err(error) => return Err(error.into()),
                 }
             }
@@ -835,5 +844,113 @@ mod tests {
         assert!(minimize_lbfgs(&q, &[], &LbfgsOptions::default()).is_err());
         assert!(minimize_cautious_lbfgs(&q, &[], &CautiousLbfgsOptions::default()).is_err());
         assert!(minimize_adadelta(&q, &[], &AdadeltaOptions::default()).is_err());
+    }
+
+    #[test]
+    fn adadelta_returns_the_best_valid_state() {
+        // With a huge epsilon the first step is about -g: x -> -2x, energy x4.
+        let q = Quadratic::new(vec![0.0], vec![3.0]).unwrap();
+        let options = AdadeltaOptions {
+            epsilon: 1e6,
+            max_iterations: 1,
+            ..AdadeltaOptions::default()
+        };
+        let r = minimize_adadelta(&q, &[0.001], &options).unwrap();
+        assert_eq!(r.point, [0.001], "{r:?}");
+        assert_eq!(r.energy, 0.5 * 0.001 * (3.0 * 0.001));
+        assert_eq!(r.gradient, [3.0 * 0.001]);
+        assert_eq!(r.gradient_norm, 3.0 * 0.001);
+        assert_eq!((r.iterations, r.evaluations), (1, 2));
+        assert_eq!(r.termination, Termination::MaximumIterations);
+    }
+
+    /// Scripted values: the start, an improvement, then a worse flat point.
+    struct Scripted {
+        calls: Cell<usize>,
+        steps: &'static [(f64, f64)],
+    }
+    impl Objective for Scripted {
+        fn dimension(&self) -> usize {
+            1
+        }
+        fn evaluate(&self, _: &[f64], gradient: &mut [f64]) -> Result<f64, EvalError> {
+            let call = self.calls.get();
+            self.calls.set(call + 1);
+            let Some(&(energy, g)) = self.steps.get(call) else {
+                return Err(EvalError::NonFinite("end of script"));
+            };
+            gradient[0] = g;
+            Ok(energy)
+        }
+    }
+
+    #[test]
+    fn adadelta_keeps_an_earlier_best_state_on_every_exit() {
+        // Exit by a rejected candidate.
+        let objective = Scripted {
+            calls: Cell::new(0),
+            steps: &[(3.0, 1.0), (1.0, 2.0), (2.0, 1.0)],
+        };
+        let r = minimize_adadelta(&objective, &[0.0], &AdadeltaOptions::default()).unwrap();
+        assert_eq!(r.termination, Termination::LineSearchFailed);
+        assert_eq!((r.energy, r.gradient_norm), (1.0, 2.0));
+        assert_eq!(r.gradient, [2.0]);
+        assert!(r.point[0] < 0.0);
+        assert_eq!((r.iterations, r.evaluations), (2, 4));
+        // A higher-energy converged iterate is not reported as convergence.
+        let objective = Scripted {
+            calls: Cell::new(0),
+            steps: &[(3.0, 1.0), (5.0, 0.0)],
+        };
+        let r = minimize_adadelta(&objective, &[0.0], &AdadeltaOptions::default()).unwrap();
+        assert_eq!(r.termination, Termination::BestStateNotConverged);
+        assert!(!r.converged());
+        assert_eq!((r.point[0], r.energy, r.gradient_norm), (0.0, 3.0, 1.0));
+        assert_eq!((r.iterations, r.evaluations), (1, 2));
+    }
+
+    /// A shifted parabola defined only for `x < 1`.
+    struct BoundedDomain;
+    impl Objective for BoundedDomain {
+        fn dimension(&self) -> usize {
+            1
+        }
+        fn evaluate(&self, point: &[f64], gradient: &mut [f64]) -> Result<f64, EvalError> {
+            if point[0] >= 1.0 {
+                return Err(EvalError::OutOfDomain("fixture domain"));
+            }
+            gradient[0] = 10.0 * (point[0] - 0.5);
+            Ok(5.0 * (point[0] - 0.5).powi(2))
+        }
+    }
+
+    #[test]
+    fn out_of_domain_trials_backtrack_and_initial_points_fail() {
+        for result in [
+            minimize(&BoundedDomain, &[0.0], &BfgsOptions::default()),
+            minimize_lbfgs(&BoundedDomain, &[0.0], &LbfgsOptions::default()),
+            minimize_cautious_lbfgs(&BoundedDomain, &[0.0], &CautiousLbfgsOptions::default()),
+        ] {
+            let result = result.unwrap();
+            assert!(result.converged(), "{result:?}");
+            assert!((result.point[0] - 0.5).abs() < 1e-6);
+            assert!(result.evaluations > result.iterations + 1);
+        }
+        let r = minimize_adadelta(
+            &BoundedDomain,
+            &[0.0],
+            &AdadeltaOptions {
+                epsilon: 1e6,
+                max_step_norm: 10.0,
+                ..AdadeltaOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(r.termination, Termination::LineSearchFailed);
+        assert_eq!(r.point, [0.0]);
+        assert!(matches!(
+            minimize(&BoundedDomain, &[2.0], &BfgsOptions::default()),
+            Err(OptimizeError::Evaluation(EvalError::OutOfDomain(_)))
+        ));
     }
 }

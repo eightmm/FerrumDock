@@ -15,8 +15,8 @@ pub mod reporting;
 
 pub use grid::{GridCacheKey, ReceptorGrid};
 pub use molecular::{
-    EnergyBreakdown, EvaluationMode, MolecularEvaluation, MolecularSystem, PoseObjective,
-    SearchBox, XsSiteTemplate, XS_PROBE_PARAMETERS, XS_TYPE_COUNT,
+    EnergyBreakdown, EvaluationMode, FixedChartObjective, MolecularEvaluation, MolecularSystem,
+    PoseObjective, SearchBox, XsSiteTemplate, XS_PROBE_PARAMETERS, XS_TYPE_COUNT,
 };
 pub use reporting::{
     report_score, ReportedScore, ReportingMode, TorsionAccounting, VINA_ROTATIONAL_WEIGHT,
