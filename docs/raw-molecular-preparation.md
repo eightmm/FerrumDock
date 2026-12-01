@@ -1,0 +1,57 @@
+# Raw ligand and receptor preparation
+
+Status: draft for review, not implemented. Work IDs FD-016.01–.07 are proposed in [PR #3](https://github.com/eightmm/FerrumDock/pull/3). This is an independently reviewable companion, based on the same main revision; the common gateway contract must be settled before implementation. Follow [prepared input](prepared-input-spec.md), [chemistry and scoring](chemistry-and-scoring.md), and [validation](compatibility-and-validation.md). Do not delay the prepared-only CUDA prototype.
+
+## 1. Responsibility and initial tool choices
+
+Use pinned RDKit for ligand graph ingestion, sanitization, stereochemistry and optional conformer generation; use a pinned Meeko adapter to produce ordinary AutoDock labels, charge provenance, rigid fragments and torsion data. Meeko requires a 3D RDKit molecule with actual hydrogen atoms: it does not add H or generate 3D ligand positions. Obtain the authoritative graph and atom transformation map from the same backend session, not by reconstructing bond order from PDBQT. Rust validates the output and assigns the chosen XS/scoring view. Preserve prepared-only execution independently of these optional dependencies. Exact versions and supported APIs must be tested before selection; no dependency lock or actual adapter is supplied here.
+
+## 2. Ligand inputs: FD-016.01/.02
+
+Read SDF/MOL V2000 and V3000 with explicit record selection; retain source record ordinal, raw identity, atom/bond data, formal charge, isotopes, stereo annotations, coordinates and relevant user properties. Start using toolkit readers rather than writing a partial chemical parser. Validate declared 2D/3D data and finite coordinates; do not treat a 2D conformer as a validated 3D docking conformer. Preserve original graph separately from normalized graph. Sanitize with a named toolkit/version/options; aromatic or kekulized representation changes must be recorded without claiming a new chemical identity. Sanitization error, unsupported bond type, graph ambiguity and unsupported scorer are different diagnostics.
+
+Default policy proposal ligand-preserve-v1:
+- One connected, supported small molecule; salts, multiple components and mixtures require explicit selection or an independently validated policy. Never automatically pick largest fragment for a supplied complex.
+- Preserve provided formal charge, protonation, tautomer and specified stereochemistry. Hydrogen addition fills chemically implied hydrogen counts under that state; it is not pH prediction. Record newly created H parent IDs. Undefined stereocenters stay undefined; require a chosen state for docking if the geometry would arbitrarily fix them.
+- Keep supplied valid 3D heavy-atom positions; H geometry generation is explicit. Optional relaxation, conformer generation or replacement changes geometry and creates a distinct prepared artifact.
+- Execute the selected AD preparation with all hydrogen atoms present. Retain pre-merge graph and backend atom maps, charge model and merge policy. If nonpolar H is merged, map it to its parent and preserve its charge transfer; retained HD participates in contextual typing before XS pair-site filtering. Do not re-add or re-merge prepared H.
+- Capture Meeko molecule setup and output-index map together with written PDBQT. Verify one-to-one mapping for retained atoms, generated and removed atom records, bond endpoints, root/branches, active vs reported torsions and consistency between prepared coordinates/charges/types and sidecar. Store the original SDF graph for output; reconstruct coordinates using stable IDs, not a PDBQT-to-SDF bond guess.
+- Disable special macrocycle glue/hydrated/reactive features for ordinary profile. Unsupported types, broken connectivity, missing charges or failed preparation must not be replaced with generic values. The initial prepared importer intentionally requires finite charge even for Vina; an alternative charge-optional native path needs a new explicit schema/profile.
+
+For MOL2, do not interpret SYBYL labels as AD labels. Preserve source charge convention, substructure and aromatic bond annotations; convert only through validated graph/typing rules. For ligand PDB/mmCIF require authoritative component graph (CCD, supplied SDF/SMILES and unique atom map), or a separately named inference policy. Names and distances alone are not a general bond-order solution.
+
+## 3. SMILES, 2D, molecular-state enumeration: FD-016.03
+
+SMILES supplies graph and stereo annotations, not a pose. Choose policy for salts and undefined stereo before embedding. Use pinned RDKit ETKDG parameters, deterministic record/state/conformer seed derivation, bounded attempts and distinct failure status. Preserve supplied stereo, validate generated conformer chirality and graph, track conformer IDs and optional optimization method/parameters; avoid changing supplied 3D coordinates without request. Embedding failure is not a zero-coordinate fallback.
+
+Optional protonation/tautomer enumeration uses a separately selected/versioned tool and explicit pH/range (when meaningful), state cap, deduplication, ordering and lineage. Do not invent a universal pH default or imply RDKit alone predicts pKa. Each chemically distinct state gets independent preparation, scorer typing and results. Conformers of one state are alternative initial geometries, not separate chemical identities. Ranking across states may need reference corrections; do not treat minimum docking energy across an unlimited enumeration as calibrated affinity. Record attempted, generated, rejected and docked counts. No enumeration by default in preserve mode.
+
+## 4. Receptor input: FD-016.04/.05
+
+For PDB and PDBx/mmCIF, retain original atom/residue/chain IDs including model, insertion code, altloc, occupancy, author and label identifiers where supplied. Distinguish asymmetric unit and biological assembly; apply only explicit assembly transforms and map generated copies to source IDs. Choose one declared model/assembly and chain/component selection for initial rigid receptor. Reject multi-model ambiguity unless selection is explicit. Preserve original coordinate frame and record any transformations used for receptor and ligand.
+
+Altloc handling must select residue-consistent compatible alternatives (including shared blank-altloc atoms), not independently maximize occupancy for each atom and create a chemically inconsistent hybrid. Record chosen alternate ID, tie handling, missing occupancies and unresolved inter-residue constraints; stop or require explicit selection for ambiguous sites. Validate exact element identity; protein CA is an alpha carbon, not calcium. Use component/residue templates for bonds and formal charges, including cross-residue polymer links. Do not infer peptide/disulfide link from sequence number alone; validate chain breaks, missing segments and declared connectivity.
+
+Meeko receptor templates can supply residue chemistry and hydrogens; its matching expects the needed heavy-atom topology and cannot be assumed to repair incomplete residues. Pin the tool/version/templates and adapter mapping. Support standard amino acids first with explicit termini, histidine tautomer/protonation, disulfides, cysteine states and any nonstandard residue handling. Record each residue's selected template and evidence, H additions and all changes. Template mismatch/missing heavy atoms produce a diagnostic; optional repair (e.g. a separately pinned PDBFixer adapter) must record original and rebuilt atoms and coordinates. Do not fill missing loops or alter binding-site heavy atoms silently. If the binding box depends on an omitted/ambiguous residue, flag it before docking. H placement is an approximation; not a claim of correct pocket protonation. Any hydrogen optimization or relaxation is opt-in and recorded.
+
+## 5. Nonpolymer and nonstandard chemistry: FD-016.06/.07
+
+A recognized PDB HETATM is not necessarily a ligand to discard. Classify selected components using chemical identity, not just record kind. Require explicit keep/remove/unsupported policy for water, buffer, ions, cofactors, modified residues and the original bound ligand. If reference ligand is removed for redocking, preserve it for box/reference metadata and never include it in receptor scoring accidentally. A retained cofactor must have supported graph and scorer types; a metal label or generic Met_D assignment does not validate coordination chemistry. Retained waters need a supported fixed-water profile or separate water model; no generic oxygen fallback. Record spatial proximity to search region as a diagnostic, not sufficient evidence of safe omission.
+
+Macrocycles require ring closure or explicit rigid/conformer treatment; peptide/high-torsion ligands need separate search validation; covalent and reactive ligands require attachment/geometry and objective changes; DNA/RNA, glycan, modified residue and metal complexes need validated component and scorer profiles. These are staged features, not supported by ordinary input parsing. No broad all-chemistry promise.
+
+## 6. Validation matrix and implementation handoff
+
+| Fixture | Required assertions |
+| --- | --- |
+| Alcohol, ether, amide, pyridine, pyrrole, imidazole, quaternary ammonium, carboxylate, sulfonamide | source graph, charge/stereo, H and AD label assignment verified by pinned tool; do not substitute generic H-bond heuristics |
+| Chlorinated/brominated ligand; aromatic and nonaromatic carbon | element case, AD/XS separation, source atom order and output graph |
+| Multi-SDF records, salts, invalid valence, missing stereo, missing 3D, failed embedding | exact per-record diagnostics and deterministic supported behavior |
+| H addition/merge and shuffled atom records | retained ID bijection, parent map, charge conservation under declared precision, no double merge |
+| Standard receptor, chain break, termini, HIS variants and disulfides | template and inter-residue bonds, residue IDs, coordinate retention |
+| Altloc, insertion code, two models, mmCIF author/label IDs, missing heavy atom | explicit selection or failure; no hybrid conformer or invisible repair |
+| Cofactor/metal/water/macrocycle/peptide/covalent examples | explicit policy and supported-profile gating; no false success |
+
+Start with authored or redistributable small fixtures, then representative real structures with licenses and hashes. Compare preparation throughput and coverage separately from molecular score and docking quality. Add backend-version lock and an optional test suite for those dependencies; CPU reference tests must remain runnable without Python. FD-016.02/.05 complete only when the existing strict importer accepts real prepared artifacts and round-trip chemistry/atom maps pass. Do not mark the tasks complete from documentation alone.
+
+References (actual versions to pin in implementation): [Meeko ligand overview](https://meeko.readthedocs.io/en/develop/lig_overview.html), [Meeko ligand options](https://meeko.readthedocs.io/en/develop/lig_cli_options.html), [Meeko advanced ligand preparation](https://apidocmeeko.readthedocs.io/en/latest/lig_prep_advanced.html), [Meeko receptor overview](https://apidocmeeko.readthedocs.io/en/latest/rec_overview.html), [RDKit documentation](https://www.rdkit.org/docs/), [PDBFixer](https://github.com/openmm/pdbfixer), [PDBx/mmCIF](https://mmcif.wwpdb.org/). No external source/templates are copied or bundled here.
