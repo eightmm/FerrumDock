@@ -1,23 +1,23 @@
 //! `ferrumdock dock` subcommand: validated CPU Monte Carlo + local
-//! minimization docking with deterministic PRNG, receptor-frame heavy-atom RMSD
-//! clustering, and atomic run-directory output.
+//! minimization docking wired directly to [`fd_optim::mc_search`] and
+//! [`fd_optim::rmsd`], with atomic run-directory output.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::f64::consts::{PI, TAU};
 use std::fs;
 use std::path::Path;
 use std::time::Instant;
 
-use fd_chem::{build_molecular_system, load_prepared_molecule, Element, PreparedMolecule};
-use fd_core::{wrap_angle_pi, Objective, Pose, UnitQuaternion, Vec3};
-use fd_optim::{
-    minimize, minimize_adadelta, minimize_cautious_lbfgs, minimize_lbfgs, AdadeltaOptions,
-    BfgsOptions, CautiousLbfgsOptions, LbfgsOptions, OptimizationResult, OptimizeError,
-    Termination, MAX_BFGS_DIMENSION,
+use fd_chem::{build_molecular_system, load_prepared_molecule, Element};
+use fd_core::{EvalError, Pose, Vec3};
+use fd_optim::mc_search::{
+    run_mc_search, OptimizerVariant, PoseEnergy, PoseEvaluation, PoseSearchEvaluator,
+    SearchBoxBounds, SearchConfig, SearchStopReason,
 };
+use fd_optim::rmsd::{direct_rmsd, DEFAULT_RMSD_CUTOFF_ANGSTROM};
+use fd_optim::MAX_BFGS_DIMENSION;
 use fd_scoring::{
-    report_score, EnergyBreakdown, FixedChartObjective, MolecularSystem, ReceptorGrid,
-    ReportingMode, SearchBox, TorsionAccounting, VinaPairScorer, VINA_ROTATIONAL_WEIGHT,
+    report_score, EnergyBreakdown, EvaluationMode, MolecularSystem, ReceptorGrid, ReportingMode,
+    SearchBox, TorsionAccounting, VinaPairScorer, VINA_ROTATIONAL_WEIGHT,
 };
 
 use crate::manifest::{
@@ -32,38 +32,8 @@ const DEFAULT_EXHAUSTIVENESS: usize = 8;
 const DEFAULT_NUM_MODES: usize = 9;
 const DEFAULT_MC_STEPS: usize = 16;
 const DEFAULT_LOCAL_EVALS: usize = 128;
-const DEFAULT_RMSD_CUTOFF_ANGSTROM: f64 = 2.0;
 const DEFAULT_MC_TEMP_KCAL_MOL: f64 = 1.2;
 const FEASIBILITY_BOX_TOLERANCE_ANGSTROM: f64 = 1e-3;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OptimizerVariant {
-    Opt00Bfgs,
-    Opt01Lbfgs,
-    Opt02CautiousLbfgs,
-    Opt03Adadelta,
-}
-
-impl OptimizerVariant {
-    fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "opt00" => Some(Self::Opt00Bfgs),
-            "opt01" => Some(Self::Opt01Lbfgs),
-            "opt02" => Some(Self::Opt02CautiousLbfgs),
-            "opt03" => Some(Self::Opt03Adadelta),
-            _ => None,
-        }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Opt00Bfgs => "opt00",
-            Self::Opt01Lbfgs => "opt01",
-            Self::Opt02CautiousLbfgs => "opt02",
-            Self::Opt03Adadelta => "opt03",
-        }
-    }
-}
 
 struct DockArgs {
     receptor_path: String,
@@ -91,6 +61,50 @@ fn usage_err(msg: impl Into<String>) -> (u8, String) {
 
 fn exec_err(msg: impl std::fmt::Display) -> (u8, String) {
     (1, msg.to_string())
+}
+
+/// CPU [`ReceptorGrid`] adapter for [`fd_optim::mc_search::PoseSearchEvaluator`].
+///
+/// `mc_search` represents `pose.translation` directly as the world-frame root
+/// anchor position inside the search box, whereas [`fd_core::MolecularKinematics`]
+/// defines `pose.translation` as an offset from `pivot_ref()`. Subtracting
+/// `pivot_ref()` preserves gradients (`d(t - c0)/dt = I`) and outputs true
+/// receptor-frame coordinates.
+struct CpuGridEvaluator<'a> {
+    system: &'a MolecularSystem,
+    grid: &'a ReceptorGrid,
+    heavy_indices: &'a [usize],
+}
+
+impl PoseSearchEvaluator for CpuGridEvaluator<'_> {
+    fn active_torsions(&self) -> usize {
+        self.system.kinematics.joints().len()
+    }
+
+    fn heavy_atom_indices(&self) -> &[usize] {
+        self.heavy_indices
+    }
+
+    fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+        let shifted = Pose {
+            translation: pose.translation - self.system.kinematics.pivot_ref(),
+            orientation: pose.orientation,
+            torsions: pose.torsions.clone(),
+        };
+        let eval = self.system.evaluate_grid(self.grid, &shifted)?;
+        let b = eval.breakdown;
+        Ok(PoseEvaluation {
+            energy: PoseEnergy {
+                intermolecular: b.intermolecular,
+                intramolecular: b.intramolecular,
+                box_penalty: b.box_penalty,
+                constraint_penalty: b.constraint_penalty,
+                search_objective: b.search_objective,
+            },
+            atom_coords: eval.atom_coords,
+            param_gradient: eval.param_gradient,
+        })
+    }
 }
 
 /// Entry point for `ferrumdock dock`.
@@ -155,8 +169,37 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         return Err(usage_err("ligand contains no heavy atoms"));
     }
 
+    let mut box_bounds = SearchBoxBounds::new(search_box.center, search_box.size)
+        .map_err(|e| usage_err(format!("invalid search box: {e}")))?;
+    box_bounds.feasibility_tolerance_angstrom = FEASIBILITY_BOX_TOLERANCE_ANGSTROM;
+    let ligand_hash = u64::from_str_radix(&ligand.provenance.input_sha256[..16], 16).unwrap_or(0);
+
+    let mut search_cfg = SearchConfig::new(box_bounds);
+    search_cfg.seed = cfg.seed;
+    search_cfg.ligand_identity_hash = ligand_hash;
+    search_cfg.num_chains = cfg.exhaustiveness;
+    search_cfg.proposals_per_chain = cfg.mc_steps;
+    search_cfg.temperature_energy = DEFAULT_MC_TEMP_KCAL_MOL;
+    search_cfg.archive_capacity = cfg.num_modes.max(64);
+    search_cfg.archive_rmsd_cutoff = DEFAULT_RMSD_CUTOFF_ANGSTROM;
+    search_cfg.energy_window = None;
+    search_cfg.num_modes = cfg.num_modes;
+    search_cfg.local_opt.variant = cfg.optimizer;
+    search_cfg.local_opt.max_evaluations = cfg.local_evals;
+    search_cfg.local_opt.max_iterations = cfg.local_evals;
+    if cfg.optimizer == OptimizerVariant::Opt03Adadelta {
+        search_cfg.local_opt.adadelta_max_step_norm = 0.5;
+    }
+
+    let evaluator = CpuGridEvaluator {
+        system: &system,
+        grid: &grid,
+        heavy_indices: &heavy_indices,
+    };
+
     let search_start = Instant::now();
-    let search = run_mc_search(&system, &grid, &ligand, &heavy_indices, &cfg)?;
+    let search = run_mc_search(&evaluator, &search_cfg)
+        .map_err(|e| exec_err(format!("MC search failed: {e}")))?;
     let search_ms = search_start.elapsed().as_secs_f64() * 1000.0;
 
     let receptor_summary = MoleculeInputSummary::from_prepared(
@@ -172,7 +215,20 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         system.ligand_sites.len(),
     );
 
-    if search.retained.is_empty() {
+    let acc = &search.accounting;
+    let total_local_solves = acc.init_attempts + acc.proposals_attempted;
+    let failed_local_solves = acc.proposals_rejected_local_failure
+        + acc.init_attempts.saturating_sub(acc.chains_initialized);
+    let truncated_local_solves = acc.proposals_truncated_local;
+    let converged_local_solves =
+        total_local_solves.saturating_sub(truncated_local_solves + failed_local_solves);
+
+    if search.candidates.is_empty()
+        || matches!(
+            search.stop_reason,
+            SearchStopReason::NoFeasiblePoses | SearchStopReason::AllChainsFailedInitialization
+        )
+    {
         let write_start = Instant::now();
         let empty_poses: Vec<PoseOutputRecord> = Vec::new();
         let tsv = format_scores_tsv(&empty_poses, cfg.optimizer.as_str()).map_err(exec_err)?;
@@ -197,15 +253,15 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
             receptor: receptor_summary,
             ligand: ligand_summary,
             effort: EffortSummary {
-                chains_requested: cfg.exhaustiveness,
-                chains_completed: search.chains_completed,
+                chains_requested: acc.chains_requested,
+                chains_completed: acc.chains_initialized,
                 mc_proposals_requested: cfg.exhaustiveness * cfg.mc_steps,
-                mc_proposals_completed: search.proposals_completed,
-                total_evaluations: search.total_evaluations,
-                total_local_solves: search.total_local_solves,
-                converged_local_solves: search.converged_local_solves,
-                truncated_local_solves: search.truncated_local_solves,
-                failed_local_solves: search.failed_local_solves,
+                mc_proposals_completed: acc.proposals_attempted,
+                total_evaluations: acc.total_joint_evaluations,
+                total_local_solves,
+                converged_local_solves,
+                truncated_local_solves,
+                failed_local_solves,
                 feasible_candidates_observed: 0,
                 num_modes_requested: cfg.num_modes,
                 num_modes_written: 0,
@@ -218,7 +274,10 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
             },
             poses: empty_poses,
             artifacts: vec![scores_art],
-            diagnostics: Some("no feasible pose found inside the declared search box".to_owned()),
+            diagnostics: Some(format!(
+                "no feasible pose found inside the declared search box ({:?})",
+                search.stop_reason
+            )),
         })
         .map_err(exec_err)?;
         write_atomic_artifact(out_dir, "manifest.json", "json", manifest_text.as_bytes())
@@ -228,21 +287,25 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         ));
     }
 
-    let best_intra = search.retained[0].breakdown.intramolecular;
-    let best_heavy: Vec<Vec3> = heavy_indices
-        .iter()
-        .map(|&idx| search.retained[0].atom_coords[idx])
-        .collect();
+    let best_intra = search.candidates[0].energy.intramolecular;
     let torsion_acc = TorsionAccounting {
         vina_effective_torsions: ligand.vina_effective_torsions,
         active_torsion_count: ligand.active_torsion_count,
         reported_torsdof: ligand.reported_torsdof,
     };
 
-    let mut pose_records = Vec::with_capacity(search.retained.len());
-    for (idx, cand) in search.retained.iter().enumerate() {
+    let mut pose_records = Vec::with_capacity(search.candidates.len());
+    for (idx, cand) in search.candidates.iter().enumerate() {
+        let breakdown = EnergyBreakdown {
+            intermolecular: cand.energy.intermolecular,
+            intramolecular: cand.energy.intramolecular,
+            box_penalty: cand.energy.box_penalty,
+            constraint_penalty: cand.energy.constraint_penalty,
+            search_objective: cand.energy.search_objective,
+            evaluation_mode: EvaluationMode::Grid,
+        };
         let reported = report_score(
-            &cand.breakdown,
+            &breakdown,
             ReportingMode::Docking {
                 best_pose_intra_energy: best_intra,
             },
@@ -253,19 +316,17 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         let rmsd_from_best = if idx == 0 {
             0.0
         } else {
-            let cand_heavy: Vec<Vec3> =
-                heavy_indices.iter().map(|&i| cand.atom_coords[i]).collect();
-            heavy_atom_rmsd(&best_heavy, &cand_heavy)
+            direct_rmsd(&search.candidates[0].heavy_coords, &cand.heavy_coords).map_err(exec_err)?
         };
         pose_records.push(PoseOutputRecord {
             rank: idx + 1,
-            candidate_id: cand.candidate_id,
+            candidate_id: cand.candidate_id as usize,
             chain_id: cand.chain_id,
             proposal_index: cand.proposal_index,
             coords: cand.atom_coords.clone(),
             score: reported,
             rmsd_from_best,
-            max_box_violation: cand.max_box_violation,
+            max_box_violation: cand.max_box_violation_angstrom,
             feasible: cand.feasible,
         });
     }
@@ -294,6 +355,8 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     let write_ms = write_start.elapsed().as_secs_f64() * 1000.0;
     let total_ms = total_start.elapsed().as_secs_f64() * 1000.0;
 
+    let feasible_observed =
+        total_local_solves.saturating_sub(failed_local_solves + acc.proposals_infeasible);
     let manifest_text = format_manifest_json(&RunManifestInput {
         status: RunStatus::Completed,
         exit_code: 0,
@@ -310,16 +373,16 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         receptor: receptor_summary,
         ligand: ligand_summary,
         effort: EffortSummary {
-            chains_requested: cfg.exhaustiveness,
-            chains_completed: search.chains_completed,
+            chains_requested: acc.chains_requested,
+            chains_completed: acc.chains_initialized,
             mc_proposals_requested: cfg.exhaustiveness * cfg.mc_steps,
-            mc_proposals_completed: search.proposals_completed,
-            total_evaluations: search.total_evaluations,
-            total_local_solves: search.total_local_solves,
-            converged_local_solves: search.converged_local_solves,
-            truncated_local_solves: search.truncated_local_solves,
-            failed_local_solves: search.failed_local_solves,
-            feasible_candidates_observed: search.feasible_observed,
+            mc_proposals_completed: acc.proposals_attempted,
+            total_evaluations: acc.total_joint_evaluations,
+            total_local_solves,
+            converged_local_solves,
+            truncated_local_solves,
+            failed_local_solves,
+            feasible_candidates_observed: feasible_observed,
             num_modes_requested: cfg.num_modes,
             num_modes_written: pose_records.len(),
         },
@@ -349,7 +412,7 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         "best_reported_score_kcal_mol = {:.6}",
         pose_records[0].score.reported_score
     );
-    println!("total_evaluations = {}", search.total_evaluations);
+    println!("total_evaluations = {}", acc.total_joint_evaluations);
     println!("total_ms = {:.3}", total_ms);
     Ok(())
 }
@@ -476,11 +539,17 @@ fn parse_dock_args(args: &[String]) -> Result<DockArgs, (u8, String)> {
         .get("--optimizer")
         .map(String::as_str)
         .unwrap_or("opt00");
-    let optimizer = OptimizerVariant::parse(opt_str).ok_or_else(|| {
-        usage_err(format!(
-            "unsupported --optimizer '{opt_str}'; choose opt00, opt01, opt02, opt03"
-        ))
-    })?;
+    let optimizer = match opt_str {
+        "opt00" => OptimizerVariant::Opt00Bfgs,
+        "opt01" => OptimizerVariant::Opt01Lbfgs,
+        "opt02" => OptimizerVariant::Opt02CautiousLbfgs,
+        "opt03" => OptimizerVariant::Opt03Adadelta,
+        _ => {
+            return Err(usage_err(format!(
+                "unsupported --optimizer '{opt_str}'; choose opt00, opt01, opt02, opt03"
+            )));
+        }
+    };
 
     let spacing = match values.get("--spacing") {
         Some(raw) => raw
@@ -565,401 +634,11 @@ fn extract_json_vec3(text: &str, key: &str) -> Option<Vec3> {
     v.is_finite().then_some(v)
 }
 
-/// Deterministic SplitMix64 PRNG.
-struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    fn from_seed(seed: u64, ligand_sha256: &str, chain_id: usize) -> Self {
-        let hash_prefix = u64::from_str_radix(&ligand_sha256[..16], 16).unwrap_or(0);
-        let init = seed
-            ^ hash_prefix.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-            ^ (chain_id as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        Self {
-            state: init.wrapping_add(0x9e37_79b9_7f4a_7c15),
-        }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    /// Uniform float in `[0, 1)`.
-    fn next_unit(&mut self) -> f64 {
-        let bits = self.next_u64() >> 11;
-        (bits as f64) * (1.0 / ((1_u64 << 53) as f64))
-    }
-
-    /// Uniform float in `(0, 1)` for log-space / Metropolis comparisons.
-    fn next_open(&mut self) -> f64 {
-        let bits = (self.next_u64() >> 11) | 1;
-        (bits as f64) * (1.0 / ((1_u64 << 53) as f64))
-    }
-
-    fn next_uniform(&mut self, low: f64, high: f64) -> f64 {
-        low + (high - low) * self.next_unit()
-    }
-
-    fn next_unit_vec3(&mut self) -> Vec3 {
-        loop {
-            let z = self.next_uniform(-1.0, 1.0);
-            let phi = self.next_uniform(0.0, TAU);
-            let r_xy = (1.0 - z * z).max(0.0).sqrt();
-            let v = Vec3::new(r_xy * phi.cos(), r_xy * phi.sin(), z);
-            if v.norm() > 1e-6 {
-                return v;
-            }
-        }
-    }
-
-    fn next_quaternion(&mut self) -> UnitQuaternion {
-        let u1 = self.next_unit();
-        let u2 = self.next_unit() * TAU;
-        let u3 = self.next_unit() * TAU;
-        let a = (1.0 - u1).sqrt();
-        let b = u1.sqrt();
-        UnitQuaternion::new_normalized(a * u2.sin(), a * u2.cos(), b * u3.sin(), b * u3.cos())
-            .unwrap_or(UnitQuaternion::IDENTITY)
-    }
-}
-
-#[derive(Clone, Debug)]
-struct Candidate {
-    candidate_id: usize,
-    chain_id: usize,
-    proposal_index: usize,
-    breakdown: EnergyBreakdown,
-    atom_coords: Vec<Vec3>,
-    max_box_violation: f64,
-    feasible: bool,
-}
-
-struct SearchSummary {
-    retained: Vec<Candidate>,
-    chains_completed: usize,
-    proposals_completed: usize,
-    total_evaluations: usize,
-    total_local_solves: usize,
-    converged_local_solves: usize,
-    truncated_local_solves: usize,
-    failed_local_solves: usize,
-    feasible_observed: usize,
-}
-
-fn run_local_minimize(
-    chart: &FixedChartObjective<'_>,
-    variant: OptimizerVariant,
-    local_evals: usize,
-) -> Result<OptimizationResult, OptimizeError> {
-    let zeros = vec![0.0; chart.dimension()];
-    match variant {
-        OptimizerVariant::Opt00Bfgs => minimize(
-            chart,
-            &zeros,
-            &BfgsOptions {
-                max_iterations: local_evals,
-                max_evaluations: local_evals,
-                gradient_tolerance: 1e-5,
-                ..BfgsOptions::default()
-            },
-        ),
-        OptimizerVariant::Opt01Lbfgs => minimize_lbfgs(
-            chart,
-            &zeros,
-            &LbfgsOptions {
-                max_iterations: local_evals,
-                max_evaluations: local_evals,
-                gradient_tolerance: 1e-5,
-                ..LbfgsOptions::default()
-            },
-        ),
-        OptimizerVariant::Opt02CautiousLbfgs => minimize_cautious_lbfgs(
-            chart,
-            &zeros,
-            &CautiousLbfgsOptions {
-                max_iterations: local_evals,
-                max_evaluations: local_evals,
-                gradient_tolerance: 1e-5,
-                ..CautiousLbfgsOptions::default()
-            },
-        ),
-        OptimizerVariant::Opt03Adadelta => minimize_adadelta(
-            chart,
-            &zeros,
-            &AdadeltaOptions {
-                max_iterations: local_evals,
-                max_evaluations: local_evals,
-                max_step_norm: 0.5,
-                gradient_tolerance: 1e-4,
-                ..AdadeltaOptions::default()
-            },
-        ),
-    }
-}
-
-fn max_box_violation(search_box: &SearchBox, system: &MolecularSystem, coords: &[Vec3]) -> f64 {
-    let min_c = search_box.min_corner();
-    let max_c = search_box.max_corner();
-    let mut max_v = 0.0_f64;
-    for site in &system.ligand_sites {
-        let p = coords[site.atom_index];
-        let vx = (min_c.x - p.x).max(0.0).max(p.x - max_c.x);
-        let vy = (min_c.y - p.y).max(0.0).max(p.y - max_c.y);
-        let vz = (min_c.z - p.z).max(0.0).max(p.z - max_c.z);
-        max_v = max_v.max(vx).max(vy).max(vz);
-    }
-    max_v
-}
-
-fn heavy_atom_rmsd(a: &[Vec3], b: &[Vec3]) -> f64 {
-    let sq_sum: f64 = a.iter().zip(b).map(|(pa, pb)| (*pa - *pb).norm_sq()).sum();
-    (sq_sum / (a.len() as f64)).sqrt()
-}
-
-fn random_pose_in_box(rng: &mut SplitMix64, system: &MolecularSystem, num_torsions: usize) -> Pose {
-    let min_c = system.search_box.min_corner();
-    let max_c = system.search_box.max_corner();
-    let inset = Vec3::new(
-        (system.search_box.size.x * 0.15).min(2.0),
-        (system.search_box.size.y * 0.15).min(2.0),
-        (system.search_box.size.z * 0.15).min(2.0),
-    );
-    let anchor = Vec3::new(
-        rng.next_uniform(min_c.x + inset.x, max_c.x - inset.x),
-        rng.next_uniform(min_c.y + inset.y, max_c.y - inset.y),
-        rng.next_uniform(min_c.z + inset.z, max_c.z - inset.z),
-    );
-    let translation = anchor - system.kinematics.pivot_ref();
-    let orientation = rng.next_quaternion();
-    let torsions = (0..num_torsions)
-        .map(|_| rng.next_uniform(-PI, PI))
-        .collect();
-    Pose {
-        translation,
-        orientation,
-        torsions,
-    }
-}
-
-fn mutate_pose(rng: &mut SplitMix64, current: &Pose) -> Pose {
-    let num_torsions = current.torsions.len();
-    let choice = if num_torsions == 0 {
-        if rng.next_unit() < 0.5 {
-            0
-        } else {
-            1
-        }
-    } else {
-        let u = rng.next_unit();
-        if u < 1.0 / 3.0 {
-            0
-        } else if u < 2.0 / 3.0 {
-            1
-        } else {
-            2
-        }
-    };
-    let mut next = current.clone();
-    match choice {
-        0 => {
-            let dir = rng.next_unit_vec3();
-            let radius = rng.next_unit().cbrt() * 2.0;
-            next.translation = next.translation + dir * radius;
-        }
-        1 => {
-            let axis = rng.next_unit_vec3();
-            let angle = rng.next_uniform(-1.0, 1.0);
-            if let Ok(q) = UnitQuaternion::from_rotation_vector(axis * angle) {
-                next.orientation = q.mul(next.orientation);
-            }
-        }
-        _ => {
-            let idx = (rng.next_u64() as usize) % num_torsions;
-            let delta = rng.next_uniform(-PI, PI);
-            if let Ok(wrapped) = wrap_angle_pi(next.torsions[idx] + delta) {
-                next.torsions[idx] = wrapped;
-            }
-        }
-    }
-    next
-}
-
-fn run_mc_search(
-    system: &MolecularSystem,
-    grid: &ReceptorGrid,
-    ligand: &PreparedMolecule,
-    heavy_indices: &[usize],
-    cfg: &DockArgs,
-) -> Result<SearchSummary, (u8, String)> {
-    let num_torsions = ligand.active_torsion_count;
-    let mut candidates = Vec::new();
-    let mut next_candidate_id = 0_usize;
-    let mut total_evaluations = 0_usize;
-    let mut total_local_solves = 0_usize;
-    let mut converged_local_solves = 0_usize;
-    let mut truncated_local_solves = 0_usize;
-    let mut failed_local_solves = 0_usize;
-    let mut proposals_completed = 0_usize;
-
-    for chain_id in 0..cfg.exhaustiveness {
-        let mut rng = SplitMix64::from_seed(cfg.seed, &ligand.provenance.input_sha256, chain_id);
-        let init_pose = random_pose_in_box(&mut rng, system, num_torsions);
-        let init_chart =
-            FixedChartObjective::grid(system, grid, init_pose.clone()).map_err(exec_err)?;
-        total_local_solves += 1;
-        let (mut current_pose, mut current_energy) =
-            match run_local_minimize(&init_chart, cfg.optimizer, cfg.local_evals) {
-                Ok(res) => {
-                    total_evaluations += res.evaluations;
-                    if res.termination == Termination::LineSearchFailed {
-                        failed_local_solves += 1;
-                        let eval = system.evaluate_grid(grid, &init_pose).map_err(exec_err)?;
-                        total_evaluations += 1;
-                        (init_pose, eval.breakdown.search_objective)
-                    } else {
-                        if res.converged() {
-                            converged_local_solves += 1;
-                        } else {
-                            truncated_local_solves += 1;
-                        }
-                        let solved_pose =
-                            init_chart.chart().pose_at(&res.point).map_err(exec_err)?;
-                        let eval = system.evaluate_grid(grid, &solved_pose).map_err(exec_err)?;
-                        let viol = max_box_violation(&system.search_box, system, &eval.atom_coords);
-                        let feasible = viol <= FEASIBILITY_BOX_TOLERANCE_ANGSTROM;
-                        if feasible {
-                            candidates.push(Candidate {
-                                candidate_id: next_candidate_id,
-                                chain_id,
-                                proposal_index: 0,
-                                breakdown: eval.breakdown,
-                                atom_coords: eval.atom_coords,
-                                max_box_violation: viol,
-                                feasible,
-                            });
-                            next_candidate_id += 1;
-                        }
-                        (solved_pose, eval.breakdown.search_objective)
-                    }
-                }
-                Err(_) => {
-                    failed_local_solves += 1;
-                    let eval = system.evaluate_grid(grid, &init_pose).map_err(exec_err)?;
-                    total_evaluations += 1;
-                    (init_pose, eval.breakdown.search_objective)
-                }
-            };
-
-        for proposal_index in 1..=cfg.mc_steps {
-            proposals_completed += 1;
-            let trial_start = mutate_pose(&mut rng, &current_pose);
-            let Ok(trial_chart) = FixedChartObjective::grid(system, grid, trial_start) else {
-                failed_local_solves += 1;
-                continue;
-            };
-            total_local_solves += 1;
-            let Ok(res) = run_local_minimize(&trial_chart, cfg.optimizer, cfg.local_evals) else {
-                failed_local_solves += 1;
-                continue;
-            };
-            total_evaluations += res.evaluations;
-            if res.termination == Termination::LineSearchFailed {
-                failed_local_solves += 1;
-                continue;
-            }
-            if res.converged() {
-                converged_local_solves += 1;
-            } else {
-                truncated_local_solves += 1;
-            }
-            let Ok(trial_pose) = trial_chart.chart().pose_at(&res.point) else {
-                failed_local_solves += 1;
-                continue;
-            };
-            let Ok(eval) = system.evaluate_grid(grid, &trial_pose) else {
-                failed_local_solves += 1;
-                continue;
-            };
-            let trial_energy = eval.breakdown.search_objective;
-            let viol = max_box_violation(&system.search_box, system, &eval.atom_coords);
-            let feasible = viol <= FEASIBILITY_BOX_TOLERANCE_ANGSTROM;
-            if feasible {
-                candidates.push(Candidate {
-                    candidate_id: next_candidate_id,
-                    chain_id,
-                    proposal_index,
-                    breakdown: eval.breakdown,
-                    atom_coords: eval.atom_coords,
-                    max_box_violation: viol,
-                    feasible,
-                });
-                next_candidate_id += 1;
-            }
-
-            let delta = trial_energy - current_energy;
-            let accept = if delta <= 0.0 {
-                true
-            } else {
-                let u = rng.next_open();
-                delta.is_finite() && (-delta / DEFAULT_MC_TEMP_KCAL_MOL).exp() > u
-            };
-            if accept {
-                current_pose = trial_pose;
-                current_energy = trial_energy;
-            }
-        }
-    }
-
-    let feasible_observed = candidates.len();
-    candidates.sort_by(|a, b| {
-        a.breakdown
-            .search_objective
-            .total_cmp(&b.breakdown.search_objective)
-            .then_with(|| a.chain_id.cmp(&b.chain_id))
-            .then_with(|| a.proposal_index.cmp(&b.proposal_index))
-            .then_with(|| a.candidate_id.cmp(&b.candidate_id))
-    });
-
-    let mut retained: Vec<Candidate> = Vec::new();
-    let mut retained_heavy: Vec<Vec<Vec3>> = Vec::new();
-    for cand in candidates {
-        let cand_heavy: Vec<Vec3> = heavy_indices
-            .iter()
-            .map(|&idx| cand.atom_coords[idx])
-            .collect();
-        let distinct = retained_heavy
-            .iter()
-            .all(|existing| heavy_atom_rmsd(existing, &cand_heavy) >= DEFAULT_RMSD_CUTOFF_ANGSTROM);
-        if distinct {
-            retained_heavy.push(cand_heavy);
-            retained.push(cand);
-            if retained.len() >= cfg.num_modes {
-                break;
-            }
-        }
-    }
-
-    Ok(SearchSummary {
-        retained,
-        chains_completed: cfg.exhaustiveness,
-        proposals_completed,
-        total_evaluations,
-        total_local_solves,
-        converged_local_solves,
-        truncated_local_solves,
-        failed_local_solves,
-        feasible_observed,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fd_core::UnitQuaternion;
+    use fd_optim::mc_search::{optimize_pose_local, LocalOptConfig};
     use std::path::PathBuf;
 
     fn fixture(rel: &str) -> PathBuf {
@@ -969,7 +648,7 @@ mod tests {
     }
 
     #[test]
-    fn pose_chart_gradient_matches_central_finite_differences() {
+    fn cpu_grid_evaluator_aligns_world_anchor_and_lowers_energy() {
         let receptor =
             load_prepared_molecule(&fixture("pdb_complexes/3ptb/receptor.fdmol")).unwrap();
         let ligand = load_prepared_molecule(&fixture("pdb_complexes/3ptb/ligand.fdmol")).unwrap();
@@ -985,33 +664,32 @@ mod tests {
             0.5,
         )
         .unwrap();
-        let base = Pose {
-            translation: Vec3::new(0.15, -0.25, 0.1),
-            orientation: UnitQuaternion::from_rotation_vector(Vec3::new(0.4, -0.3, 0.2)).unwrap(),
-            torsions: vec![0.35],
+        let heavy_indices: Vec<usize> = ligand
+            .atoms
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.element != Element::H)
+            .map(|(i, _)| i)
+            .collect();
+        let evaluator = CpuGridEvaluator {
+            system: &system,
+            grid: &grid,
+            heavy_indices: &heavy_indices,
         };
-        let chart = FixedChartObjective::grid(&system, &grid, base).unwrap();
-        let z = [0.12, -0.08, 0.05, 0.35, -0.22, 0.19, -0.27];
-        let mut grad = vec![0.0; chart.dimension()];
-        chart.evaluate(&z, &mut grad).unwrap();
-
-        let h = 1e-6;
-        let mut scratch = vec![0.0; chart.dimension()];
-        for i in 0..chart.dimension() {
-            let mut plus = z;
-            let mut minus = z;
-            plus[i] += h;
-            minus[i] -= h;
-            let e_plus = chart.evaluate(&plus, &mut scratch).unwrap();
-            let e_minus = chart.evaluate(&minus, &mut scratch).unwrap();
-            let fd = (e_plus - e_minus) / (2.0 * h);
-            assert!(
-                (grad[i] - fd).abs() < 1e-5 + 1e-4 * fd.abs().max(grad[i].abs()),
-                "dim {i}: analytic {} vs fd {}",
-                grad[i],
-                fd
-            );
+        // Setting pose.translation = pivot_ref must reproduce reference coordinates.
+        let crystal_world = Pose {
+            translation: system.kinematics.pivot_ref(),
+            orientation: UnitQuaternion::IDENTITY,
+            torsions: vec![0.0],
+        };
+        let eval0 = evaluator.evaluate_pose(&crystal_world).unwrap();
+        for (actual, atom) in eval0.atom_coords.iter().zip(&ligand.atoms) {
+            assert!((*actual - atom.raw.position_angstrom).norm() < 1e-12);
         }
+        let outcome =
+            optimize_pose_local(&evaluator, &crystal_world, &LocalOptConfig::default(), 64)
+                .unwrap();
+        assert!(outcome.energy.search_objective <= eval0.energy.search_objective);
     }
 
     #[test]
