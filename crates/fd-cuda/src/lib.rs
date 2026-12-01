@@ -350,7 +350,11 @@ mod batch_tests {
         assert!(PAIR_PTX.contains(".entry fd_vina_pair_batch_f32"));
     }
 
-    fn reference(a: FdAtomSiteF32, b: FdAtomSiteF32, w: FdVinaWeightsF32) -> (f64, [f64; 3], u32) {
+    pub(super) fn reference(
+        a: FdAtomSiteF32,
+        b: FdAtomSiteF32,
+        w: FdVinaWeightsF32,
+    ) -> (f64, [f64; 3], u32) {
         let delta = [
             f64::from(a.x) - f64::from(b.x),
             f64::from(a.y) - f64::from(b.y),
@@ -443,3 +447,9 @@ mod batch_tests {
         }
     }
 }
+
+mod grid;
+pub use grid::{
+    evaluate_poses_grid_gpu, FdGridHeaderF32, FdIntraPairU32, FdLigandAtomTemplateF32,
+    FdPoseEnergyGradOutF32, FdVec3F32, GpuReceptorGrid, GridKernelMapping, PoseGridBatchResult,
+};

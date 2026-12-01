@@ -441,6 +441,17 @@ mod linux {
     impl CudaValue for crate::FdVinaWeightsF32 {}
     impl private::Sealed for crate::FdPairEvalOutF32 {}
     impl CudaValue for crate::FdPairEvalOutF32 {}
+    macro_rules! cuda_values {
+        ($($ty:ty),* $(,)?) => { $(impl private::Sealed for $ty {} impl CudaValue for $ty {})* };
+    }
+    cuda_values!(
+        f32,
+        crate::FdGridHeaderF32,
+        crate::FdLigandAtomTemplateF32,
+        crate::FdIntraPairU32,
+        crate::FdVec3F32,
+        crate::FdPoseEnergyGradOutF32
+    );
     pub struct CudaBuffer<T: CudaValue> {
         context: Arc<CudaContext>,
         ptr: u64,
@@ -512,6 +523,103 @@ mod linux {
         }
     }
     impl CudaFunction {
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn launch_grid(
+            &self,
+            stream: &CudaStream,
+            grid: &CudaBuffer<f32>,
+            header: &CudaBuffer<crate::FdGridHeaderF32>,
+            atoms: &CudaBuffer<crate::FdLigandAtomTemplateF32>,
+            pairs: &CudaBuffer<crate::FdIntraPairU32>,
+            weights: &CudaBuffer<crate::FdVinaWeightsF32>,
+            coords: &CudaBuffer<crate::FdVec3F32>,
+            out: &CudaBuffer<crate::FdPoseEnergyGradOutF32>,
+            grads: &CudaBuffer<crate::FdVec3F32>,
+            num_atoms: u32,
+            num_pairs: u32,
+            num_poses: u32,
+            mapping: crate::GridKernelMapping,
+        ) -> Result<(), CudaError> {
+            let context = &self.module.context;
+            let count = (num_atoms as usize)
+                .checked_mul(num_poses as usize)
+                .ok_or(CudaError::InvalidInput("launch size overflow"))?;
+            if num_atoms == 0
+                || num_poses == 0
+                || header.len != 1
+                || weights.len != 1
+                || atoms.len < num_atoms as usize
+                || pairs.len < (num_pairs as usize).max(1)
+                || coords.len < count
+                || grads.len < count
+                || out.len < num_poses as usize
+                || ![
+                    &stream.context,
+                    &grid.context,
+                    &header.context,
+                    &atoms.context,
+                    &pairs.context,
+                    &weights.context,
+                    &coords.context,
+                    &out.context,
+                    &grads.context,
+                ]
+                .iter()
+                .all(|c| Arc::ptr_eq(context, c))
+            {
+                return Err(CudaError::InvalidInput(
+                    "invalid launch buffers or contexts",
+                ));
+            }
+            context.set_current()?;
+            let (mut g, mut h, mut a, mut p, mut w, mut x, mut o, mut d) = (
+                grid.ptr,
+                header.ptr,
+                atoms.ptr,
+                pairs.ptr,
+                weights.ptr,
+                coords.ptr,
+                out.ptr,
+                grads.ptr,
+            );
+            let (mut na, mut np, mut ns) = (num_atoms, num_pairs, num_poses);
+            let mut args = [
+                (&mut g as *mut u64).cast(),
+                (&mut h as *mut u64).cast(),
+                (&mut a as *mut u64).cast(),
+                (&mut p as *mut u64).cast(),
+                (&mut w as *mut u64).cast(),
+                (&mut x as *mut u64).cast(),
+                (&mut o as *mut u64).cast(),
+                (&mut d as *mut u64).cast(),
+                (&mut na as *mut u32).cast(),
+                (&mut np as *mut u32).cast(),
+                (&mut ns as *mut u32).cast(),
+            ];
+            let per_block = match mapping {
+                crate::GridKernelMapping::ThreadPerPose => 128,
+                crate::GridKernelMapping::WarpPerPose => 4,
+            };
+            // SAFETY: Parameters match the grid kernel ABI and the buffers share the
+            // current context. The caller supplies the validated grid and its matching
+            // header from GpuReceptorGrid and keeps every buffer alive until completion.
+            // The sizes for all other validated counts are checked above.
+            check("cuLaunchKernel", unsafe {
+                (context.driver.launch)(
+                    self.handle,
+                    num_poses.div_ceil(per_block),
+                    1,
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    stream.handle,
+                    args.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            })
+        }
         pub(crate) fn launch_pair_batch(
             &self,
             stream: &CudaStream,

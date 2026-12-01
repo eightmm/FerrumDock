@@ -1,25 +1,33 @@
-# CUDA implementation boundary
+# CUDA scoring prototypes
 
-No CUDA kernels are implemented or built in the bootstrap. `fd-cuda` reports
-that fact independently of the machine's hardware. A CPU reference demonstration
-must never be presented as GPU execution.
+`fd-cuda` exposes explicit CUDA calls for analytic pair evaluation and batched
+pose evaluation. The CLI still reports full CUDA docking as unavailable.
 
-The first GPU work item is a small energy/gradient prototype, after the input and
-numerical contracts in [the implementation plan](../docs/implementation-plan.md)
-are frozen. It should compare direct pair evaluation and grid interpolation
-against the CPU fixtures before introducing Monte Carlo or molecular BFGS.
+The grid evaluator consumes an immutable receptor grid in `[type][z][y][x]`
+order and prepared Cartesian coordinates in `[pose][atom]` order. Each pose
+returns separate receptor, intramolecular, and search-box energies, their sum,
+and the Cartesian derivative of that sum in the original atom order. Grid
+coordinates are clamped per axis. The grid derivative is zero strictly outside
+that axis domain and uses the adjacent cell slope at an endpoint. The search
+box contributes `0.5 * k * excess²` on each exterior axis. Intramolecular pairs
+use distinct in-range atom indices and each unordered pair is supplied once.
+A coincident pair contributes zero and sets the singular-pair status for its pose.
 
-Keep CUDA C++ kernels here when that work starts. The Rust runtime will own
-allocation, device selection, batching and launch dispatch. Define a versioned
-C-compatible ABI with explicit pointer ownership, lengths, atom ordering,
-precision, device ordinal, stream and error propagation. Do not pass Rust-owned
-containers across that ABI. Validate all lengths before device access.
+Both grid mappings launch 128 threads per block. The thread mapping assigns one
+pose to each thread. The warp mapping assigns one pose to each warp and uses
+warp shuffles for pose totals and atomics for shared atom gradients. FP32
+summation order can differ between mappings.
 
-Measure thread/warp/block-per-chain choices rather than choosing one by name.
-Kernel fusion is a candidate: retain staged kernels when fusion increases
-register spilling or reduces occupancy. Dispatch scorer and optimizer variants
-outside the inner GPU loop. Python callbacks and host trait calls do not belong
-inside an active device kernel.
+CPU builds embed the checked-in PTX and need no CUDA toolkit. Grid execution
+needs a CUDA driver that can JIT PTX 8.7 and a GPU supporting `sm_75` or newer.
+CUDA 12.8.93 generated the grid PTX with default floating-point flags:
 
-Real CUDA validation will require an NVIDIA development machine. CPU CI does
-not demonstrate CUDA compilation, numerical agreement or performance.
+```sh
+nvcc -arch=sm_75 -ptx kernels/vina_grid_eval.cu -o kernels/vina_grid_eval.ptx
+FD_CUDA_COMPILE_NVCC=1 cargo test -p fd-cuda --locked --offline
+cargo test -p fd-cuda --locked --offline live_gpu_grid_mappings_match_fp64_reference -- --ignored --nocapture
+```
+
+The live test checks both mappings against an FP64 reference on synthetic
+poses. See the [benchmark protocol](../docs/benchmarks.md) for the performance
+and docking-quality measurements planned for later milestones.
