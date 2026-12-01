@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+mod dock;
+mod manifest;
+mod writer;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
@@ -37,7 +41,11 @@ USAGE:
                         [--radius-b ANGSTROM] [--hydrophobic] [--hbond]
   ferrumdock score-pair --distance ANGSTROM --xs-a TYPE --xs-b TYPE
   ferrumdock demo [--max-iterations N]
-  ferrumdock dock ...
+  ferrumdock dock --receptor PATH --ligand PATH
+                  (--box-json PATH | --center X,Y,Z --size X,Y,Z) --out-dir PATH
+                  [--seed N] [--exhaustiveness N] [--num-modes N]
+                  [--optimizer opt00|opt01|opt02|opt03] [--backend cpu|cuda]
+                  [--spacing ANGSTROM] [--overwrite]
 
 status      Show implemented capabilities; does not probe CUDA hardware.
 atom-types  List raw AD labels and explicit Vina XS parameters separately.
@@ -53,7 +61,7 @@ score-complex  Score the identity pose (input coordinates) of a prepared recepto
 plan        Validate and print a proposed docking configuration; never executes it.
 score-pair  Evaluate five analytic Vina pair terms on two explicitly typed sites.
 demo        Minimize a synthetic quadratic with CPU BFGS + Armijo.
-dock        Reserved: exits with an error until real molecular docking is implemented.
+dock        Run CPU Monte Carlo + local docking on prepared .fdmol inputs into --out-dir; --backend cuda fails explicitly.
 
 This build cannot dock molecules or execute CUDA. Molecular scoring and grids
 are CPU references; no search or pose optimization of molecules is performed.
@@ -123,11 +131,7 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         "plan" => plan(rest),
         "score-pair" => score_pair(rest),
         "demo" => demo(rest),
-        "dock" => Err(CliError::usage(
-            "molecular docking is not implemented. No input was read and no output was written. \
-             Use `ferrumdock plan` for a design-only configuration; \
-             see docs/implementation-plan.md for implementation steps.",
-        )),
+        "dock" => dock::run(rest).map_err(|(code, message)| CliError { code, message }),
         _ => Err(CliError::usage(format!(
             "unknown command '{command}'; use --help"
         ))),
