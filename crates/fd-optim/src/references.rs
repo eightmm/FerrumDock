@@ -302,6 +302,7 @@ fn lbfgs<O: Objective + ?Sized>(
         let mut lo = 0.0;
         let mut hi: Option<f64> = None;
         let mut accepted = None;
+        let mut best_armijo: Option<(f64, Vec<f64>, Vec<f64>, f64)> = None;
         for _ in 0..options.max_line_search_steps {
             if step < options.min_step || state.evaluations >= options.max_evaluations {
                 break;
@@ -319,11 +320,14 @@ fn lbfgs<O: Objective + ?Sized>(
                 match evaluate_checked(objective, &trial, &mut grad) {
                     Ok(energy) => {
                         armijo = energy <= state.energy + options.armijo_c1 * step * slope;
-                        if armijo
-                            && cautious.is_none_or(|c| dot(&grad, &p) >= c.curvature_c2 * slope)
-                        {
-                            accepted = Some((trial, grad, energy));
-                            break;
+                        if armijo {
+                            if cautious.is_none_or(|c| dot(&grad, &p) >= c.curvature_c2 * slope) {
+                                accepted = Some((trial.clone(), grad.clone(), energy));
+                                break;
+                            }
+                            if best_armijo.as_ref().is_none_or(|best| energy < best.3) {
+                                best_armijo = Some((step, trial.clone(), grad.clone(), energy));
+                            }
                         }
                     }
                     Err(EvalError::NonFinite(_)) => {}
@@ -331,7 +335,7 @@ fn lbfgs<O: Objective + ?Sized>(
                 }
             }
             if let Some(c) = cautious {
-                if armijo {
+                if armijo || trial == state.point {
                     lo = step;
                 } else {
                     hi = Some(step);
@@ -341,7 +345,7 @@ fn lbfgs<O: Objective + ?Sized>(
                 } else {
                     (step * 2.0).min(c.max_step)
                 };
-                if next == step {
+                if next == step || hi.is_some_and(|upper| next == lo || next == upper) {
                     break;
                 }
                 step = next;
@@ -349,6 +353,8 @@ fn lbfgs<O: Objective + ?Sized>(
                 step *= options.backtrack_factor;
             }
         }
+        let accepted =
+            accepted.or_else(|| best_armijo.map(|(_, trial, grad, energy)| (trial, grad, energy)));
         let Some((trial, grad, energy)) = accepted else {
             state.termination = if state.evaluations >= options.max_evaluations {
                 Termination::MaximumEvaluations
@@ -385,7 +391,7 @@ fn lbfgs<O: Objective + ?Sized>(
 }
 
 /// ADADELTA retains the last accepted finite state; an invalid candidate stops
-/// with `LineSearchFailed`, including when the objective returns an error.
+/// with `LineSearchFailed` for non-finite candidates; other objective errors propagate.
 pub fn minimize_adadelta<O: Objective + ?Sized>(
     objective: &O,
     initial: &[f64],
@@ -394,7 +400,7 @@ pub fn minimize_adadelta<O: Objective + ?Sized>(
     options.validate()?;
     let mut state = initialize(objective, initial)?;
     let mut eg = vec![0.0; initial.len()];
-    let mut edx = vec![0.0; initial.len()];
+    let mut edx = vec![0.0_f64; initial.len()];
     loop {
         if let Some(reason) = stopping(
             &state,
@@ -408,6 +414,11 @@ pub fn minimize_adadelta<O: Objective + ?Sized>(
         let mut delta = Vec::with_capacity(initial.len());
         for i in 0..initial.len() {
             eg[i] = options.rho * eg[i] + (1.0 - options.rho) * state.gradient[i].powi(2);
+            if !eg[i].is_finite() || !edx[i].is_finite() {
+                return Err(OptimizeError::NumericalFailure(
+                    "adadelta accumulator overflow",
+                ));
+            }
             delta.push(
                 -((edx[i] + options.epsilon) / (eg[i] + options.epsilon)).sqrt()
                     * state.gradient[i],
@@ -430,12 +441,21 @@ pub fn minimize_adadelta<O: Objective + ?Sized>(
         }
         let mut grad = vec![0.0; initial.len()];
         state.evaluations += 1;
-        let Ok(energy) = evaluate_checked(objective, &trial, &mut grad) else {
-            state.termination = Termination::LineSearchFailed;
-            return Ok(state);
+        let energy = match evaluate_checked(objective, &trial, &mut grad) {
+            Ok(energy) => energy,
+            Err(EvalError::NonFinite(_)) => {
+                state.termination = Termination::LineSearchFailed;
+                return Ok(state);
+            }
+            Err(error) => return Err(error.into()),
         };
         for (acc, d) in edx.iter_mut().zip(&delta) {
             *acc = options.rho * *acc + (1.0 - options.rho) * d * d;
+            if !acc.is_finite() {
+                return Err(OptimizeError::NumericalFailure(
+                    "adadelta accumulator overflow",
+                ));
+            }
         }
         state.point = trial;
         state.gradient = grad;

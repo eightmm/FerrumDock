@@ -1,9 +1,10 @@
-//! Small full-BFGS CPU reference with bounded Armijo backtracking.
+//! Euclidean CPU optimizer references: full BFGS and L-BFGS with Armijo
+//! backtracking, cautious L-BFGS with weak-Wolfe bracketing, and ADADELTA.
 //!
-//! This ordinary Euclidean optimizer exists to validate future implementations.
-//! It does not reproduce GNINA's local optimizer, transform molecular torsions,
-//! optimize quaternions, or execute on a GPU. Its Armijo trials evaluate energy
-//! **and** gradient together. All trial calls count toward the evaluation budget.
+//! These references validate future implementations; they do not reproduce
+//! GNINA's local optimizer, transform molecular torsions, optimize quaternions,
+//! or execute on a GPU. Trials evaluate energy and gradient together, and all
+//! trial calls count toward the evaluation budget.
 
 #![forbid(unsafe_code)]
 
@@ -722,10 +723,76 @@ mod tests {
             .unwrap(),
         ];
         for r in results {
+            assert_eq!(r.termination, Termination::MaximumIterations);
+            assert_eq!(r.iterations, 2);
             assert!(!r.converged());
             assert!(r.point[0].is_finite());
             assert!(r.point[0].abs() < 10.0);
         }
+    }
+
+    #[test]
+    fn cautious_search_recovers_armijo_and_rounding_stalls() {
+        let flat = Quadratic::new(vec![0.0], vec![1e-8]).unwrap();
+        let r =
+            minimize_cautious_lbfgs(&flat, &[1000.0], &CautiousLbfgsOptions::default()).unwrap();
+        assert!(r.converged(), "{r:?}");
+        let shifted = Quadratic::new(vec![1e16], vec![0.01]).unwrap();
+        let r =
+            minimize_cautious_lbfgs(&shifted, &[1e16 + 100.0], &CautiousLbfgsOptions::default())
+                .unwrap();
+        assert!(r.iterations > 0 && r.evaluations > 1, "{r:?}");
+    }
+
+    #[test]
+    fn cautious_search_accepts_armijo_when_search_budget_ends() {
+        let q = Quadratic::new(vec![0.0], vec![1e-8]).unwrap();
+        for options in [
+            CautiousLbfgsOptions {
+                max_line_search_steps: 1,
+                max_iterations: 1,
+                ..CautiousLbfgsOptions::default()
+            },
+            CautiousLbfgsOptions {
+                max_evaluations: 2,
+                ..CautiousLbfgsOptions::default()
+            },
+        ] {
+            let r = minimize_cautious_lbfgs(&q, &[1000.0], &options).unwrap();
+            assert_eq!(r.iterations, 1, "{r:?}");
+            assert!(r.point[0] < 1000.0);
+        }
+    }
+
+    struct SingularTrial;
+    impl Objective for SingularTrial {
+        fn dimension(&self) -> usize {
+            1
+        }
+        fn evaluate(&self, point: &[f64], gradient: &mut [f64]) -> Result<f64, EvalError> {
+            if point[0] != 1.0 {
+                return Err(EvalError::SingularGeometry("trial"));
+            }
+            gradient[0] = 1.0;
+            Ok(1.0)
+        }
+    }
+
+    #[test]
+    fn adadelta_reports_accumulator_overflow_and_objective_errors() {
+        let q = Quadratic::new(vec![0.0, 0.0], vec![1e80, 1.0]).unwrap();
+        assert!(matches!(
+            minimize_adadelta(&q, &[1e80, 1.0], &AdadeltaOptions::default()),
+            Err(OptimizeError::NumericalFailure(
+                "adadelta accumulator overflow"
+            ))
+        ));
+        assert!(matches!(
+            minimize_adadelta(&SingularTrial, &[1.0], &AdadeltaOptions::default()),
+            Err(OptimizeError::Evaluation(EvalError::SingularGeometry(
+                "trial"
+            )))
+        ));
     }
 
     #[test]
