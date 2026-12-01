@@ -7,6 +7,21 @@
 //! <https://github.com/forlilab/AutoDock-Vina/blob/bb64e5e26b520569a86360d69248069b5e665b3f/src/lib/potentials.h>
 //! and `src/lib/vina.h`. This code independently implements those equations.
 
+#![forbid(unsafe_code)]
+
+pub mod grid;
+pub mod molecular;
+pub mod reporting;
+
+pub use grid::{GridCacheKey, ReceptorGrid};
+pub use molecular::{
+    EnergyBreakdown, EvaluationMode, MolecularEvaluation, MolecularSystem, PoseObjective,
+    SearchBox, XsSiteTemplate, XS_PROBE_PARAMETERS, XS_TYPE_COUNT,
+};
+pub use reporting::{
+    report_score, ReportedScore, ReportingMode, TorsionAccounting, VINA_ROTATIONAL_WEIGHT,
+};
+
 use fd_core::{
     validate_buffers, EvalError, GradientSupport, Objective, ScoreDirection, ScoreMetadata,
     ScoreUnit, Vec3,
@@ -28,6 +43,10 @@ impl AtomSite {
         if !self.position.is_finite() {
             return Err(EvalError::NonFinite("atom coordinates"));
         }
+        self.validate_radius()
+    }
+
+    fn validate_radius(&self) -> Result<(), EvalError> {
         if !self.radius_angstrom.is_finite() || self.radius_angstrom <= 0.0 {
             return Err(EvalError::InvalidInput(
                 "atom radius must be finite and positive",
@@ -56,7 +75,7 @@ impl PairTerms {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VinaWeights {
     pub gauss1: f64,
     pub gauss2: f64,
@@ -116,18 +135,7 @@ impl VinaPairScorer {
     pub fn evaluate(&self, left: &AtomSite, right: &AtomSite) -> Result<PairEvaluation, EvalError> {
         left.validate()?;
         right.validate()?;
-        if ![
-            self.weights.gauss1,
-            self.weights.gauss2,
-            self.weights.repulsion,
-            self.weights.hydrophobic,
-            self.weights.hydrogen_bond,
-        ]
-        .iter()
-        .all(|w| w.is_finite())
-        {
-            return Err(EvalError::NonFinite("pair weights"));
-        }
+        self.validate_weights()?;
 
         let displacement = left.position - right.position;
         let r = displacement.norm();
@@ -153,38 +161,7 @@ impl VinaPairScorer {
         if !d.is_finite() {
             return Err(EvalError::NonFinite("surface distance"));
         }
-        let gauss1 = (-(d / 0.5).powi(2)).exp();
-        let gauss2 = (-((d - 3.0) / 2.0).powi(2)).exp();
-        let (repulsion, repulsion_grad) = if d < 0.0 {
-            (d * d, 2.0 * d)
-        } else {
-            (0.0, 0.0)
-        };
-        let (hydrophobic, hydrophobic_grad) = if left.hydrophobic && right.hydrophobic {
-            descending_ramp(d, 0.5, 1.5)
-        } else {
-            (0.0, 0.0)
-        };
-        let (hydrogen_bond, hydrogen_bond_grad) =
-            if (left.donor && right.acceptor) || (right.donor && left.acceptor) {
-                descending_ramp(d, -0.7, 0.0)
-            } else {
-                (0.0, 0.0)
-            };
-        let terms = PairTerms {
-            gauss1,
-            gauss2,
-            repulsion,
-            hydrophobic,
-            hydrogen_bond,
-        };
-        let derivatives = PairTerms {
-            gauss1: -8.0 * d * gauss1,
-            gauss2: -0.5 * (d - 3.0) * gauss2,
-            repulsion: repulsion_grad,
-            hydrophobic: hydrophobic_grad,
-            hydrogen_bond: hydrogen_bond_grad,
-        };
+        let (terms, derivatives) = pair_terms(d, left, right);
         let energy = terms.weighted_sum(self.weights);
         let d_energy_dr = derivatives.weighted_sum(self.weights);
         // Divide components first; dE/dr divided by a tiny r could overflow even
@@ -202,6 +179,96 @@ impl VinaPairScorer {
             terms,
         })
     }
+
+    /// Energy of one pair at center distance `r`, without a derivative.
+    ///
+    /// Uses the same terms and hard cutoff as [`Self::evaluate`], but accepts
+    /// `r == 0`: the energy is finite there and only the radial Cartesian
+    /// direction is undefined. Atom positions are ignored. Receptor grid
+    /// precomputation uses this when a lattice node coincides with an atom.
+    pub fn evaluate_energy_at_distance(
+        &self,
+        r: f64,
+        left: &AtomSite,
+        right: &AtomSite,
+    ) -> Result<f64, EvalError> {
+        if !r.is_finite() {
+            return Err(EvalError::NonFinite("pair distance"));
+        }
+        if r < 0.0 {
+            return Err(EvalError::InvalidInput(
+                "pair distance must be non-negative",
+            ));
+        }
+        left.validate_radius()?;
+        right.validate_radius()?;
+        self.validate_weights()?;
+        if r >= Self::CUTOFF_ANGSTROM {
+            return Ok(0.0);
+        }
+        let d = r - left.radius_angstrom - right.radius_angstrom;
+        if !d.is_finite() {
+            return Err(EvalError::NonFinite("surface distance"));
+        }
+        let energy = pair_terms(d, left, right).0.weighted_sum(self.weights);
+        if !energy.is_finite() {
+            return Err(EvalError::NonFinite("pair energy"));
+        }
+        Ok(energy)
+    }
+
+    pub(crate) fn validate_weights(&self) -> Result<(), EvalError> {
+        if ![
+            self.weights.gauss1,
+            self.weights.gauss2,
+            self.weights.repulsion,
+            self.weights.hydrophobic,
+            self.weights.hydrogen_bond,
+        ]
+        .iter()
+        .all(|w| w.is_finite())
+        {
+            return Err(EvalError::NonFinite("pair weights"));
+        }
+        Ok(())
+    }
+}
+
+/// Unweighted terms and their `d`-derivatives at surface distance `d`.
+fn pair_terms(d: f64, left: &AtomSite, right: &AtomSite) -> (PairTerms, PairTerms) {
+    let gauss1 = (-(d / 0.5).powi(2)).exp();
+    let gauss2 = (-((d - 3.0) / 2.0).powi(2)).exp();
+    let (repulsion, repulsion_grad) = if d < 0.0 {
+        (d * d, 2.0 * d)
+    } else {
+        (0.0, 0.0)
+    };
+    let (hydrophobic, hydrophobic_grad) = if left.hydrophobic && right.hydrophobic {
+        descending_ramp(d, 0.5, 1.5)
+    } else {
+        (0.0, 0.0)
+    };
+    let (hydrogen_bond, hydrogen_bond_grad) =
+        if (left.donor && right.acceptor) || (right.donor && left.acceptor) {
+            descending_ramp(d, -0.7, 0.0)
+        } else {
+            (0.0, 0.0)
+        };
+    let terms = PairTerms {
+        gauss1,
+        gauss2,
+        repulsion,
+        hydrophobic,
+        hydrogen_bond,
+    };
+    let derivatives = PairTerms {
+        gauss1: -8.0 * d * gauss1,
+        gauss2: -0.5 * (d - 3.0) * gauss2,
+        repulsion: repulsion_grad,
+        hydrophobic: hydrophobic_grad,
+        hydrogen_bond: hydrogen_bond_grad,
+    };
+    (terms, derivatives)
 }
 
 fn descending_ramp(x: f64, full: f64, zero: f64) -> (f64, f64) {
@@ -370,6 +437,46 @@ mod tests {
             scorer.evaluate(&left, &left),
             Err(EvalError::SingularGeometry(_))
         ));
+    }
+
+    #[test]
+    fn scalar_energy_matches_evaluate_and_is_defined_at_zero_distance() {
+        let scorer = VinaPairScorer::default();
+        let left = atom(Vec3::ZERO);
+        for distance in [0.4, 2.9, 3.1, 3.8, 4.8, 7.999, 8.0, 12.0] {
+            let right = atom(Vec3::new(distance, 0.0, 0.0));
+            assert_eq!(
+                scorer
+                    .evaluate_energy_at_distance(distance, &left, &right)
+                    .unwrap(),
+                scorer.evaluate(&left, &right).unwrap().energy
+            );
+        }
+        // d = -3.8: overlap repulsion, both feature ramps saturated.
+        let d: f64 = -3.8;
+        let weights = scorer.weights;
+        let expected = weights.gauss1 * (-(d / 0.5).powi(2)).exp()
+            + weights.gauss2 * (-((d - 3.0) / 2.0).powi(2)).exp()
+            + weights.repulsion * d * d
+            + weights.hydrophobic
+            + weights.hydrogen_bond;
+        let at_zero = scorer
+            .evaluate_energy_at_distance(0.0, &left, &left)
+            .unwrap();
+        assert!((at_zero - expected).abs() < 1e-12);
+        for r in [-1e-12, f64::NAN, f64::INFINITY] {
+            assert!(scorer.evaluate_energy_at_distance(r, &left, &left).is_err());
+        }
+        let mut bad = left;
+        bad.radius_angstrom = 0.0;
+        assert!(scorer
+            .evaluate_energy_at_distance(9.0, &bad, &left)
+            .is_err());
+        let mut scorer = scorer;
+        scorer.weights.gauss2 = f64::NAN;
+        assert!(scorer
+            .evaluate_energy_at_distance(9.0, &left, &left)
+            .is_err());
     }
 
     #[test]

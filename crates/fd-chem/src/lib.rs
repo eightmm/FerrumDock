@@ -8,7 +8,8 @@
 //! FerrumDock does not perceive bonds, aromaticity or protonation, and parsing
 //! an AD label alone does not determine its Vina XS type: use
 //! [`assign_xs_types`] with a declared graph. Atom names are not element
-//! identifiers. Molecular scoring and docking are not here.
+//! identifiers. [`build_molecular_system`] derives scoring sites and
+//! intramolecular pairs for `fd-scoring`. Docking is not here.
 //!
 //! Field locations, supported labels, Vina XS radii, and feature flags were
 //! checked against AutoDock Vina commit
@@ -35,8 +36,8 @@ pub use manifest::{
     PreparationProvenance, SCHEMA_VERSION,
 };
 pub use molecule::{
-    load_prepared_molecule, prepare_molecule, Bond, BondOrder, BondSource, HydrogenPolicy,
-    MoleculeRole, PrepareError, PreparedAtom, PreparedMolecule,
+    build_molecular_system, load_prepared_molecule, prepare_molecule, Bond, BondOrder, BondSource,
+    HydrogenPolicy, MoleculeRole, PrepareError, PreparedAtom, PreparedMolecule,
 };
 pub use sha256::sha256_hex;
 pub use typing::{assign_xs_types, TypingError, TYPING_POLICY};
@@ -556,6 +557,8 @@ fn parse_finite_field(value: &str, field: &'static str) -> Result<f64, ParseErro
 
 #[cfg(test)]
 mod prepared_tests;
+#[cfg(test)]
+mod scoring_tests;
 
 #[cfg(test)]
 mod tests {

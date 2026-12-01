@@ -15,6 +15,7 @@ use crate::sha256::sha256_hex;
 use crate::typing::{assign_xs_types, TypingError};
 use crate::{Element, ParseError, RawPdbqtAtom, XsAtomType};
 use fd_core::{EvalError, MolecularKinematics, TorsionJoint, Vec3};
+use fd_scoring::{MolecularSystem, SearchBox, VinaPairScorer, XsSiteTemplate};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
@@ -94,7 +95,7 @@ pub struct PreparedMolecule {
     pub vina_effective_torsions: f64,
     /// Pairs `(i, j)`, `i < j`, mapped to their shortest bond-path length 1..=3
     /// (1-2, 1-3 and 1-4). Fixed-distance pairs beyond that are not listed;
-    /// derive them from `rigid_fragment` and the branch axes.
+    /// see [`PreparedMolecule::is_excluded_intra_pair`].
     pub bonded_exclusions: BTreeMap<(usize, usize), u8>,
 }
 
@@ -127,6 +128,100 @@ impl PreparedMolecule {
             .collect();
         MolecularKinematics::new(coords, pivot, joints).map_err(PrepareError::Kinematics)
     }
+
+    /// `(atom index, XS type)` of every XS-active atom in input order.
+    /// Hydrogens have no ordinary XS pair site.
+    pub fn to_scoring_sites(&self) -> Vec<(usize, XsAtomType)> {
+        self.atoms
+            .iter()
+            .enumerate()
+            .filter_map(|(index, atom)| atom.xs_type.map(|kind| (index, kind)))
+            .collect()
+    }
+
+    /// Whether the torsion topology keeps the distance between two atoms
+    /// constant. A branch can change it only if it moves exactly one of them
+    /// and neither atom lies on its parent-child axis. Accidental geometric
+    /// invariance, such as an atom collinear with an axis, is not detected.
+    pub fn is_fixed_distance_pair(&self, i: usize, j: usize) -> bool {
+        !self.branches.iter().any(|branch| {
+            let moves = |atom| branch.subtree_atom_indices.contains(&atom);
+            let on_axis =
+                |atom| atom == branch.parent_atom_index || atom == branch.child_atom_index;
+            moves(i) != moves(j) && !on_axis(i) && !on_axis(j)
+        })
+    }
+
+    /// Whether an intramolecular pair is left out of the objective: 1-2, 1-3
+    /// and 1-4 pairs, pairs within one rigid fragment, and pairs at a fixed
+    /// distance through torsion-axis atoms.
+    pub fn is_excluded_intra_pair(&self, i: usize, j: usize) -> bool {
+        i == j
+            || self.bonded_exclusions.contains_key(&ordered(i, j))
+            || self.atoms[i].rigid_fragment == self.atoms[j].rigid_fragment
+            || self.is_fixed_distance_pair(i, j)
+    }
+}
+
+/// Build the scoring system of a rigid receptor and one flexible ligand from
+/// their prepared chemistry. Coordinates are the prepared input coordinates.
+pub fn build_molecular_system(
+    receptor: &PreparedMolecule,
+    ligand: &PreparedMolecule,
+    search_box: SearchBox,
+    scorer: VinaPairScorer,
+) -> Result<MolecularSystem, PrepareError> {
+    for (molecule, expected) in [
+        (receptor, MoleculeRole::Receptor),
+        (ligand, MoleculeRole::Ligand),
+    ] {
+        if molecule.provenance.role != expected {
+            return Err(PrepareError::RoleMismatch { expected });
+        }
+    }
+    let template = |(index, kind)| scoring_template(index, kind);
+    let receptor_sites = receptor
+        .to_scoring_sites()
+        .into_iter()
+        .map(|(index, kind)| {
+            Ok((
+                receptor.atoms[index].raw.position_angstrom,
+                template((index, kind))?,
+            ))
+        })
+        .collect::<Result<_, EvalError>>()
+        .map_err(PrepareError::Scoring)?;
+    let ligand_sites: Vec<XsSiteTemplate> = ligand
+        .to_scoring_sites()
+        .into_iter()
+        .map(template)
+        .collect::<Result<_, _>>()
+        .map_err(PrepareError::Scoring)?;
+    let mut intra_pairs = Vec::new();
+    for a in 0..ligand_sites.len() {
+        for b in a + 1..ligand_sites.len() {
+            if !ligand
+                .is_excluded_intra_pair(ligand_sites[a].atom_index, ligand_sites[b].atom_index)
+            {
+                intra_pairs.push((a, b));
+            }
+        }
+    }
+    let system = MolecularSystem {
+        receptor_sites,
+        ligand_sites,
+        intra_pairs,
+        kinematics: ligand.to_kinematics()?,
+        scorer,
+        search_box,
+    };
+    system.validate().map_err(PrepareError::Scoring)?;
+    Ok(system)
+}
+
+fn scoring_template(atom_index: usize, kind: XsAtomType) -> Result<XsSiteTemplate, EvalError> {
+    // `XsAtomType` is declared in the order of `XsAtomType::ALL`.
+    XsSiteTemplate::from_type_id(atom_index, kind as u8)
 }
 
 /// Why a manifest and PDBQT could not become a prepared molecule.
@@ -141,6 +236,11 @@ pub enum PrepareError {
     Typing(TypingError),
     ReceptorKinematics,
     Kinematics(EvalError),
+    /// A scoring system was given a molecule in the wrong role.
+    RoleMismatch {
+        expected: MoleculeRole,
+    },
+    Scoring(EvalError),
     MissingPdbqtPath,
     /// The `pdbqt` path is absolute or contains `..`.
     UnsafePdbqtPath(String),
@@ -200,6 +300,15 @@ impl fmt::Display for PrepareError {
             Self::Typing(error) => error.fmt(f),
             Self::ReceptorKinematics => f.write_str("receptors have no ligand pose kinematics"),
             Self::Kinematics(error) => write!(f, "invalid kinematics: {error}"),
+            Self::RoleMismatch { expected } => write!(
+                f,
+                "scoring needs a prepared {} here",
+                match expected {
+                    MoleculeRole::Receptor => "receptor",
+                    MoleculeRole::Ligand => "ligand",
+                }
+            ),
+            Self::Scoring(error) => write!(f, "invalid scoring system: {error}"),
             Self::MissingPdbqtPath => f.write_str("manifest has no 'pdbqt' path"),
             Self::UnsafePdbqtPath(path) => write!(
                 f,

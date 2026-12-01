@@ -1,6 +1,6 @@
 # Implementation plan and CLI handoff
 
-Status: M0 bootstrap complete; FD-001 implemented for the `fdmol-v1` profile and awaiting owner review (evidence below). FD-002 implemented and awaiting owner review; FD-003 and later are not started. Updated 2026-12-02.
+Status: M0 bootstrap complete; FD-001 implemented for the `fdmol-v1` profile and awaiting owner review (evidence below). FD-002 implemented and awaiting owner review. FD-003 CPU reference implemented and awaiting owner review, with the pinned upstream fixture comparison still open; FD-004 and later are not started. Updated 2026-12-02.
 
 Executed checks and current limitations are recorded in [bootstrap-validation.md](bootstrap-validation.md).
 
@@ -33,7 +33,7 @@ All paths marked *planned* are proposed destinations, not existing implementatio
 | FD-000 | Workspace, CPU reference components, truthful CLI, design docs | None | Existing six crates and docs | Complete: [validation](bootstrap-validation.md) |
 | FD-001 | Prepared input fixtures, chemistry typing, and provenance contract | FD-000 | `fd-chem`, `fd-cli`; `fixtures/` | Implemented, awaiting owner review: [evidence](#fd-001-completion-note) |
 | FD-002 | Pose transforms and molecular gradient projection | FD-001 | `fd-core`, `fd-chem`; reference tests | Implemented; awaiting owner review |
-| FD-003 | CPU molecular objective and grid reference | FD-001, FD-002 | `fd-scoring` | Planned |
+| FD-003 | CPU molecular objective and grid reference | FD-001, FD-002 | `fd-scoring`, `fd-chem`, `fd-cli` | Implemented, awaiting owner review; upstream comparison open: [evidence](#fd-003-completion-note) |
 | FD-004 | Small CUDA energy/gradient prototype | FD-002, FD-003 | `fd-cuda`; `kernels/` (planned) | Planned |
 | FD-005 | CUDA prototype decision report | FD-004 | `benchmarks/` (planned), docs | Planned |
 | FD-006 | Device local optimizer baseline | Proceed decision from FD-005 | `fd-cuda`, `fd-optim` | Planned |
@@ -95,6 +95,25 @@ Acceptance:
 - Grid versus direct scoring errors are quantified as resolution changes.
 - Input preparation and scorer settings reproduce the comparison fixtures.
 - A complete Vina compatibility claim is withheld until all required terms and conventions are covered.
+
+#### FD-003 completion note
+
+**Open item:** no comparison with a pinned upstream executable or upstream-generated fixture was run. The third acceptance criterion above is therefore **not met**, and no Vina compatibility is claimed. The owner decides whether FD-004 may start against the internal reference alone.
+
+1. **Revision and files:** uncommitted changes on base `74fca72460b9b8a2d748c3d67461bba25e7b64d6`. `crates/fd-scoring` (`lib.rs` scalar pair energy; new `molecular`, `grid`, `reporting` modules), `crates/fd-chem` (`build_molecular_system`, exclusion predicates, new `scoring_tests`), `crates/fd-cli` (`score-complex`, status/help, tests) and this file. No external dependency was added; `fd-scoring` does not depend on `fd-chem`.
+2. **Supported subset:**
+   - Rigid receptor and one flexible ligand. `search_objective = intermolecular + intramolecular + box_penalty + constraint_penalty`; the constraint term is always zero. Hydrogens have no XS site and no box penalty.
+   - An intramolecular pair is excluded if it is 1-2/1-3/1-4, in one rigid fragment, or topologically fixed in distance: no branch moves exactly one of the two atoms while neither lies on that branch's axis. Accidental geometric invariance (for example collinear atoms) is not detected.
+   - Direct mode uses analytic pairs at actual positions. A zero center distance in an evaluated pair is an explicit error. **The identity pose of the committed receptor and ligand fixtures has such an overlap**, so `score-complex --mode direct` exits 1 on them; its success path is tested on a translated temporary copy. A different `r = 0` policy would be a named scorer change and was not made.
+   - Grid mode is `G(clamp_to_search_box(x)) + E_box(x)` for 19 probe types in FP64, with energy and derivative from the same corners. Clamping uses the search box, not the lattice extent `min + M*h`: the latter overshoots when size is not a multiple of spacing, where dropping the interpolated derivative on an outside axis would disagree with the energy. Stored values are limited to 2^26.
+   - The grid cache key covers receptor PDBQT hash, typing policy, scorer name, weights, cutoff, box, spacing and precision, plus the box penalty stiffness and a non-cryptographic fingerprint of typed receptor sites (the PDBQT hash does not cover the manifest bond graph). No on-disk or in-memory grid cache exists yet. Evaluation rejects a grid with a different box, weights or typed receptor sites.
+   - Reporting implements `(E_inter + E_intra - E_intra_ref) / (1 + 0.05846 * N_eff)` with score-only and docking references. Penalties never enter it.
+   - `score-complex` scores only the identity pose. Its default box is the ligand XS-atom bounding box plus 4 angstroms per side, with stiffness 1000 kcal/(mol angstrom^2); the default grid spacing is 0.375 angstroms.
+   - **Not supported:** upstream spline tables (pairs are analytic), refinement and other upstream search behavior, flexible receptors, macrocycles, multiple ligands, FP32, grid persistence and molecular optimization.
+3. **Commands (2026-12-02, Rust 1.85.1):** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and `cargo test --workspace --locked --offline` passed: 78 tests (fd-chem 30, fd-cli 15, fd-core 2, fd-cuda 4, fd-optim 12, fd-scoring 15). The live GPU test was ignored. The `ferrumdock status` test assertion for molecular scoring changed from `not implemented` to `available`, which changes an existing verifier.
+4. **References, fixtures and tolerances:** the reported-score form follows the [chemistry specification](chemistry-and-scoring.md), which pins AutoDock Vina `bb64e5e26b520569a86360d69248069b5e665b3f`; upstream was not re-inspected or executed. The committed fixtures have no movable intramolecular pair, so exclusion and intramolecular gradient tests use synthetic one- and two-torsion ligands built in memory; the topological rule is also compared with distances under perturbed torsions. Pose-parameter finite differences (step 1e-6, absolute tolerance 1e-6, guarded 1e-4 from cutoffs, pair kinks, cell and box faces) pass in both modes for the three fixture ligands and both synthetic ones, inside and partly outside the box. Grid nodes match direct sums within 1e-12. Against `mini_receptor`, RMS grid-minus-direct error over the 4 probe sites of `one_torsion_ligand` at 235 fixed off-lattice points more than 2.5 angstroms from every receptor atom, in an 8 x 8 x 6 angstrom box, was 0.149, 0.0440 and 0.0121 kcal/mol at spacings 1.0, 0.5 and 0.25 angstroms. This excludes the steep repulsive core and is not a general accuracy bound.
+5. **GPU:** not applicable.
+6. **Next eligible task:** FD-004, after owner acceptance of FD-003 including the open comparison.
 
 ### FD-004 and FD-005 — CUDA prototype and decision
 

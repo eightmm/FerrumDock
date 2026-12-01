@@ -7,12 +7,19 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use fd_chem::{
-    load_prepared_molecule, parse_atom_record, AdAtomType, BondSource, HydrogenPolicy,
-    MoleculeRole, PrepareError, XsAtomType,
+    build_molecular_system, load_prepared_molecule, parse_atom_record, AdAtomType, BondSource,
+    HydrogenPolicy, MoleculeRole, PrepareError, PreparedMolecule, XsAtomType,
 };
-use fd_core::Vec3;
+use fd_core::{Pose, Vec3};
 use fd_optim::{minimize, BfgsOptions};
-use fd_scoring::{AtomSite, Quadratic, VinaPairScorer};
+use fd_scoring::{
+    report_score, AtomSite, Quadratic, ReceptorGrid, ReportingMode, SearchBox, TorsionAccounting,
+    VinaPairScorer, VINA_ROTATIONAL_WEIGHT,
+};
+
+const DEFAULT_GRID_SPACING: f64 = 0.375;
+/// Margin on each side of the ligand for the default search box.
+const DEFAULT_BOX_MARGIN: f64 = 4.0;
 
 const HELP: &str = "FerrumDock 0.1.0 — numerical reference bootstrap
 
@@ -21,6 +28,8 @@ USAGE:
   ferrumdock atom-types
   ferrumdock inspect-pdbqt PATH
   ferrumdock inspect-prepared PATH
+  ferrumdock score-complex --receptor PATH --ligand PATH [--mode direct|grid]
+                        [--spacing ANGSTROM] [--center X,Y,Z] [--size X,Y,Z]
   ferrumdock plan [--backend cpu|cuda] [--scoring vina]
                   [--optimizer bfgs|lbfgs|adadelta] [--seed N]
                   [--chains N] [--max-evaluations N]
@@ -35,13 +44,19 @@ atom-types  List raw AD labels and explicit Vina XS parameters separately.
 inspect-pdbqt  Inspect atom records only; does not validate molecular topology.
 inspect-prepared  Import a .fdmol manifest with its PDBQT: validate the declared
             graph, torsion tree and provenance, and report assigned Vina XS types.
+score-complex  Score the identity pose (input coordinates) of a prepared receptor
+            and ligand (.fdmol paths). Default mode is direct. --spacing applies
+            to grid mode only (default 0.375). Default box: centered on the
+            ligand XS-atom bounding box, with 4 angstrom margin on each side.
+            Box penalty stiffness is 1000 kcal/(mol angstrom^2). Direct mode
+            rejects any evaluated pair of coincident atom centers.
 plan        Validate and print a proposed docking configuration; never executes it.
 score-pair  Evaluate five analytic Vina pair terms on two explicitly typed sites.
 demo        Minimize a synthetic quadratic with CPU BFGS + Armijo.
 dock        Reserved: exits with an error until real molecular docking is implemented.
 
 This build cannot dock molecules or execute CUDA. Molecular scoring and grids
-are not implemented.
+are CPU references; no search or pose optimization of molecules is performed.
 Prepared import requires externally declared chemistry; nothing is perceived.
 inspect-pdbqt reads atom records only and does not infer connectivity or XS types.
 Pair scoring and the synthetic demo do not establish Vina/GNINA compatibility.
@@ -104,6 +119,7 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         "atom-types" => atom_types(rest),
         "inspect-pdbqt" => inspect_pdbqt(rest),
         "inspect-prepared" => inspect_prepared(rest),
+        "score-complex" => score_complex(rest),
         "plan" => plan(rest),
         "score-pair" => score_pair(rest),
         "demo" => demo(rest),
@@ -128,7 +144,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("Prepared-molecule import (.fdmol + PDBQT, declared chemistry only): available");
     println!("Contextual AD4 -> Vina XS typing from a declared graph: available");
     println!("SE(3)-torsion kinematics: available");
-    println!("Molecular scoring / grids: not implemented");
+    println!("Molecular scoring / grids: available");
     println!("Full empirical scoring / global search / molecular docking: not implemented");
     println!(
         "CUDA implementation: {}",
@@ -237,14 +253,7 @@ fn inspect_prepared(args: &[String]) -> Result<(), CliError> {
     }
     let path = &args[0];
     // Everything is validated before the first line of output.
-    let molecule = load_prepared_molecule(Path::new(path)).map_err(|error| {
-        let message = format!("{path}: {error}");
-        if matches!(error, PrepareError::Io { .. }) {
-            CliError::execution(message)
-        } else {
-            CliError::usage(message)
-        }
-    })?;
+    let molecule = load_molecule(path)?;
     let round_trip =
         molecule.serial_to_index.len() == molecule.atoms.len()
             && molecule.atoms.iter().enumerate().all(|(index, atom)| {
@@ -314,6 +323,146 @@ fn inspect_prepared(args: &[String]) -> Result<(), CliError> {
     }
     println!("\nValence, protonation and graph completeness are the preparer's declarations.");
     println!("Molecular docking and CUDA remain unimplemented; no energy was computed.");
+    Ok(())
+}
+
+fn load_molecule(path: &str) -> Result<PreparedMolecule, CliError> {
+    load_prepared_molecule(Path::new(path)).map_err(|error| {
+        let message = format!("{path}: {error}");
+        if matches!(error, PrepareError::Io { .. }) {
+            CliError::execution(message)
+        } else {
+            CliError::usage(message)
+        }
+    })
+}
+
+fn score_complex(args: &[String]) -> Result<(), CliError> {
+    let options = Options::parse(
+        args,
+        &[
+            "--receptor",
+            "--ligand",
+            "--mode",
+            "--spacing",
+            "--center",
+            "--size",
+        ],
+        &[],
+    )?;
+    let path = |key: &str| {
+        options
+            .values
+            .get(key)
+            .ok_or_else(|| CliError::usage(format!("score-complex requires {key} PATH")))
+    };
+    let (receptor_path, ligand_path) = (path("--receptor")?, path("--ligand")?);
+    let mode = options.choice("--mode", "direct", &["direct", "grid"])?;
+    if mode == "direct" && options.values.contains_key("--spacing") {
+        return Err(CliError::usage("--spacing applies only to --mode grid"));
+    }
+    let spacing = options.positive_float("--spacing", DEFAULT_GRID_SPACING)?;
+    let center = options.triple("--center")?;
+    let size = options.triple("--size")?;
+
+    let receptor = load_molecule(receptor_path)?;
+    let ligand = load_molecule(ligand_path)?;
+    let (low, high) = ligand
+        .to_scoring_sites()
+        .iter()
+        .map(|&(index, _)| ligand.atoms[index].raw.position_angstrom)
+        .fold(
+            (
+                Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
+                Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+            ),
+            |(low, high), p| {
+                (
+                    Vec3::new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z)),
+                    Vec3::new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z)),
+                )
+            },
+        );
+    let margin = 2.0 * DEFAULT_BOX_MARGIN;
+    let search_box = SearchBox::new(
+        center.unwrap_or_else(|| (low + high) * 0.5),
+        size.unwrap_or_else(|| high - low + Vec3::new(margin, margin, margin)),
+    )
+    .map_err(|error| CliError::usage(format!("invalid search box: {error}")))?;
+    let system = build_molecular_system(&receptor, &ligand, search_box, VinaPairScorer::default())
+        .map_err(|error| CliError::usage(error.to_string()))?;
+    let pose = Pose::identity(ligand.active_torsion_count);
+    let mut grid_nodes = None;
+    let evaluation = if mode == "grid" {
+        let grid = ReceptorGrid::build(
+            &system,
+            &receptor.provenance.input_sha256,
+            &receptor.provenance.typing_policy,
+            spacing,
+        )
+        .map_err(CliError::execution)?;
+        grid_nodes = Some(grid.node_counts());
+        system.evaluate_grid(&grid, &pose)
+    } else {
+        system.evaluate_direct(&pose)
+    }
+    .map_err(CliError::execution)?;
+    let breakdown = evaluation.breakdown;
+    let score = report_score(
+        &breakdown,
+        ReportingMode::ScoreOnly,
+        TorsionAccounting {
+            vina_effective_torsions: ligand.vina_effective_torsions,
+            active_torsion_count: ligand.active_torsion_count,
+            reported_torsdof: ligand.reported_torsdof,
+        },
+        VINA_ROTATIONAL_WEIGHT,
+    )
+    .map_err(CliError::execution)?;
+
+    println!("CPU molecular scoring reference — not docking or an established Vina affinity");
+    println!("evaluation_mode = {mode}");
+    println!("pose = identity");
+    println!("energy_unit = kcal/mol");
+    let c = search_box.center;
+    let s = search_box.size;
+    println!("box_center_angstrom = {},{},{}", c.x, c.y, c.z);
+    println!("box_size_angstrom = {},{},{}", s.x, s.y, s.z);
+    println!("box_penalty_stiffness = {}", search_box.penalty_stiffness);
+    if let Some([x, y, z]) = grid_nodes {
+        println!("grid_spacing_angstrom = {spacing}");
+        println!("grid_nodes = {x},{y},{z}");
+    }
+    println!("receptor_xs_sites = {}", system.receptor_sites.len());
+    println!("ligand_xs_sites = {}", system.ligand_sites.len());
+    println!("intramolecular_pairs = {}", system.intra_pairs.len());
+    println!("intermolecular = {:.12}", breakdown.intermolecular);
+    println!("intramolecular = {:.12}", breakdown.intramolecular);
+    println!("box_penalty = {:.12}", breakdown.box_penalty);
+    println!("constraint_penalty = {:.12}", breakdown.constraint_penalty);
+    println!("search_objective = {:.12}", breakdown.search_objective);
+    println!("reporting_mode = ScoreOnly");
+    println!(
+        "intramolecular_reference = {:.12}",
+        score.intramolecular_reference
+    );
+    println!(
+        "vina_effective_torsions = {:.1}",
+        score.vina_effective_torsions
+    );
+    println!("active_torsion_count = {}", score.active_torsion_count);
+    match score.reported_torsdof {
+        Some(torsdof) => println!("reported_torsdof = {torsdof}"),
+        None => println!("reported_torsdof = not_applicable"),
+    }
+    println!(
+        "conformational_divisor = {:.12}",
+        score.conformational_divisor
+    );
+    println!("reported_score = {:.12}", score.reported_score);
+    println!("score_direction = lower-is-better");
+    println!("Analytic pairs, not upstream spline tables; upstream parity has not been checked.");
+    println!("No pose was searched or optimized. CUDA is not used.");
     Ok(())
 }
 
@@ -516,6 +665,20 @@ impl Options {
             return Err(CliError::usage(format!("{key} must be greater than zero")));
         }
         Ok(value)
+    }
+
+    /// Three comma-separated finite numbers, if the option was given.
+    fn triple(&self, key: &str) -> Result<Option<Vec3>, CliError> {
+        let Some(raw) = self.values.get(key) else {
+            return Ok(None);
+        };
+        let numbers: Result<Vec<f64>, _> = raw.split(',').map(str::parse::<f64>).collect();
+        match numbers.as_deref() {
+            Ok(&[x, y, z]) if Vec3::new(x, y, z).is_finite() => Ok(Some(Vec3::new(x, y, z))),
+            _ => Err(CliError::usage(format!(
+                "{key} requires three finite numbers as X,Y,Z"
+            ))),
+        }
     }
 
     fn positive_float(&self, key: &str, default: f64) -> Result<f64, CliError> {

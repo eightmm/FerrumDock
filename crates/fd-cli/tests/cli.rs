@@ -222,7 +222,7 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
         "Prepared-molecule import (.fdmol + PDBQT, declared chemistry only): available",
         "Contextual AD4 -> Vina XS typing from a declared graph: available",
         "SE(3)-torsion kinematics: available",
-        "Molecular scoring / grids: not implemented",
+        "Molecular scoring / grids: available",
         "Full empirical scoring / global search / molecular docking: not implemented",
         "CUDA implementation: not implemented",
     ] {
@@ -354,4 +354,142 @@ fn inspect_prepared_rejects_malformed_inputs_without_partial_output() {
     assert_eq!(run(&["inspect-prepared"]).status.code(), Some(2));
     std::fs::remove_file(&manifest_path).unwrap();
     std::fs::remove_dir(directory).unwrap();
+}
+
+fn field(text: &str, name: &str) -> f64 {
+    text.lines()
+        .find_map(|line| line.strip_prefix(&format!("{name} = ")))
+        .unwrap_or_else(|| panic!("missing {name}"))
+        .parse()
+        .unwrap()
+}
+
+fn score(ligand: &str, extra: &[&str]) -> Output {
+    let receptor = fixture("mini_receptor.fdmol");
+    let mut args = vec!["score-complex", "--receptor", &receptor, "--ligand", ligand];
+    args.extend_from_slice(extra);
+    run(&args)
+}
+
+fn check_report(output: Output, mode: &str) -> String {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains(&format!("evaluation_mode = {mode}\n")));
+    assert!(text.contains("reporting_mode = ScoreOnly\n"));
+    assert!(text.contains("not docking"));
+    let inter = field(&text, "intermolecular");
+    let intra = field(&text, "intramolecular");
+    let penalty = field(&text, "box_penalty");
+    assert!((field(&text, "search_objective") - inter - intra - penalty).abs() < 1e-9);
+    // One effective torsion; the box penalty must not enter the reported score.
+    assert!((field(&text, "reported_score") - inter / 1.05846).abs() < 1e-9);
+    text
+}
+
+#[test]
+fn score_complex_grid_mode_scores_the_identity_pose() {
+    let ligand = fixture("one_torsion_ligand.fdmol");
+    let text = check_report(score(&ligand, &["--mode", "grid"]), "grid");
+    assert_eq!(field(&text, "grid_spacing_angstrom"), 0.375);
+    assert_eq!(field(&text, "box_penalty"), 0.0);
+
+    let outside = ["--mode", "grid", "--spacing", "0.5"];
+    let moved = [&outside[..], &["--center", "-1,0,0", "--size", "4,6,6"]].concat();
+    let text = check_report(score(&ligand, &moved), "grid");
+    assert!(field(&text, "box_penalty") > 0.0);
+}
+
+/// Receptor and ligand fixtures both place an atom at the origin.
+#[test]
+fn score_complex_direct_mode_reports_the_fixture_overlap_without_output() {
+    let ligand = fixture("one_torsion_ligand.fdmol");
+    for extra in [&[][..], &["--mode", "direct"]] {
+        let output = score(&ligand, extra);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("coincident atom centers"));
+    }
+}
+
+#[test]
+fn score_complex_direct_mode_scores_a_non_overlapping_ligand() {
+    let directory =
+        std::env::temp_dir().join(format!("ferrumdock-score-test-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let manifest_path = directory.join("one_torsion_ligand.fdmol");
+    let pdbqt_path = directory.join("one_torsion_ligand.pdbqt");
+    let manifest: String = std::fs::read_to_string(fixture("one_torsion_ligand.fdmol"))
+        .unwrap()
+        .lines()
+        .filter(|line| !line.starts_with("input_sha256 "))
+        .flat_map(|line| [line, "\n"])
+        .collect();
+    // Translate every atom by -3.5 angstroms in y.
+    let pdbqt: String = std::fs::read_to_string(fixture("one_torsion_ligand.pdbqt"))
+        .unwrap()
+        .lines()
+        .map(|line| {
+            if line.starts_with("ATOM") {
+                let y: f64 = line[38..46].trim().parse().unwrap();
+                [&line[..38], &format!("{:>8.3}", y - 3.5), &line[46..], "\n"].concat()
+            } else {
+                [line, "\n"].concat()
+            }
+        })
+        .collect();
+    std::fs::write(&manifest_path, manifest).unwrap();
+    std::fs::write(&pdbqt_path, pdbqt).unwrap();
+    let ligand = manifest_path.to_str().unwrap();
+    let text = check_report(score(ligand, &[]), "direct");
+    assert!(!text.contains("grid_spacing_angstrom"));
+    assert!(field(&text, "intermolecular") != 0.0);
+    // Grid mode uses the same box and approaches the direct value.
+    let grid = check_report(
+        score(ligand, &["--mode", "grid", "--spacing", "0.2"]),
+        "grid",
+    );
+    assert!((field(&grid, "intermolecular") - field(&text, "intermolecular")).abs() < 0.1);
+    std::fs::remove_file(manifest_path).unwrap();
+    std::fs::remove_file(pdbqt_path).unwrap();
+    std::fs::remove_dir(directory).unwrap();
+}
+
+#[test]
+fn score_complex_rejects_invalid_requests_without_output() {
+    let ligand = fixture("one_torsion_ligand.fdmol");
+    let receptor = fixture("mini_receptor.fdmol");
+    for extra in [
+        &["--mode", "cuda"][..],
+        &["--spacing", "0.5"],
+        &["--mode", "grid", "--spacing", "0"],
+        &["--center", "0,0"],
+        &["--center", "0,0,NaN"],
+        &["--size", "4,0,4"],
+        &["--size", "4,4,4,4"],
+    ] {
+        let output = score(&ligand, extra);
+        assert_eq!(output.status.code(), Some(2), "{extra:?}");
+        assert!(output.stdout.is_empty());
+    }
+    // Swapped roles and a missing argument.
+    for args in [
+        vec![
+            "score-complex",
+            "--receptor",
+            &ligand,
+            "--ligand",
+            &receptor,
+        ],
+        vec!["score-complex", "--receptor", &receptor],
+    ] {
+        assert_eq!(run(&args).status.code(), Some(2), "{args:?}");
+    }
+    // A grid beyond the memory bound is an execution error.
+    let output = score(&ligand, &["--mode", "grid", "--spacing", "0.001"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("value limit"));
 }
