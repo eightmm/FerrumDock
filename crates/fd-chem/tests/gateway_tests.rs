@@ -1810,6 +1810,12 @@ fn pdb_truncated_model_serial_and_conect_tail_are_rejected() {
         "N",
         "",
     );
+    // MODEL serial is the fixed 4-column field 11-14: a cut or shifted serial is rejected.
+    let model = |head: &str| format!("{head}\n{atom}\nENDMDL");
+    assert!(parse_pdb_raw_records(model("MODEL       12").as_bytes(), PdbDialect::Pdb).is_ok());
+    assert!(parse_pdb_raw_records(model("MODEL       1").as_bytes(), PdbDialect::Pdb).is_err());
+    assert!(parse_pdb_raw_records(model("MODEL       12 3").as_bytes(), PdbDialect::Pdb).is_err());
+    assert!(parse_pdb_raw_records(model("MODEL    1   12").as_bytes(), PdbDialect::Pdb).is_err());
     // A CONECT partner cut mid-field is rejected, not read as another atom.
     let cut = format!("{atom}\nCONECT    1    2   3");
     assert!(parse_pdb_raw_records(cut.as_bytes(), PdbDialect::Pdb).is_err());

@@ -1839,8 +1839,19 @@ pub fn parse_pdb_raw_records(bytes: &[u8], dialect: PdbDialect) -> Result<PdbRec
                 if open_model.is_some() {
                     return Err(error(PdbErrorKind::NestedModel));
                 }
-                let text =
-                    pdb_field(line.bytes, 6, line.bytes.len(), "model serial").map_err(error)?;
+                require_blank(line.bytes, 6, 10, "7-10").map_err(error)?;
+                if line.bytes.len() < 14 {
+                    return Err(error(PdbErrorKind::MissingField {
+                        field: "model serial",
+                    }));
+                }
+                if line.bytes[14..]
+                    .iter()
+                    .any(|byte| !byte.is_ascii_whitespace())
+                {
+                    return Err(error(PdbErrorKind::NotBlank { columns: "15-" }));
+                }
+                let text = pdb_field(line.bytes, 10, 14, "model serial").map_err(error)?;
                 let serial = pdb_required_int(text, "model serial").map_err(error)?;
                 if models.iter().any(|model| model.serial == serial) {
                     return Err(error(PdbErrorKind::DuplicateModel(serial)));
