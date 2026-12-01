@@ -6,6 +6,10 @@ Status: accepted direction; most components below are planned. Updated 2026-12-0
 
 현재 목표는 기존 empirical scoring을 사용하는 도킹을 GPU에서 효율적으로 실행하는 것이다. AI 모델을 지금 구현하지 않고, 나중에 scorer를 추가할 수 있는 데이터 및 실행 경계만 확보한다.
 
+Use the [document index](README.md) for detailed prepared-input, pose/search,
+CUDA, scoring-extension and CLI/output contracts. This document owns the overall
+boundaries; detailed work and evidence live in [the backlog](implementation-backlog.md).
+
 ## 1. What exists at bootstrap
 
 The initial workspace supplies small CPU numerical references, contracts, and a CLI development entry point. The pair scorer evaluates a subset of a Vina-style calculation; the optimizer operates on a generic Euclidean objective. Neither constitutes a molecular docking implementation.

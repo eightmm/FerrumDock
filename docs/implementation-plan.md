@@ -4,6 +4,13 @@ Status: M0 bootstrap complete; FD-001 has raw-record/registry foundations, with 
 
 Executed checks and current limitations are recorded in [bootstrap-validation.md](bootstrap-validation.md).
 
+This file owns milestone order and coarse status. The canonical detailed work
+items, dependencies and completion evidence are in
+[implementation-backlog.md](implementation-backlog.md). Use the
+[document index](README.md) for component specifications and
+[open-decisions.md](open-decisions.md) for draft choices. The documentation
+expansion adds no completed implementation milestone.
+
 ## Goal and current boundary
 
 Build a correct, measurable CUDA empirical docking engine with a Rust host. Preserve clean scoring and optimizer boundaries so later extensions do not require rewriting search. AI integration is not part of the first milestones.
@@ -14,13 +21,19 @@ M0 provides a buildable workspace, a raw PDBQT atom-record parser and type regis
 
 ## Start a coding session
 
-Read the root `AGENTS.md`, then [architecture.md](architecture.md), [chemistry-and-scoring.md](chemistry-and-scoring.md), this plan, and [benchmarks.md](benchmarks.md). Inspect the current source and repository status before assuming a task is complete. `cargo run -p fd-cli -- status` and `cargo run -p fd-cli -- plan` are the bootstrap entry points; use `--help` for the exact current command surface.
+Read the root `AGENTS.md`, the [document index](README.md), this plan and the
+next detailed [backlog item](implementation-backlog.md). Read its linked
+component specifications, including [chemistry-and-scoring.md](chemistry-and-scoring.md)
+for chemistry/scoring work. Inspect the current source and repository status
+before assuming a task is complete. `cargo run -p fd-cli -- status` and
+`cargo run -p fd-cli -- plan` are the bootstrap entry points; use `--help` for
+the exact current command surface.
 
 The synthetic optimizer demo and pair-scoring command check development plumbing. They are not docking benchmarks. Build and tests should work on a machine without CUDA. Device-dependent checks belong in an explicitly invoked GPU suite once such a backend exists.
 
 ### Suggested next instruction for a CLI coding agent
 
-> Read AGENTS.md, docs/chemistry-and-scoring.md, and docs/implementation-plan.md. Complete FD-001, building on fd-chem's raw PDBQT atom-record parser and separate AD4/XS registries. Define a small, explicit prepared-molecule fixture contract and provenance manifest; implement whole-molecule structural validation and topology-dependent typing, preserving atom maps and hydrogen/preparation policies. Add rigid and one-torsion fixtures without introducing a chemistry-preparation toolkit. Do not infer molecular chemistry from a parsed atom label alone. Record unsupported input states. Run the relevant checks and update the task's evidence and status. Stop at the task boundary; do not claim docking or CUDA support and do not start AI integration. If FD-001 is already demonstrably complete, proceed to the next eligible task in the dependency table.
+> Read AGENTS.md, docs/README.md and the next eligible item in docs/implementation-backlog.md. Begin with FD-001.01 if it remains incomplete. Adopt or revise the prepared-molecule schema and stable atom-map draft in docs/prepared-input-spec.md, recording the choice and implementing the smallest coherent validated representation. Use docs/chemistry-and-scoring.md for raw versus contextual typing and provenance requirements. Add valid/invalid schema and mapping fixtures, run relevant checks, and update only the evidence demonstrated by this increment. Continue later FD-001 items in dependency order; a schema does not complete the whole importer or contextual typing. Do not claim docking/CUDA support or start AI integration. If the item is already demonstrably complete, select the next eligible backlog item.
 
 Task completion requires source, tests, and evidence recorded together. A task is not complete because its future interface is declared. A later session should update this document with a commit or report link, rather than silently changing a checkbox.
 
@@ -43,8 +56,13 @@ All paths marked *planned* are proposed destinations, not existing implementatio
 | FD-010 | Batched screening and scheduling | FD-008 | `fd-cuda`, host scheduling | Planned |
 | FD-011 | Receptor heterogeneity and multi-GPU | FD-010 | Scheduling and buffer management | Planned |
 | FD-012 | External rescoring adapter design/implementation | FD-008; separately prioritized | Future adapter modules | Deferred |
+| FD-013 | Initial supported release, environment matrix and packaging | FD-008; toolchain work begins with FD-004 | CI, packaging, version policy and release docs | Planned |
+| FD-014 | Additional empirical scorer profiles and native extension mechanism | FD-008; separately prioritized | `fd-scoring`, profile typing and CUDA variants | Planned, optional extension |
 
 FD-009 and FD-010 can proceed independently once the shared baseline is stable. FD-012 is a preserved extension point, not a dependency of docking acceleration.
+FD-013 turns a validated subset into a supported distribution. FD-014 records
+the empirical-SF extension goal without requiring multiple scorers for the first
+prototype or release. Detailed prerequisites are in the backlog.
 
 ## Milestone acceptance criteria
 
@@ -53,6 +71,9 @@ FD-009 and FD-010 can proceed independently once the shared baseline is stable. 
 Define a minimal prepared input contract containing atoms, coordinates, types, bonds/torsion ownership, exclusions, and identifiers. Keep preparation external initially. Include valid and rejected synthetic fixtures with documented provenance. Fixture licenses and redistribution rights must be explicit before incorporating external structures.
 
 Existing work: strict per-atom PDBQT parsing and explicit AD4/XS registries. Remaining work: full file/tree handling, prepared graph and hydrogen policy, topology-dependent XS assignment, complete atom maps, and molecule-level fixtures. Parsing one record must not satisfy the entire milestone. Use the precise contracts and golden-fixture list in [chemistry-and-scoring.md](chemistry-and-scoring.md).
+
+[prepared-input-spec.md](prepared-input-spec.md) provides the proposed schema,
+PDBQT state machine, source maps, role restrictions and rejection cases.
 
 Acceptance:
 
@@ -66,6 +87,7 @@ Acceptance:
 ### FD-002 — Pose geometry
 
 Implement translation, rigid rotation, torsion subtree transforms, and Cartesian-to-parameter gradient projection. Define quaternion normalization, tangent-update, periodic-angle, and optimizer-history policies.
+The detailed draft is [search-and-pose-spec.md](search-and-pose-spec.md).
 
 Acceptance:
 
@@ -88,6 +110,9 @@ Acceptance:
 ### FD-004 and FD-005 — CUDA prototype and decision
 
 Add opt-in CUDA compilation/runtime setup without making CPU development depend on CUDA. Transfer prepared immutable data once; evaluate a batch of poses and return values/gradients. Start with one receptor and one GPU. Measure host transfers, kernel execution, and complete evaluation separately.
+Use [cuda-backend-spec.md](cuda-backend-spec.md) for device ownership/ABI/workspace
+contracts and [compatibility-and-validation.md](compatibility-and-validation.md)
+for comparison layers and tolerance selection.
 
 The decision report must contain reproducible hardware/toolchain/configuration records, numerical errors, poses per second versus batch size, and a profile identifying the limiting component. Include ligand size and torsion variation. Compare at least two plausible parallel mappings where profiling justifies it.
 
@@ -108,6 +133,8 @@ Acceptance includes fixed-seed repeatability on the same configuration, seeded m
 ### FD-008 — First real docking command
 
 Add supported prepared input loading, validated search-box/configuration handling, a real pose-output writer, and a run manifest. Begin with a narrow documented input format. Use pinned GNINA with CNN disabled and a suitable GPU docking comparator under disclosed settings.
+Follow [cli-and-artifacts.md](cli-and-artifacts.md) for configuration, output
+mapping, failure/partial states and complete task accounting.
 
 Acceptance is the first end-to-end benchmark report: throughput and latency alongside pose quality, failure rates, and compatibility limitations. CPU numerical unit tests alone cannot satisfy it. Replace the explicit unavailable error only when this path produces and validates real molecular results.
 
@@ -122,6 +149,23 @@ First optimize multiple ligands against one receptor, with grid reuse, memory bu
 ### FD-012 — Deferred rescoring
 
 Design an adapter around stable batches, atom mappings, score metadata, ownership, and synchronization. A no-gradient final rescoring adapter should precede model-driven local optimization. No specific AI framework or model is a prerequisite for the first docking release.
+The deferred boundary is detailed in [scoring-extension-spec.md](scoring-extension-spec.md).
+
+### FD-013 — Initial supported release
+
+Establish a narrow measured environment matrix, separate CPU/GPU checks,
+reproducible source/binary or container delivery, explicit license/provenance,
+versioned schemas and release notes matching the actual supported subset.
+No scientific performance claim follows from packaging alone. Use the gates in
+[runtime-and-release.md](runtime-and-release.md).
+
+### FD-014 — Additional empirical profiles
+
+When prioritized, add native scorer capability selection and independently
+validated Vinardo, AD4 or custom-term profiles. Each owns its typing, parameters,
+derivatives, exclusions and reporting rules. A new name or coefficient table is
+not sufficient evidence of a complete scorer. See
+[scoring-extension-spec.md](scoring-extension-spec.md).
 
 ## Required completion note
 

@@ -2,6 +2,10 @@
 
 Status: protocol only; no FerrumDock CUDA or docking performance results exist. Updated 2026-12-01.
 
+The component support matrix, fixture provenance and numerical gate proposals
+are in [compatibility-and-validation.md](compatibility-and-validation.md).
+Result-file and task/attempt accounting are in [cli-and-artifacts.md](cli-and-artifacts.md).
+
 ## 1. Questions to answer
 
 1. Does the implementation evaluate the intended objective and derivatives correctly?
