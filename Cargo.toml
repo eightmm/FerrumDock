@@ -1,0 +1,21 @@
+[workspace]
+members = [
+    "crates/fd-core",
+    "crates/fd-chem",
+    "crates/fd-scoring",
+    "crates/fd-optim",
+    "crates/fd-cuda",
+    "crates/fd-cli",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+repository = "https://github.com/eightmm/FerrumDock"
+publish = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,10 @@
+[package]
+name = "fd-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+description = "Numerical contracts for the FerrumDock bootstrap"
+
+[lints.rust]
+unsafe_code = "forbid"

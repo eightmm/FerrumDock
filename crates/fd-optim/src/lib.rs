@@ -1,0 +1,551 @@
+//! Small full-BFGS CPU reference with bounded Armijo backtracking.
+//!
+//! This ordinary Euclidean optimizer exists to validate future implementations.
+//! It does not reproduce GNINA's local optimizer, transform molecular torsions,
+//! optimize quaternions, or execute on a GPU. Its Armijo trials evaluate energy
+//! **and** gradient together. All trial calls count toward the evaluation budget.
+
+use fd_core::{EvalError, Objective};
+use std::fmt;
+
+/// A deliberate reference-implementation bound: the inverse Hessian occupies
+/// at most 512 KiB. Future large-dimensional optimizers need a separate design.
+pub const MAX_BFGS_DIMENSION: usize = 256;
+
+#[derive(Clone, Debug)]
+pub struct BfgsOptions {
+    pub max_iterations: usize,
+    pub max_evaluations: usize,
+    pub max_line_search_steps: usize,
+    pub gradient_tolerance: f64,
+    pub initial_step: f64,
+    pub min_step: f64,
+    pub armijo_c1: f64,
+    pub backtrack_factor: f64,
+}
+
+impl Default for BfgsOptions {
+    fn default() -> Self {
+        Self {
+            max_iterations: 200,
+            max_evaluations: 4000,
+            max_line_search_steps: 40,
+            gradient_tolerance: 1e-6,
+            initial_step: 1.0,
+            min_step: 1e-12,
+            armijo_c1: 1e-4,
+            backtrack_factor: 0.5,
+        }
+    }
+}
+
+impl BfgsOptions {
+    pub fn validate(&self) -> Result<(), OptimizeError> {
+        if self.max_evaluations == 0 {
+            return Err(OptimizeError::InvalidOptions(
+                "max_evaluations must be positive",
+            ));
+        }
+        if self.max_line_search_steps == 0 {
+            return Err(OptimizeError::InvalidOptions(
+                "max_line_search_steps must be positive",
+            ));
+        }
+        if !self.gradient_tolerance.is_finite() || self.gradient_tolerance <= 0.0 {
+            return Err(OptimizeError::InvalidOptions(
+                "gradient_tolerance must be finite and positive",
+            ));
+        }
+        if !self.initial_step.is_finite()
+            || self.initial_step <= 0.0
+            || !self.min_step.is_finite()
+            || self.min_step <= 0.0
+            || self.min_step > self.initial_step
+        {
+            return Err(OptimizeError::InvalidOptions(
+                "steps must be finite and 0 < min_step <= initial_step",
+            ));
+        }
+        if !self.armijo_c1.is_finite() || self.armijo_c1 <= 0.0 || self.armijo_c1 >= 1.0 {
+            return Err(OptimizeError::InvalidOptions(
+                "armijo_c1 must be finite and in (0, 1)",
+            ));
+        }
+        if !self.backtrack_factor.is_finite()
+            || self.backtrack_factor <= 0.0
+            || self.backtrack_factor >= 1.0
+        {
+            return Err(OptimizeError::InvalidOptions(
+                "backtrack_factor must be finite and in (0, 1)",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Termination {
+    GradientConverged,
+    MaximumIterations,
+    MaximumEvaluations,
+    LineSearchFailed,
+}
+
+impl fmt::Display for Termination {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::GradientConverged => "gradient-converged",
+            Self::MaximumIterations => "maximum-iterations",
+            Self::MaximumEvaluations => "maximum-evaluations",
+            Self::LineSearchFailed => "line-search-failed",
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct OptimizationResult {
+    /// Last accepted point; rejected trial points are never returned as results.
+    pub point: Vec<f64>,
+    pub energy: f64,
+    pub gradient: Vec<f64>,
+    pub gradient_norm: f64,
+    /// Number of accepted updates (not rejected line-search attempts).
+    pub iterations: usize,
+    /// Number of objective calls, including the initial point and rejected or
+    /// non-finite trials. Each call computes energy and gradient together.
+    pub evaluations: usize,
+    pub termination: Termination,
+}
+
+impl OptimizationResult {
+    pub fn converged(&self) -> bool {
+        self.termination == Termination::GradientConverged
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OptimizeError {
+    InvalidOptions(&'static str),
+    DimensionLimit { dimension: usize, maximum: usize },
+    Evaluation(EvalError),
+    NumericalFailure(&'static str),
+}
+
+impl fmt::Display for OptimizeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidOptions(message) | Self::NumericalFailure(message) => f.write_str(message),
+            Self::DimensionLimit { dimension, maximum } => write!(
+                f,
+                "BFGS reference dimension {dimension} is outside 1..={maximum}"
+            ),
+            Self::Evaluation(error) => write!(f, "objective evaluation failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for OptimizeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Evaluation(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<EvalError> for OptimizeError {
+    fn from(error: EvalError) -> Self {
+        Self::Evaluation(error)
+    }
+}
+
+/// Minimize a deterministic Euclidean objective with full inverse-Hessian BFGS.
+///
+/// Armijo backtracking does not guarantee positive BFGS curvature. When the
+/// curvature pair is unsuitable or the matrix update overflows, this reference
+/// resets to the identity rather than using a non-descent matrix. Non-finite
+/// trial evaluations are rejected; a non-finite initial evaluation is an error.
+/// Budget exhaustion and failed line search are returned with a distinct
+/// termination reason, never labelled convergence.
+pub fn minimize<O: Objective + ?Sized>(
+    objective: &O,
+    initial: &[f64],
+    options: &BfgsOptions,
+) -> Result<OptimizationResult, OptimizeError> {
+    options.validate()?;
+    let n = objective.dimension();
+    if n == 0 || n > MAX_BFGS_DIMENSION {
+        return Err(OptimizeError::DimensionLimit {
+            dimension: n,
+            maximum: MAX_BFGS_DIMENSION,
+        });
+    }
+    if initial.len() != n {
+        return Err(EvalError::Dimension {
+            expected: n,
+            actual: initial.len(),
+        }
+        .into());
+    }
+    if !initial.iter().all(|x| x.is_finite()) {
+        return Err(EvalError::NonFinite("initial parameters").into());
+    }
+
+    let mut point = initial.to_vec();
+    let mut gradient = vec![0.0; n];
+    let mut evaluations = 1;
+    let mut energy = evaluate_checked(objective, &point, &mut gradient)?;
+    let mut inverse_hessian = vec![0.0; n * n];
+    reset_identity(&mut inverse_hessian, n);
+    let mut iterations = 0;
+
+    let termination = 'optimization: loop {
+        let gradient_norm = norm(&gradient);
+        if !gradient_norm.is_finite() {
+            return Err(OptimizeError::NumericalFailure("gradient norm overflow"));
+        }
+        if gradient_norm <= options.gradient_tolerance {
+            break Termination::GradientConverged;
+        }
+        if iterations >= options.max_iterations {
+            break Termination::MaximumIterations;
+        }
+        if evaluations >= options.max_evaluations {
+            break Termination::MaximumEvaluations;
+        }
+
+        let mut direction = vec![0.0; n];
+        matrix_vector(&inverse_hessian, &gradient, &mut direction, n);
+        for value in &mut direction {
+            *value = -*value;
+        }
+        let mut directional_derivative = dot(&gradient, &direction);
+        if !direction.iter().all(|p| p.is_finite())
+            || !directional_derivative.is_finite()
+            || directional_derivative >= 0.0
+        {
+            reset_identity(&mut inverse_hessian, n);
+            for (p, g) in direction.iter_mut().zip(&gradient) {
+                *p = -*g;
+            }
+            directional_derivative = dot(&gradient, &direction);
+        }
+        if !directional_derivative.is_finite() || directional_derivative >= 0.0 {
+            return Err(OptimizeError::NumericalFailure(
+                "could not construct a finite descent direction",
+            ));
+        }
+
+        let mut step = options.initial_step;
+        let mut trial = vec![0.0; n];
+        let mut trial_gradient = vec![0.0; n];
+        let mut accepted_energy = None;
+        for _ in 0..options.max_line_search_steps {
+            if step < options.min_step {
+                break;
+            }
+            if evaluations >= options.max_evaluations {
+                break 'optimization Termination::MaximumEvaluations;
+            }
+            for ((candidate, x), p) in trial.iter_mut().zip(&point).zip(&direction) {
+                *candidate = *x + step * p;
+            }
+            if trial.iter().all(|x| x.is_finite()) {
+                evaluations += 1;
+                match evaluate_checked(objective, &trial, &mut trial_gradient) {
+                    Ok(trial_energy) => {
+                        let armijo_bound =
+                            energy + options.armijo_c1 * step * directional_derivative;
+                        if trial_energy <= armijo_bound && trial != point {
+                            accepted_energy = Some(trial_energy);
+                            break;
+                        }
+                    }
+                    Err(EvalError::NonFinite(_)) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            step *= options.backtrack_factor;
+        }
+        let Some(trial_energy) = accepted_energy else {
+            break if evaluations >= options.max_evaluations {
+                Termination::MaximumEvaluations
+            } else {
+                Termination::LineSearchFailed
+            };
+        };
+
+        let s: Vec<f64> = trial
+            .iter()
+            .zip(&point)
+            .map(|(new, old)| new - old)
+            .collect();
+        let y: Vec<f64> = trial_gradient
+            .iter()
+            .zip(&gradient)
+            .map(|(new, old)| new - old)
+            .collect();
+        update_inverse_hessian(&mut inverse_hessian, &s, &y, n);
+        point = trial;
+        gradient = trial_gradient;
+        energy = trial_energy;
+        iterations += 1;
+    };
+
+    Ok(OptimizationResult {
+        point,
+        energy,
+        gradient_norm: norm(&gradient),
+        gradient,
+        iterations,
+        evaluations,
+        termination,
+    })
+}
+
+fn evaluate_checked<O: Objective + ?Sized>(
+    objective: &O,
+    point: &[f64],
+    gradient: &mut [f64],
+) -> Result<f64, EvalError> {
+    // Detect implementations that forget to fill part of the output buffer.
+    gradient.fill(f64::NAN);
+    let energy = objective.evaluate(point, gradient)?;
+    if !energy.is_finite() || !gradient.iter().all(|g| g.is_finite()) {
+        return Err(EvalError::NonFinite("objective energy or gradient"));
+    }
+    Ok(energy)
+}
+
+fn norm(values: &[f64]) -> f64 {
+    values.iter().fold(0.0_f64, |acc, x| acc.hypot(*x))
+}
+
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
+fn reset_identity(matrix: &mut [f64], n: usize) {
+    matrix.fill(0.0);
+    for i in 0..n {
+        matrix[i * n + i] = 1.0;
+    }
+}
+
+fn matrix_vector(matrix: &[f64], vector: &[f64], output: &mut [f64], n: usize) {
+    for (row, result) in matrix.chunks_exact(n).zip(output) {
+        *result = dot(row, vector);
+    }
+}
+
+fn update_inverse_hessian(matrix: &mut [f64], s: &[f64], y: &[f64], n: usize) {
+    let ys = dot(y, s);
+    let curvature_floor = 1e-12 * norm(s) * norm(y);
+    if !ys.is_finite() || !curvature_floor.is_finite() || ys <= curvature_floor {
+        reset_identity(matrix, n);
+        return;
+    }
+    let mut hy = vec![0.0; n];
+    matrix_vector(matrix, y, &mut hy, n);
+    let yhy = dot(y, &hy);
+    let coefficient = (1.0 + yhy / ys) / ys;
+    for i in 0..n {
+        for j in 0..n {
+            matrix[i * n + j] += coefficient * s[i] * s[j] - (hy[i] * s[j] + s[i] * hy[j]) / ys;
+        }
+    }
+    if !matrix.iter().all(|x| x.is_finite()) {
+        reset_identity(matrix, n);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fd_core::validate_buffers;
+    use fd_scoring::Quadratic;
+    use std::cell::Cell;
+
+    #[test]
+    fn converges_on_anisotropic_quadratic() {
+        let objective = Quadratic::new(vec![1.0, -2.0, 0.5], vec![1.0, 10.0, 100.0]).unwrap();
+        let result = minimize(&objective, &[7.0, 4.0, -3.0], &BfgsOptions::default()).unwrap();
+        assert!(result.converged(), "{result:?}");
+        assert!(result.energy < 1e-12);
+        for (actual, expected) in result.point.iter().zip([1.0, -2.0, 0.5]) {
+            assert!((actual - expected).abs() < 1e-6);
+        }
+        assert!(result.evaluations > result.iterations);
+    }
+
+    struct Rosenbrock;
+    impl Objective for Rosenbrock {
+        fn dimension(&self) -> usize {
+            2
+        }
+        fn evaluate(&self, x: &[f64], gradient: &mut [f64]) -> Result<f64, EvalError> {
+            validate_buffers(x, gradient, 2)?;
+            let residual = x[1] - x[0] * x[0];
+            gradient[0] = -400.0 * x[0] * residual + 2.0 * (x[0] - 1.0);
+            gradient[1] = 200.0 * residual;
+            Ok(100.0 * residual * residual + (1.0 - x[0]).powi(2))
+        }
+    }
+
+    #[test]
+    fn converges_on_curved_rosenbrock_valley() {
+        let result = minimize(&Rosenbrock, &[-1.2, 1.0], &BfgsOptions::default()).unwrap();
+        assert!(result.converged(), "{result:?}");
+        assert!(result.energy < 1e-12);
+        assert!(result.point.iter().all(|x| (x - 1.0).abs() < 1e-5));
+    }
+
+    struct CountedQuadratic {
+        calls: Cell<usize>,
+    }
+    impl Objective for CountedQuadratic {
+        fn dimension(&self) -> usize {
+            1
+        }
+        fn evaluate(&self, point: &[f64], gradient: &mut [f64]) -> Result<f64, EvalError> {
+            self.calls.set(self.calls.get() + 1);
+            gradient[0] = 100.0 * point[0];
+            Ok(50.0 * point[0] * point[0])
+        }
+    }
+
+    #[test]
+    fn evaluation_budget_preserves_last_accepted_point() {
+        let objective = CountedQuadratic {
+            calls: Cell::new(0),
+        };
+        let options = BfgsOptions {
+            max_evaluations: 3,
+            ..BfgsOptions::default()
+        };
+        let result = minimize(&objective, &[1.0], &options).unwrap();
+        assert_eq!(result.termination, Termination::MaximumEvaluations);
+        assert_eq!(result.evaluations, objective.calls.get());
+        assert_eq!(result.evaluations, 3);
+        assert_eq!(result.iterations, 0);
+        assert_eq!(result.point, [1.0]);
+        assert_eq!(result.energy, 50.0);
+    }
+
+    #[test]
+    fn failed_line_search_is_not_convergence() {
+        let objective = CountedQuadratic {
+            calls: Cell::new(0),
+        };
+        let options = BfgsOptions {
+            max_line_search_steps: 1,
+            ..BfgsOptions::default()
+        };
+        let result = minimize(&objective, &[1.0], &options).unwrap();
+        assert_eq!(result.termination, Termination::LineSearchFailed);
+        assert!(!result.converged());
+        assert_eq!(result.point, [1.0]);
+        assert_eq!(result.evaluations, 2);
+    }
+
+    struct PositiveDomainQuadratic;
+    impl Objective for PositiveDomainQuadratic {
+        fn dimension(&self) -> usize {
+            1
+        }
+        fn evaluate(&self, point: &[f64], gradient: &mut [f64]) -> Result<f64, EvalError> {
+            if point[0] <= 0.0 {
+                return Err(EvalError::NonFinite("fixture outside positive domain"));
+            }
+            gradient[0] = 2.0 * (point[0] - 0.25);
+            Ok((point[0] - 0.25).powi(2))
+        }
+    }
+
+    #[test]
+    fn nonfinite_trial_is_rejected_and_counted_before_recovery() {
+        let result = minimize(&PositiveDomainQuadratic, &[1.0], &BfgsOptions::default()).unwrap();
+        assert!(result.converged());
+        assert_eq!(result.point, [0.25]);
+        assert_eq!(result.iterations, 1);
+        // Initial x=1, rejected x=-0.5, accepted x=0.25.
+        assert_eq!(result.evaluations, 3);
+    }
+
+    struct NegativeCurvature;
+    impl Objective for NegativeCurvature {
+        fn dimension(&self) -> usize {
+            1
+        }
+        fn evaluate(&self, point: &[f64], gradient: &mut [f64]) -> Result<f64, EvalError> {
+            gradient[0] = -point[0];
+            Ok(-0.5 * point[0] * point[0])
+        }
+    }
+
+    #[test]
+    fn negative_curvature_remains_bounded_without_false_convergence() {
+        let options = BfgsOptions {
+            max_iterations: 2,
+            ..BfgsOptions::default()
+        };
+        let result = minimize(&NegativeCurvature, &[1.0], &options).unwrap();
+        assert_eq!(result.termination, Termination::MaximumIterations);
+        assert_eq!(result.iterations, 2);
+        assert_eq!(result.evaluations, 3);
+        assert!(result.energy.is_finite() && result.energy < -0.5);
+        assert!(result.gradient_norm.is_finite());
+        assert!(result.point[0].is_finite());
+        assert!(!result.converged());
+    }
+
+    struct InvalidObjective;
+    impl Objective for InvalidObjective {
+        fn dimension(&self) -> usize {
+            1
+        }
+        fn evaluate(&self, _: &[f64], _: &mut [f64]) -> Result<f64, EvalError> {
+            Ok(0.0)
+        }
+    }
+
+    #[test]
+    fn configuration_dimensions_and_nonfinite_outputs_are_guarded() {
+        let objective = Quadratic::new(vec![0.0], vec![1.0]).unwrap();
+        let options = BfgsOptions {
+            backtrack_factor: 1.0,
+            ..BfgsOptions::default()
+        };
+        assert!(matches!(
+            minimize(&objective, &[1.0], &options),
+            Err(OptimizeError::InvalidOptions(_))
+        ));
+        assert!(minimize(&objective, &[1.0, 2.0], &BfgsOptions::default()).is_err());
+        assert!(minimize(&objective, &[f64::NAN], &BfgsOptions::default()).is_err());
+        assert!(matches!(
+            minimize(&InvalidObjective, &[1.0], &BfgsOptions::default()),
+            Err(OptimizeError::Evaluation(EvalError::NonFinite(_)))
+        ));
+        let oversized = Quadratic::new(vec![0.0; 257], vec![1.0; 257]).unwrap();
+        assert!(matches!(
+            minimize(&oversized, &[0.0; 257], &BfgsOptions::default()),
+            Err(OptimizeError::DimensionLimit { .. })
+        ));
+    }
+
+    #[test]
+    fn initial_optimum_and_iteration_budget_have_distinct_statuses() {
+        let objective = Quadratic::new(vec![0.0], vec![1.0]).unwrap();
+        let optimum = minimize(&objective, &[0.0], &BfgsOptions::default()).unwrap();
+        assert_eq!(optimum.termination, Termination::GradientConverged);
+        assert_eq!(optimum.iterations, 0);
+        assert_eq!(optimum.evaluations, 1);
+        let options = BfgsOptions {
+            max_iterations: 0,
+            ..BfgsOptions::default()
+        };
+        let stopped = minimize(&objective, &[1.0], &options).unwrap();
+        assert_eq!(stopped.termination, Termination::MaximumIterations);
+        assert_eq!(stopped.evaluations, 1);
+    }
+}

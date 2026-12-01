@@ -1,0 +1,7 @@
+/target/
+/results/
+/data/local/
+*.profraw
+*.nsys-rep
+*.ncu-rep
+.DS_Store

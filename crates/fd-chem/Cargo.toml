@@ -1,0 +1,14 @@
+[package]
+name = "fd-chem"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+publish = false
+description = "Strict PDBQT atom records and explicit atom-type registries"
+
+[dependencies]
+fd-core = { path = "../fd-core" }
+fd-scoring = { path = "../fd-scoring" }
+
+[lints.rust]
+unsafe_code = "forbid"
