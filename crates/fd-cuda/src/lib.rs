@@ -7,9 +7,11 @@
 
 #[allow(unsafe_code)]
 mod driver;
-#[cfg(target_os = "linux")]
-pub use driver::CudaDriver;
 pub use driver::{probe_cuda_devices, CudaDeviceInfo, CudaError};
+#[cfg(target_os = "linux")]
+pub use driver::{
+    CudaBuffer, CudaContext, CudaDriver, CudaEvent, CudaFunction, CudaModule, CudaStream, CudaValue,
+};
 
 use std::error::Error;
 use std::fmt;
@@ -84,6 +86,140 @@ pub struct FdPairEvalOutF32 {
     pub _pad: u32,
 }
 
+#[cfg(fd_cuda_nvcc_ptx)]
+const PAIR_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/vina_pair_batch.ptx"));
+#[cfg(not(fd_cuda_nvcc_ptx))]
+const PAIR_PTX: &str = include_str!("../../../kernels/vina_pair_batch.ptx");
+
+#[derive(Debug, Clone)]
+pub struct PairBatchTiming {
+    pub htod_ms: f64,
+    pub kernel_ms: f64,
+    pub dtoh_ms: f64,
+    pub total_ms: f64,
+    pub device_name: String,
+    pub driver_version: i32,
+    pub compute_capability: (i32, i32),
+    pub ptx_source: &'static str,
+}
+#[derive(Debug, Clone)]
+pub struct PairBatchGpuResult {
+    pub outputs: Vec<FdPairEvalOutF32>,
+    pub timing: PairBatchTiming,
+}
+
+/// Evaluate independent prepared atom pairs on a CUDA device.
+pub fn evaluate_pair_batch_gpu(
+    device_ordinal: i32,
+    left: &[FdAtomSiteF32],
+    right: &[FdAtomSiteF32],
+    weights: FdVinaWeightsF32,
+) -> Result<PairBatchGpuResult, CudaError> {
+    if device_ordinal < 0
+        || left.is_empty()
+        || left.len() != right.len()
+        || u32::try_from(left.len()).is_err()
+    {
+        return Err(CudaError::InvalidInput("invalid ordinal or pair lengths"));
+    }
+    if left
+        .iter()
+        .chain(right)
+        .any(|a| ![a.x, a.y, a.z, a.radius].iter().all(|v| v.is_finite()) || a.radius <= 0.0)
+    {
+        return Err(CudaError::InvalidInput(
+            "coordinates must be finite and radii finite and positive",
+        ));
+    }
+    if ![
+        weights.gauss1,
+        weights.gauss2,
+        weights.repulsion,
+        weights.hydrophobic,
+        weights.hydrogen_bond,
+        weights.cutoff,
+    ]
+    .iter()
+    .all(|v| v.is_finite())
+        || weights.cutoff <= 0.0
+    {
+        return Err(CudaError::InvalidInput(
+            "weights must be finite and cutoff positive",
+        ));
+    }
+    evaluate_validated(device_ordinal, left, right, weights)
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::arc_with_non_send_sync)] // Driver and context are retained by child resources.
+fn evaluate_validated(
+    ordinal: i32,
+    left: &[FdAtomSiteF32],
+    right: &[FdAtomSiteF32],
+    weights: FdVinaWeightsF32,
+) -> Result<PairBatchGpuResult, CudaError> {
+    use std::{sync::Arc, time::Instant};
+    let start = Instant::now();
+    let driver = Arc::new(CudaDriver::load()?);
+    let info = driver
+        .devices()?
+        .into_iter()
+        .find(|d| d.ordinal == ordinal)
+        .ok_or(CudaError::InvalidInput("device ordinal out of range"))?;
+    let context = CudaContext::create(driver, ordinal)?;
+    let stream = CudaStream::create(Arc::clone(&context))?;
+    let module = CudaModule::load(Arc::clone(&context), PAIR_PTX)?;
+    let function = module.function("fd_vina_pair_batch_f32")?;
+    let a = CudaBuffer::alloc(Arc::clone(&context), left.len())?;
+    let b = CudaBuffer::alloc(Arc::clone(&context), right.len())?;
+    let w = CudaBuffer::alloc(Arc::clone(&context), 1)?;
+    let out = CudaBuffer::alloc(Arc::clone(&context), left.len())?;
+    let transfer = Instant::now();
+    a.copy_from_slice(left)?;
+    b.copy_from_slice(right)?;
+    w.copy_from_slice(&[weights])?;
+    let htod_ms = transfer.elapsed().as_secs_f64() * 1000.0;
+    let begin = CudaEvent::create(Arc::clone(&context))?;
+    let end = CudaEvent::create(context)?;
+    begin.record(&stream)?;
+    function.launch_pair_batch(&stream, &a, &b, &w, &out, left.len() as u32)?;
+    if let Err(error) = end.record(&stream).and_then(|()| end.synchronize()) {
+        let _ = stream.synchronize();
+        return Err(error);
+    }
+    let kernel_ms = f64::from(begin.elapsed_ms(&end)?);
+    let mut outputs = vec![FdPairEvalOutF32::default(); left.len()];
+    let transfer = Instant::now();
+    out.copy_to_slice(&mut outputs)?;
+    let dtoh_ms = transfer.elapsed().as_secs_f64() * 1000.0;
+    Ok(PairBatchGpuResult {
+        outputs,
+        timing: PairBatchTiming {
+            htod_ms,
+            kernel_ms,
+            dtoh_ms,
+            total_ms: start.elapsed().as_secs_f64() * 1000.0,
+            device_name: info.name,
+            driver_version: info.driver_version,
+            compute_capability: (info.compute_major, info.compute_minor),
+            ptx_source: if cfg!(fd_cuda_nvcc_ptx) {
+                "nvcc"
+            } else {
+                "bundled"
+            },
+        },
+    })
+}
+#[cfg(not(target_os = "linux"))]
+fn evaluate_validated(
+    _: i32,
+    _: &[FdAtomSiteF32],
+    _: &[FdAtomSiteF32],
+    _: FdVinaWeightsF32,
+) -> Result<PairBatchGpuResult, CudaError> {
+    Err(CudaError::DriverLibraryUnavailable)
+}
+
 #[cfg(test)]
 mod abi_tests {
     use super::*;
@@ -148,5 +284,162 @@ mod abi_tests {
         assert!(!status().implemented);
         assert!(!status().hardware_probed);
         assert_eq!(require_backend(), Err(BackendUnavailable));
+    }
+}
+
+#[cfg(test)]
+mod batch_tests {
+    use super::*;
+
+    fn atom(x: f32, y: f32, z: f32, flags: u32) -> FdAtomSiteF32 {
+        FdAtomSiteF32 {
+            x,
+            y,
+            z,
+            radius: 1.5,
+            flags,
+            _pad: 0,
+        }
+    }
+    fn weights() -> FdVinaWeightsF32 {
+        FdVinaWeightsF32 {
+            gauss1: -0.035579,
+            gauss2: -0.005156,
+            repulsion: 0.840245,
+            hydrophobic: -0.035069,
+            hydrogen_bond: -0.587439,
+            cutoff: 8.0,
+        }
+    }
+    #[test]
+    fn invalid_batches_fail_before_driver_loading() {
+        let a = atom(0.0, 0.0, 0.0, 0);
+        let invalid = |left: &[FdAtomSiteF32], right: &[FdAtomSiteF32], w| {
+            assert!(matches!(
+                evaluate_pair_batch_gpu(0, left, right, w),
+                Err(CudaError::InvalidInput(_))
+            ));
+        };
+        invalid(&[], &[], weights());
+        invalid(&[a], &[], weights());
+        invalid(&[FdAtomSiteF32 { x: f32::NAN, ..a }], &[a], weights());
+        invalid(&[FdAtomSiteF32 { radius: 0.0, ..a }], &[a], weights());
+        invalid(
+            &[a],
+            &[a],
+            FdVinaWeightsF32 {
+                gauss1: f32::INFINITY,
+                ..weights()
+            },
+        );
+        invalid(
+            &[a],
+            &[a],
+            FdVinaWeightsF32 {
+                cutoff: 0.0,
+                ..weights()
+            },
+        );
+        assert!(matches!(
+            evaluate_pair_batch_gpu(-1, &[a], &[a], weights()),
+            Err(CudaError::InvalidInput(_))
+        ));
+    }
+    #[test]
+    fn ptx_has_expected_entry() {
+        assert!(PAIR_PTX.contains(".entry fd_vina_pair_batch_f32"));
+    }
+
+    fn reference(a: FdAtomSiteF32, b: FdAtomSiteF32, w: FdVinaWeightsF32) -> (f64, [f64; 3], u32) {
+        let delta = [
+            f64::from(a.x) - f64::from(b.x),
+            f64::from(a.y) - f64::from(b.y),
+            f64::from(a.z) - f64::from(b.z),
+        ];
+        let r = delta.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if r == 0.0 {
+            return (0.0, [0.0; 3], 1);
+        }
+        if r >= f64::from(w.cutoff) {
+            return (0.0, [0.0; 3], 0);
+        }
+        let d = r - f64::from(a.radius) - f64::from(b.radius);
+        let q = d - 3.0;
+        let g1 = (-4.0 * d * d).exp();
+        let g2 = (-0.25 * q * q).exp();
+        let mut e = f64::from(w.gauss1) * g1 + f64::from(w.gauss2) * g2;
+        let mut deriv =
+            f64::from(w.gauss1) * (-8.0 * d * g1) + f64::from(w.gauss2) * (-0.5 * q * g2);
+        if d < 0.0 {
+            e += f64::from(w.repulsion) * d * d;
+            deriv += f64::from(w.repulsion) * 2.0 * d;
+        }
+        if a.flags & b.flags & 1 != 0 {
+            if d <= 0.5 {
+                e += f64::from(w.hydrophobic);
+            } else if d < 1.5 {
+                e += f64::from(w.hydrophobic) * (1.5 - d);
+                deriv -= f64::from(w.hydrophobic);
+            }
+        }
+        if (a.flags & 2 != 0 && b.flags & 4 != 0) || (a.flags & 4 != 0 && b.flags & 2 != 0) {
+            if d <= -0.7 {
+                e += f64::from(w.hydrogen_bond);
+            } else if d < 0.0 {
+                e += f64::from(w.hydrogen_bond) * (-d / 0.7);
+                deriv -= f64::from(w.hydrogen_bond) / 0.7;
+            }
+        }
+        (e, delta.map(|v| v / r * deriv), 0)
+    }
+    #[test]
+    #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+    fn live_gpu_pair_batch_matches_fp64_reference() {
+        let mut left = Vec::new();
+        let mut right = Vec::new();
+        for i in 0..4096 {
+            let distance = if i == 0 {
+                0.0
+            } else if i == 1 {
+                8.0
+            } else {
+                0.2 + (i % 380) as f32 * 0.02 + 0.003
+            };
+            let flags = match i % 4 {
+                0 => (1, 1),
+                1 => (2, 4),
+                2 => (4, 2),
+                _ => (3, 5),
+            };
+            let (x, y, z) = if i % 3 == 0 {
+                (distance * 0.6, distance * 0.8, 0.0)
+            } else if i % 3 == 1 {
+                (distance, 0.0, 0.0)
+            } else {
+                (0.0, distance * 0.6, -distance * 0.8)
+            };
+            left.push(atom(x, y, z, flags.0));
+            right.push(atom(0.0, 0.0, 0.0, flags.1));
+        }
+        let _warmup = evaluate_pair_batch_gpu(0, &left, &right, weights()).unwrap();
+        let result = evaluate_pair_batch_gpu(0, &left, &right, weights()).unwrap();
+        println!("{:?}", result.timing);
+        for ((a, b), actual) in left.iter().zip(&right).zip(&result.outputs) {
+            let (energy, gradient, status) = reference(*a, *b, weights());
+            assert_eq!(actual.status, status);
+            assert!(
+                (f64::from(actual.energy) - energy).abs() < 1e-4,
+                "{a:?}: {actual:?} vs {energy}"
+            );
+            for (actual, expected) in [actual.grad_x, actual.grad_y, actual.grad_z]
+                .into_iter()
+                .zip(gradient)
+            {
+                assert!(
+                    (f64::from(actual) - expected).abs() < 1e-4,
+                    "{a:?}: {actual} vs {expected}"
+                );
+            }
+        }
     }
 }

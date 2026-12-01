@@ -40,9 +40,10 @@ pub struct CudaDeviceInfo {
 }
 
 #[cfg(target_os = "linux")]
+#[allow(clippy::arc_with_non_send_sync)] // Arc is required for resource ownership; handles remain thread-affine.
 mod linux {
     use super::*;
-    use std::mem;
+    use std::{marker::PhantomData, mem, rc::Rc, sync::Arc};
 
     #[link(name = "dl")]
     extern "C" {
@@ -58,6 +59,47 @@ mod linux {
     type Memory = unsafe extern "C" fn(*mut usize, c_int) -> c_int;
     type Attribute = unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int;
 
+    type CtxCreate = unsafe extern "C" fn(*mut *mut c_void, u32, c_int) -> c_int;
+    type HandleCall = unsafe extern "C" fn(*mut c_void) -> c_int;
+    type CtxSync = unsafe extern "C" fn() -> c_int;
+    type Alloc = unsafe extern "C" fn(*mut u64, usize) -> c_int;
+    type Free = unsafe extern "C" fn(u64) -> c_int;
+    type HtoD = unsafe extern "C" fn(u64, *const c_void, usize) -> c_int;
+    type DtoH = unsafe extern "C" fn(*mut c_void, u64, usize) -> c_int;
+    type ModuleLoad = unsafe extern "C" fn(
+        *mut *mut c_void,
+        *const c_void,
+        u32,
+        *mut c_int,
+        *mut *mut c_void,
+    ) -> c_int;
+    type ModuleGet = unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> c_int;
+    type Launch = unsafe extern "C" fn(
+        *mut c_void,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        u32,
+        *mut c_void,
+        *mut *mut c_void,
+        *mut *mut c_void,
+    ) -> c_int;
+    type Create = unsafe extern "C" fn(*mut *mut c_void, u32) -> c_int;
+    type EventRecord = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
+    type EventElapsed = unsafe extern "C" fn(*mut f32, *mut c_void, *mut c_void) -> c_int;
+    fn check(name: &'static str, code: i32) -> Result<(), CudaError> {
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(CudaError::DriverCallFailed {
+                fn_name: name,
+                code,
+            })
+        }
+    }
     pub struct CudaDriver {
         handle: *mut c_void,
         init: Init,
@@ -67,6 +109,26 @@ mod linux {
         name: Name,
         memory: Memory,
         attribute: Attribute,
+        ctx_create: CtxCreate,
+        ctx_destroy: HandleCall,
+        ctx_sync: CtxSync,
+        ctx_set: HandleCall,
+        alloc: Alloc,
+        free: Free,
+        htod: HtoD,
+        dtoh: DtoH,
+        module_load: ModuleLoad,
+        module_unload: HandleCall,
+        module_get: ModuleGet,
+        launch: Launch,
+        stream_create: Create,
+        stream_sync: HandleCall,
+        stream_destroy: HandleCall,
+        event_create: Create,
+        event_record: EventRecord,
+        event_sync: HandleCall,
+        event_elapsed: EventElapsed,
+        event_destroy: HandleCall,
     }
     struct Library(*mut c_void);
     impl Drop for Library {
@@ -112,21 +174,31 @@ mod linux {
                 name: load!("cuDeviceGetName", Name),
                 memory: load!("cuDeviceTotalMem_v2", Memory),
                 attribute: load!("cuDeviceGetAttribute", Attribute),
+                ctx_create: load!("cuCtxCreate_v2", CtxCreate),
+                ctx_destroy: load!("cuCtxDestroy_v2", HandleCall),
+                ctx_sync: load!("cuCtxSynchronize", CtxSync),
+                ctx_set: load!("cuCtxSetCurrent", HandleCall),
+                alloc: load!("cuMemAlloc_v2", Alloc),
+                free: load!("cuMemFree_v2", Free),
+                htod: load!("cuMemcpyHtoD_v2", HtoD),
+                dtoh: load!("cuMemcpyDtoH_v2", DtoH),
+                module_load: load!("cuModuleLoadDataEx", ModuleLoad),
+                module_unload: load!("cuModuleUnload", HandleCall),
+                module_get: load!("cuModuleGetFunction", ModuleGet),
+                launch: load!("cuLaunchKernel", Launch),
+                stream_create: load!("cuStreamCreate", Create),
+                stream_sync: load!("cuStreamSynchronize", HandleCall),
+                stream_destroy: load!("cuStreamDestroy_v2", HandleCall),
+                event_create: load!("cuEventCreate", Create),
+                event_record: load!("cuEventRecord", EventRecord),
+                event_sync: load!("cuEventSynchronize", HandleCall),
+                event_elapsed: load!("cuEventElapsedTime", EventElapsed),
+                event_destroy: load!("cuEventDestroy_v2", HandleCall),
             };
             mem::forget(library);
             Ok(driver)
         }
         pub fn devices(&self) -> Result<Vec<CudaDeviceInfo>, CudaError> {
-            fn check(name: &'static str, code: i32) -> Result<(), CudaError> {
-                if code == 0 {
-                    Ok(())
-                } else {
-                    Err(CudaError::DriverCallFailed {
-                        fn_name: name,
-                        code,
-                    })
-                }
-            }
             // SAFETY: all function pointers have CUDA's declared ABI, the library is
             // live, and each output pointer references valid writable storage.
             unsafe {
@@ -174,6 +246,330 @@ mod linux {
             }
         }
     }
+    // CUDA resources are thread-affine; Rc marker prevents moving them across threads.
+    pub struct CudaContext {
+        driver: Arc<CudaDriver>,
+        handle: *mut c_void,
+        _thread: PhantomData<Rc<()>>,
+    }
+    impl CudaContext {
+        pub fn create(driver: Arc<CudaDriver>, ordinal: i32) -> Result<Arc<Self>, CudaError> {
+            if ordinal < 0 {
+                return Err(CudaError::InvalidInput("negative device ordinal"));
+            }
+            let mut device = 0;
+            let mut handle = std::ptr::null_mut();
+            // SAFETY: driver is live, output pointers are valid, and creation binds the context.
+            unsafe {
+                check("cuInit", (driver.init)(0))?;
+                check("cuDeviceGet", (driver.device)(&mut device, ordinal))?;
+                check(
+                    "cuCtxCreate_v2",
+                    (driver.ctx_create)(&mut handle, 0, device),
+                )?;
+            }
+            Ok(Arc::new(Self {
+                driver,
+                handle,
+                _thread: PhantomData,
+            }))
+        }
+        pub fn set_current(&self) -> Result<(), CudaError> {
+            // SAFETY: context and driver remain alive.
+            check("cuCtxSetCurrent", unsafe {
+                (self.driver.ctx_set)(self.handle)
+            })
+        }
+        pub fn synchronize(&self) -> Result<(), CudaError> {
+            self.set_current()?;
+            // SAFETY: the context is current and driver remains alive.
+            check("cuCtxSynchronize", unsafe { (self.driver.ctx_sync)() })
+        }
+    }
+    impl Drop for CudaContext {
+        fn drop(&mut self) {
+            // SAFETY: the context is uniquely owned at final drop; all child resources hold an Arc.
+            unsafe {
+                (self.driver.ctx_destroy)(self.handle);
+            }
+        }
+    }
+    pub struct CudaStream {
+        context: Arc<CudaContext>,
+        handle: *mut c_void,
+    }
+    impl CudaStream {
+        pub fn create(context: Arc<CudaContext>) -> Result<Self, CudaError> {
+            context.set_current()?;
+            let mut handle = std::ptr::null_mut();
+            // SAFETY: current context and writable output pointer are valid.
+            check("cuStreamCreate", unsafe {
+                (context.driver.stream_create)(&mut handle, 0)
+            })?;
+            Ok(Self { context, handle })
+        }
+        pub fn synchronize(&self) -> Result<(), CudaError> {
+            self.context.set_current()?;
+            // SAFETY: stream belongs to the current live context.
+            check("cuStreamSynchronize", unsafe {
+                (self.context.driver.stream_sync)(self.handle)
+            })
+        }
+    }
+    impl Drop for CudaStream {
+        fn drop(&mut self) {
+            if self.context.set_current().is_ok() {
+                // SAFETY: stream and context remain live until this call returns.
+                unsafe {
+                    (self.context.driver.stream_destroy)(self.handle);
+                }
+            }
+        }
+    }
+    pub struct CudaEvent {
+        context: Arc<CudaContext>,
+        handle: *mut c_void,
+    }
+    impl CudaEvent {
+        pub fn create(context: Arc<CudaContext>) -> Result<Self, CudaError> {
+            context.set_current()?;
+            let mut handle = std::ptr::null_mut();
+            // SAFETY: current context and writable output pointer are valid.
+            check("cuEventCreate", unsafe {
+                (context.driver.event_create)(&mut handle, 0)
+            })?;
+            Ok(Self { context, handle })
+        }
+        pub fn record(&self, stream: &CudaStream) -> Result<(), CudaError> {
+            if !Arc::ptr_eq(&self.context, &stream.context) {
+                return Err(CudaError::InvalidInput("different CUDA contexts"));
+            }
+            self.context.set_current()?;
+            // SAFETY: both handles belong to the current live context.
+            check("cuEventRecord", unsafe {
+                (self.context.driver.event_record)(self.handle, stream.handle)
+            })
+        }
+        pub fn synchronize(&self) -> Result<(), CudaError> {
+            self.context.set_current()?;
+            // SAFETY: event belongs to the current live context.
+            check("cuEventSynchronize", unsafe {
+                (self.context.driver.event_sync)(self.handle)
+            })
+        }
+        pub fn elapsed_ms(&self, end: &Self) -> Result<f32, CudaError> {
+            if !Arc::ptr_eq(&self.context, &end.context) {
+                return Err(CudaError::InvalidInput("different CUDA contexts"));
+            }
+            self.context.set_current()?;
+            let mut result = 0.0;
+            // SAFETY: both event handles and the output pointer are valid.
+            check("cuEventElapsedTime", unsafe {
+                (self.context.driver.event_elapsed)(&mut result, self.handle, end.handle)
+            })?;
+            Ok(result)
+        }
+    }
+    impl Drop for CudaEvent {
+        fn drop(&mut self) {
+            if self.context.set_current().is_ok() {
+                // SAFETY: event and context remain live until this call returns.
+                unsafe {
+                    (self.context.driver.event_destroy)(self.handle);
+                }
+            }
+        }
+    }
+    pub struct CudaModule {
+        context: Arc<CudaContext>,
+        handle: *mut c_void,
+    }
+    impl CudaModule {
+        pub fn load(context: Arc<CudaContext>, ptx: &str) -> Result<Arc<Self>, CudaError> {
+            let ptx = CString::new(ptx).map_err(|_| CudaError::InvalidInput("PTX contains NUL"))?;
+            context.set_current()?;
+            let mut handle = std::ptr::null_mut();
+            // SAFETY: PTX is NUL-terminated, options count is zero and output is writable.
+            check("cuModuleLoadDataEx", unsafe {
+                (context.driver.module_load)(
+                    &mut handle,
+                    ptx.as_ptr().cast(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            })?;
+            Ok(Arc::new(Self { context, handle }))
+        }
+        pub fn function(self: &Arc<Self>, name: &str) -> Result<CudaFunction, CudaError> {
+            let name = CString::new(name)
+                .map_err(|_| CudaError::InvalidInput("function name contains NUL"))?;
+            self.context.set_current()?;
+            let mut handle = std::ptr::null_mut();
+            // SAFETY: module is live, name is NUL-terminated, and output is writable.
+            check("cuModuleGetFunction", unsafe {
+                (self.context.driver.module_get)(&mut handle, self.handle, name.as_ptr())
+            })?;
+            Ok(CudaFunction {
+                module: Arc::clone(self),
+                handle,
+            })
+        }
+    }
+    impl Drop for CudaModule {
+        fn drop(&mut self) {
+            if self.context.set_current().is_ok() {
+                // SAFETY: module and context remain live until this call returns.
+                unsafe {
+                    (self.context.driver.module_unload)(self.handle);
+                }
+            }
+        }
+    }
+    pub struct CudaFunction {
+        module: Arc<CudaModule>,
+        handle: *mut c_void,
+    }
+    // Only these plain C ABI records may be copied to and from device memory.
+    pub trait CudaValue: Copy + private::Sealed {}
+    mod private {
+        pub trait Sealed {}
+    }
+    impl private::Sealed for crate::FdAtomSiteF32 {}
+    impl CudaValue for crate::FdAtomSiteF32 {}
+    impl private::Sealed for crate::FdVinaWeightsF32 {}
+    impl CudaValue for crate::FdVinaWeightsF32 {}
+    impl private::Sealed for crate::FdPairEvalOutF32 {}
+    impl CudaValue for crate::FdPairEvalOutF32 {}
+    pub struct CudaBuffer<T: CudaValue> {
+        context: Arc<CudaContext>,
+        ptr: u64,
+        len: usize,
+        _type: PhantomData<T>,
+    }
+    impl<T: CudaValue> CudaBuffer<T> {
+        pub fn alloc(context: Arc<CudaContext>, len: usize) -> Result<Self, CudaError> {
+            let bytes = len
+                .checked_mul(mem::size_of::<T>())
+                .filter(|&n| n > 0)
+                .ok_or(CudaError::InvalidInput("invalid allocation size"))?;
+            context.set_current()?;
+            let mut ptr = 0;
+            // SAFETY: output pointer is writable and allocation size was checked.
+            check("cuMemAlloc_v2", unsafe {
+                (context.driver.alloc)(&mut ptr, bytes)
+            })?;
+            Ok(Self {
+                context,
+                ptr,
+                len,
+                _type: PhantomData,
+            })
+        }
+        pub fn len(&self) -> usize {
+            self.len
+        }
+        pub fn is_empty(&self) -> bool {
+            self.len == 0
+        }
+        pub fn copy_from_slice(&self, values: &[T]) -> Result<(), CudaError> {
+            if values.len() > self.len {
+                return Err(CudaError::InvalidInput("copy exceeds buffer"));
+            }
+            self.context.set_current()?;
+            // SAFETY: source is initialized, destination is allocated, and size is bounded.
+            check("cuMemcpyHtoD_v2", unsafe {
+                (self.context.driver.htod)(
+                    self.ptr,
+                    values.as_ptr().cast(),
+                    mem::size_of_val(values),
+                )
+            })
+        }
+        pub fn copy_to_slice(&self, values: &mut [T]) -> Result<(), CudaError> {
+            if values.len() > self.len {
+                return Err(CudaError::InvalidInput("copy exceeds buffer"));
+            }
+            self.context.set_current()?;
+            // SAFETY: all bit patterns of the sealed record types are valid, and size is bounded.
+            check("cuMemcpyDtoH_v2", unsafe {
+                (self.context.driver.dtoh)(
+                    values.as_mut_ptr().cast(),
+                    self.ptr,
+                    mem::size_of_val(values),
+                )
+            })
+        }
+    }
+    impl<T: CudaValue> Drop for CudaBuffer<T> {
+        fn drop(&mut self) {
+            if self.context.set_current().is_ok() {
+                // SAFETY: allocation is owned by this buffer and freed once in its live context.
+                unsafe {
+                    (self.context.driver.free)(self.ptr);
+                }
+            }
+        }
+    }
+    impl CudaFunction {
+        pub(crate) fn launch_pair_batch(
+            &self,
+            stream: &CudaStream,
+            left: &CudaBuffer<crate::FdAtomSiteF32>,
+            right: &CudaBuffer<crate::FdAtomSiteF32>,
+            weights: &CudaBuffer<crate::FdVinaWeightsF32>,
+            out: &CudaBuffer<crate::FdPairEvalOutF32>,
+            count: u32,
+        ) -> Result<(), CudaError> {
+            let context = &self.module.context;
+            if count == 0
+                || count as usize > left.len
+                || count as usize > right.len
+                || count as usize > out.len
+                || weights.len == 0
+                || ![
+                    &stream.context,
+                    &left.context,
+                    &right.context,
+                    &weights.context,
+                    &out.context,
+                ]
+                .iter()
+                .all(|c| Arc::ptr_eq(context, c))
+            {
+                return Err(CudaError::InvalidInput(
+                    "invalid launch buffers or contexts",
+                ));
+            }
+            context.set_current()?;
+            let (mut l, mut r, mut w, mut o, mut n) =
+                (left.ptr, right.ptr, weights.ptr, out.ptr, count);
+            let mut args = [
+                (&mut l as *mut u64).cast(),
+                (&mut r as *mut u64).cast(),
+                (&mut w as *mut u64).cast(),
+                (&mut o as *mut u64).cast(),
+                (&mut n as *mut u32).cast(),
+            ];
+            let blocks = count.div_ceil(256);
+            // SAFETY: arguments match the kernel ABI; resources are live and sized for count.
+            check("cuLaunchKernel", unsafe {
+                (context.driver.launch)(
+                    self.handle,
+                    blocks,
+                    1,
+                    1,
+                    256,
+                    1,
+                    1,
+                    0,
+                    stream.handle,
+                    args.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            })
+        }
+    }
     impl Drop for CudaDriver {
         fn drop(&mut self) {
             // SAFETY: the handle belongs to this driver and all calls have ended.
@@ -184,7 +580,9 @@ mod linux {
     }
 }
 #[cfg(target_os = "linux")]
-pub use linux::CudaDriver;
+pub use linux::{
+    CudaBuffer, CudaContext, CudaDriver, CudaEvent, CudaFunction, CudaModule, CudaStream, CudaValue,
+};
 
 /// Explicitly load the driver, initialize it and enumerate hardware.
 #[cfg(target_os = "linux")]
