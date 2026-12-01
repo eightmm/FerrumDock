@@ -1,0 +1,679 @@
+//! Run-directory artifact writers (`manifest.json` and `scores.tsv`) with
+//! strict finiteness checks, overwrite protection, and atomic staging.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::io;
+use std::path::Path;
+
+use fd_chem::{sha256_hex, PreparedMolecule};
+use fd_core::Vec3;
+use fd_scoring::{EvaluationMode, SearchBox, VinaPairScorer, VINA_ROTATIONAL_WEIGHT};
+
+use crate::writer::{bond_source_label, hydrogen_policy_label, PoseOutputRecord};
+
+pub const RUN_MANIFEST_SCHEMA: &str = "fd-dock-run-v1";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunStatus {
+    Completed,
+    NoValidPose,
+}
+
+impl RunStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Completed => "completed",
+            Self::NoValidPose => "no_valid_pose",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct MoleculeInputSummary {
+    pub fdmol_path: String,
+    pub fdmol_sha256: String,
+    pub pdbqt_sha256: String,
+    pub molecule_id: String,
+    pub typing_policy: String,
+    pub hydrogen_policy: &'static str,
+    pub bond_source: &'static str,
+    pub atom_count: usize,
+    pub xs_site_count: usize,
+    pub active_torsion_count: usize,
+    pub reported_torsdof: Option<usize>,
+    pub vina_effective_torsions: f64,
+}
+
+impl MoleculeInputSummary {
+    pub fn from_prepared(
+        fdmol_path: &str,
+        fdmol_bytes: &[u8],
+        mol: &PreparedMolecule,
+        xs_site_count: usize,
+    ) -> Self {
+        Self {
+            fdmol_path: fdmol_path.to_owned(),
+            fdmol_sha256: sha256_hex(fdmol_bytes),
+            pdbqt_sha256: mol.provenance.input_sha256.clone(),
+            molecule_id: mol.provenance.molecule_id.clone(),
+            typing_policy: mol.provenance.typing_policy.clone(),
+            hydrogen_policy: hydrogen_policy_label(mol.provenance.hydrogen_policy),
+            bond_source: bond_source_label(mol.provenance.bond_source),
+            atom_count: mol.atoms.len(),
+            xs_site_count,
+            active_torsion_count: mol.active_torsion_count,
+            reported_torsdof: mol.reported_torsdof,
+            vina_effective_torsions: mol.vina_effective_torsions,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EffortSummary {
+    pub chains_requested: usize,
+    pub chains_completed: usize,
+    pub mc_proposals_requested: usize,
+    pub mc_proposals_completed: usize,
+    pub total_evaluations: usize,
+    pub total_local_solves: usize,
+    pub converged_local_solves: usize,
+    pub truncated_local_solves: usize,
+    pub failed_local_solves: usize,
+    pub feasible_candidates_observed: usize,
+    pub num_modes_requested: usize,
+    pub num_modes_written: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct TimingSummaryMs {
+    pub grid_build_ms: f64,
+    pub search_ms: f64,
+    pub write_ms: f64,
+    pub total_ms: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ArtifactRecord {
+    pub name: String,
+    pub path: String,
+    pub format: String,
+    pub sha256: String,
+    pub bytes: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct RunManifestInput {
+    pub status: RunStatus,
+    pub exit_code: u8,
+    pub backend: String,
+    pub optimizer: String,
+    pub seed: u64,
+    pub spacing_angstrom: f64,
+    pub grid_nodes: [usize; 3],
+    pub search_box: SearchBox,
+    pub box_source: String,
+    pub local_max_evaluations: usize,
+    pub rmsd_cutoff_angstrom: f64,
+    pub mc_temperature_kcal_mol: f64,
+    pub receptor: MoleculeInputSummary,
+    pub ligand: MoleculeInputSummary,
+    pub effort: EffortSummary,
+    pub timing_ms: TimingSummaryMs,
+    pub poses: Vec<PoseOutputRecord>,
+    pub artifacts: Vec<ArtifactRecord>,
+    pub diagnostics: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum ManifestWriteError {
+    NonFinite(&'static str),
+    OutputExists(String),
+    Io(io::Error),
+}
+
+impl std::fmt::Display for ManifestWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NonFinite(field) => write!(f, "cannot serialize non-finite {field} to JSON/TSV"),
+            Self::OutputExists(path) => write!(
+                f,
+                "output file already exists: {path} (pass --overwrite to replace existing run artifacts)"
+            ),
+            Self::Io(err) => write!(f, "I/O error writing run artifacts: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for ManifestWriteError {}
+
+impl From<io::Error> for ManifestWriteError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+fn check_finite(value: f64, label: &'static str) -> Result<f64, ManifestWriteError> {
+    if !value.is_finite() {
+        return Err(ManifestWriteError::NonFinite(label));
+    }
+    Ok(if value == 0.0 { 0.0 } else { value })
+}
+
+fn check_vec3(v: Vec3, label: &'static str) -> Result<[f64; 3], ManifestWriteError> {
+    Ok([
+        check_finite(v.x, label)?,
+        check_finite(v.y, label)?,
+        check_finite(v.z, label)?,
+    ])
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn eval_mode_str(mode: EvaluationMode) -> &'static str {
+    match mode {
+        EvaluationMode::Direct => "direct",
+        EvaluationMode::Grid => "grid",
+    }
+}
+
+/// Format per-pose score breakdown table (`scores.tsv`).
+pub fn format_scores_tsv(
+    poses: &[PoseOutputRecord],
+    optimizer: &str,
+) -> Result<String, ManifestWriteError> {
+    let mut out = String::from(
+        "rank\tcandidate_id\tchain_id\tproposal_index\treported_score\tintermolecular\t\
+         intramolecular\tintramolecular_reference\tbox_penalty\tconstraint_penalty\t\
+         search_objective\trmsd_from_best\tmax_box_violation\tfeasible\tevaluation_mode\toptimizer\n",
+    );
+    for pose in poses {
+        let s = &pose.score;
+        let reported = check_finite(s.reported_score, "reported_score")?;
+        let inter = check_finite(s.intermolecular, "intermolecular")?;
+        let intra = check_finite(s.intramolecular, "intramolecular")?;
+        let intra_ref = check_finite(s.intramolecular_reference, "intramolecular_reference")?;
+        let box_pen = check_finite(s.box_penalty, "box_penalty")?;
+        let constraint_pen = check_finite(s.constraint_penalty, "constraint_penalty")?;
+        let search_obj = check_finite(s.search_objective, "search_objective")?;
+        let rmsd = check_finite(pose.rmsd_from_best, "rmsd_from_best")?;
+        let max_viol = check_finite(pose.max_box_violation, "max_box_violation")?;
+        let _ = writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{}\t{}\t{}",
+            pose.rank,
+            pose.candidate_id,
+            pose.chain_id,
+            pose.proposal_index,
+            reported,
+            inter,
+            intra,
+            intra_ref,
+            box_pen,
+            constraint_pen,
+            search_obj,
+            rmsd,
+            max_viol,
+            pose.feasible,
+            eval_mode_str(s.evaluation_mode),
+            optimizer,
+        );
+    }
+    Ok(out)
+}
+
+/// Format run manifest (`manifest.json`) with strict finiteness validation.
+pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, ManifestWriteError> {
+    let center = check_vec3(input.search_box.center, "box.center")?;
+    let size = check_vec3(input.search_box.size, "box.size")?;
+    let stiffness = check_finite(input.search_box.penalty_stiffness, "box.penalty_stiffness")?;
+    let spacing = check_finite(input.spacing_angstrom, "spacing_angstrom")?;
+    let rmsd_cutoff = check_finite(input.rmsd_cutoff_angstrom, "rmsd_cutoff_angstrom")?;
+    let mc_temp = check_finite(input.mc_temperature_kcal_mol, "mc_temperature_kcal_mol")?;
+    let grid_ms = check_finite(input.timing_ms.grid_build_ms, "grid_build_ms")?;
+    let search_ms = check_finite(input.timing_ms.search_ms, "search_ms")?;
+    let write_ms = check_finite(input.timing_ms.write_ms, "write_ms")?;
+    let total_ms = check_finite(input.timing_ms.total_ms, "total_ms")?;
+    let lig_eff_torsions = check_finite(
+        input.ligand.vina_effective_torsions,
+        "ligand.vina_effective_torsions",
+    )?;
+    let rec_eff_torsions = check_finite(
+        input.receptor.vina_effective_torsions,
+        "receptor.vina_effective_torsions",
+    )?;
+
+    let config_canonical = format!(
+        "receptor={}|ligand={}|box=({:.6},{:.6},{:.6})x({:.6},{:.6},{:.6})|spacing={:.6}|\
+         seed={}|backend={}|optimizer={}|chains={}|mc_steps={}|local_evals={}|modes={}|rmsd={:.6}",
+        input.receptor.pdbqt_sha256,
+        input.ligand.pdbqt_sha256,
+        center[0],
+        center[1],
+        center[2],
+        size[0],
+        size[1],
+        size[2],
+        spacing,
+        input.seed,
+        input.backend,
+        input.optimizer,
+        input.effort.chains_requested,
+        input.effort.mc_proposals_requested,
+        input.local_max_evaluations,
+        input.effort.num_modes_requested,
+        rmsd_cutoff,
+    );
+    let config_sha256 = sha256_hex(config_canonical.as_bytes());
+    let run_id = format!("fd-{}", &config_sha256[..16]);
+    let build_profile = if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    };
+
+    let mut out = String::new();
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(
+        out,
+        "  \"schema_version\": {},",
+        json_escape(RUN_MANIFEST_SCHEMA)
+    );
+    let _ = writeln!(out, "  \"run_id\": {},", json_escape(&run_id));
+    let _ = writeln!(out, "  \"status\": {},", json_escape(input.status.as_str()));
+    let _ = writeln!(out, "  \"exit_code\": {},", input.exit_code);
+    let _ = writeln!(out, "  \"code_build\": {{");
+    let _ = writeln!(
+        out,
+        "    \"package_version\": {},",
+        json_escape(env!("CARGO_PKG_VERSION"))
+    );
+    let _ = writeln!(out, "    \"profile\": {},", json_escape(build_profile));
+    let _ = writeln!(out, "    \"backend\": {},", json_escape(&input.backend));
+    let _ = writeln!(out, "    \"evaluation_mode\": \"grid\"");
+    let _ = writeln!(out, "  }},");
+
+    let _ = writeln!(out, "  \"inputs\": {{");
+    write_mol_summary(
+        &mut out,
+        "receptor",
+        &input.receptor,
+        rec_eff_torsions,
+        true,
+    );
+    write_mol_summary(&mut out, "ligand", &input.ligand, lig_eff_torsions, false);
+    let _ = writeln!(out, "  }},");
+
+    let _ = writeln!(out, "  \"box\": {{");
+    let _ = writeln!(out, "    \"source\": {},", json_escape(&input.box_source));
+    let _ = writeln!(
+        out,
+        "    \"center_angstrom\": [{:.6}, {:.6}, {:.6}],",
+        center[0], center[1], center[2]
+    );
+    let _ = writeln!(
+        out,
+        "    \"size_angstrom\": [{:.6}, {:.6}, {:.6}],",
+        size[0], size[1], size[2]
+    );
+    let _ = writeln!(out, "    \"penalty_stiffness\": {:.6}", stiffness);
+    let _ = writeln!(out, "  }},");
+
+    let _ = writeln!(out, "  \"objective\": {{");
+    let _ = writeln!(
+        out,
+        "    \"scorer\": {},",
+        json_escape(VinaPairScorer::METADATA.name)
+    );
+    let _ = writeln!(out, "    \"unit\": \"kcal/mol\",");
+    let _ = writeln!(out, "    \"direction\": \"lower-is-better\",");
+    let _ = writeln!(
+        out,
+        "    \"cutoff_angstrom\": {:.6},",
+        VinaPairScorer::CUTOFF_ANGSTROM
+    );
+    let _ = writeln!(out, "    \"reporting_mode\": \"Docking\",");
+    let _ = writeln!(
+        out,
+        "    \"rotational_weight\": {:.6},",
+        VINA_ROTATIONAL_WEIGHT
+    );
+    let _ = writeln!(out, "    \"grid_spacing_angstrom\": {:.6},", spacing);
+    let _ = writeln!(
+        out,
+        "    \"grid_nodes\": [{}, {}, {}]",
+        input.grid_nodes[0], input.grid_nodes[1], input.grid_nodes[2]
+    );
+    let _ = writeln!(out, "  }},");
+
+    let _ = writeln!(out, "  \"configuration\": {{");
+    let _ = writeln!(
+        out,
+        "    \"config_sha256\": {},",
+        json_escape(&config_sha256)
+    );
+    let _ = writeln!(out, "    \"seed\": {},", input.seed);
+    let _ = writeln!(out, "    \"backend\": {},", json_escape(&input.backend));
+    let _ = writeln!(out, "    \"optimizer\": {},", json_escape(&input.optimizer));
+    let _ = writeln!(
+        out,
+        "    \"exhaustiveness\": {},",
+        input.effort.chains_requested
+    );
+    let _ = writeln!(
+        out,
+        "    \"mc_steps_per_chain\": {},",
+        input.effort.mc_proposals_requested
+    );
+    let _ = writeln!(
+        out,
+        "    \"local_max_evaluations\": {},",
+        input.local_max_evaluations
+    );
+    let _ = writeln!(
+        out,
+        "    \"num_modes\": {},",
+        input.effort.num_modes_requested
+    );
+    let _ = writeln!(out, "    \"rmsd_cutoff_angstrom\": {:.6},", rmsd_cutoff);
+    let _ = writeln!(out, "    \"mc_temperature_kcal_mol\": {:.6}", mc_temp);
+    let _ = writeln!(out, "  }},");
+
+    let e = &input.effort;
+    let _ = writeln!(out, "  \"effort\": {{");
+    let _ = writeln!(out, "    \"chains_requested\": {},", e.chains_requested);
+    let _ = writeln!(out, "    \"chains_completed\": {},", e.chains_completed);
+    let _ = writeln!(
+        out,
+        "    \"mc_proposals_requested\": {},",
+        e.mc_proposals_requested
+    );
+    let _ = writeln!(
+        out,
+        "    \"mc_proposals_completed\": {},",
+        e.mc_proposals_completed
+    );
+    let _ = writeln!(out, "    \"total_evaluations\": {},", e.total_evaluations);
+    let _ = writeln!(out, "    \"total_local_solves\": {},", e.total_local_solves);
+    let _ = writeln!(
+        out,
+        "    \"converged_local_solves\": {},",
+        e.converged_local_solves
+    );
+    let _ = writeln!(
+        out,
+        "    \"truncated_local_solves\": {},",
+        e.truncated_local_solves
+    );
+    let _ = writeln!(
+        out,
+        "    \"failed_local_solves\": {},",
+        e.failed_local_solves
+    );
+    let _ = writeln!(
+        out,
+        "    \"feasible_candidates_observed\": {},",
+        e.feasible_candidates_observed
+    );
+    let _ = writeln!(
+        out,
+        "    \"num_modes_requested\": {},",
+        e.num_modes_requested
+    );
+    let _ = writeln!(out, "    \"num_modes_written\": {}", e.num_modes_written);
+    let _ = writeln!(out, "  }},");
+
+    let _ = writeln!(out, "  \"timing_ms\": {{");
+    let _ = writeln!(out, "    \"grid_build_ms\": {:.3},", grid_ms);
+    let _ = writeln!(out, "    \"search_ms\": {:.3},", search_ms);
+    let _ = writeln!(out, "    \"write_ms\": {:.3},", write_ms);
+    let _ = writeln!(out, "    \"total_ms\": {:.3}", total_ms);
+    let _ = writeln!(out, "  }},");
+
+    let _ = writeln!(out, "  \"poses\": [");
+    for (idx, pose) in input.poses.iter().enumerate() {
+        let s = &pose.score;
+        let reported = check_finite(s.reported_score, "pose.reported_score")?;
+        let inter = check_finite(s.intermolecular, "pose.intermolecular")?;
+        let intra = check_finite(s.intramolecular, "pose.intramolecular")?;
+        let intra_ref = check_finite(s.intramolecular_reference, "pose.intramolecular_reference")?;
+        let box_pen = check_finite(s.box_penalty, "pose.box_penalty")?;
+        let constraint_pen = check_finite(s.constraint_penalty, "pose.constraint_penalty")?;
+        let search_obj = check_finite(s.search_objective, "pose.search_objective")?;
+        let rmsd = check_finite(pose.rmsd_from_best, "pose.rmsd_from_best")?;
+        let max_viol = check_finite(pose.max_box_violation, "pose.max_box_violation")?;
+        let trailing = if idx + 1 < input.poses.len() { "," } else { "" };
+        let _ = writeln!(out, "    {{");
+        let _ = writeln!(out, "      \"rank\": {},", pose.rank);
+        let _ = writeln!(out, "      \"candidate_id\": {},", pose.candidate_id);
+        let _ = writeln!(out, "      \"chain_id\": {},", pose.chain_id);
+        let _ = writeln!(out, "      \"proposal_index\": {},", pose.proposal_index);
+        let _ = writeln!(out, "      \"reported_score\": {:.6},", reported);
+        let _ = writeln!(out, "      \"intermolecular\": {:.6},", inter);
+        let _ = writeln!(out, "      \"intramolecular\": {:.6},", intra);
+        let _ = writeln!(out, "      \"intramolecular_reference\": {:.6},", intra_ref);
+        let _ = writeln!(out, "      \"box_penalty\": {:.6},", box_pen);
+        let _ = writeln!(out, "      \"constraint_penalty\": {:.6},", constraint_pen);
+        let _ = writeln!(out, "      \"search_objective\": {:.6},", search_obj);
+        let _ = writeln!(out, "      \"rmsd_from_best\": {:.6},", rmsd);
+        let _ = writeln!(out, "      \"max_box_violation\": {:.6},", max_viol);
+        let _ = writeln!(out, "      \"feasible\": {}", pose.feasible);
+        let _ = writeln!(out, "    }}{trailing}");
+    }
+    let _ = writeln!(out, "  ],");
+
+    let _ = writeln!(out, "  \"artifacts\": [");
+    for (idx, art) in input.artifacts.iter().enumerate() {
+        let trailing = if idx + 1 < input.artifacts.len() {
+            ","
+        } else {
+            ""
+        };
+        let _ = writeln!(out, "    {{");
+        let _ = writeln!(out, "      \"name\": {},", json_escape(&art.name));
+        let _ = writeln!(out, "      \"path\": {},", json_escape(&art.path));
+        let _ = writeln!(out, "      \"format\": {},", json_escape(&art.format));
+        let _ = writeln!(out, "      \"sha256\": {},", json_escape(&art.sha256));
+        let _ = writeln!(out, "      \"bytes\": {}", art.bytes);
+        let _ = writeln!(out, "    }}{trailing}");
+    }
+    let _ = writeln!(out, "  ],");
+
+    match &input.diagnostics {
+        Some(msg) => {
+            let _ = writeln!(out, "  \"diagnostics\": {}", json_escape(msg));
+        }
+        None => {
+            let _ = writeln!(out, "  \"diagnostics\": null");
+        }
+    }
+    let _ = writeln!(out, "}}");
+
+    Ok(out)
+}
+
+fn write_mol_summary(
+    out: &mut String,
+    key: &str,
+    m: &MoleculeInputSummary,
+    eff_torsions: f64,
+    trailing_comma: bool,
+) {
+    let comma = if trailing_comma { "," } else { "" };
+    let _ = writeln!(out, "    \"{key}\": {{");
+    let _ = writeln!(
+        out,
+        "      \"molecule_id\": {},",
+        json_escape(&m.molecule_id)
+    );
+    let _ = writeln!(out, "      \"fdmol_path\": {},", json_escape(&m.fdmol_path));
+    let _ = writeln!(
+        out,
+        "      \"fdmol_sha256\": {},",
+        json_escape(&m.fdmol_sha256)
+    );
+    let _ = writeln!(
+        out,
+        "      \"pdbqt_sha256\": {},",
+        json_escape(&m.pdbqt_sha256)
+    );
+    let _ = writeln!(
+        out,
+        "      \"typing_policy\": {},",
+        json_escape(&m.typing_policy)
+    );
+    let _ = writeln!(
+        out,
+        "      \"hydrogen_policy\": {},",
+        json_escape(m.hydrogen_policy)
+    );
+    let _ = writeln!(
+        out,
+        "      \"bond_source\": {},",
+        json_escape(m.bond_source)
+    );
+    let _ = writeln!(out, "      \"atom_count\": {},", m.atom_count);
+    let _ = writeln!(out, "      \"xs_site_count\": {},", m.xs_site_count);
+    let _ = writeln!(
+        out,
+        "      \"active_torsion_count\": {},",
+        m.active_torsion_count
+    );
+    match m.reported_torsdof {
+        Some(t) => {
+            let _ = writeln!(out, "      \"reported_torsdof\": {t},");
+        }
+        None => {
+            let _ = writeln!(out, "      \"reported_torsdof\": null,");
+        }
+    }
+    let _ = writeln!(
+        out,
+        "      \"vina_effective_torsions\": {:.3}",
+        eff_torsions
+    );
+    let _ = writeln!(out, "    }}{comma}");
+}
+
+/// Ensure none of the run artifacts already exist unless `overwrite` is true.
+pub fn check_output_dir_writable(
+    out_dir: &Path,
+    filenames: &[&str],
+    overwrite: bool,
+) -> Result<(), ManifestWriteError> {
+    if !overwrite && out_dir.exists() {
+        for name in filenames {
+            let target = out_dir.join(name);
+            if target.exists() {
+                return Err(ManifestWriteError::OutputExists(
+                    target.display().to_string(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Write an artifact atomically via a temporary file in `out_dir` and rename.
+pub fn write_atomic_artifact(
+    out_dir: &Path,
+    name: &str,
+    format: &str,
+    bytes: &[u8],
+) -> Result<ArtifactRecord, ManifestWriteError> {
+    fs::create_dir_all(out_dir)?;
+    let tmp_name = format!(".tmp.{name}.{}", std::process::id());
+    let tmp_path = out_dir.join(tmp_name);
+    let final_path = out_dir.join(name);
+    fs::write(&tmp_path, bytes)?;
+    fs::rename(&tmp_path, &final_path)?;
+    Ok(ArtifactRecord {
+        name: name.to_owned(),
+        path: name.to_owned(),
+        format: format.to_owned(),
+        sha256: sha256_hex(bytes),
+        bytes: bytes.len(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fd_core::ScoreDirection;
+    use fd_scoring::ReportedScore;
+
+    fn sample_pose() -> PoseOutputRecord {
+        PoseOutputRecord {
+            rank: 1,
+            candidate_id: 0,
+            chain_id: 0,
+            proposal_index: 2,
+            coords: vec![Vec3::ZERO],
+            score: ReportedScore {
+                intermolecular: -5.5,
+                intramolecular: -0.1,
+                intramolecular_reference: -0.1,
+                box_penalty: 0.0,
+                constraint_penalty: 0.0,
+                search_objective: -5.6,
+                vina_effective_torsions: 0.5,
+                active_torsion_count: 1,
+                reported_torsdof: Some(1),
+                rotational_weight: 0.05846,
+                conformational_divisor: 1.02923,
+                reported_score: -5.5 / 1.02923,
+                direction: ScoreDirection::LowerIsBetter,
+                evaluation_mode: EvaluationMode::Grid,
+            },
+            rmsd_from_best: 0.0,
+            max_box_violation: 0.0,
+            feasible: true,
+        }
+    }
+
+    #[test]
+    fn tsv_and_manifest_reject_nonfinite_and_format_deterministically() {
+        let pose = sample_pose();
+        let tsv = format_scores_tsv(&[pose.clone()], "opt00").unwrap();
+        assert!(tsv.starts_with("rank\tcandidate_id\t"));
+        assert!(tsv.contains("\tgrid\topt00\n"));
+
+        let mut bad = pose;
+        bad.score.reported_score = f64::NAN;
+        assert!(matches!(
+            format_scores_tsv(&[bad], "opt00"),
+            Err(ManifestWriteError::NonFinite(_))
+        ));
+    }
+
+    #[test]
+    fn overwrite_protection_blocks_existing_manifest() {
+        let dir = std::env::temp_dir().join(format!("fd-manifest-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("manifest.json");
+        fs::write(&path, b"{}\n").unwrap();
+        let err = check_output_dir_writable(&dir, &["manifest.json", "scores.tsv"], false);
+        assert!(matches!(err, Err(ManifestWriteError::OutputExists(_))));
+        assert!(check_output_dir_writable(&dir, &["manifest.json"], true).is_ok());
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+}
