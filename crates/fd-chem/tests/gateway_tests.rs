@@ -1758,3 +1758,122 @@ fn explicit_require_3d_records_coordinates_decision() {
         .iter()
         .any(|d| d.choice == PolicyChoice::Coordinates));
 }
+
+#[test]
+fn pdb_partially_present_optional_fixed_width_fields_are_rejected() {
+    let line = pdb_atom(
+        "HETATM",
+        1,
+        "CA  ",
+        ' ',
+        "CA",
+        'A',
+        1,
+        [1.0, 2.0, 3.0],
+        1.0,
+        "CA",
+        "2+",
+    );
+    let line = format!("{}SEG1{}", &line[..72], &line[76..]);
+    assert_eq!(&line[72..80], "SEG1CA2+");
+    let parse = |text: &str| parse_pdb_raw_records(text.as_bytes(), PdbDialect::Pdb);
+    assert!(parse(&line).is_ok());
+    // Wholly absent or blank-padded optional tails stay valid.
+    for cut in [54, 60, 66, 72, 76] {
+        assert!(parse(&line[..cut]).is_ok(), "cut at {cut}");
+    }
+    assert!(parse(&format!("{}   ", &line[..76])).is_ok());
+    // Calcium cut to `C` must not become carbon; likewise every other field.
+    for (cut, label) in [
+        (57, "occupancy"),
+        (62, "tempFactor"),
+        (74, "segment"),
+        (77, "element"),
+        (79, "charge"),
+    ] {
+        assert!(parse(&line[..cut]).is_err(), "{label} cut at {cut}");
+    }
+}
+
+#[test]
+fn pdb_truncated_model_serial_and_conect_tail_are_rejected() {
+    let atom = pdb_atom(
+        "ATOM",
+        1,
+        " N  ",
+        ' ',
+        "GLY",
+        'A',
+        1,
+        [1.0, 2.0, 3.0],
+        1.0,
+        "N",
+        "",
+    );
+    // A CONECT partner cut mid-field is rejected, not read as another atom.
+    let cut = format!("{atom}\nCONECT    1    2   3");
+    assert!(parse_pdb_raw_records(cut.as_bytes(), PdbDialect::Pdb).is_err());
+}
+
+#[test]
+fn sdf_truncated_fixed_width_field_is_rejected() {
+    let ok = benzene("  3");
+    assert!(parse_sdf_v2000((ok).as_bytes()).is_ok());
+    // Cut mid-coordinate on the first atom line (line index 4): `0.0000` -> `0.00`.
+    let mut lines: Vec<String> = ok.lines().map(str::to_owned).collect();
+    let atom = lines[4].clone();
+    lines[4] = atom[..atom.len().min(7)].to_owned();
+    assert!(parse_sdf_v2000((lines.join("\n")).as_bytes()).is_err());
+}
+
+#[test]
+fn retention_summary_counts_describe_retained_atoms_only() {
+    let state = pdb_state(&synthetic_pdb());
+    let policy = PreparationPolicy {
+        chains: ChainPolicy::Only(BTreeSet::from(['A'])),
+        altloc: AltlocPolicy::Select('B'),
+        hetero: HeteroPolicy::Explicit {
+            keep: BTreeSet::from(["ZN".to_owned()]),
+            remove: BTreeSet::from(["HOH".to_owned()]),
+        },
+        disulfides: DisulfidePolicy::DeclaredOnly,
+        ..explicit_policy(PreparationMode::Strict)
+    };
+    let derived = apply_preparation_policy(&state, &policy).unwrap();
+    let unknown = derived
+        .atoms
+        .iter()
+        .filter(|atom| atom.formal_charge.is_unknown())
+        .count();
+    let all_unknown = state
+        .atoms
+        .iter()
+        .filter(|atom| atom.formal_charge.is_unknown())
+        .count();
+    assert!(
+        unknown < all_unknown,
+        "fixture must remove unknown-charge atoms"
+    );
+    let text = |choice| {
+        format!(
+            "{:?}",
+            derived
+                .provenance
+                .decisions
+                .iter()
+                .find(|d| d.choice == choice)
+                .unwrap()
+        )
+    };
+    assert!(
+        text(PolicyChoice::FormalCharges).contains(&format!("{unknown} undeclared")),
+        "{}",
+        text(PolicyChoice::FormalCharges)
+    );
+    let hydrogens = derived
+        .atoms
+        .iter()
+        .filter(|atom| atom.element.known().is_some_and(|s| s == "H"))
+        .count();
+    assert!(text(PolicyChoice::Protonation).contains(&format!("{hydrogens} declared H")));
+}

@@ -452,6 +452,15 @@ fn columns(line: &[u8], start: usize, end: usize) -> Option<&str> {
     }
 }
 
+/// True when a fixed-width field `[start, end)` is cut inside its columns and
+/// the present part is non-blank (e.g. `CA` element cut to `C`). Wholly absent
+/// or blank-padded trailing fields are not partial.
+fn partial_field(line: &[u8], start: usize, end: usize) -> bool {
+    line.len() > start
+        && line.len() < end
+        && line[start..].iter().any(|byte| !byte.is_ascii_whitespace())
+}
+
 fn text_of(line: &[u8]) -> Option<&str> {
     std::str::from_utf8(line).ok()
 }
@@ -802,6 +811,9 @@ impl<'l, 'a> SdfCursor<'l, 'a> {
         end: usize,
         field: &'static str,
     ) -> Result<&'b str, SdfError> {
+        if partial_field(line.bytes, start, end) {
+            return Err(self.error(line.number, SdfErrorKind::Truncated { section: field }));
+        }
         columns(line.bytes, start, end)
             .ok_or_else(|| self.error(line.number, SdfErrorKind::NonAsciiField { field }))
     }
@@ -1517,6 +1529,9 @@ fn pdb_field<'a>(
     end: usize,
     field: &'static str,
 ) -> Result<&'a str, PdbErrorKind> {
+    if partial_field(line, start, end) {
+        return Err(PdbErrorKind::MissingField { field });
+    }
     columns(line, start, end).ok_or(PdbErrorKind::NonAsciiField { field })
 }
 
@@ -2885,14 +2900,18 @@ pub fn apply_preparation_policy(
         ),
     }
 
-    // Protonation and hydrogens.
-    let explicit_h = state
+    let retained: Vec<&StateAtom> = state
         .atoms
+        .iter()
+        .filter(|atom| !removed.contains_key(&atom.id))
+        .collect();
+
+    // Protonation and hydrogens.
+    let explicit_h = retained
         .iter()
         .filter(|atom| atom.element.known().is_some_and(|symbol| symbol == "H"))
         .count();
-    let unknown_elements = state
-        .atoms
+    let unknown_elements = retained
         .iter()
         .filter(|atom| atom.element.is_unknown())
         .count();
@@ -2913,13 +2932,11 @@ pub fn apply_preparation_policy(
     }
 
     // Formal charges.
-    let unknown_charges = state
-        .atoms
+    let unknown_charges = retained
         .iter()
         .filter(|atom| atom.formal_charge.is_unknown())
         .count();
-    let charged = state
-        .atoms
+    let charged = retained
         .iter()
         .filter(|atom| {
             atom.formal_charge
@@ -2940,11 +2957,6 @@ pub fn apply_preparation_policy(
     }
 
     // Connected components (complete connectivity only).
-    let retained: Vec<&StateAtom> = state
-        .atoms
-        .iter()
-        .filter(|atom| !removed.contains_key(&atom.id))
-        .collect();
     match (policy.components, state.connectivity) {
         (ComponentPolicy::Unspecified, Connectivity::PartialDeclared) => {}
         (_, Connectivity::PartialDeclared) => run.not_applicable(
