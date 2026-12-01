@@ -690,6 +690,83 @@ mod linux {
                 )
             })
         }
+        /// Launch `fd_vina_build_grid_f32` over `num_types * nx * ny * nz` outputs.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn launch_grid_build(
+            &self,
+            stream: &CudaStream,
+            receptor: &CudaBuffer<crate::FdAtomSiteF32>,
+            num_receptor_atoms: u32,
+            header: crate::FdGridHeaderF32,
+            weights: crate::FdVinaWeightsF32,
+            profile_id: u32,
+            out: &CudaBuffer<f32>,
+        ) -> Result<(), CudaError> {
+            let context = &self.module.context;
+            let nodes = (header.nx as usize)
+                .checked_mul(header.ny as usize)
+                .and_then(|n| n.checked_mul(header.nz as usize))
+                .ok_or(CudaError::InvalidInput("grid build size overflow"))?;
+            let values = nodes
+                .checked_mul(header.num_types as usize)
+                .ok_or(CudaError::InvalidInput("grid build size overflow"))?;
+            let blocks = u32::try_from(nodes.div_ceil(128))
+                .map_err(|_| CudaError::InvalidInput("grid build size overflow"))?;
+            if nodes == 0
+                || header.num_types == 0
+                || header.num_types > 19
+                || profile_id > 1
+                || receptor.len < (num_receptor_atoms as usize).max(1)
+                || out.len < values
+                || ![&stream.context, &receptor.context, &out.context]
+                    .iter()
+                    .all(|c| Arc::ptr_eq(context, c))
+            {
+                return Err(CudaError::InvalidInput(
+                    "invalid grid build buffers or contexts",
+                ));
+            }
+            context.set_current()?;
+            let (mut n, mut r, mut h, mut w, mut p, mut o) = (
+                num_receptor_atoms,
+                receptor.ptr,
+                header,
+                weights,
+                profile_id,
+                out.ptr,
+            );
+            let mut args = [
+                (&mut n as *mut u32).cast(),
+                (&mut r as *mut u64).cast(),
+                (&mut h as *mut crate::FdGridHeaderF32).cast(),
+                (&mut w as *mut crate::FdVinaWeightsF32).cast(),
+                (&mut p as *mut u32).cast(),
+                (&mut o as *mut u64).cast(),
+            ];
+            // SAFETY: arguments match fd_vina_build_grid_f32: by-value header and weights
+            // are #[repr(C)] records whose size and alignment equal the C ABI (checked by
+            // tests and static_assert), so the driver copies them from these live locals.
+            // receptor holds >= num_receptor_atoms records (or a dummy), out holds
+            // num_types * nodes floats, and the kernel writes only out[type * nodes + node]
+            // for node < nodes and type < num_types. gridDim.y = num_types <= 19 and
+            // blockDim.x = 128 match the kernel's indexing. All buffers share this context
+            // and the caller synchronizes before reading or freeing them.
+            check("cuLaunchKernel", unsafe {
+                (context.driver.launch)(
+                    self.handle,
+                    blocks,
+                    header.num_types,
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    stream.handle,
+                    args.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            })
+        }
         pub(crate) fn launch_pair_batch(
             &self,
             stream: &CudaStream,
@@ -790,9 +867,8 @@ mod linux {
                 .checked_mul(8)
                 .and_then(|n| n.checked_mul(dim))
                 .ok_or(CudaError::InvalidInput("local opt vector work overflow"))?;
-            let hess_work = (num_poses as usize)
-                .checked_mul(dim)
-                .and_then(|n| n.checked_mul(dim))
+            let hess_work = crate::local_opt::local_opt_aux_stride(dim)
+                .and_then(|n| n.checked_mul(num_poses as usize))
                 .ok_or(CudaError::InvalidInput("local opt hessian work overflow"))?;
             if num_atoms == 0
                 || num_poses == 0
@@ -914,9 +990,11 @@ mod linux {
             ];
             let block_size = 128u32;
             let blocks = num_poses.div_ceil(block_size);
-            // SAFETY: Parameters match fd_vina_local_opt_bfgs_thread_f32 ABI; every buffer
-            // belongs to the active context, has checked length >= required elements, and is
-            // kept alive by the caller until stream synchronization completes.
+            // SAFETY: Parameters match the shared ABI of every fd_vina_local_opt_*_thread_f32
+            // entry point (this function handle is one of them). Every buffer belongs to the
+            // active context and has the checked length, including work_hessian sized with the
+            // kernel's FD_LOCAL_OPT_AUX_STRIDE rule; the caller keeps all buffers alive until
+            // stream synchronization completes. Variant fields of the config were validated.
             check("cuLaunchKernel", unsafe {
                 (context.driver.launch)(
                     self.handle,

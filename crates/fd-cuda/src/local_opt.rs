@@ -1,4 +1,7 @@
-//! Device batched BFGS + Armijo backtracking local optimizer on `GpuReceptorGrid`.
+//! Device batched local optimizers on `GpuReceptorGrid`: OPT-00 BFGS, OPT-01
+//! L-BFGS, OPT-02 cautious L-BFGS and OPT-03 ADADELTA (see
+//! [`CudaLocalOptimizerVariant`]). Each is a separate experiment; the BFGS
+//! baseline remains the default of [`GpuLocalOptWorkspace::minimize_batch`].
 //!
 //! Operates in a fixed local chart `z = (delta_t, phi, eta)` around each pose's
 //! base `(t0, Q0, theta0)`:
@@ -11,9 +14,13 @@
 //! safeguard `y^T s > 0`, non-finite / singular trial rejection preserving the
 //! last accepted state, and explicit per-solve evaluation budgets and distinct
 //! termination statuses.
+//!
+//! The scoring profile is taken from the grid. Ligand XS radii and flags must
+//! equal that profile's table, so Vina and Vinardo terms cannot be mixed.
 
 use crate::{
-    CudaError, FdIntraPairU32, FdVec3F32, FdVinaWeightsF32, GpuReceptorGrid, PairBatchTiming,
+    CudaError, CudaScoringProfile, FdIntraPairU32, FdVec3F32, FdVinaWeightsF32, GpuReceptorGrid,
+    PairBatchTiming,
 };
 use std::collections::BTreeSet;
 use std::fmt;
@@ -84,6 +91,30 @@ pub struct FdLocalOptConfigF32 {
     pub max_iterations: u32,
     pub max_evaluations: u32,
     pub max_line_search_steps: u32,
+    /// OPT-01/02 history size in `1..=7`.
+    pub lbfgs_history: u32,
+    /// [`CudaScoringProfile`] ID; must match the grid.
+    pub profile_id: u32,
+    pub cautious_eps: f32,
+    pub curvature_c2: f32,
+    /// OPT-02 upper bound on the expanded step.
+    pub max_step: f32,
+    pub adadelta_rho: f32,
+    pub adadelta_eps: f32,
+    pub adadelta_max_step_norm: f32,
+}
+
+/// Maximum L-BFGS history held per pose on the device.
+pub const FD_LBFGS_MAX_HISTORY: u32 = 7;
+
+/// Per-pose `f32` count of the auxiliary work buffer: the BFGS inverse Hessian
+/// or the L-BFGS `s`/`y` ring with `rho` and `alpha`. Must equal the kernel's
+/// `FD_LOCAL_OPT_AUX_STRIDE(dim)`.
+pub(crate) fn local_opt_aux_stride(dim: usize) -> Option<usize> {
+    let ring = 2usize
+        .checked_mul(FD_LBFGS_MAX_HISTORY as usize)?
+        .checked_mul(dim.checked_add(1)?)?;
+    Some(dim.checked_mul(dim)?.max(ring))
 }
 
 /// Per-pose summary returned from the local optimization kernel.
@@ -110,6 +141,9 @@ pub enum LocalOptTermination {
     MaximumEvaluations,
     LineSearchFailed,
     NumericalFailure,
+    /// OPT-03 only: the final iterate met the gradient tolerance, but the
+    /// returned lowest-energy state does not.
+    BestStateNotConverged,
 }
 
 impl LocalOptTermination {
@@ -120,6 +154,7 @@ impl LocalOptTermination {
             2 => Ok(Self::MaximumEvaluations),
             3 => Ok(Self::LineSearchFailed),
             4 => Ok(Self::NumericalFailure),
+            5 => Ok(Self::BestStateNotConverged),
             _ => Err(CudaError::InvalidInput(
                 "unknown local opt termination status",
             )),
@@ -135,6 +170,7 @@ impl fmt::Display for LocalOptTermination {
             Self::MaximumEvaluations => "maximum-evaluations",
             Self::LineSearchFailed => "line-search-failed",
             Self::NumericalFailure => "numerical-failure",
+            Self::BestStateNotConverged => "best-state-not-converged",
         })
     }
 }
@@ -218,6 +254,152 @@ impl LocalOptOptions {
         }
         Ok(())
     }
+}
+
+/// Device local optimizer. Variants differ only in their update rule and use
+/// the same chart, objective, budgets and termination statuses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CudaLocalOptimizerVariant {
+    /// Dense inverse-Hessian BFGS with Armijo backtracking (baseline).
+    Opt00Bfgs,
+    /// L-BFGS (two-loop recursion, `lbfgs_history <= 7`) with Armijo backtracking.
+    Opt01Lbfgs,
+    /// Cautious L-BFGS with a weak-Wolfe bracketing search and the
+    /// lowest-energy Armijo fallback of `fd-optim` OPT-02.
+    Opt02CautiousLbfgs,
+    /// ADADELTA with a step-norm cap, returning the best valid state.
+    Opt03Adadelta,
+}
+
+impl CudaLocalOptimizerVariant {
+    pub const ALL: [Self; 4] = [
+        Self::Opt00Bfgs,
+        Self::Opt01Lbfgs,
+        Self::Opt02CautiousLbfgs,
+        Self::Opt03Adadelta,
+    ];
+
+    /// PTX entry point implementing this variant.
+    pub const fn kernel_name(self) -> &'static str {
+        match self {
+            Self::Opt00Bfgs => "fd_vina_local_opt_bfgs_thread_f32",
+            Self::Opt01Lbfgs => "fd_vina_local_opt_lbfgs_thread_f32",
+            Self::Opt02CautiousLbfgs => "fd_vina_local_opt_cautious_lbfgs_thread_f32",
+            Self::Opt03Adadelta => "fd_vina_local_opt_adadelta_thread_f32",
+        }
+    }
+}
+
+/// Variant-specific settings, kept apart from [`LocalOptOptions`] so existing
+/// literal constructions stay valid. Only the selected variant's fields are
+/// validated and used. OPT-03 uses no line-search options.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LocalOptVariantParams {
+    /// OPT-01/02 history size in `1..=7`.
+    pub lbfgs_history: u32,
+    /// OPT-02 cautious update threshold, finite and positive.
+    pub cautious_eps: f32,
+    /// OPT-02 weak-Wolfe constant in `(armijo_c1, 1)`.
+    pub curvature_c2: f32,
+    /// OPT-02 largest step, finite and `>= initial_step`.
+    pub max_step: f32,
+    /// OPT-03 decay in `(0, 1)`.
+    pub adadelta_rho: f32,
+    /// OPT-03 regularizer, finite and positive.
+    pub adadelta_eps: f32,
+    /// OPT-03 step-norm cap, finite and positive.
+    pub adadelta_max_step_norm: f32,
+}
+
+impl Default for LocalOptVariantParams {
+    /// `fd-optim` defaults, except the history (10 on the CPU) is capped at 7.
+    fn default() -> Self {
+        Self {
+            lbfgs_history: FD_LBFGS_MAX_HISTORY,
+            cautious_eps: 1e-6,
+            curvature_c2: 0.9,
+            max_step: 1e6,
+            adadelta_rho: 0.95,
+            adadelta_eps: 1e-6,
+            adadelta_max_step_norm: 1.0,
+        }
+    }
+}
+
+impl LocalOptVariantParams {
+    /// Validate the fields used by `variant` together with `options`.
+    pub fn validate(
+        &self,
+        variant: CudaLocalOptimizerVariant,
+        options: &LocalOptOptions,
+    ) -> Result<(), CudaError> {
+        use CudaLocalOptimizerVariant::*;
+        if matches!(variant, Opt01Lbfgs | Opt02CautiousLbfgs)
+            && !(1..=FD_LBFGS_MAX_HISTORY).contains(&self.lbfgs_history)
+        {
+            return Err(CudaError::InvalidInput("lbfgs_history must be in 1..=7"));
+        }
+        if variant == Opt02CautiousLbfgs {
+            if !self.cautious_eps.is_finite() || self.cautious_eps <= 0.0 {
+                return Err(CudaError::InvalidInput(
+                    "cautious_eps must be finite and positive",
+                ));
+            }
+            if !self.curvature_c2.is_finite()
+                || self.curvature_c2 <= options.armijo_c1
+                || self.curvature_c2 >= 1.0
+            {
+                return Err(CudaError::InvalidInput(
+                    "curvature_c2 must be between armijo_c1 and 1",
+                ));
+            }
+            if !self.max_step.is_finite() || self.max_step < options.initial_step {
+                return Err(CudaError::InvalidInput(
+                    "max_step must be finite and at least initial_step",
+                ));
+            }
+        }
+        if variant == Opt03Adadelta {
+            if !self.adadelta_rho.is_finite()
+                || self.adadelta_rho <= 0.0
+                || self.adadelta_rho >= 1.0
+            {
+                return Err(CudaError::InvalidInput(
+                    "adadelta_rho must be finite and in (0, 1)",
+                ));
+            }
+            if !self.adadelta_eps.is_finite()
+                || self.adadelta_eps <= 0.0
+                || !self.adadelta_max_step_norm.is_finite()
+                || self.adadelta_max_step_norm <= 0.0
+            {
+                return Err(CudaError::InvalidInput(
+                    "adadelta_eps and adadelta_max_step_norm must be finite and positive",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Reject XS atoms whose radius or flags differ from `profile`'s table.
+fn validate_ligand_profile(
+    ligand: &LocalOptLigandDesc,
+    profile: CudaScoringProfile,
+) -> Result<(), CudaError> {
+    for atom in &ligand.atoms {
+        if atom.type_id == FD_NO_XS_TYPE {
+            continue;
+        }
+        if profile.xs_radius(atom.type_id) != Some(atom.radius)
+            || CudaScoringProfile::xs_flags(atom.type_id) != Some(atom.flags)
+        {
+            return Err(CudaError::InvalidInput(
+                "ligand XS radius or flags differ from the grid scoring profile",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// One directed torsion joint in parent-before-child traversal order.
@@ -524,7 +706,9 @@ fn validate_poses(
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub struct GpuLocalOptWorkspace {
     context: std::sync::Arc<crate::CudaContext>,
-    function: crate::CudaFunction,
+    /// Indexed like [`CudaLocalOptimizerVariant::ALL`].
+    functions: [crate::CudaFunction; 4],
+    profile: CudaScoringProfile,
     stream: crate::CudaStream,
     atoms: crate::CudaBuffer<FdLocalOptAtomF32>,
     joints: crate::CudaBuffer<FdTorsionJointU32>,
@@ -558,6 +742,8 @@ pub struct GpuLocalOptWorkspace {
 
 impl GpuLocalOptWorkspace {
     /// Allocate reusable device workspace and upload static ligand buffers.
+    /// The scoring profile is taken from `grid`; ligand XS radii and flags must
+    /// match it, and `weights` must equal the grid's build weights when known.
     pub fn new(
         grid: &GpuReceptorGrid,
         ligand: &LocalOptLigandDesc,
@@ -566,6 +752,7 @@ impl GpuLocalOptWorkspace {
     ) -> Result<Self, CudaError> {
         ligand.validate()?;
         validate_weights(weights)?;
+        validate_ligand_profile(ligand, grid.profile())?;
         if max_batch_size == 0 || u32::try_from(max_batch_size).is_err() {
             return Err(CudaError::InvalidInput(
                 "max_batch_size must be in 1..=u32::MAX",
@@ -595,6 +782,13 @@ impl GpuLocalOptWorkspace {
         use std::sync::Arc;
         ligand.validate()?;
         validate_weights(weights)?;
+        let profile = grid.profile();
+        validate_ligand_profile(ligand, profile)?;
+        if grid.build_weights().is_some_and(|w| w != weights) {
+            return Err(CudaError::InvalidInput(
+                "local opt weights differ from the weights the grid was built with",
+            ));
+        }
         if max_batch_size == 0 || u32::try_from(max_batch_size).is_err() {
             return Err(CudaError::InvalidInput(
                 "max_batch_size must be in 1..=u32::MAX",
@@ -617,14 +811,18 @@ impl GpuLocalOptWorkspace {
             .checked_mul(8)
             .and_then(|n| n.checked_mul(dim))
             .ok_or(CudaError::InvalidInput("vector workspace overflow"))?;
-        let hess_work = max_batch_size
-            .checked_mul(dim)
-            .and_then(|n| n.checked_mul(dim))
+        let hess_work = local_opt_aux_stride(dim)
+            .and_then(|n| n.checked_mul(max_batch_size))
             .ok_or(CudaError::InvalidInput("hessian workspace overflow"))?;
 
         let context = Arc::clone(grid.context());
         let stream = crate::CudaStream::create(Arc::clone(&context))?;
-        let function = module.function("fd_vina_local_opt_bfgs_thread_f32")?;
+        let functions = [
+            module.function(CudaLocalOptimizerVariant::ALL[0].kernel_name())?,
+            module.function(CudaLocalOptimizerVariant::ALL[1].kernel_name())?,
+            module.function(CudaLocalOptimizerVariant::ALL[2].kernel_name())?,
+            module.function(CudaLocalOptimizerVariant::ALL[3].kernel_name())?,
+        ];
         let (flat_joints, flat_moving) = ligand.flatten_joints();
         let total_moving = flat_moving.len();
 
@@ -662,7 +860,8 @@ impl GpuLocalOptWorkspace {
 
         Ok(Self {
             context,
-            function,
+            functions,
+            profile,
             stream,
             atoms: atoms_buf,
             joints: joints_buf,
@@ -702,17 +901,43 @@ impl GpuLocalOptWorkspace {
         }
     }
 
-    /// Minimize a batch of starting poses against `grid` reusing device buffers.
+    /// Minimize a batch of starting poses against `grid` with OPT-00 BFGS,
+    /// reusing device buffers.
     pub fn minimize_batch(
         &mut self,
         grid: &GpuReceptorGrid,
         poses: &[LocalOptPoseF32],
         options: LocalOptOptions,
     ) -> Result<LocalOptBatchResult, CudaError> {
+        self.minimize_batch_with_variant(
+            grid,
+            CudaLocalOptimizerVariant::Opt00Bfgs,
+            poses,
+            options,
+            LocalOptVariantParams::default(),
+        )
+    }
+
+    /// Minimize a batch with an explicit optimizer variant. The intramolecular
+    /// profile is the grid's and must be the one this workspace was created for.
+    pub fn minimize_batch_with_variant(
+        &mut self,
+        grid: &GpuReceptorGrid,
+        variant: CudaLocalOptimizerVariant,
+        poses: &[LocalOptPoseF32],
+        options: LocalOptOptions,
+        params: LocalOptVariantParams,
+    ) -> Result<LocalOptBatchResult, CudaError> {
         options.validate()?;
+        params.validate(variant, &options)?;
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         {
             use std::{sync::Arc, time::Instant};
+            if grid.profile() != self.profile {
+                return Err(CudaError::InvalidInput(
+                    "grid scoring profile differs from the workspace profile",
+                ));
+            }
             if poses.len() > self.max_batch_size {
                 return Err(CudaError::InvalidInput(
                     "pose batch exceeds workspace max_batch_size",
@@ -762,6 +987,14 @@ impl GpuLocalOptWorkspace {
                 max_iterations: options.max_iterations,
                 max_evaluations: options.max_evaluations,
                 max_line_search_steps: options.max_line_search_steps,
+                lbfgs_history: params.lbfgs_history,
+                profile_id: self.profile as u32,
+                cautious_eps: params.cautious_eps,
+                curvature_c2: params.curvature_c2,
+                max_step: params.max_step,
+                adadelta_rho: params.adadelta_rho,
+                adadelta_eps: params.adadelta_eps,
+                adadelta_max_step_norm: params.adadelta_max_step_norm,
             };
 
             let transfer = Instant::now();
@@ -777,7 +1010,8 @@ impl GpuLocalOptWorkspace {
             let begin = crate::CudaEvent::create(Arc::clone(&self.context))?;
             let end = crate::CudaEvent::create(Arc::clone(&self.context))?;
             begin.record(&self.stream)?;
-            self.function.launch_local_opt(
+            let function = &self.functions[variant as usize];
+            function.launch_local_opt(
                 &self.stream,
                 grid.values(),
                 grid.header(),
@@ -892,7 +1126,7 @@ impl GpuLocalOptWorkspace {
         }
         #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
         {
-            let _ = (grid, poses);
+            let _ = (grid, poses, variant);
             Err(CudaError::DriverLibraryUnavailable)
         }
     }
@@ -916,9 +1150,9 @@ pub fn minimize_poses_grid_gpu(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::FdGridHeaderF32;
+    use crate::{FdAtomSiteF32, FdGridHeaderF32};
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
     use std::mem::{align_of, offset_of, size_of};
 
@@ -975,7 +1209,7 @@ mod tests {
                 size_of::<FdLocalOptConfigF32>(),
                 align_of::<FdLocalOptConfigF32>()
             ),
-            (48, 4)
+            (80, 4)
         );
         assert_eq!(
             [
@@ -991,8 +1225,16 @@ mod tests {
                 offset_of!(FdLocalOptConfigF32, max_iterations),
                 offset_of!(FdLocalOptConfigF32, max_evaluations),
                 offset_of!(FdLocalOptConfigF32, max_line_search_steps),
+                offset_of!(FdLocalOptConfigF32, lbfgs_history),
+                offset_of!(FdLocalOptConfigF32, profile_id),
+                offset_of!(FdLocalOptConfigF32, cautious_eps),
+                offset_of!(FdLocalOptConfigF32, curvature_c2),
+                offset_of!(FdLocalOptConfigF32, max_step),
+                offset_of!(FdLocalOptConfigF32, adadelta_rho),
+                offset_of!(FdLocalOptConfigF32, adadelta_eps),
+                offset_of!(FdLocalOptConfigF32, adadelta_max_step_norm),
             ],
-            [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44]
+            [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44, 48, 52, 56, 60, 64, 68, 72, 76]
         );
         assert_eq!(
             (
@@ -1020,8 +1262,168 @@ mod tests {
 
     #[test]
     fn ptx_has_expected_entry() {
-        assert!(LOCAL_OPT_PTX.contains(".entry fd_vina_local_opt_bfgs_thread_f32"));
+        for variant in CudaLocalOptimizerVariant::ALL {
+            let entry = format!(".entry {}(", variant.kernel_name());
+            assert!(LOCAL_OPT_PTX.contains(&entry), "missing {entry}");
+        }
         assert!(LOCAL_OPT_PTX.contains(".target sm_75"));
+    }
+
+    #[test]
+    fn aux_stride_covers_dense_hessian_and_lbfgs_ring() {
+        // dim = 6: 36 < 2 * 7 * 7 = 98, so the ring dominates small ligands.
+        assert_eq!(local_opt_aux_stride(6), Some(98));
+        // dim = 22 (10GS): 484 > 2 * 7 * 23 = 322.
+        assert_eq!(local_opt_aux_stride(22), Some(484));
+        assert_eq!(local_opt_aux_stride(usize::MAX), None);
+    }
+
+    #[test]
+    fn termination_status_codes_round_trip() {
+        assert_eq!(
+            LocalOptTermination::from_status(5).unwrap(),
+            LocalOptTermination::BestStateNotConverged
+        );
+        assert_eq!(
+            LocalOptTermination::BestStateNotConverged.to_string(),
+            "best-state-not-converged"
+        );
+        assert!(LocalOptTermination::from_status(6).is_err());
+    }
+
+    #[test]
+    fn variant_params_validate_only_selected_fields() {
+        use CudaLocalOptimizerVariant::*;
+        let options = LocalOptOptions::default();
+        let ok = LocalOptVariantParams::default();
+        for variant in CudaLocalOptimizerVariant::ALL {
+            ok.validate(variant, &options).unwrap();
+        }
+        let bad_history = LocalOptVariantParams {
+            lbfgs_history: 8,
+            ..ok
+        };
+        assert!(bad_history.validate(Opt01Lbfgs, &options).is_err());
+        assert!(bad_history.validate(Opt02CautiousLbfgs, &options).is_err());
+        bad_history.validate(Opt00Bfgs, &options).unwrap();
+        bad_history.validate(Opt03Adadelta, &options).unwrap();
+        let zero_history = LocalOptVariantParams {
+            lbfgs_history: 0,
+            ..ok
+        };
+        assert!(zero_history.validate(Opt01Lbfgs, &options).is_err());
+        for bad in [
+            LocalOptVariantParams {
+                cautious_eps: 0.0,
+                ..ok
+            },
+            LocalOptVariantParams {
+                curvature_c2: options.armijo_c1,
+                ..ok
+            },
+            LocalOptVariantParams {
+                curvature_c2: 1.0,
+                ..ok
+            },
+            LocalOptVariantParams {
+                max_step: 0.5 * options.initial_step,
+                ..ok
+            },
+            LocalOptVariantParams {
+                max_step: f32::INFINITY,
+                ..ok
+            },
+        ] {
+            assert!(bad.validate(Opt02CautiousLbfgs, &options).is_err());
+            bad.validate(Opt01Lbfgs, &options).unwrap();
+        }
+        for bad in [
+            LocalOptVariantParams {
+                adadelta_rho: 1.0,
+                ..ok
+            },
+            LocalOptVariantParams {
+                adadelta_rho: 0.0,
+                ..ok
+            },
+            LocalOptVariantParams {
+                adadelta_eps: 0.0,
+                ..ok
+            },
+            LocalOptVariantParams {
+                adadelta_max_step_norm: f32::NAN,
+                ..ok
+            },
+        ] {
+            assert!(bad.validate(Opt03Adadelta, &options).is_err());
+            bad.validate(Opt02CautiousLbfgs, &options).unwrap();
+        }
+    }
+
+    #[test]
+    fn ligand_profile_validation_rejects_mixed_radii() {
+        let vina = sample_ligand();
+        validate_ligand_profile(&vina, CudaScoringProfile::Vina).unwrap();
+        assert!(validate_ligand_profile(&vina, CudaScoringProfile::Vinardo).is_err());
+        let vinardo = ligand_with_profile_radii(&vina, CudaScoringProfile::Vinardo);
+        validate_ligand_profile(&vinardo, CudaScoringProfile::Vinardo).unwrap();
+        assert!(validate_ligand_profile(&vinardo, CudaScoringProfile::Vina).is_err());
+        let mut wrong_flags = vina.clone();
+        wrong_flags.atoms[0].flags = 4;
+        assert!(validate_ligand_profile(&wrong_flags, CudaScoringProfile::Vina).is_err());
+    }
+
+    #[test]
+    fn cpu_fp64_vinardo_chart_gradient_matches_finite_differences() {
+        let (header, grid_values) = build_synthetic_grid();
+        let lig = ligand_with_profile_radii(&sample_ligand(), CudaScoringProfile::Vinardo);
+        let weights = CudaScoringProfile::Vinardo.default_weights();
+        let t0 = [0.4, -0.3, 0.2];
+        let q0 = cpu_quat_normalize([0.9, 0.2, -0.3, 0.2]).unwrap();
+        let theta0 = [0.3, -0.4];
+        let z = [0.25, -0.15, 0.1, 0.42, -0.31, 0.27, 0.35, -0.22];
+        let eval = |z: &[f64]| {
+            cpu_eval_chart_pose_profile(
+                CudaScoringProfile::Vinardo,
+                &header,
+                &grid_values,
+                &lig,
+                &weights,
+                t0,
+                q0,
+                &theta0,
+                z,
+            )
+            .unwrap()
+        };
+        let e0 = eval(&z);
+        assert!(e0.intra != 0.0);
+        let h = 1e-6;
+        for k in 0..z.len() {
+            let (mut zp, mut zm) = (z, z);
+            zp[k] += h;
+            zm[k] -= h;
+            let fd = (eval(&zp).total - eval(&zm).total) / (2.0 * h);
+            assert!(
+                (fd - e0.grad_z[k]).abs() < 1e-6,
+                "param {k}: analytic {} vs fd {fd}",
+                e0.grad_z[k]
+            );
+        }
+    }
+
+    /// Copy of `ligand` whose XS atoms use `profile` radii (flags are shared).
+    fn ligand_with_profile_radii(
+        ligand: &LocalOptLigandDesc,
+        profile: CudaScoringProfile,
+    ) -> LocalOptLigandDesc {
+        let mut out = ligand.clone();
+        for atom in &mut out.atoms {
+            if atom.type_id != FD_NO_XS_TYPE {
+                atom.radius = profile.xs_radius(atom.type_id).unwrap();
+            }
+        }
+        out
     }
 
     fn default_weights() -> FdVinaWeightsF32 {
@@ -1350,6 +1752,31 @@ mod tests {
         theta0: &[f64],
         z: &[f64],
     ) -> Option<CpuEvalOut> {
+        cpu_eval_chart_pose_profile(
+            CudaScoringProfile::Vina,
+            header,
+            grid_values,
+            ligand,
+            weights,
+            t0,
+            q0,
+            theta0,
+            z,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cpu_eval_chart_pose_profile(
+        profile: CudaScoringProfile,
+        header: &FdGridHeaderF32,
+        grid_values: &[f32],
+        ligand: &LocalOptLigandDesc,
+        weights: &FdVinaWeightsF32,
+        t0: [f64; 3],
+        q0: [f64; 4],
+        theta0: &[f64],
+        z: &[f64],
+    ) -> Option<CpuEvalOut> {
         let num_atoms = ligand.atoms.len();
         let num_torsions = ligand.joints.len();
         let mut coords: Vec<CpuVec3> = ligand
@@ -1481,34 +1908,13 @@ mod tests {
             }
             if r < f64::from(weights.cutoff) {
                 let d = r - f64::from(ligand.atoms[a].radius) - f64::from(ligand.atoms[b].radius);
-                let qv = d - 3.0;
-                let g1 = (-4.0 * d * d).exp();
-                let g2 = (-0.25 * qv * qv).exp();
-                let mut e = f64::from(weights.gauss1) * g1 + f64::from(weights.gauss2) * g2;
-                let mut deriv = f64::from(weights.gauss1) * (-8.0 * d * g1)
-                    + f64::from(weights.gauss2) * (-0.5 * qv * g2);
-                if d < 0.0 {
-                    e += f64::from(weights.repulsion) * d * d;
-                    deriv += f64::from(weights.repulsion) * 2.0 * d;
-                }
-                if (ligand.atoms[a].flags & ligand.atoms[b].flags & 1) != 0 {
-                    if d <= 0.5 {
-                        e += f64::from(weights.hydrophobic);
-                    } else if d < 1.5 {
-                        e += f64::from(weights.hydrophobic) * (1.5 - d);
-                        deriv -= f64::from(weights.hydrophobic);
-                    }
-                }
-                if ((ligand.atoms[a].flags & 2) != 0 && (ligand.atoms[b].flags & 4) != 0)
-                    || ((ligand.atoms[b].flags & 2) != 0 && (ligand.atoms[a].flags & 4) != 0)
-                {
-                    if d <= -0.7 {
-                        e += f64::from(weights.hydrogen_bond);
-                    } else if d < 0.0 {
-                        e += f64::from(weights.hydrogen_bond) * (-d / 0.7);
-                        deriv -= f64::from(weights.hydrogen_bond) / 0.7;
-                    }
-                }
+                let (e, deriv) = crate::grid::cpu_pair_energy_deriv_f64(
+                    profile,
+                    d,
+                    ligand.atoms[a].flags,
+                    ligand.atoms[b].flags,
+                    weights,
+                );
                 intra += e;
                 let g = delta.scale(deriv / r);
                 atom_grads[a] = atom_grads[a].add(g);
@@ -1578,6 +1984,26 @@ mod tests {
         pose: &LocalOptPoseF32,
         options: LocalOptOptions,
     ) -> CpuOptResult {
+        cpu_fp64_minimize_chart_bfgs_profile(
+            CudaScoringProfile::Vina,
+            header,
+            grid_values,
+            ligand,
+            weights,
+            pose,
+            options,
+        )
+    }
+
+    fn cpu_fp64_minimize_chart_bfgs_profile(
+        profile: CudaScoringProfile,
+        header: &FdGridHeaderF32,
+        grid_values: &[f32],
+        ligand: &LocalOptLigandDesc,
+        weights: &FdVinaWeightsF32,
+        pose: &LocalOptPoseF32,
+        options: LocalOptOptions,
+    ) -> CpuOptResult {
         let dim = 6 + ligand.joints.len();
         let t0 = pose.translation.map(f64::from);
         let q0 = cpu_quat_normalize(pose.orientation.map(f64::from)).unwrap();
@@ -1587,9 +2013,18 @@ mod tests {
         for i in 0..dim {
             h[i * dim + i] = 1.0;
         }
-        let mut cur =
-            cpu_eval_chart_pose(header, grid_values, ligand, weights, t0, q0, &theta0, &z)
-                .expect("initial evaluation must succeed");
+        let mut cur = cpu_eval_chart_pose_profile(
+            profile,
+            header,
+            grid_values,
+            ligand,
+            weights,
+            t0,
+            q0,
+            &theta0,
+            &z,
+        )
+        .expect("initial evaluation must succeed");
         let mut iterations = 0u32;
         let mut evaluations = 1u32;
         let norm_fn = |v: &[f64]| v.iter().fold(0.0f64, |acc, x| acc.hypot(*x));
@@ -1634,7 +2069,8 @@ mod tests {
                     && phi_norm < f64::from(options.max_chart_rotation_rad)
                 {
                     evaluations += 1;
-                    if let Some(cand) = cpu_eval_chart_pose(
+                    if let Some(cand) = cpu_eval_chart_pose_profile(
+                        profile,
                         header,
                         grid_values,
                         ligand,
@@ -1706,6 +2142,276 @@ mod tests {
             evaluations,
             termination,
             atom_coords: cur.atom_coords,
+            t_out,
+            q_out,
+            theta_out,
+        }
+    }
+
+    /// FP64 mirror of the OPT-01/02/03 device kernels, structured like the
+    /// `fd-optim` references (FP64 curvature floor `1e-12` for OPT-01) and the
+    /// device chart domain (`|phi| < max_chart_rotation_rad`).
+    #[allow(clippy::too_many_arguments)]
+    fn cpu_fp64_minimize_variant(
+        profile: CudaScoringProfile,
+        variant: CudaLocalOptimizerVariant,
+        params: LocalOptVariantParams,
+        header: &FdGridHeaderF32,
+        grid_values: &[f32],
+        ligand: &LocalOptLigandDesc,
+        weights: &FdVinaWeightsF32,
+        pose: &LocalOptPoseF32,
+        options: LocalOptOptions,
+    ) -> CpuOptResult {
+        let dim = 6 + ligand.joints.len();
+        let t0 = pose.translation.map(f64::from);
+        let q0 = cpu_quat_normalize(pose.orientation.map(f64::from)).unwrap();
+        let theta0: Vec<f64> = pose.torsions.iter().map(|&v| f64::from(v)).collect();
+        let eval = |z: &[f64]| {
+            cpu_eval_chart_pose_profile(
+                profile,
+                header,
+                grid_values,
+                ligand,
+                weights,
+                t0,
+                q0,
+                &theta0,
+                z,
+            )
+        };
+        let max_phi = f64::from(options.max_chart_rotation_rad);
+        let in_chart = |z: &[f64]| {
+            let n = (z[3] * z[3] + z[4] * z[4] + z[5] * z[5]).sqrt();
+            z.iter().all(|v| v.is_finite()) && n.is_finite() && n < max_phi
+        };
+        let norm_fn = |v: &[f64]| v.iter().fold(0.0f64, |acc, x| acc.hypot(*x));
+        let dot_fn = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+        let gtol = f64::from(options.gradient_tolerance);
+
+        let mut z = vec![0.0f64; dim];
+        let mut cur = eval(&z).expect("initial evaluation must succeed");
+        let mut iterations = 0u32;
+        let mut evaluations = 1u32;
+        let stop = |cur: &CpuEvalOut, it: u32, ev: u32| {
+            if norm_fn(&cur.grad_z) <= gtol {
+                Some(LocalOptTermination::GradientConverged)
+            } else if it >= options.max_iterations {
+                Some(LocalOptTermination::MaximumIterations)
+            } else if ev >= options.max_evaluations {
+                Some(LocalOptTermination::MaximumEvaluations)
+            } else {
+                None
+            }
+        };
+
+        let (z_out, out, termination) = match variant {
+            CudaLocalOptimizerVariant::Opt00Bfgs => {
+                return cpu_fp64_minimize_chart_bfgs_profile(
+                    profile,
+                    header,
+                    grid_values,
+                    ligand,
+                    weights,
+                    pose,
+                    options,
+                );
+            }
+            CudaLocalOptimizerVariant::Opt01Lbfgs
+            | CudaLocalOptimizerVariant::Opt02CautiousLbfgs => {
+                let cautious = variant == CudaLocalOptimizerVariant::Opt02CautiousLbfgs;
+                let m = params.lbfgs_history as usize;
+                let mut hist: VecDeque<(Vec<f64>, Vec<f64>, f64)> = VecDeque::new();
+                let termination = loop {
+                    if let Some(t) = stop(&cur, iterations, evaluations) {
+                        break t;
+                    }
+                    // Two-loop recursion, oldest pair first in `hist`.
+                    let mut q = cur.grad_z.clone();
+                    let mut alphas = vec![0.0f64; hist.len()];
+                    for (i, (s, y, rho)) in hist.iter().enumerate().rev() {
+                        alphas[i] = rho * dot_fn(s, &q);
+                        for k in 0..dim {
+                            q[k] -= alphas[i] * y[k];
+                        }
+                    }
+                    let gamma = hist
+                        .back()
+                        .map(|(s, y, _)| dot_fn(s, y) / dot_fn(y, y))
+                        .filter(|g| g.is_finite() && *g > 0.0)
+                        .unwrap_or(1.0);
+                    q.iter_mut().for_each(|v| *v *= gamma);
+                    for (i, (s, y, rho)) in hist.iter().enumerate() {
+                        let beta = rho * dot_fn(y, &q);
+                        for k in 0..dim {
+                            q[k] += s[k] * (alphas[i] - beta);
+                        }
+                    }
+                    let mut p: Vec<f64> = q.iter().map(|v| -v).collect();
+                    let mut slope = dot_fn(&cur.grad_z, &p);
+                    if !p.iter().all(|v| v.is_finite()) || !slope.is_finite() || slope >= 0.0 {
+                        hist.clear();
+                        p = cur.grad_z.iter().map(|g| -g).collect();
+                        slope = dot_fn(&cur.grad_z, &p);
+                    }
+                    assert!(slope.is_finite() && slope < 0.0);
+                    let mut step = f64::from(options.initial_step);
+                    let mut lo = 0.0f64;
+                    let mut hi: Option<f64> = None;
+                    let mut accepted: Option<(Vec<f64>, CpuEvalOut)> = None;
+                    let mut best: Option<(Vec<f64>, CpuEvalOut)> = None;
+                    for _ in 0..options.max_line_search_steps {
+                        if step < f64::from(options.min_step)
+                            || evaluations >= options.max_evaluations
+                        {
+                            break;
+                        }
+                        let trial: Vec<f64> =
+                            z.iter().zip(&p).map(|(zi, di)| zi + step * di).collect();
+                        let unchanged = trial == z;
+                        let mut armijo = false;
+                        if in_chart(&trial) && !unchanged {
+                            evaluations += 1;
+                            if let Some(cand) = eval(&trial) {
+                                let bound = cur.total + f64::from(options.armijo_c1) * step * slope;
+                                armijo = cand.total <= bound;
+                                if armijo {
+                                    if !cautious
+                                        || dot_fn(&cand.grad_z, &p)
+                                            >= f64::from(params.curvature_c2) * slope
+                                    {
+                                        accepted = Some((trial, cand));
+                                        break;
+                                    }
+                                    if best.as_ref().is_none_or(|b| cand.total < b.1.total) {
+                                        best = Some((trial, cand));
+                                    }
+                                }
+                            }
+                        }
+                        if !cautious {
+                            step *= f64::from(options.backtrack_factor);
+                            continue;
+                        }
+                        if armijo || unchanged {
+                            lo = step;
+                        } else {
+                            hi = Some(step);
+                        }
+                        let next = match hi {
+                            Some(upper) => lo + (upper - lo) * 0.5,
+                            None => (step * 2.0).min(f64::from(params.max_step)),
+                        };
+                        if next == step || hi.is_some_and(|upper| next == lo || next == upper) {
+                            break;
+                        }
+                        step = next;
+                    }
+                    let Some((z_new, eval_new)) = accepted.or(best) else {
+                        break if evaluations >= options.max_evaluations {
+                            LocalOptTermination::MaximumEvaluations
+                        } else {
+                            LocalOptTermination::LineSearchFailed
+                        };
+                    };
+                    let s: Vec<f64> = z_new.iter().zip(&z).map(|(a, b)| a - b).collect();
+                    let y: Vec<f64> = eval_new
+                        .grad_z
+                        .iter()
+                        .zip(&cur.grad_z)
+                        .map(|(a, b)| a - b)
+                        .collect();
+                    let sy = dot_fn(&s, &y);
+                    let floor = if cautious {
+                        f64::from(params.cautious_eps) * norm_fn(&cur.grad_z) * norm_fn(&s).powi(2)
+                    } else {
+                        1e-12 * norm_fn(&s) * norm_fn(&y)
+                    };
+                    if sy.is_finite() && floor.is_finite() && sy > floor && (1.0 / sy).is_finite() {
+                        if hist.len() == m {
+                            hist.pop_front();
+                        }
+                        hist.push_back((s, y, 1.0 / sy));
+                    }
+                    z = z_new;
+                    cur = eval_new;
+                    iterations += 1;
+                };
+                (z, cur, termination)
+            }
+            CudaLocalOptimizerVariant::Opt03Adadelta => {
+                let rho = f64::from(params.adadelta_rho);
+                let eps = f64::from(params.adadelta_eps);
+                let cap = f64::from(params.adadelta_max_step_norm);
+                let mut eg = vec![0.0f64; dim];
+                let mut edx = vec![0.0f64; dim];
+                let mut best_z = z.clone();
+                let mut best_norm = norm_fn(&cur.grad_z);
+                let mut best = eval(&z).unwrap();
+                let termination = loop {
+                    if let Some(t) = stop(&cur, iterations, evaluations) {
+                        break t;
+                    }
+                    let mut delta: Vec<f64> = (0..dim)
+                        .map(|k| {
+                            eg[k] = rho * eg[k] + (1.0 - rho) * cur.grad_z[k].powi(2);
+                            -((edx[k] + eps) / (eg[k] + eps)).sqrt() * cur.grad_z[k]
+                        })
+                        .collect();
+                    let size = norm_fn(&delta);
+                    if !size.is_finite() {
+                        break LocalOptTermination::LineSearchFailed;
+                    }
+                    if size > cap {
+                        delta.iter_mut().for_each(|d| *d *= cap / size);
+                    }
+                    let trial: Vec<f64> = z.iter().zip(&delta).map(|(a, b)| a + b).collect();
+                    if !in_chart(&trial) || trial == z {
+                        break LocalOptTermination::LineSearchFailed;
+                    }
+                    evaluations += 1;
+                    let Some(cand) = eval(&trial) else {
+                        break LocalOptTermination::LineSearchFailed;
+                    };
+                    for k in 0..dim {
+                        edx[k] = rho * edx[k] + (1.0 - rho) * delta[k] * delta[k];
+                    }
+                    z = trial;
+                    cur = cand;
+                    iterations += 1;
+                    let n = norm_fn(&cur.grad_z);
+                    if cur.total < best.total || (cur.total == best.total && n < best_norm) {
+                        best = eval(&z).unwrap();
+                        best_norm = n;
+                        best_z = z.clone();
+                    }
+                };
+                let termination =
+                    if termination == LocalOptTermination::GradientConverged && best_norm > gtol {
+                        LocalOptTermination::BestStateNotConverged
+                    } else if best_norm <= gtol {
+                        LocalOptTermination::GradientConverged
+                    } else {
+                        termination
+                    };
+                (best_z, best, termination)
+            }
+        };
+
+        let q_delta = cpu_quat_exp([z_out[3], z_out[4], z_out[5]]).unwrap();
+        let q_out = cpu_quat_normalize(cpu_quat_mul(q_delta, q0)).unwrap();
+        let t_out = [t0[0] + z_out[0], t0[1] + z_out[1], t0[2] + z_out[2]];
+        let theta_out: Vec<f64> = theta0.iter().zip(&z_out[6..]).map(|(a, b)| a + b).collect();
+        CpuOptResult {
+            inter: out.inter,
+            intra: out.intra,
+            box_pen: out.box_pen,
+            total: out.total,
+            grad_norm: norm_fn(&out.grad_z),
+            iterations,
+            evaluations,
+            termination,
+            atom_coords: out.atom_coords,
             t_out,
             q_out,
             theta_out,
@@ -1791,28 +2497,6 @@ mod tests {
     }
 
     // Minimal fixture loader for real 3PTB and 10GS complexes (for test comparison)
-    const XS_PARAMS: [(f32, u32); 19] = [
-        (1.9, 1), // C_H
-        (1.9, 0), // C_P
-        (1.8, 0), // N_P
-        (1.8, 2), // N_D
-        (1.8, 4), // N_A
-        (1.8, 6), // N_DA
-        (1.7, 0), // O_P
-        (1.7, 2), // O_D
-        (1.7, 4), // O_A
-        (1.7, 6), // O_DA
-        (2.0, 0), // S_P
-        (2.1, 0), // P_P
-        (1.5, 1), // F_H
-        (1.8, 1), // Cl_H
-        (2.0, 1), // Br_H
-        (2.2, 1), // I_H
-        (2.2, 0), // Si
-        (2.3, 0), // At
-        (1.2, 2), // Met_D
-    ];
-
     fn assign_fixture_xs_types(ad_types: &[&str], bonds: &[(usize, usize)]) -> Vec<Option<u32>> {
         let mut has_hetero = vec![false; ad_types.len()];
         let mut has_hd = vec![false; ad_types.len()];
@@ -1883,10 +2567,11 @@ mod tests {
             .collect()
     }
 
-    struct ParsedFixtureComplex {
-        header: FdGridHeaderF32,
-        grid_values: Vec<f32>,
-        ligand: LocalOptLigandDesc,
+    pub(crate) struct ParsedFixtureComplex {
+        pub(crate) header: FdGridHeaderF32,
+        pub(crate) grid_values: Vec<f32>,
+        pub(crate) ligand: LocalOptLigandDesc,
+        pub(crate) receptor_sites: Vec<FdAtomSiteF32>,
     }
 
     fn parse_pdbqt_atoms(pdbqt: &str) -> Vec<(u32, [f64; 3], &str)> {
@@ -1988,7 +2673,11 @@ mod tests {
         (root_atoms, joints)
     }
 
-    fn load_fixture_complex(
+    /// Parse a fixture complex with `profile` XS radii and build its grid with
+    /// [`crate::grid::cpu_build_grid_f64`] (FP64, one FP32 store).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn load_fixture_complex(
+        profile: CudaScoringProfile,
         rec_fdmol: &str,
         rec_pdbqt: &str,
         lig_fdmol: &str,
@@ -2010,10 +2699,12 @@ mod tests {
             .collect();
         let rec_ad: Vec<&str> = rec_atoms.iter().map(|a| a.2).collect();
         let rec_xs = assign_fixture_xs_types(&rec_ad, &rec_bonds);
-        let rec_sites: Vec<([f64; 3], usize)> = rec_atoms
+        let receptor_sites: Vec<FdAtomSiteF32> = rec_atoms
             .iter()
             .zip(&rec_xs)
-            .filter_map(|((_, pos, _), xs)| xs.map(|t| (*pos, t as usize)))
+            .filter_map(|((_, pos, _), xs)| {
+                xs.map(|t| profile.xs_site(t, pos.map(|v| v as f32)).unwrap())
+            })
             .collect();
 
         // Parse ligand
@@ -2122,7 +2813,8 @@ mod tests {
             .zip(&lig_xs)
             .map(|((_, pos, _), xs)| match xs {
                 Some(t) => {
-                    let (radius, flags) = XS_PARAMS[*t as usize];
+                    let radius = profile.xs_radius(*t).unwrap();
+                    let flags = CudaScoringProfile::xs_flags(*t).unwrap();
                     FdLocalOptAtomF32 {
                         ref_x: pos[0] as f32,
                         ref_y: pos[1] as f32,
@@ -2147,7 +2839,6 @@ mod tests {
             })
             .collect();
 
-        // Build ReceptorGrid in FP64 -> FP32 (matching fd-scoring/src/grid.rs)
         let origin = [
             center[0] - 0.5 * size[0],
             center[1] - 0.5 * size[1],
@@ -2158,73 +2849,6 @@ mod tests {
             (size[1] / spacing).ceil().max(1.0) as usize + 1,
             (size[2] / spacing).ceil().max(1.0) as usize + 1,
         ];
-        let node_count = nodes[0] * nodes[1] * nodes[2];
-        let mut grid_values = vec![0.0f32; 19 * node_count];
-        let weights = default_weights();
-
-        // Precompute grid using bounding-box spatial pruning per node
-        let mut node_idx = 0usize;
-        for k in 0..nodes[2] {
-            let z = origin[2] + k as f64 * spacing;
-            for j in 0..nodes[1] {
-                let y = origin[1] + j as f64 * spacing;
-                for i in 0..nodes[0] {
-                    let x = origin[0] + i as f64 * spacing;
-                    let mut sums = [0.0f64; 19];
-                    for &(rp, rt) in &rec_sites {
-                        let dx = x - rp[0];
-                        if dx.abs() >= 8.0 {
-                            continue;
-                        }
-                        let dy = y - rp[1];
-                        if dy.abs() >= 8.0 {
-                            continue;
-                        }
-                        let dz = z - rp[2];
-                        let r2 = dx * dx + dy * dy + dz * dz;
-                        if r2 >= 64.0 {
-                            continue;
-                        }
-                        let r = r2.sqrt();
-                        let (r_rad, r_flags) = XS_PARAMS[rt];
-                        for t in 0..19usize {
-                            let (p_rad, p_flags) = XS_PARAMS[t];
-                            let d = r - f64::from(p_rad) - f64::from(r_rad);
-                            let qv = d - 3.0;
-                            let g1 = (-4.0 * d * d).exp();
-                            let g2 = (-0.25 * qv * qv).exp();
-                            let mut e =
-                                f64::from(weights.gauss1) * g1 + f64::from(weights.gauss2) * g2;
-                            if d < 0.0 {
-                                e += f64::from(weights.repulsion) * d * d;
-                            }
-                            if (p_flags & r_flags & 1) != 0 {
-                                if d <= 0.5 {
-                                    e += f64::from(weights.hydrophobic);
-                                } else if d < 1.5 {
-                                    e += f64::from(weights.hydrophobic) * (1.5 - d);
-                                }
-                            }
-                            if ((p_flags & 2) != 0 && (r_flags & 4) != 0)
-                                || ((r_flags & 2) != 0 && (p_flags & 4) != 0)
-                            {
-                                if d <= -0.7 {
-                                    e += f64::from(weights.hydrogen_bond);
-                                } else if d < 0.0 {
-                                    e += f64::from(weights.hydrogen_bond) * (-d / 0.7);
-                                }
-                            }
-                            sums[t] += e;
-                        }
-                    }
-                    for t in 0..19usize {
-                        grid_values[t * node_count + node_idx] = sums[t] as f32;
-                    }
-                    node_idx += 1;
-                }
-            }
-        }
-
         let header = FdGridHeaderF32 {
             origin_x: origin[0] as f32,
             origin_y: origin[1] as f32,
@@ -2242,10 +2866,20 @@ mod tests {
             box_max_z: (origin[2] + size[2]) as f32,
             penalty_stiffness: 1000.0,
         };
+        let grid_values: Vec<f32> = crate::grid::cpu_build_grid_f64(
+            profile,
+            &header,
+            &receptor_sites,
+            &profile.default_weights(),
+        )
+        .into_iter()
+        .map(|v| v as f32)
+        .collect();
 
         ParsedFixtureComplex {
             header,
             grid_values,
+            receptor_sites,
             ligand: LocalOptLigandDesc {
                 atoms,
                 pivot_ref: pivot.map(|v| v as f32),
@@ -2679,6 +3313,7 @@ mod tests {
 
         // 1. 3PTB (Trypsin - Benzamidine, 12 PDBQT atoms, 1 active torsion, 2010 receptor atoms)
         let c_3ptb = load_fixture_complex(
+            CudaScoringProfile::Vina,
             include_str!("../../../fixtures/pdb_complexes/3ptb/receptor.fdmol"),
             include_str!("../../../fixtures/pdb_complexes/3ptb/receptor.pdbqt"),
             include_str!("../../../fixtures/pdb_complexes/3ptb/ligand.fdmol"),
@@ -2811,6 +3446,7 @@ mod tests {
 
         // 2. 10GS (GST P1-1 - VWW, 39 PDBQT atoms, 16 active torsions, 3972 receptor atoms)
         let c_10gs = load_fixture_complex(
+            CudaScoringProfile::Vina,
             include_str!("../../../fixtures/pdb_complexes/10gs/receptor.fdmol"),
             include_str!("../../../fixtures/pdb_complexes/10gs/receptor.pdbqt"),
             include_str!("../../../fixtures/pdb_complexes/10gs/ligand.fdmol"),
@@ -2926,5 +3562,488 @@ mod tests {
             c_10gs.ligand.intra_pairs.len(),
             gpu_10gs.timing
         );
+    }
+
+    fn wave_poses(
+        count: usize,
+        num_torsions: usize,
+        t_amp: f32,
+        r_amp: f32,
+        tor_amp: f32,
+    ) -> Vec<LocalOptPoseF32> {
+        (0..count)
+            .map(|i| {
+                let s = i as f32;
+                let phi = [
+                    r_amp * (s * 0.7).sin(),
+                    r_amp * (s * 1.1).cos(),
+                    r_amp * (s * 0.5).sin(),
+                ];
+                LocalOptPoseF32 {
+                    translation: [
+                        t_amp * (s * 0.9).sin(),
+                        t_amp * (s * 1.2).cos(),
+                        t_amp * (s * 0.6).sin(),
+                    ],
+                    orientation: cpu_quat_exp(phi.map(f64::from)).unwrap().map(|v| v as f32),
+                    torsions: (0..num_torsions)
+                        .map(|j| tor_amp * ((s + 1.0) * (j as f32 + 1.0) * 0.37).sin())
+                        .collect(),
+                }
+            })
+            .collect()
+    }
+
+    fn cpu_eval_pose_total(
+        profile: CudaScoringProfile,
+        header: &FdGridHeaderF32,
+        grid_values: &[f32],
+        ligand: &LocalOptLigandDesc,
+        weights: &FdVinaWeightsF32,
+        pose: &LocalOptPoseF32,
+    ) -> CpuEvalOut {
+        cpu_eval_chart_pose_profile(
+            profile,
+            header,
+            grid_values,
+            ligand,
+            weights,
+            pose.translation.map(f64::from),
+            cpu_quat_normalize(pose.orientation.map(f64::from)).unwrap(),
+            &pose
+                .torsions
+                .iter()
+                .map(|&v| f64::from(v))
+                .collect::<Vec<_>>(),
+            &vec![0.0; 6 + ligand.joints.len()],
+        )
+        .unwrap()
+    }
+
+    /// Per-case tolerances on |E_gpu - E_cpu| (kcal/mol), calibrated on an RTX
+    /// PRO 6000 Blackwell (see kernels/README.md) with about 2-3x margin:
+    /// `short_tol` after `short_iters` iterations (trajectories still aligned);
+    /// after the long run FP32/FP64 line searches may stop at different kinks
+    /// of the trilinear grid, so per-pose bounds are loose (`None` = not
+    /// asserted) and `mean_tol` bounds how much worse the GPU batch mean may be.
+    struct VariantCase<'a> {
+        name: &'a str,
+        profile: CudaScoringProfile,
+        grid: &'a GpuReceptorGrid,
+        header: FdGridHeaderF32,
+        grid_values: Vec<f32>,
+        ligand: LocalOptLigandDesc,
+        poses: Vec<LocalOptPoseF32>,
+        long: LocalOptOptions,
+        short_iters: u32,
+        short_tol: f64,
+        long_tol_line_search: Option<f64>,
+        long_tol_adadelta: f64,
+        mean_tol: f64,
+    }
+
+    fn check_variant_case(case: &VariantCase<'_>) {
+        use CudaLocalOptimizerVariant as V;
+        let weights = case.profile.default_weights();
+        let params = LocalOptVariantParams::default();
+        let mut ws =
+            GpuLocalOptWorkspace::new(case.grid, &case.ligand, weights, case.poses.len()).unwrap();
+        let starts: Vec<f64> = case
+            .poses
+            .iter()
+            .map(|p| {
+                cpu_eval_pose_total(
+                    case.profile,
+                    &case.header,
+                    &case.grid_values,
+                    &case.ligand,
+                    &weights,
+                    p,
+                )
+                .total
+            })
+            .collect();
+        let short = LocalOptOptions {
+            max_iterations: case.short_iters,
+            ..case.long
+        };
+        for variant in V::ALL {
+            let cpu = |pose: &LocalOptPoseF32, options| {
+                cpu_fp64_minimize_variant(
+                    case.profile,
+                    variant,
+                    params,
+                    &case.header,
+                    &case.grid_values,
+                    &case.ligand,
+                    &weights,
+                    pose,
+                    options,
+                )
+            };
+            // Warm-up launch (module JIT and first-touch), then timed runs.
+            ws.minimize_batch_with_variant(case.grid, variant, &case.poses, short, params)
+                .unwrap();
+            let gpu_short = ws
+                .minimize_batch_with_variant(case.grid, variant, &case.poses, short, params)
+                .unwrap();
+            let gpu_long = ws
+                .minimize_batch_with_variant(case.grid, variant, &case.poses, case.long, params)
+                .unwrap();
+            let mut max_short = 0.0f64;
+            for (idx, (pose, g)) in case.poses.iter().zip(&gpu_short.results).enumerate() {
+                let c = cpu(pose, short);
+                let diff = (f64::from(g.total_energy) - c.total).abs();
+                max_short = max_short.max(diff);
+                assert!(
+                    diff <= case.short_tol,
+                    "{} {variant:?} {}-iter pose {idx}: gpu {} ({:?}) vs cpu {} ({:?})",
+                    case.name,
+                    case.short_iters,
+                    g.total_energy,
+                    g.termination,
+                    c.total,
+                    c.termination
+                );
+            }
+            let (mut max_long, mut max_rmsd, mut max_self) = (0.0f64, 0.0f64, 0.0f64);
+            let (mut sum_gpu, mut sum_cpu) = (0.0f64, 0.0f64);
+            let mut terms: BTreeMap<String, usize> = BTreeMap::new();
+            for (idx, ((pose, g), start)) in case
+                .poses
+                .iter()
+                .zip(&gpu_long.results)
+                .zip(&starts)
+                .enumerate()
+            {
+                *terms.entry(g.termination.to_string()).or_default() += 1;
+                assert_ne!(g.termination, LocalOptTermination::NumericalFailure);
+                assert!(
+                    [
+                        g.inter_energy,
+                        g.intra_energy,
+                        g.box_penalty,
+                        g.total_energy,
+                        g.gradient_norm
+                    ]
+                    .iter()
+                    .all(|v| v.is_finite()),
+                    "{} {variant:?} pose {idx}: nonfinite summary",
+                    case.name
+                );
+                assert!(g.pose.translation.iter().all(|v| v.is_finite()));
+                assert!(g.pose.torsions.iter().all(|v| v.is_finite()));
+                let qn = g.pose.orientation.iter().map(|v| v * v).sum::<f32>().sqrt();
+                assert!((qn - 1.0).abs() < 1e-4, "quaternion norm {qn}");
+                assert!(g.iterations <= case.long.max_iterations);
+                assert!(g.evaluations <= case.long.max_evaluations);
+                if variant == V::Opt03Adadelta {
+                    assert_eq!(g.line_search_steps, 0);
+                } else {
+                    assert_ne!(g.termination, LocalOptTermination::BestStateNotConverged);
+                }
+                if g.converged() {
+                    assert!(g.gradient_norm <= case.long.gradient_tolerance);
+                }
+                // OPT-00/01/02 accept only Armijo steps; OPT-03 returns its best state.
+                assert!(
+                    f64::from(g.total_energy) <= start + 1e-3,
+                    "{} {variant:?} pose {idx} rose: start {start} -> gpu {}",
+                    case.name,
+                    g.total_energy
+                );
+                // The reported summary must describe the returned pose.
+                let re = cpu_eval_pose_total(
+                    case.profile,
+                    &case.header,
+                    &case.grid_values,
+                    &case.ligand,
+                    &weights,
+                    &g.pose,
+                );
+                max_self = max_self.max((re.total - f64::from(g.total_energy)).abs());
+                let c = cpu(pose, case.long);
+                let diff = (f64::from(g.total_energy) - c.total).abs();
+                max_long = max_long.max(diff);
+                max_rmsd = max_rmsd.max(heavy_atom_rmsd(
+                    &case.ligand,
+                    &re.atom_coords,
+                    &c.atom_coords,
+                ));
+                sum_gpu += f64::from(g.total_energy);
+                sum_cpu += c.total;
+                let long_tol = if variant == V::Opt03Adadelta {
+                    Some(case.long_tol_adadelta)
+                } else {
+                    case.long_tol_line_search
+                };
+                assert!(
+                    long_tol.is_none_or(|tol| diff <= tol),
+                    "{} {variant:?} pose {idx}: gpu {} ({:?}, {} it) vs cpu {} ({:?}, {} it)",
+                    case.name,
+                    g.total_energy,
+                    g.termination,
+                    g.iterations,
+                    c.total,
+                    c.termination,
+                    c.iterations
+                );
+            }
+            // FP32 vs FP64 distances can put a pair on either side of the hard
+            // 8 A cutoff, where the Vina gauss2 term jumps by about 3.1e-3.
+            assert!(
+                max_self <= 1e-2,
+                "{} {variant:?}: summary vs re-evaluated pose differs by {max_self}",
+                case.name
+            );
+            let n = case.poses.len() as f64;
+            assert!(
+                sum_gpu / n <= sum_cpu / n + case.mean_tol,
+                "{} {variant:?}: GPU mean {} worse than CPU mean {}",
+                case.name,
+                sum_gpu / n,
+                sum_cpu / n
+            );
+            eprintln!(
+                "{} {variant:?}: {}-iter max|dE| {max_short:.3e}; long max|dE| {max_long:.3e} \
+                 (tol {:?}), max RMSD {max_rmsd:.3e} A, mean E gpu {:.4} cpu {:.4}, \
+                 summary/pose {max_self:.1e}, terms {terms:?}, kernel {:.3} ms (short {:.3} ms)",
+                case.name,
+                case.short_iters,
+                if variant == V::Opt03Adadelta {
+                    Some(case.long_tol_adadelta)
+                } else {
+                    case.long_tol_line_search
+                },
+                sum_gpu / n,
+                sum_cpu / n,
+                gpu_long.timing.kernel_ms,
+                gpu_short.timing.kernel_ms
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+    fn live_gpu_local_opt_variants_opt00_to_opt03_match_cpu_fp64() {
+        use CudaLocalOptimizerVariant as V;
+        let session = crate::CudaSession::new(0).unwrap();
+        let info = &session.info;
+        eprintln!(
+            "device {} cc {}.{} driver {}",
+            info.name, info.compute_major, info.compute_minor, info.driver_version
+        );
+        let long = LocalOptOptions {
+            max_iterations: 150,
+            max_evaluations: 2000,
+            gradient_tolerance: 1e-4,
+            ..LocalOptOptions::default()
+        };
+
+        // Synthetic bowl grid, both profiles (the profile changes intra pairs).
+        let (syn_header, syn_values) = build_synthetic_grid();
+        for profile in [CudaScoringProfile::Vina, CudaScoringProfile::Vinardo] {
+            let grid = session
+                .upload_grid_with_profile(syn_header, &syn_values, profile)
+                .unwrap();
+            let ligand = ligand_with_profile_radii(&sample_ligand(), profile);
+            check_variant_case(&VariantCase {
+                name: &format!("synthetic/{profile:?}"),
+                profile,
+                grid: &grid,
+                header: syn_header,
+                grid_values: syn_values.clone(),
+                poses: wave_poses(32, ligand.joints.len(), 1.0, 0.3, 0.5),
+                ligand,
+                long,
+                short_iters: 3,
+                short_tol: 5e-3,
+                long_tol_line_search: None,
+                long_tol_adadelta: 5e-2,
+                mean_tol: 0.1,
+            });
+        }
+
+        // 3PTB (D = 7) and 10GS (D = 22) on device-built grids of each profile.
+        // The CPU reference reads the same FP32 grid back so only the optimizer differs.
+        let fixtures = [
+            (
+                "3ptb",
+                [
+                    include_str!("../../../fixtures/pdb_complexes/3ptb/receptor.fdmol"),
+                    include_str!("../../../fixtures/pdb_complexes/3ptb/receptor.pdbqt"),
+                    include_str!("../../../fixtures/pdb_complexes/3ptb/ligand.fdmol"),
+                    include_str!("../../../fixtures/pdb_complexes/3ptb/ligand.pdbqt"),
+                ],
+                [-1.8555, 14.366, 16.748],
+                [20.0, 20.0, 20.0],
+            ),
+            (
+                "10gs",
+                [
+                    include_str!("../../../fixtures/pdb_complexes/10gs/receptor.fdmol"),
+                    include_str!("../../../fixtures/pdb_complexes/10gs/receptor.pdbqt"),
+                    include_str!("../../../fixtures/pdb_complexes/10gs/ligand.fdmol"),
+                    include_str!("../../../fixtures/pdb_complexes/10gs/ligand.pdbqt"),
+                ],
+                [10.414, 6.174, 27.5935],
+                [20.328, 20.0, 20.0],
+            ),
+        ];
+        for (name, files, center, size) in fixtures {
+            for profile in [CudaScoringProfile::Vina, CudaScoringProfile::Vinardo] {
+                let c = load_fixture_complex(
+                    profile, files[0], files[1], files[2], files[3], center, size, 0.5,
+                );
+                let (grid, build) = session
+                    .build_grid_on_device(
+                        c.header,
+                        &c.receptor_sites,
+                        profile.default_weights(),
+                        profile,
+                    )
+                    .unwrap();
+                let grid_values = grid.read_values().unwrap();
+                let nt = c.ligand.joints.len();
+                let ten = name == "10gs";
+                if ten {
+                    assert_eq!(6 + nt, 22);
+                }
+                eprintln!(
+                    "{name}/{profile:?}: D = {}, {} intra pairs, grid build kernel {:.3} ms",
+                    6 + nt,
+                    c.ligand.intra_pairs.len(),
+                    build.kernel_ms
+                );
+                check_variant_case(&VariantCase {
+                    name: &format!("{name}/{profile:?}"),
+                    profile,
+                    grid: &grid,
+                    header: c.header,
+                    grid_values,
+                    poses: if ten {
+                        wave_poses(8, nt, 0.25, 0.08, 0.12)
+                    } else {
+                        wave_poses(32, nt, 0.5, 0.22, 0.4)
+                    },
+                    ligand: c.ligand,
+                    long,
+                    short_iters: if ten { 2 } else { 3 },
+                    short_tol: 1e-3,
+                    long_tol_line_search: Some(if ten { 1.0 } else { 0.25 }),
+                    long_tol_adadelta: if ten { 0.25 } else { 1e-2 },
+                    mean_tol: 0.1,
+                });
+            }
+        }
+
+        // Safeguards on the synthetic grid.
+        let grid = session.upload_grid(syn_header, &syn_values).unwrap();
+        let lig = sample_ligand();
+        let weights = default_weights();
+        let poses = wave_poses(8, lig.joints.len(), 1.0, 0.3, 0.5);
+        let mut ws = GpuLocalOptWorkspace::new(&grid, &lig, weights, poses.len()).unwrap();
+        let params = LocalOptVariantParams::default();
+        for variant in V::ALL {
+            let r = ws
+                .minimize_batch_with_variant(
+                    &grid,
+                    variant,
+                    &poses,
+                    LocalOptOptions {
+                        max_evaluations: 2,
+                        ..long
+                    },
+                    params,
+                )
+                .unwrap();
+            for g in &r.results {
+                assert!(
+                    g.evaluations <= 2,
+                    "{variant:?}: {} evaluations",
+                    g.evaluations
+                );
+                assert!(
+                    matches!(
+                        g.termination,
+                        LocalOptTermination::MaximumEvaluations
+                            | LocalOptTermination::GradientConverged
+                            | LocalOptTermination::LineSearchFailed
+                    ),
+                    "{variant:?}: {:?}",
+                    g.termination
+                );
+            }
+        }
+        // ADADELTA step-norm cap: one iteration moves the chart by at most the cap.
+        let cap = 1e-3f32;
+        let r = ws
+            .minimize_batch_with_variant(
+                &grid,
+                V::Opt03Adadelta,
+                &poses,
+                LocalOptOptions {
+                    max_iterations: 1,
+                    ..long
+                },
+                LocalOptVariantParams {
+                    adadelta_max_step_norm: cap,
+                    ..params
+                },
+            )
+            .unwrap();
+        for (p, g) in poses.iter().zip(&r.results) {
+            assert!(g.iterations <= 1);
+            let dt = (0..3)
+                .map(|k| (g.pose.translation[k] - p.translation[k]).powi(2))
+                .sum::<f32>()
+                .sqrt();
+            assert!(
+                dt <= cap * 1.001,
+                "ADADELTA translation step {dt} > cap {cap}"
+            );
+        }
+        // Cautious L-BFGS stays inside a tight rotation chart.
+        let tight = LocalOptOptions {
+            max_chart_rotation_rad: 0.05,
+            ..long
+        };
+        let r = ws
+            .minimize_batch_with_variant(&grid, V::Opt02CautiousLbfgs, &poses, tight, params)
+            .unwrap();
+        for (p, g) in poses.iter().zip(&r.results) {
+            let q0 = cpu_quat_normalize(p.orientation.map(f64::from)).unwrap();
+            let q1 = g.pose.orientation.map(f64::from);
+            let dot = (0..4).map(|k| q0[k] * q1[k]).sum::<f64>().abs().min(1.0);
+            assert!(2.0 * dot.acos() < 0.05 + 1e-3, "chart rotation exceeded");
+        }
+
+        // Profile mixing is rejected.
+        let vinardo_grid = session
+            .upload_grid_with_profile(syn_header, &syn_values, CudaScoringProfile::Vinardo)
+            .unwrap();
+        assert!(GpuLocalOptWorkspace::new(&vinardo_grid, &lig, weights, 1).is_err());
+        assert!(ws
+            .minimize_batch_with_variant(&vinardo_grid, V::Opt01Lbfgs, &poses, long, params)
+            .is_err());
+        let site = CudaScoringProfile::Vina
+            .xs_site(0, [0.0, 0.0, 0.0])
+            .unwrap();
+        let (built, _) = session
+            .build_grid_on_device(syn_header, &[site], weights, CudaScoringProfile::Vina)
+            .unwrap();
+        let other = FdVinaWeightsF32 {
+            gauss1: -0.03,
+            ..weights
+        };
+        assert!(GpuLocalOptWorkspace::new(&built, &lig, other, 1).is_err());
+        GpuLocalOptWorkspace::new(&built, &lig, weights, 1).unwrap();
+        let bad = LocalOptVariantParams {
+            lbfgs_history: 0,
+            ..params
+        };
+        assert!(ws
+            .minimize_batch_with_variant(&grid, V::Opt01Lbfgs, &poses, long, bad)
+            .is_err());
     }
 }

@@ -1,60 +1,14 @@
-#if defined(__CUDACC_RTC__)
-#define static_assert(cond, msg)
-#endif
 #include "fd_cuda_abi.h"
-#if defined(__CUDACC_RTC__)
-#undef static_assert
-#endif
-#include <math.h>
-
-#define FD_NO_XS_TYPE 0xFFFFFFFFu
-
-#define FD_OPT_CONVERGED 0u
-#define FD_OPT_MAX_ITERATIONS 1u
-#define FD_OPT_MAX_EVALUATIONS 2u
-#define FD_OPT_LINE_SEARCH_FAILED 3u
-#define FD_OPT_NUMERICAL_FAILURE 4u
-
-typedef struct {
-    float ref_x, ref_y, ref_z, radius;
-    uint32_t type_id, flags, _pad0, _pad1;
-} FdLocalOptAtomF32;
-
-typedef struct {
-    float w, x, y, z;
-} FdVec4F32;
-
-typedef struct {
-    uint32_t parent_atom, child_atom, moving_offset, moving_len;
-} FdTorsionJointU32;
-
-typedef struct {
-    float pivot_x, pivot_y, pivot_z, gradient_tolerance;
-    float initial_step, min_step, armijo_c1, backtrack_factor;
-    float max_chart_rotation_rad;
-    uint32_t max_iterations, max_evaluations, max_line_search_steps;
-} FdLocalOptConfigF32;
-
-typedef struct {
-    float inter_energy, intra_energy, box_penalty, total_energy;
-    float gradient_norm, max_box_violation;
-    uint32_t iterations, evaluations, line_search_steps, status;
-} FdLocalOptSummaryF32;
-
-#if defined(__cplusplus)
-static_assert(sizeof(FdLocalOptAtomF32) == 32 && alignof(FdLocalOptAtomF32) == 4, "opt atom ABI");
-static_assert(sizeof(FdVec4F32) == 16 && alignof(FdVec4F32) == 4, "vec4 ABI");
-static_assert(sizeof(FdTorsionJointU32) == 16 && alignof(FdTorsionJointU32) == 4, "joint ABI");
-static_assert(sizeof(FdLocalOptConfigF32) == 48 && alignof(FdLocalOptConfigF32) == 4, "opt config ABI");
-static_assert(sizeof(FdLocalOptSummaryF32) == 40 && alignof(FdLocalOptSummaryF32) == 4, "opt summary ABI");
 #if !defined(__CUDACC_RTC__)
-static_assert(offsetof(FdLocalOptAtomF32, type_id) == 16 && offsetof(FdLocalOptAtomF32, _pad1) == 28, "opt atom fields");
-static_assert(offsetof(FdVec4F32, z) == 12, "vec4 fields");
-static_assert(offsetof(FdTorsionJointU32, moving_len) == 12, "joint fields");
-static_assert(offsetof(FdLocalOptConfigF32, max_iterations) == 36 && offsetof(FdLocalOptConfigF32, max_line_search_steps) == 44, "opt config fields");
-static_assert(offsetof(FdLocalOptSummaryF32, iterations) == 24 && offsetof(FdLocalOptSummaryF32, status) == 36, "opt summary fields");
+#include <math.h>
 #endif
-#endif
+
+/* Batched fixed-chart local optimizers, one pose per thread. Every entry point
+ * shares one parameter list and the work buffer layout below:
+ *   work_vecs:    8 * (6 + num_torsions) floats per pose
+ *   work_hessian: FD_LOCAL_OPT_AUX_STRIDE(6 + num_torsions) floats per pose
+ * OPT-00 BFGS, OPT-01 L-BFGS, OPT-02 cautious L-BFGS and OPT-03 ADADELTA are
+ * separate experiments; none changes another's update rule. */
 
 __device__ static void axis(float x, float origin, float h, uint32_t n,
                             uint32_t *i, float *t, float *scale) {
@@ -111,11 +65,16 @@ __device__ static void atom_eval(const float *grid, const FdGridHeaderF32 &h,
     }
 }
 
+/* Profile-dispatched pair term, kept in lockstep with fd-scoring profiles.rs
+ * (Vina: gauss1 width 0.5, gauss2 offset 3 width 2, hydrophobic 0.5..1.5,
+ * H-bond -0.7..0; Vinardo: gauss1 width 0.8, no gauss2, hydrophobic 0..2.5,
+ * H-bond -0.6..0). Ramp kinks report the plateau (zero) derivative. */
 __device__ static FdPairEvalOutF32 pair_eval(const FdLocalOptAtomF32 &a,
                                              const FdLocalOptAtomF32 &b,
                                              const FdVec3F32 &pa,
                                              const FdVec3F32 &pb,
-                                             const FdVinaWeightsF32 &w) {
+                                             const FdVinaWeightsF32 &w,
+                                             uint32_t profile_id) {
     FdPairEvalOutF32 result = {};
     const float x = pa.x - pb.x, y = pa.y - pb.y, z = pa.z - pb.z;
     const float r2 = x * x + y * y + z * z;
@@ -130,35 +89,68 @@ __device__ static FdPairEvalOutF32 pair_eval(const FdLocalOptAtomF32 &a,
     }
     if (r < w.cutoff) {
         const float d = r - a.radius - b.radius;
-        const float q = d - 3.0f;
         const float d2 = d * d;
-        const float q2 = q * q;
-        if (!isfinite(d) || !isfinite(q) || !isfinite(d2) || !isfinite(q2)) {
+        if (!isfinite(d) || !isfinite(d2)) {
             result.status = FD_PAIR_NONFINITE;
             return result;
         }
-        const float g1 = expf(-4.0f * d2), g2 = expf(-0.25f * q2);
-        float e = w.gauss1 * g1 + w.gauss2 * g2;
-        float deriv = w.gauss1 * (-8.0f * d * g1) + w.gauss2 * (-0.5f * q * g2);
-        if (d < 0.0f) {
-            e += w.repulsion * d2;
-            deriv += w.repulsion * 2.0f * d;
-        }
-        if ((a.flags & b.flags & FD_HYDROPHOBIC) != 0u) {
-            if (d <= 0.5f) {
-                e += w.hydrophobic;
-            } else if (d < 1.5f) {
-                e += w.hydrophobic * (1.5f - d);
-                deriv -= w.hydrophobic;
+        const bool hydrophobic = (a.flags & b.flags & FD_HYDROPHOBIC) != 0u;
+        const bool hbond = ((a.flags & FD_DONOR) && (b.flags & FD_ACCEPTOR)) ||
+                           ((b.flags & FD_DONOR) && (a.flags & FD_ACCEPTOR));
+        float e, deriv;
+        if (profile_id == FD_PROFILE_VINARDO) {
+            const float g1 = expf(-1.5625f * d2);
+            e = w.gauss1 * g1;
+            deriv = w.gauss1 * (-3.125f * d * g1);
+            if (d < 0.0f) {
+                e += w.repulsion * d2;
+                deriv += w.repulsion * 2.0f * d;
             }
-        }
-        if (((a.flags & FD_DONOR) && (b.flags & FD_ACCEPTOR)) ||
-            ((b.flags & FD_DONOR) && (a.flags & FD_ACCEPTOR))) {
-            if (d <= -0.7f) {
-                e += w.hydrogen_bond;
-            } else if (d < 0.0f) {
-                e += w.hydrogen_bond * (-d / 0.7f);
-                deriv -= w.hydrogen_bond / 0.7f;
+            if (hydrophobic) {
+                if (d <= 0.0f) {
+                    e += w.hydrophobic;
+                } else if (d < 2.5f) {
+                    e += w.hydrophobic * ((2.5f - d) / 2.5f);
+                    deriv -= w.hydrophobic / 2.5f;
+                }
+            }
+            if (hbond) {
+                if (d <= -0.6f) {
+                    e += w.hydrogen_bond;
+                } else if (d < 0.0f) {
+                    e += w.hydrogen_bond * (-d / 0.6f);
+                    deriv -= w.hydrogen_bond / 0.6f;
+                }
+            }
+        } else {
+            const float q = d - 3.0f;
+            const float q2 = q * q;
+            if (!isfinite(q) || !isfinite(q2)) {
+                result.status = FD_PAIR_NONFINITE;
+                return result;
+            }
+            const float g1 = expf(-4.0f * d2), g2 = expf(-0.25f * q2);
+            e = w.gauss1 * g1 + w.gauss2 * g2;
+            deriv = w.gauss1 * (-8.0f * d * g1) + w.gauss2 * (-0.5f * q * g2);
+            if (d < 0.0f) {
+                e += w.repulsion * d2;
+                deriv += w.repulsion * 2.0f * d;
+            }
+            if (hydrophobic) {
+                if (d <= 0.5f) {
+                    e += w.hydrophobic;
+                } else if (d < 1.5f) {
+                    e += w.hydrophobic * (1.5f - d);
+                    deriv -= w.hydrophobic;
+                }
+            }
+            if (hbond) {
+                if (d <= -0.7f) {
+                    e += w.hydrogen_bond;
+                } else if (d < 0.0f) {
+                    e += w.hydrogen_bond * (-d / 0.7f);
+                    deriv -= w.hydrogen_bond / 0.7f;
+                }
             }
         }
         result.energy = e;
@@ -449,7 +441,8 @@ __device__ static bool eval_chart_pose(
     for (uint32_t k = 0; k < num_pairs; ++k) {
         const FdIntraPairU32 pair = pairs[k];
         const FdPairEvalOutF32 v = pair_eval(atoms[pair.atom_a], atoms[pair.atom_b],
-                                             coords[pair.atom_a], coords[pair.atom_b], weights);
+                                             coords[pair.atom_a], coords[pair.atom_b], weights,
+                                             cfg.profile_id);
         if (v.status != FD_PAIR_OK ||
             !isfinite(v.energy) || !isfinite(v.grad_x) ||
             !isfinite(v.grad_y) || !isfinite(v.grad_z)) {
@@ -537,47 +530,163 @@ __device__ static bool eval_chart_pose(
     return true;
 }
 
-extern "C" __global__ void fd_vina_local_opt_bfgs_thread_f32(
-    const float *grid,
-    const FdGridHeaderF32 *header,
-    const FdLocalOptAtomF32 *atoms,
-    const FdTorsionJointU32 *joints,
-    const uint32_t *moving_atoms,
-    const FdIntraPairU32 *pairs,
-    const FdVinaWeightsF32 *weights,
-    const FdLocalOptConfigF32 *config,
-    const FdVec3F32 *in_trans,
-    const FdVec4F32 *in_quat,
-    const float *in_torsions,
-    FdVec3F32 *out_trans,
-    FdVec4F32 *out_quat,
-    float *out_torsions,
-    FdLocalOptSummaryF32 *out_summary,
-    FdVec3F32 *work_coords,
-    FdVec3F32 *work_atom_grads,
-    float *work_vecs,
-    float *work_hessian,
-    uint32_t num_atoms,
-    uint32_t num_torsions,
-    uint32_t num_pairs,
-    uint32_t num_poses) {
+typedef struct {
+    float inter, intra, box, total, viol;
+} OptEval;
+
+/* Per-pose read-only state shared by every optimizer variant. */
+typedef struct {
+    const float *grid;
+    FdGridHeaderF32 hdr;
+    const FdLocalOptAtomF32 *atoms;
+    const FdTorsionJointU32 *joints;
+    const uint32_t *moving_atoms;
+    const FdIntraPairU32 *pairs;
+    FdVinaWeightsF32 w;
+    FdLocalOptConfigF32 cfg;
+    FdVec3F32 t0;
+    FdVec4F32 q0;
+    const float *theta0;
+    uint32_t num_atoms, num_torsions, num_pairs, dim;
+    FdVec3F32 *coords;
+    FdVec3F32 *atom_grads;
+} OptCtx;
+
+__device__ static bool ctx_eval(const OptCtx &c, const float *z, float *grad, OptEval *out) {
+    return eval_chart_pose(c.grid, c.hdr, c.atoms, c.joints, c.moving_atoms, c.pairs, c.w, c.cfg,
+                           c.t0, c.q0, c.theta0, z, c.num_atoms, c.num_torsions, c.num_pairs,
+                           c.coords, c.atom_grads, grad,
+                           &out->inter, &out->intra, &out->box, &out->total, &out->viol);
+}
+
+/* Fill z_trial = z + step * direction; report finiteness, change and chart domain. */
+__device__ static bool make_trial(const OptCtx &c, const float *z, const float *direction,
+                                  float step, float *z_trial, bool *any_changed) {
+    bool finite = true;
+    *any_changed = false;
+    for (uint32_t k = 0; k < c.dim; ++k) {
+        const float cand = z[k] + step * direction[k];
+        z_trial[k] = cand;
+        if (!isfinite(cand)) finite = false;
+        if (cand != z[k]) *any_changed = true;
+    }
+    if (!finite) return false;
+    const float phi_norm = sqrtf(z_trial[3] * z_trial[3] + z_trial[4] * z_trial[4] +
+                                 z_trial[5] * z_trial[5]);
+    return isfinite(phi_norm) && phi_norm < c.cfg.max_chart_rotation_rad;
+}
+
+__device__ static void write_failure(const OptCtx &c, uint64_t pose, FdVec4F32 q_out,
+                                     bool wrap, uint32_t evaluations,
+                                     FdVec3F32 *out_trans, FdVec4F32 *out_quat,
+                                     float *out_torsions, FdLocalOptSummaryF32 *out_summary) {
+    out_trans[pose] = c.t0;
+    out_quat[pose] = q_out;
+    for (uint32_t j = 0; j < c.num_torsions; ++j) {
+        const float t = c.theta0[j];
+        out_torsions[pose * (uint64_t)c.num_torsions + j] = wrap ? wrap_angle_pi_f32(t) : t;
+    }
+    out_summary[pose] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0u, evaluations, 0u,
+                         FD_OPT_NUMERICAL_FAILURE};
+}
+
+__device__ static void write_result(const OptCtx &c, uint64_t pose, const float *z,
+                                    const OptEval &e, float grad_norm, uint32_t iterations,
+                                    uint32_t evaluations, uint32_t line_search_steps,
+                                    uint32_t status, FdVec3F32 *out_trans, FdVec4F32 *out_quat,
+                                    float *out_torsions, FdLocalOptSummaryF32 *out_summary) {
+    FdVec4F32 q_delta = {1.0f, 0.0f, 0.0f, 0.0f};
+    FdVec4F32 q_out = c.q0;
+    if (quat_exp(z[3], z[4], z[5], &q_delta)) {
+        FdVec4F32 q_prod = quat_mul(q_delta, c.q0);
+        if (quat_normalize(&q_prod)) {
+            q_out = q_prod;
+        }
+    }
+    out_trans[pose] = {c.t0.x + z[0], c.t0.y + z[1], c.t0.z + z[2], 0.0f};
+    out_quat[pose] = q_out;
+    for (uint32_t j = 0; j < c.num_torsions; ++j) {
+        out_torsions[pose * (uint64_t)c.num_torsions + j] =
+            wrap_angle_pi_f32(c.theta0[j] + z[6u + j]);
+    }
+    out_summary[pose] = {e.inter, e.intra, e.box, e.total, grad_norm, e.viol,
+                         iterations, evaluations, line_search_steps, status};
+}
+
+#define FD_LOCAL_OPT_PARAMS                                                              \
+    const float *grid, const FdGridHeaderF32 *header, const FdLocalOptAtomF32 *atoms,    \
+        const FdTorsionJointU32 *joints, const uint32_t *moving_atoms,                   \
+        const FdIntraPairU32 *pairs, const FdVinaWeightsF32 *weights,                    \
+        const FdLocalOptConfigF32 *config, const FdVec3F32 *in_trans,                    \
+        const FdVec4F32 *in_quat, const float *in_torsions, FdVec3F32 *out_trans,        \
+        FdVec4F32 *out_quat, float *out_torsions, FdLocalOptSummaryF32 *out_summary,     \
+        FdVec3F32 *work_coords, FdVec3F32 *work_atom_grads, float *work_vecs,            \
+        float *work_hessian, uint32_t num_atoms, uint32_t num_torsions,                  \
+        uint32_t num_pairs, uint32_t num_poses
+
+/* Shared prologue: bind per-pose state, validate the start pose and evaluate
+ * z = 0. Returns false after writing a NUMERICAL_FAILURE summary. */
+__device__ static bool opt_begin(OptCtx *c, uint64_t pose, float **vecs, float **aux,
+                                 OptEval *e0, FD_LOCAL_OPT_PARAMS) {
+    c->grid = grid;
+    c->hdr = *header;
+    c->atoms = atoms;
+    c->joints = joints;
+    c->moving_atoms = moving_atoms;
+    c->pairs = pairs;
+    c->w = *weights;
+    c->cfg = *config;
+    c->t0 = in_trans[pose];
+    c->q0 = in_quat[pose];
+    c->theta0 = in_torsions + pose * (uint64_t)num_torsions;
+    c->num_atoms = num_atoms;
+    c->num_torsions = num_torsions;
+    c->num_pairs = num_pairs;
+    c->dim = 6u + num_torsions;
+    c->coords = work_coords + pose * (uint64_t)num_atoms;
+    c->atom_grads = work_atom_grads + pose * (uint64_t)num_atoms;
+    *vecs = work_vecs + pose * (uint64_t)(8u * c->dim);
+    *aux = work_hessian + pose * FD_LOCAL_OPT_AUX_STRIDE(c->dim);
+    (void)num_poses;
+    if (!isfinite(c->t0.x) || !isfinite(c->t0.y) || !isfinite(c->t0.z) ||
+        !quat_normalize(&c->q0)) {
+        write_failure(*c, pose, in_quat[pose], false, 0u, out_trans, out_quat, out_torsions,
+                      out_summary);
+        return false;
+    }
+    float *z = *vecs;
+    float *grad = *vecs + 2u * c->dim;
+    for (uint32_t k = 0; k < c->dim; ++k) {
+        z[k] = 0.0f;
+    }
+    if (!ctx_eval(*c, z, grad, e0)) {
+        write_failure(*c, pose, c->q0, true, 1u, out_trans, out_quat, out_torsions,
+                      out_summary);
+        return false;
+    }
+    return true;
+}
+
+#define FD_LOCAL_OPT_ARGS                                                                \
+    grid, header, atoms, joints, moving_atoms, pairs, weights, config, in_trans, in_quat, \
+        in_torsions, out_trans, out_quat, out_torsions, out_summary, work_coords,         \
+        work_atom_grads, work_vecs, work_hessian, num_atoms, num_torsions, num_pairs,     \
+        num_poses
+
+/* OPT-00: dense inverse-Hessian BFGS with Armijo backtracking. */
+extern "C" __global__ void fd_vina_local_opt_bfgs_thread_f32(FD_LOCAL_OPT_PARAMS) {
     const uint64_t pose = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (pose >= num_poses) {
         return;
     }
-
-    const FdGridHeaderF32 hdr = *header;
-    const FdVinaWeightsF32 w = *weights;
-    const FdLocalOptConfigF32 cfg = *config;
-    const uint32_t dim = 6u + num_torsions;
-
-    const FdVec3F32 t0 = in_trans[pose];
-    FdVec4F32 q0 = in_quat[pose];
-    const float *theta0 = in_torsions + pose * (uint64_t)num_torsions;
-
-    FdVec3F32 *coords = work_coords + pose * (uint64_t)num_atoms;
-    FdVec3F32 *atom_grads = work_atom_grads + pose * (uint64_t)num_atoms;
-    float *vecs = work_vecs + pose * (uint64_t)(8u * dim);
+    OptCtx c;
+    float *vecs, *hessian;
+    OptEval cur;
+    if (!opt_begin(&c, pose, &vecs, &hessian, &cur, FD_LOCAL_OPT_ARGS)) {
+        return;
+    }
+    const FdLocalOptConfigF32 &cfg = c.cfg;
+    const uint32_t dim = c.dim;
     float *z = vecs;
     float *z_trial = vecs + dim;
     float *grad = vecs + 2u * dim;
@@ -586,41 +695,12 @@ extern "C" __global__ void fd_vina_local_opt_bfgs_thread_f32(
     float *s_vec = vecs + 5u * dim;
     float *y_vec = vecs + 6u * dim;
     float *hy_vec = vecs + 7u * dim;
-    float *hessian = work_hessian + pose * (uint64_t)dim * (uint64_t)dim;
-
-    if (!isfinite(t0.x) || !isfinite(t0.y) || !isfinite(t0.z) || !quat_normalize(&q0)) {
-        out_trans[pose] = t0;
-        out_quat[pose] = in_quat[pose];
-        for (uint32_t j = 0; j < num_torsions; ++j) {
-            out_torsions[pose * (uint64_t)num_torsions + j] = theta0[j];
-        }
-        out_summary[pose] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0u, 0u, 0u, FD_OPT_NUMERICAL_FAILURE};
-        return;
-    }
-
-    for (uint32_t k = 0; k < dim; ++k) {
-        z[k] = 0.0f;
-    }
     reset_identity(hessian, dim);
 
-    float inter = 0.0f, intra = 0.0f, box_pen = 0.0f, total = 0.0f, max_viol = 0.0f;
     uint32_t iterations = 0u;
     uint32_t evaluations = 1u;
     uint32_t line_search_steps = 0u;
     uint32_t status = FD_OPT_NUMERICAL_FAILURE;
-
-    if (!eval_chart_pose(grid, hdr, atoms, joints, moving_atoms, pairs, w, cfg,
-                         t0, q0, theta0, z, num_atoms, num_torsions, num_pairs,
-                         coords, atom_grads, grad,
-                         &inter, &intra, &box_pen, &total, &max_viol)) {
-        out_trans[pose] = t0;
-        out_quat[pose] = q0;
-        for (uint32_t j = 0; j < num_torsions; ++j) {
-            out_torsions[pose * (uint64_t)num_torsions + j] = wrap_angle_pi_f32(theta0[j]);
-        }
-        out_summary[pose] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0u, evaluations, 0u, FD_OPT_NUMERICAL_FAILURE};
-        return;
-    }
 
     float grad_norm = vec_norm(grad, dim);
     while (true) {
@@ -670,43 +750,19 @@ extern "C" __global__ void fd_vina_local_opt_bfgs_thread_f32(
 
         float step = cfg.initial_step;
         bool accepted = false;
-        float t_inter = 0.0f, t_intra = 0.0f, t_box = 0.0f, t_total = 0.0f, t_viol = 0.0f;
-
+        OptEval trial = {};
         for (uint32_t ls = 0; ls < cfg.max_line_search_steps; ++ls) {
-            if (step < cfg.min_step) {
-                break;
-            }
-            if (evaluations >= cfg.max_evaluations) {
+            if (step < cfg.min_step || evaluations >= cfg.max_evaluations) {
                 break;
             }
             line_search_steps += 1u;
-
-            bool trial_finite = true;
-            bool any_changed = false;
-            for (uint32_t k = 0; k < dim; ++k) {
-                const float cand = z[k] + step * direction[k];
-                z_trial[k] = cand;
-                if (!isfinite(cand)) {
-                    trial_finite = false;
-                }
-                if (cand != z[k]) {
-                    any_changed = true;
-                }
-            }
-            const float phi_norm = trial_finite
-                ? sqrtf(z_trial[3] * z_trial[3] + z_trial[4] * z_trial[4] + z_trial[5] * z_trial[5])
-                : 0.0f;
-            const bool chart_ok = trial_finite && any_changed && isfinite(phi_norm) &&
-                (phi_norm < cfg.max_chart_rotation_rad);
-
-            if (chart_ok) {
+            bool any_changed;
+            const bool chart_ok = make_trial(c, z, direction, step, z_trial, &any_changed);
+            if (chart_ok && any_changed) {
                 evaluations += 1u;
-                if (eval_chart_pose(grid, hdr, atoms, joints, moving_atoms, pairs, w, cfg,
-                                    t0, q0, theta0, z_trial, num_atoms, num_torsions, num_pairs,
-                                    coords, atom_grads, grad_trial,
-                                    &t_inter, &t_intra, &t_box, &t_total, &t_viol)) {
-                    const float armijo_bound = total + cfg.armijo_c1 * step * dir_deriv;
-                    if (isfinite(armijo_bound) && t_total <= armijo_bound) {
+                if (ctx_eval(c, z_trial, grad_trial, &trial)) {
+                    const float armijo_bound = cur.total + cfg.armijo_c1 * step * dir_deriv;
+                    if (isfinite(armijo_bound) && trial.total <= armijo_bound) {
                         accepted = true;
                         break;
                     }
@@ -716,9 +772,8 @@ extern "C" __global__ void fd_vina_local_opt_bfgs_thread_f32(
         }
 
         if (!accepted) {
-            status = (evaluations >= cfg.max_evaluations)
-                ? FD_OPT_MAX_EVALUATIONS
-                : FD_OPT_LINE_SEARCH_FAILED;
+            status = (evaluations >= cfg.max_evaluations) ? FD_OPT_MAX_EVALUATIONS
+                                                          : FD_OPT_LINE_SEARCH_FAILED;
             break;
         }
 
@@ -772,38 +827,371 @@ extern "C" __global__ void fd_vina_local_opt_bfgs_thread_f32(
             z[k] = z_trial[k];
             grad[k] = grad_trial[k];
         }
-        inter = t_inter;
-        intra = t_intra;
-        box_pen = t_box;
-        total = t_total;
-        max_viol = t_viol;
+        cur = trial;
         iterations += 1u;
     }
+    write_result(c, pose, z, cur, grad_norm, iterations, evaluations, line_search_steps, status,
+                 out_trans, out_quat, out_torsions, out_summary);
+}
 
-    // Reconstruct final accepted pose from z.
-    FdVec4F32 q_delta = {1.0f, 0.0f, 0.0f, 0.0f};
-    FdVec4F32 q_out = q0;
-    if (quat_exp(z[3], z[4], z[5], &q_delta)) {
-        FdVec4F32 q_prod = quat_mul(q_delta, q0);
-        if (quat_normalize(&q_prod)) {
-            q_out = q_prod;
+/* Two-loop recursion over the s/y ring (oldest at head) into direction = -H g.
+ * gamma = s'y / y'y of the newest pair, or 1 when not finite and positive. */
+__device__ static void lbfgs_direction(const float *grad, uint32_t dim, const float *s_ring,
+                                       const float *y_ring, const float *rho, float *alpha,
+                                       uint32_t head, uint32_t count, uint32_t cap,
+                                       float *q) {
+    for (uint32_t k = 0; k < dim; ++k) {
+        q[k] = grad[k];
+    }
+    for (uint32_t n = count; n > 0; --n) {
+        const uint32_t slot = (head + n - 1u) % cap;
+        const float a = rho[slot] * vec_dot(s_ring + slot * dim, q, dim);
+        alpha[slot] = a;
+        const float *y = y_ring + slot * dim;
+        for (uint32_t k = 0; k < dim; ++k) {
+            q[k] -= a * y[k];
         }
     }
-    out_trans[pose] = {t0.x + z[0], t0.y + z[1], t0.z + z[2], 0.0f};
-    out_quat[pose] = q_out;
-    for (uint32_t j = 0; j < num_torsions; ++j) {
-        out_torsions[pose * (uint64_t)num_torsions + j] = wrap_angle_pi_f32(theta0[j] + z[6u + j]);
+    float gamma = 1.0f;
+    if (count > 0u) {
+        const uint32_t newest = (head + count - 1u) % cap;
+        const float *s = s_ring + newest * dim;
+        const float *y = y_ring + newest * dim;
+        const float g = vec_dot(s, y, dim) / vec_dot(y, y, dim);
+        if (isfinite(g) && g > 0.0f) {
+            gamma = g;
+        }
     }
-    out_summary[pose] = {
-        inter,
-        intra,
-        box_pen,
-        total,
-        grad_norm,
-        max_viol,
-        iterations,
-        evaluations,
-        line_search_steps,
-        status,
-    };
+    for (uint32_t k = 0; k < dim; ++k) {
+        q[k] *= gamma;
+    }
+    for (uint32_t n = 0; n < count; ++n) {
+        const uint32_t slot = (head + n) % cap;
+        const float beta = rho[slot] * vec_dot(y_ring + slot * dim, q, dim);
+        const float *s = s_ring + slot * dim;
+        for (uint32_t k = 0; k < dim; ++k) {
+            q[k] += s[k] * (alpha[slot] - beta);
+        }
+    }
+    for (uint32_t k = 0; k < dim; ++k) {
+        q[k] = -q[k];
+    }
+}
+
+/* OPT-01 (cautious = false): L-BFGS with Armijo backtracking; a pair enters the
+ * history when s'y > 1e-7 ||s|| ||y|| (FP32 floor, as OPT-00).
+ * OPT-02 (cautious = true): cautious update s'y > cautious_eps ||g|| ||s||^2 and
+ * a weak-Wolfe bracketing search (expand by 2 up to max_step, bisect after a
+ * failure). If no trial meets Armijo and curvature, the lowest-energy Armijo
+ * trial is accepted without a curvature guarantee (fd-optim OPT-02 fallback).
+ * Trials outside the rotation chart are not evaluated and count as failures. */
+__device__ static void lbfgs_body(bool cautious, uint64_t pose, FD_LOCAL_OPT_PARAMS) {
+    OptCtx c;
+    float *vecs, *aux;
+    OptEval cur;
+    if (!opt_begin(&c, pose, &vecs, &aux, &cur, FD_LOCAL_OPT_ARGS)) {
+        return;
+    }
+    const FdLocalOptConfigF32 &cfg = c.cfg;
+    const uint32_t dim = c.dim;
+    const uint32_t cap = cfg.lbfgs_history;
+    float *z = vecs;
+    float *z_trial = vecs + dim;
+    float *grad = vecs + 2u * dim;
+    float *grad_trial = vecs + 3u * dim;
+    float *direction = vecs + 4u * dim;
+    float *best_z = vecs + 5u * dim;
+    float *best_grad = vecs + 6u * dim;
+    float *s_ring = aux;
+    float *y_ring = aux + FD_LBFGS_MAX_HISTORY * dim;
+    float *rho = aux + 2u * FD_LBFGS_MAX_HISTORY * dim;
+    float *alpha = rho + FD_LBFGS_MAX_HISTORY;
+    uint32_t head = 0u, count = 0u;
+
+    uint32_t iterations = 0u;
+    uint32_t evaluations = 1u;
+    uint32_t line_search_steps = 0u;
+    uint32_t status = FD_OPT_NUMERICAL_FAILURE;
+    float grad_norm = vec_norm(grad, dim);
+    while (true) {
+        grad_norm = vec_norm(grad, dim);
+        if (!isfinite(grad_norm)) {
+            status = FD_OPT_NUMERICAL_FAILURE;
+            break;
+        }
+        if (grad_norm <= cfg.gradient_tolerance) {
+            status = FD_OPT_CONVERGED;
+            break;
+        }
+        if (iterations >= cfg.max_iterations) {
+            status = FD_OPT_MAX_ITERATIONS;
+            break;
+        }
+        if (evaluations >= cfg.max_evaluations) {
+            status = FD_OPT_MAX_EVALUATIONS;
+            break;
+        }
+        lbfgs_direction(grad, dim, s_ring, y_ring, rho, alpha, head, count, cap, direction);
+        bool dir_ok = true;
+        for (uint32_t k = 0; k < dim; ++k) {
+            if (!isfinite(direction[k])) dir_ok = false;
+        }
+        float slope = dir_ok ? vec_dot(grad, direction, dim) : 0.0f;
+        if (!dir_ok || !isfinite(slope) || slope >= 0.0f) {
+            head = 0u;
+            count = 0u;
+            for (uint32_t k = 0; k < dim; ++k) {
+                direction[k] = -grad[k];
+            }
+            slope = vec_dot(grad, direction, dim);
+        }
+        if (!isfinite(slope) || slope >= 0.0f) {
+            status = FD_OPT_NUMERICAL_FAILURE;
+            break;
+        }
+
+        float step = cfg.initial_step;
+        float lo = 0.0f, hi = 0.0f;
+        bool has_hi = false;
+        bool accepted = false;
+        bool has_best = false;
+        OptEval trial = {}, best = {};
+        for (uint32_t ls = 0; ls < cfg.max_line_search_steps; ++ls) {
+            if (step < cfg.min_step || evaluations >= cfg.max_evaluations) {
+                break;
+            }
+            line_search_steps += 1u;
+            bool any_changed;
+            const bool chart_ok = make_trial(c, z, direction, step, z_trial, &any_changed);
+            bool armijo = false;
+            if (chart_ok && any_changed) {
+                evaluations += 1u;
+                if (ctx_eval(c, z_trial, grad_trial, &trial)) {
+                    const float bound = cur.total + cfg.armijo_c1 * step * slope;
+                    armijo = isfinite(bound) && trial.total <= bound;
+                    if (armijo) {
+                        if (!cautious ||
+                            vec_dot(grad_trial, direction, dim) >= cfg.curvature_c2 * slope) {
+                            accepted = true;
+                            break;
+                        }
+                        if (!has_best || trial.total < best.total) {
+                            has_best = true;
+                            best = trial;
+                            for (uint32_t k = 0; k < dim; ++k) {
+                                best_z[k] = z_trial[k];
+                                best_grad[k] = grad_trial[k];
+                            }
+                        }
+                    }
+                }
+            }
+            if (!cautious) {
+                step *= cfg.backtrack_factor;
+                continue;
+            }
+            const bool unchanged = !any_changed && chart_ok;
+            if (armijo || unchanged) {
+                lo = step;
+            } else {
+                hi = step;
+                has_hi = true;
+            }
+            const float next = has_hi ? lo + (hi - lo) * 0.5f : fminf(step * 2.0f, cfg.max_step);
+            if (next == step || (has_hi && (next == lo || next == hi))) {
+                break;
+            }
+            step = next;
+        }
+        if (!accepted && has_best) {
+            accepted = true;
+            trial = best;
+            for (uint32_t k = 0; k < dim; ++k) {
+                z_trial[k] = best_z[k];
+                grad_trial[k] = best_grad[k];
+            }
+        }
+        if (!accepted) {
+            status = (evaluations >= cfg.max_evaluations) ? FD_OPT_MAX_EVALUATIONS
+                                                          : FD_OPT_LINE_SEARCH_FAILED;
+            break;
+        }
+
+        // s and y are staged in the free best_* buffers before entering the ring.
+        float *s_vec = best_z;
+        float *y_vec = best_grad;
+        for (uint32_t k = 0; k < dim; ++k) {
+            s_vec[k] = z_trial[k] - z[k];
+            y_vec[k] = grad_trial[k] - grad[k];
+        }
+        const float sy = vec_dot(s_vec, y_vec, dim);
+        const float norm_s = vec_norm(s_vec, dim);
+        const float floor = cautious ? cfg.cautious_eps * grad_norm * norm_s * norm_s
+                                     : 1e-7f * norm_s * vec_norm(y_vec, dim);
+        const float inv = 1.0f / sy;
+        if (isfinite(sy) && isfinite(floor) && sy > floor && sy > 0.0f && isfinite(inv)) {
+            uint32_t slot;
+            if (count == cap) {
+                slot = head;
+                head = (head + 1u) % cap;
+            } else {
+                slot = (head + count) % cap;
+                count += 1u;
+            }
+            for (uint32_t k = 0; k < dim; ++k) {
+                s_ring[slot * dim + k] = s_vec[k];
+                y_ring[slot * dim + k] = y_vec[k];
+            }
+            rho[slot] = inv;
+        }
+        for (uint32_t k = 0; k < dim; ++k) {
+            z[k] = z_trial[k];
+            grad[k] = grad_trial[k];
+        }
+        cur = trial;
+        iterations += 1u;
+    }
+    write_result(c, pose, z, cur, grad_norm, iterations, evaluations, line_search_steps, status,
+                 out_trans, out_quat, out_torsions, out_summary);
+}
+
+extern "C" __global__ void fd_vina_local_opt_lbfgs_thread_f32(FD_LOCAL_OPT_PARAMS) {
+    const uint64_t pose = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (pose < num_poses) {
+        lbfgs_body(false, pose, FD_LOCAL_OPT_ARGS);
+    }
+}
+
+extern "C" __global__ void fd_vina_local_opt_cautious_lbfgs_thread_f32(FD_LOCAL_OPT_PARAMS) {
+    const uint64_t pose = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (pose < num_poses) {
+        lbfgs_body(true, pose, FD_LOCAL_OPT_ARGS);
+    }
+}
+
+/* OPT-03: ADADELTA with a step-norm cap and no line search (fd-optim OPT-03).
+ * Updates continue from the current iterate; the returned state is the lowest
+ * energy valid state seen (ties: smaller gradient norm). A non-finite, unchanged
+ * or out-of-chart candidate, or a failed evaluation, stops with
+ * LINE_SEARCH_FAILED; accumulator overflow stops with NUMERICAL_FAILURE, still
+ * returning the best state. line_search_steps is always zero. */
+extern "C" __global__ void fd_vina_local_opt_adadelta_thread_f32(FD_LOCAL_OPT_PARAMS) {
+    const uint64_t pose = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (pose >= num_poses) {
+        return;
+    }
+    OptCtx c;
+    float *vecs, *aux;
+    OptEval cur;
+    if (!opt_begin(&c, pose, &vecs, &aux, &cur, FD_LOCAL_OPT_ARGS)) {
+        return;
+    }
+    const FdLocalOptConfigF32 &cfg = c.cfg;
+    const uint32_t dim = c.dim;
+    float *z = vecs;
+    float *z_trial = vecs + dim;
+    float *grad = vecs + 2u * dim;
+    float *grad_trial = vecs + 3u * dim;
+    float *delta = vecs + 4u * dim;
+    float *eg = vecs + 5u * dim;
+    float *edx = vecs + 6u * dim;
+    float *best_z = vecs + 7u * dim;
+    const float rho = cfg.adadelta_rho;
+    const float eps = cfg.adadelta_eps;
+    for (uint32_t k = 0; k < dim; ++k) {
+        eg[k] = 0.0f;
+        edx[k] = 0.0f;
+        best_z[k] = z[k];
+    }
+    uint32_t iterations = 0u;
+    uint32_t evaluations = 1u;
+    uint32_t status = FD_OPT_NUMERICAL_FAILURE;
+    float grad_norm = vec_norm(grad, dim);
+    OptEval best = cur;
+    float best_norm = grad_norm;
+    while (true) {
+        grad_norm = vec_norm(grad, dim);
+        if (!isfinite(grad_norm)) {
+            status = FD_OPT_NUMERICAL_FAILURE;
+            break;
+        }
+        if (grad_norm <= cfg.gradient_tolerance) {
+            status = FD_OPT_CONVERGED;
+            break;
+        }
+        if (iterations >= cfg.max_iterations) {
+            status = FD_OPT_MAX_ITERATIONS;
+            break;
+        }
+        if (evaluations >= cfg.max_evaluations) {
+            status = FD_OPT_MAX_EVALUATIONS;
+            break;
+        }
+        bool overflow = false;
+        for (uint32_t k = 0; k < dim; ++k) {
+            eg[k] = rho * eg[k] + (1.0f - rho) * grad[k] * grad[k];
+            if (!isfinite(eg[k]) || !isfinite(edx[k])) {
+                overflow = true;
+            }
+            delta[k] = -sqrtf((edx[k] + eps) / (eg[k] + eps)) * grad[k];
+        }
+        if (overflow) {
+            status = FD_OPT_NUMERICAL_FAILURE;
+            break;
+        }
+        const float size = vec_norm(delta, dim);
+        if (!isfinite(size)) {
+            status = FD_OPT_LINE_SEARCH_FAILED;
+            break;
+        }
+        if (size > cfg.adadelta_max_step_norm) {
+            const float scale = cfg.adadelta_max_step_norm / size;
+            for (uint32_t k = 0; k < dim; ++k) {
+                delta[k] *= scale;
+            }
+        }
+        bool any_changed;
+        const bool chart_ok = make_trial(c, z, delta, 1.0f, z_trial, &any_changed);
+        if (!chart_ok || !any_changed) {
+            status = FD_OPT_LINE_SEARCH_FAILED;
+            break;
+        }
+        evaluations += 1u;
+        OptEval trial;
+        if (!ctx_eval(c, z_trial, grad_trial, &trial)) {
+            status = FD_OPT_LINE_SEARCH_FAILED;
+            break;
+        }
+        for (uint32_t k = 0; k < dim; ++k) {
+            edx[k] = rho * edx[k] + (1.0f - rho) * delta[k] * delta[k];
+            if (!isfinite(edx[k])) {
+                overflow = true;
+            }
+        }
+        if (overflow) {
+            status = FD_OPT_NUMERICAL_FAILURE;
+            break;
+        }
+        for (uint32_t k = 0; k < dim; ++k) {
+            z[k] = z_trial[k];
+            grad[k] = grad_trial[k];
+        }
+        cur = trial;
+        iterations += 1u;
+        const float norm = vec_norm(grad, dim);
+        if (cur.total < best.total || (cur.total == best.total && norm < best_norm)) {
+            best = cur;
+            best_norm = norm;
+            for (uint32_t k = 0; k < dim; ++k) {
+                best_z[k] = z[k];
+            }
+        }
+    }
+    if (status == FD_OPT_CONVERGED && !(best_norm <= cfg.gradient_tolerance)) {
+        status = FD_OPT_BEST_STATE_NOT_CONVERGED;
+    } else if (best_norm <= cfg.gradient_tolerance) {
+        status = FD_OPT_CONVERGED;
+    }
+    write_result(c, pose, best_z, best, best_norm, iterations, evaluations, 0u, status,
+                 out_trans, out_quat, out_torsions, out_summary);
 }

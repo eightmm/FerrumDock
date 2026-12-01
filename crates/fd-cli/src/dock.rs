@@ -327,6 +327,9 @@ impl PoseSearchEvaluator for GpuGridEvaluator<'_> {
                         LocalOptTermination::GradientConverged => {
                             LocalTermination::GradientConverged
                         }
+                        LocalOptTermination::BestStateNotConverged => {
+                            LocalTermination::BestStateNotConverged
+                        }
                         LocalOptTermination::MaximumIterations => {
                             LocalTermination::MaximumIterations
                         }

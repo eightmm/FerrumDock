@@ -575,14 +575,15 @@ mod batch_tests {
 
 mod grid;
 pub use grid::{
-    evaluate_poses_grid_gpu, FdGridHeaderF32, FdIntraPairU32, FdLigandAtomTemplateF32,
-    FdPoseEnergyGradOutF32, FdVec3F32, GpuReceptorGrid, GridKernelMapping, PoseGridBatchResult,
+    evaluate_poses_grid_gpu, CudaScoringProfile, FdGridHeaderF32, FdIntraPairU32,
+    FdLigandAtomTemplateF32, FdPoseEnergyGradOutF32, FdVec3F32, GpuReceptorGrid, GridKernelMapping,
+    PoseGridBatchResult, MAX_GRID_VALUES,
 };
 
 mod local_opt;
 pub use local_opt::{
-    minimize_poses_grid_gpu, FdLocalOptAtomF32, FdLocalOptConfigF32, FdLocalOptSummaryF32,
-    FdTorsionJointU32, FdVec4F32, GpuLocalOptWorkspace, LocalOptBatchResult, LocalOptLigandDesc,
-    LocalOptOptions, LocalOptPoseF32, LocalOptPoseResult, LocalOptTermination, TorsionJointDesc,
-    FD_NO_XS_TYPE,
+    minimize_poses_grid_gpu, CudaLocalOptimizerVariant, FdLocalOptAtomF32, FdLocalOptConfigF32,
+    FdLocalOptSummaryF32, FdTorsionJointU32, FdVec4F32, GpuLocalOptWorkspace, LocalOptBatchResult,
+    LocalOptLigandDesc, LocalOptOptions, LocalOptPoseF32, LocalOptPoseResult, LocalOptTermination,
+    LocalOptVariantParams, TorsionJointDesc, FD_LBFGS_MAX_HISTORY, FD_NO_XS_TYPE,
 };
