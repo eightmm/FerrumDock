@@ -1,7 +1,9 @@
 # Implementation plan and CLI handoff
 
 Status: M0 bootstrap complete. FD-001 through FD-003 are implemented within the
-CPU reference scope described below. Updated 2026-12-02.
+CPU reference scope described below, with the FD-003 upstream comparison only
+partial. FD-004a prototype code exists; FD-004 is not complete. Updated
+2026-12-02.
 
 Executed checks and current limitations are recorded in [bootstrap-validation.md](bootstrap-validation.md).
 
@@ -9,14 +11,13 @@ This file owns milestone order and coarse status. The canonical detailed work
 items, dependencies and completion evidence are in
 [implementation-backlog.md](implementation-backlog.md). Use the
 [document index](README.md) for component specifications and
-[open-decisions.md](open-decisions.md) for draft choices. The documentation
-expansion adds no completed implementation milestone.
+[open-decisions.md](open-decisions.md) for draft choices.
 
 ## Goal and current boundary
 
 Build a correct, measurable CUDA empirical docking engine with a Rust host. Preserve clean scoring and optimizer boundaries so later extensions do not require rewriting search. AI integration is not part of the first milestones.
 
-M0 provides a buildable workspace, a raw PDBQT atom-record parser and type registries, CPU pair scoring, a generic numerical optimizer, developer-facing CLI commands, and this plan. These are reference components. A runnable `dock` name must not be mistaken for an implemented docking pipeline.
+M0 provided a buildable workspace, a raw PDBQT atom-record parser and type registries, CPU pair scoring, a generic numerical optimizer, developer-facing CLI commands, and this plan. These are reference components. A runnable `dock` name must not be mistaken for an implemented docking pipeline.
 
 **Do not require a full independent Rust CPU docking engine before testing CUDA.** Implement enough CPU reference behavior to validate the next device component; reuse pinned upstream executables as end-to-end comparators.
 
@@ -34,7 +35,7 @@ The synthetic optimizer demo and pair-scoring command check development plumbing
 
 ### Suggested next instruction for a CLI coding agent
 
-> Read AGENTS.md, docs/README.md and the next eligible item in docs/implementation-backlog.md. Begin with FD-001.01 if it remains incomplete. Adopt or revise the prepared-molecule schema and stable atom-map draft in docs/prepared-input-spec.md, recording the choice and implementing the smallest coherent validated representation. Use docs/chemistry-and-scoring.md for raw versus contextual typing and provenance requirements. Add valid/invalid schema and mapping fixtures, run relevant checks, and update only the evidence demonstrated by this increment. Continue later FD-001 items in dependency order; a schema does not complete the whole importer or contextual typing. Do not claim docking/CUDA support or start AI integration. If the item is already demonstrably complete, select the next eligible backlog item.
+> Read AGENTS.md, docs/README.md and the status table in docs/implementation-backlog.md. Confirm the code status, then take the next eligible item: the open part of FD-003.04, or FD-004.01 evidence for the existing FD-004a prototype and later FD-004 items in dependency order. Record real device, driver and toolchain evidence for any GPU claim. Do not claim docking support, Vina parity or speedup, and do not start AI integration.
 
 Task completion requires source, tests, and evidence recorded together. A task is not complete because its future interface is declared. A later session should update this document with a commit or report link, rather than silently changing a checkbox.
 
@@ -45,10 +46,10 @@ All paths marked *planned* are proposed destinations, not existing implementatio
 | ID | Task | Dependencies | Primary implementation area | Status |
 | --- | --- | --- | --- | --- |
 | FD-000 | Workspace, CPU reference components, truthful CLI, design docs | None | Existing six crates and docs | Complete: [validation](bootstrap-validation.md) |
-| FD-001 | Prepared input fixtures, chemistry typing, and provenance contract | FD-000 | `fd-chem`, `fd-cli`; `fixtures/` | Implemented for `fdmol-v1`. Code gate passed (`task-232`). [Documentation sync pending](#fd-001-completion-note). |
-| FD-002 | Pose transforms and molecular gradient projection | FD-001 | `fd-core`, `fd-chem`; reference tests | [Implemented](#fd-002-completion-note). Review fixes queued in `fd-002-003-spec-align`. |
-| FD-003 | CPU molecular objective and grid reference | FD-001, FD-002 | `fd-scoring`, `fd-chem`, `fd-cli` | CPU molecular objective, trilinear `ReceptorGrid`, `ReportingMode`, and `score-complex` implemented on `feat/ferrumdock-milestones`. [Upstream Vina comparison](#fd-003-completion-note) (`FD-003.04`) queued in `fd-002-003-spec-align`. |
-| FD-004 | Small CUDA energy/gradient prototype | FD-002, FD-003 | `fd-cuda`; `kernels/` (planned) | Planned. FD-004a pair and grid PTX prototypes are in progress and awaiting landing. |
+| FD-001 | Prepared input fixtures, chemistry typing, and provenance contract | FD-000 | `fd-chem`, `fd-cli`; `fixtures/` | [Implemented](#fd-001-completion-note) for `fdmol-v1`. Code gate passed (`task-232`). |
+| FD-002 | Pose transforms and molecular gradient projection | FD-001 | `fd-core`, `fd-chem`; reference tests | [Implemented](#fd-002-completion-note) for the CPU reference, with review fixes and the fixed local chart (`fd-002-003-spec-align`, pending owner admission). |
+| FD-003 | CPU molecular objective and grid reference | FD-001, FD-002 | `fd-scoring`, `fd-chem`, `fd-cli` | [Implemented](#fd-003-completion-note) as a CPU reference. `FD-003.04` is [partial](compatibility-and-validation.md#9-fd-00304-stored-vina-reference-comparison): stored Vina crystal-pose scores only. |
+| FD-004 | Small CUDA energy/gradient prototype | FD-002, FD-003 | `fd-cuda`; `kernels/` | Not complete. The FD-004a pair and grid PTX [prototypes](../kernels/README.md) are in the repository (`24f3888`). |
 | FD-005 | CUDA prototype decision report | FD-004 | `benchmarks/` (planned), docs | Planned |
 | FD-006 | Device local optimizer baseline | Proceed decision from FD-005 | `fd-cuda`, `fd-optim` | Planned |
 | FD-007 | Device Monte Carlo search and candidate output | FD-006 | `fd-cuda`; search module (planned) | Planned |
@@ -102,6 +103,9 @@ Acceptance:
 5. **GPU:** not applicable.
 6. **Next eligible task:** FD-003, after owner acceptance of FD-002.
 
+Later changes: the line "`fd-core` is unchanged" and the test counts describe
+that revision. Prepared RCSB complexes were added in `cceaed6`.
+
 ### FD-002 — Pose geometry
 
 Implement translation, rigid rotation, torsion subtree transforms, and Cartesian-to-parameter gradient projection. Define quaternion normalization, tangent-update, periodic-angle, and optimizer-history policies.
@@ -118,6 +122,23 @@ Acceptance:
 
 Implemented: world-frame SE(3) retraction, periodic torsions, validated subtree transforms and Cartesian gradient projection, with prepared-ligand conversion and root-centroid pivot. Synthetic finite differences cover rigid and nested torsion poses, near-zero and equatorial rotations, wrapping and prepared fixtures; receptor conversion and invalid geometry are rejected. This is CPU reference geometry, not molecular scoring or docking. On 2026-12-02 with Rust 1.85.1, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings`, and `cargo test --workspace --locked --offline` passed. The live GPU test was ignored; CUDA execution is not validated.
 
+**Alignment follow-up (`fd-002-003-spec-align`, base `cceaed6`, pending owner admission, 2026-12-02):**
+
+- Fixed: `Vec3::try_normalize` for subnormal/extreme vectors with distinct non-finite and invalid-minimum errors; private `UnitQuaternion` fields and a non-panicking product; canonical `to_rotation_vector` for antipodal half turns; private `MolecularKinematics` fields with getters; history reset on a non-finite step under every policy.
+- `c0` is now the root **heavy-atom** centroid. Empty, out-of-range, duplicated or moving root lists and a root without heavy atoms are errors ([Q-005](open-decisions.md#q-005-resolution)).
+- Added `LocalChart`, SO(3) left-Jacobian helpers, `FixedChartObjective` and `EvalError::OutOfDomain` ([spec status](search-and-pose-spec.md#32-cpu-implementation-status)).
+- ADADELTA returns its best valid state; `Termination::BestStateNotConverged` was added. The OPT-02 Armijo fallback is [documented](optimizers.md#implemented-cpu-reference-behavior).
+- CPU BFGS observations from `fixed_chart.rs` (default options; search objective, kcal/mol):
+
+| Start | Energy | Final gradient norm | Iterations / evaluations | Termination |
+| --- | --- | ---: | --- | --- |
+| mini fixtures, direct, displaced pose | 12.447019 → -0.088157 | 4.175e-3 | 37 / 463 | line-search-failed |
+| mini fixtures, 0.375 A grid, displaced pose | 12.378032 → -0.562654 | 6.887e-1 | 102 / 543 | line-search-failed |
+| 3PTB, direct, crystal pose | -6.189371 → -6.506152 | 1.080e-1 | 29 / 504 | line-search-failed |
+
+**None of the three solves converged.** A one-off probe along `-gradient` from each final point found: for 3PTB a +3.38e-3 energy jump that stays as the step shrinks to 1e-12, with one pair leaving the 8 A cutoff (the hard-cutoff discontinuity); for the grid case, agreement with the linear prediction only for steps of 1e-8 and below, consistent with a nearby cell face (face crossing not directly identified); for the mini direct case, agreement at all tested steps, so the failure along the quasi-Newton direction is unexplained. These runs show that the chart works with the optimizer, not that molecular minimization is adequate; FD-006.01 must address termination on this objective.
+- Checks on 2026-12-02, Rust 1.85.1: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and `cargo test --workspace --locked --offline` passed with 112 tests; 2 live-GPU tests were ignored. Before the fixes, temporary probes reproduced the subnormal-normalization, antipodal-quaternion, non-finite-reset, ADADELTA higher-energy and root-hydrogen anchor defects. The debug-profile scoring test builds four 0.375 A grids (about 23–33 s each).
+
 ### FD-003 — CPU molecular objective and grids
 
 Extend pair references to a declared receptor–ligand objective with correct atom typing and exclusions. Add the chosen grid layout/interpolation and its derivative. Pin the upstream scorer version used for comparison. State which corrections and refinement differences remain unsupported.
@@ -131,7 +152,7 @@ Acceptance:
 
 #### FD-003 completion note
 
-**Open item:** no comparison with a pinned upstream executable or upstream-generated fixture was run. The third acceptance criterion above is therefore **not met**, and no Vina compatibility is claimed. The owner decides whether FD-004 may start against the internal reference alone.
+**Open item:** when this note was written, no upstream comparison existed. `fd-002-003-spec-align` later added a [comparison with stored Vina 1.2.7 values](compatibility-and-validation.md#9-fd-00304-stored-vina-reference-comparison) for inter, intra and total at four crystal poses. Vina was not re-run, there are no per-term or gradient references, and the grid differs from the stored values by 0.34–1.02 kcal/mol on the intermolecular term. The third acceptance criterion above is therefore only partly addressed, and no Vina compatibility is claimed.
 
 1. **Revision and files:** uncommitted changes on base `74fca72460b9b8a2d748c3d67461bba25e7b64d6`. `crates/fd-scoring` (`lib.rs` scalar pair energy; new `molecular`, `grid`, `reporting` modules), `crates/fd-chem` (`build_molecular_system`, exclusion predicates, new `scoring_tests`), `crates/fd-cli` (`score-complex`, status/help, tests) and this file. No external dependency was added; `fd-scoring` does not depend on `fd-chem`.
 2. **Supported subset:**
@@ -146,7 +167,9 @@ Acceptance:
 3. **Commands (2026-12-02, Rust 1.85.1):** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and `cargo test --workspace --locked --offline` passed: 78 tests (fd-chem 30, fd-cli 15, fd-core 2, fd-cuda 4, fd-optim 12, fd-scoring 15). The live GPU test was ignored. The `ferrumdock status` test assertion for molecular scoring changed from `not implemented` to `available`, which changes an existing verifier.
 4. **References, fixtures and tolerances:** the reported-score form follows the [chemistry specification](chemistry-and-scoring.md), which pins AutoDock Vina `bb64e5e26b520569a86360d69248069b5e665b3f`; upstream was not re-inspected or executed. The committed fixtures have no movable intramolecular pair, so exclusion and intramolecular gradient tests use synthetic one- and two-torsion ligands built in memory; the topological rule is also compared with distances under perturbed torsions. Pose-parameter finite differences (step 1e-6, absolute tolerance 1e-6, guarded 1e-4 from cutoffs, pair kinks, cell and box faces) pass in both modes for the three fixture ligands and both synthetic ones, inside and partly outside the box. Grid nodes match direct sums within 1e-12. Against `mini_receptor`, RMS grid-minus-direct error over the 4 probe sites of `one_torsion_ligand` at 235 fixed off-lattice points more than 2.5 angstroms from every receptor atom, in an 8 x 8 x 6 angstrom box, was 0.149, 0.0440 and 0.0121 kcal/mol at spacings 1.0, 0.5 and 0.25 angstroms. This excludes the steep repulsive core and is not a general accuracy bound.
 5. **GPU:** not applicable.
-6. **Next eligible task:** FD-004, after owner acceptance of FD-003 including the open comparison.
+6. **Next eligible task:** the open part of FD-003.04, and FD-004 after owner acceptance of FD-003. The FD-004a prototype was committed separately (`24f3888`) and does not complete FD-004.
+
+The counts, base revision and limits in items 1–4 describe that revision; molecular optimization has since been exercised as recorded in the [FD-002 follow-up](#fd-002-completion-note).
 
 ### FD-004 and FD-005 — CUDA prototype and decision
 

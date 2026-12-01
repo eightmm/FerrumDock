@@ -41,6 +41,11 @@ Rust toolchain 설치에는 네트워크가 필요할 수 있다. 설치 후 wor
 
 ## 다음 세션에 전달할 작업 지시문
 
+> 2026-12-02 (`fd-002-003-spec-align`): FD-002와 FD-003의 CPU 기준 구현이 있고
+> FD-004a prototype 코드가 있다. 다음 작업은 아래 원문이 아니라
+> [implementation-plan.md](implementation-plan.md#task-graph)의 상태표를 따른다.
+> FD-003.04는 crystal pose 점수 비교만 했고 per-term/gradient 비교는 남았다.
+
 > 2026-12-02: FD-001은 `fdmol-v1` 범위에서 구현했고 owner 검토를 기다린다
 > ([근거](implementation-plan.md#fd-001-completion-note)).
 > `cargo run -p fd-cli -- inspect-prepared fixtures/two_torsion_ligand.fdmol`로

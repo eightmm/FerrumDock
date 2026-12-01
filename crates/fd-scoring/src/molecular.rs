@@ -10,7 +10,9 @@
 //! [`EvalError::SingularGeometry`] error and is never regularized.
 
 use crate::{AtomSite, ReceptorGrid, VinaPairScorer};
-use fd_core::{EvalError, MolecularKinematics, Pose, Vec3};
+use fd_core::{
+    validate_buffers, EvalError, LocalChart, MolecularKinematics, Objective, Pose, Vec3,
+};
 use std::collections::BTreeSet;
 
 /// Number of ordinary Vina XS probe types.
@@ -234,7 +236,7 @@ impl MolecularSystem {
         let mut atoms = BTreeSet::new();
         for site in &self.ligand_sites {
             site.validate()?;
-            if site.atom_index >= self.kinematics.reference_coords.len()
+            if site.atom_index >= self.kinematics.reference_coords().len()
                 || !atoms.insert(site.atom_index)
             {
                 return Err(EvalError::InvalidInput(
@@ -295,7 +297,7 @@ impl MolecularSystem {
         external: impl Fn(&XsSiteTemplate, Vec3) -> Result<SiteEnergy, EvalError>,
     ) -> Result<MolecularEvaluation, EvalError> {
         self.validate()?;
-        let atom_count = self.kinematics.reference_coords.len();
+        let atom_count = self.kinematics.reference_coords().len();
         let mut atom_coords = vec![Vec3::ZERO; atom_count];
         self.kinematics.apply_pose(pose, &mut atom_coords)?;
         let mut atom_gradients = vec![Vec3::ZERO; atom_count];
@@ -362,7 +364,8 @@ pub(crate) struct SiteEnergy {
 ///
 /// This is deliberately not [`fd_core::Objective`]: the gradient is the
 /// derivative with respect to a [`Pose::retract`] increment at zero, which is
-/// not the gradient of a fixed Euclidean rotation chart away from zero.
+/// not the gradient of a fixed Euclidean rotation chart away from zero. Use
+/// [`FixedChartObjective`] with Euclidean optimizers.
 #[derive(Clone, Copy, Debug)]
 pub struct PoseObjective<'a> {
     system: &'a MolecularSystem,
@@ -382,7 +385,7 @@ impl<'a> PoseObjective<'a> {
     }
 
     pub fn dimension(&self) -> usize {
-        6 + self.system.kinematics.joints.len()
+        6 + self.system.kinematics.joints().len()
     }
 
     /// Overwrite `gradient` and return the search objective. `gradient` is left
@@ -404,6 +407,67 @@ impl<'a> PoseObjective<'a> {
 
     pub fn retract(&self, pose: &Pose, delta: &[f64]) -> Result<Pose, EvalError> {
         pose.retract(delta)
+    }
+}
+
+/// The search objective in the fixed coordinates of a [`LocalChart`], usable
+/// with Euclidean optimizers. One chart lasts for one local solve: the base is
+/// never moved, so optimizer history needs no transport.
+///
+/// Points have the layout `[delta_t (angstrom), phi (radian), eta (radian)]`
+/// documented on [`LocalChart`]. `||phi|| >= pi` is [`EvalError::OutOfDomain`],
+/// which the `fd-optim` line searches treat as a rejected trial. The value is
+/// the search objective, including the box penalty; it is not a reported score.
+#[derive(Clone, Debug)]
+pub struct FixedChartObjective<'a> {
+    objective: PoseObjective<'a>,
+    chart: LocalChart,
+}
+
+impl<'a> FixedChartObjective<'a> {
+    /// Analytic receptor-ligand pairs around `base`.
+    pub fn direct(system: &'a MolecularSystem, base: Pose) -> Result<Self, EvalError> {
+        Self::new(PoseObjective::direct(system), base)
+    }
+
+    /// Interpolated receptor-ligand energy around `base`.
+    pub fn grid(
+        system: &'a MolecularSystem,
+        grid: &'a ReceptorGrid,
+        base: Pose,
+    ) -> Result<Self, EvalError> {
+        grid.check_matches(system)?;
+        Self::new(PoseObjective::grid(system, grid), base)
+    }
+
+    fn new(objective: PoseObjective<'a>, base: Pose) -> Result<Self, EvalError> {
+        let chart = LocalChart::new(base)?;
+        if chart.dimension() != objective.dimension() {
+            return Err(EvalError::Dimension {
+                expected: objective.dimension(),
+                actual: chart.dimension(),
+            });
+        }
+        Ok(Self { objective, chart })
+    }
+
+    pub fn chart(&self) -> &LocalChart {
+        &self.chart
+    }
+}
+
+impl Objective for FixedChartObjective<'_> {
+    fn dimension(&self) -> usize {
+        self.chart.dimension()
+    }
+
+    fn evaluate(&self, point: &[f64], gradient: &mut [f64]) -> Result<f64, EvalError> {
+        validate_buffers(point, gradient, self.dimension())?;
+        let pose = self.chart.pose_at(point)?;
+        let mut tangent = vec![0.0; self.dimension()];
+        let energy = self.objective.evaluate_pose(&pose, &mut tangent)?;
+        self.chart.pullback_gradient(point, &tangent, gradient)?;
+        Ok(energy)
     }
 }
 

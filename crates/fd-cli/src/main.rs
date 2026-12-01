@@ -159,7 +159,10 @@ fn status(args: &[String]) -> Result<(), CliError> {
         }
     );
     println!("CUDA hardware probed: {}", cuda.hardware_probed);
-    println!("L-BFGS / ADADELTA / model rescoring / multi-GPU: planned, not implemented");
+    println!(
+        "CPU Euclidean L-BFGS / cautious L-BFGS / ADADELTA references: library only, not compared for docking"
+    );
+    println!("Model rescoring / multi-GPU: planned, not implemented");
     println!("Vina/GNINA parity and speedup: not established");
     Ok(())
 }

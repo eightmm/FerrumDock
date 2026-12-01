@@ -1,6 +1,6 @@
 # Molecular poses and docking search specification
 
-Status: **proposed implementation contract; not executable docking support**. Updated 2026-12-01.
+Status: **proposed implementation contract; not executable docking support**. Updated 2026-12-02. Parts of sections 2 and 3 now have a CPU implementation; see [implementation status](#32-cpu-implementation-status).
 
 This document makes the remaining geometry, local optimization, global search,
 and candidate-output work concrete. It describes a proposed FerrumDock baseline,
@@ -197,9 +197,32 @@ retracts into a new tangent frame after each iteration must define vector
 transport and curvature updates; that is a separate implementation from this
 fixed-chart baseline.
 
-The existing generic `Objective` does not supply any of these calculations.
-A future adapter may expose this chart through that numerical interface only
-after its complete value/gradient consistency tests pass.
+The generic `Objective` does not supply any of these calculations itself; an
+adapter may expose this chart through that numerical interface only with
+value/gradient consistency tests.
+
+### 3.2 CPU implementation status
+
+- `MolecularKinematics` with `c0` from `PreparedMolecule::to_kinematics` follows
+  section 2.1: unweighted root heavy-atom centroid. Empty, duplicated or moving
+  root atoms and a root without heavy atoms are errors. The selected root IDs
+  are derived from `root_atom_indices`; they are not stored in a separate
+  geometry profile.
+- `fd_core::LocalChart` implements section 3.1 with `||phi|| < pi`;
+  `left_jacobian_so3` and `left_jacobian_transpose_mul` use Taylor series below
+  `1e-2` rad. `fd_scoring::FixedChartObjective` exposes it as an `Objective`.
+  Out-of-chart points are `EvalError::OutOfDomain`.
+- One chart is used per solve. The restart-at-a-new-base policy is not
+  implemented.
+- Differences from the table in section 2: `Pose::translation` is the offset
+  `t - c0` (so the reference pose has zero translation, and the chart's
+  `delta_t` is unaffected), and stored torsions are wrapped to `(-pi, pi]`
+  rather than `[-pi, pi)`.
+- Tests: Jacobian against the exponential map, chart finite differences on a
+  synthetic geometry, and at `||phi|| = 0.7` rad on `mini_receptor` (direct and
+  grid) and 3PTB (direct) in `crates/fd-cli/tests/fixed_chart.rs`.
+- Section 4's local-result fields (feasibility and energy-only counts) and all
+  of sections 6 onward remain unimplemented.
 
 ## 4. Local minimization contract
 

@@ -1,9 +1,26 @@
 //! Small, CPU-reference contracts shared by the FerrumDock bootstrap.
 //!
-//! Molecular coordinates use angstroms; angles will use radians. The current
-//! [`Objective`] is an ordinary Euclidean numerical interface, **not** an
-//! SE(3)/torsion optimizer, a CUDA ABI, or a stable plugin interface. A future
-//! molecular pose implementation supplies a separate retraction and projection.
+//! Molecular coordinates use angstroms and angles use radians. [`Objective`] is
+//! an ordinary Euclidean numerical interface, **not** a CUDA ABI or a stable
+//! plugin interface. It knows nothing about SE(3) or torsions: molecular code
+//! reaches it only through a coordinate map such as [`LocalChart`].
+//!
+//! # Pose tangent parameters
+//!
+//! A molecule with `T` torsions has `D = 6 + T` tangent parameters, in this
+//! order. Derivative units assume an energy in kcal/mol.
+//!
+//! | Index | Increment | Unit | Derivative unit |
+//! | --- | --- | --- | --- |
+//! | `0..3` | translation | angstrom | kcal/(mol angstrom) |
+//! | `3..6` | world-frame rotation vector | radian | kcal/(mol radian) |
+//! | `6..6+T` | torsion offsets in joint order | radian | kcal/(mol radian) |
+//!
+//! [`Pose::retract`] applies such an increment (`Q <- Exp(delta) * Q`) and
+//! [`MolecularKinematics::project_gradient`] returns the derivative with
+//! respect to that increment **at zero**. [`LocalChart`] instead gives fixed
+//! coordinates around one base pose, whose rotational derivative away from the
+//! base needs [`left_jacobian_transpose_mul`].
 
 #![forbid(unsafe_code)]
 
@@ -48,18 +65,38 @@ impl Vec3 {
         self.dot(self)
     }
 
+    /// The unit vector along `self`, if its norm exceeds `min_norm`.
+    ///
+    /// Components are first divided by the largest magnitude, so subnormal and
+    /// near-overflow vectors neither lose precision nor produce non-finite
+    /// results. Non-finite components are [`EvalError::NonFinite`], a negative
+    /// or non-finite `min_norm` is [`EvalError::InvalidInput`], and a zero or
+    /// too short vector is [`EvalError::SingularGeometry`].
     pub fn try_normalize(self, min_norm: f64) -> Result<Self, EvalError> {
-        let n = self.norm();
-        if !self.is_finite()
-            || !n.is_finite()
-            || !min_norm.is_finite()
-            || min_norm < 0.0
-            || n <= min_norm
-            || n == 0.0
-        {
-            return Err(EvalError::SingularGeometry("invalid vector norm"));
+        if !self.is_finite() {
+            return Err(EvalError::NonFinite("vector"));
         }
-        Ok(self * (1.0 / n))
+        if !min_norm.is_finite() || min_norm < 0.0 {
+            return Err(EvalError::InvalidInput(
+                "minimum norm must be finite and non-negative",
+            ));
+        }
+        let scale = self.x.abs().max(self.y.abs()).max(self.z.abs());
+        if scale == 0.0 {
+            return Err(EvalError::SingularGeometry("zero vector norm"));
+        }
+        let scaled = Self::new(self.x / scale, self.y / scale, self.z / scale);
+        // In [1, sqrt(3)]. `scale * length` may overflow to infinity, which
+        // still compares correctly against a finite `min_norm`.
+        let length = scaled.norm();
+        if scale * length <= min_norm {
+            return Err(EvalError::SingularGeometry("vector is too short"));
+        }
+        Ok(Self::new(
+            scaled.x / length,
+            scaled.y / length,
+            scaled.z / length,
+        ))
     }
 
     pub fn dot(self, rhs: Self) -> f64 {
@@ -126,9 +163,16 @@ pub struct ScoreMetadata {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvalError {
-    Dimension { expected: usize, actual: usize },
+    Dimension {
+        expected: usize,
+        actual: usize,
+    },
     NonFinite(&'static str),
     InvalidInput(&'static str),
+    /// Finite parameters outside the domain of a coordinate map, such as a
+    /// [`LocalChart`] rotation of `pi` or more. Optimizers reject such a trial
+    /// point and shorten the step; for an initial point it is a hard error.
+    OutOfDomain(&'static str),
     SingularGeometry(&'static str),
 }
 
@@ -139,7 +183,9 @@ impl fmt::Display for EvalError {
                 write!(f, "dimension mismatch: expected {expected}, got {actual}")
             }
             Self::NonFinite(name) => write!(f, "non-finite {name}"),
-            Self::InvalidInput(message) | Self::SingularGeometry(message) => f.write_str(message),
+            Self::InvalidInput(message)
+            | Self::OutOfDomain(message)
+            | Self::SingularGeometry(message) => f.write_str(message),
         }
     }
 }
@@ -175,4 +221,43 @@ pub fn validate_buffers(
         return Err(EvalError::NonFinite("objective parameters"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalization_survives_extreme_magnitudes() {
+        for scale in [5e-324, 1e-320, f64::MIN_POSITIVE, 1.0, 1e200, f64::MAX] {
+            let unit = Vec3::new(scale, -scale, scale).try_normalize(0.0).unwrap();
+            assert!(unit.is_finite(), "{scale}: {unit:?}");
+            assert!((unit.norm() - 1.0).abs() < 1e-14, "{scale}: {unit:?}");
+            assert!(unit.x > 0.0 && unit.y < 0.0);
+        }
+        let axis = Vec3::new(0.0, 1e-320, 0.0).try_normalize(0.0).unwrap();
+        assert_eq!(axis, Vec3::new(0.0, 1.0, 0.0));
+    }
+
+    #[test]
+    fn normalization_reports_distinct_errors() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(matches!(
+                Vec3::new(1.0, bad, 0.0).try_normalize(0.0),
+                Err(EvalError::NonFinite(_))
+            ));
+        }
+        for bad in [f64::NAN, f64::INFINITY, -1.0] {
+            assert!(matches!(
+                Vec3::new(1.0, 0.0, 0.0).try_normalize(bad),
+                Err(EvalError::InvalidInput(_))
+            ));
+        }
+        for (v, minimum) in [(Vec3::ZERO, 0.0), (Vec3::new(1e-7, 0.0, 0.0), 1e-6)] {
+            assert!(matches!(
+                v.try_normalize(minimum),
+                Err(EvalError::SingularGeometry(_))
+            ));
+        }
+    }
 }

@@ -100,23 +100,19 @@ pub struct PreparedMolecule {
 }
 
 impl PreparedMolecule {
+    /// Ligand pose kinematics over all atoms in prepared order.
+    ///
+    /// The fixed anchor `c0` is the unweighted centroid of the **heavy** atoms
+    /// of the root rigid fragment (`docs/search-and-pose-spec.md` section 2.1);
+    /// root hydrogens do not shift it. An empty, out-of-range or duplicated
+    /// root list, a root atom inside any moving subtree, and a root without a
+    /// heavy atom are errors.
     pub fn to_kinematics(&self) -> Result<MolecularKinematics, PrepareError> {
         if self.provenance.role == MoleculeRole::Receptor {
             return Err(PrepareError::ReceptorKinematics);
         }
         let coords: Vec<_> = self.atoms.iter().map(|a| a.raw.position_angstrom).collect();
-        let roots: Vec<_> = if self.root_atom_indices.is_empty() {
-            (0..coords.len()).collect()
-        } else {
-            self.root_atom_indices.clone()
-        };
-        if roots.is_empty() || roots.iter().any(|&i| i >= coords.len()) {
-            return Err(PrepareError::Kinematics(EvalError::InvalidInput(
-                "invalid root atoms",
-            )));
-        }
-        let pivot =
-            roots.iter().fold(Vec3::ZERO, |sum, &i| sum + coords[i]) * (1.0 / roots.len() as f64);
+        let pivot = self.root_heavy_centroid()?;
         let joints = self
             .branches
             .iter()
@@ -127,6 +123,40 @@ impl PreparedMolecule {
             })
             .collect();
         MolecularKinematics::new(coords, pivot, joints).map_err(PrepareError::Kinematics)
+    }
+
+    fn root_heavy_centroid(&self) -> Result<Vec3, PrepareError> {
+        let invalid = |message| PrepareError::Kinematics(EvalError::InvalidInput(message));
+        if self.root_atom_indices.is_empty() {
+            return Err(invalid("ligand has no root atoms"));
+        }
+        let mut roots = BTreeSet::new();
+        for &index in &self.root_atom_indices {
+            if index >= self.atoms.len() {
+                return Err(invalid("root atom index out of bounds"));
+            }
+            if !roots.insert(index) {
+                return Err(invalid("duplicate root atom index"));
+            }
+        }
+        if self
+            .branches
+            .iter()
+            .any(|b| b.subtree_atom_indices.iter().any(|i| roots.contains(i)))
+        {
+            return Err(invalid("a root atom is in a moving branch subtree"));
+        }
+        let heavy: Vec<_> = roots
+            .iter()
+            .map(|&index| &self.atoms[index])
+            .filter(|atom| atom.element != Element::H)
+            .map(|atom| atom.raw.position_angstrom)
+            .collect();
+        if heavy.is_empty() {
+            return Err(invalid("root fragment has no heavy atom"));
+        }
+        let sum = heavy.iter().fold(Vec3::ZERO, |sum, &x| sum + x);
+        Ok(sum * (1.0 / heavy.len() as f64))
     }
 
     /// `(atom index, XS type)` of every XS-active atom in input order.

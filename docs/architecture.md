@@ -1,6 +1,6 @@
 # Architecture draft
 
-Status: accepted direction; most components below are planned. Updated 2026-12-01.
+Status: accepted direction; device execution, search and docking below are planned. Updated 2026-12-02.
 
 **FerrumDock is starting with empirical docking acceleration.** Rust owns the host runtime; CUDA C++ is the intended implementation language for expensive device operations. Extensible scoring and optimization interfaces support that goal. AI model integration is deferred.
 
@@ -10,24 +10,33 @@ Use the [document index](README.md) for detailed prepared-input, pose/search,
 CUDA, scoring-extension and CLI/output contracts. This document owns the overall
 boundaries; detailed work and evidence live in [the backlog](implementation-backlog.md).
 
-## 1. What exists at bootstrap
+## 1. What exists now
 
-The initial workspace supplies small CPU numerical references, contracts, and a CLI development entry point. The pair scorer evaluates a subset of a Vina-style calculation; the optimizer operates on a generic Euclidean objective. Neither constitutes a molecular docking implementation.
+The workspace supplies CPU references for prepared input (FD-001), pose geometry
+(FD-002) and the molecular objective with a receptor grid (FD-003), plus CUDA
+pair and grid-evaluation prototypes (FD-004a). None of this is molecular
+docking: there is no search and no pose output.
 
-| Component | Bootstrap status | Intended next responsibility |
+| Component | Current status | Intended next responsibility |
 | --- | --- | --- |
-| `fd-core` | Basic numerical types and validation | Prepared molecular data, pose state, identifiers, explicit units |
-| `fd-chem` | Strict PDBQT record/document parsers; AD4/XS registries; `fdmol-v1` prepared import with declared topology, atom maps, typing and provenance | Further input formats and chemistry profiles |
-| `fd-scoring` | CPU Vina pair-term reference | Objective evaluation, energy/coordinate derivatives, score metadata |
-| `fd-optim` | Generic CPU BFGS reference | Molecular local minimization and controlled optimizer experiments |
-| `fd-cuda` | Explicit unavailable-backend boundary | Device resources, kernel launches, native device algorithms |
-| `fd-cli` | Status, planning, synthetic demo, pair-scoring entry points | Validated real docking commands and reproducible run manifests |
+| `fd-core` | Vectors, errors, `Objective`; poses, torsion kinematics, gradient projection and `LocalChart` | Task identifiers and device-facing layouts |
+| `fd-chem` | Strict PDBQT record/document parsers; AD4/XS registries; `fdmol-v1` prepared import with declared topology, atom maps, typing, provenance and system construction | Further input formats and chemistry profiles |
+| `fd-scoring` | Vina pair terms; direct and trilinear-grid molecular objective, reporting forms, `FixedChartObjective` | Upstream per-term references; grid persistence |
+| `fd-optim` | Generic CPU BFGS, L-BFGS, cautious L-BFGS and ADADELTA references | Molecular local-minimization baseline and controlled experiments |
+| `fd-cuda` | Driver wrappers and pair/grid pose-evaluation prototypes; docking reports unavailable | FD-004 validation, then device search |
+| `fd-cli` | Status, planning, synthetic demo, pair scoring, `inspect-prepared`, `score-complex` | Validated real docking commands and reproducible run manifests |
 
-There is no CUDA acceleration, molecular input preparation, full Vina scoring, Monte Carlo docking, GNINA compatibility guarantee, or AI model execution at this stage. A request to run unimplemented docking must fail with a clear error. Synthetic demonstrations must not emit molecular poses or docking-success claims.
+There is no chemical perception or preparation, established Vina parity, Monte
+Carlo docking, GNINA compatibility guarantee, or AI model execution. CUDA
+prototypes are not validated acceleration; their live GPU tests are opt-in and
+this document records no live run. A request to run unimplemented docking must
+fail with a clear error. Synthetic demonstrations must not emit molecular poses
+or docking-success claims. Four prepared RCSB complexes (10GS, 3PTB, 1STP,
+1HSG) have a [partial score comparison](compatibility-and-validation.md#9-fd-00304-stored-vina-reference-comparison).
 
 The six-crate split separates chemistry preparation contracts from numerical computation. Search, batching, and Python bindings need not become separate crates until real code establishes a useful boundary. [chemistry-and-scoring.md](chemistry-and-scoring.md) defines input fields, typing policies, pair formulas, molecular accounting, and reporting requirements.
 
-The numerical interface currently consists of `fd_core::Objective` with a dimension and a joint value/gradient evaluation. `fd_scoring::VinaPairScorer` evaluates explicitly typed atom pairs, and `fd_scoring::Quadratic` supports the synthetic optimizer demo. Score metadata records direction, unit, and gradient support; it does not imply a full plugin runtime.
+The numerical interface currently consists of `fd_core::Objective` with a dimension and a joint value/gradient evaluation. `fd_scoring::VinaPairScorer` evaluates explicitly typed atom pairs, and `fd_scoring::Quadratic` supports the synthetic optimizer demo. Score metadata records direction, unit, and gradient support; it does not imply a full plugin runtime. `fd_scoring::FixedChartObjective` adapts the molecular search objective to `Objective` through a fixed local chart. Crate dependencies stay acyclic: `fd-core` <- `fd-scoring` <- `fd-chem` <- `fd-cli`.
 
 The pair reference has a hard 8 Å center-distance cutoff and rejects coincident atom centers because their Cartesian derivative is undefined. Piecewise term boundaries have an explicit derivative convention in source. It does not infer atom radii, donors/acceptors, hydrophobicity, or any other chemistry from coordinates.
 
@@ -82,7 +91,7 @@ That degrees-of-freedom formula assumes the declared single-ligand scope. A quat
 
 For `X = f(q)`, convert Cartesian derivatives using `g_q = J(q)^T g_X`. Test this transformation against finite differences for translation, tangent rotations, and each torsion. Rotation updates require normalization and a consistent convention; torsions require periodic wrapping. Quasi-Newton history must not treat an angle wrap or a quaternion sign flip as a large physical displacement. Changes of tangent frame need a defined transport or reset policy.
 
-Hydrogen placement, protonation, aromaticity, atom typing, bond order, rotatable-bond selection, intramolecular exclusions, and receptor preparation materially affect results. The first implementation should accept explicitly prepared fixtures and record their provenance. It should not silently guess these properties from coordinates or attempt to replace a chemistry toolkit during the CUDA prototype. The current PDBQT atom-record parser supplies raw fields only; full `ROOT/BRANCH/TORSDOF` import and topology-dependent AD4-to-XS typing remain unfinished.
+Hydrogen placement, protonation, aromaticity, atom typing, bond order, rotatable-bond selection, intramolecular exclusions, and receptor preparation materially affect results. The first implementation should accept explicitly prepared fixtures and record their provenance. It should not silently guess these properties from coordinates or attempt to replace a chemistry toolkit during the CUDA prototype. `fdmol-v1` import handles `ROOT/BRANCH/TORSDOF` and AD4-to-XS typing from a declared graph; it does not perform that external preparation.
 
 ## 4. Scoring contracts
 
@@ -110,7 +119,7 @@ Grid interpolation and its derivative must be tested as a pair. Do not compare a
 
 ## 5. Optimizer and search contracts
 
-The local optimizer owns step directions, line search, history/workspace, stopping rules, and objective-evaluation budgets. It returns a termination reason, best valid state, and evaluation counts. Nonfinite values, exhausted budgets, line-search failure, and successful convergence are different outcomes.
+The local optimizer owns step directions, line search, history/workspace, stopping rules, and objective-evaluation budgets. It returns a termination reason, best valid state, and evaluation counts. In the CPU references, line-search methods return the last accepted point (their energies do not increase) and ADADELTA returns its lowest-energy state. Nonfinite values, exhausted budgets, line-search failure, and successful convergence are different outcomes.
 
 Global search owns initialization, mutation, independent trajectories, MC acceptance, candidate retention, and diversity. An optimizer replacement can alter the distribution of local minima even if the scoring formula is unchanged. Therefore local numerical tests and end-to-end docking-quality tests serve different purposes.
 
@@ -137,4 +146,4 @@ Use capability labels supported by evidence:
 - **Validated GPU backend:** CPU/GPU numerical tests and real workload benchmarks pass.
 - **Compatible with a named upstream version:** an explicit compatibility report identifies the version, preparation, parameters, tolerances, and behavioral differences.
 
-The current label is **reference scaffold**. No release should describe CUDA, docking, a scorer, or an optimizer as supported solely because an enum or configuration field names it.
+The current label is **reference component**. No release should describe CUDA, docking, a scorer, or an optimizer as supported solely because an enum or configuration field names it.

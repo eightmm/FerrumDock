@@ -170,7 +170,7 @@ fn probe_table_and_site_mapping_match_the_xs_registry() {
             XsSiteTemplate::from_type_id(index, kind as u8).unwrap()
         );
     }
-    assert_eq!(built.kinematics.reference_coords.len(), 7);
+    assert_eq!(built.kinematics.reference_coords().len(), 7);
     assert_eq!(built.receptor_sites.len(), 10);
 }
 
@@ -231,8 +231,9 @@ fn fixed_distance_rule_agrees_with_perturbed_geometry() {
             kinematics.apply_pose(&pose, &mut coords).unwrap();
             for i in 0..n {
                 for j in 0..i {
-                    let reference =
-                        (kinematics.reference_coords[i] - kinematics.reference_coords[j]).norm();
+                    let reference = (kinematics.reference_coords()[i]
+                        - kinematics.reference_coords()[j])
+                        .norm();
                     changed[i][j] |= ((coords[i] - coords[j]).norm() - reference).abs() > 1e-9;
                 }
             }

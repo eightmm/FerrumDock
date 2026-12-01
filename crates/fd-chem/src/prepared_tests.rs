@@ -900,12 +900,12 @@ fn fixture_kinematics_gradients_and_receptor_rejection() {
     for fixture in [RIGID, ONE, TWO] {
         let molecule = prepare_molecule(fixture.0, fixture.1).unwrap();
         let k = molecule.to_kinematics().unwrap();
-        let mut pose = Pose::identity(k.joints.len());
+        let mut pose = Pose::identity(k.joints().len());
         let delta: Vec<_> = (0..pose.dof())
             .map(|i| if i < 3 { 0.2 } else { 0.3 })
             .collect();
         pose = pose.retract(&delta).unwrap();
-        let mut coords = vec![Vec3::ZERO; k.reference_coords.len()];
+        let mut coords = vec![Vec3::ZERO; k.reference_coords().len()];
         k.apply_pose(&pose, &mut coords).unwrap();
         let grads: Vec<_> = coords
             .iter()
@@ -937,4 +937,83 @@ fn fixture_kinematics_gradients_and_receptor_rejection() {
             .to_kinematics(),
         Err(PrepareError::ReceptorKinematics)
     ));
+}
+
+/// A methanol-like ligand whose root holds a carbon, an oxygen and a hydrogen
+/// on the oxygen (`HD`) or carbon (`H`), with a one-atom branch.
+fn root_hydrogen_ligand(hydrogen_type: &str, parent: u32, policy: &str) -> PreparedMolecule {
+    let atom = |serial: u32, name: &str, x: f64, y: f64, kind: &str| {
+        format!(
+            "ATOM  {serial:>5}  {name:<3} LIG A   1    {x:>8.3}{y:>8.3}{:>8.3}  1.00  0.00    {:>6.3} {kind}",
+            0.0, 0.0
+        )
+    };
+    let pdbqt = [
+        "ROOT".to_owned(),
+        atom(1, "C1", 0.0, 0.0, "C"),
+        atom(2, "O1", 1.4, 0.0, "OA"),
+        atom(3, "H1", 5.0, 7.0, hydrogen_type),
+        "ENDROOT".to_owned(),
+        "BRANCH   1   4".to_owned(),
+        atom(4, "C2", -0.6, 1.4, "C"),
+        atom(5, "C3", -2.1, 1.4, "C"),
+        "ENDBRANCH   1   4".to_owned(),
+        "TORSDOF 1".to_owned(),
+    ]
+    .join("\n");
+    let manifest = format!(
+        "schema_version fdmol-v1\nmolecule_id root-hydrogen\nrole ligand\n\
+         coordinate_unit angstrom\ncharge_unit elementary_charge\n\
+         preparation_tool hand-authored-synthetic\npreparation_version 1\n\
+         preparation_options written in a test\ntyping_policy vina-xs-bb64e5e-v1\n\
+         hydrogen_policy {policy}\nbond_source authoritative-graph\n\
+         bond 1 2 single aromatic=false rotatable=false\n\
+         bond {parent} 3 single aromatic=false rotatable=false\n\
+         bond 1 4 single aromatic=false rotatable=true\n\
+         bond 4 5 single aromatic=false rotatable=false\n"
+    );
+    prepare_molecule(&manifest, &pdbqt).unwrap()
+}
+
+#[test]
+fn root_hydrogens_do_not_shift_the_anchor() {
+    for (hydrogen_type, parent, policy) in [
+        ("HD", 2, "united-nonpolar-polar-retained"),
+        ("H", 1, "explicit-all"),
+    ] {
+        let molecule = root_hydrogen_ligand(hydrogen_type, parent, policy);
+        assert_eq!(molecule.root_atom_indices, [0, 1, 2]);
+        let kinematics = molecule.to_kinematics().unwrap();
+        assert!(
+            (kinematics.pivot_ref() - fd_core::Vec3::new(0.7, 0.0, 0.0)).norm() < 1e-12,
+            "{hydrogen_type}: {:?}",
+            kinematics.pivot_ref()
+        );
+        // The hydrogen is still part of the pose geometry.
+        assert_eq!(kinematics.reference_coords().len(), 5);
+    }
+}
+
+#[test]
+fn invalid_root_lists_are_rejected_without_fallback() {
+    use fd_core::EvalError;
+    let molecule = root_hydrogen_ligand("HD", 2, "united-nonpolar-polar-retained");
+    for (roots, expected) in [
+        (vec![], "ligand has no root atoms"),
+        (vec![0, 99], "root atom index out of bounds"),
+        (vec![0, 1, 0], "duplicate root atom index"),
+        // The branch child and another moving atom.
+        (vec![0, 3], "a root atom is in a moving branch subtree"),
+        (vec![0, 4], "a root atom is in a moving branch subtree"),
+        (vec![2], "root fragment has no heavy atom"),
+    ] {
+        let mut bad = molecule.clone();
+        bad.root_atom_indices = roots;
+        match bad.to_kinematics() {
+            Err(PrepareError::Kinematics(EvalError::InvalidInput(message))) => {
+                assert_eq!(message, expected, "{:?}", bad.root_atom_indices)
+            }
+            other => panic!("{:?}: {other:?}", bad.root_atom_indices),
+        }
+    }
 }
