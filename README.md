@@ -70,15 +70,24 @@ synthetic quadratic on the CPU. See [examples](examples/README.md).
 
 ## Design and implementation guide
 
+Start with the [documentation map](docs/README.md). It separates implemented
+behavior, detailed design drafts, remaining work and unresolved choices.
+
 | Read this | Purpose |
 | --- | --- |
 | [CLI handoff](docs/cli-handoff.md) | 다음 CLI 코딩 세션에서 실행할 명령과 작업 지시문 |
 | [Chemistry and scoring specification](docs/chemistry-and-scoring.md) | Input parsing, chemical typing, radii, topology, scoring and gradients |
+| [Prepared input specification](docs/prepared-input-spec.md) | Proposed molecule schema, authoritative graph, atom maps and structural validation |
+| [Pose and search specification](docs/search-and-pose-spec.md) | Rotations/torsions, gradient projection, MC state, RNG, budgets and candidate diversity |
 | [Architecture](docs/architecture.md) | Rust/CUDA boundaries and future extension contracts |
-| [Implementation plan](docs/implementation-plan.md) | Ordered tasks, dependencies and completion evidence |
+| [CUDA backend specification](docs/cuda-backend-spec.md) | Device layout, ABI, stream/buffer ownership, errors and profiling |
+| [Scoring extension specification](docs/scoring-extension-spec.md) | Native empirical profiles and deferred model adapter capabilities |
+| [Implementation plan](docs/implementation-plan.md) / [detailed backlog](docs/implementation-backlog.md) | Milestone status and 60 remaining work items with dependencies and completion evidence |
 | [Optimizer experiments](docs/optimizers.md) | BFGS baseline, L-BFGS, line search and first-order candidates |
-| [Benchmark protocol](docs/benchmarks.md) | Numerical agreement, equal-time/equal-quality comparisons and manifests |
-| [Decisions](docs/decisions.md) | Accepted scope and questions that remain open |
+| [Compatibility and validation](docs/compatibility-and-validation.md) / [benchmark protocol](docs/benchmarks.md) | Support boundaries, numerical agreement and equal-time/equal-quality comparisons |
+| [CLI and artifacts](docs/cli-and-artifacts.md) | Command responsibilities, configuration, outputs and complete task accounting |
+| [Runtime and release](docs/runtime-and-release.md) | Optional builds, supported environments, failures, packaging and version policy |
+| [Decisions](docs/decisions.md) / [open decisions](docs/open-decisions.md) | Accepted scope, draft defaults and choices that need evidence |
 | [References](docs/references.md) | Primary sources and pinned upstream versions |
 | [Contributor guide](CONTRIBUTING.md) | Local checks, evidence and change discipline |
 | [Bootstrap validation](docs/bootstrap-validation.md) | Commands actually run, 26 passing tests and current limits |
@@ -95,6 +104,8 @@ synthetic quadratic on the CPU. See [examples](examples/README.md).
 | `fd-cli` | Status, proposed configurations and reference demonstrations |
 
 The next full milestone is **FD-001: prepared molecular inputs and provenance**.
+Its next increment is **FD-001.01: prepared schema and stable atom maps**, using
+the [prepared-input draft](docs/prepared-input-spec.md).
 Atom records alone are insufficient: bonds, hydrogen policy, typing rules,
 torsion ownership, exclusions and stable atom identity must be defined before
 device scoring can be trusted. FD-004 then builds a small CUDA evaluation

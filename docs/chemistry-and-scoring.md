@@ -6,6 +6,11 @@ Status: implementation specification with a deliberately small implemented subse
 
 원자 좌표를 읽는 것, 화학적으로 올바른 분자를 준비하는 것, Vina atom type을 부여하는 것, 실제 도킹 에너지를 계산하는 것은 서로 다른 단계다. 현재 구현한 부분과 이후 구현해야 할 부분을 아래에서 구분한다.
 
+The proposed complete-molecule schema, atom maps and structural parser state
+machine are in [prepared-input-spec.md](prepared-input-spec.md). Molecular pose
+derivatives are in [search-and-pose-spec.md](search-and-pose-spec.md); additional
+scorer boundaries are in [scoring-extension-spec.md](scoring-extension-spec.md).
+
 ## 1. Implementation boundary
 
 | Layer | Current behavior | Still required before molecular docking |

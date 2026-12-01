@@ -14,12 +14,16 @@ unverified behavior explicit in code, CLI help and documentation.
 
 ## Begin each coding session
 
-1. Read `README.md`, `docs/cli-handoff.md`, `docs/implementation-plan.md`, and
-   `docs/chemistry-and-scoring.md` before changing chemistry or scoring code.
+1. Read `README.md`, `docs/README.md`, `docs/cli-handoff.md`, and the current
+   milestone/task in `docs/implementation-plan.md` and `docs/implementation-backlog.md`.
+   Read the detailed component contract linked from the document index;
+   chemistry/scoring changes also require `docs/chemistry-and-scoring.md`.
 2. Check the branch, working tree, current source and task evidence. Preserve
    changes made by other people or agents.
-3. Select the next eligible task from the dependency table. Implement one
-   reviewable increment; update its status only with code and evidence.
+3. Select the next eligible detailed task from the backlog dependency table.
+   Implement one reviewable increment; update its status only with code and
+   evidence. Draft defaults and unresolved choices are in `docs/open-decisions.md`;
+   resolve routine choices within the task and record the reason.
 4. Inspect the current CLI with `cargo run -p fd-cli -- status` and `--help`.
    A declared option or interface is not an implemented backend.
 

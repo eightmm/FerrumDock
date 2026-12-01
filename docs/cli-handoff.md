@@ -3,6 +3,11 @@
 기준일: 2026-12-01. 이 문서는 로컬 CLI 코딩 에이전트가 현재 저장소를 읽고
 다음 구현을 바로 시작하기 위한 지시문이다.
 
+전체 탐색은 [문서 목차](README.md), 실제 작업 선택은
+[60개 세부 작업 백로그](implementation-backlog.md)를 기준으로 한다.
+[결정이 필요한 항목](open-decisions.md)은 확정 방향과 구분한 구현 초안이다.
+이번 문서 보강으로 FD-001 이후의 구현 완료 상태가 바뀌지는 않는다.
+
 ## 현재 결정
 
 FerrumDock의 첫 목표는 **empirical scoring을 이용하는 도킹의 CUDA 가속**이다.
@@ -43,27 +48,33 @@ Rust toolchain 설치에는 네트워크가 필요할 수 있다. 설치 후 wor
 > FD-002이며, 지시문은 [implementation-plan.md](implementation-plan.md)를 따른다.
 
 ```text
-FerrumDock의 AGENTS.md, README.md, docs/chemistry-and-scoring.md,
-docs/architecture.md, docs/implementation-plan.md를 읽고 현재 코드를 확인해라.
+FerrumDock의 AGENTS.md, README.md, docs/README.md,
+docs/implementation-plan.md, docs/implementation-backlog.md를 읽고 현재 코드를 확인해라.
 
-목표는 FD-001의 prepared-molecule 입력·원자 타입·provenance 계약을 완성하는 것이다.
-현재 fd-chem의 atom-record 파서와 type registry가 전체 분자 importer인지 착각하지 마라.
-원소, 파일의 AD 타입, 결합으로 결정하는 XS 타입, scoring 반지름/feature를 분리해라.
-PDBQT에서 보존한 원자 ID와 SDF/sidecar의 결합·수소·전하·방향족성 정보를 대응시켜라.
-사용한 preparation 도구/버전/옵션/입력 해시를 기록하고, unknown 타입이나 정보가
-부족한 분자를 임의로 carbon/zero-charge/acceptor로 바꾸지 마라.
+다음 목표는 FD-001.01: prepared-molecule 스키마와 stable atom map이다.
+docs/prepared-input-spec.md의 제안 스키마와 docs/chemistry-and-scoring.md를 읽고,
+docs/open-decisions.md의 Q-001에 해당하는 선택을 구현 근거와 함께 확정하거나 수정해라.
+작은 일관된 단위로 타입·필드 검증·source/internal/output 대응을 구현해라.
+이 JSON 스키마가 현재 CLI에서 이미 지원된다고 가정하지 마라.
 
-작은 prepared fixture의 입력부터 normalized molecule까지를 구현한다.
-ROOT/BRANCH/TORSDOF, rigid group, torsion subtree, exclusions는 정의된 범위에서
-검증하고, 미지원 macrocycle/flexible receptor 등은 명시적 오류를 내라.
+원소, raw AD 타입, topology로 결정하는 XS 타입, scoring parameter를 분리해라.
+준비된 PDBQT와 authoritative graph sidecar의 대응, formal/partial charge,
+explicit/merged hydrogen, source hash와 preparation provenance를 보존해라.
+unknown 정보를 임의로 carbon/zero-charge/neutral/acceptor로 바꾸지 마라.
+bare PDBQT의 connectivity 추정은 별도 호환 profile이며 strict 입력의 자동 fallback이 아니다.
+
+검증: valid/invalid schema, 필수·미지 필드, version/profile 거절, duplicate/dangling ID,
+noncontiguous serial, atom identity round-trip과 deterministic serialization 계약.
+변경한 코드에 필요한 기존/추가 검증을 실행하고 실제 지원 범위와 완료 증거를 남겨라.
+
+FD-001.02~.06은 whole-file parser, chemistry validation, contextual typing,
+rigid/torsion 구조, molecule fixture를 순서대로 완성하는 다음 작업이다.
+스키마만으로 FD-001 전체를 완료 처리하지 마라. 현재 atom-record 파서도 전체 importer가 아니다.
 전체 chemistry toolkit이나 전체 CPU docking을 새로 만드는 것은 범위가 아니다.
-
-검증: atom identity round-trip, 잘못된 타입/전하/인덱스, malformed torsion tree,
-수소 정책, type assignment와 예상 radius/feature, unsupported chemistry.
-수치 reference 및 CLI의 기존 테스트도 실행하고 문서에 실제 지원 범위를 갱신해라.
-FD-001 완료를 증명할 수 있을 때만 상태를 바꾸고 FD-002로 넘어가라.
-CUDA prototype은 FD-004에서 시작하며 그 전의 source/test 계약을 사용한다.
-실제 docking/CUDA speedup/GNINA parity가 검증됐다고 주장하지 마라.
+routine 설계 선택은 해당 작업 안에서 결정하고 이유를 기록해라.
+FD-001.01이 이미 증명 가능하게 완료됐다면 다음 eligible 세부 작업을 선택해라.
+CUDA prototype은 FD-004에서 시작한다. 실제 docking/CUDA speedup/GNINA parity를
+검증한 것처럼 쓰거나 AI integration을 시작하지 마라.
 ```
 
 ## 구현 순서와 완료 증거
@@ -76,9 +87,26 @@ CUDA prototype은 FD-004에서 시작하며 그 전의 source/test 계약을 사
 | FD-004 | 작은 CUDA energy/gradient prototype | CPU와 수치 일치, batch별 timing, 실제 GPU profile |
 | FD-005 | 가속 가능성 판단 보고 | correctness와 병목을 근거로 진행/수정 결정 |
 | FD-006~008 | GPU optimizer·search·실제 CLI | 유효 pose 출력, 정확도·처리량·실패율을 함께 검증 |
+| FD-009/010 | Optimizer 비교·한 receptor batch screening | 변경 요인 분리, 같은 effort, end-to-end 이점 |
+| FD-013 | 지원 가능한 첫 배포 | 실제 환경 matrix, 설치·실패 처리, version/license·재현성 |
+| FD-011/012/014 | Multi-GPU·외부 rescoring·추가 empirical SF | 선행 기준선과 별도 우선순위, 각 기능의 수치·실행 계약 |
 
 각 단계의 상세 완료 기준은 [implementation-plan.md](implementation-plan.md)에 있다.
+세부 작업 ID·의존성·구현 위치·완료 증거는
+[implementation-backlog.md](implementation-backlog.md)에 있다.
 현재 CLI 이름이나 enum이 존재한다는 사실은 해당 단계의 완료 증거가 아니다.
+
+## 작업별로 추가로 읽을 문서
+
+| 작업 | 상세 문서 |
+| --- | --- |
+| 입력/파싱/원자 대응 | [Prepared input](prepared-input-spec.md), [Chemistry/scoring](chemistry-and-scoring.md) |
+| 좌표/미분/MC/후보 관리 | [Pose and search](search-and-pose-spec.md) |
+| CUDA ABI/메모리/스트림/재시도 | [CUDA backend](cuda-backend-spec.md) |
+| Scorer 교체/나중의 외부 모델 | [Scoring extensions](scoring-extension-spec.md) |
+| CLI/결과 파일/부분 실패 | [CLI and artifacts](cli-and-artifacts.md) |
+| 수치/호환성/성능 검증 | [Compatibility/validation](compatibility-and-validation.md), [Benchmarks](benchmarks.md) |
+| 빌드/지원 환경/배포 | [Runtime and release](runtime-and-release.md) |
 
 ## 반드시 보존할 계산 계약
 
