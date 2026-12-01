@@ -14,6 +14,7 @@ use crate::manifest::{
 use crate::sha256::sha256_hex;
 use crate::typing::{assign_xs_types, TypingError};
 use crate::{Element, ParseError, RawPdbqtAtom, XsAtomType};
+use fd_core::{EvalError, MolecularKinematics, TorsionJoint, Vec3};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
@@ -84,6 +85,7 @@ pub struct PreparedMolecule {
     pub remarks: Vec<String>,
     pub bonds: Vec<Bond>,
     pub branches: Vec<PdbqtBranch>,
+    pub root_atom_indices: Vec<usize>,
     /// Number of pose torsions: `branches.len()`.
     pub active_torsion_count: usize,
     /// The PDBQT `TORSDOF`; `None` for a rigid receptor, which has no record.
@@ -96,6 +98,37 @@ pub struct PreparedMolecule {
     pub bonded_exclusions: BTreeMap<(usize, usize), u8>,
 }
 
+impl PreparedMolecule {
+    pub fn to_kinematics(&self) -> Result<MolecularKinematics, PrepareError> {
+        if self.provenance.role == MoleculeRole::Receptor {
+            return Err(PrepareError::ReceptorKinematics);
+        }
+        let coords: Vec<_> = self.atoms.iter().map(|a| a.raw.position_angstrom).collect();
+        let roots: Vec<_> = if self.root_atom_indices.is_empty() {
+            (0..coords.len()).collect()
+        } else {
+            self.root_atom_indices.clone()
+        };
+        if roots.is_empty() || roots.iter().any(|&i| i >= coords.len()) {
+            return Err(PrepareError::Kinematics(EvalError::InvalidInput(
+                "invalid root atoms",
+            )));
+        }
+        let pivot =
+            roots.iter().fold(Vec3::ZERO, |sum, &i| sum + coords[i]) * (1.0 / roots.len() as f64);
+        let joints = self
+            .branches
+            .iter()
+            .map(|b| TorsionJoint {
+                parent_atom: b.parent_atom_index,
+                child_atom: b.child_atom_index,
+                moving_atoms: b.subtree_atom_indices.clone(),
+            })
+            .collect();
+        MolecularKinematics::new(coords, pivot, joints).map_err(PrepareError::Kinematics)
+    }
+}
+
 /// Why a manifest and PDBQT could not become a prepared molecule.
 #[derive(Debug)]
 pub enum PrepareError {
@@ -106,6 +139,8 @@ pub enum PrepareError {
     Manifest(ManifestError),
     Pdbqt(ParseError),
     Typing(TypingError),
+    ReceptorKinematics,
+    Kinematics(EvalError),
     MissingPdbqtPath,
     /// The `pdbqt` path is absolute or contains `..`.
     UnsafePdbqtPath(String),
@@ -163,6 +198,8 @@ impl fmt::Display for PrepareError {
             Self::Manifest(error) => error.fmt(f),
             Self::Pdbqt(error) => error.fmt(f),
             Self::Typing(error) => error.fmt(f),
+            Self::ReceptorKinematics => f.write_str("receptors have no ligand pose kinematics"),
+            Self::Kinematics(error) => write!(f, "invalid kinematics: {error}"),
             Self::MissingPdbqtPath => f.write_str("manifest has no 'pdbqt' path"),
             Self::UnsafePdbqtPath(path) => write!(
                 f,
@@ -313,27 +350,42 @@ fn prepare_from_bytes(manifest: Manifest, bytes: &[u8]) -> Result<PreparedMolecu
     let mut provenance = manifest.provenance;
     provenance.input_sha256 = computed;
     let role = provenance.role;
-    let (raw_atoms, serial_to_index, remarks, branches, reported_torsdof) = match role {
-        MoleculeRole::Receptor => {
-            let RawPdbqtReceptor {
-                atoms,
-                serial_to_index,
-                remarks,
-            } = parse_receptor_pdbqt(text)?;
-            (atoms, serial_to_index, remarks, Vec::new(), None)
-        }
-        MoleculeRole::Ligand => {
-            let RawPdbqtLigand {
-                atoms,
-                serial_to_index,
-                remarks,
-                branches,
-                torsdof,
-                root_atom_indices: _,
-            } = parse_ligand_pdbqt(text)?;
-            (atoms, serial_to_index, remarks, branches, Some(torsdof))
-        }
-    };
+    let (raw_atoms, serial_to_index, remarks, branches, reported_torsdof, root_atom_indices) =
+        match role {
+            MoleculeRole::Receptor => {
+                let RawPdbqtReceptor {
+                    atoms,
+                    serial_to_index,
+                    remarks,
+                } = parse_receptor_pdbqt(text)?;
+                (
+                    atoms,
+                    serial_to_index,
+                    remarks,
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                )
+            }
+            MoleculeRole::Ligand => {
+                let RawPdbqtLigand {
+                    atoms,
+                    serial_to_index,
+                    remarks,
+                    branches,
+                    torsdof,
+                    root_atom_indices,
+                } = parse_ligand_pdbqt(text)?;
+                (
+                    atoms,
+                    serial_to_index,
+                    remarks,
+                    branches,
+                    Some(torsdof),
+                    root_atom_indices,
+                )
+            }
+        };
 
     let index_of = |serial: u32| {
         serial_to_index
@@ -464,6 +516,7 @@ fn prepare_from_bytes(manifest: Manifest, bytes: &[u8]) -> Result<PreparedMolecu
 
     Ok(PreparedMolecule {
         provenance,
+        root_atom_indices,
         atoms,
         serial_to_index,
         remarks,

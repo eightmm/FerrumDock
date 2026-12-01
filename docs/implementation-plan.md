@@ -1,6 +1,6 @@
 # Implementation plan and CLI handoff
 
-Status: M0 bootstrap complete; FD-001 implemented for the `fdmol-v1` profile and awaiting owner review (evidence below). FD-002 and later are not started. Updated 2026-12-02.
+Status: M0 bootstrap complete; FD-001 implemented for the `fdmol-v1` profile and awaiting owner review (evidence below). FD-002 implemented and awaiting owner review; FD-003 and later are not started. Updated 2026-12-02.
 
 Executed checks and current limitations are recorded in [bootstrap-validation.md](bootstrap-validation.md).
 
@@ -32,7 +32,7 @@ All paths marked *planned* are proposed destinations, not existing implementatio
 | --- | --- | --- | --- | --- |
 | FD-000 | Workspace, CPU reference components, truthful CLI, design docs | None | Existing six crates and docs | Complete: [validation](bootstrap-validation.md) |
 | FD-001 | Prepared input fixtures, chemistry typing, and provenance contract | FD-000 | `fd-chem`, `fd-cli`; `fixtures/` | Implemented, awaiting owner review: [evidence](#fd-001-completion-note) |
-| FD-002 | Pose transforms and molecular gradient projection | FD-001 | `fd-core`; reference tests | Planned |
+| FD-002 | Pose transforms and molecular gradient projection | FD-001 | `fd-core`, `fd-chem`; reference tests | Implemented; awaiting owner review |
 | FD-003 | CPU molecular objective and grid reference | FD-001, FD-002 | `fd-scoring` | Planned |
 | FD-004 | Small CUDA energy/gradient prototype | FD-002, FD-003 | `fd-cuda`; `kernels/` (planned) | Planned |
 | FD-005 | CUDA prototype decision report | FD-004 | `benchmarks/` (planned), docs | Planned |
@@ -70,9 +70,11 @@ Acceptance:
 3. **Commands (2026-12-02, Rust 1.85.1):** `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` and `cargo test --workspace --locked --offline` passed: 43 tests (fd-chem 20, fd-cli 11, fd-optim 8, fd-scoring 4).
 4. **References and fixtures:** typing and effective-torsion rules follow the [chemistry specification](chemistry-and-scoring.md), which pins AutoDock Vina `bb64e5e26b520569a86360d69248069b5e665b3f`. Upstream was not executed or re-inspected for this task, and no parity is claimed. Fixtures are [synthetic](../fixtures/README.md). Effective torsion expectations (0, 1.0, 1.5) are exact hand calculations.
 5. **GPU:** not applicable.
-6. **Next eligible task:** FD-002, after owner acceptance.
+6. **Next eligible task:** FD-003, after owner acceptance of FD-002.
 
 ### FD-002 — Pose geometry
+
+Implemented: world-frame SE(3) retraction, periodic torsions, validated subtree transforms and Cartesian gradient projection, with prepared-ligand conversion and root-centroid pivot. Synthetic finite differences cover rigid and nested torsion poses, near-zero and equatorial rotations, wrapping and prepared fixtures; receptor conversion and invalid geometry are rejected. This is CPU reference geometry, not molecular scoring or docking. On 2026-12-02 with Rust 1.85.1, `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings`, and `cargo test --workspace --locked --offline` passed. The live GPU test was ignored; CUDA execution is not validated.
 
 Implement translation, rigid rotation, torsion subtree transforms, and Cartesian-to-parameter gradient projection. Define quaternion normalization, tangent-update, periodic-angle, and optimizer-history policies.
 

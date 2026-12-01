@@ -3,7 +3,12 @@
 //! Molecular coordinates use angstroms; angles will use radians. The current
 //! [`Objective`] is an ordinary Euclidean numerical interface, **not** an
 //! SE(3)/torsion optimizer, a CUDA ABI, or a stable plugin interface. A future
-//! molecular parameterization must supply a retraction and consistent gradients.
+//! molecular pose implementation supplies a separate retraction and projection.
+
+#![forbid(unsafe_code)]
+
+mod pose;
+pub use pose::*;
 
 use std::fmt;
 use std::ops::{Add, Mul, Neg, Sub};
@@ -29,6 +34,32 @@ impl Vec3 {
 
     pub fn norm(self) -> f64 {
         self.x.hypot(self.y).hypot(self.z)
+    }
+
+    pub fn cross(self, rhs: Self) -> Self {
+        Self::new(
+            self.y * rhs.z - self.z * rhs.y,
+            self.z * rhs.x - self.x * rhs.z,
+            self.x * rhs.y - self.y * rhs.x,
+        )
+    }
+
+    pub fn norm_sq(self) -> f64 {
+        self.dot(self)
+    }
+
+    pub fn try_normalize(self, min_norm: f64) -> Result<Self, EvalError> {
+        let n = self.norm();
+        if !self.is_finite()
+            || !n.is_finite()
+            || !min_norm.is_finite()
+            || min_norm < 0.0
+            || n <= min_norm
+            || n == 0.0
+        {
+            return Err(EvalError::SingularGeometry("invalid vector norm"));
+        }
+        Ok(self * (1.0 / n))
     }
 
     pub fn dot(self, rhs: Self) -> f64 {

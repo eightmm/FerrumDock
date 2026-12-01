@@ -221,7 +221,7 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
     for line in [
         "Prepared-molecule import (.fdmol + PDBQT, declared chemistry only): available",
         "Contextual AD4 -> Vina XS typing from a declared graph: available",
-        "SE(3)-torsion kinematics: not implemented",
+        "SE(3)-torsion kinematics: available",
         "Molecular scoring / grids: not implemented",
         "Full empirical scoring / global search / molecular docking: not implemented",
         "CUDA implementation: not implemented",

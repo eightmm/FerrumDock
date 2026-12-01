@@ -893,3 +893,48 @@ fn loader_resolves_relative_paths_and_rejects_escapes() {
     std::fs::remove_file(&path).unwrap();
     std::fs::remove_dir(&directory).unwrap();
 }
+
+#[test]
+fn fixture_kinematics_gradients_and_receptor_rejection() {
+    use fd_core::{Pose, Vec3};
+    for fixture in [RIGID, ONE, TWO] {
+        let molecule = prepare_molecule(fixture.0, fixture.1).unwrap();
+        let k = molecule.to_kinematics().unwrap();
+        let mut pose = Pose::identity(k.joints.len());
+        let delta: Vec<_> = (0..pose.dof())
+            .map(|i| if i < 3 { 0.2 } else { 0.3 })
+            .collect();
+        pose = pose.retract(&delta).unwrap();
+        let mut coords = vec![Vec3::ZERO; k.reference_coords.len()];
+        k.apply_pose(&pose, &mut coords).unwrap();
+        let grads: Vec<_> = coords
+            .iter()
+            .map(|x| *x - Vec3::new(0.3, -0.7, 0.8))
+            .collect();
+        let mut projected = vec![0.0; pose.dof()];
+        k.project_gradient(&pose, &coords, &grads, &mut projected)
+            .unwrap();
+        let energy = |x: &[Vec3]| -> f64 {
+            x.iter()
+                .map(|v| (*v - Vec3::new(0.3, -0.7, 0.8)).norm_sq() * 0.5)
+                .sum()
+        };
+        for i in 0..pose.dof() {
+            let mut d = vec![0.0; pose.dof()];
+            d[i] = 1e-6;
+            let mut plus = coords.clone();
+            k.apply_pose(&pose.retract(&d).unwrap(), &mut plus).unwrap();
+            d[i] = -1e-6;
+            let mut minus = coords.clone();
+            k.apply_pose(&pose.retract(&d).unwrap(), &mut minus)
+                .unwrap();
+            assert!(((energy(&plus) - energy(&minus)) / 2e-6 - projected[i]).abs() < 1e-7);
+        }
+    }
+    assert!(matches!(
+        prepare_molecule(RECEPTOR.0, RECEPTOR.1)
+            .unwrap()
+            .to_kinematics(),
+        Err(PrepareError::ReceptorKinematics)
+    ));
+}

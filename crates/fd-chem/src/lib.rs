@@ -8,7 +8,7 @@
 //! FerrumDock does not perceive bonds, aromaticity or protonation, and parsing
 //! an AD label alone does not determine its Vina XS type: use
 //! [`assign_xs_types`] with a declared graph. Atom names are not element
-//! identifiers. Pose kinematics, molecular scoring and docking are not here.
+//! identifiers. Molecular scoring and docking are not here.
 //!
 //! Field locations, supported labels, Vina XS radii, and feature flags were
 //! checked against AutoDock Vina commit
@@ -17,9 +17,12 @@
 //! rather than adopting upstream's zero default. Macrocycle glue atoms, hydrated
 //! ligand types, non-AD metal aliases, and Se aliases are outside this profile.
 
+#![forbid(unsafe_code)]
+
 pub mod document;
 pub mod manifest;
 pub mod molecule;
+
 mod sha256;
 pub mod typing;
 

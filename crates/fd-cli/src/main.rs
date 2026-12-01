@@ -40,8 +40,8 @@ score-pair  Evaluate five analytic Vina pair terms on two explicitly typed sites
 demo        Minimize a synthetic quadratic with CPU BFGS + Armijo.
 dock        Reserved: exits with an error until real molecular docking is implemented.
 
-This build cannot dock molecules or execute CUDA. SE(3)-torsion kinematics,
-molecular scoring and grids are not implemented.
+This build cannot dock molecules or execute CUDA. Molecular scoring and grids
+are not implemented.
 Prepared import requires externally declared chemistry; nothing is perceived.
 inspect-pdbqt reads atom records only and does not infer connectivity or XS types.
 Pair scoring and the synthetic demo do not establish Vina/GNINA compatibility.
@@ -127,7 +127,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("PDBQT atom-record inspection / explicit AD and XS type registry: available");
     println!("Prepared-molecule import (.fdmol + PDBQT, declared chemistry only): available");
     println!("Contextual AD4 -> Vina XS typing from a declared graph: available");
-    println!("SE(3)-torsion kinematics: not implemented");
+    println!("SE(3)-torsion kinematics: available");
     println!("Molecular scoring / grids: not implemented");
     println!("Full empirical scoring / global search / molecular docking: not implemented");
     println!(
