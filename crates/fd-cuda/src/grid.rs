@@ -65,10 +65,16 @@ pub struct PoseGridBatchResult {
     pub timing: PairBatchTiming,
 }
 
-#[cfg(all(any(target_os = "linux", test), fd_cuda_nvcc_ptx))]
-const GRID_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/vina_grid_eval.ptx"));
-#[cfg(all(any(target_os = "linux", test), not(fd_cuda_nvcc_ptx)))]
-const GRID_PTX: &str = include_str!("../../../kernels/vina_grid_eval.ptx");
+#[cfg(all(
+    any(all(target_os = "linux", target_pointer_width = "64"), test),
+    fd_cuda_nvcc_ptx
+))]
+pub(crate) const GRID_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/vina_grid_eval.ptx"));
+#[cfg(all(
+    any(all(target_os = "linux", target_pointer_width = "64"), test),
+    not(fd_cuda_nvcc_ptx)
+))]
+pub(crate) const GRID_PTX: &str = include_str!("../../../kernels/vina_grid_eval.ptx");
 
 fn validate_grid(ordinal: i32, h: FdGridHeaderF32, values: &[f32]) -> Result<(), CudaError> {
     let bad = || CudaError::InvalidInput("invalid receptor grid");
@@ -178,7 +184,7 @@ fn validate_batch(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub struct GpuReceptorGrid {
     context: std::sync::Arc<crate::CudaContext>,
     module: std::sync::Arc<crate::CudaModule>,
@@ -186,7 +192,7 @@ pub struct GpuReceptorGrid {
     header: crate::CudaBuffer<FdGridHeaderF32>,
     info: crate::CudaDeviceInfo,
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
 pub struct GpuReceptorGrid {
     _private: (),
 }
@@ -198,33 +204,38 @@ impl GpuReceptorGrid {
         values: &[f32],
     ) -> Result<Self, CudaError> {
         validate_grid(device_ordinal, header, values)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         {
-            use std::sync::Arc;
-            let driver = Arc::new(crate::CudaDriver::load()?);
-            let info = driver
-                .devices()?
-                .into_iter()
-                .find(|d| d.ordinal == device_ordinal)
-                .ok_or(CudaError::InvalidInput("device ordinal out of range"))?;
-            let context = crate::CudaContext::create(driver, device_ordinal)?;
-            let module = crate::CudaModule::load(Arc::clone(&context), GRID_PTX)?;
-            let device_values = crate::CudaBuffer::alloc(Arc::clone(&context), values.len())?;
-            let device_header = crate::CudaBuffer::alloc(Arc::clone(&context), 1)?;
-            device_values.copy_from_slice(values)?;
-            device_header.copy_from_slice(&[header])?;
-            Ok(Self {
-                context,
-                module,
-                values: device_values,
-                header: device_header,
-                info,
-            })
+            let session = crate::CudaSession::new(device_ordinal)?;
+            session.upload_grid(header, values)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
         {
             Err(CudaError::DriverLibraryUnavailable)
         }
+    }
+}
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+impl crate::CudaSession {
+    /// Upload a persistent grid sharing this session's context and module.
+    pub fn upload_grid(
+        &self,
+        header: FdGridHeaderF32,
+        values: &[f32],
+    ) -> Result<GpuReceptorGrid, CudaError> {
+        use std::sync::Arc;
+        validate_grid(self.info.ordinal, header, values)?;
+        let device_values = crate::CudaBuffer::alloc(Arc::clone(&self.context), values.len())?;
+        let device_header = crate::CudaBuffer::alloc(Arc::clone(&self.context), 1)?;
+        device_values.copy_from_slice(values)?;
+        device_header.copy_from_slice(&[header])?;
+        Ok(GpuReceptorGrid {
+            context: Arc::clone(&self.context),
+            module: Arc::clone(&self.grid_module),
+            values: device_values,
+            header: device_header,
+            info: self.info.clone(),
+        })
     }
 }
 /// Evaluates pose-major coordinates; gradients are derivatives, not forces.
@@ -242,7 +253,7 @@ pub fn evaluate_poses_grid_gpu(
     mapping: GridKernelMapping,
 ) -> Result<PoseGridBatchResult, CudaError> {
     validate_batch(atoms, intra_pairs, weights, pose_coords, num_poses)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     {
         evaluate(
             grid,
@@ -254,13 +265,13 @@ pub fn evaluate_poses_grid_gpu(
             mapping,
         )
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
     {
         let _ = (grid, mapping);
         Err(CudaError::DriverLibraryUnavailable)
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn evaluate(
     grid: &GpuReceptorGrid,
     atoms: &[FdLigandAtomTemplateF32],
@@ -291,6 +302,7 @@ fn evaluate(
     }
     w.copy_from_slice(&[weights])?;
     x.copy_from_slice(coords)?;
+    stream.synchronize()?;
     let htod_ms = transfer.elapsed().as_secs_f64() * 1000.0;
     let begin = crate::CudaEvent::create(Arc::clone(c))?;
     let end = crate::CudaEvent::create(Arc::clone(c))?;
@@ -321,6 +333,22 @@ fn evaluate(
     out.copy_to_slice(&mut outputs)?;
     grad.copy_to_slice(&mut atom_grads)?;
     let dtoh_ms = transfer.elapsed().as_secs_f64() * 1000.0;
+    if outputs.iter().any(|o| {
+        o.status > 1
+            || ![
+                o.inter_energy,
+                o.intra_energy,
+                o.box_penalty,
+                o.total_energy,
+            ]
+            .iter()
+            .all(|v| v.is_finite())
+    }) || atom_grads
+        .iter()
+        .any(|v| ![v.x, v.y, v.z, v._pad].iter().all(|x| x.is_finite()))
+    {
+        return Err(CudaError::InvalidInput("nonfinite grid output"));
+    }
     Ok(PoseGridBatchResult {
         outputs,
         atom_grads,

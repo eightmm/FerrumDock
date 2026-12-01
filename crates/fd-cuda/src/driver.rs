@@ -39,7 +39,7 @@ pub struct CudaDeviceInfo {
     pub driver_version: i32,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 #[allow(clippy::arc_with_non_send_sync)] // Arc is required for resource ownership; handles remain thread-affine.
 mod linux {
     use super::*;
@@ -59,7 +59,8 @@ mod linux {
     type Memory = unsafe extern "C" fn(*mut usize, c_int) -> c_int;
     type Attribute = unsafe extern "C" fn(*mut c_int, c_int, c_int) -> c_int;
 
-    type CtxCreate = unsafe extern "C" fn(*mut *mut c_void, u32, c_int) -> c_int;
+    type PrimaryRetain = unsafe extern "C" fn(*mut *mut c_void, c_int) -> c_int;
+    type PrimaryRelease = unsafe extern "C" fn(c_int) -> c_int;
     type HandleCall = unsafe extern "C" fn(*mut c_void) -> c_int;
     type CtxSync = unsafe extern "C" fn() -> c_int;
     type Alloc = unsafe extern "C" fn(*mut u64, usize) -> c_int;
@@ -109,8 +110,8 @@ mod linux {
         name: Name,
         memory: Memory,
         attribute: Attribute,
-        ctx_create: CtxCreate,
-        ctx_destroy: HandleCall,
+        primary_retain: PrimaryRetain,
+        primary_release: PrimaryRelease,
         ctx_sync: CtxSync,
         ctx_set: HandleCall,
         alloc: Alloc,
@@ -174,8 +175,8 @@ mod linux {
                 name: load!("cuDeviceGetName", Name),
                 memory: load!("cuDeviceTotalMem_v2", Memory),
                 attribute: load!("cuDeviceGetAttribute", Attribute),
-                ctx_create: load!("cuCtxCreate_v2", CtxCreate),
-                ctx_destroy: load!("cuCtxDestroy_v2", HandleCall),
+                primary_retain: load!("cuDevicePrimaryCtxRetain", PrimaryRetain),
+                primary_release: load!("cuDevicePrimaryCtxRelease_v2", PrimaryRelease),
                 ctx_sync: load!("cuCtxSynchronize", CtxSync),
                 ctx_set: load!("cuCtxSetCurrent", HandleCall),
                 alloc: load!("cuMemAlloc_v2", Alloc),
@@ -250,6 +251,7 @@ mod linux {
     pub struct CudaContext {
         driver: Arc<CudaDriver>,
         handle: *mut c_void,
+        device: c_int,
         _thread: PhantomData<Rc<()>>,
     }
     impl CudaContext {
@@ -259,18 +261,19 @@ mod linux {
             }
             let mut device = 0;
             let mut handle = std::ptr::null_mut();
-            // SAFETY: driver is live, output pointers are valid, and creation binds the context.
+            // SAFETY: driver is live and output pointers are valid; retain does not push a context.
             unsafe {
                 check("cuInit", (driver.init)(0))?;
                 check("cuDeviceGet", (driver.device)(&mut device, ordinal))?;
                 check(
-                    "cuCtxCreate_v2",
-                    (driver.ctx_create)(&mut handle, 0, device),
+                    "cuDevicePrimaryCtxRetain",
+                    (driver.primary_retain)(&mut handle, device),
                 )?;
             }
             Ok(Arc::new(Self {
                 driver,
                 handle,
+                device,
                 _thread: PhantomData,
             }))
         }
@@ -288,9 +291,9 @@ mod linux {
     }
     impl Drop for CudaContext {
         fn drop(&mut self) {
-            // SAFETY: the context is uniquely owned at final drop; all child resources hold an Arc.
+            // SAFETY: this balances the retain; child resources retain this owner.
             unsafe {
-                (self.driver.ctx_destroy)(self.handle);
+                (self.driver.primary_release)(self.device);
             }
         }
     }
@@ -380,12 +383,73 @@ mod linux {
             }
         }
     }
+    fn validate_ptx(ptx: &str) -> Result<(), CudaError> {
+        if !ptx
+            .bytes()
+            .all(|b| b.is_ascii_graphic() || matches!(b, b' ' | b'\n' | b'\r' | b'\t'))
+            || !ptx
+                .lines()
+                .any(|line| line.trim_start().starts_with(".version "))
+        {
+            return Err(CudaError::InvalidInput("invalid PTX text"));
+        }
+        Ok(())
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::validate_ptx;
+        #[test]
+        #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+        #[allow(clippy::arc_with_non_send_sync)]
+        fn overlapping_contexts_survive_both_drop_orders() {
+            use super::{CudaBuffer, CudaContext, CudaDriver};
+            use std::sync::Arc;
+            let driver = Arc::new(CudaDriver::load().unwrap());
+            for fifo in [true, false] {
+                let first = CudaContext::create(Arc::clone(&driver), 0).unwrap();
+                let second = CudaContext::create(Arc::clone(&driver), 0).unwrap();
+                let exercise = |context: &Arc<CudaContext>| {
+                    let buffer = CudaBuffer::<f32>::alloc(Arc::clone(context), 1).unwrap();
+                    buffer.copy_from_slice(&[3.0]).unwrap();
+                    let mut result = [0.0];
+                    buffer.copy_to_slice(&mut result).unwrap();
+                    assert_eq!(result, [3.0]);
+                };
+                exercise(&first);
+                exercise(&second);
+                if fifo {
+                    drop(first);
+                    exercise(&second);
+                    drop(second);
+                } else {
+                    drop(second);
+                    exercise(&first);
+                    drop(first);
+                }
+                let next = CudaContext::create(Arc::clone(&driver), 0).unwrap();
+                exercise(&next);
+            }
+        }
+        #[test]
+        fn rejects_binary_and_non_ptx() {
+            for input in [
+                "\x7fELF",
+                "hello",
+                ".version 7.8\n\0",
+                ".version 7.8\n\x7fELF",
+            ] {
+                assert!(validate_ptx(input).is_err());
+            }
+            assert!(validate_ptx(".version 7.8\n.target sm_75").is_ok());
+        }
+    }
     pub struct CudaModule {
         context: Arc<CudaContext>,
         handle: *mut c_void,
     }
     impl CudaModule {
         pub fn load(context: Arc<CudaContext>, ptx: &str) -> Result<Arc<Self>, CudaError> {
+            validate_ptx(ptx)?;
             let ptx = CString::new(ptx).map_err(|_| CudaError::InvalidInput("PTX contains NUL"))?;
             context.set_current()?;
             let mut handle = std::ptr::null_mut();
@@ -687,17 +751,17 @@ mod linux {
         }
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub use linux::{
     CudaBuffer, CudaContext, CudaDriver, CudaEvent, CudaFunction, CudaModule, CudaStream, CudaValue,
 };
 
 /// Explicitly load the driver, initialize it and enumerate hardware.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub fn probe_cuda_devices() -> Result<Vec<CudaDeviceInfo>, CudaError> {
     CudaDriver::load()?.devices()
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
 pub fn probe_cuda_devices() -> Result<Vec<CudaDeviceInfo>, CudaError> {
     Err(CudaError::DriverLibraryUnavailable)
 }

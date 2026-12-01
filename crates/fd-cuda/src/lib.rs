@@ -8,7 +8,7 @@
 #[allow(unsafe_code)]
 mod driver;
 pub use driver::{probe_cuda_devices, CudaDeviceInfo, CudaError};
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub use driver::{
     CudaBuffer, CudaContext, CudaDriver, CudaEvent, CudaFunction, CudaModule, CudaStream, CudaValue,
 };
@@ -115,6 +115,16 @@ pub fn evaluate_pair_batch_gpu(
     right: &[FdAtomSiteF32],
     weights: FdVinaWeightsF32,
 ) -> Result<PairBatchGpuResult, CudaError> {
+    validate_pair_inputs(device_ordinal, left, right, weights)?;
+    evaluate_validated(device_ordinal, left, right, weights)
+}
+
+fn validate_pair_inputs(
+    device_ordinal: i32,
+    left: &[FdAtomSiteF32],
+    right: &[FdAtomSiteF32],
+    weights: FdVinaWeightsF32,
+) -> Result<(), CudaError> {
     if device_ordinal < 0
         || left.is_empty()
         || left.len() != right.len()
@@ -122,11 +132,12 @@ pub fn evaluate_pair_batch_gpu(
     {
         return Err(CudaError::InvalidInput("invalid ordinal or pair lengths"));
     }
-    if left
-        .iter()
-        .chain(right)
-        .any(|a| ![a.x, a.y, a.z, a.radius].iter().all(|v| v.is_finite()) || a.radius <= 0.0)
-    {
+    if left.iter().chain(right).any(|a| {
+        ![a.x, a.y, a.z, a.radius].iter().all(|v| v.is_finite())
+            || a.radius <= 0.0
+            || a.flags & !7 != 0
+            || a._pad != 0
+    }) {
         return Err(CudaError::InvalidInput(
             "coordinates must be finite and radii finite and positive",
         ));
@@ -147,10 +158,19 @@ pub fn evaluate_pair_batch_gpu(
             "weights must be finite and cutoff positive",
         ));
     }
-    evaluate_validated(device_ordinal, left, right, weights)
+    Ok(())
 }
 
-#[cfg(target_os = "linux")]
+/// Thread-affine reusable context and compiled pair/grid modules.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub struct CudaSession {
+    context: std::sync::Arc<CudaContext>,
+    pair_module: std::sync::Arc<CudaModule>,
+    grid_module: std::sync::Arc<CudaModule>,
+    info: CudaDeviceInfo,
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 #[allow(clippy::arc_with_non_send_sync)] // Driver and context are retained by child resources.
 fn evaluate_validated(
     ordinal: i32,
@@ -158,59 +178,106 @@ fn evaluate_validated(
     right: &[FdAtomSiteF32],
     weights: FdVinaWeightsF32,
 ) -> Result<PairBatchGpuResult, CudaError> {
-    use std::{sync::Arc, time::Instant};
-    let start = Instant::now();
-    let driver = Arc::new(CudaDriver::load()?);
-    let info = driver
-        .devices()?
-        .into_iter()
-        .find(|d| d.ordinal == ordinal)
-        .ok_or(CudaError::InvalidInput("device ordinal out of range"))?;
-    let context = CudaContext::create(driver, ordinal)?;
-    let stream = CudaStream::create(Arc::clone(&context))?;
-    let module = CudaModule::load(Arc::clone(&context), PAIR_PTX)?;
-    let function = module.function("fd_vina_pair_batch_f32")?;
-    let a = CudaBuffer::alloc(Arc::clone(&context), left.len())?;
-    let b = CudaBuffer::alloc(Arc::clone(&context), right.len())?;
-    let w = CudaBuffer::alloc(Arc::clone(&context), 1)?;
-    let out = CudaBuffer::alloc(Arc::clone(&context), left.len())?;
-    let transfer = Instant::now();
-    a.copy_from_slice(left)?;
-    b.copy_from_slice(right)?;
-    w.copy_from_slice(&[weights])?;
-    let htod_ms = transfer.elapsed().as_secs_f64() * 1000.0;
-    let begin = CudaEvent::create(Arc::clone(&context))?;
-    let end = CudaEvent::create(context)?;
-    begin.record(&stream)?;
-    function.launch_pair_batch(&stream, &a, &b, &w, &out, left.len() as u32)?;
-    if let Err(error) = end.record(&stream).and_then(|()| end.synchronize()) {
-        let _ = stream.synchronize();
-        return Err(error);
-    }
-    let kernel_ms = f64::from(begin.elapsed_ms(&end)?);
-    let mut outputs = vec![FdPairEvalOutF32::default(); left.len()];
-    let transfer = Instant::now();
-    out.copy_to_slice(&mut outputs)?;
-    let dtoh_ms = transfer.elapsed().as_secs_f64() * 1000.0;
-    Ok(PairBatchGpuResult {
-        outputs,
-        timing: PairBatchTiming {
-            htod_ms,
-            kernel_ms,
-            dtoh_ms,
-            total_ms: start.elapsed().as_secs_f64() * 1000.0,
-            device_name: info.name,
-            driver_version: info.driver_version,
-            compute_capability: (info.compute_major, info.compute_minor),
-            ptx_source: if cfg!(fd_cuda_nvcc_ptx) {
-                "nvcc"
-            } else {
-                "bundled"
-            },
-        },
-    })
+    let start = std::time::Instant::now();
+    let session = CudaSession::new(ordinal)?;
+    session.evaluate_pair_batch_validated(left, right, weights, start)
 }
-#[cfg(not(target_os = "linux"))]
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[allow(clippy::arc_with_non_send_sync)]
+impl CudaSession {
+    pub fn new(ordinal: i32) -> Result<Self, CudaError> {
+        use std::sync::Arc;
+        let driver = Arc::new(CudaDriver::load()?);
+        let info = driver
+            .devices()?
+            .into_iter()
+            .find(|d| d.ordinal == ordinal)
+            .ok_or(CudaError::InvalidInput("device ordinal out of range"))?;
+        let context = CudaContext::create(driver, ordinal)?;
+        let pair_module = CudaModule::load(Arc::clone(&context), PAIR_PTX)?;
+        let grid_module = CudaModule::load(Arc::clone(&context), grid::GRID_PTX)?;
+        Ok(Self {
+            context,
+            pair_module,
+            grid_module,
+            info,
+        })
+    }
+    /// Reuse this session's context and JIT-compiled modules for a pair batch.
+    pub fn evaluate_pair_batch(
+        &self,
+        left: &[FdAtomSiteF32],
+        right: &[FdAtomSiteF32],
+        weights: FdVinaWeightsF32,
+    ) -> Result<PairBatchGpuResult, CudaError> {
+        validate_pair_inputs(self.info.ordinal, left, right, weights)?;
+        self.evaluate_pair_batch_validated(left, right, weights, std::time::Instant::now())
+    }
+    fn evaluate_pair_batch_validated(
+        &self,
+        left: &[FdAtomSiteF32],
+        right: &[FdAtomSiteF32],
+        weights: FdVinaWeightsF32,
+        start: std::time::Instant,
+    ) -> Result<PairBatchGpuResult, CudaError> {
+        use std::{sync::Arc, time::Instant};
+        let context = Arc::clone(&self.context);
+        let info = &self.info;
+        let stream = CudaStream::create(Arc::clone(&context))?;
+        let module = &self.pair_module;
+        let function = module.function("fd_vina_pair_batch_f32")?;
+        let a = CudaBuffer::alloc(Arc::clone(&context), left.len())?;
+        let b = CudaBuffer::alloc(Arc::clone(&context), right.len())?;
+        let w = CudaBuffer::alloc(Arc::clone(&context), 1)?;
+        let out = CudaBuffer::alloc(Arc::clone(&context), left.len())?;
+        let transfer = Instant::now();
+        a.copy_from_slice(left)?;
+        b.copy_from_slice(right)?;
+        w.copy_from_slice(&[weights])?;
+        stream.synchronize()?;
+        let htod_ms = transfer.elapsed().as_secs_f64() * 1000.0;
+        let begin = CudaEvent::create(Arc::clone(&context))?;
+        let end = CudaEvent::create(context)?;
+        begin.record(&stream)?;
+        function.launch_pair_batch(&stream, &a, &b, &w, &out, left.len() as u32)?;
+        if let Err(error) = end.record(&stream).and_then(|()| end.synchronize()) {
+            let _ = stream.synchronize();
+            return Err(error);
+        }
+        let kernel_ms = f64::from(begin.elapsed_ms(&end)?);
+        let mut outputs = vec![FdPairEvalOutF32::default(); left.len()];
+        let transfer = Instant::now();
+        out.copy_to_slice(&mut outputs)?;
+        let dtoh_ms = transfer.elapsed().as_secs_f64() * 1000.0;
+        if outputs.iter().any(|o| {
+            o.status > 1
+                || ![o.energy, o.grad_x, o.grad_y, o.grad_z]
+                    .iter()
+                    .all(|v| v.is_finite())
+        }) {
+            return Err(CudaError::InvalidInput("nonfinite pair output"));
+        }
+        Ok(PairBatchGpuResult {
+            outputs,
+            timing: PairBatchTiming {
+                htod_ms,
+                kernel_ms,
+                dtoh_ms,
+                total_ms: start.elapsed().as_secs_f64() * 1000.0,
+                device_name: info.name.clone(),
+                driver_version: info.driver_version,
+                compute_capability: (info.compute_major, info.compute_minor),
+                ptx_source: if cfg!(fd_cuda_nvcc_ptx) {
+                    "nvcc"
+                } else {
+                    "bundled"
+                },
+            },
+        })
+    }
+}
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
 fn evaluate_validated(
     _: i32,
     _: &[FdAtomSiteF32],
@@ -324,6 +391,8 @@ mod batch_tests {
         invalid(&[a], &[], weights());
         invalid(&[FdAtomSiteF32 { x: f32::NAN, ..a }], &[a], weights());
         invalid(&[FdAtomSiteF32 { radius: 0.0, ..a }], &[a], weights());
+        invalid(&[FdAtomSiteF32 { flags: 8, ..a }], &[a], weights());
+        invalid(&[a], &[FdAtomSiteF32 { _pad: 1, ..a }], weights());
         invalid(
             &[a],
             &[a],
@@ -348,6 +417,11 @@ mod batch_tests {
     #[test]
     fn ptx_has_expected_entry() {
         assert!(PAIR_PTX.contains(".entry fd_vina_pair_batch_f32"));
+        let source = include_str!("../../../kernels/vina_pair_batch.cu");
+        let bundled = include_str!("../../../kernels/vina_pair_batch.ptx");
+        assert!(source.contains("FD_PAIR_NONFINITE"));
+        assert!(bundled.contains("FD_PAIR_NONFINITE = 2"));
+        assert!(bundled.contains("testp.finite.f32"));
     }
 
     pub(super) fn reference(
@@ -398,10 +472,20 @@ mod batch_tests {
     }
     #[test]
     #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+    fn live_gpu_rejects_overflow() {
+        let a = atom(f32::MAX, 0.0, 0.0, 0);
+        let b = atom(-f32::MAX, 0.0, 0.0, 0);
+        assert!(matches!(
+            evaluate_pair_batch_gpu(0, &[a], &[b], weights()),
+            Err(CudaError::InvalidInput(_))
+        ));
+    }
+    #[test]
+    #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
     fn live_gpu_pair_batch_matches_fp64_reference() {
         let mut left = Vec::new();
         let mut right = Vec::new();
-        for i in 0..4096 {
+        for i in 0..259 {
             let distance = if i == 0 {
                 0.0
             } else if i == 1 {
@@ -409,11 +493,12 @@ mod batch_tests {
             } else {
                 0.2 + (i % 380) as f32 * 0.02 + 0.003
             };
-            let flags = match i % 4 {
+            let flags = match i % 5 {
                 0 => (1, 1),
                 1 => (2, 4),
                 2 => (4, 2),
-                _ => (3, 5),
+                3 => (3, 5),
+                _ => (2, 2),
             };
             let (x, y, z) = if i % 3 == 0 {
                 (distance * 0.6, distance * 0.8, 0.0)

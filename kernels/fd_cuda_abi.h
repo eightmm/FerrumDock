@@ -7,7 +7,13 @@
 /* FP32, C layout, alignment 4. Coordinates and radii are angstroms.
  * Arrays are paired by index and retain input atom order. Energies are
  * kcal/mol; Cartesian derivatives of energy w.r.t. left are kcal/(mol*A).
- * All padding must be initialized to zero. */
+ * All padding must be initialized to zero; flags use only bits 0..2.
+ * Pair left, right and output each contain count records; weights contains one.
+ * All kernel pointers are device allocations owned by the caller, which keeps
+ * them alive until the launch stream completes and synchronizes before reading.
+ * Status: 0 ok, 1 singular, 2 nonfinite (the latter two have zero outputs).
+ * Bundled PTX uses ex2.approx.f32; nvcc default compilation may contract FMA.
+ * Neither path promises strict IEEE transcendental or bitwise agreement. */
 typedef struct { float x, y, z, radius; uint32_t flags, _pad; } FdAtomSiteF32;
 typedef struct { float gauss1, gauss2, repulsion, hydrophobic, hydrogen_bond, cutoff; } FdVinaWeightsF32;
 typedef struct { float energy, grad_x, grad_y, grad_z; uint32_t status, _pad; } FdPairEvalOutF32;
@@ -17,7 +23,10 @@ typedef struct { float energy, grad_x, grad_y, grad_z; uint32_t status, _pad; } 
  * The host validates values, sizes, distinct in-range pairs and non-overlap
  * of mutable arrays with all other ranges. Even zero pairs require a valid
  * dummy device pointer. Output gradients are energy derivatives in atom order;
- * their padding is zero. Singular pairs contribute zero and set status 1.
+ * their padding is zero. Grid length is num_types*nx*ny*nz; atoms has
+ * num_atoms entries, pairs num_pairs (or one dummy), coords and gradients
+ * num_poses*num_atoms, outputs num_poses, header and weights one each.
+ * Singular pairs contribute zero and set status 1.
  * All pointers passed to the kernels are device pointers. Launch the warp
  * kernel with exactly 128 threads per block. Completion follows CUDA stream
  * semantics; the caller owns allocations and synchronization. */
@@ -36,6 +45,7 @@ typedef struct { float inter_energy, intra_energy, box_penalty, total_energy; ui
 #define FD_ACCEPTOR 4u
 #define FD_PAIR_OK 0u
 #define FD_PAIR_SINGULAR 1u
+#define FD_PAIR_NONFINITE 2u
 
 #if defined(__cplusplus)
 static_assert(sizeof(FdAtomSiteF32) == 24 && alignof(FdAtomSiteF32) == 4, "atom ABI");

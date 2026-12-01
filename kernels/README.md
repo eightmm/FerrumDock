@@ -31,3 +31,17 @@ cargo test -p fd-cuda --locked --offline live_gpu_grid_mappings_match_fp64_refer
 The live test checks both mappings against an FP64 reference on synthetic
 poses. See the [benchmark protocol](../docs/benchmarks.md) for the performance
 and docking-quality measurements planned for later milestones.
+
+The pair kernel takes `count` left sites, right sites and outputs, plus one
+weights record, all device-resident and paired in original atom order. Grid
+inputs contain `num_types * nx * ny * nz` samples, `num_atoms` templates,
+`num_pairs` pairs (a dummy allocation when zero), and `num_poses * num_atoms`
+coordinates and gradients; header and weights have one record, and outputs
+have `num_poses` records. All records use FP32 and C layout. The caller owns
+device allocations and must keep them alive through stream completion; kernel
+launch is asynchronous and synchronization is required before host access.
+Pair status 0 means success, 1 coincident centers, and 2 nonfinite arithmetic;
+the latter two write zero energies and gradients. Grid status 1 reports a
+singular intra pair. Host validation rejects nonfinite output. The bundled pair
+PTX uses `ex2.approx.f32` for exponentials; nvcc's default math may contract
+FMA. Neither is strict IEEE transcendental arithmetic or bitwise portable.

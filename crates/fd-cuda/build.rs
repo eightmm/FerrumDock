@@ -11,7 +11,12 @@ fn main() {
         let output =
             PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR")).join("vina_pair_batch.ptx");
         let status = Command::new("nvcc")
-            .args(["-ptx", "../../kernels/vina_pair_batch.cu", "-o"])
+            .args([
+                "-ptx",
+                "-arch=sm_75",
+                "../../kernels/vina_pair_batch.cu",
+                "-o",
+            ])
             .arg(&output)
             .status()
             .expect("FD_CUDA_COMPILE_NVCC=1 requires nvcc");

@@ -13,13 +13,22 @@ extern "C" __global__ void fd_vina_pair_batch_f32(
     const FdVinaWeightsF32 w = *weights;
     FdPairEvalOutF32 result = {};
     const float x = a.x - b.x, y = a.y - b.y, z = a.z - b.z;
-    const float r = sqrtf(x*x + y*y + z*z);
-    if (r == 0.0f) {
+    const float d2 = x*x + y*y + z*z;
+    const float r = sqrtf(d2);
+    if (!isfinite(d2) || !isfinite(r)) {
+        result.status = FD_PAIR_NONFINITE;
+    } else if (r == 0.0f) {
         result.status = FD_PAIR_SINGULAR;
     } else if (r < w.cutoff) {
         const float d = r - a.radius - b.radius;
         const float q = d - 3.0f;
-        const float g1 = expf(-4.0f*d*d), g2 = expf(-0.25f*q*q);
+        const float d_sq = d*d, q_sq = q*q;
+        if (!isfinite(d) || !isfinite(q) || !isfinite(d_sq) || !isfinite(q_sq)) {
+            result.status = FD_PAIR_NONFINITE;
+            out[i] = result;
+            return;
+        }
+        const float g1 = expf(-4.0f*d_sq), g2 = expf(-0.25f*q_sq);
         float energy = w.gauss1*g1 + w.gauss2*g2;
         float derivative = w.gauss1*(-8.0f*d*g1) + w.gauss2*(-0.5f*q*g2);
         if (d < 0.0f) {
@@ -45,6 +54,11 @@ extern "C" __global__ void fd_vina_pair_batch_f32(
         result.grad_x = (x/r)*derivative;
         result.grad_y = (y/r)*derivative;
         result.grad_z = (z/r)*derivative;
+        if (!isfinite(d) || !isfinite(q) || !isfinite(energy) || !isfinite(derivative) ||
+            !isfinite(result.grad_x) || !isfinite(result.grad_y) || !isfinite(result.grad_z)) {
+            result = {};
+            result.status = FD_PAIR_NONFINITE;
+        }
     }
     out[i] = result;
 }

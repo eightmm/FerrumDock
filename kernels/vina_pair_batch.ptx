@@ -50,6 +50,9 @@
     add.f32 %f3, %f3, %f4;
     mul.f32 %f4, %f2, %f2;
     add.f32 %f3, %f3, %f4;
+    // FD_PAIR_NONFINITE = 2; reject overflow before cutoff.
+    testp.finite.f32 %p0, %f3;
+    @!%p0 bra NONFINITE;
     sqrt.rn.f32 %f3, %f3;
     setp.eq.f32 %p0, %f3, 0f00000000;
     @%p0 bra SINGULAR;
@@ -60,12 +63,20 @@
     ld.global.f32 %f5, [%a1+12];
     sub.f32 %f6, %f3, %f4;
     sub.f32 %f6, %f6, %f5;
+    testp.finite.f32 %p0, %f6;
+    @!%p0 bra NONFINITE;
     sub.f32 %f7, %f6, 0f40400000;
+    testp.finite.f32 %p0, %f7;
+    @!%p0 bra NONFINITE;
     mul.f32 %f8, %f6, %f6;
+    testp.finite.f32 %p0, %f8;
+    @!%p0 bra NONFINITE;
     mul.f32 %f8, %f8, 0fC0800000;
     mul.f32 %f8, %f8, 0f3FB8AA3B;
     ex2.approx.f32 %f8, %f8;
     mul.f32 %f9, %f7, %f7;
+    testp.finite.f32 %p0, %f9;
+    @!%p0 bra NONFINITE;
     mul.f32 %f9, %f9, 0fBE800000;
     mul.f32 %f9, %f9, 0f3FB8AA3B;
     ex2.approx.f32 %f9, %f9;
@@ -135,16 +146,30 @@ HBOND:
 HBOND_FULL:
     add.f32 %f14, %f14, %f16;
 WRITE:
-    st.global.f32 [%a3], %f14;
+    testp.finite.f32 %p0, %f14;
+    @!%p0 bra NONFINITE;
+    testp.finite.f32 %p0, %f15;
+    @!%p0 bra NONFINITE;
     div.rn.f32 %f0, %f0, %f3;
     div.rn.f32 %f1, %f1, %f3;
     div.rn.f32 %f2, %f2, %f3;
     mul.f32 %f0, %f0, %f15;
     mul.f32 %f1, %f1, %f15;
     mul.f32 %f2, %f2, %f15;
+    testp.finite.f32 %p0, %f0;
+    @!%p0 bra NONFINITE;
+    testp.finite.f32 %p0, %f1;
+    @!%p0 bra NONFINITE;
+    testp.finite.f32 %p0, %f2;
+    @!%p0 bra NONFINITE;
+    st.global.f32 [%a3], %f14;
     st.global.f32 [%a3+4], %f0;
     st.global.f32 [%a3+8], %f1;
     st.global.f32 [%a3+12], %f2;
+    bra DONE;
+NONFINITE:
+    mov.u32 %i8, 2;
+    st.global.u32 [%a3+16], %i8;
     bra DONE;
 SINGULAR:
     mov.u32 %i8, 1;
