@@ -5,6 +5,14 @@
 //! optimize quaternions, or execute on a GPU. Its Armijo trials evaluate energy
 //! **and** gradient together. All trial calls count toward the evaluation budget.
 
+#![forbid(unsafe_code)]
+
+mod references;
+pub use references::{
+    minimize_adadelta, minimize_cautious_lbfgs, minimize_lbfgs, AdadeltaOptions,
+    CautiousLbfgsOptions, LbfgsOptions,
+};
+
 use fd_core::{EvalError, Objective};
 use std::fmt;
 
@@ -547,5 +555,214 @@ mod tests {
         let stopped = minimize(&objective, &[1.0], &options).unwrap();
         assert_eq!(stopped.termination, Termination::MaximumIterations);
         assert_eq!(stopped.evaluations, 1);
+    }
+    #[test]
+    fn new_references_converge_on_quadratic_and_rosenbrock() {
+        let quadratic = Quadratic::new(vec![1.0, -2.0], vec![1.0, 10.0]).unwrap();
+        for result in [
+            minimize_lbfgs(&quadratic, &[3.0, 2.0], &LbfgsOptions::default()).unwrap(),
+            minimize_cautious_lbfgs(&quadratic, &[3.0, 2.0], &CautiousLbfgsOptions::default())
+                .unwrap(),
+            minimize_adadelta(
+                &quadratic,
+                &[3.0, 2.0],
+                &AdadeltaOptions {
+                    max_iterations: 100_000,
+                    max_evaluations: 100_001,
+                    gradient_tolerance: 1e-3,
+                    ..AdadeltaOptions::default()
+                },
+            )
+            .unwrap(),
+        ] {
+            assert!(result.converged(), "{result:?}");
+        }
+        for result in [
+            minimize_lbfgs(
+                &Rosenbrock,
+                &[-1.2, 1.0],
+                &LbfgsOptions {
+                    max_iterations: 2000,
+                    ..LbfgsOptions::default()
+                },
+            )
+            .unwrap(),
+            minimize_cautious_lbfgs(&Rosenbrock, &[-1.2, 1.0], &CautiousLbfgsOptions::default())
+                .unwrap(),
+            minimize_adadelta(
+                &Rosenbrock,
+                &[-1.2, 1.0],
+                &AdadeltaOptions {
+                    max_iterations: 200_000,
+                    max_evaluations: 200_001,
+                    epsilon: 1e-8,
+                    max_step_norm: 0.001,
+                    gradient_tolerance: 0.5,
+                    ..AdadeltaOptions::default()
+                },
+            )
+            .unwrap(),
+        ] {
+            assert!(result.converged(), "{result:?}");
+        }
+    }
+
+    #[test]
+    fn new_references_preserve_state_on_budget_exhaustion() {
+        let objective = CountedQuadratic {
+            calls: Cell::new(0),
+        };
+        let runs: [Box<dyn Fn() -> OptimizationResult>; 3] = [
+            Box::new(|| {
+                minimize_lbfgs(
+                    &objective,
+                    &[1.0],
+                    &LbfgsOptions {
+                        max_evaluations: 1,
+                        ..LbfgsOptions::default()
+                    },
+                )
+                .unwrap()
+            }),
+            Box::new(|| {
+                minimize_cautious_lbfgs(
+                    &objective,
+                    &[1.0],
+                    &CautiousLbfgsOptions {
+                        max_evaluations: 1,
+                        ..CautiousLbfgsOptions::default()
+                    },
+                )
+                .unwrap()
+            }),
+            Box::new(|| {
+                minimize_adadelta(
+                    &objective,
+                    &[1.0],
+                    &AdadeltaOptions {
+                        max_evaluations: 1,
+                        ..AdadeltaOptions::default()
+                    },
+                )
+                .unwrap()
+            }),
+        ];
+        for run in runs {
+            let before = objective.calls.get();
+            let r = run();
+            assert_eq!(r.termination, Termination::MaximumEvaluations);
+            assert_eq!(r.point, [1.0]);
+            assert_eq!(r.evaluations, objective.calls.get() - before);
+        }
+    }
+
+    #[test]
+    fn new_references_reject_invalid_trials_and_negative_curvature() {
+        let a = minimize_lbfgs(&PositiveDomainQuadratic, &[1.0], &LbfgsOptions::default()).unwrap();
+        let b = minimize_cautious_lbfgs(
+            &PositiveDomainQuadratic,
+            &[1.0],
+            &CautiousLbfgsOptions::default(),
+        )
+        .unwrap();
+        assert!(a.converged() && b.converged());
+        assert!(a.evaluations >= 3 && b.evaluations >= 3);
+        let c = minimize_adadelta(
+            &PositiveDomainQuadratic,
+            &[0.00001],
+            &AdadeltaOptions {
+                epsilon: 1e6,
+                ..AdadeltaOptions::default()
+            },
+        )
+        .unwrap();
+        // This initial point moves toward the valid minimizer; force a crossing from above instead.
+        assert!(c.point[0] > 0.0);
+        let c = minimize_adadelta(
+            &PositiveDomainQuadratic,
+            &[1.0],
+            &AdadeltaOptions {
+                epsilon: 1e6,
+                max_step_norm: 2.0,
+                ..AdadeltaOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(c.termination, Termination::LineSearchFailed);
+        assert_eq!(c.point, [1.0]);
+        assert_eq!(c.evaluations, 2);
+        let results = [
+            minimize_lbfgs(
+                &NegativeCurvature,
+                &[1.0],
+                &LbfgsOptions {
+                    max_iterations: 2,
+                    ..LbfgsOptions::default()
+                },
+            )
+            .unwrap(),
+            minimize_cautious_lbfgs(
+                &NegativeCurvature,
+                &[1.0],
+                &CautiousLbfgsOptions {
+                    max_iterations: 2,
+                    max_step: 2.0,
+                    ..CautiousLbfgsOptions::default()
+                },
+            )
+            .unwrap(),
+            minimize_adadelta(
+                &NegativeCurvature,
+                &[1.0],
+                &AdadeltaOptions {
+                    max_iterations: 2,
+                    ..AdadeltaOptions::default()
+                },
+            )
+            .unwrap(),
+        ];
+        for r in results {
+            assert!(!r.converged());
+            assert!(r.point[0].is_finite());
+            assert!(r.point[0].abs() < 10.0);
+        }
+    }
+
+    #[test]
+    fn new_references_validate_options_and_dimensions() {
+        let q = Quadratic::new(vec![0.0], vec![1.0]).unwrap();
+        assert!(LbfgsOptions {
+            history_size: 0,
+            ..LbfgsOptions::default()
+        }
+        .validate()
+        .is_err());
+        assert!(CautiousLbfgsOptions {
+            curvature_c2: 1e-4,
+            ..CautiousLbfgsOptions::default()
+        }
+        .validate()
+        .is_err());
+        assert!(CautiousLbfgsOptions {
+            cautious_eps: 0.0,
+            ..CautiousLbfgsOptions::default()
+        }
+        .validate()
+        .is_err());
+        assert!(AdadeltaOptions {
+            rho: 1.0,
+            ..AdadeltaOptions::default()
+        }
+        .validate()
+        .is_err());
+        assert!(AdadeltaOptions {
+            epsilon: 0.0,
+            ..AdadeltaOptions::default()
+        }
+        .validate()
+        .is_err());
+        assert!(minimize_lbfgs(&q, &[], &LbfgsOptions::default()).is_err());
+        assert!(minimize_cautious_lbfgs(&q, &[], &CautiousLbfgsOptions::default()).is_err());
+        assert!(minimize_adadelta(&q, &[], &AdadeltaOptions::default()).is_err());
     }
 }

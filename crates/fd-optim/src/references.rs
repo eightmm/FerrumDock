@@ -1,0 +1,446 @@
+use crate::{dot, evaluate_checked, norm, OptimizationResult, OptimizeError, Termination};
+use fd_core::{EvalError, Objective};
+use std::collections::VecDeque;
+
+#[derive(Clone, Debug)]
+pub struct LbfgsOptions {
+    pub history_size: usize,
+    pub max_iterations: usize,
+    pub max_evaluations: usize,
+    pub max_line_search_steps: usize,
+    pub gradient_tolerance: f64,
+    pub initial_step: f64,
+    pub min_step: f64,
+    pub armijo_c1: f64,
+    pub backtrack_factor: f64,
+}
+impl Default for LbfgsOptions {
+    fn default() -> Self {
+        let b = crate::BfgsOptions::default();
+        Self {
+            history_size: 10,
+            max_iterations: b.max_iterations,
+            max_evaluations: b.max_evaluations,
+            max_line_search_steps: b.max_line_search_steps,
+            gradient_tolerance: b.gradient_tolerance,
+            initial_step: b.initial_step,
+            min_step: b.min_step,
+            armijo_c1: b.armijo_c1,
+            backtrack_factor: b.backtrack_factor,
+        }
+    }
+}
+impl LbfgsOptions {
+    pub fn validate(&self) -> Result<(), OptimizeError> {
+        if self.history_size == 0 {
+            return Err(OptimizeError::InvalidOptions(
+                "history_size must be positive",
+            ));
+        }
+        crate::BfgsOptions {
+            max_iterations: self.max_iterations,
+            max_evaluations: self.max_evaluations,
+            max_line_search_steps: self.max_line_search_steps,
+            gradient_tolerance: self.gradient_tolerance,
+            initial_step: self.initial_step,
+            min_step: self.min_step,
+            armijo_c1: self.armijo_c1,
+            backtrack_factor: self.backtrack_factor,
+        }
+        .validate()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CautiousLbfgsOptions {
+    pub history_size: usize,
+    pub cautious_eps: f64,
+    pub armijo_c1: f64,
+    pub curvature_c2: f64,
+    pub max_iterations: usize,
+    pub max_evaluations: usize,
+    pub max_line_search_steps: usize,
+    pub gradient_tolerance: f64,
+    pub initial_step: f64,
+    pub min_step: f64,
+    pub max_step: f64,
+}
+impl Default for CautiousLbfgsOptions {
+    fn default() -> Self {
+        let b = LbfgsOptions::default();
+        Self {
+            history_size: b.history_size,
+            cautious_eps: 1e-6,
+            armijo_c1: b.armijo_c1,
+            curvature_c2: 0.9,
+            max_iterations: b.max_iterations,
+            max_evaluations: b.max_evaluations,
+            max_line_search_steps: b.max_line_search_steps,
+            gradient_tolerance: b.gradient_tolerance,
+            initial_step: b.initial_step,
+            min_step: b.min_step,
+            max_step: 1e6,
+        }
+    }
+}
+impl CautiousLbfgsOptions {
+    pub fn validate(&self) -> Result<(), OptimizeError> {
+        self.common().validate()?;
+        if !self.cautious_eps.is_finite() || self.cautious_eps <= 0.0 {
+            return Err(OptimizeError::InvalidOptions(
+                "cautious_eps must be finite and positive",
+            ));
+        }
+        if !self.curvature_c2.is_finite()
+            || self.curvature_c2 <= self.armijo_c1
+            || self.curvature_c2 >= 1.0
+        {
+            return Err(OptimizeError::InvalidOptions(
+                "curvature_c2 must be between armijo_c1 and 1",
+            ));
+        }
+        if !self.max_step.is_finite() || self.max_step < self.initial_step {
+            return Err(OptimizeError::InvalidOptions(
+                "max_step must be finite and at least initial_step",
+            ));
+        }
+        Ok(())
+    }
+    fn common(&self) -> LbfgsOptions {
+        LbfgsOptions {
+            history_size: self.history_size,
+            max_iterations: self.max_iterations,
+            max_evaluations: self.max_evaluations,
+            max_line_search_steps: self.max_line_search_steps,
+            gradient_tolerance: self.gradient_tolerance,
+            initial_step: self.initial_step,
+            min_step: self.min_step,
+            armijo_c1: self.armijo_c1,
+            backtrack_factor: 0.5,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AdadeltaOptions {
+    pub rho: f64,
+    pub epsilon: f64,
+    pub max_step_norm: f64,
+    pub max_iterations: usize,
+    pub max_evaluations: usize,
+    pub gradient_tolerance: f64,
+}
+impl Default for AdadeltaOptions {
+    fn default() -> Self {
+        Self {
+            rho: 0.95,
+            epsilon: 1e-6,
+            max_step_norm: 1.0,
+            max_iterations: 200,
+            max_evaluations: 4000,
+            gradient_tolerance: 1e-6,
+        }
+    }
+}
+impl AdadeltaOptions {
+    pub fn validate(&self) -> Result<(), OptimizeError> {
+        if !self.rho.is_finite() || self.rho <= 0.0 || self.rho >= 1.0 {
+            return Err(OptimizeError::InvalidOptions(
+                "rho must be finite and in (0, 1)",
+            ));
+        }
+        if !self.epsilon.is_finite()
+            || self.epsilon <= 0.0
+            || !self.max_step_norm.is_finite()
+            || self.max_step_norm <= 0.0
+            || !self.gradient_tolerance.is_finite()
+            || self.gradient_tolerance <= 0.0
+            || self.max_evaluations == 0
+        {
+            return Err(OptimizeError::InvalidOptions("epsilon, max_step_norm, gradient_tolerance and max_evaluations must be positive and finite"));
+        }
+        Ok(())
+    }
+}
+
+fn initialize<O: Objective + ?Sized>(
+    objective: &O,
+    initial: &[f64],
+) -> Result<OptimizationResult, OptimizeError> {
+    let n = objective.dimension();
+    if n == 0 {
+        return Err(OptimizeError::DimensionLimit {
+            dimension: 0,
+            maximum: usize::MAX,
+        });
+    }
+    if initial.len() != n {
+        return Err(EvalError::Dimension {
+            expected: n,
+            actual: initial.len(),
+        }
+        .into());
+    }
+    if !initial.iter().all(|x| x.is_finite()) {
+        return Err(EvalError::NonFinite("initial parameters").into());
+    }
+    let mut gradient = vec![0.0; n];
+    let energy = evaluate_checked(objective, initial, &mut gradient)?;
+    Ok(OptimizationResult {
+        point: initial.to_vec(),
+        energy,
+        gradient_norm: norm(&gradient),
+        gradient,
+        iterations: 0,
+        evaluations: 1,
+        termination: Termination::MaximumIterations,
+    })
+}
+fn stopping(
+    state: &OptimizationResult,
+    tolerance: f64,
+    iterations: usize,
+    evaluations: usize,
+) -> Result<Option<Termination>, OptimizeError> {
+    if !state.gradient_norm.is_finite() {
+        return Err(OptimizeError::NumericalFailure("gradient norm overflow"));
+    }
+    Ok(if state.gradient_norm <= tolerance {
+        Some(Termination::GradientConverged)
+    } else if state.iterations >= iterations {
+        Some(Termination::MaximumIterations)
+    } else if state.evaluations >= evaluations {
+        Some(Termination::MaximumEvaluations)
+    } else {
+        None
+    })
+}
+struct Pair {
+    s: Vec<f64>,
+    y: Vec<f64>,
+    rho: f64,
+}
+fn direction(gradient: &[f64], history: &VecDeque<Pair>) -> Vec<f64> {
+    let mut q = gradient.to_vec();
+    let mut alphas = Vec::with_capacity(history.len());
+    for pair in history.iter().rev() {
+        let alpha = pair.rho * dot(&pair.s, &q);
+        alphas.push(alpha);
+        for (v, y) in q.iter_mut().zip(&pair.y) {
+            *v -= alpha * y;
+        }
+    }
+    let gamma = history
+        .back()
+        .map(|p| dot(&p.s, &p.y) / dot(&p.y, &p.y))
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0);
+    for v in &mut q {
+        *v *= gamma;
+    }
+    for (pair, alpha) in history.iter().zip(alphas.into_iter().rev()) {
+        let beta = pair.rho * dot(&pair.y, &q);
+        for (v, s) in q.iter_mut().zip(&pair.s) {
+            *v += s * (alpha - beta);
+        }
+    }
+    for v in &mut q {
+        *v = -*v;
+    }
+    q
+}
+
+/// Minimize with limited-memory BFGS and Armijo backtracking.
+pub fn minimize_lbfgs<O: Objective + ?Sized>(
+    objective: &O,
+    initial: &[f64],
+    options: &LbfgsOptions,
+) -> Result<OptimizationResult, OptimizeError> {
+    options.validate()?;
+    lbfgs(objective, initial, options, None)
+}
+/// Minimize with cautious updates and a bounded weak-Wolfe bracketing search.
+pub fn minimize_cautious_lbfgs<O: Objective + ?Sized>(
+    objective: &O,
+    initial: &[f64],
+    options: &CautiousLbfgsOptions,
+) -> Result<OptimizationResult, OptimizeError> {
+    options.validate()?;
+    lbfgs(objective, initial, &options.common(), Some(options))
+}
+fn lbfgs<O: Objective + ?Sized>(
+    objective: &O,
+    initial: &[f64],
+    options: &LbfgsOptions,
+    cautious: Option<&CautiousLbfgsOptions>,
+) -> Result<OptimizationResult, OptimizeError> {
+    let mut state = initialize(objective, initial)?;
+    let mut history = VecDeque::new();
+    loop {
+        if let Some(reason) = stopping(
+            &state,
+            options.gradient_tolerance,
+            options.max_iterations,
+            options.max_evaluations,
+        )? {
+            state.termination = reason;
+            return Ok(state);
+        }
+        let mut p = direction(&state.gradient, &history);
+        let mut slope = dot(&state.gradient, &p);
+        if !p.iter().all(|v| v.is_finite()) || !slope.is_finite() || slope >= 0.0 {
+            history.clear();
+            p = state.gradient.iter().map(|g| -g).collect();
+            slope = dot(&state.gradient, &p);
+        }
+        if !slope.is_finite() || slope >= 0.0 {
+            return Err(OptimizeError::NumericalFailure(
+                "could not construct a finite descent direction",
+            ));
+        }
+        let mut step = options.initial_step;
+        let mut lo = 0.0;
+        let mut hi: Option<f64> = None;
+        let mut accepted = None;
+        for _ in 0..options.max_line_search_steps {
+            if step < options.min_step || state.evaluations >= options.max_evaluations {
+                break;
+            }
+            let trial: Vec<_> = state
+                .point
+                .iter()
+                .zip(&p)
+                .map(|(x, d)| x + step * d)
+                .collect();
+            let mut grad = vec![0.0; p.len()];
+            let mut armijo = false;
+            if trial.iter().all(|x| x.is_finite()) && trial != state.point {
+                state.evaluations += 1;
+                match evaluate_checked(objective, &trial, &mut grad) {
+                    Ok(energy) => {
+                        armijo = energy <= state.energy + options.armijo_c1 * step * slope;
+                        if armijo
+                            && cautious.is_none_or(|c| dot(&grad, &p) >= c.curvature_c2 * slope)
+                        {
+                            accepted = Some((trial, grad, energy));
+                            break;
+                        }
+                    }
+                    Err(EvalError::NonFinite(_)) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            if let Some(c) = cautious {
+                if armijo {
+                    lo = step;
+                } else {
+                    hi = Some(step);
+                }
+                let next = if let Some(upper) = hi {
+                    lo + (upper - lo) * 0.5
+                } else {
+                    (step * 2.0).min(c.max_step)
+                };
+                if next == step {
+                    break;
+                }
+                step = next;
+            } else {
+                step *= options.backtrack_factor;
+            }
+        }
+        let Some((trial, grad, energy)) = accepted else {
+            state.termination = if state.evaluations >= options.max_evaluations {
+                Termination::MaximumEvaluations
+            } else {
+                Termination::LineSearchFailed
+            };
+            return Ok(state);
+        };
+        let s: Vec<_> = trial.iter().zip(&state.point).map(|(a, b)| a - b).collect();
+        let y: Vec<_> = grad
+            .iter()
+            .zip(&state.gradient)
+            .map(|(a, b)| a - b)
+            .collect();
+        let sy = dot(&s, &y);
+        let floor = if let Some(c) = cautious {
+            c.cautious_eps * state.gradient_norm * norm(&s).powi(2)
+        } else {
+            1e-12 * norm(&s) * norm(&y)
+        };
+        let rho = 1.0 / sy;
+        if sy.is_finite() && floor.is_finite() && sy > floor && rho.is_finite() {
+            if history.len() == options.history_size {
+                history.pop_front();
+            }
+            history.push_back(Pair { s, y, rho });
+        }
+        state.point = trial;
+        state.gradient = grad;
+        state.energy = energy;
+        state.gradient_norm = norm(&state.gradient);
+        state.iterations += 1;
+    }
+}
+
+/// ADADELTA retains the last accepted finite state; an invalid candidate stops
+/// with `LineSearchFailed`, including when the objective returns an error.
+pub fn minimize_adadelta<O: Objective + ?Sized>(
+    objective: &O,
+    initial: &[f64],
+    options: &AdadeltaOptions,
+) -> Result<OptimizationResult, OptimizeError> {
+    options.validate()?;
+    let mut state = initialize(objective, initial)?;
+    let mut eg = vec![0.0; initial.len()];
+    let mut edx = vec![0.0; initial.len()];
+    loop {
+        if let Some(reason) = stopping(
+            &state,
+            options.gradient_tolerance,
+            options.max_iterations,
+            options.max_evaluations,
+        )? {
+            state.termination = reason;
+            return Ok(state);
+        }
+        let mut delta = Vec::with_capacity(initial.len());
+        for i in 0..initial.len() {
+            eg[i] = options.rho * eg[i] + (1.0 - options.rho) * state.gradient[i].powi(2);
+            delta.push(
+                -((edx[i] + options.epsilon) / (eg[i] + options.epsilon)).sqrt()
+                    * state.gradient[i],
+            );
+        }
+        let size = norm(&delta);
+        if !size.is_finite() {
+            state.termination = Termination::LineSearchFailed;
+            return Ok(state);
+        }
+        if size > options.max_step_norm {
+            for d in &mut delta {
+                *d *= options.max_step_norm / size;
+            }
+        }
+        let trial: Vec<_> = state.point.iter().zip(&delta).map(|(x, d)| x + d).collect();
+        if !trial.iter().all(|v| v.is_finite()) || trial == state.point {
+            state.termination = Termination::LineSearchFailed;
+            return Ok(state);
+        }
+        let mut grad = vec![0.0; initial.len()];
+        state.evaluations += 1;
+        let Ok(energy) = evaluate_checked(objective, &trial, &mut grad) else {
+            state.termination = Termination::LineSearchFailed;
+            return Ok(state);
+        };
+        for (acc, d) in edx.iter_mut().zip(&delta) {
+            *acc = options.rho * *acc + (1.0 - options.rho) * d * d;
+        }
+        state.point = trial;
+        state.gradient = grad;
+        state.energy = energy;
+        state.gradient_norm = norm(&state.gradient);
+        state.iterations += 1;
+    }
+}
