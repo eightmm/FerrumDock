@@ -2,6 +2,10 @@
 
 Updated 2026-12-01. These records summarize the project's founding conversation and distinguish accepted direction from experiments.
 
+Implementation defaults and unresolved choices are tracked separately in
+[open-decisions.md](open-decisions.md). Detailed proposed schemas and runtime
+contracts do not automatically become accepted or implemented decisions.
+
 | ID | Decision | State | Reason and consequence |
 | --- | --- | --- | --- |
 | D-001 | Use the project name FerrumDock | Accepted | Independent engine identity; no claim of official GNINA affiliation |

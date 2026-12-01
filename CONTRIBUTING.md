@@ -1,6 +1,7 @@
 # Contributing
 
-Start with [AGENTS.md](AGENTS.md) and the [implementation plan](docs/implementation-plan.md).
+Start with [AGENTS.md](AGENTS.md), the [documentation map](docs/README.md) and
+the [implementation backlog](docs/implementation-backlog.md).
 The first deliverable is empirical CUDA docking with reproducible numerical
 behavior. Keep feature proposals tied to that scope.
 
@@ -37,6 +38,8 @@ large datasets, private structures or model weights.
 Update [the task status](docs/implementation-plan.md) with evidence. Update CLI
 help and documentation whenever supported inputs or outputs change. Record new
 research ideas as hypotheses rather than changing defaults without comparison.
+Update the detailed backlog item and relevant component contract with each
+implemented increment. A documentation draft alone does not complete a task.
 
 The distribution license is undecided. This bootstrap contains independent
 reference implementations; any upstream source import needs recorded
