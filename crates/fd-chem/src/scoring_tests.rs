@@ -3,8 +3,9 @@
 use super::*;
 use fd_core::Pose;
 use fd_scoring::{
-    report_score, EvaluationMode, MolecularEvaluation, MolecularSystem, PoseObjective,
-    ReceptorGrid, ReportingMode, SearchBox, TorsionAccounting, VinaPairScorer, XsSiteTemplate,
+    probe_parameters_for_profile, report_score, xs_probe_radius, EvaluationMode,
+    MolecularEvaluation, MolecularSystem, PoseObjective, ReceptorGrid, ReportingMode,
+    ScorerSiteType, ScoringProfileId, SearchBox, TorsionAccounting, VinaPairScorer, XsSiteTemplate,
     VINA_ROTATIONAL_WEIGHT, XS_PROBE_PARAMETERS,
 };
 use std::collections::BTreeSet;
@@ -114,14 +115,25 @@ fn nested_hinge() -> PreparedMolecule {
 }
 
 fn system(ligand: &PreparedMolecule, search_box: SearchBox) -> MolecularSystem {
-    build_molecular_system(
+    system_with_profile(ligand, search_box, ScoringProfileId::Vina)
+}
+
+fn system_with_profile(
+    ligand: &PreparedMolecule,
+    search_box: SearchBox,
+    profile: ScoringProfileId,
+) -> MolecularSystem {
+    build_molecular_system_with_profile(
         &fixture!("mini_receptor"),
         ligand,
         search_box,
-        VinaPairScorer::default(),
+        VinaPairScorer::for_profile(profile),
+        profile,
     )
     .unwrap()
 }
+
+const PROFILES: [ScoringProfileId; 2] = [ScoringProfileId::Vina, ScoringProfileId::Vinardo];
 
 fn wide_box() -> SearchBox {
     SearchBox::new(Vec3::new(2.0, 0.0, 0.0), Vec3::new(18.0, 18.0, 18.0)).unwrap()
@@ -297,7 +309,7 @@ fn assert_smooth_neighborhood(
     let check_pair = |r: f64, a: &XsSiteTemplate, b: &XsSiteTemplate| {
         assert!((r - 8.0).abs() > KINK_MARGIN, "cutoff at r = {r}");
         let d = r - a.radius_angstrom - b.radius_angstrom;
-        for kink in [-0.7, 0.0, 0.5, 1.5] {
+        for kink in [-0.7, -0.6, 0.0, 0.5, 1.5, 2.5] {
             assert!((d - kink).abs() > KINK_MARGIN, "kink at d = {d}");
         }
     };
@@ -354,6 +366,15 @@ fn check_pose_gradient(objective: PoseObjective<'_>, pose: &Pose, label: &str) {
 
 #[test]
 fn pose_gradients_match_finite_differences_in_both_modes() {
+    pose_gradients_match_finite_differences(ScoringProfileId::Vina);
+}
+
+#[test]
+fn vinardo_pose_gradients_match_finite_differences_in_both_modes() {
+    pose_gradients_match_finite_differences(ScoringProfileId::Vinardo);
+}
+
+fn pose_gradients_match_finite_differences(profile: ScoringProfileId) {
     let receptor: PreparedMolecule = fixture!("mini_receptor");
     let [rigid, one, two] = ligands();
     // The tight box leaves some atoms outside, exercising the penalty and the
@@ -371,7 +392,8 @@ fn pose_gradients_match_finite_differences_in_both_modes() {
         ("nested", nested_hinge()),
     ] {
         for (box_label, search_box) in [("wide", wide_box()), ("tight", tight)] {
-            let built = system(&ligand, search_box);
+            let built = system_with_profile(&ligand, search_box, profile);
+            assert_eq!(built.scoring_profile(), profile);
             let pose = test_pose(ligand.active_torsion_count);
             let direct = built.evaluate_direct(&pose).unwrap();
             assert_eq!(direct.breakdown.evaluation_mode, EvaluationMode::Direct);
@@ -414,8 +436,17 @@ fn pose_gradients_match_finite_differences_in_both_modes() {
 /// lattices. Node values and near-cutoff errors need not converge pointwise.
 #[test]
 fn grid_error_decreases_with_resolution() {
+    grid_error_decreases(ScoringProfileId::Vina);
+}
+
+#[test]
+fn vinardo_grid_error_decreases_with_resolution() {
+    grid_error_decreases(ScoringProfileId::Vinardo);
+}
+
+fn grid_error_decreases(profile: ScoringProfileId) {
     let search_box = SearchBox::new(Vec3::new(3.0, 3.0, 1.0), Vec3::new(8.0, 8.0, 6.0)).unwrap();
-    let built = system(&fixture!("one_torsion_ligand"), search_box);
+    let built = system_with_profile(&fixture!("one_torsion_ligand"), search_box, profile);
     let low = search_box.min_corner();
     let points: Vec<Vec3> = (1..=400)
         .map(|n| {
@@ -435,7 +466,7 @@ fn grid_error_decreases_with_resolution() {
         })
         .collect();
     assert!(points.len() > 100);
-    let scorer = VinaPairScorer::default();
+    let scorer = built.scorer;
     let errors = [1.0, 0.5, 0.25].map(|spacing| {
         let grid = ReceptorGrid::build(&built, "hash", "policy", spacing).unwrap();
         let mut sum = 0.0;
@@ -446,7 +477,11 @@ fn grid_error_decreases_with_resolution() {
                     .iter()
                     .map(|(position, receptor)| {
                         scorer
-                            .evaluate(&site.site_at(point), &receptor.site_at(*position))
+                            .evaluate_profile_pair(
+                                profile,
+                                &site.site_at(point),
+                                &receptor.site_at(*position),
+                            )
                             .unwrap()
                             .energy
                     })
@@ -458,7 +493,7 @@ fn grid_error_decreases_with_resolution() {
         (sum / (points.len() * built.ligand_sites.len()) as f64).sqrt()
     });
     println!(
-        "grid RMS error at 1.0/0.5/0.25 A: {errors:?} over {} points",
+        "{profile:?} grid RMS error at 1.0/0.5/0.25 A: {errors:?} over {} points",
         points.len()
     );
     assert!(errors[1] < 0.5 * errors[0], "{errors:?}");
@@ -531,4 +566,125 @@ fn roles_are_checked() {
             Err(PrepareError::RoleMismatch { .. })
         ));
     }
+}
+
+#[test]
+fn xs_atom_types_agree_one_to_one_with_scorer_site_types() {
+    assert_eq!(XsAtomType::ALL.len(), 19);
+    assert_eq!(ScorerSiteType::ALL.len(), 19);
+    let vina = probe_parameters_for_profile(ScoringProfileId::Vina);
+    assert_eq!(vina, XS_PROBE_PARAMETERS);
+    for (id, (xs, site)) in XsAtomType::ALL.iter().zip(ScorerSiteType::ALL).enumerate() {
+        assert_eq!(xs.scorer_site_type(), site, "{xs}");
+        assert_eq!(*xs as usize, id);
+        assert_eq!(xs.code(), site.code());
+        assert_eq!(xs.to_string(), site.code());
+        assert_eq!(site.code().parse::<ScorerSiteType>().unwrap(), site);
+        assert_eq!(xs.code().parse::<XsAtomType>().unwrap(), *xs);
+        assert_eq!(xs.hydrophobic(), site.hydrophobic(), "{xs}");
+        assert_eq!(xs.donor(), site.donor(), "{xs}");
+        assert_eq!(xs.acceptor(), site.acceptor(), "{xs}");
+        assert_eq!(
+            xs.profile_radius(ScoringProfileId::Vina),
+            xs.radius_angstrom()
+        );
+        assert_eq!(vina[id].0, xs.radius_angstrom(), "{xs}");
+        for profile in PROFILES {
+            assert_eq!(
+                xs_probe_radius(profile, id),
+                Some(xs.profile_radius(profile)),
+                "{xs}"
+            );
+        }
+    }
+    assert_eq!(xs_probe_radius(ScoringProfileId::Vina, 19), None);
+}
+
+#[test]
+fn vinardo_radii_flow_into_every_site_and_weights_cannot_be_mixed() {
+    assert_eq!(
+        XsAtomType::CH.profile_radius(ScoringProfileId::Vinardo),
+        2.0
+    );
+    assert_eq!(
+        XsAtomType::NDA.profile_radius(ScoringProfileId::Vinardo),
+        1.7
+    );
+    assert_eq!(
+        XsAtomType::OA.profile_radius(ScoringProfileId::Vinardo),
+        1.6
+    );
+    let molecule = hinge();
+    let built = system_with_profile(&molecule, wide_box(), ScoringProfileId::Vinardo);
+    let sites = built
+        .receptor_sites
+        .iter()
+        .map(|(_, site)| site)
+        .chain(&built.ligand_sites);
+    for site in sites {
+        let kind = XsAtomType::ALL[usize::from(site.xs_type_id)];
+        assert_eq!(
+            site.radius_angstrom,
+            kind.profile_radius(ScoringProfileId::Vinardo)
+        );
+    }
+    // Vina weights with Vinardo radii must not build or evaluate.
+    let receptor: PreparedMolecule = fixture!("mini_receptor");
+    let mixed = build_molecular_system_with_profile(
+        &receptor,
+        &molecule,
+        wide_box(),
+        VinaPairScorer::default(),
+        ScoringProfileId::Vinardo,
+    );
+    assert!(matches!(mixed, Err(PrepareError::Scoring(_))));
+    let mut tampered = built.clone();
+    tampered.scorer = VinaPairScorer::default();
+    assert!(tampered.evaluate_direct(&test_pose(1)).is_err());
+    // Vina radii under the Vinardo tag are rejected too.
+    let mut tampered = built.clone();
+    tampered.ligand_sites[0] = XsSiteTemplate::from_type_id(0, 0).unwrap();
+    assert!(tampered.validate().is_err());
+    // The two profiles score the same geometry differently.
+    let pose = test_pose(1);
+    let vina = system(&molecule, wide_box())
+        .evaluate_direct(&pose)
+        .unwrap();
+    let vinardo = built.evaluate_direct(&pose).unwrap();
+    assert!((vina.breakdown.intermolecular - vinardo.breakdown.intermolecular).abs() > 1e-3);
+}
+
+#[test]
+fn grids_do_not_cross_scoring_profiles() {
+    let ligand: PreparedMolecule = fixture!("one_torsion_ligand");
+    let [vina, vinardo] = PROFILES.map(|profile| system_with_profile(&ligand, wide_box(), profile));
+    let build =
+        |built: &MolecularSystem| ReceptorGrid::build(built, "hash", "policy", 0.5).unwrap();
+    let (vina_grid, vinardo_grid) = (build(&vina), build(&vinardo));
+    assert_eq!(vina_grid.scoring_profile(), ScoringProfileId::Vina);
+    assert_eq!(vinardo_grid.scoring_profile(), ScoringProfileId::Vinardo);
+    assert_ne!(vina_grid.key(), vinardo_grid.key());
+    assert_eq!(
+        vinardo_grid.key().scoring_profile,
+        ScoringProfileId::Vinardo
+    );
+    let pose = Pose::identity(1);
+    assert!(vina.evaluate_grid(&vina_grid, &pose).is_ok());
+    assert!(vinardo.evaluate_grid(&vinardo_grid, &pose).is_ok());
+    for (built, grid) in [(&vinardo, &vina_grid), (&vina, &vinardo_grid)] {
+        assert!(matches!(
+            built.evaluate_grid(grid, &pose),
+            Err(fd_core::EvalError::InvalidInput(
+                "grid and molecular system scoring profiles differ"
+            ))
+        ));
+    }
+    assert!(ReceptorGrid::build_with_profile(
+        &vina,
+        "hash",
+        "policy",
+        0.5,
+        ScoringProfileId::Vinardo
+    )
+    .is_err());
 }

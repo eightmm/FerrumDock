@@ -3,7 +3,9 @@
 //! Both profiles share one parameterized evaluator over the surface distance
 //! `d = r - R_left - R_right`, where each radius comes from the profile's own
 //! table. Callers supply a [`ScorerSiteType`] and a position, never a radius.
-//! [`crate::VinaPairScorer`] is unchanged and does not use this module.
+//! [`crate::VinaPairScorer`] reads its term shapes and cutoff from the same
+//! tables (`ScoringProfileId` in the crate root is an alias of
+//! [`ScorerProfileId`]); the Vina profile reproduces its previous values.
 //!
 //! **Agreement is analytic only.** Constants were read from AutoDock Vina
 //! commit `bb64e5e26b520569a86360d69248069b5e665b3f`; no upstream binary was
@@ -446,17 +448,22 @@ impl ScorerProfile {
         }
     }
 
-    /// Terms at an exact surface distance `d`. The cutoff is defined on center
+    /// Terms at an exact surface distance. The cutoff is defined on center
     /// distance and is **not** applied here; use [`Self::evaluate_pair`].
-    /// This is for inspecting terms: the caller's `d` bypasses the radius table,
-    /// so a `d` derived with another profile's radii is not detected. Evaluate
+    ///
+    /// `surface_distance` is `center_distance - (radius_left + radius_right)`
+    /// with both radii from **this** profile's table (up to rounding of the
+    /// subtraction order), not a center distance and not a distance computed
+    /// with another profile's radii. The value bypasses the radius table, so
+    /// such a mistake is not detected. This is for inspecting terms; evaluate
     /// geometry with [`Self::evaluate_pair`].
     pub fn evaluate_surface_distance(
         &self,
-        d: f64,
+        surface_distance: f64,
         left: ScorerSiteType,
         right: ScorerSiteType,
     ) -> Result<SurfaceEvaluation, EvalError> {
+        let d = surface_distance;
         if !d.is_finite() {
             return Err(EvalError::NonFinite("surface distance"));
         }
@@ -860,6 +867,7 @@ pub enum FiniteDifferenceVerdict {
 }
 
 /// Three components for every atom that occurs in the pair list.
+#[must_use = "a finite-difference report is only useful if its verdict is inspected"]
 #[derive(Clone, Debug, PartialEq)]
 pub struct FiniteDifferenceReport {
     pub profile_tag: &'static str,
@@ -924,6 +932,10 @@ fn boundaries_within(
 ) -> Vec<NonsmoothBoundary> {
     let (r, d) = (value.center_distance, value.surface_distance);
     let cutoff = profile.cutoff_angstrom;
+    // `d` comes from `r` and two radii, so a stencil that mathematically just
+    // misses a knot can still touch it after rounding of `r +- step`.
+    let slack = 4.0 * f64::EPSILON * r.abs().max(d.abs()).max(cutoff).max(step);
+    let step = step + slack;
     let mut found = Vec::new();
     if r <= step {
         found.push(NonsmoothBoundary::CoincidentCenters);

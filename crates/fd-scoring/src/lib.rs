@@ -16,17 +16,26 @@ pub mod reporting;
 
 pub use grid::{GridCacheKey, ReceptorGrid};
 pub use molecular::{
-    EnergyBreakdown, EvaluationMode, FixedChartObjective, MolecularEvaluation, MolecularSystem,
-    PoseObjective, SearchBox, XsSiteTemplate, XS_PROBE_PARAMETERS, XS_TYPE_COUNT,
+    probe_parameters_for_profile, xs_probe_radius, EnergyBreakdown, EvaluationMode,
+    FixedChartObjective, MolecularEvaluation, MolecularSystem, PoseObjective, SearchBox,
+    XsSiteTemplate, XS_PROBE_PARAMETERS, XS_TYPE_COUNT,
+};
+pub use profiles::{
+    profile_for, ProfileWeights, ScorerProfile, ScorerProfileId, ScorerSiteType, TermShapes,
 };
 pub use reporting::{
     report_score, ReportedScore, ReportingMode, TorsionAccounting, VINA_ROTATIONAL_WEIGHT,
 };
 
+/// The pinned pair-potential profile a scorer, grid and system agree on.
+/// Same type as [`profiles::ScorerProfileId`].
+pub type ScoringProfileId = ScorerProfileId;
+
 use fd_core::{
     validate_buffers, EvalError, GradientSupport, Objective, ScoreDirection, ScoreMetadata,
     ScoreUnit, Vec3,
 };
+use profiles::GaussianShape;
 
 /// Atom radius and features must come from a separately validated typing step.
 /// Element identity alone is insufficient to assign these values correctly.
@@ -97,9 +106,29 @@ impl Default for VinaWeights {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+impl From<ProfileWeights> for VinaWeights {
+    fn from(w: ProfileWeights) -> Self {
+        Self {
+            gauss1: w.gauss1,
+            gauss2: w.gauss2,
+            repulsion: w.repulsion,
+            hydrophobic: w.hydrophobic,
+            hydrogen_bond: w.hydrogen_bond,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
 pub struct VinaPairScorer {
     pub weights: VinaWeights,
+    /// Selects term shapes, cutoff and the radii every site template must carry.
+    profile: ScoringProfileId,
+}
+
+impl Default for VinaPairScorer {
+    fn default() -> Self {
+        Self::vina()
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -116,7 +145,27 @@ pub struct PairEvaluation {
 }
 
 impl VinaPairScorer {
+    /// Vina profile with freely adjustable weights.
+    pub fn vina() -> Self {
+        Self {
+            weights: VinaWeights::default(),
+            profile: ScoringProfileId::Vina,
+        }
+    }
+
+    pub fn profile(&self) -> ScoringProfileId {
+        self.profile
+    }
+
     pub const CUTOFF_ANGSTROM: f64 = 8.0;
+
+    /// A scorer with exactly the pinned weights of `profile`.
+    pub fn for_profile(profile: ScoringProfileId) -> Self {
+        Self {
+            weights: profile_for(profile).weights().into(),
+            profile,
+        }
+    }
 
     pub const METADATA: ScoreMetadata = ScoreMetadata {
         name: "vina-pair-reference",
@@ -134,6 +183,19 @@ impl VinaPairScorer {
     /// Coincident centers are rejected because their radial Cartesian gradient
     /// is undefined. Analytic gradients are not upstream grid-interpolated ones.
     pub fn evaluate(&self, left: &AtomSite, right: &AtomSite) -> Result<PairEvaluation, EvalError> {
+        self.evaluate_profile_pair(ScoringProfileId::Vina, left, right)
+    }
+
+    /// [`Self::evaluate`] with the term shapes and cutoff of `profile`. The
+    /// caller supplies radii that belong to `profile` and weights that match it
+    /// (see [`MolecularSystem::validate`]); this method does not look them up.
+    pub fn evaluate_profile_pair(
+        &self,
+        profile: ScoringProfileId,
+        left: &AtomSite,
+        right: &AtomSite,
+    ) -> Result<PairEvaluation, EvalError> {
+        let profile = profile_for(profile);
         left.validate()?;
         right.validate()?;
         self.validate_weights()?;
@@ -148,7 +210,7 @@ impl VinaPairScorer {
                 "coincident atom centers have no defined radial Cartesian gradient",
             ));
         }
-        if r >= Self::CUTOFF_ANGSTROM {
+        if r >= profile.cutoff_angstrom() {
             return Ok(PairEvaluation {
                 energy: 0.0,
                 d_energy_dr: 0.0,
@@ -162,7 +224,7 @@ impl VinaPairScorer {
         if !d.is_finite() {
             return Err(EvalError::NonFinite("surface distance"));
         }
-        let (terms, derivatives) = pair_terms(d, left, right);
+        let (terms, derivatives) = pair_terms(&profile.shapes(), d, left, right);
         let energy = terms.weighted_sum(self.weights);
         let d_energy_dr = derivatives.weighted_sum(self.weights);
         // Divide components first; dE/dr divided by a tiny r could overflow even
@@ -193,6 +255,18 @@ impl VinaPairScorer {
         left: &AtomSite,
         right: &AtomSite,
     ) -> Result<f64, EvalError> {
+        self.evaluate_profile_energy_at_distance(ScoringProfileId::Vina, r, left, right)
+    }
+
+    /// [`Self::evaluate_energy_at_distance`] under `profile`.
+    pub fn evaluate_profile_energy_at_distance(
+        &self,
+        profile: ScoringProfileId,
+        r: f64,
+        left: &AtomSite,
+        right: &AtomSite,
+    ) -> Result<f64, EvalError> {
+        let profile = profile_for(profile);
         if !r.is_finite() {
             return Err(EvalError::NonFinite("pair distance"));
         }
@@ -204,14 +278,16 @@ impl VinaPairScorer {
         left.validate_radius()?;
         right.validate_radius()?;
         self.validate_weights()?;
-        if r >= Self::CUTOFF_ANGSTROM {
+        if r >= profile.cutoff_angstrom() {
             return Ok(0.0);
         }
         let d = r - left.radius_angstrom - right.radius_angstrom;
         if !d.is_finite() {
             return Err(EvalError::NonFinite("surface distance"));
         }
-        let energy = pair_terms(d, left, right).0.weighted_sum(self.weights);
+        let energy = pair_terms(&profile.shapes(), d, left, right)
+            .0
+            .weighted_sum(self.weights);
         if !energy.is_finite() {
             return Err(EvalError::NonFinite("pair energy"));
         }
@@ -236,22 +312,33 @@ impl VinaPairScorer {
 }
 
 /// Unweighted terms and their `d`-derivatives at surface distance `d`.
-fn pair_terms(d: f64, left: &AtomSite, right: &AtomSite) -> (PairTerms, PairTerms) {
-    let gauss1 = (-(d / 0.5).powi(2)).exp();
-    let gauss2 = (-((d - 3.0) / 2.0).powi(2)).exp();
-    let (repulsion, repulsion_grad) = if d < 0.0 {
-        (d * d, 2.0 * d)
+fn pair_terms(
+    shapes: &TermShapes,
+    d: f64,
+    left: &AtomSite,
+    right: &AtomSite,
+) -> (PairTerms, PairTerms) {
+    let gaussian = |shape: GaussianShape| {
+        let x = d - shape.offset;
+        let value = (-(x / shape.width).powi(2)).exp();
+        (value, -2.0 * x / (shape.width * shape.width) * value)
+    };
+    let (gauss1, gauss1_grad) = gaussian(shapes.gauss1);
+    let (gauss2, gauss2_grad) = shapes.gauss2.map_or((0.0, 0.0), gaussian);
+    let x = d - shapes.repulsion_offset;
+    let (repulsion, repulsion_grad) = if x < 0.0 {
+        (x * x, 2.0 * x)
     } else {
         (0.0, 0.0)
     };
     let (hydrophobic, hydrophobic_grad) = if left.hydrophobic && right.hydrophobic {
-        descending_ramp(d, 0.5, 1.5)
+        descending_ramp(d, shapes.hydrophobic.full, shapes.hydrophobic.zero)
     } else {
         (0.0, 0.0)
     };
     let (hydrogen_bond, hydrogen_bond_grad) =
         if (left.donor && right.acceptor) || (right.donor && left.acceptor) {
-            descending_ramp(d, -0.7, 0.0)
+            descending_ramp(d, shapes.hydrogen_bond.full, shapes.hydrogen_bond.zero)
         } else {
             (0.0, 0.0)
         };
@@ -263,8 +350,8 @@ fn pair_terms(d: f64, left: &AtomSite, right: &AtomSite) -> (PairTerms, PairTerm
         hydrogen_bond,
     };
     let derivatives = PairTerms {
-        gauss1: -8.0 * d * gauss1,
-        gauss2: -0.5 * (d - 3.0) * gauss2,
+        gauss1: gauss1_grad,
+        gauss2: gauss2_grad,
         repulsion: repulsion_grad,
         hydrophobic: hydrophobic_grad,
         hydrogen_bond: hydrogen_bond_grad,

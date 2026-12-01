@@ -37,14 +37,15 @@ pub use manifest::{
     PreparationProvenance, SCHEMA_VERSION,
 };
 pub use molecule::{
-    build_molecular_system, load_prepared_molecule, prepare_molecule, Bond, BondOrder, BondSource,
-    HydrogenPolicy, MoleculeRole, PrepareError, PreparedAtom, PreparedMolecule,
+    build_molecular_system, build_molecular_system_with_profile, load_prepared_molecule,
+    prepare_molecule, Bond, BondOrder, BondSource, HydrogenPolicy, MoleculeRole, PrepareError,
+    PreparedAtom, PreparedMolecule,
 };
 pub use sha256::sha256_hex;
 pub use typing::{assign_xs_types, TypingError, TYPING_POLICY};
 
 use fd_core::{EvalError, Vec3};
-use fd_scoring::AtomSite;
+use fd_scoring::{profile_for, AtomSite, ScorerSiteType, ScoringProfileId};
 use std::fmt;
 use std::str::FromStr;
 
@@ -329,6 +330,36 @@ impl XsAtomType {
             Self::At => 2.3,
             Self::MetD => 1.2,
         }
+    }
+
+    /// The same type in `fd-scoring`'s profile tables.
+    pub const fn scorer_site_type(self) -> ScorerSiteType {
+        match self {
+            Self::CH => ScorerSiteType::CH,
+            Self::CP => ScorerSiteType::CP,
+            Self::NP => ScorerSiteType::NP,
+            Self::ND => ScorerSiteType::ND,
+            Self::NA => ScorerSiteType::NA,
+            Self::NDA => ScorerSiteType::NDA,
+            Self::OP => ScorerSiteType::OP,
+            Self::OD => ScorerSiteType::OD,
+            Self::OA => ScorerSiteType::OA,
+            Self::ODA => ScorerSiteType::ODA,
+            Self::SP => ScorerSiteType::SP,
+            Self::PP => ScorerSiteType::PP,
+            Self::FH => ScorerSiteType::FH,
+            Self::ClH => ScorerSiteType::ClH,
+            Self::BrH => ScorerSiteType::BrH,
+            Self::IH => ScorerSiteType::IH,
+            Self::Si => ScorerSiteType::Si,
+            Self::At => ScorerSiteType::At,
+            Self::MetD => ScorerSiteType::MetD,
+        }
+    }
+
+    /// Radius under `profile`; [`Self::radius_angstrom`] is the Vina value.
+    pub fn profile_radius(self, profile: ScoringProfileId) -> f64 {
+        profile_for(profile).radius_angstrom(self.scorer_site_type())
     }
 
     pub const fn hydrophobic(self) -> bool {

@@ -691,3 +691,54 @@ fn invalid_inputs_fail_the_whole_call() {
         Err(EvalError::NonFinite(_))
     ));
 }
+
+#[test]
+fn vinardo_profile_equals_profile_routed_scorer_for_all_type_pairs() {
+    use fd_scoring::{probe_parameters_for_profile, ScoringProfileId};
+    let id = ScoringProfileId::Vinardo;
+    let scorer = VinaPairScorer::for_profile(id);
+    let profile = profile_for(id);
+    let table = probe_parameters_for_profile(id);
+    let mut distances: Vec<f64> = (1..=900).step_by(11).map(|i| f64::from(i) * 0.01).collect();
+    distances.extend([2.7, 3.3, 4.9, 6.9, 7.999, 8.0, 8.001]);
+    for (i, left) in T::ALL.into_iter().enumerate() {
+        for (j, right) in T::ALL.into_iter().enumerate() {
+            let reference = |index: usize, position| {
+                let (radius_angstrom, hydrophobic, donor, acceptor) = table[index];
+                AtomSite {
+                    position,
+                    radius_angstrom,
+                    hydrophobic,
+                    donor,
+                    acceptor,
+                }
+            };
+            for &r in &distances {
+                let a = site(0, left, 0.3, -0.2, 0.1);
+                let b = site(1, right, 0.3 + 0.48 * r, -0.2 + 0.6 * r, 0.1 + 0.64 * r);
+                let new = profile.evaluate_pair(&a, &b).unwrap();
+                let routed = scorer
+                    .evaluate_profile_pair(id, &reference(i, a.position), &reference(j, b.position))
+                    .unwrap();
+                assert_eq!(new.terms, routed.terms);
+                assert_eq!(new.energy, routed.energy);
+                assert_eq!(new.gradient_left, routed.gradient_left);
+                assert_eq!(new.gradient_right, routed.gradient_right);
+            }
+        }
+    }
+}
+
+#[test]
+fn finite_difference_skips_a_knot_within_rounding_of_the_step() {
+    // I_H/I_H radii sum to 4.4 under Vinardo, so the hydrophobic knot d = 2.5
+    // sits at r = 6.9. The stencil misses it by a few ulp, which rounding of
+    // `d` cannot resolve; it must be skipped rather than checked.
+    let step = 1e-6;
+    let sites = [
+        site(0, T::IH, 0.0, 0.0, 0.0),
+        site(1, T::IH, 6.9 + step + 3e-15, 0.0, 0.0),
+    ];
+    let report = verify_gradient_finite_difference(Vinardo, &sites, &[(0, 1)], step).unwrap();
+    assert_eq!(report.checked_count(), 0);
+}

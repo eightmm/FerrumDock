@@ -15,7 +15,7 @@ use crate::sha256::sha256_hex;
 use crate::typing::{assign_xs_types, TypingError};
 use crate::{Element, ParseError, RawPdbqtAtom, XsAtomType};
 use fd_core::{EvalError, MolecularKinematics, TorsionJoint, Vec3};
-use fd_scoring::{MolecularSystem, SearchBox, VinaPairScorer, XsSiteTemplate};
+use fd_scoring::{MolecularSystem, ScoringProfileId, SearchBox, VinaPairScorer, XsSiteTemplate};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::fs;
@@ -194,12 +194,33 @@ impl PreparedMolecule {
 }
 
 /// Build the scoring system of a rigid receptor and one flexible ligand from
-/// their prepared chemistry. Coordinates are the prepared input coordinates.
+/// their prepared chemistry under the Vina profile. Coordinates are the
+/// prepared input coordinates.
 pub fn build_molecular_system(
     receptor: &PreparedMolecule,
     ligand: &PreparedMolecule,
     search_box: SearchBox,
     scorer: VinaPairScorer,
+) -> Result<MolecularSystem, PrepareError> {
+    build_molecular_system_with_profile(
+        receptor,
+        ligand,
+        search_box,
+        scorer,
+        ScoringProfileId::Vina,
+    )
+}
+
+/// [`build_molecular_system`] under `profile`: every site template carries the
+/// profile's radius. A non-Vina profile pins its weights, so `scorer` must be
+/// [`VinaPairScorer::for_profile`]`(profile)`; other weights are rejected
+/// rather than mixed with that profile's radii and shapes.
+pub fn build_molecular_system_with_profile(
+    receptor: &PreparedMolecule,
+    ligand: &PreparedMolecule,
+    search_box: SearchBox,
+    scorer: VinaPairScorer,
+    profile: ScoringProfileId,
 ) -> Result<MolecularSystem, PrepareError> {
     for (molecule, expected) in [
         (receptor, MoleculeRole::Receptor),
@@ -209,7 +230,12 @@ pub fn build_molecular_system(
             return Err(PrepareError::RoleMismatch { expected });
         }
     }
-    let template = |(index, kind)| scoring_template(index, kind);
+    if scorer.profile() != profile {
+        return Err(PrepareError::Scoring(EvalError::InvalidInput(
+            "scorer profile does not match the requested profile",
+        )));
+    }
+    let template = |(index, kind)| scoring_template(index, kind, profile);
     let receptor_sites = receptor
         .to_scoring_sites()
         .into_iter()
@@ -249,9 +275,13 @@ pub fn build_molecular_system(
     Ok(system)
 }
 
-fn scoring_template(atom_index: usize, kind: XsAtomType) -> Result<XsSiteTemplate, EvalError> {
+fn scoring_template(
+    atom_index: usize,
+    kind: XsAtomType,
+    profile: ScoringProfileId,
+) -> Result<XsSiteTemplate, EvalError> {
     // `XsAtomType` is declared in the order of `XsAtomType::ALL`.
-    XsSiteTemplate::from_type_id(atom_index, kind as u8)
+    XsSiteTemplate::from_type_id_with_profile(atom_index, kind as u8, profile)
 }
 
 /// Why a manifest and PDBQT could not become a prepared molecule.

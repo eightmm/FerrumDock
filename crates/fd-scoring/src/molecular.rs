@@ -9,7 +9,8 @@
 //! outside the search box. A zero center distance in any evaluated pair is an
 //! [`EvalError::SingularGeometry`] error and is never regularized.
 
-use crate::{AtomSite, ReceptorGrid, VinaPairScorer};
+use crate::profiles::{profile_for, ScorerSiteType};
+use crate::{AtomSite, ReceptorGrid, ScoringProfileId, VinaPairScorer, VinaWeights};
 use fd_core::{
     validate_buffers, EvalError, LocalChart, MolecularKinematics, Objective, Pose, Vec3,
 };
@@ -18,9 +19,10 @@ use std::collections::BTreeSet;
 /// Number of ordinary Vina XS probe types.
 pub const XS_TYPE_COUNT: usize = 19;
 
-/// `(radius_angstrom, hydrophobic, donor, acceptor)` by XS type ID, in the
-/// order of `fd_chem::XsAtomType::ALL` (`C_H` first, `Met_D` last). A test in
-/// `fd-chem` checks the two registries against each other.
+/// `(radius_angstrom, hydrophobic, donor, acceptor)` by XS type ID under the
+/// **Vina** profile, in the order of `fd_chem::XsAtomType::ALL` (`C_H` first,
+/// `Met_D` last). A test in `fd-chem` checks the two registries against each
+/// other. Use [`probe_parameters_for_profile`] for another profile.
 pub const XS_PROBE_PARAMETERS: [(f64, bool, bool, bool); XS_TYPE_COUNT] = [
     (1.9, true, false, false),  // C_H
     (1.9, false, false, false), // C_P
@@ -43,6 +45,31 @@ pub const XS_PROBE_PARAMETERS: [(f64, bool, bool, bool); XS_TYPE_COUNT] = [
     (1.2, false, true, false),  // Met_D
 ];
 
+/// The XS probe table of `profile`: `(radius_angstrom, hydrophobic, donor,
+/// acceptor)` by XS type ID. Radii come from the profile; flags are
+/// profile-independent. For `Vina` this equals [`XS_PROBE_PARAMETERS`].
+pub fn probe_parameters_for_profile(
+    profile: ScoringProfileId,
+) -> [(f64, bool, bool, bool); XS_TYPE_COUNT] {
+    let profile = profile_for(profile);
+    ScorerSiteType::ALL.map(|site| {
+        (
+            profile.radius_angstrom(site),
+            site.hydrophobic(),
+            site.donor(),
+            site.acceptor(),
+        )
+    })
+}
+
+/// Radius of the XS type with ID `index` under `profile`; `None` if the ID is
+/// out of range.
+pub fn xs_probe_radius(profile: ScoringProfileId, index: usize) -> Option<f64> {
+    ScorerSiteType::ALL
+        .get(index)
+        .map(|&site| profile_for(profile).radius_angstrom(site))
+}
+
 /// An XS-typed atom without a position.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct XsSiteTemplate {
@@ -57,11 +84,21 @@ pub struct XsSiteTemplate {
 }
 
 impl XsSiteTemplate {
-    /// The registered template of one XS type.
+    /// The registered template of one XS type under the Vina profile.
     pub fn from_type_id(atom_index: usize, xs_type_id: u8) -> Result<Self, EvalError> {
-        let &(radius_angstrom, hydrophobic, donor, acceptor) = XS_PROBE_PARAMETERS
-            .get(usize::from(xs_type_id))
-            .ok_or(EvalError::InvalidInput("unknown XS type ID"))?;
+        Self::from_type_id_with_profile(atom_index, xs_type_id, ScoringProfileId::Vina)
+    }
+
+    /// The registered template of one XS type with the radius of `profile`.
+    pub fn from_type_id_with_profile(
+        atom_index: usize,
+        xs_type_id: u8,
+        profile: ScoringProfileId,
+    ) -> Result<Self, EvalError> {
+        let &(radius_angstrom, hydrophobic, donor, acceptor) =
+            probe_parameters_for_profile(profile)
+                .get(usize::from(xs_type_id))
+                .ok_or(EvalError::InvalidInput("unknown XS type ID"))?;
         Ok(Self {
             atom_index,
             xs_type_id,
@@ -84,8 +121,8 @@ impl XsSiteTemplate {
 
     /// Parameters must equal the registry, otherwise grid and direct scoring
     /// would silently describe different atoms.
-    fn validate(&self) -> Result<(), EvalError> {
-        if *self != Self::from_type_id(self.atom_index, self.xs_type_id)? {
+    fn validate(&self, profile: ScoringProfileId) -> Result<(), EvalError> {
+        if *self != Self::from_type_id_with_profile(self.atom_index, self.xs_type_id, profile)? {
             return Err(EvalError::InvalidInput(
                 "XS site parameters disagree with their XS type ID",
             ));
@@ -212,16 +249,31 @@ pub struct MolecularSystem {
     pub intra_pairs: Vec<(usize, usize)>,
     /// Covers every ligand atom, including hydrogens.
     pub kinematics: MolecularKinematics,
+    /// Weights must be the profile's pinned weights unless the profile is
+    /// `Vina`, whose weights remain freely adjustable.
     pub scorer: VinaPairScorer,
     pub search_box: SearchBox,
 }
 
 impl MolecularSystem {
+    /// Profile carried by the scorer.
+    pub fn scoring_profile(&self) -> ScoringProfileId {
+        self.scorer.profile()
+    }
+
     /// Check indices, uniqueness, site parameters, weights and the box. Fields
     /// are public, so every evaluation repeats this check.
     pub fn validate(&self) -> Result<(), EvalError> {
         self.search_box.validate()?;
         self.scorer.validate_weights()?;
+        if self.scoring_profile() != ScoringProfileId::Vina
+            && self.scorer.weights
+                != VinaWeights::from(profile_for(self.scoring_profile()).weights())
+        {
+            return Err(EvalError::InvalidInput(
+                "scorer weights disagree with the pinned weights of the scoring profile",
+            ));
+        }
         if self.receptor_sites.is_empty() || self.ligand_sites.is_empty() {
             return Err(EvalError::InvalidInput(
                 "receptor and ligand each need at least one XS site",
@@ -231,11 +283,11 @@ impl MolecularSystem {
             if !position.is_finite() {
                 return Err(EvalError::NonFinite("receptor coordinates"));
             }
-            site.validate()?;
+            site.validate(self.scoring_profile())?;
         }
         let mut atoms = BTreeSet::new();
         for site in &self.ligand_sites {
-            site.validate()?;
+            site.validate(self.scoring_profile())?;
             if site.atom_index >= self.kinematics.reference_coords().len()
                 || !atoms.insert(site.atom_index)
             {
@@ -262,9 +314,11 @@ impl MolecularSystem {
             let mut energy = 0.0;
             let mut gradient = Vec3::ZERO;
             for (receptor_position, receptor) in &self.receptor_sites {
-                let pair = self
-                    .scorer
-                    .evaluate(&left, &receptor.site_at(*receptor_position))?;
+                let pair = self.scorer.evaluate_profile_pair(
+                    self.scoring_profile(),
+                    &left,
+                    &receptor.site_at(*receptor_position),
+                )?;
                 energy += pair.energy;
                 gradient = gradient + pair.gradient_left;
             }
@@ -315,7 +369,8 @@ impl MolecularSystem {
         let mut intramolecular = 0.0;
         for &(a, b) in &self.intra_pairs {
             let (left, right) = (&self.ligand_sites[a], &self.ligand_sites[b]);
-            let pair = self.scorer.evaluate(
+            let pair = self.scorer.evaluate_profile_pair(
+                self.scoring_profile(),
                 &left.site_at(atom_coords[left.atom_index]),
                 &right.site_at(atom_coords[right.atom_index]),
             )?;

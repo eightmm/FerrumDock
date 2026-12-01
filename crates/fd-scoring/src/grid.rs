@@ -13,8 +13,10 @@
 //! from direct scoring by a resolution-dependent error.
 
 use crate::molecular::SiteEnergy;
+use crate::profiles::profile_for;
 use crate::{
-    MolecularSystem, SearchBox, VinaPairScorer, VinaWeights, XsSiteTemplate, XS_TYPE_COUNT,
+    MolecularSystem, ScoringProfileId, SearchBox, VinaPairScorer, VinaWeights, XsSiteTemplate,
+    XS_TYPE_COUNT,
 };
 use fd_core::{EvalError, Vec3};
 
@@ -32,6 +34,8 @@ pub struct GridCacheKey {
     pub receptor_site_fingerprint: u64,
     pub typing_policy: String,
     pub scorer_name: String,
+    /// Selects the term shapes, cutoff and probe radii of every node value.
+    pub scoring_profile: ScoringProfileId,
     pub weights: VinaWeights,
     pub cutoff_angstrom: f64,
     pub box_center: Vec3,
@@ -73,6 +77,7 @@ impl PartialEq for GridCacheKey {
             && self.receptor_site_fingerprint == other.receptor_site_fingerprint
             && self.typing_policy == other.typing_policy
             && self.scorer_name == other.scorer_name
+            && self.scoring_profile == other.scoring_profile
             && self.precision == other.precision
             && self.float_bits() == other.float_bits()
     }
@@ -104,6 +109,7 @@ fn fingerprint(sites: &[(Vec3, XsSiteTemplate)]) -> u64 {
 #[derive(Clone, Debug)]
 pub struct ReceptorGrid {
     key: GridCacheKey,
+    scoring_profile: ScoringProfileId,
     search_box: SearchBox,
     origin: Vec3,
     nodes: [usize; 3],
@@ -115,21 +121,50 @@ impl ReceptorGrid {
     /// Upper bound on stored `f64` values (512 MiB), over all probe types.
     pub const MAX_VALUES: usize = 1 << 26;
 
-    /// Precompute all probe types for the receptor, scorer and box of `system`.
+    /// Precompute all probe types for the receptor, scorer and box of `system`
+    /// under the system's own scoring profile (`Vina` for every system that
+    /// does not select another).
     pub fn build(
         system: &MolecularSystem,
         receptor_sha256: &str,
         typing_policy: &str,
         spacing_angstrom: f64,
     ) -> Result<Self, EvalError> {
+        Self::build_with_profile(
+            system,
+            receptor_sha256,
+            typing_policy,
+            spacing_angstrom,
+            system.scoring_profile(),
+        )
+    }
+
+    /// [`Self::build`] with an explicit profile, which must be the profile of
+    /// `system`: its receptor templates already carry that profile's radii.
+    pub fn build_with_profile(
+        system: &MolecularSystem,
+        receptor_sha256: &str,
+        typing_policy: &str,
+        spacing_angstrom: f64,
+        scoring_profile: ScoringProfileId,
+    ) -> Result<Self, EvalError> {
         system.validate()?;
+        if scoring_profile != system.scoring_profile() {
+            return Err(EvalError::InvalidInput(
+                "grid and molecular system scoring profiles differ",
+            ));
+        }
+        let profile = profile_for(scoring_profile);
         let key = Self::cache_key(system, receptor_sha256, typing_policy, spacing_angstrom)?;
         let nodes = node_counts(&system.search_box, spacing_angstrom)?;
         let node_count = nodes[0] * nodes[1] * nodes[2];
         let origin = system.search_box.min_corner();
         let mut probes = Vec::with_capacity(XS_TYPE_COUNT);
         for type_id in 0..XS_TYPE_COUNT as u8 {
-            probes.push(XsSiteTemplate::from_type_id(0, type_id)?.site_at(Vec3::ZERO));
+            probes.push(
+                XsSiteTemplate::from_type_id_with_profile(0, type_id, scoring_profile)?
+                    .site_at(Vec3::ZERO),
+            );
         }
         let mut values = vec![0.0; XS_TYPE_COUNT * node_count];
         let mut node = 0;
@@ -139,14 +174,18 @@ impl ReceptorGrid {
                     let point = origin + Vec3::new(i as f64, j as f64, k as f64) * spacing_angstrom;
                     for (position, receptor) in &system.receptor_sites {
                         let r = (point - *position).norm();
-                        if r >= VinaPairScorer::CUTOFF_ANGSTROM {
+                        if r >= profile.cutoff_angstrom() {
                             continue;
                         }
                         let right = receptor.site_at(*position);
                         for (type_id, probe) in probes.iter().enumerate() {
-                            values[type_id * node_count + node] += system
-                                .scorer
-                                .evaluate_energy_at_distance(r, probe, &right)?;
+                            values[type_id * node_count + node] +=
+                                system.scorer.evaluate_profile_energy_at_distance(
+                                    scoring_profile,
+                                    r,
+                                    probe,
+                                    &right,
+                                )?;
                         }
                     }
                     node += 1;
@@ -158,6 +197,7 @@ impl ReceptorGrid {
         }
         Ok(Self {
             key,
+            scoring_profile,
             search_box: system.search_box,
             origin,
             nodes,
@@ -189,14 +229,19 @@ impl ReceptorGrid {
             receptor_site_fingerprint: fingerprint(&system.receptor_sites),
             typing_policy: typing_policy.to_owned(),
             scorer_name: VinaPairScorer::METADATA.name.to_owned(),
+            scoring_profile: system.scoring_profile(),
             weights: system.scorer.weights,
-            cutoff_angstrom: VinaPairScorer::CUTOFF_ANGSTROM,
+            cutoff_angstrom: profile_for(system.scoring_profile()).cutoff_angstrom(),
             box_center: system.search_box.center,
             box_size: system.search_box.size,
             box_penalty_stiffness: system.search_box.penalty_stiffness,
             spacing_angstrom,
             precision: "f64",
         })
+    }
+
+    pub fn scoring_profile(&self) -> ScoringProfileId {
+        self.scoring_profile
     }
 
     pub fn key(&self) -> &GridCacheKey {
@@ -212,6 +257,11 @@ impl ReceptorGrid {
     /// typing policy strings are cache identity only; the typed sites
     /// themselves are compared here by fingerprint.
     pub(crate) fn check_matches(&self, system: &MolecularSystem) -> Result<(), EvalError> {
+        if self.key.scoring_profile != system.scoring_profile() {
+            return Err(EvalError::InvalidInput(
+                "grid and molecular system scoring profiles differ",
+            ));
+        }
         if self.search_box != system.search_box {
             return Err(EvalError::InvalidInput(
                 "grid was built for a different search box",
