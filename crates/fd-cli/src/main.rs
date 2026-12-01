@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
 mod dock;
+mod inspect_input;
 mod manifest;
+mod screen;
 mod writer;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,14 +13,14 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use fd_chem::{
-    build_molecular_system, load_prepared_molecule, parse_atom_record, AdAtomType, BondSource,
-    HydrogenPolicy, MoleculeRole, PrepareError, PreparedMolecule, XsAtomType,
+    build_molecular_system_with_profile, load_prepared_molecule, parse_atom_record, AdAtomType,
+    BondSource, HydrogenPolicy, MoleculeRole, PrepareError, PreparedMolecule, XsAtomType,
 };
 use fd_core::{Pose, Vec3};
 use fd_optim::{minimize, BfgsOptions};
 use fd_scoring::{
-    report_score, AtomSite, Quadratic, ReceptorGrid, ReportingMode, SearchBox, TorsionAccounting,
-    VinaPairScorer, VINA_ROTATIONAL_WEIGHT,
+    profile_for, report_score, AtomSite, Quadratic, ReceptorGrid, ReportingMode, ScoringProfileId,
+    SearchBox, TorsionAccounting, VinaPairScorer,
 };
 
 const DEFAULT_GRID_SPACING: f64 = 0.375;
@@ -32,9 +34,12 @@ USAGE:
   ferrumdock atom-types
   ferrumdock inspect-pdbqt PATH
   ferrumdock inspect-prepared PATH
+  ferrumdock inspect-input PATH [--format pdb|pdbqt|sdf] [--policy strict|auto]
+                        [--model N] [--chains A,B] [--json]
   ferrumdock score-complex --receptor PATH --ligand PATH [--mode direct|grid]
+                        [--scoring vina|vinardo]
                         [--spacing ANGSTROM] [--center X,Y,Z] [--size X,Y,Z]
-  ferrumdock plan [--backend cpu|cuda] [--scoring vina]
+  ferrumdock plan [--backend cpu|cuda] [--scoring vina|vinardo]
                   [--optimizer bfgs|lbfgs|adadelta] [--seed N]
                   [--chains N] [--max-evaluations N]
   ferrumdock score-pair --distance ANGSTROM [--radius-a ANGSTROM]
@@ -46,7 +51,13 @@ USAGE:
                   [--seed N] [--exhaustiveness N] [--num-modes N]
                   [--mc-steps N] [--local-evals N]
                   [--optimizer opt00|opt01|opt02|opt03] [--backend cpu|cuda]
+                  [--scoring vina|vinardo]
                   [--device-ordinal N] [--spacing ANGSTROM] [--overwrite]
+  ferrumdock screen --manifest PATH --out-dir DIR [--backend cpu|cuda]
+                  [--optimizer opt00|opt01|opt02|opt03] [--scoring vina|vinardo]
+                  [--seed N] [--exhaustiveness N] [--num-modes N] [--mc-steps N]
+                  [--local-evals N] [--spacing ANGSTROM] [--device-ordinal N]
+                  [--max-inflight N] [--grid-cache-entries N] [--overwrite]
 
 status      Show implemented capabilities; does not probe CUDA hardware.
 atom-types  List raw AD labels and explicit Vina XS parameters separately.
@@ -62,13 +73,25 @@ score-complex  Score the identity pose (input coordinates) of a prepared recepto
 plan        Validate and print a proposed docking configuration; never executes it.
 score-pair  Evaluate five analytic Vina pair terms on two explicitly typed sites.
 demo        Minimize a synthetic quadratic with CPU BFGS + Armijo.
+inspect-input  Inspect a raw PDB/PDBQT/SDF file through the chemistry gateway: detect or
+            validate the format, report records, chains, models, altlocs, hetero
+            residues and connectivity, and apply a preparation policy. Nothing is
+            prepared: unresolved choices are reported and exit non-zero. --policy
+            strict (default) requires every choice explicit; auto only logs
+            unambiguous defaults. No adapter runs; no adapter cache key is computed.
 dock        Run single-complex MC + local docking on prepared .fdmol inputs into --out-dir
-            (CPU opt00..opt03, or CUDA batched opt00 BFGS with explicit device failure).
+            (CPU or CUDA, opt00..opt03, --scoring vina|vinardo; CUDA builds the receptor
+            grid on the device and never falls back to CPU).
+screen      Single-device streaming batch docking from a JSON task manifest into
+            --out-dir/tasks/<task_id>/ plus batch_summary.tsv and batch_manifest.json.
+            Receptor grids are cached by (receptor, box, spacing, scoring, backend).
+            Exit 0 only if every task completed; exit 1 when any task failed (the batch
+            files are still written); exit 2 for usage errors before any task runs.
 
 Prepared import requires externally declared chemistry; nothing is perceived.
 inspect-pdbqt reads atom records only and does not infer connectivity or XS types.
-dock uses analytic Vina-form pair terms (not upstream spline tables) and does not
-claim full Vina/GNINA parity, multi-receptor streaming CLI, or AI rescoring.
+dock and screen use analytic Vina/Vinardo-form pair terms (not upstream spline tables) and
+do not claim full Vina/GNINA parity, multi-GPU scaling, or AI rescoring.
 See docs/release-checklist.md for the verified support matrix.
 ";
 
@@ -128,6 +151,10 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         "atom-types" => atom_types(rest),
         "inspect-pdbqt" => inspect_pdbqt(rest),
         "inspect-prepared" => inspect_prepared(rest),
+        "inspect-input" => {
+            inspect_input::run(rest).map_err(|(code, message)| CliError { code, message })
+        }
+        "screen" => screen::run(rest).map_err(|(code, message)| CliError { code, message }),
         "score-complex" => score_complex(rest),
         "plan" => plan(rest),
         "score-pair" => score_pair(rest),
@@ -152,11 +179,14 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("Molecular scoring / grids: available");
     println!("CPU grid MC + local molecular docking (opt00..opt03): available");
     println!(
-        "CUDA grid + batched BFGS local opt (--backend cuda --optimizer opt00): available (requires CUDA driver/GPU; never falls back to CPU)"
+        "CUDA grid build + batched opt00..opt03 (--backend cuda --optimizer opt00|opt01|opt02|opt03): available (requires CUDA driver/GPU; never falls back to CPU)"
     );
+    println!("Vinardo scoring profile (--scoring vinardo): available");
+    println!("Raw input gateway inspection (inspect-input): available");
+    println!("Single-device receptor-cached streaming screening CLI (screen): available");
     println!("CUDA hardware probed by status: {}", cuda.hardware_probed);
     println!(
-        "CUDA opt01/opt02/opt03, multi-receptor streaming CLI, external AI rescoring: not implemented in CLI"
+        "Multi-GPU live hardware scaling, upstream Vina spline tables, external AI rescoring, project license (D-015): not implemented / open"
     );
     println!(
         "Analytic pair potential (not upstream spline tables); full Vina/GNINA parity not claimed"
@@ -348,6 +378,7 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
             "--receptor",
             "--ligand",
             "--mode",
+            "--scoring",
             "--spacing",
             "--center",
             "--size",
@@ -362,6 +393,12 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
     };
     let (receptor_path, ligand_path) = (path("--receptor")?, path("--ligand")?);
     let mode = options.choice("--mode", "direct", &["direct", "grid"])?;
+    let scoring = options.choice("--scoring", "vina", &["vina", "vinardo"])?;
+    let profile = if scoring == "vinardo" {
+        ScoringProfileId::Vinardo
+    } else {
+        ScoringProfileId::Vina
+    };
     if mode == "direct" && options.values.contains_key("--spacing") {
         return Err(CliError::usage("--spacing applies only to --mode grid"));
     }
@@ -393,16 +430,23 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
         size.unwrap_or_else(|| high - low + Vec3::new(margin, margin, margin)),
     )
     .map_err(|error| CliError::usage(format!("invalid search box: {error}")))?;
-    let system = build_molecular_system(&receptor, &ligand, search_box, VinaPairScorer::default())
-        .map_err(|error| CliError::usage(error.to_string()))?;
+    let system = build_molecular_system_with_profile(
+        &receptor,
+        &ligand,
+        search_box,
+        VinaPairScorer::for_profile(profile),
+        profile,
+    )
+    .map_err(|error| CliError::usage(error.to_string()))?;
     let pose = Pose::identity(ligand.active_torsion_count);
     let mut grid_nodes = None;
     let evaluation = if mode == "grid" {
-        let grid = ReceptorGrid::build(
+        let grid = ReceptorGrid::build_with_profile(
             &system,
             &receptor.provenance.input_sha256,
             &receptor.provenance.typing_policy,
             spacing,
+            profile,
         )
         .map_err(CliError::execution)?;
         grid_nodes = Some(grid.node_counts());
@@ -420,11 +464,12 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
             active_torsion_count: ligand.active_torsion_count,
             reported_torsdof: ligand.reported_torsdof,
         },
-        VINA_ROTATIONAL_WEIGHT,
+        profile_for(profile).rotor_weight(),
     )
     .map_err(CliError::execution)?;
 
     println!("CPU molecular scoring reference — not docking or an established Vina affinity");
+    println!("scoring = {scoring}");
     println!("evaluation_mode = {mode}");
     println!("pose = identity");
     println!("energy_unit = kcal/mol");
@@ -484,7 +529,7 @@ fn plan(args: &[String]) -> Result<(), CliError> {
         &[],
     )?;
     let backend = options.choice("--backend", "cuda", &["cpu", "cuda"])?;
-    let scoring = options.choice("--scoring", "vina", &["vina"])?;
+    let scoring = options.choice("--scoring", "vina", &["vina", "vinardo"])?;
     let optimizer = options.choice("--optimizer", "bfgs", &["bfgs", "lbfgs", "adadelta"])?;
     let seed = options.unsigned("--seed", 42, false)?;
     let chains = options.unsigned("--chains", 64, true)?;

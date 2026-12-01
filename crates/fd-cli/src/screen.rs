@@ -1,0 +1,1518 @@
+//! `ferrumdock screen`: single-device streaming batch docking.
+//!
+//! A [`StreamingPipeline`] owns admission credits, microbatching, the
+//! immutable receptor-grid cache lifecycle and exact terminal accounting; this
+//! module is its worker. Tasks run one at a time on the one device (the
+//! pipeline's batch only groups tasks that share a cached grid); there is no
+//! multi-GPU routing and no cross-ligand kernel batching.
+//!
+//! Exit behavior: usage and manifest errors exit 2 before any task runs.
+//! Otherwise every task runs in isolation and `batch_summary.tsv` and
+//! `batch_manifest.json` are written even when tasks fail; the exit code is 0
+//! only if every task completed, else 1.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
+use std::time::Instant;
+
+use fd_core::Vec3;
+use fd_cuda::CudaSession;
+use fd_optim::mc_search::OptimizerVariant;
+use fd_optim::streaming::{
+    BatchCompatibilityKey, BatchOutcome, DeviceCapacity, Failure, PipelineConfig, ScientificBudget,
+    ShapeClass, StreamingPipeline, TaskId, TaskSpec, TerminalStatus, WorkEstimate,
+};
+
+use crate::dock::{
+    exec_err, parse_pos_usize, usage_err, BackendKind, BoxSpec, DockArgs, DockGrid, GridCharge,
+    PreparedDock, ScoringKind, SearchRun, DEFAULT_EXHAUSTIVENESS, DEFAULT_LOCAL_EVALS,
+    DEFAULT_MC_STEPS, DEFAULT_NUM_MODES, DEFAULT_SEED, DEFAULT_SPACING,
+};
+use crate::manifest::{check_output_dir_writable, json_escape, write_atomic_artifact};
+
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_TASKS: usize = 1_000_000;
+const DEFAULT_MAX_INFLIGHT: usize = 4;
+const DEFAULT_GRID_CACHE_ENTRIES: usize = 4;
+/// Nominal accounting budgets. Host and output bytes are not the binding
+/// limits (`--max-inflight` is); the device budget bounds grids plus workspaces.
+const HOST_BUDGET_BYTES: u64 = 1 << 36;
+const DEVICE_BUDGET_BYTES: u64 = 4 << 30;
+const TASK_ARTIFACTS: [&str; 4] = ["poses.pdbqt", "poses.sdf", "scores.tsv", "manifest.json"];
+const BATCH_SCHEMA: &str = "fd-screen-batch-v1";
+const MANIFEST_SCHEMA: &str = "fd-screen-manifest-v1";
+
+// ------------------------------------------------------------------- JSON
+
+#[derive(Clone, Debug)]
+enum Json {
+    Null,
+    /// Accepted by the parser; no manifest field takes a boolean.
+    Bool,
+    Num(f64),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl JsonParser<'_> {
+    fn err<T>(&self, message: &str) -> Result<T, String> {
+        Err(format!("byte {}: {message}", self.pos))
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.bytes.get(self.pos), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.pos += 1;
+        }
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&byte) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn literal(&mut self, word: &str, value: Json) -> Result<Json, String> {
+        if self.bytes[self.pos..].starts_with(word.as_bytes()) {
+            self.pos += word.len();
+            Ok(value)
+        } else {
+            self.err("invalid literal")
+        }
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Json, String> {
+        if depth > 32 {
+            return self.err("nesting too deep");
+        }
+        self.skip_ws();
+        match self.bytes.get(self.pos) {
+            None => self.err("unexpected end of input"),
+            Some(b'{') => {
+                self.pos += 1;
+                let mut items: Vec<(String, Json)> = Vec::new();
+                if self.eat(b'}') {
+                    return Ok(Json::Obj(items));
+                }
+                loop {
+                    self.skip_ws();
+                    let key = self.string()?;
+                    if items.iter().any(|(k, _)| *k == key) {
+                        return self.err(&format!("duplicate key '{key}'"));
+                    }
+                    if !self.eat(b':') {
+                        return self.err("expected ':'");
+                    }
+                    items.push((key, self.value(depth + 1)?));
+                    if self.eat(b',') {
+                        continue;
+                    }
+                    if self.eat(b'}') {
+                        return Ok(Json::Obj(items));
+                    }
+                    return self.err("expected ',' or '}'");
+                }
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                if self.eat(b']') {
+                    return Ok(Json::Arr(items));
+                }
+                loop {
+                    items.push(self.value(depth + 1)?);
+                    if self.eat(b',') {
+                        continue;
+                    }
+                    if self.eat(b']') {
+                        return Ok(Json::Arr(items));
+                    }
+                    return self.err("expected ',' or ']'");
+                }
+            }
+            Some(b'"') => Ok(Json::Str(self.string()?)),
+            Some(b't') => self.literal("true", Json::Bool),
+            Some(b'f') => self.literal("false", Json::Bool),
+            Some(b'n') => self.literal("null", Json::Null),
+            Some(b'-' | b'0'..=b'9') => {
+                let start = self.pos;
+                while matches!(
+                    self.bytes.get(self.pos),
+                    Some(b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                ) {
+                    self.pos += 1;
+                }
+                let text = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap_or("");
+                match text.parse::<f64>() {
+                    Ok(number) if number.is_finite() => Ok(Json::Num(number)),
+                    _ => self.err("invalid number"),
+                }
+            }
+            Some(_) => self.err("unexpected character"),
+        }
+    }
+
+    fn hex4(&mut self) -> Result<u32, String> {
+        let digits = self
+            .bytes
+            .get(self.pos..self.pos + 4)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .and_then(|t| u32::from_str_radix(t, 16).ok());
+        match digits {
+            Some(value) => {
+                self.pos += 4;
+                Ok(value)
+            }
+            None => self.err("invalid \\u escape"),
+        }
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return self.err("expected string");
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        loop {
+            let Some(&byte) = self.bytes.get(self.pos) else {
+                return self.err("unterminated string");
+            };
+            self.pos += 1;
+            match byte {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let Some(&escape) = self.bytes.get(self.pos) else {
+                        return self.err("unterminated escape");
+                    };
+                    self.pos += 1;
+                    match escape {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{8}'),
+                        b'f' => out.push('\u{c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let mut code = self.hex4()?;
+                            if (0xD800..0xDC00).contains(&code) {
+                                if !self.bytes[self.pos..].starts_with(b"\\u") {
+                                    return self.err("unpaired surrogate");
+                                }
+                                self.pos += 2;
+                                let low = self.hex4()?;
+                                if !(0xDC00..0xE000).contains(&low) {
+                                    return self.err("unpaired surrogate");
+                                }
+                                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                            }
+                            match char::from_u32(code) {
+                                Some(c) => out.push(c),
+                                None => return self.err("invalid \\u escape"),
+                            }
+                        }
+                        _ => return self.err("invalid escape"),
+                    }
+                }
+                0..=0x1f => return self.err("control character in string"),
+                _ => {
+                    // Copy the full UTF-8 sequence starting at this byte.
+                    let start = self.pos - 1;
+                    let mut end = self.pos;
+                    while self.bytes.get(end).is_some_and(|b| (b & 0xC0) == 0x80) {
+                        end += 1;
+                    }
+                    match std::str::from_utf8(&self.bytes[start..end]) {
+                        Ok(text) => out.push_str(text),
+                        Err(_) => return self.err("invalid UTF-8"),
+                    }
+                    self.pos = end;
+                }
+            }
+        }
+    }
+}
+
+fn parse_json(text: &str) -> Result<Json, String> {
+    let mut parser = JsonParser {
+        bytes: text.as_bytes(),
+        pos: 0,
+    };
+    let value = parser.value(0)?;
+    parser.skip_ws();
+    if parser.pos != parser.bytes.len() {
+        return parser.err("trailing content after the JSON value");
+    }
+    Ok(value)
+}
+
+// --------------------------------------------------------------- arguments
+
+struct ScreenArgs {
+    manifest: String,
+    out_dir: String,
+    backend: BackendKind,
+    device_ordinal: i32,
+    optimizer: OptimizerVariant,
+    scoring: ScoringKind,
+    seed: u64,
+    exhaustiveness: usize,
+    num_modes: usize,
+    mc_steps: usize,
+    local_evals: usize,
+    spacing: f64,
+    max_inflight: usize,
+    grid_cache_entries: usize,
+    overwrite: bool,
+}
+
+fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
+    let valued = [
+        "--manifest",
+        "--out-dir",
+        "--backend",
+        "--optimizer",
+        "--scoring",
+        "--seed",
+        "--exhaustiveness",
+        "--num-modes",
+        "--mc-steps",
+        "--local-evals",
+        "--spacing",
+        "--device-ordinal",
+        "--max-inflight",
+        "--grid-cache-entries",
+    ];
+    let mut values: BTreeMap<String, String> = BTreeMap::new();
+    let mut overwrite = false;
+    let mut items = args.iter();
+    while let Some(key) = items.next() {
+        if values.contains_key(key) || (key == "--overwrite" && overwrite) {
+            return Err(usage_err(format!("duplicate option '{key}'")));
+        }
+        if key == "--overwrite" {
+            overwrite = true;
+        } else if valued.contains(&key.as_str()) {
+            let value = items
+                .next()
+                .filter(|v| !v.starts_with("--"))
+                .ok_or_else(|| usage_err(format!("missing value for '{key}'")))?;
+            values.insert(key.clone(), value.clone());
+        } else {
+            return Err(usage_err(format!("unknown option '{key}'; use --help")));
+        }
+    }
+    let backend = match values.get("--backend").map(String::as_str).unwrap_or("cpu") {
+        "cpu" => BackendKind::Cpu,
+        "cuda" => BackendKind::Cuda,
+        other => {
+            return Err(usage_err(format!(
+                "unsupported --backend '{other}'; choose cpu, cuda"
+            )))
+        }
+    };
+    let device_ordinal = match values.get("--device-ordinal") {
+        Some(raw) => {
+            if backend != BackendKind::Cuda {
+                return Err(usage_err("--device-ordinal applies only to --backend cuda"));
+            }
+            raw.parse::<i32>()
+                .ok()
+                .filter(|ordinal| *ordinal >= 0)
+                .ok_or_else(|| usage_err("--device-ordinal requires a non-negative integer"))?
+        }
+        None => 0,
+    };
+    let optimizer = match values
+        .get("--optimizer")
+        .map(String::as_str)
+        .unwrap_or("opt00")
+    {
+        "opt00" => OptimizerVariant::Opt00Bfgs,
+        "opt01" => OptimizerVariant::Opt01Lbfgs,
+        "opt02" => OptimizerVariant::Opt02CautiousLbfgs,
+        "opt03" => OptimizerVariant::Opt03Adadelta,
+        other => {
+            return Err(usage_err(format!(
+                "unsupported --optimizer '{other}'; choose opt00, opt01, opt02, opt03"
+            )))
+        }
+    };
+    let scoring = ScoringKind::parse(
+        values
+            .get("--scoring")
+            .map(String::as_str)
+            .unwrap_or("vina"),
+    )?;
+    let seed = match values.get("--seed") {
+        Some(raw) => raw
+            .parse::<u64>()
+            .map_err(|_| usage_err("--seed requires an unsigned integer"))?,
+        None => DEFAULT_SEED,
+    };
+    let spacing = match values.get("--spacing") {
+        Some(raw) => raw
+            .parse::<f64>()
+            .ok()
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .ok_or_else(|| usage_err("--spacing must be finite and positive"))?,
+        None => DEFAULT_SPACING,
+    };
+    Ok(ScreenArgs {
+        manifest: values
+            .get("--manifest")
+            .cloned()
+            .ok_or_else(|| usage_err("screen requires --manifest PATH"))?,
+        out_dir: values
+            .get("--out-dir")
+            .cloned()
+            .ok_or_else(|| usage_err("screen requires --out-dir DIR"))?,
+        backend,
+        device_ordinal,
+        optimizer,
+        scoring,
+        seed,
+        exhaustiveness: parse_pos_usize(
+            values.get("--exhaustiveness"),
+            "--exhaustiveness",
+            DEFAULT_EXHAUSTIVENESS,
+        )?,
+        num_modes: parse_pos_usize(values.get("--num-modes"), "--num-modes", DEFAULT_NUM_MODES)?,
+        mc_steps: parse_pos_usize(values.get("--mc-steps"), "--mc-steps", DEFAULT_MC_STEPS)?,
+        local_evals: parse_pos_usize(
+            values.get("--local-evals"),
+            "--local-evals",
+            DEFAULT_LOCAL_EVALS,
+        )?,
+        spacing,
+        max_inflight: parse_pos_usize(
+            values.get("--max-inflight"),
+            "--max-inflight",
+            DEFAULT_MAX_INFLIGHT,
+        )?,
+        grid_cache_entries: parse_pos_usize(
+            values.get("--grid-cache-entries"),
+            "--grid-cache-entries",
+            DEFAULT_GRID_CACHE_ENTRIES,
+        )?,
+        overwrite,
+    })
+}
+
+// ---------------------------------------------------------------- manifest
+
+struct TaskDef {
+    id: String,
+    dock: DockArgs,
+}
+
+fn valid_task_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id != "."
+        && id != ".."
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Relative paths resolve against the manifest directory and may not contain
+/// `..` or a drive prefix; an absolute path is an explicit declaration.
+fn resolve_path(base: &Path, raw: &str, field: &str, task: usize) -> Result<String, (u8, String)> {
+    let bad = |why: &str| usage_err(format!("task #{task}: {field} {raw:?}: {why}"));
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(bad("must be a non-empty path"));
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return Ok(raw.to_owned());
+    }
+    if path
+        .components()
+        .any(|c| !matches!(c, Component::Normal(_) | Component::CurDir))
+    {
+        return Err(bad("relative paths may not escape the manifest directory"));
+    }
+    Ok(base.join(path).to_string_lossy().into_owned())
+}
+
+fn get_usize(
+    value: &Json,
+    field: &str,
+    task: usize,
+    allow_zero: bool,
+) -> Result<usize, (u8, String)> {
+    match value {
+        Json::Num(n) if n.fract() == 0.0 && *n >= 0.0 && *n <= 9_007_199_254_740_992.0 => {
+            let v = *n as usize;
+            if v == 0 && !allow_zero {
+                Err(usage_err(format!("task #{task}: {field} must be positive")))
+            } else {
+                Ok(v)
+            }
+        }
+        _ => Err(usage_err(format!(
+            "task #{task}: {field} requires a non-negative integer"
+        ))),
+    }
+}
+
+fn json_vec3(value: &Json, field: &str, task: usize) -> Result<Vec3, (u8, String)> {
+    if let Json::Arr(items) = value {
+        if let [Json::Num(x), Json::Num(y), Json::Num(z)] = items.as_slice() {
+            return Ok(Vec3::new(*x, *y, *z));
+        }
+    }
+    Err(usage_err(format!(
+        "task #{task}: {field} requires three finite numbers"
+    )))
+}
+
+fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskDef>, (u8, String)> {
+    let root =
+        parse_json(text).map_err(|e| usage_err(format!("{}: invalid JSON: {e}", cfg.manifest)))?;
+    let list = match root {
+        Json::Arr(items) => items,
+        Json::Obj(fields) => {
+            let mut tasks = None;
+            for (key, value) in fields {
+                match (key.as_str(), value) {
+                    ("tasks", Json::Arr(items)) => tasks = Some(items),
+                    ("schema_version", Json::Str(s)) if s == MANIFEST_SCHEMA => {}
+                    ("schema_version", _) => {
+                        return Err(usage_err(format!(
+                            "{}: schema_version must be \"{MANIFEST_SCHEMA}\"",
+                            cfg.manifest
+                        )))
+                    }
+                    (other, _) => {
+                        return Err(usage_err(format!(
+                            "{}: unknown manifest key '{other}'",
+                            cfg.manifest
+                        )))
+                    }
+                }
+            }
+            tasks.ok_or_else(|| usage_err(format!("{}: missing 'tasks' array", cfg.manifest)))?
+        }
+        _ => {
+            return Err(usage_err(format!(
+                "{}: manifest must be an object with 'tasks' or an array of tasks",
+                cfg.manifest
+            )))
+        }
+    };
+    if list.is_empty() {
+        return Err(usage_err(format!(
+            "{}: manifest has no tasks",
+            cfg.manifest
+        )));
+    }
+    if list.len() > MAX_TASKS {
+        return Err(usage_err(format!(
+            "{}: more than {MAX_TASKS} tasks",
+            cfg.manifest
+        )));
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut tasks = Vec::with_capacity(list.len());
+    for (index, entry) in list.into_iter().enumerate() {
+        let Json::Obj(fields) = entry else {
+            return Err(usage_err(format!("task #{index}: must be an object")));
+        };
+        let mut id = None;
+        let mut receptor = None;
+        let mut ligand = None;
+        let mut box_json = None;
+        let mut inline_box = None;
+        let mut dock = DockArgs {
+            receptor_path: String::new(),
+            ligand_path: String::new(),
+            out_dir: String::new(),
+            box_spec: BoxSpec::JsonFile(String::new()),
+            backend: cfg.backend,
+            device_ordinal: cfg.device_ordinal,
+            seed: cfg.seed,
+            exhaustiveness: cfg.exhaustiveness,
+            num_modes: cfg.num_modes,
+            mc_steps: cfg.mc_steps,
+            local_evals: cfg.local_evals,
+            optimizer: cfg.optimizer,
+            scoring: cfg.scoring,
+            spacing: cfg.spacing,
+            overwrite: cfg.overwrite,
+        };
+        for (key, value) in fields {
+            let text_field = |value: &Json| match value {
+                Json::Str(s) => Ok(s.clone()),
+                _ => Err(usage_err(format!("task #{index}: {key} requires a string"))),
+            };
+            match key.as_str() {
+                "task_id" => id = Some(text_field(&value)?),
+                "receptor" => receptor = Some(text_field(&value)?),
+                "ligand" => ligand = Some(text_field(&value)?),
+                "box_json" => box_json = Some(text_field(&value)?),
+                "box" => {
+                    let Json::Obj(parts) = &value else {
+                        return Err(usage_err(format!(
+                            "task #{index}: box requires {{\"center\": [x,y,z], \"size\": [x,y,z]}}"
+                        )));
+                    };
+                    let (mut center, mut size) = (None, None);
+                    for (part, item) in parts {
+                        match part.as_str() {
+                            "center" => center = Some(json_vec3(item, "box.center", index)?),
+                            "size" => size = Some(json_vec3(item, "box.size", index)?),
+                            other => {
+                                return Err(usage_err(format!(
+                                    "task #{index}: unknown box key '{other}'"
+                                )))
+                            }
+                        }
+                    }
+                    match (center, size) {
+                        (Some(center), Some(size)) => inline_box = Some((center, size)),
+                        _ => {
+                            return Err(usage_err(format!(
+                                "task #{index}: box requires both center and size"
+                            )))
+                        }
+                    }
+                }
+                "seed" => {
+                    dock.seed = match &value {
+                        Json::Str(s) => s.parse::<u64>().map_err(|_| {
+                            usage_err(format!("task #{index}: seed requires an unsigned integer"))
+                        })?,
+                        other => get_usize(other, "seed", index, true)? as u64,
+                    }
+                }
+                "exhaustiveness" => dock.exhaustiveness = get_usize(&value, &key, index, false)?,
+                "mc_steps" => dock.mc_steps = get_usize(&value, &key, index, false)?,
+                "local_evals" => dock.local_evals = get_usize(&value, &key, index, false)?,
+                "num_modes" => dock.num_modes = get_usize(&value, &key, index, false)?,
+                other => return Err(usage_err(format!("task #{index}: unknown key '{other}'"))),
+            }
+        }
+        let id = id.ok_or_else(|| usage_err(format!("task #{index}: missing task_id")))?;
+        if !valid_task_id(&id) {
+            return Err(usage_err(format!(
+                "task #{index}: task_id {id:?} must be 1-64 characters of [A-Za-z0-9._-] and not '.' or '..'"
+            )));
+        }
+        if !seen.insert(id.clone()) {
+            return Err(usage_err(format!("duplicate task_id '{id}'")));
+        }
+        let receptor =
+            receptor.ok_or_else(|| usage_err(format!("task '{id}': missing receptor")))?;
+        let ligand = ligand.ok_or_else(|| usage_err(format!("task '{id}': missing ligand")))?;
+        dock.receptor_path = resolve_path(base, &receptor, "receptor", index)?;
+        dock.ligand_path = resolve_path(base, &ligand, "ligand", index)?;
+        dock.box_spec = match (box_json, inline_box) {
+            (Some(path), None) => BoxSpec::JsonFile(resolve_path(base, &path, "box_json", index)?),
+            (None, Some((center, size))) => BoxSpec::Explicit { center, size },
+            _ => {
+                return Err(usage_err(format!(
+                    "task '{id}': provide exactly one of box_json or box"
+                )))
+            }
+        };
+        dock.out_dir = Path::new(&cfg.out_dir)
+            .join("tasks")
+            .join(&id)
+            .to_string_lossy()
+            .into_owned();
+        tasks.push(TaskDef { id, dock });
+    }
+    Ok(tasks)
+}
+
+// ------------------------------------------------------------------ driver
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cache {
+    None,
+    Hit,
+    Miss,
+}
+
+impl Cache {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Hit => "hit",
+            Self::Miss => "miss",
+        }
+    }
+}
+
+struct TaskRecord {
+    id: String,
+    status: &'static str,
+    failure_kind: &'static str,
+    message: String,
+    best_score: Option<f64>,
+    modes_written: usize,
+    total_evaluations: usize,
+    cache: Cache,
+    total_ms: f64,
+    attempts: usize,
+}
+
+impl TaskRecord {
+    /// A completed task, or a `no_valid_pose` run that still wrote `scores.tsv`
+    /// and `manifest.json`.
+    fn has_artifacts(&self) -> bool {
+        self.status == "completed" || self.failure_kind == "no_valid_pose"
+    }
+
+    fn failed(id: &str, kind: &'static str, message: impl Into<String>, cache: Cache) -> Self {
+        Self {
+            id: id.to_owned(),
+            status: "failed",
+            failure_kind: kind,
+            message: message.into(),
+            best_score: None,
+            modes_written: 0,
+            total_evaluations: 0,
+            cache,
+            total_ms: 0.0,
+            attempts: 0,
+        }
+    }
+}
+
+struct Live {
+    prepared: PreparedDock,
+    key: String,
+    grid_bytes: u64,
+}
+
+#[derive(Default)]
+struct Stats {
+    grid_cache_hits: usize,
+    grid_cache_misses: usize,
+    grid_evictions: usize,
+    grid_build_failures: usize,
+    grid_build_ms: f64,
+    batches: usize,
+    max_batch_tasks: usize,
+}
+
+struct Outcome {
+    records: Vec<TaskRecord>,
+    stats: Stats,
+    credits_released: bool,
+    drained: bool,
+}
+
+fn placeholder_spec(index: usize) -> TaskSpec {
+    TaskSpec {
+        id: TaskId(index as u64),
+        key: BatchCompatibilityKey {
+            scorer_id: "unprepared".to_owned(),
+            grid_key: format!("unprepared/{index}"),
+            precision: "none".to_owned(),
+            atom_typing_policy: "none".to_owned(),
+        },
+        shape: ShapeClass {
+            atoms: 0,
+            torsions: 0,
+            chains: 0,
+        },
+        budget: ScientificBudget {
+            chains: 0,
+            search_steps: 0,
+            max_evaluations: 0,
+            retained_candidates: 0,
+        },
+        work: WorkEstimate {
+            host_bytes: 1,
+            staging_bytes: 1,
+            device_bytes: 1,
+            output_bytes: 1,
+        },
+    }
+}
+
+fn task_spec(index: usize, prepared: &PreparedDock, key: &str) -> TaskSpec {
+    let cfg = &prepared.cfg;
+    let atoms = prepared.ligand_atom_count() as u64;
+    let chains = cfg.exhaustiveness as u64;
+    TaskSpec {
+        id: TaskId(index as u64),
+        key: BatchCompatibilityKey {
+            scorer_id: cfg.scoring.as_str().to_owned(),
+            grid_key: key.to_owned(),
+            precision: match cfg.backend {
+                BackendKind::Cpu => "f64",
+                BackendKind::Cuda => "f32",
+            }
+            .to_owned(),
+            atom_typing_policy: "prepared-fdmol".to_owned(),
+        },
+        shape: ShapeClass {
+            atoms: prepared.ligand_atom_count() as u32,
+            torsions: prepared.torsion_count() as u32,
+            chains: cfg.exhaustiveness as u32,
+        },
+        budget: ScientificBudget {
+            chains: cfg.exhaustiveness as u32,
+            search_steps: (cfg.exhaustiveness * cfg.mc_steps) as u64,
+            max_evaluations: (cfg.exhaustiveness * (cfg.mc_steps + 1) * cfg.local_evals) as u64,
+            retained_candidates: cfg.num_modes as u32,
+        },
+        work: WorkEstimate {
+            host_bytes: (prepared.receptor_input_bytes() + prepared.ligand_input_bytes()) as u64
+                + 65_536,
+            staging_bytes: 65_536,
+            device_bytes: chains * (atoms * 96 + 4096),
+            output_bytes: cfg.num_modes as u64 * atoms * 160 + 65_536,
+        },
+    }
+}
+
+fn failure_for(status: TerminalStatus) -> (&'static str, &'static str) {
+    match status {
+        TerminalStatus::Completed => ("completed", ""),
+        TerminalStatus::Cancelled => ("cancelled", "cancelled"),
+        TerminalStatus::Failed(Failure::Capacity) => ("failed", "capacity"),
+        TerminalStatus::Failed(Failure::Toolkit) => ("failed", "toolkit"),
+        TerminalStatus::Failed(Failure::Chemistry) => ("failed", "chemistry"),
+        TerminalStatus::Failed(Failure::Receptor) => ("failed", "receptor-grid"),
+        TerminalStatus::Failed(Failure::Device) => ("failed", "device"),
+        TerminalStatus::Failed(Failure::Writer) => ("failed", "writer"),
+        TerminalStatus::Failed(Failure::Unadmitted) => ("failed", "unadmitted"),
+    }
+}
+
+fn drive(
+    cfg: &ScreenArgs,
+    tasks: &[TaskDef],
+    session: Option<&CudaSession>,
+) -> Result<Outcome, (u8, String)> {
+    let count = tasks.len();
+    let device = u32::try_from(cfg.device_ordinal).unwrap_or(0);
+    let config = PipelineConfig {
+        target_batch: cfg.max_inflight,
+        max_wait: 0,
+        host_items: cfg.max_inflight,
+        host_bytes: HOST_BUDGET_BYTES,
+        staging_bytes: HOST_BUDGET_BYTES / 4,
+        output_items: cfg.max_inflight,
+        output_bytes: HOST_BUDGET_BYTES,
+        alignment: 64,
+        seed: cfg.seed,
+    };
+    let mut pipeline = StreamingPipeline::new(
+        config,
+        vec![DeviceCapacity {
+            ordinal: device,
+            slots: 1,
+            bytes: DEVICE_BUDGET_BYTES,
+            grid_entries: cfg.grid_cache_entries,
+        }],
+        (0..count as u64).map(TaskId),
+    )
+    .map_err(|e| exec_err(format!("cannot start the streaming pipeline: {e}")))?;
+
+    let pipe_err = |what: &str, e: fd_optim::streaming::PipelineError| {
+        exec_err(format!("streaming pipeline {what}: {e}"))
+    };
+    let mut pending: VecDeque<usize> = (0..count).collect();
+    let mut live: BTreeMap<usize, Live> = BTreeMap::new();
+    let mut grids: BTreeMap<String, Rc<DockGrid>> = BTreeMap::new();
+    let mut fresh: BTreeSet<String> = BTreeSet::new();
+    let mut grid_errors: BTreeMap<String, String> = BTreeMap::new();
+    let mut records: Vec<Option<TaskRecord>> = (0..count).map(|_| None).collect();
+    let mut stats = Stats::default();
+    let mut now = 0_u64;
+    let mut closed = false;
+    let mut idle_rounds = 0;
+
+    loop {
+        let mut progress = false;
+
+        // A. Admit and prepare tasks while credits remain. At most
+        // `max_inflight` prepared payloads are ever held.
+        while live.len() < cfg.max_inflight {
+            let Some(index) = pending.pop_front() else {
+                break;
+            };
+            progress = true;
+            let def = &tasks[index];
+            let prepared = PreparedDock::prepare(&def.dock).and_then(|p| {
+                let key = p.grid_identity()?;
+                let grid_bytes = p.grid_bytes()?;
+                Ok((p, key, grid_bytes))
+            });
+            match prepared {
+                Err((_, message)) => {
+                    pipeline
+                        .admit(placeholder_spec(index))
+                        .map_err(|e| pipe_err("admit", e))?;
+                    pipeline
+                        .finish_preparation(TaskId(index as u64), Err(Failure::Chemistry), now)
+                        .map_err(|e| pipe_err("finish_preparation", e))?;
+                    records[index] = Some(TaskRecord::failed(
+                        &def.id,
+                        "preparation",
+                        message,
+                        Cache::None,
+                    ));
+                }
+                Ok((prepared, key, grid_bytes)) => {
+                    match pipeline.admit(task_spec(index, &prepared, &key)) {
+                        Ok(()) => {
+                            pipeline
+                                .finish_preparation(TaskId(index as u64), Ok(()), now)
+                                .map_err(|e| pipe_err("finish_preparation", e))?;
+                            live.insert(
+                                index,
+                                Live {
+                                    prepared,
+                                    key,
+                                    grid_bytes,
+                                },
+                            );
+                        }
+                        Err(error) => {
+                            if pipeline.ledger().terminal(TaskId(index as u64)).is_some() {
+                                let message = grid_errors
+                                    .get(&key)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("rejected at admission: {error}"));
+                                records[index] = Some(TaskRecord::failed(
+                                    &def.id,
+                                    "admission",
+                                    message,
+                                    Cache::None,
+                                ));
+                            } else {
+                                pending.push_front(index);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // B. Retire tasks the pipeline settled on its own (grid failures, capacity).
+        let settled: Vec<usize> = live
+            .keys()
+            .copied()
+            .filter(|i| pipeline.ledger().terminal(TaskId(*i as u64)).is_some())
+            .collect();
+        for index in settled {
+            let entry = live.remove(&index).expect("live task");
+            progress = true;
+            if records[index].is_none() {
+                let status = pipeline.ledger().terminal(TaskId(index as u64));
+                let (_, kind) = status.map_or(("failed", "unknown"), failure_for);
+                let message = grid_errors
+                    .get(&entry.key)
+                    .cloned()
+                    .unwrap_or_else(|| format!("settled by the pipeline as {kind}"));
+                let mut record =
+                    TaskRecord::failed(&tasks[index].id, "receptor-grid", message, Cache::None);
+                if matches!(status, Some(TerminalStatus::Cancelled)) {
+                    record.status = "cancelled";
+                    record.failure_kind = "cancelled";
+                }
+                records[index] = Some(record);
+            }
+        }
+
+        // C. Execute every ready batch before any grid is loaded, so a load
+        // never evicts a grid that a ready task is about to use.
+        while let Some(ticket) = pipeline
+            .dispatch(now)
+            .map_err(|e| pipe_err("dispatch", e))?
+        {
+            progress = true;
+            now += 1;
+            stats.batches += 1;
+            stats.max_batch_tasks = stats.max_batch_tasks.max(ticket.tasks.len());
+            stats.grid_evictions += ticket.evicted_grids.len();
+            for key in &ticket.evicted_grids {
+                grids.remove(key);
+                fresh.remove(key);
+            }
+            let grid = grids.get(&ticket.grid_key).cloned().ok_or_else(|| {
+                exec_err("pipeline dispatched a batch whose grid is not resident")
+            })?;
+            let miss_key = fresh.remove(&ticket.grid_key);
+            let mut first_of_miss = miss_key;
+            let mut acks = Vec::with_capacity(ticket.tasks.len());
+            let mut runs: BTreeMap<usize, (SearchRun, Cache, Instant)> = BTreeMap::new();
+            for attempt in &ticket.tasks {
+                let index = attempt.id.0 as usize;
+                let entry = &live[&index];
+                let (cache, charge) = if first_of_miss {
+                    first_of_miss = false;
+                    (Cache::Miss, grid.charge)
+                } else {
+                    (Cache::Hit, GridCharge::default())
+                };
+                match cache {
+                    Cache::Hit => stats.grid_cache_hits += 1,
+                    _ => stats.grid_cache_misses += 1,
+                }
+                let started = Instant::now();
+                match entry.prepared.search(&grid, session, charge) {
+                    Ok(run) => {
+                        runs.insert(index, (run, cache, started));
+                        acks.push((attempt.id, attempt.attempt, Ok(())));
+                    }
+                    Err((_, message)) => {
+                        let mut record =
+                            TaskRecord::failed(&tasks[index].id, "search", message, cache);
+                        record.attempts = 1;
+                        records[index] = Some(record);
+                        acks.push((attempt.id, attempt.attempt, Err(Failure::Toolkit)));
+                    }
+                }
+            }
+            let writes = pipeline
+                .complete_batch(ticket.id, BatchOutcome::Finished(acks))
+                .map_err(|e| pipe_err("complete_batch", e))?;
+            for attempt in writes {
+                let index = attempt.id.0 as usize;
+                let (run, cache, started) = runs.remove(&index).expect("successful search");
+                let entry = &live[&index];
+                let outcome = entry.prepared.finish(&grid, run, cache.as_str(), started);
+                let (record, ack) = match outcome {
+                    Ok(summary) => (
+                        TaskRecord {
+                            id: tasks[index].id.clone(),
+                            status: "completed",
+                            failure_kind: "",
+                            message: String::new(),
+                            best_score: Some(summary.best_reported_score),
+                            modes_written: summary.modes_written,
+                            total_evaluations: summary.total_evaluations,
+                            cache,
+                            total_ms: summary.total_ms,
+                            attempts: 1,
+                        },
+                        Ok(()),
+                    ),
+                    Err((_, message)) => {
+                        let no_pose = message.starts_with("no_valid_pose");
+                        let mut record = TaskRecord::failed(
+                            &tasks[index].id,
+                            if no_pose { "no_valid_pose" } else { "write" },
+                            message,
+                            cache,
+                        );
+                        record.attempts = 1;
+                        record.total_ms = started.elapsed().as_secs_f64() * 1000.0;
+                        (
+                            record,
+                            Err(if no_pose {
+                                Failure::Chemistry
+                            } else {
+                                Failure::Writer
+                            }),
+                        )
+                    }
+                };
+                records[index] = Some(record);
+                pipeline
+                    .finish_write(attempt.id, attempt.attempt, ack)
+                    .map_err(|e| pipe_err("finish_write", e))?;
+            }
+            // Release payloads of everything this batch settled.
+            let done: Vec<usize> = live
+                .keys()
+                .copied()
+                .filter(|i| pipeline.ledger().terminal(TaskId(*i as u64)).is_some())
+                .collect();
+            for index in done {
+                live.remove(&index);
+            }
+        }
+
+        // D. Load the grid of the oldest prepared task that lacks one.
+        let head = live
+            .iter()
+            .find(|(_, l)| !grids.contains_key(&l.key) && !grid_errors.contains_key(&l.key))
+            .map(|(i, l)| (*i, l.key.clone(), l.grid_bytes));
+        if let Some((index, key, bytes)) = head {
+            progress = true;
+            match pipeline.start_grid_load(device, &key, bytes) {
+                Ok(load) => {
+                    stats.grid_evictions += load.evicted_grids().len();
+                    for evicted in load.evicted_grids() {
+                        grids.remove(evicted);
+                        fresh.remove(evicted);
+                    }
+                    match DockGrid::build(&live[&index].prepared, session) {
+                        Ok(grid) => {
+                            stats.grid_build_ms += grid.charge.build_ms;
+                            pipeline
+                                .finish_grid_load(load, Ok(()), now)
+                                .map_err(|e| pipe_err("finish_grid_load", e))?;
+                            grids.insert(key.clone(), Rc::new(grid));
+                            fresh.insert(key);
+                        }
+                        Err((_, message)) => {
+                            stats.grid_build_failures += 1;
+                            grid_errors
+                                .insert(key, format!("receptor grid build failed: {message}"));
+                            pipeline
+                                .finish_grid_load(load, Err(Failure::Receptor), now)
+                                .map_err(|e| pipe_err("finish_grid_load", e))?;
+                        }
+                    }
+                }
+                Err(fd_optim::streaming::PipelineError::Oversize) => {
+                    grid_errors.insert(
+                        key,
+                        format!("receptor grid of {bytes} bytes exceeds the device grid budget"),
+                    );
+                }
+                Err(fd_optim::streaming::PipelineError::Backpressure) => {
+                    // Nothing evictable yet; retry after in-flight work retires.
+                    progress = false;
+                }
+                Err(error) => return Err(pipe_err("start_grid_load", error)),
+            }
+        }
+
+        // E. Termination and stall protection.
+        if pending.is_empty() && !closed {
+            pipeline.close();
+            closed = true;
+            progress = true;
+        }
+        if live.is_empty() && pending.is_empty() {
+            break;
+        }
+        if progress {
+            idle_rounds = 0;
+        } else {
+            idle_rounds += 1;
+            if idle_rounds >= 3 {
+                pipeline.cancel();
+                for (index, record) in records.iter_mut().enumerate() {
+                    if record.is_none() {
+                        *record = Some(TaskRecord {
+                            status: "cancelled",
+                            failure_kind: "cancelled",
+                            message: "scheduler made no progress and cancelled the batch"
+                                .to_owned(),
+                            ..TaskRecord::failed(&tasks[index].id, "cancelled", "", Cache::None)
+                        });
+                    }
+                }
+                live.clear();
+                pending.clear();
+                break;
+            }
+        }
+    }
+
+    // Exact terminal accounting: every task has one immutable ledger status.
+    let mut ledger_completed = 0;
+    for (index, record) in records.iter().enumerate() {
+        let status = pipeline.ledger().terminal(TaskId(index as u64));
+        let record = record.as_ref().ok_or_else(|| {
+            exec_err(format!("task '{}' ended without a record", tasks[index].id))
+        })?;
+        match (status, record.status) {
+            (Some(TerminalStatus::Completed), "completed") => ledger_completed += 1,
+            (Some(TerminalStatus::Failed(_)), "failed")
+            | (Some(TerminalStatus::Cancelled), "cancelled") => {}
+            (other, shown) => {
+                return Err(exec_err(format!(
+                    "terminal accounting mismatch for task '{}': ledger {other:?}, record {shown}",
+                    tasks[index].id
+                )))
+            }
+        }
+    }
+    let completed = records
+        .iter()
+        .flatten()
+        .filter(|r| r.status == "completed")
+        .count();
+    if completed != ledger_completed {
+        return Err(exec_err("completed-task count disagrees with the ledger"));
+    }
+    let usage = pipeline.resources();
+    let credits_released = usage.host_items == 0
+        && usage.host_bytes == 0
+        && usage.staging_bytes == 0
+        && usage.output_items == 0
+        && usage.output_bytes == 0;
+    Ok(Outcome {
+        records: records.into_iter().flatten().collect(),
+        stats,
+        credits_released,
+        drained: pipeline.is_drained(),
+    })
+}
+
+// ------------------------------------------------------------------ output
+
+fn finite(value: f64) -> f64 {
+    if value.is_finite() {
+        value
+    } else {
+        0.0
+    }
+}
+
+fn format_summary_tsv(tasks: &[TaskDef], records: &[TaskRecord]) -> String {
+    let mut out = String::from(
+        "task_id\tstatus\tfailure_kind\tbest_reported_score\tmodes_written\ttotal_evaluations\t\
+         grid_cache\ttotal_ms\tout_dir\tmessage\n",
+    );
+    for (def, record) in tasks.iter().zip(records) {
+        let score = record
+            .best_score
+            .map_or_else(|| "NA".to_owned(), |s| format!("{:.6}", finite(s)));
+        let message: String = record
+            .message
+            .chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect();
+        let _ = writeln!(
+            out,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{}\t{}",
+            record.id,
+            record.status,
+            record.failure_kind,
+            score,
+            record.modes_written,
+            record.total_evaluations,
+            record.cache.as_str(),
+            finite(record.total_ms),
+            if record.has_artifacts() {
+                format!("tasks/{}", def.id)
+            } else {
+                String::new()
+            },
+            message,
+        );
+    }
+    out
+}
+
+fn format_batch_json(
+    cfg: &ScreenArgs,
+    tasks: &[TaskDef],
+    outcome: &Outcome,
+    total_ms: f64,
+) -> String {
+    let completed = outcome
+        .records
+        .iter()
+        .filter(|r| r.status == "completed")
+        .count();
+    let cancelled = outcome
+        .records
+        .iter()
+        .filter(|r| r.status == "cancelled")
+        .count();
+    let failed = outcome.records.len() - completed - cancelled;
+    let s = &outcome.stats;
+    let mut out = String::new();
+    let _ = writeln!(out, "{{");
+    let _ = writeln!(out, "  \"schema_version\": {},", json_escape(BATCH_SCHEMA));
+    let _ = writeln!(
+        out,
+        "  \"code_build\": {{ \"package_version\": {}, \"profile\": {} }},",
+        json_escape(env!("CARGO_PKG_VERSION")),
+        json_escape(if cfg!(debug_assertions) {
+            "debug"
+        } else {
+            "release"
+        })
+    );
+    let _ = writeln!(out, "  \"configuration\": {{");
+    let _ = writeln!(out, "    \"manifest\": {},", json_escape(&cfg.manifest));
+    let _ = writeln!(
+        out,
+        "    \"backend\": {},",
+        json_escape(cfg.backend.as_str())
+    );
+    let _ = writeln!(
+        out,
+        "    \"optimizer\": {},",
+        json_escape(cfg.optimizer.as_str())
+    );
+    let _ = writeln!(
+        out,
+        "    \"scoring_profile\": {},",
+        json_escape(cfg.scoring.as_str())
+    );
+    let _ = writeln!(out, "    \"default_seed\": {},", cfg.seed);
+    let _ = writeln!(out, "    \"spacing_angstrom\": {:.6},", finite(cfg.spacing));
+    let _ = writeln!(out, "    \"max_inflight\": {},", cfg.max_inflight);
+    let _ = writeln!(
+        out,
+        "    \"grid_cache_entries\": {},",
+        cfg.grid_cache_entries
+    );
+    let _ = writeln!(out, "    \"devices\": 1");
+    let _ = writeln!(out, "  }},");
+    let _ = writeln!(out, "  \"accounting\": {{");
+    let _ = writeln!(out, "    \"tasks_total\": {},", outcome.records.len());
+    let _ = writeln!(out, "    \"completed\": {completed},");
+    let _ = writeln!(out, "    \"failed\": {failed},");
+    let _ = writeln!(out, "    \"cancelled\": {cancelled},");
+    let _ = writeln!(out, "    \"pipeline_drained\": {},", outcome.drained);
+    let _ = writeln!(
+        out,
+        "    \"credits_released\": {}",
+        outcome.credits_released
+    );
+    let _ = writeln!(out, "  }},");
+    let _ = writeln!(out, "  \"grid_cache\": {{");
+    let _ = writeln!(out, "    \"hits\": {},", s.grid_cache_hits);
+    let _ = writeln!(out, "    \"misses\": {},", s.grid_cache_misses);
+    let _ = writeln!(out, "    \"evictions\": {},", s.grid_evictions);
+    let _ = writeln!(out, "    \"build_failures\": {},", s.grid_build_failures);
+    let _ = writeln!(
+        out,
+        "    \"grid_build_ms_total\": {:.3}",
+        finite(s.grid_build_ms)
+    );
+    let _ = writeln!(out, "  }},");
+    let _ = writeln!(
+        out,
+        "  \"batches\": {{ \"dispatched\": {}, \"max_tasks\": {} }},",
+        s.batches, s.max_batch_tasks
+    );
+    let _ = writeln!(out, "  \"total_ms\": {:.3},", finite(total_ms));
+    let _ = writeln!(out, "  \"tasks\": [");
+    for (index, (def, record)) in tasks.iter().zip(&outcome.records).enumerate() {
+        let trailing = if index + 1 < tasks.len() { "," } else { "" };
+        let score = record
+            .best_score
+            .map_or_else(|| "null".to_owned(), |v| format!("{:.6}", finite(v)));
+        let _ = writeln!(
+            out,
+            "    {{ \"task_id\": {}, \"status\": {}, \"failure_kind\": {}, \"message\": {}, \
+             \"best_reported_score\": {}, \"modes_written\": {}, \"total_evaluations\": {}, \
+             \"grid_cache\": {}, \"attempts\": {}, \"total_ms\": {:.3}, \"seed\": {}, \
+             \"receptor\": {}, \"ligand\": {}, \"artifact_dir\": {} }}{trailing}",
+            json_escape(&record.id),
+            json_escape(record.status),
+            json_escape(record.failure_kind),
+            json_escape(&record.message),
+            score,
+            record.modes_written,
+            record.total_evaluations,
+            json_escape(record.cache.as_str()),
+            record.attempts,
+            finite(record.total_ms),
+            def.dock.seed,
+            json_escape(&def.dock.receptor_path),
+            json_escape(&def.dock.ligand_path),
+            if record.has_artifacts() {
+                json_escape(&format!("tasks/{}", def.id))
+            } else {
+                "null".to_owned()
+            },
+        );
+    }
+    let _ = writeln!(out, "  ]");
+    let _ = writeln!(out, "}}");
+    out
+}
+
+pub fn run(args: &[String]) -> Result<(), (u8, String)> {
+    let started = Instant::now();
+    let cfg = parse_args(args)?;
+    let manifest_path = PathBuf::from(&cfg.manifest);
+    let size = fs::metadata(&manifest_path)
+        .map_err(|e| exec_err(format!("cannot read {}: {e}", cfg.manifest)))?
+        .len();
+    if size > MAX_MANIFEST_BYTES {
+        return Err(usage_err(format!(
+            "{}: manifest exceeds {MAX_MANIFEST_BYTES} bytes",
+            cfg.manifest
+        )));
+    }
+    let text = fs::read_to_string(&manifest_path)
+        .map_err(|e| usage_err(format!("cannot read {} as UTF-8 text: {e}", cfg.manifest)))?;
+    let base = manifest_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let tasks = parse_manifest(&text, &base, &cfg)?;
+
+    // Overwrite protection for every artifact before any task runs.
+    let out_dir = Path::new(&cfg.out_dir);
+    check_output_dir_writable(
+        out_dir,
+        &["batch_summary.tsv", "batch_manifest.json"],
+        cfg.overwrite,
+    )
+    .map_err(|e| usage_err(e.to_string()))?;
+    for def in &tasks {
+        check_output_dir_writable(Path::new(&def.dock.out_dir), &TASK_ARTIFACTS, cfg.overwrite)
+            .map_err(|e| usage_err(e.to_string()))?;
+    }
+
+    let session = match cfg.backend {
+        BackendKind::Cpu => None,
+        BackendKind::Cuda => Some(CudaSession::new(cfg.device_ordinal).map_err(|err| {
+            exec_err(format!(
+                "CUDA backend initialization failed on device {}: {err} (CPU fallback is disabled)",
+                cfg.device_ordinal
+            ))
+        })?),
+    };
+
+    let outcome = drive(&cfg, &tasks, session.as_ref())?;
+    let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let summary = format_summary_tsv(&tasks, &outcome.records);
+    let batch = format_batch_json(&cfg, &tasks, &outcome, total_ms);
+    write_atomic_artifact(out_dir, "batch_summary.tsv", "tsv", summary.as_bytes())
+        .map_err(exec_err)?;
+    write_atomic_artifact(out_dir, "batch_manifest.json", "json", batch.as_bytes())
+        .map_err(exec_err)?;
+
+    let completed = outcome
+        .records
+        .iter()
+        .filter(|r| r.status == "completed")
+        .count();
+    let not_completed = outcome.records.len() - completed;
+    let s = &outcome.stats;
+    println!(
+        "FerrumDock {} screening finished (experimental single-device streaming baseline; analytic {} pair terms)",
+        cfg.backend.as_str().to_uppercase(),
+        cfg.scoring.as_str()
+    );
+    println!("out_dir = {}", cfg.out_dir);
+    println!("backend = {}", cfg.backend.as_str());
+    println!("optimizer = {}", cfg.optimizer.as_str());
+    println!("scoring = {}", cfg.scoring.as_str());
+    println!("tasks_total = {}", outcome.records.len());
+    println!("tasks_completed = {completed}");
+    println!("tasks_failed = {not_completed}");
+    println!("grid_cache_hits = {}", s.grid_cache_hits);
+    println!("grid_cache_misses = {}", s.grid_cache_misses);
+    println!("grid_evictions = {}", s.grid_evictions);
+    println!("batches_dispatched = {}", s.batches);
+    println!("total_ms = {total_ms:.3}");
+    for record in outcome.records.iter().filter(|r| r.status != "completed") {
+        eprintln!(
+            "task {}: {} ({}): {}",
+            record.id, record.status, record.failure_kind, record.message
+        );
+    }
+    if not_completed > 0 {
+        return Err(exec_err(format!(
+            "{not_completed} of {} tasks did not complete; see batch_summary.tsv",
+            outcome.records.len()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn json_parser_accepts_manifest_shapes_and_rejects_malformed_input() {
+        let value =
+            parse_json(r#"{"a": [1, -2.5e1, "xé\n"], "b": {"c": null}, "d": true}"#).unwrap();
+        assert!(matches!(value, Json::Obj(ref f) if f.len() == 3));
+        for bad in [
+            "",
+            "{",
+            r#"{"a": 1,}"#,
+            r#"{"a": 1, "a": 2}"#,
+            "[1 2]",
+            r#"{"a": "\x"}"#,
+            "[1] trailing",
+            "[NaN]",
+            r#""\ud800""#,
+        ] {
+            assert!(parse_json(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn task_ids_and_paths_cannot_escape() {
+        for good in ["a", "t-1", "3ptb.run_2"] {
+            assert!(valid_task_id(good), "{good}");
+        }
+        for bad in ["", ".", "..", "a/b", "a b", "../x", &"x".repeat(65)] {
+            assert!(!valid_task_id(bad), "{bad}");
+        }
+        let base = Path::new("/work/m");
+        assert!(resolve_path(base, "rec/a.fdmol", "receptor", 0).is_ok());
+        assert!(resolve_path(base, "../a.fdmol", "receptor", 0).is_err());
+        assert!(resolve_path(base, "a/../../b", "receptor", 0).is_err());
+        assert!(resolve_path(base, "", "receptor", 0).is_err());
+        assert_eq!(
+            resolve_path(base, "/abs/a.fdmol", "receptor", 0).unwrap(),
+            "/abs/a.fdmol"
+        );
+    }
+
+    #[test]
+    fn manifest_validation_rejects_duplicates_unknown_keys_and_bad_boxes() {
+        let args = parse_args(&[
+            "--manifest".into(),
+            "m.json".into(),
+            "--out-dir".into(),
+            "out".into(),
+        ])
+        .unwrap();
+        let base = Path::new(".");
+        let task = |extra: &str| {
+            format!(
+                r#"{{"task_id": "t", "receptor": "r", "ligand": "l", "box": {{"center": [0,0,0], "size": [9,9,9]}}{extra}}}"#
+            )
+        };
+        let ok = format!(r#"{{"tasks": [{}]}}"#, task(r#", "seed": 7"#));
+        let tasks = parse_manifest(&ok, base, &args).unwrap();
+        assert_eq!(tasks[0].dock.seed, 7);
+        assert!(tasks[0].dock.out_dir.ends_with("tasks/t"));
+        let dup = format!(r#"{{"tasks": [{}, {}]}}"#, task(""), task(""));
+        assert!(parse_manifest(&dup, base, &args)
+            .err()
+            .unwrap()
+            .1
+            .contains("duplicate"));
+        for bad in [
+            format!(r#"{{"tasks": [{}]}}"#, task(r#", "color": 1"#)),
+            format!(r#"{{"tasks": [{}]}}"#, task(r#", "box_json": "b.json""#)),
+            format!(r#"{{"tasks": [{}]}}"#, task(r#", "mc_steps": 0"#)),
+            r#"{"tasks": []}"#.to_owned(),
+            r#"{"tasks": [{"task_id": "t", "ligand": "l", "box_json": "b"}]}"#.to_owned(),
+            r#"{"tasks": [{"task_id": "../t", "receptor": "r", "ligand": "l", "box_json": "b"}]}"#
+                .to_owned(),
+        ] {
+            assert_eq!(
+                parse_manifest(&bad, base, &args).err().unwrap().0,
+                2,
+                "{bad}"
+            );
+        }
+    }
+}

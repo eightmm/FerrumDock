@@ -224,8 +224,11 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
         "SE(3)-torsion kinematics and LocalChart: available",
         "Molecular scoring / grids: available",
         "CPU grid MC + local molecular docking (opt00..opt03): available",
-        "CUDA grid + batched BFGS local opt (--backend cuda --optimizer opt00): available (requires CUDA driver/GPU; never falls back to CPU)",
-        "CUDA opt01/opt02/opt03, multi-receptor streaming CLI, external AI rescoring: not implemented in CLI",
+        "CUDA grid build + batched opt00..opt03 (--backend cuda --optimizer opt00|opt01|opt02|opt03): available (requires CUDA driver/GPU; never falls back to CPU)",
+        "Vinardo scoring profile (--scoring vinardo): available",
+        "Raw input gateway inspection (inspect-input): available",
+        "Single-device receptor-cached streaming screening CLI (screen): available",
+        "Multi-GPU live hardware scaling, upstream Vina spline tables, external AI rescoring, project license (D-015): not implemented / open",
     ] {
         assert!(text.lines().any(|found| found == line), "{line}");
     }
@@ -493,4 +496,256 @@ fn score_complex_rejects_invalid_requests_without_output() {
     let output = score(&ligand, &["--mode", "grid", "--spacing", "0.001"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("value limit"));
+}
+
+#[test]
+fn help_lists_wave2_commands_and_options() {
+    let text = String::from_utf8(run(&["--help"]).stdout).unwrap();
+    for needle in [
+        "ferrumdock inspect-input PATH",
+        "ferrumdock screen --manifest PATH --out-dir DIR",
+        "[--scoring vina|vinardo]",
+        "--grid-cache-entries N",
+    ] {
+        assert!(text.contains(needle), "{needle}");
+    }
+}
+
+#[test]
+fn plan_accepts_vinardo_and_rejects_other_profiles() {
+    let output = run(&["plan", "--scoring", "vinardo", "--backend", "cpu"]);
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("scoring = vinardo\n"));
+    assert!(text.contains("executable = false"));
+    assert_eq!(run(&["plan", "--scoring", "gnina"]).status.code(), Some(2));
+}
+
+#[test]
+fn score_complex_vinardo_changes_the_energy_in_both_modes_and_reports_the_profile() {
+    let ligand = fixture("one_torsion_ligand.fdmol");
+    let grid = ["--mode", "grid", "--spacing", "0.5"];
+    let vina = check_report(score(&ligand, &grid), "grid");
+    assert!(vina.contains("scoring = vina\n"));
+    let vinardo_args = [&grid[..], &["--scoring", "vinardo"]].concat();
+    let vinardo = check_report(score(&ligand, &vinardo_args), "grid");
+    assert!(vinardo.contains("scoring = vinardo\n"));
+    assert_ne!(
+        field(&vina, "intermolecular"),
+        field(&vinardo, "intermolecular")
+    );
+    // Direct mode shares the fixture overlap rejection of the Vina profile.
+    let direct = score(&ligand, &["--scoring", "vinardo"]);
+    assert_eq!(direct.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&direct.stderr).contains("coincident atom centers"));
+    assert_eq!(
+        score(&ligand, &["--scoring", "gnina"]).status.code(),
+        Some(2)
+    );
+}
+
+fn scratch(label: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("ferrumdock-wave2-{label}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn pdb_atom(serial: usize, name: &str, altloc: char, chain: char, seq: usize, x: f64) -> String {
+    format!(
+        "ATOM  {serial:>5} {name:<4}{altloc}{:>3} {chain}{seq:>4}    {x:>8.3}{:>8.3}{:>8.3}{:>6.2}{:>6.2}          {:>2}  \n",
+        "ALA", 1.0, 2.0, 1.0, 10.0, "C"
+    )
+}
+
+fn write(dir: &std::path::Path, name: &str, text: &str) -> String {
+    let path = dir.join(name);
+    std::fs::write(&path, text).unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
+fn sdf_text(atoms: usize) -> String {
+    let mut text = String::from("ligand\n  FerrumD 01012600003D\n\n");
+    text.push_str(&format!(
+        "{atoms:>3}{:>3}  0  0  0  0  0  0  0  0999 V2000\n",
+        atoms - 1
+    ));
+    for index in 0..atoms {
+        text.push_str(&format!(
+            "{:>10.4}{:>10.4}{:>10.4} C   0  0  0  0  0  0  0  0  0  0  0  0\n",
+            index as f64 * 1.5,
+            0.0,
+            0.0
+        ));
+    }
+    for index in 1..atoms {
+        text.push_str(&format!("{index:>3}{:>3}  1  0\n", index + 1));
+    }
+    text.push_str("M  END\n$$$$\n");
+    text
+}
+
+#[test]
+fn inspect_input_reports_clean_pdb_sdf_and_pdbqt_inputs() {
+    let dir = scratch("inspect-ok");
+    let pdb = format!(
+        "{}{}TER\nEND\n",
+        pdb_atom(1, " CA ", ' ', 'A', 1, 1.0),
+        pdb_atom(2, " CB ", ' ', 'A', 1, 2.5)
+    );
+    let pdb_path = write(&dir, "clean.pdb", &pdb);
+    let output = run(&["inspect-input", &pdb_path]);
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(
+        output.status.success(),
+        "{text}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for line in [
+        "format = pdb",
+        "input.atom_records = 2",
+        "input.chains.A = 2",
+        "status = policy-satisfied",
+        "policy.policy_id = inspect-input-strict-v1",
+    ] {
+        assert!(text.lines().any(|l| l == line), "{line}\n{text}");
+    }
+    assert!(text.contains("adapter_cache_key = not computed"));
+
+    let json = run(&["inspect-input", &pdb_path, "--json", "--policy", "auto"]);
+    assert!(json.status.success());
+    let body = String::from_utf8(json.stdout).unwrap();
+    assert!(body.starts_with("{\n") && body.trim_end().ends_with('}'));
+    assert!(body.contains("\"policy_mode\": \"auto\""));
+    assert!(body.contains("\"status\": \"policy-satisfied\""));
+    assert!(body.contains("\"atom_records\": 2"));
+
+    let sdf_path = write(&dir, "lig.sdf", &sdf_text(3));
+    let output = run(&["inspect-input", &sdf_path, "--format", "sdf"]);
+    let text = String::from_utf8_lossy(&output.stdout).to_string();
+    assert!(
+        output.status.success(),
+        "{text}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(text.contains("format = sdf-v2000"));
+    assert!(text.contains("input.record_count = 1"));
+    assert!(text.contains("input.records[0].atoms = 3"));
+    assert!(text.contains("source_state.connectivity = complete-declared"));
+
+    let pdbqt = fixture("pdb_complexes/3ptb/ligand.pdbqt");
+    let output = run(&["inspect-input", &pdbqt, "--format", "pdbqt"]);
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("input.atom_records = 12"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn inspect_input_selects_models_and_chains_explicitly() {
+    let dir = scratch("inspect-select");
+    let mut pdb = String::new();
+    for model in 1..=2 {
+        pdb.push_str(&format!("MODEL     {model:>4}\n"));
+        pdb.push_str(&pdb_atom(1, " CA ", ' ', 'A', 1, 1.0));
+        pdb.push_str(&pdb_atom(2, " CA ", ' ', 'B', 2, 3.0));
+        pdb.push_str("ENDMDL\n");
+    }
+    pdb.push_str("END\n");
+    let path = write(&dir, "multi.pdb", &pdb);
+
+    // Several models never select implicitly, in either policy.
+    for policy in ["strict", "auto"] {
+        let output = run(&["inspect-input", &path, "--policy", policy]);
+        assert_eq!(output.status.code(), Some(2), "{policy}");
+        assert!(output.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--model"));
+    }
+    // Strict also needs an explicit chain choice; with one it is satisfied.
+    let output = run(&["inspect-input", &path, "--model", "2"]);
+    assert_eq!(output.status.code(), Some(2));
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("status = policy-not-satisfied"));
+    assert!(text.contains("issues[0].choice = Chains"));
+    let output = run(&["inspect-input", &path, "--model", "2", "--chains", "A"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8_lossy(&output.stdout);
+    assert!(text.contains("retained.atoms = 1"));
+    assert!(text.contains("retained.atoms_removed = 1"));
+    assert!(text.contains("source_state.selection = pdb-model-2"));
+    // An absent model or chain is rejected, not ignored.
+    assert_eq!(
+        run(&["inspect-input", &path, "--model", "9"]).status.code(),
+        Some(2)
+    );
+    assert_eq!(
+        run(&["inspect-input", &path, "--model", "1", "--chains", "Z"])
+            .status
+            .code(),
+        Some(2)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn inspect_input_rejects_ambiguous_truncated_and_conflicting_inputs() {
+    let dir = scratch("inspect-bad");
+    // Alternate locations stay unresolved: strict rejects, auto asks to choose.
+    let alt = format!(
+        "{}{}END\n",
+        pdb_atom(1, " CA ", 'A', 'A', 1, 1.0),
+        pdb_atom(2, " CA ", 'B', 'A', 1, 1.4)
+    );
+    let alt_path = write(&dir, "alt.pdb", &alt);
+    for policy in ["strict", "auto"] {
+        let output = run(&["inspect-input", &alt_path, "--policy", policy]);
+        assert_eq!(output.status.code(), Some(2), "{policy}");
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(text.contains("status = policy-not-satisfied"), "{policy}");
+        assert!(text.contains("choice = Altloc"), "{policy}");
+    }
+    // Truncated records fail before any report.
+    let truncated = pdb_atom(1, " CA ", ' ', 'A', 1, 1.0);
+    let truncated_path = write(&dir, "cut.pdb", &truncated[..40]);
+    let output = run(&["inspect-input", &truncated_path]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let short_sdf = sdf_text(3).replace("M  END\n$$$$\n", "");
+    let short_sdf = &short_sdf[..short_sdf.len() - 30];
+    let sdf_path = write(&dir, "cut.sdf", short_sdf);
+    let output = run(&["inspect-input", &sdf_path]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    // Conflicting or inapplicable flags, unknown formats, missing files.
+    let good_sdf = write(&dir, "ok.sdf", &sdf_text(3));
+    let good_pdb = write(&dir, "ok.pdb", &pdb_atom(1, " CA ", ' ', 'A', 1, 1.0));
+    for args in [
+        vec!["inspect-input", &good_pdb, "--format", "sdf"],
+        vec!["inspect-input", &good_sdf, "--format", "pdb"],
+        vec!["inspect-input", &good_sdf, "--model", "1"],
+        vec!["inspect-input", &good_sdf, "--chains", "A"],
+        vec!["inspect-input", &good_pdb, "--chains", "AB"],
+        vec!["inspect-input", &good_pdb, "--format", "mol2"],
+        vec!["inspect-input", &good_pdb, "--policy", "lenient"],
+        vec!["inspect-input", &good_pdb, "--json", "--json"],
+        vec!["inspect-input"],
+        vec!["inspect-input", &good_pdb, &good_sdf],
+    ] {
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+    let unsupported = write(&dir, "x.cif", "data_x\n");
+    assert_eq!(run(&["inspect-input", &unsupported]).status.code(), Some(2));
+    let missing = dir.join("missing.pdb");
+    assert_eq!(
+        run(&["inspect-input", missing.to_str().unwrap()])
+            .status
+            .code(),
+        Some(1)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }

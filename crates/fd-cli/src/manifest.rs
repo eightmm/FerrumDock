@@ -110,7 +110,12 @@ pub struct CudaExecutionSummary {
     pub compute_capability: (i32, i32),
     pub ptx_source: String,
     pub batches_executed: usize,
+    /// Host-to-device transfer of receptor sites and header for the grid build.
     pub grid_upload_ms: f64,
+    /// Device grid-build kernel time (event-timed).
+    pub grid_kernel_ms: f64,
+    /// Read-back used to reject nonfinite device grid values.
+    pub grid_validate_dtoh_ms: f64,
     pub htod_ms: f64,
     pub kernel_ms: f64,
     pub dtoh_ms: f64,
@@ -122,6 +127,11 @@ pub struct RunManifestInput {
     pub exit_code: u8,
     pub backend: String,
     pub optimizer: String,
+    /// `vina` or `vinardo`.
+    pub scoring_profile: String,
+    /// `not-applicable` (single dock), `miss` (grid built for this task) or
+    /// `hit` (immutable grid reused from the screening cache).
+    pub grid_cache: String,
     pub seed: u64,
     pub spacing_angstrom: f64,
     pub grid_nodes: [usize; 3],
@@ -183,7 +193,7 @@ fn check_vec3(v: Vec3, label: &'static str) -> Result<[f64; 3], ManifestWriteErr
     ])
 }
 
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
@@ -278,7 +288,7 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
 
     let config_canonical = format!(
         "receptor={}|ligand={}|box=({:.6},{:.6},{:.6})x({:.6},{:.6},{:.6})|spacing={:.6}|\
-         seed={}|backend={}|optimizer={}|chains={}|mc_steps={}|local_evals={}|modes={}|rmsd={:.6}",
+         seed={}|backend={}|optimizer={}|scoring={}|chains={}|mc_steps={}|local_evals={}|modes={}|rmsd={:.6}",
         input.receptor.pdbqt_sha256,
         input.ligand.pdbqt_sha256,
         center[0],
@@ -291,6 +301,7 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         input.seed,
         input.backend,
         input.optimizer,
+        input.scoring_profile,
         input.effort.chains_requested,
         input.effort.mc_proposals_requested,
         input.local_max_evaluations,
@@ -364,6 +375,16 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         out,
         "    \"cutoff_angstrom\": {:.6},",
         VinaPairScorer::CUTOFF_ANGSTROM
+    );
+    let _ = writeln!(
+        out,
+        "    \"scoring_profile\": {},",
+        json_escape(&input.scoring_profile)
+    );
+    let _ = writeln!(
+        out,
+        "    \"grid_cache\": {},",
+        json_escape(&input.grid_cache)
     );
     let _ = writeln!(out, "    \"reporting_mode\": \"Docking\",");
     let _ = writeln!(
@@ -466,6 +487,9 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
     match &input.cuda_execution {
         Some(cuda) => {
             let upload_ms = check_finite(cuda.grid_upload_ms, "cuda.grid_upload_ms")?;
+            let grid_kernel_ms = check_finite(cuda.grid_kernel_ms, "cuda.grid_kernel_ms")?;
+            let grid_dtoh_ms =
+                check_finite(cuda.grid_validate_dtoh_ms, "cuda.grid_validate_dtoh_ms")?;
             let htod_ms = check_finite(cuda.htod_ms, "cuda.htod_ms")?;
             let kernel_ms = check_finite(cuda.kernel_ms, "cuda.kernel_ms")?;
             let dtoh_ms = check_finite(cuda.dtoh_ms, "cuda.dtoh_ms")?;
@@ -489,6 +513,8 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
             );
             let _ = writeln!(out, "    \"batches_executed\": {},", cuda.batches_executed);
             let _ = writeln!(out, "    \"grid_upload_ms\": {:.3},", upload_ms);
+            let _ = writeln!(out, "    \"grid_kernel_ms\": {:.3},", grid_kernel_ms);
+            let _ = writeln!(out, "    \"grid_validate_dtoh_ms\": {:.3},", grid_dtoh_ms);
             let _ = writeln!(out, "    \"htod_ms\": {:.3},", htod_ms);
             let _ = writeln!(out, "    \"kernel_ms\": {:.3},", kernel_ms);
             let _ = writeln!(out, "    \"dtoh_ms\": {:.3}", dtoh_ms);

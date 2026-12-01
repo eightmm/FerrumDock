@@ -358,32 +358,105 @@ fn dock_cpu_optimizer_variants_opt00_to_opt03_comparison_3ptb() {
 }
 
 #[test]
+fn dock_3ptb_vinardo_cpu_reports_its_profile_and_differs_from_vina() {
+    let receptor = complex_file("3ptb", "receptor.fdmol");
+    let ligand = complex_file("3ptb", "ligand.fdmol");
+    let box_json = complex_file("3ptb", "box.json");
+    let run_profile = |profile: &str| {
+        let dir = temp_dir(&format!("3ptb-{profile}-profile"));
+        let out = bin(&[
+            "dock",
+            "--receptor",
+            receptor.to_str().unwrap(),
+            "--ligand",
+            ligand.to_str().unwrap(),
+            "--box-json",
+            box_json.to_str().unwrap(),
+            "--out-dir",
+            dir.to_str().unwrap(),
+            "--seed",
+            "42",
+            "--exhaustiveness",
+            "2",
+            "--mc-steps",
+            "4",
+            "--local-evals",
+            "64",
+            "--num-modes",
+            "3",
+            "--optimizer",
+            "opt01",
+            "--scoring",
+            profile,
+            "--spacing",
+            "0.75",
+        ]);
+        assert!(
+            out.status.success(),
+            "{profile}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (dir, String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    let (vina_dir, vina_out) = run_profile("vina");
+    let (vinardo_dir, vinardo_out) = run_profile("vinardo");
+    assert!(vina_out.lines().any(|l| l == "scoring = vina"));
+    assert!(vinardo_out.lines().any(|l| l == "scoring = vinardo"));
+    let manifest = fs::read_to_string(vinardo_dir.join("manifest.json")).unwrap();
+    assert!(manifest.contains("\"scoring_profile\": \"vinardo\""));
+    assert!(manifest.contains("\"grid_cache\": \"not-applicable\""));
+    assert!(fs::read_to_string(vina_dir.join("manifest.json"))
+        .unwrap()
+        .contains("\"scoring_profile\": \"vina\""));
+    let (reported, rmsd) = verify_complex_outputs(
+        &vinardo_dir,
+        "3ptb",
+        "cpu",
+        "opt01",
+        12,
+        1,
+        " 12 12  0  0  0  0  0  0  0  0999 V2000\n",
+    );
+    assert!(reported < 0.0, "vinardo reported={reported}");
+    assert!(rmsd.is_finite());
+    assert_ne!(
+        fs::read_to_string(vina_dir.join("scores.tsv")).unwrap(),
+        fs::read_to_string(vinardo_dir.join("scores.tsv")).unwrap(),
+        "profiles must produce different energies"
+    );
+    fs::remove_dir_all(&vina_dir).unwrap();
+    fs::remove_dir_all(&vinardo_dir).unwrap();
+}
+
+#[test]
 fn dock_cuda_error_boundaries_and_tiny_box_no_valid_pose() {
     let dir_cuda_opt = temp_dir("cuda-bad-opt");
     let receptor = complex_file("3ptb", "receptor.fdmol");
     let ligand = complex_file("3ptb", "ligand.fdmol");
 
-    // Unsupported optimizer on CUDA fails with usage error (exit 2) without writing files.
-    let bad_opt = bin(&[
-        "dock",
-        "--receptor",
-        receptor.to_str().unwrap(),
-        "--ligand",
-        ligand.to_str().unwrap(),
-        "--center",
-        "-1.8555,14.366,16.748",
-        "--size",
-        "20,20,20",
-        "--out-dir",
-        dir_cuda_opt.to_str().unwrap(),
-        "--backend",
-        "cuda",
-        "--optimizer",
-        "opt01",
-    ]);
-    assert_eq!(bad_opt.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&bad_opt.stderr).contains("not implemented"));
-    assert!(!dir_cuda_opt.exists());
+    // An unknown scoring profile is a usage error that writes nothing, on any backend.
+    for backend in ["cpu", "cuda"] {
+        let bad_scoring = bin(&[
+            "dock",
+            "--receptor",
+            receptor.to_str().unwrap(),
+            "--ligand",
+            ligand.to_str().unwrap(),
+            "--center",
+            "-1.8555,14.366,16.748",
+            "--size",
+            "20,20,20",
+            "--out-dir",
+            dir_cuda_opt.to_str().unwrap(),
+            "--backend",
+            backend,
+            "--scoring",
+            "gnina",
+        ]);
+        assert_eq!(bad_scoring.status.code(), Some(2), "{backend}");
+        assert!(String::from_utf8_lossy(&bad_scoring.stderr).contains("vina, vinardo"));
+        assert!(!dir_cuda_opt.exists());
+    }
 
     // Invalid CUDA device ordinal must fail explicitly (exit 1) and never fall back to CPU.
     let dir_cuda_ord = temp_dir("cuda-bad-ordinal");
@@ -549,4 +622,146 @@ fn live_gpu_dock_3ptb_and_10gs_end_to_end() {
         String::from_utf8_lossy(&out_10gs.stdout)
     );
     fs::remove_dir_all(&dir_10gs).unwrap();
+}
+
+fn gpu_dock(
+    label: &str,
+    id: &str,
+    optimizer: &str,
+    scoring: &str,
+    seed: &str,
+    spacing: &str,
+) -> (PathBuf, Output) {
+    let dir = temp_dir(&format!("gpu-{label}"));
+    let out = bin(&[
+        "dock",
+        "--receptor",
+        complex_file(id, "receptor.fdmol").to_str().unwrap(),
+        "--ligand",
+        complex_file(id, "ligand.fdmol").to_str().unwrap(),
+        "--box-json",
+        complex_file(id, "box.json").to_str().unwrap(),
+        "--out-dir",
+        dir.to_str().unwrap(),
+        "--seed",
+        seed,
+        "--exhaustiveness",
+        "8",
+        "--mc-steps",
+        "8",
+        "--local-evals",
+        "128",
+        "--num-modes",
+        "5",
+        "--optimizer",
+        optimizer,
+        "--scoring",
+        scoring,
+        "--backend",
+        "cuda",
+        "--spacing",
+        spacing,
+    ]);
+    assert!(
+        out.status.success(),
+        "GPU {id} {optimizer} {scoring} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    (dir, out)
+}
+
+fn assert_gpu_manifest(dir: &Path, scoring: &str) {
+    let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
+    assert!(manifest.contains("\"cuda_execution\": {"));
+    assert!(manifest.contains(&format!("\"scoring_profile\": \"{scoring}\"")));
+    // The grid is built on the device: the build kernel time is recorded.
+    let kernel: f64 = manifest
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("\"grid_kernel_ms\": "))
+        .unwrap()
+        .trim_end_matches(',')
+        .parse()
+        .unwrap();
+    assert!(kernel > 0.0, "grid_kernel_ms={kernel}");
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+fn live_gpu_all_optimizers_dock_3ptb_and_10gs_with_device_grid() {
+    for (id, atoms, branches, counts, spacing) in [
+        (
+            "3ptb",
+            12,
+            1,
+            " 12 12  0  0  0  0  0  0  0  0999 V2000\n",
+            "0.5",
+        ),
+        (
+            "10gs",
+            39,
+            16,
+            " 39 40  0  0  0  0  0  0  0  0999 V2000\n",
+            "0.75",
+        ),
+    ] {
+        for optimizer in ["opt00", "opt01", "opt02", "opt03"] {
+            let (dir, out) = gpu_dock(
+                &format!("{id}-{optimizer}"),
+                id,
+                optimizer,
+                "vina",
+                "11",
+                spacing,
+            );
+            let (reported, rmsd) =
+                verify_complex_outputs(&dir, id, "cuda", optimizer, atoms, branches, counts);
+            assert_gpu_manifest(&dir, "vina");
+            assert!(reported.is_finite());
+            eprintln!(
+                "GPU {id} {optimizer}: reported={reported:.4} kcal/mol, crystal_rmsd={rmsd:.3} A\n{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+fn live_gpu_vinardo_end_to_end_on_3ptb_and_10gs() {
+    for (id, atoms, branches, counts, spacing) in [
+        (
+            "3ptb",
+            12,
+            1,
+            " 12 12  0  0  0  0  0  0  0  0999 V2000\n",
+            "0.5",
+        ),
+        (
+            "10gs",
+            39,
+            16,
+            " 39 40  0  0  0  0  0  0  0  0999 V2000\n",
+            "0.75",
+        ),
+    ] {
+        let (dir, out) = gpu_dock(
+            &format!("{id}-vinardo"),
+            id,
+            "opt02",
+            "vinardo",
+            "5",
+            spacing,
+        );
+        let (reported, rmsd) =
+            verify_complex_outputs(&dir, id, "cuda", "opt02", atoms, branches, counts);
+        assert_gpu_manifest(&dir, "vinardo");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.lines().any(|l| l == "scoring = vinardo"));
+        assert!(reported < 0.0, "{id} GPU vinardo reported={reported}");
+        eprintln!(
+            "GPU {id} vinardo: reported={reported:.4} kcal/mol, crystal_rmsd={rmsd:.3} A\n{stdout}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

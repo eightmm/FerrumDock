@@ -1,0 +1,449 @@
+//! `ferrumdock screen` end-to-end: receptor-grid reuse, per-task isolation,
+//! bounded grid-cache eviction, manifest validation and exit semantics.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+fn bin(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn complex_file(id: &str, name: &str) -> String {
+    format!(
+        "{}/../../fixtures/pdb_complexes/{id}/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    )
+}
+
+fn scratch(label: &str) -> PathBuf {
+    let dir =
+        std::env::temp_dir().join(format!("ferrumdock-screen-{label}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// One manifest entry docking the ligand of `complex` into its own box.
+fn task(id: &str, complex: &str, extra: &str) -> String {
+    format!(
+        r#"{{"task_id": "{id}", "receptor": "{}", "ligand": "{}", "box_json": "{}"{extra}}}"#,
+        complex_file(complex, "receptor.fdmol"),
+        complex_file(complex, "ligand.fdmol"),
+        complex_file(complex, "box.json"),
+    )
+}
+
+fn write_manifest(dir: &Path, tasks: &[String]) -> String {
+    let path = dir.join("manifest.json");
+    fs::write(&path, format!("{{\"tasks\": [{}]}}", tasks.join(",\n"))).unwrap();
+    path.to_str().unwrap().to_owned()
+}
+
+fn screen(manifest: &str, out_dir: &Path, extra: &[&str]) -> Output {
+    let mut args = vec![
+        "screen",
+        "--manifest",
+        manifest,
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+    ];
+    args.extend_from_slice(extra);
+    bin(&args)
+}
+
+fn stdout_count(output: &Output, name: &str) -> usize {
+    let text = String::from_utf8_lossy(&output.stdout);
+    text.lines()
+        .find_map(|line| line.strip_prefix(&format!("{name} = ")))
+        .unwrap_or_else(|| panic!("missing {name} in {text}"))
+        .parse()
+        .unwrap()
+}
+
+/// Rows of `batch_summary.tsv` keyed by column name.
+fn summary_rows(dir: &Path) -> Vec<std::collections::BTreeMap<String, String>> {
+    let text = fs::read_to_string(dir.join("batch_summary.tsv")).unwrap();
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines.next().unwrap().split('\t').collect();
+    lines
+        .map(|line| {
+            header
+                .iter()
+                .map(|h| (*h).to_owned())
+                .zip(line.split('\t').map(str::to_owned))
+                .collect()
+        })
+        .collect()
+}
+
+const FAST: [&str; 10] = [
+    "--exhaustiveness",
+    "2",
+    "--mc-steps",
+    "3",
+    "--local-evals",
+    "32",
+    "--num-modes",
+    "3",
+    "--spacing",
+    "1.0",
+];
+
+fn assert_task_artifacts(out_dir: &Path, id: &str) {
+    let dir = out_dir.join("tasks").join(id);
+    for name in ["poses.pdbqt", "poses.sdf", "scores.tsv", "manifest.json"] {
+        let path = dir.join(name);
+        assert!(path.is_file(), "{}", path.display());
+        assert!(fs::metadata(&path).unwrap().len() > 0);
+    }
+    let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
+    assert!(manifest.contains("\"status\": \"completed\""));
+}
+
+#[test]
+fn cpu_screen_builds_each_receptor_grid_once_and_isolates_task_outputs() {
+    let dir = scratch("reuse");
+    let manifest = write_manifest(
+        &dir,
+        &[
+            task("a", "3ptb", r#", "seed": 1"#),
+            task("b", "3ptb", r#", "seed": 2"#),
+            task("c", "3ptb", r#", "seed": 3, "num_modes": 2"#),
+        ],
+    );
+    let out_dir = dir.join("out");
+    let output = screen(
+        &manifest,
+        &out_dir,
+        &[&FAST[..], &["--optimizer", "opt01"]].concat(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout_count(&output, "tasks_total"), 3);
+    assert_eq!(stdout_count(&output, "tasks_completed"), 3);
+    assert_eq!(stdout_count(&output, "grid_cache_misses"), 1);
+    assert!(stdout_count(&output, "grid_cache_hits") >= 1);
+    assert_eq!(stdout_count(&output, "grid_cache_hits"), 2);
+    for id in ["a", "b", "c"] {
+        assert_task_artifacts(&out_dir, id);
+    }
+    let rows = summary_rows(&out_dir);
+    assert_eq!(rows.len(), 3);
+    let caches: Vec<&str> = rows.iter().map(|r| r["grid_cache"].as_str()).collect();
+    assert_eq!(caches.iter().filter(|c| **c == "miss").count(), 1);
+    assert_eq!(caches.iter().filter(|c| **c == "hit").count(), 2);
+    assert!(rows.iter().all(|r| r["status"] == "completed"));
+    // Per-task overrides reach the task manifests; cache state is recorded.
+    let task_c = fs::read_to_string(out_dir.join("tasks/c/manifest.json")).unwrap();
+    assert!(task_c.contains("\"seed\": 3"));
+    assert!(task_c.contains("\"num_modes\": 2"));
+    assert!(task_c.contains("\"scoring_profile\": \"vina\""));
+    let batch = fs::read_to_string(out_dir.join("batch_manifest.json")).unwrap();
+    assert!(batch.contains("\"schema_version\": \"fd-screen-batch-v1\""));
+    assert!(batch.contains("\"hits\": 2"));
+    assert!(batch.contains("\"misses\": 1"));
+    assert!(batch.contains("\"pipeline_drained\": true"));
+    assert!(batch.contains("\"credits_released\": true"));
+    assert!(batch.contains("\"completed\": 3"));
+
+    // A cached-grid task equals a standalone dock with the same inputs.
+    let single = dir.join("single");
+    let dock = bin(&[
+        "dock",
+        "--receptor",
+        &complex_file("3ptb", "receptor.fdmol"),
+        "--ligand",
+        &complex_file("3ptb", "ligand.fdmol"),
+        "--box-json",
+        &complex_file("3ptb", "box.json"),
+        "--out-dir",
+        single.to_str().unwrap(),
+        "--seed",
+        "2",
+        "--exhaustiveness",
+        "2",
+        "--mc-steps",
+        "3",
+        "--local-evals",
+        "32",
+        "--num-modes",
+        "3",
+        "--spacing",
+        "1.0",
+        "--optimizer",
+        "opt01",
+    ]);
+    assert!(dock.status.success());
+    assert_eq!(
+        fs::read_to_string(single.join("poses.pdbqt")).unwrap(),
+        fs::read_to_string(out_dir.join("tasks/b/poses.pdbqt")).unwrap()
+    );
+
+    // Existing artifacts are protected unless --overwrite is given.
+    let again = screen(&manifest, &out_dir, &FAST);
+    assert_eq!(again.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&again.stderr).contains("--overwrite"));
+    let overwritten = screen(&manifest, &out_dir, &[&FAST[..], &["--overwrite"]].concat());
+    assert!(overwritten.status.success());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cpu_screen_isolates_failed_tasks_and_reports_nonzero_exit() {
+    let dir = scratch("partial");
+    let tiny = format!(
+        r#"{{"task_id": "tiny", "receptor": "{}", "ligand": "{}", "box": {{"center": [-1.8555, 14.366, 16.748], "size": [0.5, 0.5, 0.5]}}}}"#,
+        complex_file("3ptb", "receptor.fdmol"),
+        complex_file("3ptb", "ligand.fdmol"),
+    );
+    let missing = format!(
+        r#"{{"task_id": "missing", "receptor": "{}", "ligand": "{}", "box_json": "{}"}}"#,
+        complex_file("3ptb", "no-such-receptor.fdmol"),
+        complex_file("3ptb", "ligand.fdmol"),
+        complex_file("3ptb", "box.json"),
+    );
+    let manifest = write_manifest(
+        &dir,
+        &[
+            task("good-1", "3ptb", ""),
+            tiny,
+            missing,
+            task("good-2", "3ptb", r#", "seed": 9"#),
+        ],
+    );
+    let out_dir = dir.join("out");
+    let output = screen(&manifest, &out_dir, &FAST);
+    // Exit 1 because tasks failed, yet the batch files are written.
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("task tiny: failed (no_valid_pose)"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("task missing: failed (preparation)"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("2 of 4 tasks did not complete"));
+    assert_eq!(stdout_count(&output, "tasks_completed"), 2);
+    assert_eq!(stdout_count(&output, "tasks_failed"), 2);
+    assert_task_artifacts(&out_dir, "good-1");
+    assert_task_artifacts(&out_dir, "good-2");
+
+    let rows = summary_rows(&out_dir);
+    let by_id = |id: &str| rows.iter().find(|r| r["task_id"] == id).unwrap();
+    assert_eq!(by_id("good-1")["status"], "completed");
+    assert_eq!(by_id("good-2")["status"], "completed");
+    assert_eq!(by_id("tiny")["status"], "failed");
+    assert_eq!(by_id("tiny")["failure_kind"], "no_valid_pose");
+    assert_eq!(by_id("missing")["status"], "failed");
+    assert_eq!(by_id("missing")["failure_kind"], "preparation");
+    assert!(by_id("missing")["message"].contains("no-such-receptor"));
+    assert_eq!(by_id("tiny")["best_reported_score"], "NA");
+    // A failed task never leaves poses behind; no_valid_pose keeps its diagnosis.
+    assert!(!out_dir.join("tasks/tiny/poses.pdbqt").exists());
+    let tiny_manifest = fs::read_to_string(out_dir.join("tasks/tiny/manifest.json")).unwrap();
+    assert!(tiny_manifest.contains("\"status\": \"no_valid_pose\""));
+    assert!(!out_dir.join("tasks/missing").exists());
+    let batch = fs::read_to_string(out_dir.join("batch_manifest.json")).unwrap();
+    assert!(batch.contains("\"tasks_total\": 4"));
+    assert!(batch.contains("\"completed\": 2"));
+    assert!(batch.contains("\"failed\": 2"));
+    assert!(batch.contains("\"pipeline_drained\": true"));
+    assert!(batch.contains("\"credits_released\": true"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cpu_screen_evicts_grids_cleanly_under_a_bounded_cache() {
+    let dir = scratch("evict");
+    let manifest = write_manifest(
+        &dir,
+        &[
+            task("p1", "3ptb", ""),
+            task("s1", "1stp", ""),
+            task("p2", "3ptb", r#", "seed": 4"#),
+        ],
+    );
+    let out_dir = dir.join("out");
+    let output = screen(
+        &manifest,
+        &out_dir,
+        &[
+            &FAST[..],
+            &["--grid-cache-entries", "1", "--max-inflight", "1"],
+        ]
+        .concat(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout_count(&output, "tasks_completed"), 3);
+    // One resident grid and one task in flight: every task rebuilds its grid.
+    assert_eq!(stdout_count(&output, "grid_cache_misses"), 3);
+    assert_eq!(stdout_count(&output, "grid_cache_hits"), 0);
+    assert!(stdout_count(&output, "grid_evictions") >= 2);
+    for id in ["p1", "s1", "p2"] {
+        assert_task_artifacts(&out_dir, id);
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn screen_rejects_bad_manifests_and_options_before_running_anything() {
+    let dir = scratch("invalid");
+    let out_dir = dir.join("out");
+    let ok_task = task("ok", "3ptb", "");
+    let cases: Vec<(&str, String)> = vec![
+        ("duplicate", format!("{{\"tasks\": [{ok_task}, {ok_task}]}}")),
+        (
+            "escape",
+            r#"{"tasks": [{"task_id": "e", "receptor": "../r.fdmol", "ligand": "l.fdmol", "box_json": "b.json"}]}"#
+                .to_owned(),
+        ),
+        (
+            "bad-id",
+            r#"{"tasks": [{"task_id": "../x", "receptor": "r", "ligand": "l", "box_json": "b"}]}"#
+                .to_owned(),
+        ),
+        (
+            "unknown-key",
+            format!(
+                "{{\"tasks\": [{}]}}",
+                task("u", "3ptb", r#", "exhaustive": 3"#)
+            ),
+        ),
+        (
+            "two-boxes",
+            format!(
+                "{{\"tasks\": [{}]}}",
+                task("u", "3ptb", r#", "box": {"center": [0,0,0], "size": [9,9,9]}"#)
+            ),
+        ),
+        ("missing-field", r#"{"tasks": [{"task_id": "m"}]}"#.to_owned()),
+        ("empty", r#"{"tasks": []}"#.to_owned()),
+        ("not-json", "tasks: []".to_owned()),
+        ("truncated", format!("{{\"tasks\": [{ok_task}")),
+    ];
+    for (label, text) in cases {
+        let path = dir.join(format!("{label}.json"));
+        fs::write(&path, text).unwrap();
+        let output = screen(path.to_str().unwrap(), &out_dir, &FAST);
+        assert_eq!(output.status.code(), Some(2), "{label}");
+        assert!(output.stdout.is_empty(), "{label}");
+        assert!(!out_dir.exists(), "{label} must not create output");
+    }
+    let good = write_manifest(&dir, &[ok_task]);
+    for extra in [
+        &["--max-inflight", "0"][..],
+        &["--grid-cache-entries", "0"],
+        &["--backend", "tpu"],
+        &["--optimizer", "opt09"],
+        &["--scoring", "gnina"],
+        &["--device-ordinal", "0"],
+        &["--spacing", "-1"],
+        &["--seed", "-1"],
+        &["--bogus"],
+    ] {
+        assert_eq!(
+            screen(&good, &out_dir, extra).status.code(),
+            Some(2),
+            "{extra:?}"
+        );
+        assert!(!out_dir.exists(), "{extra:?}");
+    }
+    assert_eq!(bin(&["screen", "--out-dir", "x"]).status.code(), Some(2));
+    let missing = dir.join("nope.json");
+    assert_eq!(
+        screen(missing.to_str().unwrap(), &out_dir, &FAST)
+            .status
+            .code(),
+        Some(1)
+    );
+    // CUDA failure is explicit and never falls back to the CPU.
+    let bad_device = screen(
+        &good,
+        &out_dir,
+        &["--backend", "cuda", "--device-ordinal", "9999"],
+    );
+    assert_eq!(bad_device.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad_device.stderr).contains("CPU fallback is disabled"));
+    assert!(!out_dir.join("batch_summary.tsv").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+fn live_gpu_screen_four_complexes_with_cached_device_grids() {
+    let dir = scratch("gpu");
+    let manifest = write_manifest(
+        &dir,
+        &[
+            task("3ptb-a", "3ptb", ""),
+            task("1stp", "1stp", ""),
+            task("1hsg", "1hsg", ""),
+            task("10gs", "10gs", ""),
+            task("3ptb-b", "3ptb", r#", "seed": 6"#),
+        ],
+    );
+    for (scoring, optimizer) in [("vina", "opt00"), ("vinardo", "opt02")] {
+        let out_dir = dir.join(format!("out-{scoring}"));
+        let output = screen(
+            &manifest,
+            &out_dir,
+            &[
+                "--backend",
+                "cuda",
+                "--optimizer",
+                optimizer,
+                "--scoring",
+                scoring,
+                "--exhaustiveness",
+                "8",
+                "--mc-steps",
+                "8",
+                "--local-evals",
+                "128",
+                "--num-modes",
+                "5",
+                "--spacing",
+                "0.5",
+            ],
+        );
+        assert!(
+            output.status.success(),
+            "{scoring}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        eprintln!(
+            "GPU screen {scoring}/{optimizer}\n{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(stdout_count(&output, "tasks_completed"), 5);
+        assert_eq!(stdout_count(&output, "grid_cache_misses"), 4);
+        assert!(stdout_count(&output, "grid_cache_hits") >= 1);
+        for id in ["3ptb-a", "1stp", "1hsg", "10gs", "3ptb-b"] {
+            assert_task_artifacts(&out_dir, id);
+            let manifest =
+                fs::read_to_string(out_dir.join("tasks").join(id).join("manifest.json")).unwrap();
+            assert!(manifest.contains("\"cuda_execution\": {"), "{id}");
+            assert!(manifest.contains(&format!("\"scoring_profile\": \"{scoring}\"")));
+        }
+        let cached = fs::read_to_string(out_dir.join("tasks/3ptb-b/manifest.json")).unwrap();
+        assert!(cached.contains("\"grid_cache\": \"hit\""));
+        let rows = summary_rows(&out_dir);
+        assert!(rows
+            .iter()
+            .all(|r| r["best_reported_score"].parse::<f64>().is_ok()));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
