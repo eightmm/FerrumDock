@@ -77,12 +77,13 @@ behavior, detailed design drafts, remaining work and unresolved choices.
 | --- | --- |
 | [CLI handoff](docs/cli-handoff.md) | 다음 CLI 코딩 세션에서 실행할 명령과 작업 지시문 |
 | [Chemistry and scoring specification](docs/chemistry-and-scoring.md) | Input parsing, chemical typing, radii, topology, scoring and gradients |
+| [Universal input gateway](docs/universal-input-spec.md) | Planned raw protein/ligand input and independent preparation/typing extension |
 | [Prepared input specification](docs/prepared-input-spec.md) | Proposed molecule schema, authoritative graph, atom maps and structural validation |
 | [Pose and search specification](docs/search-and-pose-spec.md) | Rotations/torsions, gradient projection, MC state, RNG, budgets and candidate diversity |
 | [Architecture](docs/architecture.md) | Rust/CUDA boundaries and future extension contracts |
 | [CUDA backend specification](docs/cuda-backend-spec.md) | Device layout, ABI, stream/buffer ownership, errors and profiling |
 | [Scoring extension specification](docs/scoring-extension-spec.md) | Native empirical profiles and deferred model adapter capabilities |
-| [Implementation plan](docs/implementation-plan.md) / [detailed backlog](docs/implementation-backlog.md) | Milestone status and 60 remaining work items with dependencies and completion evidence |
+| [Implementation plan](docs/implementation-plan.md) / [detailed backlog](docs/implementation-backlog.md) | Milestone status and 82 remaining work items with dependencies and completion evidence |
 | [Optimizer experiments](docs/optimizers.md) | BFGS baseline, L-BFGS, line search and first-order candidates |
 | [Compatibility and validation](docs/compatibility-and-validation.md) / [benchmark protocol](docs/benchmarks.md) | Support boundaries, numerical agreement and equal-time/equal-quality comparisons |
 | [CLI and artifacts](docs/cli-and-artifacts.md) | Command responsibilities, configuration, outputs and complete task accounting |

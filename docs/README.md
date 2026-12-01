@@ -38,12 +38,14 @@ items in FD-001. The existing record parser does not satisfy those tasks.
 | [Benchmark protocol](benchmarks.md) | Comparable workloads, timing boundaries, quality metrics, seed variation and result evidence | FD-005, FD-008 through FD-011 |
 | [Runtime and release](runtime-and-release.md) | Optional builds, environment matrix, bounded execution, packaging, versions and release gates | FD-004, FD-008, FD-010, FD-013 |
 
+| [Universal input and preparation](universal-input-spec.md) | Raw format gateway, optional chemistry adapters, normalized state and provenance, policies and capability gates | FD-015–017 |
+
 ## Planning and evidence
 
 | Document | Source of truth |
 | --- | --- |
 | [Implementation plan](implementation-plan.md) | Milestone order and coarse implementation status |
-| [Implementation backlog](implementation-backlog.md) | Canonical detailed task IDs, dependencies and acceptance evidence; 60 remaining work items |
+| [Implementation backlog](implementation-backlog.md) | Canonical detailed task IDs, dependencies and acceptance evidence; 82 remaining work items (including raw-input and typing extensions) |
 | [Decisions](decisions.md) | Founding scope and accepted direction |
 | [Open decisions](open-decisions.md) | Draft defaults, choices still to settle and when evidence is needed |
 | [References](references.md) | Primary sources and pinned upstream revisions |

@@ -4,7 +4,7 @@
 다음 구현을 바로 시작하기 위한 지시문이다.
 
 전체 탐색은 [문서 목차](README.md), 실제 작업 선택은
-[60개 세부 작업 백로그](implementation-backlog.md)를 기준으로 한다.
+[82개 세부 작업 백로그](implementation-backlog.md)를 기준으로 한다.
 [결정이 필요한 항목](open-decisions.md)은 확정 방향과 구분한 구현 초안이다.
 이번 문서 보강으로 FD-001 이후의 구현 완료 상태가 바뀌지는 않는다.
 
@@ -115,3 +115,7 @@ CUDA prototype은 FD-004에서 시작한다. 실제 docking/CUDA speedup/GNINA p
 이전 논의의 10배·30–50배 같은 숫자는 검증 결과나 합격 기준으로 채택하지 않았다.
 Uni-Dock의 paired_batch도 비교 대상으로 포함한다. 연구 아이디어는 검증 후 기본값으로
 선정하고, AI 확장 구현은 도킹 가속 기준선을 확보한 뒤 별도 작업으로 진행한다.
+
+## 범용 입력·typing 확장 작업
+
+[Universal input gateway](universal-input-spec.md)의 FD-015–017은 FD-001 준비 구조 계약을 공통 기반으로 사용한다. Raw PDB/mmCIF/SDF/SMILES는 선택적인 화학 preparation backend를 통해 같은 prepared representation으로 연결한다. Atom type은 scorer profile별로 검증한다. 기존 FD-001~005 순서를 변경하지 말고 별도 PR에서 구현한다. AI 연동과 미지원 화학은 별도 범위다.

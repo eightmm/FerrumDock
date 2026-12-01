@@ -58,11 +58,16 @@ All paths marked *planned* are proposed destinations, not existing implementatio
 | FD-012 | External rescoring adapter design/implementation | FD-008; separately prioritized | Future adapter modules | Deferred |
 | FD-013 | Initial supported release, environment matrix and packaging | FD-008; toolchain work begins with FD-004 | CI, packaging, version policy and release docs | Planned |
 | FD-014 | Additional empirical scorer profiles and native extension mechanism | FD-008; separately prioritized | `fd-scoring`, profile typing and CUDA variants | Planned, optional extension |
+| FD-015 | Common raw-input preparation gateway | FD-001.01; integration after FD-008 | fd-chem, optional adapter and CLI | Planned parallel extension |
+| FD-016 | Ligand/receptor raw chemistry preparation | FD-015 contract, FD-001 | Optional chemistry adapters | Planned parallel extension |
+| FD-017 | Scorer-specific typing and compatibility expansion | FD-001.04; detailed dependencies in backlog | fd-chem, fd-scoring, validation | Planned parallel extension |
 
 FD-009 and FD-010 can proceed independently once the shared baseline is stable. FD-012 is a preserved extension point, not a dependency of docking acceleration.
 FD-013 turns a validated subset into a supported distribution. FD-014 records
 the empirical-SF extension goal without requiring multiple scorers for the first
 prototype or release. Detailed prerequisites are in the backlog.
+
+These three rows extend the task graph; see [universal input](universal-input-spec.md) and the [detailed backlog](implementation-backlog.md). They are not prerequisites for the initial prepared-only CUDA feasibility gate. Keep FD-014 as the owner of full additional empirical scorer implementations.
 
 ## Milestone acceptance criteria
 

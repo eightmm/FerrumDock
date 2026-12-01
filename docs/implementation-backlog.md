@@ -18,6 +18,7 @@ math, generic CPU BFGS and 26 tests. It is not a molecular docking engine.
 | P1 | Produce and validate real end-to-end docking | FD-006 through FD-008 |
 | P2 | Improve an established baseline and make a supported release | FD-009, FD-010, FD-013; FD-014 as prioritized |
 | P3 | Scale or extend after prerequisites and a concrete workload justify it | FD-011, FD-012 and deferred research |
+| Parallel | Raw-input usability and verified scorer mapping; not a first CUDA prototype dependency | FD-015–017 |
 
 Work on one small increment at a time. Dependencies below refer either to a
 milestone gate or to an earlier item in the same milestone. Existing reference
@@ -209,6 +210,51 @@ The profile and adapter contracts are in
 | FD-014.02 | .01 | Vinardo profile if prioritized | Independently pinned parameter/typing/objective/reporting fixtures and CPU/device comparison |
 | FD-014.03 | .01 | AD4 profile if prioritized | Separate electrostatic/desolvation/charge/parameter and torsional rules; no reuse of incompatible Vina radii by accident |
 | FD-014.04 | .01 | Documented custom term/weight extension mechanism | Supported compositions are validated; new mathematical terms include derivatives and device implementation, not just a config name |
+
+
+### FD-015 — Common raw-input gateway (parallel extension)
+
+Specification: [universal input](universal-input-spec.md). The strict prepared-only baseline and FD-004/005 do not depend on these tasks. Prototype on CPU before connecting to real docking.
+
+| ID | Depends on | Work and likely location | Completion evidence |
+| --- | --- | --- | --- |
+| FD-015.01 | FD-001.01 | Source/chemical-state/prepared-view contract and explicit capability matrix; fd-chem | Schema version, reversible maps, changed-atom records and unsupported combinations validated |
+| FD-015.02 | FD-015.01 | Format detection, explicit role/record selection and bounded reader dispatch | Wrong format, malformed/multi-record data, size limits and unsupported inputs tested |
+| FD-015.03 | FD-015.01 | Versioned preparation request/result and optional pinned local adapter lifecycle | No shell interpolation; timeouts, missing backend, malformed output, atomic artifact and dependency lock tests |
+| FD-015.04 | FD-015.01–.03, FD-001 | Prepared/strict/auto policy validation and stable scientific cache keys | No implicit fallback; policy/tool/state/graph changes invalidate cache |
+| FD-015.05 | FD-015.03, FD-016.02/.05 | Prepare/validate CLI and capability discovery | Actual generated artifacts pass strict importer; CLI reports limits and actionable errors |
+| FD-015.06 | FD-015.05 | Bounded batch preparation, per-record status, retries and provenance | Mixed valid/invalid batches preserve task identity and account for all records |
+| FD-015.07 | FD-015.05, FD-008, FD-017.06 | Dock integration and end-to-end preparation/output regression | Same prepared artifact produces same declared engine input; original graph/atom mapping preserved |
+| FD-015.08 | FD-015.06/.07 | Separate raw-input coverage, prep timing, CPU dependency packaging and release documentation | Declared supported input matrix demonstrated, prepared-only binary remains usable |
+
+### FD-016 — Ligand and receptor chemistry preparation
+
+Detailed companion proposal: docs/raw-molecular-preparation.md (separate PR). Use the common gateway; do not make raw formats a prerequisite of FD-001.
+
+| ID | Depends on | Work and likely location | Completion evidence |
+| --- | --- | --- | --- |
+| FD-016.01 | FD-015.01/.02 | SDF/MOL graph, charge/stereo, conformer and source-index ingestion | V2000/V3000, record boundaries, property and graph round-trip fixtures; no silent sanitization |
+| FD-016.02 | FD-016.01, FD-015.03, FD-001 | Pinned RDKit/Meeko ligand adapter preserving input state and graph, AD labels, H/charge maps, torsions | Prepared PDBQT+sidecar validates; amide/aromatic/charged/halogen cases and H merge round-trip |
+| FD-016.03 | FD-016.02 | Optional SMILES/2D conformer generation and named protonation/tautomer/stereo enumeration | Deterministic seeds, bounded enumerations, identity/3D failures, explicit state lineage |
+| FD-016.04 | FD-015.01/.02 | PDB/mmCIF receptor records and selection | Model/assembly/chain, auth/label IDs, insertion codes and residue-consistent altloc cases |
+| FD-016.05 | FD-016.04, FD-015.03, FD-001 | Pinned residue template preparation, terminal states, disulfides, HIS and H additions | Full receptor maps and cross-residue adjacency; missing pocket atoms/ambiguous templates fail or explicitly repaired |
+| FD-016.06 | FD-016.02/.05 | Cofactor/water/ion/metal/modified residue decisions and feature capability checks | No silent deletion/incorrect generic typing; retained components and policy recorded |
+| FD-016.07 | FD-016.02/.05 | Additional formats and chemistry support only by tested profile | MOL2, ligand PDB with authoritative graph, macrocycle/peptide/nucleic acid/covalent separate gates; coverage report |
+
+### FD-017 — Scorer-specific typing and compatibility
+
+Detailed companion proposal: docs/atom-typing-parity.md (separate PR). FD-001.04 remains the initial contextual Vina assignment; FD-003.04 owns first molecular reference comparison. These tasks extend both rather than duplicate their completion criteria. Full alternative empirical kernels remain FD-014.
+
+| ID | Depends on | Work and likely location | Completion evidence |
+| --- | --- | --- | --- |
+| FD-017.01 | FD-001.04, FD-015.01 | Versioned chemical-to-scorer projection, type/parameter descriptors and per-atom assignment trace | No shared enum-index assumption; unknown type/required property fails; same graph supports independent views |
+| FD-017.02 | FD-017.01, FD-016.02 | Pin AD typing producer and SMARTS rule/precedence contract for optional custom rules | Pattern target indexes, ordered overrides/conflicts, unmatched atoms and rule hashes validated against independent fixtures |
+| FD-017.03 | FD-017.01, FD-003.04 | Vina authoritative versus pinned inferred-connectivity compatibility and reference atom dump | Compare AD/XS, bond neighbors, radii, donor/acceptor/hydrophobic flags, exclusions and torsion correction by mapped atom |
+| FD-017.04 | FD-017.01, FD-014.01 | Independent Vinardo/GNINA-Smina/AD4 parameterization specifications as prioritized | Pinned type namespaces, role-specific radii/flags, charge and parameter tables; no claim of runtime support before complete scorer |
+| FD-017.05 | FD-017.03, FD-016.02/.05 | Golden raw/prepared chemistry corpus and differential oracle runner | Matched state/geometry, atom-level and energy-term discrepancies, failure classes and coverage; no score-only acceptance |
+| FD-017.06 | FD-017.05, FD-003 | End-to-end profile compatibility gate and diagnostic CLI | Type/parameter/pair/grid/report comparisons with documented numerical tolerances; explicit per-profile scientific limits |
+| FD-017.07 | FD-017.04/.06, FD-014 as applicable | Custom/profile extension validation and cache/device integration | Registry hash and scorer identity enforced at packing/launch; custom rules do not inherit upstream compatibility labels |
+
 
 ## 5. Deferred topics, retained without making them release gates
 
