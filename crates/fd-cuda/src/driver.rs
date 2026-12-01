@@ -510,11 +510,17 @@ mod linux {
     }
     cuda_values!(
         f32,
+        u32,
         crate::FdGridHeaderF32,
         crate::FdLigandAtomTemplateF32,
         crate::FdIntraPairU32,
         crate::FdVec3F32,
-        crate::FdPoseEnergyGradOutF32
+        crate::FdPoseEnergyGradOutF32,
+        crate::FdVec4F32,
+        crate::FdLocalOptAtomF32,
+        crate::FdTorsionJointU32,
+        crate::FdLocalOptConfigF32,
+        crate::FdLocalOptSummaryF32
     );
     pub struct CudaBuffer<T: CudaValue> {
         context: Arc<CudaContext>,
@@ -732,6 +738,192 @@ mod linux {
                     1,
                     1,
                     256,
+                    1,
+                    1,
+                    0,
+                    stream.handle,
+                    args.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            })
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn launch_local_opt(
+            &self,
+            stream: &CudaStream,
+            grid: &CudaBuffer<f32>,
+            header: &CudaBuffer<crate::FdGridHeaderF32>,
+            atoms: &CudaBuffer<crate::FdLocalOptAtomF32>,
+            joints: &CudaBuffer<crate::FdTorsionJointU32>,
+            moving_atoms: &CudaBuffer<u32>,
+            pairs: &CudaBuffer<crate::FdIntraPairU32>,
+            weights: &CudaBuffer<crate::FdVinaWeightsF32>,
+            config: &CudaBuffer<crate::FdLocalOptConfigF32>,
+            in_trans: &CudaBuffer<crate::FdVec3F32>,
+            in_quat: &CudaBuffer<crate::FdVec4F32>,
+            in_torsions: &CudaBuffer<f32>,
+            out_trans: &CudaBuffer<crate::FdVec3F32>,
+            out_quat: &CudaBuffer<crate::FdVec4F32>,
+            out_torsions: &CudaBuffer<f32>,
+            out_summary: &CudaBuffer<crate::FdLocalOptSummaryF32>,
+            work_coords: &CudaBuffer<crate::FdVec3F32>,
+            work_atom_grads: &CudaBuffer<crate::FdVec3F32>,
+            work_vecs: &CudaBuffer<f32>,
+            work_hessian: &CudaBuffer<f32>,
+            num_atoms: u32,
+            num_torsions: u32,
+            num_pairs: u32,
+            num_poses: u32,
+            total_moving: usize,
+        ) -> Result<(), CudaError> {
+            let context = &self.module.context;
+            let dim = 6usize
+                .checked_add(num_torsions as usize)
+                .ok_or(CudaError::InvalidInput("local opt dimension overflow"))?;
+            let atom_work = (num_atoms as usize)
+                .checked_mul(num_poses as usize)
+                .ok_or(CudaError::InvalidInput("local opt atom work overflow"))?;
+            let tor_work = (num_torsions as usize)
+                .checked_mul(num_poses as usize)
+                .ok_or(CudaError::InvalidInput("local opt torsion work overflow"))?;
+            let vec_work = (num_poses as usize)
+                .checked_mul(8)
+                .and_then(|n| n.checked_mul(dim))
+                .ok_or(CudaError::InvalidInput("local opt vector work overflow"))?;
+            let hess_work = (num_poses as usize)
+                .checked_mul(dim)
+                .and_then(|n| n.checked_mul(dim))
+                .ok_or(CudaError::InvalidInput("local opt hessian work overflow"))?;
+            if num_atoms == 0
+                || num_poses == 0
+                || header.len != 1
+                || weights.len != 1
+                || config.len != 1
+                || atoms.len < num_atoms as usize
+                || joints.len < (num_torsions as usize).max(1)
+                || moving_atoms.len < total_moving.max(1)
+                || pairs.len < (num_pairs as usize).max(1)
+                || in_trans.len < num_poses as usize
+                || in_quat.len < num_poses as usize
+                || in_torsions.len < tor_work.max(1)
+                || out_trans.len < num_poses as usize
+                || out_quat.len < num_poses as usize
+                || out_torsions.len < tor_work.max(1)
+                || out_summary.len < num_poses as usize
+                || work_coords.len < atom_work
+                || work_atom_grads.len < atom_work
+                || work_vecs.len < vec_work
+                || work_hessian.len < hess_work
+                || ![
+                    &stream.context,
+                    &grid.context,
+                    &header.context,
+                    &atoms.context,
+                    &joints.context,
+                    &moving_atoms.context,
+                    &pairs.context,
+                    &weights.context,
+                    &config.context,
+                    &in_trans.context,
+                    &in_quat.context,
+                    &in_torsions.context,
+                    &out_trans.context,
+                    &out_quat.context,
+                    &out_torsions.context,
+                    &out_summary.context,
+                    &work_coords.context,
+                    &work_atom_grads.context,
+                    &work_vecs.context,
+                    &work_hessian.context,
+                ]
+                .iter()
+                .all(|c| Arc::ptr_eq(context, c))
+            {
+                return Err(CudaError::InvalidInput(
+                    "invalid local opt launch buffers or contexts",
+                ));
+            }
+            context.set_current()?;
+            let (
+                mut p_grid,
+                mut p_hdr,
+                mut p_atoms,
+                mut p_joints,
+                mut p_moving,
+                mut p_pairs,
+                mut p_weights,
+                mut p_cfg,
+                mut p_in_t,
+                mut p_in_q,
+                mut p_in_tor,
+                mut p_out_t,
+                mut p_out_q,
+                mut p_out_tor,
+                mut p_out_sum,
+                mut p_wcoords,
+                mut p_wgrads,
+                mut p_wvecs,
+                mut p_whess,
+            ) = (
+                grid.ptr,
+                header.ptr,
+                atoms.ptr,
+                joints.ptr,
+                moving_atoms.ptr,
+                pairs.ptr,
+                weights.ptr,
+                config.ptr,
+                in_trans.ptr,
+                in_quat.ptr,
+                in_torsions.ptr,
+                out_trans.ptr,
+                out_quat.ptr,
+                out_torsions.ptr,
+                out_summary.ptr,
+                work_coords.ptr,
+                work_atom_grads.ptr,
+                work_vecs.ptr,
+                work_hessian.ptr,
+            );
+            let (mut na, mut nt, mut np, mut nposes) =
+                (num_atoms, num_torsions, num_pairs, num_poses);
+            let mut args = [
+                (&mut p_grid as *mut u64).cast(),
+                (&mut p_hdr as *mut u64).cast(),
+                (&mut p_atoms as *mut u64).cast(),
+                (&mut p_joints as *mut u64).cast(),
+                (&mut p_moving as *mut u64).cast(),
+                (&mut p_pairs as *mut u64).cast(),
+                (&mut p_weights as *mut u64).cast(),
+                (&mut p_cfg as *mut u64).cast(),
+                (&mut p_in_t as *mut u64).cast(),
+                (&mut p_in_q as *mut u64).cast(),
+                (&mut p_in_tor as *mut u64).cast(),
+                (&mut p_out_t as *mut u64).cast(),
+                (&mut p_out_q as *mut u64).cast(),
+                (&mut p_out_tor as *mut u64).cast(),
+                (&mut p_out_sum as *mut u64).cast(),
+                (&mut p_wcoords as *mut u64).cast(),
+                (&mut p_wgrads as *mut u64).cast(),
+                (&mut p_wvecs as *mut u64).cast(),
+                (&mut p_whess as *mut u64).cast(),
+                (&mut na as *mut u32).cast(),
+                (&mut nt as *mut u32).cast(),
+                (&mut np as *mut u32).cast(),
+                (&mut nposes as *mut u32).cast(),
+            ];
+            let block_size = 128u32;
+            let blocks = num_poses.div_ceil(block_size);
+            // SAFETY: Parameters match fd_vina_local_opt_bfgs_thread_f32 ABI; every buffer
+            // belongs to the active context, has checked length >= required elements, and is
+            // kept alive by the caller until stream synchronization completes.
+            check("cuLaunchKernel", unsafe {
+                (context.driver.launch)(
+                    self.handle,
+                    blocks,
+                    1,
+                    1,
+                    block_size,
                     1,
                     1,
                     0,

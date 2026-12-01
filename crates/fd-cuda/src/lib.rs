@@ -161,12 +161,13 @@ fn validate_pair_inputs(
     Ok(())
 }
 
-/// Thread-affine reusable context and compiled pair/grid modules.
+/// Thread-affine reusable context and compiled pair/grid/local-opt modules.
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub struct CudaSession {
     context: std::sync::Arc<CudaContext>,
     pair_module: std::sync::Arc<CudaModule>,
     grid_module: std::sync::Arc<CudaModule>,
+    local_opt_module: std::sync::Arc<CudaModule>,
     info: CudaDeviceInfo,
 }
 
@@ -197,12 +198,51 @@ impl CudaSession {
         let context = CudaContext::create(driver, ordinal)?;
         let pair_module = CudaModule::load(Arc::clone(&context), PAIR_PTX)?;
         let grid_module = CudaModule::load(Arc::clone(&context), grid::GRID_PTX)?;
+        let local_opt_module = CudaModule::load(Arc::clone(&context), local_opt::LOCAL_OPT_PTX)?;
         Ok(Self {
             context,
             pair_module,
             grid_module,
+            local_opt_module,
             info,
         })
+    }
+    /// Create a reusable GPU local-optimization workspace bound to this session and `grid`.
+    pub fn create_local_opt_workspace(
+        &self,
+        grid: &GpuReceptorGrid,
+        ligand: &LocalOptLigandDesc,
+        weights: FdVinaWeightsF32,
+        max_batch_size: usize,
+    ) -> Result<GpuLocalOptWorkspace, CudaError> {
+        if !std::sync::Arc::ptr_eq(&self.context, grid.context()) {
+            return Err(CudaError::InvalidInput(
+                "grid belongs to a different CUDA session/context",
+            ));
+        }
+        GpuLocalOptWorkspace::with_module(
+            grid,
+            std::sync::Arc::clone(&self.local_opt_module),
+            ligand,
+            weights,
+            max_batch_size,
+        )
+    }
+    /// Minimize a batch of starting poses against `grid` reusing this session's local-opt module.
+    pub fn minimize_poses_grid(
+        &self,
+        grid: &GpuReceptorGrid,
+        ligand: &LocalOptLigandDesc,
+        poses: &[LocalOptPoseF32],
+        weights: FdVinaWeightsF32,
+        options: LocalOptOptions,
+    ) -> Result<LocalOptBatchResult, CudaError> {
+        options.validate()?;
+        if poses.is_empty() {
+            return Err(CudaError::InvalidInput("pose batch must be non-empty"));
+        }
+        let mut ws = self.create_local_opt_workspace(grid, ligand, weights, poses.len())?;
+        ws.minimize_batch(grid, poses, options)
     }
     /// Reuse this session's context and JIT-compiled modules for a pair batch.
     pub fn evaluate_pair_batch(
@@ -537,4 +577,12 @@ mod grid;
 pub use grid::{
     evaluate_poses_grid_gpu, FdGridHeaderF32, FdIntraPairU32, FdLigandAtomTemplateF32,
     FdPoseEnergyGradOutF32, FdVec3F32, GpuReceptorGrid, GridKernelMapping, PoseGridBatchResult,
+};
+
+mod local_opt;
+pub use local_opt::{
+    minimize_poses_grid_gpu, FdLocalOptAtomF32, FdLocalOptConfigF32, FdLocalOptSummaryF32,
+    FdTorsionJointU32, FdVec4F32, GpuLocalOptWorkspace, LocalOptBatchResult, LocalOptLigandDesc,
+    LocalOptOptions, LocalOptPoseF32, LocalOptPoseResult, LocalOptTermination, TorsionJointDesc,
+    FD_NO_XS_TYPE,
 };

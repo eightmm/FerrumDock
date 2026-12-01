@@ -1,0 +1,2930 @@
+//! Device batched BFGS + Armijo backtracking local optimizer on `GpuReceptorGrid`.
+//!
+//! Operates in a fixed local chart `z = (delta_t, phi, eta)` around each pose's
+//! base `(t0, Q0, theta0)`:
+//! - `t = t0 + delta_t`
+//! - `Q = Exp(phi) * Q0` (scalar-first unit quaternion, world-frame left update)
+//! - `theta = theta0 + eta` (unwrapped during chart differences)
+//! - `g_phi = J_left(phi)^T * g_omega`
+//!
+//! Enforces a rotation chart radius strictly below `pi`, positive curvature
+//! safeguard `y^T s > 0`, non-finite / singular trial rejection preserving the
+//! last accepted state, and explicit per-solve evaluation budgets and distinct
+//! termination statuses.
+
+use crate::{
+    CudaError, FdIntraPairU32, FdVec3F32, FdVinaWeightsF32, GpuReceptorGrid, PairBatchTiming,
+};
+use std::collections::BTreeSet;
+use std::fmt;
+
+/// Sentinel `type_id` indicating an atom without an XS pair site (e.g. H/HD).
+pub const FD_NO_XS_TYPE: u32 = u32::MAX;
+
+#[cfg(all(
+    any(all(target_os = "linux", target_pointer_width = "64"), test),
+    fd_cuda_nvcc_ptx
+))]
+pub(crate) const LOCAL_OPT_PTX: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/vina_local_opt.ptx"));
+#[cfg(all(
+    any(all(target_os = "linux", target_pointer_width = "64"), test),
+    not(fd_cuda_nvcc_ptx)
+))]
+pub(crate) const LOCAL_OPT_PTX: &str = include_str!("../../../kernels/vina_local_opt.ptx");
+
+/// Prepared ligand atom in reference frame for device local optimization.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FdLocalOptAtomF32 {
+    pub ref_x: f32,
+    pub ref_y: f32,
+    pub ref_z: f32,
+    pub radius: f32,
+    /// XS type ID in `0..19`, or [`FD_NO_XS_TYPE`] for non-XS atoms (such as H/HD).
+    pub type_id: u32,
+    pub flags: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+}
+
+/// Scalar-first quaternion `(w, x, y, z)` in C layout.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FdVec4F32 {
+    pub w: f32,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+/// Flattened parent-before-child torsion joint referencing `moving_atoms`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FdTorsionJointU32 {
+    pub parent_atom: u32,
+    pub child_atom: u32,
+    pub moving_offset: u32,
+    pub moving_len: u32,
+}
+
+/// Device local optimization parameters and pivot in C layout.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FdLocalOptConfigF32 {
+    pub pivot_x: f32,
+    pub pivot_y: f32,
+    pub pivot_z: f32,
+    pub gradient_tolerance: f32,
+    pub initial_step: f32,
+    pub min_step: f32,
+    pub armijo_c1: f32,
+    pub backtrack_factor: f32,
+    pub max_chart_rotation_rad: f32,
+    pub max_iterations: u32,
+    pub max_evaluations: u32,
+    pub max_line_search_steps: u32,
+}
+
+/// Per-pose summary returned from the local optimization kernel.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FdLocalOptSummaryF32 {
+    pub inter_energy: f32,
+    pub intra_energy: f32,
+    pub box_penalty: f32,
+    pub total_energy: f32,
+    pub gradient_norm: f32,
+    pub max_box_violation: f32,
+    pub iterations: u32,
+    pub evaluations: u32,
+    pub line_search_steps: u32,
+    pub status: u32,
+}
+
+/// Termination reason for one device local minimization solve.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalOptTermination {
+    GradientConverged,
+    MaximumIterations,
+    MaximumEvaluations,
+    LineSearchFailed,
+    NumericalFailure,
+}
+
+impl LocalOptTermination {
+    fn from_status(code: u32) -> Result<Self, CudaError> {
+        match code {
+            0 => Ok(Self::GradientConverged),
+            1 => Ok(Self::MaximumIterations),
+            2 => Ok(Self::MaximumEvaluations),
+            3 => Ok(Self::LineSearchFailed),
+            4 => Ok(Self::NumericalFailure),
+            _ => Err(CudaError::InvalidInput(
+                "unknown local opt termination status",
+            )),
+        }
+    }
+}
+
+impl fmt::Display for LocalOptTermination {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::GradientConverged => "gradient-converged",
+            Self::MaximumIterations => "maximum-iterations",
+            Self::MaximumEvaluations => "maximum-evaluations",
+            Self::LineSearchFailed => "line-search-failed",
+            Self::NumericalFailure => "numerical-failure",
+        })
+    }
+}
+
+/// Configuration for fixed-chart BFGS + Armijo backtracking on the GPU.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LocalOptOptions {
+    pub max_iterations: u32,
+    pub max_evaluations: u32,
+    pub max_line_search_steps: u32,
+    pub gradient_tolerance: f32,
+    pub initial_step: f32,
+    pub min_step: f32,
+    pub armijo_c1: f32,
+    pub backtrack_factor: f32,
+    pub max_chart_rotation_rad: f32,
+}
+
+impl Default for LocalOptOptions {
+    fn default() -> Self {
+        Self {
+            max_iterations: 200,
+            max_evaluations: 4000,
+            max_line_search_steps: 40,
+            gradient_tolerance: 1e-4,
+            initial_step: 1.0,
+            min_step: 1e-10,
+            armijo_c1: 1e-4,
+            backtrack_factor: 0.5,
+            max_chart_rotation_rad: 3.1,
+        }
+    }
+}
+
+impl LocalOptOptions {
+    /// Validate optimization hyperparameters and chart limits before launch.
+    pub fn validate(&self) -> Result<(), CudaError> {
+        if self.max_evaluations == 0 {
+            return Err(CudaError::InvalidInput("max_evaluations must be positive"));
+        }
+        if self.max_line_search_steps == 0 {
+            return Err(CudaError::InvalidInput(
+                "max_line_search_steps must be positive",
+            ));
+        }
+        if !self.gradient_tolerance.is_finite() || self.gradient_tolerance <= 0.0 {
+            return Err(CudaError::InvalidInput(
+                "gradient_tolerance must be finite and positive",
+            ));
+        }
+        if !self.initial_step.is_finite()
+            || self.initial_step <= 0.0
+            || !self.min_step.is_finite()
+            || self.min_step <= 0.0
+            || self.min_step > self.initial_step
+        {
+            return Err(CudaError::InvalidInput(
+                "steps must be finite and 0 < min_step <= initial_step",
+            ));
+        }
+        if !self.armijo_c1.is_finite() || self.armijo_c1 <= 0.0 || self.armijo_c1 >= 1.0 {
+            return Err(CudaError::InvalidInput(
+                "armijo_c1 must be finite and in (0, 1)",
+            ));
+        }
+        if !self.backtrack_factor.is_finite()
+            || self.backtrack_factor <= 0.0
+            || self.backtrack_factor >= 1.0
+        {
+            return Err(CudaError::InvalidInput(
+                "backtrack_factor must be finite and in (0, 1)",
+            ));
+        }
+        if !self.max_chart_rotation_rad.is_finite()
+            || self.max_chart_rotation_rad <= 0.0
+            || self.max_chart_rotation_rad >= std::f32::consts::PI
+        {
+            return Err(CudaError::InvalidInput(
+                "max_chart_rotation_rad must be finite and in (0, pi)",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// One directed torsion joint in parent-before-child traversal order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TorsionJointDesc {
+    pub parent_atom: u32,
+    pub child_atom: u32,
+    pub moving_atoms: Vec<u32>,
+}
+
+/// Prepared flexible ligand topology, reference coordinates, and intra pairs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalOptLigandDesc {
+    pub atoms: Vec<FdLocalOptAtomF32>,
+    pub pivot_ref: [f32; 3],
+    pub joints: Vec<TorsionJointDesc>,
+    /// Unique unordered pairs `(atom_a, atom_b)` indexing `atoms` (both XS-active).
+    pub intra_pairs: Vec<FdIntraPairU32>,
+}
+
+impl LocalOptLigandDesc {
+    /// Validate atom templates, torsion tree lamination/order, and intra pairs.
+    pub fn validate(&self) -> Result<(), CudaError> {
+        let num_atoms = self.atoms.len();
+        if num_atoms == 0 || u32::try_from(num_atoms).is_err() {
+            return Err(CudaError::InvalidInput(
+                "ligand must contain 1..=u32::MAX atoms",
+            ));
+        }
+        if !self.pivot_ref.iter().all(|v| v.is_finite()) {
+            return Err(CudaError::InvalidInput("pivot_ref must be finite"));
+        }
+        let mut active_sites = 0usize;
+        for atom in &self.atoms {
+            if ![atom.ref_x, atom.ref_y, atom.ref_z, atom.radius]
+                .iter()
+                .all(|v| v.is_finite())
+                || atom._pad0 != 0
+                || atom._pad1 != 0
+            {
+                return Err(CudaError::InvalidInput(
+                    "ligand atom coordinates must be finite and padding zero",
+                ));
+            }
+            if atom.type_id == FD_NO_XS_TYPE {
+                if atom.radius != 0.0 || atom.flags != 0 {
+                    return Err(CudaError::InvalidInput(
+                        "non-XS ligand atoms must have zero radius and flags",
+                    ));
+                }
+            } else if atom.type_id < 19 {
+                if atom.radius <= 0.0 || atom.flags & !7 != 0 {
+                    return Err(CudaError::InvalidInput(
+                        "XS ligand atoms must have positive radius and valid flags",
+                    ));
+                }
+                active_sites += 1;
+            } else {
+                return Err(CudaError::InvalidInput("unknown ligand atom XS type_id"));
+            }
+        }
+        if active_sites == 0 {
+            return Err(CudaError::InvalidInput(
+                "ligand must have at least one XS-active atom",
+            ));
+        }
+
+        let num_torsions = self.joints.len();
+        if u32::try_from(num_torsions).is_err()
+            || 6usize.checked_add(num_torsions).is_none()
+            || u32::try_from(6 + num_torsions).is_err()
+        {
+            return Err(CudaError::InvalidInput("too many torsion joints"));
+        }
+
+        let mut total_moving = 0usize;
+        let mut subtrees = Vec::with_capacity(num_torsions);
+        for joint in &self.joints {
+            let p = joint.parent_atom as usize;
+            let c = joint.child_atom as usize;
+            if p >= num_atoms || c >= num_atoms || p == c {
+                return Err(CudaError::InvalidInput(
+                    "torsion joint parent/child atom indices invalid",
+                ));
+            }
+            let ap = &self.atoms[p];
+            let ac = &self.atoms[c];
+            let dx = f64::from(ac.ref_x) - f64::from(ap.ref_x);
+            let dy = f64::from(ac.ref_y) - f64::from(ap.ref_y);
+            let dz = f64::from(ac.ref_z) - f64::from(ap.ref_z);
+            let axis_len = (dx * dx + dy * dy + dz * dz).sqrt();
+            if !axis_len.is_finite() || axis_len <= 1e-6 {
+                return Err(CudaError::InvalidInput("degenerate torsion axis"));
+            }
+            let mut set = BTreeSet::new();
+            for &m in &joint.moving_atoms {
+                let idx = m as usize;
+                if idx >= num_atoms || idx == p || !set.insert(idx) {
+                    return Err(CudaError::InvalidInput(
+                        "invalid moving atom index in torsion joint",
+                    ));
+                }
+            }
+            total_moving = total_moving
+                .checked_add(joint.moving_atoms.len())
+                .ok_or(CudaError::InvalidInput("moving atom index overflow"))?;
+            set.insert(c);
+            subtrees.push(set);
+        }
+        if u32::try_from(total_moving).is_err() {
+            return Err(CudaError::InvalidInput("moving atom array exceeds u32"));
+        }
+        for i in 0..num_torsions {
+            for j in i + 1..num_torsions {
+                let a = &subtrees[i];
+                let b = &subtrees[j];
+                let pi = self.joints[i].parent_atom as usize;
+                let ci = self.joints[i].child_atom as usize;
+                let pj = self.joints[j].parent_atom as usize;
+                let cj = self.joints[j].child_atom as usize;
+                let nested = a.contains(&pj) || a.contains(&cj);
+                let reverse = b.contains(&pi) || b.contains(&ci);
+                if reverse
+                    || (nested
+                        && (!a.contains(&pj) || !a.contains(&cj) || !b.is_subset(a) || a == b))
+                    || (!nested && !a.is_disjoint(b))
+                {
+                    return Err(CudaError::InvalidInput(
+                        "non-laminar or unordered torsion tree",
+                    ));
+                }
+            }
+        }
+
+        if u32::try_from(self.intra_pairs.len()).is_err() {
+            return Err(CudaError::InvalidInput("too many intra pairs"));
+        }
+        let mut seen_pairs = BTreeSet::new();
+        for pair in &self.intra_pairs {
+            let a = pair.atom_a as usize;
+            let b = pair.atom_b as usize;
+            if a == b || a >= num_atoms || b >= num_atoms {
+                return Err(CudaError::InvalidInput("intra pair atom out of range"));
+            }
+            if self.atoms[a].type_id == FD_NO_XS_TYPE || self.atoms[b].type_id == FD_NO_XS_TYPE {
+                return Err(CudaError::InvalidInput(
+                    "intra pairs may only reference XS-active atoms",
+                ));
+            }
+            let key = (a.min(b), a.max(b));
+            if !seen_pairs.insert(key) {
+                return Err(CudaError::InvalidInput("duplicate intramolecular pair"));
+            }
+        }
+        Ok(())
+    }
+
+    fn flatten_joints(&self) -> (Vec<FdTorsionJointU32>, Vec<u32>) {
+        let mut joints = Vec::with_capacity(self.joints.len());
+        let mut moving = Vec::new();
+        for joint in &self.joints {
+            let offset = moving.len() as u32;
+            let len = joint.moving_atoms.len() as u32;
+            joints.push(FdTorsionJointU32 {
+                parent_atom: joint.parent_atom,
+                child_atom: joint.child_atom,
+                moving_offset: offset,
+                moving_len: len,
+            });
+            moving.extend_from_slice(&joint.moving_atoms);
+        }
+        (joints, moving)
+    }
+}
+
+/// Host molecular pose for GPU local optimization (`translation`, `orientation`, `torsions`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalOptPoseF32 {
+    pub translation: [f32; 3],
+    /// Scalar-first unit quaternion `(w, x, y, z)`.
+    pub orientation: [f32; 4],
+    pub torsions: Vec<f32>,
+}
+
+/// Result of optimizing one pose on the GPU.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalOptPoseResult {
+    pub pose: LocalOptPoseF32,
+    pub inter_energy: f32,
+    pub intra_energy: f32,
+    pub box_penalty: f32,
+    pub total_energy: f32,
+    pub gradient_norm: f32,
+    pub max_box_violation: f32,
+    pub iterations: u32,
+    pub evaluations: u32,
+    pub line_search_steps: u32,
+    pub termination: LocalOptTermination,
+}
+
+impl LocalOptPoseResult {
+    /// Whether the solve reached the declared gradient tolerance.
+    pub fn converged(&self) -> bool {
+        self.termination == LocalOptTermination::GradientConverged
+    }
+
+    /// Whether the pose is valid and every XS-active atom lies within `tolerance` of the box.
+    pub fn is_feasible(&self, tolerance: f32) -> bool {
+        self.termination != LocalOptTermination::NumericalFailure
+            && self.max_box_violation.is_finite()
+            && tolerance.is_finite()
+            && tolerance >= 0.0
+            && self.max_box_violation <= tolerance
+    }
+}
+
+/// Batched GPU local optimization outputs and timing breakdown.
+#[derive(Debug, Clone)]
+pub struct LocalOptBatchResult {
+    pub results: Vec<LocalOptPoseResult>,
+    pub timing: PairBatchTiming,
+}
+
+fn validate_weights(weights: FdVinaWeightsF32) -> Result<(), CudaError> {
+    if ![
+        weights.gauss1,
+        weights.gauss2,
+        weights.repulsion,
+        weights.hydrophobic,
+        weights.hydrogen_bond,
+        weights.cutoff,
+    ]
+    .iter()
+    .all(|v| v.is_finite())
+        || weights.cutoff <= 0.0
+    {
+        return Err(CudaError::InvalidInput(
+            "weights must be finite and cutoff positive",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_poses(
+    poses: &[LocalOptPoseF32],
+    num_torsions: usize,
+    num_atoms: usize,
+) -> Result<(), CudaError> {
+    if poses.is_empty() || u32::try_from(poses.len()).is_err() {
+        return Err(CudaError::InvalidInput("pose batch must be 1..=u32::MAX"));
+    }
+    let dim = 6usize
+        .checked_add(num_torsions)
+        .ok_or(CudaError::InvalidInput("dimension overflow"))?;
+    let atom_work = poses
+        .len()
+        .checked_mul(num_atoms)
+        .ok_or(CudaError::InvalidInput("atom workspace overflow"))?;
+    let _ = u32::try_from(atom_work).map_err(|_| CudaError::InvalidInput("atom work > u32"))?;
+    let _ = poses
+        .len()
+        .checked_mul(num_torsions)
+        .ok_or(CudaError::InvalidInput("torsion buffer overflow"))?;
+    let _ = poses
+        .len()
+        .checked_mul(8)
+        .and_then(|n| n.checked_mul(dim))
+        .ok_or(CudaError::InvalidInput("vector workspace overflow"))?;
+    let _ = poses
+        .len()
+        .checked_mul(dim)
+        .and_then(|n| n.checked_mul(dim))
+        .ok_or(CudaError::InvalidInput("hessian workspace overflow"))?;
+
+    for pose in poses {
+        if !pose.translation.iter().all(|v| v.is_finite()) {
+            return Err(CudaError::InvalidInput("pose translation must be finite"));
+        }
+        if !pose.orientation.iter().all(|v| v.is_finite()) {
+            return Err(CudaError::InvalidInput("pose orientation must be finite"));
+        }
+        let qn = pose
+            .orientation
+            .iter()
+            .map(|&v| f64::from(v) * f64::from(v))
+            .sum::<f64>()
+            .sqrt();
+        if !qn.is_finite() || (qn - 1.0).abs() > 1e-3 {
+            return Err(CudaError::InvalidInput(
+                "pose orientation must be a unit quaternion",
+            ));
+        }
+        if pose.torsions.len() != num_torsions || !pose.torsions.iter().all(|v| v.is_finite()) {
+            return Err(CudaError::InvalidInput(
+                "pose torsions must match joint count and be finite",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Reusable GPU device workspace for batched local optimization of one prepared
+/// ligand against a [`GpuReceptorGrid`].
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub struct GpuLocalOptWorkspace {
+    context: std::sync::Arc<crate::CudaContext>,
+    function: crate::CudaFunction,
+    stream: crate::CudaStream,
+    atoms: crate::CudaBuffer<FdLocalOptAtomF32>,
+    joints: crate::CudaBuffer<FdTorsionJointU32>,
+    moving_atoms: crate::CudaBuffer<u32>,
+    pairs: crate::CudaBuffer<FdIntraPairU32>,
+    weights: crate::CudaBuffer<FdVinaWeightsF32>,
+    config: crate::CudaBuffer<FdLocalOptConfigF32>,
+    in_trans: crate::CudaBuffer<FdVec3F32>,
+    in_quat: crate::CudaBuffer<FdVec4F32>,
+    in_torsions: crate::CudaBuffer<f32>,
+    out_trans: crate::CudaBuffer<FdVec3F32>,
+    out_quat: crate::CudaBuffer<FdVec4F32>,
+    out_torsions: crate::CudaBuffer<f32>,
+    out_summary: crate::CudaBuffer<FdLocalOptSummaryF32>,
+    work_coords: crate::CudaBuffer<FdVec3F32>,
+    work_atom_grads: crate::CudaBuffer<FdVec3F32>,
+    work_vecs: crate::CudaBuffer<f32>,
+    work_hessian: crate::CudaBuffer<f32>,
+    pivot_ref: [f32; 3],
+    num_atoms: u32,
+    num_torsions: u32,
+    num_pairs: u32,
+    total_moving: usize,
+    max_batch_size: usize,
+}
+
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+pub struct GpuLocalOptWorkspace {
+    _private: (),
+}
+
+impl GpuLocalOptWorkspace {
+    /// Allocate reusable device workspace and upload static ligand buffers.
+    pub fn new(
+        grid: &GpuReceptorGrid,
+        ligand: &LocalOptLigandDesc,
+        weights: FdVinaWeightsF32,
+        max_batch_size: usize,
+    ) -> Result<Self, CudaError> {
+        ligand.validate()?;
+        validate_weights(weights)?;
+        if max_batch_size == 0 || u32::try_from(max_batch_size).is_err() {
+            return Err(CudaError::InvalidInput(
+                "max_batch_size must be in 1..=u32::MAX",
+            ));
+        }
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            let context = std::sync::Arc::clone(grid.context());
+            let module = crate::CudaModule::load(context, LOCAL_OPT_PTX)?;
+            Self::with_module(grid, module, ligand, weights, max_batch_size)
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        {
+            let _ = grid;
+            Err(CudaError::DriverLibraryUnavailable)
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    pub(crate) fn with_module(
+        grid: &GpuReceptorGrid,
+        module: std::sync::Arc<crate::CudaModule>,
+        ligand: &LocalOptLigandDesc,
+        weights: FdVinaWeightsF32,
+        max_batch_size: usize,
+    ) -> Result<Self, CudaError> {
+        use std::sync::Arc;
+        ligand.validate()?;
+        validate_weights(weights)?;
+        if max_batch_size == 0 || u32::try_from(max_batch_size).is_err() {
+            return Err(CudaError::InvalidInput(
+                "max_batch_size must be in 1..=u32::MAX",
+            ));
+        }
+        let num_atoms = ligand.atoms.len();
+        let num_torsions = ligand.joints.len();
+        let dim = 6usize
+            .checked_add(num_torsions)
+            .ok_or(CudaError::InvalidInput("dimension overflow"))?;
+        let atom_work = max_batch_size
+            .checked_mul(num_atoms)
+            .ok_or(CudaError::InvalidInput("atom workspace overflow"))?;
+        let _ = u32::try_from(atom_work)
+            .map_err(|_| CudaError::InvalidInput("atom workspace > u32"))?;
+        let tor_work = max_batch_size
+            .checked_mul(num_torsions)
+            .ok_or(CudaError::InvalidInput("torsion buffer overflow"))?;
+        let vec_work = max_batch_size
+            .checked_mul(8)
+            .and_then(|n| n.checked_mul(dim))
+            .ok_or(CudaError::InvalidInput("vector workspace overflow"))?;
+        let hess_work = max_batch_size
+            .checked_mul(dim)
+            .and_then(|n| n.checked_mul(dim))
+            .ok_or(CudaError::InvalidInput("hessian workspace overflow"))?;
+
+        let context = Arc::clone(grid.context());
+        let stream = crate::CudaStream::create(Arc::clone(&context))?;
+        let function = module.function("fd_vina_local_opt_bfgs_thread_f32")?;
+        let (flat_joints, flat_moving) = ligand.flatten_joints();
+        let total_moving = flat_moving.len();
+
+        let atoms_buf = crate::CudaBuffer::alloc(Arc::clone(&context), num_atoms)?;
+        let joints_buf = crate::CudaBuffer::alloc(Arc::clone(&context), flat_joints.len().max(1))?;
+        let moving_buf = crate::CudaBuffer::alloc(Arc::clone(&context), total_moving.max(1))?;
+        let pairs_buf =
+            crate::CudaBuffer::alloc(Arc::clone(&context), ligand.intra_pairs.len().max(1))?;
+        let weights_buf = crate::CudaBuffer::alloc(Arc::clone(&context), 1)?;
+        let config_buf = crate::CudaBuffer::alloc(Arc::clone(&context), 1)?;
+
+        atoms_buf.copy_from_slice(&ligand.atoms)?;
+        if !flat_joints.is_empty() {
+            joints_buf.copy_from_slice(&flat_joints)?;
+        }
+        if !flat_moving.is_empty() {
+            moving_buf.copy_from_slice(&flat_moving)?;
+        }
+        if !ligand.intra_pairs.is_empty() {
+            pairs_buf.copy_from_slice(&ligand.intra_pairs)?;
+        }
+        weights_buf.copy_from_slice(&[weights])?;
+
+        let in_trans = crate::CudaBuffer::alloc(Arc::clone(&context), max_batch_size)?;
+        let in_quat = crate::CudaBuffer::alloc(Arc::clone(&context), max_batch_size)?;
+        let in_torsions = crate::CudaBuffer::alloc(Arc::clone(&context), tor_work.max(1))?;
+        let out_trans = crate::CudaBuffer::alloc(Arc::clone(&context), max_batch_size)?;
+        let out_quat = crate::CudaBuffer::alloc(Arc::clone(&context), max_batch_size)?;
+        let out_torsions = crate::CudaBuffer::alloc(Arc::clone(&context), tor_work.max(1))?;
+        let out_summary = crate::CudaBuffer::alloc(Arc::clone(&context), max_batch_size)?;
+        let work_coords = crate::CudaBuffer::alloc(Arc::clone(&context), atom_work)?;
+        let work_atom_grads = crate::CudaBuffer::alloc(Arc::clone(&context), atom_work)?;
+        let work_vecs = crate::CudaBuffer::alloc(Arc::clone(&context), vec_work)?;
+        let work_hessian = crate::CudaBuffer::alloc(Arc::clone(&context), hess_work)?;
+
+        Ok(Self {
+            context,
+            function,
+            stream,
+            atoms: atoms_buf,
+            joints: joints_buf,
+            moving_atoms: moving_buf,
+            pairs: pairs_buf,
+            weights: weights_buf,
+            config: config_buf,
+            in_trans,
+            in_quat,
+            in_torsions,
+            out_trans,
+            out_quat,
+            out_torsions,
+            out_summary,
+            work_coords,
+            work_atom_grads,
+            work_vecs,
+            work_hessian,
+            pivot_ref: ligand.pivot_ref,
+            num_atoms: num_atoms as u32,
+            num_torsions: num_torsions as u32,
+            num_pairs: ligand.intra_pairs.len() as u32,
+            total_moving,
+            max_batch_size,
+        })
+    }
+
+    /// Maximum poses supported per [`Self::minimize_batch`] call.
+    pub fn max_batch_size(&self) -> usize {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            self.max_batch_size
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        {
+            0
+        }
+    }
+
+    /// Minimize a batch of starting poses against `grid` reusing device buffers.
+    pub fn minimize_batch(
+        &mut self,
+        grid: &GpuReceptorGrid,
+        poses: &[LocalOptPoseF32],
+        options: LocalOptOptions,
+    ) -> Result<LocalOptBatchResult, CudaError> {
+        options.validate()?;
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            use std::{sync::Arc, time::Instant};
+            if poses.len() > self.max_batch_size {
+                return Err(CudaError::InvalidInput(
+                    "pose batch exceeds workspace max_batch_size",
+                ));
+            }
+            if !Arc::ptr_eq(&self.context, grid.context()) {
+                return Err(CudaError::InvalidInput(
+                    "grid belongs to a different CUDA context than workspace",
+                ));
+            }
+            let nt = self.num_torsions as usize;
+            validate_poses(poses, nt, self.num_atoms as usize)?;
+            let start = Instant::now();
+
+            let host_in_trans: Vec<FdVec3F32> = poses
+                .iter()
+                .map(|p| FdVec3F32 {
+                    x: p.translation[0],
+                    y: p.translation[1],
+                    z: p.translation[2],
+                    _pad: 0.0,
+                })
+                .collect();
+            let host_in_quat: Vec<FdVec4F32> = poses
+                .iter()
+                .map(|p| FdVec4F32 {
+                    w: p.orientation[0],
+                    x: p.orientation[1],
+                    y: p.orientation[2],
+                    z: p.orientation[3],
+                })
+                .collect();
+            let mut host_in_torsions = Vec::with_capacity(poses.len() * nt);
+            for pose in poses {
+                host_in_torsions.extend_from_slice(&pose.torsions);
+            }
+            let cfg = FdLocalOptConfigF32 {
+                pivot_x: self.pivot_ref[0],
+                pivot_y: self.pivot_ref[1],
+                pivot_z: self.pivot_ref[2],
+                gradient_tolerance: options.gradient_tolerance,
+                initial_step: options.initial_step,
+                min_step: options.min_step,
+                armijo_c1: options.armijo_c1,
+                backtrack_factor: options.backtrack_factor,
+                max_chart_rotation_rad: options.max_chart_rotation_rad,
+                max_iterations: options.max_iterations,
+                max_evaluations: options.max_evaluations,
+                max_line_search_steps: options.max_line_search_steps,
+            };
+
+            let transfer = Instant::now();
+            self.config.copy_from_slice(&[cfg])?;
+            self.in_trans.copy_from_slice(&host_in_trans)?;
+            self.in_quat.copy_from_slice(&host_in_quat)?;
+            if !host_in_torsions.is_empty() {
+                self.in_torsions.copy_from_slice(&host_in_torsions)?;
+            }
+            self.stream.synchronize()?;
+            let htod_ms = transfer.elapsed().as_secs_f64() * 1000.0;
+
+            let begin = crate::CudaEvent::create(Arc::clone(&self.context))?;
+            let end = crate::CudaEvent::create(Arc::clone(&self.context))?;
+            begin.record(&self.stream)?;
+            self.function.launch_local_opt(
+                &self.stream,
+                grid.values(),
+                grid.header(),
+                &self.atoms,
+                &self.joints,
+                &self.moving_atoms,
+                &self.pairs,
+                &self.weights,
+                &self.config,
+                &self.in_trans,
+                &self.in_quat,
+                &self.in_torsions,
+                &self.out_trans,
+                &self.out_quat,
+                &self.out_torsions,
+                &self.out_summary,
+                &self.work_coords,
+                &self.work_atom_grads,
+                &self.work_vecs,
+                &self.work_hessian,
+                self.num_atoms,
+                self.num_torsions,
+                self.num_pairs,
+                poses.len() as u32,
+                self.total_moving,
+            )?;
+            if let Err(err) = end.record(&self.stream).and_then(|()| end.synchronize()) {
+                let _ = self.stream.synchronize();
+                return Err(err);
+            }
+            let kernel_ms = f64::from(begin.elapsed_ms(&end)?);
+
+            let mut host_out_trans = vec![FdVec3F32::default(); poses.len()];
+            let mut host_out_quat = vec![FdVec4F32::default(); poses.len()];
+            let mut host_out_torsions = vec![0.0f32; poses.len() * nt];
+            let mut host_out_summary = vec![FdLocalOptSummaryF32::default(); poses.len()];
+
+            let transfer = Instant::now();
+            self.out_trans.copy_to_slice(&mut host_out_trans)?;
+            self.out_quat.copy_to_slice(&mut host_out_quat)?;
+            if !host_out_torsions.is_empty() {
+                self.out_torsions.copy_to_slice(&mut host_out_torsions)?;
+            }
+            self.out_summary.copy_to_slice(&mut host_out_summary)?;
+            let dtoh_ms = transfer.elapsed().as_secs_f64() * 1000.0;
+
+            let mut results = Vec::with_capacity(poses.len());
+            for i in 0..poses.len() {
+                let s = host_out_summary[i];
+                let t = host_out_trans[i];
+                let q = host_out_quat[i];
+                let tor = &host_out_torsions[i * nt..(i + 1) * nt];
+                if ![
+                    s.inter_energy,
+                    s.intra_energy,
+                    s.box_penalty,
+                    s.total_energy,
+                    s.gradient_norm,
+                    s.max_box_violation,
+                    t.x,
+                    t.y,
+                    t.z,
+                    q.w,
+                    q.x,
+                    q.y,
+                    q.z,
+                ]
+                .iter()
+                .all(|v| v.is_finite())
+                    || !tor.iter().all(|v| v.is_finite())
+                {
+                    return Err(CudaError::InvalidInput("nonfinite local opt output"));
+                }
+                let termination = LocalOptTermination::from_status(s.status)?;
+                results.push(LocalOptPoseResult {
+                    pose: LocalOptPoseF32 {
+                        translation: [t.x, t.y, t.z],
+                        orientation: [q.w, q.x, q.y, q.z],
+                        torsions: tor.to_vec(),
+                    },
+                    inter_energy: s.inter_energy,
+                    intra_energy: s.intra_energy,
+                    box_penalty: s.box_penalty,
+                    total_energy: s.total_energy,
+                    gradient_norm: s.gradient_norm,
+                    max_box_violation: s.max_box_violation,
+                    iterations: s.iterations,
+                    evaluations: s.evaluations,
+                    line_search_steps: s.line_search_steps,
+                    termination,
+                });
+            }
+
+            let info = grid.info();
+            Ok(LocalOptBatchResult {
+                results,
+                timing: PairBatchTiming {
+                    htod_ms,
+                    kernel_ms,
+                    dtoh_ms,
+                    total_ms: start.elapsed().as_secs_f64() * 1000.0,
+                    device_name: info.name.clone(),
+                    driver_version: info.driver_version,
+                    compute_capability: (info.compute_major, info.compute_minor),
+                    ptx_source: if cfg!(fd_cuda_nvcc_ptx) {
+                        "nvcc"
+                    } else {
+                        "bundled"
+                    },
+                },
+            })
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        {
+            let _ = (grid, poses);
+            Err(CudaError::DriverLibraryUnavailable)
+        }
+    }
+}
+
+/// Minimize a batch of starting poses against `grid` using fixed-chart BFGS +
+/// Armijo backtracking on the GPU.
+pub fn minimize_poses_grid_gpu(
+    grid: &GpuReceptorGrid,
+    ligand: &LocalOptLigandDesc,
+    poses: &[LocalOptPoseF32],
+    weights: FdVinaWeightsF32,
+    options: LocalOptOptions,
+) -> Result<LocalOptBatchResult, CudaError> {
+    options.validate()?;
+    ligand.validate()?;
+    validate_weights(weights)?;
+    validate_poses(poses, ligand.joints.len(), ligand.atoms.len())?;
+    let mut workspace = GpuLocalOptWorkspace::new(grid, ligand, weights, poses.len())?;
+    workspace.minimize_batch(grid, poses, options)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FdGridHeaderF32;
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    use std::mem::{align_of, offset_of, size_of};
+
+    #[test]
+    fn abi_layouts_match_cuda_kernel() {
+        assert_eq!(
+            (
+                size_of::<FdLocalOptAtomF32>(),
+                align_of::<FdLocalOptAtomF32>()
+            ),
+            (32, 4)
+        );
+        assert_eq!(
+            [
+                offset_of!(FdLocalOptAtomF32, ref_x),
+                offset_of!(FdLocalOptAtomF32, ref_y),
+                offset_of!(FdLocalOptAtomF32, ref_z),
+                offset_of!(FdLocalOptAtomF32, radius),
+                offset_of!(FdLocalOptAtomF32, type_id),
+                offset_of!(FdLocalOptAtomF32, flags),
+                offset_of!(FdLocalOptAtomF32, _pad0),
+                offset_of!(FdLocalOptAtomF32, _pad1),
+            ],
+            [0, 4, 8, 12, 16, 20, 24, 28]
+        );
+        assert_eq!((size_of::<FdVec4F32>(), align_of::<FdVec4F32>()), (16, 4));
+        assert_eq!(
+            [
+                offset_of!(FdVec4F32, w),
+                offset_of!(FdVec4F32, x),
+                offset_of!(FdVec4F32, y),
+                offset_of!(FdVec4F32, z),
+            ],
+            [0, 4, 8, 12]
+        );
+        assert_eq!(
+            (
+                size_of::<FdTorsionJointU32>(),
+                align_of::<FdTorsionJointU32>()
+            ),
+            (16, 4)
+        );
+        assert_eq!(
+            [
+                offset_of!(FdTorsionJointU32, parent_atom),
+                offset_of!(FdTorsionJointU32, child_atom),
+                offset_of!(FdTorsionJointU32, moving_offset),
+                offset_of!(FdTorsionJointU32, moving_len),
+            ],
+            [0, 4, 8, 12]
+        );
+        assert_eq!(
+            (
+                size_of::<FdLocalOptConfigF32>(),
+                align_of::<FdLocalOptConfigF32>()
+            ),
+            (48, 4)
+        );
+        assert_eq!(
+            [
+                offset_of!(FdLocalOptConfigF32, pivot_x),
+                offset_of!(FdLocalOptConfigF32, pivot_y),
+                offset_of!(FdLocalOptConfigF32, pivot_z),
+                offset_of!(FdLocalOptConfigF32, gradient_tolerance),
+                offset_of!(FdLocalOptConfigF32, initial_step),
+                offset_of!(FdLocalOptConfigF32, min_step),
+                offset_of!(FdLocalOptConfigF32, armijo_c1),
+                offset_of!(FdLocalOptConfigF32, backtrack_factor),
+                offset_of!(FdLocalOptConfigF32, max_chart_rotation_rad),
+                offset_of!(FdLocalOptConfigF32, max_iterations),
+                offset_of!(FdLocalOptConfigF32, max_evaluations),
+                offset_of!(FdLocalOptConfigF32, max_line_search_steps),
+            ],
+            [0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40, 44]
+        );
+        assert_eq!(
+            (
+                size_of::<FdLocalOptSummaryF32>(),
+                align_of::<FdLocalOptSummaryF32>()
+            ),
+            (40, 4)
+        );
+        assert_eq!(
+            [
+                offset_of!(FdLocalOptSummaryF32, inter_energy),
+                offset_of!(FdLocalOptSummaryF32, intra_energy),
+                offset_of!(FdLocalOptSummaryF32, box_penalty),
+                offset_of!(FdLocalOptSummaryF32, total_energy),
+                offset_of!(FdLocalOptSummaryF32, gradient_norm),
+                offset_of!(FdLocalOptSummaryF32, max_box_violation),
+                offset_of!(FdLocalOptSummaryF32, iterations),
+                offset_of!(FdLocalOptSummaryF32, evaluations),
+                offset_of!(FdLocalOptSummaryF32, line_search_steps),
+                offset_of!(FdLocalOptSummaryF32, status),
+            ],
+            [0, 4, 8, 12, 16, 20, 24, 28, 32, 36]
+        );
+    }
+
+    #[test]
+    fn ptx_has_expected_entry() {
+        assert!(LOCAL_OPT_PTX.contains(".entry fd_vina_local_opt_bfgs_thread_f32"));
+        assert!(LOCAL_OPT_PTX.contains(".target sm_75"));
+    }
+
+    fn default_weights() -> FdVinaWeightsF32 {
+        FdVinaWeightsF32 {
+            gauss1: -0.035579,
+            gauss2: -0.005156,
+            repulsion: 0.840245,
+            hydrophobic: -0.035069,
+            hydrogen_bond: -0.587439,
+            cutoff: 8.0,
+        }
+    }
+
+    fn sample_ligand() -> LocalOptLigandDesc {
+        LocalOptLigandDesc {
+            atoms: vec![
+                FdLocalOptAtomF32 {
+                    ref_x: 0.0,
+                    ref_y: 0.0,
+                    ref_z: 0.0,
+                    radius: 1.9,
+                    type_id: 0,
+                    flags: 1,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+                FdLocalOptAtomF32 {
+                    ref_x: 1.5,
+                    ref_y: 0.0,
+                    ref_z: 0.0,
+                    radius: 1.8,
+                    type_id: 3,
+                    flags: 2,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+                FdLocalOptAtomF32 {
+                    ref_x: 2.0,
+                    ref_y: 1.4,
+                    ref_z: 0.0,
+                    radius: 0.0,
+                    type_id: FD_NO_XS_TYPE,
+                    flags: 0,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+                FdLocalOptAtomF32 {
+                    ref_x: 2.5,
+                    ref_y: 2.2,
+                    ref_z: 0.5,
+                    radius: 1.7,
+                    type_id: 8,
+                    flags: 4,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+                FdLocalOptAtomF32 {
+                    ref_x: 3.9,
+                    ref_y: 2.4,
+                    ref_z: 1.1,
+                    radius: 1.9,
+                    type_id: 0,
+                    flags: 1,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+            ],
+            pivot_ref: [0.75, 0.0, 0.0],
+            joints: vec![
+                TorsionJointDesc {
+                    parent_atom: 0,
+                    child_atom: 1,
+                    moving_atoms: vec![1, 2, 3, 4],
+                },
+                TorsionJointDesc {
+                    parent_atom: 1,
+                    child_atom: 3,
+                    moving_atoms: vec![3, 4],
+                },
+            ],
+            intra_pairs: vec![FdIntraPairU32 {
+                atom_a: 0,
+                atom_b: 4,
+            }],
+        }
+    }
+
+    fn identity_pose(num_torsions: usize) -> LocalOptPoseF32 {
+        LocalOptPoseF32 {
+            translation: [0.0, 0.0, 0.0],
+            orientation: [1.0, 0.0, 0.0, 0.0],
+            torsions: vec![0.0; num_torsions],
+        }
+    }
+
+    #[test]
+    fn invalid_inputs_are_rejected_before_driver() {
+        let base_opt = LocalOptOptions::default();
+        assert!(base_opt.validate().is_ok());
+        for bad_opt in [
+            LocalOptOptions {
+                max_evaluations: 0,
+                ..base_opt
+            },
+            LocalOptOptions {
+                max_line_search_steps: 0,
+                ..base_opt
+            },
+            LocalOptOptions {
+                gradient_tolerance: 0.0,
+                ..base_opt
+            },
+            LocalOptOptions {
+                min_step: 2.0,
+                initial_step: 1.0,
+                ..base_opt
+            },
+            LocalOptOptions {
+                armijo_c1: 1.0,
+                ..base_opt
+            },
+            LocalOptOptions {
+                backtrack_factor: 0.0,
+                ..base_opt
+            },
+            LocalOptOptions {
+                max_chart_rotation_rad: std::f32::consts::PI,
+                ..base_opt
+            },
+            LocalOptOptions {
+                max_chart_rotation_rad: 3.5,
+                ..base_opt
+            },
+            LocalOptOptions {
+                max_chart_rotation_rad: 0.0,
+                ..base_opt
+            },
+        ] {
+            assert!(matches!(
+                bad_opt.validate(),
+                Err(CudaError::InvalidInput(_))
+            ));
+        }
+
+        let lig = sample_ligand();
+        assert!(lig.validate().is_ok());
+
+        // Empty atoms
+        let mut bad = lig.clone();
+        bad.atoms.clear();
+        assert!(bad.validate().is_err());
+
+        // Invalid XS type_id
+        let mut bad = lig.clone();
+        bad.atoms[0].type_id = 19;
+        assert!(bad.validate().is_err());
+
+        // Hydrogen with non-zero radius
+        let mut bad = lig.clone();
+        bad.atoms[2].radius = 1.0;
+        assert!(bad.validate().is_err());
+
+        // Hydrogen referenced in intra pair
+        let mut bad = lig.clone();
+        bad.intra_pairs.push(FdIntraPairU32 {
+            atom_a: 0,
+            atom_b: 2,
+        });
+        assert!(bad.validate().is_err());
+
+        // Duplicate intra pair
+        let mut bad = lig.clone();
+        bad.intra_pairs.push(FdIntraPairU32 {
+            atom_a: 4,
+            atom_b: 0,
+        });
+        assert!(bad.validate().is_err());
+
+        // Unordered torsion tree (child before parent)
+        let mut bad = lig.clone();
+        bad.joints.reverse();
+        assert!(bad.validate().is_err());
+
+        // Degenerate torsion axis
+        let mut bad = lig.clone();
+        bad.atoms[1].ref_x = bad.atoms[0].ref_x;
+        assert!(bad.validate().is_err());
+
+        // Invalid poses
+        assert!(validate_poses(&[], 2, 5).is_err());
+        let mut p = identity_pose(2);
+        p.torsions = vec![0.0];
+        assert!(validate_poses(&[p], 2, 5).is_err());
+        let mut p = identity_pose(2);
+        p.orientation = [2.0, 0.0, 0.0, 0.0];
+        assert!(validate_poses(&[p], 2, 5).is_err());
+        let mut p = identity_pose(2);
+        p.translation[0] = f32::NAN;
+        assert!(validate_poses(&[p], 2, 5).is_err());
+    }
+
+    // -------------------------------------------------------------------------
+    // Standalone FP64 CPU reference for fixed local chart BFGS + fixtures
+    // -------------------------------------------------------------------------
+
+    #[derive(Clone, Copy)]
+    struct CpuVec3([f64; 3]);
+
+    impl CpuVec3 {
+        const ZERO: Self = Self([0.0, 0.0, 0.0]);
+        fn add(self, o: Self) -> Self {
+            Self([self.0[0] + o.0[0], self.0[1] + o.0[1], self.0[2] + o.0[2]])
+        }
+        fn sub(self, o: Self) -> Self {
+            Self([self.0[0] - o.0[0], self.0[1] - o.0[1], self.0[2] - o.0[2]])
+        }
+        fn scale(self, s: f64) -> Self {
+            Self([self.0[0] * s, self.0[1] * s, self.0[2] * s])
+        }
+        fn dot(self, o: Self) -> f64 {
+            self.0[0] * o.0[0] + self.0[1] * o.0[1] + self.0[2] * o.0[2]
+        }
+        fn cross(self, o: Self) -> Self {
+            Self([
+                self.0[1] * o.0[2] - self.0[2] * o.0[1],
+                self.0[2] * o.0[0] - self.0[0] * o.0[2],
+                self.0[0] * o.0[1] - self.0[1] * o.0[0],
+            ])
+        }
+        fn norm(self) -> f64 {
+            self.dot(self).sqrt()
+        }
+    }
+
+    fn cpu_quat_normalize(q: [f64; 4]) -> Option<[f64; 4]> {
+        if !q.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let scale = q.iter().fold(0.0f64, |m, v| m.max(v.abs()));
+        if scale == 0.0 {
+            return None;
+        }
+        let s = q.map(|v| v / scale);
+        let n = s.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if !n.is_finite() || n == 0.0 {
+            return None;
+        }
+        let mut u = s.map(|v| v / n);
+        let sign = if u.iter().find(|&&v| v != 0.0).is_some_and(|&v| v < 0.0) {
+            -1.0
+        } else {
+            1.0
+        };
+        for v in &mut u {
+            *v = *v * sign + 0.0;
+        }
+        Some(u)
+    }
+
+    fn cpu_quat_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+        [
+            a[0] * b[0] - a[1] * b[1] - a[2] * b[2] - a[3] * b[3],
+            a[0] * b[1] + a[1] * b[0] + a[2] * b[3] - a[3] * b[2],
+            a[0] * b[2] - a[1] * b[3] + a[2] * b[0] + a[3] * b[1],
+            a[0] * b[3] + a[1] * b[2] - a[2] * b[1] + a[3] * b[0],
+        ]
+    }
+
+    fn cpu_quat_exp(phi: [f64; 3]) -> Option<[f64; 4]> {
+        if !phi.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let r = (phi[0] * phi[0] + phi[1] * phi[1] + phi[2] * phi[2]).sqrt();
+        let (w, s) = if r < 1e-8 {
+            let p2 = r * r;
+            (
+                1.0 - p2 / 8.0 + (p2 * p2) / 384.0,
+                0.5 - p2 / 48.0 + (p2 * p2) / 3840.0,
+            )
+        } else {
+            ((0.5 * r).cos(), (0.5 * r).sin() / r)
+        };
+        cpu_quat_normalize([w, phi[0] * s, phi[1] * s, phi[2] * s])
+    }
+
+    fn cpu_rotate_vec(q: [f64; 4], v: CpuVec3) -> CpuVec3 {
+        let qv = CpuVec3([q[1], q[2], q[3]]);
+        let t = qv.cross(v).scale(2.0);
+        v.add(t.scale(q[0])).add(qv.cross(t))
+    }
+
+    fn cpu_j_left_t_mul(phi: CpuVec3, g_omega: CpuVec3) -> CpuVec3 {
+        let r = phi.norm();
+        let (c1, c2) = if r < 1e-4 {
+            let r2 = r * r;
+            (
+                0.5 - r2 / 24.0 + (r2 * r2) / 720.0,
+                1.0 / 6.0 - r2 / 120.0 + (r2 * r2) / 5040.0,
+            )
+        } else {
+            let r2 = r * r;
+            ((1.0 - r.cos()) / r2, (r - r.sin()) / (r2 * r))
+        };
+        let kg = phi.cross(g_omega);
+        let k2g = phi.cross(kg);
+        g_omega.sub(kg.scale(c1)).add(k2g.scale(c2))
+    }
+
+    struct CpuEvalOut {
+        inter: f64,
+        intra: f64,
+        box_pen: f64,
+        total: f64,
+        grad_z: Vec<f64>,
+        atom_coords: Vec<[f64; 3]>,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn cpu_eval_chart_pose(
+        header: &FdGridHeaderF32,
+        grid_values: &[f32],
+        ligand: &LocalOptLigandDesc,
+        weights: &FdVinaWeightsF32,
+        t0: [f64; 3],
+        q0: [f64; 4],
+        theta0: &[f64],
+        z: &[f64],
+    ) -> Option<CpuEvalOut> {
+        let num_atoms = ligand.atoms.len();
+        let num_torsions = ligand.joints.len();
+        let mut coords: Vec<CpuVec3> = ligand
+            .atoms
+            .iter()
+            .map(|a| CpuVec3([f64::from(a.ref_x), f64::from(a.ref_y), f64::from(a.ref_z)]))
+            .collect();
+
+        for (j, joint) in ligand.joints.iter().enumerate() {
+            let angle = theta0[j] + z[6 + j];
+            if !angle.is_finite() {
+                return None;
+            }
+            if angle != 0.0 {
+                let p = coords[joint.parent_atom as usize];
+                let c = coords[joint.child_atom as usize];
+                let ax = c.sub(p);
+                let len = ax.norm();
+                if !len.is_finite() || len <= 1e-6 {
+                    return None;
+                }
+                let u = ax.scale(1.0 / len);
+                let (s, cc) = angle.sin_cos();
+                let omc = 1.0 - cc;
+                for &a_u32 in &joint.moving_atoms {
+                    let a = a_u32 as usize;
+                    let v = coords[a].sub(c);
+                    coords[a] = c
+                        .add(v.scale(cc))
+                        .add(u.cross(v).scale(s))
+                        .add(u.scale(u.dot(v) * omc));
+                }
+            }
+        }
+
+        let q_delta = cpu_quat_exp([z[3], z[4], z[5]])?;
+        let q = cpu_quat_normalize(cpu_quat_mul(q_delta, q0))?;
+        let pivot_ref = CpuVec3(ligand.pivot_ref.map(f64::from));
+        let t = CpuVec3([t0[0] + z[0], t0[1] + z[1], t0[2] + z[2]]);
+        let pivot_world = pivot_ref.add(t);
+        for coord in &mut coords {
+            let d = coord.sub(pivot_ref);
+            *coord = cpu_rotate_vec(q, d).add(pivot_world);
+        }
+
+        let spacing = f64::from(header.spacing);
+        let dims = [header.nx as usize, header.ny as usize, header.nz as usize];
+        let origins = [
+            f64::from(header.origin_x),
+            f64::from(header.origin_y),
+            f64::from(header.origin_z),
+        ];
+        let bmin = [
+            f64::from(header.box_min_x),
+            f64::from(header.box_min_y),
+            f64::from(header.box_min_z),
+        ];
+        let bmax = [
+            f64::from(header.box_max_x),
+            f64::from(header.box_max_y),
+            f64::from(header.box_max_z),
+        ];
+        let k_pen = f64::from(header.penalty_stiffness);
+
+        let mut atom_grads = vec![CpuVec3::ZERO; num_atoms];
+        let mut inter = 0.0f64;
+        let mut box_pen = 0.0f64;
+
+        for (i, atom) in ligand.atoms.iter().enumerate() {
+            if atom.type_id == FD_NO_XS_TYPE {
+                continue;
+            }
+            let p = coords[i].0;
+            let u: [f64; 3] = std::array::from_fn(|axis| {
+                ((p[axis] - origins[axis]) / spacing).clamp(0.0, (dims[axis] - 1) as f64)
+            });
+            let cell: [usize; 3] =
+                std::array::from_fn(|axis| (u[axis].floor() as usize).min(dims[axis] - 2));
+            let tf: [f64; 3] = std::array::from_fn(|axis| u[axis] - cell[axis] as f64);
+
+            let mut e = 0.0f64;
+            let mut dg = [0.0f64; 3];
+            for dz in 0..2 {
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let bits = [dx, dy, dz];
+                        let gz = atom.type_id as usize * dims[2] + cell[2] + dz;
+                        let gy = gz * dims[1] + cell[1] + dy;
+                        let corner = f64::from(grid_values[gy * dims[0] + cell[0] + dx]);
+                        let b = [
+                            if dx == 0 { 1.0 - tf[0] } else { tf[0] },
+                            if dy == 0 { 1.0 - tf[1] } else { tf[1] },
+                            if dz == 0 { 1.0 - tf[2] } else { tf[2] },
+                        ];
+                        e += corner * b[0] * b[1] * b[2];
+                        for axis in 0..3 {
+                            let upper = origins[axis] + spacing * (dims[axis] - 1) as f64;
+                            if p[axis] >= origins[axis] && p[axis] <= upper {
+                                dg[axis] += corner
+                                    * if bits[axis] == 0 { -1.0 } else { 1.0 }
+                                    * b[(axis + 1) % 3]
+                                    * b[(axis + 2) % 3];
+                            }
+                        }
+                    }
+                }
+            }
+            let excess: [f64; 3] =
+                std::array::from_fn(|axis| p[axis] - p[axis].clamp(bmin[axis], bmax[axis]));
+            inter += e;
+            box_pen += 0.5 * k_pen * excess.iter().map(|v| v * v).sum::<f64>();
+            atom_grads[i] = CpuVec3([
+                dg[0] / spacing + k_pen * excess[0],
+                dg[1] / spacing + k_pen * excess[1],
+                dg[2] / spacing + k_pen * excess[2],
+            ]);
+        }
+
+        let mut intra = 0.0f64;
+        for pair in &ligand.intra_pairs {
+            let a = pair.atom_a as usize;
+            let b = pair.atom_b as usize;
+            let pa = coords[a];
+            let pb = coords[b];
+            let delta = pa.sub(pb);
+            let r = delta.norm();
+            if r == 0.0 || !r.is_finite() {
+                return None;
+            }
+            if r < f64::from(weights.cutoff) {
+                let d = r - f64::from(ligand.atoms[a].radius) - f64::from(ligand.atoms[b].radius);
+                let qv = d - 3.0;
+                let g1 = (-4.0 * d * d).exp();
+                let g2 = (-0.25 * qv * qv).exp();
+                let mut e = f64::from(weights.gauss1) * g1 + f64::from(weights.gauss2) * g2;
+                let mut deriv = f64::from(weights.gauss1) * (-8.0 * d * g1)
+                    + f64::from(weights.gauss2) * (-0.5 * qv * g2);
+                if d < 0.0 {
+                    e += f64::from(weights.repulsion) * d * d;
+                    deriv += f64::from(weights.repulsion) * 2.0 * d;
+                }
+                if (ligand.atoms[a].flags & ligand.atoms[b].flags & 1) != 0 {
+                    if d <= 0.5 {
+                        e += f64::from(weights.hydrophobic);
+                    } else if d < 1.5 {
+                        e += f64::from(weights.hydrophobic) * (1.5 - d);
+                        deriv -= f64::from(weights.hydrophobic);
+                    }
+                }
+                if ((ligand.atoms[a].flags & 2) != 0 && (ligand.atoms[b].flags & 4) != 0)
+                    || ((ligand.atoms[b].flags & 2) != 0 && (ligand.atoms[a].flags & 4) != 0)
+                {
+                    if d <= -0.7 {
+                        e += f64::from(weights.hydrogen_bond);
+                    } else if d < 0.0 {
+                        e += f64::from(weights.hydrogen_bond) * (-d / 0.7);
+                        deriv -= f64::from(weights.hydrogen_bond) / 0.7;
+                    }
+                }
+                intra += e;
+                let g = delta.scale(deriv / r);
+                atom_grads[a] = atom_grads[a].add(g);
+                atom_grads[b] = atom_grads[b].sub(g);
+            }
+        }
+
+        let mut g_t = CpuVec3::ZERO;
+        let mut g_omega = CpuVec3::ZERO;
+        for i in 0..num_atoms {
+            g_t = g_t.add(atom_grads[i]);
+            g_omega = g_omega.add(coords[i].sub(pivot_world).cross(atom_grads[i]));
+        }
+        let g_phi = cpu_j_left_t_mul(CpuVec3([z[3], z[4], z[5]]), g_omega);
+        let mut grad_z = vec![0.0f64; 6 + num_torsions];
+        grad_z[0..3].copy_from_slice(&g_t.0);
+        grad_z[3..6].copy_from_slice(&g_phi.0);
+
+        for (j, joint) in ligand.joints.iter().enumerate() {
+            let p = coords[joint.parent_atom as usize];
+            let c = coords[joint.child_atom as usize];
+            let ax = c.sub(p);
+            let len = ax.norm();
+            if !len.is_finite() || len <= 1e-6 {
+                return None;
+            }
+            let u = ax.scale(1.0 / len);
+            let mut torque = CpuVec3::ZERO;
+            for &a_u32 in &joint.moving_atoms {
+                let a = a_u32 as usize;
+                torque = torque.add(coords[a].sub(c).cross(atom_grads[a]));
+            }
+            grad_z[6 + j] = u.dot(torque);
+        }
+
+        Some(CpuEvalOut {
+            inter,
+            intra,
+            box_pen,
+            total: inter + intra + box_pen,
+            grad_z,
+            atom_coords: coords.into_iter().map(|c| c.0).collect(),
+        })
+    }
+
+    #[allow(dead_code)]
+    struct CpuOptResult {
+        inter: f64,
+        intra: f64,
+        box_pen: f64,
+        total: f64,
+        grad_norm: f64,
+        iterations: u32,
+        evaluations: u32,
+        termination: LocalOptTermination,
+        atom_coords: Vec<[f64; 3]>,
+        t_out: [f64; 3],
+        q_out: [f64; 4],
+        theta_out: Vec<f64>,
+    }
+
+    fn cpu_fp64_minimize_chart_bfgs(
+        header: &FdGridHeaderF32,
+        grid_values: &[f32],
+        ligand: &LocalOptLigandDesc,
+        weights: &FdVinaWeightsF32,
+        pose: &LocalOptPoseF32,
+        options: LocalOptOptions,
+    ) -> CpuOptResult {
+        let dim = 6 + ligand.joints.len();
+        let t0 = pose.translation.map(f64::from);
+        let q0 = cpu_quat_normalize(pose.orientation.map(f64::from)).unwrap();
+        let theta0: Vec<f64> = pose.torsions.iter().map(|&v| f64::from(v)).collect();
+        let mut z = vec![0.0f64; dim];
+        let mut h = vec![0.0f64; dim * dim];
+        for i in 0..dim {
+            h[i * dim + i] = 1.0;
+        }
+        let mut cur =
+            cpu_eval_chart_pose(header, grid_values, ligand, weights, t0, q0, &theta0, &z)
+                .expect("initial evaluation must succeed");
+        let mut iterations = 0u32;
+        let mut evaluations = 1u32;
+        let norm_fn = |v: &[f64]| v.iter().fold(0.0f64, |acc, x| acc.hypot(*x));
+        let dot_fn = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+
+        let termination = loop {
+            let gn = norm_fn(&cur.grad_z);
+            if gn <= f64::from(options.gradient_tolerance) {
+                break LocalOptTermination::GradientConverged;
+            }
+            if iterations >= options.max_iterations {
+                break LocalOptTermination::MaximumIterations;
+            }
+            if evaluations >= options.max_evaluations {
+                break LocalOptTermination::MaximumEvaluations;
+            }
+            let mut dir = vec![0.0f64; dim];
+            for i in 0..dim {
+                dir[i] = -dot_fn(&h[i * dim..(i + 1) * dim], &cur.grad_z);
+            }
+            let mut dd = dot_fn(&cur.grad_z, &dir);
+            if !dir.iter().all(|v| v.is_finite()) || !dd.is_finite() || dd >= 0.0 {
+                h.fill(0.0);
+                for i in 0..dim {
+                    h[i * dim + i] = 1.0;
+                    dir[i] = -cur.grad_z[i];
+                }
+                dd = dot_fn(&cur.grad_z, &dir);
+            }
+            let mut step = f64::from(options.initial_step);
+            let mut accepted: Option<(Vec<f64>, CpuEvalOut)> = None;
+            for _ in 0..options.max_line_search_steps {
+                if step < f64::from(options.min_step) || evaluations >= options.max_evaluations {
+                    break;
+                }
+                let trial: Vec<f64> = z.iter().zip(&dir).map(|(zi, di)| zi + step * di).collect();
+                let phi_norm =
+                    (trial[3] * trial[3] + trial[4] * trial[4] + trial[5] * trial[5]).sqrt();
+                if trial.iter().all(|v| v.is_finite())
+                    && trial != z
+                    && phi_norm.is_finite()
+                    && phi_norm < f64::from(options.max_chart_rotation_rad)
+                {
+                    evaluations += 1;
+                    if let Some(cand) = cpu_eval_chart_pose(
+                        header,
+                        grid_values,
+                        ligand,
+                        weights,
+                        t0,
+                        q0,
+                        &theta0,
+                        &trial,
+                    ) {
+                        let bound = cur.total + f64::from(options.armijo_c1) * step * dd;
+                        if cand.total <= bound {
+                            accepted = Some((trial, cand));
+                            break;
+                        }
+                    }
+                }
+                step *= f64::from(options.backtrack_factor);
+            }
+            let Some((z_new, eval_new)) = accepted else {
+                break if evaluations >= options.max_evaluations {
+                    LocalOptTermination::MaximumEvaluations
+                } else {
+                    LocalOptTermination::LineSearchFailed
+                };
+            };
+            let s: Vec<f64> = z_new.iter().zip(&z).map(|(a, b)| a - b).collect();
+            let y: Vec<f64> = eval_new
+                .grad_z
+                .iter()
+                .zip(&cur.grad_z)
+                .map(|(a, b)| a - b)
+                .collect();
+            let ys = dot_fn(&y, &s);
+            let floor = 1e-12 * norm_fn(&s) * norm_fn(&y);
+            if !ys.is_finite() || !floor.is_finite() || ys <= floor {
+                h.fill(0.0);
+                for i in 0..dim {
+                    h[i * dim + i] = 1.0;
+                }
+            } else {
+                let mut hy = vec![0.0f64; dim];
+                for i in 0..dim {
+                    hy[i] = dot_fn(&h[i * dim..(i + 1) * dim], &y);
+                }
+                let yhy = dot_fn(&y, &hy);
+                let coeff = (1.0 + yhy / ys) / ys;
+                for i in 0..dim {
+                    for j in 0..dim {
+                        h[i * dim + j] += coeff * s[i] * s[j] - (hy[i] * s[j] + s[i] * hy[j]) / ys;
+                    }
+                }
+            }
+            z = z_new;
+            cur = eval_new;
+            iterations += 1;
+        };
+
+        let q_delta = cpu_quat_exp([z[3], z[4], z[5]]).unwrap();
+        let q_out = cpu_quat_normalize(cpu_quat_mul(q_delta, q0)).unwrap();
+        let t_out = [t0[0] + z[0], t0[1] + z[1], t0[2] + z[2]];
+        let theta_out: Vec<f64> = theta0.iter().zip(&z[6..]).map(|(a, b)| a + b).collect();
+        CpuOptResult {
+            inter: cur.inter,
+            intra: cur.intra,
+            box_pen: cur.box_pen,
+            total: cur.total,
+            grad_norm: norm_fn(&cur.grad_z),
+            iterations,
+            evaluations,
+            termination,
+            atom_coords: cur.atom_coords,
+            t_out,
+            q_out,
+            theta_out,
+        }
+    }
+
+    fn build_synthetic_grid() -> (FdGridHeaderF32, Vec<f32>) {
+        let header = FdGridHeaderF32 {
+            origin_x: -4.0,
+            origin_y: -4.0,
+            origin_z: -4.0,
+            spacing: 0.5,
+            nx: 17,
+            ny: 17,
+            nz: 17,
+            num_types: 19,
+            box_min_x: -4.0,
+            box_min_y: -4.0,
+            box_min_z: -4.0,
+            box_max_x: 4.0,
+            box_max_y: 4.0,
+            box_max_z: 4.0,
+            penalty_stiffness: 100.0,
+        };
+        let node_count = (header.nx * header.ny * header.nz) as usize;
+        let mut values = vec![0.0f32; 19 * node_count];
+        for t in 0..19usize {
+            let w_t = 1.0 + 0.05 * t as f64;
+            for k in 0..header.nz as usize {
+                let z = f64::from(header.origin_z) + k as f64 * f64::from(header.spacing);
+                for j in 0..header.ny as usize {
+                    let y = f64::from(header.origin_y) + j as f64 * f64::from(header.spacing);
+                    for i in 0..header.nx as usize {
+                        let x = f64::from(header.origin_x) + i as f64 * f64::from(header.spacing);
+                        // Smooth anisotropic quadratic bowl around (0.3, -0.2, 0.4)
+                        let dx = x - 0.3;
+                        let dy = y + 0.2;
+                        let dz = z - 0.4;
+                        let val = w_t * (0.4 * dx * dx + 0.7 * dy * dy + 0.5 * dz * dz) - 1.2;
+                        values[t * node_count
+                            + (k * header.ny as usize + j) * header.nx as usize
+                            + i] = val as f32;
+                    }
+                }
+            }
+        }
+        (header, values)
+    }
+
+    #[test]
+    fn cpu_fp64_chart_gradient_matches_finite_differences() {
+        let (header, grid_values) = build_synthetic_grid();
+        let lig = sample_ligand();
+        let weights = default_weights();
+        let t0 = [0.4, -0.3, 0.2];
+        let q0 = cpu_quat_normalize([0.9, 0.2, -0.3, 0.2]).unwrap();
+        let theta0 = [0.3, -0.4];
+        // Nonzero phi inside chart tests J_left(phi)^T * g_omega!
+        let z = [0.25, -0.15, 0.1, 0.42, -0.31, 0.27, 0.35, -0.22];
+        let eval = cpu_eval_chart_pose(&header, &grid_values, &lig, &weights, t0, q0, &theta0, &z)
+            .unwrap();
+        let h = 1e-6;
+        for k in 0..z.len() {
+            let mut zp = z;
+            let mut zm = z;
+            zp[k] += h;
+            zm[k] -= h;
+            let ep =
+                cpu_eval_chart_pose(&header, &grid_values, &lig, &weights, t0, q0, &theta0, &zp)
+                    .unwrap()
+                    .total;
+            let em =
+                cpu_eval_chart_pose(&header, &grid_values, &lig, &weights, t0, q0, &theta0, &zm)
+                    .unwrap()
+                    .total;
+            let fd = (ep - em) / (2.0 * h);
+            assert!(
+                (fd - eval.grad_z[k]).abs() < 1e-6,
+                "param {k}: analytic {} vs fd {fd}",
+                eval.grad_z[k]
+            );
+        }
+    }
+
+    // Minimal fixture loader for real 3PTB and 10GS complexes (for test comparison)
+    const XS_PARAMS: [(f32, u32); 19] = [
+        (1.9, 1), // C_H
+        (1.9, 0), // C_P
+        (1.8, 0), // N_P
+        (1.8, 2), // N_D
+        (1.8, 4), // N_A
+        (1.8, 6), // N_DA
+        (1.7, 0), // O_P
+        (1.7, 2), // O_D
+        (1.7, 4), // O_A
+        (1.7, 6), // O_DA
+        (2.0, 0), // S_P
+        (2.1, 0), // P_P
+        (1.5, 1), // F_H
+        (1.8, 1), // Cl_H
+        (2.0, 1), // Br_H
+        (2.2, 1), // I_H
+        (2.2, 0), // Si
+        (2.3, 0), // At
+        (1.2, 2), // Met_D
+    ];
+
+    fn assign_fixture_xs_types(ad_types: &[&str], bonds: &[(usize, usize)]) -> Vec<Option<u32>> {
+        let mut has_hetero = vec![false; ad_types.len()];
+        let mut has_hd = vec![false; ad_types.len()];
+        for &(a, b) in bonds {
+            for (atom, neigh) in [(a, ad_types[b]), (b, ad_types[a])] {
+                if !matches!(neigh, "C" | "A" | "H" | "HD") {
+                    has_hetero[atom] = true;
+                }
+                if neigh == "HD" {
+                    has_hd[atom] = true;
+                }
+            }
+        }
+        ad_types
+            .iter()
+            .enumerate()
+            .map(|(i, &ad)| {
+                let d = has_hd[i];
+                Some(match ad {
+                    "C" | "A" => {
+                        if has_hetero[i] {
+                            1
+                        } else {
+                            0
+                        }
+                    }
+                    "N" => {
+                        if d {
+                            3
+                        } else {
+                            2
+                        }
+                    }
+                    "NA" => {
+                        if d {
+                            5
+                        } else {
+                            4
+                        }
+                    }
+                    "O" => {
+                        if d {
+                            7
+                        } else {
+                            6
+                        }
+                    }
+                    "OA" => {
+                        if d {
+                            9
+                        } else {
+                            8
+                        }
+                    }
+                    "S" | "SA" => 10,
+                    "P" => 11,
+                    "F" => 12,
+                    "Cl" => 13,
+                    "Br" => 14,
+                    "I" => 15,
+                    "Si" => 16,
+                    "At" => 17,
+                    "Mg" | "Mn" | "Zn" | "Ca" | "Fe" => 18,
+                    "H" | "HD" => return None,
+                    other => panic!("unexpected AD type {other}"),
+                })
+            })
+            .collect()
+    }
+
+    struct ParsedFixtureComplex {
+        header: FdGridHeaderF32,
+        grid_values: Vec<f32>,
+        ligand: LocalOptLigandDesc,
+    }
+
+    fn parse_pdbqt_atoms(pdbqt: &str) -> Vec<(u32, [f64; 3], &str)> {
+        let mut atoms = Vec::new();
+        for line in pdbqt.lines() {
+            if line.starts_with("ATOM  ") || line.starts_with("HETATM") {
+                let serial: u32 = line[6..11].trim().parse().unwrap();
+                let x: f64 = line[30..38].trim().parse().unwrap();
+                let y: f64 = line[38..46].trim().parse().unwrap();
+                let z: f64 = line[46..54].trim().parse().unwrap();
+                let ad = line[77..].trim();
+                atoms.push((serial, [x, y, z], ad));
+            }
+        }
+        atoms
+    }
+
+    fn parse_fdmol_bonds(
+        fdmol: &str,
+        serial_to_idx: &BTreeMap<u32, usize>,
+    ) -> Vec<(usize, usize, bool)> {
+        let mut bonds = Vec::new();
+        for line in fdmol.lines() {
+            if let Some(rest) = line.strip_prefix("bond ") {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                let a = serial_to_idx[&parts[0].parse::<u32>().unwrap()];
+                let b = serial_to_idx[&parts[1].parse::<u32>().unwrap()];
+                let rot = parts.iter().any(|&p| p == "rotatable=true");
+                bonds.push((a, b, rot));
+            }
+        }
+        bonds
+    }
+
+    fn parse_ligand_branches(
+        pdbqt: &str,
+        serial_to_idx: &BTreeMap<u32, usize>,
+    ) -> (Vec<usize>, Vec<TorsionJointDesc>) {
+        let mut root_atoms = Vec::new();
+        let mut in_root = false;
+        let mut stack: Vec<(u32, u32, Vec<u32>)> = Vec::new();
+        let mut joints_raw: Vec<(usize, u32, u32, Vec<u32>)> = Vec::new();
+
+        for line in pdbqt.lines() {
+            let trimmed = line.trim();
+            if trimmed == "ROOT" {
+                in_root = true;
+            } else if trimmed == "ENDROOT" {
+                in_root = false;
+            } else if let Some(rest) = trimmed.strip_prefix("BRANCH ") {
+                let nums: Vec<u32> = rest
+                    .split_whitespace()
+                    .map(|s| s.parse().unwrap())
+                    .collect();
+                let slot = joints_raw.len();
+                joints_raw.push((slot, nums[0], nums[1], Vec::new()));
+                stack.push((nums[0], nums[1], Vec::new()));
+            } else if trimmed.starts_with("ENDBRANCH ") {
+                let (_, _, subtree) = stack.pop().unwrap();
+                let child_serial = trimmed
+                    .split_whitespace()
+                    .nth(2)
+                    .unwrap()
+                    .parse::<u32>()
+                    .unwrap();
+                if let Some(entry) = joints_raw
+                    .iter_mut()
+                    .rev()
+                    .find(|j| j.2 == child_serial && j.3.is_empty())
+                {
+                    entry.3 = subtree.clone();
+                }
+                if let Some(parent) = stack.last_mut() {
+                    parent.2.extend(subtree);
+                }
+            } else if line.starts_with("ATOM  ") || line.starts_with("HETATM") {
+                let serial: u32 = line[6..11].trim().parse().unwrap();
+                let idx = serial_to_idx[&serial];
+                if in_root {
+                    root_atoms.push(idx);
+                }
+                if let Some(top) = stack.last_mut() {
+                    top.2.push(idx as u32);
+                }
+            }
+        }
+        let joints = joints_raw
+            .into_iter()
+            .map(|(_, ps, cs, mut moving)| {
+                moving.sort_unstable();
+                moving.dedup();
+                TorsionJointDesc {
+                    parent_atom: serial_to_idx[&ps] as u32,
+                    child_atom: serial_to_idx[&cs] as u32,
+                    moving_atoms: moving,
+                }
+            })
+            .collect();
+        (root_atoms, joints)
+    }
+
+    fn load_fixture_complex(
+        rec_fdmol: &str,
+        rec_pdbqt: &str,
+        lig_fdmol: &str,
+        lig_pdbqt: &str,
+        center: [f64; 3],
+        size: [f64; 3],
+        spacing: f64,
+    ) -> ParsedFixtureComplex {
+        // Parse receptor
+        let rec_atoms = parse_pdbqt_atoms(rec_pdbqt);
+        let rec_map: BTreeMap<u32, usize> = rec_atoms
+            .iter()
+            .enumerate()
+            .map(|(i, (s, _, _))| (*s, i))
+            .collect();
+        let rec_bonds: Vec<(usize, usize)> = parse_fdmol_bonds(rec_fdmol, &rec_map)
+            .into_iter()
+            .map(|(a, b, _)| (a, b))
+            .collect();
+        let rec_ad: Vec<&str> = rec_atoms.iter().map(|a| a.2).collect();
+        let rec_xs = assign_fixture_xs_types(&rec_ad, &rec_bonds);
+        let rec_sites: Vec<([f64; 3], usize)> = rec_atoms
+            .iter()
+            .zip(&rec_xs)
+            .filter_map(|((_, pos, _), xs)| xs.map(|t| (*pos, t as usize)))
+            .collect();
+
+        // Parse ligand
+        let lig_atoms = parse_pdbqt_atoms(lig_pdbqt);
+        let lig_map: BTreeMap<u32, usize> = lig_atoms
+            .iter()
+            .enumerate()
+            .map(|(i, (s, _, _))| (*s, i))
+            .collect();
+        let lig_bonds_full = parse_fdmol_bonds(lig_fdmol, &lig_map);
+        let lig_bonds: Vec<(usize, usize)> =
+            lig_bonds_full.iter().map(|&(a, b, _)| (a, b)).collect();
+        let lig_ad: Vec<&str> = lig_atoms.iter().map(|a| a.2).collect();
+        let lig_xs = assign_fixture_xs_types(&lig_ad, &lig_bonds);
+        let (root_atoms, joints) = parse_ligand_branches(lig_pdbqt, &lig_map);
+
+        // Build pivot matching PreparedMolecule::to_kinematics
+        let mut pivot = [0.0f64; 3];
+        for &idx in &root_atoms {
+            for (axis, p) in pivot.iter_mut().enumerate() {
+                *p += lig_atoms[idx].1[axis];
+            }
+        }
+        for p in &mut pivot {
+            *p /= root_atoms.len() as f64;
+        }
+
+        // Compute exclusions matching PreparedMolecule::is_excluded_intra_pair
+        let n = lig_atoms.len();
+        let mut adj = vec![Vec::new(); n];
+        let mut rot_set = BTreeSet::new();
+        for &(a, b, rot) in &lig_bonds_full {
+            adj[a].push(b);
+            adj[b].push(a);
+            if rot {
+                rot_set.insert((a.min(b), a.max(b)));
+            }
+        }
+        // 1-2, 1-3, 1-4 exclusions
+        let mut excluded_1_4 = BTreeSet::new();
+        for src in 0..n {
+            let mut dist = BTreeMap::from([(src, 0u8)]);
+            let mut q = VecDeque::from([(src, 0u8)]);
+            while let Some((u, d)) = q.pop_front() {
+                if d == 3 {
+                    continue;
+                }
+                for &v in &adj[u] {
+                    dist.entry(v).or_insert_with(|| {
+                        q.push_back((v, d + 1));
+                        d + 1
+                    });
+                }
+            }
+            for (dst, _) in dist {
+                if dst > src {
+                    excluded_1_4.insert((src, dst));
+                }
+            }
+        }
+        // Rigid fragments
+        let mut frag = vec![usize::MAX; n];
+        let mut frag_id = 0usize;
+        for start in 0..n {
+            if frag[start] != usize::MAX {
+                continue;
+            }
+            let mut q = VecDeque::from([start]);
+            frag[start] = frag_id;
+            while let Some(u) = q.pop_front() {
+                for &v in &adj[u] {
+                    if !rot_set.contains(&(u.min(v), u.max(v))) && frag[v] == usize::MAX {
+                        frag[v] = frag_id;
+                        q.push_back(v);
+                    }
+                }
+            }
+            frag_id += 1;
+        }
+
+        let mut intra_pairs = Vec::new();
+        for a in 0..n {
+            if lig_xs[a].is_none() {
+                continue;
+            }
+            for b in (a + 1)..n {
+                if lig_xs[b].is_none() {
+                    continue;
+                }
+                let is_fixed_dist = !joints.iter().any(|jt| {
+                    let moves = |idx: u32| jt.moving_atoms.contains(&idx);
+                    let on_axis = |idx: u32| idx == jt.parent_atom || idx == jt.child_atom;
+                    moves(a as u32) != moves(b as u32) && !on_axis(a as u32) && !on_axis(b as u32)
+                });
+                if !excluded_1_4.contains(&(a, b)) && frag[a] != frag[b] && !is_fixed_dist {
+                    intra_pairs.push(FdIntraPairU32 {
+                        atom_a: a as u32,
+                        atom_b: b as u32,
+                    });
+                }
+            }
+        }
+
+        let atoms: Vec<FdLocalOptAtomF32> = lig_atoms
+            .iter()
+            .zip(&lig_xs)
+            .map(|((_, pos, _), xs)| match xs {
+                Some(t) => {
+                    let (radius, flags) = XS_PARAMS[*t as usize];
+                    FdLocalOptAtomF32 {
+                        ref_x: pos[0] as f32,
+                        ref_y: pos[1] as f32,
+                        ref_z: pos[2] as f32,
+                        radius,
+                        type_id: *t,
+                        flags,
+                        _pad0: 0,
+                        _pad1: 0,
+                    }
+                }
+                None => FdLocalOptAtomF32 {
+                    ref_x: pos[0] as f32,
+                    ref_y: pos[1] as f32,
+                    ref_z: pos[2] as f32,
+                    radius: 0.0,
+                    type_id: FD_NO_XS_TYPE,
+                    flags: 0,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+            })
+            .collect();
+
+        // Build ReceptorGrid in FP64 -> FP32 (matching fd-scoring/src/grid.rs)
+        let origin = [
+            center[0] - 0.5 * size[0],
+            center[1] - 0.5 * size[1],
+            center[2] - 0.5 * size[2],
+        ];
+        let nodes = [
+            (size[0] / spacing).ceil().max(1.0) as usize + 1,
+            (size[1] / spacing).ceil().max(1.0) as usize + 1,
+            (size[2] / spacing).ceil().max(1.0) as usize + 1,
+        ];
+        let node_count = nodes[0] * nodes[1] * nodes[2];
+        let mut grid_values = vec![0.0f32; 19 * node_count];
+        let weights = default_weights();
+
+        // Precompute grid using bounding-box spatial pruning per node
+        let mut node_idx = 0usize;
+        for k in 0..nodes[2] {
+            let z = origin[2] + k as f64 * spacing;
+            for j in 0..nodes[1] {
+                let y = origin[1] + j as f64 * spacing;
+                for i in 0..nodes[0] {
+                    let x = origin[0] + i as f64 * spacing;
+                    let mut sums = [0.0f64; 19];
+                    for &(rp, rt) in &rec_sites {
+                        let dx = x - rp[0];
+                        if dx.abs() >= 8.0 {
+                            continue;
+                        }
+                        let dy = y - rp[1];
+                        if dy.abs() >= 8.0 {
+                            continue;
+                        }
+                        let dz = z - rp[2];
+                        let r2 = dx * dx + dy * dy + dz * dz;
+                        if r2 >= 64.0 {
+                            continue;
+                        }
+                        let r = r2.sqrt();
+                        let (r_rad, r_flags) = XS_PARAMS[rt];
+                        for t in 0..19usize {
+                            let (p_rad, p_flags) = XS_PARAMS[t];
+                            let d = r - f64::from(p_rad) - f64::from(r_rad);
+                            let qv = d - 3.0;
+                            let g1 = (-4.0 * d * d).exp();
+                            let g2 = (-0.25 * qv * qv).exp();
+                            let mut e =
+                                f64::from(weights.gauss1) * g1 + f64::from(weights.gauss2) * g2;
+                            if d < 0.0 {
+                                e += f64::from(weights.repulsion) * d * d;
+                            }
+                            if (p_flags & r_flags & 1) != 0 {
+                                if d <= 0.5 {
+                                    e += f64::from(weights.hydrophobic);
+                                } else if d < 1.5 {
+                                    e += f64::from(weights.hydrophobic) * (1.5 - d);
+                                }
+                            }
+                            if ((p_flags & 2) != 0 && (r_flags & 4) != 0)
+                                || ((r_flags & 2) != 0 && (p_flags & 4) != 0)
+                            {
+                                if d <= -0.7 {
+                                    e += f64::from(weights.hydrogen_bond);
+                                } else if d < 0.0 {
+                                    e += f64::from(weights.hydrogen_bond) * (-d / 0.7);
+                                }
+                            }
+                            sums[t] += e;
+                        }
+                    }
+                    for t in 0..19usize {
+                        grid_values[t * node_count + node_idx] = sums[t] as f32;
+                    }
+                    node_idx += 1;
+                }
+            }
+        }
+
+        let header = FdGridHeaderF32 {
+            origin_x: origin[0] as f32,
+            origin_y: origin[1] as f32,
+            origin_z: origin[2] as f32,
+            spacing: spacing as f32,
+            nx: nodes[0] as u32,
+            ny: nodes[1] as u32,
+            nz: nodes[2] as u32,
+            num_types: 19,
+            box_min_x: origin[0] as f32,
+            box_min_y: origin[1] as f32,
+            box_min_z: origin[2] as f32,
+            box_max_x: (origin[0] + size[0]) as f32,
+            box_max_y: (origin[1] + size[1]) as f32,
+            box_max_z: (origin[2] + size[2]) as f32,
+            penalty_stiffness: 1000.0,
+        };
+
+        ParsedFixtureComplex {
+            header,
+            grid_values,
+            ligand: LocalOptLigandDesc {
+                atoms,
+                pivot_ref: pivot.map(|v| v as f32),
+                joints,
+                intra_pairs,
+            },
+        }
+    }
+
+    fn heavy_atom_rmsd(ligand: &LocalOptLigandDesc, a: &[[f64; 3]], b: &[[f64; 3]]) -> f64 {
+        let mut sq = 0.0f64;
+        let mut count = 0usize;
+        for (i, atom) in ligand.atoms.iter().enumerate() {
+            if atom.type_id != FD_NO_XS_TYPE {
+                let d2 = (0..3).map(|k| (a[i][k] - b[i][k]).powi(2)).sum::<f64>();
+                sq += d2;
+                count += 1;
+            }
+        }
+        (sq / count as f64).sqrt()
+    }
+
+    #[test]
+    #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+    fn live_gpu_local_opt_safeguards_and_terminations() {
+        let (header, grid_values) = build_synthetic_grid();
+        let grid = GpuReceptorGrid::upload(0, header, &grid_values).unwrap();
+        let lig = sample_ligand();
+        let weights = default_weights();
+
+        // 1. MaximumIterations = 1 vs MaximumEvaluations = 2 vs LineSearchFailed vs Chart radius
+        let pose_start = LocalOptPoseF32 {
+            translation: [1.1, -0.8, 0.9],
+            orientation: [0.96, 0.12, -0.18, 0.18],
+            torsions: vec![0.4, -0.35],
+        };
+
+        let r_max_iter = minimize_poses_grid_gpu(
+            &grid,
+            &lig,
+            std::slice::from_ref(&pose_start),
+            weights,
+            LocalOptOptions {
+                max_iterations: 1,
+                ..LocalOptOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            r_max_iter.results[0].termination,
+            LocalOptTermination::MaximumIterations
+        );
+        assert_eq!(r_max_iter.results[0].iterations, 1);
+
+        let r_max_eval = minimize_poses_grid_gpu(
+            &grid,
+            &lig,
+            std::slice::from_ref(&pose_start),
+            weights,
+            LocalOptOptions {
+                max_evaluations: 2,
+                ..LocalOptOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            r_max_eval.results[0].termination,
+            LocalOptTermination::MaximumEvaluations
+        );
+        assert!(r_max_eval.results[0].evaluations <= 2);
+
+        let r_ls_fail = minimize_poses_grid_gpu(
+            &grid,
+            &lig,
+            std::slice::from_ref(&pose_start),
+            weights,
+            LocalOptOptions {
+                max_line_search_steps: 1,
+                initial_step: 100.0,
+                min_step: 10.0,
+                ..LocalOptOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            r_ls_fail.results[0].termination,
+            LocalOptTermination::LineSearchFailed
+        );
+        assert_eq!(r_ls_fail.results[0].iterations, 0);
+        // Preserves initial pose on line search failure!
+        assert_eq!(
+            r_ls_fail.results[0].pose.translation,
+            pose_start.translation
+        );
+
+        // 2. Chart radius safeguard: tight radius 0.05 rad forces backtracking rather than jumping > 0.05 rad.
+        let r_chart = minimize_poses_grid_gpu(
+            &grid,
+            &lig,
+            std::slice::from_ref(&pose_start),
+            weights,
+            LocalOptOptions {
+                max_chart_rotation_rad: 0.05,
+                max_iterations: 3,
+                ..LocalOptOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(r_chart.results[0].termination != LocalOptTermination::NumericalFailure);
+        // Check angular distance from pose_start orientation is strictly <= 0.05 rad (up to FP32).
+        let q0 = cpu_quat_normalize(pose_start.orientation.map(f64::from)).unwrap();
+        let q1 = cpu_quat_normalize(r_chart.results[0].pose.orientation.map(f64::from)).unwrap();
+        let dot_q = (q0[0] * q1[0] + q0[1] * q1[1] + q0[2] * q1[2] + q0[3] * q1[3])
+            .abs()
+            .min(1.0);
+        let rot_angle = 2.0 * dot_q.acos();
+        assert!(
+            rot_angle < 0.051,
+            "chart rotation exceeded bound: {rot_angle}"
+        );
+
+        // 3. Initial singular intra pair -> NumericalFailure on that pose without affecting good pose!
+        let lig_sing = lig.clone();
+        // Put atom 4 at exact ref position of atom 0 so identity pose has r=0 singular intra pair.
+        let mut bad_lig = LocalOptLigandDesc {
+            atoms: lig_sing.atoms.clone(),
+            pivot_ref: lig_sing.pivot_ref,
+            joints: vec![],
+            intra_pairs: vec![FdIntraPairU32 {
+                atom_a: 0,
+                atom_b: 4,
+            }],
+        };
+        bad_lig.atoms[4].ref_x = bad_lig.atoms[0].ref_x;
+        bad_lig.atoms[4].ref_y = bad_lig.atoms[0].ref_y;
+        bad_lig.atoms[4].ref_z = bad_lig.atoms[0].ref_z;
+        let r_sing = minimize_poses_grid_gpu(
+            &grid,
+            &bad_lig,
+            &[identity_pose(0)],
+            weights,
+            LocalOptOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            r_sing.results[0].termination,
+            LocalOptTermination::NumericalFailure
+        );
+        assert_eq!(r_sing.results[0].evaluations, 1);
+
+        // 4. Smooth C^infinity intra-pair objective on a flat grid -> GradientConverged,
+        // and already-converged pose -> GradientConverged in 0 iterations, 1 eval.
+        let mut flat_header = header;
+        flat_header.nx = 2;
+        flat_header.ny = 2;
+        flat_header.nz = 2;
+        flat_header.spacing = 8.0;
+        flat_header.origin_x = -4.0;
+        flat_header.origin_y = -4.0;
+        flat_header.origin_z = -4.0;
+        flat_header.box_min_x = -4.0;
+        flat_header.box_min_y = -4.0;
+        flat_header.box_min_z = -4.0;
+        flat_header.box_max_x = 4.0;
+        flat_header.box_max_y = 4.0;
+        flat_header.box_max_z = 4.0;
+        let flat_grid = GpuReceptorGrid::upload(0, flat_header, &vec![0.0f32; 19 * 8]).unwrap();
+        let pair_lig = LocalOptLigandDesc {
+            atoms: vec![
+                FdLocalOptAtomF32 {
+                    ref_x: 0.0,
+                    ref_y: 0.0,
+                    ref_z: 0.0,
+                    radius: 1.9,
+                    type_id: 0,
+                    flags: 1,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+                FdLocalOptAtomF32 {
+                    ref_x: 1.5,
+                    ref_y: 0.0,
+                    ref_z: 0.0,
+                    radius: 1.8,
+                    type_id: 3,
+                    flags: 2,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+                FdLocalOptAtomF32 {
+                    ref_x: 2.5,
+                    ref_y: 2.0,
+                    ref_z: 0.0,
+                    radius: 1.7,
+                    type_id: 8,
+                    flags: 4,
+                    _pad0: 0,
+                    _pad1: 0,
+                },
+            ],
+            pivot_ref: [0.75, 0.0, 0.0],
+            joints: vec![TorsionJointDesc {
+                parent_atom: 0,
+                child_atom: 1,
+                moving_atoms: vec![1, 2],
+            }],
+            intra_pairs: vec![FdIntraPairU32 {
+                atom_a: 0,
+                atom_b: 2,
+            }],
+        };
+        let pair_start = LocalOptPoseF32 {
+            translation: [0.1, -0.1, 0.05],
+            orientation: cpu_quat_normalize([0.99, 0.05, -0.08, 0.09])
+                .unwrap()
+                .map(|v| v as f32),
+            torsions: vec![0.3],
+        };
+        let full = minimize_poses_grid_gpu(
+            &flat_grid,
+            &pair_lig,
+            std::slice::from_ref(&pair_start),
+            weights,
+            LocalOptOptions::default(),
+        )
+        .unwrap();
+        assert!(full.results[0].converged(), "{:?}", full.results[0]);
+        let cpu_full = cpu_fp64_minimize_chart_bfgs(
+            &flat_header,
+            &vec![0.0f32; 19 * 8],
+            &pair_lig,
+            &weights,
+            &pair_start,
+            LocalOptOptions::default(),
+        );
+        assert!(
+            (f64::from(full.results[0].total_energy) - cpu_full.total).abs() < 1e-5,
+            "smooth intra opt diff: gpu {} vs cpu {}",
+            full.results[0].total_energy,
+            cpu_full.total
+        );
+        let already = minimize_poses_grid_gpu(
+            &flat_grid,
+            &pair_lig,
+            std::slice::from_ref(&full.results[0].pose),
+            weights,
+            LocalOptOptions {
+                gradient_tolerance: 5e-4,
+                ..LocalOptOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            already.results[0].termination,
+            LocalOptTermination::GradientConverged
+        );
+        assert_eq!(already.results[0].iterations, 0);
+        assert_eq!(already.results[0].evaluations, 1);
+    }
+
+    #[test]
+    #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+    fn live_gpu_local_opt_matches_cpu_fp64_synthetic() {
+        let (header, grid_values) = build_synthetic_grid();
+        let grid = GpuReceptorGrid::upload(0, header, &grid_values).unwrap();
+        let lig = sample_ligand();
+        let weights = default_weights();
+        let options = LocalOptOptions {
+            gradient_tolerance: 1e-4,
+            max_iterations: 150,
+            max_evaluations: 2000,
+            ..LocalOptOptions::default()
+        };
+
+        let mut poses = Vec::new();
+        for i in 0..32usize {
+            let s = i as f32;
+            let phi = [
+                0.25 * (s * 0.7).sin(),
+                0.25 * (s * 1.1).cos(),
+                0.25 * (s * 0.5).sin(),
+            ];
+            let q = cpu_quat_exp(phi.map(f64::from)).unwrap().map(|v| v as f32);
+            poses.push(LocalOptPoseF32 {
+                translation: [
+                    0.8 * (s * 0.6).cos(),
+                    0.8 * (s * 0.9).sin(),
+                    0.6 * (s * 0.4).cos(),
+                ],
+                orientation: q,
+                torsions: vec![0.4 * (s * 0.8).sin(), -0.35 * (s * 1.3).cos()],
+            });
+        }
+
+        let mut ws = GpuLocalOptWorkspace::new(&grid, &lig, weights, poses.len()).unwrap();
+        let _warmup = ws.minimize_batch(&grid, &poses, options).unwrap();
+        let gpu = ws.minimize_batch(&grid, &poses, options).unwrap();
+
+        let short_opts = LocalOptOptions {
+            max_iterations: 3,
+            ..options
+        };
+        let gpu_short = ws.minimize_batch(&grid, &poses, short_opts).unwrap();
+        let mut max_grid_e_diff_3step = 0.0f64;
+        for (idx, (pose, g)) in poses.iter().zip(&gpu_short.results).enumerate() {
+            let c = cpu_fp64_minimize_chart_bfgs(
+                &header,
+                &grid_values,
+                &lig,
+                &weights,
+                pose,
+                short_opts,
+            );
+            let e_diff = (f64::from(g.total_energy) - c.total).abs();
+            max_grid_e_diff_3step = max_grid_e_diff_3step.max(e_diff);
+            assert!(
+                e_diff < 5e-4,
+                "3-step pose {idx} diff {e_diff}: gpu {} vs cpu {}",
+                g.total_energy,
+                c.total
+            );
+        }
+
+        for (idx, (pose, g)) in poses.iter().zip(&gpu.results).enumerate() {
+            let c_init = cpu_eval_chart_pose(
+                &header,
+                &grid_values,
+                &lig,
+                &weights,
+                pose.translation.map(f64::from),
+                cpu_quat_normalize(pose.orientation.map(f64::from)).unwrap(),
+                &pose
+                    .torsions
+                    .iter()
+                    .map(|&v| f64::from(v))
+                    .collect::<Vec<_>>(),
+                &vec![0.0; 6 + lig.joints.len()],
+            )
+            .unwrap();
+            assert!(
+                g.termination != LocalOptTermination::NumericalFailure,
+                "pose {idx} unexpected termination {:?}",
+                g.termination
+            );
+            assert!(
+                f64::from(g.total_energy) <= c_init.total + 1e-4,
+                "pose {idx} failed to descend: init {} -> gpu {}",
+                c_init.total,
+                g.total_energy
+            );
+            assert!(
+                g.is_feasible(1e-3),
+                "pose {idx} not feasible: {}",
+                g.max_box_violation
+            );
+        }
+
+        // Also verify full convergence agreement against FP64 on a smooth C^infinity
+        // flexible ligand (nested torsions + intra pairs) inside a single grid domain.
+        let mut smooth_header = header;
+        smooth_header.nx = 2;
+        smooth_header.ny = 2;
+        smooth_header.nz = 2;
+        smooth_header.spacing = 16.0;
+        smooth_header.origin_x = -8.0;
+        smooth_header.origin_y = -8.0;
+        smooth_header.origin_z = -8.0;
+        smooth_header.box_min_x = -8.0;
+        smooth_header.box_min_y = -8.0;
+        smooth_header.box_min_z = -8.0;
+        smooth_header.box_max_x = 8.0;
+        smooth_header.box_max_y = 8.0;
+        smooth_header.box_max_z = 8.0;
+        let smooth_grid_vals = vec![0.0f32; 19 * 8];
+        let smooth_grid = GpuReceptorGrid::upload(0, smooth_header, &smooth_grid_vals).unwrap();
+        let mut smooth_ws =
+            GpuLocalOptWorkspace::new(&smooth_grid, &lig, weights, poses.len()).unwrap();
+        let smooth_opts = LocalOptOptions {
+            max_iterations: 400,
+            ..options
+        };
+        let _warmup_s = smooth_ws
+            .minimize_batch(&smooth_grid, &poses, smooth_opts)
+            .unwrap();
+        let gpu_smooth = smooth_ws
+            .minimize_batch(&smooth_grid, &poses, smooth_opts)
+            .unwrap();
+
+        let mut max_smooth_e_diff = 0.0f64;
+        for (idx, (pose, g)) in poses.iter().zip(&gpu_smooth.results).enumerate() {
+            let c = cpu_fp64_minimize_chart_bfgs(
+                &smooth_header,
+                &smooth_grid_vals,
+                &lig,
+                &weights,
+                pose,
+                smooth_opts,
+            );
+            let e_diff = (f64::from(g.total_energy) - c.total).abs();
+            max_smooth_e_diff = max_smooth_e_diff.max(e_diff);
+            assert!(
+                g.termination != LocalOptTermination::NumericalFailure,
+                "smooth pose {idx} unexpected termination {:?}",
+                g.termination
+            );
+            assert!(
+                e_diff < 1e-4,
+                "smooth pose {idx} energy diff {e_diff}: gpu {} ({:?}) vs cpu {} ({:?})",
+                g.total_energy,
+                g.termination,
+                c.total,
+                c.termination
+            );
+        }
+        eprintln!(
+            "Synthetic 32 poses: grid 3-step max |dE| = {max_grid_e_diff_3step:.3e}, smooth max |dE| = {max_smooth_e_diff:.3e}, timing = {:?}",
+            gpu.timing
+        );
+    }
+
+    #[test]
+    #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+    fn live_gpu_local_opt_matches_cpu_fp64_3ptb_and_10gs() {
+        let weights = default_weights();
+        let options = LocalOptOptions {
+            max_iterations: 150,
+            max_evaluations: 2000,
+            gradient_tolerance: 1e-4,
+            ..LocalOptOptions::default()
+        };
+
+        // 1. 3PTB (Trypsin - Benzamidine, 12 PDBQT atoms, 1 active torsion, 2010 receptor atoms)
+        let c_3ptb = load_fixture_complex(
+            include_str!("../../../fixtures/pdb_complexes/3ptb/receptor.fdmol"),
+            include_str!("../../../fixtures/pdb_complexes/3ptb/receptor.pdbqt"),
+            include_str!("../../../fixtures/pdb_complexes/3ptb/ligand.fdmol"),
+            include_str!("../../../fixtures/pdb_complexes/3ptb/ligand.pdbqt"),
+            [-1.8555, 14.366, 16.748],
+            [20.0, 20.0, 20.0],
+            0.5,
+        );
+        let grid_3ptb = GpuReceptorGrid::upload(0, c_3ptb.header, &c_3ptb.grid_values).unwrap();
+        let mut poses_3ptb = Vec::new();
+        for i in 0..32usize {
+            let s = i as f32;
+            let phi = [
+                0.22 * (s * 0.7).sin(),
+                0.22 * (s * 1.1).cos(),
+                0.22 * (s * 0.5).sin(),
+            ];
+            let q = cpu_quat_exp(phi.map(f64::from)).unwrap().map(|v| v as f32);
+            poses_3ptb.push(LocalOptPoseF32 {
+                translation: [
+                    0.5 * (s * 0.9).sin(),
+                    0.5 * (s * 1.2).cos(),
+                    0.5 * (s * 0.6).sin(),
+                ],
+                orientation: q,
+                torsions: vec![0.4 * (s * 0.8).cos()],
+            });
+        }
+        let mut ws_3ptb =
+            GpuLocalOptWorkspace::new(&grid_3ptb, &c_3ptb.ligand, weights, poses_3ptb.len())
+                .unwrap();
+        let _warmup = ws_3ptb
+            .minimize_batch(&grid_3ptb, &poses_3ptb, options)
+            .unwrap();
+        let gpu_3ptb = ws_3ptb
+            .minimize_batch(&grid_3ptb, &poses_3ptb, options)
+            .unwrap();
+
+        let short_3ptb = LocalOptOptions {
+            max_iterations: 3,
+            ..options
+        };
+        let gpu_3ptb_3 = ws_3ptb
+            .minimize_batch(&grid_3ptb, &poses_3ptb, short_3ptb)
+            .unwrap();
+        for (idx, (start_pose, g)) in poses_3ptb.iter().zip(&gpu_3ptb_3.results).enumerate() {
+            let c = cpu_fp64_minimize_chart_bfgs(
+                &c_3ptb.header,
+                &c_3ptb.grid_values,
+                &c_3ptb.ligand,
+                &weights,
+                start_pose,
+                short_3ptb,
+            );
+            let e_diff = (f64::from(g.total_energy) - c.total).abs();
+            assert!(
+                e_diff < 1e-3,
+                "3ptb 3-step pose {idx}: gpu {} vs cpu {}",
+                g.total_energy,
+                c.total
+            );
+        }
+
+        let mut max_e_diff_3ptb = 0.0f64;
+        let mut max_rmsd_3ptb = 0.0f64;
+        for (idx, (start_pose, g)) in poses_3ptb.iter().zip(&gpu_3ptb.results).enumerate() {
+            let c_init = cpu_eval_chart_pose(
+                &c_3ptb.header,
+                &c_3ptb.grid_values,
+                &c_3ptb.ligand,
+                &weights,
+                start_pose.translation.map(f64::from),
+                cpu_quat_normalize(start_pose.orientation.map(f64::from)).unwrap(),
+                &start_pose
+                    .torsions
+                    .iter()
+                    .map(|&v| f64::from(v))
+                    .collect::<Vec<_>>(),
+                &vec![0.0; 6 + c_3ptb.ligand.joints.len()],
+            )
+            .unwrap();
+            let c = cpu_fp64_minimize_chart_bfgs(
+                &c_3ptb.header,
+                &c_3ptb.grid_values,
+                &c_3ptb.ligand,
+                &weights,
+                start_pose,
+                options,
+            );
+            assert!(
+                f64::from(g.total_energy) <= c_init.total + 1e-4,
+                "3ptb pose {idx} failed to descend: init {} -> gpu {}",
+                c_init.total,
+                g.total_energy
+            );
+            let g_eval = cpu_eval_chart_pose(
+                &c_3ptb.header,
+                &c_3ptb.grid_values,
+                &c_3ptb.ligand,
+                &weights,
+                g.pose.translation.map(f64::from),
+                cpu_quat_normalize(g.pose.orientation.map(f64::from)).unwrap(),
+                &g.pose
+                    .torsions
+                    .iter()
+                    .map(|&v| f64::from(v))
+                    .collect::<Vec<_>>(),
+                &vec![0.0; 6 + c_3ptb.ligand.joints.len()],
+            )
+            .unwrap();
+            let e_diff = (f64::from(g.total_energy) - c.total).abs();
+            let rmsd = heavy_atom_rmsd(&c_3ptb.ligand, &g_eval.atom_coords, &c.atom_coords);
+            max_e_diff_3ptb = max_e_diff_3ptb.max(e_diff);
+            max_rmsd_3ptb = max_rmsd_3ptb.max(rmsd);
+            assert!(
+                e_diff < 0.25,
+                "3ptb pose {idx}: gpu E {} ({:?}, {} iters) vs cpu E {} ({:?}, {} iters)",
+                g.total_energy,
+                g.termination,
+                g.iterations,
+                c.total,
+                c.termination,
+                c.iterations
+            );
+        }
+        eprintln!(
+            "3PTB (12 atoms, 1 tor, 32 poses): max |E_gpu - E_cpu| = {max_e_diff_3ptb:.3e}, max RMSD = {max_rmsd_3ptb:.3e} A, timing = {:?}",
+            gpu_3ptb.timing
+        );
+
+        // 2. 10GS (GST P1-1 - VWW, 39 PDBQT atoms, 16 active torsions, 3972 receptor atoms)
+        let c_10gs = load_fixture_complex(
+            include_str!("../../../fixtures/pdb_complexes/10gs/receptor.fdmol"),
+            include_str!("../../../fixtures/pdb_complexes/10gs/receptor.pdbqt"),
+            include_str!("../../../fixtures/pdb_complexes/10gs/ligand.fdmol"),
+            include_str!("../../../fixtures/pdb_complexes/10gs/ligand.pdbqt"),
+            [10.414, 6.174, 27.5935],
+            [20.328, 20.0, 20.0],
+            0.5,
+        );
+        assert_eq!(c_10gs.ligand.atoms.len(), 39);
+        assert_eq!(c_10gs.ligand.joints.len(), 16);
+        assert!(!c_10gs.ligand.intra_pairs.is_empty());
+
+        let grid_10gs = GpuReceptorGrid::upload(0, c_10gs.header, &c_10gs.grid_values).unwrap();
+        let mut poses_10gs = Vec::new();
+        for i in 0..16usize {
+            let s = i as f32;
+            let phi = [
+                0.08 * (s * 0.7).sin(),
+                0.08 * (s * 1.1).cos(),
+                0.08 * (s * 0.5).sin(),
+            ];
+            let q = cpu_quat_exp(phi.map(f64::from)).unwrap().map(|v| v as f32);
+            let torsions: Vec<f32> = (0..16)
+                .map(|j| 0.12 * ((s + 1.0) * (j as f32 + 1.0) * 0.37).sin())
+                .collect();
+            poses_10gs.push(LocalOptPoseF32 {
+                translation: [
+                    0.25 * (s * 0.8).sin(),
+                    0.25 * (s * 1.3).cos(),
+                    0.25 * (s * 0.6).sin(),
+                ],
+                orientation: q,
+                torsions,
+            });
+        }
+        let mut ws_10gs =
+            GpuLocalOptWorkspace::new(&grid_10gs, &c_10gs.ligand, weights, poses_10gs.len())
+                .unwrap();
+        let _warmup = ws_10gs
+            .minimize_batch(&grid_10gs, &poses_10gs, options)
+            .unwrap();
+        let gpu_10gs = ws_10gs
+            .minimize_batch(&grid_10gs, &poses_10gs, options)
+            .unwrap();
+
+        let mut max_e_diff_10gs = 0.0f64;
+        let mut max_rmsd_10gs = 0.0f64;
+        for (idx, (start_pose, g)) in poses_10gs.iter().zip(&gpu_10gs.results).enumerate() {
+            let c_init = cpu_eval_chart_pose(
+                &c_10gs.header,
+                &c_10gs.grid_values,
+                &c_10gs.ligand,
+                &weights,
+                start_pose.translation.map(f64::from),
+                cpu_quat_normalize(start_pose.orientation.map(f64::from)).unwrap(),
+                &start_pose
+                    .torsions
+                    .iter()
+                    .map(|&v| f64::from(v))
+                    .collect::<Vec<_>>(),
+                &vec![0.0; 6 + c_10gs.ligand.joints.len()],
+            )
+            .unwrap();
+            let c = cpu_fp64_minimize_chart_bfgs(
+                &c_10gs.header,
+                &c_10gs.grid_values,
+                &c_10gs.ligand,
+                &weights,
+                start_pose,
+                options,
+            );
+            assert!(
+                f64::from(g.total_energy) <= c_init.total + 1e-3,
+                "10gs pose {idx} failed to descend: init {} -> gpu {}",
+                c_init.total,
+                g.total_energy
+            );
+            let g_eval = cpu_eval_chart_pose(
+                &c_10gs.header,
+                &c_10gs.grid_values,
+                &c_10gs.ligand,
+                &weights,
+                g.pose.translation.map(f64::from),
+                cpu_quat_normalize(g.pose.orientation.map(f64::from)).unwrap(),
+                &g.pose
+                    .torsions
+                    .iter()
+                    .map(|&v| f64::from(v))
+                    .collect::<Vec<_>>(),
+                &vec![0.0; 6 + c_10gs.ligand.joints.len()],
+            )
+            .unwrap();
+            let e_diff = (f64::from(g.total_energy) - c.total).abs();
+            let rmsd = heavy_atom_rmsd(&c_10gs.ligand, &g_eval.atom_coords, &c.atom_coords);
+            max_e_diff_10gs = max_e_diff_10gs.max(e_diff);
+            max_rmsd_10gs = max_rmsd_10gs.max(rmsd);
+            // Note: on piecewise trilinear grid with 22 DOFs, FP32 vs FP64 trajectories can
+            // cross slightly different cell boundaries after ~50-100 BFGS steps, so both
+            // should reach similar low-energy basins.
+            assert!(
+                e_diff < 1.0,
+                "10gs pose {idx}: gpu E {} ({:?}, {} iters) vs cpu E {} ({:?}, {} iters)",
+                g.total_energy,
+                g.termination,
+                g.iterations,
+                c.total,
+                c.termination,
+                c.iterations
+            );
+        }
+        eprintln!(
+            "10GS (39 atoms, 16 tor, {} intra pairs, 16 poses): max |E_gpu - E_cpu| = {max_e_diff_10gs:.3e}, max RMSD = {max_rmsd_10gs:.3e} A, timing = {:?}",
+            c_10gs.ligand.intra_pairs.len(),
+            gpu_10gs.timing
+        );
+    }
+}
