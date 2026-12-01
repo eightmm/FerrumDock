@@ -1,0 +1,1774 @@
+//! Deterministic seeded Metropolis Monte Carlo global docking search over a
+//! generic batched evaluator trait (`PoseSearchEvaluator`) and fixed-chart
+//! molecular local optimization (`Opt00Bfgs`, `Opt01Lbfgs`, `Opt02CautiousLbfgs`,
+//! `Opt03Adadelta`).
+
+use crate::rmsd::{
+    cluster_top_k, ClusteringConfig, DiversePoseCandidate, RmsdError, RmsdMetric,
+    DEFAULT_RMSD_CUTOFF_ANGSTROM,
+};
+use crate::{
+    minimize, minimize_adadelta, minimize_cautious_lbfgs, minimize_lbfgs, AdadeltaOptions,
+    BfgsOptions, CautiousLbfgsOptions, LbfgsOptions, OptimizeError, Termination,
+};
+use fd_core::{validate_buffers, wrap_angle_pi, EvalError, Objective, Pose, UnitQuaternion, Vec3};
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::f64::consts::{PI, TAU};
+use std::fmt;
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Deterministic SplitMix64 generator used for seed expansion and counter mixing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    pub const fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform `f64` in `[0, 1)` using 53 bits of precision.
+    pub fn next_f64_unit(&mut self) -> f64 {
+        const SCALE: f64 = 1.0 / ((1_u64 << 53) as f64);
+        ((self.next_u64() >> 11) as f64) * SCALE
+    }
+
+    /// Uniform `f64` strictly in `(0, 1)` for log-space acceptance checks.
+    pub fn next_f64_open01(&mut self) -> f64 {
+        const SCALE: f64 = 1.0 / ((1_u64 << 53) as f64);
+        (((self.next_u64() >> 11) as f64) + 0.5) * SCALE
+    }
+}
+
+/// Deterministic PCG64 (PCG-XSL-RR-128/64) pseudorandom number generator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pcg64 {
+    state: u128,
+    inc: u128,
+}
+
+impl Pcg64 {
+    const MULTIPLIER: u128 = 0x2360_ED05_1FC6_5DA4_4385_DF64_9FCC_F645;
+
+    pub fn from_seed_and_stream(seed: u128, stream: u128) -> Self {
+        let inc = (stream << 1) | 1;
+        let mut rng = Self { state: 0, inc };
+        let _ = rng.next_u64();
+        rng.state = rng.state.wrapping_add(seed);
+        let _ = rng.next_u64();
+        rng
+    }
+
+    /// Seed PCG64 deterministically from a 64-bit master seed and stream tag
+    /// using [`SplitMix64`].
+    pub fn from_splitmix(master_seed: u64, stream_tag: u64) -> Self {
+        let mut sm = SplitMix64::new(master_seed ^ stream_tag.rotate_left(17));
+        let seed_lo = u128::from(sm.next_u64());
+        let seed_hi = u128::from(sm.next_u64());
+        let stream_lo = u128::from(sm.next_u64());
+        let stream_hi = u128::from(sm.next_u64());
+        Self::from_seed_and_stream((seed_hi << 64) | seed_lo, (stream_hi << 64) | stream_lo)
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        let old = self.state;
+        self.state = old.wrapping_mul(Self::MULTIPLIER).wrapping_add(self.inc);
+        let xorshifted = ((old >> 64) as u64) ^ (old as u64);
+        let rot = (old >> 122) as u32;
+        xorshifted.rotate_right(rot)
+    }
+
+    /// Uniform `f64` in `[0, 1)` using 53 bits of precision.
+    pub fn next_f64_unit(&mut self) -> f64 {
+        const SCALE: f64 = 1.0 / ((1_u64 << 53) as f64);
+        ((self.next_u64() >> 11) as f64) * SCALE
+    }
+
+    /// Uniform `f64` strictly in `(0, 1)`.
+    pub fn next_f64_open01(&mut self) -> f64 {
+        const SCALE: f64 = 1.0 / ((1_u64 << 53) as f64);
+        (((self.next_u64() >> 11) as f64) + 0.5) * SCALE
+    }
+
+    pub fn uniform_range(&mut self, low: f64, high: f64) -> f64 {
+        low + (high - low) * self.next_f64_unit()
+    }
+
+    /// Uniform random vector on the unit sphere `S^2` (Marsaglia rejection).
+    pub fn uniform_unit_sphere(&mut self) -> Vec3 {
+        loop {
+            let x = 2.0 * self.next_f64_unit() - 1.0;
+            let y = 2.0 * self.next_f64_unit() - 1.0;
+            let s = x * x + y * y;
+            if s > 0.0 && s < 1.0 {
+                let factor = 2.0 * (1.0 - s).sqrt();
+                return Vec3::new(x * factor, y * factor, 1.0 - 2.0 * s);
+            }
+        }
+    }
+
+    /// Uniform random vector inside the 3D ball of radius `radius`.
+    pub fn uniform_ball(&mut self, radius: f64) -> Vec3 {
+        let dir = self.uniform_unit_sphere();
+        let r = radius * self.next_f64_unit().cbrt();
+        dir * r
+    }
+
+    /// Uniform Haar-measure orientation on SO(3) (Shoemake algorithm).
+    pub fn uniform_rotation(&mut self) -> Result<UnitQuaternion, EvalError> {
+        let u1 = self.next_f64_unit();
+        let u2 = TAU * self.next_f64_unit();
+        let u3 = TAU * self.next_f64_unit();
+        let r1 = (1.0 - u1).sqrt();
+        let r2 = u1.sqrt();
+        UnitQuaternion::new_normalized(r2 * u3.cos(), r1 * u2.sin(), r1 * u2.cos(), r2 * u3.sin())
+    }
+}
+
+#[repr(u64)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RngPhase {
+    Initialization = 1,
+    MoveSelection = 2,
+    MoveValue = 3,
+    Acceptance = 4,
+}
+
+/// Derive an independent, deterministic PCG64 stream from the logical search coordinates
+/// `(master_seed, ligand_identity_hash, chain_id, phase, proposal_index, retry_index)`.
+pub fn derive_stream_rng(
+    master_seed: u64,
+    ligand_identity_hash: u64,
+    chain_id: usize,
+    phase: RngPhase,
+    proposal_index: usize,
+    retry_index: usize,
+) -> Pcg64 {
+    let mut mixer = SplitMix64::new(master_seed);
+    let mix_u64 = |sm: &mut SplitMix64, val: u64| {
+        let k = sm.next_u64() ^ val;
+        *sm = SplitMix64::new(k);
+    };
+    mix_u64(&mut mixer, ligand_identity_hash);
+    mix_u64(&mut mixer, chain_id as u64);
+    mix_u64(&mut mixer, phase as u64);
+    mix_u64(&mut mixer, proposal_index as u64);
+    mix_u64(&mut mixer, retry_index as u64);
+    let seed_lo = u128::from(mixer.next_u64());
+    let seed_hi = u128::from(mixer.next_u64());
+    let stream_lo = u128::from(mixer.next_u64());
+    let stream_hi = u128::from(mixer.next_u64());
+    Pcg64::from_seed_and_stream((seed_hi << 64) | seed_lo, (stream_hi << 64) | stream_lo)
+}
+
+/// Local optimizer family from `docs/optimizers.md` (FD-009).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptimizerVariant {
+    Opt00Bfgs,
+    Opt01Lbfgs,
+    Opt02CautiousLbfgs,
+    Opt03Adadelta,
+}
+
+impl OptimizerVariant {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Opt00Bfgs => "opt00",
+            Self::Opt01Lbfgs => "opt01",
+            Self::Opt02CautiousLbfgs => "opt02",
+            Self::Opt03Adadelta => "opt03",
+        }
+    }
+}
+
+impl fmt::Display for OptimizerVariant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for OptimizerVariant {
+    type Err = SearchError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "opt00" | "bfgs" | "opt00-bfgs" => Ok(Self::Opt00Bfgs),
+            "opt01" | "lbfgs" | "opt01-lbfgs" => Ok(Self::Opt01Lbfgs),
+            "opt02" | "cautious-lbfgs" | "opt02-cautious-lbfgs" => Ok(Self::Opt02CautiousLbfgs),
+            "opt03" | "adadelta" | "opt03-adadelta" => Ok(Self::Opt03Adadelta),
+            _ => Err(SearchError::InvalidConfig(
+                "unknown optimizer variant; expected opt00|opt01|opt02|opt03",
+            )),
+        }
+    }
+}
+
+/// Separate empirical energy components in kcal/mol.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PoseEnergy {
+    pub intermolecular: f64,
+    pub intramolecular: f64,
+    pub box_penalty: f64,
+    pub constraint_penalty: f64,
+    pub search_objective: f64,
+}
+
+impl PoseEnergy {
+    pub fn is_finite(&self) -> bool {
+        self.intermolecular.is_finite()
+            && self.intramolecular.is_finite()
+            && self.box_penalty.is_finite()
+            && self.constraint_penalty.is_finite()
+            && self.search_objective.is_finite()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalTermination {
+    GradientConverged,
+    MaximumIterations,
+    MaximumEvaluations,
+    LineSearchFailed,
+}
+
+impl LocalTermination {
+    pub const fn is_eligible(self) -> bool {
+        !matches!(self, Self::LineSearchFailed)
+    }
+
+    pub const fn is_truncated(self) -> bool {
+        matches!(self, Self::MaximumIterations | Self::MaximumEvaluations)
+    }
+}
+
+impl From<Termination> for LocalTermination {
+    fn from(t: Termination) -> Self {
+        match t {
+            Termination::GradientConverged => Self::GradientConverged,
+            Termination::MaximumIterations => Self::MaximumIterations,
+            Termination::MaximumEvaluations => Self::MaximumEvaluations,
+            Termination::LineSearchFailed => Self::LineSearchFailed,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PoseEvaluation {
+    pub energy: PoseEnergy,
+    /// Ligand atom coordinates in receptor frame (angstroms).
+    pub atom_coords: Vec<Vec3>,
+    /// Derivative of `search_objective` with respect to `(delta_t, delta_omega, delta_theta)`.
+    pub param_gradient: Vec<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalOptOutcome {
+    pub pose: Pose,
+    pub energy: PoseEnergy,
+    pub atom_coords: Vec<Vec3>,
+    pub gradient_norm: f64,
+    pub iterations: usize,
+    pub evaluations: usize,
+    pub termination: LocalTermination,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalOptConfig {
+    pub variant: OptimizerVariant,
+    pub max_iterations: usize,
+    pub max_evaluations: usize,
+    pub max_line_search_steps: usize,
+    pub gradient_tolerance: f64,
+    pub initial_step: f64,
+    pub min_step: f64,
+    pub armijo_c1: f64,
+    pub backtrack_factor: f64,
+    /// Rotation chart radius strictly below `PI` radians.
+    pub rotation_chart_radius: f64,
+    pub lbfgs_history: usize,
+    pub cautious_eps: f64,
+    pub curvature_c2: f64,
+    pub adadelta_rho: f64,
+    pub adadelta_eps: f64,
+    pub adadelta_max_step_norm: f64,
+}
+
+impl Default for LocalOptConfig {
+    fn default() -> Self {
+        let bfgs = BfgsOptions::default();
+        let lbfgs = LbfgsOptions::default();
+        let cautious = CautiousLbfgsOptions::default();
+        let adadelta = AdadeltaOptions::default();
+        Self {
+            variant: OptimizerVariant::Opt00Bfgs,
+            max_iterations: 100,
+            max_evaluations: 256,
+            max_line_search_steps: bfgs.max_line_search_steps,
+            gradient_tolerance: 1e-4,
+            initial_step: bfgs.initial_step,
+            min_step: bfgs.min_step,
+            armijo_c1: bfgs.armijo_c1,
+            backtrack_factor: bfgs.backtrack_factor,
+            rotation_chart_radius: PI - 1e-3,
+            lbfgs_history: lbfgs.history_size,
+            cautious_eps: cautious.cautious_eps,
+            curvature_c2: cautious.curvature_c2,
+            adadelta_rho: adadelta.rho,
+            adadelta_eps: adadelta.epsilon,
+            adadelta_max_step_norm: adadelta.max_step_norm,
+        }
+    }
+}
+
+impl LocalOptConfig {
+    pub fn validate(&self) -> Result<(), SearchError> {
+        if !self.rotation_chart_radius.is_finite()
+            || self.rotation_chart_radius <= 0.0
+            || self.rotation_chart_radius >= PI
+        {
+            return Err(SearchError::InvalidConfig(
+                "rotation_chart_radius must be finite and in (0, PI)",
+            ));
+        }
+        match self.variant {
+            OptimizerVariant::Opt00Bfgs => self
+                .to_bfgs_options(self.max_evaluations)
+                .validate()
+                .map_err(|_| SearchError::InvalidConfig("invalid Opt00Bfgs options")),
+            OptimizerVariant::Opt01Lbfgs => self
+                .to_lbfgs_options(self.max_evaluations)
+                .validate()
+                .map_err(|_| SearchError::InvalidConfig("invalid Opt01Lbfgs options")),
+            OptimizerVariant::Opt02CautiousLbfgs => self
+                .to_cautious_options(self.max_evaluations)
+                .validate()
+                .map_err(|_| SearchError::InvalidConfig("invalid Opt02CautiousLbfgs options")),
+            OptimizerVariant::Opt03Adadelta => self
+                .to_adadelta_options(self.max_evaluations)
+                .validate()
+                .map_err(|_| SearchError::InvalidConfig("invalid Opt03Adadelta options")),
+        }
+    }
+
+    fn to_bfgs_options(&self, max_evaluations: usize) -> BfgsOptions {
+        BfgsOptions {
+            max_iterations: self.max_iterations,
+            max_evaluations,
+            max_line_search_steps: self.max_line_search_steps,
+            gradient_tolerance: self.gradient_tolerance,
+            initial_step: self.initial_step,
+            min_step: self.min_step,
+            armijo_c1: self.armijo_c1,
+            backtrack_factor: self.backtrack_factor,
+        }
+    }
+
+    fn to_lbfgs_options(&self, max_evaluations: usize) -> LbfgsOptions {
+        LbfgsOptions {
+            history_size: self.lbfgs_history,
+            max_iterations: self.max_iterations,
+            max_evaluations,
+            max_line_search_steps: self.max_line_search_steps,
+            gradient_tolerance: self.gradient_tolerance,
+            initial_step: self.initial_step,
+            min_step: self.min_step,
+            armijo_c1: self.armijo_c1,
+            backtrack_factor: self.backtrack_factor,
+        }
+    }
+
+    fn to_cautious_options(&self, max_evaluations: usize) -> CautiousLbfgsOptions {
+        CautiousLbfgsOptions {
+            history_size: self.lbfgs_history,
+            cautious_eps: self.cautious_eps,
+            armijo_c1: self.armijo_c1,
+            curvature_c2: self.curvature_c2,
+            max_iterations: self.max_iterations,
+            max_evaluations,
+            max_line_search_steps: self.max_line_search_steps,
+            gradient_tolerance: self.gradient_tolerance,
+            initial_step: self.initial_step,
+            min_step: self.min_step,
+            max_step: 1e6,
+        }
+    }
+
+    fn to_adadelta_options(&self, max_evaluations: usize) -> AdadeltaOptions {
+        AdadeltaOptions {
+            rho: self.adadelta_rho,
+            epsilon: self.adadelta_eps,
+            max_step_norm: self.adadelta_max_step_norm,
+            max_iterations: self.max_iterations,
+            max_evaluations,
+            gradient_tolerance: self.gradient_tolerance,
+        }
+    }
+}
+
+/// Axis-aligned search box used for random root sampling and output feasibility.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SearchBoxBounds {
+    pub center: Vec3,
+    pub size: Vec3,
+    pub feasibility_tolerance_angstrom: f64,
+}
+
+impl SearchBoxBounds {
+    pub fn new(center: Vec3, size: Vec3) -> Result<Self, SearchError> {
+        let bounds = Self {
+            center,
+            size,
+            feasibility_tolerance_angstrom: 1e-4,
+        };
+        bounds.validate()?;
+        Ok(bounds)
+    }
+
+    pub fn validate(&self) -> Result<(), SearchError> {
+        if !self.center.is_finite() || !self.size.is_finite() {
+            return Err(SearchError::InvalidConfig(
+                "search box center/size must be finite",
+            ));
+        }
+        if self.size.x <= 0.0 || self.size.y <= 0.0 || self.size.z <= 0.0 {
+            return Err(SearchError::InvalidConfig(
+                "search box size must be positive on all axes",
+            ));
+        }
+        if !self.feasibility_tolerance_angstrom.is_finite()
+            || self.feasibility_tolerance_angstrom < 0.0
+        {
+            return Err(SearchError::InvalidConfig(
+                "feasibility_tolerance_angstrom must be finite and non-negative",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn min_corner(&self) -> Vec3 {
+        self.center - self.size * 0.5
+    }
+
+    pub fn max_corner(&self) -> Vec3 {
+        self.center + self.size * 0.5
+    }
+
+    pub fn max_violation(&self, coords: &[Vec3]) -> f64 {
+        let min_c = self.min_corner();
+        let max_c = self.max_corner();
+        let mut max_v = 0.0_f64;
+        for &x in coords {
+            if !x.is_finite() {
+                return f64::INFINITY;
+            }
+            let clamped = Vec3::new(
+                x.x.max(min_c.x).min(max_c.x),
+                x.y.max(min_c.y).min(max_c.y),
+                x.z.max(min_c.z).min(max_c.z),
+            );
+            let v = (x - clamped).norm();
+            if v > max_v {
+                max_v = v;
+            }
+        }
+        max_v
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MutationProbabilities {
+    pub translation: f64,
+    pub rotation: f64,
+    pub torsion: f64,
+}
+
+impl Default for MutationProbabilities {
+    fn default() -> Self {
+        Self {
+            translation: 0.35,
+            rotation: 0.35,
+            torsion: 0.30,
+        }
+    }
+}
+
+impl MutationProbabilities {
+    pub fn validate(&self) -> Result<(), SearchError> {
+        if ![self.translation, self.rotation, self.torsion]
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.0)
+        {
+            return Err(SearchError::InvalidConfig(
+                "mutation probabilities must be finite and non-negative",
+            ));
+        }
+        if self.translation + self.rotation <= 0.0 {
+            return Err(SearchError::InvalidConfig(
+                "translation + rotation probability must be positive",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchConfig {
+    pub seed: u64,
+    pub ligand_identity_hash: u64,
+    pub num_chains: usize,
+    pub proposals_per_chain: usize,
+    pub max_init_retries_per_chain: usize,
+    /// Optional strict global joint-evaluation budget partitioned across chains before launch.
+    pub max_total_evaluations: Option<usize>,
+    /// Metropolis energy temperature `k_B * T` in kcal/mol (`0.0` = greedy downhill/equal).
+    pub temperature_energy: f64,
+    pub translation_step_angstrom: f64,
+    pub rotation_step_rad: f64,
+    pub torsion_step_rad: f64,
+    pub mutation_probs: MutationProbabilities,
+    pub local_opt: LocalOptConfig,
+    pub archive_capacity: usize,
+    pub archive_rmsd_cutoff: f64,
+    pub energy_window: Option<f64>,
+    pub num_modes: usize,
+    pub rmsd_metric: RmsdMetric,
+    pub search_box: SearchBoxBounds,
+}
+
+impl SearchConfig {
+    pub fn new(search_box: SearchBoxBounds) -> Self {
+        Self {
+            seed: 42,
+            ligand_identity_hash: 0,
+            num_chains: 8,
+            proposals_per_chain: 32,
+            max_init_retries_per_chain: 4,
+            max_total_evaluations: None,
+            temperature_energy: 1.2,
+            translation_step_angstrom: 2.0,
+            rotation_step_rad: 1.0,
+            torsion_step_rad: PI,
+            mutation_probs: MutationProbabilities::default(),
+            local_opt: LocalOptConfig::default(),
+            archive_capacity: 64,
+            archive_rmsd_cutoff: DEFAULT_RMSD_CUTOFF_ANGSTROM,
+            energy_window: Some(3.0),
+            num_modes: 9,
+            rmsd_metric: RmsdMetric::DirectAtomOrder,
+            search_box,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), SearchError> {
+        self.search_box.validate()?;
+        self.mutation_probs.validate()?;
+        self.local_opt.validate()?;
+        if self.num_chains == 0 {
+            return Err(SearchError::InvalidConfig("num_chains must be positive"));
+        }
+        if !self.temperature_energy.is_finite() || self.temperature_energy < 0.0 {
+            return Err(SearchError::InvalidConfig(
+                "temperature_energy must be finite and non-negative",
+            ));
+        }
+        if !self.translation_step_angstrom.is_finite() || self.translation_step_angstrom <= 0.0 {
+            return Err(SearchError::InvalidConfig(
+                "translation_step_angstrom must be finite and positive",
+            ));
+        }
+        if !self.rotation_step_rad.is_finite() || self.rotation_step_rad <= 0.0 {
+            return Err(SearchError::InvalidConfig(
+                "rotation_step_rad must be finite and positive",
+            ));
+        }
+        if !self.torsion_step_rad.is_finite() || self.torsion_step_rad <= 0.0 {
+            return Err(SearchError::InvalidConfig(
+                "torsion_step_rad must be finite and positive",
+            ));
+        }
+        if self.archive_capacity == 0 || self.num_modes == 0 {
+            return Err(SearchError::InvalidConfig(
+                "archive_capacity and num_modes must be positive",
+            ));
+        }
+        if !self.archive_rmsd_cutoff.is_finite() || self.archive_rmsd_cutoff < 0.0 {
+            return Err(SearchError::InvalidConfig(
+                "archive_rmsd_cutoff must be finite and non-negative",
+            ));
+        }
+        if let Some(w) = self.energy_window {
+            if !w.is_finite() || w < 0.0 {
+                return Err(SearchError::InvalidConfig(
+                    "energy_window must be finite and non-negative",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CandidatePose {
+    pub candidate_id: u64,
+    pub chain_id: usize,
+    pub proposal_index: usize,
+    pub pose: Pose,
+    pub energy: PoseEnergy,
+    pub heavy_coords: Vec<Vec3>,
+    pub atom_coords: Vec<Vec3>,
+    pub local_termination: LocalTermination,
+    pub local_truncated: bool,
+    pub local_evaluations: usize,
+    pub local_iterations: usize,
+    pub max_box_violation_angstrom: f64,
+    pub feasible: bool,
+}
+
+impl DiversePoseCandidate for CandidatePose {
+    fn sort_energy(&self) -> f64 {
+        self.energy.search_objective
+    }
+    fn heavy_coords(&self) -> &[Vec3] {
+        &self.heavy_coords
+    }
+    fn tie_break_key(&self) -> (usize, usize, u64) {
+        (self.chain_id, self.proposal_index, self.candidate_id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchStopReason {
+    Completed,
+    EvaluationBudgetExhausted,
+    Cancelled,
+    NoFeasiblePoses,
+    AllChainsFailedInitialization,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchAccounting {
+    pub chains_requested: usize,
+    pub chains_initialized: usize,
+    pub chains_failed_initialization: usize,
+    pub init_attempts: usize,
+    pub proposals_attempted: usize,
+    pub proposals_accepted_mc: usize,
+    pub proposals_rejected_mc: usize,
+    pub proposals_rejected_local_failure: usize,
+    pub proposals_truncated_local: usize,
+    pub proposals_infeasible: usize,
+    pub total_joint_evaluations: usize,
+    pub total_energy_only_evaluations: usize,
+    pub total_local_iterations: usize,
+    pub cancelled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct McSearchResult {
+    pub candidates: Vec<CandidatePose>,
+    pub best_search_pose: Option<CandidatePose>,
+    pub stop_reason: SearchStopReason,
+    pub accounting: SearchAccounting,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SearchError {
+    InvalidConfig(&'static str),
+    EvaluatorMismatch(&'static str),
+    Evaluation(EvalError),
+    LocalOptimizer(OptimizeError),
+    Rmsd(RmsdError),
+}
+
+impl fmt::Display for SearchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidConfig(msg) | Self::EvaluatorMismatch(msg) => f.write_str(msg),
+            Self::Evaluation(err) => write!(f, "pose evaluation error: {err}"),
+            Self::LocalOptimizer(err) => write!(f, "local optimization error: {err}"),
+            Self::Rmsd(err) => write!(f, "RMSD/clustering error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for SearchError {}
+
+impl From<EvalError> for SearchError {
+    fn from(value: EvalError) -> Self {
+        Self::Evaluation(value)
+    }
+}
+
+impl From<OptimizeError> for SearchError {
+    fn from(value: OptimizeError) -> Self {
+        Self::LocalOptimizer(value)
+    }
+}
+
+impl From<RmsdError> for SearchError {
+    fn from(value: RmsdError) -> Self {
+        Self::Rmsd(value)
+    }
+}
+
+/// Generic pose evaluation & local-optimization backend trait supporting both CPU
+/// reference systems and GPU batched device backends.
+pub trait PoseSearchEvaluator {
+    /// Number of active torsion DOFs (`pose.torsions.len()`).
+    fn active_torsions(&self) -> usize;
+
+    /// Indices inside `PoseEvaluation::atom_coords` corresponding to heavy atoms.
+    fn heavy_atom_indices(&self) -> &[usize];
+
+    /// Evaluate energy, coordinates, and `(g_t, g_omega, g_theta)` at `pose`.
+    fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError>;
+
+    /// Batched evaluation; GPU backends can override with a single batched launch.
+    fn evaluate_batch(&self, poses: &[Pose]) -> Vec<Result<PoseEvaluation, EvalError>> {
+        poses.iter().map(|p| self.evaluate_pose(p)).collect()
+    }
+
+    /// Locally optimize a batch of starting poses with per-pose evaluation budgets.
+    ///
+    /// Default implementation runs the fixed-chart molecular local optimizer over
+    /// `evaluate_pose`; GPU backends can override to execute device-resident
+    /// batched local minimization without per-step host callbacks.
+    fn optimize_batch(
+        &self,
+        starts: &[Pose],
+        config: &LocalOptConfig,
+        max_evaluations_per_pose: &[usize],
+    ) -> Result<Vec<Result<LocalOptOutcome, SearchError>>, SearchError> {
+        if starts.len() != max_evaluations_per_pose.len() {
+            return Err(SearchError::InvalidConfig(
+                "starts and max_evaluations_per_pose lengths must match",
+            ));
+        }
+        Ok(starts
+            .iter()
+            .zip(max_evaluations_per_pose)
+            .map(|(start, &budget)| optimize_pose_local(self, start, config, budget))
+            .collect())
+    }
+}
+
+/// Compute `J_left(phi)^T * g_omega` for the fixed rotational chart
+/// `Q(phi) = Exp(phi) * Q0` (`docs/search-and-pose-spec.md` section 3.1).
+pub fn left_jacobian_transpose(phi: Vec3, g_omega: Vec3) -> Vec3 {
+    let r = phi.norm();
+    let (c1, c2) = if r < 1e-4 {
+        let r2 = r * r;
+        let r4 = r2 * r2;
+        (
+            0.5 - r2 / 24.0 + r4 / 720.0,
+            1.0 / 6.0 - r2 / 120.0 + r4 / 5040.0,
+        )
+    } else {
+        let r2 = r * r;
+        ((1.0 - r.cos()) / r2, (r - r.sin()) / (r2 * r))
+    };
+    let k_g = phi.cross(g_omega);
+    let k2_g = phi.cross(k_g);
+    g_omega - k_g * c1 + k2_g * c2
+}
+
+type EvalCacheEntry = (Vec<f64>, PoseEnergy, Vec<Vec3>);
+
+struct FixedChartObjective<'a, E: PoseSearchEvaluator + ?Sized> {
+    evaluator: &'a E,
+    base_pose: Pose,
+    rotation_chart_radius: f64,
+    cache_limit: usize,
+    evaluator_calls: Cell<usize>,
+    eval_cache: RefCell<VecDeque<EvalCacheEntry>>,
+}
+
+impl<E: PoseSearchEvaluator + ?Sized> FixedChartObjective<'_, E> {
+    fn pose_from_chart(&self, z: &[f64], wrap_torsions: bool) -> Result<Pose, EvalError> {
+        let phi = Vec3::new(z[3], z[4], z[5]);
+        let r = phi.norm();
+        if !r.is_finite() || r >= self.rotation_chart_radius {
+            return Err(EvalError::NonFinite("rotation chart radius exceeded"));
+        }
+        let translation = self.base_pose.translation + Vec3::new(z[0], z[1], z[2]);
+        let orientation = UnitQuaternion::from_rotation_vector(phi)?
+            .mul(self.base_pose.orientation)
+            .canonicalize();
+        let mut torsions = Vec::with_capacity(self.base_pose.torsions.len());
+        for (&theta0, &eta) in self.base_pose.torsions.iter().zip(&z[6..]) {
+            let angle = theta0 + eta;
+            torsions.push(if wrap_torsions {
+                wrap_angle_pi(angle)?
+            } else {
+                angle
+            });
+        }
+        Ok(Pose {
+            translation,
+            orientation,
+            torsions,
+        })
+    }
+}
+
+impl<E: PoseSearchEvaluator + ?Sized> Objective for FixedChartObjective<'_, E> {
+    fn dimension(&self) -> usize {
+        6 + self.base_pose.torsions.len()
+    }
+
+    fn evaluate(&self, z: &[f64], grad: &mut [f64]) -> Result<f64, EvalError> {
+        let dim = self.dimension();
+        validate_buffers(z, grad, dim)?;
+        let pose = self.pose_from_chart(z, false)?;
+        self.evaluator_calls.set(self.evaluator_calls.get() + 1);
+        let eval = self.evaluator.evaluate_pose(&pose)?;
+        if eval.param_gradient.len() != dim {
+            return Err(EvalError::Dimension {
+                expected: dim,
+                actual: eval.param_gradient.len(),
+            });
+        }
+        if !eval.energy.is_finite() || !eval.atom_coords.iter().all(|c| c.is_finite()) {
+            return Err(EvalError::NonFinite("pose evaluation output"));
+        }
+        grad[0..3].copy_from_slice(&eval.param_gradient[0..3]);
+        let g_omega = Vec3::new(
+            eval.param_gradient[3],
+            eval.param_gradient[4],
+            eval.param_gradient[5],
+        );
+        let g_phi = left_jacobian_transpose(Vec3::new(z[3], z[4], z[5]), g_omega);
+        grad[3] = g_phi.x;
+        grad[4] = g_phi.y;
+        grad[5] = g_phi.z;
+        grad[6..].copy_from_slice(&eval.param_gradient[6..]);
+
+        let mut cache = self.eval_cache.borrow_mut();
+        if cache.len() >= self.cache_limit {
+            cache.pop_front();
+        }
+        cache.push_back((z.to_vec(), eval.energy, eval.atom_coords));
+        Ok(eval.energy.search_objective)
+    }
+}
+
+/// Optimize a single `start_pose` on the fixed local chart around `start_pose`.
+pub fn optimize_pose_local<E: PoseSearchEvaluator + ?Sized>(
+    evaluator: &E,
+    start_pose: &Pose,
+    config: &LocalOptConfig,
+    max_evaluations: usize,
+) -> Result<LocalOptOutcome, SearchError> {
+    config.validate()?;
+    if max_evaluations == 0 {
+        return Err(SearchError::InvalidConfig(
+            "max_evaluations budget must be positive",
+        ));
+    }
+    start_pose.validate()?;
+    if start_pose.torsions.len() != evaluator.active_torsions() {
+        return Err(SearchError::EvaluatorMismatch(
+            "start_pose torsion count disagrees with evaluator",
+        ));
+    }
+    let dim = start_pose.dof();
+    let obj = FixedChartObjective {
+        evaluator,
+        base_pose: start_pose.clone(),
+        rotation_chart_radius: config.rotation_chart_radius,
+        cache_limit: config.max_line_search_steps + 4,
+        evaluator_calls: Cell::new(0),
+        eval_cache: RefCell::new(VecDeque::with_capacity(config.max_line_search_steps + 4)),
+    };
+    let zeros = vec![0.0; dim];
+    let opt_res = match config.variant {
+        OptimizerVariant::Opt00Bfgs => {
+            minimize(&obj, &zeros, &config.to_bfgs_options(max_evaluations))?
+        }
+        OptimizerVariant::Opt01Lbfgs => {
+            minimize_lbfgs(&obj, &zeros, &config.to_lbfgs_options(max_evaluations))?
+        }
+        OptimizerVariant::Opt02CautiousLbfgs => {
+            minimize_cautious_lbfgs(&obj, &zeros, &config.to_cautious_options(max_evaluations))?
+        }
+        OptimizerVariant::Opt03Adadelta => {
+            minimize_adadelta(&obj, &zeros, &config.to_adadelta_options(max_evaluations))?
+        }
+    };
+
+    let final_pose = obj.pose_from_chart(&opt_res.point, true)?;
+    let (energy, atom_coords) = obj
+        .eval_cache
+        .borrow()
+        .iter()
+        .rev()
+        .find(|(z, _, _)| *z == opt_res.point)
+        .map(|(_, e, coords)| (*e, coords.clone()))
+        .ok_or(SearchError::EvaluatorMismatch(
+            "accepted local-opt point missing from evaluation cache",
+        ))?;
+
+    Ok(LocalOptOutcome {
+        pose: final_pose,
+        energy,
+        atom_coords,
+        gradient_norm: opt_res.gradient_norm,
+        iterations: opt_res.iterations,
+        evaluations: obj.evaluator_calls.get(),
+        termination: LocalTermination::from(opt_res.termination),
+    })
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MoveKind {
+    Translation,
+    Rotation,
+    Torsion,
+}
+
+fn select_move(rng: &mut Pcg64, probs: MutationProbabilities, active_torsions: usize) -> MoveKind {
+    let p_t = probs.translation;
+    let p_r = probs.rotation;
+    let p_tor = if active_torsions > 0 {
+        probs.torsion
+    } else {
+        0.0
+    };
+    let total = p_t + p_r + p_tor;
+    let u = rng.next_f64_unit() * total;
+    if u < p_t {
+        MoveKind::Translation
+    } else if u < p_t + p_r {
+        MoveKind::Rotation
+    } else {
+        MoveKind::Torsion
+    }
+}
+
+fn mutate_pose(
+    pose: &Pose,
+    kind: MoveKind,
+    rng: &mut Pcg64,
+    config: &SearchConfig,
+) -> Result<Pose, EvalError> {
+    let mut trial = pose.clone();
+    match kind {
+        MoveKind::Translation => {
+            trial.translation =
+                trial.translation + rng.uniform_ball(config.translation_step_angstrom);
+        }
+        MoveKind::Rotation => {
+            let axis = rng.uniform_unit_sphere();
+            let angle = rng.uniform_range(-config.rotation_step_rad, config.rotation_step_rad);
+            trial.orientation = UnitQuaternion::from_rotation_vector(axis * angle)?
+                .mul(trial.orientation)
+                .canonicalize();
+        }
+        MoveKind::Torsion => {
+            if !trial.torsions.is_empty() {
+                let idx = (rng.next_u64() as usize) % trial.torsions.len();
+                let delta = rng.uniform_range(-config.torsion_step_rad, config.torsion_step_rad);
+                trial.torsions[idx] = wrap_angle_pi(trial.torsions[idx] + delta)?;
+            }
+        }
+    }
+    Ok(trial)
+}
+
+fn sample_initial_pose(
+    rng: &mut Pcg64,
+    box_bounds: &SearchBoxBounds,
+    active_torsions: usize,
+) -> Result<Pose, EvalError> {
+    let min_c = box_bounds.min_corner();
+    let max_c = box_bounds.max_corner();
+    let translation = Vec3::new(
+        rng.uniform_range(min_c.x, max_c.x),
+        rng.uniform_range(min_c.y, max_c.y),
+        rng.uniform_range(min_c.z, max_c.z),
+    );
+    let orientation = rng.uniform_rotation()?;
+    let torsions = (0..active_torsions)
+        .map(|_| rng.uniform_range(-PI, PI))
+        .collect();
+    Ok(Pose {
+        translation,
+        orientation,
+        torsions,
+    })
+}
+
+fn extract_heavy_coords(
+    atom_coords: &[Vec3],
+    heavy_indices: &[usize],
+) -> Result<Vec<Vec3>, SearchError> {
+    let mut heavy = Vec::with_capacity(heavy_indices.len());
+    for &idx in heavy_indices {
+        let coord = *atom_coords.get(idx).ok_or(SearchError::EvaluatorMismatch(
+            "heavy atom index out of bounds",
+        ))?;
+        if !coord.is_finite() {
+            return Err(SearchError::Evaluation(EvalError::NonFinite(
+                "heavy atom coordinate",
+            )));
+        }
+        heavy.push(coord);
+    }
+    Ok(heavy)
+}
+
+struct ChainState {
+    initialized: bool,
+    current_pose: Pose,
+    current_energy: PoseEnergy,
+    remaining_quota: usize,
+}
+
+/// Run deterministic Metropolis Monte Carlo docking search.
+pub fn run_mc_search<E: PoseSearchEvaluator + ?Sized>(
+    evaluator: &E,
+    config: &SearchConfig,
+) -> Result<McSearchResult, SearchError> {
+    run_mc_search_with_cancel(evaluator, config, None)
+}
+
+/// Run deterministic Metropolis Monte Carlo docking search with optional
+/// cooperative cancellation checked at safe batch boundaries.
+pub fn run_mc_search_with_cancel<E: PoseSearchEvaluator + ?Sized>(
+    evaluator: &E,
+    config: &SearchConfig,
+    cancel: Option<&AtomicBool>,
+) -> Result<McSearchResult, SearchError> {
+    config.validate()?;
+    let active_torsions = evaluator.active_torsions();
+    let heavy_indices = evaluator.heavy_atom_indices();
+    if heavy_indices.is_empty() {
+        return Err(SearchError::EvaluatorMismatch(
+            "evaluator must expose at least one heavy atom",
+        ));
+    }
+
+    let mut chains: Vec<ChainState> = (0..config.num_chains)
+        .map(|c| {
+            let quota = match config.max_total_evaluations {
+                Some(total) => {
+                    total / config.num_chains + usize::from(c < total % config.num_chains)
+                }
+                None => usize::MAX,
+            };
+            ChainState {
+                initialized: false,
+                current_pose: Pose::identity(active_torsions),
+                current_energy: PoseEnergy::default(),
+                remaining_quota: quota,
+            }
+        })
+        .collect();
+
+    let mut accounting = SearchAccounting {
+        chains_requested: config.num_chains,
+        ..SearchAccounting::default()
+    };
+    let mut archive_pool: Vec<CandidatePose> = Vec::new();
+    let mut best_search_pose: Option<CandidatePose> = None;
+    let mut next_candidate_id: u64 = 1;
+    let mut cancelled = false;
+    let mut budget_exhausted = false;
+
+    let is_cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+
+    // Stage 1: Bounded random chain initialization with batched local minimization.
+    for retry in 0..=config.max_init_retries_per_chain {
+        if is_cancelled() {
+            cancelled = true;
+            break;
+        }
+        let mut batch_chains = Vec::new();
+        let mut batch_starts = Vec::new();
+        let mut batch_budgets = Vec::new();
+        for (chain_id, chain) in chains.iter().enumerate() {
+            if !chain.initialized && chain.remaining_quota > 0 {
+                let mut rng = derive_stream_rng(
+                    config.seed,
+                    config.ligand_identity_hash,
+                    chain_id,
+                    RngPhase::Initialization,
+                    0,
+                    retry,
+                );
+                let start = sample_initial_pose(&mut rng, &config.search_box, active_torsions)?;
+                batch_chains.push(chain_id);
+                batch_starts.push(start);
+                batch_budgets.push(config.local_opt.max_evaluations.min(chain.remaining_quota));
+            }
+        }
+        if batch_chains.is_empty() {
+            break;
+        }
+        accounting.init_attempts += batch_chains.len();
+        let outcomes =
+            evaluator.optimize_batch(&batch_starts, &config.local_opt, &batch_budgets)?;
+        if outcomes.len() != batch_chains.len() {
+            return Err(SearchError::EvaluatorMismatch(
+                "optimize_batch returned mismatched result count",
+            ));
+        }
+
+        for (chain_id, outcome_res) in batch_chains.into_iter().zip(outcomes) {
+            let chain = &mut chains[chain_id];
+            match outcome_res {
+                Ok(outcome) => {
+                    accounting.total_joint_evaluations += outcome.evaluations;
+                    accounting.total_local_iterations += outcome.iterations;
+                    chain.remaining_quota =
+                        chain.remaining_quota.saturating_sub(outcome.evaluations);
+                    let Ok(heavy_coords) =
+                        extract_heavy_coords(&outcome.atom_coords, heavy_indices)
+                    else {
+                        continue;
+                    };
+                    if !outcome.termination.is_eligible() || !outcome.energy.is_finite() {
+                        continue;
+                    }
+                    if outcome.termination.is_truncated() {
+                        accounting.proposals_truncated_local += 1;
+                    }
+                    let violation = config.search_box.max_violation(&heavy_coords);
+                    let feasible = violation <= config.search_box.feasibility_tolerance_angstrom;
+                    let candidate = CandidatePose {
+                        candidate_id: next_candidate_id,
+                        chain_id,
+                        proposal_index: 0,
+                        pose: outcome.pose.clone(),
+                        energy: outcome.energy,
+                        heavy_coords,
+                        atom_coords: outcome.atom_coords,
+                        local_termination: outcome.termination,
+                        local_truncated: outcome.termination.is_truncated(),
+                        local_evaluations: outcome.evaluations,
+                        local_iterations: outcome.iterations,
+                        max_box_violation_angstrom: violation,
+                        feasible,
+                    };
+                    next_candidate_id += 1;
+                    update_best_pose(&mut best_search_pose, &candidate);
+                    if feasible {
+                        archive_pool.push(candidate);
+                    } else {
+                        accounting.proposals_infeasible += 1;
+                    }
+                    chain.initialized = true;
+                    chain.current_pose = outcome.pose;
+                    chain.current_energy = outcome.energy;
+                    accounting.chains_initialized += 1;
+                }
+                Err(_) => {
+                    let charged = 1.min(chain.remaining_quota);
+                    accounting.total_joint_evaluations += charged;
+                    chain.remaining_quota = chain.remaining_quota.saturating_sub(charged);
+                }
+            }
+        }
+    }
+
+    accounting.chains_failed_initialization = config
+        .num_chains
+        .saturating_sub(accounting.chains_initialized);
+    if accounting.chains_initialized == 0 {
+        accounting.cancelled = cancelled;
+        return Ok(McSearchResult {
+            candidates: Vec::new(),
+            best_search_pose: None,
+            stop_reason: if cancelled {
+                SearchStopReason::Cancelled
+            } else {
+                SearchStopReason::AllChainsFailedInitialization
+            },
+            accounting,
+        });
+    }
+
+    // Stage 2: Batched Metropolis Monte Carlo proposals.
+    for proposal_idx in 1..=config.proposals_per_chain {
+        if is_cancelled() {
+            cancelled = true;
+            break;
+        }
+        let mut batch_chains = Vec::new();
+        let mut batch_starts = Vec::new();
+        let mut batch_budgets = Vec::new();
+        for (chain_id, chain) in chains.iter().enumerate() {
+            if chain.initialized && chain.remaining_quota > 0 {
+                let mut sel_rng = derive_stream_rng(
+                    config.seed,
+                    config.ligand_identity_hash,
+                    chain_id,
+                    RngPhase::MoveSelection,
+                    proposal_idx,
+                    0,
+                );
+                let move_kind = select_move(&mut sel_rng, config.mutation_probs, active_torsions);
+                let mut val_rng = derive_stream_rng(
+                    config.seed,
+                    config.ligand_identity_hash,
+                    chain_id,
+                    RngPhase::MoveValue,
+                    proposal_idx,
+                    0,
+                );
+                let trial = mutate_pose(&chain.current_pose, move_kind, &mut val_rng, config)?;
+                batch_chains.push(chain_id);
+                batch_starts.push(trial);
+                batch_budgets.push(config.local_opt.max_evaluations.min(chain.remaining_quota));
+            }
+        }
+        if batch_chains.is_empty() {
+            budget_exhausted = true;
+            break;
+        }
+        accounting.proposals_attempted += batch_chains.len();
+        let outcomes =
+            evaluator.optimize_batch(&batch_starts, &config.local_opt, &batch_budgets)?;
+        if outcomes.len() != batch_chains.len() {
+            return Err(SearchError::EvaluatorMismatch(
+                "optimize_batch returned mismatched result count",
+            ));
+        }
+
+        for (chain_id, outcome_res) in batch_chains.into_iter().zip(outcomes) {
+            let chain = &mut chains[chain_id];
+            match outcome_res {
+                Ok(outcome) => {
+                    accounting.total_joint_evaluations += outcome.evaluations;
+                    accounting.total_local_iterations += outcome.iterations;
+                    chain.remaining_quota =
+                        chain.remaining_quota.saturating_sub(outcome.evaluations);
+
+                    let Ok(heavy_coords) =
+                        extract_heavy_coords(&outcome.atom_coords, heavy_indices)
+                    else {
+                        accounting.proposals_rejected_local_failure += 1;
+                        continue;
+                    };
+                    if !outcome.termination.is_eligible() || !outcome.energy.is_finite() {
+                        accounting.proposals_rejected_local_failure += 1;
+                        continue;
+                    }
+                    if outcome.termination.is_truncated() {
+                        accounting.proposals_truncated_local += 1;
+                    }
+
+                    let violation = config.search_box.max_violation(&heavy_coords);
+                    let feasible = violation <= config.search_box.feasibility_tolerance_angstrom;
+                    let candidate = CandidatePose {
+                        candidate_id: next_candidate_id,
+                        chain_id,
+                        proposal_index: proposal_idx,
+                        pose: outcome.pose.clone(),
+                        energy: outcome.energy,
+                        heavy_coords,
+                        atom_coords: outcome.atom_coords,
+                        local_termination: outcome.termination,
+                        local_truncated: outcome.termination.is_truncated(),
+                        local_evaluations: outcome.evaluations,
+                        local_iterations: outcome.iterations,
+                        max_box_violation_angstrom: violation,
+                        feasible,
+                    };
+                    next_candidate_id += 1;
+                    update_best_pose(&mut best_search_pose, &candidate);
+                    if feasible {
+                        archive_pool.push(candidate);
+                    } else {
+                        accounting.proposals_infeasible += 1;
+                    }
+
+                    // Metropolis acceptance against the current chain state.
+                    let delta_e =
+                        outcome.energy.search_objective - chain.current_energy.search_objective;
+                    let accepted = if delta_e <= 0.0 {
+                        true
+                    } else if config.temperature_energy == 0.0 {
+                        false
+                    } else {
+                        let mut acc_rng = derive_stream_rng(
+                            config.seed,
+                            config.ligand_identity_hash,
+                            chain_id,
+                            RngPhase::Acceptance,
+                            proposal_idx,
+                            0,
+                        );
+                        acc_rng.next_f64_open01().ln() < (-delta_e / config.temperature_energy)
+                    };
+                    if accepted {
+                        chain.current_pose = outcome.pose;
+                        chain.current_energy = outcome.energy;
+                        accounting.proposals_accepted_mc += 1;
+                    } else {
+                        accounting.proposals_rejected_mc += 1;
+                    }
+                }
+                Err(_) => {
+                    let charged = 1.min(chain.remaining_quota);
+                    accounting.total_joint_evaluations += charged;
+                    chain.remaining_quota = chain.remaining_quota.saturating_sub(charged);
+                    accounting.proposals_rejected_local_failure += 1;
+                }
+            }
+        }
+
+        if archive_pool.len() > config.archive_capacity.saturating_mul(4) {
+            let prune_cfg = ClusteringConfig {
+                rmsd_cutoff: config.archive_rmsd_cutoff,
+                max_modes: config.archive_capacity,
+                energy_window: config.energy_window,
+                metric: config.rmsd_metric.clone(),
+            };
+            archive_pool = cluster_top_k(&archive_pool, &prune_cfg)?;
+        }
+    }
+
+    if !budget_exhausted
+        && config.max_total_evaluations.is_some()
+        && chains
+            .iter()
+            .all(|c| !c.initialized || c.remaining_quota == 0)
+    {
+        budget_exhausted = true;
+    }
+
+    let final_cfg = ClusteringConfig {
+        rmsd_cutoff: config.archive_rmsd_cutoff,
+        max_modes: config.num_modes,
+        energy_window: config.energy_window,
+        metric: config.rmsd_metric.clone(),
+    };
+    let candidates = cluster_top_k(&archive_pool, &final_cfg)?;
+    accounting.cancelled = cancelled;
+
+    let stop_reason = if cancelled {
+        SearchStopReason::Cancelled
+    } else if candidates.is_empty() {
+        SearchStopReason::NoFeasiblePoses
+    } else if budget_exhausted {
+        SearchStopReason::EvaluationBudgetExhausted
+    } else {
+        SearchStopReason::Completed
+    };
+
+    Ok(McSearchResult {
+        candidates,
+        best_search_pose,
+        stop_reason,
+        accounting,
+    })
+}
+
+fn update_best_pose(best: &mut Option<CandidatePose>, candidate: &CandidatePose) {
+    let replace = match best {
+        None => true,
+        Some(prev) => {
+            let cmp = (candidate.energy.search_objective + 0.0)
+                .total_cmp(&(prev.energy.search_objective + 0.0));
+            cmp.is_lt() || (cmp.is_eq() && candidate.tie_break_key() < prev.tie_break_key())
+        }
+    };
+    if replace {
+        *best = Some(candidate.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fd_core::{MolecularKinematics, TorsionJoint};
+    use fd_scoring::{MolecularSystem, SearchBox, VinaPairScorer, XsSiteTemplate};
+    use std::cell::Cell;
+
+    struct MolecularTestEvaluator {
+        system: MolecularSystem,
+        heavy_indices: Vec<usize>,
+        eval_calls: Cell<usize>,
+    }
+
+    impl MolecularTestEvaluator {
+        fn new(system: MolecularSystem) -> Self {
+            let heavy_indices: Vec<usize> =
+                system.ligand_sites.iter().map(|s| s.atom_index).collect();
+            Self {
+                system,
+                heavy_indices,
+                eval_calls: Cell::new(0),
+            }
+        }
+    }
+
+    impl PoseSearchEvaluator for MolecularTestEvaluator {
+        fn active_torsions(&self) -> usize {
+            self.system.kinematics.joints.len()
+        }
+        fn heavy_atom_indices(&self) -> &[usize] {
+            &self.heavy_indices
+        }
+        fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+            self.eval_calls.set(self.eval_calls.get() + 1);
+            let eval = self.system.evaluate_direct(pose)?;
+            Ok(PoseEvaluation {
+                energy: PoseEnergy {
+                    intermolecular: eval.breakdown.intermolecular,
+                    intramolecular: eval.breakdown.intramolecular,
+                    box_penalty: eval.breakdown.box_penalty,
+                    constraint_penalty: eval.breakdown.constraint_penalty,
+                    search_objective: eval.breakdown.search_objective,
+                },
+                atom_coords: eval.atom_coords,
+                param_gradient: eval.param_gradient,
+            })
+        }
+    }
+
+    fn test_system() -> MolecularSystem {
+        let carbon = |i| XsSiteTemplate::from_type_id(i, 0).unwrap();
+        let donor = |i| XsSiteTemplate::from_type_id(i, 3).unwrap();
+        let acceptor = |i| XsSiteTemplate::from_type_id(i, 8).unwrap();
+        MolecularSystem {
+            receptor_sites: vec![
+                (Vec3::new(0.0, 0.0, 3.5), acceptor(0)),
+                (Vec3::new(4.0, 0.0, 3.5), carbon(1)),
+                (Vec3::new(-4.0, 0.0, 3.5), carbon(2)),
+            ],
+            ligand_sites: vec![donor(0), carbon(1), carbon(2), carbon(3)],
+            intra_pairs: vec![(0, 3)],
+            kinematics: MolecularKinematics::new(
+                vec![
+                    Vec3::new(0.0, 0.0, 0.0),
+                    Vec3::new(1.5, 0.0, 0.0),
+                    Vec3::new(2.2, 1.2, 0.0),
+                    Vec3::new(3.6, 1.2, 0.0),
+                ],
+                Vec3::new(0.75, 0.0, 0.0),
+                vec![TorsionJoint {
+                    parent_atom: 1,
+                    child_atom: 2,
+                    moving_atoms: vec![2, 3],
+                }],
+            )
+            .unwrap(),
+            scorer: VinaPairScorer::default(),
+            search_box: SearchBox::new(Vec3::new(0.0, 0.0, 0.0), Vec3::new(12.0, 12.0, 12.0))
+                .unwrap(),
+        }
+    }
+
+    #[test]
+    fn fixed_chart_jacobian_matches_finite_differences_at_nonzero_rotation() {
+        let eval = MolecularTestEvaluator::new(test_system());
+        let base_pose = Pose {
+            translation: Vec3::new(0.3, -0.4, 0.2),
+            orientation: UnitQuaternion::from_rotation_vector(Vec3::new(0.4, -0.3, 0.5)).unwrap(),
+            torsions: vec![0.6],
+        };
+        let obj = FixedChartObjective {
+            evaluator: &eval,
+            base_pose,
+            rotation_chart_radius: PI - 1e-3,
+            cache_limit: 8,
+            evaluator_calls: Cell::new(0),
+            eval_cache: RefCell::new(VecDeque::new()),
+        };
+        // Non-zero chart point phi = (0.7, -0.5, 0.4) tests J_left(phi)^T != I.
+        let z = [0.2, -0.1, 0.15, 0.7, -0.5, 0.4, -0.25];
+        let mut grad = vec![0.0; 7];
+        obj.evaluate(&z, &mut grad).unwrap();
+
+        let h = 1e-6;
+        let mut tmp_grad = vec![0.0; 7];
+        for i in 0..7 {
+            let mut zp = z;
+            let mut zm = z;
+            zp[i] += h;
+            zm[i] -= h;
+            let ep = obj.evaluate(&zp, &mut tmp_grad).unwrap();
+            let em = obj.evaluate(&zm, &mut tmp_grad).unwrap();
+            let num = (ep - em) / (2.0 * h);
+            assert!(
+                (num - grad[i]).abs() < 1e-6,
+                "dim {i}: numeric={num} analytic={}",
+                grad[i]
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_seed_search_is_repeatable_across_all_optimizer_variants() {
+        let system = test_system();
+        let bounds =
+            SearchBoxBounds::new(system.search_box.center, system.search_box.size).unwrap();
+        for variant in [
+            OptimizerVariant::Opt00Bfgs,
+            OptimizerVariant::Opt01Lbfgs,
+            OptimizerVariant::Opt02CautiousLbfgs,
+            OptimizerVariant::Opt03Adadelta,
+        ] {
+            let mut cfg = SearchConfig::new(bounds);
+            cfg.seed = 20261202;
+            cfg.ligand_identity_hash = 0xdead_beef_cafe_babe;
+            cfg.num_chains = 3;
+            cfg.proposals_per_chain = 4;
+            cfg.local_opt.variant = variant;
+            cfg.local_opt.max_iterations = 25;
+            cfg.local_opt.max_evaluations = 60;
+
+            let eval_a = MolecularTestEvaluator::new(system.clone());
+            let eval_b = MolecularTestEvaluator::new(system.clone());
+            let res_a = run_mc_search(&eval_a, &cfg).unwrap();
+            let res_b = run_mc_search(&eval_b, &cfg).unwrap();
+
+            assert_eq!(res_a, res_b, "repeatability mismatch for {variant}");
+            assert_eq!(
+                res_a.accounting.total_joint_evaluations,
+                eval_a.eval_calls.get()
+            );
+            assert!(
+                !res_a.candidates.is_empty(),
+                "{variant} produced no candidates"
+            );
+            assert!(res_a.best_search_pose.is_some());
+        }
+    }
+
+    #[test]
+    fn budget_and_cancellation_stop_cleanly_without_overshoot() {
+        let system = test_system();
+        let bounds =
+            SearchBoxBounds::new(system.search_box.center, system.search_box.size).unwrap();
+
+        let mut cfg = SearchConfig::new(bounds);
+        cfg.num_chains = 4;
+        cfg.proposals_per_chain = 20;
+        cfg.max_total_evaluations = Some(40);
+        cfg.local_opt.max_evaluations = 20;
+        let eval = MolecularTestEvaluator::new(system.clone());
+        let res = run_mc_search(&eval, &cfg).unwrap();
+        assert!(
+            res.accounting.total_joint_evaluations <= 40,
+            "overshot budget: {}",
+            res.accounting.total_joint_evaluations
+        );
+        assert_eq!(
+            res.accounting.total_joint_evaluations,
+            eval.eval_calls.get()
+        );
+        assert_eq!(res.stop_reason, SearchStopReason::EvaluationBudgetExhausted);
+
+        let cancel = AtomicBool::new(true);
+        let eval_c = MolecularTestEvaluator::new(system);
+        let res_c = run_mc_search_with_cancel(&eval_c, &cfg, Some(&cancel)).unwrap();
+        assert_eq!(res_c.stop_reason, SearchStopReason::Cancelled);
+        assert!(res_c.accounting.cancelled);
+        assert_eq!(eval_c.eval_calls.get(), 0);
+    }
+
+    #[test]
+    fn greedy_uphill_rejection_and_best_pose_tracking_on_synthetic_evaluator() {
+        struct SyntheticEval {
+            fail_when_x_above: f64,
+        }
+        impl PoseSearchEvaluator for SyntheticEval {
+            fn active_torsions(&self) -> usize {
+                0
+            }
+            fn heavy_atom_indices(&self) -> &[usize] {
+                &[0]
+            }
+            fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+                if pose.translation.x > self.fail_when_x_above {
+                    return Err(EvalError::SingularGeometry("synthetic forbidden zone"));
+                }
+                let x = pose.translation;
+                // Minimum at (0, 0, 0) with energy = -10 + 0.5*||x||^2.
+                let energy = -10.0 + 0.5 * x.norm_sq();
+                Ok(PoseEvaluation {
+                    energy: PoseEnergy {
+                        intermolecular: energy,
+                        intramolecular: 0.0,
+                        box_penalty: 0.0,
+                        constraint_penalty: 0.0,
+                        search_objective: energy,
+                    },
+                    atom_coords: vec![x],
+                    param_gradient: vec![x.x, x.y, x.z, 0.0, 0.0, 0.0],
+                })
+            }
+        }
+
+        let bounds = SearchBoxBounds::new(Vec3::ZERO, Vec3::new(4.0, 4.0, 4.0)).unwrap();
+        let mut cfg = SearchConfig::new(bounds);
+        cfg.num_chains = 2;
+        cfg.proposals_per_chain = 5;
+        cfg.temperature_energy = 0.0; // greedy
+        cfg.local_opt.max_iterations = 20;
+        cfg.local_opt.max_evaluations = 50;
+
+        let eval = SyntheticEval {
+            fail_when_x_above: 100.0,
+        };
+        let res = run_mc_search(&eval, &cfg).unwrap();
+        assert_eq!(res.stop_reason, SearchStopReason::Completed);
+        assert!(res.best_search_pose.unwrap().energy.search_objective < -9.99);
+
+        // If every pose is infeasible (box tolerance check fails), report NoFeasiblePoses
+        // while preserving best_search_pose.
+        let mut infeasible_cfg = cfg.clone();
+        // Force box outside coordinates by checking a zero-tolerance sub-box? Instead,
+        // use an evaluator returning out-of-box atom_coords.
+        struct OutOfBoxEval;
+        impl PoseSearchEvaluator for OutOfBoxEval {
+            fn active_torsions(&self) -> usize {
+                0
+            }
+            fn heavy_atom_indices(&self) -> &[usize] {
+                &[0]
+            }
+            fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+                let x = pose.translation;
+                let e = x.norm_sq();
+                Ok(PoseEvaluation {
+                    energy: PoseEnergy {
+                        intermolecular: e,
+                        intramolecular: 0.0,
+                        box_penalty: 0.0,
+                        constraint_penalty: 0.0,
+                        search_objective: e,
+                    },
+                    // Always 50 A outside box!
+                    atom_coords: vec![Vec3::new(50.0, 0.0, 0.0)],
+                    param_gradient: vec![2.0 * x.x, 2.0 * x.y, 2.0 * x.z, 0.0, 0.0, 0.0],
+                })
+            }
+        }
+        infeasible_cfg.proposals_per_chain = 2;
+        let out = run_mc_search(&OutOfBoxEval, &infeasible_cfg).unwrap();
+        assert_eq!(out.stop_reason, SearchStopReason::NoFeasiblePoses);
+        assert!(out.candidates.is_empty());
+        assert!(out.best_search_pose.is_some());
+        assert!(!out.best_search_pose.unwrap().feasible);
+    }
+
+    #[test]
+    fn prng_streams_are_independent_across_chains_and_phases() {
+        let mut a = derive_stream_rng(1234, 99, 0, RngPhase::MoveValue, 1, 0);
+        let mut b = derive_stream_rng(1234, 99, 1, RngPhase::MoveValue, 1, 0);
+        let mut c = derive_stream_rng(1234, 99, 0, RngPhase::Acceptance, 1, 0);
+        let mut a2 = derive_stream_rng(1234, 99, 0, RngPhase::MoveValue, 1, 0);
+        assert_eq!(a.next_u64(), a2.next_u64());
+        assert_ne!(a.next_u64(), b.next_u64());
+        assert_ne!(a.next_u64(), c.next_u64());
+        for _ in 0..100 {
+            let u = a.next_f64_open01();
+            assert!(u > 0.0 && u < 1.0);
+        }
+    }
+
+    #[test]
+    fn batched_override_uphill_acceptance_and_local_failure_rollback() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct BatchedMockEvaluator {
+            batch_calls: AtomicUsize,
+            step_counter: AtomicUsize,
+        }
+
+        impl PoseSearchEvaluator for BatchedMockEvaluator {
+            fn active_torsions(&self) -> usize {
+                0
+            }
+            fn heavy_atom_indices(&self) -> &[usize] {
+                &[0]
+            }
+            fn evaluate_pose(&self, _pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+                unreachable!("optimize_batch override handles batched optimization")
+            }
+            fn optimize_batch(
+                &self,
+                starts: &[Pose],
+                _config: &LocalOptConfig,
+                max_evaluations_per_pose: &[usize],
+            ) -> Result<Vec<Result<LocalOptOutcome, SearchError>>, SearchError> {
+                let batch_idx = self.batch_calls.fetch_add(1, Ordering::Relaxed);
+                Ok(starts
+                    .iter()
+                    .zip(max_evaluations_per_pose)
+                    .enumerate()
+                    .map(|(i, (pose, &budget))| {
+                        assert!(budget > 0);
+                        let call_id = self.step_counter.fetch_add(1, Ordering::Relaxed);
+                        // Batch 0 (init): energy -10.0 at origin.
+                        // Batch 1 (proposal 1): LineSearchFailed with terrible energy -100.0 -> MUST be rejected!
+                        // Batch 2 (proposal 2): slight uphill -9.9 (delta_E = +0.1 at T=10.0) -> accepted by MC,
+                        //                       while best_search_pose MUST remain -10.0!
+                        let (energy, termination) = match batch_idx {
+                            0 => (-10.0, LocalTermination::GradientConverged),
+                            1 => (-100.0, LocalTermination::LineSearchFailed),
+                            _ => (-9.9, LocalTermination::GradientConverged),
+                        };
+                        let mut p = pose.clone();
+                        p.translation =
+                            Vec3::new((i as f64) * 3.0 + (call_id as f64) * 0.01, 0.0, 0.0);
+                        Ok(LocalOptOutcome {
+                            pose: p.clone(),
+                            energy: PoseEnergy {
+                                intermolecular: energy,
+                                intramolecular: 0.0,
+                                box_penalty: 0.0,
+                                constraint_penalty: 0.0,
+                                search_objective: energy,
+                            },
+                            atom_coords: vec![p.translation],
+                            gradient_norm: 1e-6,
+                            iterations: 2,
+                            evaluations: 3.min(budget),
+                            termination,
+                        })
+                    })
+                    .collect())
+            }
+        }
+
+        let bounds = SearchBoxBounds::new(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
+        let mut cfg = SearchConfig::new(bounds);
+        cfg.num_chains = 1;
+        cfg.proposals_per_chain = 2;
+        cfg.temperature_energy = 100.0; // high T ensures +0.1 uphill is almost certainly accepted
+        let eval = BatchedMockEvaluator {
+            batch_calls: AtomicUsize::new(0),
+            step_counter: AtomicUsize::new(0),
+        };
+        let res = run_mc_search(&eval, &cfg).unwrap();
+        assert_eq!(eval.batch_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(res.accounting.proposals_rejected_local_failure, 1);
+        assert_eq!(res.accounting.proposals_accepted_mc, 1);
+        // LineSearchFailed(-100.0) must NEVER leak into best_search_pose or archive;
+        // uphill(-9.9) must NEVER erase init(-10.0) as best_search_pose.
+        assert_eq!(
+            res.best_search_pose
+                .as_ref()
+                .unwrap()
+                .energy
+                .search_objective,
+            -10.0
+        );
+        assert_eq!(res.candidates[0].energy.search_objective, -10.0);
+    }
+}

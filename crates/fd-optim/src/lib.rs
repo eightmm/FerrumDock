@@ -8,6 +8,10 @@
 
 #![forbid(unsafe_code)]
 
+pub mod mc_search;
+pub mod rmsd;
+pub mod scheduler;
+
 mod references;
 pub use references::{
     minimize_adadelta, minimize_cautious_lbfgs, minimize_lbfgs, AdadeltaOptions,
