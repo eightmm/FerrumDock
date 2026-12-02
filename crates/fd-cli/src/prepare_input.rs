@@ -208,74 +208,126 @@ fn descriptor_inside(file: &fs::File, root: &Path) -> bool {
     }
 }
 
-/// Creates `dest` directly with `O_CREAT | O_EXCL` (`create_new`, mode `0o600`),
-/// which fails on an existing file or dangling symbolic link, so no mutable
-/// temporary pathname exists between creation and publication. The `(dev, ino)`
-/// identity is taken from the kernel-returned descriptor and recorded for
-/// rollback immediately. The descriptor must resolve to `expected_canonical_path`
-/// on the output device; the content is then written and synced, and `dest` is
-/// reopened (`O_NOFOLLOW | O_NONBLOCK`) and must be the same inode.
-fn publish_new(
+/// Unique staged temp file, removed on drop (the published hard link, if any,
+/// keeps the data). Once the identity is known, only that inode is removed.
+/// The open descriptor pins the staged inode until the guard drops, so its
+/// `(dev, ino)` cannot be recycled for a different object while checked.
+struct Staged {
+    path: PathBuf,
+    id: Option<FileId>,
+    _file: fs::File,
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let ours = self.id.is_none_or(|id| {
+            fs::symlink_metadata(&self.path).is_ok_and(|meta| file_id(&meta) == id)
+        });
+        if ours {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+static STAGE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Writes `text` into a fresh sibling temp file next to `dest` with
+/// `create_new` and mode `0o600`. The inode identity comes from the opened
+/// descriptor, so nothing can be swapped between creation and recording. The
+/// parent chain is re-verified first and the descriptor must resolve inside
+/// `canonical_root`.
+fn stage(
     dest: &Path,
-    expected_canonical_path: &Path,
     text: &str,
     parents: &[PinnedDir],
     canonical_root: &Path,
-    rollback: &mut Rollback,
-) -> Result<(fs::File, FileId), (u8, String)> {
-    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+) -> Result<Staged, (u8, String)> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let name = dest
+        .file_name()
+        .ok_or_else(|| usage_err(format!("{} has no file name", dest.display())))?
+        .to_string_lossy();
+    let temp = dest.with_file_name(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        STAGE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     verify_dirs(parents)?;
     let mut file = fs::OpenOptions::new()
-        .read(true)
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(dest)
-        .map_err(|error| {
-            (
-                if error.kind() == std::io::ErrorKind::AlreadyExists {
-                    2
-                } else {
-                    1
-                },
-                format!("cannot create {}: {error}", dest.display()),
-            )
-        })?;
+        .open(&temp)
+        .map_err(|error| (1, format!("cannot create {}: {error}", temp.display())))?;
     let meta = file
         .metadata()
-        .map_err(|error| (1, format!("cannot inspect {}: {error}", dest.display())))?;
-    let id = file_id(&meta);
-    // Rollback only ever removes an inode this run created.
-    rollback.files.push((dest.to_path_buf(), id));
-    let outside = || {
-        (
-            1,
-            format!("{} resolved outside the output directory", dest.display()),
-        )
+        .map_err(|error| (1, format!("cannot inspect {}: {error}", temp.display())))?;
+    let staged = Staged {
+        path: temp,
+        id: Some(file_id(&meta)),
+        _file: file
+            .try_clone()
+            .map_err(|error| (1, format!("cannot duplicate descriptor: {error}")))?,
     };
     if !descriptor_inside(&file, canonical_root) {
-        return Err(outside());
+        return Err((
+            1,
+            format!(
+                "{} resolved outside the output directory",
+                staged.path.display()
+            ),
+        ));
     }
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        let exact = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
-            .is_ok_and(|target| target == expected_canonical_path);
-        if !exact {
-            return Err(outside());
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = expected_canonical_path;
-    let root_meta = fs::metadata(canonical_root)
-        .map_err(|error| (1, format!("cannot inspect output directory: {error}")))?;
-    if root_meta.dev() != meta.dev() {
-        return Err(outside());
-    }
-    verify_dirs(parents)?;
     file.write_all(text.as_bytes())
         .and_then(|()| file.sync_all())
-        .map_err(|error| (1, format!("cannot write {}: {error}", dest.display())))?;
+        .map_err(|error| {
+            (
+                1,
+                format!("cannot write {}: {error}", staged.path.display()),
+            )
+        })?;
+    Ok(staged)
+}
+
+/// Publishes a staged file with a hard link, which fails if anything (including
+/// a symbolic link) already exists at `dest`; readers never see a partial file.
+/// The new link is recorded for rollback by the staged identity immediately, then the
+/// destination is reopened (`O_NOFOLLOW | O_NONBLOCK`) and must be the staged
+/// inode inside `canonical_root` under an unchanged parent chain.
+///
+/// Under `#![forbid(unsafe_code)]`, `std::fs` exposes only path-based
+/// `create_dir`/`create_new`/`hard_link`/`remove_file`, not raw
+/// `openat`/`linkat`/`unlinkat` FFI. Publication is therefore crash-atomic and
+/// no-clobber against benign readers, while protection against a concurrent
+/// same-UID process mutating `--out-dir` or the staged temp path is best-effort.
+fn publish(
+    staged: &Staged,
+    dest: &Path,
+    parents: &[PinnedDir],
+    canonical_root: &Path,
+    rollback: &mut Rollback,
+) -> Result<fs::File, (u8, String)> {
+    let id = staged.id.expect("staged file identity is recorded");
+    verify_dirs(parents)?;
+    if !fs::symlink_metadata(&staged.path).is_ok_and(|meta| meta.is_file() && file_id(&meta) == id)
+    {
+        return Err((
+            1,
+            format!("{} changed before publication", staged.path.display()),
+        ));
+    }
+    fs::hard_link(&staged.path, dest).map_err(|error| {
+        (
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                2
+            } else {
+                1
+            },
+            format!("cannot create {}: {error}", dest.display()),
+        )
+    })?;
+    // Rollback only ever removes an inode this run created.
+    rollback.files.push((dest.to_path_buf(), id));
     let published = open_nofollow(dest)
         .map_err(|error| (1, format!("cannot reopen {}: {error}", dest.display())))?;
     let same = published
@@ -285,12 +337,13 @@ fn publish_new(
         return Err((
             1,
             format!(
-                "{} is not the created file inside the output directory",
+                "{} is not the staged file inside the output directory",
                 dest.display()
             ),
         ));
     }
-    Ok((published, id))
+    verify_dirs(parents)?;
+    Ok(published)
 }
 
 /// Re-resolves a published path and requires it to still be the verified inode
@@ -359,7 +412,10 @@ fn verify_published(mut file: fs::File, expected: &str, dest: &Path) -> CliResul
 /// replacement object is never deleted. Under `#![forbid(unsafe_code)]` this is
 /// a safe `std` `(dev, ino)` check followed by a path-based unlink, not an
 /// `unlinkat` on a pinned directory descriptor, so a narrow race between the
-/// check and the removal remains.
+/// check and the removal remains. `std::fs` offers no raw
+/// `openat`/`linkat`/`unlinkat`, so protection against a concurrent same-UID
+/// process mutating `--out-dir` is best-effort; publication itself stays
+/// crash-atomic and no-clobber against benign readers.
 #[derive(Default)]
 struct Rollback {
     files: Vec<(PathBuf, FileId)>,
@@ -601,18 +657,23 @@ pub fn run(args: &[String]) -> CliResult {
             format!("cannot resolve {}: {error}", args.out_dir.display()),
         )
     })?;
-    let (pdbqt_file, pdbqt_id) = publish_new(
+    let staged_pdbqt = stage(&pdbqt_out, &result.pdbqt_text, &pdbqt_chain, &canonical_out)?;
+    let staged_manifest = stage(
+        &manifest_out,
+        &result.manifest_text,
+        &out_chain,
+        &canonical_out,
+    )?;
+    let pdbqt_file = publish(
+        &staged_pdbqt,
         &pdbqt_out,
-        &canonical_out.join(&relative),
-        &result.pdbqt_text,
         &pdbqt_chain,
         &canonical_out,
         &mut rollback,
     )?;
-    let (manifest_file, manifest_id) = publish_new(
+    let manifest_file = publish(
+        &staged_manifest,
         &manifest_out,
-        &canonical_out.join(OUTPUT_MANIFEST_NAME),
-        &result.manifest_text,
         &out_chain,
         &canonical_out,
         &mut rollback,
@@ -622,17 +683,18 @@ pub fn run(args: &[String]) -> CliResult {
     verify_published(pdbqt_file, &result.pdbqt_text, &pdbqt_out)?;
     verify_published(manifest_file, &result.manifest_text, &manifest_out)?;
     // A swap or unlink between publication and commit must roll back.
+    let confirm = |staged: &Staged| staged.id.ok_or((1, "staged identity missing".to_string()));
     confirm_published(
         &pdbqt_out,
         &canonical_out.join(&relative),
-        pdbqt_id,
+        confirm(&staged_pdbqt)?,
         &pdbqt_chain,
         &canonical_out,
     )?;
     confirm_published(
         &manifest_out,
         &canonical_out.join(OUTPUT_MANIFEST_NAME),
-        manifest_id,
+        confirm(&staged_manifest)?,
         &out_chain,
         &canonical_out,
     )?;

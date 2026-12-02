@@ -106,20 +106,23 @@ select the static shard runtime, with batch rows in manifest order. Physical
   Timeout cleanup kills and reaps the direct child. The executable runs
   with the caller's permissions.
 - Under `#![forbid(unsafe_code)]`, `prepare-input` records directory
-  identities as `(dev, ino)` and creates the PDBQT followed by
-  `molecule.fdmol` directly with per-file atomic, no-clobber `create_new`
-  (`O_CREAT | O_EXCL`), with no staged temporary file. Each file's `(dev, ino)`
-  comes from the kernel-returned descriptor and is recorded for rollback
-  immediately. On Linux the descriptor's `/proc/self/fd` target must equal the
-  expected canonical path, and published files are reopened with
-  `O_NOFOLLOW | O_NONBLOCK`. Bounded descriptor reads are verified
-  byte-for-byte against the in-memory adapter output already validated by
-  `prepare_molecule`. Before committing rollback it reconfirms that both
-  published paths still resolve to the verified inodes and parent directories.
-  Rollback checks recorded `(dev, ino)` identities before path-based removal of
-  files and newly created empty directories. Without raw C `unlinkat` FFI this
-  leaves a narrow check-then-unlink race, so containment is best-effort in
-  safe Rust.
+  identities as `(dev, ino)`, stages each output as a `create_new` (`0o600`)
+  temp file that is written and synced, then publishes the PDBQT followed by
+  `molecule.fdmol` with an atomic no-clobber `std::fs::hard_link`, so a partial
+  file is never visible at the destination. The staged descriptor stays open
+  until the guard drops, and the staged inode is checked before linking. Each
+  published file's `(dev, ino)` is recorded for rollback immediately. On Linux
+  the reopened descriptor's `/proc/self/fd` target must equal the expected
+  canonical path (`O_NOFOLLOW | O_NONBLOCK`). Bounded descriptor reads are
+  verified byte-for-byte against the in-memory adapter output already
+  validated by `prepare_molecule`. Before committing rollback it reconfirms
+  that both published paths still resolve to the verified inodes and parent
+  directories. Safe `std::fs` exposes path-based
+  `create_dir`/`create_new`/`hard_link`/`remove_file`, not raw
+  `openat`/`linkat`/`unlinkat` FFI, so publication is crash-atomic and
+  no-clobber against benign readers, while protection against a concurrent
+  same-UID process mutating `--out-dir` or staged temp paths (including a
+  narrow check-then-unlink race in rollback) is best-effort.
   [Preparation CLI](crates/fd-cli/src/prepare_input.rs)
 - `rescore` requires a completed `fd-dock-run-v1` manifest and verifies
   `scores.tsv` and `poses.pdbqt` against their SHA-256 digests and byte

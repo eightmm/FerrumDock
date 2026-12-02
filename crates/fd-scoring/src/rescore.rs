@@ -431,14 +431,15 @@ impl ExternalRescorer {
                 .is_ok_and(|len| len > MAX_STDERR_FILE_BYTES);
             let overflow = saw_stdout_overflow || saw_stderr_overflow;
             if overflow || started.elapsed() >= timeout {
-                // Exited before any kill: use the post-exit pipeline below.
+                // Seen running past the deadline: a timeout even if it exits
+                // before the kill lands.
+                timed_out = !overflow;
                 if let Some(status) = child.try_wait().map_err(RescoreError::AdapterIo)? {
                     break Ok(status);
                 }
                 let kill_sent = child.kill().is_ok();
                 let status = child.wait().map_err(RescoreError::AdapterIo)?;
                 killed_by_us = kill_sent && was_sigkilled(&status);
-                timed_out = !overflow;
                 break Ok(status);
             }
             thread::sleep(POLL_INTERVAL);
@@ -447,8 +448,8 @@ impl ExternalRescorer {
             String::from_utf8_lossy(&stderr_file.read_head(MAX_STDERR_BYTES).unwrap_or_default())
                 .into_owned();
         let status = waited.map_err(RescoreError::AdapterIo)?;
-        // A timeout kill is always a timeout, even if bytes arrived before exit.
-        if timed_out && killed_by_us {
+        // A deadline hit is always a timeout, decided before post-exit overflow sampling.
+        if timed_out {
             return Err(RescoreError::Timeout {
                 limit: timeout,
                 stderr: stderr_text,

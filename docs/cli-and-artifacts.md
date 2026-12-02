@@ -255,9 +255,12 @@ deterministically. `wait()` I/O errors are propagated, never reported as
 Executables run with the caller's permissions.
 
 `prepare-input` checks destination directories by `(dev, ino)`.
-It creates the PDBQT and then `molecule.fdmol` directly with atomic no-clobber
-`create_new` (`O_CREAT | O_EXCL`) per file, with no staged temporary file. It
-takes each file's `(dev, ino)` from the kernel-returned descriptor, checks that
+It stages each file as a `create_new` (`0o600`) temp file next to its
+destination, writes and syncs it, then publishes the PDBQT and then
+`molecule.fdmol` with an atomic no-clobber `std::fs::hard_link`, so a partial
+file is never visible at the destination. The staged descriptor stays open
+until the guard drops. It takes each published file's `(dev, ino)` from the
+staged inode, records it for rollback immediately, checks the reopened
 descriptor's `/proc/self/fd` target exactly, and reopens with `O_NOFOLLOW |
 O_NONBLOCK`. It verifies bounded descriptor reads
 byte-for-byte against the in-memory adapter output already validated by
@@ -265,10 +268,12 @@ byte-for-byte against the in-memory adapter output already validated by
 the output root's device, that its `/proc/self/fd` target equals exactly
 `<canonical output dir>/<relative path>` (not merely a descendant of the
 root), and that the parent directories are unchanged, before committing
-rollback. Under
-`#![forbid(unsafe_code)]`, rollback checks recorded `(dev, ino)` identities
-before path-based removal, which leaves a narrow check-then-unlink race rather
-than using raw C `unlinkat` FFI. `rescore` requires a completed `fd-dock-run-v1` and verifies
+rollback. Under `#![forbid(unsafe_code)]`, safe `std::fs` offers only
+path-based `create_dir`/`create_new`/`hard_link`/`remove_file`, not raw
+`openat`/`linkat`/`unlinkat` FFI. Publication is crash-atomic and no-clobber
+against benign readers; protection against a concurrent same-UID process
+mutating `--out-dir` or staged temp paths is best-effort, and rollback leaves
+a narrow `(dev, ino)` check-then-unlink race. `rescore` requires a completed `fd-dock-run-v1` and verifies
 the SHA-256 and byte counts of `poses.pdbqt` and `scores.tsv` using
 `manifest.json` as the trust anchor. The command then publishes the result
 JSON via a no-clobber hard link. [Preparation CLI](../crates/fd-cli/src/prepare_input.rs),
