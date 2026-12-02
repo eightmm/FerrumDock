@@ -58,7 +58,8 @@ USAGE:
   ferrumdock demo [--max-iterations N]
   ferrumdock dock --receptor PATH --ligand PATH
                   (--box-json PATH | --center X,Y,Z --size X,Y,Z) --out-dir PATH
-                  [--seed N] [--exhaustiveness N] [--num-modes N]
+                  [--seed N] [--seeds S1,S2,...] [--num-seeds N]
+                  [--exhaustiveness N] [--num-modes N]
                   [--mc-steps N] [--local-evals N]
                   [--optimizer opt00|opt01|opt02|opt03] [--backend cpu|cuda]
                   [--cuda-kernels cpp|rust] [--resident-mc] [--scoring vina|vinardo]

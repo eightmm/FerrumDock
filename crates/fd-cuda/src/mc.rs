@@ -156,6 +156,16 @@ impl McChunkOptions {
     }
 }
 
+/// Per-chain logical identity and evaluation cap for batched resident MC
+/// initialization via [`GpuMcWorkspace::init_chains_with_specs`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChainInitSpec {
+    pub seed: u64,
+    pub ligand_identity_hash: u64,
+    pub logical_chain_id: usize,
+    pub eval_budget: Option<u32>,
+}
+
 /// Host snapshot of one resident chain after an MC chunk completes.
 #[derive(Debug, Clone, PartialEq)]
 pub struct McChainSnapshot {
@@ -446,14 +456,46 @@ impl GpuMcWorkspace {
         ligand_identity_hash: u64,
         total_eval_budget: Option<u32>,
     ) -> Result<f64, CudaError> {
+        let nchains = initial_poses.len();
+        let specs: Vec<ChainInitSpec> = (0..nchains)
+            .map(|chain_id| {
+                let eval_budget = total_eval_budget.map(|total| {
+                    let base = total / (nchains as u32);
+                    let rem = total % (nchains as u32);
+                    base + u32::from((chain_id as u32) < rem)
+                });
+                ChainInitSpec {
+                    seed,
+                    ligand_identity_hash,
+                    logical_chain_id: chain_id,
+                    eval_budget,
+                }
+            })
+            .collect();
+        self.init_chains_with_specs(initial_poses, &specs)
+    }
+
+    /// Seed and upload initial chain poses with explicit per-chain logical RNG
+    /// identities and evaluation budgets (enabling exact-parity packed multi-seed
+    /// / homogeneous batches in one resident launch).
+    pub fn init_chains_with_specs(
+        &mut self,
+        initial_poses: &[LocalOptPoseF32],
+        specs: &[ChainInitSpec],
+    ) -> Result<f64, CudaError> {
+        if initial_poses.is_empty() || initial_poses.len() > self.max_chains {
+            return Err(CudaError::InvalidInput(
+                "initial_poses count must be in 1..=max_chains",
+            ));
+        }
+        if initial_poses.len() != specs.len() {
+            return Err(CudaError::InvalidInput(
+                "initial_poses and ChainInitSpec slice lengths must match",
+            ));
+        }
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         {
             use std::time::Instant;
-            if initial_poses.is_empty() || initial_poses.len() > self.max_chains {
-                return Err(CudaError::InvalidInput(
-                    "initial_poses count must be in 1..=max_chains",
-                ));
-            }
             let nt = self.num_torsions as usize;
             validate_poses(initial_poses, nt, self.num_atoms as usize)?;
             let nchains = initial_poses.len();
@@ -482,21 +524,16 @@ impl GpuMcWorkspace {
             }
 
             let mut states = Vec::with_capacity(nchains);
-            for chain_id in 0..nchains {
-                let (rng_state, rng_inc) =
-                    derive_chain_rng_seed(seed, ligand_identity_hash, chain_id);
-                let quota = match total_eval_budget {
-                    Some(total) => {
-                        let base = total / (nchains as u32);
-                        let rem = total % (nchains as u32);
-                        base + u32::from((chain_id as u32) < rem)
-                    }
-                    None => u32::MAX,
-                };
+            for spec in specs {
+                let (rng_state, rng_inc) = derive_chain_rng_seed(
+                    spec.seed,
+                    spec.ligand_identity_hash,
+                    spec.logical_chain_id,
+                );
                 states.push(FdMcChainStateF32 {
                     rng_state,
                     rng_inc,
-                    remaining_evals: quota,
+                    remaining_evals: spec.eval_budget.unwrap_or(u32::MAX),
                     ..FdMcChainStateF32::default()
                 });
             }
@@ -519,7 +556,7 @@ impl GpuMcWorkspace {
         }
         #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
         {
-            let _ = (initial_poses, seed, ligand_identity_hash, total_eval_budget);
+            let _ = (initial_poses, specs);
             Err(CudaError::DriverLibraryUnavailable)
         }
     }
@@ -790,5 +827,26 @@ mod tests {
         opts.prob_translation = 0.0;
         opts.prob_rotation = 0.0;
         assert!(matches!(opts.validate(), Err(CudaError::InvalidInput(_))));
+    }
+
+    #[test]
+    fn chain_init_spec_validation_rejects_empty_and_mismatched_lengths() {
+        let a = ChainInitSpec {
+            seed: 42,
+            ligand_identity_hash: 0x1234,
+            logical_chain_id: 0,
+            eval_budget: Some(100),
+        };
+        let mut b = a;
+        b.seed = 43;
+        assert_ne!(a, b);
+        assert_eq!(
+            derive_chain_rng_seed(a.seed, a.ligand_identity_hash, a.logical_chain_id),
+            derive_chain_rng_seed(42, 0x1234, 0)
+        );
+        assert_ne!(
+            derive_chain_rng_seed(a.seed, a.ligand_identity_hash, a.logical_chain_id),
+            derive_chain_rng_seed(b.seed, b.ligand_identity_hash, b.logical_chain_id)
+        );
     }
 }

@@ -724,8 +724,8 @@ pub mod resident_mc;
 
 mod mc;
 pub use mc::{
-    derive_chain_rng_seed, FdMcChainStateF32, FdMcConfigF32, GpuMcWorkspace, McChainSnapshot,
-    McChunkOptions, McChunkResult,
+    derive_chain_rng_seed, ChainInitSpec, FdMcChainStateF32, FdMcConfigF32, GpuMcWorkspace,
+    McChainSnapshot, McChunkOptions, McChunkResult,
 };
 
 mod ptx_digest {

@@ -67,7 +67,7 @@ verification before rescoring.
     `3ptb` host (`kernel 116.956 ms`, `total 491.875 ms`) vs `--resident-mc`
     (`kernel 49.161 ms`, `total 348.470 ms`) and `1stp` host (`kernel 454.269 ms`,
     `total 735.739 ms`) vs `--resident-mc` (`kernel 164.054 ms`, `total 466.725 ms`).
-  - Wave N (on base `52da337`): `fd-optim::lga`, `screen --resident-mc`, and
+  - Wave N (`209ee5d`): `fd-optim::lga`, `screen --resident-mc`, and
     `GridKey`/`grid_identity` kernel+PTX SHA-256 provenance; timed live
     Blackwell 5-task batch (`3ptb-a`, `1stp`, `1hsg`, `10gs`, `3ptb-b`,
     `vina`/`opt00`, `8x8x128`, spacing `0.5`) measured host-MC (`total_ms
@@ -75,6 +75,21 @@ verification before rescoring.
     `--resident-mc` (`total_ms 1459.325`, `cuda_kernel_ms_total 924.091`,
     `3.426 tasks/s`, `5/5` completed). Single-seed throughput only; CR-08
     multi-complex quality parity remains open.
+  - Multi-seed `dock` & homogeneous GPU batch packing (on base `209ee5d`):
+    `dock --seeds`/`--num-seeds` (`fd-dock-multiseed-v1`), `GpuMcWorkspace::init_chains_with_specs`,
+    `run_mc_search_batch`, and compatible identical-ligand packing in `dock` and
+    `screen`. Live Blackwell tests verified exact `0.0e+00` score and evaluation
+    parity between sequential and packed runs (`3ptb`, `1stp`, `1hsg`, `N=16`
+    Host-MC & `--resident-mc`; plus 128-chain bit-for-bit `init_chains_with_specs`
+    test). Scaled homogeneous benchmarks (`vina`/`opt00`, `8x8x128`, spacing
+    `0.5`) measured `1hsg` N=64 `--resident-mc` (`total_ms 1286.630`, `kernel_ms
+    574.912`, `49.742 tasks/s` vs N=16 sequential Host-MC `0.515 tasks/s`),
+    `1stp` N=256 `--resident-mc` (`total_ms 2380.246`, `kernel_ms 196.096`,
+    `107.552 tasks/s`), `3ptb` N=256 Host-MC (`total_ms 1596.881`, `kernel_ms
+    255.488`, `160.312 tasks/s`), and `dock --num-seeds 64 --resident-mc` (`3ptb`
+    `488.057 ms`, `1stp` `643.632 ms`). Single-threaded CPU `--backend cpu`
+    baseline (`8x16x128`, spacing `0.375`, seed `42`) measured `5724.124 ms`
+    (`3ptb`), `5651.496 ms` (`1stp`), `6914.398 ms` (`10gs`), `6490.190 ms` (`1hsg`).
 
 On integration baseline `e684a00` with Rust 1.85.1,
 `cargo test --workspace --locked --offline` reported **330 passed, 0 failed,

@@ -1207,3 +1207,70 @@ fn live_gpu_screen_four_complexes_resident_mc_with_cached_device_grids() {
     assert!(batch_manifest.contains("\"cuda_kernels\": \"rust\""));
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+#[ignore = "requires live NVIDIA GPU ordinal 0"]
+fn live_gpu_screen_homogeneous_batch_packed_matches_sequential() {
+    for (label, extra) in [("host", &[][..]), ("resident", &["--resident-mc"][..])] {
+        let dir = scratch(&format!("gpu-homo-{label}"));
+        let tasks: Vec<String> = (100u64..116)
+            .map(|s| task(&format!("3ptb-{s}"), "3ptb", &format!(r#", "seed": {s}"#)))
+            .collect();
+        let manifest = write_manifest(&dir, &tasks);
+
+        let common = [
+            "--backend",
+            "cuda",
+            "--exhaustiveness",
+            "4",
+            "--mc-steps",
+            "6",
+            "--local-evals",
+            "64",
+            "--num-modes",
+            "5",
+            "--spacing",
+            "0.5",
+        ];
+
+        let out_seq = dir.join("out-seq");
+        let mut seq_args = common.to_vec();
+        seq_args.extend_from_slice(extra);
+        seq_args.extend_from_slice(&["--max-inflight", "1"]);
+        let seq_out = screen(&manifest, &out_seq, &seq_args);
+        assert!(
+            seq_out.status.success(),
+            "seq {label}: {}",
+            String::from_utf8_lossy(&seq_out.stderr)
+        );
+        assert_eq!(stdout_count(&seq_out, "tasks_completed"), 16);
+        assert_eq!(stdout_count(&seq_out, "packed_tasks"), 0);
+
+        let out_packed = dir.join("out-packed");
+        let mut packed_args = common.to_vec();
+        packed_args.extend_from_slice(extra);
+        packed_args.extend_from_slice(&["--max-inflight", "16"]);
+        let packed_out = screen(&manifest, &out_packed, &packed_args);
+        assert!(
+            packed_out.status.success(),
+            "packed {label}: {}",
+            String::from_utf8_lossy(&packed_out.stderr)
+        );
+        assert_eq!(stdout_count(&packed_out, "tasks_completed"), 16);
+        assert_eq!(stdout_count(&packed_out, "packed_tasks"), 16);
+        assert!(stdout_count(&packed_out, "packed_launches") >= 1);
+
+        let seq_rows = summary_rows(&out_seq);
+        let packed_rows = summary_rows(&out_packed);
+        assert_eq!(seq_rows.len(), 16);
+        assert_eq!(packed_rows.len(), 16);
+        for (a, b) in seq_rows.iter().zip(&packed_rows) {
+            assert_eq!(a["task_id"], b["task_id"]);
+            assert_eq!(a["best_reported_score"], b["best_reported_score"]);
+            assert_eq!(a["total_evaluations"], b["total_evaluations"]);
+            assert_eq!(a["modes_written"], b["modes_written"]);
+        }
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

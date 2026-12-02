@@ -1827,3 +1827,55 @@ fn resident_mc_help_and_incompatible_options() {
         assert!(String::from_utf8_lossy(&result.stderr).contains(expected));
     }
 }
+
+#[test]
+fn dock_multiseed_validation_and_conflicts() {
+    let help = run(&["--help"]);
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("--seeds"));
+    assert!(help_text.contains("--num-seeds"));
+
+    let base = [
+        "dock",
+        "--receptor",
+        "r",
+        "--ligand",
+        "l",
+        "--out-dir",
+        "o",
+        "--center",
+        "0,0,0",
+        "--size",
+        "10,10,10",
+    ];
+    for (extra, expected) in [
+        (
+            vec!["--seed", "42", "--seeds", "42,43"],
+            "--seeds cannot be combined with --seed",
+        ),
+        (
+            vec!["--seeds", "42,43", "--num-seeds", "2"],
+            "--seeds cannot be combined with --num-seeds",
+        ),
+        (vec!["--seeds", "42,42"], "duplicate seed 42 in --seeds"),
+        (
+            vec!["--seeds", "42,abc"],
+            "--seeds requires comma-separated unsigned integers",
+        ),
+        (
+            vec!["--num-seeds", "0"],
+            "--num-seeds must be greater than zero",
+        ),
+    ] {
+        let mut args = base.to_vec();
+        args.extend(extra);
+        let result = run(&args);
+        assert_eq!(
+            result.status.code(),
+            Some(2),
+            "expected exit 2 for {args:?}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(String::from_utf8_lossy(&result.stderr).contains(expected));
+    }
+}

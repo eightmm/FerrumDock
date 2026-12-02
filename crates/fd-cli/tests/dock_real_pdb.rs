@@ -1510,3 +1510,178 @@ fn live_gpu_dock_3ptb_refine_direct_vina_and_vinardo() {
         }
     }
 }
+
+fn parse_scores_best_and_evals(dir: &Path) -> (String, usize) {
+    let scores = fs::read_to_string(dir.join("scores.tsv")).unwrap();
+    let best_line = scores.lines().nth(1).expect("mode 1 line");
+    let cols: Vec<&str> = best_line.split('\t').collect();
+    let best_score = cols[2].to_owned();
+    let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
+    let evals = manifest
+        .lines()
+        .find_map(|l| {
+            l.trim()
+                .strip_prefix("\"total_evaluations\": ")
+                .and_then(|rest| rest.trim_end_matches(',').parse::<usize>().ok())
+        })
+        .expect("total_evaluations in manifest");
+    (best_score, evals)
+}
+
+#[test]
+fn dock_3ptb_multiseed_matches_solo_cpu() {
+    let dir_ms = temp_dir("cpu-ms");
+    let dir_num = temp_dir("cpu-ms-num");
+    let dir_42 = temp_dir("cpu-solo-42");
+    let dir_43 = temp_dir("cpu-solo-43");
+
+    let common = |out: &Path| {
+        vec![
+            "dock".to_owned(),
+            "--receptor".to_owned(),
+            complex_file("3ptb", "receptor.fdmol").display().to_string(),
+            "--ligand".to_owned(),
+            complex_file("3ptb", "ligand.fdmol").display().to_string(),
+            "--box-json".to_owned(),
+            complex_file("3ptb", "box.json").display().to_string(),
+            "--out-dir".to_owned(),
+            out.display().to_string(),
+            "--backend".to_owned(),
+            "cpu".to_owned(),
+            "--exhaustiveness".to_owned(),
+            "2".to_owned(),
+            "--mc-steps".to_owned(),
+            "3".to_owned(),
+            "--local-evals".to_owned(),
+            "32".to_owned(),
+            "--num-modes".to_owned(),
+            "3".to_owned(),
+            "--spacing".to_owned(),
+            "0.75".to_owned(),
+        ]
+    };
+
+    for (out, extra) in [
+        (&dir_42, vec!["--seed", "42"]),
+        (&dir_43, vec!["--seed", "43"]),
+        (&dir_ms, vec!["--seeds", "42,43"]),
+        (&dir_num, vec!["--seed", "42", "--num-seeds", "2"]),
+    ] {
+        let mut args = common(out);
+        args.extend(extra.into_iter().map(str::to_owned));
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let output = bin(&refs);
+        assert!(
+            output.status.success(),
+            "cpu multiseed failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let summary_ms = fs::read_to_string(dir_ms.join("multi_seed_summary.tsv")).unwrap();
+    let summary_num = fs::read_to_string(dir_num.join("multi_seed_summary.tsv")).unwrap();
+    let lines_ms: Vec<&str> = summary_ms.lines().collect();
+    let lines_num: Vec<&str> = summary_num.lines().collect();
+    assert_eq!(lines_ms.len(), 3);
+    assert_eq!(lines_num.len(), 3);
+    // Scores and evaluations match across --seeds and --num-seeds and single-seed solo runs.
+    let solo_42 = parse_scores_best_and_evals(&dir_42);
+    let solo_43 = parse_scores_best_and_evals(&dir_43);
+    assert_eq!(
+        parse_scores_best_and_evals(&dir_ms.join("seeds/seed_42")),
+        solo_42
+    );
+    assert_eq!(
+        parse_scores_best_and_evals(&dir_ms.join("seeds/seed_43")),
+        solo_43
+    );
+    assert_eq!(
+        parse_scores_best_and_evals(&dir_num.join("seeds/seed_42")),
+        solo_42
+    );
+    assert_eq!(
+        parse_scores_best_and_evals(&dir_num.join("seeds/seed_43")),
+        solo_43
+    );
+    let manifest_ms = fs::read_to_string(dir_ms.join("multi_seed_manifest.json")).unwrap();
+    assert!(manifest_ms.contains("\"schema_version\": \"fd-dock-multiseed-v1\""));
+
+    for d in [dir_ms, dir_num, dir_42, dir_43] {
+        fs::remove_dir_all(d).unwrap();
+    }
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU"]
+fn live_gpu_dock_multiseed_packed_matches_solo_host_and_resident_mc() {
+    for (label, resident) in [("host", false), ("resident", true)] {
+        let dir_ms = temp_dir(&format!("gpu-ms-{label}"));
+        let mut solo_dirs = Vec::new();
+        let base_cmd = |out: &Path| {
+            let mut v = vec![
+                "dock".to_owned(),
+                "--receptor".to_owned(),
+                complex_file("3ptb", "receptor.fdmol").display().to_string(),
+                "--ligand".to_owned(),
+                complex_file("3ptb", "ligand.fdmol").display().to_string(),
+                "--box-json".to_owned(),
+                complex_file("3ptb", "box.json").display().to_string(),
+                "--out-dir".to_owned(),
+                out.display().to_string(),
+                "--backend".to_owned(),
+                "cuda".to_owned(),
+                "--exhaustiveness".to_owned(),
+                "4".to_owned(),
+                "--mc-steps".to_owned(),
+                "6".to_owned(),
+                "--local-evals".to_owned(),
+                "64".to_owned(),
+                "--num-modes".to_owned(),
+                "5".to_owned(),
+                "--spacing".to_owned(),
+                "0.5".to_owned(),
+            ];
+            if resident {
+                v.push("--resident-mc".to_owned());
+            }
+            v
+        };
+
+        let mut ms_args = base_cmd(&dir_ms);
+        ms_args.extend([
+            "--seed".to_owned(),
+            "100".to_owned(),
+            "--num-seeds".to_owned(),
+            "8".to_owned(),
+        ]);
+        let ms_refs: Vec<&str> = ms_args.iter().map(String::as_str).collect();
+        let ms_out = bin(&ms_refs);
+        assert!(
+            ms_out.status.success(),
+            "GPU multiseed {label} failed: {}",
+            String::from_utf8_lossy(&ms_out.stderr)
+        );
+        let ms_stdout = String::from_utf8_lossy(&ms_out.stdout);
+        assert!(ms_stdout.contains("packed_launches = 1"), "{ms_stdout}");
+        assert!(ms_stdout.contains("seeds_completed = 8"), "{ms_stdout}");
+
+        for s in 100u64..108 {
+            let dir_s = temp_dir(&format!("gpu-solo-{label}-{s}"));
+            let mut args = base_cmd(&dir_s);
+            args.extend(["--seed".to_owned(), s.to_string()]);
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let out = bin(&refs);
+            assert!(out.status.success());
+            let solo = parse_scores_best_and_evals(&dir_s);
+            let packed =
+                parse_scores_best_and_evals(&dir_ms.join("seeds").join(format!("seed_{s}")));
+            assert_eq!(packed, solo, "{label} seed {s} packed vs solo mismatch");
+            solo_dirs.push(dir_s);
+        }
+
+        fs::remove_dir_all(dir_ms).unwrap();
+        for d in solo_dirs {
+            fs::remove_dir_all(d).unwrap();
+        }
+    }
+}

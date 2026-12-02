@@ -1,7 +1,7 @@
 use fd_chem::{build_molecular_system_with_profile, load_prepared_molecule, PreparedMolecule};
 use fd_core::{UnitQuaternion, Vec3};
 use fd_cuda::{
-    probe_cuda_devices, CudaLocalOptimizerVariant, CudaScoringProfile, CudaSession,
+    probe_cuda_devices, ChainInitSpec, CudaLocalOptimizerVariant, CudaScoringProfile, CudaSession,
     FdGridHeaderF32, FdIntraPairU32, FdLocalOptAtomF32, GpuLocalOptWorkspace, GpuMcWorkspace,
     GpuReceptorGrid, GridKernelMapping, LocalOptLigandDesc, LocalOptOptions, LocalOptPoseF32,
     LocalOptTermination, McChunkOptions, TorsionJointDesc, FD_NO_XS_TYPE,
@@ -585,5 +585,79 @@ fn live_blackwell_cr07_resident_mc_and_bench() {
                 fx.name
             );
         }
+    }
+}
+
+#[test]
+#[ignore = "requires NVIDIA GPU / libcuda.so.1; run serialized with flock"]
+fn live_resident_mc_packed_multiseed_matches_solo_bit_for_bit() {
+    let devs = probe_cuda_devices().expect("probe CUDA devices");
+    assert!(!devs.is_empty(), "expected at least one CUDA device");
+    let session = CudaSession::new(0).expect("open CUDA session");
+    let fx = load_complex(&session, "3ptb");
+    let weights = CudaScoringProfile::Vina.default_weights();
+    let nt = fx.lig_desc.joints.len();
+    let chains_per_seed = 8usize;
+    let num_seeds = 16usize;
+    let total_chains = chains_per_seed * num_seeds;
+    let lig_hash = 0xDEAD_BEEF_CAFE_0001u64;
+    let per_seed_budget = 8u32 * 512u32;
+    let opts = McChunkOptions {
+        optimizer: CudaLocalOptimizerVariant::Opt00Bfgs,
+        chunk_steps: 8,
+        local_opt: LocalOptOptions {
+            max_iterations: 20,
+            max_evaluations: 64,
+            ..LocalOptOptions::default()
+        },
+        ..McChunkOptions::default()
+    };
+
+    let mut solo_ws =
+        GpuMcWorkspace::new_rust(&fx.gpu_grid, &fx.lig_desc, weights, chains_per_seed)
+            .expect("solo ws");
+    let mut packed_ws = GpuMcWorkspace::new_rust(&fx.gpu_grid, &fx.lig_desc, weights, total_chains)
+        .expect("packed ws");
+
+    let mut packed_poses = Vec::with_capacity(total_chains);
+    let mut packed_specs = Vec::with_capacity(total_chains);
+    let mut solo_results = Vec::with_capacity(num_seeds);
+
+    for s_idx in 0..num_seeds {
+        let seed = 100u64 + s_idx as u64;
+        let poses = sample_initial_chain_poses(&fx.system, chains_per_seed, nt, seed);
+        solo_ws
+            .init_chains(&poses, seed, lig_hash, Some(per_seed_budget))
+            .expect("solo init");
+        solo_results.push(solo_ws.run_chunk(&fx.gpu_grid, opts).expect("solo chunk"));
+
+        for chain_id in 0..chains_per_seed {
+            let base = per_seed_budget / (chains_per_seed as u32);
+            let rem = per_seed_budget % (chains_per_seed as u32);
+            packed_specs.push(ChainInitSpec {
+                seed,
+                ligand_identity_hash: lig_hash,
+                logical_chain_id: chain_id,
+                eval_budget: Some(base + u32::from((chain_id as u32) < rem)),
+            });
+        }
+        packed_poses.extend(poses);
+    }
+
+    packed_ws
+        .init_chains_with_specs(&packed_poses, &packed_specs)
+        .expect("packed init");
+    let packed_res = packed_ws
+        .run_chunk(&fx.gpu_grid, opts)
+        .expect("packed chunk");
+    assert_eq!(packed_res.chains.len(), total_chains);
+
+    for (s_idx, solo) in solo_results.iter().enumerate() {
+        let slice = &packed_res.chains[s_idx * chains_per_seed..(s_idx + 1) * chains_per_seed];
+        assert_eq!(
+            slice,
+            &solo.chains[..],
+            "seed index {s_idx} packed chains must match solo execution bit-for-bit"
+        );
     }
 }

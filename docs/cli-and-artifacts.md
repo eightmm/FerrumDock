@@ -36,6 +36,11 @@ screening on prepared inputs. Run `ferrumdock --help` for command syntax and
   its results with `inspect-prepared`. [Standalone bridge](raw-preparation-bridge.md)
 - `dock` takes prepared receptor and ligand `.fdmol` paths and an explicit box
   supplied with `--box-json` or with `--center` and `--size`.
+  Optional `--seeds S1,S2,...` (unique list, mutually exclusive with `--seed`
+  and `--num-seeds`) or `--num-seeds N` runs multiple seeds with a single
+  receptor grid build and bounded homogeneous CUDA batch packing, writing per-seed
+  runs under `<out-dir>/seeds/seed_<S>/` alongside `multi_seed_summary.tsv` and
+  `multi_seed_manifest.json` (`fd-dock-multiseed-v1`).
   `dock` and `screen` support Vina and Vinardo with optimizers `opt00` through
   `opt03`. After either search backend, `dock --refine-direct rescore` evaluates
   retained poses with the CPU direct objective and `minimize` also attempts
@@ -45,7 +50,10 @@ screening on prepared inputs. Run `ferrumdock --help` for command syntax and
 - `screen --manifest` accepts a JSON object with a `tasks` array and optional
   `schema_version` set to `fd-screen-manifest-v1`, or a bare task array. Relative
   task paths resolve from the manifest's directory. Task-level seeds and work
-  limits override the corresponding batch CLI defaults. `--prep-prefetch`
+  limits override the corresponding batch CLI defaults. Ready CUDA tasks on the
+  same resident grid with matching ligand, box, spacing, scoring, optimizer,
+  kernel, and budget parameters pack into bounded homogeneous GPU launches
+  (`packed_launches`, `packed_tasks`) with exact sequential parity. `--prep-prefetch`
   overlaps one prepared-input producer per active shard with docking.
   `--output-worker` overlaps bounded CPU writing with subsequent work and
   holds admission credits until the matching write acknowledgement. The

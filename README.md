@@ -62,10 +62,14 @@ JIT-compiles the bundled `sm_75` PTX at runtime. Ordinary execution requires no
 ## Execution and support
 
 - **Docking.** Choose analytic Vina or Vinardo pair terms and local optimizers
-  `opt00` through `opt03`. For CUDA runs, `--cuda-kernels cpp|rust` selects the
+  `opt00` through `opt03`, plus multi-seed `--seeds S1,S2,...` or `--num-seeds N`
+  (writing `<out-dir>/seeds/seed_<S>/` plus `multi_seed_summary.tsv` and
+  `multi_seed_manifest.json`). For CUDA runs, `--cuda-kernels cpp|rust` selects the
   CUDA C++ bundled default (`cpp`) or opt-in experimental `cuda-oxide` PTX
-  (`rust`, requires `--backend cuda`), and `--resident-mc` opts into
-  device-resident Monte Carlo execution on Rust bundled PTX (`opt00`/`opt01`).
+  (`rust`, requires `--backend cuda`), `--resident-mc` opts into
+  device-resident Monte Carlo execution on Rust bundled PTX (`opt00`/`opt01`),
+  and multi-seed CUDA runs pack chains across seeds into bounded GPU launches
+  with exact per-seed parity.
   After either search backend, `--refine-direct`
   selects `none` (default), `rescore` (CPU direct scoring), or `minimize`
   (bounded CPU direct refinement). `--refine-top-k N` selects a positive number
@@ -76,8 +80,10 @@ JIT-compiles the bundled `sm_75` PTX at runtime. Ordinary execution requires no
   and strict AutoGrid `.map` parsing (`fd_scoring::ad4_map`),
   while AD4 GPU grids and `dock`/`screen` integration remain unimplemented. [Chemistry and scoring](docs/chemistry-and-scoring.md)
 - **Screening.** `screen` caches receptor grids (keyed with grid kernel and
-  PTX provenance) and reports atom-count and
-  torsion buckets. `--resident-mc` opts into single-device resident MC on
+  PTX provenance), reports atom-count and
+  torsion buckets, and packs compatible identical-ligand CUDA tasks under
+  `--max-inflight` (`packed_launches`, `packed_tasks`) with exact parity against
+  sequential execution. `--resident-mc` opts into single-device resident MC on
   Rust bundled PTX (`opt00`/`opt01`). `--prep-prefetch` overlaps prepared-input loading and
   `--output-worker` overlaps artifact writing with docking. For CUDA,
   `--device-ordinals` (alias `--devices`) selects devices and statically shards
@@ -140,16 +146,19 @@ NVIDIA RTX PRO 6000 Blackwell Max-Q (compute capability 12.0), driver
   **36–37%**. With a warm cache, `opt01`
   raised throughput over `opt00` by **13.6%** for Vina and **20.8%** for
   Vinardo. [FD-010 screening report](benchmarks/fd010_screening_report.md)
-- **GPU utilization and opt-in resident MC.** On 16 `3ptb` tasks under the
-  default host-controlled MC path, increasing `--max-inflight` from 1 to 16 left
-  measured batch runtime near **2.17 s** (`FD-010`). Waves M/N add opt-in
-  `--resident-mc` (using `rust-bundled` PTX, `opt00`/`opt01`) to `dock` and
-  `screen`: on the same RTX PRO 6000 Blackwell host (`vina`/`opt00`, `8x8x128`,
-  spacing `0.5`, 5 tasks / 4 complexes), `screen --resident-mc` lowered wall
-  time from **3820.952 ms** (`1.309 tasks/s`, CUDA kernel **3273.433 ms**) to
-  **1459.325 ms** (`3.426 tasks/s`, CUDA kernel **924.091 ms**). Multi-complex
-  Rust-PTX quality/parity (`CR-08`) and single-launch heterogeneous batches
-  remain open, so host-MC and CUDA C++ PTX stay defaults.
+- **GPU utilization, opt-in resident MC, and homogeneous batch packing.**
+  In `FD-010` (pre-packing per-task path), 16 `3ptb` tasks finished near
+  **2.17 s**. Adding `--resident-mc` (Rust PTX, `opt00`/`opt01`) and
+  exact-parity homogeneous CUDA packing (`dock --seeds`/`--num-seeds` and
+  `screen --max-inflight N`) on the same RTX PRO 6000 Blackwell (`8x8x128`,
+  spacing `0.5`, `vina`/`opt00`) scaled `1hsg` (14 torsions) to
+  **49.742 tasks/s** (`N = 64`, `total_ms = 1286.630`, kernel `574.912 ms`,
+  versus `0.515 tasks/s` sequential Host-MC), `1stp` (6 torsions) to
+  **107.552 tasks/s** (`N = 256`, `total_ms = 2380.246`, kernel `196.096 ms`),
+  and `3ptb` to **160.312 tasks/s** (`N = 256` Host-MC, `total_ms = 1596.881`,
+  `1.457M evals/s`) with `0.0e+00` score diff vs sequential runs. Multi-complex
+  Rust-PTX quality parity (`CR-08`) and single-launch heterogeneous
+  distinct-ligand batches remain open, so host-MC and CUDA C++ PTX stay defaults.
   [FD-010 screening report](benchmarks/fd010_screening_report.md),
   [FD-008 docking comparison](benchmarks/fd008_upstream_comparison.md),
   [CR-08 report](benchmarks/cr08_rust_vs_cpp_report.md)

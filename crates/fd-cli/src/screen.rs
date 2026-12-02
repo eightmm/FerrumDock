@@ -31,9 +31,9 @@ use fd_optim::streaming::{
 use crate::dock::{
     checked_effort_for_backend, exec_err, failed_search_total_ms, parse_pos_usize,
     remove_stale_artifacts, usage_err, BackendKind, BoxSpec, CudaKernelsKind, DockArgs, DockGrid,
-    GridCharge, PreparedDock, RefineDirectMode, ScoringKind, SearchRun, TotalClock,
-    DEFAULT_EXHAUSTIVENESS, DEFAULT_LOCAL_EVALS, DEFAULT_MC_STEPS, DEFAULT_NUM_MODES, DEFAULT_SEED,
-    DEFAULT_SPACING,
+    GridCharge, HomogeneousBatchKey, PreparedDock, RefineDirectMode, ScoringKind, SearchRun,
+    TotalClock, DEFAULT_EXHAUSTIVENESS, DEFAULT_LOCAL_EVALS, DEFAULT_MC_STEPS, DEFAULT_NUM_MODES,
+    DEFAULT_SEED, DEFAULT_SPACING,
 };
 use crate::manifest::{check_output_dir_writable, json_escape, write_atomic_artifact};
 
@@ -1008,6 +1008,8 @@ struct Stats {
     grid_build_failed_ms: f64,
     batches: usize,
     max_batch_tasks: usize,
+    packed_launches: usize,
+    packed_tasks: usize,
     prep_backpressure_deferrals: usize,
 }
 
@@ -1622,7 +1624,107 @@ fn drive_loop(
             let mut first_of_miss = miss_key;
             let mut acks = Vec::with_capacity(ticket.tasks.len());
             let mut runs: BTreeMap<usize, (SearchRun, Cache)> = BTreeMap::new();
-            for attempt in &ticket.tasks {
+            let mut single_attempts: Vec<&TaskAttempt> = Vec::new();
+            if cfg.backend == BackendKind::Cuda && ticket.tasks.len() >= 2 {
+                let mut grouped_order: Vec<HomogeneousBatchKey> = Vec::new();
+                let mut groups: BTreeMap<HomogeneousBatchKey, Vec<&TaskAttempt>> = BTreeMap::new();
+                for attempt in &ticket.tasks {
+                    let index = attempt.id.0 as usize;
+                    let key = live[&index].prepared.homogeneous_batch_key();
+                    if !groups.contains_key(&key) {
+                        grouped_order.push(key.clone());
+                    }
+                    groups.entry(key).or_default().push(attempt);
+                }
+                for key in grouped_order {
+                    let attempts = groups.remove(&key).expect("group key present");
+                    if attempts.len() == 1 {
+                        single_attempts.push(attempts[0]);
+                        continue;
+                    }
+                    let first_miss = std::mem::take(&mut first_of_miss);
+                    let first_charge = if first_miss {
+                        grid.charge
+                    } else {
+                        GridCharge::default()
+                    };
+                    let prep_refs: Vec<&PreparedDock> = attempts
+                        .iter()
+                        .map(|a| &live[&(a.id.0 as usize)].prepared)
+                        .collect();
+                    let gpu_grid = grid.gpu_grid().expect("cuda screen has gpu grid");
+                    let cuda_session = session.expect("cuda screen has owning cuda session");
+                    let ws_budget_bytes = cfg
+                        .device_budget_bytes
+                        .saturating_sub(live[&(attempts[0].id.0 as usize)].grid_bytes)
+                        .max(1);
+                    let search_start = Instant::now();
+                    match PreparedDock::search_homogeneous_batch_cuda(
+                        &prep_refs,
+                        gpu_grid,
+                        cuda_session,
+                        first_charge,
+                        ws_budget_bytes,
+                    ) {
+                        Ok((batch_runs, launches)) => {
+                            stats.packed_launches += launches;
+                            stats.packed_tasks += attempts.len();
+                            for (pos, (attempt, run)) in attempts.iter().zip(batch_runs).enumerate()
+                            {
+                                let index = attempt.id.0 as usize;
+                                let cache = if first_miss && pos == 0 {
+                                    stats.grid_cache_misses += 1;
+                                    Cache::Miss
+                                } else {
+                                    stats.grid_cache_hits += 1;
+                                    Cache::Hit
+                                };
+                                runs.insert(index, (run, cache));
+                                acks.push((attempt.id, attempt.attempt, Ok(())));
+                            }
+                        }
+                        Err(failure) => {
+                            let search_ms = search_start.elapsed().as_secs_f64() * 1000.0;
+                            let inv = 1.0 / (attempts.len() as f64);
+                            for (pos, attempt) in attempts.iter().enumerate() {
+                                let index = attempt.id.0 as usize;
+                                let entry = &live[&index];
+                                let (cache, task_charge) = if first_miss && pos == 0 {
+                                    stats.grid_cache_misses += 1;
+                                    (Cache::Miss, grid.charge)
+                                } else {
+                                    stats.grid_cache_hits += 1;
+                                    (Cache::Hit, GridCharge::default())
+                                };
+                                let mut record = TaskRecord::failed(
+                                    &tasks[index].id,
+                                    "search",
+                                    failure.message.clone(),
+                                    cache,
+                                );
+                                record.attempts = 1;
+                                record.total_evaluations = failure.total_evaluations;
+                                record.ligand_atoms = Some(entry.ligand_atoms);
+                                record.torsions = Some(entry.torsions);
+                                record.ligand_bucket = entry.ligand_bucket.clone();
+                                record.prepare_ms = entry.prepared.prepare_ms();
+                                record.grid_build_ms = task_charge.build_ms;
+                                record.search_ms = search_ms * inv;
+                                record.total_ms = failed_search_total_ms(
+                                    record.prepare_ms,
+                                    task_charge.build_ms,
+                                    record.search_ms,
+                                );
+                                records[index] = Some(record);
+                                acks.push((attempt.id, attempt.attempt, Err(Failure::Toolkit)));
+                            }
+                        }
+                    }
+                }
+            } else {
+                single_attempts.extend(ticket.tasks.iter());
+            }
+            for attempt in single_attempts {
                 let index = attempt.id.0 as usize;
                 let entry = &live[&index];
                 let (cache, charge) = if first_of_miss {
@@ -1864,6 +1966,8 @@ fn add_stats(total: &mut Stats, source: &Stats) {
     total.grid_build_failed_ms += source.grid_build_failed_ms;
     total.batches += source.batches;
     total.max_batch_tasks = total.max_batch_tasks.max(source.max_batch_tasks);
+    total.packed_launches += source.packed_launches;
+    total.packed_tasks += source.packed_tasks;
 }
 
 fn drive_multi(cfg: &ScreenArgs, tasks: &[TaskDef]) -> Result<Outcome, (u8, String)> {
@@ -2359,8 +2463,8 @@ fn format_batch_json(
     let _ = writeln!(out, "  }},");
     let _ = writeln!(
         out,
-        "  \"batches\": {{ \"dispatched\": {}, \"max_tasks\": {} }},",
-        s.batches, s.max_batch_tasks
+        "  \"batches\": {{ \"dispatched\": {}, \"max_tasks\": {}, \"packed_launches\": {}, \"packed_tasks\": {} }},",
+        s.batches, s.max_batch_tasks, s.packed_launches, s.packed_tasks
     );
     let _ = writeln!(out, "  \"total_ms\": {:.3},", finite(total_ms));
     let _ = writeln!(out, "  \"stage_timing_ms\": {{");
@@ -2655,6 +2759,8 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     println!("grid_cache_misses = {}", s.grid_cache_misses);
     println!("grid_evictions = {}", s.grid_evictions);
     println!("batches_dispatched = {}", s.batches);
+    println!("packed_launches = {}", s.packed_launches);
+    println!("packed_tasks = {}", s.packed_tasks);
     println!("total_ms = {total_ms:.3}");
     println!(
         "prepare_ms_total = {:.3}",
