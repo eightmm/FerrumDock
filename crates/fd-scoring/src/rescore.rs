@@ -14,22 +14,24 @@ use fd_core::Vec3;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt::{self, Write as _};
-use std::io::{self, Read, Write as _};
-use std::path::PathBuf;
-use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const SCHEMA_VERSION: &str = "fd-rescore-batch-v1";
 /// Default wall-clock limit for one adapter run.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Default cap on adapter stdout bytes.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+/// Stderr bytes kept in an error message.
 const MAX_STDERR_BYTES: usize = 64 * 1024;
-const DRAIN_GRACE: Duration = Duration::from_millis(200);
-const POLL_INTERVAL: Duration = Duration::from_millis(5);
+/// Stderr size at which the adapter is killed.
+const MAX_STDERR_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RescorePose {
@@ -191,7 +193,7 @@ pub enum RescoreError {
     MissingExecutable(PathBuf),
     AdapterIo(io::Error),
     AdapterFailed {
-        status: ExitStatus,
+        status: std::process::ExitStatus,
         stderr: String,
     },
     /// The adapter was killed after running longer than the configured limit.
@@ -243,11 +245,13 @@ impl std::error::Error for RescoreError {
 /// The run is bounded: the adapter is killed after `timeout`, and stdout over
 /// `max_output_bytes` fails the batch instead of being buffered.
 ///
-/// The request is written to a private (`0o600`) temporary file that becomes the
-/// adapter's stdin, so no writer thread can block on a stalled adapter. Under
-/// `#![forbid(unsafe_code)]`, `Child::kill` terminates only the direct child:
-/// adapters must not spawn detached grandchildren that keep inherited stdio
-/// handles open (the host stops waiting for such pipes after a short grace).
+/// Request, stdout and stderr are private (`0o600`) files in a private (`0o700`)
+/// scratch directory that is never passed to the adapter; the adapter's stdin,
+/// stdout and stderr are descriptors of those files. No pipes and no reader
+/// threads exist, so a descendant that inherits stdio can neither block the host
+/// nor keep a host thread alive. Output is read back through the host's own
+/// open descriptors, never by path. Under `#![forbid(unsafe_code)]`,
+/// `Child::kill` terminates only the direct child.
 #[derive(Clone, Debug)]
 pub struct ExternalRescorer {
     executable: PathBuf,
@@ -256,78 +260,77 @@ pub struct ExternalRescorer {
     max_output_bytes: usize,
 }
 
-/// Reads `reader` to the end, keeping at most `keep` bytes. Returns the kept
-/// bytes and whether more than `keep` bytes were seen. With `stop_on_overflow`
-/// the reader stops (and raises `overflow`) at the first excess byte.
-fn drain_bounded(
-    mut reader: impl Read,
-    keep: usize,
-    stop_on_overflow: bool,
-    overflow: &AtomicBool,
-) -> (Vec<u8>, bool) {
-    let mut kept = Vec::new();
-    let mut exceeded = false;
-    let mut chunk = [0u8; 8192];
-    loop {
-        let read = match reader.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(read) => read,
-        };
-        let room = keep.saturating_sub(kept.len());
-        kept.extend_from_slice(&chunk[..read.min(room)]);
-        if read > room {
-            exceeded = true;
-            if stop_on_overflow {
-                overflow.store(true, Ordering::SeqCst);
-                break;
-            }
-        }
-    }
-    (kept, exceeded)
-}
+/// Private scratch directory, removed with its contents on drop.
+struct ScratchDir(PathBuf);
 
-/// Private temporary file holding the request JSON; removed on drop.
-struct RequestFile {
-    path: PathBuf,
-    file: std::fs::File,
-}
-
-impl RequestFile {
-    fn create(bytes: &[u8]) -> Result<Self, RescoreError> {
-        use std::io::{Seek, SeekFrom};
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+impl ScratchDir {
+    fn create() -> Result<Self, RescoreError> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
         let path = std::env::temp_dir().join(format!(
-            "fd-rescore-req-{}-{}",
+            "fd-rescore-{}-{nanos}-{}",
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        let mut options = std::fs::OpenOptions::new();
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&path).map_err(RescoreError::AdapterIo)?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Private file created by this run; removed on drop. The guard is armed as
+/// soon as `create_new` succeeds, before any later fallible step.
+struct TempFile {
+    path: PathBuf,
+    file: File,
+}
+
+impl TempFile {
+    fn create(dir: &Path, name: &str) -> Result<Self, RescoreError> {
+        let path = dir.join(name);
+        let mut options = OpenOptions::new();
         options.read(true).write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(&path).map_err(RescoreError::AdapterIo)?;
-        // Armed only once this run created the file.
-        let request = Self {
-            path,
-            file: file.try_clone().map_err(RescoreError::AdapterIo)?,
-        };
-        file.write_all(bytes)
-            .and_then(|()| file.flush())
-            .and_then(|()| file.seek(SeekFrom::Start(0)).map(drop))
-            .map_err(RescoreError::AdapterIo)?;
-        Ok(request)
+        let file = options.open(&path).map_err(RescoreError::AdapterIo)?;
+        Ok(Self { path, file })
     }
 
-    /// Handle positioned at the start of the request, for use as stdin.
-    fn handle(&self) -> Result<std::fs::File, RescoreError> {
+    /// Duplicate descriptor for the child; shares the file offset.
+    fn clone_handle(&self) -> Result<File, RescoreError> {
         self.file.try_clone().map_err(RescoreError::AdapterIo)
+    }
+
+    fn len(&self) -> io::Result<u64> {
+        self.file.metadata().map(|meta| meta.len())
+    }
+
+    /// Reads at most `keep` bytes from the start of the already-open descriptor.
+    fn read_head(&mut self, keep: usize) -> io::Result<Vec<u8>> {
+        self.file.seek(SeekFrom::Start(0))?;
+        let mut bytes = Vec::new();
+        (&mut self.file).take(keep as u64).read_to_end(&mut bytes)?;
+        Ok(bytes)
     }
 }
 
-impl Drop for RequestFile {
+impl Drop for TempFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
     }
@@ -362,12 +365,22 @@ impl ExternalRescorer {
 
     pub fn run(&self, request: &RescoreRequest) -> Result<RescoredBatch, RescoreError> {
         let json = request.to_json()?;
-        let request_file = RequestFile::create(json.as_bytes())?;
+        let scratch = ScratchDir::create()?;
+        let mut request_file = TempFile::create(&scratch.0, "req.json")?;
+        request_file
+            .file
+            .write_all(json.as_bytes())
+            .and_then(|()| request_file.file.flush())
+            .and_then(|()| request_file.file.seek(SeekFrom::Start(0)).map(drop))
+            .map_err(RescoreError::AdapterIo)?;
+        let mut stdout_file = TempFile::create(&scratch.0, "stdout")?;
+        let mut stderr_file = TempFile::create(&scratch.0, "stderr")?;
+        let (limit, timeout) = (self.max_output_bytes, self.timeout);
         let mut child = Command::new(&self.executable)
             .args(&self.args)
-            .stdin(Stdio::from(request_file.handle()?))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stdin(Stdio::from(request_file.clone_handle()?))
+            .stdout(Stdio::from(stdout_file.clone_handle()?))
+            .stderr(Stdio::from(stderr_file.clone_handle()?))
             .spawn()
             .map_err(|err| {
                 if err.kind() == io::ErrorKind::NotFound {
@@ -377,25 +390,12 @@ impl ExternalRescorer {
                 }
             })?;
 
-        // Drain stdout and stderr; poll for exit, timeout and overflow.
-        // Detached threads, because a surviving grandchild can hold the pipes
-        // open after the adapter itself was killed.
-        let stdout = child.stdout.take().expect("adapter stdout was piped");
-        let stderr = child.stderr.take().expect("adapter stderr was piped");
-        let overflow = Arc::new(AtomicBool::new(false));
-        let (limit, timeout) = (self.max_output_bytes, self.timeout);
-        let (out_tx, out_rx) = mpsc::channel();
-        let flag = Arc::clone(&overflow);
-        thread::spawn(move || {
-            let _ = out_tx.send(drain_bounded(stdout, limit, true, &flag));
-        });
-        let (err_tx, err_rx) = mpsc::channel();
-        let flag = Arc::clone(&overflow);
-        thread::spawn(move || {
-            let _ = err_tx.send(drain_bounded(stderr, MAX_STDERR_BYTES, false, &flag));
-        });
+        enum Stop {
+            Timeout,
+            Overflow,
+        }
         let started = Instant::now();
-        let waited: Result<Result<ExitStatus, ()>, io::Error> = loop {
+        let waited: Result<Result<std::process::ExitStatus, Stop>, io::Error> = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(Ok(status)),
                 Ok(None) => {}
@@ -405,35 +405,36 @@ impl ExternalRescorer {
                     break Err(error);
                 }
             }
-            if overflow.load(Ordering::SeqCst) || started.elapsed() >= timeout {
+            let stop = if stdout_file.len().is_ok_and(|len| len > limit as u64)
+                || stderr_file
+                    .len()
+                    .is_ok_and(|len| len > MAX_STDERR_FILE_BYTES)
+            {
+                Some(Stop::Overflow)
+            } else if started.elapsed() >= timeout {
+                Some(Stop::Timeout)
+            } else {
+                None
+            };
+            if let Some(stop) = stop {
                 let _ = child.kill();
                 let _ = child.wait();
-                break Ok(Err(()));
+                break Ok(Err(stop));
             }
             thread::sleep(POLL_INTERVAL);
         };
-        let out = out_rx.recv_timeout(DRAIN_GRACE).map_err(|_| {
-            RescoreError::AdapterIo(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "adapter stdout stayed open after the adapter exited",
-            ))
-        });
-        let err = err_rx.recv_timeout(DRAIN_GRACE).unwrap_or_default();
-        let waited = waited.map_err(RescoreError::AdapterIo);
-        let out = match (&waited, out) {
-            (Ok(Err(())), Err(_)) => (Vec::new(), overflow.load(Ordering::SeqCst)),
-            (_, out) => out?,
-        };
-        let stderr_text = String::from_utf8_lossy(&err.0).into_owned();
-        let status = match waited? {
+        let stderr_text =
+            String::from_utf8_lossy(&stderr_file.read_head(MAX_STDERR_BYTES).unwrap_or_default())
+                .into_owned();
+        let status = match waited.map_err(RescoreError::AdapterIo)? {
             Ok(status) => status,
-            Err(()) if out.1 => {
+            Err(Stop::Overflow) => {
                 return Err(RescoreError::OutputTooLarge {
                     limit,
                     stderr: stderr_text,
                 })
             }
-            Err(()) => {
+            Err(Stop::Timeout) => {
                 return Err(RescoreError::Timeout {
                     limit: timeout,
                     stderr: stderr_text,
@@ -446,13 +447,16 @@ impl ExternalRescorer {
                 stderr: stderr_text,
             });
         }
-        if out.1 {
+        if stdout_file.len().map_err(RescoreError::AdapterIo)? > limit as u64 {
             return Err(RescoreError::OutputTooLarge {
                 limit,
                 stderr: stderr_text,
             });
         }
-        let response = std::str::from_utf8(&out.0)
+        let out = stdout_file
+            .read_head(limit)
+            .map_err(RescoreError::AdapterIo)?;
+        let response = std::str::from_utf8(&out)
             .map_err(|_| RescoreError::InvalidResponse("stdout must be UTF-8".into()))?;
         parse_response(response, request)
     }

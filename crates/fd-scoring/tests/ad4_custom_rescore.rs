@@ -803,6 +803,44 @@ mod rescoring {
         }
 
         #[test]
+        fn background_grandchild_holding_stdio_cannot_stall_the_host() {
+            use std::time::{Duration, Instant};
+            let fixture = AdapterFixture::new();
+            // The background `sleep` inherits stdout/stderr and outlives the adapter.
+            fs::write(
+                fixture.dir.join("grandchild.sh"),
+                "sleep 8 &\necho nope >&2\nexit 5\n",
+            )
+            .unwrap();
+            let started = Instant::now();
+            let result = ExternalRescorer::new("/bin/sh")
+                .with_args([fixture.dir.join("grandchild.sh")])
+                .run(&request());
+            assert!(
+                matches!(&result, Err(RescoreError::AdapterFailed { stderr, .. })
+                    if stderr.trim() == "nope"),
+                "{result:?}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(4));
+
+            fs::write(
+                fixture.dir.join("grandchild-hang.sh"),
+                "sleep 8 &\nsleep 30\n",
+            )
+            .unwrap();
+            let started = Instant::now();
+            let result = ExternalRescorer::new("/bin/sh")
+                .with_args([fixture.dir.join("grandchild-hang.sh")])
+                .with_timeout(Duration::from_millis(300))
+                .run(&request());
+            assert!(
+                matches!(result, Err(RescoreError::Timeout { .. })),
+                "{result:?}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(4));
+        }
+
+        #[test]
         fn adapter_that_never_reads_stdin_cannot_stall_the_host() {
             use std::time::{Duration, Instant};
             let fixture = AdapterFixture::new();

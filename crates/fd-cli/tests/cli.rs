@@ -1205,6 +1205,56 @@ mod external {
     }
 
     #[test]
+    fn prepare_input_publishes_pinned_files_in_a_nested_subdirectory_without_leftovers() {
+        let dir = scratch("prepare-pinned");
+        let input = write(
+            &dir,
+            "lig.xyz",
+            "9\nsource\nC 0 0 0\nC 1.5 0 0\nO 2 1 0\nN 2 -1 0\nH 1.6 -2 0\nS 3.8 -1 0\nC 4.4 0.5 0\nCl 6 0.5 0\nH -0.3 1 0\n",
+        );
+        let fdmol = std::fs::read_to_string(complex("rigid_ligand.fdmol")).unwrap();
+        let nested = script(
+            &dir,
+            "nested.sh",
+            &format!(
+                "mkdir -p \"$2/sub\"\ncp '{}' \"$2/sub/rigid_ligand.pdbqt\"\nsed 's#rigid_ligand.pdbqt#sub/rigid_ligand.pdbqt#' '{}' > \"$2/molecule.fdmol\"\n",
+                complex("rigid_ligand.pdbqt"),
+                complex("rigid_ligand.fdmol")
+            ),
+        );
+        assert!(fdmol.contains("rigid_ligand.pdbqt"));
+        let out_dir = dir.join("a").join("b");
+        let output = run(&[
+            "prepare-input",
+            "--input",
+            input.as_str(),
+            "--role",
+            "ligand",
+            "--adapter-exe",
+            "/bin/sh",
+            "--adapter-version",
+            "mock-1",
+            "--adapter-arg",
+            nested.as_str(),
+            "--out-dir",
+            out_dir.to_str().unwrap(),
+        ]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(out_dir.join("molecule.fdmol").is_file());
+        assert!(out_dir.join("sub/rigid_ligand.pdbqt").is_file());
+        for folder in [out_dir.clone(), out_dir.join("sub")] {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+                assert!(!name.contains(".tmp-"), "leftover staged file {name}");
+            }
+        }
+    }
+
+    #[test]
     fn prepare_input_validates_adapter_output_and_never_fabricates_chemistry() {
         let dir = scratch("prepare");
         // Heavy atoms must equal the fixture's C C O N S C Cl; hydrogens are free.

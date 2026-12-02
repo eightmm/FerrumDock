@@ -319,6 +319,53 @@ fn timeout_kills_the_adapter() {
 }
 
 #[test]
+fn background_grandchild_holding_stdio_cannot_stall_exit_or_timeout() {
+    let payload = payload();
+    let script_dir = TempDir::new("grandchild");
+    let script = script_dir.path().join("adapter.sh");
+    // The background `sleep` inherits stdout/stderr and outlives the adapter.
+    fs::write(&script, "sleep 8 &\necho failing >&2\nexit 3\n").unwrap();
+    let adapter = ExternalPrepAdapter::new(config(&script, payload.path())).unwrap();
+    let started = std::time::Instant::now();
+    match adapter.run(&request(MoleculeRole::Ligand)) {
+        Err(PrepAdapterError::NonZeroExit { code, stderr }) => {
+            assert_eq!(code, Some(3));
+            assert_eq!(stderr, "failing");
+        }
+        other => panic!("expected non-zero exit, got {other:?}"),
+    }
+    assert!(started.elapsed() < Duration::from_secs(4));
+
+    fs::write(&script, "sleep 8 &\necho slow >&2\nsleep 30\n").unwrap();
+    let mut slow = config(&script, payload.path());
+    slow.timeout = Duration::from_millis(300);
+    let started = std::time::Instant::now();
+    match ExternalPrepAdapter::new(slow)
+        .unwrap()
+        .run(&request(MoleculeRole::Ligand))
+    {
+        Err(PrepAdapterError::Timeout { stderr, .. }) => assert_eq!(stderr, "slow"),
+        other => panic!("expected timeout, got {other:?}"),
+    }
+    assert!(started.elapsed() < Duration::from_secs(4));
+}
+
+#[test]
+fn flooding_stdout_is_killed_instead_of_buffered() {
+    let payload = payload();
+    let script_dir = TempDir::new("flood");
+    let script = script_dir.path().join("adapter.sh");
+    fs::write(&script, "yes | head -c 20000000\nsleep 30\n").unwrap();
+    let adapter = ExternalPrepAdapter::new(config(&script, payload.path())).unwrap();
+    let started = std::time::Instant::now();
+    assert!(matches!(
+        adapter.run(&request(MoleculeRole::Ligand)),
+        Err(PrepAdapterError::OutputTooLarge { .. })
+    ));
+    assert!(started.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
 fn invalid_fdmol_output_is_rejected() {
     let missing = with_script("exit 0\n");
     assert!(matches!(

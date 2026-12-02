@@ -44,10 +44,8 @@ pub const MAX_STDERR_EXCERPT_BYTES: usize = 4096;
 pub const OUTPUT_MANIFEST_NAME: &str = "molecule.fdmol";
 const MAX_ARGS: usize = 256;
 const MAX_ARG_BYTES: usize = 4096;
-/// Stderr bytes retained from the adapter; further output is drained and dropped.
-const MAX_STDERR_CAPTURE_BYTES: usize = 64 * 1024;
-/// Longest wait for a pipe reader after the child exited or was killed.
-const PIPE_JOIN_LIMIT: Duration = Duration::from_millis(200);
+/// Largest stdout or stderr log the adapter may write before it is killed.
+const MAX_STDIO_LOG_BYTES: u64 = 4 * 1024 * 1024;
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -394,6 +392,17 @@ impl ExternalPrepAdapter {
             .write_all(&request.input)
             .map_err(io("write input file"))?;
 
+        // Child stdio goes to private files in a scratch directory outside the
+        // adapter output directory: no pipes, no reader threads, so a descendant
+        // that inherits stdio can neither block nor outlive the run's cleanup.
+        // The parent keeps its own descriptors and never reopens by path.
+        let log_dir = scratch.path.join("log");
+        create_private_dir(&log_dir)?;
+        let stdout_file = create_private_log(&log_dir.join("stdout"))?;
+        let mut stderr_file = create_private_log(&log_dir.join("stderr"))?;
+        let stdout_child = stdout_file.try_clone().map_err(io("clone stdout log"))?;
+        let stderr_child = stderr_file.try_clone().map_err(io("clone stderr log"))?;
+
         let mut command = Command::new(&self.config.executable);
         command
             .args(&self.config.args)
@@ -401,8 +410,8 @@ impl ExternalPrepAdapter {
             .arg(&output_dir)
             .current_dir(self.config.working_dir.as_deref().unwrap_or(&scratch.path))
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdout(Stdio::from(stdout_child))
+            .stderr(Stdio::from(stderr_child));
         let started = Instant::now();
         let mut child = command.spawn().map_err(|error| match error.kind() {
             std::io::ErrorKind::NotFound => {
@@ -413,34 +422,47 @@ impl ExternalPrepAdapter {
                 error,
             },
         })?;
-        // Output is read through pipes owned by this process; no adapter-writable
-        // path is ever reopened.
-        let stdout_capture = child.stdout.take().map(|pipe| PipeCapture::spawn(pipe, 0));
-        let stderr_capture = child
-            .stderr
-            .take()
-            .map(|pipe| PipeCapture::spawn(pipe, MAX_STDERR_CAPTURE_BYTES));
-        let stderr_text =
-            |capture: Option<PipeCapture>| capture.map(PipeCapture::finish).unwrap_or_default();
+        // `command` still owns the child-side descriptors; release them.
+        drop(command);
+        let kill = |child: &mut std::process::Child| {
+            // Best effort: the process may have exited in between.
+            let _ = child.kill();
+            let _ = child.wait();
+        };
         let status = loop {
-            match child.try_wait().map_err(io("wait for adapter"))? {
-                Some(status) => break status,
-                None if started.elapsed() >= self.config.timeout => {
-                    // Best effort: the process may have exited in between.
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    drop(stdout_capture);
-                    return Err(PrepAdapterError::Timeout {
-                        limit: self.config.timeout,
-                        stderr: excerpt(&stderr_text(stderr_capture)),
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(error) => {
+                    kill(&mut child);
+                    return Err(PrepAdapterError::Io {
+                        what: "wait for adapter",
+                        error,
                     });
                 }
-                None => std::thread::sleep(POLL_INTERVAL),
             }
+            for (name, file) in [("stdout", &stdout_file), ("stderr", &stderr_file)] {
+                let len = file.metadata().map_or(0, |meta| meta.len());
+                if len > MAX_STDIO_LOG_BYTES {
+                    kill(&mut child);
+                    return Err(PrepAdapterError::OutputTooLarge {
+                        file: name.to_owned(),
+                        bytes: len,
+                        limit: MAX_STDIO_LOG_BYTES,
+                    });
+                }
+            }
+            if started.elapsed() >= self.config.timeout {
+                kill(&mut child);
+                return Err(PrepAdapterError::Timeout {
+                    limit: self.config.timeout,
+                    stderr: excerpt(&read_log_head(&mut stderr_file)),
+                });
+            }
+            std::thread::sleep(POLL_INTERVAL);
         };
         let elapsed = started.elapsed();
-        drop(stdout_capture);
-        let stderr_bytes = stderr_text(stderr_capture);
+        let stderr_bytes = read_log_head(&mut stderr_file);
         if !status.success() {
             return Err(PrepAdapterError::NonZeroExit {
                 code: status.code(),
@@ -595,10 +617,36 @@ fn read_output_text(
     let inside = current
         .canonicalize()
         .is_ok_and(|file| file.starts_with(root));
-    if !regular || !inside {
+    if !regular || !inside || !descriptor_inside(&file, root) {
         return Err(unsafe_path());
     }
     read_text(file, name)
+}
+
+/// Validates the opened descriptor itself (not a path that could be re-pointed):
+/// on Linux its `/proc/self/fd` target must be a live absolute path under `root`
+/// on the same device. Other platforms rely on the path checks alone.
+fn descriptor_inside(file: &File, root: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(meta), Ok(root_meta)) = (file.metadata(), fs::metadata(root)) else {
+            return false;
+        };
+        let Ok(target) = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())) else {
+            return false;
+        };
+        target.is_absolute()
+            && !target.to_string_lossy().ends_with(" (deleted)")
+            && target.starts_with(root)
+            && meta.dev() == root_meta.dev()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (file, root);
+        true
+    }
 }
 
 /// `O_NOFOLLOW` on Linux: the platform value differs by architecture.
@@ -688,45 +736,31 @@ fn excerpt(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..end]).trim().to_owned()
 }
 
-/// Background reader for a child pipe: retains at most `cap` bytes, drains and
-/// discards the rest so the child never blocks on a full pipe.
-struct PipeCapture {
-    buffer: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
-    done: std::sync::mpsc::Receiver<()>,
+/// Creates a private stdio log file; `create_new` fails on any existing path
+/// or symlink. The scratch directory owns cleanup, so no extra guard is needed
+/// before `try_clone`.
+fn create_private_log(path: &Path) -> Result<File, PrepAdapterError> {
+    let mut options = OpenOptions::new();
+    options.write(true).read(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).map_err(io("create stdio log"))
 }
 
-impl PipeCapture {
-    fn spawn<R: Read + Send + 'static>(mut pipe: R, cap: usize) -> Self {
-        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let shared = std::sync::Arc::clone(&buffer);
-        let (sender, done) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut chunk = [0_u8; 8192];
-            loop {
-                match pipe.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(read) => {
-                        if let Ok(mut kept) = shared.lock() {
-                            let room = cap.saturating_sub(kept.len());
-                            kept.extend_from_slice(&chunk[..read.min(room)]);
-                        }
-                    }
-                }
-            }
-            let _ = sender.send(());
-        });
-        Self { buffer, done }
+/// Reads at most [`MAX_STDERR_EXCERPT_BYTES`] from the start of an already-open
+/// log descriptor (never reopened by path).
+fn read_log_head(file: &mut File) -> Vec<u8> {
+    use std::io::{Seek, SeekFrom};
+    let mut bytes = Vec::new();
+    if file.seek(SeekFrom::Start(0)).is_ok() {
+        let _ = file
+            .take(MAX_STDERR_EXCERPT_BYTES as u64)
+            .read_to_end(&mut bytes);
     }
-
-    /// Waits up to [`PIPE_JOIN_LIMIT`] for EOF (a detached grandchild may hold
-    /// the pipe open), then returns what was captured so far.
-    fn finish(self) -> Vec<u8> {
-        let _ = self.done.recv_timeout(PIPE_JOIN_LIMIT);
-        self.buffer
-            .lock()
-            .map(|kept| kept.clone())
-            .unwrap_or_default()
-    }
+    bytes
 }
 
 /// Per-run scratch directory, removed on drop.
