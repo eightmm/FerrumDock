@@ -460,17 +460,26 @@ impl ExternalRescorer {
                 }
                 break Ok(Err(match stop {
                     Stop::Timeout => Stop::Timeout,
-                    Stop::Overflow { .. } => {
-                        // Deterministic priority: stdout before stderr.
-                        let (stream, limit) =
+                    Stop::Overflow {
+                        stream: orig_stream,
+                        limit: orig_limit,
+                        ..
+                    } => {
+                        // Deterministic priority: stdout, then stderr, else the
+                        // originally observed overflow.
+                        let (stream, cap) =
                             if stdout_file.len().map_err(RescoreError::AdapterIo)? > limit as u64 {
                                 ("stdout", limit)
-                            } else {
+                            } else if stderr_file.len().map_err(RescoreError::AdapterIo)?
+                                > MAX_STDERR_FILE_BYTES
+                            {
                                 ("stderr", MAX_STDERR_FILE_BYTES as usize)
+                            } else {
+                                (orig_stream, orig_limit)
                             };
                         Stop::Overflow {
                             stream,
-                            limit,
+                            limit: cap,
                             killed: true,
                         }
                     }

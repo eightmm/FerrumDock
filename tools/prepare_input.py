@@ -78,11 +78,11 @@ def select_receptor_with_segments(data, chains, drop_hetero):
             continue
         if not line.startswith(("ATOM  ", "HETATM")):
             continue
-        if len(line) < 78:
-            raise ValueError("truncated coordinate or element field")
-        if chains and line[21] not in chains:
+        if chains and len(line) > 21 and line[21] not in chains:
             discarded.append({"serial": line[6:11].strip(), "reason": "unselected chain"})
             continue
+        if len(line) < 78:
+            raise ValueError("truncated coordinate or element field")
         if line.startswith("HETATM"):
             if not drop_hetero:
                 raise ValueError("HETATM requires explicit --drop-hetero or a separately prepared receptor")
@@ -303,14 +303,14 @@ def parse_ssbonds(raw_lines):
     """Declared SSBOND residue pairs as frozenset({(chain, resseq, icode), ...})."""
     pairs = set()
     for line in raw_lines:
-        if not line.startswith("SSBOND") or len(line) < 36:
+        if not line.startswith("SSBOND") or len(line) < 35:
             continue
         sym1 = line[59:65].strip() if len(line) > 59 else ""
         sym2 = line[66:72].strip() if len(line) > 66 else ""
         if sym1 not in ("", "1555") or sym2 not in ("", "1555") or sym1 != sym2:
             continue
         first = (line[15], line[17:21].strip(), line[21].strip())
-        second = (line[29], line[31:35].strip(), line[35].strip())
+        second = (line[29], line[31:35].strip(), line[35].strip() if len(line) > 35 else "")
         if not first[1] or not second[1]:
             continue
         pairs.add(frozenset((first, second)))

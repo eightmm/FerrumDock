@@ -270,11 +270,6 @@ impl Drop for StagedDir {
         if !ours {
             return;
         }
-        if let Ok(entries) = fs::read_dir(&self.path) {
-            for entry in entries.flatten() {
-                let _ = fs::remove_file(entry.path());
-            }
-        }
         let _ = fs::remove_dir(&self.path);
     }
 }

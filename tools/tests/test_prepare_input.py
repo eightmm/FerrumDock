@@ -67,6 +67,23 @@ class InterResidueBonds(unittest.TestCase):
         self.assertEqual(PREP.parse_ssbonds([raw, "SSBOND short"]),
                          frozenset({frozenset({("A", "6", ""), ("B", "127", "")})}))
 
+    def test_parse_ssbonds_stripped_trailing_icode(self):
+        raw = list(" " * 36)
+        for col, text in ((0, "SSBOND"), (15, "A"), (17, "   6"), (21, " "),
+                          (29, "B"), (31, " 127"), (35, " ")):
+            raw[col:col + len(text)] = text
+        full = "".join(raw)
+        self.assertEqual(len(full[:35]), 35)
+        self.assertEqual(PREP.parse_ssbonds([full[:35]]), PREP.parse_ssbonds([full]))
+        self.assertEqual(PREP.parse_ssbonds([full[:35]]),
+                         frozenset({frozenset({("A", "6", ""), ("B", "127", "")})}))
+
+    def test_truncated_records_on_unselected_chain_do_not_abort(self):
+        data = "\n".join([line(1), "ATOM      2  CA  ALA B   1", "HETATM    3  O   HOH B   2"]) + "\n"
+        _, selected, discarded, _ = PREP.select_receptor_with_segments(data.encode(), "A", True)
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(len(discarded), 2)
+
     def test_explicit_segments_ignore_synthetic_ter(self):
         data = "\n".join([line(1), line(2, chain="B"), "TER", line(3, chain="C")]) + "\n"
         entries = PREP.select_receptor_with_segments(data.encode(), None, False)[3]
