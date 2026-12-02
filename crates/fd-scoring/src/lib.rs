@@ -183,7 +183,7 @@ impl VinaPairScorer {
     /// Coincident centers are rejected because their radial Cartesian gradient
     /// is undefined. Analytic gradients are not upstream grid-interpolated ones.
     pub fn evaluate(&self, left: &AtomSite, right: &AtomSite) -> Result<PairEvaluation, EvalError> {
-        self.evaluate_profile_pair(ScoringProfileId::Vina, left, right)
+        self.evaluate_profile_pair(self.profile, left, right)
     }
 
     /// [`Self::evaluate`] with the term shapes and cutoff of `profile`. The
@@ -255,7 +255,7 @@ impl VinaPairScorer {
         left: &AtomSite,
         right: &AtomSite,
     ) -> Result<f64, EvalError> {
-        self.evaluate_profile_energy_at_distance(ScoringProfileId::Vina, r, left, right)
+        self.evaluate_profile_energy_at_distance(self.profile, r, left, right)
     }
 
     /// [`Self::evaluate_energy_at_distance`] under `profile`.
@@ -439,6 +439,40 @@ mod tests {
             donor: true,
             acceptor: true,
         }
+    }
+
+    #[test]
+    fn profile_scorer_dispatches_through_its_own_profile() {
+        let mut left = atom(Vec3::ZERO);
+        let mut right = atom(Vec3::new(5.0, 0.0, 0.0));
+        left.radius_angstrom = 2.0;
+        right.radius_angstrom = 2.0;
+        left.donor = false;
+        left.acceptor = false;
+        right.donor = false;
+        right.acceptor = false;
+        let profile = ScoringProfileId::Vinardo;
+        let scorer = VinaPairScorer::for_profile(profile);
+        let want = scorer
+            .evaluate_profile_pair(profile, &left, &right)
+            .unwrap();
+        let got = scorer.evaluate(&left, &right).unwrap();
+        assert_eq!(got.energy, want.energy);
+        assert_eq!(got.gradient_left, want.gradient_left);
+        assert_eq!(got.gradient_right, want.gradient_right);
+        let vina = scorer
+            .evaluate_profile_pair(ScoringProfileId::Vina, &left, &right)
+            .unwrap();
+        assert_ne!(got.energy, vina.energy);
+        let e_want = scorer
+            .evaluate_profile_energy_at_distance(profile, 5.0, &left, &right)
+            .unwrap();
+        assert_eq!(
+            scorer
+                .evaluate_energy_at_distance(5.0, &left, &right)
+                .unwrap(),
+            e_want
+        );
     }
 
     #[test]

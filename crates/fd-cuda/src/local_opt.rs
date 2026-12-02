@@ -727,6 +727,7 @@ pub struct GpuLocalOptWorkspace {
     work_atom_grads: crate::CudaBuffer<FdVec3F32>,
     work_vecs: crate::CudaBuffer<f32>,
     work_hessian: crate::CudaBuffer<f32>,
+    weights_host: FdVinaWeightsF32,
     pivot_ref: [f32; 3],
     num_atoms: u32,
     num_torsions: u32,
@@ -741,6 +742,47 @@ pub struct GpuLocalOptWorkspace {
 }
 
 impl GpuLocalOptWorkspace {
+    /// Exact device bytes allocated by [`Self::new`] for the given ligand
+    /// dimensions (grid and module excluded). `None` on arithmetic overflow.
+    pub fn estimate_workspace_device_bytes(
+        max_batch_size: usize,
+        num_atoms: usize,
+        num_torsions: usize,
+        total_moving_atoms: usize,
+        num_intra_pairs: usize,
+    ) -> Option<u64> {
+        use std::mem::size_of;
+        let u = |n: usize| u64::try_from(n).ok();
+        let batch = u(max_batch_size)?;
+        let atoms = u(num_atoms)?;
+        let tors = u(num_torsions)?;
+        let dim = 6u64.checked_add(tors)?;
+        let stride = u(local_opt_aux_stride(usize::try_from(dim).ok()?)?)?;
+        let atom_work = batch.checked_mul(atoms)?;
+        let tor_work = batch.checked_mul(tors)?.max(1);
+        let sz = |n: u64, elem: usize| n.checked_mul(u(elem)?);
+        let parts = [
+            sz(atoms, size_of::<FdLocalOptAtomF32>())?,
+            sz(tors.max(1), size_of::<FdTorsionJointU32>())?,
+            sz(u(total_moving_atoms)?.max(1), size_of::<u32>())?,
+            sz(u(num_intra_pairs)?.max(1), size_of::<FdIntraPairU32>())?,
+            size_of::<FdVinaWeightsF32>() as u64,
+            size_of::<FdLocalOptConfigF32>() as u64,
+            sz(batch, size_of::<FdVec3F32>())?,
+            sz(batch, size_of::<FdVec4F32>())?,
+            sz(tor_work, size_of::<f32>())?,
+            sz(batch, size_of::<FdVec3F32>())?,
+            sz(batch, size_of::<FdVec4F32>())?,
+            sz(tor_work, size_of::<f32>())?,
+            sz(batch, size_of::<FdLocalOptSummaryF32>())?,
+            sz(atom_work, size_of::<FdVec3F32>())?,
+            sz(atom_work, size_of::<FdVec3F32>())?,
+            sz(batch.checked_mul(8)?.checked_mul(dim)?, size_of::<f32>())?,
+            sz(stride.checked_mul(batch)?, size_of::<f32>())?,
+        ];
+        parts.iter().try_fold(0u64, |a, &b| a.checked_add(b))
+    }
+
     /// Allocate reusable device workspace and upload static ligand buffers.
     /// The scoring profile is taken from `grid`; ligand XS radii and flags must
     /// match it, and `weights` must equal the grid's build weights when known.
@@ -880,6 +922,7 @@ impl GpuLocalOptWorkspace {
             work_atom_grads,
             work_vecs,
             work_hessian,
+            weights_host: weights,
             pivot_ref: ligand.pivot_ref,
             num_atoms: num_atoms as u32,
             num_torsions: num_torsions as u32,
@@ -936,6 +979,11 @@ impl GpuLocalOptWorkspace {
             if grid.profile() != self.profile {
                 return Err(CudaError::InvalidInput(
                     "grid scoring profile differs from the workspace profile",
+                ));
+            }
+            if grid.build_weights().is_some_and(|w| w != self.weights_host) {
+                return Err(CudaError::InvalidInput(
+                    "local opt weights differ from the weights the grid was built with",
                 ));
             }
             if poses.len() > self.max_batch_size {
@@ -1267,6 +1315,19 @@ pub(crate) mod tests {
             assert!(LOCAL_OPT_PTX.contains(&entry), "missing {entry}");
         }
         assert!(LOCAL_OPT_PTX.contains(".target sm_75"));
+    }
+
+    #[test]
+    fn workspace_byte_estimate_is_checked_and_exact_for_large_batches() {
+        let big = GpuLocalOptWorkspace::estimate_workspace_device_bytes(16384, 300, 250, 300, 1000)
+            .unwrap();
+        // work_hessian alone: max(256^2, 14*257) floats per chain.
+        assert!(big > 4 * 1024 * 1024 * 1024);
+        assert!(big > 256u64 * 256 * 16384 * 4);
+        assert_eq!(
+            GpuLocalOptWorkspace::estimate_workspace_device_bytes(usize::MAX, 300, 250, 300, 1000),
+            None
+        );
     }
 
     #[test]
@@ -4037,7 +4098,20 @@ pub(crate) mod tests {
             ..weights
         };
         assert!(GpuLocalOptWorkspace::new(&built, &lig, other, 1).is_err());
-        GpuLocalOptWorkspace::new(&built, &lig, weights, 1).unwrap();
+        let mut ws_built = GpuLocalOptWorkspace::new(&built, &lig, weights, 1).unwrap();
+        let (built_other, _) = session
+            .build_grid_on_device(syn_header, &[site], other, CudaScoringProfile::Vina)
+            .unwrap();
+        ws_built
+            .minimize_batch_with_variant(&built, V::Opt01Lbfgs, &poses[..1], long, params)
+            .unwrap();
+        let err = ws_built
+            .minimize_batch_with_variant(&built_other, V::Opt01Lbfgs, &poses[..1], long, params)
+            .unwrap_err();
+        assert!(
+            matches!(err, CudaError::InvalidInput(m) if m.contains("weights differ")),
+            "reused workspace must reject a grid built with different weights"
+        );
         let bad = LocalOptVariantParams {
             lbfgs_history: 0,
             ..params
