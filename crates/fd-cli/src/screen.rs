@@ -1,10 +1,10 @@
-//! `ferrumdock screen`: single-device streaming batch docking.
+//! `ferrumdock screen`: prepared-input batch docking with device-local workers.
 //!
 //! A [`StreamingPipeline`] owns admission credits, microbatching, the
 //! immutable receptor-grid cache lifecycle and exact terminal accounting; this
-//! module is its worker. Tasks run one at a time on the one device (the
-//! pipeline's batch only groups tasks that share a cached grid); there is no
-//! multi-GPU routing and no cross-ligand kernel batching.
+//! module is its worker. Each CUDA device has an independent owner thread and
+//! scheduler shard. Within each shard tasks run one at a time; cross-ligand
+//! kernel batching and dynamic work stealing are not implemented.
 //!
 //! Exit behavior: usage and manifest errors exit 2 before any task runs.
 //! Otherwise every task runs in isolation and `batch_summary.tsv` and
@@ -16,22 +16,23 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender, TryRecvError};
 use std::time::Instant;
 
 use fd_core::Vec3;
 use fd_cuda::multi_gpu::MultiGpuConfig;
-use fd_cuda::CudaSession;
+use fd_cuda::{probe_cuda_devices, CudaSession};
 use fd_optim::mc_search::OptimizerVariant;
 use fd_optim::streaming::{
     BatchCompatibilityKey, BatchOutcome, DeviceCapacity, Failure, PipelineConfig, ScientificBudget,
-    ShapeClass, StreamingPipeline, TaskId, TaskSpec, TerminalStatus, WorkEstimate,
+    ShapeClass, StreamingPipeline, TaskAttempt, TaskId, TaskSpec, TerminalStatus, WorkEstimate,
 };
 
 use crate::dock::{
     checked_effort_for_backend, exec_err, failed_search_total_ms, parse_pos_usize,
     remove_stale_artifacts, usage_err, BackendKind, BoxSpec, DockArgs, DockGrid, GridCharge,
-    PreparedDock, ScoringKind, SearchRun, TotalClock, DEFAULT_EXHAUSTIVENESS, DEFAULT_LOCAL_EVALS,
-    DEFAULT_MC_STEPS, DEFAULT_NUM_MODES, DEFAULT_SEED, DEFAULT_SPACING,
+    PreparedDock, RefineDirectMode, ScoringKind, SearchRun, TotalClock, DEFAULT_EXHAUSTIVENESS,
+    DEFAULT_LOCAL_EVALS, DEFAULT_MC_STEPS, DEFAULT_NUM_MODES, DEFAULT_SEED, DEFAULT_SPACING,
 };
 use crate::manifest::{check_output_dir_writable, json_escape, write_atomic_artifact};
 
@@ -331,11 +332,13 @@ pub(crate) fn parse_json(text: &str) -> Result<Json, String> {
 
 // --------------------------------------------------------------- arguments
 
+#[derive(Clone)]
 struct ScreenArgs {
     manifest: String,
     out_dir: String,
     backend: BackendKind,
     device_ordinal: i32,
+    devices: Vec<i32>,
     optimizer: OptimizerVariant,
     scoring: ScoringKind,
     seed: u64,
@@ -346,10 +349,11 @@ struct ScreenArgs {
     spacing: f64,
     max_inflight: usize,
     grid_cache_entries: usize,
+    prep_prefetch: bool,
+    output_worker: bool,
+    host_budget_bytes: u64,
+    device_budget_bytes: u64,
     overwrite: bool,
-    /// Syntactically valid but unsupported multi-device request; reported (exit 1)
-    /// only after manifest and per-task validation (exit 2) has passed.
-    multi_device_rejection: Option<String>,
 }
 
 /// Parse and structurally validate `--device-ordinals` with the multi-GPU
@@ -392,18 +396,31 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         "--spacing",
         "--device-ordinal",
         "--device-ordinals",
+        "--devices",
         "--max-inflight",
         "--grid-cache-entries",
+        "--host-budget-mib",
+        "--device-budget-mib",
     ];
     let mut values: BTreeMap<String, String> = BTreeMap::new();
     let mut overwrite = false;
+    let mut prep_prefetch = false;
+    let mut output_worker = false;
     let mut items = args.iter();
     while let Some(key) = items.next() {
-        if values.contains_key(key) || (key == "--overwrite" && overwrite) {
+        if values.contains_key(key)
+            || (key == "--overwrite" && overwrite)
+            || (key == "--prep-prefetch" && prep_prefetch)
+            || (key == "--output-worker" && output_worker)
+        {
             return Err(usage_err(format!("duplicate option '{key}'")));
         }
         if key == "--overwrite" {
             overwrite = true;
+        } else if key == "--prep-prefetch" {
+            prep_prefetch = true;
+        } else if key == "--output-worker" {
+            output_worker = true;
         } else if valued.contains(&key.as_str()) {
             let value = items
                 .next()
@@ -423,27 +440,37 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             )))
         }
     };
-    if values.contains_key("--device-ordinals") && values.contains_key("--device-ordinal") {
+    let list_flags = ["--device-ordinals", "--devices"]
+        .into_iter()
+        .filter(|flag| values.contains_key(*flag))
+        .collect::<Vec<_>>();
+    if list_flags.len() > 1 {
+        return Err(usage_err(
+            "--device-ordinals and --devices are aliases; pass only one",
+        ));
+    }
+    if !list_flags.is_empty() && values.contains_key("--device-ordinal") {
         return Err(usage_err(
             "--device-ordinals and --device-ordinal are mutually exclusive",
         ));
     }
-    let ordinal_list = match values.get("--device-ordinals") {
-        Some(raw) => Some(parse_device_ordinals(raw, backend == BackendKind::Cuda)?),
-        None => None,
-    };
-    let device_ordinal = match values.get("--device-ordinal") {
-        Some(raw) => {
-            if backend != BackendKind::Cuda {
-                return Err(usage_err("--device-ordinal applies only to --backend cuda"));
+    let devices = match list_flags.first().and_then(|flag| values.get(*flag)) {
+        Some(raw) => parse_device_ordinals(raw, backend == BackendKind::Cuda)?,
+        None => match values.get("--device-ordinal") {
+            Some(raw) => {
+                if backend != BackendKind::Cuda {
+                    return Err(usage_err("--device-ordinal applies only to --backend cuda"));
+                }
+                vec![raw
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|ordinal| *ordinal >= 0)
+                    .ok_or_else(|| usage_err("--device-ordinal requires a non-negative integer"))?]
             }
-            raw.parse::<i32>()
-                .ok()
-                .filter(|ordinal| *ordinal >= 0)
-                .ok_or_else(|| usage_err("--device-ordinal requires a non-negative integer"))?
-        }
-        None => ordinal_list.as_ref().map_or(0, |list| list[0]),
+            None => vec![0],
+        },
     };
+    let device_ordinal = devices[0];
     let optimizer = match values
         .get("--optimizer")
         .map(String::as_str)
@@ -479,7 +506,18 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             .ok_or_else(|| usage_err("--spacing must be finite and positive"))?,
         None => DEFAULT_SPACING,
     };
-    let parsed = ScreenArgs {
+    let budget = |flag: &str, default: u64| -> Result<u64, (u8, String)> {
+        match values.get(flag) {
+            None => Ok(default),
+            Some(value) => value
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .and_then(|n| n.checked_mul(1024 * 1024))
+                .ok_or_else(|| usage_err(format!("{flag} requires positive MiB without overflow"))),
+        }
+    };
+    Ok(ScreenArgs {
         manifest: values
             .get("--manifest")
             .cloned()
@@ -490,6 +528,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             .ok_or_else(|| usage_err("screen requires --out-dir DIR"))?,
         backend,
         device_ordinal,
+        devices,
         optimizer,
         scoring,
         seed,
@@ -516,23 +555,17 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             "--grid-cache-entries",
             DEFAULT_GRID_CACHE_ENTRIES,
         )?,
+        prep_prefetch,
+        output_worker,
+        host_budget_bytes: budget("--host-budget-mib", HOST_BUDGET_BYTES)?,
+        device_budget_bytes: budget("--device-budget-mib", DEVICE_BUDGET_BYTES)?,
         overwrite,
-        multi_device_rejection: None,
-    };
-    let mut parsed = parsed;
-    if let (Some(raw), Some(list)) = (values.get("--device-ordinals"), ordinal_list.as_ref()) {
-        if list.len() > 1 {
-            parsed.multi_device_rejection = Some(format!(
-                "--device-ordinals {raw}: {} devices requested, but screen executes on a single device; multi-device CLI fan-out is not wired or hardware-verified, and tasks are not silently reduced to one device or run on the CPU (use fd-cuda's MultiGpuPool directly or pass one ordinal)",
-                list.len()
-            ));
-        }
-    }
-    Ok(parsed)
+    })
 }
 
 // ---------------------------------------------------------------- manifest
 
+#[derive(Clone)]
 struct TaskDef {
     id: String,
     dock: DockArgs,
@@ -934,6 +967,7 @@ struct Stats {
 
 struct Outcome {
     records: Vec<TaskRecord>,
+    assigned_devices: Vec<Option<i32>>,
     stats: Stats,
     credits_released: bool,
     drained: bool,
@@ -1040,10 +1074,319 @@ fn failure_for(status: TerminalStatus) -> (&'static str, &'static str) {
     }
 }
 
+type PreparedParts = (PreparedDock, String, u64, TaskSpec);
+/// Preparation result plus its wall time, so a failed preparation still
+/// reports `prepare_ms` whether it ran inline or on the prefetch producer.
+type PreparedInput = (Result<PreparedParts, (u8, String)>, f64);
+
+fn prepare_one(index: usize, def: &TaskDef) -> PreparedInput {
+    let start = Instant::now();
+    let result = PreparedDock::prepare(&def.dock).and_then(|p| {
+        let key = p.grid_identity()?;
+        let grid_bytes = p.grid_bytes()?;
+        let spec = task_spec(index, &p, &key)?;
+        Ok((p, key, grid_bytes, spec))
+    });
+    (result, start.elapsed().as_secs_f64() * 1000.0)
+}
+
 fn drive(
     cfg: &ScreenArgs,
     tasks: &[TaskDef],
     session: Option<&CudaSession>,
+) -> Result<Outcome, (u8, String)> {
+    if !cfg.prep_prefetch {
+        return drive_with_preparer(cfg, tasks, session, |index, _| {
+            Ok(Some(prepare_one(index, &tasks[index])))
+        });
+    }
+
+    // A rendezvous channel bounds the extra producer payload to one task.
+    // The producer never owns a CUDA context or a device buffer. Drop the
+    // receiver before joining so an early runtime error cannot strand send().
+    std::thread::scope(|scope| {
+        let (sender, receiver) = sync_channel::<(usize, PreparedInput)>(0);
+        let worker = scope.spawn(move || {
+            for (index, task) in tasks.iter().enumerate() {
+                if sender.send((index, prepare_one(index, task))).is_err() {
+                    return;
+                }
+            }
+        });
+        let result = drive_with_preparer(cfg, tasks, session, |index, block| {
+            let next = if block {
+                receiver
+                    .recv()
+                    .map_err(|_| exec_err("preparation worker disconnected"))?
+            } else {
+                match receiver.try_recv() {
+                    Ok(next) => next,
+                    Err(TryRecvError::Empty) => return Ok(None),
+                    Err(TryRecvError::Disconnected) => {
+                        return Err(exec_err("preparation worker disconnected"));
+                    }
+                }
+            };
+            if next.0 != index {
+                return Err(exec_err(
+                    "preparation worker returned an unexpected task ID",
+                ));
+            }
+            Ok(Some(next.1))
+        });
+        drop(receiver);
+        worker
+            .join()
+            .map_err(|_| exec_err("preparation worker panicked"))?;
+        result
+    })
+}
+
+struct WriteJob {
+    attempt: TaskAttempt,
+    id: String,
+    prepared: PreparedDock,
+    run: SearchRun,
+    cache: Cache,
+    grid_nodes: [usize; 3],
+    backend: BackendKind,
+    ligand_atoms: usize,
+    torsions: usize,
+    ligand_bucket: String,
+}
+
+struct WriteAck {
+    attempt: TaskAttempt,
+    record: TaskRecord,
+    status: Result<(), Failure>,
+}
+
+fn finish_job(job: WriteJob) -> WriteAck {
+    let WriteJob {
+        attempt,
+        id,
+        prepared,
+        run,
+        cache,
+        grid_nodes,
+        backend,
+        ligand_atoms,
+        torsions,
+        ligand_bucket,
+    } = job;
+    let evals_spent = run.total_evaluations();
+    let prepare_ms = prepared.prepare_ms();
+    let grid_build_ms = run.charge_build_ms();
+    let search_ms = run.search_ms();
+    let phase_ms = prepare_ms + grid_build_ms + search_ms;
+    let finish_start = Instant::now();
+    let outcome = prepared.finish_nodes(
+        grid_nodes,
+        run,
+        cache.as_str(),
+        TotalClock::Phases,
+        RefineDirectMode::None,
+    );
+    let (record, status) = match outcome {
+        Ok(summary) => {
+            let write_ms = (summary.total_ms - phase_ms).max(0.0);
+            let cuda_timings = if backend == BackendKind::Cuda {
+                read_task_cuda_timings(&prepared.cfg.out_dir)
+            } else {
+                None
+            };
+            (
+                TaskRecord {
+                    id,
+                    status: "completed",
+                    failure_kind: "",
+                    message: String::new(),
+                    best_score: Some(summary.best_reported_score),
+                    modes_written: summary.modes_written,
+                    total_evaluations: summary.total_evaluations,
+                    cache,
+                    ligand_atoms: Some(ligand_atoms),
+                    torsions: Some(torsions),
+                    ligand_bucket,
+                    prepare_ms,
+                    grid_build_ms,
+                    search_ms,
+                    write_ms,
+                    cuda_timings,
+                    total_ms: summary.total_ms,
+                    attempts: 1,
+                },
+                Ok(()),
+            )
+        }
+        Err((_, message)) => {
+            let write_ms = finish_start.elapsed().as_secs_f64() * 1000.0;
+            let no_pose = message.starts_with("no_valid_pose");
+            let cuda_timings = if no_pose && backend == BackendKind::Cuda {
+                read_task_cuda_timings(&prepared.cfg.out_dir)
+            } else {
+                None
+            };
+            let mut record = TaskRecord::failed(
+                &id,
+                if no_pose { "no_valid_pose" } else { "write" },
+                message,
+                cache,
+            );
+            record.attempts = 1;
+            record.total_evaluations = evals_spent;
+            record.ligand_atoms = Some(ligand_atoms);
+            record.torsions = Some(torsions);
+            record.ligand_bucket = ligand_bucket;
+            record.prepare_ms = prepare_ms;
+            record.grid_build_ms = grid_build_ms;
+            record.search_ms = search_ms;
+            record.write_ms = write_ms;
+            record.cuda_timings = cuda_timings;
+            record.total_ms = phase_ms + write_ms;
+            (
+                record,
+                Err(if no_pose {
+                    Failure::Chemistry
+                } else {
+                    Failure::Writer
+                }),
+            )
+        }
+    };
+    WriteAck {
+        attempt,
+        record,
+        status,
+    }
+}
+
+/// Jobs carry only owned CPU data. The one-slot queue bounds waiting output;
+/// acknowledgements are bounded by the scheduler's admitted item credits.
+struct OutputQueue {
+    worker: Option<(SyncSender<WriteJob>, Receiver<WriteAck>)>,
+    outstanding: BTreeMap<TaskId, fd_optim::streaming::AttemptId>,
+    inline: VecDeque<WriteAck>,
+}
+
+impl OutputQueue {
+    fn new(worker: Option<(SyncSender<WriteJob>, Receiver<WriteAck>)>) -> Self {
+        Self {
+            worker,
+            outstanding: BTreeMap::new(),
+            inline: VecDeque::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.outstanding.len()
+    }
+
+    fn submit(&mut self, job: WriteJob) -> Result<(), (u8, String)> {
+        if self
+            .outstanding
+            .insert(job.attempt.id, job.attempt.attempt)
+            .is_some()
+        {
+            return Err(exec_err("duplicate output ticket"));
+        }
+        if let Some((sender, _)) = &self.worker {
+            sender
+                .send(job)
+                .map_err(|_| exec_err("output worker disconnected"))?;
+        } else {
+            self.inline.push_back(finish_job(job));
+        }
+        Ok(())
+    }
+
+    fn drain(
+        &mut self,
+        pipeline: &mut StreamingPipeline,
+        records: &mut [Option<TaskRecord>],
+        wait: bool,
+    ) -> Result<bool, (u8, String)> {
+        let mut progressed = false;
+        while !self.outstanding.is_empty() {
+            let ack = if let Some((_, receiver)) = &self.worker {
+                if wait && !progressed {
+                    receiver
+                        .recv()
+                        .map_err(|_| exec_err("output worker disconnected"))?
+                } else {
+                    match receiver.try_recv() {
+                        Ok(ack) => ack,
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            return Err(exec_err("output worker disconnected"));
+                        }
+                    }
+                }
+            } else {
+                self.inline
+                    .pop_front()
+                    .ok_or_else(|| exec_err("missing inline output acknowledgement"))?
+            };
+            let index = ack.attempt.id.0 as usize;
+            if self.outstanding.remove(&ack.attempt.id) != Some(ack.attempt.attempt)
+                || index >= records.len()
+                || records[index].is_some()
+            {
+                return Err(exec_err("stale or duplicate output acknowledgement"));
+            }
+            pipeline
+                .finish_write(ack.attempt.id, ack.attempt.attempt, ack.status)
+                .map_err(|e| exec_err(format!("streaming pipeline finish_write: {e}")))?;
+            records[index] = Some(ack.record);
+            progressed = true;
+        }
+        Ok(progressed)
+    }
+}
+
+fn drive_with_preparer(
+    cfg: &ScreenArgs,
+    tasks: &[TaskDef],
+    session: Option<&CudaSession>,
+    prepare_next: impl FnMut(usize, bool) -> Result<Option<PreparedInput>, (u8, String)>,
+) -> Result<Outcome, (u8, String)> {
+    if !cfg.output_worker {
+        return drive_loop(
+            cfg,
+            tasks,
+            session,
+            prepare_next,
+            &mut OutputQueue::new(None),
+        );
+    }
+    std::thread::scope(|scope| {
+        let (jobs_tx, jobs_rx) = sync_channel::<WriteJob>(1);
+        let (acks_tx, acks_rx) = channel::<WriteAck>();
+        let worker = scope.spawn(move || {
+            while let Ok(job) = jobs_rx.recv() {
+                if acks_tx.send(finish_job(job)).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut queue = OutputQueue::new(Some((jobs_tx, acks_rx)));
+        let result = drive_loop(cfg, tasks, session, prepare_next, &mut queue);
+        // Fatal runtime errors withhold the batch completion marker. Closing
+        // endpoints and joining prevents a writer surviving the command.
+        drop(queue);
+        worker
+            .join()
+            .map_err(|_| exec_err("output worker panicked"))?;
+        result
+    })
+}
+
+fn drive_loop(
+    cfg: &ScreenArgs,
+    tasks: &[TaskDef],
+    session: Option<&CudaSession>,
+    mut prepare_next: impl FnMut(usize, bool) -> Result<Option<PreparedInput>, (u8, String)>,
+    writer: &mut OutputQueue,
 ) -> Result<Outcome, (u8, String)> {
     let count = tasks.len();
     let device = u32::try_from(cfg.device_ordinal).unwrap_or(0);
@@ -1051,10 +1394,10 @@ fn drive(
         target_batch: cfg.max_inflight,
         max_wait: 0,
         host_items: cfg.max_inflight,
-        host_bytes: HOST_BUDGET_BYTES,
-        staging_bytes: HOST_BUDGET_BYTES / 4,
+        host_bytes: cfg.host_budget_bytes,
+        staging_bytes: cfg.host_budget_bytes / 4,
         output_items: cfg.max_inflight,
-        output_bytes: HOST_BUDGET_BYTES,
+        output_bytes: cfg.host_budget_bytes,
         alignment: 64,
         seed: cfg.seed,
     };
@@ -1063,7 +1406,7 @@ fn drive(
         vec![DeviceCapacity {
             ordinal: device,
             slots: 1,
-            bytes: DEVICE_BUDGET_BYTES,
+            bytes: cfg.device_budget_bytes,
             grid_entries: cfg.grid_cache_entries,
         }],
         (0..count as u64).map(TaskId),
@@ -1074,6 +1417,7 @@ fn drive(
         exec_err(format!("streaming pipeline {what}: {e}"))
     };
     let mut pending: VecDeque<usize> = (0..count).collect();
+    let mut deferred: Option<PreparedInput> = None;
     let mut live: BTreeMap<usize, Live> = BTreeMap::new();
     let mut grids: BTreeMap<String, Rc<DockGrid>> = BTreeMap::new();
     let mut fresh: BTreeSet<String> = BTreeSet::new();
@@ -1085,24 +1429,27 @@ fn drive(
     let mut idle_rounds = 0;
 
     loop {
-        let mut progress = false;
+        let mut progress = writer.drain(&mut pipeline, &mut records, false)?;
 
         // A. Admit and prepare tasks while credits remain. At most
         // `max_inflight` prepared payloads are ever held.
-        while live.len() < cfg.max_inflight {
-            let Some(index) = pending.pop_front() else {
+        while live.len() + writer.len() < cfg.max_inflight {
+            let Some(&index) = pending.front() else {
                 break;
             };
+            // Do not wait for the next preparation when admitted work can
+            // already make progress. Keep the same manifest/task order.
+            let prepared = match deferred.take() {
+                Some(prepared) => prepared,
+                None => match prepare_next(index, live.is_empty())? {
+                    Some(prepared) => prepared,
+                    None => break,
+                },
+            };
+            pending.pop_front();
             progress = true;
             let def = &tasks[index];
-            let prep_start = Instant::now();
-            let prepared = PreparedDock::prepare(&def.dock).and_then(|p| {
-                let key = p.grid_identity()?;
-                let grid_bytes = p.grid_bytes()?;
-                let spec = task_spec(index, &p, &key)?;
-                Ok((p, key, grid_bytes, spec))
-            });
-            let prep_elapsed_ms = prep_start.elapsed().as_secs_f64() * 1000.0;
+            let (prepared, prep_elapsed_ms) = prepared;
             match prepared {
                 Err((_, message)) => {
                     pipeline
@@ -1122,7 +1469,7 @@ fn drive(
                     let torsions = prepared.torsion_count();
                     let ligand_bucket = ligand_bucket_name(ligand_atoms, torsions);
                     let prepare_ms = prepared.prepare_ms();
-                    match pipeline.admit(spec) {
+                    match pipeline.admit(spec.clone()) {
                         Ok(()) => {
                             pipeline
                                 .finish_preparation(TaskId(index as u64), Ok(()), now)
@@ -1154,6 +1501,8 @@ fn drive(
                                 record.total_ms = prepare_ms;
                                 records[index] = Some(record);
                             } else {
+                                deferred =
+                                    Some((Ok((prepared, key, grid_bytes, spec)), prep_elapsed_ms));
                                 pending.push_front(index);
                                 break;
                             }
@@ -1261,88 +1610,23 @@ fn drive(
             for attempt in writes {
                 let index = attempt.id.0 as usize;
                 let (run, cache) = runs.remove(&index).expect("successful search");
-                let entry = &live[&index];
-                let evals_spent = run.total_evaluations();
-                let prepare_ms = entry.prepared.prepare_ms();
-                let grid_build_ms = run.charge_build_ms();
-                let search_ms = run.search_ms();
-                let phase_ms = prepare_ms + grid_build_ms + search_ms;
-                let finish_start = Instant::now();
-                let outcome = entry
-                    .prepared
-                    .finish(&grid, run, cache.as_str(), TotalClock::Phases);
-                let (record, ack) = match outcome {
-                    Ok(summary) => {
-                        let write_ms = (summary.total_ms - phase_ms).max(0.0);
-                        let cuda_timings = if cfg.backend == BackendKind::Cuda {
-                            read_task_cuda_timings(&entry.prepared.cfg.out_dir)
-                        } else {
-                            None
-                        };
-                        (
-                            TaskRecord {
-                                id: tasks[index].id.clone(),
-                                status: "completed",
-                                failure_kind: "",
-                                message: String::new(),
-                                best_score: Some(summary.best_reported_score),
-                                modes_written: summary.modes_written,
-                                total_evaluations: summary.total_evaluations,
-                                cache,
-                                ligand_atoms: Some(entry.ligand_atoms),
-                                torsions: Some(entry.torsions),
-                                ligand_bucket: entry.ligand_bucket.clone(),
-                                prepare_ms,
-                                grid_build_ms,
-                                search_ms,
-                                write_ms,
-                                cuda_timings,
-                                total_ms: summary.total_ms,
-                                attempts: 1,
-                            },
-                            Ok(()),
-                        )
-                    }
-                    Err((_, message)) => {
-                        let write_ms = finish_start.elapsed().as_secs_f64() * 1000.0;
-                        let no_pose = message.starts_with("no_valid_pose");
-                        let cuda_timings = if no_pose && cfg.backend == BackendKind::Cuda {
-                            read_task_cuda_timings(&entry.prepared.cfg.out_dir)
-                        } else {
-                            None
-                        };
-                        let mut record = TaskRecord::failed(
-                            &tasks[index].id,
-                            if no_pose { "no_valid_pose" } else { "write" },
-                            message,
-                            cache,
-                        );
-                        record.attempts = 1;
-                        record.total_evaluations = evals_spent;
-                        record.ligand_atoms = Some(entry.ligand_atoms);
-                        record.torsions = Some(entry.torsions);
-                        record.ligand_bucket = entry.ligand_bucket.clone();
-                        record.prepare_ms = prepare_ms;
-                        record.grid_build_ms = grid_build_ms;
-                        record.search_ms = search_ms;
-                        record.write_ms = write_ms;
-                        record.cuda_timings = cuda_timings;
-                        record.total_ms = phase_ms + write_ms;
-                        (
-                            record,
-                            Err(if no_pose {
-                                Failure::Chemistry
-                            } else {
-                                Failure::Writer
-                            }),
-                        )
-                    }
-                };
-                records[index] = Some(record);
-                pipeline
-                    .finish_write(attempt.id, attempt.attempt, ack)
-                    .map_err(|e| pipe_err("finish_write", e))?;
+                let entry = live
+                    .remove(&index)
+                    .ok_or_else(|| exec_err("missing prepared payload for output ticket"))?;
+                writer.submit(WriteJob {
+                    attempt,
+                    id: tasks[index].id.clone(),
+                    prepared: entry.prepared,
+                    run,
+                    cache,
+                    grid_nodes: grid.nodes(),
+                    backend: cfg.backend,
+                    ligand_atoms: entry.ligand_atoms,
+                    torsions: entry.torsions,
+                    ligand_bucket: entry.ligand_bucket,
+                })?;
             }
+            progress |= writer.drain(&mut pipeline, &mut records, false)?;
             // Release payloads of everything this batch settled.
             let done: Vec<usize> = live
                 .keys()
@@ -1410,8 +1694,12 @@ fn drive(
             closed = true;
             progress = true;
         }
-        if live.is_empty() && pending.is_empty() {
+        if live.is_empty() && pending.is_empty() && writer.len() == 0 {
             break;
+        }
+        // A slow writer is backpressure, not a scheduler stall.
+        if !progress && writer.len() > 0 {
+            progress |= writer.drain(&mut pipeline, &mut records, true)?;
         }
         if progress {
             idle_rounds = 0;
@@ -1472,9 +1760,161 @@ fn drive(
         && usage.output_bytes == 0;
     Ok(Outcome {
         records: records.into_iter().flatten().collect(),
+        assigned_devices: vec![
+            (cfg.backend == BackendKind::Cuda).then_some(cfg.device_ordinal);
+            count
+        ],
         stats,
         credits_released,
         drained: pipeline.is_drained(),
+    })
+}
+
+// -------------------------------------------------------- device ownership
+
+/// Deterministic static longest-work-first assignment. The estimate is a
+/// scheduling hint, never a scientific budget. Preserve input order per shard.
+fn partition_indices(tasks: &[TaskDef], devices: usize) -> Vec<Vec<usize>> {
+    let mut ordered: Vec<usize> = (0..tasks.len()).collect();
+    let cost = |index: usize| {
+        let dock = &tasks[index].dock;
+        (dock.exhaustiveness as u128)
+            .saturating_mul((dock.mc_steps as u128).saturating_add(1))
+            .saturating_mul(dock.local_evals as u128)
+    };
+    ordered.sort_by_key(|&index| (std::cmp::Reverse(cost(index)), index));
+    let mut shards = vec![Vec::new(); devices];
+    let mut loads = vec![0_u128; devices];
+    for index in ordered {
+        let worker = (0..devices)
+            .min_by_key(|&worker| (loads[worker], worker))
+            .expect("nonempty device list");
+        loads[worker] = loads[worker].saturating_add(cost(index));
+        shards[worker].push(index);
+    }
+    for shard in &mut shards {
+        shard.sort_unstable();
+    }
+    shards
+}
+
+fn add_stats(total: &mut Stats, source: &Stats) {
+    total.grid_cache_hits += source.grid_cache_hits;
+    total.grid_cache_misses += source.grid_cache_misses;
+    total.grid_evictions += source.grid_evictions;
+    total.grid_build_failures += source.grid_build_failures;
+    total.grid_build_ms += source.grid_build_ms;
+    total.batches += source.batches;
+    total.max_batch_tasks = total.max_batch_tasks.max(source.max_batch_tasks);
+}
+
+fn drive_multi(cfg: &ScreenArgs, tasks: &[TaskDef]) -> Result<Outcome, (u8, String)> {
+    let shards = partition_indices(tasks, cfg.devices.len());
+    let mut records: Vec<Option<TaskRecord>> = (0..tasks.len()).map(|_| None).collect();
+    let mut assigned_devices = vec![None; tasks.len()];
+    let mut stats = Stats::default();
+    let mut credits_released = true;
+    let mut drained = true;
+    // A CudaSession and every grid/workspace it owns stay on the creating
+    // thread. No unsafe Send/Sync wrappers or global CUDA context sharing.
+    std::thread::scope(|scope| -> Result<(), (u8, String)> {
+        let mut workers = Vec::new();
+        for (&ordinal, indices) in cfg.devices.iter().zip(shards) {
+            if indices.is_empty() {
+                continue;
+            }
+            let mut local_cfg = cfg.clone();
+            local_cfg.device_ordinal = ordinal;
+            local_cfg.devices = vec![ordinal];
+            local_cfg.host_budget_bytes /= cfg.devices.len() as u64;
+            let local_tasks: Vec<TaskDef> = indices
+                .iter()
+                .map(|&index| {
+                    let mut task = tasks[index].clone();
+                    task.dock.device_ordinal = ordinal;
+                    task
+                })
+                .collect();
+            let handle = scope.spawn(move || {
+                let session = match CudaSession::new(ordinal) {
+                    Ok(session) => session,
+                    Err(error) => {
+                        return Ok(Outcome {
+                            records: local_tasks
+                                .iter()
+                                .map(|task| {
+                                    TaskRecord::failed(
+                                        &task.id,
+                                        "device",
+                                        format!(
+                                            "CUDA device {ordinal} initialization failed: {error}"
+                                        ),
+                                        Cache::None,
+                                    )
+                                })
+                                .collect(),
+                            assigned_devices: vec![Some(ordinal); local_tasks.len()],
+                            stats: Stats::default(),
+                            credits_released: true,
+                            drained: true,
+                        });
+                    }
+                };
+                drive(&local_cfg, &local_tasks, Some(&session))
+            });
+            workers.push((ordinal, indices, handle));
+        }
+        let mut fatal = None;
+        for (ordinal, indices, handle) in workers {
+            let outcome = match handle.join() {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(error)) => {
+                    fatal.get_or_insert(error);
+                    continue;
+                }
+                Err(_) => {
+                    fatal.get_or_insert_with(|| {
+                        exec_err(format!("device {ordinal} worker panicked"))
+                    });
+                    continue;
+                }
+            };
+            if outcome.records.len() != indices.len() {
+                fatal.get_or_insert_with(|| {
+                    exec_err("device worker returned inconsistent task count")
+                });
+                continue;
+            }
+            add_stats(&mut stats, &outcome.stats);
+            credits_released &= outcome.credits_released;
+            drained &= outcome.drained;
+            for (index, record) in indices.into_iter().zip(outcome.records) {
+                if record.id != tasks[index].id || records[index].is_some() {
+                    fatal.get_or_insert_with(|| exec_err("device worker task identity mismatch"));
+                    continue;
+                }
+                records[index] = Some(record);
+                assigned_devices[index] = Some(ordinal);
+            }
+        }
+        if let Some(error) = fatal {
+            // Do not manufacture terminal rows after an invariant violation.
+            // Per-task artifacts already published remain available, but the
+            // global batch completion manifest must not be written.
+            return Err(error);
+        }
+        Ok(())
+    })?;
+    let records = records
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| exec_err("device workers did not account for every requested task"))?;
+    Ok(Outcome {
+        records,
+        assigned_devices,
+        stats,
+        credits_released,
+        drained,
     })
 }
 
@@ -1795,7 +2235,30 @@ fn format_batch_json(
         "    \"grid_cache_entries\": {},",
         cfg.grid_cache_entries
     );
-    let _ = writeln!(out, "    \"devices\": 1");
+    let _ = writeln!(out, "    \"prep_prefetch\": {},", cfg.prep_prefetch);
+    let _ = writeln!(out, "    \"output_worker\": {},", cfg.output_worker);
+    let _ = writeln!(out, "    \"host_budget_bytes\": {},", cfg.host_budget_bytes);
+    let _ = writeln!(
+        out,
+        "    \"device_budget_bytes\": {},",
+        cfg.device_budget_bytes
+    );
+    let _ = writeln!(out, "    \"devices\": {},", cfg.devices.len());
+    let _ = writeln!(out, "    \"device_ordinals\": {:?},", cfg.devices);
+    let _ = writeln!(
+        out,
+        "    \"max_inflight_per_device\": {},",
+        cfg.max_inflight
+    );
+    let _ = writeln!(
+        out,
+        "    \"routing\": {}",
+        json_escape(if cfg.devices.len() > 1 {
+            "static-estimated-work-shards"
+        } else {
+            "single-device"
+        })
+    );
     let _ = writeln!(out, "  }},");
     let _ = writeln!(out, "  \"accounting\": {{");
     let _ = writeln!(out, "    \"tasks_total\": {},", outcome.records.len());
@@ -1954,7 +2417,7 @@ fn format_batch_json(
              \"ligand_bucket\": {}, \"prepare_ms\": {:.3}, \"grid_build_ms\": {:.3}, \
              \"search_ms\": {:.3}, \"write_ms\": {:.3}, \"cuda_kernel_ms\": {}, \
              \"cuda_htod_ms\": {}, \"cuda_dtoh_ms\": {}, \"cuda_grid_kernel_ms\": {}, \
-             \"total_ms\": {:.3}, \"seed\": {}, \"receptor\": {}, \"ligand\": {}, \
+             \"total_ms\": {:.3}, \"seed\": {}, \"receptor\": {}, \"ligand\": {}, \"device_ordinal\": {}, \
              \"artifact_dir\": {} }}{trailing}",
             json_escape(&record.id),
             json_escape(record.status),
@@ -1980,6 +2443,7 @@ fn format_batch_json(
             def.dock.seed,
             json_escape(&def.dock.receptor_path),
             json_escape(&def.dock.ligand_path),
+            outcome.assigned_devices[index].map_or_else(|| "null".to_owned(), |n| n.to_string()),
             if record.has_artifacts() {
                 json_escape(&format!("tasks/{}", def.id))
             } else {
@@ -2046,14 +2510,23 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
             .map_err(|e| usage_err(e.to_string()))?;
     }
 
-    // Every usage error (exit 2) has had its chance; only now report the
-    // unsupported multi-device request, before any GPU work starts.
-    if let Some(message) = &cfg.multi_device_rejection {
-        return Err(exec_err(message.clone()));
+    if cfg.backend == BackendKind::Cuda && cfg.devices.len() > 1 {
+        if cfg.host_budget_bytes / (cfg.devices.len() as u64) < 1024 * 1024 {
+            return Err(usage_err(
+                "host budget must provide at least one MiB per selected device",
+            ));
+        }
+        let visible = probe_cuda_devices()
+            .map_err(|error| exec_err(format!("CUDA device discovery failed: {error}")))?;
+        for &ordinal in &cfg.devices {
+            if !visible.iter().any(|device| device.ordinal == ordinal) {
+                return Err(exec_err(format!("CUDA ordinal {ordinal} is not visible")));
+            }
+        }
     }
-
     let session = match cfg.backend {
         BackendKind::Cpu => None,
+        BackendKind::Cuda if cfg.devices.len() > 1 => None,
         BackendKind::Cuda => Some(CudaSession::new(cfg.device_ordinal).map_err(|err| {
             exec_err(format!(
                 "CUDA backend initialization failed on device {}: {err} (CPU fallback is disabled)",
@@ -2071,7 +2544,11 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         }
     }
 
-    let outcome = drive(&cfg, &tasks, session.as_ref())?;
+    let outcome = if cfg.devices.len() > 1 {
+        drive_multi(&cfg, &tasks)?
+    } else {
+        drive(&cfg, &tasks, session.as_ref())?
+    };
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
     let telemetry = summarize_telemetry(&outcome, total_ms);
     let summary = format_summary_tsv(&tasks, &outcome.records);
@@ -2089,7 +2566,7 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     let not_completed = outcome.records.len() - completed;
     let s = &outcome.stats;
     println!(
-        "FerrumDock {} screening finished (experimental single-device streaming baseline; analytic {} pair terms)",
+        "FerrumDock {} screening finished (experimental device-local screening; analytic {} pair terms)",
         cfg.backend.as_str().to_uppercase(),
         cfg.scoring.as_str()
     );
@@ -2388,8 +2865,10 @@ mod tests {
                 attempts: 1,
             },
         ];
+        let assigned_devices = vec![None; records.len()];
         let outcome = Outcome {
             records,
+            assigned_devices,
             stats: Stats {
                 grid_cache_hits: 1,
                 grid_cache_misses: 1,

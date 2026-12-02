@@ -69,7 +69,9 @@ USAGE:
                   [--seed N] [--exhaustiveness N] [--num-modes N] [--mc-steps N]
                   [--local-evals N] [--spacing ANGSTROM]
                   [--device-ordinal N | --device-ordinals N[,N...]]
-                  [--max-inflight N] [--grid-cache-entries N] [--overwrite]
+                  [--devices N[,N...]]
+                  [--max-inflight N] [--grid-cache-entries N] [--prep-prefetch] [--output-worker]
+                  [--host-budget-mib N] [--device-budget-mib N] [--overwrite]
 
 status      Show implemented capabilities; does not probe CUDA hardware.
 atom-types  List raw AD labels and explicit Vina XS parameters separately.
@@ -124,21 +126,26 @@ dock        Run single-complex MC + local docking on prepared .fdmol inputs into
             grid on the device and never falls back to CPU). --refine-direct
             none|rescore|minimize (default none) optionally re-evaluates or minimizes
             the retained poses with the direct pair sum and reports it beside the grid score.
-screen      Single-device streaming batch docking from a JSON task manifest into
+screen      Prepared-input batch docking from a JSON task manifest into
             --out-dir/tasks/<task_id>/ plus batch_summary.tsv and batch_manifest.json.
             Receptor grids are cached by (receptor, box, spacing, scoring, backend).
-            --device-ordinals validates a device list with the multi-GPU pool rules
-            (non-empty, non-negative, unique, mutually exclusive with --device-ordinal);
-            one ordinal runs on that device, 2+ ordinals are rejected with exit 1 because
-            multi-device CLI fan-out is not wired or verified on physical hardware.
+            --device-ordinals (alias --devices) validates a device list with the multi-GPU
+            pool rules (non-empty, non-negative, unique, mutually exclusive with
+            --device-ordinal). One ordinal runs on that device; 2+ ordinals start one
+            thread-owned CUDA session per visible ordinal (static sharding, results in
+            manifest order; an invisible ordinal is an exit-1 error, never a CPU fallback).
+            --prep-prefetch overlaps one CPU prepared-input worker with docking;
+            --output-worker overlaps CPU artifact writing with subsequent searches;
+            resource budgets are nominal scheduler accounting, not RSS/VRAM guarantees.
             Exit 0 only if every task completed; exit 1 when any task failed (the batch
             files are still written); exit 2 for usage errors before any task runs.
 
 Prepared import requires externally declared chemistry; nothing is perceived.
 inspect-pdbqt reads atom records only and does not infer connectivity or XS types.
 dock and screen use analytic Vina/Vinardo-form pair terms (not upstream spline tables) and
-do not claim full Vina/GNINA parity or multi-GPU scaling; external AI rescoring is an
-adapter contract only (no model weights are shipped).
+do not claim full Vina/GNINA parity or measured multi-GPU scaling (multi-device screen is
+unverified on physical multi-GPU hardware); external AI rescoring is an adapter contract
+only (no model weights are shipped).
 See docs/release-checklist.md for the verified support matrix.
 ";
 
@@ -244,7 +251,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     );
     println!("Vinardo scoring profile (--scoring vinardo): available");
     println!("Raw input gateway inspection (inspect-input): available");
-    println!("Single-device receptor-cached streaming screening CLI (screen): available");
+    println!("Receptor-cached streaming screening CLI (screen): available");
     println!(
         "Input gateway formats (inspect-input): PDB, PDBQT, SDF V2000/V3000, mmCIF atom_site, XYZ"
     );
@@ -253,7 +260,10 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("Direct-sum pose refinement (dock --refine-direct none|rescore|minimize): available");
     println!("AutoDock 4.2 pair scoring (score-pair --ad4): available (CPU pair reference only)");
     println!(
-        "Device list validation (screen --device-ordinals): available (single device executes)"
+        "Device list validation and multi-device shard runtime (screen --device-ordinals/--devices): available (one thread-owned CUDA session per ordinal; live 2+ GPU execution unverified)"
+    );
+    println!(
+        "Screen scheduler options (--prep-prefetch, --output-worker, --host-budget-mib, --device-budget-mib): available (CPU worker threads; nominal budgets, no measured speedup)"
     );
     println!(
         "CUDA backend build status: implemented={}, reason=\"{}\"",
@@ -261,10 +271,10 @@ fn status(args: &[String]) -> Result<(), CliError> {
     );
     println!("CUDA hardware probed by status: {}", cuda.hardware_probed);
     println!(
-        "Multi-GPU CLI fan-out & 2+ GPU live hardware scaling, upstream Vina spline tables, AD4 GPU grids/docking, trained ML rescoring weights, project license (D-015): not implemented / open"
+        "Live 2+ GPU hardware scaling (unverified), upstream Vina spline tables, AD4 GPU grids/docking, trained ML rescoring weights, project license (D-015): not implemented / open"
     );
     println!(
-        "Open gaps: physical 2+ GPU hardware validation and screen multi-device fan-out; upstream Vina spline tables; AD4 in dock/screen or on GPU; trained external ML model weights; project license (D-015)"
+        "Open gaps: physical 2+ GPU hardware validation and measured scaling; upstream Vina spline tables; AD4 in dock/screen or on GPU; trained external ML model weights; project license (D-015)"
     );
     println!(
         "Analytic pair potential (not upstream spline tables); full Vina/GNINA parity not claimed"

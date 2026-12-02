@@ -672,6 +672,12 @@ pub(crate) struct DockGrid {
     pub(crate) charge: GridCharge,
 }
 
+impl DockGrid {
+    pub(crate) fn nodes(&self) -> [usize; 3] {
+        self.nodes
+    }
+}
+
 /// Results of one MC + local-optimization search.
 pub(crate) struct SearchRun {
     search: McSearchResult,
@@ -984,19 +990,21 @@ impl PreparedDock {
     /// Write `poses.*`, `scores.tsv` and `manifest.json` atomically. A search
     /// without a feasible pose writes `scores.tsv` and a `no_valid_pose`
     /// manifest and returns an execution error.
-    pub(crate) fn finish(
+    pub(crate) fn finish_with_refinement(
         &self,
         grid: &DockGrid,
         run: SearchRun,
         grid_cache: &str,
         clock: TotalClock,
+        refine_direct: RefineDirectMode,
     ) -> Result<DockSummary, (u8, String)> {
-        self.finish_with_refinement(grid, run, grid_cache, clock, RefineDirectMode::None)
+        self.finish_nodes(grid.nodes(), run, grid_cache, clock, refine_direct)
     }
 
-    pub(crate) fn finish_with_refinement(
+    /// CPU-only output path; a writer never receives CUDA handles.
+    pub(crate) fn finish_nodes(
         &self,
-        grid: &DockGrid,
+        grid_nodes: [usize; 3],
         run: SearchRun,
         grid_cache: &str,
         clock: TotalClock,
@@ -1059,7 +1067,7 @@ impl PreparedDock {
                 grid_cache: grid_cache.to_owned(),
                 seed: cfg.seed,
                 spacing_angstrom: cfg.spacing,
-                grid_nodes: grid.nodes,
+                grid_nodes,
                 search_box: self.search_box,
                 box_source: self.box_source.clone(),
                 local_max_evaluations: cfg.local_evals,

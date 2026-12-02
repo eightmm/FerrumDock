@@ -689,12 +689,6 @@ fn screen_validates_device_ordinals_before_running_anything() {
         (&["--device-ordinals"], 2, "missing value"),
         // Valid list but not a CUDA run: rejected rather than ignored.
         (&["--device-ordinals", "0"], 2, "only to --backend cuda"),
-        // 2+ valid devices: honest refusal, never a silent single-device or CPU run.
-        (
-            &["--backend", "cuda", "--device-ordinals", "0,1"],
-            1,
-            "multi-device CLI fan-out",
-        ),
     ] {
         let mut args = vec!["--seed", "1"];
         args.extend_from_slice(extra);
@@ -711,7 +705,7 @@ fn screen_validates_device_ordinals_before_running_anything() {
 }
 
 #[test]
-fn multi_device_refusal_comes_after_every_usage_error() {
+fn multi_device_execution_errors_come_after_every_usage_error() {
     let dir = scratch("device-ordinals-order");
     let out_dir = dir.join("out");
     let manifest = write_manifest(&dir, &[task("a", "3ptb", "")]);
@@ -732,7 +726,7 @@ fn multi_device_refusal_comes_after_every_usage_error() {
                 "--backend",
                 "cuda",
                 "--device-ordinals",
-                "0,1",
+                "0,999",
                 "--out-dir",
                 out,
             ],
@@ -743,7 +737,7 @@ fn multi_device_refusal_comes_after_every_usage_error() {
                 "--backend",
                 "cuda",
                 "--device-ordinals",
-                "0,1",
+                "0,999",
                 "--manifest",
                 man,
             ],
@@ -754,7 +748,7 @@ fn multi_device_refusal_comes_after_every_usage_error() {
                 "--backend",
                 "cuda",
                 "--device-ordinals",
-                "0,1",
+                "0,999",
                 "--manifest",
                 man,
                 "--out-dir",
@@ -769,7 +763,7 @@ fn multi_device_refusal_comes_after_every_usage_error() {
                 "--backend",
                 "cuda",
                 "--device-ordinals",
-                "0,1",
+                "0,999",
                 "--manifest",
                 man,
                 "--out-dir",
@@ -784,7 +778,7 @@ fn multi_device_refusal_comes_after_every_usage_error() {
                 "--backend",
                 "cuda",
                 "--device-ordinals",
-                "0,1",
+                "0,999",
                 "--manifest",
                 man,
                 "--out-dir",
@@ -803,19 +797,23 @@ fn multi_device_refusal_comes_after_every_usage_error() {
         "--backend",
         "cuda",
         "--device-ordinals",
-        "0,1",
+        "0,999",
         "--manifest",
         man,
         "--out-dir",
         out,
     ]);
     assert_eq!(code, Some(1), "{stderr}");
+    assert!(
+        stderr.contains("not visible") || stderr.contains("device discovery failed"),
+        "{stderr}"
+    );
     assert!(!out_dir.exists());
     fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
-fn multi_device_refusal_follows_manifest_and_effort_validation() {
+fn multi_device_execution_errors_follow_manifest_and_effort_validation() {
     let dir = scratch("device-ordinals-effort");
     let out_dir = dir.join("out");
     let manifest = write_manifest(&dir, &[task("a", "3ptb", "")]);
@@ -826,7 +824,7 @@ fn multi_device_refusal_follows_manifest_and_effort_validation() {
             "--backend",
             "cuda",
             "--device-ordinals",
-            "0,1",
+            "0,999",
             "--local-evals",
             "4294967296",
         ],
@@ -837,18 +835,170 @@ fn multi_device_refusal_follows_manifest_and_effort_validation() {
     let output = screen(
         &bad_manifest,
         &out_dir,
-        &["--backend", "cuda", "--device-ordinals", "0,1"],
+        &["--backend", "cuda", "--device-ordinals", "0,999"],
     );
     assert_eq!(output.status.code(), Some(2));
     assert!(!out_dir.exists());
-    // A fully valid invocation reaches the refusal (write_manifest reuses the path).
+    // A fully valid invocation reaches CUDA ordinal discovery (exit 1, never CPU).
     let manifest = write_manifest(&dir, &[task("a", "3ptb", "")]);
     let output = screen(
         &manifest,
         &out_dir,
-        &["--backend", "cuda", "--device-ordinals", "0,1"],
+        &["--backend", "cuda", "--device-ordinals", "0,999"],
     );
     assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("not visible") || stderr.contains("device discovery failed"),
+        "{stderr}"
+    );
     assert!(!out_dir.exists());
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn screen_prefetch_preserves_task_results_and_reports_resolved_budgets() {
+    let dir = scratch("prefetch");
+    let manifest = write_manifest(
+        &dir,
+        &[
+            task("a", "3ptb", r#", "seed": 1"#),
+            task("b", "3ptb", r#", "seed": 2"#),
+            task("c", "3ptb", r#", "seed": 3"#),
+        ],
+    );
+    let serial = dir.join("serial");
+    let overlapped = dir.join("overlapped");
+    let a = screen(&manifest, &serial, &FAST);
+    let b = screen(
+        &manifest,
+        &overlapped,
+        &[
+            &FAST[..],
+            &[
+                "--prep-prefetch",
+                "--max-inflight",
+                "1",
+                "--host-budget-mib",
+                "512",
+                "--device-budget-mib",
+                "1024",
+            ],
+        ]
+        .concat(),
+    );
+    assert!(a.status.success(), "{}", String::from_utf8_lossy(&a.stderr));
+    assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stderr));
+    assert_eq!(stdout_count(&b, "tasks_completed"), 3);
+    for id in ["a", "b", "c"] {
+        let relative = format!("tasks/{id}/poses.pdbqt");
+        assert_eq!(
+            fs::read(serial.join(&relative)).unwrap(),
+            fs::read(overlapped.join(relative)).unwrap()
+        );
+    }
+    let report = fs::read_to_string(overlapped.join("batch_manifest.json")).unwrap();
+    assert!(report.contains("\"prep_prefetch\": true"));
+    assert!(report.contains("\"host_budget_bytes\": 536870912"));
+    assert!(report.contains("\"device_budget_bytes\": 1073741824"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn device_list_validation_is_independent_of_cuda_availability() {
+    let dir = scratch("device-options");
+    let manifest = write_manifest(&dir, &[task("a", "3ptb", "")]);
+    for options in [
+        vec!["--devices", "0,1"],
+        vec!["--backend", "cuda", "--devices", "0,0"],
+        vec!["--backend", "cuda", "--devices", "0,"],
+        vec!["--backend", "cuda", "--devices", "-1,0"],
+        vec![
+            "--backend",
+            "cuda",
+            "--devices",
+            "0,1",
+            "--device-ordinal",
+            "0",
+        ],
+    ] {
+        let output = screen(&manifest, &dir.join("out"), &options);
+        assert_eq!(output.status.code(), Some(2));
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+#[ignore = "requires two visible NVIDIA CUDA devices"]
+fn live_two_device_screen_preserves_task_identity() {
+    let dir = scratch("two-devices");
+    let manifest = write_manifest(
+        &dir,
+        &[
+            task("a", "3ptb", r#", "seed": 1"#),
+            task("b", "3ptb", r#", "seed": 2"#),
+            task("c", "3ptb", r#", "seed": 3"#),
+            task("d", "3ptb", r#", "seed": 4"#),
+        ],
+    );
+    let out = dir.join("out");
+    let output = screen(
+        &manifest,
+        &out,
+        &[
+            &FAST[..],
+            &["--backend", "cuda", "--devices", "0,1", "--prep-prefetch"],
+        ]
+        .concat(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout_count(&output, "tasks_completed"), 4);
+    let batch = fs::read_to_string(out.join("batch_manifest.json")).unwrap();
+    assert!(batch.contains("\"device_ordinals\": [0, 1]"));
+    assert!(batch.contains("\"device_ordinal\": 0"));
+    assert!(batch.contains("\"device_ordinal\": 1"));
+    for id in ["a", "b", "c", "d"] {
+        assert_task_artifacts(&out, id);
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn output_worker_drains_before_batch_publication() {
+    let dir = scratch("output-worker");
+    let manifest = write_manifest(
+        &dir,
+        &[
+            task("a", "3ptb", r#", "seed": 1"#),
+            task("b", "3ptb", r#", "seed": 2"#),
+            task("c", "3ptb", r#", "seed": 3"#),
+        ],
+    );
+    let out = dir.join("out");
+    let output = screen(
+        &manifest,
+        &out,
+        &[
+            &FAST[..],
+            &["--prep-prefetch", "--output-worker", "--max-inflight", "2"],
+        ]
+        .concat(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let batch = fs::read_to_string(out.join("batch_manifest.json")).unwrap();
+    assert!(batch.contains("\"output_worker\": true"));
+    assert!(batch.contains("\"pipeline_drained\": true"));
+    assert!(batch.contains("\"credits_released\": true"));
+    for id in ["a", "b", "c"] {
+        assert_task_artifacts(&out, id);
+    }
+    let _ = fs::remove_dir_all(dir);
 }
