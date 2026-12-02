@@ -92,8 +92,9 @@ Vina/GNINA parity remain open. AD4 and the seven composable custom terms
 are CPU pair references. The standalone latency runner compares prepared
 single complexes, and the FD-010 report uses the single-device per-ligand path.
 Heterogeneous host packing and the geometry metric remain library references.
-Model selection, trained weights, device-resident MC, project license and
-release packaging remain open. [External latency runner](external-benchmark-runner.md),
+Model selection, trained weights, multi-complex matched-quality parity for
+opt-in `--resident-mc`, single-launch heterogeneous GPU batches, project license
+and release packaging remain open. [External latency runner](external-benchmark-runner.md),
 [Heterogeneous packing](device-resident-search-next.md),
 [Geometry reference](geometry-aware-optimizer.md), [Verified environments](release-checklist.md)
 

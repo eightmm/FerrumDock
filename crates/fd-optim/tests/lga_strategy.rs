@@ -197,3 +197,191 @@ fn preset_cancel_stops_without_evaluations() {
     assert!(r.accounting.cancelled && r.candidates.is_empty());
     assert_eq!(e.calls.get(), 0);
 }
+
+#[test]
+fn failed_local_solve_respects_strict_global_quota() {
+    struct FailOnSecondEval(Cell<usize>);
+    impl PoseSearchEvaluator for FailOnSecondEval {
+        fn active_torsions(&self) -> usize {
+            0
+        }
+        fn heavy_atom_indices(&self) -> &[usize] {
+            &[0]
+        }
+        fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+            let call = self.0.get() + 1;
+            self.0.set(call);
+            if call == 2 {
+                return Err(EvalError::InvalidInput("simulated second-step failure"));
+            }
+            let x = pose.translation;
+            Ok(PoseEvaluation {
+                energy: PoseEnergy {
+                    intermolecular: 0.5 * (x.x * x.x + x.y * x.y + x.z * x.z),
+                    intramolecular: 0.0,
+                    box_penalty: 0.0,
+                    constraint_penalty: 0.0,
+                    search_objective: 0.5 * (x.x * x.x + x.y * x.y + x.z * x.z),
+                },
+                atom_coords: vec![x],
+                param_gradient: vec![x.x, x.y, x.z, 0.0, 0.0, 0.0],
+            })
+        }
+    }
+
+    let ev = FailOnSecondEval(Cell::new(0));
+    let mut s = search();
+    s.local_opt.max_evaluations = 2;
+    s.max_total_evaluations = Some(3);
+    s.max_init_retries_per_chain = 2;
+    let cfg = LgaConfig {
+        population_size: 2,
+        generations: 1,
+        elite_count: 1,
+        tournament_size: 1,
+        local_search_rate: 1.0,
+        ..LgaConfig::default()
+    };
+    let r = run_lga_search(&ev, &s, &cfg, None).unwrap();
+    assert!(
+        ev.0.get() <= 3,
+        "global evaluation cap exceeded: {} > 3",
+        ev.0.get()
+    );
+    assert!(
+        r.accounting.total_joint_evaluations + r.accounting.total_energy_only_evaluations
+            >= ev.0.get()
+    );
+    assert!(r.accounting.proposals_rejected_local_failure >= 1);
+}
+
+#[test]
+fn archive_pruning_preserves_distinct_modes_before_final_clustering() {
+    struct TwoModeBatchEval(Cell<usize>);
+    impl PoseSearchEvaluator for TwoModeBatchEval {
+        fn active_torsions(&self) -> usize {
+            0
+        }
+        fn heavy_atom_indices(&self) -> &[usize] {
+            &[0]
+        }
+        fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+            let x = pose.translation.x;
+            Ok(PoseEvaluation {
+                energy: PoseEnergy {
+                    intermolecular: x,
+                    intramolecular: 0.0,
+                    box_penalty: 0.0,
+                    constraint_penalty: 0.0,
+                    search_objective: x,
+                },
+                atom_coords: vec![pose.translation],
+                param_gradient: vec![0.0; 6],
+            })
+        }
+        fn evaluate_batch(&self, poses: &[Pose]) -> Vec<Result<PoseEvaluation, EvalError>> {
+            let round = self.0.get();
+            self.0.set(round + 1);
+            poses
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let (x, e) = match (round, i) {
+                        (0, 0) => (0.0, -10.0),
+                        (0, _) => (5.0, -9.0),
+                        (_, _) => (0.1, -11.0),
+                    };
+                    let mut pos = p.translation;
+                    pos.x = x;
+                    Ok(PoseEvaluation {
+                        energy: PoseEnergy {
+                            intermolecular: e,
+                            intramolecular: 0.0,
+                            box_penalty: 0.0,
+                            constraint_penalty: 0.0,
+                            search_objective: e,
+                        },
+                        atom_coords: vec![pos],
+                        param_gradient: vec![0.0; 6],
+                    })
+                })
+                .collect()
+        }
+    }
+
+    let mut s = search();
+    s.archive_capacity = 2;
+    s.num_modes = 2;
+    s.archive_rmsd_cutoff = 2.0;
+    let cfg = LgaConfig {
+        population_size: 2,
+        generations: 1,
+        elite_count: 1,
+        tournament_size: 1,
+        local_search_rate: 0.0,
+        ..LgaConfig::default()
+    };
+    let r = run_lga_search(&TwoModeBatchEval(Cell::new(0)), &s, &cfg, None).unwrap();
+    assert_eq!(r.candidates.len(), 2);
+    assert!((r.candidates[0].heavy_coords[0].x - 0.1).abs() < 1e-6);
+    assert!((r.candidates[1].heavy_coords[0].x - 5.0).abs() < 1e-6);
+}
+
+#[test]
+fn failed_offspring_retain_eligible_parent_slots_across_generations() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct FailGen1Offspring {
+        round: AtomicUsize,
+    }
+    impl PoseSearchEvaluator for FailGen1Offspring {
+        fn active_torsions(&self) -> usize {
+            0
+        }
+        fn heavy_atom_indices(&self) -> &[usize] {
+            &[0]
+        }
+        fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+            let x = pose.translation;
+            let e = -1.0 + 0.01 * (x.x * x.x + x.y * x.y + x.z * x.z);
+            Ok(PoseEvaluation {
+                energy: PoseEnergy {
+                    intermolecular: e,
+                    intramolecular: 0.0,
+                    box_penalty: 0.0,
+                    constraint_penalty: 0.0,
+                    search_objective: e,
+                },
+                atom_coords: vec![x],
+                param_gradient: vec![0.0; 6],
+            })
+        }
+        fn evaluate_batch(&self, poses: &[Pose]) -> Vec<Result<PoseEvaluation, EvalError>> {
+            let r = self.round.fetch_add(1, Ordering::Relaxed);
+            if r == 1 {
+                return poses
+                    .iter()
+                    .map(|_| Err(EvalError::NonFinite("simulated gen-1 failure")))
+                    .collect();
+            }
+            poses.iter().map(|p| self.evaluate_pose(p)).collect()
+        }
+    }
+
+    let ev = FailGen1Offspring {
+        round: AtomicUsize::new(0),
+    };
+    let cfg = LgaConfig {
+        population_size: 4,
+        generations: 2,
+        elite_count: 1,
+        tournament_size: 2,
+        local_search_rate: 0.0,
+        ..LgaConfig::default()
+    };
+    let r = run_lga_search(&ev, &search(), &cfg, None).unwrap();
+    assert_eq!(r.stop_reason, SearchStopReason::Completed);
+    // Gen 1 failed 3 offspring -> 3 rejections, all 4 parent slots preserved for Gen 2 -> 3 attempts.
+    assert_eq!(r.accounting.proposals_rejected_local_failure, 3);
+    assert_eq!(r.accounting.proposals_attempted, 6);
+    assert_eq!(r.accounting.proposals_accepted_mc, 3);
+}

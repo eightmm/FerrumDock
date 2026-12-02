@@ -240,14 +240,15 @@ impl<E: PoseSearchEvaluator + ?Sized> Runner<'_, E> {
     /// Score `starts` (locally minimized where `local[i]`, else one
     /// energy-only evaluation). Budgets are planned sequentially from the
     /// shared pool; trailing starts that would get none are not run. Returns
-    /// usable candidates in input order and the number of starts run.
+    /// one slot-aligned `Option<CandidatePose>` per executed start (`None` on
+    /// local failure or missing heavy coords) and the number of starts run.
     fn score(
         &mut self,
         starts: &[Pose],
         local: &[bool],
         slots: &[usize],
         proposal_index: usize,
-    ) -> Result<(Vec<CandidatePose>, usize), SearchError> {
+    ) -> Result<(Vec<Option<CandidatePose>>, usize), SearchError> {
         let mut plan = self.remaining;
         let mut budgets = Vec::with_capacity(starts.len());
         for &l in local {
@@ -295,7 +296,8 @@ impl<E: PoseSearchEvaluator + ?Sized> Runner<'_, E> {
                         }
                     }
                     Err(_) => {
-                        let charged = 1.min(self.remaining);
+                        // A failing local solve may have spent up to its planned local budget.
+                        let charged = budgets[i].min(self.remaining);
                         self.acct.total_joint_evaluations += charged;
                         self.remaining -= charged;
                     }
@@ -327,7 +329,7 @@ impl<E: PoseSearchEvaluator + ?Sized> Runner<'_, E> {
                 }
             }
         }
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(run);
         for (i, r) in raw.into_iter().enumerate() {
             let Some(Raw {
                 pose,
@@ -339,17 +341,19 @@ impl<E: PoseSearchEvaluator + ?Sized> Runner<'_, E> {
             }) = r
             else {
                 self.acct.proposals_rejected_local_failure += 1;
+                out.push(None);
                 continue;
             };
             let Some(hc) = heavy_coords(&atom_coords, self.heavy) else {
                 self.acct.proposals_rejected_local_failure += 1;
+                out.push(None);
                 continue;
             };
             if term.is_truncated() {
                 self.acct.proposals_truncated_local += 1;
             }
             let violation = self.search.search_box.max_violation(&hc);
-            out.push(CandidatePose {
+            out.push(Some(CandidatePose {
                 candidate_id: self.next_id,
                 chain_id: slots[i],
                 proposal_index,
@@ -363,7 +367,7 @@ impl<E: PoseSearchEvaluator + ?Sized> Runner<'_, E> {
                 local_iterations: iters,
                 max_box_violation_angstrom: violation,
                 feasible: violation <= self.search.search_box.feasibility_tolerance_angstrom,
-            });
+            }));
             self.next_id += 1;
         }
         Ok((out, run))
@@ -405,19 +409,29 @@ pub fn run_lga_search<E: PoseSearchEvaluator + ?Sized>(
     let mut cancelled = false;
     let mut budget_exhausted = false;
 
-    let record = |pop_new: &[CandidatePose],
-                  archive: &mut Vec<CandidatePose>,
-                  best: &mut Option<CandidatePose>| {
-        for c in pop_new {
-            if best.as_ref().is_none_or(|b| fitness_order(c, b).is_lt()) {
-                *best = Some(c.clone());
-            }
-            if c.feasible {
-                archive.push(c.clone());
+    let record_one = |candidate: &CandidatePose,
+                      archive: &mut Vec<CandidatePose>,
+                      best: &mut Option<CandidatePose>|
+     -> Result<(), SearchError> {
+        if best
+            .as_ref()
+            .is_none_or(|b| fitness_order(candidate, b).is_lt())
+        {
+            *best = Some(candidate.clone());
+        }
+        if candidate.feasible {
+            archive.push(candidate.clone());
+            if archive.len() > search.archive_capacity {
+                let prune_cfg = ClusteringConfig {
+                    rmsd_cutoff: search.archive_rmsd_cutoff,
+                    max_modes: search.archive_capacity,
+                    energy_window: search.energy_window,
+                    metric: search.rmsd_metric.clone(),
+                };
+                *archive = cluster_top_k(archive, &prune_cfg)?;
             }
         }
-        archive.sort_by(fitness_order);
-        archive.truncate(search.archive_capacity);
+        Ok(())
     };
 
     // Initial population, retried up to the configured retries.
@@ -447,8 +461,8 @@ pub fn run_lga_search<E: PoseSearchEvaluator + ?Sized>(
         }
         let (cands, ran) = run.score(&starts, &local, &slots, 0)?;
         run.acct.init_attempts += ran;
-        record(&cands, &mut archive, &mut best);
-        for c in cands {
+        for c in cands.into_iter().flatten() {
+            record_one(&c, &mut archive, &mut best)?;
             if !c.feasible {
                 run.acct.proposals_infeasible += 1;
                 continue;
@@ -530,19 +544,42 @@ pub fn run_lga_search<E: PoseSearchEvaluator + ?Sized>(
         }
         let (cands, ran) = run.score(&starts, &local, &slots, generation)?;
         run.acct.proposals_attempted += ran;
-        record(&cands, &mut archive, &mut best);
         let mut next: Vec<CandidatePose> = pop[..elites].to_vec();
-        for c in cands {
-            if c.feasible {
-                run.acct.proposals_accepted_mc += 1;
-                next.push(c);
-            } else {
-                run.acct.proposals_infeasible += 1;
-                run.acct.proposals_rejected_mc += 1;
+        for (k, &slot) in slots.iter().enumerate() {
+            let retained_parent = || {
+                let mut parent = if slot < pop.len() {
+                    pop[slot].clone()
+                } else {
+                    pop[k % pop.len()].clone()
+                };
+                parent.chain_id = slot;
+                parent
+            };
+            match cands.get(k) {
+                Some(Some(c)) => {
+                    record_one(c, &mut archive, &mut best)?;
+                    if c.feasible {
+                        run.acct.proposals_accepted_mc += 1;
+                        next.push(c.clone());
+                    } else {
+                        run.acct.proposals_infeasible += 1;
+                        run.acct.proposals_rejected_mc += 1;
+                        next.push(retained_parent());
+                    }
+                }
+                Some(None) => {
+                    // Local failure or invalid coords: keep eligible parent in slot.
+                    next.push(retained_parent());
+                }
+                None => {
+                    // Untouched slot from partial generation due to budget exhaustion.
+                    if slot < pop.len() {
+                        next.push(retained_parent());
+                    }
+                }
             }
         }
         if next.is_empty() {
-            // Every offspring failed and no elite was kept: keep the parents.
             next = pop.clone();
         }
         pop = next;

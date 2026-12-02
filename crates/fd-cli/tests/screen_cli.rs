@@ -1202,5 +1202,8 @@ fn live_gpu_screen_four_complexes_resident_mc_with_cached_device_grids() {
         let text = fs::read_to_string(out.join("tasks").join(id).join("manifest.json")).unwrap();
         assert!(text.contains("\"ptx_source\": \"rust-bundled\""), "{id}");
     }
+    let batch_manifest = fs::read_to_string(out.join("batch_manifest.json")).unwrap();
+    assert!(batch_manifest.contains("\"resident_mc\": true"));
+    assert!(batch_manifest.contains("\"cuda_kernels\": \"rust\""));
     fs::remove_dir_all(dir).unwrap();
 }

@@ -2275,6 +2275,15 @@ fn format_batch_json(
         "    \"backend\": {},",
         json_escape(cfg.backend.as_str())
     );
+    let _ = writeln!(out, "    \"resident_mc\": {},", cfg.resident_mc);
+    let cuda_kernels = if cfg.backend != BackendKind::Cuda {
+        "none"
+    } else if cfg.resident_mc {
+        "rust"
+    } else {
+        "cpp"
+    };
+    let _ = writeln!(out, "    \"cuda_kernels\": {},", json_escape(cuda_kernels));
     let _ = writeln!(
         out,
         "    \"optimizer\": {},",

@@ -125,18 +125,18 @@ impl StrategyConfig {
                 "mc-chains takes no CSA or LGA configuration",
             )),
             (CSA_V1, Some(c), None) => Ok(Self::Csa(c)),
-            (CSA_V1, None, _) => Err(StrategyError::ConfigMismatch(
-                "csa requires a CSA configuration",
-            )),
-            (CSA_V1, Some(_), Some(_)) => Err(StrategyError::ConfigMismatch(
+            (CSA_V1, _, Some(_)) => Err(StrategyError::ConfigMismatch(
                 "csa takes no LGA configuration",
             )),
-            (_, None, Some(l)) => Ok(Self::Lga(l)),
-            (_, _, None) => Err(StrategyError::ConfigMismatch(
-                "lga requires an LGA configuration",
+            (CSA_V1, None, None) => Err(StrategyError::ConfigMismatch(
+                "csa requires a CSA configuration",
             )),
-            (_, Some(_), Some(_)) => Err(StrategyError::ConfigMismatch(
+            (_, None, Some(l)) => Ok(Self::Lga(l)),
+            (_, Some(_), _) => Err(StrategyError::ConfigMismatch(
                 "lga takes no CSA configuration",
+            )),
+            (_, None, None) => Err(StrategyError::ConfigMismatch(
+                "lga requires an LGA configuration",
             )),
         }
     }
