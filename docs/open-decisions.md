@@ -1,9 +1,8 @@
 # Open decisions and implementation risks
 
 Status: implementation decision register, updated 2026-12-02. Accepted scope is
-recorded in [decisions.md](decisions.md). The recommendations below are working
-defaults for implementation, not claims that the options were benchmarked,
-implemented or approved as permanent scientific behavior.
+recorded in [decisions.md](decisions.md). The register records working defaults,
+decisions with implementation evidence and open validation questions.
 
 Resolve each decision before the milestone that depends on it, using the
 smallest experiment or fixture that addresses the uncertainty. Ordinary design
@@ -12,15 +11,15 @@ require a new permission request for every field or algorithm parameter.
 
 ## 1. Input, chemistry and geometry
 
-| ID | Choice still to settle | Recommended starting point | Decide by / evidence |
+| ID | Choice | Working decision or starting point | Status and evidence |
 | --- | --- | --- | --- |
 | Q-001 | Exact prepared-molecule schema, strictness and source mapping | Adopt or revise the per-molecule draft in [prepared input](prepared-input-spec.md); prepared PDBQT plus authoritative topology sidecar; reject unknown fields outside an explicit extension map | **Resolved for `fdmol-v1`** ([record](#q-001-resolution)) |
 | Q-002 | Whether and when to support bare PDBQT connectivity inference | Keep it a separately named, pinned compatibility profile; do not make it the strict profile's silent fallback | Before implementing that profile: upstream bond/type fixtures and documented limitations; not required for the first strict importer |
-| Q-003 | Preparation adapter, protonation, hydrogens and charge provenance | Keep preparation external; record the actual producer/version/options and preserve unknown states; do not invent a default pH or repair missing chemistry in the importer | FD-001.03/.06: explicit/merged hydrogen and formal/partial charge fixtures; exact preparation tool selection remains open |
+| Q-003 | Preparation adapter, protonation, hydrogens and charge provenance | `fd-chem::prep_adapter` runs a caller-configured subprocess, records provenance and validates `fdmol-v1` + PDBQT output. The raw gateway also has SDF V3000, mmCIF and XYZ parsers | Runner implemented. Preparation tools and chemistry policies remain external. `prepare-input` and expanded `inspect-input` are Wave G CLI work. [Gateway](../crates/fd-chem/src/gateway.rs), [adapter](../crates/fd-chem/src/prep_adapter.rs) |
 | Q-004 | First ordinary-atom compatibility profile and supported exceptions | Use the pinned Vina ordinary-atom reference with explicit unsupported pseudoatoms/chemistries; GNINA default settings must not be assumed identical | FD-001.04 and FD-003.04: label/type/parameter and complete-objective comparison reports |
 | Q-005 | Pose anchor, rotation chart and quasi-Newton history | Fixed root-heavy-atom centroid, scalar-first Hamilton quaternion storage, world tangent increments and fixed local chart per solve; reset history when a chart changes | **Resolved for the CPU reference** ([record](#q-005-resolution)) |
 | Q-006 | Molecular exclusions and reporting reference state | Derive pair mobility/exclusions from authoritative topology; distinguish raw TORSDOF, active torsions and effective Vina reporting torsions | **Resolved for Vina & Vinardo** ([record](#q-006-resolution)) |
-| Q-007 | Grid size/spacing, interpolation, cutoff, box penalty and final direct refinement | Exact derivative of the chosen interpolated energy; name any clamped-grid/soft-penalty policy; keep final hard feasibility separate | FD-003.03/.04: edges, nodes, cutoff cases, resolution errors and upstream differences; no generic Vina parity until those choices match |
+| Q-007 | Grid geometry, interpolation, cutoff, box penalty and final direct refinement | `dock --refine-direct none\|rescore\|minimize` defaults to `none`. The optional CPU final stage uses the analytic direct objective after either search backend | **Resolved for the implemented profile and CLI** ([record](#q-007-resolution)). FD-003.04 upstream per-term/gradient and detailed grid validation remain open |
 
 An authoritative graph establishes input connectivity; it does not certify
 that the molecule was prepared correctly. A fixed input graph also does not
@@ -37,7 +36,7 @@ is supplied and reject an output capability whose required information is absent
 
 ### Q-005 resolution
 
-2026-12-02, task `fd-002-003-spec-align` (commit pending owner admission).
+2026-12-02, FD-002 alignment follow-up (`119cc9a`).
 
 - **Anchor:** `c0` is the unweighted centroid of root-fragment heavy atoms.
   The earlier code averaged all root atoms, so retained root hydrogens moved
@@ -63,18 +62,38 @@ is supplied and reject an output capability whose required information is absent
 - **Alternative not taken:** Inferring exclusions from PDBQT `ROOT`/`BRANCH` alone without an authoritative covalent graph, or folding search penalties into reported affinity scores.
 - **Evidence:** `crates/fd-chem/src/molecule.rs`, `crates/fd-scoring/src/reporting.rs`, `crates/fd-chem/tests/real_pdb_scoring.rs`, `crates/fd-scoring/tests/profile_oracle.rs`.
 
+### Q-007 resolution
+
+The grid uses a hard 8 A center cutoff and trilinear interpolation with the
+derivative of that interpolation and a clamped-grid soft box penalty.
+`dock --refine-direct none` keeps the grid reporting path. `rescore` evaluates
+retained poses with the CPU analytic direct objective after either backend.
+`minimize` also attempts bounded CPU local refinement and retains the original
+candidate if the update fails objective or feasibility checks. Feasible
+candidates rank first, followed by the direct objective and stable identity
+ties. `scores.tsv` carries both score breakdowns, and `manifest.json` records
+`direct_refine_evaluations` and `refine_direct_ms` separately from grid search.
+The FD-012 subprocess is an independent external rescoring path.
+[Implementation](../crates/fd-cli/src/dock.rs), [CLI tests](../crates/fd-cli/tests/dock_real_pdb.rs)
+
+The FP32 input quantization test explains the GPU grid residual near the cutoff.
+Vinardo grid-convergence measurements characterize spacing bias independently.
+Pair evaluations use analytic equations, and full Vina/GNINA spline-table
+parity remains unclaimed. [Cutoff proof](compatibility-and-validation.md#93-gpu-grid-8-a-cutoff-residual-root-cause),
+[Vinardo convergence](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison)
+
 ## 2. Device execution and search
 
-| ID | Choice still to settle | Recommended starting point | Decide by / evidence |
+| ID | Choice | Working decision or starting point | Status and evidence |
 | --- | --- | --- | --- |
 | Q-008 | Rust CUDA bindings, build/link arrangement and public device boundary | Keep a minimal versioned C ABI for native computation; select a maintained binding or small wrapper based on required APIs, lifetime guarantees and build complexity | **Resolved for Linux x86_64** ([record](#q-008-resolution)) |
 | Q-009 | CUDA toolkit/driver, host compiler and first supported GPU architecture | Start with the actual available development hardware and a narrow recorded matrix; keep CPU-only checks usable | FD-004 and FD-013.01: observed compile/run/numerical evidence; do not infer support for untested combinations |
-| Q-010 | FP32/FP64 use, reduction order and device capacities | FP64 CPU reference; assess an explicit FP32 device variant; checked capacity sizing and no relaxed math by default | FD-004.04/.05: term/gradient errors, downstream sensitivity, spills/occupancy and supported-limit tests |
+| Q-010 | FP32/FP64 use, reduction order and device capacities | CPU FP64 reference, FP32 CUDA local solves, and FP32 grid inputs/storage with FP64 grid accumulation | Grid cutoff quantization verified at 8 A. FD-004/006 device capacity and wider hardware coverage remain bounded by the tested configurations. [Cutoff proof](compatibility-and-validation.md#93-gpu-grid-8-a-cutoff-residual-root-cause) |
 | Q-011 | Thread/warp/block mapping and kernel fusion | Compare plausible layouts on representative atom/torsion/batch sizes; preserve correctness and explicit lifetimes across both split and fused variants | FD-004.05, then FD-006: complete evaluation and local-solve measurements; no persistent-kernel requirement |
 | Q-012 | RNG algorithm, seed derivation and schedule reproducibility | Version logical chain/mutation keys; preserve identity through compaction; prefer explicit per-chain quotas when repeatability matters | **Resolved** ([record](#q-012-resolution)) |
 | Q-013 | Initial-pose distribution, move sizes, temperature, quotas and diversity thresholds | Start with explicit versioned parameters for the documented MC state machine; never import an upstream default without checking its semantics | FD-007: distribution/unit tests, state-machine cases and seeded quality experiments; no numerical defaults are frozen here |
-| Q-014 | Optimizer acceptance/promotion criteria | Keep full BFGS/Armijo as baseline; compare L-BFGS, line search and ADADELTA separately; use time/quality and failure behavior | FD-006/009: matched-start local tests followed by real docking comparisons; iteration count alone is insufficient |
-| Q-015 | Grid caching, OOM retry, cancellation and partial batches | Cache by scientific identity; reduce concurrent batch width without reducing per-task effort; safe cancellation boundaries and complete task accounting | FD-008/010: failure/retry/cancel tests, resource lifetime checks and no lost/duplicate work |
+| Q-014 | Optimizer acceptance/promotion criteria | Keep `opt00` (BFGS/Armijo) as the default | FD-009 tested graph-automorphism RMSD, three seeds and `opt01` history 3/5/7. History 11 was rejected at `FD_LBFGS_MAX_HISTORY=7`. A broader matched-quality and budget study remains open. [Report](../benchmarks/fd009_optimizer_report.md), [manifest](../benchmarks/fd009_manifest.json) |
+| Q-015 | Grid caching, OOM retry, cancellation and partial batches | Cache by scientific identity and preserve terminal records and per-task scientific effort. The CUDA pool has device-local cache budgets and explicit failure isolation | FD-010 recorded single-device cache/bucketing and stage timings. FD-011 has one live GPU and simulated 2/4-device fault coverage. Physical 2+ GPU validation and wider OOM/scaling coverage remain open. [Screening report](../benchmarks/fd010_screening_report.md), [pool](../crates/fd-cuda/src/multi_gpu.rs) |
 
 The feasibility report may recommend proceeding, revising a layout/contract, or
 pausing a costly implementation path. It must state which observation supports
@@ -99,14 +118,14 @@ end-to-end search questions.
 
 ## 3. Interfaces, evidence and release
 
-| ID | Choice still to settle | Recommended starting point | Decide by / evidence |
+| ID | Choice | Working decision or starting point | Status and evidence |
 | --- | --- | --- | --- |
 | Q-016 | Molecular command flags, config format and output schema | Use the responsibilities and precedence in [CLI/artifacts](cli-and-artifacts.md); version manifests; one explicit result row for every task | **Resolved for single-complex & streaming CLI** ([record](#q-016-resolution)) |
-| Q-017 | Exact error codes and batch process exit policy | Preserve the current bootstrap codes until molecular behavior exists; distinguish unsupported input, execution failure, cancellation and usable partial results in artifacts | FD-008/010: scripting examples and mixed-success behavior; allocate any new exit code deliberately |
-| Q-018 | Initial dataset, comparator builds, seed count and tolerances | Small justified fixtures first; pinned relevant upstream modes; select tolerances from precision/error sensitivity before evaluating the final comparison set | FD-003.04/005/008: provenance, per-case records, error distributions and uncertainty; provisional tolerance suggestions are not validated gates |
+| Q-017 | Exact error codes and batch process exit policy | `screen` exits 0 on all complete, 1 on task failure with batch artifacts, and 2 on pre-run usage errors | Existing CLI behavior is recorded under Q-016. Confirm the exit and artifact contract for each Wave G entry point. [Q-016](#q-016-resolution) |
+| Q-018 | Initial dataset, comparator builds, seed count and tolerances | Four prepared complexes. Pin PyPI `vina 1.2.7` and record matched inputs, seeds and the different search/reporting settings | FD-008.04 recorded 86 runs, and FD-003.04 measured Vinardo release grid convergence. Wider datasets, detailed upstream per-term/gradient comparisons and generalized tolerances remain open. [Docking comparison](../benchmarks/fd008_upstream_comparison.md), [scoring comparison](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison) |
 | Q-019 | Project license and distribution contents | Preserve independent implementation and upstream notices; record a deliberate owner license decision before a supported distribution | **Open (`D-015`):** no distribution license selected or `LICENSE` file committed yet (`publish = false` in `Cargo.toml`) |
-| Q-020 | Additional empirical scorer order and extension mechanism | Keep initial Vina profile narrow; add Vinardo, AD4 or custom terms only when prioritized with their own chemistry/parameter/reporting contract | FD-014: complete profile fixtures and CPU/device evidence; no assumption that changing a weight table adds a scorer |
-| Q-021 | First external model/framework and in-memory interface | Defer model selection; preserve stable pose IDs, requirements, score semantics and ownership; start with no-gradient final rescoring | FD-012 when separately prioritized: end-to-end adapter/mapping tests; DLPack or zero-copy is conditional, not guaranteed |
+| Q-020 | Additional empirical scorer order and extension mechanism | Vina/Vinardo molecular scoring plus CPU AD4.2 typed pair energies/gradients and seven composable custom CPU terms | FD-014.03/.04 pair scope implemented. `score-pair --ad4` is Wave G CLI work. AD4 GPU grids/docking remain unimplemented. [AD4](../crates/fd-scoring/src/ad4.rs), [custom terms](../crates/fd-scoring/src/custom.rs) |
+| Q-021 | First external model/framework and execution interface | FD-012.01/.02 use the no-gradient `fd-rescore-batch-v1` subprocess contract with copied pose coordinates, pose-ID mapping and direction-aware external scores kept separate from empirical scores | Library implemented with stub adapter tests. `ferrumdock rescore` is Wave G CLI work. Model selection remains open and trained weights are unimplemented. [Contract](../crates/fd-scoring/src/rescore.rs) |
 | Q-022 | Checkpointing, flexible chemistry and other deferred features | Revisit only with a concrete workload and separate geometry/state contract | [Deferred backlog](implementation-backlog.md#5-deferred-topics-retained-without-making-them-release-gates): no first-release dependency created here |
 
 ### Q-016 resolution
@@ -116,6 +135,11 @@ end-to-end search questions.
 - **Chosen option:** Explicit subcommands in `crates/fd-cli` (`status`, `atom-types`, `inspect-pdbqt`, `inspect-prepared`, `inspect-input`, `score-complex`, `plan`, `score-pair`, `demo`, `dock`, `screen`). `dock` uses explicit CLI flags (`--receptor`, `--ligand`, `--box-json` or `--center`+`--size`, `--out-dir`, `--backend cpu|cuda`, `--optimizer opt00|opt01|opt02|opt03`, `--scoring vina|vinardo`, `--overwrite`) and atomically writes `poses.pdbqt`, `poses.sdf`, `scores.tsv`, and `manifest.json` (`fd-dock-run-v1`). `screen` consumes a JSON task manifest (`fd-screen-batch-v1`) and emits per-task run directories plus `batch_summary.tsv` and `batch_manifest.json` (`fd-screen-manifest-v1`), exiting `0` only if every task completes, `1` if any task fails, and `2` on pre-run usage errors. `plan` remains a design-only dry run accepting `opt00`..`opt03` plus legacy aliases (`bfgs`, `lbfgs`, `adadelta`).
 - **Alternative not taken:** Implicit configuration-file discovery or single-file `--out` overwrites without `--overwrite`.
 - **Evidence:** `crates/fd-cli/src/main.rs`, `crates/fd-cli/src/dock.rs`, `crates/fd-cli/src/screen.rs`, `crates/fd-cli/src/manifest.rs`, `crates/fd-cli/tests/cli.rs`, `crates/fd-cli/tests/dock_real_pdb.rs`, `crates/fd-cli/tests/screen_cli.rs`.
+
+Wave G is wiring `prepare-input`, `rescore`, `score-pair --ad4`,
+`screen --device-ordinals` and expanded `inspect-input` formats `mmcif`, `xyz`
+and `sdf-v3000`. The current CLI scope is recorded in the
+[CLI handoff](cli-handoff.md#current-and-wave-g-cli).
 
 ## 4. Risks that must have an evidence owner
 

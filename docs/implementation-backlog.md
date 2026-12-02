@@ -15,25 +15,31 @@ The historical starting point is the [bootstrap](bootstrap-validation.md).
 | FD-001.01–.06 | Implemented for `fdmol-v1` | [Completion note](implementation-plan.md#fd-001-completion-note); external preparation, no chemical perception |
 | FD-002.01–.04 | Implemented, CPU | [Completion note](implementation-plan.md#fd-002-completion-note), including the alignment follow-up |
 | FD-003.01–.03 | Implemented, CPU | [Completion note](implementation-plan.md#fd-003-completion-note); analytic pairs, FP64 grid |
-| FD-003.04 | **Partial** | [Crystal-pose inter/intra/total comparison](compatibility-and-validation.md#9-fd-00304-stored-vina-reference-comparison). Open: upstream per-term, pair-membership and gradient references, upstream grid comparison, explanation of the remaining direct residuals |
+| FD-003.04 | **Partial** | Four Vina/Vinardo 1.2.7 crystal-pose references, including versioned `vinardo_reference.json` fixtures, release Vinardo grid convergence and upstream `no_refine=True` map checks. The 8 A GPU grid residual was traced to FP32 input quantization. Upstream per-term, pair-membership and gradient references, detailed grid agreement and remaining direct residuals are open. [References and convergence](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison), [cutoff proof](compatibility-and-validation.md#93-gpu-grid-8-a-cutoff-residual-root-cause) |
 | FD-004 / FD-005 | Implemented & GPU-verified (`24f3888`, `a51b8d4`, `caf4741`) | [Kernel notes](../kernels/README.md), [FD-005 report](../benchmarks/fd005_blackwell_report.md): PROCEED on RTX PRO 6000 Blackwell |
 | Real-PDB inputs (10GS, 3PTB, 1STP, 1HSG) | Committed (`cceaed6`) | [Fixtures](../fixtures/pdb_complexes/README.md); integrity, scoring and (now) docking inputs |
 | FD-006 | Implemented & GPU-verified | CUDA fixed-chart local optimizer: `opt00` BFGS (`921e476`, `70f8574`), `opt01` L-BFGS, `opt02` cautious L-BFGS, `opt03` ADADELTA (`91ba1e4`); FP32 with tolerance-based agreement to the FP64 CPU reference |
-| GPU receptor-grid builder | Implemented & GPU-verified (`91ba1e4`) | `CudaSession::build_grid_on_device`, Vina and Vinardo, FP64 accumulation; FD-009 measured 5-16x vs a single-thread CPU reference at 0.375 A, max abs difference 4.4e-3 (Vina, an 8 A cutoff-boundary effect, inferred) and 2.3e-5 (Vinardo) |
+| GPU receptor-grid builder | Implemented and GPU-verified (`91ba1e4`, `7eafc82`) | `CudaSession::build_grid_on_device` uses FP32 inputs/storage and FP64 accumulation for Vina/Vinardo. FD-009 measured 5–16x vs the single-thread CPU grid reference at 0.375 A. Using identical FP32 inputs, GPU and CPU grids agree within 1.907e-6 kcal/mol. [Cutoff proof](compatibility-and-validation.md#93-gpu-grid-8-a-cutoff-residual-root-cause) |
 | FD-007 | Implemented (`4f2cdda`, `988fa87`) | CPU MC search + RMSD; device used for batched local solves only |
-| FD-008 | Implemented for one complex (`cefc5c3`, `b3c7a3a`, `d79c623`) | `dock` CPU/CUDA, `opt00`-`opt03`, Vina/Vinardo; FD-008.04 upstream docking comparison **not done** |
-| FD-009 | **Measured, no promotion** | [Report](../benchmarks/fd009_optimizer_report.md), [manifest](../benchmarks/fd009_manifest.json). `opt00` stays baseline; `opt01` is a candidate (3-seed average: equal score, lower RMSD, about 12% less GPU time) pending more seeds/complexes, symmetry-corrected RMSD and a `local_evals`/history sweep. `opt03` rejected at default parameters; `opt02` not promoted |
-| FD-010 | Implemented, single device (`531c7e2`, `d79c623`) | Streaming library and `ferrumdock screen`; no cross-ligand kernel batching, no throughput benchmark, FD-010.02 bucketing experiments open |
-| FD-011 | Library only | Scheduler/streaming unit-tested; **live multi-GPU scaling open** (one GPU available) |
+| FD-008 | Implemented for one complex | CPU/CUDA, `opt00`–`opt03`, Vina/Vinardo. Q-007 adds final CPU direct `--refine-direct none\|rescore\|minimize` (default `none`). FD-008.04 records 86 total runs across CUDA and PyPI `vina 1.2.7`. [Q-007](open-decisions.md#q-007-resolution), [report](../benchmarks/fd008_upstream_comparison.md) |
+| FD-009 | **Measured, no promotion** | Automorphism-corrected RMSD, seeds 42–44, and matched-start `opt01` history ablation (`m = 3, 5, 7` measured, `m = 11` rejected at `FD_LBFGS_MAX_HISTORY=7`). `opt00` stays the default. [Report](../benchmarks/fd009_optimizer_report.md), [manifest](../benchmarks/fd009_manifest.json) |
+| FD-010 | Single-device CLI measured, CUDA library solver implemented | `screen` records atom/torsion buckets and stage timings. `fd-cuda::cross_ligand` solves requests against one shared grid and packs compatible requests with identical ligands. The screening measurement used the per-ligand CLI path. [Report](../benchmarks/fd010_screening_report.md), [solver](../crates/fd-cuda/src/cross_ligand.rs) |
+| FD-011 | Device pool implemented, hardware validation partial | `fd-cuda::multi_gpu` has per-device state, bounded caches, task partitioning and failure isolation. Verified on one live GPU and with 2/4 simulated devices, including fault injection. Physical 2+ GPU execution/scaling remain open. [Pool](../crates/fd-cuda/src/multi_gpu.rs), [integration tests](../crates/fd-cuda/tests/multi_gpu_and_batch.rs) |
+| FD-012.01/.02 | Library implemented | `fd-rescore-batch-v1` no-gradient subprocess contract joins by pose ID and carries external score direction/scale separately from empirical scores. Wave G CLI wiring is in progress. [Rescorer](../crates/fd-scoring/src/rescore.rs) |
 | FD-013 | Checklist current | [Release checklist](release-checklist.md); license `D-015`, packaging and CI matrix open |
-| FD-014 (Vinardo) | Implemented (`17c6001`, `dca3b3d`, `91ba1e4`, `d79c623`) | CPU profile + oracle, CPU/CUDA grids, `score-complex`/`dock`/`screen --scoring vinardo`; [Vinardo 1.2.7 crystal-pose comparison](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison). AD4 and custom terms planned |
-| Raw-input gateway (PR #3-#5) | Foundation implemented (`dca3b3d` and fixes) | `fd-chem::gateway` and `ferrumdock inspect-input` (PDB, PDBQT, SDF V2000 inspection, preparation policy). It prepares nothing and runs no external adapter |
+| FD-014.01/.02 | Vina/Vinardo CPU and CUDA profiles | CPU reference and profile oracle, CPU/CUDA grids, `score-complex`, `dock`, and `screen` with `--scoring vinardo`. [Crystal-pose comparison](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison) |
+| FD-014.03/.04 | CPU pair-level implementation | AD4.2 energy and Cartesian gradients, plus seven composable CPU terms. AD4 GPU grids/docking remain unimplemented. [AD4](../crates/fd-scoring/src/ad4.rs), [custom terms](../crates/fd-scoring/src/custom.rs) |
+| Raw-input gateway and preparation | Library implemented, expanded CLI wiring in progress | `inspect-input` currently covers PDB/PDBQT/SDF V2000. The library adds SDF V3000, mmCIF `_atom_site` and single-frame XYZ parsers, and a subprocess runner that validates external `fdmol-v1` and PDBQT outputs. [Gateway](../crates/fd-chem/src/gateway.rs), [preparation runner](../crates/fd-chem/src/prep_adapter.rs) |
 
-Open or deferred (not implemented): **`D-015` project license**, **live multi-GPU
-scaling (FD-011.03/.04)**, **upstream Vina/GNINA spline-table and per-term
-parity (FD-003.04 remainder)**, **external AI rescoring (FD-012)**, AD4 and custom
-scorer terms (FD-014.03/.04), device-resident Monte Carlo search, and an upstream
-docking-quality comparison (FD-008.04). All other items are planned or deferred.
+Wave G is wiring `prepare-input`, `rescore`, `score-pair --ad4`,
+`screen --device-ordinals`, and `inspect-input` format names `mmcif`, `xyz`, and
+`sdf-v3000` alongside this update. [CLI handoff](cli-handoff.md)
+
+Open or deferred: project license (`D-015`/`Q-019`), physical 2+ GPU execution
+and scaling, the remaining FD-003.04 comparisons, device-resident Monte Carlo
+search, AD4 GPU grids/docking and trained external model weights. Vina/Vinardo
+pair terms remain analytic, and full Vina/GNINA spline-table parity remains
+unclaimed.
 
 ## 1. Priority and work rules
 
@@ -128,16 +134,6 @@ small reference components and version-pinned upstream executables where useful.
 
 ## 3. P1 — Device local optimization and real docking
 
-## 3. P1 — Device local optimization and real docking (status note, 2026-12-02)
-
-- **FD-004 / FD-005 (`caf4741`)**: Pair and grid PTX prototypes validated on NVIDIA RTX PRO 6000 Blackwell (`fd-cuda` live tests + `fd005_profile` PROCEED report).
-- **FD-006 (`921e476`, `91ba1e4`)**: Batched CUDA fixed-chart local optimizers `opt00`-`opt03` (`fd_cuda::local_opt`) and the device receptor-grid builder, validated vs FP64 CPU on synthetic, `3ptb` and `10gs` inputs.
-- **FD-007 / FD-010 / FD-011 (`4f2cdda`, `531c7e2`)**: Deterministic SplitMix64/PCG64 MC search (`mc_search`), receptor-frame & automorphism RMSD clustering (`rmsd`), multi-device receptor-grouped scheduler (`scheduler`) and streaming pipeline (`streaming`) in `fd-optim`; exposed single-device as `ferrumdock screen` (`d79c623`).
-- **FD-008 / FD-013 (`cefc5c3`, `b3c7a3a`, `d79c623`)**: `ferrumdock dock --backend cpu|cuda --optimizer opt00..opt03 --scoring vina|vinardo` wired to `fd_optim::mc_search`, `fd_optim::rmsd` and `fd_cuda::local_opt`, with PDBQT/SDF V2000 writers, `manifest.json`/`scores.tsv` accounting, [release-checklist.md](release-checklist.md) and `dock_real_pdb` E2E tests.
-- **FD-009**: [report](../benchmarks/fd009_optimizer_report.md) on all four real-PDB complexes; baseline retained.
-- **FD-014 / PR #3-#5**: Vinardo profile (CPU, CUDA, CLI) and the raw-input gateway with `inspect-input`.
-- **Remaining gaps**: live multi-GPU hardware benchmark, full Vina/GNINA spline-table parity comparison, an upstream docking comparator run (FD-008.04), external AI rescoring, and project license selection (`D-015`).
-
 ### FD-006 — Local optimizer baseline
 
 Specification: [search/pose](search-and-pose-spec.md), [optimizers](optimizers.md),
@@ -170,7 +166,7 @@ Specification: [CLI and artifacts](cli-and-artifacts.md) and
 | FD-008.01 | FD-007 | Validated input/configuration CLI with capability checks | Effective configuration and units are recorded; unsupported chemistry/backends/combinations fail before execution |
 | FD-008.02 | .01 | Pose writers, score breakdown, task results and run manifest | Atom identity/graph fidelity, checksums, completion markers and overwrite/cancellation policy are tested |
 | FD-008.03 | .01, .02 | One-complex integration fixture and documented workflow | A clean supported environment produces real valid poses from prepared inputs and records limits honestly |
-| FD-008.04 | .03 | First docking-quality/runtime comparison | Pinned baselines, seeds, preparation, receptor frame, symmetry-aware metrics and failures are reported together |
+| FD-008.04 | .03 | First docking-quality/runtime comparison | Pinned baselines, seeds, preparation, receptor frame, symmetry-aware metrics and failures are reported together. **Measured:** four complexes, both profiles, seeds 42–44, 86 runs including CUDA and PyPI `vina 1.2.7`. [Report](../benchmarks/fd008_upstream_comparison.md), [manifest](../benchmarks/fd008_upstream_manifest.json) |
 | FD-008.05 | .04 | Supported-subset report and CLI handoff update | Every advertised operation has evidence; unresolved parity/chemistry limitations and next tasks remain visible |
 
 ## 4. P2/P3 — Improvements and extensions
@@ -183,7 +179,7 @@ These tasks do not promote a method to default in advance.
 | ID | Depends on | Work | Completion evidence |
 | --- | --- | --- | --- |
 | FD-009.01 | FD-008 | Reproducible full-BFGS/Armijo baseline and evaluation counters | Baseline includes local quality and end-to-end docking outcomes, not iteration counts alone. **Done** in the [FD-009 report](../benchmarks/fd009_optimizer_report.md) (matched-start and four-complex docking) |
-| FD-009.02 | .01 | L-BFGS under the same objective and line search | History-size ablation separates memory/direction changes from other algorithm changes. **Partial:** `opt01` measured at the default history 7; no history ablation yet |
+| FD-009.02 | .01 | L-BFGS under the same objective and line search | History-size ablation separates memory/direction changes from other algorithm changes. **Measured:** matched-start `m = 3, 5, 7`, with explicit `m = 11` rejection at `FD_LBFGS_MAX_HISTORY=7`. [Report](../benchmarks/fd009_optimizer_report.md) |
 | FD-009.03 | .02 | Separate line-search/cautious-update comparison | Pin the reproduced method; do not label a partial implementation RILC-BFGS without its full contract. **Partial:** `opt02` measured as one combined variant, not separated |
 | FD-009.04 | .01 | ADADELTA comparison and promotion decision | Same prepared starts/profile; equal-time/equal-quality outcomes; retain baseline when no measured advantage exists. **Done at default parameters:** baseline retained, no re-tuning performed |
 
@@ -192,7 +188,7 @@ These tasks do not promote a method to default in advance.
 | ID | Depends on | Work | Completion evidence |
 | --- | --- | --- | --- |
 | FD-010.01 | FD-008 | Bounded batch/queue scheduler and immutable receptor-grid reuse | Cache keys include scientific inputs; shared state cannot be mutated by another task |
-| FD-010.02 | .01 | Ligand-size/torsion bucketing and batch-width experiments | Throughput/tail latency and memory measured without changing per-task scientific effort |
+| FD-010.02 | .01 | Ligand-size/torsion bucketing and batch-width experiments | **Measured scope:** size/torsion buckets, stage timings, cache reuse and throughput/tail latency at fixed per-task effort in the single-device CLI. Shared-grid solver packing has separate library tests. Wider workload and device memory/occupancy characterization remain open. [Report](../benchmarks/fd010_screening_report.md) |
 | FD-010.03 | .01 | Overlap preparation/transfer/compute/output where useful | Correct stream completion and resource ownership; end-to-end timing includes pipeline stages |
 | FD-010.04 | .01–.03 | Explicit continuation/retry policy and full batch accounting | Duplicate IDs, mixed failures, OOM and cancellation preserve task identity and requested budgets |
 
@@ -200,17 +196,17 @@ These tasks do not promote a method to default in advance.
 
 | ID | Depends on | Work | Completion evidence |
 | --- | --- | --- | --- |
-| FD-011.01 | FD-010 | Receptor-aware memory budget, grid lifetime and eviction | No cross-receptor grid reuse; reloading/turnover costs reported |
+| FD-011.01 | FD-010 | Receptor-aware memory budget, grid lifetime and eviction | Per-device byte-bounded LRU and receptor/box identity are implemented. Cache accounting and eviction are covered in tests. Workload-level turnover costs remain open |
 | FD-011.02 | .01 | Independent paired-complex workload and Uni-Dock paired-batch comparator | Relevant upstream batch mode and scientific settings disclosed |
-| FD-011.03 | FD-010 | Multi-device task ownership and error isolation | Correct device/stream identity, no duplicate/lost work, one failing device does not fabricate success |
+| FD-011.03 | FD-010 | Multi-device task ownership and error isolation | Per-ordinal ownership and failure isolation are implemented. Single-GPU live coverage and simulated 2/4-device tests cover cache behavior and failures. Physical 2+ GPU validation remains open |
 | FD-011.04 | .02, .03 | Fixed-work and scaled-work measurements | Device utilization, CPU/I/O limits, total cost and quality reported with scaling efficiency |
 
-### FD-012 — External rescoring, deferred
+### FD-012 — External rescoring
 
 | ID | Depends on | Work | Completion evidence |
 | --- | --- | --- | --- |
-| FD-012.01 | FD-008 plus a separately prioritized adapter task | Versioned pose-batch/score metadata and atom mapping contract | Score directions/units and per-pose IDs cannot be confused or silently reordered |
-| FD-012.02 | .01 | First no-gradient final-rescoring adapter | Explicit ownership/device/stream synchronization; unsupported layouts fail or use a declared copy path |
+| FD-012.01 | FD-008 plus a separately prioritized adapter task | Versioned pose-batch/score metadata and atom mapping contract | **Library implemented:** `fd-rescore-batch-v1` validates pose identity and mapping and preserves declared direction and units, with scores returned in request order |
+| FD-012.02 | .01 | First no-gradient final-rescoring adapter | **Library implemented:** synchronous UTF-8 JSON subprocess boundary, with explicit coordinate copies and adapter-owned device work. Stub tests cover contract failures. `ferrumdock rescore` is Wave G CLI work |
 | FD-012.03 | .02 plus a demonstrated need | Gradient-refinement/chunked-search capability design | Energy/gradient consistency and execution budgets validated before any search integration |
 
 Do not make a model, PyTorch, Python SDK or DLPack integration a dependency of
@@ -240,8 +236,8 @@ The profile and adapter contracts are in
 | --- | --- | --- | --- |
 | FD-014.01 | FD-008 | Typed scorer/profile capability contract and native variant dispatch | Each profile owns types, radii, weights, cutoffs, corrections and gradient behavior |
 | FD-014.02 | .01 | Vinardo profile if prioritized | Independently pinned parameter/typing/objective/reporting fixtures and CPU/device comparison |
-| FD-014.03 | .01 | AD4 profile if prioritized | Separate electrostatic/desolvation/charge/parameter and torsional rules; no reuse of incompatible Vina radii by accident |
-| FD-014.04 | .01 | Documented custom term/weight extension mechanism | Supported compositions are validated; new mathematical terms include derivatives and device implementation, not just a config name |
+| FD-014.03 | .01 | AD4 profile if prioritized | **CPU pair scope implemented:** typed AD4.2 radial energies and Cartesian gradients with explicit charges and a separate torsional reporting term. AD4 grids and docking remain open |
+| FD-014.04 | .01 | Documented custom term/weight extension mechanism | **CPU pair scope implemented:** validated weighted combinations of Gaussian, repulsion, hydrophobic, H-bond, Lennard-Jones 12–6, electrostatic and desolvation terms, with Cartesian derivatives. Device and molecular-search integration remain open |
 
 ## 5. Deferred topics, retained without making them release gates
 
@@ -261,10 +257,10 @@ The profile and adapter contracts are in
 
 Read [the document index](README.md), the status table above and
 [open-decisions.md](open-decisions.md), and confirm the actual code status
-first. Eligible next work: the open part of FD-003.04; an FD-009 follow-up
-(more seeds/complexes, symmetry-corrected RMSD, `opt01` history/budget sweep,
-separately re-tuned ADADELTA); FD-008.04 against a pinned upstream comparator;
-FD-010.02 bucketing/throughput measurements; FD-011 on a multi-GPU host.
+first. Wave G CLI integration is the next in-scope increment. Follow-ups include
+the open part of FD-003.04, a broader FD-009 evaluation-budget and time-to-target
+study before reconsidering `opt01`, and FD-011 physical 2+ GPU execution when
+hardware is available.
 Implement the smallest coherent increment, verify its invariants, and update
 only the task statuses demonstrated by that work.
 

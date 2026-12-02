@@ -1,9 +1,8 @@
 # FerrumDock documentation map
 
-Updated 2026-12-02. **The executable is a set of CPU references, not a docking
-engine.** This documentation describes both that implemented subset and the
-work required to build a measured CUDA docking engine. A proposed schema,
-algorithm, command or release gate is not evidence of implementation.
+Updated 2026-12-02. FerrumDock runs experimental single-complex CPU/CUDA docking
+and single-device screening on prepared inputs. Use runtime tests, source and
+reports to confirm the scope of each implementation.
 
 ## Start here
 
@@ -19,9 +18,9 @@ algorithm, command or release gate is not evidence of implementation.
    evidence; do not silently turn a draft assumption into a compatibility claim.
 5. Use [the Korean CLI handoff](cli-handoff.md) to start the next coding session.
 
-FD-001 through FD-003 have CPU implementations and FD-004a has prototype code.
-The next work is the remainder of FD-003.04 and the FD-004 completion evidence;
-see the [milestone plan](implementation-plan.md#task-graph).
+The [task graph](implementation-plan.md#task-graph) and
+[backlog status](implementation-backlog.md#recorded-status-2026-12-02) record
+the implemented scope, Wave G CLI integration and remaining validation.
 
 ## Detailed contracts
 
@@ -31,8 +30,8 @@ see the [milestone plan](implementation-plan.md#task-graph).
 | [Prepared input](prepared-input-spec.md) | Proposed complete-molecule schema, authoritative topology, source maps, PDBQT tree state machine, unsupported inputs and fixtures | FD-001 |
 | [Pose and search](search-and-pose-spec.md) | Coordinate frame, rotations/torsions and derivatives, MC state, budgets, RNG identity and candidate diversity | FD-002, FD-006, FD-007 |
 | [CUDA backend](cuda-backend-spec.md) | Host/device layout, checked sizes, C ABI, ownership, streams, kernel stages, failures and measurements | FD-004, FD-006, FD-010, FD-011 |
-| [Scoring extensions](scoring-extension-spec.md) | Empirical profile boundaries, native dispatch, score/gradient metadata and deferred external adapter requirements | FD-003, FD-012, FD-014 |
-| [CLI and artifacts](cli-and-artifacts.md) | Current commands, proposed molecular commands, configuration, task accounting, output mapping and manifests | FD-008, FD-010 |
+| [Scoring extensions](scoring-extension-spec.md) | Empirical profile boundaries, native dispatch, score/gradient metadata and external adapter design | FD-003, FD-012, FD-014 |
+| [CLI and artifacts](cli-and-artifacts.md) | CLI and artifact design, configuration, task accounting, output mapping and manifests | FD-008, FD-010 |
 | [Optimizer experiments](optimizers.md) | Full-BFGS baseline and separate L-BFGS, line-search and ADADELTA comparisons | FD-006, FD-009 |
 | [Compatibility and validation](compatibility-and-validation.md) | Support matrix, fixture provenance, verification layers and numerical tolerance policy | FD-001 through FD-008 |
 | [Benchmark protocol](benchmarks.md) | Comparable workloads, timing boundaries, quality metrics, seed variation and result evidence | FD-005, FD-008 through FD-011 |
@@ -57,20 +56,19 @@ from the document alone. Update the applicable contract and task evidence with
 the code change. Keep historical validation reports labeled with their revision
 rather than editing them to imply that later checks were already run.
 
-## Scope boundaries
+## Current evidence
 
-FD-000 is complete. Prepared input (`fdmol-v1`), CPU pose geometry and the CPU
-molecular objective exist within documented limits. A validated molecular
-optimization baseline, validated CUDA evaluation, Monte Carlo search and real
-pose output remain unfinished.
+| Area | Evidence |
+| --- | --- |
+| FD-003.04 scoring | Four crystal-pose Vina/Vinardo 1.2.7 comparisons, versioned Vinardo reference fixtures, and release Vinardo grid convergence from 0.375 to 0.1875 A. CUDA grid tests traced the hard 8 A cutoff residual to FP32 input rounding. [Crystal poses and convergence](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison), [cutoff proof](compatibility-and-validation.md#93-gpu-grid-8-a-cutoff-residual-root-cause) |
+| FD-008.04 and Q-007 docking | 86 total runs across FerrumDock CUDA and PyPI `vina 1.2.7` on four complexes. The current `dock` also supports `--refine-direct none\|rescore\|minimize` for optional final CPU direct scoring and optimization. [Comparison](../benchmarks/fd008_upstream_comparison.md), [Q-007](open-decisions.md#q-007-resolution) |
+| FD-009 optimizer comparison | Automorphism-corrected RMSD, `opt01` histories 3/5/7 and rejection of 11 at `FD_LBFGS_MAX_HISTORY=7`. Three seeds are recorded and `opt00` remains the default. [Report](../benchmarks/fd009_optimizer_report.md), [manifest](../benchmarks/fd009_manifest.json) |
+| FD-010 and FD-011 CUDA screening | `screen` has single-device bucketing and stage timings. The CUDA library adds a shared-grid `cross_ligand` solver and a `multi_gpu` pool verified on one live GPU plus simulated 2/4-device tests. [Screening report](../benchmarks/fd010_screening_report.md), [CUDA tests](../crates/fd-cuda/tests/multi_gpu_and_batch.rs) |
+| FD-012.01/.02, FD-014.03/.04 and raw inputs | Library implementations cover the direction-aware `fd-rescore-batch-v1` subprocess contract, CPU AD4 pair energies and gradients, seven CPU custom terms, SDF V3000/mmCIF/XYZ parsing and external preparation. [Status and component links](implementation-backlog.md#recorded-status-2026-12-02) |
 
-The critical path is prepared chemistry → pose/reference math → small CUDA
-evaluation → a measured feasibility decision → optimizer/search → real docking
-and quality validation. It does not require building an entire independent CPU
-docking engine before measuring CUDA.
-
-Batch screening, optimizer improvements and a supported release follow that
-baseline. Additional empirical profiles are selectable later work. AI rescoring,
-model-driven search, flexible receptor geometry and other research features
-remain deferred unless explicitly prioritized. Their contracts are preserved
-without making them first-prototype dependencies.
+Wave G is wiring `prepare-input`, `rescore`, `score-pair --ad4`,
+`screen --device-ordinals`, and the `mmcif`, `xyz`, and `sdf-v3000` inspection formats.
+Physical 2+ GPU runs and project license selection (`D-015`/`Q-019`) remain
+open. Vina/Vinardo scoring uses analytic pair terms, with full Vina/GNINA
+parity unclaimed. AD4 GPU grids/docking and trained model weights are
+unimplemented. [CLI handoff](cli-handoff.md), [release checklist](release-checklist.md)
