@@ -1,11 +1,10 @@
 # CUDA Rust migration: feasibility, architecture and rollout
 
-This RFC remains **proposed and gated**. The 2026-12-02 integration snapshot
-`5e47a21169ae23b87fbc8798791a3dcd617b3d18` includes the PR #7–#14
-integrations and the PR #15 RFC. CUDA C++ with bundled `sm_75` PTX is the
-current validated default. Rust-authored kernels remain unimplemented.
-Promotion requires the CR-00 through CR-08 gates. The CR-* identifiers track
-migration work within FD-004/006/007/009/010/011/013.
+Wave H at revision `79c24ac2ab4127416d8e06813523c9cbc1928ec4` implements
+CR-00..CR-07 candidate kernels and library-side contracts. CUDA C++ and its
+bundled PTX remain the validated default; production cutover and removal are
+subject to CR-08 approval. The CR identifiers track migration work within
+FD-004/006/007/009/010/011/013.
 
 ## Decision requested
 
@@ -31,7 +30,8 @@ accounting, and CPU references. AI rescoring remains deferred.
   toolkit. [Build script](../crates/fd-cuda/build.rs)
 - Recorded CUDA validation covers pair and grid scoring, four local optimizers
   and single-complex docking on one RTX PRO 6000 Blackwell Max-Q (CC 12.0).
-  MC mutation and acceptance still run on the host. The shared-grid
+  The default CLI still uses host-controlled MC. The candidate library also
+  has bounded device-resident MC chunks. The shared-grid
   `fd_cuda::cross_ligand` library packs compatible requests for an identical
   ligand into a single launch. A launch spanning distinct ligand layouts
   remains open. [Cross-ligand solver](../crates/fd-cuda/src/cross_ligand.rs),
@@ -66,14 +66,13 @@ workspace's only source file with unsafe code, allowed locally under
 [Driver](../crates/fd-cuda/src/driver.rs), [Kernel contracts](../kernels/README.md),
 [CUDA backend specification](cuda-backend-spec.md)
 
-Upstream checked for feasibility (not a proven build dependency):
+The isolated device package uses the following pinned upstream dependency:
 
 - [NVIDIA CUDA Rust](https://developer.nvidia.com/cuda/rust).
 - [cuda-oxide at inspected upstream revision](https://github.com/NVIDIA/cuda-rust/tree/32b93c104dc6e6445a9884f8e16f4862f2da951f/cuda-oxide)
   (2026-12-01). Its [pinned Rust toolchain](https://github.com/NVIDIA/cuda-rust/blob/32b93c104dc6e6445a9884f8e16f4862f2da951f/cuda-oxide/rust-toolchain.toml)
   declares 1.99.1 plus rust-src/rustc-dev/llvm-tools and other components.
-  Start with this revision as a candidate, then lock the exact tested revision,
-  toolchain and dependency graph; do not track a moving main.
+  The standalone package pins this revision in its manifest and lockfile.
 - [cuda-oxide installation/doctor](https://nvidia.github.io/cuda-rust/cuda-oxide/getting-started/installation.html).
 
 cuda-oxide compiles Rust SIMT kernels to PTX and exposes explicit GPU indexing,
@@ -87,7 +86,7 @@ candidate. Evaluate Rust-GPU/rust-cuda or a native NVPTX toolchain only if the
 first candidate fails, not as parallel production backends. Do not claim a
 fallback compiler is supported before passing the same gates.
 
-## 2. Target boundaries (proposed, not empty crates to create today)
+## 2. Boundaries and target structure
 
 ```text
 crates/
@@ -125,15 +124,15 @@ developer workflow. Do not upgrade the root MSRV or switch driver libraries
 as part of the language experiment. Adopt cuda-core/cuda-async only through
 an independent host-runtime change if evidence warrants it.
 
-When CR-00 creates `device/fd-cuda-kernels`, add the following
-exclusion to the root `Cargo.toml` in the same change.
+The root `Cargo.toml` already excludes the standalone edition 2024 device
+package:
 
 ```toml
 [workspace]
 exclude = ["device/fd-cuda-kernels"]
 ```
 
-Keep the device package's toolchain and lockfile separate. CR-00 must verify
+Keep the device package's toolchain and lockfile separate. Verify
 that `cargo test --workspace --locked --offline` on Rust 1.85.1 runs without
 `cuda-oxide`, `rustc-dev` or a newer toolchain. [Root manifest](../Cargo.toml),
 [Root toolchain](../rust-toolchain.toml)
@@ -171,8 +170,8 @@ and status semantics. Device code cannot unwind; unsupported operations or
 nonfinite results must become explicit failures, not successful zero energies.
 Keep unsafe at audited launch/memory boundaries and explain invariants.
 
-Propose explicit whole-module selection, initially C++ default and Rust
-candidate opt-in (exact spelling to finalize at CR-01, e.g. a
+Production integration still needs explicit whole-module selection, with C++
+default and Rust candidate opt-in (for example a
 `--cuda-kernels cpp|rust` CLI or development-only selector). It is orthogonal
 to `--backend cpu|cuda` and scoring/optimizer selection. A Rust-requested
 unsupported symbol/profile/ABI must fail before work starts; no silent
@@ -205,25 +204,29 @@ implicit download or compiler invocation in build.rs.
 
 ## 4. Incremental implementation / CLI-agent work items
 
-| ID | Deliverable | Gate before dependent work |
-| --- | --- | --- |
-| CR-00 | Pin the candidate compiler, isolate the device build and complete the ABI and PTX compatibility record | Exact revision, command log, CUDA/LLVM versions, artifact metadata and locked offline root tests on Rust 1.85.1 |
-| CR-01 | Small vector/ABI kernel and Vina pair-eval Rust PoC loaded by existing fd-cuda driver | Existing driver loads and launches actual emitted PTX on CC 12.0; argument layout, FP32 math, gradients, invalid/coincident status and CPU/C++ comparisons |
-| CR-02 | Rust direct/grid scoring, both grid mappings and receptor-grid builder | Identical supported-profile contract (pose-grid evaluation, `thread` and `warp` mappings: Vina only, Vinardo rejected at `crates/fd-cuda/src/grid.rs:517`; receptor-grid builder: Vina and Vinardo); boundary/cutoff tests, term/gradient tolerances, readback and device safety; measure throughput |
-| CR-03 | Rust fixed-chart pose/torsion transformations and OPT-00 BFGS | Same chart/gradient, workspace accounting, termination/effort semantics and local trajectories within declared tolerances |
-| CR-04 | Rust OPT-01 L-BFGS, OPT-02 cautious L-BFGS, OPT-03 ADADELTA | Same variant-specific parameters and failure/termination contract; matched starts/budgets, pose and quality tests; no default promotion |
-| CR-05 | Integrate candidate backend in dock/screen, manifest/CLI provenance and full existing regression suite | Actual end-to-end CUDA run, selected implementation cannot silently fall back; CPU-only/offline checks remain |
-| CR-06 | Heterogeneous packing integration and same-grid multi-ligand local solve, then bounded GPU-resident MC chunks | #12 host packing contract, per-ligand/chain identities and checked spans; single-ligand versus batched parity; RNG, budget, archive and cancellation tests |
-| CR-07 | Larger quality/time and throughput study, device resources profiling, documented support matrix | Pass promotion gates below; publish raw per-case results with all failures |
-| CR-08 | Make Rust preferred/default, then retire C++ sources only in separate reviewed change | Repeatability, supported devices/driver compatibility, clear rollback tag/artifacts, docs/licensing and full regression; no removal before owner approval |
+Wave H supplies a single candidate module,
+[`fd_cuda_kernels.ptx`](../kernels/rust-ptx/fd_cuda_kernels.ptx), with PTX
+ISA 7.0 and target `sm_75`. Its [manifest](../kernels/rust-ptx/manifest.json)
+records 11 exports, hashes, cuda-rust revision and Rust 1.99.1. The explicit
+[builder](../tools/build-kernels/build_rust_ptx.sh) checks the target, ISA and
+exports. The [device package](../device/fd-cuda-kernels/Cargo.toml) is excluded
+from the root workspace and pins `cuda-device` in its separate lockfile.
 
-CR-01 must start by running the pinned upstream doctor/example workflow and
-reporting actual commands/versions; e.g. `cargo oxide doctor`, then an
-upstream vector-add example using that revision's instructions. The first
-FerrumDock PoC must export a callable raw PTX entrypoint (or documented
-versioned adapter) and use the existing driver loading path, not only an
-upstream sample using a different runtime. Use the current pair kernel test
-oracle to compare all output fields.
+| Wave H increment | Implemented candidate and evidence scope |
+| --- | --- |
+| CR-00/01 | Isolated toolchain and artifact provenance; pair evaluation through the existing driver, with CPU/C++/Rust parity test. [Pair test](../crates/fd-cuda/tests/cuda_rust_cr01_pair_poc.rs) |
+| CR-02 | Pose-grid thread and warp mappings and receptor-grid build. Pose evaluation supports Vina; grid building supports Vina and Vinardo. [Grid tests](../crates/fd-cuda/tests/cuda_rust_cr02_grid_poc.rs), [builder test](../crates/fd-cuda/tests/cuda_rust_cr02_grid_build.rs) |
+| CR-03..05 | Fixed-chart and torsion local optimization, thread variants `opt00` through `opt03`, exposed through explicit PTX library APIs. [Local optimizer test](../crates/fd-cuda/tests/cuda_rust_cr05_local_opt.rs) |
+| CR-06 | Cooperative warp BFGS and L-BFGS, plus checked host mapping and heterogeneous dispatch planning. Planning is not a mixed-ligand device kernel. [Warp test](../crates/fd-cuda/tests/cuda_rust_cr06_coop_opt.rs), [mapping](../crates/fd-cuda/src/coop_dispatch.rs), [heterogeneous dispatch](../crates/fd-cuda/src/hetero_dispatch.rs) |
+| CR-07 | Bounded GPU-resident MC chunk kernel and workspace, supporting BFGS and L-BFGS, plus separate host checkpoint, budget and cancellation contracts. [MC test](../crates/fd-cuda/tests/cuda_rust_cr07_resident_mc.rs), [GPU workspace](../crates/fd-cuda/src/mc.rs), [host contracts](../crates/fd-cuda/src/resident_mc.rs) |
+| CR-08 | Open: validate production CLI integration and explicit provenance without silent fallback, larger multi-complex FD-009 quality/time sweeps, Compute Sanitizer and resource profiling, supported devices and repeatability. Default cutover requires approval; C++ source removal requires a separate reviewed change. |
+
+The live tests above are ignored by ordinary CPU runs and exercise the
+candidate on a live NVIDIA GPU; the Wave H work reports Blackwell testing.
+The cooperative test uses 3PTB and 1HSG, and the MC test uses 3PTB and 1STP
+and checks deterministic chunk continuity. Their limited fixtures do not
+establish the larger CR-08 quality or performance gate. This document does
+not claim a new measurement from the documentation update itself.
 
 ### Driver, PTX ISA and math parity checklist
 
@@ -312,11 +315,9 @@ a proposed guardrail, not evidence or a universal acceptance decision.
 ## 6. Interaction with current workstreams
 
 PRs #7–#14 are integrated in this baseline. The checked host packing in
-`fd_cuda::heterogeneous` stays kernel-language-neutral. Use CR-01 (live
-driver/ABI and pair evaluation) and CR-02 (scoring and grid parity) to
-select the language for new heterogeneous cross-ligand and device-resident
-MC kernels. If feasibility stalls, continue GPU throughput work in CUDA
-C++ using the same host packing and scheduler. [Device search plan](device-resident-search-next.md)
+`fd_cuda::heterogeneous` stays kernel-language-neutral. Wave H adds a Rust
+MC chunk kernel and host dispatch contracts; mixed-ligand device launches
+and production integration remain open. [Device search plan](device-resident-search-next.md)
 
 - PRs #7, #9 and #11 add prepared-input prefetch, static per-device
   screening shards and bounded output workers. The `fd_cuda::multi_gpu`
@@ -332,8 +333,8 @@ C++ using the same host packing and scheduler. [Device search plan](device-resid
   [Preparation bridge](raw-preparation-bridge.md), [Comparison runner](external-benchmark-runner.md)
 - PR #12 adds checked heterogeneous host ranges. The existing
   `fd_cuda::cross_ligand` solver shares an immutable receptor grid and
-  packs identical-ligand requests. Mixed-ligand launches and device-resident
-  MC remain open. PR #13 adds a fixed-chart geometry-scaling CPU reference
+  packs identical-ligand requests. Mixed-ligand device launches and
+  integration of device-resident MC into the CLI remain open. PR #13 adds a fixed-chart geometry-scaling CPU reference
   with its own optimizer experiment. [Cross-ligand solver](../crates/fd-cuda/src/cross_ligand.rs),
   [Geometry experiment](geometry-aware-optimizer.md)
 - `dock --refine-direct` optionally rescores or minimizes retained poses
@@ -351,27 +352,11 @@ C++ using the same host packing and scheduler. [Device search plan](device-resid
   follow-ups in the canonical backlog. [Project charter](../PROJECT.md),
   [Agent instructions](../AGENTS.md), [Implementation backlog](implementation-backlog.md)
 
-## 7. First coding session handoff
+## 7. Next gate
 
-1. Check current main/PR heads and existing AGENTS.md, CUDA contracts and
-   actual driver/ABI source. Record the revision used.
-2. In a separate worktree/branch, verify the candidate upstream revision
-   and toolchain; run doctor and a real example. Record GPU/driver, PTX
-   target/version and output. Do not alter shared machine driver or
-   install system packages without appropriate authorization.
-3. Implement the isolated CR-01 pair-scoring experiment; keep the baseline
-   kernel and current ABI/CLI unchanged until the entrypoint is verified.
-   Add an explicit candidate test with hard failure on missing CUDA.
-4. Run the existing checks:
-   `cargo fmt --all -- --check`;
-   `cargo clippy --workspace --all-targets --locked --offline -- -D warnings`;
-   `cargo test --workspace --locked --offline`.
-   Run relevant live tests on the selected device separately and record
-   all actual commands/results.
-5. Publish source/artifact provenance, numerical results and matched
-   timings; recommend proceed, narrow scope or retain C++ based on evidence.
-
-No live CUDA-Rust build or benchmark was executed for this design proposal.
-No upstream code is copied here. Review Apache-2.0 dependency notices and
-FerrumDock's unresolved distribution-license decision before distributing
-new artifacts.
+Complete the CR-08 validation above before proposing production cutover.
+Keep CUDA C++ and bundled PTX available through that decision; retire sources
+only in a separate owner-approved reviewed change. The existing FD-009 report
+measures the C++ baseline and is not a Rust candidate quality sweep. Review
+Apache-2.0 dependency notices and FerrumDock's unresolved distribution-license
+decision before distributing new artifacts.
