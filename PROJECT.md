@@ -16,7 +16,12 @@ structure-based drug discovery. Deliver reproducible, high-throughput protein–
 small-molecule docking for both one receptor/many ligands and many independent
 receptor–ligand pairs. Make routine inputs easy to prepare and make additional
 empirical scoring functions, optimizers, and eventually AI rescoring easy to
-integrate without rewriting the search engine.
+integrate without rewriting the search engine. The long-term ambition is a
+unified native molecular docking and inference runtime; the first supported
+product is classical docking, not a neural inference framework. Device source
+is Rust-first subject to the gated cuda-oxide feasibility/migration in
+[#15](https://github.com/eightmm/FerrumDock/pull/15); validated CUDA C++/PTX
+remains the baseline until replacement is proven.
 
 Correctness and speed are joint requirements. The research contribution should
 be measured GPU execution and docking-quality improvement, not a Rust port
@@ -90,10 +95,12 @@ prepared crystal-pose evidence, not proof of Vina/GNINA docking parity.
 
 ## Active development snapshot — separate from main
 
-The following are open Draft PRs, not merged capabilities. The latest CPU
-reference checks passed for all seven heads at this snapshot; #8 and #10
-also passed dependency-free Python policy tests. No newly claimed live CUDA,
-pinned chemistry or external-engine result follows from these checks.
+The following implementation and design workstreams are open Draft PRs, not
+merged capabilities. The seven implementation heads #7–#13 had passing CPU
+checks at the earlier 2026-12-02 snapshot; #8 and #10 also passed dependency-free
+Python policy tests. The #15 migration is a design proposal, not a validated
+CUDA Rust implementation. Recheck current heads/checks before acting. No newly
+claimed live CUDA, pinned chemistry or external-engine result follows from these checks.
 
 | PR | Head (snapshot) / base | Deliverable | Still required |
 | --- | --- | --- | --- |
@@ -104,6 +111,7 @@ pinned chemistry or external-engine result follows from these checks.
 | [#10](https://github.com/eightmm/FerrumDock/pull/10) | `393216f1` / main | Multi-seed prepared latency benchmark runner | Real pinned engine runs, verified symmetry-aware mapping, batch throughput comparator |
 | [#12](https://github.com/eightmm/FerrumDock/pull/12) | `5bf148d0` / main | Checked heterogeneous host packing | Actual CUDA multi-ligand local solver, matching PTX and resident MC |
 | [#13](https://github.com/eightmm/FerrumDock/pull/13) | `f8b41d58` / main | CPU geometric diagonal metric and scaled objective | Integration into molecular solve, controlled experiments and CUDA version |
+| [#15](https://github.com/eightmm/FerrumDock/pull/15) | `cd19a87f` / main | Gated Rust-first CUDA kernel migration | Actual cuda-oxide compiler/ABI/driver PoC, three-way numerical comparisons and matched-work performance gates |
 
 Runtime stack: **#7 → #9 → #11**. Review and update parent before child; retarget
 children as appropriate after a permitted parent merge. #8/#10/#12/#13 are
@@ -126,6 +134,7 @@ review and documented evidence. No blanket authorization to merge or release.
 
 | Priority / lane | Next implementation | Completion gate |
 | --- | --- | --- |
+| P0-R — CUDA Rust feasibility (#15) | Isolated pinned cuda-oxide toolchain, actual driver-loaded pair kernel PoC; port equivalent kernels in gated stages | CPU FP64/CUDA C++/CUDA Rust comparisons, supported driver and GPU execution, reproducible artifacts; retain C++ if blocked; no AI dependency |
 | P0-A — FD-007/010 GPU throughput | #12 host ranges → same-grid multi-ligand CUDA local solve → bounded GPU MC chunks with stable per-chain RNG/state/archives | Checked offsets and memory; CPU/single-ligand vs batched parity on mixed sizes; actual PTX and GPU tests; correct effort and error accounting |
 | P0-B — FD-010/011 runtime | #7/#9/#11 validation → bounded actual async preparation/dispatch/output, measured memory, device-local cache, fair dynamic routing | First ready task executes before all input is prepared; count/byte limits, slow producer/writer, EOF, cancellation, failure/attempt drain; 1/2/4-GPU real runs |
 | P0-C — FD-015/016/017 proposals, FD-001/003 extensions | #8 live adapter and strict importer integration, atom maps, exact typing oracle; normal PDB/SDF first | Explicit state/profile, atom/charge/bond/H preservation, real backend tests, atom-by-atom type/radius/flag and energy-term comparison; ambiguous inputs fail |
@@ -134,7 +143,7 @@ review and documented evidence. No blanket authorization to merge or release.
 | P1-B — FD-011 capacity and overlap | Measured free-memory budgets and reusable workspace/staging pools, event-owned double buffering, optional CUDA graphs | No stale lease/unsafe context sharing, peak memory within chosen limits, real copy/compute overlap and throughput benefit |
 | P1-C — FD-015/016/017 coverage | mmCIF, SDF V3000, SMILES/MOL2 and explicit support policies; robust source/output mapping | Tested supported matrix, no silent state/graph/coordinate changes, per-profile validation and preparation failure coverage |
 | P2 — FD-014/013 | AD4/custom empirical profiles, supported distribution, license decision and reproducible packaging | Own typing/charges/terms/derivatives/reporting/CPU-device parity; clean installation, documented support matrix and notices |
-| Later — FD-012 | Stable pose-batch rescoring contract then optional AI adapter | Explicit ownership, IDs/units/direction, tested model integration; no host callback in native hot loop |
+| Later — FD-012 | Optional Python-free final rescoring after classical readiness and explicit prioritization; native Rust model ports only if warranted | Reference model parity, explicit ownership, IDs/units/direction, tested model integration; no host callback in native hot loop |
 
 High-performance path: keep typed grids and search state on device, specialize
 kernels at launch, batch across compatible ligands, retain logical chain
@@ -142,6 +151,42 @@ identity, overlap CPU preparation/transfer/compute/output with bounded queues,
 and route independent work across assigned GPUs. Profile before optimizing:
 the narrow current local kernel and sequential screen do not yet establish the
 end-to-end bottleneck. Reuse receptor grids by scientific identity, not name.
+
+## Staged product development — classical first, AI later
+
+These stages describe priorities and dependencies, not completed capabilities.
+Classical workstreams may proceed concurrently; a compiler feasibility blocker
+must not stall the validated empirical C++ path.
+
+| Phase | Scope and gate |
+| --- | --- |
+| 1 | CUDA Rust feasibility and equivalent kernel migration (#15), retaining the proven baseline until validated |
+| 2 | GPU-resident global search, heterogeneous batching, bounded runtime and real multi-GPU execution (#7/#9/#11/#12) |
+| 3 | Scoring/typing parity, direct/optimizer quality experiments, representative GNINA (empirical-only)/Uni-Dock quality-throughput comparison |
+| 4 | Supported raw preparation, high-volume screening/recovery, packaging and empirical release readiness |
+| 5 — deferred | FD-012.01/.02: first optional, Python-free **final** rescoring adapter for a concrete exportable model; an ONNX-compatible runtime is a candidate, not a chosen dependency |
+| 6 — deferred | Native Rust model inference, only for selected validated models/operators with a measured portability, maintenance or performance benefit |
+| 7 — deferred | Gradient-enabled refinement or AI-guided search (FD-012.03), with separate scientific objective and budget contracts |
+
+The activation gate for phases 5–7 is explicit owner prioritization after a
+supported classical baseline (representative scientific and end-to-end speed
+evidence, stable task/pose identities, verified resource and failure accounting,
+supported preparation and reproducible deployment). Unfinished AI work is
+not a blocker for the classical release. Do not introduce ONNX Runtime,
+TensorRT, Burn, Candle, PyTorch, model converters, neural kernels, model
+weights or speculative inference crates in phases 1–4. Python may still be
+used for optional chemistry preparation or later offline model export/training.
+
+**Preserve four boundaries during ordinary classical work only:** canonical
+chemical graph and reversible source/retained/output atom mappings; stable
+task/attempt/pose identities, coordinates/frame and ragged batch spans;
+separate empirical search, optimization and final-score semantics; scoped
+device/context/stream ownership and event-backed buffer leases. These are
+already required for correct empirical docking and screening. Do not freeze
+a public tensor ABI, force zero-copy, manufacture model features, or build
+an adapter stub before a concrete model justifies it. Keep current output and
+CLI behavior truthful. See [scoring extension contracts](docs/scoring-extension-spec.md#4-deferred-external-adapter-boundary)
+for the detailed later FD-012 gates.
 
 ## Acceptance metrics and promotion
 

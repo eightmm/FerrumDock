@@ -62,4 +62,8 @@ Separate draft PRs are not main capabilities. Current priorities are resident
 GPU search, true ligand batching, bounded streaming, raw chemistry and
 independent comparator validation, with multi-GPU hardware gates. AI rescoring,
 flexible receptor geometry and other research extensions remain deferred.
+See the [classical-first staged roadmap](../PROJECT.md#staged-product-development--classical-first-ai-later)
+and [FD-012 extension boundary](scoring-extension-spec.md#4-deferred-external-adapter-boundary).
+The [CUDA Rust proposal #15](https://github.com/eightmm/FerrumDock/pull/15) is a
+separate gated feasibility/migration workstream, not an already available backend.
 See [PROJECT.md](../PROJECT.md) and [release checklist](release-checklist.md).

@@ -4,9 +4,12 @@
 
 FerrumDock aims to keep molecular search on the GPU while allowing empirical
 scoring functions and local optimizers to evolve independently. Rust will own
-input validation, data preparation contracts and scheduling; CUDA C++ will own
-the computational kernels. AI rescoring is a later extension, not a dependency
-of the initial docking engine.
+input validation, data preparation contracts and scheduling; validated CUDA C++
+kernels are the present baseline. Rust-first device kernels via cuda-oxide are
+a gated migration proposal ([#15](https://github.com/eightmm/FerrumDock/pull/15)),
+not a supported backend yet. AI rescoring and native model inference are later
+extensions, not dependencies of the classical docking engine. See the
+[staged roadmap](PROJECT.md#staged-product-development--classical-first-ai-later).
 
 현재는 **실험적 단일 복합체 도킹** 단계입니다. 준비된 분자 입력(`fdmol-v1`)에 대해
 CPU/CUDA Monte Carlo + 국소 최적화 도킹(`dock`), 단일 장치 배치 도킹(`screen`),

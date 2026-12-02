@@ -12,7 +12,16 @@ raw preparation, GPU-resident MC, cross-ligand kernel, 완전한 비동기 실�
 검증은 아직 완성되지 않았다. 기존 FD-001 구현부터 반복해서 시작하지 않는다.
 
 목표는 GPU empirical docking의 실제 성능 및 과학적 정확성을 확보하는 것이다.
-Rust host/runtime와 CUDA kernel을 분리하고 AI rescoring은 이후로 미룬다.
+Rust host/runtime는 유지하고 [#15](https://github.com/eightmm/FerrumDock/pull/15)의
+cuda-oxide PoC 및 동등성 검증 후 GPU kernel을 단계적으로 Rust화한다.
+기존 CUDA C++/PTX baseline을 검증 전 제거하지 않는다. Classical docking의 정확성,
+처리량, 전처리/대량 실행 및 release 검증이 우선이다. AI rescoring은 이후 별도
+승인된 FD-012로 진행하고, 먼저 Python-free 최종 rescoring, 필요시 native Rust
+inference, 마지막으로 gradient refinement/guided search를 검토한다. 지금은 AI crate,
+model dependency, conversion tool을 추가하지 않는다. 분자 graph/atom map, pose ID/frame,
+score semantics, GPU buffer lease 경계만 기존 작업에서 보존한다.
+[단계별 로드맵](../PROJECT.md#staged-product-development--classical-first-ai-later) 및
+[scoring contract](scoring-extension-spec.md#4-deferred-external-adapter-boundary)를 참고한다.
 
 ## 시작 명령
 

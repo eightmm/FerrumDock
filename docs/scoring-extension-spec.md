@@ -1,8 +1,10 @@
 # Scoring profiles and future extension contracts
 
-Status: design specification. Updated 2026-12-01. Current code has a generic CPU
-`Objective`, score metadata and a Vina pair reference. It has no plugin loader,
-external model adapter, complete molecular scorer or CUDA scoring implementation.
+Status: design specification, updated 2026-12-02. Current main 038d0936 has
+prepared-input analytic Vina/Vinardo molecular scoring on CPU and CUDA and
+experimental docking. It has no external AI model adapter or plugin loader.
+See [PROJECT.md](../PROJECT.md) for the dated capability snapshot; this contract
+is not evidence of a supported inference backend.
 
 The purpose of this boundary is to allow another empirical scorer or later
 model to be added without rewriting atom identity, candidate storage or search
@@ -78,13 +80,42 @@ particular, adding AD4 is not equivalent to reusing Vina radii and adding a char
 column: its electrostatic, desolvation, parameter and torsional accounting are
 separate work. The initial pair equations and pinned sources are described in
 [chemistry and scoring](chemistry-and-scoring.md) and [references](references.md).
-Only the initial Vina-style pair reference is implemented today.
+Vina and Vinardo are implemented within the documented prepared-input scope;
+AD4/custom terms and full upstream parity remain open.
 
 ## 4. Deferred external adapter boundary
 
-FD-012 starts only when separately prioritized. Its first useful target is a
-no-gradient rescoring adapter for final candidate batches. Keep the following
-requirements now so later integration does not lose scientific identity.
+FD-012 starts only after explicit prioritization and classical release
+readiness as defined by the [project roadmap](../PROJECT.md#staged-product-development--classical-first-ai-later).
+Its first useful target is a no-gradient rescoring adapter for final candidate
+batches. The following are design constraints for that future task, not a
+request to create an adapter, stable public ABI or neural runtime now.
+
+### 4.1 What to preserve in the empirical engine today
+
+- Reuse the authoritative prepared graph and existing atom mapping/provenance.
+  Preserve available element/bond/H/charge/state information and explicit
+  unknowns; do not pretend current fdmol-v1 includes complete stereo, full-H
+  mappings or all original model features. Improve chemistry for demonstrated
+  docking needs under FD-001 and preparation work, not a second ML-only IR.
+- Preserve complex/task/attempt/candidate IDs, receptor association, coordinate
+  units/frame, atom order, checked per-pose atom spans and original ranking.
+  Reuse candidate records and validated host packing; do not expose the internal
+  device ABI as a stable model tensor ABI or create unused PoseBatch types.
+- Keep empirical search energy, final empirical reported score, and future
+  predictions as separate named values with versioned units and direction.
+  Never fabricate model outputs or expose an unimplemented rescore CLI option.
+- Keep buffer and context ownership, stream/event dependencies and byte credits
+  valid until the actual last consumer. A future adapter may copy to a compatible
+  layout/device rather than share pointers. Do not add DLPack/zero-copy support
+  until an actual backend requires it. Never expose raw device pointers with
+  unbounded lifetimes.
+
+These invariants have independent empirical value. Review them in existing
+chemistry, scoring, candidate, runtime and writer changes; add no dependency
+or placeholder crate solely for a future AI capability.
+
+### 4.2 Later concrete adapter contract
 
 | Adapter boundary | Required behavior |
 | --- | --- |
@@ -108,6 +139,36 @@ An in-memory tensor format such as DLPack is a possible transport. Sharing a
 pointer is safe only when dtype, shape, strides, device/context and lifetime
 are compatible. An explicit copy or layout conversion is a valid first
 implementation. Zero-copy performance is not a promised adapter property.
+
+### 4.3 Later portability and validation sequence
+
+1. Select one model with permission to use its source/weights, a pinned Python
+   reference, known feature pipeline and representative fixture set. Keep
+   training and offline export outside the docking runtime. A candidate
+   export route is PyTorch to ONNX and a Rust-controlled ONNX Runtime backend
+   (CPU first or explicit CUDA provider as supported). ONNX export/operator
+   coverage, dynamic shape support, runtime dependencies and weight licensing
+   are not guaranteed; reject unsupported models, not silent approximations.
+2. Establish feature-level and output-level parity on identical input poses
+   against the pinned reference, including padded/ragged batches, atom mapping,
+   missing/duplicate IDs, invalid and unsupported inputs. Record model graph,
+   weights, feature schema, export tool, runtime/provider, dtype, device and
+   tolerances. Benchmark feature construction, copies, inference, queueing
+   and end-to-end time, not just neural kernel time. Initial explicit copies
+   are valid; GPU-resident sharing requires independent lifetime/context tests.
+   Optional inference must not break the prepared-only/offline empirical build.
+   Requested model/provider failure must be explicit; preserve empirical
+   output and mark the rescoring stage failed/partial without fabricating ranks.
+3. Consider a native Rust model (e.g. Burn/Candle or targeted native Rust
+   implementation) only after a selected model and measured need warrant the
+   port. SafeTensors stores weights, not forward/feature semantics. Validate
+   every unsupported operator, dynamic neighbor/scatter/reduction behavior
+   and precision choice against the same reference. Reuse established
+   libraries where appropriate; only optimize measured molecular operator
+   bottlenecks with cuda-oxide. Do not promise general Python-to-Rust conversion,
+   entirely Rust transitive dependencies, or zero-copy merely from an ONNX
+   export. A Python-free runtime and a Rust-native model are distinct goals.
+   Preserve no-gradient final rescoring as the first deliverable.
 
 ## 5. Refinement and search integration are separate work
 

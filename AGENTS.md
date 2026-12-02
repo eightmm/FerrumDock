@@ -10,13 +10,20 @@ that code is missing or complete.
 ## Mission and priorities
 
 Build a scientifically correct, measurable, high-throughput empirical docking
-engine: Rust host/runtime, CUDA C++ computational kernels, optional chemistry
-preparation. Preserve independent scoring, local optimization, global search,
+engine: Rust host/runtime, validated CUDA C++ computational kernels today,
+optional chemistry preparation. Follow the Rust-first cuda-oxide migration in
+[#15](https://github.com/eightmm/FerrumDock/pull/15) only behind its compiler,
+ABI, scientific and performance gates; do not remove the validated baseline early. Preserve independent scoring, local optimization, global search,
 and final rescoring boundaries. First finish GPU-resident search, heterogeneous
 ligand batching, bounded end-to-end streaming and real multi-GPU validation,
-alongside chemistry and comparator validation. AI rescoring is deliberately
-deferred, not a prerequisite. Do not introduce a UI, service framework, cluster
-manager, broad plugin ABI, or a new chemistry toolkit without an assigned need.
+alongside chemistry and comparator validation. AI inference, rescoring and
+learned refinement/search are deliberately deferred until the classical release
+readiness and explicit prioritization gate in [PROJECT.md](PROJECT.md#staged-product-development--classical-first-ai-later).
+Do not add inference crates, ML dependencies, weights, conversion tools or
+neural kernels now. Preserve only the existing graph/mapping, pose identity,
+score semantics and buffer ownership boundaries as ordinary empirical work.
+Do not introduce a UI, service framework, cluster manager, broad plugin ABI,
+or a new chemistry toolkit without an assigned need.
 
 Current main is already an experimental docking application, not the old
 bootstrap. Verify the actual checked-out revision and commands before making
@@ -117,6 +124,9 @@ GPU or CUDA toolkit. Never silently fall back to CPU if CUDA is requested.
   spans, explicit chain and task ownership, exact grid/profile/optimizer and
   precision compatibility. Reordering must not change chemical state or
   scientific budget. Validate host arithmetic and device bounds before launch.
+  Preserve a stable pose ID and coordinate/frame association through ranking
+  and serialization. Scorer-specific features are not canonical chemistry;
+  future model adapters must derive their own features without mutating the graph.
 - CUDA handles remain on their creating owner thread unless a future validated
   ownership model says otherwise. Explicit stream/event dependencies and
   buffer/cache leases last through the final device consumer. A returned

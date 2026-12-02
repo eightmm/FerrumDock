@@ -209,13 +209,20 @@ These tasks do not promote a method to default in advance.
 
 | ID | Depends on | Work | Completion evidence |
 | --- | --- | --- | --- |
-| FD-012.01 | FD-008 plus a separately prioritized adapter task | Versioned pose-batch/score metadata and atom mapping contract | Score directions/units and per-pose IDs cannot be confused or silently reordered |
-| FD-012.02 | .01 | First no-gradient final-rescoring adapter | Explicit ownership/device/stream synchronization; unsupported layouts fail or use a declared copy path |
-| FD-012.03 | .02 plus a demonstrated need | Gradient-refinement/chunked-search capability design | Energy/gradient consistency and execution budgets validated before any search integration |
+| FD-012.01 | Classical release readiness plus explicit owner prioritization | Concrete model choice and versioned pose-batch/score/atom-mapping adapter contract | Required features, score directions/units and per-pose IDs cannot be confused or silently reordered; reference model and licenses recorded |
+| FD-012.02 | .01 | First optional Python-free no-gradient final-rescoring adapter; ONNX-compatible runtime candidate | Feature/output parity vs pinned model, explicit ownership/device/stream synchronization; unsupported layouts fail or use a declared copy path; end-to-end timing |
+| FD-012.03 | .02 plus a demonstrated need and separate prioritization | Gradient-refinement/chunked-search capability design | Energy/gradient consistency and execution budgets validated before any search integration |
 
 Do not make a model, PyTorch, Python SDK or DLPack integration a dependency of
-FD-001–FD-008. "Zero copy" is conditional on compatible layouts and lifetimes,
-not an unconditional promise.
+FD-001–FD-008 or the classical release. Preserve graph/atom identity, pose
+batch identity/frame, score metadata and buffer leases as part of existing
+empirical tasks; do not create extra inference modules or unused public APIs.
+After .02, native Rust inference and molecular operator ports may be considered
+as separately prioritized follow-ups with model-specific parity and measured
+benefit; do not automatically implement them or assign new canonical FD IDs.
+"Zero copy" is conditional on compatible layouts and lifetimes, not an
+unconditional promise. See the [staged roadmap](../PROJECT.md#staged-product-development--classical-first-ai-later)
+and [extension contract](scoring-extension-spec.md#4-deferred-external-adapter-boundary).
 
 ### FD-013 — Initial supported release
 
