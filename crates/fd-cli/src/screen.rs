@@ -1727,14 +1727,22 @@ fn drive_loop(
                     Cache::Hit => stats.grid_cache_hits += 1,
                     _ => stats.grid_cache_misses += 1,
                 }
+                let ws_budget_bytes = cfg.device_budget_bytes.saturating_sub(entry.grid_bytes);
                 let search_start = Instant::now();
-                match entry.prepared.search(&grid, session, charge) {
+                match entry.prepared.search_with_device_budget(
+                    &grid,
+                    session,
+                    charge,
+                    ws_budget_bytes,
+                ) {
                     Ok(run) => {
                         runs.insert(index, (run, cache));
                         acks.push((attempt.id, attempt.attempt, Ok(())));
                     }
                     Err(failure) => {
-                        let search_ms = search_start.elapsed().as_secs_f64() * 1000.0;
+                        let search_ms = failure
+                            .search_ms
+                            .max(search_start.elapsed().as_secs_f64() * 1000.0);
                         let total_evaluations = failure.total_evaluations;
                         let mut record =
                             TaskRecord::failed(&tasks[index].id, "search", failure.message, cache);
