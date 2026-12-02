@@ -171,13 +171,23 @@ impl Ad4GridMap {
         self.min
     }
 
+    #[inline]
+    fn axis_face(&self, axis: usize, k: usize) -> f64 {
+        let cen = [
+            self.metadata.center.x,
+            self.metadata.center.y,
+            self.metadata.center.z,
+        ][axis];
+        let half = (self.metadata.nelements[axis] as f64) * 0.5;
+        cen + (k as f64 - half) * self.metadata.spacing
+    }
+
     pub fn max_corner(&self) -> Vec3 {
-        let s = self.metadata.spacing;
         let n = self.metadata.nelements;
         Vec3::new(
-            self.min.x + s * n[0] as f64,
-            self.min.y + s * n[1] as f64,
-            self.min.z + s * n[2] as f64,
+            self.axis_face(0, n[0]),
+            self.axis_face(1, n[1]),
+            self.axis_face(2, n[2]),
         )
     }
 
@@ -186,7 +196,7 @@ impl Ad4GridMap {
         if !pos.is_finite() {
             return Err(EvalError::NonFinite("AutoGrid map sample position"));
         }
-        let min = self.min;
+        let min = self.min_corner();
         let max = self.max_corner();
         if pos.x < min.x
             || pos.x > max.x
@@ -201,31 +211,19 @@ impl Ad4GridMap {
         let n = self.metadata.nelements;
         let pos_arr = [pos.x, pos.y, pos.z];
         let min_arr = [min.x, min.y, min.z];
-        let cen_arr = [
-            self.metadata.center.x,
-            self.metadata.center.y,
-            self.metadata.center.z,
-        ];
-        let face = |axis: usize, k: usize| -> f64 {
-            if k * 2 == n[axis] {
-                cen_arr[axis]
-            } else {
-                min_arr[axis] + k as f64 * s
-            }
-        };
         let mut cell = [0usize; 3];
         let mut frac = [0.0; 3];
         for a in 0..3 {
             let t = ((pos_arr[a] - min_arr[a]) / s).clamp(0.0, n[a] as f64);
             let mut i = (t.floor() as usize).min(n[a] - 1);
-            while i + 1 < n[a] && pos_arr[a] >= face(a, i + 1) {
+            while i + 1 < n[a] && pos_arr[a] >= self.axis_face(a, i + 1) {
                 i += 1;
             }
-            while i > 0 && pos_arr[a] < face(a, i) {
+            while i > 0 && pos_arr[a] < self.axis_face(a, i) {
                 i -= 1;
             }
             cell[a] = i;
-            frac[a] = ((pos_arr[a] - face(a, i)) / s).clamp(0.0, 1.0);
+            frac[a] = ((pos_arr[a] - self.axis_face(a, i)) / s).clamp(0.0, 1.0);
         }
         let (sx, sy) = (n[0] + 1, n[1] + 1);
         let at = |dx: usize, dy: usize, dz: usize| {

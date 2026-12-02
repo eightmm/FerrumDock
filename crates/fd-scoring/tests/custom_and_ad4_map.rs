@@ -255,6 +255,20 @@ fn map_parse_sample_and_gradient() {
     let dec_eval = m_dec.sample(Vec3::new(0.628, 0.628, 0.628)).unwrap();
     close(dec_eval.energy, 0.0, 1e-12);
     close(dec_eval.gradient.x, 10.0, 1e-12);
+
+    // Off-center decimal interior face (`NELEMENTS 4`, `k=1` at `0.628 - 0.05 = 0.578`) uses upper cell.
+    let mut off_center = String::from(
+        "GRID_PARAMETER_FILE a.gpf\nGRID_DATA_FILE a.maps.fld\nMACROMOLECULE rec.pdbqt\nSPACING 0.05\nNELEMENTS 4 4 4\nCENTER 0.628 0.628 0.628\n",
+    );
+    for _k in 0..5 {
+        for _j in 0..5 {
+            off_center += "1.0\n0.0\n1.0\n2.0\n3.0\n";
+        }
+    }
+    let m_off = Ad4GridMap::parse_ascii(&off_center).unwrap();
+    let off_eval = m_off.sample(Vec3::new(0.578, 0.628, 0.628)).unwrap();
+    close(off_eval.energy, 0.0, 1e-12);
+    close(off_eval.gradient.x, 20.0, 1e-12);
 }
 
 #[test]
