@@ -28,7 +28,7 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 /// Default cap on adapter stdout bytes.
 pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_STDERR_BYTES: usize = 64 * 1024;
-const DRAIN_GRACE: Duration = Duration::from_secs(2);
+const DRAIN_GRACE: Duration = Duration::from_millis(200);
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Debug, PartialEq)]
@@ -242,6 +242,12 @@ impl std::error::Error for RescoreError {
 /// Runs a caller-selected executable directly, passing arguments verbatim.
 /// The run is bounded: the adapter is killed after `timeout`, and stdout over
 /// `max_output_bytes` fails the batch instead of being buffered.
+///
+/// The request is written to a private (`0o600`) temporary file that becomes the
+/// adapter's stdin, so no writer thread can block on a stalled adapter. Under
+/// `#![forbid(unsafe_code)]`, `Child::kill` terminates only the direct child:
+/// adapters must not spawn detached grandchildren that keep inherited stdio
+/// handles open (the host stops waiting for such pipes after a short grace).
 #[derive(Clone, Debug)]
 pub struct ExternalRescorer {
     executable: PathBuf,
@@ -280,6 +286,53 @@ fn drain_bounded(
     (kept, exceeded)
 }
 
+/// Private temporary file holding the request JSON; removed on drop.
+struct RequestFile {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl RequestFile {
+    fn create(bytes: &[u8]) -> Result<Self, RescoreError> {
+        use std::io::{Seek, SeekFrom};
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "fd-rescore-req-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&path).map_err(RescoreError::AdapterIo)?;
+        // Armed only once this run created the file.
+        let request = Self {
+            path,
+            file: file.try_clone().map_err(RescoreError::AdapterIo)?,
+        };
+        file.write_all(bytes)
+            .and_then(|()| file.flush())
+            .and_then(|()| file.seek(SeekFrom::Start(0)).map(drop))
+            .map_err(RescoreError::AdapterIo)?;
+        Ok(request)
+    }
+
+    /// Handle positioned at the start of the request, for use as stdin.
+    fn handle(&self) -> Result<std::fs::File, RescoreError> {
+        self.file.try_clone().map_err(RescoreError::AdapterIo)
+    }
+}
+
+impl Drop for RequestFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 impl ExternalRescorer {
     pub fn new(executable: impl Into<PathBuf>) -> Self {
         Self {
@@ -309,9 +362,10 @@ impl ExternalRescorer {
 
     pub fn run(&self, request: &RescoreRequest) -> Result<RescoredBatch, RescoreError> {
         let json = request.to_json()?;
+        let request_file = RequestFile::create(json.as_bytes())?;
         let mut child = Command::new(&self.executable)
             .args(&self.args)
-            .stdin(Stdio::piped())
+            .stdin(Stdio::from(request_file.handle()?))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -323,16 +377,13 @@ impl ExternalRescorer {
                 }
             })?;
 
-        // Drain stdout and stderr while writing stdin, even for a batch
-        // larger than a pipe buffer; poll for exit, timeout and overflow.
+        // Drain stdout and stderr; poll for exit, timeout and overflow.
         // Detached threads, because a surviving grandchild can hold the pipes
         // open after the adapter itself was killed.
-        let mut stdin = child.stdin.take().expect("adapter stdin was piped");
         let stdout = child.stdout.take().expect("adapter stdout was piped");
         let stderr = child.stderr.take().expect("adapter stderr was piped");
         let overflow = Arc::new(AtomicBool::new(false));
         let (limit, timeout) = (self.max_output_bytes, self.timeout);
-        let writer = thread::spawn(move || stdin.write_all(json.as_bytes()));
         let (out_tx, out_rx) = mpsc::channel();
         let flag = Arc::clone(&overflow);
         thread::spawn(move || {
@@ -368,11 +419,6 @@ impl ExternalRescorer {
             ))
         });
         let err = err_rx.recv_timeout(DRAIN_GRACE).unwrap_or_default();
-        let write_result = if writer.is_finished() {
-            writer.join().expect("adapter stdin writer panicked")
-        } else {
-            Ok(())
-        };
         let waited = waited.map_err(RescoreError::AdapterIo);
         let out = match (&waited, out) {
             (Ok(Err(())), Err(_)) => (Vec::new(), overflow.load(Ordering::SeqCst)),
@@ -406,7 +452,6 @@ impl ExternalRescorer {
                 stderr: stderr_text,
             });
         }
-        write_result.map_err(RescoreError::AdapterIo)?;
         let response = std::str::from_utf8(&out.0)
             .map_err(|_| RescoreError::InvalidResponse("stdout must be UTF-8".into()))?;
         parse_response(response, request)

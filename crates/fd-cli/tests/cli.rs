@@ -1049,9 +1049,38 @@ fn score_pair_ad4_reports_terms_gradient_and_rejects_vina_options() {
     assert!((sum - total).abs() < 1e-9, "{sum} vs {total}");
     assert!(pair_field(&text, "vdw") != 0.0 && pair_field(&text, "elec") != 0.0);
     assert!(
-        text.lines()
-            .any(|line| line == "charges_e = (0.20000000, -0.40000000)"),
+        text.lines().any(|line| line == "charges_e = (0.2, -0.4)"),
         "{text}"
+    );
+    // Full-precision display: a tiny charge never prints as zero.
+    let tiny = run(&[
+        "score-pair",
+        "--ad4",
+        "--ad4-a",
+        "C",
+        "--ad4-b",
+        "OA",
+        "--distance",
+        "3.6",
+        "--charge-a",
+        "1e-9",
+        "--charge-b",
+        "-1e-9",
+    ]);
+    assert!(tiny.status.success());
+    let tiny = String::from_utf8(tiny.stdout).unwrap();
+    assert!(
+        tiny.lines().any(|line| line == "charge_a_e = 0.000000001"),
+        "{tiny}"
+    );
+    assert!(
+        tiny.lines().any(|line| line == "charge_b_e = -0.000000001"),
+        "{tiny}"
+    );
+    assert!(
+        tiny.lines()
+            .any(|line| line == "charges_e = (0.000000001, -0.000000001)"),
+        "{tiny}"
     );
     // 1-D pair along x: the Cartesian gradient norm is |dE/dr|.
     let derivative = pair_field(&text, "dE_dr_kcal_per_mol_angstrom");
@@ -1265,6 +1294,24 @@ mod external {
         let link = dir.join("link-out");
         std::os::unix::fs::symlink(&real, &link).unwrap();
         assert_eq!(base(&link, &good, &[]).status.code(), Some(2));
+        assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+
+        // Nested nonexistent --out-dir is created; a symlinked ancestor is refused.
+        let nested = dir.join("a").join("b").join("c");
+        let output = base(&nested, &good, &[]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(nested.join("molecule.fdmol").is_file());
+        assert_eq!(
+            std::fs::read_dir(&nested).unwrap().count(),
+            2,
+            "no staging files may remain"
+        );
+        let through_link = dir.join("link-out").join("sub").join("out");
+        assert_eq!(base(&through_link, &good, &[]).status.code(), Some(2));
         assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
 
         // A pre-existing PDBQT target blocks the run before anything is written.
@@ -1594,6 +1641,44 @@ printf '{"schema_version":"fd-rescore-batch-v1","score_direction":"HigherIsBette
             .unwrap();
         assert_eq!(
             rescore_run(&linked, &dir.join("linked.json")).status.code(),
+            Some(2)
+        );
+
+        // A missing ligand molecule_id is rejected, not defaulted to "".
+        let no_id = dir.join("no-ligand-id");
+        std::fs::create_dir_all(&no_id).unwrap();
+        for file in ["scores.tsv", "poses.pdbqt"] {
+            std::fs::copy(run_dir.join(file), no_id.join(file)).unwrap();
+        }
+        let ligand_at = manifest_text.find("\"ligand\"").expect("ligand section");
+        let id_at = ligand_at
+            + manifest_text[ligand_at..]
+                .find("\"molecule_id\"")
+                .expect("ligand molecule_id");
+        let mut edited = manifest_text.clone();
+        edited.replace_range(id_at..id_at + 13, "\"molecule_xx\"");
+        std::fs::write(no_id.join("manifest.json"), edited).unwrap();
+        let output = rescore_run(&no_id, &dir.join("no-id.json"));
+        assert_eq!(output.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("inputs.ligand.molecule_id"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+
+        // A FIFO in place of an artifact is refused immediately, never opened.
+        let fifo_run = dir.join("fifo-run");
+        std::fs::create_dir_all(&fifo_run).unwrap();
+        for file in ["manifest.json", "scores.tsv"] {
+            std::fs::copy(run_dir.join(file), fifo_run.join(file)).unwrap();
+        }
+        assert!(Command::new("mkfifo")
+            .arg(fifo_run.join("poses.pdbqt"))
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(
+            rescore_run(&fifo_run, &dir.join("fifo.json")).status.code(),
             Some(2)
         );
 

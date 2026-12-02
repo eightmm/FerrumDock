@@ -2309,6 +2309,17 @@ fn uppercase_data_header_mmcif_is_detected_and_parsed() {
 }
 
 #[test]
+fn indented_comment_and_data_header_are_sniffed_as_mmcif() {
+    let indented = format!(
+        "  # comment\n\t  DATA_indented\n{}",
+        MMCIF.replacen("data_TEST\n", "", 1)
+    );
+    // The content sniff must agree with the .cif extension.
+    let detected = detect_input_format(Path::new("r.cif"), indented.as_bytes()).unwrap();
+    assert_eq!(detected.format, InputFormat::Mmcif);
+}
+
+#[test]
 fn mmcif_rejects_missing_columns_and_malformed_rows() {
     let drop_column = |tag: &str| mutate(MMCIF, &format!("_atom_site.{tag}\n"), "");
     // Dropping a column also shifts every row, so only the missing-column

@@ -88,12 +88,35 @@ fn read_run_bytes(dir: &Path, name: &str) -> Result<Vec<u8>, (u8, String)> {
             "{label}: not a regular file (symbolic links, FIFOs and sockets are refused)"
         )));
     }
+    // `O_NOFOLLOW | O_NONBLOCK`: a path swapped for a symlink or FIFO after the
+    // stat above fails or is rejected below instead of being followed or blocking.
     let file =
-        fs::File::open(&path).map_err(|error| exec_err(format!("cannot read {label}: {error}")))?;
+        open_nofollow(&path).map_err(|error| exec_err(format!("cannot read {label}: {error}")))?;
     if !file.metadata().is_ok_and(|opened| opened.is_file()) {
         return Err(usage_err(format!("{label}: not a regular file")));
     }
     read_bounded(file, MAX_RUN_FILE_BYTES as usize, &label)
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const O_NOFOLLOW: i32 = 0x8000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "aarch64", target_arch = "arm"))
+))]
+const O_NOFOLLOW: i32 = 0x20000;
+#[cfg(target_os = "linux")]
+const O_NONBLOCK: i32 = 0x800;
+
+fn open_nofollow(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    options.open(path)
 }
 
 fn utf8(bytes: Vec<u8>, name: &str) -> Result<String, (u8, String)> {
@@ -281,13 +304,20 @@ fn write_new_atomic(path: &Path, bytes: &[u8]) -> CliResult {
         .file_name()
         .ok_or_else(|| usage_err(format!("{} has no file name", path.display())))?
         .to_string_lossy();
-    let temp = path.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
-    let _guard = TempGuard(temp.clone());
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let temp = path.with_file_name(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temp)
         .map_err(|error| exec_err(format!("cannot create {}: {error}", temp.display())))?;
+    // Armed only once `create_new` succeeded: a collision never unlinks a file
+    // this process did not create.
+    let _guard = TempGuard(temp.clone());
     file.write_all(bytes)
         .and_then(|()| file.sync_all())
         .map_err(|error| exec_err(format!("cannot write {}: {error}", temp.display())))?;
@@ -346,7 +376,9 @@ pub fn run(args: &[String]) -> CliResult {
     };
     let target_id = molecule_id("receptor")
         .ok_or_else(|| usage_err("manifest.json declares no receptor molecule_id (target ID)"))?;
-    let ligand_id = molecule_id("ligand").unwrap_or_default();
+    let ligand_id = molecule_id("ligand").ok_or_else(|| {
+        usage_err("manifest.json inputs.ligand.molecule_id must be a non-empty string")
+    })?;
     let scores = load_scores(&read_verified_artifact(
         &args.run_dir,
         &manifest,

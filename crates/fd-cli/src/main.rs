@@ -112,10 +112,13 @@ prepare-input  Run an external preparation adapter
 rescore     Run an external fd-rescore-batch-v1 adapter on the retained poses of a
             completed dock --run-dir (poses.pdbqt, scores.tsv, manifest.json) and write
             --out-json. External scores stay separate from the empirical score and are
-            never added to it. manifest.json, poses.pdbqt and scores.tsv must match the
-            completed run's recorded sha256/bytes. The adapter runs synchronously and
-            bounded (300 s timeout, 16 MiB stdout; it is killed beyond either). No
-            trained model is bundled.
+            never added to it. poses.pdbqt and scores.tsv must match the sha256 digests
+            and byte counts recorded inside manifest.json (manifest.json itself is not
+            digest-checked). The adapter runs synchronously and
+            bounded (300 s timeout, 16 MiB stdout; it is killed beyond either). The request is passed as a
+            private temporary file on stdin. Kill terminates only the direct child
+            process, so adapters must not spawn detached grandchildren that hold
+            inherited stdio handles. No trained model is bundled.
 dock        Run single-complex MC + local docking on prepared .fdmol inputs into --out-dir
             (CPU or CUDA, opt00..opt03, --scoring vina|vinardo; CUDA builds the receptor
             grid on the device and never falls back to CPU). --refine-direct
@@ -787,9 +790,9 @@ fn score_pair_ad4(options: &Options) -> Result<(), CliError> {
     println!("AutoDock 4.2 empirical pair reference — not a docking or affinity result");
     println!("typing_mode = explicit AD4 types {type_a:?}, {type_b:?}; no chemical type inference");
     println!("distance_angstrom = {distance:.8}");
-    println!("charge_a_e = {charge_a:.8}");
-    println!("charge_b_e = {charge_b:.8}");
-    println!("charges_e = ({charge_a:.8}, {charge_b:.8})");
+    println!("charge_a_e = {charge_a}");
+    println!("charge_b_e = {charge_b}");
+    println!("charges_e = ({charge_a}, {charge_b})");
     println!("cutoff_angstrom = {:.8}", profile.cutoff_angstrom());
     println!("weights = {:?}", profile.weights());
     println!("unweighted_vdw = {:.12}", value.terms.vdw);

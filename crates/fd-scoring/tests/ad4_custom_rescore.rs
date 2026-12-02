@@ -803,6 +803,22 @@ mod rescoring {
         }
 
         #[test]
+        fn adapter_that_never_reads_stdin_cannot_stall_the_host() {
+            use std::time::{Duration, Instant};
+            let fixture = AdapterFixture::new();
+            fs::write(fixture.dir.join("ignore.sh"), "exit 0\n").unwrap();
+            let started = Instant::now();
+            let result = ExternalRescorer::new("/bin/sh")
+                .with_args([fixture.dir.join("ignore.sh")])
+                .run(&request());
+            assert!(
+                matches!(result, Err(RescoreError::InvalidResponse(_))),
+                "{result:?}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(5));
+        }
+
+        #[test]
         fn subprocess_surfaces_launch_and_exit_failures() {
             let fixture = AdapterFixture::new();
             let missing = fixture.dir.join("missing");

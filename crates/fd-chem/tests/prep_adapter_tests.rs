@@ -568,3 +568,52 @@ fn working_directory_is_honored() {
         Err(PrepAdapterError::NonZeroExit { code: Some(5), .. })
     ));
 }
+
+#[test]
+fn fifo_outputs_fail_immediately_without_blocking() {
+    let fifo_manifest = with_script("mkfifo \"$3/molecule.fdmol\"\n");
+    let started = std::time::Instant::now();
+    assert!(matches!(
+        run_error(&fifo_manifest, &request(MoleculeRole::Ligand)),
+        PrepAdapterError::UnsafeOutputPath(path) if path == "molecule.fdmol"
+    ));
+    let fifo_pdbqt = with_script(
+        "sed 's#^pdbqt .*#pdbqt pipe.pdbqt#' \"$1/rigid_ligand.fdmol\" > \"$3/molecule.fdmol\"\n\
+         mkfifo \"$3/pipe.pdbqt\"\n",
+    );
+    assert!(matches!(
+        run_error(&fifo_pdbqt, &request(MoleculeRole::Ligand)),
+        PrepAdapterError::UnsafeOutputPath(path) if path == "pipe.pdbqt"
+    ));
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+#[test]
+fn symlinked_intermediate_directory_is_rejected() {
+    let fixture = with_script(
+        "mkdir \"$3/real\"\n\
+         cp \"$1/rigid_ligand.pdbqt\" \"$3/real/m.pdbqt\"\n\
+         ln -s real \"$3/sub\"\n\
+         sed 's#^pdbqt .*#pdbqt sub/m.pdbqt#' \"$1/rigid_ligand.fdmol\" > \"$3/molecule.fdmol\"\n",
+    );
+    assert!(matches!(
+        run_error(&fixture, &request(MoleculeRole::Ligand)),
+        PrepAdapterError::UnsafeOutputPath(path) if path == "sub/m.pdbqt"
+    ));
+}
+
+#[test]
+fn large_stderr_is_drained_and_bounded() {
+    let fixture = with_script(
+        "head -c 3000000 /dev/zero | tr '\\0' 'e' >&2\n\
+         head -c 3000000 /dev/zero | tr '\\0' 'o'\n\
+         exit 7\n",
+    );
+    match run_error(&fixture, &request(MoleculeRole::Ligand)) {
+        PrepAdapterError::NonZeroExit { code, stderr } => {
+            assert_eq!(code, Some(7));
+            assert_eq!(stderr.len(), 4096);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}

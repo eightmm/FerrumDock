@@ -44,6 +44,10 @@ pub const MAX_STDERR_EXCERPT_BYTES: usize = 4096;
 pub const OUTPUT_MANIFEST_NAME: &str = "molecule.fdmol";
 const MAX_ARGS: usize = 256;
 const MAX_ARG_BYTES: usize = 4096;
+/// Stderr bytes retained from the adapter; further output is drained and dropped.
+const MAX_STDERR_CAPTURE_BYTES: usize = 64 * 1024;
+/// Longest wait for a pipe reader after the child exited or was killed.
+const PIPE_JOIN_LIMIT: Duration = Duration::from_millis(200);
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -389,8 +393,6 @@ impl ExternalPrepAdapter {
         create_private_file(&input_path)?
             .write_all(&request.input)
             .map_err(io("write input file"))?;
-        let stdout_path = scratch.path.join("stdout.log");
-        let stderr_path = scratch.path.join("stderr.log");
 
         let mut command = Command::new(&self.config.executable);
         command
@@ -399,8 +401,8 @@ impl ExternalPrepAdapter {
             .arg(&output_dir)
             .current_dir(self.config.working_dir.as_deref().unwrap_or(&scratch.path))
             .stdin(Stdio::null())
-            .stdout(Stdio::from(create_private_file(&stdout_path)?))
-            .stderr(Stdio::from(create_private_file(&stderr_path)?));
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         let started = Instant::now();
         let mut child = command.spawn().map_err(|error| match error.kind() {
             std::io::ErrorKind::NotFound => {
@@ -411,6 +413,15 @@ impl ExternalPrepAdapter {
                 error,
             },
         })?;
+        // Output is read through pipes owned by this process; no adapter-writable
+        // path is ever reopened.
+        let stdout_capture = child.stdout.take().map(|pipe| PipeCapture::spawn(pipe, 0));
+        let stderr_capture = child
+            .stderr
+            .take()
+            .map(|pipe| PipeCapture::spawn(pipe, MAX_STDERR_CAPTURE_BYTES));
+        let stderr_text =
+            |capture: Option<PipeCapture>| capture.map(PipeCapture::finish).unwrap_or_default();
         let status = loop {
             match child.try_wait().map_err(io("wait for adapter"))? {
                 Some(status) => break status,
@@ -418,26 +429,28 @@ impl ExternalPrepAdapter {
                     // Best effort: the process may have exited in between.
                     let _ = child.kill();
                     let _ = child.wait();
+                    drop(stdout_capture);
                     return Err(PrepAdapterError::Timeout {
                         limit: self.config.timeout,
-                        stderr: excerpt(&stderr_path),
+                        stderr: excerpt(&stderr_text(stderr_capture)),
                     });
                 }
                 None => std::thread::sleep(POLL_INTERVAL),
             }
         };
         let elapsed = started.elapsed();
+        drop(stdout_capture);
+        let stderr_bytes = stderr_text(stderr_capture);
         if !status.success() {
             return Err(PrepAdapterError::NonZeroExit {
                 code: status.code(),
-                stderr: excerpt(&stderr_path),
+                stderr: excerpt(&stderr_bytes),
             });
         }
 
-        let manifest_path = output_dir.join(OUTPUT_MANIFEST_NAME);
         let manifest_text = read_output_text(
             &original_out_dir,
-            &manifest_path,
+            Path::new(OUTPUT_MANIFEST_NAME),
             OUTPUT_MANIFEST_NAME,
             OUTPUT_MANIFEST_NAME,
         )?;
@@ -456,10 +469,9 @@ impl ExternalPrepAdapter {
         if !lexically_safe {
             return Err(PrepAdapterError::UnsafeOutputPath(relative.to_owned()));
         }
-        let pdbqt_path = output_dir.join(relative);
         let pdbqt_text = read_output_text(
             &original_out_dir,
-            &pdbqt_path,
+            Path::new(relative),
             relative,
             "pdbqt named by manifest",
         )?;
@@ -531,41 +543,104 @@ fn io(what: &'static str) -> impl FnOnce(std::io::Error) -> PrepAdapterError {
     move |error| PrepAdapterError::Io { what, error }
 }
 
-/// Reads an adapter output file. Symbolic links (including in the final
-/// component) and non-regular files are rejected, the canonical path must stay
-/// inside `root` (the output directory canonicalized before the child ran),
-/// and the read is bounded.
+/// Reads an adapter output file named by `relative` under `root` (the output
+/// directory canonicalized before the child ran). Every intermediate component
+/// must be a real directory, the final component is opened with
+/// `O_NOFOLLOW | O_NONBLOCK` (so symlinks fail and FIFOs cannot block), must be a
+/// regular file whose canonical path stays inside `root`, and the read is bounded.
 fn read_output_text(
     root: &Path,
-    path: &Path,
+    relative: &Path,
     name: &str,
     missing: &'static str,
 ) -> Result<String, PrepAdapterError> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(PrepAdapterError::MissingOutput(missing));
+    let unsafe_path = || PrepAdapterError::UnsafeOutputPath(name.to_owned());
+    let parts: Vec<&std::ffi::OsStr> = relative
+        .components()
+        .map(|part| match part {
+            Component::Normal(part) => Ok(part),
+            _ => Err(unsafe_path()),
+        })
+        .collect::<Result<_, _>>()?;
+    let mut current = root.to_path_buf();
+    for (index, part) in parts.iter().enumerate() {
+        current.push(part);
+        let meta = match fs::symlink_metadata(&current) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(PrepAdapterError::MissingOutput(missing));
+            }
+            Err(error) => {
+                return Err(PrepAdapterError::Io {
+                    what: "stat adapter output",
+                    error,
+                })
+            }
+        };
+        let last = index + 1 == parts.len();
+        let acceptable = if last { meta.is_file() } else { meta.is_dir() };
+        if meta.file_type().is_symlink() || !acceptable {
+            return Err(unsafe_path());
         }
-        Err(error) => {
-            return Err(PrepAdapterError::Io {
-                what: "stat adapter output",
-                error,
-            })
-        }
-    };
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(PrepAdapterError::UnsafeOutputPath(name.to_owned()));
     }
-    let inside = path.canonicalize().is_ok_and(|file| file.starts_with(root));
-    if !inside {
-        return Err(PrepAdapterError::UnsafeOutputPath(name.to_owned()));
+    let file = open_regular_nofollow(&current).map_err(|error| match error.kind() {
+        std::io::ErrorKind::NotFound => PrepAdapterError::MissingOutput(missing),
+        _ if is_nofollow_error(&error) => unsafe_path(),
+        _ => PrepAdapterError::Io {
+            what: "open adapter output",
+            error,
+        },
+    })?;
+    let regular = file.metadata().is_ok_and(|meta| meta.file_type().is_file());
+    let inside = current
+        .canonicalize()
+        .is_ok_and(|file| file.starts_with(root));
+    if !regular || !inside {
+        return Err(unsafe_path());
     }
-    read_text(path, name)
+    read_text(file, name)
+}
+
+/// `O_NOFOLLOW` on Linux: the platform value differs by architecture.
+#[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+const O_NOFOLLOW: i32 = 0x8000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(target_arch = "aarch64", target_arch = "arm"))
+))]
+const O_NOFOLLOW: i32 = 0x20000;
+#[cfg(target_os = "linux")]
+const O_NONBLOCK: i32 = 0x800;
+#[cfg(target_os = "linux")]
+const ELOOP: i32 = 40;
+
+fn is_nofollow_error(error: &std::io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        error.raw_os_error() == Some(ELOOP)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = error;
+        false
+    }
+}
+
+/// Opens `path` read-only without following a final symlink and without
+/// blocking on a FIFO (Linux); callers must still check `is_file` on the handle.
+fn open_regular_nofollow(path: &Path) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    options.open(path)
 }
 
 /// Reads a bounded UTF-8 file; non-UTF-8 content is reported as I/O invalid data.
-fn read_text(path: &Path, name: &str) -> Result<String, PrepAdapterError> {
-    let file = File::open(path).map_err(io("open adapter output"))?;
+fn read_text(file: File, name: &str) -> Result<String, PrepAdapterError> {
     let mut text = Vec::new();
     file.take(MAX_PREP_OUTPUT_BYTES + 1)
         .read_to_end(&mut text)
@@ -607,20 +682,51 @@ fn create_private_file(path: &Path) -> Result<File, PrepAdapterError> {
     options.open(path).map_err(io("create scratch file"))
 }
 
-/// Last bytes of a log file as lossy text; unreadable logs yield an empty string.
-fn excerpt(path: &Path) -> String {
-    let Ok(file) = File::open(path) else {
-        return String::new();
-    };
-    let mut bytes = Vec::new();
-    if file
-        .take(MAX_STDERR_EXCERPT_BYTES as u64)
-        .read_to_end(&mut bytes)
-        .is_err()
-    {
-        return String::new();
+/// First bytes of captured stderr as lossy text.
+fn excerpt(bytes: &[u8]) -> String {
+    let end = bytes.len().min(MAX_STDERR_EXCERPT_BYTES);
+    String::from_utf8_lossy(&bytes[..end]).trim().to_owned()
+}
+
+/// Background reader for a child pipe: retains at most `cap` bytes, drains and
+/// discards the rest so the child never blocks on a full pipe.
+struct PipeCapture {
+    buffer: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    done: std::sync::mpsc::Receiver<()>,
+}
+
+impl PipeCapture {
+    fn spawn<R: Read + Send + 'static>(mut pipe: R, cap: usize) -> Self {
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let shared = std::sync::Arc::clone(&buffer);
+        let (sender, done) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut chunk = [0_u8; 8192];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        if let Ok(mut kept) = shared.lock() {
+                            let room = cap.saturating_sub(kept.len());
+                            kept.extend_from_slice(&chunk[..read.min(room)]);
+                        }
+                    }
+                }
+            }
+            let _ = sender.send(());
+        });
+        Self { buffer, done }
     }
-    String::from_utf8_lossy(&bytes).trim().to_owned()
+
+    /// Waits up to [`PIPE_JOIN_LIMIT`] for EOF (a detached grandchild may hold
+    /// the pipe open), then returns what was captured so far.
+    fn finish(self) -> Vec<u8> {
+        let _ = self.done.recv_timeout(PIPE_JOIN_LIMIT);
+        self.buffer
+            .lock()
+            .map(|kept| kept.clone())
+            .unwrap_or_default()
+    }
 }
 
 /// Per-run scratch directory, removed on drop.

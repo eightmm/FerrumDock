@@ -347,6 +347,9 @@ struct ScreenArgs {
     max_inflight: usize,
     grid_cache_entries: usize,
     overwrite: bool,
+    /// Syntactically valid but unsupported multi-device request; reported (exit 1)
+    /// only after manifest and per-task validation (exit 2) has passed.
+    multi_device_rejection: Option<String>,
 }
 
 /// Parse and structurally validate `--device-ordinals` with the multi-GPU
@@ -514,15 +517,15 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             DEFAULT_GRID_CACHE_ENTRIES,
         )?,
         overwrite,
+        multi_device_rejection: None,
     };
-    // Syntactically valid but unsupported: reported only after every usage
-    // error (exit 2) has had its chance.
+    let mut parsed = parsed;
     if let (Some(raw), Some(list)) = (values.get("--device-ordinals"), ordinal_list.as_ref()) {
         if list.len() > 1 {
-            return Err(exec_err(format!(
+            parsed.multi_device_rejection = Some(format!(
                 "--device-ordinals {raw}: {} devices requested, but screen executes on a single device; multi-device CLI fan-out is not wired or hardware-verified, and tasks are not silently reduced to one device or run on the CPU (use fd-cuda's MultiGpuPool directly or pass one ordinal)",
                 list.len()
-            )));
+            ));
         }
     }
     Ok(parsed)
@@ -2041,6 +2044,12 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     for def in &tasks {
         check_output_dir_writable(Path::new(&def.dock.out_dir), &TASK_ARTIFACTS, cfg.overwrite)
             .map_err(|e| usage_err(e.to_string()))?;
+    }
+
+    // Every usage error (exit 2) has had its chance; only now report the
+    // unsupported multi-device request, before any GPU work starts.
+    if let Some(message) = &cfg.multi_device_rejection {
+        return Err(exec_err(message.clone()));
     }
 
     let session = match cfg.backend {

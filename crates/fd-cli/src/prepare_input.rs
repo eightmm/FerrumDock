@@ -134,27 +134,58 @@ fn adapter_error(error: PrepAdapterError) -> (u8, String) {
     (code, format!("{error}; nothing was kept"))
 }
 
-/// Create a new file; an existing one is never replaced.
-fn write_new(path: &Path, text: &str, rollback: &mut Rollback) -> CliResult {
+/// Unique sibling temp file, removed on drop (the published hard link, if any,
+/// keeps the data).
+struct Staged(PathBuf);
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Writes `text` to a fresh sibling of `dest` with `create_new`. The guard is
+/// armed only after creation succeeded, so a collision never unlinks a file this
+/// run does not own.
+fn stage(dest: &Path, text: &str) -> Result<Staged, (u8, String)> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = dest
+        .file_name()
+        .ok_or_else(|| usage_err(format!("{} has no file name", dest.display())))?
+        .to_string_lossy();
+    let temp = dest.with_file_name(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(path)
-        .map_err(|error| {
-            let message = format!("cannot create {}: {error}", path.display());
-            (
-                if error.kind() == std::io::ErrorKind::AlreadyExists {
-                    2
-                } else {
-                    1
-                },
-                message,
-            )
-        })?;
-    // Recorded only once this run owns the file; a pre-existing one is never removed.
-    rollback.files.push(path.to_path_buf());
+        .open(&temp)
+        .map_err(|error| (1, format!("cannot create {}: {error}", temp.display())))?;
+    let staged = Staged(temp);
     file.write_all(text.as_bytes())
-        .map_err(|error| (1, format!("cannot write {}: {error}", path.display())))
+        .and_then(|()| file.sync_all())
+        .map_err(|error| (1, format!("cannot write {}: {error}", staged.0.display())))?;
+    Ok(staged)
+}
+
+/// Publishes a staged file with a hard link, which fails if anything (including
+/// a symbolic link) already exists at `dest`; readers never see a partial file.
+fn publish(staged: &Staged, dest: &Path, rollback: &mut Rollback) -> CliResult {
+    fs::hard_link(&staged.0, dest).map_err(|error| {
+        (
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                2
+            } else {
+                1
+            },
+            format!("cannot create {}: {error}", dest.display()),
+        )
+    })?;
+    // Recorded only once this run owns the link.
+    rollback.files.push(dest.to_path_buf());
+    Ok(())
 }
 
 /// Removes everything created for a run unless [`Rollback::commit`] is called,
@@ -187,24 +218,45 @@ impl Drop for Rollback {
     }
 }
 
-/// Ensures `dir` is a real directory (never a symbolic link), creating it when
-/// missing and recording the creation for rollback.
-fn ensure_real_dir(dir: &Path, rollback: &mut Rollback) -> CliResult {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(usage_err(format!(
-            "{} is a symbolic link; prepare-input refuses to write through it",
-            dir.display()
-        ))),
-        Ok(meta) if meta.is_dir() => Ok(()),
-        Ok(_) => Err(usage_err(format!("{} is not a directory", dir.display()))),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir(dir)
-                .map_err(|error| (1, format!("cannot create {}: {error}", dir.display())))?;
-            rollback.dirs.push(dir.to_path_buf());
-            Ok(())
+/// Walks every component of `target`: an existing one must be a real directory
+/// (symbolic links and files are rejected), a missing one is created and
+/// recorded for rollback.
+fn ensure_safe_dir(target: &Path, rollback: &mut Rollback) -> CliResult {
+    let mut current = PathBuf::new();
+    for part in target.components() {
+        current.push(part);
+        if matches!(
+            part,
+            Component::RootDir | Component::Prefix(_) | Component::CurDir
+        ) {
+            continue;
         }
-        Err(error) => Err((1, format!("cannot inspect {}: {error}", dir.display()))),
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(usage_err(format!(
+                    "{} is a symbolic link; prepare-input refuses to write through it",
+                    current.display()
+                )))
+            }
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => {
+                return Err(usage_err(format!(
+                    "{} is not a directory",
+                    current.display()
+                )))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&current).map_err(|error| {
+                    (1, format!("cannot create {}: {error}", current.display()))
+                })?;
+                rollback.dirs.push(current.clone());
+            }
+            Err(error) => {
+                return Err((1, format!("cannot inspect {}: {error}", current.display())))
+            }
+        }
     }
+    Ok(())
 }
 
 /// Exact non-hydrogen element sequence of the raw input, in source order.
@@ -346,14 +398,11 @@ pub fn run(args: &[String]) -> CliResult {
         }
     }
     let mut rollback = Rollback::default();
-    ensure_real_dir(&args.out_dir, &mut rollback)?;
-    let mut parent = args.out_dir.clone();
-    for part in &components[..components.len() - 1] {
-        parent.push(part);
-        ensure_real_dir(&parent, &mut rollback)?;
-    }
-    write_new(&pdbqt_out, &result.pdbqt_text, &mut rollback)?;
-    write_new(&manifest_out, &result.manifest_text, &mut rollback)?;
+    ensure_safe_dir(pdbqt_out.parent().unwrap_or(&args.out_dir), &mut rollback)?;
+    let staged_pdbqt = stage(&pdbqt_out, &result.pdbqt_text)?;
+    let staged_manifest = stage(&manifest_out, &result.manifest_text)?;
+    publish(&staged_pdbqt, &pdbqt_out, &mut rollback)?;
+    publish(&staged_manifest, &manifest_out, &mut rollback)?;
     // The kept files must pass the same importer that dock and screen use.
     let reloaded = load_prepared_molecule(&manifest_out).map_err(|error| {
         (

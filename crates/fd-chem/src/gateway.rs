@@ -321,8 +321,13 @@ fn sniff_content(bytes: &[u8]) -> ContentGuess {
             }
         }
     }
-    if first_meaningful
-        .is_some_and(|line| line.bytes.len() >= 5 && line.bytes[..5].eq_ignore_ascii_case(b"data_"))
+    // mmCIF tolerates leading whitespace before comments and `data_` blocks.
+    let first_cif_line = lines
+        .iter()
+        .map(|line| line.bytes.trim_ascii_start())
+        .find(|text| !is_blank(text) && !text.starts_with(b"#"));
+    if first_cif_line
+        .is_some_and(|text| text.len() >= 5 && text[..5].eq_ignore_ascii_case(b"data_"))
     {
         return ContentGuess::Mmcif;
     }

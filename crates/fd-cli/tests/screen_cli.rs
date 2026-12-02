@@ -813,3 +813,42 @@ fn multi_device_refusal_comes_after_every_usage_error() {
     assert!(!out_dir.exists());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn multi_device_refusal_follows_manifest_and_effort_validation() {
+    let dir = scratch("device-ordinals-effort");
+    let out_dir = dir.join("out");
+    let manifest = write_manifest(&dir, &[task("a", "3ptb", "")]);
+    let output = screen(
+        &manifest,
+        &out_dir,
+        &[
+            "--backend",
+            "cuda",
+            "--device-ordinals",
+            "0,1",
+            "--local-evals",
+            "4294967296",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("local_evals"));
+    let bad_manifest = write_manifest(&dir, &[task("a", "3ptb", r#", "local_evals": 4294967296"#)]);
+    let output = screen(
+        &bad_manifest,
+        &out_dir,
+        &["--backend", "cuda", "--device-ordinals", "0,1"],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!out_dir.exists());
+    // A fully valid invocation reaches the refusal (write_manifest reuses the path).
+    let manifest = write_manifest(&dir, &[task("a", "3ptb", "")]);
+    let output = screen(
+        &manifest,
+        &out_dir,
+        &["--backend", "cuda", "--device-ordinals", "0,1"],
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert!(!out_dir.exists());
+    fs::remove_dir_all(dir).unwrap();
+}
