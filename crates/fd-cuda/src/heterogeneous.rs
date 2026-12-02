@@ -271,8 +271,20 @@ mod tests {
         ];
         let packed = pack(&tasks, CudaScoringProfile::Vina, 1 << 30).unwrap();
         assert_eq!(packed.task_ids, vec![42, 17]);
-        assert_eq!(packed.ranges[1].atoms, Span { offset: 2, count: 3 });
-        assert_eq!(packed.ranges[1].chains, Span { offset: 2, count: 3 });
+        assert_eq!(
+            packed.ranges[1].atoms,
+            Span {
+                offset: 2,
+                count: 3
+            }
+        );
+        assert_eq!(
+            packed.ranges[1].chains,
+            Span {
+                offset: 2,
+                count: 3
+            }
+        );
         assert_eq!(packed.chain_owners.len(), 5);
         assert_eq!(
             packed.chain_owners[4],
