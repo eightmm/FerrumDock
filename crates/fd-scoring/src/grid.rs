@@ -12,6 +12,7 @@
 //! Node values apply the scorer's hard cutoff, so interpolated values differ
 //! from direct scoring by a resolution-dependent error.
 
+use crate::grid_binning::{conservative_cutoff, ReceptorCellList};
 use crate::molecular::SiteEnergy;
 use crate::profiles::profile_for;
 use crate::{
@@ -167,12 +168,18 @@ impl ReceptorGrid {
             );
         }
         let mut values = vec![0.0; XS_TYPE_COUNT * node_count];
+        let positions: Vec<Vec3> = system.receptor_sites.iter().map(|(p, _)| *p).collect();
+        let cells =
+            ReceptorCellList::new(&positions, conservative_cutoff(profile.cutoff_angstrom()))?;
+        let mut near = Vec::new();
         let mut node = 0;
         for k in 0..nodes[2] {
             for j in 0..nodes[1] {
                 for i in 0..nodes[0] {
                     let point = origin + Vec3::new(i as f64, j as f64, k as f64) * spacing_angstrom;
-                    for (position, receptor) in &system.receptor_sites {
+                    cells.neighbors_into(point, &mut near)?;
+                    for &index in &near {
+                        let (position, receptor) = &system.receptor_sites[index as usize];
                         let r = (point - *position).norm();
                         if r >= profile.cutoff_angstrom() {
                             continue;
@@ -614,5 +621,89 @@ mod tests {
             .is_err());
         // A spacing larger than the box still yields one cell per axis.
         assert_eq!(build(&system(), 10.0).node_counts(), [2, 2, 2]);
+    }
+}
+
+#[cfg(test)]
+mod binning_tests {
+    use super::*;
+    use fd_core::MolecularKinematics;
+
+    fn system(receptor: Vec<Vec3>) -> MolecularSystem {
+        let site = |index, type_id| XsSiteTemplate::from_type_id(index, type_id).unwrap();
+        MolecularSystem {
+            receptor_sites: receptor
+                .into_iter()
+                .enumerate()
+                .map(|(i, p)| (p, site(i, (i % 5) as u8)))
+                .collect(),
+            ligand_sites: vec![site(0, 3)],
+            intra_pairs: vec![],
+            kinematics: MolecularKinematics::new(vec![Vec3::ZERO], Vec3::ZERO, vec![]).unwrap(),
+            scorer: VinaPairScorer::default(),
+            search_box: SearchBox::new(Vec3::ZERO, Vec3::new(3.0, 3.0, 3.0)).unwrap(),
+        }
+    }
+
+    fn brute(system: &MolecularSystem, spacing: f64) -> Vec<f64> {
+        let profile = profile_for(system.scoring_profile());
+        let nodes = node_counts(&system.search_box, spacing).unwrap();
+        let n = nodes[0] * nodes[1] * nodes[2];
+        let origin = system.search_box.min_corner();
+        let probes: Vec<_> = (0..XS_TYPE_COUNT as u8)
+            .map(|t| {
+                XsSiteTemplate::from_type_id(0, t)
+                    .unwrap()
+                    .site_at(Vec3::ZERO)
+            })
+            .collect();
+        let mut values = vec![0.0; XS_TYPE_COUNT * n];
+        let mut node = 0;
+        for k in 0..nodes[2] {
+            for j in 0..nodes[1] {
+                for i in 0..nodes[0] {
+                    let point = origin + Vec3::new(i as f64, j as f64, k as f64) * spacing;
+                    for (p, rec) in &system.receptor_sites {
+                        let r = (point - *p).norm();
+                        if r >= profile.cutoff_angstrom() {
+                            continue;
+                        }
+                        for (t, probe) in probes.iter().enumerate() {
+                            values[t * n + node] += system
+                                .scorer
+                                .evaluate_profile_energy_at_distance(
+                                    system.scoring_profile(),
+                                    r,
+                                    probe,
+                                    &rec.site_at(*p),
+                                )
+                                .unwrap();
+                        }
+                    }
+                    node += 1;
+                }
+            }
+        }
+        values
+    }
+
+    #[test]
+    fn binned_grid_matches_brute_force_with_negative_outside_and_cutoff_sites() {
+        let cutoff = profile_for(ScoringProfileId::Vina).cutoff_angstrom();
+        let system = system(vec![
+            Vec3::new(-3.1, -2.2, -4.7),
+            Vec3::new(1.5, 1.5, 1.5 + cutoff), // exactly r == cutoff from node (1.5,1.5,1.5)
+            Vec3::new(2.0, 1.0, 1.0 - cutoff + 1e-13),
+            Vec3::new(0.5 + cutoff, 0.0, 0.0),
+            Vec3::new(-cutoff + 0.5, 1.0, 2.0),
+            Vec3::new(9.0, 9.0, 9.0),
+        ]);
+        let grid = ReceptorGrid::build(&system, "hash", "policy", 0.5).unwrap();
+        let reference = brute(&system, 0.5);
+        assert_eq!(grid.values.len(), reference.len());
+        for (a, b) in grid.values.iter().zip(&reference) {
+            assert!((a - b).abs() <= 1e-12, "{a} vs {b}");
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
     }
 }

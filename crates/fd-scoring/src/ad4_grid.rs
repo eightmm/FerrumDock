@@ -12,6 +12,7 @@
 
 use crate::ad4::{Ad4AtomType, Ad4Profile, Ad4Site};
 use crate::grid::ReceptorGrid;
+use crate::grid_binning::{conservative_cutoff, ReceptorCellList};
 use crate::SearchBox;
 use fd_core::{EvalError, Vec3};
 
@@ -74,13 +75,19 @@ impl Ad4ReceptorGrid {
         let mut affinity = vec![vec![0.0; count]; probe_types.len()];
         let mut elec = vec![0.0; count];
         let mut desolv = vec![0.0; count];
+        let positions: Vec<Vec3> = receptor_sites.iter().map(|s| s.position).collect();
+        let cells =
+            ReceptorCellList::new(&positions, conservative_cutoff(profile.cutoff_angstrom()))?;
+        let mut near = Vec::new();
         let mut node = 0;
         for k in 0..nodes[2] {
             for j in 0..nodes[1] {
                 for i in 0..nodes[0] {
                     let position =
                         origin + Vec3::new(i as f64, j as f64, k as f64) * spacing_angstrom;
-                    for receptor in receptor_sites {
+                    cells.neighbors_into(position, &mut near)?;
+                    for &index in &near {
+                        let receptor = &receptor_sites[index as usize];
                         let mut neutral_desolv = 0.0;
                         for (index, (map, &atom_type)) in
                             affinity.iter_mut().zip(probe_types).enumerate()

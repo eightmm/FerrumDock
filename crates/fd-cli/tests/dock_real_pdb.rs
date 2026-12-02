@@ -574,6 +574,54 @@ fn live_gpu_dock_3ptb_rust_kernels_reports_rust_bundled_provenance() {
 
 #[test]
 #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+fn live_gpu_dock_3ptb_resident_mc_produces_feasible_poses() {
+    let dir = temp_dir("gpu-3ptb-resident");
+    let output = bin(&[
+        "dock",
+        "--receptor",
+        complex_file("3ptb", "receptor.fdmol").to_str().unwrap(),
+        "--ligand",
+        complex_file("3ptb", "ligand.fdmol").to_str().unwrap(),
+        "--box-json",
+        complex_file("3ptb", "box.json").to_str().unwrap(),
+        "--out-dir",
+        dir.to_str().unwrap(),
+        "--seed",
+        "42",
+        "--exhaustiveness",
+        "4",
+        "--mc-steps",
+        "4",
+        "--local-evals",
+        "64",
+        "--backend",
+        "cuda",
+        "--resident-mc",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    verify_complex_outputs(
+        &dir,
+        "3ptb",
+        "cuda",
+        "opt00",
+        12,
+        1,
+        " 12 12  0  0  0  0  0  0  0  0999 V2000\n",
+    );
+    let rows = tsv_rows(&dir);
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|row| row["feasible"] == "true"));
+    let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
+    assert!(manifest.contains("\"ptx_source\": \"rust-bundled\""));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
 fn live_gpu_dock_3ptb_and_10gs_end_to_end() {
     // 1. 3PTB on live GPU (--backend cuda --optimizer opt00)
     let dir_3ptb = temp_dir("gpu-3ptb");

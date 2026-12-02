@@ -82,12 +82,19 @@ impl ReceptorCellList {
 
     /// Indices (ascending) of sites with `|site - probe| < cutoff`.
     pub fn neighbors(&self, probe: Vec3) -> Result<Vec<u32>, EvalError> {
+        let mut out = Vec::new();
+        self.neighbors_into(probe, &mut out)?;
+        Ok(out)
+    }
+
+    /// [`Self::neighbors`] into a reusable buffer, which is cleared first.
+    pub fn neighbors_into(&self, probe: Vec3, out: &mut Vec<u32>) -> Result<(), EvalError> {
+        out.clear();
         if !probe.is_finite() {
             return Err(EvalError::NonFinite("probe coordinates"));
         }
         let c = self.cell_of(probe)?;
         let cutoff_sq = self.cutoff * self.cutoff;
-        let mut out = Vec::new();
         for dx in -1..=1 {
             for dy in -1..=1 {
                 for dz in -1..=1 {
@@ -101,8 +108,16 @@ impl ReceptorCellList {
             }
         }
         out.sort_unstable();
-        Ok(out)
+        Ok(())
     }
+}
+
+/// Cutoff for building a cell list that must contain every site the exact
+/// `norm() < cutoff` test accepts. `dist_sq < cutoff^2` can differ from
+/// `sqrt(dist_sq) < cutoff` by an ULP at the boundary, so the list is widened
+/// by a relative `1e-12` and callers re-apply their exact test.
+pub(crate) fn conservative_cutoff(cutoff: f64) -> f64 {
+    cutoff * (1.0 + 1e-12)
 }
 
 fn dist_sq(a: Vec3, b: Vec3) -> f64 {
@@ -207,6 +222,35 @@ mod tests {
             );
             assert!(got.contains(&(pts.len() as u32 - 1)) == (cutoff > 7.999_999));
         }
+    }
+
+    #[test]
+    fn neighbors_into_reuses_buffer_and_matches_brute_force_at_boundaries() {
+        let cutoff = 8.0;
+        let positions = [
+            Vec3::new(-20.0, -3.0, 4.0),
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(8.0, 0.0, 0.0), // exactly r == cutoff from the origin
+            Vec3::new(7.999999999, 0.0, 0.0),
+            Vec3::new(-5.5, -5.5, -5.5),
+            Vec3::new(0.0, 0.0, 0.0), // duplicate site, r == 0
+        ];
+        let list = ReceptorCellList::new(&positions, cutoff).unwrap();
+        let mut out = vec![99, 98];
+        for probe in positions
+            .iter()
+            .copied()
+            .chain([Vec3::new(-1.0, -2.0, -3.0), Vec3::new(40.0, 0.0, 0.0)])
+        {
+            list.neighbors_into(probe, &mut out).unwrap();
+            assert_eq!(out, brute_force_neighbors(&positions, probe, cutoff));
+            assert_eq!(out, list.neighbors(probe).unwrap());
+        }
+        list.neighbors_into(Vec3::ZERO, &mut out).unwrap();
+        assert_eq!(out, [1, 3, 5]);
+        assert!(list
+            .neighbors_into(Vec3::new(f64::NAN, 0.0, 0.0), &mut out)
+            .is_err());
     }
 
     #[test]

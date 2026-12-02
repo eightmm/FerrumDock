@@ -710,6 +710,7 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
             box_spec: BoxSpec::JsonFile(String::new()),
             backend: cfg.backend,
             cuda_kernels: CudaKernelsKind::Cpp,
+            resident_mc: false,
             device_ordinal: cfg.device_ordinal,
             seed: cfg.seed,
             exhaustiveness: cfg.exhaustiveness,

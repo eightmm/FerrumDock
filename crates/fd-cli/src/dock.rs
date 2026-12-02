@@ -14,14 +14,15 @@ use fd_chem::{
 use fd_core::{wrap_angle_pi, EvalError, Pose, UnitQuaternion, Vec3};
 use fd_cuda::{
     CudaLocalOptimizerVariant, CudaScoringProfile, CudaSession, FdAtomSiteF32, FdGridHeaderF32,
-    FdIntraPairU32, FdLocalOptAtomF32, GpuLocalOptWorkspace, GpuReceptorGrid, LocalOptLigandDesc,
-    LocalOptOptions, LocalOptPoseF32, LocalOptTermination, LocalOptVariantParams, TorsionJointDesc,
-    FD_NO_XS_TYPE,
+    FdIntraPairU32, FdLocalOptAtomF32, GpuLocalOptWorkspace, GpuMcWorkspace, GpuReceptorGrid,
+    LocalOptLigandDesc, LocalOptOptions, LocalOptPoseF32, LocalOptTermination,
+    LocalOptVariantParams, McChunkOptions, TorsionJointDesc, FD_NO_XS_TYPE,
 };
 use fd_optim::mc_search::{
-    optimize_pose_local, run_mc_search, CandidatePose, LocalOptConfig, LocalOptOutcome,
-    LocalTermination, McSearchResult, OptimizerVariant, PoseEnergy, PoseEvaluation,
-    PoseSearchEvaluator, SearchBoxBounds, SearchConfig, SearchError, SearchStopReason,
+    derive_stream_rng, optimize_pose_local, run_mc_search, CandidatePose, LocalOptConfig,
+    LocalOptOutcome, LocalTermination, McSearchResult, OptimizerVariant, PoseEnergy,
+    PoseEvaluation, PoseSearchEvaluator, RngPhase, SearchAccounting, SearchBoxBounds, SearchConfig,
+    SearchError, SearchStopReason,
 };
 use fd_optim::rmsd::{cluster_top_k, direct_rmsd, ClusteringConfig, DEFAULT_RMSD_CUTOFF_ANGSTROM};
 use fd_optim::MAX_BFGS_DIMENSION;
@@ -168,6 +169,7 @@ pub(crate) struct DockArgs {
     pub(crate) box_spec: BoxSpec,
     pub(crate) backend: BackendKind,
     pub(crate) cuda_kernels: CudaKernelsKind,
+    pub(crate) resident_mc: bool,
     pub(crate) device_ordinal: i32,
     pub(crate) seed: u64,
     pub(crate) exhaustiveness: usize,
@@ -971,6 +973,9 @@ impl PreparedDock {
         session: &CudaSession,
         charge: GridCharge,
     ) -> Result<SearchRun, SearchFailure> {
+        if self.cfg.resident_mc {
+            return self.search_cuda_resident(gpu_grid, charge);
+        }
         let start = Instant::now();
         let ligand_desc = build_cuda_ligand_desc(&self.ligand, &self.system, self.cfg.scoring)
             .map_err(SearchFailure::from)?;
@@ -1024,6 +1029,242 @@ impl PreparedDock {
             search,
             search_ms,
             cuda,
+            charge,
+        })
+    }
+
+    fn search_cuda_resident(
+        &self,
+        grid: &GpuReceptorGrid,
+        charge: GridCharge,
+    ) -> Result<SearchRun, SearchFailure> {
+        let start = Instant::now();
+        let config = &self.search_cfg;
+        let desc = build_cuda_ligand_desc(&self.ligand, &self.system, self.cfg.scoring)?;
+        let mut ws = GpuMcWorkspace::new_rust(
+            grid,
+            &desc,
+            self.cfg.scoring.cuda().default_weights(),
+            config.num_chains,
+        )
+        .map_err(|e| exec_err(format!("CUDA resident MC workspace failed: {e}")))?;
+        let pivot = self.system.kinematics.pivot_ref();
+        let min = config.search_box.min_corner();
+        let max = config.search_box.max_corner();
+        let mut poses = Vec::with_capacity(config.num_chains);
+        for chain in 0..config.num_chains {
+            let mut rng = derive_stream_rng(
+                config.seed,
+                config.ligand_identity_hash,
+                chain,
+                RngPhase::Initialization,
+                0,
+                0,
+            );
+            let pos = Vec3::new(
+                rng.uniform_range(min.x, max.x),
+                rng.uniform_range(min.y, max.y),
+                rng.uniform_range(min.z, max.z),
+            ) - pivot;
+            let q = rng.uniform_rotation().map_err(exec_err)?.canonicalize();
+            poses.push(LocalOptPoseF32 {
+                translation: [pos.x as f32, pos.y as f32, pos.z as f32],
+                orientation: [q.w() as f32, q.x() as f32, q.y() as f32, q.z() as f32],
+                torsions: (0..desc.joints.len())
+                    .map(|_| rng.uniform_range(-std::f64::consts::PI, std::f64::consts::PI) as f32)
+                    .collect(),
+            });
+        }
+        let budget = config
+            .max_total_evaluations
+            .map(u32::try_from)
+            .transpose()
+            .map_err(|_| exec_err("resident MC evaluation budget exceeds u32"))?;
+        let init_ms = ws
+            .init_chains(&poses, config.seed, config.ligand_identity_hash, budget)
+            .map_err(|e| exec_err(format!("CUDA resident MC initialization failed: {e}")))?;
+        let lc = &config.local_opt;
+        let initial_step = (lc.initial_step as f32).max(1e-6);
+        let options = McChunkOptions {
+            optimizer: cuda_variant(lc.variant),
+            local_opt: LocalOptOptions {
+                max_iterations: u32::try_from(lc.max_iterations).map_err(exec_err)?,
+                max_evaluations: u32::try_from(lc.max_evaluations).map_err(exec_err)?,
+                max_line_search_steps: u32::try_from(lc.max_line_search_steps).map_err(exec_err)?,
+                gradient_tolerance: (lc.gradient_tolerance as f32).max(1e-7),
+                initial_step,
+                min_step: (lc.min_step as f32).max(1e-10).min(initial_step),
+                armijo_c1: lc.armijo_c1 as f32,
+                backtrack_factor: lc.backtrack_factor as f32,
+                max_chart_rotation_rad: (lc.rotation_chart_radius as f32).min(3.13),
+            },
+            local_opt_params: LocalOptVariantParams {
+                lbfgs_history: (lc.lbfgs_history as u32).min(fd_cuda::FD_LBFGS_MAX_HISTORY),
+                cautious_eps: lc.cautious_eps as f32,
+                curvature_c2: lc.curvature_c2 as f32,
+                adadelta_rho: lc.adadelta_rho as f32,
+                adadelta_eps: lc.adadelta_eps as f32,
+                adadelta_max_step_norm: lc.adadelta_max_step_norm as f32,
+                ..LocalOptVariantParams::default()
+            },
+            chunk_steps: u32::try_from(config.proposals_per_chain).map_err(exec_err)?,
+            temperature_energy: config.temperature_energy as f32,
+            translation_step_angstrom: config.translation_step_angstrom as f32,
+            rotation_step_rad: config.rotation_step_rad as f32,
+            torsion_step_rad: config.torsion_step_rad as f32,
+            prob_translation: config.mutation_probs.translation as f32,
+            prob_rotation: config.mutation_probs.rotation as f32,
+            prob_torsion: config.mutation_probs.torsion as f32,
+            feasibility_tolerance: config.search_box.feasibility_tolerance_angstrom as f32,
+        };
+        let result = ws
+            .run_chunk(grid, options)
+            .map_err(|e| exec_err(format!("CUDA resident MC execution failed: {e}")))?;
+        let mut accounting = SearchAccounting {
+            chains_requested: config.num_chains,
+            init_attempts: config.num_chains,
+            total_joint_evaluations: result.total_evaluations as usize,
+            total_local_iterations: result.total_iterations as usize,
+            ..SearchAccounting::default()
+        };
+        let mut pool = Vec::new();
+        let mut best: Option<CandidatePose> = None;
+        for (chain_id, snapshot) in result.chains.iter().enumerate() {
+            let st = &snapshot.state;
+            accounting.chains_initialized += usize::from(st.initialized == 1);
+            accounting.proposals_attempted += st.proposals_attempted as usize;
+            accounting.proposals_accepted_mc += st.proposals_accepted_mc as usize;
+            accounting.proposals_rejected_mc += st.proposals_rejected_mc as usize;
+            accounting.proposals_rejected_local_failure += st.proposals_rejected_local as usize;
+            accounting.proposals_truncated_local += st.proposals_truncated_local as usize;
+            accounting.proposals_infeasible += st.proposals_infeasible as usize;
+            if st.has_best == 0 {
+                continue;
+            }
+            let p = &snapshot.best_pose;
+            let offset = Vec3::new(
+                p.translation[0] as f64,
+                p.translation[1] as f64,
+                p.translation[2] as f64,
+            );
+            let Ok(orientation) = UnitQuaternion::new_normalized(
+                p.orientation[0] as f64,
+                p.orientation[1] as f64,
+                p.orientation[2] as f64,
+                p.orientation[3] as f64,
+            ) else {
+                continue;
+            };
+            let Ok(torsions) = p
+                .torsions
+                .iter()
+                .map(|&v| wrap_angle_pi(v as f64))
+                .collect::<Result<Vec<_>, _>>()
+            else {
+                continue;
+            };
+            let pose = Pose {
+                translation: offset,
+                orientation: orientation.canonicalize(),
+                torsions,
+            };
+            let mut coords = vec![Vec3::ZERO; self.system.kinematics.reference_coords().len()];
+            if self
+                .system
+                .kinematics
+                .apply_pose(&pose, &mut coords)
+                .is_err()
+            {
+                continue;
+            }
+            let heavy_coords: Vec<_> = self.heavy_indices.iter().map(|&i| coords[i]).collect();
+            let violation = config.search_box.max_violation(&heavy_coords);
+            let energy = PoseEnergy {
+                intermolecular: st.best_inter_energy as f64,
+                intramolecular: st.best_intra_energy as f64,
+                box_penalty: st.best_box_penalty as f64,
+                constraint_penalty: 0.0,
+                search_objective: st.best_total_energy as f64,
+            };
+            if !energy.is_finite() || !offset.is_finite() || coords.iter().any(|p| !p.is_finite()) {
+                continue;
+            }
+            let candidate = CandidatePose {
+                candidate_id: chain_id as u64 + 1,
+                chain_id,
+                proposal_index: st.best_step as usize,
+                pose: Pose {
+                    translation: offset + pivot,
+                    ..pose
+                },
+                energy,
+                heavy_coords,
+                atom_coords: coords,
+                local_termination: LocalTermination::BestStateNotConverged,
+                local_truncated: false,
+                local_evaluations: st.total_evaluations as usize,
+                local_iterations: st.total_iterations as usize,
+                max_box_violation_angstrom: violation,
+                feasible: st.best_feasible != 0
+                    && violation <= config.search_box.feasibility_tolerance_angstrom,
+            };
+            if best
+                .as_ref()
+                .is_none_or(|b| candidate.energy.search_objective < b.energy.search_objective)
+            {
+                best = Some(candidate.clone());
+            }
+            if candidate.feasible {
+                pool.push(candidate);
+            }
+        }
+        accounting.chains_failed_initialization =
+            accounting.chains_requested - accounting.chains_initialized;
+        let candidates = cluster_top_k(
+            &pool,
+            &ClusteringConfig {
+                rmsd_cutoff: config.archive_rmsd_cutoff,
+                max_modes: config.num_modes,
+                energy_window: config.energy_window,
+                metric: config.rmsd_metric.clone(),
+            },
+        )
+        .map_err(exec_err)?;
+        let stop_reason = if candidates.is_empty() {
+            SearchStopReason::NoFeasiblePoses
+        } else if result.chains.iter().any(|c| c.state.budget_exhausted != 0) {
+            SearchStopReason::EvaluationBudgetExhausted
+        } else {
+            SearchStopReason::Completed
+        };
+        let info = fd_cuda::probe_cuda_devices()
+            .map_err(exec_err)?
+            .into_iter()
+            .find(|d| d.ordinal == self.cfg.device_ordinal)
+            .ok_or_else(|| exec_err("CUDA device disappeared"))?;
+        let cuda = CudaExecutionSummary {
+            device_ordinal: self.cfg.device_ordinal,
+            device_name: info.name,
+            driver_version: info.driver_version,
+            compute_capability: (info.compute_major, info.compute_minor),
+            ptx_source: "rust-bundled".to_owned(),
+            batches_executed: 1,
+            grid_upload_ms: charge.htod_ms,
+            grid_kernel_ms: charge.kernel_ms,
+            grid_validate_dtoh_ms: charge.dtoh_ms,
+            htod_ms: init_ms + result.htod_ms,
+            kernel_ms: result.kernel_ms,
+            dtoh_ms: result.dtoh_ms,
+        };
+        Ok(SearchRun {
+            search: McSearchResult {
+                candidates,
+                best_search_pose: best,
+                stop_reason,
+                accounting,
+            },
+            search_ms: start.elapsed().as_secs_f64() * 1000.0,
+            cuda: Some(cuda),
             charge,
         })
     }
@@ -1993,7 +2234,7 @@ fn parse_dock_args_with_refine(
         "--spacing",
         "--out",
     ];
-    let switches = ["--overwrite"];
+    let switches = ["--overwrite", "--resident-mc"];
     let mut values: BTreeMap<String, String> = BTreeMap::new();
     let mut flag_set: BTreeSet<String> = BTreeSet::new();
 
@@ -2030,12 +2271,23 @@ fn parse_dock_args_with_refine(
         }
     };
 
-    let cuda_kernels = CudaKernelsKind::parse(
-        values
-            .get("--cuda-kernels")
-            .map(String::as_str)
-            .unwrap_or(CudaKernelsKind::default().as_str()),
-    )?;
+    let resident_mc = flag_set.contains("--resident-mc");
+    if resident_mc && backend != BackendKind::Cuda {
+        return Err(usage_err("--resident-mc requires --backend cuda"));
+    }
+    let cuda_kernels =
+        CudaKernelsKind::parse(values.get("--cuda-kernels").map(String::as_str).unwrap_or(
+            if resident_mc {
+                CudaKernelsKind::Rust.as_str()
+            } else {
+                CudaKernelsKind::default().as_str()
+            },
+        ))?;
+    if resident_mc && cuda_kernels != CudaKernelsKind::Rust {
+        return Err(usage_err(
+            "--resident-mc requires Rust PTX kernels (--cuda-kernels rust)",
+        ));
+    }
     if backend == BackendKind::Cpu && cuda_kernels == CudaKernelsKind::Rust {
         return Err(usage_err("--cuda-kernels rust requires --backend cuda"));
     }
@@ -2071,6 +2323,16 @@ fn parse_dock_args_with_refine(
             )));
         }
     };
+    if resident_mc
+        && !matches!(
+            optimizer,
+            OptimizerVariant::Opt00Bfgs | OptimizerVariant::Opt01Lbfgs
+        )
+    {
+        return Err(usage_err(
+            "--resident-mc supports only --optimizer opt00 or opt01",
+        ));
+    }
     let scoring = ScoringKind::parse(
         values
             .get("--scoring")
@@ -2162,6 +2424,16 @@ fn parse_dock_args_with_refine(
     }
 
     checked_effort_for_backend(backend, exhaustiveness, mc_steps, local_evals)?;
+    if resident_mc
+        && mc_steps
+            .checked_add(4)
+            .and_then(|n| n.checked_mul(local_evals))
+            .is_none_or(|n| n > u32::MAX as usize)
+    {
+        return Err(usage_err(
+            "--resident-mc per-chain evaluation budget exceeds the u32 device limit",
+        ));
+    }
     Ok((
         DockArgs {
             receptor_path,
@@ -2170,6 +2442,7 @@ fn parse_dock_args_with_refine(
             box_spec,
             backend,
             cuda_kernels,
+            resident_mc,
             device_ordinal,
             seed,
             exhaustiveness,
@@ -2460,6 +2733,7 @@ mod tests {
             box_spec: BoxSpec::JsonFile(box_path.to_str().unwrap().to_owned()),
             backend: BackendKind::Cpu,
             cuda_kernels: CudaKernelsKind::Cpp,
+            resident_mc: false,
             device_ordinal: 0,
             seed: 42,
             exhaustiveness: 1,

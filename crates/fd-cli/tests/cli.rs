@@ -1777,3 +1777,53 @@ fn dock_rejects_invalid_cuda_kernel_selection_before_input_access() {
         assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
     }
 }
+
+#[test]
+fn resident_mc_help_and_incompatible_options() {
+    let help = run(&["--help"]);
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("--resident-mc"));
+    for (args, expected) in [
+        (
+            vec!["dock", "--backend", "cpu", "--resident-mc"],
+            "--resident-mc requires --backend cuda",
+        ),
+        (
+            vec![
+                "dock",
+                "--backend",
+                "cuda",
+                "--cuda-kernels",
+                "cpp",
+                "--resident-mc",
+            ],
+            "--resident-mc requires Rust PTX kernels",
+        ),
+        (
+            vec![
+                "dock",
+                "--backend",
+                "cuda",
+                "--optimizer",
+                "opt02",
+                "--resident-mc",
+            ],
+            "--resident-mc supports only --optimizer opt00 or opt01",
+        ),
+        (
+            vec![
+                "dock",
+                "--backend",
+                "cuda",
+                "--optimizer",
+                "opt03",
+                "--resident-mc",
+            ],
+            "--resident-mc supports only --optimizer opt00 or opt01",
+        ),
+    ] {
+        let result = run(&args);
+        assert_eq!(result.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&result.stderr).contains(expected));
+    }
+}
