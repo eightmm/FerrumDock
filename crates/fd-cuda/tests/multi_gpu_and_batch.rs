@@ -1566,7 +1566,16 @@ fn live_two_ordinals_affinity_matches_static() {
             parsed
         }
         Err(_) => {
-            let devices = fd_cuda::probe_cuda_devices().unwrap_or_default();
+            let devices = match fd_cuda::probe_cuda_devices() {
+                Ok(d) => d,
+                Err(fd_cuda::CudaError::DriverLibraryUnavailable) => {
+                    eprintln!(
+                        "skipping live_two_ordinals_affinity_matches_static: CUDA driver unavailable"
+                    );
+                    return;
+                }
+                Err(e) => panic!("unexpected probe_cuda_devices failure: {e}"),
+            };
             if devices.len() < 2 {
                 eprintln!(
                     "skipping live_two_ordinals_affinity_matches_static: {} visible CUDA device(s) (< 2 required)",

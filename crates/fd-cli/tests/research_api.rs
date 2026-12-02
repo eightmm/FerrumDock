@@ -322,4 +322,12 @@ fn provenance_tracks_every_result_affecting_request_field() {
         dock(&r, None).unwrap().provenance
     };
     assert_eq!(vinardo.scorer_profile, "vinardo-vina-bb64e5e2");
+
+    // Mutating authoritative prepared chemistry without changing input_sha256 changes request_digest.
+    let mut alt_lig = prepared("one_torsion_ligand.fdmol");
+    alt_lig.atoms[0].raw.partial_charge += 0.25;
+    let mut r = request();
+    r.ligand = MoleculeSource::Prepared(Box::new(alt_lig));
+    let alt_digest = dock(&r, None).unwrap().provenance.request_digest;
+    assert_ne!(alt_digest, base.request_digest);
 }

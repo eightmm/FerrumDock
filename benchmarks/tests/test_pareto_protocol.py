@@ -344,6 +344,13 @@ class Cli(unittest.TestCase):
             self.assertEqual(PP.main(["--report", str(path), "--baseline", "fd-opt00", "--candidate", "fd-opt01",
                                       "--out", str(fresh_out)]), 0)
             self.assertEqual(sidecar_tmp.read_text(), "keep-me")
+            # Missing --out parent directory exits 2 cleanly without traceback.
+            missing_parent = tmp / "no-such-dir" / "res.json"
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                code = PP.main(["--report", str(path), "--baseline", "fd-opt00", "--candidate", "fd-opt01",
+                                "--out", str(missing_parent)])
+            self.assertEqual(code, 2)
+            self.assertIn("error:", err.getvalue())
 
 
 if __name__ == "__main__":

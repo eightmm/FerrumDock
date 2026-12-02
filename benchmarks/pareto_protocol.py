@@ -595,7 +595,7 @@ def main(argv=None):
             if tmp_path is not None:
                 try:
                     tmp_path.unlink()
-                except FileNotFoundError:
+                except OSError:
                     pass
     else:
         sys.stdout.write(text)

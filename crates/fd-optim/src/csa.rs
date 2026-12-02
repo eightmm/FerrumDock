@@ -279,8 +279,9 @@ impl CsaBank {
     }
 
     /// Pick up to `count` unused members as seeds and mark them used. When no
-    /// member is unused, a new sweep begins: all flags are cleared first.
-    /// Returns bank indices in selection order.
+    /// unused member remains other than those already picked in this call, a
+    /// new sweep begins: all flags are cleared except already-chosen members so
+    /// one call never duplicates a parent. Returns bank indices in selection order.
     pub fn select_parents(
         &mut self,
         count: usize,

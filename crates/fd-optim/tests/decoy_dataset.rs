@@ -975,22 +975,30 @@ fn concurrent_write_dataset_is_exclusive_and_consistent() {
         })
         .collect();
     let mut successes = 0usize;
-    let mut already_exists = 0usize;
+    let mut blocked = 0usize;
     for h in handles {
         match h.join().unwrap() {
             Ok(_) => successes += 1,
-            Err(DatasetError::AlreadyExists) => already_exists += 1,
+            Err(DatasetError::AlreadyExists | DatasetError::PublishLocked) => blocked += 1,
             Err(other) => panic!("unexpected error: {other:?}"),
         }
     }
     assert_eq!(successes, 1);
-    assert_eq!(already_exists, 5);
+    assert_eq!(blocked, 5);
     let mut entries: Vec<_> = std::fs::read_dir(&t.0)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     entries.sort();
     assert_eq!(entries, vec![JSONL_FILE, SDF_FILE, MANIFEST_FILE]);
+
+    // A stale publish lock carrying a dead PID is cleared cleanly on the next write.
+    let t_stale = TempDir::new();
+    std::fs::create_dir_all(&t_stale.0).unwrap();
+    std::fs::write(t_stale.0.join(".fd-decoy-publish.lock"), b"99999999\n").unwrap();
+    let m = write_dataset(&t_stale.0, &inp, &b, false).unwrap();
+    assert_eq!(m.record_count, b.decoys.len());
+    assert!(!t_stale.0.join(".fd-decoy-publish.lock").exists());
 }
 
 fn empty_build_writes_valid_empty_files_and_shortfalls_in_manifest() {

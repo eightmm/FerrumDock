@@ -25,14 +25,14 @@
 //! * Pairwise analytic agreement with a profile is not full Vina parity.
 
 use std::cell::Cell;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use fd_chem::{
-    build_molecular_system_with_profile, load_prepared_molecule, sha256_hex, Element, PrepareError,
-    PreparedMolecule,
+    build_molecular_system_with_profile, load_prepared_molecule, sha256_hex, BondSource, Element,
+    HydrogenPolicy, PrepareError, PreparedMolecule,
 };
 use fd_core::{EvalError, Pose, Vec3};
 use fd_cuda::CudaSession;
@@ -330,13 +330,76 @@ fn validate_sha256_prefix(what: &'static str, sha: &str) -> Result<u64, DockErro
     })
 }
 
-fn request_digest(req: &DockRequest, receptor_sha: &str, ligand_sha: &str) -> String {
+fn prepared_molecule_digest(mol: &PreparedMolecule) -> String {
+    let bits = |v: f64| format!("{:016x}", (v + 0.0).to_bits());
+    let hp = match mol.provenance.hydrogen_policy {
+        HydrogenPolicy::ExplicitAll => "explicit-all",
+        HydrogenPolicy::UnitedNonpolarPolarRetained => "united-nonpolar",
+        HydrogenPolicy::Unknown => "unknown",
+    };
+    let bs = match mol.provenance.bond_source {
+        BondSource::AuthoritativeGraph => "authoritative",
+        BondSource::Unknown => "unknown",
+    };
+    let mut text = format!(
+        "fd-mol/1\nsha={}\ntyping={}\nhydrogen={hp}\nbonds={bs}\ntors={}\ntorsdof={:?}\nveff={}\n",
+        mol.provenance.input_sha256,
+        mol.provenance.typing_policy,
+        mol.active_torsion_count,
+        mol.reported_torsdof,
+        bits(mol.vina_effective_torsions),
+    );
+    for a in &mol.atoms {
+        let _ = writeln!(
+            text,
+            "a:{}:{:?}:{:?}:{:?}:{}:{},{},{}:{}",
+            a.raw.serial,
+            a.element,
+            a.raw.ad_type,
+            a.xs_type,
+            a.rigid_fragment,
+            bits(a.raw.position_angstrom.x),
+            bits(a.raw.position_angstrom.y),
+            bits(a.raw.position_angstrom.z),
+            bits(a.raw.partial_charge),
+        );
+    }
+    for b in &mol.bonds {
+        let _ = writeln!(
+            text,
+            "b:{}-{}:{:?}:{}:{}",
+            b.atom_a, b.atom_b, b.order, b.aromatic, b.rotatable
+        );
+    }
+    for br in &mol.branches {
+        let _ = writeln!(
+            text,
+            "br:{}-{}:{:?}",
+            br.parent_atom_index, br.child_atom_index, br.subtree_atom_indices
+        );
+    }
+    let _ = writeln!(text, "roots:{:?}", mol.root_atom_indices);
+    for ((i, j), d) in &mol.bonded_exclusions {
+        let _ = writeln!(text, "ex:{i}-{j}:{d}");
+    }
+    sha256_hex(text.as_bytes())
+}
+
+fn request_digest(
+    req: &DockRequest,
+    receptor: &PreparedMolecule,
+    ligand: &PreparedMolecule,
+) -> String {
     let bits = |v: f64| format!("{:016x}", (v + 0.0).to_bits());
     let b = &req.search_box;
+    let receptor_chem = prepared_molecule_digest(receptor);
+    let ligand_chem = prepared_molecule_digest(ligand);
     let text = format!(
-        "fd-research-api/1\nreceptor={receptor_sha}\nligand={ligand_sha}\nprofile={}\nbackend={}\n\
+        "fd-research-api/2\nreceptor={}\nreceptor_chem={receptor_chem}\nligand={}\nligand_chem={ligand_chem}\nprofile={}\nbackend={}\n\
          optimizer={}\nseed={}\nexhaustiveness={}\nmc_steps={}\nlocal_evals={}\nnum_modes={}\n\
          spacing={}\nbudget={}\nbox_center={},{},{}\nbox_size={},{},{}\n",
+        receptor.provenance.input_sha256,
+        ligand.provenance.input_sha256,
         profile_for(req.profile).tag(),
         req.backend.label(),
         req.optimizer,
@@ -483,11 +546,7 @@ pub fn dock(req: &DockRequest, cancel: Option<&AtomicBool>) -> Result<DockResult
         ],
         box_size: [search_box.size.x, search_box.size.y, search_box.size.z],
         grid_spacing_angstrom: req.grid_spacing_angstrom,
-        request_digest: request_digest(
-            req,
-            &receptor.provenance.input_sha256,
-            &ligand.provenance.input_sha256,
-        ),
+        request_digest: request_digest(req, &receptor, &ligand),
         kernel_digest: None,
     };
     let timings = DockTimings {
