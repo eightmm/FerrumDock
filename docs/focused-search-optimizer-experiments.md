@@ -20,13 +20,15 @@ all searches, optimizers and scoring functions.
 | Local reference | OPT-00 BFGS + Armijo | Current default and regression control |
 | Local candidate | OPT-01 L-BFGS + Armijo | Best existing FD-009 candidate; less quadratic state and promising measured quality |
 | Local ablation | Fixed-chart geometry scaling on the selected local method only | Reuse existing #13 metric and ScaledObjective; addresses mixed translation/rotation/torsion scales |
-| Global candidate 1 | Adaptive mutation-scale MC | Small extension of existing policy; minimal extra state |
+| Global candidate 1 | LGA-inspired population search | Established AutoDock-GPU precedent; straightforward population batching |
 | Global candidate 2 | CSA-inspired bank search | Different mechanism to explore and retain distinct basins; independent trial local solves are batchable |
 
 Keep OPT-02 cautious L-BFGS and OPT-03 ADADELTA available as existing
 regression variants, but do not spend the first-wave budget on them. Defer
-GA/LGA, DE, PSO, CMA-ES, replica exchange, FIRE, Adam, CG, trust-region,
-hybrid coarse/fine, new scores and AI. CLS and parallel line-search trials
+DE, PSO, CMA-ES, replica exchange, FIRE, Adam, CG, trust-region,
+hybrid coarse/fine and AI. Adaptive MC is a small optional later ablation,
+not a sixth first-wave arm. AD4 is a separately prioritized scoring profile,
+not an extra cross-product of this Vina-only search experiment. CLS and parallel line-search trials
 are independent conditional follow-ups only if profiling shows serial
 step-selection/evaluation latency is limiting the selected optimizer. Do
 not combine them with scaling or CSA before standalone evidence.
@@ -133,29 +135,50 @@ global arms, bounded batches up to 16, and the same initialization budget.
 These are experiment parameters, not changes to production defaults.
 Charge initialization and failed attempts; disclose any incomplete bank.
 
-### S2-A Adaptive MC (minimal single-factor variant)
+### S2-A LGA-inspired population search (minimal viable variant)
 
-Retain existing MC acceptance/temperature, mutation type probabilities,
-initialization, archive and local solver. Add one bounded scalar multiplier
-per logical chain to the existing translation, rotation and torsion step
-amplitudes. Start at 1.0; clamp to [0.5, 2.0], preserve physical units,
-normalize rotations, wrap torsions and cap angular amplitude at pi.
-Use a deterministic window of 8 post-init proposal attempts; compute the
-acceptance fraction from trials that reached the existing MC acceptance
-decision, log numerical/infeasible/local-failed attempts separately.
-If no trial reached a decision, leave scale unchanged. At each window
-boundary in the first half of the declared proposal horizon update
-`log(scale) += 0.5*(acceptance_fraction - 0.35)`, clamp and freeze afterward.
-The constants are one predeclared heuristic; do not run a target-rate/temperature
-sweep. If the quota ends first, stop normally; do not extend work to adapt.
-No acceptance rule change, no extra energy evaluations, no shared chain
-adaptation. This is a basin-search heuristic, not a claim of equilibrium
-MCMC sampling or detailed balance.
+Use the same 16 initial locally relaxed poses, score, local optimizer,
+evaluation caps and final archive as the fixed MC and CSA arms. This is
+a controlled memetic/Lamarckian search experiment, not a byte-compatible
+AutoDock-GPU reproduction. [AutoDock-GPU reference paper](https://doi.org/10.1021/acs.jctc.0c01006).
 
-Test exact baseline replay with adaptation disabled, scale bounds,
-direction of the update, all-invalid window, short/cancelled runs,
-logical RNG determinism, and finite state. Report acceptance by move type,
-scale trajectory, basin diversity, invalid fraction and total effort.
+Reuse the pose-aware mutation/crossover and generation snapshot machinery
+from CSA: a coherent rigid-body transform, or an authoritative torsion
+subtree, with normalized quaternions and wrapped angles. Do not copy
+Cartesian atoms or change the molecular graph. Selection and replacement
+are the policy difference. Maintain a per-ligand bounded population with
+stable member IDs and a separate common final-output archive.
+
+- Each logical generation retains the best feasible member (elitism).
+  Select parents via seeded two-way tournament on search objective;
+  break ties by stable identity. Sample distinct parents if available.
+  Generate up to N-1 offspring, using the same fixed crossover probability
+  and mutation amplitudes as the CSA arm. Apply the same local optimizer
+  and local budget to every offspring in this first controlled experiment.
+  This all-offspring choice isolates the search policy; it is not the
+  AutoDock-GPU default selective local-search fraction.
+- Successful eligible local minimization replaces the offspring genotype
+  with the relaxed pose (Lamarckian inheritance). The next generation
+  consists of the retained elite and eligible offspring, ordered by
+  logical offspring ID. If an offspring is invalid or local solve fails,
+  retain an eligible parent in its slot with explicit status and unique
+  population slot identity; do not fabricate a new successful candidate.
+  If a generation is partial due to budget/cancellation, commit only
+  finished eligible work, keep untouched slots and preserve the elite.
+- No Dcut-based replacement in LGA. Final-output RMSD clustering stays
+  identical across arms; record population diversity rather than
+  silently changing the search algorithm to CSA.
+- Use deterministic generation snapshots and stable logical IDs to
+  allow physical launch splitting without changing parent selection.
+  Start host-controlled with the existing batched local solve.
+  Count every initialized/attempted/evaluated candidate and local trial.
+  Validate strict quotas, failed/cancelled generations, rigid ligands,
+  nested torsions, elitism, inherited relaxed pose, stable parentage,
+  and physical batch split invariance.
+
+A later selective-relaxation or island LGA experiment is allowed only if
+measured benefit justifies it; it needs separate budget/selection rules.
+Do not infer a GPU-resident LGA implementation from host control.
 
 ### S2-B CSA-inspired conformational bank (minimal viable variant)
 
@@ -219,17 +242,58 @@ is not automatically a success.
 | A | MC fixed | OPT-00 | Required regression baseline |
 | B | MC fixed | OPT-01 | Required leading candidate |
 | C | MC fixed | Winner of A/B + geometry scaling | Single independent ablation; proceed only after CPU correctness |
-| D | Adaptive MC | Final L* from A/B/C | One new global policy |
+| D | LGA-inspired | Final L* from A/B/C | One new global policy |
 | E | CSA-inspired | Same final L* | One new global policy |
 
 The unscaled or scaled MC arm that selected L* is reused as the global
 control at identical settings (rerun if budget, revision, or hardware differs).
-Do not try adaptive MC with CSA or every local variant. Do not cross
+Do not combine LGA and CSA replacement policies or test every local variant. Do not cross
 with Vinardo, alternate history, temperature schedules or launch mappings.
 Run only the best new global candidate and its corresponding MC control
 on the untouched confirmation set; if both are inconclusive, retain MC.
 A new sixth algorithm combination requires a specific measured failure or
 bottleneck and a separately prioritized follow-up, not an automatic sweep.
+
+## Separate AD4 follow-up, not a factorial sweep
+
+Complete and validate AD4 molecular/grid scoring under FD-014.03 before
+using it in docking. Keep the primary five arms Vina-only. Once AD4 is
+ready, compare the selected global policy with the same validated local
+solver under AD4, using the corresponding Vina result as a reference
+under identical chemistry where compatible. Compare pose success and
+throughput, not raw energies across scoring profiles. An optional
+AutoDock-GPU-style LGA + ADADELTA + AD4 arm may be tested only after
+the validated AD4/LGA paths exist, with pinned AutoDock-GPU comparator
+and explicit AD4-specific optimizer parameters. To isolate optimizer
+effect, compare LGA + selected L* + AD4 against LGA + ADADELTA + AD4;
+reuse the former if already measured, otherwise run it only when this
+follow-up is explicitly prioritized. No blanket promotion, no all-score
+cross-product. Keep AD4 parameterization and kernel-performance
+changes independently reviewable.
+
+### Deferred: adaptive MC (optional one-factor ablation)
+
+Retain existing MC acceptance/temperature, mutation type probabilities,
+initialization, archive and local solver. Add one bounded scalar multiplier
+per logical chain to the existing translation, rotation and torsion step
+amplitudes. Start at 1.0; clamp to [0.5, 2.0], preserve physical units,
+normalize rotations, wrap torsions and cap angular amplitude at pi.
+Use a deterministic window of 8 post-init proposal attempts; compute the
+acceptance fraction from trials that reached the existing MC acceptance
+decision, log numerical/infeasible/local-failed attempts separately.
+If no trial reached a decision, leave scale unchanged. At each window
+boundary in the first half of the declared proposal horizon update
+`log(scale) += 0.5*(acceptance_fraction - 0.35)`, clamp and freeze afterward.
+The constants are one predeclared heuristic; do not run a target-rate/temperature
+sweep. If the quota ends first, stop normally; do not extend work to adapt.
+No acceptance rule change, no extra energy evaluations, no shared chain
+adaptation. This is a basin-search heuristic, not a claim of equilibrium
+MCMC sampling or detailed balance.
+
+Test exact baseline replay with adaptation disabled, scale bounds,
+direction of the update, all-invalid window, short/cancelled runs,
+logical RNG determinism, and finite state. Report acceptance by move type,
+scale trajectory, basin diversity, invalid fraction and total effort.
 
 ## Evidence plan and promotion
 
@@ -281,7 +345,7 @@ Do not change defaults without separately reviewed representative evidence.
   configuration needed for S2; preserve current CLI defaults. Reuse
   `PoseSearchEvaluator`, `CandidatePose`, prepared graph, metric and
   final candidate pipeline. Existing opt00–03 CLI names remain. Proposed
-  `--search mc|adaptive-mc|csa` (or equivalent validated config) is not
+  `--search mc|lga|csa` (or equivalent validated config) is not
   currently advertised. Unsupported backend/policy combinations fail
   explicitly, never fall back silently. Keep search-specific metadata
   in run manifests and screen compatibility where actually supported.

@@ -261,7 +261,7 @@ The profile and adapter contracts are in
 | CLS, molecular geometry scaling, parallel trial evaluation | Use the existing CPU metric reference for an independent scaling ablation. CLS and parallel trials have separate baselines and accounting. [Geometry reference](geometry-aware-optimizer.md) |
 | FIRE, Adam, nonlinear CG, diagonal/BB methods, trust-region methods | A concrete weakness in the supported optimizer; no broad optimizer collection without evidence |
 | Coarse/fine hybrid minimization and adaptive budgets | Separate global-search behavior study because attraction basins/acceptance can change |
-| Focused alternative global search: adaptive MC and CSA | Proposed first shortlist after verified local baseline, using the [bounded staged experiment protocol](focused-search-optimizer-experiments.md); other global methods remain deferred |
+| Focused alternative global search: LGA and CSA | Proposed first shortlist after verified local baseline, using the [bounded staged experiment protocol](focused-search-optimizer-experiments.md); other global methods remain deferred |
 | Flexible receptor residues, macrocycle closure, covalent docking, multiple ligands | New chemistry/geometry contract and fixtures; separate feature scope |
 | Specialized metal/water/cofactor models | Explicit preparation and scientific validation, beyond recognizing a raw label |
 | Checkpoint/resume | Long-run restart cost justifies a complete versioned state contract |
