@@ -38,6 +38,23 @@ All twelve *design* PRs branch independently from this pinned main and add one d
 
 Parallel-safe increments: CPU chemistry/feature fixtures (11), custom CPU terms (09), traditional CPU oracle (07), parity diagnostics (02), and benchmark harness (12) can proceed independently after baseline triage. Shared device/lib.rs, driver.rs, local_opt.rs, grid.rs, scoring dispatch, manifest schema and CLI entry points require serial ownership or agreed API changes, rebasing each consumer on the accepted upstream increment. Do not copy entire implementation branches or repeat closed #16–19. Those designs are already in main via 379a8005, with subsequent partial code in e18ac8ea/05580198 and fixes. 03 owns the common runtime interface, 04 owns work accounting, 11 owns chemistry metadata and task journal, 06 owns resource/event admission, 02 owns parity diagnostics, 07/09 own score semantics, 08 owns computation-only tuning, 12 owns release evidence. No claim that all these features are required for an initial narrower release.
 
+## Draft PR directory (all independent)
+
+- [#20 — [P0] WS01 — Integration stabilization, CI recovery and workstream coordination](https://github.com/eightmm/FerrumDock/pull/20)
+- [#21 — [P0] WS02 — Close CR-08 CUDA Rust numerical and trajectory parity gates](https://github.com/eightmm/FerrumDock/pull/21)
+- [#22 — [P0] WS03 — Unify typed docking runtime across CLI, screening and research API](https://github.com/eightmm/FerrumDock/pull/22)
+- [#23 — [P0] WS04 — Integrate MC, CSA and LGA with correct search accounting and symmetry](https://github.com/eightmm/FerrumDock/pull/23)
+- [#24 — [P0] WS05 — Complete resident MC archive and true mixed-ligand GPU execution](https://github.com/eightmm/FerrumDock/pull/24)
+- [#25 — [P1] WS06 — Connect measured GPU resources, asynchronous transfers and multi-device scheduling](https://github.com/eightmm/FerrumDock/pull/25)
+- [#26 — [P1] WS07 — Complete traditional Vina/Vinardo and AD4 molecular scoring parity](https://github.com/eightmm/FerrumDock/pull/26)
+- [#27 — [P1] WS08 — Accelerate scoring hot paths without changing the classical objective](https://github.com/eightmm/FerrumDock/pull/27)
+- [#28 — [P1] WS09 — Develop FerrumScore using EFF-Dock physical and PLIP-inspired interactions](https://github.com/eightmm/FerrumDock/pull/28)
+- [#29 — [P1] WS10 — Refine L-BFGS, molecular geometry scaling and line search with bounded experiments](https://github.com/eightmm/FerrumDock/pull/29)
+- [#30 — [P2] WS11 — Connect chemistry preparation, streaming, recovery and research workflows](https://github.com/eightmm/FerrumDock/pull/30)
+- [#31 — [P2] WS12 — Build representative scientific benchmark and reproducible supported release](https://github.com/eightmm/FerrumDock/pull/31)
+
+The linked PRs are implementation-plan documents, not evidence that the features are implemented. Their eventual code PRs must follow the ownership and dependency order above.
+
 ## Acceptance
 
 - Full CPU CI is green on the actual reviewed commit, not a prior SHA. Record a cancelled run as cancelled and reproduce any prior failure that still applies. No false pass via ignore, skipped suite or loosened tolerance.
