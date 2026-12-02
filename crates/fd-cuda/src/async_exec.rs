@@ -165,6 +165,14 @@ impl ExecutionReport {
                 && self.outcomes[s.id.0] == StageOutcome::Completed
         })
     }
+
+    /// True when no stage remains in the unverified [`StageOutcome::Issued`] state.
+    pub fn all_synchronized(&self) -> bool {
+        !self
+            .outcomes
+            .iter()
+            .any(|o| matches!(o, StageOutcome::Issued))
+    }
 }
 
 /// Run the plan; failures never abort unrelated batches and never fall back.
@@ -172,7 +180,10 @@ impl ExecutionReport {
 /// Async stream submission yields [`StageOutcome::Issued`]. Only after
 /// [`StageExecutor::synchronize`] verifies device completion of a
 /// [`StageKind::D2hReadout`] stage are that readout and its issued
-/// dependencies marked [`StageOutcome::Completed`].
+/// dependencies marked [`StageOutcome::Completed`]. Any remaining issued stage
+/// whose readout failed to issue or failed to synchronize is still drained via
+/// [`StageExecutor::synchronize`] before returning so no device work or buffer
+/// lease stays unsynchronized.
 pub fn execute_plan<E: StageExecutor>(
     plan: &ExecutionPlan,
     executor: &mut E,
@@ -230,6 +241,17 @@ pub fn execute_plan<E: StageExecutor>(
             Err(e) => {
                 outcomes[stage.id.0] = StageOutcome::Failed(e);
             }
+        }
+    }
+
+    // Drain any still-Issued stages (for example when readout submission failed)
+    // so execute_plan never returns with unverified in-flight device work.
+    for stage in &plan.stages {
+        if outcomes[stage.id.0] == StageOutcome::Issued {
+            outcomes[stage.id.0] = match executor.synchronize(stage) {
+                Ok(()) => StageOutcome::Completed,
+                Err(e) => StageOutcome::Failed(e),
+            };
         }
     }
 

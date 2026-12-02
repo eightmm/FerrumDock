@@ -141,6 +141,20 @@ fn failure_propagates_to_dependents_only_without_fallback() {
             if plan.stages()[sid.0].kind == StageKind::D2hReadout { batch: 0 }
     ));
 
+    // Failed D2H readout issue must still drain all previously issued stages.
+    let plan1 = ExecutionPlan::pipeline(1).unwrap();
+    let mut r_d2h_fail = Recorder {
+        order: vec![],
+        issued: HashSet::new(),
+        synced: HashSet::new(),
+        fail_on: Some(StageKind::D2hReadout { batch: 0 }),
+        fail_sync_on: None,
+    };
+    let rep_d2h_fail = execute_plan(&plan1, &mut r_d2h_fail).unwrap();
+    assert!(!rep_d2h_fail.batch_readable(&plan1, 0));
+    assert!(rep_d2h_fail.all_synchronized());
+    assert_eq!(r_d2h_fail.synced.len(), 3);
+
     // A failed grid upload skips every kernel and readout.
     let mut r = Recorder {
         order: vec![],

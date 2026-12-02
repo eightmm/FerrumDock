@@ -352,11 +352,13 @@ fn prepared_molecule_digest(mol: &PreparedMolecule) -> String {
     for a in &mol.atoms {
         let _ = writeln!(
             text,
-            "a:{}:{:?}:{:?}:{:?}:{}:{},{},{}:{}",
+            "a:{}:{:?}:{:?}:{:?}:{:?}:{:?}:{}:{},{},{}:{}",
             a.raw.serial,
             a.element,
             a.raw.ad_type,
             a.xs_type,
+            a.formal_charge,
+            a.isotope,
             a.rigid_fragment,
             bits(a.raw.position_angstrom.x),
             bits(a.raw.position_angstrom.y),

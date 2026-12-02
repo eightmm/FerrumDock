@@ -330,4 +330,11 @@ fn provenance_tracks_every_result_affecting_request_field() {
     r.ligand = MoleculeSource::Prepared(Box::new(alt_lig));
     let alt_digest = dock(&r, None).unwrap().provenance.request_digest;
     assert_ne!(alt_digest, base.request_digest);
+
+    let mut iso_lig = prepared("one_torsion_ligand.fdmol");
+    iso_lig.atoms[0].isotope = Some(13);
+    let mut r = request();
+    r.ligand = MoleculeSource::Prepared(Box::new(iso_lig));
+    let iso_digest = dock(&r, None).unwrap().provenance.request_digest;
+    assert_ne!(iso_digest, base.request_digest);
 }

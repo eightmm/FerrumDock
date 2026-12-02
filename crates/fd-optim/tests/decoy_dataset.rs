@@ -516,7 +516,7 @@ fn as_str(j: &J) -> &str {
 
 struct SdfBlock {
     title: String,
-    atoms: Vec<(f64, f64, f64, String)>,
+    atoms: Vec<(f64, f64, f64, String, u8)>,
     bonds: Vec<(usize, usize, u8)>,
     props: Vec<String>,
     tags: Vec<(String, String)>,
@@ -539,6 +539,7 @@ fn parse_sdf(text: &str) -> Vec<SdfBlock> {
                         l[10..20].trim().parse().unwrap(),
                         l[20..30].trim().parse().unwrap(),
                         l[31..34].trim().to_string(),
+                        l[36..39].trim().parse().unwrap(),
                     )
                 })
                 .collect();
@@ -656,9 +657,11 @@ fn jsonl_roundtrip_matches_sdf_and_manifest() {
             coords_sha256(&d.atom_coords)
         );
         assert_eq!(tag(blk, "coords_sha256"), coords_sha256(&d.atom_coords));
-        // Atom order and topology are the input's, unchanged, including M CHG / M ISO.
+        // Atom order and topology are the input's, unchanged, including atom charge codes & M CHG / M ISO.
         let elems: Vec<&str> = blk.atoms.iter().map(|a| a.3.as_str()).collect();
+        let chg_codes: Vec<u8> = blk.atoms.iter().map(|a| a.4).collect();
         assert_eq!(elems, ["C", "C", "O", "N"]);
+        assert_eq!(chg_codes, [0, 0, 5, 3]);
         assert_eq!(blk.bonds, inp.topology.bonds);
         assert!(blk.props.iter().any(|l| l == "M  CHG  2   3  -1   4   1"));
         assert!(blk.props.iter().any(|l| l == "M  ISO  2   2  13   4  15"));
@@ -874,6 +877,8 @@ fn reference_atom_count_mismatch_and_bad_inputs_are_errors() {
         Box::new(|i| i.topology.elements.pop().map(drop).unwrap_or(())),
         Box::new(|i| i.topology.elements[0] = "Carbon".into()),
         Box::new(|i| i.topology.elements[0] = "1".into()),
+        Box::new(|i| i.topology.elements[0] = "Xx".into()),
+        Box::new(|i| i.topology.elements[0] = "A".into()),
         Box::new(|i| i.topology.formal_charges.pop().map(drop).unwrap_or(())),
         Box::new(|i| i.topology.formal_charges[0] = 16),
         Box::new(|i| i.topology.formal_charges[0] = -16),
