@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt::{self, Write as _};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write as _};
+use std::io::{self, Seek, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -360,12 +360,32 @@ impl TempFile {
         self.file.metadata().map(|meta| meta.len())
     }
 
-    /// Reads at most `keep` bytes from the start of the already-open descriptor.
+    /// Reads at most `keep` bytes from offset 0; Unix `read_at` neither uses nor moves the shared file offset.
     fn read_head(&mut self, keep: usize) -> io::Result<Vec<u8>> {
-        self.file.seek(SeekFrom::Start(0))?;
-        let mut bytes = Vec::new();
-        (&mut self.file).take(keep as u64).read_to_end(&mut bytes)?;
-        Ok(bytes)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::FileExt;
+            let mut bytes = vec![0u8; keep];
+            let mut filled = 0usize;
+            while filled < keep {
+                match self.file.read_at(&mut bytes[filled..], filled as u64) {
+                    Ok(0) => break,
+                    Ok(n) => filled += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            bytes.truncate(filled);
+            Ok(bytes)
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::Read;
+            self.file.seek(SeekFrom::Start(0))?;
+            let mut bytes = Vec::new();
+            (&mut self.file).take(keep as u64).read_to_end(&mut bytes)?;
+            Ok(bytes)
+        }
     }
 }
 
@@ -526,7 +546,7 @@ impl ExternalRescorer {
         let out = stdout_file
             .read_head(limit.saturating_add(1))
             .map_err(RescoreError::AdapterIo)?;
-        if out.len() > limit {
+        if out.len() > limit || stdout_file.len().map_err(RescoreError::AdapterIo)? > limit as u64 {
             return Err(RescoreError::OutputTooLarge {
                 stream: "stdout",
                 limit,
