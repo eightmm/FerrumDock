@@ -17,15 +17,16 @@
 //!     --ferrumdock-bin target/release/ferrumdock --json benchmarks/fd009_manifest.json
 //!
 //! Other options: `--fixtures DIR`, `--max-seconds N` (Part C stops launching
-//! runs after this wall time, default 170), `--grid-repeats N` (default 5),
-//! `--dock-seed N` (default 42), `--skip-dock`.
+//! runs after this wall time, default 600), `--grid-repeats N` (default 5),
+//! `--dock-seed N`, `--dock-seeds 42,43,44` (default 42,43,44),
+//! `--lbfgs-history 3,5,7,11` (default 3,5,7,11), `--skip-dock`.
 #![allow(dead_code)]
 
 use fd_cuda::{
     CudaLocalOptimizerVariant, CudaScoringProfile, CudaSession, FdAtomSiteF32, FdGridHeaderF32,
     FdIntraPairU32, FdLigandAtomTemplateF32, FdLocalOptAtomF32, LocalOptLigandDesc,
     LocalOptOptions, LocalOptPoseF32, LocalOptTermination, LocalOptVariantParams, TorsionJointDesc,
-    FD_NO_XS_TYPE,
+    FD_LBFGS_MAX_HISTORY, FD_NO_XS_TYPE,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
@@ -134,6 +135,28 @@ impl AdType {
 
     fn is_hydrogen(self) -> bool {
         matches!(self, Self::H | Self::Hd)
+    }
+
+    fn element_atomic_number(self) -> u64 {
+        match self {
+            Self::H | Self::Hd => 1,
+            Self::C | Self::A => 6,
+            Self::N | Self::Na => 7,
+            Self::O | Self::Oa => 8,
+            Self::F => 9,
+            Self::Mg => 12,
+            Self::Si => 14,
+            Self::P => 15,
+            Self::S | Self::Sa => 16,
+            Self::Cl => 17,
+            Self::Ca => 20,
+            Self::Mn => 25,
+            Self::Fe => 26,
+            Self::Zn => 30,
+            Self::Br => 35,
+            Self::I => 53,
+            Self::At => 85,
+        }
     }
 }
 
@@ -279,28 +302,93 @@ fn parse_pdbqt_atom(line: &str) -> RawAtom {
     }
 }
 
-fn parse_fdmol_bonds(
-    path: &Path,
-    serial_to_index: &BTreeMap<u32, usize>,
-) -> Vec<(usize, usize, bool)> {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FdmolAtomMeta {
+    formal_charge: Option<i8>,
+    isotope: Option<u16>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FdmolBond {
+    atom_a: usize,
+    atom_b: usize,
+    order_tag: u8,
+    aromatic: bool,
+    rotatable: bool,
+}
+
+struct FdmolGraph {
+    atom_meta: BTreeMap<usize, FdmolAtomMeta>,
+    bonds: Vec<FdmolBond>,
+}
+
+fn parse_fdmol_graph(path: &Path, serial_to_index: &BTreeMap<u32, usize>) -> FdmolGraph {
     let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let mut atom_meta = BTreeMap::new();
     let mut bonds = Vec::new();
     for line in text.lines() {
         let line = line.trim();
+        if line.starts_with("atom ") {
+            let mut parts = line.split_ascii_whitespace();
+            let _ = parts.next();
+            let serial: u32 = parts.next().expect("atom serial").parse().expect("u32");
+            let idx = serial_to_index[&serial];
+            let mut meta = FdmolAtomMeta::default();
+            for field in parts {
+                if let Some((k, v)) = field.split_once('=') {
+                    match k {
+                        "formal_charge" => meta.formal_charge = Some(v.parse().expect("i8")),
+                        "isotope" => meta.isotope = Some(v.parse().expect("u16")),
+                        _ => {}
+                    }
+                }
+            }
+            atom_meta.insert(idx, meta);
+            continue;
+        }
         if !line.starts_with("bond ") {
             continue;
         }
         let parts: Vec<&str> = line.split_ascii_whitespace().collect();
         let sa: u32 = parts[1].parse().expect("bond serial a");
         let sb: u32 = parts[2].parse().expect("bond serial b");
+        let order_tag = match parts[3] {
+            "single" => 1,
+            "double" => 2,
+            "triple" => 3,
+            "aromatic" => 4,
+            other => panic!("unsupported bond order {other:?}"),
+        };
+        let aromatic = parts
+            .iter()
+            .find_map(|p| p.strip_prefix("aromatic="))
+            .map(|v| v == "true")
+            .expect("aromatic flag");
         let rot = parts
             .iter()
             .find_map(|p| p.strip_prefix("rotatable="))
             .map(|v| v == "true")
             .expect("rotatable flag");
-        bonds.push((serial_to_index[&sa], serial_to_index[&sb], rot));
+        bonds.push(FdmolBond {
+            atom_a: serial_to_index[&sa],
+            atom_b: serial_to_index[&sb],
+            order_tag,
+            aromatic,
+            rotatable: rot,
+        });
     }
-    bonds
+    FdmolGraph { atom_meta, bonds }
+}
+
+fn parse_fdmol_bonds(
+    path: &Path,
+    serial_to_index: &BTreeMap<u32, usize>,
+) -> Vec<(usize, usize, bool)> {
+    parse_fdmol_graph(path, serial_to_index)
+        .bonds
+        .into_iter()
+        .map(|b| (b.atom_a, b.atom_b, b.rotatable))
+        .collect()
 }
 
 fn compute_xs_types(atoms: &[RawAtom], bonds: &[(usize, usize, bool)]) -> Vec<Option<u32>> {
@@ -341,6 +429,140 @@ fn parse_receptor(dir: &Path) -> (usize, Vec<(Vec3, u32)>) {
     (atoms.len(), sites)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct GraphNodeLabel {
+    element_key: u64,
+    formal_charge: Option<i8>,
+    isotope: Option<u16>,
+    aromatic: bool,
+    xs_type_id: Option<u32>,
+    attached_h_count: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AutomorphismGroup {
+    atom_count: usize,
+    permutations: Vec<Vec<usize>>,
+    exact: bool,
+}
+
+impl AutomorphismGroup {
+    fn metric_name(&self) -> &'static str {
+        if self.exact {
+            "automorphism-exact-rmsd"
+        } else {
+            "automorphism-capped-rmsd"
+        }
+    }
+
+    fn compute(
+        labels: &[GraphNodeLabel],
+        bonds: &[(usize, usize, u8)],
+        max_automorphisms: usize,
+    ) -> Self {
+        let n = labels.len();
+        assert!(n > 0 && max_automorphisms > 0);
+        let mut adj: Vec<BTreeMap<usize, u8>> = vec![BTreeMap::new(); n];
+        for &(a, b, tag) in bonds {
+            assert!(a < n && b < n && a != b, "invalid bond endpoint");
+            assert!(adj[a].insert(b, tag).is_none(), "duplicate bond");
+            adj[b].insert(a, tag);
+        }
+
+        let signatures: Vec<(GraphNodeLabel, Vec<(u8, GraphNodeLabel)>)> = (0..n)
+            .map(|i| {
+                let mut neigh: Vec<(u8, GraphNodeLabel)> =
+                    adj[i].iter().map(|(&nb, &tag)| (tag, labels[nb])).collect();
+                neigh.sort();
+                (labels[i], neigh)
+            })
+            .collect();
+
+        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for i in 0..n {
+            for j in 0..n {
+                if signatures[i] == signatures[j] {
+                    buckets[i].push(j);
+                }
+            }
+            if let Some(pos) = buckets[i].iter().position(|&x| x == i) {
+                buckets[i].swap(0, pos);
+            }
+        }
+
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&i| (buckets[i].len(), usize::MAX - adj[i].len(), i));
+
+        let mut perm = vec![usize::MAX; n];
+        let mut used = vec![false; n];
+        let mut permutations = Vec::new();
+        let mut truncated = false;
+
+        struct Ctx<'a> {
+            order: &'a [usize],
+            adj: &'a [BTreeMap<usize, u8>],
+            buckets: &'a [Vec<usize>],
+            max_automorphisms: usize,
+            perm: &'a mut [usize],
+            used: &'a mut [bool],
+            permutations: &'a mut Vec<Vec<usize>>,
+            truncated: &'a mut bool,
+        }
+
+        fn dfs(depth: usize, ctx: &mut Ctx<'_>) {
+            if *ctx.truncated {
+                return;
+            }
+            if depth == ctx.order.len() {
+                ctx.permutations.push(ctx.perm.to_vec());
+                if ctx.permutations.len() >= ctx.max_automorphisms {
+                    *ctx.truncated = true;
+                }
+                return;
+            }
+            let u = ctx.order[depth];
+            for &v in &ctx.buckets[u] {
+                if ctx.used[v] {
+                    continue;
+                }
+                let ok = ctx.adj[u].iter().all(|(&u_nb, &tag)| {
+                    let v_nb = ctx.perm[u_nb];
+                    v_nb == usize::MAX || ctx.adj[v].get(&v_nb) == Some(&tag)
+                });
+                if !ok {
+                    continue;
+                }
+                ctx.perm[u] = v;
+                ctx.used[v] = true;
+                dfs(depth + 1, ctx);
+                ctx.used[v] = false;
+                ctx.perm[u] = usize::MAX;
+                if *ctx.truncated {
+                    return;
+                }
+            }
+        }
+
+        let mut ctx = Ctx {
+            order: &order,
+            adj: &adj,
+            buckets: &buckets,
+            max_automorphisms,
+            perm: &mut perm,
+            used: &mut used,
+            permutations: &mut permutations,
+            truncated: &mut truncated,
+        };
+        dfs(0, &mut ctx);
+
+        Self {
+            atom_count: n,
+            permutations,
+            exact: !truncated,
+        }
+    }
+}
+
 struct ParsedLigand {
     atoms: Vec<RawAtom>,
     xs_types: Vec<Option<u32>>,
@@ -349,6 +571,7 @@ struct ParsedLigand {
     intra_pairs: Vec<FdIntraPairU32>,
     heavy_atom_indices: Vec<usize>,
     templates: Vec<FdLigandAtomTemplateF32>,
+    automorphisms: AutomorphismGroup,
 }
 
 fn ordered(a: usize, b: usize) -> (usize, usize) {
@@ -422,7 +645,12 @@ fn parse_ligand(dir: &Path) -> ParsedLigand {
         }
     }
 
-    let bonds = parse_fdmol_bonds(&dir.join("ligand.fdmol"), &serial_to_index);
+    let fdmol = parse_fdmol_graph(&dir.join("ligand.fdmol"), &serial_to_index);
+    let bonds: Vec<(usize, usize, bool)> = fdmol
+        .bonds
+        .iter()
+        .map(|b| (b.atom_a, b.atom_b, b.rotatable))
+        .collect();
     let xs_types = compute_xs_types(&atoms, &bonds);
 
     let mut adj = vec![Vec::new(); atoms.len()];
@@ -519,6 +747,44 @@ fn parse_ligand(dir: &Path) -> ParsedLigand {
         }
     }
 
+    // Heavy-atom graph automorphisms for symmetry-corrected RMSD.
+    let mut full_to_heavy = vec![None; atoms.len()];
+    for (hi, &full_idx) in heavy_atom_indices.iter().enumerate() {
+        full_to_heavy[full_idx] = Some(hi);
+    }
+    let mut heavy_arom = vec![false; heavy_atom_indices.len()];
+    let mut attached_h = vec![0u16; heavy_atom_indices.len()];
+    let mut heavy_bonds = Vec::new();
+    for b in &fdmol.bonds {
+        match (full_to_heavy[b.atom_a], full_to_heavy[b.atom_b]) {
+            (Some(ha), Some(hb)) => {
+                heavy_arom[ha] |= b.aromatic;
+                heavy_arom[hb] |= b.aromatic;
+                let tag = (b.order_tag << 1) | u8::from(b.aromatic);
+                heavy_bonds.push((ha, hb, tag));
+            }
+            (Some(ha), None) => attached_h[ha] += 1,
+            (None, Some(hb)) => attached_h[hb] += 1,
+            (None, None) => {}
+        }
+    }
+    let heavy_labels: Vec<GraphNodeLabel> = heavy_atom_indices
+        .iter()
+        .enumerate()
+        .map(|(hi, &full_idx)| {
+            let meta = fdmol.atom_meta.get(&full_idx).copied().unwrap_or_default();
+            GraphNodeLabel {
+                element_key: atoms[full_idx].ad_type.element_atomic_number(),
+                formal_charge: meta.formal_charge,
+                isotope: meta.isotope,
+                aromatic: heavy_arom[hi],
+                xs_type_id: xs_types[full_idx],
+                attached_h_count: attached_h[hi],
+            }
+        })
+        .collect();
+    let automorphisms = AutomorphismGroup::compute(&heavy_labels, &heavy_bonds, 1024);
+
     ParsedLigand {
         atoms,
         xs_types,
@@ -527,6 +793,7 @@ fn parse_ligand(dir: &Path) -> ParsedLigand {
         intra_pairs,
         heavy_atom_indices,
         templates,
+        automorphisms,
     }
 }
 
@@ -1267,6 +1534,189 @@ fn run_opt_part(
     ])
 }
 
+fn run_opt01_history_ablation(
+    session: &CudaSession,
+    fx: &Fixture,
+    profile: CudaScoringProfile,
+    grid: &fd_cuda::GpuReceptorGrid,
+    poses: &[LocalOptPoseF32],
+    histories: &[u32],
+) -> J {
+    let desc = build_ligand_desc(fx, profile);
+    let mut ws = session
+        .create_local_opt_workspace(grid, &desc, profile.default_weights(), poses.len())
+        .expect("workspace");
+    let base = LocalOptOptions {
+        max_evaluations: LOCAL_EVALS,
+        ..LocalOptOptions::default()
+    };
+    let one = ws
+        .minimize_batch_with_variant(
+            grid,
+            CudaLocalOptimizerVariant::Opt00Bfgs,
+            poses,
+            LocalOptOptions {
+                max_evaluations: 1,
+                ..base
+            },
+            LocalOptVariantParams::default(),
+        )
+        .expect("initial energy");
+    let init: Vec<f64> = one
+        .results
+        .iter()
+        .map(|r| f64::from(r.total_energy))
+        .collect();
+
+    let mut rows = Vec::new();
+    for &history in histories {
+        let params = LocalOptVariantParams {
+            lbfgs_history: history,
+            ..LocalOptVariantParams::default()
+        };
+        let warm = ws.minimize_batch_with_variant(
+            grid,
+            CudaLocalOptimizerVariant::Opt01Lbfgs,
+            poses,
+            base,
+            params,
+        );
+        match warm {
+            Err(err) => {
+                rows.push(obj(vec![
+                    ("lbfgs_history", i(history as usize)),
+                    ("status", s("rejected")),
+                    ("supported_on_cuda", J::Bool(false)),
+                    ("cuda_max_lbfgs_history", i(FD_LBFGS_MAX_HISTORY as usize)),
+                    ("error", s(&err.to_string())),
+                    ("final_energy", J::Null),
+                    ("mean_evaluations", J::Null),
+                    ("mean_iterations", J::Null),
+                    ("termination", J::Null),
+                    ("feasible_within_1e-3_box", J::Null),
+                    ("final_not_worse_than_initial", J::Null),
+                    ("kernel_ms_mean", J::Null),
+                    ("kernel_ms_min", J::Null),
+                    ("wall_ms_mean", J::Null),
+                    ("timed_repeats", i(0)),
+                    ("bitwise_repeatable_across_repeats", J::Null),
+                ]));
+            }
+            Ok(warm_res) => {
+                drop(warm_res);
+                let (mut kernel, mut wall) = (vec![], vec![]);
+                let mut first = None;
+                let mut deterministic = true;
+                for rep in 0..OPT_REPEATS {
+                    let t = Instant::now();
+                    let res = ws
+                        .minimize_batch_with_variant(
+                            grid,
+                            CudaLocalOptimizerVariant::Opt01Lbfgs,
+                            poses,
+                            base,
+                            params,
+                        )
+                        .expect("timed opt01 history batch");
+                    wall.push(t.elapsed().as_secs_f64() * 1000.0);
+                    kernel.push(res.timing.kernel_ms);
+                    if rep == 0 {
+                        first = Some(res);
+                    } else if let Some(f) = &first {
+                        deterministic &= f
+                            .results
+                            .iter()
+                            .zip(&res.results)
+                            .all(|(a, b)| a.total_energy.to_bits() == b.total_energy.to_bits());
+                    }
+                }
+                let res = first.expect("one repeat");
+                let energies: Vec<f64> = res
+                    .results
+                    .iter()
+                    .map(|r| f64::from(r.total_energy))
+                    .collect();
+                let evals: Vec<f64> = res
+                    .results
+                    .iter()
+                    .map(|r| f64::from(r.evaluations))
+                    .collect();
+                let iters: Vec<f64> = res
+                    .results
+                    .iter()
+                    .map(|r| f64::from(r.iterations))
+                    .collect();
+                let mut term: BTreeMap<&str, usize> = [
+                    "gradient-converged",
+                    "maximum-iterations",
+                    "maximum-evaluations",
+                    "line-search-failed",
+                    "numerical-failure",
+                    "best-state-not-converged",
+                ]
+                .into_iter()
+                .map(|k| (k, 0))
+                .collect();
+                for r in &res.results {
+                    let label = match r.termination {
+                        LocalOptTermination::GradientConverged => "gradient-converged",
+                        LocalOptTermination::MaximumIterations => "maximum-iterations",
+                        LocalOptTermination::MaximumEvaluations => "maximum-evaluations",
+                        LocalOptTermination::LineSearchFailed => "line-search-failed",
+                        LocalOptTermination::NumericalFailure => "numerical-failure",
+                        LocalOptTermination::BestStateNotConverged => "best-state-not-converged",
+                    };
+                    *term.get_mut(label).unwrap() += 1;
+                }
+                let feasible = res.results.iter().filter(|r| r.is_feasible(1e-3)).count();
+                let improved = res
+                    .results
+                    .iter()
+                    .zip(&init)
+                    .filter(|(r, e)| f64::from(r.total_energy) <= **e)
+                    .count();
+                rows.push(obj(vec![
+                    ("lbfgs_history", i(history as usize)),
+                    ("status", s("completed")),
+                    ("supported_on_cuda", J::Bool(true)),
+                    ("cuda_max_lbfgs_history", i(FD_LBFGS_MAX_HISTORY as usize)),
+                    ("error", J::Null),
+                    ("final_energy", stats_json(&summarize(&energies))),
+                    ("mean_evaluations", n(mean(&evals))),
+                    ("mean_iterations", n(mean(&iters))),
+                    (
+                        "termination",
+                        J::Obj(
+                            term.into_iter()
+                                .map(|(k, v)| (k.to_string(), i(v)))
+                                .collect(),
+                        ),
+                    ),
+                    ("feasible_within_1e-3_box", i(feasible)),
+                    ("final_not_worse_than_initial", i(improved)),
+                    ("kernel_ms_mean", n(mean(&kernel))),
+                    (
+                        "kernel_ms_min",
+                        n(kernel.iter().cloned().fold(f64::MAX, f64::min)),
+                    ),
+                    ("wall_ms_mean", n(mean(&wall))),
+                    ("timed_repeats", i(OPT_REPEATS)),
+                    ("bitwise_repeatable_across_repeats", J::Bool(deterministic)),
+                ]));
+            }
+        }
+    }
+
+    obj(vec![
+        ("complex", s(fx.id)),
+        ("profile", s(profile_name(profile))),
+        ("optimizer", s("opt01")),
+        ("poses", i(poses.len())),
+        ("max_evaluations", i(LOCAL_EVALS as usize)),
+        ("histories", J::Arr(rows)),
+    ])
+}
+
 // ---------------------------------------------------------------------------
 // Part C: end-to-end `ferrumdock dock`.
 // ---------------------------------------------------------------------------
@@ -1300,6 +1750,11 @@ struct DockOut {
     rmsd_top1: Option<f64>,
     rmsd_min: Option<f64>,
     rmsd_min_rank: Option<usize>,
+    sym_rmsd_top1: Option<f64>,
+    sym_rmsd_min: Option<f64>,
+    sym_rmsd_min_rank: Option<usize>,
+    automorphism_count: usize,
+    automorphism_exact: bool,
     cuda_device: String,
     /// `ptx=` token of the `cuda_device` line; only `bundled` is accepted.
     ptx_source: Option<String>,
@@ -1318,6 +1773,8 @@ impl DockOut {
             && fin(self.wall_ms)
             && fin(self.rmsd_top1)
             && fin(self.rmsd_min)
+            && fin(self.sym_rmsd_top1)
+            && fin(self.sym_rmsd_min)
             && self.ptx_source.as_deref() == Some("bundled")
     }
 
@@ -1331,6 +1788,8 @@ impl DockOut {
             ("process_wall_ms", fin(self.wall_ms)),
             ("rmsd_top1", fin(self.rmsd_top1)),
             ("rmsd_min", fin(self.rmsd_min)),
+            ("sym_rmsd_top1", fin(self.sym_rmsd_top1)),
+            ("sym_rmsd_min", fin(self.sym_rmsd_min)),
             ("ptx_source", self.ptx_source.as_deref() == Some("bundled")),
         ]
         .iter()
@@ -1440,6 +1899,24 @@ fn heavy_rmsd(a: &[[f64; 3]], b: &[[f64; 3]]) -> f64 {
     (sum / a.len() as f64).sqrt()
 }
 
+fn sym_heavy_rmsd(a: &[[f64; 3]], b: &[[f64; 3]], group: &AutomorphismGroup) -> f64 {
+    assert_eq!(a.len(), group.atom_count);
+    assert_eq!(b.len(), group.atom_count);
+    let mut best_sq = f64::INFINITY;
+    for perm in &group.permutations {
+        let mut sum_sq = 0.0;
+        for (i, &mapped) in perm.iter().enumerate() {
+            let p = a[i];
+            let q = b[mapped];
+            sum_sq += (p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2);
+        }
+        if sum_sq < best_sq {
+            best_sq = sum_sq;
+        }
+    }
+    (best_sq / a.len() as f64).sqrt()
+}
+
 fn run_dock(
     bin: &Path,
     fx: &Fixture,
@@ -1521,6 +1998,9 @@ fn run_dock(
                 && !models.is_empty()
                 && models.iter().all(|m| m.len() == crystal.len())
             {
+                let group = &fx.ligand.automorphisms;
+                out.automorphism_count = group.permutations.len();
+                out.automorphism_exact = group.exact;
                 let r: Vec<f64> = models.iter().map(|m| heavy_rmsd(crystal, m)).collect();
                 out.rmsd_top1 = Some(r[0]).filter(|v| v.is_finite());
                 let (idx, min) =
@@ -1530,6 +2010,19 @@ fn run_dock(
                     );
                 out.rmsd_min = Some(min).filter(|v| v.is_finite());
                 out.rmsd_min_rank = Some(idx + 1);
+
+                let sr: Vec<f64> = models
+                    .iter()
+                    .map(|m| sym_heavy_rmsd(crystal, m, group))
+                    .collect();
+                out.sym_rmsd_top1 = Some(sr[0]).filter(|v| v.is_finite());
+                let (sidx, smin) =
+                    sr.iter().enumerate().fold(
+                        (0, f64::MAX),
+                        |a, (k, v)| if *v < a.1 { (k, *v) } else { a },
+                    );
+                out.sym_rmsd_min = Some(smin).filter(|v| v.is_finite());
+                out.sym_rmsd_min_rank = Some(sidx + 1);
             } else if out.error.is_empty() {
                 out.error = "pose heavy-atom count differs from crystal ligand".to_string();
             }
@@ -1570,6 +2063,25 @@ fn dock_json(spec: &DockSpec, o: &DockOut) -> J {
         ("rmsd_top1_angstrom", opt_n(o.rmsd_top1)),
         ("rmsd_min_over_modes_angstrom", opt_n(o.rmsd_min)),
         ("rmsd_min_mode_rank", opt_i(o.rmsd_min_rank)),
+        ("sym_rmsd_top1_angstrom", opt_n(o.sym_rmsd_top1)),
+        ("sym_rmsd_min_over_modes_angstrom", opt_n(o.sym_rmsd_min)),
+        ("sym_rmsd_min_mode_rank", opt_i(o.sym_rmsd_min_rank)),
+        (
+            "automorphism_count",
+            if o.automorphism_count > 0 {
+                i(o.automorphism_count)
+            } else {
+                J::Null
+            },
+        ),
+        (
+            "automorphism_exact",
+            if o.automorphism_count > 0 {
+                J::Bool(o.automorphism_exact)
+            } else {
+                J::Null
+            },
+        ),
         ("modes_written", opt_i(o.modes)),
         ("total_evaluations", opt_n(o.total_evaluations)),
         ("gpu_grid_kernel_ms", opt_n(o.gpu_grid_kernel_ms)),
@@ -1603,11 +2115,11 @@ impl DockRunner<'_> {
         self.seq += 1;
         let out = run_dock(self.bin, fx, spec, crystal, self.seq);
         println!(
-            "  dock {:>4} {:>5} {:>7} ex={} mc={:>3} ev={} -> score {} rmsd1 {} min {} gpu {} ms total {} ms{}",
-            spec.complex, spec.optimizer, spec.scoring, spec.exhaustiveness, spec.mc_steps,
+            "  dock {:>4} {:>5} {:>7} s={} ex={} mc={:>3} ev={} -> score {} raw1 {} sym1 {} smin {} gpu {} ms total {} ms{}",
+            spec.complex, spec.optimizer, spec.scoring, spec.seed, spec.exhaustiveness, spec.mc_steps,
             spec.local_evals, opt_fmt(out.best_score, 8, 3), opt_fmt(out.rmsd_top1, 6, 2),
-            opt_fmt(out.rmsd_min, 6, 2), opt_fmt(out.gpu_kernel_ms, 8, 1),
-            opt_fmt(out.total_ms, 8, 1),
+            opt_fmt(out.sym_rmsd_top1, 6, 2), opt_fmt(out.sym_rmsd_min, 6, 2),
+            opt_fmt(out.gpu_kernel_ms, 8, 1), opt_fmt(out.total_ms, 8, 1),
             if out.error.is_empty() { String::new() } else { format!(" ERROR {}", out.error) }
         );
         out
@@ -1642,6 +2154,227 @@ fn ptx_header(ptx: &str) -> String {
     parts.join("; ")
 }
 
+fn parse_csv_u32(raw: &str, flag: &str) -> Vec<u32> {
+    let vals: Vec<u32> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse::<u32>()
+                .unwrap_or_else(|_| panic!("{flag}: invalid integer {s:?}"))
+        })
+        .collect();
+    assert!(!vals.is_empty(), "{flag}: must not be empty");
+    assert!(
+        vals.iter().all(|&v| v >= 1),
+        "{flag}: all values must be >= 1"
+    );
+    vals
+}
+
+fn parse_csv_u64(raw: &str, flag: &str) -> Vec<u64> {
+    let vals: Vec<u64> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse::<u64>()
+                .unwrap_or_else(|_| panic!("{flag}: invalid unsigned integer {s:?}"))
+        })
+        .collect();
+    assert!(!vals.is_empty(), "{flag}: must not be empty");
+    vals
+}
+
+fn agg_stats_json(vals: &[f64]) -> J {
+    if vals.is_empty() {
+        return J::Null;
+    }
+    let d = summarize(vals);
+    obj(vec![
+        ("mean", n(d.mean)),
+        ("min", n(d.min)),
+        ("max", n(d.max)),
+    ])
+}
+
+#[derive(Clone)]
+struct DockRunRecord {
+    spec: DockSpec,
+    out: DockOut,
+}
+
+fn summarize_dock_group(records: &[DockRunRecord], seeds: &[u64], group_by_scoring: bool) -> J {
+    let mut keys: Vec<&'static str> = Vec::new();
+    for r in records {
+        let k = if group_by_scoring {
+            r.spec.scoring
+        } else {
+            r.spec.optimizer
+        };
+        if !keys.contains(&k) {
+            keys.push(k);
+        }
+    }
+    let key_name = if group_by_scoring {
+        "scoring"
+    } else {
+        "optimizer"
+    };
+
+    let mut per_seed_mean = Vec::new();
+    let mut across_seeds = Vec::new();
+    let mut per_complex = Vec::new();
+
+    for &key in &keys {
+        let mut seed_scores = Vec::new();
+        let mut seed_raw1 = Vec::new();
+        let mut seed_raw_min = Vec::new();
+        let mut seed_sym1 = Vec::new();
+        let mut seed_sym_min = Vec::new();
+        let mut seed_evals = Vec::new();
+        let mut seed_gpu_ms = Vec::new();
+        let mut seed_total_ms = Vec::new();
+
+        for &seed in seeds {
+            let matching: Vec<&DockRunRecord> = records
+                .iter()
+                .filter(|r| {
+                    let k = if group_by_scoring {
+                        r.spec.scoring
+                    } else {
+                        r.spec.optimizer
+                    };
+                    r.spec.seed == seed && k == key
+                })
+                .collect();
+            let completed: Vec<&DockRunRecord> = matching
+                .iter()
+                .copied()
+                .filter(|r| r.out.completed())
+                .collect();
+            let all_ok = !matching.is_empty() && completed.len() == matching.len();
+            let avg = |f: fn(&DockOut) -> Option<f64>| -> Option<f64> {
+                if !all_ok {
+                    return None;
+                }
+                let vals: Vec<f64> = completed.iter().filter_map(|r| f(&r.out)).collect();
+                (vals.len() == completed.len()).then(|| mean(&vals))
+            };
+            let m_score = avg(|o| o.best_score);
+            let m_raw1 = avg(|o| o.rmsd_top1);
+            let m_raw_min = avg(|o| o.rmsd_min);
+            let m_sym1 = avg(|o| o.sym_rmsd_top1);
+            let m_sym_min = avg(|o| o.sym_rmsd_min);
+            let m_evals = avg(|o| o.total_evaluations);
+            let m_gpu = avg(|o| o.gpu_kernel_ms);
+            let m_total = avg(|o| o.total_ms);
+
+            if let (
+                Some(sc),
+                Some(r1),
+                Some(rm),
+                Some(s1),
+                Some(sm),
+                Some(ev),
+                Some(gp),
+                Some(tt),
+            ) = (
+                m_score, m_raw1, m_raw_min, m_sym1, m_sym_min, m_evals, m_gpu, m_total,
+            ) {
+                seed_scores.push(sc);
+                seed_raw1.push(r1);
+                seed_raw_min.push(rm);
+                seed_sym1.push(s1);
+                seed_sym_min.push(sm);
+                seed_evals.push(ev);
+                seed_gpu_ms.push(gp);
+                seed_total_ms.push(tt);
+            }
+
+            per_seed_mean.push(obj(vec![
+                ("seed", u(seed)),
+                (key_name, s(key)),
+                ("completed_complexes", i(completed.len())),
+                ("expected_complexes", i(matching.len())),
+                ("mean_score_kcal_mol", opt_n(m_score)),
+                ("mean_raw_rmsd_top1_angstrom", opt_n(m_raw1)),
+                ("mean_raw_rmsd_min_angstrom", opt_n(m_raw_min)),
+                ("mean_sym_rmsd_top1_angstrom", opt_n(m_sym1)),
+                ("mean_sym_rmsd_min_angstrom", opt_n(m_sym_min)),
+                ("mean_total_evaluations", opt_n(m_evals)),
+                ("mean_gpu_kernel_ms", opt_n(m_gpu)),
+                ("mean_total_ms", opt_n(m_total)),
+            ]));
+        }
+
+        across_seeds.push(obj(vec![
+            (key_name, s(key)),
+            ("complete_seeds", i(seed_scores.len())),
+            ("requested_seeds", i(seeds.len())),
+            ("score_kcal_mol", agg_stats_json(&seed_scores)),
+            ("raw_rmsd_top1_angstrom", agg_stats_json(&seed_raw1)),
+            ("raw_rmsd_min_angstrom", agg_stats_json(&seed_raw_min)),
+            ("sym_rmsd_top1_angstrom", agg_stats_json(&seed_sym1)),
+            ("sym_rmsd_min_angstrom", agg_stats_json(&seed_sym_min)),
+            ("total_evaluations", agg_stats_json(&seed_evals)),
+            ("gpu_kernel_ms", agg_stats_json(&seed_gpu_ms)),
+            ("total_ms", agg_stats_json(&seed_total_ms)),
+        ]));
+
+        for &cid in &COMPLEX_IDS {
+            let completed: Vec<&DockRunRecord> = records
+                .iter()
+                .filter(|r| {
+                    let k = if group_by_scoring {
+                        r.spec.scoring
+                    } else {
+                        r.spec.optimizer
+                    };
+                    r.spec.complex == cid && k == key && r.out.completed()
+                })
+                .collect();
+            let get = |f: fn(&DockOut) -> Option<f64>| -> Vec<f64> {
+                completed.iter().filter_map(|r| f(&r.out)).collect()
+            };
+            per_complex.push(obj(vec![
+                ("complex", s(cid)),
+                (key_name, s(key)),
+                ("complete_seeds", i(completed.len())),
+                ("score_kcal_mol", agg_stats_json(&get(|o| o.best_score))),
+                (
+                    "raw_rmsd_top1_angstrom",
+                    agg_stats_json(&get(|o| o.rmsd_top1)),
+                ),
+                (
+                    "raw_rmsd_min_angstrom",
+                    agg_stats_json(&get(|o| o.rmsd_min)),
+                ),
+                (
+                    "sym_rmsd_top1_angstrom",
+                    agg_stats_json(&get(|o| o.sym_rmsd_top1)),
+                ),
+                (
+                    "sym_rmsd_min_angstrom",
+                    agg_stats_json(&get(|o| o.sym_rmsd_min)),
+                ),
+                (
+                    "total_evaluations",
+                    agg_stats_json(&get(|o| o.total_evaluations)),
+                ),
+                ("gpu_kernel_ms", agg_stats_json(&get(|o| o.gpu_kernel_ms))),
+                ("total_ms", agg_stats_json(&get(|o| o.total_ms))),
+            ]));
+        }
+    }
+
+    obj(vec![
+        ("per_seed_mean_over_complexes", J::Arr(per_seed_mean)),
+        ("across_seeds_mean", J::Arr(across_seeds)),
+        ("per_complex_across_seeds", J::Arr(per_complex)),
+    ])
+}
+
 fn main() {
     let started = Instant::now();
     let args: Vec<String> = env::args().skip(1).collect();
@@ -1658,9 +2391,19 @@ fn main() {
         ))
     });
     let max_seconds: f64 =
-        opt("--max-seconds").map_or(170.0, |v| v.parse().expect("--max-seconds"));
+        opt("--max-seconds").map_or(600.0, |v| v.parse().expect("--max-seconds"));
     let repeats: usize = opt("--grid-repeats").map_or(5, |v| v.parse().expect("--grid-repeats"));
-    let dock_seed: u64 = opt("--dock-seed").map_or(42, |v| v.parse().expect("--dock-seed"));
+    let dock_seeds: Vec<u64> = if let Some(raw) = opt("--dock-seeds") {
+        parse_csv_u64(&raw, "--dock-seeds")
+    } else if let Some(raw) = opt("--dock-seed") {
+        vec![raw.parse().expect("--dock-seed")]
+    } else {
+        vec![42, 43, 44]
+    };
+    let lbfgs_histories: Vec<u32> = opt("--lbfgs-history").map_or_else(
+        || vec![3, 5, 7, 11],
+        |raw| parse_csv_u32(&raw, "--lbfgs-history"),
+    );
     let skip_dock = args.iter().any(|a| a == "--skip-dock");
     let bin = opt("--ferrumdock-bin")
         .map(PathBuf::from)
@@ -1680,6 +2423,19 @@ fn main() {
     let fixtures_loaded: Vec<Fixture> = COMPLEX_IDS
         .iter()
         .map(|id| load_fixture(&fixtures, id))
+        .collect();
+    let ligand_automorphisms: Vec<J> = fixtures_loaded
+        .iter()
+        .map(|fx| {
+            let g = &fx.ligand.automorphisms;
+            obj(vec![
+                ("complex", s(fx.id)),
+                ("heavy_atom_count", i(g.atom_count)),
+                ("automorphism_count", i(g.permutations.len())),
+                ("exact", J::Bool(g.exact)),
+                ("metric_name", s(g.metric_name())),
+            ])
+        })
         .collect();
 
     println!("== Part A: GPU vs CPU FP64 receptor grid (0.375 A) ==");
@@ -1718,6 +2474,7 @@ fn main() {
 
     println!("== Part B: matched-start local optimization ({NUM_POSES} poses, max_evaluations={LOCAL_EVALS}) ==");
     let mut opt_rows = Vec::new();
+    let mut opt01_history_rows = Vec::new();
     let opt_cases: [(usize, usize); 6] = [(0, 0), (1, 0), (2, 0), (3, 0), (0, 1), (3, 1)];
     for (fi, pi) in opt_cases {
         let fx = &fixtures_loaded[fi];
@@ -1755,21 +2512,92 @@ fn main() {
             }
         }
         opt_rows.push(row);
+
+        let h_row = run_opt01_history_ablation(
+            &session,
+            fx,
+            profile,
+            &grids[&(fi, pi)],
+            &poses,
+            &lbfgs_histories,
+        );
+        if let J::Obj(items) = &h_row {
+            if let Some((_, J::Arr(hs))) = items.iter().find(|(k, _)| k == "histories") {
+                for h in hs {
+                    if let J::Obj(f) = h {
+                        let g = |k: &str| f.iter().find(|(kk, _)| kk == k).map(|(_, v)| v);
+                        let m = match g("lbfgs_history") {
+                            Some(J::Int(x)) => *x,
+                            _ => 0,
+                        };
+                        let status = match g("status") {
+                            Some(J::Str(x)) => x.as_str(),
+                            _ => "",
+                        };
+                        if status == "completed" {
+                            let med = match g("final_energy") {
+                                Some(J::Obj(e)) => match e.iter().find(|(k, _)| k == "median") {
+                                    Some((_, J::Num(x))) => *x,
+                                    _ => f64::NAN,
+                                },
+                                _ => f64::NAN,
+                            };
+                            let evals = match g("mean_evaluations") {
+                                Some(J::Num(x)) => *x,
+                                _ => f64::NAN,
+                            };
+                            let kms = match g("kernel_ms_mean") {
+                                Some(J::Num(x)) => *x,
+                                _ => f64::NAN,
+                            };
+                            println!(
+                                "  {:>4} {:>7} opt01 m={:>2}: median final {:>9.3} | mean evals {:>6.1} | kernel {:>7.3} ms",
+                                fx.id, profile_name(profile), m, med, evals, kms
+                            );
+                        } else {
+                            let err = match g("error") {
+                                Some(J::Str(x)) => x.as_str(),
+                                _ => "",
+                            };
+                            println!(
+                                "  {:>4} {:>7} opt01 m={:>2}: {} ({})",
+                                fx.id,
+                                profile_name(profile),
+                                m,
+                                status,
+                                err
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        opt01_history_rows.push(h_row);
     }
     drop(grids);
 
     let mut equal_eval = Vec::new();
     let mut equal_time = Vec::new();
     let mut scoring_rows = Vec::new();
+    let mut equal_eval_recs = Vec::new();
+    let mut equal_time_recs = Vec::new();
+    let mut scoring_recs = Vec::new();
     let mut dock_note = "skipped (--skip-dock)".to_string();
     if !skip_dock {
-        dock_note = format!("ferrumdock dock --backend cuda, seed {dock_seed}, device 0");
+        let seed_list = dock_seeds
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        dock_note = format!("ferrumdock dock --backend cuda, seeds [{seed_list}], device 0");
         assert!(
             bin.exists(),
             "ferrumdock binary not found: {} (use --ferrumdock-bin)",
             bin.display()
         );
-        println!("== Part C: end-to-end ferrumdock dock (cap {max_seconds:.0} s total) ==");
+        println!(
+            "== Part C: end-to-end ferrumdock dock across seeds [{seed_list}] (cap {max_seconds:.0} s total) =="
+        );
         let mut runner = DockRunner {
             bin: &bin,
             start: started,
@@ -1777,70 +2605,110 @@ fn main() {
             seq: 0,
         };
         let optimizers = ["opt00", "opt01", "opt02", "opt03"];
-        for fx in &fixtures_loaded {
-            let crystal = load_crystal_heavy(&fx.dir);
-            let mk = |optimizer: &'static str, scoring: &'static str, mc_steps: u32| DockSpec {
-                complex: fx.id,
-                optimizer,
-                scoring,
-                exhaustiveness: 8,
-                mc_steps,
-                local_evals: LOCAL_EVALS,
-                seed: dock_seed,
-            };
-            println!(" equal-evaluation-budget (exhaustiveness 8, mc_steps 16, local_evals 128):");
-            let mut base: Vec<(DockSpec, DockOut)> = Vec::new();
-            for o in optimizers {
-                let spec = mk(o, "vina", 16);
-                let out = runner.run(fx, &crystal, &spec);
-                equal_eval.push(dock_json(&spec, &out));
-                base.push((spec, out));
-            }
-            println!(" calibrated equal-GPU-kernel-time (opt00 gpu_kernel_ms as target):");
-            let t0 = base[0].1.gpu_kernel_ms;
-            for (spec0, out0) in base.iter().skip(1) {
-                let scale = match (t0, out0.gpu_kernel_ms) {
-                    (Some(a), Some(b)) if b > 0.0 => a / b,
-                    _ => f64::NAN,
+        for &dock_seed in &dock_seeds {
+            println!("--- Part C seed {dock_seed} ---");
+            for fx in &fixtures_loaded {
+                let crystal = load_crystal_heavy(&fx.dir);
+                let mk = |optimizer: &'static str, scoring: &'static str, mc_steps: u32| DockSpec {
+                    complex: fx.id,
+                    optimizer,
+                    scoring,
+                    exhaustiveness: 8,
+                    mc_steps,
+                    local_evals: LOCAL_EVALS,
+                    seed: dock_seed,
                 };
-                let mc = if scale.is_finite() && out0.completed() && base[0].1.completed() {
-                    (16.0 * scale).round().clamp(1.0, 512.0) as u32
-                } else {
-                    16
-                };
-                let spec = DockSpec {
-                    mc_steps: mc,
-                    ..spec0.clone()
-                };
-                let out = if mc == 16 {
-                    out0.clone()
-                } else {
-                    runner.run(fx, &crystal, &spec)
-                };
-                let mut row = dock_json(&spec, &out);
-                if let J::Obj(items) = &mut row {
-                    items.push((
-                        "calibration_scale_vs_opt00_kernel_time".to_string(),
-                        n(scale),
-                    ));
-                    items.push(("reused_equal_eval_run".to_string(), J::Bool(mc == 16)));
+                println!(
+                    " equal-evaluation-budget (exhaustiveness 8, mc_steps 16, local_evals 128):"
+                );
+                let mut base: Vec<(DockSpec, DockOut)> = Vec::new();
+                for o in optimizers {
+                    let spec = mk(o, "vina", 16);
+                    let out = runner.run(fx, &crystal, &spec);
+                    equal_eval.push(dock_json(&spec, &out));
+                    equal_eval_recs.push(DockRunRecord {
+                        spec: spec.clone(),
+                        out: out.clone(),
+                    });
+                    base.push((spec, out));
                 }
-                equal_time.push(row);
+                println!(" calibrated equal-GPU-kernel-time (opt00 gpu_kernel_ms as target):");
+                let t0 = base[0].1.gpu_kernel_ms;
+                let mut cal_rows = Vec::with_capacity(4);
+                let mut row0 = dock_json(&base[0].0, &base[0].1);
+                if let J::Obj(items) = &mut row0 {
+                    items.push(("calibration_scale_vs_opt00_kernel_time".to_string(), n(1.0)));
+                    items.push(("reused_equal_eval_run".to_string(), J::Bool(true)));
+                }
+                cal_rows.push(row0);
+                equal_time_recs.push(DockRunRecord {
+                    spec: base[0].0.clone(),
+                    out: base[0].1.clone(),
+                });
+                for (spec0, out0) in base.iter().skip(1) {
+                    let scale = match (t0, out0.gpu_kernel_ms) {
+                        (Some(a), Some(b)) if b > 0.0 => a / b,
+                        _ => f64::NAN,
+                    };
+                    let mc = if scale.is_finite() && out0.completed() && base[0].1.completed() {
+                        (16.0 * scale).round().clamp(1.0, 512.0) as u32
+                    } else {
+                        16
+                    };
+                    let spec = DockSpec {
+                        mc_steps: mc,
+                        ..spec0.clone()
+                    };
+                    let out = if mc == 16 {
+                        out0.clone()
+                    } else {
+                        runner.run(fx, &crystal, &spec)
+                    };
+                    let mut row = dock_json(&spec, &out);
+                    if let J::Obj(items) = &mut row {
+                        items.push((
+                            "calibration_scale_vs_opt00_kernel_time".to_string(),
+                            n(scale),
+                        ));
+                        items.push(("reused_equal_eval_run".to_string(), J::Bool(mc == 16)));
+                    }
+                    cal_rows.push(row);
+                    equal_time_recs.push(DockRunRecord { spec, out });
+                }
+                equal_time.extend(cal_rows);
+                println!(" opt00 Vina vs Vinardo:");
+                scoring_rows.push(dock_json(&base[0].0, &base[0].1));
+                scoring_recs.push(DockRunRecord {
+                    spec: base[0].0.clone(),
+                    out: base[0].1.clone(),
+                });
+                let spec = mk("opt00", "vinardo", 16);
+                let out = runner.run(fx, &crystal, &spec);
+                scoring_rows.push(dock_json(&spec, &out));
+                scoring_recs.push(DockRunRecord { spec, out });
             }
-            // opt00 itself is the reference of the equal-time comparison.
-            let mut row = dock_json(&base[0].0, &base[0].1);
-            if let J::Obj(items) = &mut row {
-                items.push(("calibration_scale_vs_opt00_kernel_time".to_string(), n(1.0)));
-                items.push(("reused_equal_eval_run".to_string(), J::Bool(true)));
-            }
-            equal_time.insert(equal_time.len() - 3, row);
-            println!(" opt00 Vina vs Vinardo:");
-            scoring_rows.push(dock_json(&base[0].0, &base[0].1));
-            let spec = mk("opt00", "vinardo", 16);
-            let out = runner.run(fx, &crystal, &spec);
-            scoring_rows.push(dock_json(&spec, &out));
         }
     }
+
+    let multi_seed_summary = obj(vec![
+        ("seeds", J::Arr(dock_seeds.iter().map(|&x| u(x)).collect())),
+        (
+            "complexes",
+            J::Arr(COMPLEX_IDS.iter().map(|c| s(c)).collect()),
+        ),
+        (
+            "equal_eval_budget",
+            summarize_dock_group(&equal_eval_recs, &dock_seeds, false),
+        ),
+        (
+            "equal_time_calibrated",
+            summarize_dock_group(&equal_time_recs, &dock_seeds, false),
+        ),
+        (
+            "vina_vs_vinardo_opt00",
+            summarize_dock_group(&scoring_recs, &dock_seeds, true),
+        ),
+    ]);
 
     let gpu_ptx = ptx_header(include_str!("../../../kernels/vina_local_opt.ptx"));
     let grid_ptx = ptx_header(include_str!("../../../kernels/vina_grid_eval.ptx"));
@@ -1877,6 +2745,15 @@ fn main() {
                 ("opt_pose_seed_base", s(&format!("{POSE_SEED:#x}"))),
                 ("opt_max_evaluations", i(LOCAL_EVALS as usize)),
                 ("opt_timed_repeats", i(OPT_REPEATS)),
+                (
+                    "lbfgs_history_sweep",
+                    J::Arr(lbfgs_histories.iter().map(|&m| i(m as usize)).collect()),
+                ),
+                ("cuda_max_lbfgs_history", i(FD_LBFGS_MAX_HISTORY as usize)),
+                (
+                    "dock_seeds",
+                    J::Arr(dock_seeds.iter().map(|&seed| u(seed)).collect()),
+                ),
                 ("part_b_variant_params", variant_params_json(&LocalOptVariantParams::default())),
                 ("part_c_dock_variant_params", obj(vec![
                     ("opt00", variant_params_json(&dock_effective_params("opt00"))),
@@ -1887,15 +2764,18 @@ fn main() {
                 ("variant_params_note", s("Part B applies LocalOptVariantParams::default() to every variant, so its opt03 uses adadelta_eps=1e-6 and adadelta_max_step_norm=1.0. Part C runs the ferrumdock dock CLI, which overrides opt03 to adadelta_eps=1e-3 and adadelta_max_step_norm=0.5; opt00-opt02 are identical in both parts. Part B and Part C opt03 results are therefore not the same hyper-parameter set.")),
                 ("opt_options", s("LocalOptOptions::default() with max_evaluations=128; LocalOptVariantParams::default()")),
                 ("dock", s(&dock_note)),
-                ("rmsd", s("receptor-frame heavy-atom RMSD vs crystal_ligand_heavy.json in atom order, no symmetry correction")),
+                ("rmsd", s("both raw atom-order heavy-atom RMSD and symmetry-corrected (heavy-atom graph automorphism) RMSD in the fixed receptor frame vs crystal_ligand_heavy.json")),
                 ("total_wall_seconds", n(total_s)),
             ]),
         ),
+        ("ligand_automorphisms", J::Arr(ligand_automorphisms)),
         ("part_a_grid_build", J::Arr(grid_rows)),
         ("part_b_matched_start_local_opt", J::Arr(opt_rows)),
+        ("part_b_opt01_history_ablation", J::Arr(opt01_history_rows)),
         ("part_c_equal_eval_budget", J::Arr(equal_eval)),
         ("part_c_equal_time_calibrated", J::Arr(equal_time)),
         ("part_c_vina_vs_vinardo_opt00", J::Arr(scoring_rows)),
+        ("part_c_multi_seed_summary", multi_seed_summary),
     ]);
     let mut text = String::new();
     write_json(&manifest, 0, &mut text);
@@ -1921,6 +2801,10 @@ mod ptx_source_tests {
             wall_ms: Some(1.0),
             rmsd_top1: Some(1.0),
             rmsd_min: Some(1.0),
+            sym_rmsd_top1: Some(1.0),
+            sym_rmsd_min: Some(1.0),
+            automorphism_count: 2,
+            automorphism_exact: true,
             cuda_device: device.to_string(),
             ptx_source: parse_cuda_ptx_source(device),
             ..DockOut::default()
@@ -1944,5 +2828,44 @@ mod ptx_source_tests {
         let missing = complete(&dev(""));
         assert!(!missing.completed());
         assert!(missing.missing_metrics().contains("ptx_source"));
+    }
+
+    #[test]
+    fn real_pdb_ligand_automorphisms_and_sym_rmsd() {
+        let root = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/pdb_complexes"
+        ));
+        let expected = [("3ptb", 2usize), ("1stp", 1), ("1hsg", 12), ("10gs", 4)];
+        for (id, count) in expected {
+            let fx = load_fixture(&root, id);
+            let crystal = load_crystal_heavy(&fx.dir);
+            assert_eq!(fx.ligand.heavy_atom_indices.len(), crystal.len());
+            assert!(fx.ligand.automorphisms.exact, "{id}");
+            assert_eq!(fx.ligand.automorphisms.permutations.len(), count, "{id}");
+            let r_self = heavy_rmsd(&crystal, &crystal);
+            let s_self = sym_heavy_rmsd(&crystal, &crystal, &fx.ligand.automorphisms);
+            assert!(r_self < 1e-12);
+            assert!(s_self < 1e-12);
+            if count > 1 {
+                // Non-identity automorphism has non-zero direct RMSD but 0 sym RMSD.
+                let perm = &fx.ligand.automorphisms.permutations[1];
+                let permuted: Vec<[f64; 3]> = perm.iter().map(|&idx| crystal[idx]).collect();
+                let direct = heavy_rmsd(&crystal, &permuted);
+                let sym = sym_heavy_rmsd(&crystal, &permuted, &fx.ligand.automorphisms);
+                assert!(direct > 0.5, "{id}: direct={direct}");
+                assert!(sym < 1e-12, "{id}: sym={sym}");
+                assert!(sym <= direct);
+            }
+        }
+    }
+
+    #[test]
+    fn csv_cli_flag_parsers_accept_sweeps() {
+        assert_eq!(
+            parse_csv_u32("3, 5,7,11", "--lbfgs-history"),
+            vec![3, 5, 7, 11]
+        );
+        assert_eq!(parse_csv_u64("42,43, 44", "--dock-seeds"), vec![42, 43, 44]);
     }
 }

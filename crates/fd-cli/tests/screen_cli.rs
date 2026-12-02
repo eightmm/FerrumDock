@@ -196,6 +196,17 @@ fn cpu_screen_builds_each_receptor_grid_once_and_isolates_task_outputs() {
     assert!(batch.contains("\"pipeline_drained\": true"));
     assert!(batch.contains("\"credits_released\": true"));
     assert!(batch.contains("\"completed\": 3"));
+    assert!(batch.contains("\"stage_timing_ms\": {"));
+    assert!(batch.contains("\"ligand_buckets\": ["));
+    assert!(batch.contains("\"bucket\": \"le16_t0-2\""));
+    assert!(batch.contains("\"ligand_bucket\": \"le16_t0-2\""));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("prepare_ms_total = "));
+    assert!(stdout.contains("grid_build_ms_total = "));
+    assert!(stdout.contains("search_ms_total = "));
+    assert!(stdout.contains("write_ms_total = "));
+    assert!(stdout.contains("throughput_tasks_per_sec = "));
+    assert!(stdout.contains("ligand_buckets = le16_t0-2:3(3/3 ok"));
 
     // A cached-grid task equals a standalone dock with the same inputs.
     let single = dir.join("single");
@@ -582,7 +593,48 @@ fn live_gpu_screen_four_complexes_with_cached_device_grids() {
         assert!(rows
             .iter()
             .all(|r| r["best_reported_score"].parse::<f64>().is_ok()));
+        let batch = fs::read_to_string(out_dir.join("batch_manifest.json")).unwrap();
+        assert!(batch.contains("\"stage_timing_ms\": {"));
+        for bucket in ["le16_t0-2", "17-32_t3-7", "33-64_t8-15", "33-64_t16+"] {
+            assert!(
+                batch.contains(&format!("\"bucket\": \"{bucket}\"")),
+                "missing bucket {bucket} in {scoring} batch_manifest.json"
+            );
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("cuda_kernel_ms_total = "), "{stdout}");
     }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn cpu_screen_multi_complex_buckets_preserve_scientific_effort() {
+    let dir = scratch("buckets");
+    let manifest = write_manifest(
+        &dir,
+        &[
+            task("p1", "3ptb", r#", "seed": 11"#),
+            task("s1", "1stp", r#", "seed": 11"#),
+            task("h1", "1hsg", r#", "seed": 11"#),
+            task("g1", "10gs", r#", "seed": 11"#),
+            task("p2", "3ptb", r#", "seed": 12"#),
+        ],
+    );
+    let out_dir = dir.join("out");
+    let output = screen(&manifest, &out_dir, &FAST);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let batch = fs::read_to_string(out_dir.join("batch_manifest.json")).unwrap();
+    for bucket in ["le16_t0-2", "17-32_t3-7", "33-64_t8-15", "33-64_t16+"] {
+        assert!(
+            batch.contains(&format!("\"bucket\": \"{bucket}\"")),
+            "missing bucket {bucket}"
+        );
+    }
+    assert!(batch.contains("\"grid_cache_hits\": 1, \"grid_cache_misses\": 1"));
     fs::remove_dir_all(dir).unwrap();
 }
 

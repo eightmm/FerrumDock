@@ -728,6 +728,64 @@ impl Cache {
     }
 }
 
+fn atom_bucket_label(atoms: usize) -> &'static str {
+    match atoms {
+        0..=16 => "le16",
+        17..=32 => "17-32",
+        33..=64 => "33-64",
+        _ => "65+",
+    }
+}
+
+fn torsion_bucket_label(torsions: usize) -> &'static str {
+    match torsions {
+        0..=2 => "t0-2",
+        3..=7 => "t3-7",
+        8..=15 => "t8-15",
+        _ => "t16+",
+    }
+}
+
+fn ligand_bucket_name(atoms: usize, torsions: usize) -> String {
+    format!(
+        "{}_{}",
+        atom_bucket_label(atoms),
+        torsion_bucket_label(torsions)
+    )
+}
+
+#[derive(Clone, Copy, Default)]
+struct CudaTaskTimings {
+    kernel_ms: f64,
+    htod_ms: f64,
+    dtoh_ms: f64,
+    grid_kernel_ms: f64,
+}
+
+fn read_task_cuda_timings(task_out_dir: &str) -> Option<CudaTaskTimings> {
+    let text = fs::read_to_string(Path::new(task_out_dir).join("manifest.json")).ok()?;
+    let Json::Obj(root) = parse_json(&text).ok()? else {
+        return None;
+    };
+    let cuda_obj = root.iter().find_map(|(k, v)| match (k.as_str(), v) {
+        ("cuda_execution", Json::Obj(fields)) => Some(fields),
+        _ => None,
+    })?;
+    let get = |key: &str| {
+        cuda_obj
+            .iter()
+            .find(|(k, _)| k == key)
+            .and_then(|(_, v)| json_f64(v))
+            .filter(|v| v.is_finite())
+    };
+    Some(CudaTaskTimings {
+        kernel_ms: get("kernel_ms")?,
+        htod_ms: get("htod_ms")?,
+        dtoh_ms: get("dtoh_ms")?,
+        grid_kernel_ms: get("grid_kernel_ms")?,
+    })
+}
+
 struct TaskRecord {
     id: String,
     status: &'static str,
@@ -737,6 +795,14 @@ struct TaskRecord {
     modes_written: usize,
     total_evaluations: usize,
     cache: Cache,
+    ligand_atoms: Option<usize>,
+    torsions: Option<usize>,
+    ligand_bucket: String,
+    prepare_ms: f64,
+    grid_build_ms: f64,
+    search_ms: f64,
+    write_ms: f64,
+    cuda_timings: Option<CudaTaskTimings>,
     total_ms: f64,
     attempts: usize,
 }
@@ -758,6 +824,14 @@ impl TaskRecord {
             modes_written: 0,
             total_evaluations: 0,
             cache,
+            ligand_atoms: None,
+            torsions: None,
+            ligand_bucket: "unprepared".to_owned(),
+            prepare_ms: 0.0,
+            grid_build_ms: 0.0,
+            search_ms: 0.0,
+            write_ms: 0.0,
+            cuda_timings: None,
             total_ms: 0.0,
             attempts: 0,
         }
@@ -768,6 +842,9 @@ struct Live {
     prepared: PreparedDock,
     key: String,
     grid_bytes: u64,
+    ligand_atoms: usize,
+    torsions: usize,
+    ligand_bucket: String,
 }
 
 #[derive(Default)]
@@ -777,6 +854,7 @@ struct Stats {
     grid_evictions: usize,
     grid_build_failures: usize,
     grid_build_ms: f64,
+    grid_build_failed_ms: f64,
     batches: usize,
     max_batch_tasks: usize,
 }
@@ -944,12 +1022,14 @@ fn drive(
             };
             progress = true;
             let def = &tasks[index];
+            let prep_start = Instant::now();
             let prepared = PreparedDock::prepare(&def.dock).and_then(|p| {
                 let key = p.grid_identity()?;
                 let grid_bytes = p.grid_bytes()?;
                 let spec = task_spec(index, &p, &key)?;
                 Ok((p, key, grid_bytes, spec))
             });
+            let prep_elapsed_ms = prep_start.elapsed().as_secs_f64() * 1000.0;
             match prepared {
                 Err((_, message)) => {
                     pipeline
@@ -958,45 +1038,55 @@ fn drive(
                     pipeline
                         .finish_preparation(TaskId(index as u64), Err(Failure::Chemistry), now)
                         .map_err(|e| pipe_err("finish_preparation", e))?;
-                    records[index] = Some(TaskRecord::failed(
-                        &def.id,
-                        "preparation",
-                        message,
-                        Cache::None,
-                    ));
+                    let mut record =
+                        TaskRecord::failed(&def.id, "preparation", message, Cache::None);
+                    record.prepare_ms = prep_elapsed_ms;
+                    record.total_ms = prep_elapsed_ms;
+                    records[index] = Some(record);
                 }
-                Ok((prepared, key, grid_bytes, spec)) => match pipeline.admit(spec) {
-                    Ok(()) => {
-                        pipeline
-                            .finish_preparation(TaskId(index as u64), Ok(()), now)
-                            .map_err(|e| pipe_err("finish_preparation", e))?;
-                        live.insert(
-                            index,
-                            Live {
-                                prepared,
-                                key,
-                                grid_bytes,
-                            },
-                        );
-                    }
-                    Err(error) => {
-                        if pipeline.ledger().terminal(TaskId(index as u64)).is_some() {
-                            let message = grid_errors
-                                .get(&key)
-                                .cloned()
-                                .unwrap_or_else(|| format!("rejected at admission: {error}"));
-                            records[index] = Some(TaskRecord::failed(
-                                &def.id,
-                                "admission",
-                                message,
-                                Cache::None,
-                            ));
-                        } else {
-                            pending.push_front(index);
-                            break;
+                Ok((prepared, key, grid_bytes, spec)) => {
+                    let ligand_atoms = prepared.ligand_atom_count();
+                    let torsions = prepared.torsion_count();
+                    let ligand_bucket = ligand_bucket_name(ligand_atoms, torsions);
+                    let prepare_ms = prepared.prepare_ms();
+                    match pipeline.admit(spec) {
+                        Ok(()) => {
+                            pipeline
+                                .finish_preparation(TaskId(index as u64), Ok(()), now)
+                                .map_err(|e| pipe_err("finish_preparation", e))?;
+                            live.insert(
+                                index,
+                                Live {
+                                    prepared,
+                                    key,
+                                    grid_bytes,
+                                    ligand_atoms,
+                                    torsions,
+                                    ligand_bucket,
+                                },
+                            );
+                        }
+                        Err(error) => {
+                            if pipeline.ledger().terminal(TaskId(index as u64)).is_some() {
+                                let message = grid_errors
+                                    .get(&key)
+                                    .cloned()
+                                    .unwrap_or_else(|| format!("rejected at admission: {error}"));
+                                let mut record =
+                                    TaskRecord::failed(&def.id, "admission", message, Cache::None);
+                                record.ligand_atoms = Some(ligand_atoms);
+                                record.torsions = Some(torsions);
+                                record.ligand_bucket = ligand_bucket;
+                                record.prepare_ms = prepare_ms;
+                                record.total_ms = prepare_ms;
+                                records[index] = Some(record);
+                            } else {
+                                pending.push_front(index);
+                                break;
+                            }
                         }
                     }
-                },
+                }
             }
         }
 
@@ -1018,6 +1108,11 @@ fn drive(
                     .unwrap_or_else(|| format!("settled by the pipeline as {kind}"));
                 let mut record =
                     TaskRecord::failed(&tasks[index].id, "receptor-grid", message, Cache::None);
+                record.ligand_atoms = Some(entry.ligand_atoms);
+                record.torsions = Some(entry.torsions);
+                record.ligand_bucket = entry.ligand_bucket;
+                record.prepare_ms = entry.prepared.prepare_ms();
+                record.total_ms = record.prepare_ms;
                 if matches!(status, Some(TerminalStatus::Cancelled)) {
                     record.status = "cancelled";
                     record.failure_kind = "cancelled";
@@ -1068,16 +1163,20 @@ fn drive(
                         acks.push((attempt.id, attempt.attempt, Ok(())));
                     }
                     Err(failure) => {
+                        let search_ms = search_start.elapsed().as_secs_f64() * 1000.0;
                         let total_evaluations = failure.total_evaluations;
                         let mut record =
                             TaskRecord::failed(&tasks[index].id, "search", failure.message, cache);
                         record.attempts = 1;
                         record.total_evaluations = total_evaluations;
-                        record.total_ms = failed_search_total_ms(
-                            entry.prepared.prepare_ms(),
-                            charge.build_ms,
-                            search_start.elapsed().as_secs_f64() * 1000.0,
-                        );
+                        record.ligand_atoms = Some(entry.ligand_atoms);
+                        record.torsions = Some(entry.torsions);
+                        record.ligand_bucket = entry.ligand_bucket.clone();
+                        record.prepare_ms = entry.prepared.prepare_ms();
+                        record.grid_build_ms = charge.build_ms;
+                        record.search_ms = search_ms;
+                        record.total_ms =
+                            failed_search_total_ms(record.prepare_ms, charge.build_ms, search_ms);
                         records[index] = Some(record);
                         acks.push((attempt.id, attempt.attempt, Err(Failure::Toolkit)));
                     }
@@ -1091,30 +1190,54 @@ fn drive(
                 let (run, cache) = runs.remove(&index).expect("successful search");
                 let entry = &live[&index];
                 let evals_spent = run.total_evaluations();
-                let phase_ms =
-                    entry.prepared.prepare_ms() + run.charge_build_ms() + run.search_ms();
+                let prepare_ms = entry.prepared.prepare_ms();
+                let grid_build_ms = run.charge_build_ms();
+                let search_ms = run.search_ms();
+                let phase_ms = prepare_ms + grid_build_ms + search_ms;
                 let finish_start = Instant::now();
                 let outcome = entry
                     .prepared
                     .finish(&grid, run, cache.as_str(), TotalClock::Phases);
                 let (record, ack) = match outcome {
-                    Ok(summary) => (
-                        TaskRecord {
-                            id: tasks[index].id.clone(),
-                            status: "completed",
-                            failure_kind: "",
-                            message: String::new(),
-                            best_score: Some(summary.best_reported_score),
-                            modes_written: summary.modes_written,
-                            total_evaluations: summary.total_evaluations,
-                            cache,
-                            total_ms: summary.total_ms,
-                            attempts: 1,
-                        },
-                        Ok(()),
-                    ),
+                    Ok(summary) => {
+                        let write_ms = (summary.total_ms - phase_ms).max(0.0);
+                        let cuda_timings = if cfg.backend == BackendKind::Cuda {
+                            read_task_cuda_timings(&entry.prepared.cfg.out_dir)
+                        } else {
+                            None
+                        };
+                        (
+                            TaskRecord {
+                                id: tasks[index].id.clone(),
+                                status: "completed",
+                                failure_kind: "",
+                                message: String::new(),
+                                best_score: Some(summary.best_reported_score),
+                                modes_written: summary.modes_written,
+                                total_evaluations: summary.total_evaluations,
+                                cache,
+                                ligand_atoms: Some(entry.ligand_atoms),
+                                torsions: Some(entry.torsions),
+                                ligand_bucket: entry.ligand_bucket.clone(),
+                                prepare_ms,
+                                grid_build_ms,
+                                search_ms,
+                                write_ms,
+                                cuda_timings,
+                                total_ms: summary.total_ms,
+                                attempts: 1,
+                            },
+                            Ok(()),
+                        )
+                    }
                     Err((_, message)) => {
+                        let write_ms = finish_start.elapsed().as_secs_f64() * 1000.0;
                         let no_pose = message.starts_with("no_valid_pose");
+                        let cuda_timings = if no_pose && cfg.backend == BackendKind::Cuda {
+                            read_task_cuda_timings(&entry.prepared.cfg.out_dir)
+                        } else {
+                            None
+                        };
                         let mut record = TaskRecord::failed(
                             &tasks[index].id,
                             if no_pose { "no_valid_pose" } else { "write" },
@@ -1123,7 +1246,15 @@ fn drive(
                         );
                         record.attempts = 1;
                         record.total_evaluations = evals_spent;
-                        record.total_ms = phase_ms + finish_start.elapsed().as_secs_f64() * 1000.0;
+                        record.ligand_atoms = Some(entry.ligand_atoms);
+                        record.torsions = Some(entry.torsions);
+                        record.ligand_bucket = entry.ligand_bucket.clone();
+                        record.prepare_ms = prepare_ms;
+                        record.grid_build_ms = grid_build_ms;
+                        record.search_ms = search_ms;
+                        record.write_ms = write_ms;
+                        record.cuda_timings = cuda_timings;
+                        record.total_ms = phase_ms + write_ms;
                         (
                             record,
                             Err(if no_pose {
@@ -1164,6 +1295,7 @@ fn drive(
                         grids.remove(evicted);
                         fresh.remove(evicted);
                     }
+                    let grid_start = Instant::now();
                     match DockGrid::build(&live[&index].prepared, session) {
                         Ok(grid) => {
                             stats.grid_build_ms += grid.charge.build_ms;
@@ -1175,6 +1307,8 @@ fn drive(
                         }
                         Err((_, message)) => {
                             stats.grid_build_failures += 1;
+                            stats.grid_build_failed_ms +=
+                                grid_start.elapsed().as_secs_f64() * 1000.0;
                             grid_errors
                                 .insert(key, format!("receptor grid build failed: {message}"));
                             pipeline
@@ -1317,10 +1451,225 @@ fn format_summary_tsv(tasks: &[TaskDef], records: &[TaskRecord]) -> String {
     out
 }
 
+struct BucketSummary {
+    bucket: String,
+    tasks_total: usize,
+    completed: usize,
+    failed: usize,
+    cancelled: usize,
+    grid_cache_hits: usize,
+    grid_cache_misses: usize,
+    atoms_min: Option<usize>,
+    atoms_max: Option<usize>,
+    torsions_min: Option<usize>,
+    torsions_max: Option<usize>,
+    total_evaluations: usize,
+    prepare_ms_total: f64,
+    grid_build_ms_total: f64,
+    search_ms_total: f64,
+    write_ms_total: f64,
+    total_ms_total: f64,
+    cuda_kernel_ms_total: f64,
+    mean_task_ms: f64,
+    p95_task_ms: f64,
+    max_task_ms: f64,
+    tasks_per_sec: f64,
+    evaluations_per_sec: f64,
+}
+
+struct BatchTelemetry {
+    prepare_ms_total: f64,
+    grid_build_ms_total: f64,
+    search_ms_total: f64,
+    write_ms_total: f64,
+    task_phases_ms_total: f64,
+    pipeline_overhead_ms: f64,
+    cuda_kernel_ms_total: f64,
+    cuda_htod_ms_total: f64,
+    cuda_dtoh_ms_total: f64,
+    cuda_grid_kernel_ms_total: f64,
+    total_evaluations: usize,
+    throughput_tasks_per_sec: f64,
+    throughput_evaluations_per_sec: f64,
+    buckets: Vec<BucketSummary>,
+}
+
+fn summarize_telemetry(outcome: &Outcome, total_ms: f64) -> BatchTelemetry {
+    let mut prepare_ms_total = 0.0;
+    let mut grid_build_ms_total = 0.0;
+    let mut search_ms_total = 0.0;
+    let mut write_ms_total = 0.0;
+    let mut task_phases_ms_total = 0.0;
+    let mut cuda_kernel_ms_total = 0.0;
+    let mut cuda_htod_ms_total = 0.0;
+    let mut cuda_dtoh_ms_total = 0.0;
+    let mut cuda_grid_kernel_ms_total = 0.0;
+    let mut total_evaluations = 0usize;
+    let mut completed_total = 0usize;
+
+    let mut by_bucket: BTreeMap<&str, Vec<&TaskRecord>> = BTreeMap::new();
+    for r in &outcome.records {
+        prepare_ms_total += finite(r.prepare_ms);
+        grid_build_ms_total += finite(r.grid_build_ms);
+        search_ms_total += finite(r.search_ms);
+        write_ms_total += finite(r.write_ms);
+        task_phases_ms_total += finite(r.total_ms);
+        total_evaluations += r.total_evaluations;
+        if r.status == "completed" {
+            completed_total += 1;
+        }
+        if let Some(c) = r.cuda_timings {
+            cuda_kernel_ms_total += finite(c.kernel_ms);
+            cuda_htod_ms_total += finite(c.htod_ms);
+            cuda_dtoh_ms_total += finite(c.dtoh_ms);
+            cuda_grid_kernel_ms_total += finite(c.grid_kernel_ms);
+        }
+        by_bucket.entry(&r.ligand_bucket).or_default().push(r);
+    }
+
+    let mut buckets = Vec::with_capacity(by_bucket.len());
+    for (name, recs) in by_bucket {
+        let mut completed = 0usize;
+        let mut failed = 0usize;
+        let mut cancelled = 0usize;
+        let mut hits = 0usize;
+        let mut misses = 0usize;
+        let mut atoms_min: Option<usize> = None;
+        let mut atoms_max: Option<usize> = None;
+        let mut torsions_min: Option<usize> = None;
+        let mut torsions_max: Option<usize> = None;
+        let mut evals = 0usize;
+        let mut b_prep = 0.0;
+        let mut b_grid = 0.0;
+        let mut b_search = 0.0;
+        let mut b_write = 0.0;
+        let mut b_total = 0.0;
+        let mut b_cuda_kernel = 0.0;
+        let mut task_ms = Vec::with_capacity(recs.len());
+
+        for r in &recs {
+            match r.status {
+                "completed" => completed += 1,
+                "cancelled" => cancelled += 1,
+                _ => failed += 1,
+            }
+            match r.cache {
+                Cache::Hit => hits += 1,
+                Cache::Miss => misses += 1,
+                Cache::None => {}
+            }
+            if let Some(a) = r.ligand_atoms {
+                atoms_min = Some(atoms_min.map_or(a, |prev| prev.min(a)));
+                atoms_max = Some(atoms_max.map_or(a, |prev| prev.max(a)));
+            }
+            if let Some(t) = r.torsions {
+                torsions_min = Some(torsions_min.map_or(t, |prev| prev.min(t)));
+                torsions_max = Some(torsions_max.map_or(t, |prev| prev.max(t)));
+            }
+            evals += r.total_evaluations;
+            b_prep += finite(r.prepare_ms);
+            b_grid += finite(r.grid_build_ms);
+            b_search += finite(r.search_ms);
+            b_write += finite(r.write_ms);
+            let tms = finite(r.total_ms);
+            b_total += tms;
+            task_ms.push(tms);
+            if let Some(c) = r.cuda_timings {
+                b_cuda_kernel += finite(c.kernel_ms);
+            }
+        }
+        task_ms.sort_by(f64::total_cmp);
+        let n = task_ms.len();
+        let mean_task_ms = if n > 0 { b_total / n as f64 } else { 0.0 };
+        let p95_idx = ((n as f64) * 0.95).ceil() as usize;
+        let p95_task_ms = if n > 0 {
+            task_ms[p95_idx.saturating_sub(1).min(n - 1)]
+        } else {
+            0.0
+        };
+        let max_task_ms = task_ms.last().copied().unwrap_or(0.0);
+        let tasks_per_sec = if b_total > 0.0 {
+            (completed as f64) / (b_total / 1000.0)
+        } else {
+            0.0
+        };
+        let evaluations_per_sec = if b_search > 0.0 {
+            (evals as f64) / (b_search / 1000.0)
+        } else {
+            0.0
+        };
+        buckets.push(BucketSummary {
+            bucket: name.to_owned(),
+            tasks_total: recs.len(),
+            completed,
+            failed,
+            cancelled,
+            grid_cache_hits: hits,
+            grid_cache_misses: misses,
+            atoms_min,
+            atoms_max,
+            torsions_min,
+            torsions_max,
+            total_evaluations: evals,
+            prepare_ms_total: b_prep,
+            grid_build_ms_total: b_grid,
+            search_ms_total: b_search,
+            write_ms_total: b_write,
+            total_ms_total: b_total,
+            cuda_kernel_ms_total: b_cuda_kernel,
+            mean_task_ms,
+            p95_task_ms,
+            max_task_ms,
+            tasks_per_sec,
+            evaluations_per_sec,
+        });
+    }
+
+    let accounted_ms = task_phases_ms_total + finite(outcome.stats.grid_build_failed_ms);
+    let pipeline_overhead_ms = (finite(total_ms) - accounted_ms).max(0.0);
+    let total_sec = finite(total_ms) / 1000.0;
+    let throughput_tasks_per_sec = if total_sec > 0.0 {
+        (completed_total as f64) / total_sec
+    } else {
+        0.0
+    };
+    let throughput_evaluations_per_sec = if total_sec > 0.0 {
+        (total_evaluations as f64) / total_sec
+    } else {
+        0.0
+    };
+
+    BatchTelemetry {
+        prepare_ms_total,
+        grid_build_ms_total,
+        search_ms_total,
+        write_ms_total,
+        task_phases_ms_total,
+        pipeline_overhead_ms,
+        cuda_kernel_ms_total,
+        cuda_htod_ms_total,
+        cuda_dtoh_ms_total,
+        cuda_grid_kernel_ms_total,
+        total_evaluations,
+        throughput_tasks_per_sec,
+        throughput_evaluations_per_sec,
+        buckets,
+    }
+}
+
+fn opt_json_usize(v: Option<usize>) -> String {
+    v.map_or_else(|| "null".to_owned(), |x| x.to_string())
+}
+
+fn opt_json_ms(v: Option<f64>) -> String {
+    v.map_or_else(|| "null".to_owned(), |x| format!("{:.3}", finite(x)))
+}
+
 fn format_batch_json(
     cfg: &ScreenArgs,
     tasks: &[TaskDef],
     outcome: &Outcome,
+    telemetry: &BatchTelemetry,
     total_ms: f64,
 ) -> String {
     let completed = outcome
@@ -1404,6 +1753,120 @@ fn format_batch_json(
         s.batches, s.max_batch_tasks
     );
     let _ = writeln!(out, "  \"total_ms\": {:.3},", finite(total_ms));
+    let _ = writeln!(out, "  \"stage_timing_ms\": {{");
+    let _ = writeln!(
+        out,
+        "    \"prepare_ms_total\": {:.3},",
+        finite(telemetry.prepare_ms_total)
+    );
+    let _ = writeln!(
+        out,
+        "    \"grid_build_ms_total\": {:.3},",
+        finite(telemetry.grid_build_ms_total)
+    );
+    let _ = writeln!(
+        out,
+        "    \"grid_build_failed_ms_total\": {:.3},",
+        finite(s.grid_build_failed_ms)
+    );
+    let _ = writeln!(
+        out,
+        "    \"search_ms_total\": {:.3},",
+        finite(telemetry.search_ms_total)
+    );
+    let _ = writeln!(
+        out,
+        "    \"write_ms_total\": {:.3},",
+        finite(telemetry.write_ms_total)
+    );
+    let _ = writeln!(
+        out,
+        "    \"task_phases_ms_total\": {:.3},",
+        finite(telemetry.task_phases_ms_total)
+    );
+    let _ = writeln!(
+        out,
+        "    \"pipeline_overhead_ms\": {:.3},",
+        finite(telemetry.pipeline_overhead_ms)
+    );
+    let _ = writeln!(
+        out,
+        "    \"cuda_kernel_ms_total\": {:.3},",
+        finite(telemetry.cuda_kernel_ms_total)
+    );
+    let _ = writeln!(
+        out,
+        "    \"cuda_htod_ms_total\": {:.3},",
+        finite(telemetry.cuda_htod_ms_total)
+    );
+    let _ = writeln!(
+        out,
+        "    \"cuda_dtoh_ms_total\": {:.3},",
+        finite(telemetry.cuda_dtoh_ms_total)
+    );
+    let _ = writeln!(
+        out,
+        "    \"cuda_grid_kernel_ms_total\": {:.3},",
+        finite(telemetry.cuda_grid_kernel_ms_total)
+    );
+    let _ = writeln!(
+        out,
+        "    \"total_evaluations\": {},",
+        telemetry.total_evaluations
+    );
+    let _ = writeln!(
+        out,
+        "    \"throughput_tasks_per_sec\": {:.3},",
+        finite(telemetry.throughput_tasks_per_sec)
+    );
+    let _ = writeln!(
+        out,
+        "    \"throughput_evaluations_per_sec\": {:.3}",
+        finite(telemetry.throughput_evaluations_per_sec)
+    );
+    let _ = writeln!(out, "  }},");
+    let _ = writeln!(out, "  \"ligand_buckets\": [");
+    for (idx, b) in telemetry.buckets.iter().enumerate() {
+        let trailing = if idx + 1 < telemetry.buckets.len() {
+            ","
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "    {{ \"bucket\": {}, \"tasks_total\": {}, \"completed\": {}, \"failed\": {}, \
+             \"cancelled\": {}, \"grid_cache_hits\": {}, \"grid_cache_misses\": {}, \
+             \"atoms_min\": {}, \"atoms_max\": {}, \"torsions_min\": {}, \"torsions_max\": {}, \
+             \"total_evaluations\": {}, \"prepare_ms_total\": {:.3}, \"grid_build_ms_total\": {:.3}, \
+             \"search_ms_total\": {:.3}, \"write_ms_total\": {:.3}, \"total_ms_total\": {:.3}, \
+             \"cuda_kernel_ms_total\": {:.3}, \"mean_task_ms\": {:.3}, \"p95_task_ms\": {:.3}, \
+             \"max_task_ms\": {:.3}, \"tasks_per_sec\": {:.3}, \"evaluations_per_sec\": {:.3} }}{trailing}",
+            json_escape(&b.bucket),
+            b.tasks_total,
+            b.completed,
+            b.failed,
+            b.cancelled,
+            b.grid_cache_hits,
+            b.grid_cache_misses,
+            opt_json_usize(b.atoms_min),
+            opt_json_usize(b.atoms_max),
+            opt_json_usize(b.torsions_min),
+            opt_json_usize(b.torsions_max),
+            b.total_evaluations,
+            finite(b.prepare_ms_total),
+            finite(b.grid_build_ms_total),
+            finite(b.search_ms_total),
+            finite(b.write_ms_total),
+            finite(b.total_ms_total),
+            finite(b.cuda_kernel_ms_total),
+            finite(b.mean_task_ms),
+            finite(b.p95_task_ms),
+            finite(b.max_task_ms),
+            finite(b.tasks_per_sec),
+            finite(b.evaluations_per_sec),
+        );
+    }
+    let _ = writeln!(out, "  ],");
     let _ = writeln!(out, "  \"tasks\": [");
     for (index, (def, record)) in tasks.iter().zip(&outcome.records).enumerate() {
         let trailing = if index + 1 < tasks.len() { "," } else { "" };
@@ -1414,8 +1877,12 @@ fn format_batch_json(
             out,
             "    {{ \"task_id\": {}, \"status\": {}, \"failure_kind\": {}, \"message\": {}, \
              \"best_reported_score\": {}, \"modes_written\": {}, \"total_evaluations\": {}, \
-             \"grid_cache\": {}, \"attempts\": {}, \"total_ms\": {:.3}, \"seed\": {}, \
-             \"receptor\": {}, \"ligand\": {}, \"artifact_dir\": {} }}{trailing}",
+             \"grid_cache\": {}, \"attempts\": {}, \"ligand_atoms\": {}, \"torsions\": {}, \
+             \"ligand_bucket\": {}, \"prepare_ms\": {:.3}, \"grid_build_ms\": {:.3}, \
+             \"search_ms\": {:.3}, \"write_ms\": {:.3}, \"cuda_kernel_ms\": {}, \
+             \"cuda_htod_ms\": {}, \"cuda_dtoh_ms\": {}, \"cuda_grid_kernel_ms\": {}, \
+             \"total_ms\": {:.3}, \"seed\": {}, \"receptor\": {}, \"ligand\": {}, \
+             \"artifact_dir\": {} }}{trailing}",
             json_escape(&record.id),
             json_escape(record.status),
             json_escape(record.failure_kind),
@@ -1425,6 +1892,17 @@ fn format_batch_json(
             record.total_evaluations,
             json_escape(record.cache.as_str()),
             record.attempts,
+            opt_json_usize(record.ligand_atoms),
+            opt_json_usize(record.torsions),
+            json_escape(&record.ligand_bucket),
+            finite(record.prepare_ms),
+            finite(record.grid_build_ms),
+            finite(record.search_ms),
+            finite(record.write_ms),
+            opt_json_ms(record.cuda_timings.map(|c| c.kernel_ms)),
+            opt_json_ms(record.cuda_timings.map(|c| c.htod_ms)),
+            opt_json_ms(record.cuda_timings.map(|c| c.dtoh_ms)),
+            opt_json_ms(record.cuda_timings.map(|c| c.grid_kernel_ms)),
             finite(record.total_ms),
             def.dock.seed,
             json_escape(&def.dock.receptor_path),
@@ -1516,8 +1994,9 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
 
     let outcome = drive(&cfg, &tasks, session.as_ref())?;
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let telemetry = summarize_telemetry(&outcome, total_ms);
     let summary = format_summary_tsv(&tasks, &outcome.records);
-    let batch = format_batch_json(&cfg, &tasks, &outcome, total_ms);
+    let batch = format_batch_json(&cfg, &tasks, &outcome, &telemetry, total_ms);
     write_atomic_artifact(out_dir, "batch_summary.tsv", "tsv", summary.as_bytes())
         .map_err(exec_err)?;
     write_atomic_artifact(out_dir, "batch_manifest.json", "json", batch.as_bytes())
@@ -1547,6 +2026,47 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     println!("grid_evictions = {}", s.grid_evictions);
     println!("batches_dispatched = {}", s.batches);
     println!("total_ms = {total_ms:.3}");
+    println!(
+        "prepare_ms_total = {:.3}",
+        finite(telemetry.prepare_ms_total)
+    );
+    println!(
+        "grid_build_ms_total = {:.3}",
+        finite(telemetry.grid_build_ms_total)
+    );
+    println!("search_ms_total = {:.3}", finite(telemetry.search_ms_total));
+    println!("write_ms_total = {:.3}", finite(telemetry.write_ms_total));
+    if cfg.backend == BackendKind::Cuda {
+        println!(
+            "cuda_kernel_ms_total = {:.3}",
+            finite(telemetry.cuda_kernel_ms_total)
+        );
+    }
+    println!(
+        "throughput_tasks_per_sec = {:.3}",
+        finite(telemetry.throughput_tasks_per_sec)
+    );
+    println!(
+        "throughput_evaluations_per_sec = {:.3}",
+        finite(telemetry.throughput_evaluations_per_sec)
+    );
+    let bucket_summary = telemetry
+        .buckets
+        .iter()
+        .map(|b| {
+            format!(
+                "{}:{}({}/{} ok,mean={:.1}ms,p95={:.1}ms)",
+                b.bucket,
+                b.tasks_total,
+                b.completed,
+                b.tasks_total,
+                finite(b.mean_task_ms),
+                finite(b.p95_task_ms)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    println!("ligand_buckets = {bucket_summary}");
     for record in outcome.records.iter().filter(|r| r.status != "completed") {
         eprintln!(
             "task {}: {} ({}): {}",
@@ -1727,5 +2247,97 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn ligand_bucket_classification_and_telemetry_accounting() {
+        assert_eq!(ligand_bucket_name(12, 1), "le16_t0-2");
+        assert_eq!(ligand_bucket_name(19, 6), "17-32_t3-7");
+        assert_eq!(ligand_bucket_name(49, 14), "33-64_t8-15");
+        assert_eq!(ligand_bucket_name(39, 16), "33-64_t16+");
+        assert_eq!(ligand_bucket_name(70, 20), "65+_t16+");
+
+        let records = vec![
+            TaskRecord {
+                id: "t1".to_owned(),
+                status: "completed",
+                failure_kind: "",
+                message: String::new(),
+                best_score: Some(-6.0),
+                modes_written: 3,
+                total_evaluations: 1000,
+                cache: Cache::Miss,
+                ligand_atoms: Some(12),
+                torsions: Some(1),
+                ligand_bucket: ligand_bucket_name(12, 1),
+                prepare_ms: 2.0,
+                grid_build_ms: 50.0,
+                search_ms: 40.0,
+                write_ms: 8.0,
+                cuda_timings: Some(CudaTaskTimings {
+                    kernel_ms: 35.0,
+                    htod_ms: 0.5,
+                    dtoh_ms: 0.5,
+                    grid_kernel_ms: 48.0,
+                }),
+                total_ms: 100.0,
+                attempts: 1,
+            },
+            TaskRecord {
+                id: "t2".to_owned(),
+                status: "completed",
+                failure_kind: "",
+                message: String::new(),
+                best_score: Some(-6.1),
+                modes_written: 3,
+                total_evaluations: 1000,
+                cache: Cache::Hit,
+                ligand_atoms: Some(12),
+                torsions: Some(1),
+                ligand_bucket: ligand_bucket_name(12, 1),
+                prepare_ms: 2.0,
+                grid_build_ms: 0.0,
+                search_ms: 40.0,
+                write_ms: 8.0,
+                cuda_timings: Some(CudaTaskTimings {
+                    kernel_ms: 35.0,
+                    htod_ms: 0.5,
+                    dtoh_ms: 0.5,
+                    grid_kernel_ms: 0.0,
+                }),
+                total_ms: 50.0,
+                attempts: 1,
+            },
+        ];
+        let outcome = Outcome {
+            records,
+            stats: Stats {
+                grid_cache_hits: 1,
+                grid_cache_misses: 1,
+                grid_build_ms: 50.0,
+                batches: 1,
+                max_batch_tasks: 2,
+                ..Stats::default()
+            },
+            credits_released: true,
+            drained: true,
+        };
+        let t = summarize_telemetry(&outcome, 160.0);
+        assert!((t.prepare_ms_total - 4.0).abs() < 1e-9);
+        assert!((t.grid_build_ms_total - 50.0).abs() < 1e-9);
+        assert!((t.search_ms_total - 80.0).abs() < 1e-9);
+        assert!((t.write_ms_total - 16.0).abs() < 1e-9);
+        assert!((t.task_phases_ms_total - 150.0).abs() < 1e-9);
+        assert!((t.pipeline_overhead_ms - 10.0).abs() < 1e-9);
+        assert!((t.cuda_kernel_ms_total - 70.0).abs() < 1e-9);
+        assert!((t.cuda_grid_kernel_ms_total - 48.0).abs() < 1e-9);
+        assert_eq!(t.total_evaluations, 2000);
+        assert_eq!(t.buckets.len(), 1);
+        let b = &t.buckets[0];
+        assert_eq!(b.bucket, "le16_t0-2");
+        assert_eq!(b.grid_cache_hits, 1);
+        assert_eq!(b.grid_cache_misses, 1);
+        assert!((b.mean_task_ms - 75.0).abs() < 1e-9);
+        assert!((b.max_task_ms - 100.0).abs() < 1e-9);
     }
 }
