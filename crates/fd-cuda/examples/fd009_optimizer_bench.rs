@@ -1301,6 +1301,8 @@ struct DockOut {
     rmsd_min: Option<f64>,
     rmsd_min_rank: Option<usize>,
     cuda_device: String,
+    /// `ptx=` token of the `cuda_device` line; only `bundled` is accepted.
+    ptx_source: Option<String>,
 }
 
 impl DockOut {
@@ -1316,6 +1318,7 @@ impl DockOut {
             && fin(self.wall_ms)
             && fin(self.rmsd_top1)
             && fin(self.rmsd_min)
+            && self.ptx_source.as_deref() == Some("bundled")
     }
 
     fn missing_metrics(&self) -> String {
@@ -1328,6 +1331,7 @@ impl DockOut {
             ("process_wall_ms", fin(self.wall_ms)),
             ("rmsd_top1", fin(self.rmsd_top1)),
             ("rmsd_min", fin(self.rmsd_min)),
+            ("ptx_source", self.ptx_source.as_deref() == Some("bundled")),
         ]
         .iter()
         .filter(|(_, ok)| !ok)
@@ -1369,6 +1373,21 @@ fn opt_n(x: Option<f64>) -> J {
         Some(v) if v.is_finite() => n(v),
         _ => J::Null,
     }
+}
+
+fn opt_s(x: Option<&str>) -> J {
+    x.map_or(J::Null, s)
+}
+
+/// Extracts the `ptx=<value>` token from a `cuda_device` value such as
+/// `NAME (sm, CC 12.0, driver 13000, ptx=bundled)`.
+fn parse_cuda_ptx_source(device: &str) -> Option<String> {
+    let inner = device.trim().strip_suffix(')')?;
+    let tail = inner.rsplit([',', '(']).next()?.trim();
+    tail.strip_prefix("ptx=")
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(str::to_string)
 }
 
 fn opt_i(x: Option<usize>) -> J {
@@ -1486,7 +1505,10 @@ fn run_dock(
                     "grid_build_ms" => out.grid_build_ms = num().filter(|v| v.is_finite()),
                     "total_ms" => out.total_ms = num().filter(|v| v.is_finite()),
                     "modes_written" => out.modes = num().filter(|v| *v >= 0.0).map(|v| v as usize),
-                    "cuda_device" => out.cuda_device = v.to_string(),
+                    "cuda_device" => {
+                        out.cuda_device = v.to_string();
+                        out.ptx_source = parse_cuda_ptx_source(v);
+                    }
                     _ => {}
                 }
             }
@@ -1514,6 +1536,12 @@ fn run_dock(
         }
     }
     let _ = fs::remove_dir_all(&out_dir);
+    if out.ran && out.error.is_empty() && out.ptx_source.as_deref() != Some("bundled") {
+        out.error = format!(
+            "ferrumdock binary must report ptx=bundled (got {}); rebuild without FD_CUDA_COMPILE_NVCC so manifest PTX headers match executed kernels",
+            out.ptx_source.as_deref().unwrap_or("none")
+        );
+    }
     if out.ran && out.error.is_empty() && !out.completed() {
         out.error = format!("missing or non-finite metrics: {}", out.missing_metrics());
     }
@@ -1549,6 +1577,11 @@ fn dock_json(spec: &DockSpec, o: &DockOut) -> J {
         ("grid_build_ms", opt_n(o.grid_build_ms)),
         ("total_ms", opt_n(o.total_ms)),
         ("process_wall_ms", opt_n(o.wall_ms)),
+        (
+            "cuda_device",
+            opt_s(Some(o.cuda_device.as_str()).filter(|d| !d.is_empty())),
+        ),
+        ("ptx_source", opt_s(o.ptx_source.as_deref())),
     ])
 }
 
@@ -1871,5 +1904,45 @@ fn main() {
     if let Some(path) = json_path {
         fs::write(&path, text).unwrap_or_else(|e| panic!("write {path}: {e}"));
         println!("manifest written: {path}");
+    }
+}
+
+#[cfg(test)]
+mod ptx_source_tests {
+    use super::*;
+
+    fn complete(device: &str) -> DockOut {
+        DockOut {
+            ran: true,
+            best_score: Some(-7.0),
+            total_evaluations: Some(1.0),
+            gpu_kernel_ms: Some(1.0),
+            total_ms: Some(1.0),
+            wall_ms: Some(1.0),
+            rmsd_top1: Some(1.0),
+            rmsd_min: Some(1.0),
+            cuda_device: device.to_string(),
+            ptx_source: parse_cuda_ptx_source(device),
+            ..DockOut::default()
+        }
+    }
+
+    #[test]
+    fn only_bundled_ptx_completes() {
+        let dev = |p: &str| format!("GPU (sm_120, CC 12.0, driver 13000{p})");
+        assert_eq!(
+            parse_cuda_ptx_source(&dev(", ptx=bundled")).as_deref(),
+            Some("bundled")
+        );
+        assert!(complete(&dev(", ptx=bundled")).completed());
+        assert_eq!(
+            parse_cuda_ptx_source(&dev(", ptx=nvcc")).as_deref(),
+            Some("nvcc")
+        );
+        assert!(!complete(&dev(", ptx=nvcc")).completed());
+        assert_eq!(parse_cuda_ptx_source(&dev("")), None);
+        let missing = complete(&dev(""));
+        assert!(!missing.completed());
+        assert!(missing.missing_metrics().contains("ptx_source"));
     }
 }
