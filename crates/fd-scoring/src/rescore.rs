@@ -365,17 +365,18 @@ impl TempFile {
         #[cfg(unix)]
         {
             use std::os::unix::fs::FileExt;
-            let mut bytes = vec![0u8; keep];
-            let mut filled = 0usize;
-            while filled < keep {
-                match self.file.read_at(&mut bytes[filled..], filled as u64) {
+            let mut chunk = [0u8; 8192];
+            let mut bytes = Vec::new();
+            while bytes.len() < keep {
+                let offset = bytes.len();
+                let want = (keep - offset).min(chunk.len());
+                match self.file.read_at(&mut chunk[..want], offset as u64) {
                     Ok(0) => break,
-                    Ok(n) => filled += n,
+                    Ok(n) => bytes.extend_from_slice(&chunk[..n]),
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(e) => return Err(e),
                 }
             }
-            bytes.truncate(filled);
             Ok(bytes)
         }
         #[cfg(not(unix))]
