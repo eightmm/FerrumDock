@@ -1656,8 +1656,7 @@ fn drive_loop(
                     let cuda_session = session.expect("cuda screen has owning cuda session");
                     let ws_budget_bytes = cfg
                         .device_budget_bytes
-                        .saturating_sub(live[&(attempts[0].id.0 as usize)].grid_bytes)
-                        .max(1);
+                        .saturating_sub(live[&(attempts[0].id.0 as usize)].grid_bytes);
                     let search_start = Instant::now();
                     let (batch_outcomes, launches) = PreparedDock::search_homogeneous_batch_cuda(
                         &prep_refs,

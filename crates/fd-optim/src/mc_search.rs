@@ -1080,6 +1080,14 @@ pub fn run_mc_search_with_cancel<E: PoseSearchEvaluator + ?Sized>(
     Ok(results.pop().expect("single config produces single result"))
 }
 
+/// Batch search failure carrying both the root error and each task's exact
+/// accumulated joint evaluation count prior to failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchSearchError {
+    pub error: SearchError,
+    pub task_evaluations: Vec<usize>,
+}
+
 /// Run multiple independent MC search tasks (for example multiple seeds or
 /// homogeneous screening tasks against one shared evaluator/receptor grid) in
 /// lock-step batched local-optimization launches while guaranteeing bit-identical
@@ -1089,26 +1097,49 @@ pub fn run_mc_search_batch<E: PoseSearchEvaluator + ?Sized>(
     configs: &[SearchConfig],
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<McSearchResult>, SearchError> {
+    run_mc_search_batch_with_evals(evaluator, configs, cancel).map_err(|b| b.error)
+}
+
+/// Variant of [`run_mc_search_batch`] that preserves exact per-task
+/// `total_joint_evaluations` counters when any stage fails partway through.
+pub fn run_mc_search_batch_with_evals<E: PoseSearchEvaluator + ?Sized>(
+    evaluator: &E,
+    configs: &[SearchConfig],
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<McSearchResult>, BatchSearchError> {
+    let zero_evals = || vec![0usize; configs.len()];
     if configs.is_empty() {
-        return Err(SearchError::InvalidConfig(
-            "run_mc_search_batch requires at least one SearchConfig",
-        ));
+        return Err(BatchSearchError {
+            error: SearchError::InvalidConfig(
+                "run_mc_search_batch requires at least one SearchConfig",
+            ),
+            task_evaluations: zero_evals(),
+        });
     }
     let first_local_opt = &configs[0].local_opt;
     for cfg in configs {
-        cfg.validate()?;
+        if let Err(error) = cfg.validate() {
+            return Err(BatchSearchError {
+                error,
+                task_evaluations: zero_evals(),
+            });
+        }
         if &cfg.local_opt != first_local_opt {
-            return Err(SearchError::InvalidConfig(
-                "run_mc_search_batch requires matching local_opt configuration across tasks",
-            ));
+            return Err(BatchSearchError {
+                error: SearchError::InvalidConfig(
+                    "run_mc_search_batch requires matching local_opt configuration across tasks",
+                ),
+                task_evaluations: zero_evals(),
+            });
         }
     }
     let active_torsions = evaluator.active_torsions();
     let heavy_indices = evaluator.heavy_atom_indices();
     if heavy_indices.is_empty() {
-        return Err(SearchError::EvaluatorMismatch(
-            "evaluator must expose at least one heavy atom",
-        ));
+        return Err(BatchSearchError {
+            error: SearchError::EvaluatorMismatch("evaluator must expose at least one heavy atom"),
+            task_evaluations: zero_evals(),
+        });
     }
 
     let mut tasks: Vec<TaskSearchState<'_>> = configs
@@ -1148,370 +1179,394 @@ pub fn run_mc_search_batch<E: PoseSearchEvaluator + ?Sized>(
 
     let is_cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
 
-    // Stage 1: Bounded random chain initialization with batched local minimization.
-    let max_init_retries = configs
-        .iter()
-        .map(|c| c.max_init_retries_per_chain)
-        .max()
-        .unwrap_or(0);
-    for retry in 0..=max_init_retries {
-        if is_cancelled() {
-            for task in &mut tasks {
-                if retry <= task.config.max_init_retries_per_chain
+    let run_stages =
+        |tasks: &mut [TaskSearchState<'_>]| -> Result<Vec<McSearchResult>, SearchError> {
+            // Stage 1: Bounded random chain initialization with batched local minimization.
+            let max_init_retries = configs
+                .iter()
+                .map(|c| c.max_init_retries_per_chain)
+                .max()
+                .unwrap_or(0);
+            for retry in 0..=max_init_retries {
+                if is_cancelled() {
+                    for task in tasks.iter_mut() {
+                        if retry <= task.config.max_init_retries_per_chain
+                            && task
+                                .chains
+                                .iter()
+                                .any(|c| !c.initialized && c.remaining_quota > 0)
+                        {
+                            task.cancelled = true;
+                        }
+                    }
+                    break;
+                }
+                let mut batch_owners: Vec<(usize, usize)> = Vec::new();
+                let mut batch_starts: Vec<Pose> = Vec::new();
+                let mut batch_budgets: Vec<usize> = Vec::new();
+                for (task_idx, task) in tasks.iter_mut().enumerate() {
+                    if retry > task.config.max_init_retries_per_chain {
+                        continue;
+                    }
+                    let mut task_attempts = 0usize;
+                    for (chain_id, chain) in task.chains.iter().enumerate() {
+                        if !chain.initialized && chain.remaining_quota > 0 {
+                            let mut rng = derive_stream_rng(
+                                task.config.seed,
+                                task.config.ligand_identity_hash,
+                                chain_id,
+                                RngPhase::Initialization,
+                                0,
+                                retry,
+                            );
+                            let start = sample_initial_pose(
+                                &mut rng,
+                                &task.config.search_box,
+                                active_torsions,
+                            )?;
+                            batch_owners.push((task_idx, chain_id));
+                            batch_starts.push(start);
+                            batch_budgets.push(
+                                task.config
+                                    .local_opt
+                                    .max_evaluations
+                                    .min(chain.remaining_quota),
+                            );
+                            task_attempts += 1;
+                        }
+                    }
+                    task.accounting.init_attempts += task_attempts;
+                }
+                if batch_owners.is_empty() {
+                    break;
+                }
+                let outcomes =
+                    evaluator.optimize_batch(&batch_starts, first_local_opt, &batch_budgets)?;
+                if outcomes.len() != batch_owners.len() {
+                    return Err(SearchError::EvaluatorMismatch(
+                        "optimize_batch returned mismatched result count",
+                    ));
+                }
+
+                for ((task_idx, chain_id), outcome_res) in batch_owners.into_iter().zip(outcomes) {
+                    let task = &mut tasks[task_idx];
+                    let chain = &mut task.chains[chain_id];
+                    match outcome_res {
+                        Ok(outcome) => {
+                            task.accounting.total_joint_evaluations += outcome.evaluations;
+                            task.accounting.total_local_iterations += outcome.iterations;
+                            chain.remaining_quota =
+                                chain.remaining_quota.saturating_sub(outcome.evaluations);
+                            let Ok(heavy_coords) =
+                                extract_heavy_coords(&outcome.atom_coords, heavy_indices)
+                            else {
+                                continue;
+                            };
+                            if !outcome.termination.is_eligible() || !outcome.energy.is_finite() {
+                                continue;
+                            }
+                            if outcome.termination.is_truncated() {
+                                task.accounting.proposals_truncated_local += 1;
+                            }
+                            let violation = task.config.search_box.max_violation(&heavy_coords);
+                            let feasible =
+                                violation <= task.config.search_box.feasibility_tolerance_angstrom;
+                            let candidate = CandidatePose {
+                                candidate_id: task.next_candidate_id,
+                                chain_id,
+                                proposal_index: 0,
+                                pose: outcome.pose.clone(),
+                                energy: outcome.energy,
+                                heavy_coords,
+                                atom_coords: outcome.atom_coords,
+                                local_termination: outcome.termination,
+                                local_truncated: outcome.termination.is_truncated(),
+                                local_evaluations: outcome.evaluations,
+                                local_iterations: outcome.iterations,
+                                max_box_violation_angstrom: violation,
+                                feasible,
+                            };
+                            task.next_candidate_id += 1;
+                            update_best_pose(&mut task.best_search_pose, &candidate);
+                            if feasible {
+                                task.archive_pool.push(candidate);
+                            } else {
+                                task.accounting.proposals_infeasible += 1;
+                            }
+                            chain.initialized = true;
+                            chain.current_pose = outcome.pose;
+                            chain.current_energy = outcome.energy;
+                            task.accounting.chains_initialized += 1;
+                        }
+                        Err(_) => {
+                            let charged = 1.min(chain.remaining_quota);
+                            task.accounting.total_joint_evaluations += charged;
+                            chain.remaining_quota = chain.remaining_quota.saturating_sub(charged);
+                        }
+                    }
+                }
+            }
+
+            for task in tasks.iter_mut() {
+                task.accounting.chains_failed_initialization = task
+                    .config
+                    .num_chains
+                    .saturating_sub(task.accounting.chains_initialized);
+            }
+
+            // Stage 2: Batched Metropolis Monte Carlo proposals across all initialized tasks.
+            let max_proposals = configs
+                .iter()
+                .map(|c| c.proposals_per_chain)
+                .max()
+                .unwrap_or(0);
+            for proposal_idx in 1..=max_proposals {
+                if is_cancelled() {
+                    for task in tasks.iter_mut() {
+                        if task.accounting.chains_initialized > 0
+                            && !task.budget_exhausted
+                            && !task.cancelled
+                            && proposal_idx <= task.config.proposals_per_chain
+                        {
+                            task.cancelled = true;
+                        }
+                    }
+                    break;
+                }
+                let mut batch_owners: Vec<(usize, usize)> = Vec::new();
+                let mut batch_starts: Vec<Pose> = Vec::new();
+                let mut batch_budgets: Vec<usize> = Vec::new();
+                for (task_idx, task) in tasks.iter_mut().enumerate() {
+                    if task.accounting.chains_initialized == 0
+                        || task.budget_exhausted
+                        || proposal_idx > task.config.proposals_per_chain
+                    {
+                        continue;
+                    }
+                    let mut task_attempted = 0usize;
+                    for (chain_id, chain) in task.chains.iter().enumerate() {
+                        if chain.initialized && chain.remaining_quota > 0 {
+                            let mut sel_rng = derive_stream_rng(
+                                task.config.seed,
+                                task.config.ligand_identity_hash,
+                                chain_id,
+                                RngPhase::MoveSelection,
+                                proposal_idx,
+                                0,
+                            );
+                            let move_kind = select_move(
+                                &mut sel_rng,
+                                task.config.mutation_probs,
+                                active_torsions,
+                            );
+                            let mut val_rng = derive_stream_rng(
+                                task.config.seed,
+                                task.config.ligand_identity_hash,
+                                chain_id,
+                                RngPhase::MoveValue,
+                                proposal_idx,
+                                0,
+                            );
+                            let trial = mutate_pose(
+                                &chain.current_pose,
+                                move_kind,
+                                &mut val_rng,
+                                task.config,
+                            )?;
+                            batch_owners.push((task_idx, chain_id));
+                            batch_starts.push(trial);
+                            batch_budgets.push(
+                                task.config
+                                    .local_opt
+                                    .max_evaluations
+                                    .min(chain.remaining_quota),
+                            );
+                            task_attempted += 1;
+                        }
+                    }
+                    if task_attempted == 0 {
+                        task.budget_exhausted = true;
+                    } else {
+                        task.accounting.proposals_attempted += task_attempted;
+                    }
+                }
+                if batch_owners.is_empty() {
+                    break;
+                }
+                let outcomes =
+                    evaluator.optimize_batch(&batch_starts, first_local_opt, &batch_budgets)?;
+                if outcomes.len() != batch_owners.len() {
+                    return Err(SearchError::EvaluatorMismatch(
+                        "optimize_batch returned mismatched result count",
+                    ));
+                }
+
+                let mut touched_tasks = vec![false; tasks.len()];
+                for ((task_idx, chain_id), outcome_res) in batch_owners.into_iter().zip(outcomes) {
+                    touched_tasks[task_idx] = true;
+                    let task = &mut tasks[task_idx];
+                    let chain = &mut task.chains[chain_id];
+                    match outcome_res {
+                        Ok(outcome) => {
+                            task.accounting.total_joint_evaluations += outcome.evaluations;
+                            task.accounting.total_local_iterations += outcome.iterations;
+                            chain.remaining_quota =
+                                chain.remaining_quota.saturating_sub(outcome.evaluations);
+
+                            let Ok(heavy_coords) =
+                                extract_heavy_coords(&outcome.atom_coords, heavy_indices)
+                            else {
+                                task.accounting.proposals_rejected_local_failure += 1;
+                                continue;
+                            };
+                            if !outcome.termination.is_eligible() || !outcome.energy.is_finite() {
+                                task.accounting.proposals_rejected_local_failure += 1;
+                                continue;
+                            }
+                            if outcome.termination.is_truncated() {
+                                task.accounting.proposals_truncated_local += 1;
+                            }
+
+                            let violation = task.config.search_box.max_violation(&heavy_coords);
+                            let feasible =
+                                violation <= task.config.search_box.feasibility_tolerance_angstrom;
+                            let candidate = CandidatePose {
+                                candidate_id: task.next_candidate_id,
+                                chain_id,
+                                proposal_index: proposal_idx,
+                                pose: outcome.pose.clone(),
+                                energy: outcome.energy,
+                                heavy_coords,
+                                atom_coords: outcome.atom_coords,
+                                local_termination: outcome.termination,
+                                local_truncated: outcome.termination.is_truncated(),
+                                local_evaluations: outcome.evaluations,
+                                local_iterations: outcome.iterations,
+                                max_box_violation_angstrom: violation,
+                                feasible,
+                            };
+                            task.next_candidate_id += 1;
+                            update_best_pose(&mut task.best_search_pose, &candidate);
+                            if feasible {
+                                task.archive_pool.push(candidate);
+                            } else {
+                                task.accounting.proposals_infeasible += 1;
+                            }
+
+                            let delta_e = outcome.energy.search_objective
+                                - chain.current_energy.search_objective;
+                            let accepted = if delta_e <= 0.0 {
+                                true
+                            } else if task.config.temperature_energy == 0.0 {
+                                false
+                            } else {
+                                let mut acc_rng = derive_stream_rng(
+                                    task.config.seed,
+                                    task.config.ligand_identity_hash,
+                                    chain_id,
+                                    RngPhase::Acceptance,
+                                    proposal_idx,
+                                    0,
+                                );
+                                acc_rng.next_f64_open01().ln()
+                                    < (-delta_e / task.config.temperature_energy)
+                            };
+                            if accepted {
+                                chain.current_pose = outcome.pose;
+                                chain.current_energy = outcome.energy;
+                                task.accounting.proposals_accepted_mc += 1;
+                            } else {
+                                task.accounting.proposals_rejected_mc += 1;
+                            }
+                        }
+                        Err(_) => {
+                            let charged = 1.min(chain.remaining_quota);
+                            task.accounting.total_joint_evaluations += charged;
+                            chain.remaining_quota = chain.remaining_quota.saturating_sub(charged);
+                            task.accounting.proposals_rejected_local_failure += 1;
+                        }
+                    }
+                }
+
+                for (task_idx, touched) in touched_tasks.into_iter().enumerate() {
+                    if !touched {
+                        continue;
+                    }
+                    let task = &mut tasks[task_idx];
+                    if task.archive_pool.len() > task.config.archive_capacity.saturating_mul(4) {
+                        let prune_cfg = ClusteringConfig {
+                            rmsd_cutoff: task.config.archive_rmsd_cutoff,
+                            max_modes: task.config.archive_capacity,
+                            energy_window: task.config.energy_window,
+                            metric: task.config.rmsd_metric.clone(),
+                        };
+                        task.archive_pool = cluster_top_k(&task.archive_pool, &prune_cfg)?;
+                    }
+                }
+            }
+
+            let mut results = Vec::with_capacity(tasks.len());
+            for task in tasks.iter_mut() {
+                if task.accounting.chains_initialized == 0 {
+                    task.accounting.cancelled = task.cancelled;
+                    results.push(McSearchResult {
+                        candidates: Vec::new(),
+                        best_search_pose: None,
+                        stop_reason: if task.cancelled {
+                            SearchStopReason::Cancelled
+                        } else {
+                            SearchStopReason::AllChainsFailedInitialization
+                        },
+                        accounting: task.accounting.clone(),
+                    });
+                    continue;
+                }
+                if !task.budget_exhausted
+                    && task.config.max_total_evaluations.is_some()
                     && task
                         .chains
                         .iter()
-                        .any(|c| !c.initialized && c.remaining_quota > 0)
+                        .all(|c| !c.initialized || c.remaining_quota == 0)
                 {
-                    task.cancelled = true;
+                    task.budget_exhausted = true;
                 }
-            }
-            break;
-        }
-        let mut batch_owners: Vec<(usize, usize)> = Vec::new();
-        let mut batch_starts: Vec<Pose> = Vec::new();
-        let mut batch_budgets: Vec<usize> = Vec::new();
-        for (task_idx, task) in tasks.iter_mut().enumerate() {
-            if retry > task.config.max_init_retries_per_chain {
-                continue;
-            }
-            let mut task_attempts = 0usize;
-            for (chain_id, chain) in task.chains.iter().enumerate() {
-                if !chain.initialized && chain.remaining_quota > 0 {
-                    let mut rng = derive_stream_rng(
-                        task.config.seed,
-                        task.config.ligand_identity_hash,
-                        chain_id,
-                        RngPhase::Initialization,
-                        0,
-                        retry,
-                    );
-                    let start =
-                        sample_initial_pose(&mut rng, &task.config.search_box, active_torsions)?;
-                    batch_owners.push((task_idx, chain_id));
-                    batch_starts.push(start);
-                    batch_budgets.push(
-                        task.config
-                            .local_opt
-                            .max_evaluations
-                            .min(chain.remaining_quota),
-                    );
-                    task_attempts += 1;
-                }
-            }
-            task.accounting.init_attempts += task_attempts;
-        }
-        if batch_owners.is_empty() {
-            break;
-        }
-        let outcomes = evaluator.optimize_batch(&batch_starts, first_local_opt, &batch_budgets)?;
-        if outcomes.len() != batch_owners.len() {
-            return Err(SearchError::EvaluatorMismatch(
-                "optimize_batch returned mismatched result count",
-            ));
-        }
-
-        for ((task_idx, chain_id), outcome_res) in batch_owners.into_iter().zip(outcomes) {
-            let task = &mut tasks[task_idx];
-            let chain = &mut task.chains[chain_id];
-            match outcome_res {
-                Ok(outcome) => {
-                    task.accounting.total_joint_evaluations += outcome.evaluations;
-                    task.accounting.total_local_iterations += outcome.iterations;
-                    chain.remaining_quota =
-                        chain.remaining_quota.saturating_sub(outcome.evaluations);
-                    let Ok(heavy_coords) =
-                        extract_heavy_coords(&outcome.atom_coords, heavy_indices)
-                    else {
-                        continue;
-                    };
-                    if !outcome.termination.is_eligible() || !outcome.energy.is_finite() {
-                        continue;
-                    }
-                    if outcome.termination.is_truncated() {
-                        task.accounting.proposals_truncated_local += 1;
-                    }
-                    let violation = task.config.search_box.max_violation(&heavy_coords);
-                    let feasible =
-                        violation <= task.config.search_box.feasibility_tolerance_angstrom;
-                    let candidate = CandidatePose {
-                        candidate_id: task.next_candidate_id,
-                        chain_id,
-                        proposal_index: 0,
-                        pose: outcome.pose.clone(),
-                        energy: outcome.energy,
-                        heavy_coords,
-                        atom_coords: outcome.atom_coords,
-                        local_termination: outcome.termination,
-                        local_truncated: outcome.termination.is_truncated(),
-                        local_evaluations: outcome.evaluations,
-                        local_iterations: outcome.iterations,
-                        max_box_violation_angstrom: violation,
-                        feasible,
-                    };
-                    task.next_candidate_id += 1;
-                    update_best_pose(&mut task.best_search_pose, &candidate);
-                    if feasible {
-                        task.archive_pool.push(candidate);
-                    } else {
-                        task.accounting.proposals_infeasible += 1;
-                    }
-                    chain.initialized = true;
-                    chain.current_pose = outcome.pose;
-                    chain.current_energy = outcome.energy;
-                    task.accounting.chains_initialized += 1;
-                }
-                Err(_) => {
-                    let charged = 1.min(chain.remaining_quota);
-                    task.accounting.total_joint_evaluations += charged;
-                    chain.remaining_quota = chain.remaining_quota.saturating_sub(charged);
-                }
-            }
-        }
-    }
-
-    for task in &mut tasks {
-        task.accounting.chains_failed_initialization = task
-            .config
-            .num_chains
-            .saturating_sub(task.accounting.chains_initialized);
-    }
-
-    // Stage 2: Batched Metropolis Monte Carlo proposals across all initialized tasks.
-    let max_proposals = configs
-        .iter()
-        .map(|c| c.proposals_per_chain)
-        .max()
-        .unwrap_or(0);
-    for proposal_idx in 1..=max_proposals {
-        if is_cancelled() {
-            for task in &mut tasks {
-                if task.accounting.chains_initialized > 0
-                    && !task.budget_exhausted
-                    && !task.cancelled
-                    && proposal_idx <= task.config.proposals_per_chain
-                {
-                    task.cancelled = true;
-                }
-            }
-            break;
-        }
-        let mut batch_owners: Vec<(usize, usize)> = Vec::new();
-        let mut batch_starts: Vec<Pose> = Vec::new();
-        let mut batch_budgets: Vec<usize> = Vec::new();
-        for (task_idx, task) in tasks.iter_mut().enumerate() {
-            if task.accounting.chains_initialized == 0
-                || task.budget_exhausted
-                || proposal_idx > task.config.proposals_per_chain
-            {
-                continue;
-            }
-            let mut task_attempted = 0usize;
-            for (chain_id, chain) in task.chains.iter().enumerate() {
-                if chain.initialized && chain.remaining_quota > 0 {
-                    let mut sel_rng = derive_stream_rng(
-                        task.config.seed,
-                        task.config.ligand_identity_hash,
-                        chain_id,
-                        RngPhase::MoveSelection,
-                        proposal_idx,
-                        0,
-                    );
-                    let move_kind =
-                        select_move(&mut sel_rng, task.config.mutation_probs, active_torsions);
-                    let mut val_rng = derive_stream_rng(
-                        task.config.seed,
-                        task.config.ligand_identity_hash,
-                        chain_id,
-                        RngPhase::MoveValue,
-                        proposal_idx,
-                        0,
-                    );
-                    let trial =
-                        mutate_pose(&chain.current_pose, move_kind, &mut val_rng, task.config)?;
-                    batch_owners.push((task_idx, chain_id));
-                    batch_starts.push(trial);
-                    batch_budgets.push(
-                        task.config
-                            .local_opt
-                            .max_evaluations
-                            .min(chain.remaining_quota),
-                    );
-                    task_attempted += 1;
-                }
-            }
-            if task_attempted == 0 {
-                task.budget_exhausted = true;
-            } else {
-                task.accounting.proposals_attempted += task_attempted;
-            }
-        }
-        if batch_owners.is_empty() {
-            break;
-        }
-        let outcomes = evaluator.optimize_batch(&batch_starts, first_local_opt, &batch_budgets)?;
-        if outcomes.len() != batch_owners.len() {
-            return Err(SearchError::EvaluatorMismatch(
-                "optimize_batch returned mismatched result count",
-            ));
-        }
-
-        let mut touched_tasks = vec![false; tasks.len()];
-        for ((task_idx, chain_id), outcome_res) in batch_owners.into_iter().zip(outcomes) {
-            touched_tasks[task_idx] = true;
-            let task = &mut tasks[task_idx];
-            let chain = &mut task.chains[chain_id];
-            match outcome_res {
-                Ok(outcome) => {
-                    task.accounting.total_joint_evaluations += outcome.evaluations;
-                    task.accounting.total_local_iterations += outcome.iterations;
-                    chain.remaining_quota =
-                        chain.remaining_quota.saturating_sub(outcome.evaluations);
-
-                    let Ok(heavy_coords) =
-                        extract_heavy_coords(&outcome.atom_coords, heavy_indices)
-                    else {
-                        task.accounting.proposals_rejected_local_failure += 1;
-                        continue;
-                    };
-                    if !outcome.termination.is_eligible() || !outcome.energy.is_finite() {
-                        task.accounting.proposals_rejected_local_failure += 1;
-                        continue;
-                    }
-                    if outcome.termination.is_truncated() {
-                        task.accounting.proposals_truncated_local += 1;
-                    }
-
-                    let violation = task.config.search_box.max_violation(&heavy_coords);
-                    let feasible =
-                        violation <= task.config.search_box.feasibility_tolerance_angstrom;
-                    let candidate = CandidatePose {
-                        candidate_id: task.next_candidate_id,
-                        chain_id,
-                        proposal_index: proposal_idx,
-                        pose: outcome.pose.clone(),
-                        energy: outcome.energy,
-                        heavy_coords,
-                        atom_coords: outcome.atom_coords,
-                        local_termination: outcome.termination,
-                        local_truncated: outcome.termination.is_truncated(),
-                        local_evaluations: outcome.evaluations,
-                        local_iterations: outcome.iterations,
-                        max_box_violation_angstrom: violation,
-                        feasible,
-                    };
-                    task.next_candidate_id += 1;
-                    update_best_pose(&mut task.best_search_pose, &candidate);
-                    if feasible {
-                        task.archive_pool.push(candidate);
-                    } else {
-                        task.accounting.proposals_infeasible += 1;
-                    }
-
-                    let delta_e =
-                        outcome.energy.search_objective - chain.current_energy.search_objective;
-                    let accepted = if delta_e <= 0.0 {
-                        true
-                    } else if task.config.temperature_energy == 0.0 {
-                        false
-                    } else {
-                        let mut acc_rng = derive_stream_rng(
-                            task.config.seed,
-                            task.config.ligand_identity_hash,
-                            chain_id,
-                            RngPhase::Acceptance,
-                            proposal_idx,
-                            0,
-                        );
-                        acc_rng.next_f64_open01().ln() < (-delta_e / task.config.temperature_energy)
-                    };
-                    if accepted {
-                        chain.current_pose = outcome.pose;
-                        chain.current_energy = outcome.energy;
-                        task.accounting.proposals_accepted_mc += 1;
-                    } else {
-                        task.accounting.proposals_rejected_mc += 1;
-                    }
-                }
-                Err(_) => {
-                    let charged = 1.min(chain.remaining_quota);
-                    task.accounting.total_joint_evaluations += charged;
-                    chain.remaining_quota = chain.remaining_quota.saturating_sub(charged);
-                    task.accounting.proposals_rejected_local_failure += 1;
-                }
-            }
-        }
-
-        for (task_idx, touched) in touched_tasks.into_iter().enumerate() {
-            if !touched {
-                continue;
-            }
-            let task = &mut tasks[task_idx];
-            if task.archive_pool.len() > task.config.archive_capacity.saturating_mul(4) {
-                let prune_cfg = ClusteringConfig {
+                let final_cfg = ClusteringConfig {
                     rmsd_cutoff: task.config.archive_rmsd_cutoff,
-                    max_modes: task.config.archive_capacity,
+                    max_modes: task.config.num_modes,
                     energy_window: task.config.energy_window,
                     metric: task.config.rmsd_metric.clone(),
                 };
-                task.archive_pool = cluster_top_k(&task.archive_pool, &prune_cfg)?;
-            }
-        }
-    }
+                let candidates = cluster_top_k(&task.archive_pool, &final_cfg)?;
+                task.accounting.cancelled = task.cancelled;
 
-    let mut results = Vec::with_capacity(tasks.len());
-    for mut task in tasks {
-        if task.accounting.chains_initialized == 0 {
-            task.accounting.cancelled = task.cancelled;
-            results.push(McSearchResult {
-                candidates: Vec::new(),
-                best_search_pose: None,
-                stop_reason: if task.cancelled {
+                let stop_reason = if task.cancelled {
                     SearchStopReason::Cancelled
+                } else if candidates.is_empty() {
+                    SearchStopReason::NoFeasiblePoses
+                } else if task.budget_exhausted {
+                    SearchStopReason::EvaluationBudgetExhausted
                 } else {
-                    SearchStopReason::AllChainsFailedInitialization
-                },
-                accounting: task.accounting,
-            });
-            continue;
-        }
-        if !task.budget_exhausted
-            && task.config.max_total_evaluations.is_some()
-            && task
-                .chains
-                .iter()
-                .all(|c| !c.initialized || c.remaining_quota == 0)
-        {
-            task.budget_exhausted = true;
-        }
-        let final_cfg = ClusteringConfig {
-            rmsd_cutoff: task.config.archive_rmsd_cutoff,
-            max_modes: task.config.num_modes,
-            energy_window: task.config.energy_window,
-            metric: task.config.rmsd_metric.clone(),
-        };
-        let candidates = cluster_top_k(&task.archive_pool, &final_cfg)?;
-        task.accounting.cancelled = task.cancelled;
+                    SearchStopReason::Completed
+                };
 
-        let stop_reason = if task.cancelled {
-            SearchStopReason::Cancelled
-        } else if candidates.is_empty() {
-            SearchStopReason::NoFeasiblePoses
-        } else if task.budget_exhausted {
-            SearchStopReason::EvaluationBudgetExhausted
-        } else {
-            SearchStopReason::Completed
+                results.push(McSearchResult {
+                    candidates,
+                    best_search_pose: task.best_search_pose.take(),
+                    stop_reason,
+                    accounting: task.accounting.clone(),
+                });
+            }
+
+            Ok(results)
         };
 
-        results.push(McSearchResult {
-            candidates,
-            best_search_pose: task.best_search_pose,
-            stop_reason,
-            accounting: task.accounting,
-        });
-    }
-
-    Ok(results)
+    run_stages(&mut tasks).map_err(|error| BatchSearchError {
+        error,
+        task_evaluations: tasks
+            .iter()
+            .map(|t| t.accounting.total_joint_evaluations)
+            .collect(),
+    })
 }
 
 fn update_best_pose(best: &mut Option<CandidatePose>, candidate: &CandidatePose) {
@@ -1996,5 +2051,74 @@ mod tests {
             run_mc_search_batch(&batch_eval, &mismatch, None),
             Err(SearchError::InvalidConfig(_))
         ));
+    }
+
+    #[test]
+    fn batch_mc_search_with_evals_preserves_exact_per_task_counts_on_failure() {
+        use std::sync::atomic::AtomicUsize;
+        struct FailSecondRoundEval {
+            call: AtomicUsize,
+        }
+        impl PoseSearchEvaluator for FailSecondRoundEval {
+            fn active_torsions(&self) -> usize {
+                0
+            }
+            fn heavy_atom_indices(&self) -> &[usize] {
+                &[0]
+            }
+            fn evaluate_pose(&self, _pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+                unreachable!("batch test uses optimize_batch")
+            }
+            fn optimize_batch(
+                &self,
+                starts: &[Pose],
+                _config: &LocalOptConfig,
+                max_evaluations_per_pose: &[usize],
+            ) -> Result<Vec<Result<LocalOptOutcome, SearchError>>, SearchError> {
+                let round = self.call.fetch_add(1, Ordering::Relaxed);
+                if round >= 1 {
+                    return Err(SearchError::Evaluation(EvalError::InvalidInput(
+                        "simulated failure",
+                    )));
+                }
+                assert_eq!(starts.len(), 2);
+                Ok(vec![
+                    Ok(LocalOptOutcome {
+                        pose: starts[0].clone(),
+                        energy: PoseEnergy::default(),
+                        atom_coords: vec![Vec3::ZERO],
+                        gradient_norm: 0.0,
+                        iterations: 1,
+                        evaluations: max_evaluations_per_pose[0].min(4),
+                        termination: LocalTermination::GradientConverged,
+                    }),
+                    Ok(LocalOptOutcome {
+                        pose: starts[1].clone(),
+                        energy: PoseEnergy::default(),
+                        atom_coords: vec![Vec3::ZERO],
+                        gradient_norm: 0.0,
+                        iterations: 2,
+                        evaluations: max_evaluations_per_pose[1].min(10),
+                        termination: LocalTermination::GradientConverged,
+                    }),
+                ])
+            }
+        }
+
+        let bounds = SearchBoxBounds::new(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let mut c0 = SearchConfig::new(bounds);
+        c0.seed = 1;
+        c0.num_chains = 1;
+        c0.proposals_per_chain = 1;
+        c0.local_opt.max_evaluations = 12;
+        let mut c1 = c0.clone();
+        c1.seed = 2;
+
+        let eval = FailSecondRoundEval {
+            call: AtomicUsize::new(0),
+        };
+        let err = run_mc_search_batch_with_evals(&eval, &[c0, c1], None)
+            .expect_err("round 2 fails cleanly");
+        assert_eq!(err.task_evaluations, vec![4, 10]);
     }
 }
