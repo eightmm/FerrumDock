@@ -2,10 +2,10 @@
 
 use fd_core::Vec3;
 use fd_optim::decoy_dataset::{
-    build_decoys, coords_sha256, find_coordinate_collisions, sha256_hex, write_dataset,
-    BinShortfall, DatasetConfig, DatasetError, DecoyCandidate, DecoyInput, EnergyBin,
-    LigandTopology, RmsdBin, RunProvenance, StratifyBy, DECOY_SCHEMA, JSONL_FILE, MANIFEST_FILE,
-    SDF_FILE,
+    build_decoys, clear_publish_lock, coords_sha256, find_coordinate_collisions, sha256_hex,
+    write_dataset, BinShortfall, DatasetConfig, DatasetError, DecoyCandidate, DecoyInput,
+    EnergyBin, LigandTopology, RmsdBin, RunProvenance, StratifyBy, DECOY_SCHEMA, JSONL_FILE,
+    MANIFEST_FILE, PUBLISH_LOCK_FILE, SDF_FILE,
 };
 use fd_optim::mc_search::{CandidatePose, LocalTermination, PoseEnergy};
 use fd_optim::rmsd::{AutomorphismGroup, GraphNodeLabel, RmsdMetric};
@@ -992,13 +992,23 @@ fn concurrent_write_dataset_is_exclusive_and_consistent() {
     entries.sort();
     assert_eq!(entries, vec![JSONL_FILE, SDF_FILE, MANIFEST_FILE]);
 
-    // A stale publish lock carrying a dead PID is cleared cleanly on the next write.
-    let t_stale = TempDir::new();
-    std::fs::create_dir_all(&t_stale.0).unwrap();
-    std::fs::write(t_stale.0.join(".fd-decoy-publish.lock"), b"99999999\n").unwrap();
-    let m = write_dataset(&t_stale.0, &inp, &b, false).unwrap();
+    // Lock contention fails closed regardless of overwrite until explicitly cleared.
+    let t_locked = TempDir::new();
+    std::fs::create_dir_all(&t_locked.0).unwrap();
+    std::fs::write(t_locked.0.join(PUBLISH_LOCK_FILE), b"99999999\n").unwrap();
+    assert!(matches!(
+        write_dataset(&t_locked.0, &inp, &b, false),
+        Err(DatasetError::PublishLocked)
+    ));
+    assert!(matches!(
+        write_dataset(&t_locked.0, &inp, &b, true),
+        Err(DatasetError::PublishLocked)
+    ));
+    assert!(clear_publish_lock(&t_locked.0).unwrap());
+    assert!(!clear_publish_lock(&t_locked.0).unwrap());
+    let m = write_dataset(&t_locked.0, &inp, &b, false).unwrap();
     assert_eq!(m.record_count, b.decoys.len());
-    assert!(!t_stale.0.join(".fd-decoy-publish.lock").exists());
+    assert!(!t_locked.0.join(PUBLISH_LOCK_FILE).exists());
 }
 
 fn empty_build_writes_valid_empty_files_and_shortfalls_in_manifest() {

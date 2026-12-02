@@ -36,6 +36,7 @@ pub const MANIFEST_SCHEMA: &str = "fd-decoy-manifest/1";
 pub const SDF_FILE: &str = "decoys.sdf";
 pub const JSONL_FILE: &str = "decoys.jsonl";
 pub const MANIFEST_FILE: &str = "manifest.json";
+pub const PUBLISH_LOCK_FILE: &str = ".fd-decoy-publish.lock";
 /// SDF V2000 count fields are three digits wide.
 const SDF_MAX_COUNT: usize = 999;
 /// SDF V2000 coordinate fields are `10.4`: keep values representable.
@@ -271,7 +272,8 @@ pub enum DatasetError {
     Rmsd(RmsdError),
     /// `manifest.json` exists and `overwrite` was not requested.
     AlreadyExists,
-    /// Another active writer holds the directory publication lock.
+    /// Another writer holds [`PUBLISH_LOCK_FILE`], or an unclean kill left it
+    /// behind. Call [`clear_publish_lock`] only after verifying no writer runs.
     PublishLocked,
     Io(io::Error),
 }
@@ -785,71 +787,45 @@ impl Drop for PublishLock {
     }
 }
 
-fn is_stale_pid_lock(lock_path: &Path) -> bool {
-    let Ok(raw) = fs::read_to_string(lock_path) else {
-        return false;
-    };
-    let Ok(pid) = raw.trim().parse::<u32>() else {
-        return false;
-    };
-    if pid == 0 {
-        return false;
+fn acquire_publish_lock(dir: &Path) -> Result<PublishLock, DatasetError> {
+    let lock_path = dir.join(PUBLISH_LOCK_FILE);
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+    {
+        Ok(mut f) => {
+            let _ = writeln!(f, "{}", std::process::id());
+            Ok(PublishLock(lock_path))
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(DatasetError::PublishLocked),
+        Err(e) => Err(e.into()),
     }
-    Path::new("/proc/self").exists() && !Path::new(&format!("/proc/{pid}")).exists()
 }
 
-fn acquire_publish_lock(dir: &Path) -> Result<PublishLock, DatasetError> {
-    let lock_path = dir.join(".fd-decoy-publish.lock");
-    let pid_bytes = format!("{}\n", std::process::id()).into_bytes();
-    for attempt in 0..2 {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp_lock = dir.join(format!(
-            ".fd-decoy-publish.tmp-{}-{nanos}-{seq}",
-            std::process::id()
-        ));
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_lock)?;
-        let write_ok = (|| -> io::Result<()> {
-            f.write_all(&pid_bytes)?;
-            f.sync_all()?;
-            Ok(())
-        })();
-        drop(f);
-        if let Err(e) = write_ok {
-            let _ = fs::remove_file(&tmp_lock);
-            return Err(e.into());
-        }
-        let link_res = fs::hard_link(&tmp_lock, &lock_path);
-        let _ = fs::remove_file(&tmp_lock);
-        match link_res {
-            Ok(()) => return Ok(PublishLock(lock_path)),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if attempt == 0 && is_stale_pid_lock(&lock_path) {
-                    let _ = fs::remove_file(&lock_path);
-                    continue;
-                }
-                return Err(DatasetError::PublishLocked);
-            }
-            Err(e) => return Err(e.into()),
-        }
+/// Remove a leftover [`PUBLISH_LOCK_FILE`] left behind by an unclean process
+/// termination (`SIGKILL`, OOM, or Slurm preemption).
+///
+/// Only call this after confirming no active writer is running against `dir`.
+pub fn clear_publish_lock(dir: &Path) -> Result<bool, DatasetError> {
+    match fs::remove_file(dir.join(PUBLISH_LOCK_FILE)) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.into()),
     }
-    Err(DatasetError::PublishLocked)
 }
 
 /// Write `decoys.sdf`, `decoys.jsonl` and, last, `manifest.json` into `dir`.
 ///
-/// Acquires an exclusive PID-tagged publication lock inside `dir` (with automatic
-/// dead-PID stale lock recovery on Linux `/proc`) so concurrent writers never
-/// interleave data files and manifests. If a manifest already exists the call
-/// fails unless `overwrite` is set; with `overwrite` the old manifest is removed
-/// first, so an interrupted rewrite leaves no manifest that vouches for
-/// half-replaced data files. The manifest is written last and atomically.
+/// Acquires an exclusive [`PUBLISH_LOCK_FILE`] (`O_CREAT | O_EXCL`) inside
+/// `dir` so concurrent writers never interleave data files and manifests;
+/// contention fails closed with [`DatasetError::PublishLocked`] regardless of
+/// `overwrite`. If a writer is killed uncleanly without running `Drop`,
+/// [`PUBLISH_LOCK_FILE`] stays in place and must be removed explicitly (or via
+/// [`clear_publish_lock`]) once no live writer remains. If `manifest.json`
+/// already exists, returns [`DatasetError::AlreadyExists`] unless `overwrite`
+/// is set; with `overwrite`, removes the old manifest first so an interrupted
+/// rewrite leaves no stale manifest. The manifest is written last and atomically.
 pub fn write_dataset(
     dir: &Path,
     input: &DecoyInput,
