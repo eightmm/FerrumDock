@@ -212,6 +212,7 @@ impl JsonParser<'_> {
         let digits = self
             .bytes
             .get(self.pos..self.pos + 4)
+            .filter(|b| b.iter().all(u8::is_ascii_hexdigit))
             .and_then(|b| std::str::from_utf8(b).ok())
             .and_then(|t| u32::from_str_radix(t, 16).ok());
         match digits {
@@ -1067,6 +1068,7 @@ fn drive(
                 let index = attempt.id.0 as usize;
                 let (run, cache) = runs.remove(&index).expect("successful search");
                 let entry = &live[&index];
+                let evals_spent = run.total_evaluations();
                 let phase_ms =
                     entry.prepared.prepare_ms() + run.charge_build_ms() + run.search_ms();
                 let outcome = entry
@@ -1097,6 +1099,7 @@ fn drive(
                             cache,
                         );
                         record.attempts = 1;
+                        record.total_evaluations = evals_spent;
                         record.total_ms = phase_ms;
                         (
                             record,
@@ -1617,6 +1620,7 @@ mod tests {
             "[1] trailing",
             "[NaN]",
             r#""\ud800""#,
+            r#""\u+061""#,
         ] {
             assert!(parse_json(bad).is_err(), "{bad}");
         }

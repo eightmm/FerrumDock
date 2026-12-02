@@ -295,6 +295,13 @@ fn cpu_screen_isolates_failed_tasks_and_reports_nonzero_exit() {
     assert!(!out_dir.join("tasks/tiny/poses.pdbqt").exists());
     let tiny_manifest = fs::read_to_string(out_dir.join("tasks/tiny/manifest.json")).unwrap();
     assert!(tiny_manifest.contains("\"status\": \"no_valid_pose\""));
+    // Search work spent before the failure stays visible in the batch records.
+    let tiny_evals: u64 = by_id("tiny")["total_evaluations"].parse().unwrap();
+    assert!(tiny_evals > 0, "{tiny_evals}");
+    assert!(
+        tiny_manifest.contains(&format!("\"total_evaluations\": {tiny_evals}")),
+        "{tiny_manifest}"
+    );
     assert!(!out_dir.join("tasks/missing").exists());
     let batch = fs::read_to_string(out_dir.join("batch_manifest.json")).unwrap();
     assert!(batch.contains("\"tasks_total\": 4"));
@@ -302,6 +309,7 @@ fn cpu_screen_isolates_failed_tasks_and_reports_nonzero_exit() {
     assert!(batch.contains("\"failed\": 2"));
     assert!(batch.contains("\"pipeline_drained\": true"));
     assert!(batch.contains("\"credits_released\": true"));
+    assert!(batch.contains(&format!("\"total_evaluations\": {tiny_evals}")));
     fs::remove_dir_all(dir).unwrap();
 }
 

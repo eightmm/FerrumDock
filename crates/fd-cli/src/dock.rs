@@ -549,6 +549,10 @@ pub(crate) struct DockSummary {
 }
 
 impl SearchRun {
+    pub(crate) fn total_evaluations(&self) -> usize {
+        self.search.accounting.total_joint_evaluations
+    }
+
     pub(crate) fn search_ms(&self) -> f64 {
         self.search_ms
     }
