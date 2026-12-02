@@ -1,0 +1,142 @@
+use fd_core::geometry_metric::geometry_diagonal;
+use fd_core::{
+    validate_buffers, EvalError, LocalChart, MolecularKinematics, Objective, Pose, TorsionJoint,
+    Vec3,
+};
+use fd_optim::geom_precond::{minimize_preconditioned_lbfgs, DiagonalMetric};
+use fd_optim::{minimize_lbfgs, LbfgsOptions};
+
+/// 0.5 * sum_i w_i |x_i(z) - x_i(z*)|^2 with a central-difference gradient.
+struct Kinematic {
+    kin: MolecularKinematics,
+    chart: LocalChart,
+    target: Vec<Vec3>,
+}
+
+impl Kinematic {
+    fn energy(&self, z: &[f64]) -> Result<f64, EvalError> {
+        let mut x = vec![Vec3::ZERO; self.target.len()];
+        self.kin.apply_pose(&self.chart.pose_at(z)?, &mut x)?;
+        Ok(0.5
+            * x.iter()
+                .zip(&self.target)
+                .map(|(a, b)| (*a - *b).norm_sq())
+                .sum::<f64>())
+    }
+}
+
+impl Objective for Kinematic {
+    fn dimension(&self) -> usize {
+        8
+    }
+    fn evaluate(&self, z: &[f64], g: &mut [f64]) -> Result<f64, EvalError> {
+        validate_buffers(z, g, 8)?;
+        let h = 1e-6;
+        for k in 0..8 {
+            let (mut p, mut m) = (z.to_vec(), z.to_vec());
+            p[k] += h;
+            m[k] -= h;
+            g[k] = (self.energy(&p)? - self.energy(&m)?) / (2.0 * h);
+        }
+        self.energy(z)
+    }
+}
+
+fn fixture() -> (Kinematic, Vec<f64>, Vec<f64>) {
+    // Long lever arms (~10 A) make rotation/torsion columns ~10x the
+    // translation columns in the metric.
+    let kin = MolecularKinematics::new(
+        vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(5.0, 0.0, 0.0),
+            Vec3::new(10.0, 2.0, 0.0),
+            Vec3::new(14.0, 4.0, 3.0),
+            Vec3::new(18.0, 4.0, 5.0),
+        ],
+        Vec3::new(8.0, 1.0, 1.0),
+        vec![
+            TorsionJoint {
+                parent_atom: 0,
+                child_atom: 1,
+                moving_atoms: vec![1, 2, 3, 4],
+            },
+            TorsionJoint {
+                parent_atom: 2,
+                child_atom: 3,
+                moving_atoms: vec![3, 4],
+            },
+        ],
+    )
+    .unwrap();
+    let chart = LocalChart::new(Pose::identity(2)).unwrap();
+    let truth = [0.2, -0.1, 0.15, 0.08, -0.05, 0.06, 0.1, -0.12];
+    let mut target = vec![Vec3::ZERO; 5];
+    kin.apply_pose(&chart.pose_at(&truth).unwrap(), &mut target)
+        .unwrap();
+    let metric = geometry_diagonal(&kin, &chart, &[0.0; 8], &[1.0; 5], 1e-3).unwrap();
+    (
+        Kinematic { kin, chart, target },
+        metric.values().to_vec(),
+        truth.to_vec(),
+    )
+}
+
+#[test]
+fn identity_metric_reproduces_unpreconditioned_lbfgs() {
+    let (obj, _, _) = fixture();
+    let opts = LbfgsOptions {
+        gradient_tolerance: 1e-5,
+        ..LbfgsOptions::default()
+    };
+    let start = [0.0; 8];
+    let plain = minimize_lbfgs(&obj, &start, &opts).unwrap();
+    let pre =
+        minimize_preconditioned_lbfgs(&obj, &DiagonalMetric::identity(8).unwrap(), &start, &opts)
+            .unwrap();
+    assert_eq!(plain.evaluations, pre.evaluations);
+    assert_eq!(plain.termination, pre.termination);
+    for (a, b) in plain.point.iter().zip(&pre.point) {
+        assert!((a - b).abs() <= 1e-12, "{a} vs {b}");
+    }
+}
+
+#[test]
+fn invalid_metric_entries_are_rejected() {
+    for bad in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
+        assert!(DiagonalMetric::new(&[1.0, bad]).is_err(), "{bad}");
+    }
+    assert!(DiagonalMetric::new(&[]).is_err());
+    let (obj, _, _) = fixture();
+    let short = DiagonalMetric::identity(3).unwrap();
+    assert!(
+        minimize_preconditioned_lbfgs(&obj, &short, &[0.0; 8], &LbfgsOptions::default()).is_err()
+    );
+}
+
+#[test]
+fn geometry_metric_scaling_reaches_same_minimum_in_fewer_evaluations() {
+    let (obj, diag, _) = fixture();
+    let (lo, hi) = diag
+        .iter()
+        .fold((f64::MAX, 0.0f64), |(l, h), v| (l.min(*v), h.max(*v)));
+    assert!(hi / lo > 10.0, "fixture must be ill-conditioned: {diag:?}");
+    let opts = LbfgsOptions {
+        gradient_tolerance: 1e-5,
+        ..LbfgsOptions::default()
+    };
+    let start = [0.0; 8];
+    let plain = minimize_lbfgs(&obj, &start, &opts).unwrap();
+    let metric = DiagonalMetric::new(&diag).unwrap();
+    let pre = minimize_preconditioned_lbfgs(&obj, &metric, &start, &opts).unwrap();
+    assert!(pre.converged(), "{:?}", pre.termination);
+    assert!(pre.energy < 1e-8, "{}", pre.energy);
+    assert!(pre.gradient_norm.is_finite());
+    // Evaluations count every trial; this is one conditioned case, not a benchmark.
+    assert!(
+        pre.evaluations < plain.evaluations,
+        "preconditioned {} vs identity {} (converged: {})",
+        pre.evaluations,
+        plain.evaluations,
+        plain.converged()
+    );
+}

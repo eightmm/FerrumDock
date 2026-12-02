@@ -8,9 +8,17 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cache;
+pub mod checkpoint;
+pub mod csa;
+pub mod decoy_dataset;
+pub mod geom_precond;
 pub mod mc_search;
 pub mod rmsd;
 pub mod scheduler;
+pub mod search_strategy;
+pub mod slurm_shard;
+pub mod telemetry;
 
 mod references;
 pub mod streaming;

@@ -1,5 +1,5 @@
 //! FD-011 multi-GPU device pool: per-ordinal state, VRAM-bounded grid caches,
-//! deterministic partitioning and per-device failure isolation.
+//! manifest-order reporting and per-device failure isolation.
 //!
 //! Each configured ordinal owns its own worker thread, executor (for CUDA a
 //! [`CudaDeviceWorker`] holding a thread-affine `CudaSession`) and grid cache.
@@ -13,11 +13,13 @@
 //! simulated executors. The scheduler itself performs no CUDA calls.
 
 use crate::CudaError;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt;
+use std::num::NonZeroUsize;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 
 /// Errors from pool configuration, device validation and cache accounting.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,6 +31,9 @@ pub enum MultiGpuError {
     ZeroCacheBudget,
     GridExceedsBudget { needed: u64, capacity: u64 },
     GridSizeOverflow,
+    InvalidDeviceBudget(i32),
+    InvalidGridDemand(GridKey),
+    WorkerEventsClosed,
     Cuda(CudaError),
 }
 
@@ -47,6 +52,16 @@ impl fmt::Display for MultiGpuError {
                 "grid needs {needed} bytes but the per-device cache budget is {capacity}"
             ),
             Self::GridSizeOverflow => f.write_str("grid byte size overflows u64"),
+            Self::InvalidDeviceBudget(ordinal) => {
+                write!(
+                    f,
+                    "expected one positive memory budget for selected device {ordinal}"
+                )
+            }
+            Self::InvalidGridDemand(key) => {
+                write!(f, "zero or inconsistent byte demand for grid {key:?}")
+            }
+            Self::WorkerEventsClosed => f.write_str("device workers closed their event stream"),
             Self::Cuda(e) => write!(f, "{e}"),
         }
     }
@@ -127,7 +142,9 @@ pub struct DeviceSlot {
     pub cache: GridCachePolicy,
 }
 
-/// Identity of a cached receptor grid (receptor/box identity plus profile).
+/// Identity of a cached receptor grid. The caller supplies a canonical
+/// receptor identity covering the prepared content, box, spacing, boundary,
+/// scorer parameters, typing, precision and grid implementation version.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct GridKey {
     pub receptor_id: String,
@@ -207,7 +224,7 @@ impl<G> GridCache<G> {
                 .into());
             }
             self.stats.misses += 1;
-            while self.stats.resident_bytes + bytes > self.capacity {
+            while self.stats.resident_bytes > self.capacity - bytes {
                 let victim = self.entries.remove(0);
                 self.stats.resident_bytes -= victim.bytes;
                 self.stats.evictions += 1;
@@ -252,6 +269,12 @@ impl TaskError {
     }
 }
 
+impl From<MultiGpuError> for TaskError {
+    fn from(error: MultiGpuError) -> Self {
+        Self::task(error.to_string())
+    }
+}
+
 /// Per-device task runner, created and used on that device's worker thread.
 pub trait DeviceExecutor<T, O> {
     fn execute(&mut self, task_index: usize, task: &T) -> Result<O, TaskError>;
@@ -271,6 +294,8 @@ pub enum FailureKind {
     WorkerPanicked,
     /// No healthy device remained to claim this task.
     NoHealthyDevice,
+    /// No healthy device can accommodate the grid and required workspace.
+    CapacityExceeded,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -492,29 +517,643 @@ impl MultiGpuPool {
             })
             .collect();
 
-        let devices = slots
+        pool_report(&slots, statuses, records)
+    }
+
+    /// Run an event-driven controller with one command mailbox per ordinal.
+    /// The controller sends at most one command between Ready/Finished events
+    /// and moves only host data. Returning drops the mailboxes and joins the
+    /// workers, including any active command.
+    pub fn with_workers<C, A, E, F, R>(
+        &self,
+        make: F,
+        drive: impl FnOnce(
+            &mut dyn FnMut(i32, WorkerCommand<C>) -> Result<(), WorkerCommand<C>>,
+            &mpsc::Receiver<WorkerEvent<A>>,
+        ) -> R,
+    ) -> R
+    where
+        C: Send,
+        A: Send,
+        E: CommandExecutor<C, A>,
+        F: Fn(&DeviceSlot) -> Result<E, String> + Sync,
+    {
+        let slots = self.slots();
+        std::thread::scope(|scope| {
+            let (events_tx, events_rx) = mpsc::channel();
+            let mut mailboxes = BTreeMap::new();
+            for slot in &slots {
+                let (tx, rx) = mpsc::sync_channel::<WorkerCommand<C>>(1);
+                mailboxes.insert(slot.ordinal, tx);
+                let events = events_tx.clone();
+                let make = &make;
+                scope.spawn(move || {
+                    let mut active = None;
+                    let run = catch_unwind(AssertUnwindSafe(|| {
+                        let mut executor = match make(slot) {
+                            Ok(executor) => executor,
+                            Err(message) => return DeviceStatus::InitFailed(message),
+                        };
+                        if events.send(WorkerEvent::Ready(slot.ordinal)).is_err() {
+                            return DeviceStatus::Healthy;
+                        }
+                        while let Ok(command) = rx.recv() {
+                            let id = command.command_id;
+                            active = Some(id);
+                            let result = executor.execute(command.payload);
+                            if let Err(error) = &result {
+                                if error.device_fatal {
+                                    return DeviceStatus::Retired(error.message.clone());
+                                }
+                            }
+                            active = None;
+                            if events
+                                .send(WorkerEvent::Finished(slot.ordinal, id, result))
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        DeviceStatus::Healthy
+                    }));
+                    let status = run.unwrap_or(DeviceStatus::Panicked);
+                    let _ = events.send(WorkerEvent::Stopped(slot.ordinal, active, status));
+                });
+            }
+            drop(events_tx);
+            drive(
+                &mut |ordinal, command| match mailboxes.get(&ordinal) {
+                    Some(sender) => sender.try_send(command).map_err(|error| match error {
+                        mpsc::TrySendError::Full(command)
+                        | mpsc::TrySendError::Disconnected(command) => command,
+                    }),
+                    None => Err(command),
+                },
+                &events_rx,
+            )
+        })
+    }
+
+    /// Pull prepared jobs dynamically across selected ordinals. Input slice
+    /// order defines task identity and publication order; placement can depend
+    /// on completion timing. This entry point opts into affinity independent
+    /// of the Static/WorkQueue setting used by `run`.
+    pub fn run_affinity<T, O, E, F>(
+        &self,
+        tasks: &[AffinityTask<T>],
+        budgets: &[DeviceMemoryBudget],
+        policy: AffinityPolicy,
+        make: F,
+    ) -> Result<PoolReport<O>, MultiGpuError>
+    where
+        T: Sync,
+        O: Send,
+        E: AffinityExecutor<T, O>,
+        F: Fn(&DeviceSlot) -> Result<E, String> + Sync,
+    {
+        let slots = self.slots();
+        let mut limits = BTreeMap::new();
+        for &budget in budgets {
+            if budget.bytes == 0
+                || !self.config.devices.contains(&budget.ordinal)
+                || limits.insert(budget.ordinal, budget.bytes).is_some()
+            {
+                return Err(MultiGpuError::InvalidDeviceBudget(budget.ordinal));
+            }
+        }
+        let mut routes = BTreeMap::new();
+        for slot in &slots {
+            let budget = limits
+                .get(&slot.ordinal)
+                .copied()
+                .ok_or(MultiGpuError::InvalidDeviceBudget(slot.ordinal))?;
+            routes.insert(slot.ordinal, Route::new(*slot, budget));
+        }
+        let mut sizes = BTreeMap::new();
+        for task in tasks {
+            let demand = &task.demand;
+            let size = (demand.grid_bytes, demand.build_workspace_bytes);
+            if demand.grid_bytes == 0
+                || sizes
+                    .insert(&demand.key, size)
+                    .is_some_and(|old| old != size)
+            {
+                return Err(MultiGpuError::InvalidGridDemand(demand.key.clone()));
+            }
+        }
+
+        self.with_workers(
+            |slot| {
+                Ok(CachedExecutor {
+                    executor: make(slot)?,
+                    cache: GridCache::new(slot.cache),
+                })
+            },
+            |send, events| drive_affinity(tasks, &slots, routes, policy, send, events),
+        )
+    }
+}
+
+fn pool_report<O>(
+    slots: &[DeviceSlot],
+    statuses: Vec<DeviceStatus>,
+    records: Vec<TaskRecord<O>>,
+) -> PoolReport<O> {
+    let devices = slots
+        .iter()
+        .zip(statuses)
+        .map(|(slot, status)| {
+            let mine = records.iter().filter(|r| r.device == Some(slot.ordinal));
+            let (mut completed, mut failed) = (0, 0);
+            for r in mine {
+                if r.result.is_ok() {
+                    completed += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+            DeviceWorkerOutcome {
+                ordinal: slot.ordinal,
+                status,
+                completed,
+                failed,
+            }
+        })
+        .collect();
+    PoolReport { records, devices }
+}
+
+/// How far a cache hit can bypass older feasible work.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AffinityPolicy {
+    pub lookahead: NonZeroUsize,
+    pub max_wait_ticks: u64,
+}
+
+impl Default for AffinityPolicy {
+    fn default() -> Self {
+        Self {
+            lookahead: NonZeroUsize::new(8).unwrap(),
+            max_wait_ticks: 8,
+        }
+    }
+}
+
+/// One feasible placement. Lower ticks and indices denote earlier readiness.
+#[derive(Debug)]
+pub struct Offer<P> {
+    pub plan: P,
+    pub ordinal: i32,
+    pub ready_at: u64,
+    pub task_index: usize,
+    pub resident: bool,
+    pub eviction_bytes: u64,
+}
+
+impl<P> Offer<P> {
+    fn locality(&self) -> (bool, u64, i32) {
+        (!self.resident, self.eviction_bytes, self.ordinal)
+    }
+}
+
+/// Choose among the oldest feasible tasks. Aged work takes precedence over
+/// cache preference. Retain only the best placement for each shortlisted task.
+pub fn choose_affinity<P>(
+    now: u64,
+    policy: AffinityPolicy,
+    offers: impl IntoIterator<Item = Offer<P>>,
+) -> Option<P> {
+    let mut shortlist = BTreeMap::<_, Offer<P>>::new();
+    for offer in offers {
+        let age_key = (offer.ready_at, offer.task_index);
+        match shortlist.entry(age_key) {
+            std::collections::btree_map::Entry::Occupied(mut entry) => {
+                if offer.locality() < entry.get().locality() {
+                    entry.insert(offer);
+                }
+            }
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(offer);
+                if shortlist.len() > policy.lookahead.get() {
+                    shortlist.pop_last();
+                }
+            }
+        }
+    }
+    if shortlist
+        .first_key_value()
+        .is_some_and(|(&(ready_at, _), _)| now.saturating_sub(ready_at) >= policy.max_wait_ticks)
+    {
+        return shortlist.pop_first().map(|(_, offer)| offer.plan);
+    }
+    shortlist
+        .into_values()
+        .min_by_key(|offer| {
+            (
+                !offer.resident,
+                offer.eviction_bytes,
+                offer.ready_at,
+                offer.task_index,
+                offer.ordinal,
+            )
+        })
+        .map(|offer| offer.plan)
+}
+
+/// A command and the controller's identifier for its completion.
+pub struct WorkerCommand<C> {
+    pub command_id: u64,
+    pub payload: C,
+}
+
+pub enum WorkerEvent<A> {
+    Ready(i32),
+    Finished(i32, u64, Result<A, TaskError>),
+    /// Emitted after device-local state has been dropped. The optional ID
+    /// identifies the command abandoned by retirement or a panic.
+    Stopped(i32, Option<u64>, DeviceStatus),
+}
+
+/// The worker owns all device resources. A returned result means the
+/// command's device operations are complete. A fatal error retires the worker.
+pub trait CommandExecutor<C, A> {
+    fn execute(&mut self, command: C) -> Result<A, TaskError>;
+}
+
+/// Total allocatable bytes for one selected ordinal. This budget is separate
+/// from, and includes, the bytes charged to its grid cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceMemoryBudget {
+    pub ordinal: i32,
+    pub bytes: u64,
+}
+
+/// The exact resident grid bytes and peak temporary allocation for each of
+/// two disjoint phases. Include build/upload and execution workspace, even
+/// if the caller retains it in several separate CUDA buffers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GridDemand {
+    pub key: GridKey,
+    pub grid_bytes: u64,
+    pub build_workspace_bytes: u64,
+    pub execution_workspace_bytes: u64,
+}
+
+impl GridDemand {
+    fn extra_bytes(&self, resident: bool) -> u64 {
+        if resident {
+            self.execution_workspace_bytes
+        } else {
+            self.build_workspace_bytes
+                .max(self.execution_workspace_bytes)
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct AffinityTask<T> {
+    pub demand: GridDemand,
+    pub payload: T,
+}
+
+/// Prepared-work adapter for affinity dispatch. The pool owns the cache;
+/// builders and executors must keep allocations within the declared demand.
+/// The build returns a grid with no remaining temporary allocations.
+/// Execution must finish all consumers before returning.
+pub trait AffinityExecutor<T, O> {
+    type Grid;
+
+    fn build_grid(&mut self, task: &AffinityTask<T>) -> Result<Self::Grid, TaskError>;
+
+    fn execute(
+        &mut self,
+        task_index: usize,
+        task: &AffinityTask<T>,
+        grid: &Self::Grid,
+    ) -> Result<O, TaskError>;
+}
+
+#[derive(Clone)]
+struct ResidentGrid {
+    key: GridKey,
+    bytes: u64,
+}
+
+struct Reservation {
+    resident: bool,
+    evictions: Vec<usize>,
+    eviction_bytes: u64,
+}
+
+/// Space for the requested grid and temporary allocations is reserved before
+/// eviction or launch. The one active command owns the entire device slot.
+fn reserve_grid(
+    entries: &[ResidentGrid],
+    demand: &GridDemand,
+    cache_limit: u64,
+    device_limit: u64,
+) -> Option<Reservation> {
+    let hit = entries.iter().position(|entry| entry.key == demand.key);
+    let resident = hit.is_some();
+    let capacity = device_limit
+        .checked_sub(demand.extra_bytes(resident))?
+        .min(cache_limit);
+    let room_for_others = capacity.checked_sub(demand.grid_bytes)?;
+    let mut others = entries
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| Some(*index) != hit)
+        .try_fold(0u64, |total, (_, entry)| total.checked_add(entry.bytes))?;
+    let mut evictions = Vec::new();
+    let mut eviction_bytes = 0;
+    for (index, entry) in entries.iter().enumerate() {
+        if others <= room_for_others {
+            break;
+        }
+        if Some(index) != hit {
+            evictions.push(index);
+            eviction_bytes += entry.bytes;
+            others -= entry.bytes;
+        }
+    }
+    Some(Reservation {
+        resident,
+        evictions,
+        eviction_bytes,
+    })
+}
+
+struct AffinityCommand<'a, T> {
+    task_index: usize,
+    task: &'a AffinityTask<T>,
+    reservation: Reservation,
+}
+
+struct AffinityReply<O> {
+    result: Result<O, TaskError>,
+    residents: Vec<ResidentGrid>,
+}
+
+struct CachedExecutor<E, G> {
+    // Drop device allocations while the owning executor is still alive.
+    cache: GridCache<G>,
+    executor: E,
+}
+
+impl<T, O, E: AffinityExecutor<T, O>> CommandExecutor<AffinityCommand<'_, T>, AffinityReply<O>>
+    for CachedExecutor<E, E::Grid>
+{
+    fn execute(&mut self, cmd: AffinityCommand<'_, T>) -> Result<AffinityReply<O>, TaskError> {
+        for index in cmd.reservation.evictions.into_iter().rev() {
+            let victim = self.cache.entries.remove(index);
+            self.cache.stats.resident_bytes -= victim.bytes;
+            self.cache.stats.evictions += 1;
+        }
+        let demand = &cmd.task.demand;
+        let result = self
+            .cache
+            .get_or_build(&demand.key, demand.grid_bytes, || {
+                self.executor.build_grid(cmd.task)
+            })
+            .and_then(|grid| self.executor.execute(cmd.task_index, cmd.task, grid));
+        if let Err(error) = &result {
+            if error.device_fatal {
+                return Err(error.clone());
+            }
+        }
+        let residents = self
+            .cache
+            .entries
             .iter()
-            .zip(statuses)
-            .map(|(slot, status)| {
-                let mine = records.iter().filter(|r| r.device == Some(slot.ordinal));
-                let (mut completed, mut failed) = (0, 0);
-                for r in mine {
-                    if r.result.is_ok() {
-                        completed += 1;
-                    } else {
-                        failed += 1;
-                    }
-                }
-                DeviceWorkerOutcome {
-                    ordinal: slot.ordinal,
-                    status,
-                    completed,
-                    failed,
-                }
+            .map(|entry| ResidentGrid {
+                key: entry.key.clone(),
+                bytes: entry.bytes,
             })
             .collect();
-        PoolReport { records, devices }
+        Ok(AffinityReply { result, residents })
     }
+}
+
+enum RouteState {
+    Starting,
+    Idle,
+    Active(usize),
+    Stopping,
+    Stopped(DeviceStatus),
+}
+
+struct Route {
+    slot: DeviceSlot,
+    budget: u64,
+    state: RouteState,
+    residents: Vec<ResidentGrid>,
+}
+
+impl Route {
+    fn new(slot: DeviceSlot, budget: u64) -> Self {
+        Self {
+            slot,
+            budget,
+            state: RouteState::Starting,
+            residents: Vec::new(),
+        }
+    }
+
+    fn reserve(&self, residents: &[ResidentGrid], demand: &GridDemand) -> Option<Reservation> {
+        reserve_grid(
+            residents,
+            demand,
+            self.slot.cache.max_grid_cache_bytes,
+            self.budget,
+        )
+    }
+}
+
+fn task_failure<O>(
+    task_index: usize,
+    device: Option<i32>,
+    kind: FailureKind,
+    message: String,
+) -> TaskRecord<O> {
+    TaskRecord {
+        task_index,
+        device,
+        result: Err(TaskFailure { kind, message }),
+    }
+}
+
+type CommandSender<'a, C> = dyn FnMut(i32, WorkerCommand<C>) -> Result<(), WorkerCommand<C>> + 'a;
+
+fn drive_affinity<'a, T, O>(
+    tasks: &'a [AffinityTask<T>],
+    slots: &[DeviceSlot],
+    mut routes: BTreeMap<i32, Route>,
+    policy: AffinityPolicy,
+    send: &mut CommandSender<'_, AffinityCommand<'a, T>>,
+    events: &mpsc::Receiver<WorkerEvent<AffinityReply<O>>>,
+) -> Result<PoolReport<O>, MultiGpuError> {
+    let mut records: Vec<Option<TaskRecord<O>>> = (0..tasks.len()).map(|_| None).collect();
+    let mut pending = BTreeSet::new();
+    for (index, task) in tasks.iter().enumerate() {
+        // Caches start empty, and equal keys have equal build demands. A
+        // task that cannot fit even on a bare capable device cannot become
+        // feasible by waiting for a cached copy on that device.
+        if routes
+            .values()
+            .any(|route| route.reserve(&[], &task.demand).is_some())
+        {
+            pending.insert(index);
+        } else {
+            records[index] = Some(task_failure(
+                index,
+                None,
+                FailureKind::CapacityExceeded,
+                "no selected device fits the grid and workspace".to_owned(),
+            ));
+        }
+    }
+    let mut tick = 0u64;
+    loop {
+        // Start from all known initialization outcomes so the first offers
+        // are based on the configured pool rather than thread startup order.
+        let starting = routes
+            .values()
+            .any(|route| matches!(route.state, RouteState::Starting));
+        if !starting {
+            let offers = pending
+                .iter()
+                .filter_map(|&index| {
+                    let offers: Vec<_> = routes
+                        .values()
+                        .filter(|route| matches!(route.state, RouteState::Idle))
+                        .filter_map(|route| {
+                            let reservation =
+                                route.reserve(&route.residents, &tasks[index].demand)?;
+                            Some(Offer {
+                                ordinal: route.slot.ordinal,
+                                ready_at: 0,
+                                task_index: index,
+                                resident: reservation.resident,
+                                eviction_bytes: reservation.eviction_bytes,
+                                plan: (route.slot.ordinal, index, reservation),
+                            })
+                        })
+                        .collect();
+                    (!offers.is_empty()).then_some(offers)
+                })
+                .take(policy.lookahead.get())
+                .flatten();
+            if let Some((ordinal, index, reservation)) = choose_affinity(tick, policy, offers) {
+                let command = WorkerCommand {
+                    command_id: index as u64,
+                    payload: AffinityCommand {
+                        task_index: index,
+                        task: &tasks[index],
+                        reservation,
+                    },
+                };
+                routes.get_mut(&ordinal).unwrap().state = if send(ordinal, command).is_ok() {
+                    pending.remove(&index);
+                    tick = tick.saturating_add(1);
+                    RouteState::Active(index)
+                } else {
+                    // The work remains claimable. Wait for the worker's
+                    // teardown acknowledgement before reporting retirement.
+                    RouteState::Stopping
+                };
+                continue;
+            }
+        }
+        if !starting
+            && !routes
+                .values()
+                .any(|route| matches!(route.state, RouteState::Active(_) | RouteState::Stopping))
+        {
+            break;
+        }
+
+        match events
+            .recv()
+            .map_err(|_| MultiGpuError::WorkerEventsClosed)?
+        {
+            WorkerEvent::Ready(ordinal) => {
+                routes.get_mut(&ordinal).unwrap().state = RouteState::Idle
+            }
+            WorkerEvent::Finished(ordinal, command_id, reply) => {
+                let route = routes.get_mut(&ordinal).unwrap();
+                let RouteState::Active(index) = route.state else {
+                    continue;
+                };
+                if command_id != index as u64 {
+                    continue;
+                }
+                route.state = RouteState::Idle;
+                let result = reply.and_then(|reply| {
+                    route.residents = reply.residents;
+                    reply.result
+                });
+                records[index] = Some(TaskRecord {
+                    task_index: index,
+                    device: Some(ordinal),
+                    result: result.map_err(|error| TaskFailure {
+                        kind: FailureKind::TaskFailed,
+                        message: error.message,
+                    }),
+                });
+            }
+            WorkerEvent::Stopped(ordinal, command_id, status) => {
+                let route = routes.get_mut(&ordinal).unwrap();
+                if let RouteState::Active(index) = route.state {
+                    debug_assert_eq!(command_id, Some(index as u64));
+                    let (kind, reason) = match &status {
+                        DeviceStatus::Retired(message) => {
+                            (FailureKind::DeviceFault, message.as_str())
+                        }
+                        _ => (
+                            FailureKind::WorkerPanicked,
+                            "device worker stopped while executing",
+                        ),
+                    };
+                    records[index] =
+                        Some(task_failure(index, Some(ordinal), kind, reason.to_owned()));
+                }
+                route.residents.clear();
+                route.state = RouteState::Stopped(status);
+            }
+        }
+    }
+    let healthy = routes
+        .values()
+        .any(|route| matches!(route.state, RouteState::Idle));
+    let (kind, reason) = if healthy {
+        (
+            FailureKind::CapacityExceeded,
+            "no healthy device fits the grid and workspace",
+        )
+    } else {
+        (
+            FailureKind::NoHealthyDevice,
+            "no healthy device available to claim the task",
+        )
+    };
+    for index in pending {
+        records[index] = Some(task_failure(index, None, kind, reason.to_owned()));
+    }
+    let statuses = slots
+        .iter()
+        .map(|slot| match &routes[&slot.ordinal].state {
+            RouteState::Stopped(status) => status.clone(),
+            _ => DeviceStatus::Healthy,
+        })
+        .collect();
+    Ok(pool_report(
+        slots,
+        statuses,
+        records
+            .into_iter()
+            .map(|row| row.expect("terminal task"))
+            .collect(),
+    ))
 }
 
 /// Live per-ordinal worker state: one `CudaSession` and one grid cache.

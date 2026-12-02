@@ -15,8 +15,10 @@
 pub mod ad4;
 pub mod custom;
 pub mod grid;
+pub mod grid_binning;
 pub mod molecular;
 pub mod oracle;
+pub mod plugin_registry;
 pub mod profiles;
 pub mod reporting;
 pub mod rescore;

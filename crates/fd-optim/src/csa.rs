@@ -1,0 +1,648 @@
+//! Conformational space annealing (CSA) search with a diversity bank
+//! (P1 #21).
+//!
+//! A bank of locally minimized poses is refined in rounds. Each round selects
+//! parent seeds from bank members not yet used in the current sweep, derives
+//! children by mutation or by crossover with another bank member, minimizes
+//! them in one evaluator batch, and offers them to the bank under a distance
+//! cutoff `D_cut` that shrinks from `initial_cutoff_angstrom` to
+//! `final_cutoff_angstrom`.
+//!
+//! Bank rule (Lee et al. style, nearest member only): a child within `D_cut`
+//! of its nearest member replaces that member only if lower in energy;
+//! otherwise it replaces the worst member only if lower in energy (or fills a
+//! free slot). Pairwise separation `>= D_cut` is therefore NOT an invariant,
+//! because only the nearest member is compared; the final reported modes go
+//! through `cluster_top_k` like the MC strategy.
+//!
+//! Defaults are untuned starting points, not calibrated against docking
+//! benchmarks. Random streams use a CSA-specific domain mixed into the ligand
+//! identity, so they never coincide with `mc-chains` streams.
+
+use crate::mc_search::{
+    derive_stream_rng, CandidatePose, McSearchResult, Pcg64, PoseSearchEvaluator, RngPhase,
+    SearchAccounting, SearchBoxBounds, SearchConfig, SearchError, SearchStopReason,
+};
+use crate::rmsd::{
+    cluster_top_k, compute_rmsd, ClusteringConfig, DiversePoseCandidate, RmsdMetric,
+};
+use fd_core::{wrap_angle_pi, EvalError, Pose, UnitQuaternion, Vec3};
+use std::f64::consts::PI;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Mixed into `ligand_identity_hash` so CSA streams are disjoint from MC.
+const CSA_STREAM_DOMAIN: u64 = 0xC5A0_0000_0000_0001;
+
+/// How the next seed is chosen among bank members unused in this sweep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParentSelection {
+    /// Lowest `search_objective` first; ties by `(chain_id, proposal_index,
+    /// candidate_id)`.
+    LowestEnergyUnused,
+    /// Uniformly random among unused members (deterministic stream).
+    RandomUnused,
+}
+
+/// Relative weights of child-generation operators. Must be finite,
+/// non-negative and sum to a positive value.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OperatorWeights {
+    pub mutation: f64,
+    /// Root frame from the seed, torsions from a second bank member. Ignored
+    /// (mutation is used) when the ligand has no torsions or the bank holds a
+    /// single member.
+    pub crossover: f64,
+}
+
+impl Default for OperatorWeights {
+    fn default() -> Self {
+        Self {
+            mutation: 0.7,
+            crossover: 0.3,
+        }
+    }
+}
+
+impl OperatorWeights {
+    pub fn validate(&self) -> Result<(), SearchError> {
+        let ok = |w: f64| w.is_finite() && w >= 0.0;
+        if !ok(self.mutation) || !ok(self.crossover) {
+            return Err(SearchError::InvalidConfig(
+                "CSA operator weights must be finite and non-negative",
+            ));
+        }
+        if self.mutation + self.crossover <= 0.0 {
+            return Err(SearchError::InvalidConfig(
+                "CSA operator weights must have a positive sum",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CsaConfig {
+    /// Bank capacity and number of initial random seeds.
+    pub bank_size: usize,
+    pub rounds: usize,
+    /// Parent seeds consumed per round.
+    pub seeds_per_round: usize,
+    pub children_per_seed: usize,
+    /// Rounds over which `D_cut` decays geometrically; afterwards it stays at
+    /// `final_cutoff_angstrom`.
+    pub cutoff_decay_rounds: usize,
+    pub initial_cutoff_angstrom: f64,
+    pub final_cutoff_angstrom: f64,
+    pub parent_selection: ParentSelection,
+    pub operator_weights: OperatorWeights,
+}
+
+impl Default for CsaConfig {
+    fn default() -> Self {
+        Self {
+            bank_size: 16,
+            rounds: 16,
+            seeds_per_round: 4,
+            children_per_seed: 4,
+            cutoff_decay_rounds: 12,
+            initial_cutoff_angstrom: 4.0,
+            final_cutoff_angstrom: 1.0,
+            parent_selection: ParentSelection::LowestEnergyUnused,
+            operator_weights: OperatorWeights::default(),
+        }
+    }
+}
+
+impl CsaConfig {
+    pub fn validate(&self) -> Result<(), SearchError> {
+        if self.bank_size == 0 || self.seeds_per_round == 0 || self.children_per_seed == 0 {
+            return Err(SearchError::InvalidConfig(
+                "CSA bank_size, seeds_per_round and children_per_seed must be positive",
+            ));
+        }
+        if self.rounds == 0 || self.cutoff_decay_rounds == 0 {
+            return Err(SearchError::InvalidConfig(
+                "CSA rounds and cutoff_decay_rounds must be positive",
+            ));
+        }
+        let (a, b) = (self.initial_cutoff_angstrom, self.final_cutoff_angstrom);
+        if !a.is_finite() || !b.is_finite() || b <= 0.0 || a < b {
+            return Err(SearchError::InvalidConfig(
+                "CSA cutoffs must be finite with 0 < final <= initial",
+            ));
+        }
+        self.operator_weights.validate()
+    }
+
+    /// `D_cut` for a 1-based `round`: geometric from initial (round 1) to
+    /// final (round `cutoff_decay_rounds`), then constant. Monotone
+    /// non-increasing and never below `final_cutoff_angstrom`.
+    pub fn cutoff_for_round(&self, round: usize) -> f64 {
+        let steps = self.cutoff_decay_rounds.saturating_sub(1).max(1) as f64;
+        let t = (round.saturating_sub(1) as f64 / steps).min(1.0);
+        let d = self.initial_cutoff_angstrom
+            * (self.final_cutoff_angstrom / self.initial_cutoff_angstrom).powf(t);
+        d.max(self.final_cutoff_angstrom)
+    }
+}
+
+/// Outcome of offering one candidate to the bank.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BankDecision {
+    Inserted,
+    ReplacedNearest { rmsd_angstrom: f64 },
+    ReplacedWorst,
+    Rejected,
+}
+
+impl BankDecision {
+    pub const fn accepted(self) -> bool {
+        !matches!(self, Self::Rejected)
+    }
+}
+
+/// Bounded diversity bank of candidates.
+#[derive(Clone, Debug)]
+pub struct CsaBank {
+    members: Vec<CandidatePose>,
+    used: Vec<bool>,
+    capacity: usize,
+    metric: RmsdMetric,
+}
+
+fn energy_order(a: &CandidatePose, b: &CandidatePose) -> std::cmp::Ordering {
+    (a.energy.search_objective + 0.0)
+        .total_cmp(&(b.energy.search_objective + 0.0))
+        .then_with(|| a.tie_break_key().cmp(&b.tie_break_key()))
+}
+
+impl CsaBank {
+    pub fn new(capacity: usize, metric: RmsdMetric) -> Result<Self, SearchError> {
+        if capacity == 0 {
+            return Err(SearchError::InvalidConfig(
+                "CSA bank capacity must be positive",
+            ));
+        }
+        Ok(Self {
+            members: Vec::new(),
+            used: Vec::new(),
+            capacity,
+            metric,
+        })
+    }
+
+    pub fn members(&self) -> &[CandidatePose] {
+        &self.members
+    }
+    pub fn len(&self) -> usize {
+        self.members.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.members.is_empty()
+    }
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// Offer a candidate under cutoff `d_cut`. A non-finite energy or `d_cut`
+    /// is an error, never a silent rejection.
+    pub fn offer(
+        &mut self,
+        candidate: CandidatePose,
+        d_cut: f64,
+    ) -> Result<BankDecision, SearchError> {
+        if !d_cut.is_finite() || d_cut <= 0.0 {
+            return Err(SearchError::InvalidConfig(
+                "CSA d_cut must be finite and positive",
+            ));
+        }
+        if !candidate.energy.is_finite() {
+            return Err(SearchError::Evaluation(EvalError::NonFinite(
+                "CSA candidate energy",
+            )));
+        }
+        if self.members.len() < self.capacity {
+            // While filling, a near-duplicate still goes through the nearest rule.
+            if let Some((idx, rmsd)) = self.nearest(&candidate)? {
+                if rmsd < d_cut {
+                    return Ok(self.replace_if_lower(idx, candidate, rmsd));
+                }
+            }
+            self.members.push(candidate);
+            self.used.push(false);
+            return Ok(BankDecision::Inserted);
+        }
+        if let Some((idx, rmsd)) = self.nearest(&candidate)? {
+            if rmsd < d_cut {
+                return Ok(self.replace_if_lower(idx, candidate, rmsd));
+            }
+        }
+        let worst = (0..self.members.len())
+            .max_by(|&i, &j| energy_order(&self.members[i], &self.members[j]))
+            .expect("bank is full and non-empty");
+        if energy_order(&candidate, &self.members[worst]).is_lt() {
+            self.members[worst] = candidate;
+            self.used[worst] = false;
+            Ok(BankDecision::ReplacedWorst)
+        } else {
+            Ok(BankDecision::Rejected)
+        }
+    }
+
+    fn replace_if_lower(
+        &mut self,
+        idx: usize,
+        candidate: CandidatePose,
+        rmsd: f64,
+    ) -> BankDecision {
+        if energy_order(&candidate, &self.members[idx]).is_lt() {
+            self.members[idx] = candidate;
+            self.used[idx] = false;
+            BankDecision::ReplacedNearest {
+                rmsd_angstrom: rmsd,
+            }
+        } else {
+            BankDecision::Rejected
+        }
+    }
+
+    fn nearest(&self, c: &CandidatePose) -> Result<Option<(usize, f64)>, SearchError> {
+        let mut best: Option<(usize, f64)> = None;
+        for (i, m) in self.members.iter().enumerate() {
+            let r = compute_rmsd(&m.heavy_coords, &c.heavy_coords, &self.metric)?.rmsd_angstrom;
+            // Strict `<` keeps the lowest index on ties: deterministic.
+            if best.is_none_or(|(_, br)| r < br) {
+                best = Some((i, r));
+            }
+        }
+        Ok(best)
+    }
+
+    /// Pick up to `count` unused members as seeds and mark them used. When no
+    /// member is unused, a new sweep begins: all flags are cleared first.
+    /// Returns bank indices in selection order.
+    pub fn select_parents(
+        &mut self,
+        count: usize,
+        rng: &mut Pcg64,
+        mode: ParentSelection,
+    ) -> Vec<usize> {
+        let mut chosen = Vec::new();
+        for _ in 0..count.min(self.members.len()) {
+            let mut unused: Vec<usize> =
+                (0..self.members.len()).filter(|&i| !self.used[i]).collect();
+            if unused.is_empty() {
+                self.used.iter_mut().for_each(|u| *u = false);
+                unused = (0..self.members.len())
+                    .filter(|i| !chosen.contains(i))
+                    .collect();
+                if unused.is_empty() {
+                    break;
+                }
+            }
+            let pick = match mode {
+                ParentSelection::LowestEnergyUnused => *unused
+                    .iter()
+                    .min_by(|&&i, &&j| energy_order(&self.members[i], &self.members[j]))
+                    .expect("unused is non-empty"),
+                ParentSelection::RandomUnused => unused[(rng.next_u64() as usize) % unused.len()],
+            };
+            self.used[pick] = true;
+            chosen.push(pick);
+        }
+        chosen
+    }
+}
+
+fn sample_initial_pose(
+    rng: &mut Pcg64,
+    b: &SearchBoxBounds,
+    torsions: usize,
+) -> Result<Pose, EvalError> {
+    let (lo, hi) = (b.min_corner(), b.max_corner());
+    let translation = Vec3::new(
+        rng.uniform_range(lo.x, hi.x),
+        rng.uniform_range(lo.y, hi.y),
+        rng.uniform_range(lo.z, hi.z),
+    );
+    let orientation = rng.uniform_rotation()?;
+    let torsions = (0..torsions).map(|_| rng.uniform_range(-PI, PI)).collect();
+    Ok(Pose {
+        translation,
+        orientation,
+        torsions,
+    })
+}
+
+fn mutate(
+    pose: &Pose,
+    rng_sel: &mut Pcg64,
+    rng_val: &mut Pcg64,
+    cfg: &SearchConfig,
+) -> Result<Pose, EvalError> {
+    let p = cfg.mutation_probs;
+    let p_tor = if pose.torsions.is_empty() {
+        0.0
+    } else {
+        p.torsion
+    };
+    let u = rng_sel.next_f64_unit() * (p.translation + p.rotation + p_tor);
+    let mut t = pose.clone();
+    if u < p.translation {
+        t.translation = t.translation + rng_val.uniform_ball(cfg.translation_step_angstrom);
+    } else if u < p.translation + p.rotation {
+        let axis = rng_val.uniform_unit_sphere();
+        let angle = rng_val.uniform_range(-cfg.rotation_step_rad, cfg.rotation_step_rad);
+        t.orientation = UnitQuaternion::from_rotation_vector(axis * angle)?
+            .mul(t.orientation)
+            .canonicalize();
+    } else {
+        let idx = (rng_val.next_u64() as usize) % t.torsions.len();
+        let delta = rng_val.uniform_range(-cfg.torsion_step_rad, cfg.torsion_step_rad);
+        t.torsions[idx] = wrap_angle_pi(t.torsions[idx] + delta)?;
+    }
+    Ok(t)
+}
+
+fn heavy_coords(atom_coords: &[Vec3], heavy: &[usize]) -> Option<Vec<Vec3>> {
+    heavy
+        .iter()
+        .map(|&i| atom_coords.get(i).copied().filter(|c| c.is_finite()))
+        .collect()
+}
+
+/// Run CSA with the evaluator's batched local minimization.
+///
+/// `search.max_total_evaluations` is one shared pool: each local run gets
+/// `min(local_opt.max_evaluations, remaining)` and the search stops when the
+/// pool is empty. `search.num_chains`, `proposals_per_chain` and the MC
+/// Metropolis fields are not used. `proposals_accepted_mc` /
+/// `proposals_rejected_mc` count bank acceptance and rejection.
+pub fn run_csa_search<E: PoseSearchEvaluator + ?Sized>(
+    evaluator: &E,
+    search: &SearchConfig,
+    csa: &CsaConfig,
+    cancel: Option<&AtomicBool>,
+) -> Result<McSearchResult, SearchError> {
+    search.validate()?;
+    csa.validate()?;
+    let torsions = evaluator.active_torsions();
+    let heavy = evaluator.heavy_atom_indices();
+    if heavy.is_empty() {
+        return Err(SearchError::EvaluatorMismatch(
+            "evaluator must expose at least one heavy atom",
+        ));
+    }
+    let id_hash = search.ligand_identity_hash ^ CSA_STREAM_DOMAIN;
+    let is_cancelled = || cancel.is_some_and(|f| f.load(Ordering::Relaxed));
+    let mut remaining = search.max_total_evaluations.unwrap_or(usize::MAX);
+    let mut acct = SearchAccounting {
+        chains_requested: csa.bank_size,
+        ..SearchAccounting::default()
+    };
+    let mut bank = CsaBank::new(csa.bank_size, search.rmsd_metric.clone())?;
+    let mut best: Option<CandidatePose> = None;
+    let mut next_id: u64 = 1;
+    let mut cancelled = false;
+    let mut budget_exhausted = false;
+    let d_init = csa.initial_cutoff_angstrom;
+
+    // One local-optimization batch, converted to candidates in input order.
+    // Budgets are planned sequentially from the shared pool so the sum of
+    // allotments never exceeds it; starts that would get zero are not run.
+    // Returns the usable candidates and the number of starts actually run.
+    let run_batch = |starts: Vec<Pose>,
+                     slots: &[usize],
+                     proposal_index: usize,
+                     remaining: &mut usize,
+                     acct: &mut SearchAccounting,
+                     next_id: &mut u64|
+     -> Result<(Vec<CandidatePose>, usize), SearchError> {
+        let mut plan = *remaining;
+        let mut budgets = Vec::with_capacity(starts.len());
+        for _ in &starts {
+            let b = search.local_opt.max_evaluations.min(plan);
+            plan -= b;
+            budgets.push(b);
+        }
+        let run = budgets.iter().take_while(|&&b| b > 0).count();
+        let (starts, budgets, slots) = (&starts[..run], &budgets[..run], &slots[..run]);
+        if run == 0 {
+            return Ok((Vec::new(), 0));
+        }
+        let outcomes = evaluator.optimize_batch(starts, &search.local_opt, budgets)?;
+        if outcomes.len() != starts.len() {
+            return Err(SearchError::EvaluatorMismatch(
+                "optimize_batch returned mismatched result count",
+            ));
+        }
+        let mut out = Vec::new();
+        for (slot, res) in slots.iter().zip(outcomes) {
+            match res {
+                Ok(o) => {
+                    acct.total_joint_evaluations += o.evaluations;
+                    acct.total_local_iterations += o.iterations;
+                    *remaining = remaining.saturating_sub(o.evaluations);
+                    let Some(hc) = heavy_coords(&o.atom_coords, heavy) else {
+                        acct.proposals_rejected_local_failure += 1;
+                        continue;
+                    };
+                    if !o.termination.is_eligible() || !o.energy.is_finite() {
+                        acct.proposals_rejected_local_failure += 1;
+                        continue;
+                    }
+                    if o.termination.is_truncated() {
+                        acct.proposals_truncated_local += 1;
+                    }
+                    let violation = search.search_box.max_violation(&hc);
+                    let feasible = violation <= search.search_box.feasibility_tolerance_angstrom;
+                    out.push(CandidatePose {
+                        candidate_id: *next_id,
+                        chain_id: *slot,
+                        proposal_index,
+                        pose: o.pose,
+                        energy: o.energy,
+                        heavy_coords: hc,
+                        atom_coords: o.atom_coords,
+                        local_termination: o.termination,
+                        local_truncated: o.termination.is_truncated(),
+                        local_evaluations: o.evaluations,
+                        local_iterations: o.iterations,
+                        max_box_violation_angstrom: violation,
+                        feasible,
+                    });
+                    *next_id += 1;
+                }
+                Err(_) => {
+                    let charged = 1.min(*remaining);
+                    acct.total_joint_evaluations += charged;
+                    *remaining -= charged;
+                    acct.proposals_rejected_local_failure += 1;
+                }
+            }
+        }
+        Ok((out, run))
+    };
+
+    let track_best = |best: &mut Option<CandidatePose>, c: &CandidatePose| {
+        if best.as_ref().is_none_or(|b| energy_order(c, b).is_lt()) {
+            *best = Some(c.clone());
+        }
+    };
+
+    // Stage 1: random seeds, retried per slot up to the configured retries.
+    'init: for retry in 0..=search.max_init_retries_per_chain {
+        if is_cancelled() {
+            cancelled = true;
+            break;
+        }
+        let needed = csa.bank_size.saturating_sub(bank.len());
+        if needed == 0 || remaining == 0 {
+            break;
+        }
+        let mut starts = Vec::new();
+        let mut slots = Vec::new();
+        for slot in 0..needed {
+            let mut rng = derive_stream_rng(
+                search.seed,
+                id_hash,
+                slot,
+                RngPhase::Initialization,
+                retry,
+                bank.len(),
+            );
+            starts.push(sample_initial_pose(&mut rng, &search.search_box, torsions)?);
+            slots.push(slot);
+        }
+        let (cands, ran) = run_batch(starts, &slots, 0, &mut remaining, &mut acct, &mut next_id)?;
+        acct.init_attempts += ran;
+        for c in cands {
+            track_best(&mut best, &c);
+            if !c.feasible {
+                acct.proposals_infeasible += 1;
+                continue;
+            }
+            bank.offer(c, d_init)?;
+            if bank.len() >= csa.bank_size {
+                break 'init;
+            }
+        }
+    }
+    acct.chains_initialized = bank.len();
+    acct.chains_failed_initialization = csa.bank_size.saturating_sub(bank.len());
+
+    if bank.is_empty() {
+        acct.cancelled = cancelled;
+        return Ok(McSearchResult {
+            candidates: Vec::new(),
+            best_search_pose: best,
+            stop_reason: if cancelled {
+                SearchStopReason::Cancelled
+            } else {
+                SearchStopReason::AllChainsFailedInitialization
+            },
+            accounting: acct,
+        });
+    }
+
+    // Stage 2: rounds.
+    let w = csa.operator_weights;
+    let crossover_possible = torsions > 0;
+    for round in 1..=csa.rounds {
+        if is_cancelled() {
+            cancelled = true;
+            break;
+        }
+        if remaining == 0 {
+            budget_exhausted = true;
+            break;
+        }
+        let d_cut = csa.cutoff_for_round(round);
+        let mut sel_rng =
+            derive_stream_rng(search.seed, id_hash, 0, RngPhase::MoveSelection, round, 0);
+        let parents = bank.select_parents(csa.seeds_per_round, &mut sel_rng, csa.parent_selection);
+        let bank_len = bank.len();
+        let mut starts = Vec::new();
+        let mut slots = Vec::new();
+        for &p in &parents {
+            for j in 0..csa.children_per_seed {
+                let mut op_rng = derive_stream_rng(
+                    search.seed,
+                    id_hash,
+                    p,
+                    RngPhase::MoveSelection,
+                    round,
+                    j + 1,
+                );
+                let mut val_rng =
+                    derive_stream_rng(search.seed, id_hash, p, RngPhase::MoveValue, round, j + 1);
+                let use_crossover = crossover_possible
+                    && bank_len > 1
+                    && op_rng.next_f64_unit() * (w.mutation + w.crossover) >= w.mutation;
+                let seed_pose = &bank.members()[p].pose;
+                let child = if use_crossover {
+                    // Partner: any other member, uniformly.
+                    let off = 1 + (val_rng.next_u64() as usize) % (bank_len - 1);
+                    let partner = &bank.members()[(p + off) % bank_len].pose;
+                    Pose {
+                        translation: seed_pose.translation,
+                        orientation: seed_pose.orientation,
+                        torsions: partner.torsions.clone(),
+                    }
+                } else {
+                    mutate(seed_pose, &mut op_rng, &mut val_rng, search)?
+                };
+                starts.push(child);
+                slots.push(p);
+            }
+        }
+        let (cands, ran) = run_batch(
+            starts,
+            &slots,
+            round,
+            &mut remaining,
+            &mut acct,
+            &mut next_id,
+        )?;
+        acct.proposals_attempted += ran;
+        for c in cands {
+            track_best(&mut best, &c);
+            if !c.feasible {
+                acct.proposals_infeasible += 1;
+                continue;
+            }
+            if bank.offer(c, d_cut)?.accepted() {
+                acct.proposals_accepted_mc += 1;
+            } else {
+                acct.proposals_rejected_mc += 1;
+            }
+        }
+    }
+    if search.max_total_evaluations.is_some() && remaining == 0 {
+        budget_exhausted = true;
+    }
+
+    let final_cfg = ClusteringConfig {
+        rmsd_cutoff: search.archive_rmsd_cutoff,
+        max_modes: search.num_modes,
+        energy_window: search.energy_window,
+        metric: search.rmsd_metric.clone(),
+    };
+    let candidates = cluster_top_k(bank.members(), &final_cfg)?;
+    acct.cancelled = cancelled;
+    let stop_reason = if cancelled {
+        SearchStopReason::Cancelled
+    } else if candidates.is_empty() {
+        SearchStopReason::NoFeasiblePoses
+    } else if budget_exhausted {
+        SearchStopReason::EvaluationBudgetExhausted
+    } else {
+        SearchStopReason::Completed
+    };
+    Ok(McSearchResult {
+        candidates,
+        best_search_pose: best,
+        stop_reason,
+        accounting: acct,
+    })
+}

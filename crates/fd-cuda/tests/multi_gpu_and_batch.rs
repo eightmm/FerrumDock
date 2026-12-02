@@ -12,20 +12,27 @@ use fd_cuda::cross_ligand::{
     plan_buckets, run_plan, solve_on_device, BatchMode, BatchReport, BucketSpec, LigandRequest,
 };
 use fd_cuda::multi_gpu::{
-    CudaDeviceWorker, DeviceExecutor, DeviceStatus, FailureKind, GridKey, MultiGpuConfig,
+    AffinityExecutor, AffinityPolicy, AffinityTask, CudaDeviceWorker, DeviceExecutor,
+    DeviceMemoryBudget, DeviceStatus, FailureKind, GridDemand, GridKey, MultiGpuConfig,
     MultiGpuError, MultiGpuPool, PartitionMode, TaskError,
 };
+use fd_cuda::GpuReceptorGrid;
 use fd_cuda::{
     probe_cuda_devices, CudaLocalOptimizerVariant, CudaScoringProfile, CudaSession, FdAtomSiteF32,
     FdGridHeaderF32, FdIntraPairU32, FdLigandAtomTemplateF32, FdLocalOptAtomF32,
     LocalOptLigandDesc, LocalOptOptions, LocalOptPoseF32, LocalOptVariantParams, TorsionJointDesc,
     FD_NO_XS_TYPE,
 };
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::f64::consts::{PI, TAU};
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant};
 
 const GRID_SPACING: f64 = 0.375;
 const BOX_PENALTY_STIFFNESS: f64 = 1000.0;
@@ -970,6 +977,379 @@ fn simulated_pool_over_real_cache_accounting_rejects_bad_config() {
     }
 }
 
+fn affinity_task(
+    label: &str,
+    profile: CudaScoringProfile,
+    grid_bytes: u64,
+    build_workspace_bytes: u64,
+    execution_workspace_bytes: u64,
+    payload: u64,
+) -> AffinityTask<u64> {
+    AffinityTask {
+        demand: GridDemand {
+            key: GridKey::new(label, profile),
+            grid_bytes,
+            build_workspace_bytes,
+            execution_workspace_bytes,
+        },
+        payload,
+    }
+}
+
+// The non-Send state checks that both the executor and its grids stay on
+// their creating thread. Grid drop makes each subsequent allocation's
+// phase limit independently observable.
+struct SimGrid {
+    key: GridKey,
+    bytes: u64,
+    resident: Rc<Cell<u64>>,
+}
+
+impl Drop for SimGrid {
+    fn drop(&mut self) {
+        self.resident.set(self.resident.get() - self.bytes);
+    }
+}
+
+struct RouteSim<'a, F> {
+    ordinal: i32,
+    limit: u64,
+    resident: Rc<Cell<u64>>,
+    builds: &'a Mutex<Vec<(i32, GridKey)>>,
+    on_task: F,
+}
+
+impl<F> AffinityExecutor<u64, u64> for RouteSim<'_, F>
+where
+    F: FnMut(usize) -> Result<(), TaskError>,
+{
+    type Grid = SimGrid;
+
+    fn build_grid(&mut self, task: &AffinityTask<u64>) -> Result<SimGrid, TaskError> {
+        let bytes = task.demand.grid_bytes;
+        let total = self.resident.get().checked_add(bytes).unwrap();
+        assert!(total <= self.limit - task.demand.build_workspace_bytes);
+        self.resident.set(total);
+        self.builds
+            .lock()
+            .unwrap()
+            .push((self.ordinal, task.demand.key.clone()));
+        Ok(SimGrid {
+            key: task.demand.key.clone(),
+            bytes,
+            resident: Rc::clone(&self.resident),
+        })
+    }
+
+    fn execute(
+        &mut self,
+        index: usize,
+        task: &AffinityTask<u64>,
+        grid: &SimGrid,
+    ) -> Result<u64, TaskError> {
+        assert_eq!(grid.key, task.demand.key);
+        assert!(Rc::ptr_eq(&grid.resident, &self.resident));
+        assert!(self.resident.get() <= self.limit - task.demand.execution_workspace_bytes);
+        (self.on_task)(index)?;
+        Ok(task.payload)
+    }
+}
+
+#[test]
+fn affinity_prefers_exact_residency_until_cold_work_ages() {
+    let profile = CudaScoringProfile::Vina;
+    let tasks = [
+        affinity_task("receptor:box-a", profile, 30, 0, 0, 100),
+        affinity_task("receptor:box-b", profile, 30, 0, 0, 101),
+        affinity_task("receptor:box-a", profile, 30, 0, 0, 102),
+        affinity_task("receptor:box-a", profile, 30, 0, 0, 103),
+        affinity_task("receptor:box-a", profile, 30, 0, 0, 104),
+        affinity_task("receptor:box-a", CudaScoringProfile::Vinardo, 30, 0, 0, 105),
+    ];
+    let pool =
+        MultiGpuPool::with_available_ordinals(MultiGpuConfig::new(vec![1], 100), &[1]).unwrap();
+    let order = Mutex::new(Vec::new());
+    let builds = Mutex::new(Vec::new());
+    let report = pool
+        .run_affinity(
+            &tasks,
+            &[DeviceMemoryBudget {
+                ordinal: 1,
+                bytes: 100,
+            }],
+            AffinityPolicy {
+                max_wait_ticks: 3,
+                ..AffinityPolicy::default()
+            },
+            |slot| {
+                Ok(RouteSim {
+                    ordinal: slot.ordinal,
+                    limit: 100,
+                    resident: Rc::default(),
+                    builds: &builds,
+                    on_task: |index| {
+                        order.lock().unwrap().push(index);
+                        Ok(())
+                    },
+                })
+            },
+        )
+        .unwrap();
+    assert_eq!(order.into_inner().unwrap(), [0, 2, 3, 1, 4, 5]);
+    assert_eq!(
+        builds.into_inner().unwrap(),
+        [0, 1, 5].map(|index| (1, tasks[index].demand.key.clone()))
+    );
+    assert!(report.all_succeeded());
+    for (index, row) in report.records.iter().enumerate() {
+        assert_eq!(row.task_index, index);
+        assert_eq!(row.device, Some(1));
+        assert_eq!(row.result, Ok(tasks[index].payload));
+    }
+}
+
+#[test]
+fn idle_devices_take_remaining_work_on_two_and_four_ordinals() {
+    for count in [2, 4] {
+        let ordinals: Vec<i32> = (0..count).collect();
+        let budgets: Vec<_> = ordinals
+            .iter()
+            .map(|&ordinal| DeviceMemoryBudget {
+                ordinal,
+                bytes: if ordinal == 0 { 150 } else { 100 },
+            })
+            .collect();
+        let pool = MultiGpuPool::with_available_ordinals(
+            MultiGpuConfig::new(ordinals.clone(), 100),
+            &ordinals,
+        )
+        .unwrap();
+        let profile = CudaScoringProfile::Vina;
+        let mut tasks = vec![affinity_task("slow", profile, 80, 40, 40, 0)];
+        tasks.extend((1..=11).map(|id| affinity_task("fast", profile, 30, 0, 0, id)));
+        let seen = AtomicUsize::new(0);
+        let (done_tx, done_rx) = mpsc::channel();
+        let done_rx = Mutex::new(done_rx);
+        let builds = Mutex::new(Vec::new());
+        let report = pool
+            .run_affinity(&tasks, &budgets, AffinityPolicy::default(), |slot| {
+                let ordinal = slot.ordinal;
+                let seen = &seen;
+                let done_rx = &done_rx;
+                let done_tx = done_tx.clone();
+                Ok(RouteSim {
+                    ordinal,
+                    limit: budgets[slot.index].bytes,
+                    resident: Rc::default(),
+                    builds: &builds,
+                    on_task: move |index| {
+                        if index == 0 {
+                            assert_eq!(ordinal, 0);
+                            done_rx
+                                .lock()
+                                .unwrap()
+                                .recv_timeout(Duration::from_secs(30))
+                                .unwrap();
+                        } else {
+                            assert_ne!(ordinal, 0);
+                            if seen.fetch_add(1, Ordering::Relaxed) == 10 {
+                                done_tx.send(()).unwrap();
+                            }
+                        }
+                        Ok(())
+                    },
+                })
+            })
+            .unwrap();
+        assert!(report.all_succeeded());
+        assert_eq!(report.records.len(), 12);
+        for (index, record) in report.records.iter().enumerate() {
+            assert_eq!(record.task_index, index);
+            assert_eq!(record.result, Ok(index as u64));
+        }
+        assert!(report.devices.iter().all(|device| device.completed >= 1));
+    }
+}
+
+#[test]
+fn affinity_reserves_workspace_and_rejects_impossible_demands() {
+    let profile = CudaScoringProfile::Vina;
+    let tasks = [
+        affinity_task("old", profile, 40, 10, 0, 0),
+        affinity_task("hot", profile, 30, 0, 0, 1),
+        // Same grid is resident. Only execution workspace is extra, and
+        // keeping "old" would exceed the device limit even though both grids
+        // fit the independently configured cache budget.
+        affinity_task("hot", profile, 30, 0, 40, 2),
+        affinity_task("old", profile, 40, 10, 0, 3),
+        affinity_task("cold", profile, 35, 45, 0, 4),
+        affinity_task("oversize", profile, 60, 50, 0, 5),
+        affinity_task("overflow", profile, 1, 0, u64::MAX, 6),
+    ];
+    let pool =
+        MultiGpuPool::with_available_ordinals(MultiGpuConfig::new(vec![0], 100), &[0]).unwrap();
+    let builds = Mutex::new(Vec::new());
+    let report = pool
+        .run_affinity(
+            &tasks,
+            &[DeviceMemoryBudget {
+                ordinal: 0,
+                bytes: 100,
+            }],
+            AffinityPolicy {
+                lookahead: NonZeroUsize::new(1).unwrap(),
+                max_wait_ticks: 0,
+            },
+            |slot| {
+                Ok(RouteSim {
+                    ordinal: slot.ordinal,
+                    limit: 100,
+                    resident: Rc::default(),
+                    builds: &builds,
+                    on_task: |_| Ok(()),
+                })
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        builds.into_inner().unwrap(),
+        [0, 1, 3, 4].map(|i| (0, tasks[i].demand.key.clone()))
+    );
+    assert!(report.records[..5].iter().all(|r| r.result.is_ok()));
+    for row in &report.records[5..] {
+        assert_eq!(row.device, None);
+        assert_eq!(
+            row.result.as_ref().unwrap_err().kind,
+            FailureKind::CapacityExceeded
+        );
+    }
+}
+
+#[test]
+fn affinity_isolates_fatal_workers_and_reports_outages() {
+    let ordinals = [0, 1, 2];
+    let pool = MultiGpuPool::with_available_ordinals(
+        MultiGpuConfig::new(ordinals.to_vec(), 100),
+        &ordinals,
+    )
+    .unwrap();
+    let budgets = ordinals.map(|ordinal| DeviceMemoryBudget {
+        ordinal,
+        bytes: 100,
+    });
+    let tasks: Vec<_> = (0..10)
+        .map(|id| affinity_task("grid", CudaScoringProfile::Vina, 40, 0, 0, id))
+        .collect();
+    let builds = Mutex::new(Vec::new());
+    let run = |all_unavailable| {
+        pool.run_affinity(&tasks, &budgets, AffinityPolicy::default(), |slot| {
+            let ordinal = slot.ordinal;
+            if all_unavailable || ordinal == 2 {
+                return Err("ordinal unavailable".into());
+            }
+            Ok(RouteSim {
+                ordinal,
+                limit: 100,
+                resident: Rc::default(),
+                builds: &builds,
+                on_task: move |_| {
+                    if ordinal == 0 {
+                        Err(TaskError::fatal("device lost"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            })
+        })
+        .unwrap()
+    };
+    let report = run(false);
+    let first = &report.records[0];
+    assert_eq!(first.device, Some(0));
+    assert_eq!(
+        first.result.as_ref().unwrap_err().kind,
+        FailureKind::DeviceFault
+    );
+    assert!(report.records[1..]
+        .iter()
+        .all(|r| r.device == Some(1) && r.result.is_ok()));
+    assert!(matches!(
+        report.devices[2].status,
+        DeviceStatus::InitFailed(_)
+    ));
+
+    let unavailable = run(true);
+    assert!(unavailable.records.iter().all(|r| {
+        r.device.is_none() && r.result.as_ref().unwrap_err().kind == FailureKind::NoHealthyDevice
+    }));
+}
+
+#[test]
+fn affinity_validates_budgets_and_key_sizes_before_starting_workers() {
+    let pool =
+        MultiGpuPool::with_available_ordinals(MultiGpuConfig::new(vec![0], 64), &[0]).unwrap();
+    let builds = Mutex::new(Vec::new());
+    let started = AtomicUsize::new(0);
+    let make = |slot: &fd_cuda::multi_gpu::DeviceSlot| {
+        started.fetch_add(1, Ordering::Relaxed);
+        Ok(RouteSim {
+            ordinal: slot.ordinal,
+            limit: 64,
+            resident: Rc::default(),
+            builds: &builds,
+            on_task: |_| Ok(()),
+        })
+    };
+    let tasks = [affinity_task("grid", CudaScoringProfile::Vina, 32, 0, 0, 0)];
+    for (budgets, ordinal) in [
+        (vec![], 0),
+        (
+            vec![DeviceMemoryBudget {
+                ordinal: 7,
+                bytes: 64,
+            }],
+            7,
+        ),
+        (
+            vec![DeviceMemoryBudget {
+                ordinal: 0,
+                bytes: 0,
+            }],
+            0,
+        ),
+        (
+            vec![
+                DeviceMemoryBudget {
+                    ordinal: 0,
+                    bytes: 64
+                };
+                2
+            ],
+            0,
+        ),
+    ] {
+        assert!(matches!(
+            pool.run_affinity(&tasks, &budgets, AffinityPolicy::default(), make),
+            Err(MultiGpuError::InvalidDeviceBudget(actual)) if actual == ordinal
+        ));
+    }
+    let inconsistent = [tasks[0].demand.grid_bytes, 33]
+        .map(|bytes| affinity_task("grid", CudaScoringProfile::Vina, bytes, 0, 0, 0));
+    assert!(matches!(
+        pool.run_affinity(
+            &inconsistent,
+            &[DeviceMemoryBudget {
+                ordinal: 0,
+                bytes: 64
+            }],
+            AffinityPolicy::default(),
+            make,
+        ),
+        Err(MultiGpuError::InvalidGridDemand(_))
+    ));
+    assert_eq!(started.load(Ordering::Relaxed), 0);
+}
+
 fn spec_bytes(fx: &Fixture) -> (FdGridHeaderF32, u64) {
     let (h, _) = build_cpu_grid(
         &fx.receptor_sites,
@@ -1004,7 +1384,6 @@ impl DeviceExecutor<LiveTask, LiveOut> for LiveExec<'_> {
         let fx = &self.fixtures[t.complex];
         let profile = CudaScoringProfile::Vina;
         let key = GridKey::new(fx.id, profile);
-        let req = request(i as u64, fx, fx, 16, t.seed);
         let (best, evals) = self
             .worker
             .with_grid(
@@ -1013,24 +1392,7 @@ impl DeviceExecutor<LiveTask, LiveOut> for LiveExec<'_> {
                 &sites_of(fx, profile),
                 profile.default_weights(),
                 profile,
-                |session, grid| {
-                    let r = session
-                        .minimize_poses_grid(
-                            grid,
-                            &req.ligand,
-                            &req.poses,
-                            profile.default_weights(),
-                            req.options,
-                        )
-                        .map_err(|e| TaskError::task(e.to_string()))?;
-                    let best = r
-                        .results
-                        .iter()
-                        .map(|p| p.total_energy)
-                        .fold(f32::INFINITY, f32::min);
-                    let evals = r.results.iter().map(|p| u64::from(p.evaluations)).sum();
-                    Ok::<_, TaskError>((best, evals))
-                },
+                |session, grid| evaluate_live_task(session, grid, i, fx, t.seed),
             )
             .map_err(|e| TaskError::task(e.to_string()))??;
         let s = self.worker.cache_stats();
@@ -1115,6 +1477,150 @@ fn live_pool_ordinal0_cache_eviction_and_failure_isolation() {
         })
     });
     assert!(r.all_succeeded());
+}
+
+fn evaluate_live_task(
+    session: &CudaSession,
+    grid: &GpuReceptorGrid,
+    index: usize,
+    fixture: &Fixture,
+    seed: u64,
+) -> Result<(f32, u64), TaskError> {
+    let req = request(index as u64, fixture, fixture, 16, seed);
+    let result = session
+        .minimize_poses_grid(
+            grid,
+            &req.ligand,
+            &req.poses,
+            CudaScoringProfile::Vina.default_weights(),
+            req.options,
+        )
+        .map_err(|error| TaskError::task(error.to_string()))?;
+    let best = result
+        .results
+        .iter()
+        .map(|pose| pose.total_energy)
+        .fold(f32::INFINITY, f32::min);
+    let evaluations = result
+        .results
+        .iter()
+        .map(|pose| u64::from(pose.evaluations))
+        .sum();
+    Ok((best, evaluations))
+}
+
+struct LiveAffinityExec<'a> {
+    session: CudaSession,
+    fixtures: &'a [Fixture],
+    headers: &'a [FdGridHeaderF32],
+}
+
+impl AffinityExecutor<LiveTask, (f32, u64)> for LiveAffinityExec<'_> {
+    type Grid = GpuReceptorGrid;
+
+    fn build_grid(&mut self, task: &AffinityTask<LiveTask>) -> Result<Self::Grid, TaskError> {
+        let index = task.payload.complex;
+        let profile = CudaScoringProfile::Vina;
+        self.session
+            .build_grid_on_device(
+                self.headers[index],
+                &sites_of(&self.fixtures[index], profile),
+                profile.default_weights(),
+                profile,
+            )
+            .map(|(grid, _)| grid)
+            .map_err(|error| TaskError::task(error.to_string()))
+    }
+
+    fn execute(
+        &mut self,
+        index: usize,
+        task: &AffinityTask<LiveTask>,
+        grid: &Self::Grid,
+    ) -> Result<(f32, u64), TaskError> {
+        evaluate_live_task(
+            &self.session,
+            grid,
+            index,
+            &self.fixtures[task.payload.complex],
+            task.payload.seed,
+        )
+    }
+}
+
+#[test]
+#[ignore = "requires two assigned visible NVIDIA ordinals; set FD_AFFINITY_TEST_DEVICES and serialize GPU use"]
+fn live_two_ordinals_affinity_matches_static() {
+    let ordinals: Vec<i32> = std::env::var("FD_AFFINITY_TEST_DEVICES")
+        .expect("assign exactly two ordinals as ordinal,ordinal")
+        .split(',')
+        .map(|value| value.trim().parse().unwrap())
+        .collect();
+    assert_eq!(ordinals.len(), 2);
+    let fixtures: Vec<_> = LIVE_IDS.iter().map(|id| load(id)).collect();
+    let (headers, sizes): (Vec<_>, Vec<_>) = fixtures.iter().map(spec_bytes).unzip();
+    let cache_bytes = *sizes.iter().max().unwrap();
+    let pool = MultiGpuPool::new(MultiGpuConfig::new(ordinals.clone(), cache_bytes)).unwrap();
+    let baseline_tasks: Vec<_> = [0, 0, 1, 2, 1, 2]
+        .into_iter()
+        .enumerate()
+        .map(|(index, complex)| LiveTask {
+            complex,
+            seed: 7 + index as u64,
+        })
+        .collect();
+    let baseline = pool.run(&baseline_tasks, |slot| {
+        Ok(LiveExec {
+            worker: CudaDeviceWorker::new(slot).map_err(|error| error.to_string())?,
+            fixtures: &fixtures,
+            headers: &headers,
+            inject_fatal_at: None,
+        })
+    });
+    assert!(baseline.all_succeeded(), "{:?}", baseline.records);
+    // Conservative workspace ceiling for these fixture-sized jobs.
+    let workspace = 1 << 30;
+    let budgets: Vec<_> = ordinals
+        .into_iter()
+        .map(|ordinal| DeviceMemoryBudget {
+            ordinal,
+            bytes: cache_bytes + workspace,
+        })
+        .collect();
+    let tasks: Vec<_> = baseline_tasks
+        .into_iter()
+        .map(|task| AffinityTask {
+            demand: GridDemand {
+                key: GridKey::new(fixtures[task.complex].id, CudaScoringProfile::Vina),
+                grid_bytes: sizes[task.complex],
+                build_workspace_bytes: workspace,
+                execution_workspace_bytes: workspace,
+            },
+            payload: task,
+        })
+        .collect();
+    let routed = pool
+        .run_affinity(&tasks, &budgets, AffinityPolicy::default(), |slot| {
+            Ok(LiveAffinityExec {
+                session: CudaSession::new(slot.ordinal).map_err(|error| error.to_string())?,
+                fixtures: &fixtures,
+                headers: &headers,
+            })
+        })
+        .unwrap();
+    assert!(routed.all_succeeded(), "{:?}", routed.records);
+    assert!(routed.devices.iter().all(|device| device.completed > 0));
+    for (index, (static_row, affinity_row)) in
+        baseline.records.iter().zip(&routed.records).enumerate()
+    {
+        assert_eq!(affinity_row.task_index, index);
+        let a = static_row.result.as_ref().unwrap().0;
+        let b = affinity_row.result.as_ref().unwrap().0;
+        assert!(
+            a.is_finite() && b.is_finite() && (a - b).abs() < 1e-3,
+            "{index}: {a} vs {b}"
+        );
+    }
 }
 
 fn same_poses(a: &BatchReport, b: &BatchReport) {

@@ -698,8 +698,10 @@ mod batch_tests {
     }
 }
 
+pub mod async_exec;
 pub mod cross_ligand;
 pub mod multi_gpu;
+pub mod resource_mgr;
 
 mod grid;
 pub use grid::{
