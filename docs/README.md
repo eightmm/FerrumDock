@@ -28,8 +28,12 @@ checklist records the measured hardware and software boundaries.
 | [CUDA backend](cuda-backend-spec.md) | Host/device layout, checked sizes, C ABI, ownership, streams, kernel stages, failures and measurements | FD-004, FD-006, FD-010, FD-011 |
 | [CUDA Rust migration](cuda-rust-migration.md) | Implemented `CR-00..CR-07` candidate and gated `CR-08` cutover from the validated CUDA C++/bundled-PTX baseline to Rust-authored kernels | FD-004, FD-006, FD-007, FD-009, FD-010, FD-011, FD-013 |
 | [Scoring extensions](scoring-extension-spec.md) | Empirical profile boundaries, native dispatch, score/gradient metadata and external adapter design | FD-003, FD-012, FD-014 |
+| [Element/feature custom score](element-feature-custom-score.md) | Proposed element-plus-feature custom empirical scorer lane within `fd-scoring` | FD-014 |
+| [AD4 scoring parity](ad4-scoring-parity.md) | AutoDock4 grid/map/scoring parity plan for `fd-scoring` and preparation | FD-014 |
+| [Scoring hot-path optimization](scoring-hotpath-optimization.md) | Spatial binning, hot-path layout and allocation elimination plan across `fd-scoring`/`fd-cuda` | FD-003, FD-004, FD-010 |
 | [CLI and artifacts](cli-and-artifacts.md) | CLI and artifact design, configuration, task accounting, output mapping and manifests | FD-008, FD-010 |
 | [Optimizer experiments](optimizers.md) | Full-BFGS baseline and separate L-BFGS, line-search and ADADELTA comparisons | FD-006, FD-009 |
+| [Focused search/optimizer experiments](focused-search-optimizer-experiments.md) | Proposed bounded sequential selection of L-BFGS, geometric scaling, LGA and CSA; no Cartesian-product sweep | FD-007, FD-009 |
 | [Compatibility and validation](compatibility-and-validation.md) | Support matrix, fixture provenance, verification layers and numerical tolerance policy | FD-001 through FD-008 |
 | [Benchmark protocol](benchmarks.md) | Comparable workloads, timing boundaries, quality metrics, seed variation and result evidence | FD-005, FD-008 through FD-011 |
 | [Runtime and release](runtime-and-release.md) | Optional builds, environment matrix, bounded execution, packaging, versions and release gates | FD-004, FD-008, FD-010, FD-013 |

@@ -1,0 +1,2263 @@
+{
+  "schema": "cr08-rust-vs-cpp-suite-v1",
+  "base_revision": "cccda79",
+  "device": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+  "sweeps": [
+    {
+      "schema": "cr08-rust-vs-cpp-v1",
+      "device": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+      "scoring": "vina",
+      "optimizer": "opt00",
+      "chains": 8,
+      "steps": 16,
+      "local_evals": 128,
+      "spacing": 0.375,
+      "cases": [
+        {
+          "case": "3ptb",
+          "error": null,
+          "grid_cpp": {
+            "htod_ms": 0.015290000000000002,
+            "kernel_ms": 137.24502563476562,
+            "dtoh_ms": 3.9860640000000003,
+            "ptx_source": "bundled"
+          },
+          "grid_rust": {
+            "htod_ms": 0.013175,
+            "kernel_ms": 155.26205444335938,
+            "dtoh_ms": 1.659453,
+            "ptx_source": "rust-bundled"
+          },
+          "runs": [
+            {
+              "seed": 42,
+              "agreement": {
+                "local_opt_max_energy_delta": 1.2856872081756592,
+                "local_opt_max_pose_delta": 4.167055130004883,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 117.52576400000001,
+                "kernel_ms": 116.78236675262451,
+                "evaluations": 16612,
+                "evals_per_sec": 141347.73035808557,
+                "top1_score": -6.324501991271973,
+                "top1_raw_rmsd_a": 1.9115953459994908,
+                "best_direct_rmsd_a": 1.9115953459994908,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 120.882674,
+                "kernel_ms": 119.96217560768127,
+                "evaluations": 16968,
+                "evals_per_sec": 140367.51040103563,
+                "top1_score": -4.35402250289917,
+                "top1_raw_rmsd_a": 9.770557941090589,
+                "best_direct_rmsd_a": 6.045780378356942,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 47.124026,
+                "kernel_ms": 47.060672760009766,
+                "evaluations": 17353,
+                "best_total_energy": -6.3245062828063965
+              },
+              "errors": []
+            },
+            {
+              "seed": 43,
+              "agreement": {
+                "local_opt_max_energy_delta": 0.04976606369018555,
+                "local_opt_max_pose_delta": 0.3926734924316406,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 114.292001,
+                "kernel_ms": 113.4980480670929,
+                "evaluations": 17302,
+                "evals_per_sec": 151384.17254589847,
+                "top1_score": -6.19364595413208,
+                "top1_raw_rmsd_a": 1.5873625355224668,
+                "best_direct_rmsd_a": 1.5873625355224668,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 123.917552,
+                "kernel_ms": 123.15782570838928,
+                "evaluations": 17017,
+                "evals_per_sec": 137325.17892219176,
+                "top1_score": -5.060818195343018,
+                "top1_raw_rmsd_a": 3.9620664476875613,
+                "best_direct_rmsd_a": 3.2743429801309154,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 44.992369999999994,
+                "kernel_ms": 44.9277458190918,
+                "evaluations": 17124,
+                "best_total_energy": -6.324478626251221
+              },
+              "errors": []
+            },
+            {
+              "seed": 44,
+              "agreement": {
+                "local_opt_max_energy_delta": 47.02532958984375,
+                "local_opt_max_pose_delta": 3.7303929328918457,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 108.257112,
+                "kernel_ms": 107.56163215637207,
+                "evaluations": 17027,
+                "evals_per_sec": 157282.96908567077,
+                "top1_score": -5.177055835723877,
+                "top1_raw_rmsd_a": 3.3500439860719733,
+                "best_direct_rmsd_a": 3.3500439860719733,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 108.484899,
+                "kernel_ms": 107.6962239742279,
+                "evaluations": 17268,
+                "evals_per_sec": 159174.22755769908,
+                "top1_score": -4.903110504150391,
+                "top1_raw_rmsd_a": 3.260546966358621,
+                "best_direct_rmsd_a": 3.260546966358621,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 46.091707,
+                "kernel_ms": 46.03046417236328,
+                "evaluations": 17152,
+                "best_total_energy": -6.324013710021973
+              },
+              "errors": []
+            }
+          ]
+        },
+        {
+          "case": "1stp",
+          "error": null,
+          "grid_cpp": {
+            "htod_ms": 0.012758,
+            "kernel_ms": 143.8856964111328,
+            "dtoh_ms": 1.630416,
+            "ptx_source": "bundled"
+          },
+          "grid_rust": {
+            "htod_ms": 0.014011000000000001,
+            "kernel_ms": 160.0017547607422,
+            "dtoh_ms": 1.66528,
+            "ptx_source": "rust-bundled"
+          },
+          "runs": [
+            {
+              "seed": 42,
+              "agreement": {
+                "local_opt_max_energy_delta": 16.05169677734375,
+                "local_opt_max_pose_delta": 2.772342030202047,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 454.622762,
+                "kernel_ms": 453.7075529098511,
+                "evaluations": 17228,
+                "evals_per_sec": 37895.15492847232,
+                "top1_score": -10.152090072631836,
+                "top1_raw_rmsd_a": 0.9174705941114019,
+                "best_direct_rmsd_a": 0.9174705941114019,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 360.930805,
+                "kernel_ms": 360.07753467559814,
+                "evaluations": 16683,
+                "evals_per_sec": 46222.15607226986,
+                "top1_score": -9.99059009552002,
+                "top1_raw_rmsd_a": 0.8989719895728968,
+                "best_direct_rmsd_a": 0.8989719895728968,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 153.251306,
+                "kernel_ms": 153.1841583251953,
+                "evaluations": 16618,
+                "best_total_energy": -8.639450073242188
+              },
+              "errors": []
+            },
+            {
+              "seed": 43,
+              "agreement": {
+                "local_opt_max_energy_delta": 2.7985105514526367,
+                "local_opt_max_pose_delta": 1.9720863103866577,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 470.605899,
+                "kernel_ms": 469.7185592651367,
+                "evaluations": 17522,
+                "evals_per_sec": 37232.85245092093,
+                "top1_score": -8.228195190429688,
+                "top1_raw_rmsd_a": 7.943150236838024,
+                "best_direct_rmsd_a": 7.530455225765675,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 399.548195,
+                "kernel_ms": 398.63987255096436,
+                "evaluations": 16949,
+                "evals_per_sec": 42420.41438830677,
+                "top1_score": -9.983770370483398,
+                "top1_raw_rmsd_a": 0.7980158240346649,
+                "best_direct_rmsd_a": 0.7980158240346649,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 158.084149,
+                "kernel_ms": 158.0199432373047,
+                "evaluations": 16838,
+                "best_total_energy": -10.35808277130127
+              },
+              "errors": []
+            },
+            {
+              "seed": 44,
+              "agreement": {
+                "local_opt_max_energy_delta": 1.5993413925170898,
+                "local_opt_max_pose_delta": 2.4593475500689905,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 436.141483,
+                "kernel_ms": 435.3307547569275,
+                "evaluations": 16394,
+                "evals_per_sec": 37588.71980540315,
+                "top1_score": -10.320420265197754,
+                "top1_raw_rmsd_a": 1.0128210519758192,
+                "best_direct_rmsd_a": 1.0128210519758192,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 366.953178,
+                "kernel_ms": 366.1762580871582,
+                "evaluations": 17224,
+                "evals_per_sec": 46937.86846015543,
+                "top1_score": -10.223735809326172,
+                "top1_raw_rmsd_a": 0.6479104623080443,
+                "best_direct_rmsd_a": 0.6479104623080443,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 160.525785,
+                "kernel_ms": 160.4615020751953,
+                "evaluations": 17295,
+                "best_total_energy": -10.164010047912598
+              },
+              "errors": []
+            }
+          ]
+        },
+        {
+          "case": "1hsg",
+          "error": null,
+          "grid_cpp": {
+            "htod_ms": 0.00975,
+            "kernel_ms": 139.5747833251953,
+            "dtoh_ms": 1.8794,
+            "ptx_source": "bundled"
+          },
+          "grid_rust": {
+            "htod_ms": 0.011715999999999999,
+            "kernel_ms": 156.4351348876953,
+            "dtoh_ms": 2.221593,
+            "ptx_source": "rust-bundled"
+          },
+          "runs": [
+            {
+              "seed": 42,
+              "agreement": {
+                "local_opt_max_energy_delta": 22.701631546020508,
+                "local_opt_max_pose_delta": 3.136817280446188,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 3220.098035,
+                "kernel_ms": 3218.4481887817383,
+                "evaluations": 17394,
+                "evals_per_sec": 5401.698895791537,
+                "top1_score": -17.142620086669922,
+                "top1_raw_rmsd_a": 5.010490090442507,
+                "best_direct_rmsd_a": 3.996034425324957,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 2103.6308400000003,
+                "kernel_ms": 2102.356735229492,
+                "evaluations": 17292,
+                "evals_per_sec": 8220.073442163455,
+                "top1_score": -19.256092071533203,
+                "top1_raw_rmsd_a": 10.978470593905662,
+                "best_direct_rmsd_a": 10.382749978174724,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 864.340727,
+                "kernel_ms": 864.2383422851562,
+                "evaluations": 17220,
+                "best_total_energy": -17.924013137817383
+              },
+              "errors": []
+            },
+            {
+              "seed": 43,
+              "agreement": {
+                "local_opt_max_energy_delta": 71.28419494628906,
+                "local_opt_max_pose_delta": 4.183215141296387,
+                "grid_eval_max_energy_delta": 0.0001220703125
+              },
+              "cpp": {
+                "wall_ms": 3597.022265,
+                "kernel_ms": 3595.6089935302734,
+                "evaluations": 17283,
+                "evals_per_sec": 4804.80762328559,
+                "top1_score": -15.756292343139648,
+                "top1_raw_rmsd_a": 6.129282174689007,
+                "best_direct_rmsd_a": 5.781220515830114,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 2232.266186,
+                "kernel_ms": 2230.9133110046387,
+                "evaluations": 16871,
+                "evals_per_sec": 7557.790422042437,
+                "top1_score": -17.4124755859375,
+                "top1_raw_rmsd_a": 8.340944622046814,
+                "best_direct_rmsd_a": 5.7508868890765195,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 866.7570529999999,
+                "kernel_ms": 866.6613159179688,
+                "evaluations": 17208,
+                "best_total_energy": -19.093807220458984
+              },
+              "errors": []
+            },
+            {
+              "seed": 44,
+              "agreement": {
+                "local_opt_max_energy_delta": 45.928565979003906,
+                "local_opt_max_pose_delta": 8.068652153015137,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 3601.2145370000003,
+                "kernel_ms": 3599.675636291504,
+                "evaluations": 17485,
+                "evals_per_sec": 4855.30640297979,
+                "top1_score": -20.08470916748047,
+                "top1_raw_rmsd_a": 0.7176102545665995,
+                "best_direct_rmsd_a": 0.7176102545665995,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 2258.6697679999997,
+                "kernel_ms": 2257.3738861083984,
+                "evaluations": 15175,
+                "evals_per_sec": 6718.556300258587,
+                "top1_score": -15.895059585571289,
+                "top1_raw_rmsd_a": 5.604272850783857,
+                "best_direct_rmsd_a": 4.411174125869643,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 886.1193780000001,
+                "kernel_ms": 886.0293579101562,
+                "evaluations": 17040,
+                "best_total_energy": -16.473655700683594
+              },
+              "errors": []
+            }
+          ]
+        },
+        {
+          "case": "10gs",
+          "error": null,
+          "grid_cpp": {
+            "htod_ms": 0.016067,
+            "kernel_ms": 235.0431671142578,
+            "dtoh_ms": 1.710464,
+            "ptx_source": "bundled"
+          },
+          "grid_rust": {
+            "htod_ms": 0.021713,
+            "kernel_ms": 250.36245727539062,
+            "dtoh_ms": 1.666128,
+            "ptx_source": "rust-bundled"
+          },
+          "runs": [
+            {
+              "seed": 42,
+              "agreement": {
+                "local_opt_max_energy_delta": 2.727306365966797,
+                "local_opt_max_pose_delta": 3.4370527267456055,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 1827.989615,
+                "kernel_ms": 1826.9225006103516,
+                "evaluations": 17406,
+                "evals_per_sec": 9521.935932880013,
+                "top1_score": -12.733209609985352,
+                "top1_raw_rmsd_a": 8.76524000001145,
+                "best_direct_rmsd_a": 5.212632746242388,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 1364.519835,
+                "kernel_ms": 1363.3490524291992,
+                "evaluations": 17131,
+                "evals_per_sec": 12554.599471982025,
+                "top1_score": -13.002461433410645,
+                "top1_raw_rmsd_a": 6.105695847590136,
+                "best_direct_rmsd_a": 2.4887024417610357,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 571.8876970000001,
+                "kernel_ms": 571.8198852539062,
+                "evaluations": 17180,
+                "best_total_energy": -13.338652610778809
+              },
+              "errors": []
+            },
+            {
+              "seed": 43,
+              "agreement": {
+                "local_opt_max_energy_delta": 21.100231170654297,
+                "local_opt_max_pose_delta": 3.8731274604797363,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 1784.542377,
+                "kernel_ms": 1783.3345394134521,
+                "evaluations": 17509,
+                "evals_per_sec": 9811.478968313679,
+                "top1_score": -13.653599739074707,
+                "top1_raw_rmsd_a": 5.73192770631367,
+                "best_direct_rmsd_a": 4.562866149906991,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 1348.597389,
+                "kernel_ms": 1347.448127746582,
+                "evaluations": 17502,
+                "evals_per_sec": 12977.928136860719,
+                "top1_score": -13.322578430175781,
+                "top1_raw_rmsd_a": 7.478981344489828,
+                "best_direct_rmsd_a": 1.946066545311686,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 576.7914959999999,
+                "kernel_ms": 576.7022094726562,
+                "evaluations": 17050,
+                "best_total_energy": -13.250636100769043
+              },
+              "errors": []
+            },
+            {
+              "seed": 44,
+              "agreement": {
+                "local_opt_max_energy_delta": 183.6991424560547,
+                "local_opt_max_pose_delta": 6.785792350769043,
+                "grid_eval_max_energy_delta": 1.52587890625e-05
+              },
+              "cpp": {
+                "wall_ms": 1895.838642,
+                "kernel_ms": 1894.6886548995972,
+                "evaluations": 17367,
+                "evals_per_sec": 9160.589733353478,
+                "top1_score": -13.646339416503906,
+                "top1_raw_rmsd_a": 9.682129551444854,
+                "best_direct_rmsd_a": 7.020196448990316,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 1246.570618,
+                "kernel_ms": 1245.530647277832,
+                "evaluations": 17408,
+                "evals_per_sec": 13964.712266304996,
+                "top1_score": -13.648801803588867,
+                "top1_raw_rmsd_a": 7.727802579823037,
+                "best_direct_rmsd_a": 3.562216207177022,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 596.041525,
+                "kernel_ms": 595.9494018554688,
+                "evaluations": 17262,
+                "best_total_energy": -13.993664741516113
+              },
+              "errors": []
+            }
+          ]
+        }
+      ],
+      "aggregate": {
+        "total_runs": 12,
+        "paired_runs": 12,
+        "wall_ratio_geomean": 1.2646119117534538,
+        "wall_ratio_median": 1.2914211660505512,
+        "kernel_ratio_geomean": 1.264976471754351,
+        "kernel_ratio_median": 1.29175884508154,
+        "max_top1_score_delta": 4.18964958190918,
+        "success_rmsd_a": 2,
+        "cpp_success": 5,
+        "rust_success": 3
+      }
+    },
+    {
+      "schema": "cr08-rust-vs-cpp-v1",
+      "device": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+      "scoring": "vina",
+      "optimizer": "opt01",
+      "chains": 8,
+      "steps": 16,
+      "local_evals": 128,
+      "spacing": 0.375,
+      "cases": [
+        {
+          "case": "3ptb",
+          "error": null,
+          "grid_cpp": {
+            "htod_ms": 0.017605,
+            "kernel_ms": 136.26243591308594,
+            "dtoh_ms": 3.85491,
+            "ptx_source": "bundled"
+          },
+          "grid_rust": {
+            "htod_ms": 0.013414,
+            "kernel_ms": 154.28973388671875,
+            "dtoh_ms": 1.68441,
+            "ptx_source": "rust-bundled"
+          },
+          "runs": [
+            {
+              "seed": 42,
+              "agreement": {
+                "local_opt_max_energy_delta": 29.16408348083496,
+                "local_opt_max_pose_delta": 3.113551616668701,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 116.40647299999999,
+                "kernel_ms": 115.62796759605408,
+                "evaluations": 17601,
+                "evals_per_sec": 151202.93181634325,
+                "top1_score": -5.084955215454102,
+                "top1_raw_rmsd_a": 4.072689368364982,
+                "best_direct_rmsd_a": 2.592246971458707,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 137.723138,
+                "kernel_ms": 136.95606517791748,
+                "evaluations": 17312,
+                "evals_per_sec": 125701.46346796135,
+                "top1_score": -6.142811298370361,
+                "top1_raw_rmsd_a": 0.27872260351164946,
+                "best_direct_rmsd_a": 0.27872260351164946,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 51.215544,
+                "kernel_ms": 51.14313507080078,
+                "evaluations": 17300,
+                "best_total_energy": -6.3236517906188965
+              },
+              "errors": []
+            },
+            {
+              "seed": 43,
+              "agreement": {
+                "local_opt_max_energy_delta": 0.42864227294921875,
+                "local_opt_max_pose_delta": 2.4443860054016113,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 106.792953,
+                "kernel_ms": 106.05071973800659,
+                "evaluations": 17191,
+                "evals_per_sec": 160975.04111530655,
+                "top1_score": -6.323038578033447,
+                "top1_raw_rmsd_a": 1.9120697808634421,
+                "best_direct_rmsd_a": 1.9120697808634421,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 129.455707,
+                "kernel_ms": 128.65468764305115,
+                "evaluations": 17320,
+                "evals_per_sec": 133790.9343772693,
+                "top1_score": -5.216028213500977,
+                "top1_raw_rmsd_a": 1.7267111829689912,
+                "best_direct_rmsd_a": 1.7267111829689912,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 51.24389200000001,
+                "kernel_ms": 51.17619323730469,
+                "evaluations": 17325,
+                "best_total_energy": -6.3244476318359375
+              },
+              "errors": []
+            },
+            {
+              "seed": 44,
+              "agreement": {
+                "local_opt_max_energy_delta": 46.30830764770508,
+                "local_opt_max_pose_delta": 7.308475494384766,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 109.786485,
+                "kernel_ms": 109.05273675918579,
+                "evaluations": 16984,
+                "evals_per_sec": 154700.28027584634,
+                "top1_score": -6.320377826690674,
+                "top1_raw_rmsd_a": 1.1022016992702772,
+                "best_direct_rmsd_a": 1.1022016992702772,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 129.025542,
+                "kernel_ms": 128.3144006729126,
+                "evaluations": 17317,
+                "evals_per_sec": 134213.73575783934,
+                "top1_score": -5.040700912475586,
+                "top1_raw_rmsd_a": 3.887064250565116,
+                "best_direct_rmsd_a": 3.5455168571818207,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 55.019739,
+                "kernel_ms": 54.93708801269531,
+                "evaluations": 17481,
+                "best_total_energy": -6.32448673248291
+              },
+              "errors": []
+            }
+          ]
+        },
+        {
+          "case": "1stp",
+          "error": null,
+          "grid_cpp": {
+            "htod_ms": 0.011947,
+            "kernel_ms": 142.9200897216797,
+            "dtoh_ms": 1.615187,
+            "ptx_source": "bundled"
+          },
+          "grid_rust": {
+            "htod_ms": 0.010926,
+            "kernel_ms": 158.88710021972656,
+            "dtoh_ms": 1.669542,
+            "ptx_source": "rust-bundled"
+          },
+          "runs": [
+            {
+              "seed": 42,
+              "agreement": {
+                "local_opt_max_energy_delta": 135.66342163085938,
+                "local_opt_max_pose_delta": 8.844728469848633,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 378.263567,
+                "kernel_ms": 377.3884482383728,
+                "evaluations": 17208,
+                "evals_per_sec": 45492.08938221639,
+                "top1_score": -10.086511611938477,
+                "top1_raw_rmsd_a": 0.38677722136483406,
+                "best_direct_rmsd_a": 0.38677722136483406,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 409.344266,
+                "kernel_ms": 408.5368938446045,
+                "evaluations": 17156,
+                "evals_per_sec": 41910.932740413664,
+                "top1_score": -5.389209747314453,
+                "top1_raw_rmsd_a": 9.260936001198846,
+                "best_direct_rmsd_a": 9.260936001198846,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 166.290165,
+                "kernel_ms": 166.2103729248047,
+                "evaluations": 17312,
+                "best_total_energy": -8.30252456665039
+              },
+              "errors": []
+            },
+            {
+              "seed": 43,
+              "agreement": {
+                "local_opt_max_energy_delta": 1.8886032104492188,
+                "local_opt_max_pose_delta": 0.917462944984436,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 378.769893,
+                "kernel_ms": 377.8520030975342,
+                "evaluations": 17308,
+                "evals_per_sec": 45695.28972568049,
+                "top1_score": -10.049419403076172,
+                "top1_raw_rmsd_a": 0.8566199641161675,
+                "best_direct_rmsd_a": 0.8566199641161675,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 400.48904400000004,
+                "kernel_ms": 399.67333984375,
+                "evaluations": 17305,
+                "evals_per_sec": 43209.67142362076,
+                "top1_score": -10.060739517211914,
+                "top1_raw_rmsd_a": 0.5778081564610271,
+                "best_direct_rmsd_a": 0.5778081564610271,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 164.77955,
+                "kernel_ms": 164.70025634765625,
+                "evaluations": 17408,
+                "best_total_energy": -9.958478927612305
+              },
+              "errors": []
+            },
+            {
+              "seed": 44,
+              "agreement": {
+                "local_opt_max_energy_delta": 0.4063868522644043,
+                "local_opt_max_pose_delta": 0.2745170593261719,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 374.367522,
+                "kernel_ms": 373.55577850341797,
+                "evaluations": 17242,
+                "evals_per_sec": 46056.345667720605,
+                "top1_score": -9.946657180786133,
+                "top1_raw_rmsd_a": 0.7677240679523758,
+                "best_direct_rmsd_a": 0.7677240679523758,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 415.197137,
+                "kernel_ms": 414.3375053405762,
+                "evaluations": 17063,
+                "evals_per_sec": 41096.14079540245,
+                "top1_score": -9.997167587280273,
+                "top1_raw_rmsd_a": 0.9863835807461652,
+                "best_direct_rmsd_a": 0.9863835807461652,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 162.407231,
+                "kernel_ms": 162.3203887939453,
+                "evaluations": 17366,
+                "best_total_energy": -7.58339786529541
+              },
+              "errors": []
+            }
+          ]
+        },
+        {
+          "case": "1hsg",
+          "error": null,
+          "grid_cpp": {
+            "htod_ms": 0.015033,
+            "kernel_ms": 138.52024841308594,
+            "dtoh_ms": 1.828417,
+            "ptx_source": "bundled"
+          },
+          "grid_rust": {
+            "htod_ms": 0.011963999999999999,
+            "kernel_ms": 155.12559509277344,
+            "dtoh_ms": 2.19714,
+            "ptx_source": "rust-bundled"
+          },
+          "runs": [
+            {
+              "seed": 42,
+              "agreement": {
+                "local_opt_max_energy_delta": 5.70623779296875,
+                "local_opt_max_pose_delta": 0.8734995126724243,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 2931.844483,
+                "kernel_ms": 2930.6143646240234,
+                "evaluations": 17386,
+                "evals_per_sec": 5930.055328927213,
+                "top1_score": -18.27880096435547,
+                "top1_raw_rmsd_a": 1.9981659965775278,
+                "best_direct_rmsd_a": 1.9981659965775278,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 2804.511053,
+                "kernel_ms": 2802.8192749023438,
+                "evaluations": 17501,
+                "evals_per_sec": 6240.303450142972,
+                "top1_score": -17.978622436523438,
+                "top1_raw_rmsd_a": 10.904764349747328,
+                "best_direct_rmsd_a": 6.718480872414926,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 853.083505,
+                "kernel_ms": 852.9888916015625,
+                "evaluations": 17365,
+                "best_total_energy": -15.094326972961426
+              },
+              "errors": []
+            },
+            {
+              "seed": 43,
+              "agreement": {
+                "local_opt_max_energy_delta": 47.858272552490234,
+                "local_opt_max_pose_delta": 3.058282200490133,
+                "grid_eval_max_energy_delta": 0.0001220703125
+              },
+              "cpp": {
+                "wall_ms": 3000.249905,
+                "kernel_ms": 2998.8294677734375,
+                "evaluations": 17343,
+                "evals_per_sec": 5780.518473176987,
+                "top1_score": -16.877288818359375,
+                "top1_raw_rmsd_a": 4.299717033462905,
+                "best_direct_rmsd_a": 4.299717033462905,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 2592.100759,
+                "kernel_ms": 2590.840187072754,
+                "evaluations": 17408,
+                "evals_per_sec": 6715.788319399971,
+                "top1_score": -16.899333953857422,
+                "top1_raw_rmsd_a": 4.80883019450083,
+                "best_direct_rmsd_a": 4.676996683593182,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 887.7312719999999,
+                "kernel_ms": 887.6345825195312,
+                "evaluations": 17408,
+                "best_total_energy": -16.823875427246094
+              },
+              "errors": []
+            },
+            {
+              "seed": 44,
+              "agreement": {
+                "local_opt_max_energy_delta": 8.076728820800781,
+                "local_opt_max_pose_delta": 3.3289713859558105,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 2698.243978,
+                "kernel_ms": 2696.995864868164,
+                "evaluations": 17503,
+                "evals_per_sec": 6486.811475429892,
+                "top1_score": -15.566366195678711,
+                "top1_raw_rmsd_a": 4.450232634245039,
+                "best_direct_rmsd_a": 4.204307691614824,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 2566.01094,
+                "kernel_ms": 2564.610885620117,
+                "evaluations": 17399,
+                "evals_per_sec": 6780.563453092683,
+                "top1_score": -14.082815170288086,
+                "top1_raw_rmsd_a": 4.040915164183313,
+                "best_direct_rmsd_a": 3.505498119512677,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 899.565375,
+                "kernel_ms": 899.4569091796875,
+                "evaluations": 17376,
+                "best_total_energy": -16.54387664794922
+              },
+              "errors": []
+            }
+          ]
+        },
+        {
+          "case": "10gs",
+          "error": null,
+          "grid_cpp": {
+            "htod_ms": 0.015384,
+            "kernel_ms": 234.89244079589844,
+            "dtoh_ms": 1.730191,
+            "ptx_source": "bundled"
+          },
+          "grid_rust": {
+            "htod_ms": 0.015815,
+            "kernel_ms": 250.18185424804688,
+            "dtoh_ms": 1.674996,
+            "ptx_source": "rust-bundled"
+          },
+          "runs": [
+            {
+              "seed": 42,
+              "agreement": {
+                "local_opt_max_energy_delta": 3.4221649169921875,
+                "local_opt_max_pose_delta": 1.1598386764526367,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 1840.1949470000002,
+                "kernel_ms": 1839.136480331421,
+                "evaluations": 17369,
+                "evals_per_sec": 9438.673890674476,
+                "top1_score": -12.580009460449219,
+                "top1_raw_rmsd_a": 7.889416849978223,
+                "best_direct_rmsd_a": 2.7663181256817024,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 1782.537343,
+                "kernel_ms": 1781.4266510009766,
+                "evaluations": 17292,
+                "evals_per_sec": 9700.778537911394,
+                "top1_score": -13.160592079162598,
+                "top1_raw_rmsd_a": 5.771852349443322,
+                "best_direct_rmsd_a": 5.467491778207139,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 583.605544,
+                "kernel_ms": 583.517333984375,
+                "evaluations": 17362,
+                "best_total_energy": -13.046876907348633
+              },
+              "errors": []
+            },
+            {
+              "seed": 43,
+              "agreement": {
+                "local_opt_max_energy_delta": 1.4269933700561523,
+                "local_opt_max_pose_delta": 2.963860511779785,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 1753.0795609999998,
+                "kernel_ms": 1751.8242511749268,
+                "evaluations": 17450,
+                "evals_per_sec": 9953.91218299647,
+                "top1_score": -13.55732536315918,
+                "top1_raw_rmsd_a": 2.234842728009178,
+                "best_direct_rmsd_a": 2.234842728009178,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 1741.121029,
+                "kernel_ms": 1739.947880744934,
+                "evaluations": 17495,
+                "evals_per_sec": 10048.12400091918,
+                "top1_score": -13.596019744873047,
+                "top1_raw_rmsd_a": 6.576510037370847,
+                "best_direct_rmsd_a": 5.654424378374105,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 604.302957,
+                "kernel_ms": 604.2149047851562,
+                "evaluations": 17652,
+                "best_total_energy": -13.229541778564453
+              },
+              "errors": []
+            },
+            {
+              "seed": 44,
+              "agreement": {
+                "local_opt_max_energy_delta": 8.129989624023438,
+                "local_opt_max_pose_delta": 1.5080275535583496,
+                "grid_eval_max_energy_delta": 1.52587890625e-05
+              },
+              "cpp": {
+                "wall_ms": 1736.501955,
+                "kernel_ms": 1735.0165061950684,
+                "evaluations": 17457,
+                "evals_per_sec": 10052.96881453842,
+                "top1_score": -11.85258674621582,
+                "top1_raw_rmsd_a": 7.357588970211839,
+                "best_direct_rmsd_a": 4.940024556491379,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 1705.250326,
+                "kernel_ms": 1703.9744338989258,
+                "evaluations": 17333,
+                "evals_per_sec": 10164.49006677979,
+                "top1_score": -12.898595809936523,
+                "top1_raw_rmsd_a": 6.477297851445117,
+                "best_direct_rmsd_a": 5.546117992304602,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 614.2543719999999,
+                "kernel_ms": 614.1618041992188,
+                "evaluations": 17328,
+                "best_total_energy": -11.803529739379883
+              },
+              "errors": []
+            }
+          ]
+        }
+      ],
+      "aggregate": {
+        "total_runs": 12,
+        "paired_runs": 12,
+        "wall_ratio_geomean": 0.9621837598401609,
+        "wall_ratio_median": 0.976318360535642,
+        "kernel_ratio_geomean": 0.9618854463880735,
+        "kernel_ratio_median": 0.9761138877078487,
+        "max_top1_score_delta": 4.697301864624023,
+        "success_rmsd_a": 2,
+        "cpp_success": 6,
+        "rust_success": 4
+      }
+    },
+    {
+      "schema": "cr08-rust-vs-cpp-v1",
+      "device": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+      "scoring": "vinardo",
+      "optimizer": "opt00",
+      "chains": 8,
+      "steps": 16,
+      "local_evals": 128,
+      "spacing": 0.375,
+      "cases": [
+        {
+          "case": "3ptb",
+          "error": null,
+          "grid_cpp": {
+            "htod_ms": 0.016638,
+            "kernel_ms": 127.44371032714844,
+            "dtoh_ms": 3.937106,
+            "ptx_source": "bundled"
+          },
+          "grid_rust": {
+            "htod_ms": 0.015092000000000001,
+            "kernel_ms": 135.33238220214844,
+            "dtoh_ms": 1.736297,
+            "ptx_source": "rust-bundled"
+          },
+          "runs": [
+            {
+              "seed": 42,
+              "agreement": {
+                "local_opt_max_energy_delta": 1.350167989730835,
+                "local_opt_max_pose_delta": 1.6809873580932617,
+                "grid_eval_max_energy_delta": null
+              },
+              "cpp": {
+                "wall_ms": 107.144948,
+                "kernel_ms": 106.38319957256317,
+                "evaluations": 17274,
+                "evals_per_sec": 161220.85382877782,
+                "top1_score": -4.725955009460449,
+                "top1_raw_rmsd_a": 4.218945988470176,
+                "best_direct_rmsd_a": 4.218945988470176,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 112.062593,
+                "kernel_ms": 111.2321286201477,
+                "evaluations": 17419,
+                "evals_per_sec": 155439.91561930036,
+                "top1_score": -4.6572651863098145,
+                "top1_raw_rmsd_a": 3.940657336813362,
+                "best_direct_rmsd_a": 3.940657336813362,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 47.652353,
+                "kernel_ms": 47.57785415649414,
+                "evaluations": 17014,
+                "best_total_energy": -5.872217178344727
+              },
+              "errors": []
+            },
+            {
+              "seed": 43,
+              "agreement": {
+                "local_opt_max_energy_delta": 0.0148773193359375,
+                "local_opt_max_pose_delta": 0.19044488668441772,
+                "grid_eval_max_energy_delta": null
+              },
+              "cpp": {
+                "wall_ms": 106.868149,
+                "kernel_ms": 106.0378885269165,
+                "evaluations": 17048,
+                "evals_per_sec": 159523.6762264873,
+                "top1_score": -3.8696510791778564,
+                "top1_raw_rmsd_a": 4.675931430341723,
+                "best_direct_rmsd_a": 4.675931430341723,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 114.119498,
+                "kernel_ms": 113.28979158401489,
+                "evaluations": 17288,
+                "evals_per_sec": 151490.32639453077,
+                "top1_score": -5.872235298156738,
+                "top1_raw_rmsd_a": 1.929696741403103,
+                "best_direct_rmsd_a": 1.929696741403103,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 46.615598,
+                "kernel_ms": 46.51865768432617,
+                "evaluations": 16990,
+                "best_total_energy": -5.763704299926758
+              },
+              "errors": []
+            },
+            {
+              "seed": 44,
+              "agreement": {
+                "local_opt_max_energy_delta": 1.3388252258300781,
+                "local_opt_max_pose_delta": 3.100831985473633,
+                "grid_eval_max_energy_delta": null
+              },
+              "cpp": {
+                "wall_ms": 106.213577,
+                "kernel_ms": 105.4711047410965,
+                "evaluations": 17193,
+                "evals_per_sec": 161871.96105823645,
+                "top1_score": -5.7599778175354,
+                "top1_raw_rmsd_a": 1.6178061769650873,
+                "best_direct_rmsd_a": 1.6178061769650873,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 116.937683,
+                "kernel_ms": 116.20454406738281,
+                "evaluations": 17165,
+                "evals_per_sec": 146787.58428965966,
+                "top1_score": -3.1901848316192627,
+                "top1_raw_rmsd_a": 9.43996480728539,
+                "best_direct_rmsd_a": 9.43996480728539,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 48.04218,
+                "kernel_ms": 47.97955322265625,
+                "evaluations": 17369,
+                "best_total_energy": -5.8722333908081055
+              },
+              "errors": []
+            }
+          ]
+        },
+        {
+          "case": "1stp",
+          "error": null,
+          "grid_cpp": {
+            "htod_ms": 0.010254000000000001,
+            "kernel_ms": 135.1822052001953,
+            "dtoh_ms": 1.660679,
+            "ptx_source": "bundled"
+          },
+          "grid_rust": {
+            "htod_ms": 0.013594,
+            "kernel_ms": 142.14601135253906,
+            "dtoh_ms": 1.829334,
+            "ptx_source": "rust-bundled"
+          },
+          "runs": [
+            {
+              "seed": 42,
+              "agreement": {
+                "local_opt_max_energy_delta": 14.114765167236328,
+                "local_opt_max_pose_delta": 1.8562691847430628,
+                "grid_eval_max_energy_delta": null
+              },
+              "cpp": {
+                "wall_ms": 407.717746,
+                "kernel_ms": 406.758367061615,
+                "evaluations": 16905,
+                "evals_per_sec": 41462.50725127869,
+                "top1_score": -8.220139503479004,
+                "top1_raw_rmsd_a": 0.31048115137941873,
+                "best_direct_rmsd_a": 0.31048115137941873,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 341.549452,
+                "kernel_ms": 340.70086097717285,
+                "evaluations": 17125,
+                "evals_per_sec": 50139.15232398031,
+                "top1_score": -6.770399570465088,
+                "top1_raw_rmsd_a": 8.13510085850232,
+                "best_direct_rmsd_a": 7.836525350734661,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 149.607636,
+                "kernel_ms": 149.5048370361328,
+                "evaluations": 15495,
+                "best_total_energy": -6.639660358428955
+              },
+              "errors": []
+            },
+            {
+              "seed": 43,
+              "agreement": {
+                "local_opt_max_energy_delta": 19.224170684814453,
+                "local_opt_max_pose_delta": 4.164522647857666,
+                "grid_eval_max_energy_delta": null
+              },
+              "cpp": {
+                "wall_ms": 404.213588,
+                "kernel_ms": 403.25871992111206,
+                "evaluations": 17585,
+                "evals_per_sec": 43504.22776979976,
+                "top1_score": -8.176948547363281,
+                "top1_raw_rmsd_a": 0.8235214642423245,
+                "best_direct_rmsd_a": 0.8235214642423245,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 380.862445,
+                "kernel_ms": 379.9865303039551,
+                "evaluations": 17293,
+                "evals_per_sec": 45404.84426076717,
+                "top1_score": -5.062924861907959,
+                "top1_raw_rmsd_a": 10.393628561977469,
+                "best_direct_rmsd_a": 9.05339848367773,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 151.686242,
+                "kernel_ms": 151.61459350585938,
+                "evaluations": 17166,
+                "best_total_energy": -8.209108352661133
+              },
+              "errors": []
+            },
+            {
+              "seed": 44,
+              "agreement": {
+                "local_opt_max_energy_delta": 2.657116651535034,
+                "local_opt_max_pose_delta": 3.645552635192871,
+                "grid_eval_max_energy_delta": null
+              },
+              "cpp": {
+                "wall_ms": 459.425891,
+                "kernel_ms": 458.5247058868408,
+                "evaluations": 17203,
+                "evals_per_sec": 37444.559257545196,
+                "top1_score": -8.208748817443848,
+                "top1_raw_rmsd_a": 0.9728063243698479,
+                "best_direct_rmsd_a": 0.9728063243698479,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 371.85124,
+                "kernel_ms": 370.9121608734131,
+                "evaluations": 17154,
+                "evals_per_sec": 46131.35080576845,
+                "top1_score": -6.942053318023682,
+                "top1_raw_rmsd_a": 8.180682607782053,
+                "best_direct_rmsd_a": 7.799394619786722,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 144.10846899999999,
+                "kernel_ms": 144.0098876953125,
+                "evaluations": 17153,
+                "best_total_energy": -6.909605979919434
+              },
+              "errors": []
+            }
+          ]
+        },
+        {
+          "case": "1hsg",
+          "error": null,
+          "grid_cpp": {
+            "htod_ms": 0.011358,
+            "kernel_ms": 130.28262329101562,
+            "dtoh_ms": 1.8386069999999999,
+            "ptx_source": "bundled"
+          },
+          "grid_rust": {
+            "htod_ms": 0.012587,
+            "kernel_ms": 137.61138916015625,
+            "dtoh_ms": 2.2238539999999998,
+            "ptx_source": "rust-bundled"
+          },
+          "runs": [
+            {
+              "seed": 42,
+              "agreement": {
+                "local_opt_max_energy_delta": 9.401111602783203,
+                "local_opt_max_pose_delta": 4.632937431335449,
+                "grid_eval_max_energy_delta": null
+              },
+              "cpp": {
+                "wall_ms": 3485.0494240000003,
+                "kernel_ms": 3482.871067047119,
+                "evaluations": 17587,
+                "evals_per_sec": 5046.41336759418,
+                "top1_score": -11.35412311553955,
+                "top1_raw_rmsd_a": 9.415717692216967,
+                "best_direct_rmsd_a": 4.137503894669674,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 2316.826983,
+                "kernel_ms": 2315.5917892456055,
+                "evaluations": 17236,
+                "evals_per_sec": 7439.485177991817,
+                "top1_score": -12.7222261428833,
+                "top1_raw_rmsd_a": 3.6405422949249417,
+                "best_direct_rmsd_a": 3.6405422949249417,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 823.496701,
+                "kernel_ms": 823.4000854492188,
+                "evaluations": 17331,
+                "best_total_energy": -11.049917221069336
+              },
+              "errors": []
+            },
+            {
+              "seed": 43,
+              "agreement": {
+                "local_opt_max_energy_delta": 133.05079650878906,
+                "local_opt_max_pose_delta": 4.7518310546875,
+                "grid_eval_max_energy_delta": null
+              },
+              "cpp": {
+                "wall_ms": 3411.392733,
+                "kernel_ms": 3410.02486038208,
+                "evaluations": 17220,
+                "evals_per_sec": 5047.791722548645,
+                "top1_score": -11.644708633422852,
+                "top1_raw_rmsd_a": 11.041847499791713,
+                "best_direct_rmsd_a": 9.405803629141792,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 2133.232415,
+                "kernel_ms": 2131.7198638916016,
+                "evaluations": 17216,
+                "evals_per_sec": 8070.381773192772,
+                "top1_score": -12.774869918823242,
+                "top1_raw_rmsd_a": 4.4856330074833375,
+                "best_direct_rmsd_a": 4.066820366896651,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 812.900996,
+                "kernel_ms": 812.81982421875,
+                "evaluations": 16526,
+                "best_total_energy": -11.548513412475586
+              },
+              "errors": []
+            },
+            {
+              "seed": 44,
+              "agreement": {
+                "local_opt_max_energy_delta": 93.86024475097656,
+                "local_opt_max_pose_delta": 3.8706343173980713,
+                "grid_eval_max_energy_delta": null
+              },
+              "cpp": {
+                "wall_ms": 3458.398999,
+                "kernel_ms": 3456.893207550049,
+                "evaluations": 16849,
+                "evals_per_sec": 4871.9074938640415,
+                "top1_score": -11.467789649963379,
+                "top1_raw_rmsd_a": 10.559903614568203,
+                "best_direct_rmsd_a": 10.399864220544062,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 2136.965894,
+                "kernel_ms": 2135.4733085632324,
+                "evaluations": 16939,
+                "evals_per_sec": 7926.65902977673,
+                "top1_score": -12.439953804016113,
+                "top1_raw_rmsd_a": 2.08882094124367,
+                "best_direct_rmsd_a": 2.08882094124367,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 872.212405,
+                "kernel_ms": 872.0958251953125,
+                "evaluations": 17016,
+                "best_total_energy": -13.37318229675293
+              },
+              "errors": []
+            }
+          ]
+        },
+        {
+          "case": "10gs",
+          "error": null,
+          "grid_cpp": {
+            "htod_ms": 0.016241,
+            "kernel_ms": 227.2512664794922,
+            "dtoh_ms": 1.822866,
+            "ptx_source": "bundled"
+          },
+          "grid_rust": {
+            "htod_ms": 0.019213,
+            "kernel_ms": 233.76605224609375,
+            "dtoh_ms": 1.750881,
+            "ptx_source": "rust-bundled"
+          },
+          "runs": [
+            {
+              "seed": 42,
+              "agreement": {
+                "local_opt_max_energy_delta": 197.13131713867188,
+                "local_opt_max_pose_delta": 6.9043073654174805,
+                "grid_eval_max_energy_delta": null
+              },
+              "cpp": {
+                "wall_ms": 1716.2958069999997,
+                "kernel_ms": 1715.0831108093262,
+                "evaluations": 17257,
+                "evals_per_sec": 10054.793544106118,
+                "top1_score": -11.180651664733887,
+                "top1_raw_rmsd_a": 6.926910298553769,
+                "best_direct_rmsd_a": 4.437918406828074,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 1308.8707610000001,
+                "kernel_ms": 1307.4805431365967,
+                "evaluations": 17230,
+                "evals_per_sec": 13164.01933131731,
+                "top1_score": -10.421194076538086,
+                "top1_raw_rmsd_a": 6.471697261051132,
+                "best_direct_rmsd_a": 5.340277215335735,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 569.2644750000001,
+                "kernel_ms": 569.156005859375,
+                "evaluations": 17224,
+                "best_total_energy": -11.816862106323242
+              },
+              "errors": []
+            },
+            {
+              "seed": 43,
+              "agreement": {
+                "local_opt_max_energy_delta": 12.932090759277344,
+                "local_opt_max_pose_delta": 2.439621686935425,
+                "grid_eval_max_energy_delta": null
+              },
+              "cpp": {
+                "wall_ms": 1799.645776,
+                "kernel_ms": 1798.0626907348633,
+                "evaluations": 17245,
+                "evals_per_sec": 9582.441294825121,
+                "top1_score": -11.539993286132812,
+                "top1_raw_rmsd_a": 5.201727095476725,
+                "best_direct_rmsd_a": 4.304050675503218,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 1331.547021,
+                "kernel_ms": 1330.3552494049072,
+                "evaluations": 17387,
+                "evals_per_sec": 13057.743906739588,
+                "top1_score": -11.41650390625,
+                "top1_raw_rmsd_a": 4.541206518497232,
+                "best_direct_rmsd_a": 4.541206518497232,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 563.2119759999999,
+                "kernel_ms": 563.1215209960938,
+                "evaluations": 17325,
+                "best_total_energy": -10.445568084716797
+              },
+              "errors": []
+            },
+            {
+              "seed": 44,
+              "agreement": {
+                "local_opt_max_energy_delta": 19.479145050048828,
+                "local_opt_max_pose_delta": 10.10338020324707,
+                "grid_eval_max_energy_delta": null
+              },
+              "cpp": {
+                "wall_ms": 1611.751,
+                "kernel_ms": 1610.269401550293,
+                "evaluations": 17177,
+                "evals_per_sec": 10657.35340012198,
+                "top1_score": -10.820344924926758,
+                "top1_raw_rmsd_a": 5.050321620225485,
+                "best_direct_rmsd_a": 5.050321620225485,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 1192.6156210000001,
+                "kernel_ms": 1190.8374967575073,
+                "evaluations": 17292,
+                "evals_per_sec": 14499.223132345673,
+                "top1_score": -11.5296630859375,
+                "top1_raw_rmsd_a": 7.097860308098225,
+                "best_direct_rmsd_a": 4.9837745182665305,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 574.3004440000001,
+                "kernel_ms": 574.1844482421875,
+                "evaluations": 17289,
+                "best_total_energy": -12.914823532104492
+              },
+              "errors": []
+            }
+          ]
+        }
+      ],
+      "aggregate": {
+        "total_runs": 12,
+        "paired_runs": 12,
+        "wall_ratio_geomean": 1.2289545289957937,
+        "wall_ratio_median": 1.2733948601718732,
+        "kernel_ratio_geomean": 1.2290705561519144,
+        "kernel_ratio_median": 1.273977451258181,
+        "max_top1_score_delta": 3.1140236854553223,
+        "success_rmsd_a": 2,
+        "cpp_success": 4,
+        "rust_success": 1
+      }
+    },
+    {
+      "schema": "cr08-rust-vs-cpp-v1",
+      "device": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+      "scoring": "vinardo",
+      "optimizer": "opt01",
+      "chains": 8,
+      "steps": 16,
+      "local_evals": 128,
+      "spacing": 0.375,
+      "cases": [
+        {
+          "case": "3ptb",
+          "error": null,
+          "grid_cpp": {
+            "htod_ms": 0.019893,
+            "kernel_ms": 127.57817840576172,
+            "dtoh_ms": 5.039708,
+            "ptx_source": "bundled"
+          },
+          "grid_rust": {
+            "htod_ms": 0.016895,
+            "kernel_ms": 135.3256378173828,
+            "dtoh_ms": 1.811106,
+            "ptx_source": "rust-bundled"
+          },
+          "runs": [
+            {
+              "seed": 42,
+              "agreement": {
+                "local_opt_max_energy_delta": 1.429316759109497,
+                "local_opt_max_pose_delta": 3.3604464530944824,
+                "grid_eval_max_energy_delta": null
+              },
+              "cpp": {
+                "wall_ms": 116.612094,
+                "kernel_ms": 115.90319967269897,
+                "evaluations": 17114,
+                "evals_per_sec": 146760.077904098,
+                "top1_score": -5.327475070953369,
+                "top1_raw_rmsd_a": 3.6511842929040115,
+                "best_direct_rmsd_a": 3.6244420249347122,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 129.921974,
+                "kernel_ms": 129.16934442520142,
+                "evaluations": 17076,
+                "evals_per_sec": 131432.73207964035,
+                "top1_score": -5.762772560119629,
+                "top1_raw_rmsd_a": 0.24623194440191967,
+                "best_direct_rmsd_a": 0.24623194440191967,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 51.295088,
+                "kernel_ms": 51.2215690612793,
+                "evaluations": 17153,
+                "best_total_energy": -5.356800079345703
+              },
+              "errors": []
+            },
+            {
+              "seed": 43,
+              "agreement": {
+                "local_opt_max_energy_delta": 1.4614657163619995,
+                "local_opt_max_pose_delta": 1.2327208518981934,
+                "grid_eval_max_energy_delta": null
+              },
+              "cpp": {
+                "wall_ms": 108.90058699999999,
+                "kernel_ms": 108.1641616821289,
+                "evaluations": 17132,
+                "evals_per_sec": 157317.79297020685,
+                "top1_score": -5.802207946777344,
+                "top1_raw_rmsd_a": 1.9350291912931616,
+                "best_direct_rmsd_a": 1.9350291912931616,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 130.018338,
+                "kernel_ms": 129.17836785316467,
+                "evaluations": 17298,
+                "evals_per_sec": 133042.77124354566,
+                "top1_score": -5.857524871826172,
+                "top1_raw_rmsd_a": 1.0794167814491102,
+                "best_direct_rmsd_a": 1.0794167814491102,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 53.242642000000004,
+                "kernel_ms": 53.17478561401367,
+                "evaluations": 17397,
+                "best_total_energy": -5.855456352233887
+              },
+              "errors": []
+            },
+            {
+              "seed": 44,
+              "agreement": {
+                "local_opt_max_energy_delta": 39.46794891357422,
+                "local_opt_max_pose_delta": 1.609236717224121,
+                "grid_eval_max_energy_delta": null
+              },
+              "cpp": {
+                "wall_ms": 110.430708,
+                "kernel_ms": 109.69721555709839,
+                "evaluations": 17391,
+                "evals_per_sec": 157483.36957144202,
+                "top1_score": -4.815869331359863,
+                "top1_raw_rmsd_a": 3.374978461296936,
+                "best_direct_rmsd_a": 3.374978461296936,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 128.315447,
+                "kernel_ms": 127.54774284362793,
+                "evaluations": 17233,
+                "evals_per_sec": 134301.83507056636,
+                "top1_score": -5.8706512451171875,
+                "top1_raw_rmsd_a": 1.9298047355378636,
+                "best_direct_rmsd_a": 1.9298047355378636,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 52.668642,
+                "kernel_ms": 52.60563278198242,
+                "evaluations": 17478,
+                "best_total_energy": -5.870458126068115
+              },
+              "errors": []
+            }
+          ]
+        },
+        {
+          "case": "1stp",
+          "error": null,
+          "grid_cpp": {
+            "htod_ms": 0.011502,
+            "kernel_ms": 135.2460479736328,
+            "dtoh_ms": 1.717545,
+            "ptx_source": "bundled"
+          },
+          "grid_rust": {
+            "htod_ms": 0.013278,
+            "kernel_ms": 142.04893493652344,
+            "dtoh_ms": 1.714888,
+            "ptx_source": "rust-bundled"
+          },
+          "runs": [
+            {
+              "seed": 42,
+              "agreement": {
+                "local_opt_max_energy_delta": 9.190850257873535,
+                "local_opt_max_pose_delta": 2.9242944717407227,
+                "grid_eval_max_energy_delta": null
+              },
+              "cpp": {
+                "wall_ms": 383.496192,
+                "kernel_ms": 382.6592926979065,
+                "evaluations": 17274,
+                "evals_per_sec": 45043.472035310326,
+                "top1_score": -7.391626834869385,
+                "top1_raw_rmsd_a": 0.9788790167994708,
+                "best_direct_rmsd_a": 0.9788790167994708,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 403.45286899999996,
+                "kernel_ms": 402.5219535827637,
+                "evaluations": 17191,
+                "evals_per_sec": 42609.685841644125,
+                "top1_score": -7.8018598556518555,
+                "top1_raw_rmsd_a": 0.8671585921743687,
+                "best_direct_rmsd_a": 0.8671585921743687,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 165.104631,
+                "kernel_ms": 164.9913330078125,
+                "evaluations": 17274,
+                "best_total_energy": -8.137011528015137
+              },
+              "errors": []
+            },
+            {
+              "seed": 43,
+              "agreement": {
+                "local_opt_max_energy_delta": 5.175514221191406,
+                "local_opt_max_pose_delta": 2.5534002780914307,
+                "grid_eval_max_energy_delta": null
+              },
+              "cpp": {
+                "wall_ms": 386.771504,
+                "kernel_ms": 385.5591058731079,
+                "evaluations": 17379,
+                "evals_per_sec": 44933.506786994316,
+                "top1_score": -7.946117877960205,
+                "top1_raw_rmsd_a": 0.8344920716212957,
+                "best_direct_rmsd_a": 0.8344920716212957,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 397.78974,
+                "kernel_ms": 396.78393363952637,
+                "evaluations": 16975,
+                "evals_per_sec": 42673.29770747732,
+                "top1_score": -8.065380096435547,
+                "top1_raw_rmsd_a": 0.8554117605595569,
+                "best_direct_rmsd_a": 0.8554117605595569,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 146.339878,
+                "kernel_ms": 146.25552368164062,
+                "evaluations": 17324,
+                "best_total_energy": -8.095674514770508
+              },
+              "errors": []
+            },
+            {
+              "seed": 44,
+              "agreement": {
+                "local_opt_max_energy_delta": 23.202407836914062,
+                "local_opt_max_pose_delta": 2.5370612144470215,
+                "grid_eval_max_energy_delta": null
+              },
+              "cpp": {
+                "wall_ms": 378.525061,
+                "kernel_ms": 377.6601610183716,
+                "evaluations": 17217,
+                "evals_per_sec": 45484.43887576574,
+                "top1_score": -8.169533729553223,
+                "top1_raw_rmsd_a": 0.3641593903266167,
+                "best_direct_rmsd_a": 0.3641593903266167,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 413.919153,
+                "kernel_ms": 413.0177903175354,
+                "evaluations": 17434,
+                "evals_per_sec": 42119.33628497737,
+                "top1_score": -8.06326675415039,
+                "top1_raw_rmsd_a": 0.8710689281768187,
+                "best_direct_rmsd_a": 0.8710689281768187,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 163.301513,
+                "kernel_ms": 163.2211456298828,
+                "evaluations": 17239,
+                "best_total_energy": -7.923011302947998
+              },
+              "errors": []
+            }
+          ]
+        },
+        {
+          "case": "1hsg",
+          "error": null,
+          "grid_cpp": {
+            "htod_ms": 0.01031,
+            "kernel_ms": 130.4218292236328,
+            "dtoh_ms": 1.9851539999999999,
+            "ptx_source": "bundled"
+          },
+          "grid_rust": {
+            "htod_ms": 0.010201,
+            "kernel_ms": 137.70130920410156,
+            "dtoh_ms": 2.175162,
+            "ptx_source": "rust-bundled"
+          },
+          "runs": [
+            {
+              "seed": 42,
+              "agreement": {
+                "local_opt_max_energy_delta": 2.5588436126708984,
+                "local_opt_max_pose_delta": 1.9875030517578125,
+                "grid_eval_max_energy_delta": null
+              },
+              "cpp": {
+                "wall_ms": 2545.3268580000004,
+                "kernel_ms": 2544.1594848632812,
+                "evaluations": 17400,
+                "evals_per_sec": 6836.057202363438,
+                "top1_score": -11.101640701293945,
+                "top1_raw_rmsd_a": 5.479083800532146,
+                "best_direct_rmsd_a": 4.660935655878912,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 2352.736348,
+                "kernel_ms": 2351.568748474121,
+                "evaluations": 17406,
+                "evals_per_sec": 7398.194028326373,
+                "top1_score": -10.248735427856445,
+                "top1_raw_rmsd_a": 1.74126945191202,
+                "best_direct_rmsd_a": 1.74126945191202,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 836.157998,
+                "kernel_ms": 836.0497436523438,
+                "evaluations": 17390,
+                "best_total_energy": -10.150494575500488
+              },
+              "errors": []
+            },
+            {
+              "seed": 43,
+              "agreement": {
+                "local_opt_max_energy_delta": 32.250064849853516,
+                "local_opt_max_pose_delta": 3.99301815032959,
+                "grid_eval_max_energy_delta": null
+              },
+              "cpp": {
+                "wall_ms": 2520.556854,
+                "kernel_ms": 2519.292304992676,
+                "evaluations": 17291,
+                "evals_per_sec": 6859.992057929592,
+                "top1_score": -11.101609230041504,
+                "top1_raw_rmsd_a": 8.749336629770081,
+                "best_direct_rmsd_a": 2.703112433591218,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 2313.9099509999996,
+                "kernel_ms": 2312.79248046875,
+                "evaluations": 17284,
+                "evals_per_sec": 7469.607878444186,
+                "top1_score": -9.707989692687988,
+                "top1_raw_rmsd_a": 12.616898423434613,
+                "best_direct_rmsd_a": 10.003276726554878,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 861.164382,
+                "kernel_ms": 861.063720703125,
+                "evaluations": 17423,
+                "best_total_energy": -11.739143371582031
+              },
+              "errors": []
+            },
+            {
+              "seed": 44,
+              "agreement": {
+                "local_opt_max_energy_delta": 16.773231506347656,
+                "local_opt_max_pose_delta": 4.1705756187438965,
+                "grid_eval_max_energy_delta": null
+              },
+              "cpp": {
+                "wall_ms": 2521.501387,
+                "kernel_ms": 2520.3160438537598,
+                "evaluations": 17321,
+                "evals_per_sec": 6869.3200365866,
+                "top1_score": -10.068098068237305,
+                "top1_raw_rmsd_a": 4.599351822226512,
+                "best_direct_rmsd_a": 4.599351822226512,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 2332.135405,
+                "kernel_ms": 2330.8891372680664,
+                "evaluations": 17445,
+                "evals_per_sec": 7480.268925465758,
+                "top1_score": -9.417211532592773,
+                "top1_raw_rmsd_a": 11.98773906189018,
+                "best_direct_rmsd_a": 9.170008301470867,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 836.6315460000001,
+                "kernel_ms": 836.5371704101562,
+                "evaluations": 17321,
+                "best_total_energy": -12.661813735961914
+              },
+              "errors": []
+            }
+          ]
+        },
+        {
+          "case": "10gs",
+          "error": null,
+          "grid_cpp": {
+            "htod_ms": 0.014851000000000001,
+            "kernel_ms": 227.41159057617188,
+            "dtoh_ms": 1.696334,
+            "ptx_source": "bundled"
+          },
+          "grid_rust": {
+            "htod_ms": 0.015512999999999999,
+            "kernel_ms": 234.01600646972656,
+            "dtoh_ms": 1.6736609999999998,
+            "ptx_source": "rust-bundled"
+          },
+          "runs": [
+            {
+              "seed": 42,
+              "agreement": {
+                "local_opt_max_energy_delta": 3.27679443359375,
+                "local_opt_max_pose_delta": 1.784440517425537,
+                "grid_eval_max_energy_delta": null
+              },
+              "cpp": {
+                "wall_ms": 1710.110824,
+                "kernel_ms": 1708.7614097595215,
+                "evaluations": 17578,
+                "evals_per_sec": 10278.865997049557,
+                "top1_score": -11.469330787658691,
+                "top1_raw_rmsd_a": 7.157974644790416,
+                "best_direct_rmsd_a": 6.437201528875013,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 1505.3997350000002,
+                "kernel_ms": 1504.1176853179932,
+                "evaluations": 17351,
+                "evals_per_sec": 11525.842337151733,
+                "top1_score": -10.796895027160645,
+                "top1_raw_rmsd_a": 7.451205154073613,
+                "best_direct_rmsd_a": 7.315324695388829,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 586.3709640000001,
+                "kernel_ms": 586.2616577148438,
+                "evaluations": 17191,
+                "best_total_energy": -10.035070419311523
+              },
+              "errors": []
+            },
+            {
+              "seed": 43,
+              "agreement": {
+                "local_opt_max_energy_delta": 9.593109130859375,
+                "local_opt_max_pose_delta": 0.723685622215271,
+                "grid_eval_max_energy_delta": null
+              },
+              "cpp": {
+                "wall_ms": 1636.634757,
+                "kernel_ms": 1635.4630851745605,
+                "evaluations": 17441,
+                "evals_per_sec": 10656.62324804214,
+                "top1_score": -10.295689582824707,
+                "top1_raw_rmsd_a": 8.293905071470858,
+                "best_direct_rmsd_a": 4.30032078833009,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 1574.540624,
+                "kernel_ms": 1573.3851013183594,
+                "evaluations": 17478,
+                "evals_per_sec": 11100.380475162641,
+                "top1_score": -10.186542510986328,
+                "top1_raw_rmsd_a": 8.23180400989949,
+                "best_direct_rmsd_a": 6.72464513669645,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 565.721484,
+                "kernel_ms": 565.6405639648438,
+                "evaluations": 17430,
+                "best_total_energy": -10.857080459594727
+              },
+              "errors": []
+            },
+            {
+              "seed": 44,
+              "agreement": {
+                "local_opt_max_energy_delta": 2.8388168811798096,
+                "local_opt_max_pose_delta": 3.1126533190356653,
+                "grid_eval_max_energy_delta": null
+              },
+              "cpp": {
+                "wall_ms": 1631.344433,
+                "kernel_ms": 1630.3661804199219,
+                "evaluations": 17408,
+                "evals_per_sec": 10670.953140157619,
+                "top1_score": -10.969603538513184,
+                "top1_raw_rmsd_a": 8.176321514367228,
+                "best_direct_rmsd_a": 5.215009094557831,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 1561.019135,
+                "kernel_ms": 1559.9100341796875,
+                "evaluations": 17359,
+                "evals_per_sec": 11120.299303698157,
+                "top1_score": -10.762685775756836,
+                "top1_raw_rmsd_a": 6.4280685012399905,
+                "best_direct_rmsd_a": 6.111038724517918,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": {
+                "wall_ms": 571.4448319999999,
+                "kernel_ms": 571.3919677734375,
+                "evaluations": 17332,
+                "best_total_energy": -10.152839660644531
+              },
+              "errors": []
+            }
+          ]
+        }
+      ],
+      "aggregate": {
+        "total_runs": 12,
+        "paired_runs": 12,
+        "wall_ratio_geomean": 0.9874875061476864,
+        "wall_ratio_median": 1.0058688528179347,
+        "kernel_ratio_geomean": 0.9873582754640019,
+        "kernel_ratio_median": 1.0055827628008878,
+        "max_top1_score_delta": 1.3936195373535156,
+        "success_rmsd_a": 2,
+        "cpp_success": 4,
+        "rust_success": 7
+      }
+    }
+  ]
+}

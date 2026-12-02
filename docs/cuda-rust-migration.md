@@ -356,13 +356,8 @@ and production integration remain open. [Device search plan](device-resident-sea
 
 Complete the CR-08 validation above before proposing production cutover.
 Wave K adds `dock --cuda-kernels cpp|rust` (default `cpp`; opt-in `rust` emits
-`"rust-bundled"` provenance) and the matched comparison harness
-[`cr08_rust_vs_cpp_bench.rs`](../crates/fd-cuda/examples/cr08_rust_vs_cpp_bench.rs).
-In an initial RTX PRO 6000 Blackwell `3ptb` seed 42 smoke run (`opt00`,
-8 chains, 16 steps, 128 local evaluations), grid evaluation agreed (`dE = 0.0`)
-and resident `GpuMcWorkspace::new_rust` reached `-6.3245` in `46.97 ms`, while
-host-controlled `opt00` trajectories diverged (`top1 = -6.3245` cpp vs
-`-4.3540` rust). Keep CUDA C++ and bundled PTX as the validated default
+`"rust-bundled"` provenance) and [`cr08_rust_vs_cpp_bench.rs`](../crates/fd-cuda/examples/cr08_rust_vs_cpp_bench.rs).
+Wave L measured all 48 paired runs (`3ptb`, `1stp`, `1hsg`, `10gs` × seeds `42..44` × `{vina, vinardo}` × `{opt00, opt01}`) on one live RTX PRO 6000 Blackwell GPU ([CR-08 report](../benchmarks/cr08_rust_vs_cpp_report.md), [manifest](../benchmarks/cr08_manifest.json)): grid evaluation agreed (`<= 1.221e-4`), host-MC throughput was `1.23x–1.26x` (`opt00`) and `0.96x–0.99x` (`opt01`) vs C++ PTX, and resident `GpuMcWorkspace::new_rust` ran `2.43x–2.78x` faster than host-driven MC, while box-random clash starts magnified FP32 ULP differences (`ex2.approx.f32` / `sincos_f32` / FMA vs CUDA libdevice) into distinct Armijo/BFGS basins (up to `197.13` kcal/mol local-opt delta; `opt00` `success@2A` `3/12` vs `5/12` Vina, `1/12` vs `4/12` Vinardo; `opt01` `4/12` vs `6/12` Vina, `7/12` vs `4/12` Vinardo). Keep CUDA C++ and bundled PTX as the validated default
 until multi-complex CR-08 quality and throughput parity are established; retire
 sources only in a separate owner-approved reviewed change. Review
 Apache-2.0 dependency notices and FerrumDock's unresolved distribution-license
