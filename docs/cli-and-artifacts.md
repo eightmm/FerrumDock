@@ -254,10 +254,12 @@ deterministically. `wait()` I/O errors are propagated, never reported as
 `killed`.
 Executables run with the caller's permissions.
 
-`prepare-input` checks destination directories and staged files by `(dev, ino)`.
-It publishes the PDBQT and then `molecule.fdmol` using atomic no-clobber
-`std::fs::hard_link` per file, checking descriptors via `O_NOFOLLOW |
-O_NONBLOCK` and `/proc/self/fd`. It verifies bounded descriptor reads
+`prepare-input` checks destination directories by `(dev, ino)`.
+It creates the PDBQT and then `molecule.fdmol` directly with atomic no-clobber
+`create_new` (`O_CREAT | O_EXCL`) per file, with no staged temporary file. It
+takes each file's `(dev, ino)` from the kernel-returned descriptor, checks that
+descriptor's `/proc/self/fd` target exactly, and reopens with `O_NOFOLLOW |
+O_NONBLOCK`. It verifies bounded descriptor reads
 byte-for-byte against the in-memory adapter output already validated by
 `prepare_molecule`, then reconfirms that each published path still opens to the verified inode on
 the output root's device, that its `/proc/self/fd` target equals exactly

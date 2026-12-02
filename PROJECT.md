@@ -105,11 +105,13 @@ select the static shard runtime, with batch rows in manifest order. Physical
   from a private stdin file. Runners poll child status and enforce limits.
   Timeout cleanup kills and reaps the direct child. The executable runs
   with the caller's permissions.
-- Under `#![forbid(unsafe_code)]`, `prepare-input` records directory and staged
-  file identities as `(dev, ino)` and publishes the PDBQT followed by
-  `molecule.fdmol` with per-file atomic, no-clobber `std::fs::hard_link` calls.
-  On Linux it checks staging and publication descriptors against the output
-  root via `/proc/self/fd` and reopens published files with
+- Under `#![forbid(unsafe_code)]`, `prepare-input` records directory
+  identities as `(dev, ino)` and creates the PDBQT followed by
+  `molecule.fdmol` directly with per-file atomic, no-clobber `create_new`
+  (`O_CREAT | O_EXCL`), with no staged temporary file. Each file's `(dev, ino)`
+  comes from the kernel-returned descriptor and is recorded for rollback
+  immediately. On Linux the descriptor's `/proc/self/fd` target must equal the
+  expected canonical path, and published files are reopened with
   `O_NOFOLLOW | O_NONBLOCK`. Bounded descriptor reads are verified
   byte-for-byte against the in-memory adapter output already validated by
   `prepare_molecule`. Before committing rollback it reconfirms that both

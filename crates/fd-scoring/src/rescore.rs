@@ -447,6 +447,13 @@ impl ExternalRescorer {
             String::from_utf8_lossy(&stderr_file.read_head(MAX_STDERR_BYTES).unwrap_or_default())
                 .into_owned();
         let status = waited.map_err(RescoreError::AdapterIo)?;
+        // A timeout kill is always a timeout, even if bytes arrived before exit.
+        if timed_out && killed_by_us {
+            return Err(RescoreError::Timeout {
+                limit: timeout,
+                stderr: stderr_text,
+            });
+        }
         // Re-sample after exit: an adapter can overflow between the last poll and exit.
         saw_stdout_overflow |= stdout_file.len().map_err(RescoreError::AdapterIo)? > limit as u64;
         saw_stderr_overflow |=
@@ -464,12 +471,6 @@ impl ExternalRescorer {
                     MAX_STDERR_FILE_BYTES as usize
                 },
                 killed: killed_by_us,
-                stderr: stderr_text,
-            });
-        }
-        if timed_out && killed_by_us {
-            return Err(RescoreError::Timeout {
-                limit: timeout,
                 stderr: stderr_text,
             });
         }
