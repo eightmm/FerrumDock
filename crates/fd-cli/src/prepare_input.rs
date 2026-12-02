@@ -427,6 +427,12 @@ fn verify_published(mut file: fs::File, expected: &str, dest: &Path) -> CliResul
 /// process mutating `--out-dir` is best-effort; per-file link
 /// visibility is atomic and no-clobber, but parent directories are not fsynced
 /// and a crash can leave an orphaned PDBQT.
+///
+/// Exception: if `file.metadata()` fails right after `create_new` succeeds
+/// (before `Staged` records the `(dev, ino)` identity), the unverified staging
+/// file is intentionally preserved rather than unlinked blindly. That can
+/// prevent rollback from removing a newly created, otherwise empty parent
+/// directory.
 #[derive(Default)]
 struct Rollback {
     files: Vec<(PathBuf, FileId)>,

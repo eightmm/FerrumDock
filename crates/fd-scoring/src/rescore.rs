@@ -196,11 +196,17 @@ pub enum RescoreError {
         status: std::process::ExitStatus,
         stderr: String,
     },
-    /// The host polled (every [`POLL_INTERVAL`], 20 ms) and still saw the child
-    /// running (`try_wait` returned `Ok(None)`) at or past the configured limit;
-    /// the child was then killed. `ExitStatus` carries no kernel exit timestamp,
-    /// so a child that exits on its own between polls (up to one poll interval
-    /// of latency) returns its status instead of being rejected speculatively.
+    /// The host selected a timeout. Before each `try_wait()` it records
+    /// `elapsed_before_poll`; a first `try_wait()` returning `Ok(Some(status))`
+    /// is accepted whatever the elapsed time, because `ExitStatus` carries no
+    /// kernel exit timestamp. On `Ok(None)` the stdout/stderr size caps are
+    /// checked first (overflow takes precedence and yields `OutputTooLarge`).
+    /// Otherwise, if `elapsed_before_poll >= limit`, `Timeout` is selected even
+    /// when a second `try_wait()` observes an exit before `kill()` runs, so
+    /// `Timeout` can occur without a kill; `kill()` + `wait()` run only if the
+    /// child is still alive. Observation latency has no fixed upper bound: the
+    /// host requests at most [`POLL_INTERVAL`] (20 ms) of sleep, clamped to the
+    /// remaining budget, but OS scheduling can delay it further.
     Timeout {
         limit: Duration,
         stderr: String,
@@ -264,12 +270,19 @@ impl std::error::Error for RescoreError {
 }
 
 /// Runs a caller-selected executable directly, passing arguments verbatim.
-/// The run is bounded: the host polls every [`POLL_INTERVAL`] (20 ms) and kills
-/// the adapter once a poll still observes it running at or past `timeout`
-/// (`RescoreError::Timeout`). A child that finishes on its own between polls
-/// (at most one poll interval of latency) returns its status, because
-/// `ExitStatus` has no exit timestamp. Stdout over `max_output_bytes` fails the
-/// batch instead of being buffered.
+/// The run is bounded by `timeout`, whose clock starts right after the child
+/// is spawned. Between polls the host requests at most [`POLL_INTERVAL`]
+/// (20 ms) of sleep, clamped to the remaining budget; actual observation
+/// latency can exceed that under OS scheduling. Before each `try_wait()` the
+/// host records `elapsed_before_poll`. If `try_wait()` returns `Ok(Some(status))`
+/// that completed exit is accepted regardless of elapsed time (`ExitStatus` has
+/// no kernel exit timestamp). On `Ok(None)` the stdout/stderr size caps are
+/// checked first (`overflow` takes precedence over `Timeout` and maps to
+/// `OutputTooLarge`). Otherwise, if `elapsed_before_poll >= timeout`,
+/// `RescoreError::Timeout` is selected even if a second `try_wait()` observes an
+/// exit before `kill()` runs (so `Timeout` can occur without `kill`); `kill()` +
+/// `wait()` run when the child is still alive. Stdout over `max_output_bytes`
+/// fails the batch instead of being buffered.
 ///
 /// Request, stdout and stderr are private (`0o600`) files in a private (`0o700`)
 /// scratch directory that is never passed to the adapter; the adapter's stdin,
@@ -377,11 +390,16 @@ impl ExternalRescorer {
         self
     }
 
-    /// Wall-clock limit for one run (default [`DEFAULT_TIMEOUT`]). Host polling
-    /// every [`POLL_INTERVAL`] (20 ms) raises `Timeout` once a poll finds the
-    /// child still running (`Ok(None)`) at or past this limit; a child that
-    /// exits by itself between polls returns its status (at most one poll
-    /// interval of latency, as `ExitStatus` has no exit timestamp).
+    /// Wall-clock limit for one run (default [`DEFAULT_TIMEOUT`]); the clock
+    /// starts right after spawn. Between polls the host requests at most
+    /// [`POLL_INTERVAL`] (20 ms) of sleep clamped to the remaining budget
+    /// (actual latency can be longer under OS scheduling). A first
+    /// `try_wait()` returning `Ok(Some(status))` is accepted regardless of
+    /// elapsed time. On `Ok(None)`, output caps are checked first
+    /// (`OutputTooLarge` wins over `Timeout`); otherwise
+    /// `elapsed_before_poll >= timeout` selects `Timeout` even if a second
+    /// `try_wait()` sees the exit before `kill()` (so no kill may occur);
+    /// `kill()` + `wait()` run when the child is still alive.
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
