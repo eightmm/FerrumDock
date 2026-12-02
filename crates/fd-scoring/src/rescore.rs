@@ -467,8 +467,14 @@ impl ExternalRescorer {
                 // Seen running past the deadline: a timeout even if it exits
                 // before the kill lands.
                 timed_out = !overflow;
-                if let Some(status) = child.try_wait().map_err(RescoreError::AdapterIo)? {
-                    break Ok(status);
+                match child.try_wait() {
+                    Ok(Some(status)) => break Ok(status),
+                    Ok(None) => {}
+                    Err(error) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break Err(error);
+                    }
                 }
                 let kill_sent = child.kill().is_ok();
                 let status = child.wait().map_err(RescoreError::AdapterIo)?;

@@ -363,7 +363,6 @@ fn confirm_published(
     expected_canonical_path: &Path,
     expected_id: FileId,
     parents: &[PinnedDir],
-    canonical_root: &Path,
 ) -> CliResult {
     let changed = || {
         (
@@ -374,10 +373,8 @@ fn confirm_published(
             ),
         )
     };
-    use std::os::unix::fs::MetadataExt as _;
     let file = open_nofollow(dest).map_err(|_| changed())?;
     let meta = file.metadata().map_err(|_| changed())?;
-    let root_meta = fs::metadata(canonical_root).map_err(|_| changed())?;
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
@@ -389,7 +386,7 @@ fn confirm_published(
     }
     #[cfg(not(target_os = "linux"))]
     let _ = expected_canonical_path;
-    if !(meta.is_file() && file_id(&meta) == expected_id && meta.dev() == root_meta.dev()) {
+    if !(meta.is_file() && file_id(&meta) == expected_id) {
         return Err(changed());
     }
     verify_dirs(parents)
@@ -417,7 +414,9 @@ fn verify_published(mut file: fs::File, expected: &str, dest: &Path) -> CliResul
 }
 
 /// Removes everything created for a run unless [`Rollback::commit`] is called,
-/// so a failed preparation never leaves a file that blocks a retry. Entries are
+/// so a failed preparation attempts best-effort cleanup of created outputs; unlink
+/// errors (ignored on drop) or a post-`create_new` metadata failure can still
+/// leave a file that blocks a retry. Entries are
 /// removed only while they still have the recorded `(dev, ino)`, so a
 /// replacement object is never deleted. Under `#![forbid(unsafe_code)]` this is
 /// a safe `std` `(dev, ino)` check followed by a path-based unlink, not an
@@ -712,14 +711,12 @@ pub fn run(args: &[String]) -> CliResult {
         &canonical_out.join(&relative),
         staged_pdbqt.id,
         &pdbqt_chain,
-        &canonical_out,
     )?;
     confirm_published(
         &manifest_out,
         &canonical_out.join(OUTPUT_MANIFEST_NAME),
         staged_manifest.id,
         &out_chain,
-        &canonical_out,
     )?;
     let provenance = &result.provenance;
     let atom_count = result.molecule.atoms.len();

@@ -242,8 +242,10 @@ under the destination root. Preparation and rescoring subprocesses use
 `0o700` scratch and `0o600` private temporary files. Stdio is file-backed for
 adapter output in both runners and for the rescoring request. The CLI
 rescoring limit is 300 s, 16 MiB of stdout and a 4 MiB stderr file cap
-(`MAX_STDERR_FILE_BYTES`). The host polls the direct child, which is the
-process killed and reaped on timeout or overflow. An overflow seen while the
+(`MAX_STDERR_FILE_BYTES`). The host polls the direct child, killing and
+reaping it when it is still running on timeout or overflow (if the child exits on
+its own in the race window before kill, rescoring still returns Timeout once a
+poll observed it running past the limit). An overflow seen while the
 child runs reports `adapter killed: <stream> exceeded <limit> bytes` and sets
 `killed` only when the host issued `kill()` and then observed `SIGKILL`
 termination; a child that exited on its own, including in the race window
@@ -264,8 +266,8 @@ staged inode, records it for rollback immediately, checks the reopened
 descriptor's `/proc/self/fd` target exactly, and reopens with `O_NOFOLLOW |
 O_NONBLOCK`. It verifies bounded descriptor reads
 byte-for-byte against the in-memory adapter output already validated by
-`prepare_molecule`, then reconfirms that each published path still opens to the verified inode on
-the output root's device, that its `/proc/self/fd` target equals exactly
+`prepare_molecule`, then reconfirms that each published path still opens to the verified `(dev, ino)`,
+that its `/proc/self/fd` target equals exactly
 `<canonical output dir>/<relative path>` (not merely a descendant of the
 root), and that the parent directories are unchanged, before committing
 rollback. Under `#![forbid(unsafe_code)]`, safe `std::fs` offers only
