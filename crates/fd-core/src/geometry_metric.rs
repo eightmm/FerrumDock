@@ -70,7 +70,9 @@ pub fn geometry_diagonal(
     }
     let total: f64 = weights.iter().sum();
     if !total.is_finite() || total <= 0.0 {
-        return Err(EvalError::InvalidInput("metric weight sum must be positive"));
+        return Err(EvalError::InvalidInput(
+            "metric weight sum must be positive",
+        ));
     }
     let pose = chart.pose_at(z)?;
     let mut coords = vec![Vec3::ZERO; n];
@@ -223,7 +225,10 @@ mod tests {
                     .zip(&weights)
                     .map(|((&a, &b), &w)| ((a - b) * (0.5 / eps)).norm_sq() * w / 4.0)
                     .sum::<f64>();
-            assert!((actual - expected).abs() < 1e-8, "{k}: {actual} vs {expected}");
+            assert!(
+                (actual - expected).abs() < 1e-8,
+                "{k}: {actual} vs {expected}"
+            );
         }
         assert!(geometry_diagonal(&kin, &chart, &z, &[0.0; 5], damping).is_err());
         assert!(geometry_diagonal(&kin, &chart, &z, &weights, 0.0).is_err());
