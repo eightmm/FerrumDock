@@ -1,7 +1,28 @@
 {
   "schema": "cr08-rust-vs-cpp-suite-v1",
   "base_revision": "cccda79",
+  "dirty_worktree": false,
+  "host_rustc": "rustc 1.85.1 (4eb161250 2025-03-15)",
   "device": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+  "driver_version": "580.178.04",
+  "cuda_driver_api": 13000,
+  "compute_capability": "12.0",
+  "cpp_bundled_ptx_sha256": {
+    "vina_grid_eval.ptx": "fc504655c8a3f64d2e6ef2ae56e87d8dcdbeb5e665b19ae3185f3965e76db1c8",
+    "vina_local_opt.ptx": "a37bc4489ebc72fe46faf34b7d312f1115858cb5d95c654c1b2a0908804bede3",
+    "vina_pair_batch.ptx": "75a92e2ab9e7d4978d4266e703333536255e0379eed3d00e1bfb6ed31136aba9"
+  },
+  "rust_bundled_ptx": {
+    "sha256": "5ba51ab914949211f7c0f5551b59c7be1216d22aa0a19eee109ee1c89b343604",
+    "ptx_version": "7.0",
+    "target": "sm_75",
+    "rustc_version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+    "cuda_rust_commit": "32b93c104dc6e6445a9884f8e16f4862f2da951f"
+  },
+  "math_flags": {
+    "cpp_bundled": "nvrtc 12.8.93 default (FMA on, IEEE div/sqrt, no FTZ)",
+    "rust_bundled": "cuda-oxide / rustc 1.99.1 (ex2.approx.f32 for expf, range-reduced f64 sincos_f32)"
+  },
   "sweeps": [
     {
       "schema": "cr08-rust-vs-cpp-v1",

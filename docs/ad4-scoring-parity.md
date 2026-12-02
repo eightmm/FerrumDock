@@ -78,12 +78,7 @@ Keep independent CPU oracle and prior validated Vina/Vinardo behavior.
 Run actual device tests, malformed input/bounds tests and source/PTX
 provenance checks. No default change or fallback.
 
-A4-4: Native AD4 grid generation. Only after map-based execution matches
-the reference, implement equivalent generator using pinned parameters
-and the actual AutoGrid directional/smoothing conventions. Compare per
-map/node and per atom against imported reference maps; measure build time
-and full workflow. Spatial binning/precision optimization is a separately
-measured change and may not alter interaction membership.
+A4-4: Native AD4 grid generation. Extend the initial CPU FP64 separable `Ad4ReceptorGrid` (`crates/fd-scoring/src/ad4_grid.rs`, landed at `cccda79`) to an upstream-equivalent generator using pinned parameters and actual AutoGrid directional/smoothing conventions only after A4-1 map-based execution matches the reference. Compare per map/node and per atom against imported reference maps; measure build time and full workflow. Spatial binning/precision optimization is a separately measured change and may not alter interaction membership.
 
 A4-5: Docking and screening evidence. Start with selected existing
 BFGS/L-BFGS and fixed MC; compare to the selected Vina configuration
