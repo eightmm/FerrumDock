@@ -813,7 +813,33 @@ mod rescoring {
         }
 
         #[test]
-        fn fast_exit_stderr_flood_is_rejected_after_clean_exit() {
+        fn output_too_large_display_covers_all_stream_kill_combinations() {
+            for (stream, killed, expected) in [
+                ("stdout", true, "adapter killed: stdout exceeded 7 bytes: x"),
+                ("stderr", true, "adapter killed: stderr exceeded 7 bytes: x"),
+                (
+                    "stdout",
+                    false,
+                    "adapter output rejected: stdout exceeded 7 bytes: x",
+                ),
+                (
+                    "stderr",
+                    false,
+                    "adapter output rejected: stderr exceeded 7 bytes: x",
+                ),
+            ] {
+                let err = RescoreError::OutputTooLarge {
+                    stream,
+                    limit: 7,
+                    killed,
+                    stderr: "x".into(),
+                };
+                assert_eq!(err.to_string(), expected);
+            }
+        }
+
+        #[test]
+        fn stderr_flood_is_rejected_with_accurate_killed_flag() {
             let fixture = AdapterFixture::new();
             fs::write(
                 fixture.dir.join("stderr_flood.sh"),
@@ -828,15 +854,18 @@ mod rescoring {
                     err @ RescoreError::OutputTooLarge {
                         stream: "stderr",
                         limit: 4_194_304,
-                        killed: false,
+                        killed,
                         ..
                     },
                 ) => {
                     let text = err.to_string();
-                    assert!(text.contains("stderr exceeded"), "{text}");
-                    assert!(text.contains("output rejected"), "{text}");
+                    let expected = if *killed {
+                        "adapter killed: stderr exceeded 4194304"
+                    } else {
+                        "adapter output rejected: stderr exceeded 4194304"
+                    };
+                    assert!(text.contains(expected), "{text}");
                     assert!(!text.contains("stdout"), "{text}");
-                    assert!(!text.contains("killed"), "{text}");
                 }
                 other => panic!("{other:?}"),
             }

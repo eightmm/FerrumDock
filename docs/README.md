@@ -26,6 +26,7 @@ checklist records the measured hardware and software boundaries.
 | [Prepared input](prepared-input-spec.md) | Proposed complete-molecule schema, authoritative topology, source maps, PDBQT tree state machine, unsupported inputs and fixtures | FD-001 |
 | [Pose and search](search-and-pose-spec.md) | Coordinate frame, rotations/torsions and derivatives, MC state, budgets, RNG identity and candidate diversity | FD-002, FD-006, FD-007 |
 | [CUDA backend](cuda-backend-spec.md) | Host/device layout, checked sizes, C ABI, ownership, streams, kernel stages, failures and measurements | FD-004, FD-006, FD-010, FD-011 |
+| [CUDA Rust migration](cuda-rust-migration.md) | Proposed (not implemented) gated `CR-00..CR-08` migration from the validated CUDA C++/bundled-PTX baseline to Rust-authored kernels | FD-004, FD-006, FD-007, FD-009, FD-010, FD-011, FD-013 |
 | [Scoring extensions](scoring-extension-spec.md) | Empirical profile boundaries, native dispatch, score/gradient metadata and external adapter design | FD-003, FD-012, FD-014 |
 | [CLI and artifacts](cli-and-artifacts.md) | CLI and artifact design, configuration, task accounting, output mapping and manifests | FD-008, FD-010 |
 | [Optimizer experiments](optimizers.md) | Full-BFGS baseline and separate L-BFGS, line-search and ADADELTA comparisons | FD-006, FD-009 |

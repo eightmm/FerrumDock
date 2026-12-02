@@ -310,7 +310,7 @@ def monomer_segments(pdb_lines, monomers):
 
 def validate_inter_residue_bonds(segments, links):
     for first, atom_a, second, atom_b in links:
-        if segments[first] != segments[second] and not (atom_a == "SG" and atom_b == "SG"):
+        if segments[first] != segments[second]:
             raise ValueError(f"inter-residue bond {first}:{atom_a}-{second}:{atom_b} crosses explicit TER boundary")
 
 
@@ -414,6 +414,22 @@ def publish_directory(stage, out):
         raise OSError(err, os.strerror(err), str(stage), None, str(out))
 
 
+def resolve_output_path(raw):
+    text = str(raw)
+    stripped = text.rstrip(os.sep)
+    text = stripped if stripped else text[:1]
+    raw_path = Path(text)
+    if not text or raw_path.name in ("", ".", ".."):
+        raise ValueError(f"invalid output path: {raw!r}")
+    if os.path.lexists(raw_path):
+        raise ValueError(f"output already exists: {raw_path}")
+    parent = raw_path.parent.resolve()
+    out = parent / raw_path.name
+    if os.path.lexists(out):
+        raise ValueError(f"output already exists: {out}")
+    return out
+
+
 def run(args):
     data = read_bounded(args.input)
     load_backend()
@@ -454,9 +470,7 @@ def run(args):
         details["discarded_source_atoms"] = dropped
         details["chains"] = args.chains
         options = "protein-standard-v1; selected standard ATOM residues; Meeko rigid templates"
-    out = Path(args.out).resolve()
-    if out.exists():
-        raise ValueError(f"output already exists: {out}")
+    out = resolve_output_path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     pdbqt = text.encode("ascii")
     manifest = manifest_text(role, role, pdbqt, options, parents, bonds, metadata)

@@ -1,9 +1,17 @@
 # Next device search and heterogeneous execution increment
 
-`fd-cuda::heterogeneous` provides checked host packing of several independently
-typed ligands and their logical chains, with explicit flat ranges, local atom
-indices and task identity. CUDA launch support for this layout and the matching
-bundled PTX remain future work. Single-ligand CUDA is the correctness reference.
+`fd-cuda::heterogeneous` provides kernel-language-neutral host packing of
+independently typed ligands and their logical chains, with checked flat ranges,
+local atom indices and task identity. The current validated CUDA C++ baseline
+uses bundled `sm_75` PTX. It provides single-ligand reference launches
+and a shared-grid solver that packs compatible identical-ligand requests.
+
+Rust is the preferred future kernel source language under evaluation with
+`cuda-oxide`, gated by CR-00 through CR-08. The new heterogeneous
+cross-ligand and GPU-resident MC kernels take their language choice from the
+CR-01 driver/ABI and CR-02 scoring/grid results. Rust-authored CUDA kernels
+remain proposed. [CUDA Rust migration RFC](cuda-rust-migration.md),
+[Kernel documentation](../kernels/README.md)
 
 ## Cross-ligand kernel
 
@@ -39,8 +47,9 @@ candidate compression and alternative search schedules are later experiments.
 
 1. Checked host packing and compatibility are implemented and tested in
    `heterogeneous.rs`.
-2. Implement single-receptor hetero local-solve kernel and checked C layout;
-   mixed atom/torsion/pair sizes, single vs batched numerical/pose parity.
+2. After the CR-01 and CR-02 language decision, implement a single-receptor
+   heterogeneous local-solve kernel with a checked C layout. Test numerical
+   and pose parity against individual launches at mixed atom/torsion/pair sizes.
 3. Generate PTX using the pinned toolchain and update ABI/build provenance;
    don't hand-edit bundled PTX or advertise a kernel without matching source.
 4. Chunked MC on one ligand, injected random fixture, per-chain exact budget

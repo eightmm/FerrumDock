@@ -53,11 +53,25 @@ class InterResidueBonds(unittest.TestCase):
         segs = {"A": 0, "B": 1, "C": 0}
         with self.assertRaisesRegex(ValueError, "crosses explicit TER"):
             PREP.validate_inter_residue_bonds(segs, [("A", "C", "B", "N")])
-        PREP.validate_inter_residue_bonds(segs, [("A", "SG", "B", "SG")])
+        with self.assertRaisesRegex(ValueError, "crosses explicit TER"):
+            PREP.validate_inter_residue_bonds(segs, [("A", "SG", "B", "SG")])
         PREP.validate_inter_residue_bonds(segs, [("A", "C", "C", "N")])
+        PREP.validate_inter_residue_bonds(segs, [("A", "SG", "C", "SG")])
 
 
 class Publish(unittest.TestCase):
+    def test_dangling_symlink_rejected_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage, out = Path(tmp) / "stage", Path(tmp) / "out"
+            stage.mkdir()
+            out.symlink_to(Path(tmp) / "nonexistent")
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                PREP.resolve_output_path(out)
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                PREP.publish_directory(stage, out)
+            self.assertTrue(out.is_symlink())
+            self.assertFalse((Path(tmp) / "nonexistent").exists())
+
     def test_existing_empty_directory_rejected_untouched(self):
         with tempfile.TemporaryDirectory() as tmp:
             stage, out = Path(tmp) / "stage", Path(tmp) / "out"

@@ -331,6 +331,7 @@ fn publish(
 /// inside the verified parent chain and output root.
 fn confirm_published(
     dest: &Path,
+    expected_canonical_path: &Path,
     expected_id: FileId,
     parents: &[PinnedDir],
     canonical_root: &Path,
@@ -344,12 +345,22 @@ fn confirm_published(
             ),
         )
     };
+    use std::os::unix::fs::MetadataExt as _;
     let file = open_nofollow(dest).map_err(|_| changed())?;
     let meta = file.metadata().map_err(|_| changed())?;
-    if !(meta.is_file()
-        && file_id(&meta) == expected_id
-        && descriptor_inside(&file, canonical_root))
+    let root_meta = fs::metadata(canonical_root).map_err(|_| changed())?;
+    #[cfg(target_os = "linux")]
     {
+        use std::os::fd::AsRawFd;
+        let exact = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+            .is_ok_and(|target| target == expected_canonical_path);
+        if !exact {
+            return Err(changed());
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = expected_canonical_path;
+    if !(meta.is_file() && file_id(&meta) == expected_id && meta.dev() == root_meta.dev()) {
         return Err(changed());
     }
     verify_dirs(parents)
@@ -653,12 +664,14 @@ pub fn run(args: &[String]) -> CliResult {
     let confirm = |staged: &Staged| staged.id.ok_or((1, "staged identity missing".to_string()));
     confirm_published(
         &pdbqt_out,
+        &canonical_out.join(&relative),
         confirm(&staged_pdbqt)?,
         &pdbqt_chain,
         &canonical_out,
     )?;
     confirm_published(
         &manifest_out,
+        &canonical_out.join(OUTPUT_MANIFEST_NAME),
         confirm(&staged_manifest)?,
         &out_chain,
         &canonical_out,

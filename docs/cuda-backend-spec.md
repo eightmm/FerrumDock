@@ -1,16 +1,29 @@
 # CUDA backend specification
 
-Status: proposed implementation contract. **No CUDA runtime, kernels, or device probe are implemented.** Updated 2026-12-01.
+Status as of 2026-12-02. CUDA C++ with bundled `sm_75` PTX is the current
+validated baseline. `fd-cuda` implements driver loading, device discovery,
+pair and grid evaluation, device grid construction and batched local
+optimization. `ferrumdock status` reports build support. Explicit CUDA
+execution probes the driver and device at runtime.
 
-The current `fd-cuda` crate reports `implemented = false` and `hardware_probed = false`, then rejects execution. This document specifies how to replace that boundary in reviewable steps. It does not change the current capability status.
+Rust is the preferred future kernel source language under evaluation with
+`cuda-oxide`, gated by CR-00 through CR-08. Rust-authored CUDA kernels remain
+proposed. `fd-cuda::heterogeneous` host packing is kernel-language-neutral.
+CR-01 and CR-02 gate the language choice for new heterogeneous cross-ligand
+and GPU-resident MC kernels. [CUDA Rust migration RFC](cuda-rust-migration.md),
+[Device search increment](device-resident-search-next.md),
+[Recorded validation](release-checklist.md)
 
 See [architecture.md](architecture.md) for scope, [chemistry-and-scoring.md](chemistry-and-scoring.md) for the numerical objective, [compatibility-and-validation.md](compatibility-and-validation.md) for correctness gates, and [implementation-backlog.md](implementation-backlog.md) for canonical task IDs.
 
 ## 1. First useful backend
 
-The first CUDA deliverable is batched energy and gradient evaluation for already validated, prepared molecular inputs. It uses one receptor and one GPU. Host Rust owns validation, scheduling, resource lifetime, and diagnostics. CUDA C++ implements the numerical kernels. A complete CPU docking engine, a persistent device search loop, multi-GPU execution, and model adapters are not prerequisites for this prototype.
+The CUDA baseline includes batched energy and gradient evaluation for
+validated, prepared molecular inputs, with one receptor and one GPU per
+evaluation batch. Host Rust owns validation, scheduling, resource lifetime
+and diagnostics. CUDA C++ implements the numerical kernels.
 
-The first backend must:
+The backend must meet these requirements.
 
 - Accept normalized typed data, not parse chemistry or PDBQT on the device.
 - Keep CPU-only build/test paths usable without a CUDA toolkit or GPU.
@@ -22,7 +35,11 @@ The first backend must:
 
 ## 2. Optional build and version record
 
-A future opt-in Cargo feature or separate build target should compile/link the CUDA shim and kernels. Its name and command syntax are not implemented yet. A default CPU build must not invoke `nvcc`, probe a GPU, download a toolkit, or link CUDA libraries.
+Ordinary builds embed the bundled PTX. The Rust driver loads the CUDA Driver
+API dynamically for explicit CUDA execution. `FD_CUDA_COMPILE_NVCC=1`
+uses `nvcc` to generate PTX in the Cargo build output directory. A default
+build must avoid invoking `nvcc`, probing a GPU, downloading a toolkit or
+linking CUDA libraries. [Kernel build and provenance](../kernels/README.md)
 
 The CUDA build must pin and record:
 
@@ -58,7 +75,10 @@ Preserve host identifiers even when sorting/bucketing changes device order. Keep
 
 ## 4. Proposed Rust/C boundary
 
-This is a design sketch, **not a stable plugin ABI or an existing exported API**. The initial implementation may use a small C shim or a suitable CUDA binding, provided the same ownership and validation contract is maintained.
+The existing kernel ABI uses fixed C layouts from `fd_cuda_abi.h` and
+Rust launch wrappers in `fd-cuda`'s driver. The following design rules apply
+when extending the boundary with new descriptors and execution modes.
+[ABI header](../kernels/fd_cuda_abi.h), [Driver](../crates/fd-cuda/src/driver.rs)
 
 | Boundary field | Proposed representation | Required rule |
 | --- | --- | --- |
@@ -97,7 +117,9 @@ Release policy must be defined for normal completion, early return, native error
 | K5 | Local optimizer direction, trials, and state update | Matched starting-pose experiments with explicit budgets |
 | K6 | MC mutation, minimization, acceptance, and candidate retention | Reproducible trajectory identity and real pose validation |
 
-K1–K4 are the FD-004 prototype scope. Their exact order can follow the smallest validated fixture available; K5–K6 must not begin as an unreviewed replacement for the prototype decision.
+K1–K4 describe the FD-004 prototype scope. The current CUDA baseline also
+implements device local optimization (K5). Device-resident MC (K6) is the
+next search stage and retains its own validation gate.
 
 Grid energy and gradient must come from the same interpolation formula. Direct-pair derivatives and grid-interpolated derivatives are different references. A gradient sign error, invalid torsion axis, or lost atom permutation can appear to be an optimizer failure; test these below the optimizer layer first.
 
@@ -115,13 +137,18 @@ After completion, the host checks both runtime completion and numerical statuses
 
 Compare thread-per-pose, warp-cooperative, and block-cooperative variants on representative atom/torsion counts. Record occupancy-relevant resource use, reductions, memory access, and batch-size sensitivity. Split work by ligand/trajectory/atom only when the mapping avoids excessive duplicated data or synchronization.
 
-FP32 is a candidate device precision, evaluated against the FP64 CPU reference. Preserve a conservative numerical baseline before enabling relaxed math or mixed precision. Record accumulation order/type and report where errors enter: pair evaluation, reduction, grid interpolation, geometry, or optimizer history. A global sum can differ while each pair is accurate; the molecular validation must account for both.
+The CUDA baseline uses FP32 for pose scoring and local optimization. The
+receptor-grid builder accumulates in FP64 and stores FP32 values. Use the
+FP64 CPU reference to validate changes to precision or math flags. Record
+accumulator type and reduction order, and check errors in pair evaluation,
+reductions, grid interpolation, geometry and optimizer history. Compare both
+individual pair terms and their accumulated molecular energies.
 
 Kernel fusion, CUDA Graphs, persistent kernels, texture access, and specialized size buckets are optional optimizations. A larger fused kernel can increase per-thread state and reduce useful parallel work. Select a design from measured runtime and memory behavior, not the number of kernel launches alone.
 
 ## 8. Per-trajectory state and work accounting
 
-When local optimization and MC search are implemented, every trajectory needs a stable identity, current/best state, energy/gradient, optimizer state, termination code, random state, and consumed work counters. The identity must survive bucketing and compaction.
+When MC search moves onto the device, every trajectory needs a stable identity, current/best state, energy/gradient, optimizer state, termination code, random state, and consumed work counters. The identity must survive bucketing and compaction.
 
 Randomness should be associated with the declared seed, stable task identity (including preparation variant and replicate), trajectory identity, and versioned generation scheme, not whichever lane happens to execute a pose. Reordering work must not accidentally reseed chains or duplicate their random streams. This design goal does not promise bitwise results across compilers or reduction layouts.
 
@@ -158,9 +185,16 @@ Device-wide immediate preemption is not an assumed cancellation mechanism. Prefe
 
 Collect a correctness report before optimizing. Then measure device compute with correctly scoped events and complete wall time with synchronization at the declared endpoint. For multiple streams, include all dependencies of the timed batch; one stream's event interval does not automatically cover independent work elsewhere. Report cold initialization/JIT/setup and warm steady state separately.
 
-The FD-005 report should identify whether time is spent in preparation, upload, grid build, transforms, energy/gradient, reductions, optimizer/line search, output, or scheduling. Record distributions by molecule size/torsion count and batch size. A profile of one toy pair is not evidence of molecular docking performance.
+Use the FD-005 measurements when profiling follow-up changes. Record whether
+time is spent in preparation, upload, grid build, transforms, energy/gradient,
+reductions, optimizer/line search, output or scheduling. Record distributions
+by molecule size, torsion count and batch size. Evaluate molecular docking on
+representative complexes. [FD-005 report](../benchmarks/fd005_blackwell_report.md)
 
-Single-receptor batching, paired heterogeneous receptors, and multiple GPUs have separate later gates. CUDA Graphs or multiple streams are not required for the first prototype. Multi-GPU scheduling should partition independent work and retain deterministic identities/manifests; it must not conceal host preparation/output bottlenecks.
+Same-grid heterogeneous launches, paired heterogeneous receptors and physical
+multi-GPU execution have separate validation gates. Multi-GPU scheduling must
+preserve deterministic task identities and manifest records. Include host
+preparation and output when measuring end-to-end scaling.
 
 ## 11. Mapping to implementation tasks
 
@@ -177,4 +211,7 @@ Canonical status and ownership live in [implementation-backlog.md](implementatio
 | FD-006–007 | Bounded local/search state, stable RNG identity, candidate/termination integrity |
 | FD-010–011 | Batching, heterogeneous receptors, and multi-GPU evidence after the baseline |
 
-Unresolved choices include the binding/shim implementation, minimum supported CUDA environment, device index width, persistent versus split execution, allocator policy, and device optimizer storage. Resolve them with small measurements and explicit decision records.
+Unresolved choices for future execution modes include the minimum supported
+CUDA environment, index widths for heterogeneous layouts, persistent versus
+chunked search, and allocator policy. Resolve them with small measurements
+and explicit decision records.

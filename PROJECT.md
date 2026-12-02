@@ -57,6 +57,11 @@ writers. With a multi-ordinal list, it uses deterministic static shards and
 each nonempty shard owns its CUDA session, grid cache and workspaces on its
 worker thread. Preserve the independent scoring, search, optimization and
 execution contracts as the device path evolves.
+CUDA C++ with bundled PTX is the current validated device-kernel default. A
+gated Rust-first migration of device kernels (`CR-00..CR-08`, `cuda-oxide`
+candidate) is proposed, not implemented. It keeps the C++ baseline until its
+gates pass and uses a toolchain isolated from the root Rust 1.85.1 offline
+workspace. [CUDA Rust migration](docs/cuda-rust-migration.md)
 [Architecture](docs/architecture.md), [CUDA contract](docs/cuda-backend-spec.md),
 [Scoring extensions](docs/scoring-extension-spec.md)
 
@@ -139,7 +144,8 @@ pinned chemistry and external-engine checks are tracked separately.
 [Recorded verification](docs/release-checklist.md#3-recorded-verification-2026-12-02)
 
 License and distribution remain open (`D-015`/`Q-019`). The workspace
-sets `publish = false` and has no `LICENSE` file. AD4 GPU grids/docking,
+sets `publish = false` and has no `LICENSE` file; the CUDA Rust migration does not
+change this. AD4 GPU grids/docking,
 trained ML weights, upstream Vina spline tables, physical 2+ GPU execution
 and device-resident MC have separate implementation or validation gates.
 [Open decisions](docs/open-decisions.md), [Release checklist](docs/release-checklist.md)
@@ -156,6 +162,7 @@ detailed backlog and preserve revision-specific benchmark reports.
 | FD-010/011 runtime | Validate the integrated prefetch, sharding and output stack. Measure capacity/latency and evaluate dynamic routing | Slow producer/writer and drain tests, bounded actual memory, per-task ledgers, 1/2/4-GPU workload evidence |
 | FD-001/003 and preparation proposals | Validate the standalone bridge with pinned backends and widen the typing oracle | Exact graph, charge/H and atom-map checks, explicit rejection of ambiguous inputs, independent per-term comparison |
 | FD-008/009/010 comparison | Run pinned external comparators, then add real screening and paired-batch workloads | All seeds and failures, validated RMSD, matched quality/time curves and end-to-end stage timing |
+| CR-00..CR-08 CUDA Rust migration (proposed, with FD-004/006/007/009/010/011/013) | Pin and isolate the candidate toolchain, then prove numerical, execution, performance and maintenance gates per kernel class | Per-gate evidence in [CUDA Rust migration](docs/cuda-rust-migration.md); C++ stays the validated default and there is no silent fallback. Q-023 records the decision |
 | FD-009 optimizer | Expand the L-BFGS budget study and integrate the geometry metric into the CPU molecular reference for an isolated ablation | Fixed-chart derivatives and budgets, matched-start and matched-quality comparisons before default changes |
 | FD-014/013 and FD-012 | Validate additional scorer/device combinations, package an approved subset and evaluate a model adapter when prioritized | Profile-specific typing and derivatives, reproducible installation, license and notices, validated score IDs/units/direction |
 

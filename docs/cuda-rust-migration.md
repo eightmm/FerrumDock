@@ -1,11 +1,11 @@
 # CUDA Rust migration: feasibility, architecture and rollout
 
-Status: **proposed / not implemented**. Snapshot 2026-12-02, FerrumDock main
-[`038d0936`](https://github.com/eightmm/FerrumDock/commit/038d0936aa544723ea5cedd49abc1479c87b8475).
-This proposal adds a gated workstream to FD-004/006/007/009/010/011/013;
-the CR-* identifiers below are local migration tasks, not new canonical FD IDs.
-It does not promote an optimizer, change the default backend, or claim measured
-CUDA Rust performance.
+This RFC remains **proposed and gated**. The 2026-12-02 integration snapshot
+`5e47a21169ae23b87fbc8798791a3dcd617b3d18` includes the PR #7–#14
+integrations and the PR #15 RFC. CUDA C++ with bundled `sm_75` PTX is the
+current validated default. Rust-authored kernels remain unimplemented.
+Promotion requires the CR-01 through CR-08 gates. The CR-* identifiers track
+migration work within FD-004/006/007/009/010/011/013.
 
 ## Decision requested
 
@@ -24,22 +24,47 @@ accounting, and CPU references. AI rescoring remains deferred.
 
 ## 1. Current baseline and sources
 
-- Host: six standard-library-only workspace crates, pinned Rust 1.85.1;
-  `fd-cuda` owns the existing driver/context/stream/module/buffer interfaces.
-- Device source: `kernels/vina_pair_batch.cu`, `vina_grid_eval.cu`,
-  `vina_local_opt.cu`, and `fd_cuda_abi.h`; corresponding bundled PTX is
-  embedded in the host build. `crates/fd-cuda/build.rs` supports explicit
-  `FD_CUDA_COMPILE_NVCC=1` regeneration; ordinary CPU-only build/test does
-  not require a GPU or CUDA toolkit.
-- GPU evidence: one RTX PRO 6000 Blackwell Max-Q, CC 12.0, driver 580.178.04.
-  Bundled PTX targets sm_75, PTX 8.7; local and grid PTX were built with
-  NVRTC 12.8.93. Pair/grid, four optimizers, and single-complex CUDA docking
-  have recorded validation. MC mutation/acceptance is on the host; actual
-  multi-ligand kernel execution is still open.
-- See [kernel contracts](../kernels/README.md), [CUDA spec](cuda-backend-spec.md),
+- The six workspace crates use the standard library and workspace dependencies
+  only, with Rust pinned to 1.85.1. The host embeds checked-in PTX.
+  `FD_CUDA_COMPILE_NVCC=1` lets developers generate build-local PTX with
+  `nvcc`. The ordinary CPU build and tests require neither a GPU nor a CUDA
+  toolkit. [Build script](../crates/fd-cuda/build.rs)
+- Recorded CUDA validation covers pair and grid scoring, four local optimizers
+  and single-complex docking on one RTX PRO 6000 Blackwell Max-Q (CC 12.0).
+  MC mutation and acceptance still run on the host. The shared-grid
+  `fd_cuda::cross_ligand` library packs compatible requests for an identical
+  ligand into a single launch. A launch spanning distinct ligand layouts
+  remains open. [Cross-ligand solver](../crates/fd-cuda/src/cross_ligand.rs),
   [FD-005](../benchmarks/fd005_blackwell_report.md),
-  [FD-009](../benchmarks/fd009_optimizer_report.md) and
-  [release checklist](release-checklist.md).
+  [Release checklist](release-checklist.md)
+- The integrated screening runtime includes `fd_cuda::multi_gpu` and
+  kernel-language-neutral host packing in `fd_cuda::heterogeneous`. The
+  baseline also includes `dock --refine-direct`, the FD-008.04 comparison,
+  FD-009 optimizer evidence, FD-010.02 screening telemetry, and the root
+  project charter and agent contract. [Integrated workstreams](#6-interaction-with-current-workstreams)
+
+### CUDA kernel and ABI inventory
+
+CR-00 pre-work verified the three CUDA C++ sources, three bundled
+`sm_75` PTX modules and all eight `extern "C" __global__` entry points
+against the checked-in source, PTX exports and Rust launch path.
+
+| CUDA C++ source | Bundled PTX | Exported entry points |
+| --- | --- | --- |
+| [`vina_pair_batch.cu`](../kernels/vina_pair_batch.cu) | [`vina_pair_batch.ptx`](../kernels/vina_pair_batch.ptx) (ISA 7.8) | `fd_vina_pair_batch_f32` |
+| [`vina_grid_eval.cu`](../kernels/vina_grid_eval.cu) | [`vina_grid_eval.ptx`](../kernels/vina_grid_eval.ptx) (ISA 8.7) | `fd_vina_grid_pose_thread_f32`, `fd_vina_grid_pose_warp_f32`, `fd_vina_build_grid_f32` |
+| [`vina_local_opt.cu`](../kernels/vina_local_opt.cu) | [`vina_local_opt.ptx`](../kernels/vina_local_opt.ptx) (ISA 8.7) | `fd_vina_local_opt_bfgs_thread_f32`, `fd_vina_local_opt_lbfgs_thread_f32`, `fd_vina_local_opt_cautious_lbfgs_thread_f32`, `fd_vina_local_opt_adadelta_thread_f32` |
+
+The C-layout records are defined in `kernels/fd_cuda_abi.h`. The Rust
+driver assembles the matching kernel argument lists, including by-value
+header and weights records for grid construction. All three modules use
+`crates/fd-cuda/src/driver.rs` for loading (`cuModuleLoadDataEx`), symbol
+lookup (`cuModuleGetFunction`) and launch (`cuLaunchKernel`). It is the
+workspace's only source file with unsafe code, allowed locally under
+`fd-cuda`'s `#![deny(unsafe_code)]`. All five CPU crates retain
+`#![forbid(unsafe_code)]`. [ABI header](../kernels/fd_cuda_abi.h),
+[Driver](../crates/fd-cuda/src/driver.rs), [Kernel contracts](../kernels/README.md),
+[CUDA backend specification](cuda-backend-spec.md)
 
 Upstream checked for feasibility (not a proven build dependency):
 
@@ -100,6 +125,19 @@ developer workflow. Do not upgrade the root MSRV or switch driver libraries
 as part of the language experiment. Adopt cuda-core/cuda-async only through
 an independent host-runtime change if evidence warrants it.
 
+When CR-00 or CR-01 creates `device/fd-cuda-kernels`, add the following
+exclusion to the root `Cargo.toml` in the same change.
+
+```toml
+[workspace]
+exclude = ["device/fd-cuda-kernels"]
+```
+
+Keep the device package's toolchain and lockfile separate. CR-00 must verify
+that `cargo test --workspace --locked --offline` on Rust 1.85.1 runs without
+`cuda-oxide`, `rustc-dev` or a newer toolchain. [Root manifest](../Cargo.toml),
+[Root toolchain](../rust-toolchain.toml)
+
 Use `core` and explicit bounded slices/checked spans in shared code. Share
 pure scalar equations, constants, type/flag meanings, vector/quaternion
 and torsion primitives, chart derivatives, RNG/acceptance and numerical
@@ -138,10 +176,21 @@ candidate opt-in (exact spelling to finalize at CR-01, e.g. a
 `--cuda-kernels cpp|rust` CLI or development-only selector). It is orthogonal
 to `--backend cpu|cuda` and scoring/optimizer selection. A Rust-requested
 unsupported symbol/profile/ABI must fail before work starts; no silent
-CPU/C++ fallback, no mixed module provenance. A grid or workspace created
-under one module identity cannot be reused with another without validated
-compatibility and a cache-key contract. Context/stream/event lifetimes stay
-owned by the current runtime and GPU worker; no unsafe cross-thread handles.
+CPU/C++ fallback, no mixed module provenance. Bind each workspace to its
+originating module identity. The current runtime and GPU worker continue to
+own context, stream and event lifetimes.
+
+When a kernel implementation selector such as `--cuda-kernels cpp|rust`
+is added, extend `fd-cli`'s `screen` grid-cache key (including the
+scheduler's grid identity) and `fd_cuda::multi_gpu::GridKey` with the
+kernel implementation identity and a SHA-256 digest of the selected PTX
+for grid construction and consumption. Each cache must distinguish
+implementations and changes to the actual PTX bytes so C++ and Rust never
+reuse each other's device grids.
+Retain the existing receptor, box and profile identity and device-local
+ownership. Test cache misses when either new field changes and reuse
+when the full key matches. [Screen runtime](../crates/fd-cli/src/screen.rs),
+[`GridKey`](../crates/fd-cuda/src/multi_gpu.rs)
 
 Candidate PTX gets separate names/paths; never overwrite validated C++ PTX.
 Record source commit, upstream/compiler commit, toolchain/LLVM, dependency
@@ -158,7 +207,7 @@ implicit download or compiler invocation in build.rs.
 
 | ID | Deliverable | Gate before dependent work |
 | --- | --- | --- |
-| CR-00 | Pin candidate compiler; separate toolchain/build setup; inventory ABI/export and PTX compatibility | Exact revision, command log, CUDA/LLVM versions and artifact metadata; no root build regression |
+| CR-00 | Pin the candidate compiler, isolate the device build and complete the ABI and PTX compatibility record | Exact revision, command log, CUDA/LLVM versions, artifact metadata and locked offline root tests on Rust 1.85.1 |
 | CR-01 | Small vector/ABI kernel and Vina pair-eval Rust PoC loaded by existing fd-cuda driver | Existing driver loads and launches actual emitted PTX on CC 12.0; argument layout, FP32 math, gradients, invalid/coincident status and CPU/C++ comparisons |
 | CR-02 | Rust direct/grid scoring, both grid mappings and receptor-grid builder, Vina/Vinardo | Identical supported-profile contract; boundary/cutoff tests, term/gradient tolerances, readback and device safety; measure throughput |
 | CR-03 | Rust fixed-chart pose/torsion transformations and OPT-00 BFGS | Same chart/gradient, workspace accounting, termination/effort semantics and local trajectories within declared tolerances |
@@ -173,20 +222,38 @@ reporting actual commands/versions; e.g. `cargo oxide doctor`, then an
 upstream vector-add example using that revision's instructions. The first
 FerrumDock PoC must export a callable raw PTX entrypoint (or documented
 versioned adapter) and use the existing driver loading path, not only an
-upstream sample using a different runtime. Confirm all required transcendental
-functions link without unresolved device symbols. Use the current pair
-kernel test oracle and compare all output fields, not just one total score.
+upstream sample using a different runtime. Use the current pair kernel test
+oracle to compare all output fields.
 
-Compatibility gate: generate an artifact acceptable to driver 580.178.04
-(or record a tested support-matrix change; no implicit driver upgrade).
-Inspect actual .version/.target, module load result and launch; PTX
-target architecture alone does not guarantee driver acceptance. If compiler
-cannot generate compatible PTX, evaluate a supported AOT cubin or pinned
-toolchain alternative with explicit reproducibility/support implications;
-do not manually rewrite a PTX version directive to bypass incompatibility.
-Confirm Blackwell support on actual hardware, and test other architecture
-targets only when claiming support. No compiler-only CI result establishes
-CUDA compatibility.
+### Driver, PTX ISA and math parity checklist
+
+- **Load and launch on Blackwell.** Use the recorded workstation baseline
+  (RTX PRO 6000 Blackwell Max-Q, CC 12.0, driver `580.178.04`, CUDA Driver
+  API `13000` / 13.0). Record the emitted PTX `.version` and `.target`
+  and verify module load, symbol lookup and launch through the existing
+  driver. The C++ baseline is `sm_75` PTX 8.7 for grid and local
+  optimization (NVRTC 12.8.93), with `sm_75` PTX 7.8 for pair scoring.
+  Use the compiler's unmodified PTX ISA directive. If the driver rejects the
+  emitted ISA, evaluate a reproducible AOT cubin or a pinned toolchain
+  alternative. Any support-matrix change requires live validation.
+  [Recorded workstation](release-checklist.md#2-environment--toolchain-matrix)
+- **Verify device math linkage and lowering.** Check `libdevice` linkage
+  and any intrinsic lowering for `expf`, `sqrtf`/`rsqrtf` and
+  `sincosf` where each port uses them. Inspect emitted PTX for unresolved
+  device symbols, then exercise the linked functions on hardware. Record
+  FP32 FMA contraction, flush-to-zero (FTZ) and approximate-math settings.
+  Match the NVRTC grid/local baseline of FMA contraction enabled,
+  IEEE division and square root, and FTZ disabled. Include the bundled
+  pair module's `ex2.approx.f32` lowering in the pair comparison.
+  [Compiler and math flags](../kernels/README.md)
+- **Preserve precision and boundary behavior.** Keep FP64 grid accumulation
+  and the single FP32 store per node. Test the explicit `r == 0` singular
+  pair guard and preserve finite zero-distance energy in grid construction.
+  Test just below, at and above the explicit cutoff guard
+  (`r >= 8.0` Å for the standard Vina/Vinardo weights, using the supplied
+  cutoff for configurable weights). Compare scores, derivatives and status
+  codes against the CPU and C++ references. [Pair source](../kernels/vina_pair_batch.cu),
+  [Grid source](../kernels/vina_grid_eval.cu), [Local optimization source](../kernels/vina_local_opt.cu)
 
 ## 5. Scientific regression and performance promotion gates
 
@@ -244,33 +311,45 @@ a proposed guardrail, not evidence or a universal acceptance decision.
 
 ## 6. Interaction with current workstreams
 
-At the inspected snapshot, #12 (heterogeneous host packing) is independent
-of kernel language. Continue the validated host packing contract, and avoid
-a speculative second IR. Use CR-01/02 to decide whether to author new
-cross-ligand and resident MC kernels in Rust. Timebox the feasibility spike
-by deliverable (one isolated compiler/ABI integration and pair test), not
-a guessed duration. If blocked, continue the GPU throughput work in the
-existing C++ baseline without discarding reusable packing/scheduler work.
+PRs #7–#14 are integrated in this baseline. The checked host packing in
+`fd_cuda::heterogeneous` stays kernel-language-neutral. Use CR-01 (live
+driver/ABI and pair evaluation) and CR-02 (scoring and grid parity) to
+select the language for new heterogeneous cross-ligand and device-resident
+MC kernels. If feasibility stalls, continue GPU throughput work in CUDA
+C++ using the same host packing and scheduler. [Device search plan](device-resident-search-next.md)
 
-- [#7](https://github.com/eightmm/FerrumDock/pull/7) →
-  [#9](https://github.com/eightmm/FerrumDock/pull/9) →
-  [#11](https://github.com/eightmm/FerrumDock/pull/11): runtime stack remains
-  language-neutral. Preserve thread/device ownership and budget/backpressure.
-- [#8](https://github.com/eightmm/FerrumDock/pull/8): preparation independent.
-  Optional RDKit/Meeko stays separate from Rust-only prepared docking.
-- [#10](https://github.com/eightmm/FerrumDock/pull/10): reuse comparison runner;
-  add kernel provenance in a coordinated follow-up, retain external engine
-  validation as a separate scientific gate.
-- [#12](https://github.com/eightmm/FerrumDock/pull/12): retain checked host spans;
-  after feasibility, implement device kernels in the selected language.
-- [#13](https://github.com/eightmm/FerrumDock/pull/13): geometry-aware
-  preconditioner is a distinct algorithm experiment; do not confound it with
-  the language port.
-- [#14](https://github.com/eightmm/FerrumDock/pull/14): coordinate root
-  AGENTS.md/PROJECT.md wording and canonical backlog/index after this
-  proposal is accepted. This PR deliberately avoids modifying files owned
-  by that pending documentation stack. Do not treat this draft as an
-  already adopted policy.
+- PRs #7, #9 and #11 add prepared-input prefetch, static per-device
+  screening shards and bounded output workers. The `fd_cuda::multi_gpu`
+  library supplies device-local caching and simulated 2/4-device
+  coverage. Physical 2+ GPU execution and scaling remain unverified.
+  Preserve thread/device ownership, backpressure and nominal budget
+  accounting. [Prefetch](prepared-prefetch.md),
+  [Multi-device runtime](multi-device-runtime.md), [Output worker](output-worker.md)
+- PR #8 adds the optional RDKit/Meeko preparation bridge. PR #10 adds the
+  external comparison runner. Reuse the runner for matched workloads,
+  capture kernel provenance in the integration step and retain the separate
+  live preparation and external engine validation gates.
+  [Preparation bridge](raw-preparation-bridge.md), [Comparison runner](external-benchmark-runner.md)
+- PR #12 adds checked heterogeneous host ranges. The existing
+  `fd_cuda::cross_ligand` solver shares an immutable receptor grid and
+  packs identical-ligand requests. Mixed-ligand launches and device-resident
+  MC remain open. PR #13 adds a fixed-chart geometry-scaling CPU reference
+  with its own optimizer experiment. [Cross-ligand solver](../crates/fd-cuda/src/cross_ligand.rs),
+  [Geometry experiment](geometry-aware-optimizer.md)
+- `dock --refine-direct` optionally rescores or minimizes retained poses
+  on the CPU using direct pair scoring. FD-008.04 records 86 total CUDA
+  FerrumDock and PyPI Vina 1.2.7 runs. FD-009 records the three-seed Blackwell
+  study with symmetry-corrected RMSD and retains `opt00` as the default.
+  FD-010.02 records single-device screening telemetry for grid cache
+  behavior, ligand buckets, stage timing and task outcomes.
+  [Docking CLI](cli-and-artifacts.md#1-current-command-surface),
+  [FD-008.04](../benchmarks/fd008_upstream_comparison.md),
+  [FD-009](../benchmarks/fd009_optimizer_report.md),
+  [FD-010.02](../benchmarks/fd010_screening_report.md)
+- PR #14 adds the root `PROJECT.md` and `AGENTS.md`. Use them for
+  milestone gates and implementation rules and record accepted migration
+  follow-ups in the canonical backlog. [Project charter](../PROJECT.md),
+  [Agent instructions](../AGENTS.md), [Implementation backlog](implementation-backlog.md)
 
 ## 7. First coding session handoff
 

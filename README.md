@@ -5,7 +5,9 @@
 FerrumDock accelerates empirical docking with CUDA while keeping scoring and
 optimizers independently selectable. Rust handles input validation, scheduling
 and Monte Carlo search. CUDA kernels build receptor grids and run batched local
-optimization. External final rescoring is optional.
+optimization. External final rescoring is optional. The validated kernels are
+CUDA C++ with bundled PTX. A gated Rust-first CUDA kernel migration (`CR-00..CR-08`)
+is proposed in [CUDA Rust migration](docs/cuda-rust-migration.md) and not implemented.
 
 현재는 **실험적 도킹** 단계입니다. 준비된 `fdmol-v1` 입력으로 CPU/CUDA
 단일 복합체 도킹(`dock`)과 배치 스크리닝(`screen`)을 실행할 수 있습니다.
@@ -114,6 +116,7 @@ map for component contracts and reports.
 | [Pose and search specification](docs/search-and-pose-spec.md) | Rotations/torsions, gradient projection, MC state, RNG, budgets and candidate diversity |
 | [Architecture](docs/architecture.md) | Rust/CUDA boundaries and future extension contracts |
 | [CUDA backend specification](docs/cuda-backend-spec.md) | Device layout, ABI, stream/buffer ownership, errors and profiling |
+| [CUDA Rust migration RFC](docs/cuda-rust-migration.md) | Proposed gated `CR-00..CR-08` move from the CUDA C++ validated baseline to Rust-authored kernels |
 | [Scoring extension specification](docs/scoring-extension-spec.md) | Native empirical profiles and external adapter design |
 | [Implementation plan](docs/implementation-plan.md) / [detailed backlog](docs/implementation-backlog.md) | Milestone status and detailed work items with dependencies and completion evidence |
 | [Optimizer experiments](docs/optimizers.md) | BFGS baseline, L-BFGS, line search and first-order candidates |

@@ -7,6 +7,15 @@ receptor-grid construction, batched pose grid evaluation, and batched
 device grid building and batched local optimization (never falling back silently
 to CPU; multi-GPU scaling and device-resident MC search remain unimplemented).
 
+CUDA C++ with bundled `sm_75` PTX is the current validated baseline. Rust
+is the preferred future kernel source language under evaluation with
+`cuda-oxide`, gated by CR-00 through CR-08. Rust-authored CUDA kernels
+remain proposed. `fd-cuda::heterogeneous` host packing is
+kernel-language-neutral. CR-01 and CR-02 gate the language choice for new
+heterogeneous cross-ligand and GPU-resident MC kernels.
+[CUDA Rust migration RFC](../docs/cuda-rust-migration.md),
+[Device search increment](../docs/device-resident-search-next.md)
+
 The grid evaluator consumes an immutable receptor grid in `[type][z][y][x]`
 order and prepared Cartesian coordinates in `[pose][atom]` order. Each pose
 returns separate receptor, intramolecular, and search-box energies, their sum,
@@ -31,8 +40,9 @@ system install) with `--gpu-architecture=compute_75 --std=c++14
 division and square root, no flush-to-zero). NVRTC has no system headers, so
 `fd_cuda_abi.h` defines `uint32_t`/`uint64_t` itself under `__CUDACC_RTC__`
 and keeps its `offsetof` layout checks for host compilers only; size and
-alignment checks apply everywhere. `vina_pair_batch.ptx` is still nvcc output.
-`FD_CUDA_COMPILE_NVCC=1` regenerates all three files with nvcc instead:
+alignment checks apply everywhere. `vina_pair_batch.ptx` is nvcc output
+with PTX ISA 7.8. `FD_CUDA_COMPILE_NVCC=1` generates all three modules
+with nvcc in the Cargo build output directory.
 
 ```sh
 FD_CUDA_COMPILE_NVCC=1 cargo test -p fd-cuda --locked --offline

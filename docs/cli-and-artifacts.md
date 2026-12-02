@@ -241,17 +241,25 @@ root and device. CLI staging and publication also check descriptor containment
 under the destination root. Preparation and rescoring subprocesses use
 `0o700` scratch and `0o600` private temporary files. Stdio is file-backed for
 adapter output in both runners and for the rescoring request. The CLI
-rescoring limit is 300 s and 16 MiB of stdout. The host polls the direct
-child, which is the process killed and reaped on timeout. Executables run
-with the caller's permissions.
+rescoring limit is 300 s, 16 MiB of stdout and a 4 MiB stderr file cap
+(`MAX_STDERR_FILE_BYTES`). The host polls the direct child, which is the
+process killed and reaped on timeout or overflow. An overflow seen while the
+child runs reports `adapter killed: <stream> exceeded <limit> bytes` and is
+marked killed only if our `SIGKILL` ended the child; an overflow found after
+the child exited on its own (including in the race window before the kill) is
+reported as `adapter output rejected: <stream> exceeded <limit> bytes`.
+Executables run with the caller's permissions.
 
 `prepare-input` checks destination directories and staged files by `(dev, ino)`.
 It publishes the PDBQT and then `molecule.fdmol` using atomic no-clobber
 `std::fs::hard_link` per file, checking descriptors via `O_NOFOLLOW |
 O_NONBLOCK` and `/proc/self/fd`. It verifies bounded descriptor reads
 byte-for-byte against the in-memory adapter output already validated by
-`prepare_molecule`, then reconfirms that both published paths still resolve to
-the verified inodes and parent directories before committing rollback. Under
+`prepare_molecule`, then reconfirms that each published path still opens to the verified inode on
+the output root's device, that its `/proc/self/fd` target equals exactly
+`<canonical output dir>/<relative path>` (not merely a descendant of the
+root), and that the parent directories are unchanged, before committing
+rollback. Under
 `#![forbid(unsafe_code)]`, rollback checks recorded `(dev, ino)` identities
 before path-based removal, which leaves a narrow check-then-unlink race rather
 than using raw C `unlinkat` FFI. `rescore` requires a completed `fd-dock-run-v1` and verifies

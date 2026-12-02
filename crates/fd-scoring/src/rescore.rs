@@ -410,7 +410,11 @@ impl ExternalRescorer {
 
         enum Stop {
             Timeout,
-            Overflow { stream: &'static str, limit: usize },
+            Overflow {
+                stream: &'static str,
+                limit: usize,
+                killed: bool,
+            },
         }
         let started = Instant::now();
         let waited: Result<Result<std::process::ExitStatus, Stop>, io::Error> = loop {
@@ -427,6 +431,7 @@ impl ExternalRescorer {
                 Some(Stop::Overflow {
                     stream: "stdout",
                     limit,
+                    killed: false,
                 })
             } else if stderr_file
                 .len()
@@ -435,15 +440,24 @@ impl ExternalRescorer {
                 Some(Stop::Overflow {
                     stream: "stderr",
                     limit: MAX_STDERR_FILE_BYTES as usize,
+                    killed: false,
                 })
             } else if started.elapsed() >= timeout {
                 Some(Stop::Timeout)
             } else {
                 None
             };
-            if let Some(stop) = stop {
-                let _ = child.kill();
-                let _ = child.wait();
+            if let Some(mut stop) = stop {
+                // `killed` is true only when our SIGKILL ended the child, not
+                // when it exited on its own in the race window.
+                let exited_already = matches!(child.try_wait(), Ok(Some(_)));
+                if !exited_already {
+                    let _ = child.kill();
+                    let sigkilled = child.wait().is_ok_and(|status| was_sigkilled(&status));
+                    if let Stop::Overflow { killed, .. } = &mut stop {
+                        *killed = sigkilled;
+                    }
+                }
                 break Ok(Err(stop));
             }
             thread::sleep(POLL_INTERVAL);
@@ -453,11 +467,15 @@ impl ExternalRescorer {
                 .into_owned();
         let status = match waited.map_err(RescoreError::AdapterIo)? {
             Ok(status) => status,
-            Err(Stop::Overflow { stream, limit }) => {
+            Err(Stop::Overflow {
+                stream,
+                limit,
+                killed,
+            }) => {
                 return Err(RescoreError::OutputTooLarge {
                     stream,
                     limit,
-                    killed: true,
+                    killed,
                     stderr: stderr_text,
                 })
             }
@@ -498,6 +516,17 @@ impl ExternalRescorer {
             .map_err(|_| RescoreError::InvalidResponse("stdout must be UTF-8".into()))?;
         parse_response(response, request)
     }
+}
+
+#[cfg(unix)]
+fn was_sigkilled(status: &std::process::ExitStatus) -> bool {
+    use std::os::unix::process::ExitStatusExt;
+    status.signal() == Some(9)
+}
+
+#[cfg(not(unix))]
+fn was_sigkilled(status: &std::process::ExitStatus) -> bool {
+    status.code().is_none()
 }
 
 struct Prediction {
