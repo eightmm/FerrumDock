@@ -228,60 +228,14 @@ impl Drop for Staged {
 
 static STAGE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Private (`0o700`) staging directory inside the output directory, so staged
-/// files share the destination filesystem but are unreachable by other users.
-/// On drop, remaining entries are removed only while the directory is still the
-/// one this run created.
-struct StagedDir {
-    path: PathBuf,
-    id: FileId,
-}
-
-impl StagedDir {
-    fn create(out_dir: &Path, parents: &[PinnedDir]) -> Result<Self, (u8, String)> {
-        use std::os::unix::fs::DirBuilderExt as _;
-        verify_dirs(parents)?;
-        let path = out_dir.join(format!(
-            ".fd-stage-{}-{}",
-            std::process::id(),
-            STAGE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
-            .map_err(|error| (1, format!("cannot create {}: {error}", path.display())))?;
-        let meta = fs::symlink_metadata(&path)
-            .map_err(|error| (1, format!("cannot inspect {}: {error}", path.display())))?;
-        let guard = Self {
-            path,
-            id: file_id(&meta),
-        };
-        if !meta.is_dir() {
-            return Err((1, format!("{} is not a directory", guard.path.display())));
-        }
-        Ok(guard)
-    }
-}
-
-impl Drop for StagedDir {
-    fn drop(&mut self) {
-        let ours = fs::symlink_metadata(&self.path)
-            .is_ok_and(|meta| meta.is_dir() && file_id(&meta) == self.id);
-        if !ours {
-            return;
-        }
-        let _ = fs::remove_dir(&self.path);
-    }
-}
-
-/// Writes `text` into the private staging directory with `create_new` and mode
-/// `0o600`. The guard is armed right after creation, so a collision never
-/// unlinks a file this run does not own. The parent chain is re-verified first
-/// and the open descriptor must resolve inside `canonical_root`.
+/// Writes `text` into a fresh sibling temp file next to `dest` with
+/// `create_new` and mode `0o600`. The inode identity comes from the opened
+/// descriptor, so nothing can be swapped between creation and recording. The
+/// parent chain is re-verified first and the descriptor must resolve inside
+/// `canonical_root`.
 fn stage(
     dest: &Path,
     text: &str,
-    stage_dir: &StagedDir,
     parents: &[PinnedDir],
     canonical_root: &Path,
 ) -> Result<Staged, (u8, String)> {
@@ -290,8 +244,9 @@ fn stage(
         .file_name()
         .ok_or_else(|| usage_err(format!("{} has no file name", dest.display())))?
         .to_string_lossy();
-    let temp = stage_dir.path.join(format!(
-        ".{name}.tmp-{}",
+    let temp = dest.with_file_name(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
         STAGE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     verify_dirs(parents)?;
@@ -691,18 +646,10 @@ pub fn run(args: &[String]) -> CliResult {
             format!("cannot resolve {}: {error}", args.out_dir.display()),
         )
     })?;
-    let stage_dir = StagedDir::create(&args.out_dir, &out_chain)?;
-    let staged_pdbqt = stage(
-        &pdbqt_out,
-        &result.pdbqt_text,
-        &stage_dir,
-        &pdbqt_chain,
-        &canonical_out,
-    )?;
+    let staged_pdbqt = stage(&pdbqt_out, &result.pdbqt_text, &pdbqt_chain, &canonical_out)?;
     let staged_manifest = stage(
         &manifest_out,
         &result.manifest_text,
-        &stage_dir,
         &out_chain,
         &canonical_out,
     )?;

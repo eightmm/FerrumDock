@@ -408,18 +408,16 @@ impl ExternalRescorer {
                 }
             })?;
 
-        enum Stop {
-            Timeout,
-            Overflow {
-                stream: &'static str,
-                limit: usize,
-                killed: bool,
-            },
-        }
+        // Overflow observations are monotonic: a stream that grew past its cap
+        // stays an overflow even if the adapter truncates it before exit.
+        let mut saw_stdout_overflow = false;
+        let mut saw_stderr_overflow = false;
         let started = Instant::now();
-        let waited: Result<Result<std::process::ExitStatus, Stop>, io::Error> = loop {
+        let mut killed_by_us = false;
+        let mut timed_out = false;
+        let waited: Result<std::process::ExitStatus, io::Error> = loop {
             match child.try_wait() {
-                Ok(Some(status)) => break Ok(Ok(status)),
+                Ok(Some(status)) => break Ok(status),
                 Ok(None) => {}
                 Err(error) => {
                     let _ = child.kill();
@@ -427,104 +425,51 @@ impl ExternalRescorer {
                     break Err(error);
                 }
             }
-            let stop = if stdout_file.len().is_ok_and(|len| len > limit as u64) {
-                Some(Stop::Overflow {
-                    stream: "stdout",
-                    limit,
-                    killed: false,
-                })
-            } else if stderr_file
+            saw_stdout_overflow |= stdout_file.len().is_ok_and(|len| len > limit as u64);
+            saw_stderr_overflow |= stderr_file
                 .len()
-                .is_ok_and(|len| len > MAX_STDERR_FILE_BYTES)
-            {
-                Some(Stop::Overflow {
-                    stream: "stderr",
-                    limit: MAX_STDERR_FILE_BYTES as usize,
-                    killed: false,
-                })
-            } else if started.elapsed() >= timeout {
-                Some(Stop::Timeout)
-            } else {
-                None
-            };
-            if let Some(stop) = stop {
-                // Exited before any kill: always use the single post-exit
-                // pipeline below so the reported outcome is deterministic.
+                .is_ok_and(|len| len > MAX_STDERR_FILE_BYTES);
+            let overflow = saw_stdout_overflow || saw_stderr_overflow;
+            if overflow || started.elapsed() >= timeout {
+                // Exited before any kill: use the post-exit pipeline below.
                 if let Some(status) = child.try_wait().map_err(RescoreError::AdapterIo)? {
-                    break Ok(Ok(status));
+                    break Ok(status);
                 }
                 let kill_sent = child.kill().is_ok();
                 let status = child.wait().map_err(RescoreError::AdapterIo)?;
-                if !(kill_sent && was_sigkilled(&status)) {
-                    break Ok(Ok(status));
-                }
-                break Ok(Err(match stop {
-                    Stop::Timeout => Stop::Timeout,
-                    Stop::Overflow {
-                        stream: orig_stream,
-                        limit: orig_limit,
-                        ..
-                    } => {
-                        // Deterministic priority: stdout, then stderr, else the
-                        // originally observed overflow.
-                        let (stream, cap) =
-                            if stdout_file.len().map_err(RescoreError::AdapterIo)? > limit as u64 {
-                                ("stdout", limit)
-                            } else if stderr_file.len().map_err(RescoreError::AdapterIo)?
-                                > MAX_STDERR_FILE_BYTES
-                            {
-                                ("stderr", MAX_STDERR_FILE_BYTES as usize)
-                            } else {
-                                (orig_stream, orig_limit)
-                            };
-                        Stop::Overflow {
-                            stream,
-                            limit: cap,
-                            killed: true,
-                        }
-                    }
-                }));
+                killed_by_us = kill_sent && was_sigkilled(&status);
+                timed_out = !overflow;
+                break Ok(status);
             }
             thread::sleep(POLL_INTERVAL);
         };
         let stderr_text =
             String::from_utf8_lossy(&stderr_file.read_head(MAX_STDERR_BYTES).unwrap_or_default())
                 .into_owned();
-        let status = match waited.map_err(RescoreError::AdapterIo)? {
-            Ok(status) => status,
-            Err(Stop::Overflow {
-                stream,
-                limit,
-                killed,
-            }) => {
-                return Err(RescoreError::OutputTooLarge {
-                    stream,
-                    limit,
-                    killed,
-                    stderr: stderr_text,
-                })
-            }
-            Err(Stop::Timeout) => {
-                return Err(RescoreError::Timeout {
-                    limit: timeout,
-                    stderr: stderr_text,
-                })
-            }
-        };
-        // A fast-exiting adapter can overflow between the last poll and exit.
-        if stdout_file.len().map_err(RescoreError::AdapterIo)? > limit as u64 {
+        let status = waited.map_err(RescoreError::AdapterIo)?;
+        // Re-sample after exit: an adapter can overflow between the last poll and exit.
+        saw_stdout_overflow |= stdout_file.len().map_err(RescoreError::AdapterIo)? > limit as u64;
+        saw_stderr_overflow |=
+            stderr_file.len().map_err(RescoreError::AdapterIo)? > MAX_STDERR_FILE_BYTES;
+        if saw_stdout_overflow || saw_stderr_overflow {
             return Err(RescoreError::OutputTooLarge {
-                stream: "stdout",
-                limit,
-                killed: false,
+                stream: if saw_stdout_overflow {
+                    "stdout"
+                } else {
+                    "stderr"
+                },
+                limit: if saw_stdout_overflow {
+                    limit
+                } else {
+                    MAX_STDERR_FILE_BYTES as usize
+                },
+                killed: killed_by_us,
                 stderr: stderr_text,
             });
         }
-        if stderr_file.len().map_err(RescoreError::AdapterIo)? > MAX_STDERR_FILE_BYTES {
-            return Err(RescoreError::OutputTooLarge {
-                stream: "stderr",
-                limit: MAX_STDERR_FILE_BYTES as usize,
-                killed: false,
+        if timed_out && killed_by_us {
+            return Err(RescoreError::Timeout {
+                limit: timeout,
                 stderr: stderr_text,
             });
         }
