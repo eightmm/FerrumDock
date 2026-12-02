@@ -432,7 +432,9 @@ pub fn verify_atom_typing_snapshots(
                         "XS type mismatch: expected {:?}, got {:?} (id={})",
                         expected_xs, actual_xs, s.xs_type_id
                     ))
-                } else if (s.radius_angstrom - exp_r).abs() > 1e-12 {
+                } else if !s.radius_angstrom.is_finite()
+                    || (s.radius_angstrom - exp_r).abs() > 1e-12
+                {
                     Some(format!(
                         "radius mismatch: expected {exp_r}, got {}",
                         s.radius_angstrom

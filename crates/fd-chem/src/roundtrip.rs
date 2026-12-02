@@ -300,7 +300,33 @@ impl MoleculeSnapshot {
                 .collect(),
             self.declared_parity
                 .iter()
-                .map(|(&k, &v)| (r(k), v))
+                .map(|(&k, &v)| {
+                    let orig_n = self.neighbors(k);
+                    let mapped_v = if (v == 1 || v == 2) && (orig_n.len() == 3 || orig_n.len() == 4)
+                    {
+                        let mapped_seq: Vec<u64> = orig_n.iter().map(|&nid| r(nid)).collect();
+                        let mut inversions = 0usize;
+                        for i in 0..mapped_seq.len() {
+                            for j in (i + 1)..mapped_seq.len() {
+                                if mapped_seq[i] > mapped_seq[j] {
+                                    inversions += 1;
+                                }
+                            }
+                        }
+                        if inversions % 2 == 1 {
+                            if v == 1 {
+                                2
+                            } else {
+                                1
+                            }
+                        } else {
+                            v
+                        }
+                    } else {
+                        v
+                    };
+                    (r(k), mapped_v)
+                })
                 .collect(),
             self.either_bonds
                 .iter()

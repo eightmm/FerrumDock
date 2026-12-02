@@ -126,6 +126,7 @@ impl McProposalMinimizer for DeterministicLandscapeMinimizer {
         if self.fail_on_proposal == Some(proposal_index) {
             return Ok(ProposalMinimizeOutcome {
                 pose: candidate_pose.clone(),
+                heavy_atom_coords: vec![candidate_pose.translation],
                 inter_energy: 0.0,
                 intra_energy: 0.0,
                 box_penalty: 0.0,
@@ -168,6 +169,7 @@ impl McProposalMinimizer for DeterministicLandscapeMinimizer {
         };
 
         Ok(ProposalMinimizeOutcome {
+            heavy_atom_coords: vec![out.translation],
             pose: out,
             inter_energy: inter,
             intra_energy: intra,
@@ -378,4 +380,105 @@ fn cancellation_and_strict_eval_budget_stop_cleanly() {
     assert!(c.counters.joint_evaluations <= 15);
     assert_eq!(c.counters.proposals_completed, 3);
     assert_eq!(c.counters.joint_evaluations, 15);
+}
+
+#[test]
+fn archive_uses_heavy_atom_rmsd_and_error_rolls_back_rng() {
+    let mut ring = CandidateArchiveRing::new(8, 2.0, Some(10.0)).unwrap();
+    let p0 = LocalOptPoseF32 {
+        translation: [0.0, 0.0, 0.0],
+        orientation: [1.0, 0.0, 0.0, 0.0],
+        torsions: vec![],
+    };
+    let angle = 0.5f32;
+    let p_rot = LocalOptPoseF32 {
+        translation: [0.0, 0.0, 0.0],
+        orientation: [(0.5 * angle).cos(), 0.0, 0.0, (0.5 * angle).sin()],
+        torsions: vec![],
+    };
+    // 10 Å lever arm rotated by 0.5 rad produces ~4.95 Å RMSD (> 2.0 Å cutoff) and must NOT be discarded.
+    let s0 = McPoseSnapshot::from_evaluated(
+        p0.clone(),
+        -6.0,
+        0.0,
+        0.0,
+        -6.0,
+        1e-4,
+        0.0,
+        1e-4,
+        0,
+        Some(LocalOptTermination::GradientConverged),
+    )
+    .unwrap()
+    .with_heavy_atom_coords(vec![[10.0, 0.0, 0.0], [-10.0, 0.0, 0.0]])
+    .unwrap();
+    let r = 10.0f32;
+    let s1 = McPoseSnapshot::from_evaluated(
+        p_rot,
+        -5.5,
+        0.0,
+        0.0,
+        -5.5,
+        1e-4,
+        0.0,
+        1e-4,
+        1,
+        Some(LocalOptTermination::GradientConverged),
+    )
+    .unwrap()
+    .with_heavy_atom_coords(vec![
+        [r * angle.cos(), r * angle.sin(), 0.0],
+        [-r * angle.cos(), -r * angle.sin(), 0.0],
+    ])
+    .unwrap();
+    let s_near_worse = McPoseSnapshot::from_evaluated(
+        p0,
+        -5.0,
+        0.0,
+        0.0,
+        -5.0,
+        1e-4,
+        0.0,
+        1e-4,
+        2,
+        Some(LocalOptTermination::GradientConverged),
+    )
+    .unwrap()
+    .with_heavy_atom_coords(vec![[10.1, 0.0, 0.0], [-10.1, 0.0, 0.0]])
+    .unwrap();
+    assert!(ring.offer(0, &s0));
+    assert!(ring.offer(0, &s1));
+    assert!(!ring.offer(0, &s_near_worse));
+    assert_eq!(ring.entries.len(), 2);
+
+    struct ErrMinimizer;
+    impl McProposalMinimizer for ErrMinimizer {
+        fn minimize_proposal(
+            &mut self,
+            _chain_id: u32,
+            _proposal_index: u64,
+            _candidate_pose: &LocalOptPoseF32,
+            _bounds: &LocalOptWorkspaceBounds,
+            _reserved_eval_budget: u32,
+        ) -> Result<ProposalMinimizeOutcome, CudaError> {
+            Err(CudaError::InvalidInput("simulated device launch error"))
+        }
+    }
+    let cfg = BoundedMcChunkConfig {
+        max_proposals_per_chunk: 2,
+        max_evals_per_chunk: 16,
+        total_proposals_per_chain: 4,
+        total_evals_per_chain: 32,
+        max_consecutive_local_failures: 0,
+        check_cancel_between_proposals: true,
+    };
+    let chains = build_chains(1, 8);
+    let orig_rng = chains[0].rng;
+    let orig_mut = chains[0].mutation_state;
+    let mut driver = BoundedMcChunkDriver::new(cfg, chains).unwrap();
+    assert!(driver
+        .step_chunk(&mut ErrMinimizer, &McCancellationFlag::new())
+        .is_err());
+    assert_eq!(driver.chains()[0].rng, orig_rng);
+    assert_eq!(driver.chains()[0].mutation_state, orig_mut);
 }

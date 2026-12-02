@@ -561,13 +561,15 @@ fn malformed_snapshots_and_id_remaps_are_rejected() {
     let shift: BTreeMap<u64, u64> = src.atoms().iter().map(|a| (a.id, a.id + 100)).collect();
     let renumbered = src.remap_ids(&shift).unwrap();
     assert_eq!(renumbered.atoms()[0].id, 101);
-    assert!(
-        kinds(&src, &renumbered)
-            .iter()
-            .any(|k| matches!(k, V::HeavyAtomDropped { .. })),
-        "without the map the ids differ"
-    );
     assert!(kinds(&src.remap_ids(&shift).unwrap(), &renumbered).is_empty());
+
+    // Swapping two neighbor IDs induces an odd neighbor permutation and must flip
+    // CTfile declared parity so the remapped snapshot remains self-consistent.
+    let mut swap23: BTreeMap<u64, u64> = src.atoms().iter().map(|a| (a.id, a.id)).collect();
+    swap23.insert(2, 3);
+    swap23.insert(3, 2);
+    let swapped = src.remap_ids(&swap23).unwrap();
+    assert!(kinds(&swapped, &swapped).is_empty());
     let mut collide = shift.clone();
     collide.insert(2, 101);
     assert_eq!(

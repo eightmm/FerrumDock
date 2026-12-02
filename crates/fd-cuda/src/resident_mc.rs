@@ -126,6 +126,7 @@ const fn splitmix64_step(state: u64) -> (u64, u64) {
 #[derive(Debug, Clone, PartialEq)]
 pub struct McPoseSnapshot {
     pub pose: LocalOptPoseF32,
+    pub heavy_atom_coords: Vec<[f32; 3]>,
     pub inter_energy: f32,
     pub intra_energy: f32,
     pub box_penalty: f32,
@@ -147,6 +148,7 @@ impl McPoseSnapshot {
                 orientation: [1.0, 0.0, 0.0, 0.0],
                 torsions: vec![0.0; num_torsions],
             },
+            heavy_atom_coords: Vec::new(),
             inter_energy: 0.0,
             intra_energy: 0.0,
             box_penalty: 0.0,
@@ -158,6 +160,20 @@ impl McPoseSnapshot {
             origin_proposal: 0,
             local_termination: None,
         }
+    }
+
+    /// Attach validated Cartesian heavy-atom coordinates (in Ångströms) for archive RMSD filtering.
+    pub fn with_heavy_atom_coords(mut self, coords: Vec<[f32; 3]>) -> Result<Self, CudaError> {
+        if coords
+            .iter()
+            .any(|p| !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite())
+        {
+            return Err(CudaError::InvalidInput(
+                "heavy-atom coordinates must be finite",
+            ));
+        }
+        self.heavy_atom_coords = coords;
+        Ok(self)
     }
 
     /// Construct a validated initial snapshot from an evaluated starting pose.
@@ -192,6 +208,7 @@ impl McPoseSnapshot {
             && local_termination != Some(LocalOptTermination::NumericalFailure);
         Ok(Self {
             pose,
+            heavy_atom_coords: Vec::new(),
             inter_energy,
             intra_energy,
             box_penalty,
@@ -416,6 +433,7 @@ pub struct ArchivedCandidate {
     pub chain_id: u32,
     pub proposal_index: u64,
     pub pose: LocalOptPoseF32,
+    pub heavy_atom_coords: Vec<[f32; 3]>,
     pub inter_energy: f32,
     pub intra_energy: f32,
     pub box_penalty: f32,
@@ -498,12 +516,11 @@ impl CandidateArchiveRing {
             }
         }
 
-        // Reject near-duplicate poses that are no better than an existing close pose.
-        if let Some(dup_idx) = self
-            .entries
-            .iter()
-            .position(|e| pose_distance_proxy(&e.pose, &snap.pose) < self.rmsd_cutoff_angstrom)
-        {
+        // Reject near-duplicate poses strictly by Cartesian heavy-atom RMSD in angstroms.
+        if let Some(dup_idx) = self.entries.iter().position(|e| {
+            cartesian_rmsd_angstrom(&e.heavy_atom_coords, &snap.heavy_atom_coords)
+                .is_some_and(|rmsd| rmsd < self.rmsd_cutoff_angstrom)
+        }) {
             if snap.total_energy >= self.entries[dup_idx].total_energy {
                 return false;
             }
@@ -559,6 +576,7 @@ impl CandidateArchiveRing {
             chain_id,
             proposal_index: snap.origin_proposal,
             pose: snap.pose.clone(),
+            heavy_atom_coords: snap.heavy_atom_coords.clone(),
             inter_energy: snap.inter_energy,
             intra_energy: snap.intra_energy,
             box_penalty: snap.box_penalty,
@@ -593,25 +611,25 @@ fn normalize_neg_zero(x: f32) -> f32 {
     }
 }
 
-/// Coordinate-independent pose distance proxy (angstroms + weighted angular delta).
-fn pose_distance_proxy(a: &LocalOptPoseF32, b: &LocalOptPoseF32) -> f32 {
-    let dt2 = (a.translation[0] - b.translation[0]).powi(2)
-        + (a.translation[1] - b.translation[1]).powi(2)
-        + (a.translation[2] - b.translation[2]).powi(2);
-    let dot = (a.orientation[0] * b.orientation[0]
-        + a.orientation[1] * b.orientation[1]
-        + a.orientation[2] * b.orientation[2]
-        + a.orientation[3] * b.orientation[3])
-        .abs()
-        .clamp(0.0, 1.0);
-    let rot_angle = 2.0 * dot.acos();
-    let tor_sq: f32 = a
-        .torsions
+/// Receptor-frame heavy-atom RMSD in angstroms when both coordinate slices are present and equal length.
+fn cartesian_rmsd_angstrom(a: &[[f32; 3]], b: &[[f32; 3]]) -> Option<f32> {
+    if a.is_empty() || a.len() != b.len() {
+        return None;
+    }
+    let sum_sq: f64 = a
         .iter()
-        .zip(&b.torsions)
-        .map(|(x, y)| wrap_pi_f32(x - y).powi(2))
+        .zip(b)
+        .map(|(p, q)| {
+            let dx = f64::from(p[0]) - f64::from(q[0]);
+            let dy = f64::from(p[1]) - f64::from(q[1]);
+            let dz = f64::from(p[2]) - f64::from(q[2]);
+            dx * dx + dy * dy + dz * dz
+        })
         .sum();
-    (dt2 + rot_angle * rot_angle + tor_sq).sqrt()
+    if !sum_sq.is_finite() {
+        return None;
+    }
+    Some((sum_sq / (a.len() as f64)).sqrt() as f32)
 }
 
 /// Exact per-chain acceptance and evaluation counters.
@@ -766,6 +784,7 @@ impl BoundedMcChunkConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProposalMinimizeOutcome {
     pub pose: LocalOptPoseF32,
+    pub heavy_atom_coords: Vec<[f32; 3]>,
     pub inter_energy: f32,
     pub intra_energy: f32,
     pub box_penalty: f32,
@@ -953,26 +972,48 @@ impl BoundedMcChunkDriver {
                 }
 
                 let proposal_idx = chain.counters.proposals_completed;
+                let saved_rng = chain.rng;
+                let saved_mut_state = chain.mutation_state;
+                let saved_cand = chain.candidate_pose.clone();
                 chain.rng.proposal_index = proposal_idx;
 
-                let mutated = propose_mutation(
+                let mutated = match propose_mutation(
                     &chain.current_pose.pose,
                     &chain.mutation_config,
                     &mut chain.rng,
                     &mut chain.mutation_state,
-                )?;
+                ) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        chain.rng = saved_rng;
+                        chain.mutation_state = saved_mut_state;
+                        chain.candidate_pose = saved_cand;
+                        return Err(e);
+                    }
+                };
                 chain.candidate_pose = McPoseSnapshot::uninitialized(mutated.torsions.len());
                 chain.candidate_pose.pose = mutated.clone();
                 chain.candidate_pose.origin_proposal = proposal_idx;
 
-                let outcome = minimizer.minimize_proposal(
+                let outcome = match minimizer.minimize_proposal(
                     chain.chain_id,
                     proposal_idx,
                     &mutated,
                     &chain.workspace_bounds,
                     needed_budget,
-                )?;
+                ) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        chain.rng = saved_rng;
+                        chain.mutation_state = saved_mut_state;
+                        chain.candidate_pose = saved_cand;
+                        return Err(e);
+                    }
+                };
                 if outcome.evaluations > needed_budget {
+                    chain.rng = saved_rng;
+                    chain.mutation_state = saved_mut_state;
+                    chain.candidate_pose = saved_cand;
                     return Err(CudaError::InvalidInput(
                         "minimizer exceeded reserved evaluation budget",
                     ));
@@ -1116,7 +1157,8 @@ fn apply_proposal_outcome(
         chain.mutation_config.feasibility_tolerance,
         proposal_idx,
         Some(outcome.termination),
-    )?;
+    )?
+    .with_heavy_atom_coords(outcome.heavy_atom_coords)?;
     chain.candidate_pose = snap.clone();
 
     if snap.feasible {

@@ -1,4 +1,6 @@
-use fd_cuda::hetero_dispatch::{plan, settle, DispatchItem, Disposition, Fault};
+use fd_cuda::hetero_dispatch::{
+    plan, settle, settle_with_attempted, DispatchItem, Disposition, Fault,
+};
 use fd_cuda::heterogeneous::LigandTask;
 use fd_cuda::{CudaScoringProfile, FdLocalOptAtomF32, LocalOptLigandDesc};
 
@@ -112,7 +114,29 @@ fn fault_isolated_to_owning_task() {
     );
     assert_eq!(s[1].disposition, Disposition::Failed);
     assert_eq!(s[2].disposition, Disposition::Requeue { attempt: 1 });
-    assert_eq!((s[2].rng_seed, s[2].eval_budget), (1002, 500));
+    assert_eq!(
+        (
+            s[2].rng_seed,
+            s[2].eval_budget,
+            s[2].evals_spent,
+            s[2].attempted_evals
+        ),
+        (1002, 500, 0, 0)
+    );
+    // Partial attempted work on incomplete tasks accounts spent compute separately
+    // while preserving the full scientific retry budget.
+    let sp = settle_with_attempted(b, &[(0, 120)], &[(2, 175)], Some(Fault::Task(1)), 3).unwrap();
+    assert_eq!(
+        (sp[2].eval_budget, sp[2].evals_spent, sp[2].attempted_evals),
+        (500, 0, 175)
+    );
+    assert_eq!(sp[2].disposition, Disposition::Requeue { attempt: 1 });
+    // Saturated attempt u32::MAX must not overflow when checking retry limit.
+    let mut max_attempt_items = vec![item(9, 1, &l)];
+    max_attempt_items[0].attempt = u32::MAX;
+    let mb = &plan(&max_attempt_items, u64::MAX, 8).unwrap().batches[0];
+    let sm = settle(mb, &[], Some(Fault::Batch), u32::MAX).unwrap();
+    assert_eq!(sm[0].disposition, Disposition::Failed);
     // Unattributed fault at the last attempt fails instead of requeueing forever.
     let s = settle(b, &[], Some(Fault::Batch), 1).unwrap();
     assert!(s.iter().all(|x| x.disposition == Disposition::Failed));

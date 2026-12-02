@@ -204,18 +204,33 @@ pub struct Settlement {
     pub task_id: u64,
     pub rng_seed: u64,
     pub eval_budget: u64,
+    /// Completed evaluations credited to a finished task (`0` on incomplete/faulted attempts).
     pub evals_spent: u64,
+    /// Total evaluations expended during this attempt (including partial work before a fault).
+    pub attempted_evals: u64,
     pub disposition: Disposition,
 }
 
 /// Produce exactly one settlement per batch task. `completed` lists
 /// `(task_id, evals_used)` for tasks whose results were safely retrieved.
-/// Completed tasks are never altered by a peer's fault; an attributed fault
-/// fails only its task; an unattributed fault requeues unfinished tasks until
-/// `max_attempts` is reached, then fails them.
+/// Launch-before-work faults account zero attempted evaluations; see
+/// [`settle_with_attempted`] when partial work was expended prior to a fault.
 pub fn settle(
     batch: &Microbatch,
     completed: &[(u64, u64)],
+    fault: Option<Fault>,
+    max_attempts: u32,
+) -> Result<Vec<Settlement>, CudaError> {
+    settle_with_attempted(batch, completed, &[], fault, max_attempts)
+}
+
+/// Settle a microbatch while accounting for partial `attempted_evals` already
+/// expended on unfinished/faulted tasks separately from completed `evals_spent`,
+/// preserving full per-task `eval_budget` on retry.
+pub fn settle_with_attempted(
+    batch: &Microbatch,
+    completed: &[(u64, u64)],
+    attempted_evals: &[(u64, u64)],
     fault: Option<Fault>,
     max_attempts: u32,
 ) -> Result<Vec<Settlement>, CudaError> {
@@ -224,6 +239,18 @@ pub fn settle(
         let entry = batch.entries.iter().find(|e| e.task_id == id);
         if entry.is_none_or(|e| used > e.eval_budget) || done.insert(id, used).is_some() {
             return Err(invalid("completed task unknown, duplicate or over budget"));
+        }
+    }
+    let mut partial = BTreeMap::new();
+    for &(id, spent) in attempted_evals {
+        let entry = batch.entries.iter().find(|e| e.task_id == id);
+        if entry.is_none_or(|e| spent > e.eval_budget)
+            || done.contains_key(&id)
+            || partial.insert(id, spent).is_some()
+        {
+            return Err(invalid(
+                "attempted task unknown, completed, duplicate or over budget",
+            ));
         }
     }
     match fault {
@@ -241,23 +268,29 @@ pub fn settle(
         .entries
         .iter()
         .map(|e| {
-            let (evals_spent, disposition) = if let Some(&used) = done.get(&e.task_id) {
-                (used, Disposition::Done)
-            } else if fault == Some(Fault::Task(e.task_id)) || e.attempt + 1 >= max_attempts {
-                (0, Disposition::Failed)
+            let (evals_spent, attempted, disposition) = if let Some(&used) = done.get(&e.task_id) {
+                (used, used, Disposition::Done)
             } else {
-                (
-                    0,
-                    Disposition::Requeue {
-                        attempt: e.attempt + 1,
-                    },
-                )
+                let attempted = partial.get(&e.task_id).copied().unwrap_or(0);
+                let next_attempt = e.attempt.saturating_add(1);
+                if fault == Some(Fault::Task(e.task_id)) || next_attempt >= max_attempts {
+                    (0, attempted, Disposition::Failed)
+                } else {
+                    (
+                        0,
+                        attempted,
+                        Disposition::Requeue {
+                            attempt: next_attempt,
+                        },
+                    )
+                }
             };
             Settlement {
                 task_id: e.task_id,
                 rng_seed: e.rng_seed,
                 eval_budget: e.eval_budget,
                 evals_spent,
+                attempted_evals: attempted,
                 disposition,
             }
         })

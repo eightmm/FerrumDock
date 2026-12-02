@@ -199,6 +199,8 @@ pub fn derive_chain_rng_seed(seed: u64, ligand_identity_hash: u64, chain_id: usi
 /// Persistent GPU workspace for bounded GPU-resident Metropolis MC chunks.
 pub struct GpuMcWorkspace {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    grid_id: u64,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     context: std::sync::Arc<crate::CudaContext>,
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     function: crate::CudaFunction,
@@ -370,6 +372,7 @@ impl GpuMcWorkspace {
                 work_atom_grads: crate::CudaBuffer::alloc(Arc::clone(&context), atom_work)?,
                 work_vecs: crate::CudaBuffer::alloc(Arc::clone(&context), vec_work)?,
                 work_hessian: crate::CudaBuffer::alloc(Arc::clone(&context), hess_work)?,
+                grid_id: grid.grid_id(),
                 context,
                 function,
                 profile: grid.profile(),
@@ -512,6 +515,11 @@ impl GpuMcWorkspace {
             if grid.build_weights().is_some_and(|w| w != self.weights_host) {
                 return Err(CudaError::InvalidInput(
                     "MC workspace weights differ from the weights the grid was built with",
+                ));
+            }
+            if grid.grid_id() != self.grid_id {
+                return Err(CudaError::InvalidInput(
+                    "MC workspace is bound to a different receptor grid; reinitialize for a new grid",
                 ));
             }
             if !Arc::ptr_eq(&self.context, grid.context()) {

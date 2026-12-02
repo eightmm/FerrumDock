@@ -428,6 +428,15 @@ fn live_blackwell_cr07_resident_mc_and_bench() {
             );
         }
 
+        // Grid binding check: running initialized chains against another grid object must fail.
+        if complex_name == "3ptb" {
+            let other_fx = load_complex(&session, "3ptb");
+            assert!(matches!(
+                ws_a.run_chunk(&other_fx.gpu_grid, opts_8),
+                Err(fd_cuda::CudaError::InvalidInput(_))
+            ));
+        }
+
         // Different seed produces distinct trajectory.
         let poses_diff_seed = sample_initial_chain_poses(&fx.system, num_chains, nt, 1337);
         ws_b.init_chains(&poses_diff_seed, 1337, 0x9e37, Some(32 * 900))

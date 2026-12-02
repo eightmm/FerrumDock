@@ -304,8 +304,15 @@ fn validate_batch(
     Ok(())
 }
 
+static NEXT_GRID_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_grid_id() -> u64 {
+    NEXT_GRID_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub struct GpuReceptorGrid {
+    grid_id: u64,
     context: std::sync::Arc<crate::CudaContext>,
     module: std::sync::Arc<crate::CudaModule>,
     ptx_source: &'static str,
@@ -318,6 +325,10 @@ pub struct GpuReceptorGrid {
 }
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 impl GpuReceptorGrid {
+    /// Monotonic process-local identifier distinguishing distinct uploaded or built grids.
+    pub fn grid_id(&self) -> u64 {
+        self.grid_id
+    }
     /// Provenance tag of the module that owns/built this grid (`"bundled"`,
     /// `"nvcc"`, or `"rust-bundled"`).
     pub fn ptx_source(&self) -> &'static str {
@@ -361,6 +372,9 @@ pub struct GpuReceptorGrid {
 }
 #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
 impl GpuReceptorGrid {
+    pub fn grid_id(&self) -> u64 {
+        0
+    }
     pub fn ptx_source(&self) -> &'static str {
         "unavailable"
     }
@@ -417,6 +431,7 @@ impl crate::CudaSession {
             "bundled"
         };
         Ok(GpuReceptorGrid {
+            grid_id: next_grid_id(),
             context: Arc::clone(&self.context),
             module: Arc::clone(&self.grid_module),
             ptx_source,
@@ -534,6 +549,7 @@ impl crate::CudaSession {
             return Err(CudaError::InvalidInput("nonfinite device grid value"));
         }
         let grid = GpuReceptorGrid {
+            grid_id: next_grid_id(),
             context: Arc::clone(c),
             module: Arc::clone(module),
             ptx_source,
