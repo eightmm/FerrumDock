@@ -11,15 +11,16 @@ optimization. External final rescoring is optional.
 단일 복합체 도킹(`dock`)과 단일 장치 배치 스크리닝(`screen`)을 실행할 수
 있습니다. Vina/Vinardo pair 항은 해석식이며 전체 Vina/GNINA 호환성은 검증
 범위 밖입니다. 다중 GPU 풀은 라이브러리에 구현되어 있고 물리 GPU 2대 이상의
-검증은 남아 있습니다. 최적화기 비교는 [FD-009 보고서](benchmarks/fd009_optimizer_report.md)를
-참고하세요.
+검증과 CLI 작업 분배는 남아 있습니다.
+[FD-009 최적화기 비교 보고서](benchmarks/fd009_optimizer_report.md)
 
 ## Current status
 
 FerrumDock provides experimental CPU and CUDA empirical docking on externally
 prepared `.fdmol` + PDBQT inputs. The recorded end-to-end comparison covers four
-complexes. Pair terms use analytic equations, and full Vina/GNINA parity remains
-unclaimed. [FD-008.04 report](benchmarks/fd008_upstream_comparison.md)
+complexes. The pair potential is analytic. Upstream Vina spline tables are
+unimplemented, and full Vina/GNINA parity remains unclaimed.
+[FD-008.04 report](benchmarks/fd008_upstream_comparison.md)
 
 | Capability | Status |
 | --- | --- |
@@ -30,15 +31,15 @@ unclaimed. [FD-008.04 report](benchmarks/fd008_upstream_comparison.md)
 | Single-complex `dock` (FD-008, Q-007) | CPU/CUDA grid search, Vina/Vinardo, PDBQT/SDF/TSV/JSON artifacts, and optional CPU final direct rescoring or minimization via `--refine-direct none\|rescore\|minimize` (default `none`). FD-008.04 records 86 total CUDA and PyPI `vina 1.2.7` runs. [Comparison](benchmarks/fd008_upstream_comparison.md) |
 | Optimizer comparison (FD-009) | Four complexes, seeds 42–44 and automorphism-corrected RMSD. CUDA `opt01` history `m = 3, 5, 7` measured, `m = 11` rejected at `FD_LBFGS_MAX_HISTORY=7`. `opt00` remains the default. [Report](benchmarks/fd009_optimizer_report.md), [manifest](benchmarks/fd009_manifest.json) |
 | `screen` and CUDA batch solver (FD-010) | The single-device CLI records atom/torsion buckets, stage timings and receptor-grid cache metrics. The separate `cross_ligand` library solver can pack compatible requests for the same ligand into a shared-grid launch. [CLI benchmark](benchmarks/fd010_screening_report.md), [solver](crates/fd-cuda/src/cross_ligand.rs) |
-| CUDA device pool (FD-011) | Per-device workers and bounded grid caches. Verified on one live GPU and with simulated 2- and 4-device scheduling and failure tests. Physical 2+ GPU validation remains open. [Pool](crates/fd-cuda/src/multi_gpu.rs), [live test coverage](crates/fd-cuda/tests/multi_gpu_and_batch.rs) |
-| External final rescoring (FD-012.01/.02) | No-gradient `fd-rescore-batch-v1` subprocess library contract. External predictions retain their declared direction and scale separately from empirical scores. Trained model weights are unimplemented. [Rescorer](crates/fd-scoring/src/rescore.rs) |
-| AD4 and custom terms (FD-014.03/.04) | CPU analytic AutoDock 4.2 pair energies and Cartesian gradients, plus seven composable CPU pair terms. AD4 GPU grids and docking are unimplemented. [AD4](crates/fd-scoring/src/ad4.rs), [custom terms](crates/fd-scoring/src/custom.rs) |
-| Raw-input gateway and external preparation | The current `inspect-input` covers PDB, PDBQT and SDF V2000. The library adds SDF V3000, mmCIF `_atom_site` and single-frame XYZ parsers plus a runner that validates external `fdmol-v1` + PDBQT output. Chemistry preparation is external. [Gateway](crates/fd-chem/src/gateway.rs), [runner](crates/fd-chem/src/prep_adapter.rs) |
+| CUDA device pool (FD-011) | Per-device workers and bounded grid caches. Verified on one live GPU and with simulated 2- and 4-device scheduling and failure tests. Physical 2+ GPU validation and CLI fan-out remain open. [Pool](crates/fd-cuda/src/multi_gpu.rs), [live test coverage](crates/fd-cuda/tests/multi_gpu_and_batch.rs) |
+| External final rescoring (FD-012.01/.02) | `rescore` runs the no-gradient `fd-rescore-batch-v1` subprocess through `fd_scoring::rescore`. External predictions retain their declared direction and scale separately from empirical scores. Trained model weights are unimplemented. [Rescorer](crates/fd-scoring/src/rescore.rs) |
+| AD4 and custom terms (FD-014.03/.04) | `score-pair --ad4 --ad4-a TYPE --ad4-b TYPE --distance ANGSTROM` evaluates CPU AutoDock 4.2 pair energies and Cartesian gradients via `fd_scoring::ad4`. The library also provides seven composable CPU pair terms. AD4 GPU grids and docking are unimplemented. [AD4](crates/fd-scoring/src/ad4.rs), [custom terms](crates/fd-scoring/src/custom.rs) |
+| Raw-input gateway and external preparation | `inspect-input` accepts `pdb`, `pdbqt`, `sdf` (V2000/V3000), `mmcif` (`_atom_site`) and single-frame `xyz`. XYZ reports `inspected-only` without preparation policy enforcement because it carries no chain, bond or model state. `prepare-input` uses the `fd_chem::prep_adapter` subprocess runner to validate external `fdmol-v1` and PDBQT output. [Gateway](crates/fd-chem/src/gateway.rs), [runner](crates/fd-chem/src/prep_adapter.rs) |
 
-Wave G CLI wiring is in progress alongside this update. It covers
-`prepare-input`, `rescore`, `score-pair --ad4`, `screen --device-ordinals`,
-and `inspect-input` formats `mmcif`, `xyz`, and `sdf-v3000`. The
-[CLI handoff](docs/cli-handoff.md) records the current entry points.
+Wave G1 expanded the CLI in `crates/fd-cli` and added the existing
+`dock --refine-direct` option to top-level `--help`. The recorded checks
+cover CPU CLI behavior, including stub adapters and CUDA device-list validation.
+[CLI handoff](docs/cli-handoff.md), [verification](docs/release-checklist.md#3-recorded-verification-2026-12-02)
 
 `ferrumdock dock --backend cuda` and `screen --backend cuda` probe and execute on a real
 CUDA driver/device and fail explicitly if unavailable. The checked-in PTX is JIT-compiled by the
@@ -73,6 +74,9 @@ cargo run --release -p fd-cli -- dock --receptor fixtures/pdb_complexes/3ptb/rec
 ```
 
 `screen --manifest PATH --out-dir DIR` batch-docks a JSON task manifest on one device.
+`screen --backend cuda --device-ordinals N[,N...]` validates the list with
+`MultiGpuConfig` before the run. One ordinal selects the single-device CUDA
+path. A valid list with two or more ordinals exits with code 1 before any task runs.
 `dock --refine-direct rescore` evaluates the retained poses on the CPU after either
 search backend. `minimize` also attempts bounded CPU local refinement. Both
 modes rerank by the direct objective, with feasibility first, and record grid
@@ -86,11 +90,11 @@ cargo build --release --locked --offline -p fd-cli
 ./target/release/ferrumdock --help
 ```
 
-The pair command uses explicit XS types or manual radii/feature flags. It does
-not infer chemical atom types. Its energy is one pair contribution in kcal/mol,
-not a binding affinity. PDBQT inspection checks atom records only; the included
-fixture is synthetic and is not a prepared molecule. The demo minimizes a
-synthetic quadratic on the CPU. See [examples](examples/README.md).
+`score-pair` uses explicit XS types, manual radii and feature flags, or explicit
+AD4 types in `--ad4` mode. It reports one pair contribution in kcal/mol without
+inferring chemical atom types. `inspect-pdbqt` checks atom records only. Its
+example fixture contains synthetic atom records. The demo minimizes a synthetic
+quadratic on the CPU. [Examples](examples/README.md)
 
 ## Design and implementation guide
 
@@ -125,7 +129,7 @@ behavior, detailed design drafts, remaining work and unresolved choices.
 | `fd-scoring` | Analytic Vina/Vinardo molecular scoring, grid and reporting, AD4 pair reference, custom pair terms and external rescoring |
 | `fd-optim` | CPU BFGS/L-BFGS/cautious-L-BFGS/ADADELTA, MC search, RMSD clustering, batch scheduler & streaming |
 | `fd-cuda` | CUDA driver wrappers, pair/grid kernels, device grid builder, fixed-chart local optimization, shared-grid batch solver and device pool |
-| `fd-cli` | `dock`, `screen` (`--backend cpu\|cuda`, `--scoring vina\|vinardo`), PDBQT/SDF/TSV/JSON writers, `inspect-input`, `inspect-prepared`, `score-complex`, `status` |
+| `fd-cli` | `dock`, `screen` (`--backend cpu\|cuda`, `--scoring vina\|vinardo`), PDBQT/SDF/TSV/JSON writers, `inspect-input`, `inspect-prepared`, `prepare-input`, `rescore`, `score-complex`, `score-pair`, `status` |
 
 The prepared-input validation set contains `3ptb`, `1stp`, `1hsg`, and `10gs`.
 Project license selection (`D-015`/`Q-019`) and release packaging remain open. See the

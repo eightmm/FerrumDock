@@ -24,22 +24,24 @@ The historical starting point is the [bootstrap](bootstrap-validation.md).
 | FD-008 | Implemented for one complex | CPU/CUDA, `opt00`–`opt03`, Vina/Vinardo. Q-007 adds final CPU direct `--refine-direct none\|rescore\|minimize` (default `none`). FD-008.04 records 86 total runs across CUDA and PyPI `vina 1.2.7`. [Q-007](open-decisions.md#q-007-resolution), [report](../benchmarks/fd008_upstream_comparison.md) |
 | FD-009 | **Measured, no promotion** | Automorphism-corrected RMSD, seeds 42–44, and matched-start `opt01` history ablation (`m = 3, 5, 7` measured, `m = 11` rejected at `FD_LBFGS_MAX_HISTORY=7`). `opt00` stays the default. [Report](../benchmarks/fd009_optimizer_report.md), [manifest](../benchmarks/fd009_manifest.json) |
 | FD-010 | Single-device CLI measured, CUDA library solver implemented | `screen` records atom/torsion buckets and stage timings. `fd-cuda::cross_ligand` solves requests against one shared grid and packs compatible requests with identical ligands. The screening measurement used the per-ligand CLI path. [Report](../benchmarks/fd010_screening_report.md), [solver](../crates/fd-cuda/src/cross_ligand.rs) |
-| FD-011 | Device pool implemented, hardware validation partial | `fd-cuda::multi_gpu` has per-device state, bounded caches, task partitioning and failure isolation. Verified on one live GPU and with 2/4 simulated devices, including fault injection. Physical 2+ GPU execution/scaling remain open. [Pool](../crates/fd-cuda/src/multi_gpu.rs), [integration tests](../crates/fd-cuda/tests/multi_gpu_and_batch.rs) |
-| FD-012.01/.02 | Library implemented | `fd-rescore-batch-v1` no-gradient subprocess contract joins by pose ID and carries external score direction/scale separately from empirical scores. Wave G CLI wiring is in progress. [Rescorer](../crates/fd-scoring/src/rescore.rs) |
+| FD-011 | Device pool implemented, hardware validation partial | `fd-cuda::multi_gpu` has per-device state, bounded caches, task partitioning and failure isolation. Verified on one live GPU and with 2/4 simulated devices, including fault injection. Physical 2+ GPU execution/scaling and CLI fan-out remain open. [Pool](../crates/fd-cuda/src/multi_gpu.rs), [integration tests](../crates/fd-cuda/tests/multi_gpu_and_batch.rs) |
+| FD-012.01/.02 | Library and CLI implemented | `rescore` uses the no-gradient `fd-rescore-batch-v1` subprocess contract, joins by pose ID and carries external score direction/scale separately from empirical scores. Stub adapters cover the CLI path. [Rescorer](../crates/fd-scoring/src/rescore.rs), [CLI tests](../crates/fd-cli/tests/cli.rs) |
 | FD-013 | Checklist current | [Release checklist](release-checklist.md); license `D-015`, packaging and CI matrix open |
 | FD-014.01/.02 | Vina/Vinardo CPU and CUDA profiles | CPU reference and profile oracle, CPU/CUDA grids, `score-complex`, `dock`, and `screen` with `--scoring vinardo`. [Crystal-pose comparison](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison) |
-| FD-014.03/.04 | CPU pair-level implementation | AD4.2 energy and Cartesian gradients, plus seven composable CPU terms. AD4 GPU grids/docking remain unimplemented. [AD4](../crates/fd-scoring/src/ad4.rs), [custom terms](../crates/fd-scoring/src/custom.rs) |
-| Raw-input gateway and preparation | Library implemented, expanded CLI wiring in progress | `inspect-input` currently covers PDB/PDBQT/SDF V2000. The library adds SDF V3000, mmCIF `_atom_site` and single-frame XYZ parsers, and a subprocess runner that validates external `fdmol-v1` and PDBQT outputs. [Gateway](../crates/fd-chem/src/gateway.rs), [preparation runner](../crates/fd-chem/src/prep_adapter.rs) |
+| FD-014.03/.04 | CPU pair-level implementation | `score-pair --ad4` exposes typed AD4.2 pair energy and Cartesian gradients. The library provides seven composable CPU terms. AD4 GPU grids/docking remain unimplemented. [AD4](../crates/fd-scoring/src/ad4.rs), [custom terms](../crates/fd-scoring/src/custom.rs) |
+| Raw-input gateway and preparation | Library and CLI implemented | `inspect-input` covers PDB, PDBQT, both SDF versions via `sdf`, mmCIF `_atom_site` and single-frame XYZ. XYZ remains `inspected-only` without policy enforcement because it carries no chain, bond or model state. `prepare-input` runs an external adapter and validates its `fdmol-v1` and PDBQT output. [Gateway](../crates/fd-chem/src/gateway.rs), [preparation runner](../crates/fd-chem/src/prep_adapter.rs) |
 
-Wave G is wiring `prepare-input`, `rescore`, `score-pair --ad4`,
-`screen --device-ordinals`, and `inspect-input` format names `mmcif`, `xyz`, and
-`sdf-v3000` alongside this update. [CLI handoff](cli-handoff.md)
+Wave G1 (`285db4f`) integrated these entry points in `crates/fd-cli`. Top-level
+help lists `dock --refine-direct`. The CPU tests cover CUDA device-list
+validation for `screen --device-ordinals`. One ordinal selects the single-device
+path, and a valid list of two or more exits with code 1 before the run.
+[CLI handoff](cli-handoff.md), [verification](release-checklist.md#3-recorded-verification-2026-12-02)
 
-Open or deferred: project license (`D-015`/`Q-019`), physical 2+ GPU execution
-and scaling, the remaining FD-003.04 comparisons, device-resident Monte Carlo
-search, AD4 GPU grids/docking and trained external model weights. Vina/Vinardo
-pair terms remain analytic, and full Vina/GNINA spline-table parity remains
-unclaimed.
+Open or deferred work includes project licensing (`D-015`/`Q-019`), physical
+2+ GPU validation and CLI fan-out, scaling, the remaining FD-003.04 comparisons,
+device-resident Monte Carlo search, AD4 GPU grids/docking and trained external
+model weights. Vina/Vinardo pair terms remain analytic. Upstream Vina spline
+tables are unimplemented.
 
 ## 1. Priority and work rules
 
@@ -206,7 +208,7 @@ These tasks do not promote a method to default in advance.
 | ID | Depends on | Work | Completion evidence |
 | --- | --- | --- | --- |
 | FD-012.01 | FD-008 plus a separately prioritized adapter task | Versioned pose-batch/score metadata and atom mapping contract | **Library implemented:** `fd-rescore-batch-v1` validates pose identity and mapping and preserves declared direction and units, with scores returned in request order |
-| FD-012.02 | .01 | First no-gradient final-rescoring adapter | **Library implemented:** synchronous UTF-8 JSON subprocess boundary, with explicit coordinate copies and adapter-owned device work. Stub tests cover contract failures. `ferrumdock rescore` is Wave G CLI work |
+| FD-012.02 | .01 | First no-gradient final-rescoring adapter | **Library and CLI implemented.** `ferrumdock rescore` sends explicit coordinate copies through a synchronous UTF-8 JSON subprocess. The adapter owns any device work. Stub tests cover the library contract and CLI |
 | FD-012.03 | .02 plus a demonstrated need | Gradient-refinement/chunked-search capability design | Energy/gradient consistency and execution budgets validated before any search integration |
 
 Do not make a model, PyTorch, Python SDK or DLPack integration a dependency of
@@ -257,10 +259,10 @@ The profile and adapter contracts are in
 
 Read [the document index](README.md), the status table above and
 [open-decisions.md](open-decisions.md), and confirm the actual code status
-first. Wave G CLI integration is the next in-scope increment. Follow-ups include
-the open part of FD-003.04, a broader FD-009 evaluation-budget and time-to-target
-study before reconsidering `opt01`, and FD-011 physical 2+ GPU execution when
-hardware is available.
+first. The next eligible validation work includes the open part of FD-003.04,
+a broader FD-009 evaluation-budget and time-to-target study before reconsidering
+`opt01`, and FD-011 physical 2+ GPU verification when hardware is available.
+FD-011 CLI fan-out also remains open.
 Implement the smallest coherent increment, verify its invariants, and update
 only the task statuses demonstrated by that work.
 

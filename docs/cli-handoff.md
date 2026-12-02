@@ -27,22 +27,26 @@ cargo run --release -p fd-cli --locked --offline -- dock \
 
 ## Current and Wave G CLI
 
-| 명령과 작업 | 현재 동작 / Wave G 작업 |
+Wave G1에서 아래 명령과 옵션을 `crates/fd-cli`에 통합했다. `status`와
+최상위 `--help`, CPU 통합 테스트에서 지원 범위를 확인했다.
+[릴리스 검증 기록](release-checklist.md#3-recorded-verification-2026-12-02)
+
+| 명령과 작업 | 현재 동작 |
 | --- | --- |
-| `dock`, Q-007 | 준비된 `fdmol-v1`로 CPU/CUDA grid search를 수행한다. `--refine-direct none\|rescore\|minimize`를 받으며 기본값은 `none`이다. `rescore`는 최종 후보의 CPU direct 점수를 계산하고, `minimize`는 제한된 CPU local refinement를 추가한다. 두 모드 모두 grid/direct 점수를 각각 기록한다. 현재 base의 최상위 도움말에는 이 옵션이 빠져 있다. [Q-007](open-decisions.md#q-007-resolution) |
-| `screen`, FD-010/011 | `--manifest PATH --out-dir DIR`로 단일 장치에서 실행한다. receptor grid cache, atom/torsion bucket, stage timing을 기록한다. `cross_ligand` solver와 `multi_gpu` pool은 라이브러리에 있다. 복수 장치 옵션 `screen --device-ordinals`는 Wave G에서 연결 중이다. 물리 GPU 2대 이상 검증과 scaling은 남아 있다. [Screening 보고서](../benchmarks/fd010_screening_report.md), [CUDA 테스트](../crates/fd-cuda/tests/multi_gpu_and_batch.rs) |
-| `inspect-input` | 현재 CLI는 PDB, PDBQT, SDF V2000 입력을 점검한다. SDF V3000, mmCIF `_atom_site`, 단일 프레임 XYZ 파서는 라이브러리에 구현되어 있다. Wave G에서 `--format mmcif`, `xyz`, `sdf-v3000`를 연결 중이다. [Gateway](../crates/fd-chem/src/gateway.rs) |
-| `prepare-input` | Wave G CLI 연결 중이다. `fd-chem::prep_adapter`는 외부 프로그램을 실행하고 반환된 `fdmol-v1`과 PDBQT를 검증한다. protonation, 수소, bond order, charge 결정은 외부 도구의 책임이다. [준비 어댑터](../crates/fd-chem/src/prep_adapter.rs) |
-| `rescore`, FD-012.01/.02 | Wave G CLI 연결 중이다. 라이브러리는 `fd-rescore-batch-v1` subprocess 계약으로 최종 pose prediction을 받는다. pose ID, 외부 점수 방향과 단위를 확인하고 empirical 점수를 별도로 보존한다. 학습된 외부 모델 weight는 구현되어 있지 않다. [Rescore 계약](../crates/fd-scoring/src/rescore.rs) |
-| `score-pair --ad4`, FD-014.03/.04 | Wave G CLI 연결 중이다. 라이브러리는 명시적 타입과 전하를 쓰는 AD4.2 CPU pair energy/gradient와 조합 가능한 CPU term 7개를 제공한다. AD4 GPU grid와 docking은 구현되어 있지 않다. [AD4](../crates/fd-scoring/src/ad4.rs), [custom terms](../crates/fd-scoring/src/custom.rs) |
+| `dock`, Q-007 | 준비된 `fdmol-v1`로 CPU/CUDA grid search를 수행한다. CLI와 최상위 도움말에 `--refine-direct none\|rescore\|minimize`가 있으며 기본값은 `none`이다. `rescore`는 최종 후보의 CPU direct 점수를 계산하고, `minimize`는 제한된 CPU local refinement를 추가한다. 두 모드 모두 grid/direct 점수를 각각 기록한다. [Q-007](open-decisions.md#q-007-resolution) |
+| `screen`, FD-010/011 | `--manifest PATH --out-dir DIR`로 단일 장치에서 실행한다. receptor grid cache, atom/torsion bucket, stage timing을 기록한다. `cross_ligand` solver와 `multi_gpu` pool은 라이브러리에 있다. `--backend cuda --device-ordinals`는 실행 전에 `MultiGpuConfig`로 목록을 검증한다. ordinal 하나면 해당 장치에서 실행하고, 유효한 ordinal이 둘 이상이면 작업 시작 전에 종료 코드 1을 반환한다. 물리 GPU 2대 이상 검증, CLI 작업 분배, scaling은 남아 있다. [Screening 보고서](../benchmarks/fd010_screening_report.md), [CLI 테스트](../crates/fd-cli/tests/screen_cli.rs) |
+| `inspect-input` | `--format`은 `pdb`, `pdbqt`, `sdf`(V2000/V3000), `mmcif`(`_atom_site`), `xyz`(단일 프레임)를 받는다. XYZ에는 chain, bond, model 정보가 없으므로 준비 정책을 적용하지 않고 `inspected-only`로 보고한다. [Gateway](../crates/fd-chem/src/gateway.rs) |
+| `prepare-input` | `fd_chem::prep_adapter`로 외부 프로그램을 실행하고 요청한 역할의 `fdmol-v1`과 PDBQT를 검증한다. protonation, 수소, bond order, charge 결정은 외부 도구의 책임이다. [준비 어댑터](../crates/fd-chem/src/prep_adapter.rs) |
+| `rescore`, FD-012.01/.02 | 완료된 `dock`의 최종 pose를 `fd_scoring::rescore`의 `fd-rescore-batch-v1` subprocess로 평가한다. pose ID, 외부 점수 방향과 단위를 확인하고 empirical 점수를 별도로 보존한다. 학습된 외부 모델 가중치는 구현되어 있지 않다. [Rescore 계약](../crates/fd-scoring/src/rescore.rs) |
+| `score-pair --ad4`, FD-014.03/.04 | `--ad4-a TYPE --ad4-b TYPE --distance ANGSTROM`으로 `fd_scoring::ad4`의 AD4.2 CPU pair energy와 gradient를 계산한다. 라이브러리는 조합 가능한 CPU term 7개도 제공한다. AD4 GPU grid와 docking은 구현되어 있지 않다. [AD4](../crates/fd-scoring/src/ad4.rs), [custom terms](../crates/fd-scoring/src/custom.rs) |
 
 ## 비교 근거와 다음 작업
 
 - FD-003.04는 네 복합체의 Vina/Vinardo 1.2.7 crystal-pose 점수, 버전 관리되는
   `vinardo_reference.json` fixture, release 빌드의 Vinardo grid convergence를
   기록한다. GPU 8 A cutoff 잔차가 FP32 좌표 양자화에서 생긴다는 근거도 있다.
-  pair 항은 해석식이며 upstream per-term/gradient 비교와 spline-table parity
-  검증은 남아 있다. [Vinardo 비교](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison),
+  pair 항은 해석식이며 upstream Vina spline table은 구현되어 있지 않다.
+  upstream per-term/gradient 비교는 남아 있다. [Vinardo 비교](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison),
   [cutoff 검증](compatibility-and-validation.md#93-gpu-grid-8-a-cutoff-residual-root-cause)
 - FD-008.04는 네 복합체에서 CUDA와 PyPI `vina 1.2.7` 도킹을 합쳐 총 86회 실행했다.
   보고서의 FerrumDock run은 grid 점수를 기록하며 Vina에서 별도 direct rescore를
@@ -51,8 +55,8 @@ cargo run --release -p fd-cli --locked --offline -- dock \
   기록한다. `m = 11`은 `FD_LBFGS_MAX_HISTORY=7`에서 거절되며 기본값은
   `opt00`이다. [보고서](../benchmarks/fd009_optimizer_report.md),
   [manifest](../benchmarks/fd009_manifest.json)
-- Wave G 명령 통합 상태를 먼저 확인한다. 후속 작업은 FD-003.04의 남은 비교,
-  더 넓은 FD-009 quality/time 평가, FD-011 물리 GPU 2대 이상 검증이다.
+- 후속 작업은 FD-003.04의 남은 비교, 더 넓은 FD-009 quality/time 평가,
+  FD-011 물리 GPU 2대 이상 검증과 CLI 작업 분배다.
   프로젝트 라이선스 결정(`D-015`/`Q-019`)과 배포는 열려 있다.
   [작업 상태표](implementation-plan.md#task-graph)
 

@@ -20,7 +20,7 @@ reports to confirm the scope of each implementation.
 
 The [task graph](implementation-plan.md#task-graph) and
 [backlog status](implementation-backlog.md#recorded-status-2026-12-02) record
-the implemented scope, Wave G CLI integration and remaining validation.
+the implemented scope, including Wave G1 CLI integration and its validation limits.
 
 ## Detailed contracts
 
@@ -64,11 +64,14 @@ rather than editing them to imply that later checks were already run.
 | FD-008.04 and Q-007 docking | 86 total runs across FerrumDock CUDA and PyPI `vina 1.2.7` on four complexes. The current `dock` also supports `--refine-direct none\|rescore\|minimize` for optional final CPU direct scoring and optimization. [Comparison](../benchmarks/fd008_upstream_comparison.md), [Q-007](open-decisions.md#q-007-resolution) |
 | FD-009 optimizer comparison | Automorphism-corrected RMSD, `opt01` histories 3/5/7 and rejection of 11 at `FD_LBFGS_MAX_HISTORY=7`. Three seeds are recorded and `opt00` remains the default. [Report](../benchmarks/fd009_optimizer_report.md), [manifest](../benchmarks/fd009_manifest.json) |
 | FD-010 and FD-011 CUDA screening | `screen` has single-device bucketing and stage timings. The CUDA library adds a shared-grid `cross_ligand` solver and a `multi_gpu` pool verified on one live GPU plus simulated 2/4-device tests. [Screening report](../benchmarks/fd010_screening_report.md), [CUDA tests](../crates/fd-cuda/tests/multi_gpu_and_batch.rs) |
-| FD-012.01/.02, FD-014.03/.04 and raw inputs | Library implementations cover the direction-aware `fd-rescore-batch-v1` subprocess contract, CPU AD4 pair energies and gradients, seven CPU custom terms, SDF V3000/mmCIF/XYZ parsing and external preparation. [Status and component links](implementation-backlog.md#recorded-status-2026-12-02) |
+| FD-012.01/.02, FD-014.03/.04 and raw inputs | `rescore` runs a direction-aware `fd-rescore-batch-v1` subprocess. `score-pair --ad4` reports typed CPU AD4 pair energies and gradients. `prepare-input` runs an external preparation adapter and validates its output. `inspect-input` covers `pdb`, `pdbqt`, `sdf` (V2000/V3000), `mmcif` and `xyz`. XYZ remains `inspected-only` without preparation policy enforcement. [Status and component links](implementation-backlog.md#recorded-status-2026-12-02) |
 
-Wave G is wiring `prepare-input`, `rescore`, `score-pair --ad4`,
-`screen --device-ordinals`, and the `mmcif`, `xyz`, and `sdf-v3000` inspection formats.
-Physical 2+ GPU runs and project license selection (`D-015`/`Q-019`) remain
-open. Vina/Vinardo scoring uses analytic pair terms, with full Vina/GNINA
-parity unclaimed. AD4 GPU grids/docking and trained model weights are
-unimplemented. [CLI handoff](cli-handoff.md), [release checklist](release-checklist.md)
+Wave G1 CLI integration is implemented in `crates/fd-cli` and covered by the
+CPU checks. Top-level help lists `dock --refine-direct`.
+`screen --device-ordinals` validates the list before execution, selects the
+single-device CUDA path for one ordinal, and exits with code 1 for a valid
+list of two or more. Physical 2+ GPU validation, CLI fan-out and project
+license selection (`D-015`/`Q-019`) remain open. Vina/Vinardo scoring uses
+analytic pair terms. Upstream Vina spline tables, AD4 GPU grids/docking and
+trained model weights are unimplemented.
+[CLI handoff](cli-handoff.md), [release checklist](release-checklist.md)
