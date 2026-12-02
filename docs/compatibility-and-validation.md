@@ -1,6 +1,6 @@
 # Compatibility and validation specification
 
-Status: proposed gates; current evidence covers CPU reference components, stored-reference crystal-pose comparisons for Vina and Vinardo 1.2.7 ([section 9](#9-fd-00304-stored-vina-reference-comparison), [9.2](#92-vinardo-127-crystal-pose-comparison)), single-complex CPU/CUDA docking runs ([section 10](#10-phase-c-end-to-end-docking-observations-3ptb-and-10gs-2026-12-02)) and the four-complex FD-009 Blackwell measurements ([section 11](#11-fd-009-four-complex-cuda-docking-and-grid-observations-2026-12-02)). Updated 2026-12-02.
+Status: proposed gates; current evidence covers CPU reference components, versioned crystal-pose comparisons for Vina and Vinardo 1.2.7 ([section 9](#9-fd-00304-stored-vina-reference-comparison), [9.2](#92-vinardo-127-crystal-pose-comparison)), GPU 8 A cutoff residual root-cause verification ([9.3](#93-gpu-grid-8-a-cutoff-residual-root-cause)), single-complex CPU/CUDA docking runs ([section 10](#10-phase-c-end-to-end-docking-observations-3ptb-and-10gs-2026-12-02)), the four-complex FD-009 Blackwell measurements ([section 11](#11-fd-009-four-complex-cuda-docking-and-grid-observations-2026-12-02)), and the FD-008.04 pinned `vina 1.2.7` vs CUDA docking comparison ([section 12](#12-fd-00804-pinned-vina-127-vs-ferrumdock-cuda-comparison)). Updated 2026-12-02.
 
 This document defines what “compatible,” “correct,” and “faster” must mean for FerrumDock. It complements [benchmarks.md](benchmarks.md) rather than replacing its workload/timing protocol. Current executed checks are recorded in [bootstrap-validation.md](bootstrap-validation.md), and canonical unfinished work is tracked in [implementation-backlog.md](implementation-backlog.md).
 
@@ -12,10 +12,10 @@ This document defines what “compatible,” “correct,” and “faster” mus
 | AD4/XS types | Explicit registries and contextual assignment from a declared graph (`vina-xs-bb64e5e-v1`) | Upstream agreement of assigned types on declared preparation profiles |
 | Pair energy | Independent FP64 five-term Vina reference | Pinned upstream formulas/settings over supported typed pairs |
 | Molecular objective | CPU direct objective, exclusions and score-only/docking reporting forms | Per-term and gradient references from a pinned upstream |
-| Grids | CPU FP64 trilinear `ReceptorGrid` and its derivative; device grid builder (FP64 accumulation, FP32 storage) agreeing with the CPU reference to 2e-5 (Vinardo) / 4.4e-3 (Vina) at 0.375 A; `grid` totals are 0.31-0.67 kcal/mol above `direct` | Comparison with upstream grid construction/interpolation; finer-spacing or higher-order interpolation study |
+| Grids | CPU FP64 trilinear `ReceptorGrid` and its derivative; device grid builder (FP64 accumulation, FP32 inputs/storage) matching FP32-input CPU FP64 to `1.9e-6` (`<= 4.4e-3` vs unrounded FP64 inputs from 8 A cutoff quantization); `grid` totals are 0.31-0.67 kcal/mol above `direct` (Vina 1.2.7 `no_refine=True` maps show +0.32 to +1.21 kcal/mol `inter` offset too) | Finer-spacing / higher-order interpolation or post-search direct rescoring |
 | Geometry gradients | CPU rigid/torsion transforms, projection and fixed local chart | CPU/CUDA agreement |
 | Local optimization | CPU `opt00`-`opt03` on the molecular objective through `FixedChartObjective`; CUDA FP32 `opt00`-`opt03` | Wider matched-start CPU/CUDA comparison; FD-009 compares only the CUDA variants |
-| Search/docking | Experimental single-complex (`dock`) and single-device batch (`screen`) Monte Carlo + local search, CPU and CUDA; Vina and Vinardo analytic scoring; four-complex smoke measurements | Statistically characterized quality/time against pinned upstream docking executables |
+| Search/docking | Experimental single-complex (`dock`) and single-device batch (`screen`) Monte Carlo + local search, CPU and CUDA; Vina and Vinardo analytic scoring; FD-008.04 pinned `vina 1.2.7` comparison on 4 complexes (`3ptb`, `1stp`, `1hsg`, `10gs`, 3 seeds) | Larger datasets (`CASF-2016` / `PDBbind`), GNINA/Uni-Dock executables (not installed), multi-GPU, OOM matrix |
 | CUDA | Pair/grid evaluation, device grid builder, `opt00`-`opt03` local optimizers and CUDA docking; live runs on one RTX PRO 6000 Blackwell (CC 12.0) | Other GPU architectures, multi-GPU, resource-exhaustion/OOM matrix |
 | Upstream replacement | Not established | Precisely scoped version/preparation/feature compatibility report |
 
@@ -286,11 +286,11 @@ Date: 2026-12-02. Same inputs, boxes, pose, FerrumDock modes and caveats as the
 Vina comparison above, with `ScoringProfileId::Vinardo` (analytic Vinardo-form
 terms at the same 8 A cutoff and the Vinardo XS radii). Reference: PyPI AutoDock
 Vina 1.2.7 with `sf_name="vinardo"`, `spacing=0.375`, `seed=0`, crystal-pose
-`score_only`, three decimals. Unlike the Vina numbers, these upstream values are
-not stored in `vina_reference.json`; they are constants in
-`crates/fd-chem/tests/real_pdb_scoring.rs` (`VINARDO_REFERENCES`), recorded by
-the task owner. Vina was **not** re-run for this report, and the test only
-prints the differences. Run (release build used for the table below):
+`score_only` (`no_refine=False`), three decimals, stored in versioned
+`fixtures/pdb_complexes/<id>/vinardo_reference.json` (and SHA-256-checked by
+`real_pdb_fixtures::manifest_hashes_match_committed_bytes`). Re-running PyPI
+`vina 1.2.7` on 2026-12-02 reproduced both `vina_reference.json` and
+`vinardo_reference.json` bit-for-bit. Run (release build used for the table below):
 
 ```bash
 cargo test --release -p fd-chem --test real_pdb_scoring --locked --offline -- --nocapture --test-threads=1
@@ -311,6 +311,34 @@ cargo test --release -p fd-chem --test real_pdb_scoring --locked --offline -- --
 | 1HSG | intra | -1.7065 | -1.7065 | -1.707 | 0.0005 | 0.0005 | 0.0000 |
 | 1HSG | total | -8.0331 | -7.4874 | -8.035 | 0.0019 | 0.5476 | 0.5457 |
 
+#### Vinardo finer-spacing convergence and Vina 1.2.7 `no_refine=True` map check
+
+Rebuilding FerrumDock Vinardo grids at `0.375`, `0.25`, and `0.1875` A
+(`vinardo_grid_convergence_all_complexes_release` in `real_pdb_scoring.rs`,
+plus `vinardo_grid_convergence_3ptb` at `0.375` vs `0.25` A) reduces the
+intermolecular `grid − direct` gap by 3.4x–4.1x as spacing halves:
+
+| Spacing (A) | 10GS (`grid − direct`) | 3PTB (`grid − direct`) | 1STP (`grid − direct`) | 1HSG (`grid − direct`) |
+| --- | ---: | ---: | ---: | ---: |
+| 0.3750 | +1.1269 | +0.4180 | +0.8842 | +0.9604 |
+| 0.2500 | +0.5364 | +0.1284 | +0.3772 | +0.4630 |
+| 0.1875 | +0.2803 | +0.1026 | +0.2496 | +0.2839 |
+
+Running PyPI `vina 1.2.7` with `no_refine=True` (forcing Vina's own `score()`
+call to evaluate its precalculated `0.375` A maps rather than explicit receptor
+atoms) shows the same positive `map(0.375) − direct` crystal-pose offset:
+
+| Complex | Profile | Vina `direct` inter (`no_refine=False`) | Vina `map(0.375)` inter (`no_refine=True`) | `map − direct` |
+| --- | --- | ---: | ---: | ---: |
+| 10GS | vina | -12.328 | -11.540 | +0.788 |
+| 3PTB | vina | -6.145 | -5.826 | +0.319 |
+| 1STP | vina | -9.742 | -9.070 | +0.672 |
+| 1HSG | vina | -19.271 | -18.218 | +1.053 |
+| 10GS | vinardo | -11.013 | -10.035 | +0.978 |
+| 3PTB | vinardo | -5.827 | -5.490 | +0.337 |
+| 1STP | vinardo | -7.821 | -6.947 | +0.874 |
+| 1HSG | vinardo | -14.141 | -12.930 | +1.211 |
+
 Reading both profiles together (sections 9 and 9.2):
 
 - `direct` agrees with the pinned upstream value within 0.0105 (Vina inter) and
@@ -319,19 +347,52 @@ Reading both profiles together (sections 9 and 9.2):
   unverified.
 - `grid` at 0.375 A is **too high (less negative) by 0.33-1.13 kcal/mol on
   intermolecular energy and 0.31-0.67 kcal/mol on total** for every complex and both
-  profiles; the gap is FerrumDock's own interpolation error (`grid − direct`), not an
-  upstream difference. Vinardo's gap is as large as Vina's (1.13 vs 1.02 on 10GS, 0.88 vs 0.73 on 1STP). Section 9's finer-spacing probe
-  was run for Vina only; the same mechanism is presumed for Vinardo but was not measured.
-- The GPU grid builder (`CudaSession::build_grid_on_device`) reproduces the CPU
-  FP64 reference grid to 2e-5 (Vinardo) and 4.4e-3 (Vina) absolute at 0.375 A on
-  these four receptors ([FD-009 Part A](../benchmarks/fd009_optimizer_report.md#part-a-device-grid-build-vs-fp64-cpu-reference-0375-a));
-  it inherits the interpolation gap above.
-- Docking runs score on the grid (`evaluation_mode grid`), so their reported scores carry the
-  same bias relative to `direct`/upstream; do not compare them with upstream
-  `score_only` or `dock` values.
+  profiles; Vina 1.2.7's own `0.375` A map (`no_refine=True`) exhibits a matching
+  +0.32 to +1.21 kcal/mol intermolecular offset, which Vina eliminates in default
+  `score()`/`dock()` by rescoring/refining against explicit receptor atoms (`no_refine=False`).
+- Docking runs in `main` at `038d093` score on the grid (`evaluation_mode grid`), so their reported scores carry the
+  same bias relative to `direct`/upstream; do not compare them directly with upstream
+  `score_only` or `dock` values without direct-mode rescoring.
 - Not covered, as in section 9: upstream per-term values, pair membership,
-  gradients and grid maps, `optimize()` results, other complexes. Neither profile
-  is claimed to match upstream beyond these twelve sums.
+  gradients and raw grid-map arrays, `optimize()` coordinate comparison, other complexes. Neither profile
+  is claimed to match upstream beyond these crystal sums and the FD-008.04 docking runs below.
+
+### 9.3 GPU grid 8 A cutoff residual root cause
+
+Verified by `cutoff_quantization_explains_vina_at_probe_residual` and live-GPU
+`live_gpu_grid_build_cutoff_residual_is_fp32_input_quantization` in
+[`crates/fd-cuda/src/grid.rs`](../crates/fd-cuda/src/grid.rs):
+
+1. `CudaSession::build_grid_on_device` accumulates all pair terms in FP64 inside
+   `fd_vina_build_grid_f32`, taking `FdGridHeaderF32` (`origin_*`, `spacing`: `f32`)
+   and `receptor_sites: &[FdAtomSiteF32]` (`x, y, z`: `f32`). Compared against the
+   FP64 CPU reference evaluated on those **exact same FP32 inputs** (`max|GPU - f32_ref|`),
+   all 4 complexes (`3ptb`, `1stp`, `1hsg`, `10gs`) and both profiles at `0.375` A agree
+   to **`1.907e-6` kcal/mol** (single final FP32 rounding, `<= 0.5` ULP).
+2. In `fd009_optimizer_bench` Part A, the CPU reference used **unrounded FP64**
+   box `origin` and PDBQT `receptor_sites`, whereas the GPU call quantized them to
+   FP32 (`~1e-7` to `1e-6` A). Across the 4 boxes at `0.375` A, 1 to 3 `(node, site)`
+   pairs lie near `r = 8.0` A and flip across the hard `r < 8.0` cutoff due to
+   `origin` rounding (`1stp`), `site` rounding (`3ptb`, `1hsg`), or both (`10gs`):
+
+| Complex | Profile | Cutoff flips (`origin_only`, `site_only`) | `max\|GPU - f32_ref\|` | `max\|GPU - f64_raw\|` (worst type) | `max\|GPU - f64_masked\|` |
+| --- | --- | --- | ---: | ---: | ---: |
+| `3ptb` | `Vina` | `2` (`0`, `2`) | `1.907e-6` | `4.390e-3` (17 `At`, jump `4.394e-3`) | `1.757e-5` |
+| `3ptb` | `Vinardo` | `2` (`0`, `2`) | `1.907e-6` | `1.693e-5` (17 `At`, jump `2.309e-11`) | `1.693e-5` |
+| `1stp` | `Vina` | `1` (`1`, `0`) | `1.907e-6` | `4.211e-3` (17 `At`, jump `4.211e-3`) | `2.069e-5` |
+| `1stp` | `Vinardo` | `1` (`1`, `0`) | `1.907e-6` | `2.100e-5` (17 `At`, jump `6.250e-13`) | `2.100e-5` |
+| `1hsg` | `Vina` | `3` (`0`, `2`) | `1.907e-6` | `4.396e-3` (17 `At`, jump `4.394e-3`) | `2.039e-5` |
+| `1hsg` | `Vinardo` | `3` (`0`, `2`) | `1.907e-6` | `1.836e-5` (16 `Si`, jump `7.152e-12`) | `1.836e-5` |
+| `10gs` | `Vina` | `3` (`1`, `3`) | `1.907e-6` | `4.394e-3` (17 `At`, jump `4.394e-3`) | `2.362e-5` |
+| `10gs` | `Vinardo` | `3` (`1`, `3`) | `1.907e-6` | `2.341e-5` (17 `At`, jump `2.309e-11`) | `2.341e-5` |
+
+3. In `Vina`, the `gauss2` term has magnitude `0.005156 * exp(-((8.0 - 2.3 - r_rec - 3.0)/2)^2)`
+   at `r = 8.0` A: `4.394e-3` for `r_rec = 1.9` (`C_H`/`C_P`, observed on `3ptb`/`1hsg`/`10gs`)
+   and `4.211e-3` for `r_rec = 1.8` (`N`/`C_A`/`C_D`, observed on `1stp`). `Vinardo` lacks
+   `gauss2`, so its 8 A jump is `<= 2.3e-11`. Masking out only those 1–3 cutoff-flipping pairs
+   reduces `max|GPU - f64_masked|` to `1.69e-5 .. 2.36e-5` kcal/mol (smooth `O(1e-6 A * |dE/dr|)`
+   coordinate quantization at close repulsive contacts), proving the `4.39e-3` residual is
+   entirely FP32 input quantization across the hard 8.0 A cutoff rather than a kernel math defect.
 
 ## 10. Phase C end-to-end docking observations (`3ptb` and `10gs`, 2026-12-02)
 
@@ -371,3 +432,16 @@ steps, 128 local evaluations, 0.375 A grid; seeds 42-44.
   and inherits the grid-vs-direct gap recorded there.
 - Optimizer comparison results and the promotion decision (none) are in
   [optimizers.md](optimizers.md#7-fd-009-live-blackwell-cuda-opt-00opt-03-findings).
+
+## 12. FD-008.04 pinned `vina 1.2.7` vs FerrumDock CUDA comparison
+
+Recorded 2026-12-02 in [fd008_upstream_comparison.md](../benchmarks/fd008_upstream_comparison.md)
+with all 86 per-run records in [fd008_upstream_manifest.json](../benchmarks/fd008_upstream_manifest.json).
+
+- **Host tool availability:** PyPI `vina 1.2.7` (`Python 3.12.12`) is available in the local `uv` offline cache; `vina` CLI, `gnina`, `unidock`, `nvcc`, `nsys`, and `ncu` are not installed on this host (`libnvrtc.so.13.0.88` is present only under `/usr/local/lib/ollama/mlx_cuda_v13/` with no toolkit headers).
+- **Docking comparison scope:** Identical prepared `receptor`/`ligand` inputs and `box.json` across `3ptb`, `1stp`, `1hsg`, and `10gs`, both `vina` and `vinardo` profiles, `0.375` A spacing, `num_modes=9`, seeds `42, 43, 44`, evaluated with exact heavy-atom graph-automorphism RMSD (`2`, `1`, `12`, and `4` automorphisms).
+- **Headline outcomes (24 complex × profile × seed cells):**
+  - `vina-1.2.7-cpu8` (`exhaustiveness=8`, `no_refine=False`, 8 CPU threads on Intel i5-14600KF): `19/24` Top-1 <= 2.0 A, `22/24` Top-9 <= 2.0 A (`0.54 s` on `3ptb`, `1.8–2.0 s` on `1stp`, `10.6–10.8 s` on `10gs`, `23.9–27.2 s` on `1hsg`).
+  - `ferrumdock-cuda-baseline` (`opt00`, `8x16x128`, RTX PRO 6000 Blackwell): `9/24` Top-1 / `9/24` Top-9 <= 2.0 A in `0.48–3.82 s` wall time (3.8x–29.8x faster than `vina-1.2.7-cpu1`, 1.1x–7.2x faster than `vina-1.2.7-cpu8`, but under-sampled on flexible ligands).
+  - `ferrumdock-cuda-deep` (`opt00`, `16x64x256`): `16/24` Top-1 / `16/24` Top-9 <= 2.0 A (`6/6` on `3ptb` at `1.08–1.10` A, `6/6` on `1stp` at `0.30–0.46` A, `3/6` on `1hsg` at `0.43–0.86` A, `1/6` on `10gs` at `1.68` A), running in `1.6–5.4 s` on `3ptb`/`1stp` and `19.2–40.8 s` on `10gs`/`1hsg` (faster than `vina-1.2.7-cpu1`, slower than `vina-1.2.7-cpu8` on `10gs`/`1hsg` because single-complex `dock` launches `exhaustiveness=16` poses per kernel, leaving most Blackwell SMs idle).
+  - Direct rescoring of FerrumDock Top-1 poses with `vina 1.2.7` confirms the `+0.13` to `+0.44` kcal/mol grid-vs-direct offset without a force-field mismatch.

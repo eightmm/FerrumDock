@@ -208,9 +208,8 @@ fn hiv_protease_indinavir_1hsg() {
 }
 
 /// Pinned upstream `vina==1.2.7`, `sf_name="vinardo"`, `spacing=0.375`,
-/// `seed=0`, crystal-pose `score_only`, kcal/mol, on the same prepared
-/// receptor/ligand/box files as `vina_reference.json`. Recorded here by the
-/// Track 1A task owner; the fixture directory is intentionally untouched.
+/// `seed=0`, crystal-pose `score_only`, kcal/mol, loaded from
+/// `fixtures/pdb_complexes/<id>/vinardo_reference.json`.
 struct VinardoReference {
     id: &'static str,
     total: f64,
@@ -219,36 +218,23 @@ struct VinardoReference {
     torsions: f64,
 }
 
-const VINARDO_REFERENCES: [VinardoReference; 4] = [
+fn load_vinardo_reference(id: &'static str) -> VinardoReference {
+    let text = fs::read_to_string(root(id).join("vinardo_reference.json"))
+        .expect("vinardo_reference.json");
+    assert!(text.contains("\"vina_version\": \"1.2.7\""), "{id}");
+    assert!(text.contains("\"sf_name\": \"vinardo\""), "{id}");
+    assert!(text.contains("\"seed\": 0"), "{id}");
+    let row = numbers(&text, "score_only");
+    assert_eq!(row.len(), 8, "{id}");
+    assert_eq!(numbers(&text, "total"), [row[0]], "{id}");
     VinardoReference {
-        id: "3ptb",
-        total: -5.505,
-        lig_inter: -5.827,
-        lig_intra: -0.088,
-        torsions: 0.322,
-    },
-    VinardoReference {
-        id: "1stp",
-        total: -5.918,
-        lig_inter: -7.821,
-        lig_intra: -0.169,
-        torsions: 1.903,
-    },
-    VinardoReference {
-        id: "1hsg",
-        total: -8.035,
-        lig_inter: -14.141,
-        lig_intra: -1.707,
-        torsions: 6.106,
-    },
-    VinardoReference {
-        id: "10gs",
-        total: -5.960,
-        lig_inter: -11.013,
-        lig_intra: -1.841,
-        torsions: 5.053,
-    },
-];
+        id,
+        total: row[0],
+        lig_inter: row[1],
+        lig_intra: row[5],
+        torsions: row[6],
+    }
+}
 
 /// Vinardo scores of one crystal pose beside the pinned upstream numbers.
 fn compare_vinardo(reference: &VinardoReference) -> String {
@@ -381,12 +367,9 @@ fn compare_vinardo(reference: &VinardoReference) -> String {
     text
 }
 
-fn vinardo(id: &str) {
-    let reference = VINARDO_REFERENCES
-        .iter()
-        .find(|r| r.id == id)
-        .expect("reference");
-    println!("{}", compare_vinardo(reference));
+fn vinardo(id: &'static str) {
+    let reference = load_vinardo_reference(id);
+    println!("{}", compare_vinardo(&reference));
 }
 
 #[test]
@@ -407,4 +390,76 @@ fn vinardo_hiv_protease_indinavir_1hsg() {
 #[test]
 fn vinardo_glutathione_transferase_10gs() {
     vinardo("10gs");
+}
+
+fn vinardo_spacing_gap(id: &str, spacings: &[f64]) -> Vec<(f64, f64, f64)> {
+    let profile = ScoringProfileId::Vinardo;
+    let load = |file: &str| {
+        let path = root(id).join(file);
+        load_prepared_molecule(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    };
+    let (receptor, ligand) = (load("receptor.fdmol"), load("ligand.fdmol"));
+    let bounds = fs::read_to_string(root(id).join("box.json")).expect("box.json");
+    let mut search_box =
+        SearchBox::new(triple(&bounds, "center"), triple(&bounds, "size")).expect("search box");
+    search_box.penalty_stiffness = STIFFNESS;
+    let system = build_molecular_system_with_profile(
+        &receptor,
+        &ligand,
+        search_box,
+        VinaPairScorer::for_profile(profile),
+        profile,
+    )
+    .expect("system");
+    let pose = Pose::identity(ligand.active_torsion_count);
+    let direct = system.evaluate_direct(&pose).expect("direct");
+    spacings
+        .iter()
+        .map(|&sp| {
+            let grid = ReceptorGrid::build(
+                &system,
+                &receptor.provenance.input_sha256,
+                &receptor.provenance.typing_policy,
+                sp,
+            )
+            .expect("grid");
+            let gridded = system.evaluate_grid(&grid, &pose).expect("grid eval");
+            (
+                sp,
+                gridded.breakdown.intermolecular,
+                gridded.breakdown.intermolecular - direct.breakdown.intermolecular,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn vinardo_grid_convergence_3ptb() {
+    let rows = vinardo_spacing_gap("3ptb", &[0.375, 0.25]);
+    for (sp, inter, gap) in &rows {
+        println!("3ptb Vinardo spacing {sp:.4} A: grid inter {inter:.4}, grid-direct {gap:+.4}");
+        assert!(inter.is_finite() && gap.is_finite());
+    }
+    assert!(
+        rows[1].2.abs() < rows[0].2.abs(),
+        "expected 0.25 A Vinardo gap < 0.375 A gap on 3ptb: {rows:?}"
+    );
+}
+
+#[test]
+#[ignore = "slow in debug mode; run with --release -- --include-ignored for all-complex Vinardo convergence"]
+fn vinardo_grid_convergence_all_complexes_release() {
+    for id in ["10gs", "3ptb", "1stp", "1hsg"] {
+        let rows = vinardo_spacing_gap(id, &[0.375, 0.25, 0.1875]);
+        for (sp, inter, gap) in &rows {
+            println!(
+                "{id} Vinardo spacing {sp:.4} A: grid inter {inter:.4}, grid-direct {gap:+.4}"
+            );
+            assert!(inter.is_finite() && gap.is_finite());
+        }
+        assert!(
+            rows[2].2.abs() < rows[0].2.abs(),
+            "{id}: expected 0.1875 A gap < 0.375 A gap: {rows:?}"
+        );
+    }
 }

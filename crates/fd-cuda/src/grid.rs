@@ -1247,6 +1247,447 @@ mod tests {
             }
         }
     }
+
+    type RealComplexInput = (&'static str, &'static str, &'static str, [f64; 3], [f64; 3]);
+
+    const REAL_COMPLEX_INPUTS: [RealComplexInput; 4] = [
+        (
+            "3ptb",
+            include_str!("../../../fixtures/pdb_complexes/3ptb/receptor.fdmol"),
+            include_str!("../../../fixtures/pdb_complexes/3ptb/receptor.pdbqt"),
+            [-1.8555, 14.366, 16.748],
+            [20.0, 20.0, 20.0],
+        ),
+        (
+            "1stp",
+            include_str!("../../../fixtures/pdb_complexes/1stp/receptor.fdmol"),
+            include_str!("../../../fixtures/pdb_complexes/1stp/receptor.pdbqt"),
+            [11.4195, 2.371, -11.3725],
+            [20.0, 20.0, 20.0],
+        ),
+        (
+            "1hsg",
+            include_str!("../../../fixtures/pdb_complexes/1hsg/receptor.fdmol"),
+            include_str!("../../../fixtures/pdb_complexes/1hsg/receptor.pdbqt"),
+            [11.634, 22.47, 5.8585],
+            [22.854, 20.0, 20.0],
+        ),
+        (
+            "10gs",
+            include_str!("../../../fixtures/pdb_complexes/10gs/receptor.fdmol"),
+            include_str!("../../../fixtures/pdb_complexes/10gs/receptor.pdbqt"),
+            [10.414, 6.174, 27.5935],
+            [20.328, 20.0, 20.0],
+        ),
+    ];
+
+    fn load_receptor_inputs(
+        profile: CudaScoringProfile,
+        rec_fdmol: &str,
+        rec_pdbqt: &str,
+        center: [f64; 3],
+        size: [f64; 3],
+        spacing: f64,
+    ) -> (FdGridHeaderF32, [f64; 3], Vec<[f64; 3]>, Vec<FdAtomSiteF32>) {
+        use std::collections::BTreeMap;
+        let mut atoms: Vec<(u32, [f64; 3], &str)> = Vec::new();
+        let mut serial_to_idx = BTreeMap::new();
+        for line in rec_pdbqt.lines() {
+            if line.starts_with("ATOM  ") || line.starts_with("HETATM") {
+                let serial = line[6..11].trim().parse::<u32>().unwrap();
+                let pos = [
+                    line[30..38].trim().parse::<f64>().unwrap(),
+                    line[38..46].trim().parse::<f64>().unwrap(),
+                    line[46..54].trim().parse::<f64>().unwrap(),
+                ];
+                let ad = line[77..].trim();
+                serial_to_idx.insert(serial, atoms.len());
+                atoms.push((serial, pos, ad));
+            }
+        }
+        let mut has_hetero = vec![false; atoms.len()];
+        let mut has_hd = vec![false; atoms.len()];
+        for line in rec_fdmol.lines() {
+            if let Some(rest) = line.strip_prefix("bond ") {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                let a = serial_to_idx[&parts[0].parse::<u32>().unwrap()];
+                let b = serial_to_idx[&parts[1].parse::<u32>().unwrap()];
+                for (u, v) in [(a, b), (b, a)] {
+                    if !matches!(atoms[v].2, "C" | "A" | "H" | "HD") {
+                        has_hetero[u] = true;
+                    }
+                    if atoms[v].2 == "HD" {
+                        has_hd[u] = true;
+                    }
+                }
+            }
+        }
+        let mut coords_f64 = Vec::new();
+        let mut sites_f32 = Vec::new();
+        for (idx, (_, pos, ad)) in atoms.iter().enumerate() {
+            let xs = match *ad {
+                "C" | "A" => Some(u32::from(has_hetero[idx])),
+                "N" => Some(if has_hd[idx] { 3 } else { 2 }),
+                "NA" => Some(if has_hd[idx] { 5 } else { 4 }),
+                "O" => Some(if has_hd[idx] { 7 } else { 6 }),
+                "OA" => Some(if has_hd[idx] { 9 } else { 8 }),
+                "S" | "SA" => Some(10),
+                "P" => Some(11),
+                "F" => Some(12),
+                "Cl" => Some(13),
+                "Br" => Some(14),
+                "I" => Some(15),
+                "Si" => Some(16),
+                "At" => Some(17),
+                "Mg" | "Mn" | "Zn" | "Ca" | "Fe" => Some(18),
+                "H" | "HD" => None,
+                other => panic!("unexpected AD type {other}"),
+            };
+            if let Some(t) = xs {
+                coords_f64.push(*pos);
+                sites_f32.push(profile.xs_site(t, pos.map(|v| v as f32)).unwrap());
+            }
+        }
+        let origin_f64 = [
+            center[0] - 0.5 * size[0],
+            center[1] - 0.5 * size[1],
+            center[2] - 0.5 * size[2],
+        ];
+        let nodes = [0, 1, 2].map(|a| (size[a] / spacing).ceil().max(1.0) as u32 + 1);
+        let header = FdGridHeaderF32 {
+            origin_x: origin_f64[0] as f32,
+            origin_y: origin_f64[1] as f32,
+            origin_z: origin_f64[2] as f32,
+            spacing: spacing as f32,
+            nx: nodes[0],
+            ny: nodes[1],
+            nz: nodes[2],
+            num_types: 19,
+            box_min_x: origin_f64[0] as f32,
+            box_min_y: origin_f64[1] as f32,
+            box_min_z: origin_f64[2] as f32,
+            box_max_x: (origin_f64[0] + size[0]) as f32,
+            box_max_y: (origin_f64[1] + size[1]) as f32,
+            box_max_z: (origin_f64[2] + size[2]) as f32,
+            penalty_stiffness: 1000.0,
+        };
+        (header, origin_f64, coords_f64, sites_f32)
+    }
+
+    struct CutoffDiag {
+        f64_values: Vec<f64>,
+        f32_values: Vec<f64>,
+        /// `f64_values` using the `f32`-input cutoff inclusion mask (`r_f32 < cutoff`).
+        f64_with_f32_mask: Vec<f64>,
+        total_flips: usize,
+        origin_only_flips: usize,
+        site_only_flips: usize,
+        flipped_max_type_diff: [f64; 19],
+    }
+
+    fn diagnose_cutoff_quantization(
+        profile: CudaScoringProfile,
+        origin_f64: [f64; 3],
+        header: &FdGridHeaderF32,
+        coords_f64: &[[f64; 3]],
+        sites_f32: &[FdAtomSiteF32],
+        w: &FdVinaWeightsF32,
+    ) -> CutoffDiag {
+        const RADIUS_F64: [[f64; 19]; 2] = [
+            [
+                1.9, 1.9, 1.8, 1.8, 1.8, 1.8, 1.7, 1.7, 1.7, 1.7, 2.0, 2.1, 1.5, 1.8, 2.0, 2.2,
+                2.2, 2.3, 1.2,
+            ],
+            [
+                2.0, 2.0, 1.7, 1.7, 1.7, 1.7, 1.6, 1.6, 1.6, 1.6, 2.0, 2.1, 1.5, 1.8, 2.0, 2.2,
+                2.2, 2.3, 1.2,
+            ],
+        ];
+        assert_eq!(coords_f64.len(), sites_f32.len());
+        let origin_f32 = [
+            f64::from(header.origin_x),
+            f64::from(header.origin_y),
+            f64::from(header.origin_z),
+        ];
+        let dims = [header.nx as usize, header.ny as usize, header.nz as usize];
+        let nodes = dims[0] * dims[1] * dims[2];
+        let spacing = f64::from(header.spacing);
+        let cutoff = f64::from(w.cutoff);
+        let cell = cutoff + 0.05;
+        let hash_min = [
+            origin_f64[0].min(origin_f32[0]) - cell,
+            origin_f64[1].min(origin_f32[1]) - cell,
+            origin_f64[2].min(origin_f32[2]) - cell,
+        ];
+        let hash_max = [
+            origin_f64[0].max(origin_f32[0]) + (dims[0] - 1) as f64 * spacing + cell,
+            origin_f64[1].max(origin_f32[1]) + (dims[1] - 1) as f64 * spacing + cell,
+            origin_f64[2].max(origin_f32[2]) + (dims[2] - 1) as f64 * spacing + cell,
+        ];
+        let cn =
+            [0, 1, 2].map(|a| ((hash_max[a] - hash_min[a]) / cell).ceil().max(1.0) as usize + 1);
+        let cidx = |v: f64, a: usize| -> usize {
+            (((v - hash_min[a]) / cell).floor() as isize).clamp(0, cn[a] as isize - 1) as usize
+        };
+        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); cn[0] * cn[1] * cn[2]];
+        for (idx, p) in coords_f64.iter().enumerate() {
+            if (0..3).any(|a| p[a] < hash_min[a] || p[a] > hash_max[a]) {
+                continue;
+            }
+            let (cx, cy, cz) = (cidx(p[0], 0), cidx(p[1], 1), cidx(p[2], 2));
+            buckets[(cz * cn[1] + cy) * cn[0] + cx].push(idx);
+        }
+
+        let mut f64_values = vec![0.0f64; 19 * nodes];
+        let mut f32_values = vec![0.0f64; 19 * nodes];
+        let mut flip_deltas: Vec<(usize, f64)> = Vec::new();
+        let mut total_flips = 0usize;
+        let mut origin_only_flips = 0usize;
+        let mut site_only_flips = 0usize;
+        let mut flipped_max_type_diff = [0.0f64; 19];
+
+        let dist = |a: [f64; 3], b: [f64; 3]| -> f64 {
+            let (dx, dy, dz) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+            (dx * dx + dy * dy + dz * dz).sqrt()
+        };
+        let eval_radii_energy = |r: f64, site_rad: f64, site_flags: u32| -> [f64; 19] {
+            let mut out = [0.0f64; 19];
+            let g1_width = match profile {
+                CudaScoringProfile::Vina => 0.5,
+                CudaScoringProfile::Vinardo => 0.8,
+            };
+            let (hyd_full, hyd_zero, hb_full, hb_zero) = match profile {
+                CudaScoringProfile::Vina => (0.5, 1.5, -0.7, 0.0),
+                CudaScoringProfile::Vinardo => (0.0, 2.5, -0.6, 0.0),
+            };
+            let ramp = |x: f64, full: f64, zero: f64| -> f64 {
+                if x <= full {
+                    1.0
+                } else if x >= zero {
+                    0.0
+                } else {
+                    (zero - x) / (zero - full)
+                }
+            };
+            let mut last_rad = f64::NAN;
+            let mut base_e = 0.0f64;
+            let mut d = 0.0f64;
+            // Types 0..19 share radii in contiguous runs (e.g. 0..2, 2..6, 6..10),
+            // so caching base_e across identical radii cuts exp() calls by >2x.
+            for t in 0..19 {
+                let probe_rad = RADIUS_F64[profile as usize][t];
+                if probe_rad != last_rad {
+                    last_rad = probe_rad;
+                    d = r - probe_rad - site_rad;
+                    let x1 = d / g1_width;
+                    base_e = f64::from(w.gauss1) * (-x1 * x1).exp();
+                    if profile == CudaScoringProfile::Vina {
+                        let x2 = (d - 3.0) / 2.0;
+                        base_e += f64::from(w.gauss2) * (-x2 * x2).exp();
+                    }
+                    if d < 0.0 {
+                        base_e += f64::from(w.repulsion) * d * d;
+                    }
+                }
+                let mut e = base_e;
+                let fa = XS_FLAGS[t];
+                if fa & site_flags & 1 != 0 {
+                    e += f64::from(w.hydrophobic) * ramp(d, hyd_full, hyd_zero);
+                }
+                if (fa & 2 != 0 && site_flags & 4 != 0) || (site_flags & 2 != 0 && fa & 4 != 0) {
+                    e += f64::from(w.hydrogen_bond) * ramp(d, hb_full, hb_zero);
+                }
+                out[t] = e;
+            }
+            out
+        };
+
+        for k in 0..dims[2] {
+            let pz64 = origin_f64[2] + k as f64 * spacing;
+            let pz32 = origin_f32[2] + k as f64 * spacing;
+            let cz = cidx(pz64, 2);
+            for j in 0..dims[1] {
+                let py64 = origin_f64[1] + j as f64 * spacing;
+                let py32 = origin_f32[1] + j as f64 * spacing;
+                let cy = cidx(py64, 1);
+                for i in 0..dims[0] {
+                    let px64 = origin_f64[0] + i as f64 * spacing;
+                    let px32 = origin_f32[0] + i as f64 * spacing;
+                    let cx = cidx(px64, 0);
+                    let node = (k * dims[1] + j) * dims[0] + i;
+                    let p64 = [px64, py64, pz64];
+                    let p32 = [px32, py32, pz32];
+                    for nz in cz.saturating_sub(1)..=(cz + 1).min(cn[2] - 1) {
+                        for ny in cy.saturating_sub(1)..=(cy + 1).min(cn[1] - 1) {
+                            for nx in cx.saturating_sub(1)..=(cx + 1).min(cn[0] - 1) {
+                                for &s_idx in &buckets[(nz * cn[1] + ny) * cn[0] + nx] {
+                                    let s64 = coords_f64[s_idx];
+                                    let site = sites_f32[s_idx];
+                                    let s32 =
+                                        [f64::from(site.x), f64::from(site.y), f64::from(site.z)];
+                                    let r64 = dist(p64, s64);
+                                    let r32 = dist(p32, s32);
+                                    let in64 = r64 < cutoff;
+                                    let in32 = r32 < cutoff;
+                                    if !in64 && !in32 {
+                                        continue;
+                                    }
+                                    if in64 != in32 {
+                                        total_flips += 1;
+                                        if in64 != (dist(p32, s64) < cutoff) {
+                                            origin_only_flips += 1;
+                                        }
+                                        if in64 != (dist(p64, s32) < cutoff) {
+                                            site_only_flips += 1;
+                                        }
+                                    }
+                                    let site_rad = f64::from(site.radius);
+                                    let e64s = eval_radii_energy(r64, site_rad, site.flags);
+                                    if in64 {
+                                        for (t, &e64) in e64s.iter().enumerate() {
+                                            f64_values[t * nodes + node] += e64;
+                                        }
+                                    }
+                                    if in32 {
+                                        let e32s = eval_radii_energy(r32, site_rad, site.flags);
+                                        for (t, &e32) in e32s.iter().enumerate() {
+                                            f32_values[t * nodes + node] += e32;
+                                            if !in64 {
+                                                let slot = t * nodes + node;
+                                                flip_deltas.push((slot, e64s[t]));
+                                                flipped_max_type_diff[t] =
+                                                    flipped_max_type_diff[t].max(e32.abs());
+                                            }
+                                        }
+                                    } else if in64 {
+                                        for (t, &e64) in e64s.iter().enumerate() {
+                                            let slot = t * nodes + node;
+                                            flip_deltas.push((slot, -e64));
+                                            flipped_max_type_diff[t] =
+                                                flipped_max_type_diff[t].max(e64.abs());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut f64_with_f32_mask = f64_values.clone();
+        for (slot, delta) in flip_deltas {
+            f64_with_f32_mask[slot] += delta;
+        }
+        CutoffDiag {
+            f64_values,
+            f32_values,
+            f64_with_f32_mask,
+            total_flips,
+            origin_only_flips,
+            site_only_flips,
+            flipped_max_type_diff,
+        }
+    }
+
+    #[test]
+    fn cutoff_quantization_explains_vina_at_probe_residual() {
+        let (_, rec_fdmol, rec_pdbqt, center, size) = REAL_COMPLEX_INPUTS[0]; // 3ptb
+        let profile = CudaScoringProfile::Vina;
+        let (header, origin_f64, coords_f64, sites_f32) =
+            load_receptor_inputs(profile, rec_fdmol, rec_pdbqt, center, size, 0.375);
+        let diag = diagnose_cutoff_quantization(
+            profile,
+            origin_f64,
+            &header,
+            &coords_f64,
+            &sites_f32,
+            &profile.default_weights(),
+        );
+        assert!(diag.total_flips > 0);
+        let nodes = (header.nx * header.ny * header.nz) as usize;
+        let mut max_raw = 0.0f64;
+        let mut worst_type = 0usize;
+        let mut max_masked = 0.0f64;
+        for idx in 0..diag.f64_values.len() {
+            let e_raw = (f64::from(diag.f32_values[idx] as f32) - diag.f64_values[idx]).abs();
+            if e_raw > max_raw {
+                max_raw = e_raw;
+                worst_type = idx / nodes;
+            }
+            let e_masked =
+                (f64::from(diag.f32_values[idx] as f32) - diag.f64_with_f32_mask[idx]).abs();
+            max_masked = max_masked.max(e_masked);
+        }
+        assert_eq!(worst_type, 17, "worst residual must be probe At (type 17)");
+        assert!(
+            (max_raw - 4.394e-3).abs() < 2e-5,
+            "expected ~4.39e-3 cutoff jump, got {max_raw}"
+        );
+        // Smooth coordinate quantization at steep close contacts contributes <= 3e-5 kcal/mol
+        // (matching Vinardo's ~2e-5 error where gauss2 is absent); the remaining ~4.39e-3
+        // comes strictly from pairs straddling the hard 8.0 A cutoff.
+        assert!(
+            max_masked < 3e-5,
+            "with identical cutoff mask, residual must drop to smooth quantization (< 3e-5): {max_masked}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+    fn live_gpu_grid_build_cutoff_residual_is_fp32_input_quantization() {
+        let session = crate::CudaSession::new(0).unwrap();
+        for (name, rec_fdmol, rec_pdbqt, center, size) in REAL_COMPLEX_INPUTS {
+            for profile in [CudaScoringProfile::Vina, CudaScoringProfile::Vinardo] {
+                let w = profile.default_weights();
+                let (header, origin_f64, coords_f64, sites_f32) =
+                    load_receptor_inputs(profile, rec_fdmol, rec_pdbqt, center, size, 0.375);
+                let (grid, _) = session
+                    .build_grid_on_device(header, &sites_f32, w, profile)
+                    .unwrap();
+                let gpu = grid.read_values().unwrap();
+                let diag = diagnose_cutoff_quantization(
+                    profile,
+                    origin_f64,
+                    &header,
+                    &coords_f64,
+                    &sites_f32,
+                    &w,
+                );
+                let nodes = (header.nx * header.ny * header.nz) as usize;
+                let (mut max_vs_f32_ref, mut max_vs_f64_raw, mut max_vs_f64_masked) =
+                    (0.0f64, 0.0f64, 0.0f64);
+                let mut worst_type_raw = 0usize;
+                for (idx, &raw_gpu) in gpu.iter().enumerate() {
+                    let g = f64::from(raw_gpu);
+                    max_vs_f32_ref = max_vs_f32_ref.max((g - diag.f32_values[idx]).abs());
+                    let err_raw = (g - diag.f64_values[idx]).abs();
+                    if err_raw > max_vs_f64_raw {
+                        max_vs_f64_raw = err_raw;
+                        worst_type_raw = idx / nodes;
+                    }
+                    max_vs_f64_masked =
+                        max_vs_f64_masked.max((g - diag.f64_with_f32_mask[idx]).abs());
+                }
+                eprintln!(
+                    "{name}/{profile:?}@0.375A: flips={} (origin_only={}, site_only={}), \
+                     max|GPU-f32_ref|={max_vs_f32_ref:.3e}, max|GPU-f64_raw|={max_vs_f64_raw:.3e} \
+                     (type {worst_type_raw}, flip_max={:.3e}), max|GPU-f64_masked|={max_vs_f64_masked:.3e}",
+                    diag.total_flips,
+                    diag.origin_only_flips,
+                    diag.site_only_flips,
+                    diag.flipped_max_type_diff[worst_type_raw],
+                );
+                assert!(
+                    max_vs_f32_ref < 1e-5,
+                    "{name}/{profile:?}: {max_vs_f32_ref}"
+                );
+                assert!(
+                    max_vs_f64_masked < 3e-5,
+                    "{name}/{profile:?}: masked {max_vs_f64_masked}"
+                );
+            }
+        }
+    }
     #[test]
     #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
     fn live_gpu_grid_mappings_match_fp64_reference() {

@@ -115,6 +115,10 @@
         "vina_reference.json": {
           "sha256": "3cc67896436e3c086df559919445664988cdb6e5bf767ed56b197bd8d2810df5",
           "bytes": 840
+        },
+        "vinardo_reference.json": {
+          "sha256": "479a06cf76d8f181a05c85782adac820ea411420bf5f1f0b24eac9aa839712e8",
+          "bytes": 872
         }
       }
     },
@@ -216,6 +220,10 @@
         "vina_reference.json": {
           "sha256": "3c60594f7bea909914e28687627c68eec475146724d0a331e11997efc0aec510",
           "bytes": 838
+        },
+        "vinardo_reference.json": {
+          "sha256": "1db026227eb56865aa662dbe64651d923e4443b88e507bb2f30e475379e8b1db",
+          "bytes": 871
         }
       }
     },
@@ -379,6 +387,10 @@
         "vina_reference.json": {
           "sha256": "8a065eade2dbc5aad7761b3059ea4d969339ec90ebf43320e27c86157a7c5a57",
           "bytes": 839
+        },
+        "vinardo_reference.json": {
+          "sha256": "8e5568001115734199335af31d420c3574bf50bc67f46443f8d199ea33ca9a9a",
+          "bytes": 872
         }
       }
     },
@@ -484,6 +496,10 @@
         "vina_reference.json": {
           "sha256": "9d1d8bbb425dff6511c79c48c48c26964155cb8b1f447d55464efd3c611210d0",
           "bytes": 842
+        },
+        "vinardo_reference.json": {
+          "sha256": "ae18d5a65216abee49440ee7672f0b6b54b6d0e0dace3e85226ccf9d3225a1b5",
+          "bytes": 874
         }
       }
     }
