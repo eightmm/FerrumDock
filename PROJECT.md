@@ -104,8 +104,9 @@ select the static shard runtime, with batch rows in manifest order. Physical
   Preparation uses file-backed stdout/stderr. Rescoring also feeds its request
   from a private stdin file. Runners poll child status and enforce limits.
   Preparation (`fd_chem::prep_adapter`) samples elapsed time after its single
-  status poll and kills and reaps the direct child directly on timeout or
-  overflow. Rescoring (`fd_scoring::rescore`) uses a two-poll rule: a first poll
+  status poll and kills and reaps a still-running child on timeout or live
+  overflow; if the child has already exited, post-exit log checks can still
+  return `OutputTooLarge` without a kill. Rescoring (`fd_scoring::rescore`) uses a two-poll rule: a first poll
   returning an exit proceeds to output/status checks; on an alive first poll
   (`Ok(None)`), observed size-cap overflow takes precedence over `Timeout`
   (killing and reaping if still alive); otherwise `elapsed_before_poll >=

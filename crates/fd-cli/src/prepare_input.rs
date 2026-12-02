@@ -708,7 +708,7 @@ pub fn run(args: &[String]) -> CliResult {
     // reopening a path: content must match what `prepare_molecule` accepted.
     verify_published(pdbqt_file, &result.pdbqt_text, &pdbqt_out)?;
     verify_published(manifest_file, &result.manifest_text, &manifest_out)?;
-    // A swap or unlink between publication and commit must roll back.
+    // Point-in-time confirmation of each path/inode before commit (best-effort under safe std::fs).
     confirm_published(
         &pdbqt_out,
         &canonical_out.join(&relative),

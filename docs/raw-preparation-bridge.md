@@ -49,3 +49,5 @@ Before promoting, run pinned-backend tests on actual SDF/SMILES/PDB fixtures,
 validate source atom IDs, charge/stereo, H merges, XS and energy against
 reference, and add a long-lived bounded worker protocol and cache. No
 throughput, scientific parity or runtime support claims from this prototype.
+`tools/prepare_input.py` directory publication requires Linux `libc.renameat2`
+(`RENAME_NOREPLACE`) and rejects unsupported non-Linux hosts cleanly.

@@ -524,8 +524,16 @@ impl ExternalRescorer {
             });
         }
         let out = stdout_file
-            .read_head(limit)
+            .read_head(limit.saturating_add(1))
             .map_err(RescoreError::AdapterIo)?;
+        if out.len() > limit {
+            return Err(RescoreError::OutputTooLarge {
+                stream: "stdout",
+                limit,
+                killed: false,
+                stderr: stderr_text,
+            });
+        }
         let response = std::str::from_utf8(&out)
             .map_err(|_| RescoreError::InvalidResponse("stdout must be UTF-8".into()))?;
         parse_response(response, request)
