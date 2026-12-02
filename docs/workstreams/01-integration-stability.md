@@ -65,3 +65,19 @@ The linked PRs are implementation-plan documents, not evidence that the features
 ## Review rule
 
 Use existing FD/CR identifiers, recheck current main and active PRs before coding; no merge or default change is authorized by this design. Tests above are planned, not executed. This document-only PR changes only its own file. See WS01 coordination plan for shared file ownership (independently proposed in this series).
+
+## Follow-up audit — Wave O and seven additional workstreams
+
+Inspected main [25590a9f](https://github.com/eightmm/FerrumDock/commit/25590a9faa5858d3f561ef82378cc9f2d2670e45) after the initial twelve designs. It already contains multi-seed CLI and exact-parity homogeneous GPU batch packing (25704d3b) and subsequent hardening of finite launch quotas, per-task failure evaluation counts, unified solo/group budgets, and failure timings. Do not reimplement these as proposed features. Latest [CI run](https://github.com/eightmm/FerrumDock/actions/runs/46985456919) was in progress at inspection; no test result claimed.
+
+Additional Draft PRs, independently based on 25590a9f:
+
+- [#32 WS13](https://github.com/eightmm/FerrumDock/pull/32): immutable shared multi-seed preparation, bounded ensemble work and comparable pooled ranking.
+- [#33 WS14](https://github.com/eightmm/FerrumDock/pull/33): rigid-fragment tree kinematics and postorder torque projection.
+- [#34 WS15](https://github.com/eightmm/FerrumDock/pull/34): exact vs bounded archive policy and accelerated symmetry RMSD.
+- [#35 WS16](https://github.com/eightmm/FerrumDock/pull/35): validated CPU evaluator, reusable workspace and bounded parallelism.
+- [#36 WS17](https://github.com/eightmm/FerrumDock/pull/36): structured finalization, post-refinement clustering, eligibility and score provenance.
+- [#37 WS18](https://github.com/eightmm/FerrumDock/pull/37): explicit optional pocket/anchor/restraint input.
+- [#38 WS19](https://github.com/eightmm/FerrumDock/pull/38): conditional initialization and staged scientific search effort.
+
+Implementation order: #22/#23 common evaluator and ledger first; #32 shared prepared identity and #36 finalization follow the common boundary; #34 archive implements the selection policy consumed by them. #33 owns geometry-specific optimization, #35 owns CPU workspace/parallel execution and #27 owns equivalent scoring arithmetic. Device kernels are integrated after #21 parity and in coordination with #24/#25 resource and launch layouts. #37/#38 are opt-in research, not initial release gates. #31 owns comparative measurement; do not combine optional algorithms into a Cartesian-product sweep. Recheck all branches at execution time and serialize overlapping code edits. These designs require neither automatic merge nor default cutover.
