@@ -417,14 +417,11 @@ impl ExternalRescorer {
         let mut killed_by_us = false;
         let mut timed_out = false;
         let waited: Result<std::process::ExitStatus, io::Error> = loop {
+            // Sampled before the poll: an `Ok(None)` below proves the child was
+            // still alive at or past the deadline, while an exit is never rejected.
+            let elapsed_before_poll = started.elapsed();
             match child.try_wait() {
-                Ok(Some(status)) => {
-                    // An exit observed after the deadline is still a timeout.
-                    if started.elapsed() >= timeout {
-                        timed_out = true;
-                    }
-                    break Ok(status);
-                }
+                Ok(Some(status)) => break Ok(status),
                 Ok(None) => {}
                 Err(error) => {
                     let _ = child.kill();
@@ -437,7 +434,7 @@ impl ExternalRescorer {
                 .len()
                 .is_ok_and(|len| len > MAX_STDERR_FILE_BYTES);
             let overflow = saw_stdout_overflow || saw_stderr_overflow;
-            if overflow || started.elapsed() >= timeout {
+            if overflow || elapsed_before_poll >= timeout {
                 // Seen running past the deadline: a timeout even if it exits
                 // before the kill lands.
                 timed_out = !overflow;

@@ -215,7 +215,7 @@ fn descriptor_inside(file: &fs::File, root: &Path) -> bool {
 struct Staged {
     path: PathBuf,
     id: Option<FileId>,
-    _file: fs::File,
+    _file: Option<fs::File>,
 }
 
 impl Drop for Staged {
@@ -241,6 +241,7 @@ fn stage(
     text: &str,
     parents: &[PinnedDir],
     canonical_root: &Path,
+    reserved: &[&Path],
 ) -> Result<Staged, (u8, String)> {
     use std::os::unix::fs::OpenOptionsExt as _;
     if dest.file_name().is_none() {
@@ -248,11 +249,18 @@ fn stage(
     }
     // Fixed short name: a 255-byte destination basename must not push the
     // sibling temp past NAME_MAX.
-    let temp = dest.with_file_name(format!(
-        ".fd-stage-{}-{}.tmp",
-        std::process::id(),
-        STAGE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
+    // The name must never equal a final output path (an adapter may name its
+    // PDBQT like a stage file), so skip any reserved candidate.
+    let temp = loop {
+        let candidate = dest.with_file_name(format!(
+            ".fd-stage-{}-{}.tmp",
+            std::process::id(),
+            STAGE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        if !reserved.contains(&candidate.as_path()) {
+            break candidate;
+        }
+    };
     verify_dirs(parents)?;
     let mut file = fs::OpenOptions::new()
         .write(true)
@@ -260,16 +268,19 @@ fn stage(
         .mode(0o600)
         .open(&temp)
         .map_err(|error| (1, format!("cannot create {}: {error}", temp.display())))?;
-    let meta = file
-        .metadata()
-        .map_err(|error| (1, format!("cannot inspect {}: {error}", temp.display())))?;
-    let staged = Staged {
+    // Guard first: any later failure removes the file this call created.
+    let mut staged = Staged {
         path: temp,
-        id: Some(file_id(&meta)),
-        _file: file
-            .try_clone()
-            .map_err(|error| (1, format!("cannot duplicate descriptor: {error}")))?,
+        id: None,
+        _file: None,
     };
+    let meta = file.metadata().map_err(|error| {
+        (
+            1,
+            format!("cannot inspect {}: {error}", staged.path.display()),
+        )
+    })?;
+    staged.id = Some(file_id(&meta));
     if !descriptor_inside(&file, canonical_root) {
         return Err((
             1,
@@ -287,6 +298,7 @@ fn stage(
                 format!("cannot write {}: {error}", staged.path.display()),
             )
         })?;
+    staged._file = Some(file);
     Ok(staged)
 }
 
@@ -298,9 +310,11 @@ fn stage(
 ///
 /// Under `#![forbid(unsafe_code)]`, `std::fs` exposes only path-based
 /// `create_dir`/`create_new`/`hard_link`/`remove_file`, not raw
-/// `openat`/`linkat`/`unlinkat` FFI. Publication is therefore crash-atomic and
-/// no-clobber against benign readers, while protection against a concurrent
-/// same-UID process mutating `--out-dir` or the staged temp path is best-effort.
+/// `openat`/`linkat`/`unlinkat` FFI. Per-file link visibility at the
+/// destination is atomic and no-clobber, but parent directories are not fsynced
+/// and a crash between linking the PDBQT and `molecule.fdmol` can leave an
+/// orphaned PDBQT. Protection against a concurrent same-UID process mutating
+/// `--out-dir` or the staged temp path is best-effort.
 fn publish(
     staged: &Staged,
     dest: &Path,
@@ -415,8 +429,9 @@ fn verify_published(mut file: fs::File, expected: &str, dest: &Path) -> CliResul
 /// `unlinkat` on a pinned directory descriptor, so a narrow race between the
 /// check and the removal remains. `std::fs` offers no raw
 /// `openat`/`linkat`/`unlinkat`, so protection against a concurrent same-UID
-/// process mutating `--out-dir` is best-effort; publication itself stays
-/// crash-atomic and no-clobber against benign readers.
+/// process mutating `--out-dir` is best-effort; per-file link
+/// visibility is atomic and no-clobber, but parent directories are not fsynced
+/// and a crash can leave an orphaned PDBQT.
 #[derive(Default)]
 struct Rollback {
     files: Vec<(PathBuf, FileId)>,
@@ -658,12 +673,19 @@ pub fn run(args: &[String]) -> CliResult {
             format!("cannot resolve {}: {error}", args.out_dir.display()),
         )
     })?;
-    let staged_pdbqt = stage(&pdbqt_out, &result.pdbqt_text, &pdbqt_chain, &canonical_out)?;
+    let staged_pdbqt = stage(
+        &pdbqt_out,
+        &result.pdbqt_text,
+        &pdbqt_chain,
+        &canonical_out,
+        &[&pdbqt_out, &manifest_out],
+    )?;
     let staged_manifest = stage(
         &manifest_out,
         &result.manifest_text,
         &out_chain,
         &canonical_out,
+        &[&pdbqt_out, &manifest_out],
     )?;
     let pdbqt_file = publish(
         &staged_pdbqt,

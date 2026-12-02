@@ -1253,7 +1253,12 @@ mod external {
         for folder in [out_dir.clone(), out_dir.join("sub")] {
             for entry in std::fs::read_dir(folder).unwrap() {
                 let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-                assert!(!name.contains(".tmp-"), "leftover staged file {name}");
+                assert!(
+                    !name.contains(".tmp-")
+                        && !name.contains(".fd-stage-")
+                        && !name.ends_with(".tmp"),
+                    "leftover staged file {name}"
+                );
             }
         }
     }
