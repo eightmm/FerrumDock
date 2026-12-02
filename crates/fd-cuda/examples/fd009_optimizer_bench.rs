@@ -1287,7 +1287,8 @@ struct DockOut {
     gpu_grid_kernel_ms: Option<f64>,
     grid_build_ms: Option<f64>,
     total_ms: Option<f64>,
-    wall_ms: f64,
+    /// `None` when the process never started (spawn failure) or was skipped.
+    wall_ms: Option<f64>,
     modes: Option<usize>,
     rmsd_top1: Option<f64>,
     rmsd_min: Option<f64>,
@@ -1305,6 +1306,7 @@ impl DockOut {
             && fin(self.total_evaluations)
             && fin(self.gpu_kernel_ms)
             && fin(self.total_ms)
+            && fin(self.wall_ms)
             && fin(self.rmsd_top1)
             && fin(self.rmsd_min)
     }
@@ -1316,6 +1318,7 @@ impl DockOut {
             ("total_evaluations", fin(self.total_evaluations)),
             ("gpu_kernel_ms", fin(self.gpu_kernel_ms)),
             ("total_ms", fin(self.total_ms)),
+            ("process_wall_ms", fin(self.wall_ms)),
             ("rmsd_top1", fin(self.rmsd_top1)),
             ("rmsd_min", fin(self.rmsd_min)),
         ]
@@ -1431,7 +1434,7 @@ fn run_dock(
         .output();
     let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
     let mut out = DockOut {
-        wall_ms,
+        wall_ms: result.is_ok().then_some(wall_ms),
         ..DockOut::default()
     };
     match result {
@@ -1522,7 +1525,7 @@ fn dock_json(spec: &DockSpec, o: &DockOut) -> J {
         ("gpu_kernel_ms", opt_n(o.gpu_kernel_ms)),
         ("grid_build_ms", opt_n(o.grid_build_ms)),
         ("total_ms", opt_n(o.total_ms)),
-        ("process_wall_ms", n(o.wall_ms)),
+        ("process_wall_ms", opt_n(o.wall_ms)),
     ])
 }
 

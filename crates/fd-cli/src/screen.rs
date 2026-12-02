@@ -28,8 +28,8 @@ use fd_optim::streaming::{
 
 use crate::dock::{
     checked_effort, exec_err, parse_pos_usize, usage_err, BackendKind, BoxSpec, DockArgs, DockGrid,
-    GridCharge, PreparedDock, ScoringKind, SearchRun, DEFAULT_EXHAUSTIVENESS, DEFAULT_LOCAL_EVALS,
-    DEFAULT_MC_STEPS, DEFAULT_NUM_MODES, DEFAULT_SEED, DEFAULT_SPACING,
+    GridCharge, PreparedDock, ScoringKind, SearchRun, TotalClock, DEFAULT_EXHAUSTIVENESS,
+    DEFAULT_LOCAL_EVALS, DEFAULT_MC_STEPS, DEFAULT_NUM_MODES, DEFAULT_SEED, DEFAULT_SPACING,
 };
 use crate::manifest::{check_output_dir_writable, json_escape, write_atomic_artifact};
 
@@ -52,6 +52,8 @@ enum Json {
     Null,
     /// Accepted by the parser; no manifest field takes a boolean.
     Bool,
+    /// Integer token that fits `u64`, kept exact (no `f64` rounding).
+    Uint(u64),
     Num(f64),
     Str(String),
     Arr(Vec<Json>),
@@ -155,6 +157,11 @@ impl JsonParser<'_> {
                     self.pos += 1;
                 }
                 let text = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap_or("");
+                if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(exact) = text.parse::<u64>() {
+                        return Ok(Json::Uint(exact));
+                    }
+                }
                 match text.parse::<f64>() {
                     Ok(number) if number.is_finite() => Ok(Json::Num(number)),
                     _ => self.err("invalid number"),
@@ -449,31 +456,42 @@ fn resolve_path(base: &Path, raw: &str, field: &str, task: usize) -> Result<Stri
     Ok(base.join(path).to_string_lossy().into_owned())
 }
 
-fn get_usize(
-    value: &Json,
-    field: &str,
-    task: usize,
-    allow_zero: bool,
-) -> Result<usize, (u8, String)> {
+fn get_u64(value: &Json, field: &str, task: usize, allow_zero: bool) -> Result<u64, (u8, String)> {
     match value {
-        Json::Num(n) if n.fract() == 0.0 && *n >= 0.0 && *n <= 9_007_199_254_740_992.0 => {
-            let v = *n as usize;
-            if v == 0 && !allow_zero {
-                Err(usage_err(format!("task #{task}: {field} must be positive")))
-            } else {
-                Ok(v)
-            }
+        Json::Uint(0) if !allow_zero => {
+            Err(usage_err(format!("task #{task}: {field} must be positive")))
         }
+        Json::Uint(v) => Ok(*v),
         _ => Err(usage_err(format!(
             "task #{task}: {field} requires a non-negative integer"
         ))),
     }
 }
 
+fn get_usize(
+    value: &Json,
+    field: &str,
+    task: usize,
+    allow_zero: bool,
+) -> Result<usize, (u8, String)> {
+    let v = get_u64(value, field, task, allow_zero)?;
+    usize::try_from(v).map_err(|_| usage_err(format!("task #{task}: {field} is out of range")))
+}
+
+fn json_f64(value: &Json) -> Option<f64> {
+    match value {
+        Json::Uint(v) => Some(*v as f64),
+        Json::Num(v) => Some(*v),
+        _ => None,
+    }
+}
+
 fn json_vec3(value: &Json, field: &str, task: usize) -> Result<Vec3, (u8, String)> {
     if let Json::Arr(items) = value {
-        if let [Json::Num(x), Json::Num(y), Json::Num(z)] = items.as_slice() {
-            return Ok(Vec3::new(*x, *y, *z));
+        if let [x, y, z] = items.as_slice() {
+            if let (Some(x), Some(y), Some(z)) = (json_f64(x), json_f64(y), json_f64(z)) {
+                return Ok(Vec3::new(x, y, z));
+            }
         }
     }
     Err(usage_err(format!(
@@ -598,7 +616,7 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
                         Json::Str(s) => s.parse::<u64>().map_err(|_| {
                             usage_err(format!("task #{index}: seed requires an unsigned integer"))
                         })?,
-                        other => get_usize(other, "seed", index, true)? as u64,
+                        other => get_u64(other, "seed", index, true)?,
                     }
                 }
                 "exhaustiveness" => dock.exhaustiveness = get_usize(&value, &key, index, false)?,
@@ -977,7 +995,7 @@ fn drive(
             let miss_key = fresh.remove(&ticket.grid_key);
             let mut first_of_miss = miss_key;
             let mut acks = Vec::with_capacity(ticket.tasks.len());
-            let mut runs: BTreeMap<usize, (SearchRun, Cache, Instant)> = BTreeMap::new();
+            let mut runs: BTreeMap<usize, (SearchRun, Cache)> = BTreeMap::new();
             for attempt in &ticket.tasks {
                 let index = attempt.id.0 as usize;
                 let entry = &live[&index];
@@ -991,10 +1009,9 @@ fn drive(
                     Cache::Hit => stats.grid_cache_hits += 1,
                     _ => stats.grid_cache_misses += 1,
                 }
-                let started = Instant::now();
                 match entry.prepared.search(&grid, session, charge) {
                     Ok(run) => {
-                        runs.insert(index, (run, cache, started));
+                        runs.insert(index, (run, cache));
                         acks.push((attempt.id, attempt.attempt, Ok(())));
                     }
                     Err((_, message)) => {
@@ -1011,9 +1028,13 @@ fn drive(
                 .map_err(|e| pipe_err("complete_batch", e))?;
             for attempt in writes {
                 let index = attempt.id.0 as usize;
-                let (run, cache, started) = runs.remove(&index).expect("successful search");
+                let (run, cache) = runs.remove(&index).expect("successful search");
                 let entry = &live[&index];
-                let outcome = entry.prepared.finish(&grid, run, cache.as_str(), started);
+                let phase_ms =
+                    entry.prepared.prepare_ms() + run.charge_build_ms() + run.search_ms();
+                let outcome = entry
+                    .prepared
+                    .finish(&grid, run, cache.as_str(), TotalClock::Phases);
                 let (record, ack) = match outcome {
                     Ok(summary) => (
                         TaskRecord {
@@ -1039,7 +1060,7 @@ fn drive(
                             cache,
                         );
                         record.attempts = 1;
-                        record.total_ms = started.elapsed().as_secs_f64() * 1000.0;
+                        record.total_ms = phase_ms;
                         (
                             record,
                             Err(if no_pose {
@@ -1357,21 +1378,41 @@ fn format_batch_json(
     out
 }
 
+/// Read at most `cap` bytes (one extra byte detects overflow), so streams and
+/// growing files cannot bypass the size limit.
+fn read_manifest_bounded<R: std::io::Read>(
+    reader: R,
+    cap: u64,
+    label: &str,
+) -> Result<String, (u8, String)> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| exec_err(format!("cannot read {label}: {e}")))?;
+    if bytes.len() as u64 > cap {
+        return Err(usage_err(format!("{label}: manifest exceeds {cap} bytes")));
+    }
+    String::from_utf8(bytes)
+        .map_err(|e| usage_err(format!("cannot read {label} as UTF-8 text: {e}")))
+}
+
 pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     let started = Instant::now();
     let cfg = parse_args(args)?;
     let manifest_path = PathBuf::from(&cfg.manifest);
-    let size = fs::metadata(&manifest_path)
-        .map_err(|e| exec_err(format!("cannot read {}: {e}", cfg.manifest)))?
-        .len();
-    if size > MAX_MANIFEST_BYTES {
-        return Err(usage_err(format!(
-            "{}: manifest exceeds {MAX_MANIFEST_BYTES} bytes",
-            cfg.manifest
-        )));
+    let file = fs::File::open(&manifest_path)
+        .map_err(|e| exec_err(format!("cannot read {}: {e}", cfg.manifest)))?;
+    if let Ok(meta) = file.metadata() {
+        if meta.len() > MAX_MANIFEST_BYTES {
+            return Err(usage_err(format!(
+                "{}: manifest exceeds {MAX_MANIFEST_BYTES} bytes",
+                cfg.manifest
+            )));
+        }
     }
-    let text = fs::read_to_string(&manifest_path)
-        .map_err(|e| usage_err(format!("cannot read {} as UTF-8 text: {e}", cfg.manifest)))?;
+    let text = read_manifest_bounded(file, MAX_MANIFEST_BYTES, &cfg.manifest)?;
     let base = manifest_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1463,6 +1504,41 @@ mod tests {
         let err = checked_effort(2, 9_007_199_254_740_992, 9_007_199_254_740_992).unwrap_err();
         assert_eq!(err.0, 2);
         assert_eq!(checked_effort(2, 3, 32).unwrap(), (6, 256));
+    }
+
+    #[test]
+    fn manifest_reader_stops_at_cap_plus_one() {
+        let endless = std::io::repeat(b' ');
+        let err = read_manifest_bounded(endless, 16, "m").unwrap_err();
+        assert_eq!(err.0, 2);
+        let mut taken = 0u64;
+        struct Counting<'a>(&'a mut u64);
+        impl std::io::Read for Counting<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                buf.fill(b' ');
+                *self.0 += buf.len() as u64;
+                Ok(buf.len())
+            }
+        }
+        let _ = read_manifest_bounded(Counting(&mut taken), 16, "m");
+        assert!(taken <= 16 + 1 + 8192, "read {taken} bytes past the cap");
+        assert_eq!(read_manifest_bounded(&b"{}"[..], 2, "m").unwrap(), "{}");
+    }
+
+    #[test]
+    fn integer_tokens_stay_exact_and_floats_are_rejected() {
+        let exact = parse_json("9007199254740993").unwrap();
+        assert_eq!(
+            get_u64(&exact, "seed", 0, true).unwrap(),
+            9_007_199_254_740_993
+        );
+        for bad in ["1.5", "1e5", "-1", "18446744073709551616"] {
+            let v = parse_json(bad).unwrap();
+            assert!(get_u64(&v, "seed", 0, true).is_err(), "{bad}");
+            assert!(get_usize(&v, "mc_steps", 0, false).is_err(), "{bad}");
+        }
+        let v = parse_json("[1, 2.5, -3]").unwrap();
+        assert!(json_vec3(&v, "center", 0).is_ok());
     }
 
     #[test]

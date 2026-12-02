@@ -93,12 +93,17 @@ const FAST: [&str; 10] = [
     "1.0",
 ];
 
-fn manifest_grid_build_ms(manifest: &str) -> f64 {
+fn manifest_ms(manifest: &str, key: &str) -> f64 {
+    let prefix = format!("\"{key}\": ");
     manifest
         .lines()
-        .find_map(|l| l.trim().strip_prefix("\"grid_build_ms\": "))
+        .find_map(|l| l.trim().strip_prefix(prefix.as_str()))
         .map(|v| v.trim_end_matches(',').parse().unwrap())
-        .expect("grid_build_ms in task manifest")
+        .unwrap_or_else(|| panic!("{key} in manifest"))
+}
+
+fn manifest_grid_build_ms(manifest: &str) -> f64 {
+    manifest_ms(manifest, "grid_build_ms")
 }
 
 fn assert_task_artifacts(out_dir: &Path, id: &str) {
@@ -154,6 +159,7 @@ fn cpu_screen_builds_each_receptor_grid_once_and_isolates_task_outputs() {
     assert!(task_c.contains("\"num_modes\": 2"));
     assert!(task_c.contains("\"scoring_profile\": \"vina\""));
     // Shared grid time is charged to the miss task only.
+    let mut task_total_sum = 0.0;
     for row in &rows {
         let manifest = fs::read_to_string(
             out_dir
@@ -167,8 +173,23 @@ fn cpu_screen_builds_each_receptor_grid_once_and_isolates_task_outputs() {
             "hit" => assert_eq!(build_ms, 0.0, "{}", row["task_id"]),
             _ => assert!(build_ms > 0.0, "{}", row["task_id"]),
         }
+        // Per-task total covers only this task's own phases (values are
+        // printed with 3 decimals, hence the rounding slack).
+        let total = manifest_ms(&manifest, "total_ms");
+        let phases =
+            build_ms + manifest_ms(&manifest, "search_ms") + manifest_ms(&manifest, "write_ms");
+        assert!(
+            total + 0.005 >= phases,
+            "{}: total {total} < phases {phases}",
+            row["task_id"]
+        );
+        assert!(total >= build_ms, "{}", row["task_id"]);
+        task_total_sum += total;
     }
     let batch = fs::read_to_string(out_dir.join("batch_manifest.json")).unwrap();
+    // Tasks run sequentially, so per-task totals cannot exceed batch wall
+    // time; a cumulative-from-start clock would overshoot it.
+    assert!(task_total_sum <= manifest_ms(&batch, "total_ms") + 0.01);
     assert!(batch.contains("\"schema_version\": \"fd-screen-batch-v1\""));
     assert!(batch.contains("\"hits\": 2"));
     assert!(batch.contains("\"misses\": 1"));

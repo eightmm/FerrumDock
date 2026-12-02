@@ -490,6 +490,19 @@ pub(crate) struct PreparedDock {
     system: MolecularSystem,
     heavy_indices: Vec<usize>,
     search_cfg: SearchConfig,
+    /// Wall time spent in `prepare` (file reads, parsing, system construction).
+    prepare_ms: f64,
+}
+
+/// How `finish` computes the reported `total_ms`.
+#[derive(Clone, Copy)]
+pub(crate) enum TotalClock {
+    /// Wall time since the instant (single-command `dock`).
+    Wall(Instant),
+    /// Sum of this task's own phases: prepare + grid build + search + write.
+    /// Used by batch `screen`, where tasks interleave and wall time would
+    /// include other tasks' work.
+    Phases,
 }
 
 /// Immutable receptor grid on the selected backend.
@@ -523,9 +536,24 @@ pub(crate) struct DockSummary {
     cuda: Option<CudaExecutionSummary>,
 }
 
+impl SearchRun {
+    pub(crate) fn search_ms(&self) -> f64 {
+        self.search_ms
+    }
+
+    pub(crate) fn charge_build_ms(&self) -> f64 {
+        self.charge.build_ms
+    }
+}
+
 impl PreparedDock {
+    pub(crate) fn prepare_ms(&self) -> f64 {
+        self.prepare_ms
+    }
+
     /// Read and validate inputs, the search box and the molecular system.
     pub(crate) fn prepare(cfg: &DockArgs) -> Result<Self, (u8, String)> {
+        let prepare_start = Instant::now();
         let receptor_bytes = fs::read(&cfg.receptor_path)
             .map_err(|e| exec_err(format!("cannot read {}: {e}", cfg.receptor_path)))?;
         let ligand_bytes = fs::read(&cfg.ligand_path)
@@ -609,6 +637,7 @@ impl PreparedDock {
             system,
             heavy_indices,
             search_cfg,
+            prepare_ms: prepare_start.elapsed().as_secs_f64() * 1000.0,
         })
     }
 
@@ -781,7 +810,7 @@ impl PreparedDock {
         grid: &DockGrid,
         run: SearchRun,
         grid_cache: &str,
-        total_start: Instant,
+        clock: TotalClock,
     ) -> Result<DockSummary, (u8, String)> {
         let cfg = &self.cfg;
         let out_dir = Path::new(&cfg.out_dir);
@@ -792,6 +821,11 @@ impl PreparedDock {
             charge,
         } = run;
         let grid_build_ms = charge.build_ms;
+        let prepare_ms = self.prepare_ms;
+        let total_ms = |write_ms: f64| match clock {
+            TotalClock::Wall(start) => start.elapsed().as_secs_f64() * 1000.0,
+            TotalClock::Phases => prepare_ms + grid_build_ms + search_ms + write_ms,
+        };
         let receptor_summary = MoleculeInputSummary::from_prepared(
             &cfg.receptor_path,
             &self.receptor_bytes,
@@ -842,7 +876,7 @@ impl PreparedDock {
                     grid_build_ms,
                     search_ms,
                     write_ms,
-                    total_ms: total_start.elapsed().as_secs_f64() * 1000.0,
+                    total_ms: total_ms(write_ms),
                 },
                 cuda_execution: cuda_exec.clone(),
                 poses,
@@ -1002,7 +1036,7 @@ impl PreparedDock {
             modes_written: pose_records.len(),
             best_reported_score: pose_records[0].score.reported_score,
             total_evaluations: acc.total_joint_evaluations,
-            total_ms: total_start.elapsed().as_secs_f64() * 1000.0,
+            total_ms: total_ms(write_ms),
             cuda: cuda_exec,
         })
     }
@@ -1100,7 +1134,7 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     let grid = DockGrid::build(&prepared, session.as_ref())?;
     let run = prepared.search(&grid, session.as_ref(), grid.charge)?;
     let grid_cache = "not-applicable";
-    let summary = prepared.finish(&grid, run, grid_cache, total_start)?;
+    let summary = prepared.finish(&grid, run, grid_cache, TotalClock::Wall(total_start))?;
 
     println!(
         "FerrumDock {} docking completed (experimental grid baseline; analytic {} pair terms, not full Vina/GNINA parity)",
