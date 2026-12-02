@@ -209,6 +209,7 @@ fn build_chains(num_chains: u32, max_evals_per_proposal: u32) -> Vec<ResidentMcC
                 orientation: [1.0, 0.0, 0.0, 0.0],
                 torsions: vec![0.2, -0.3, 0.1],
             };
+            let init_coord = pose.translation;
             let snap = McPoseSnapshot::from_evaluated(
                 pose,
                 -5.0,
@@ -221,6 +222,8 @@ fn build_chains(num_chains: u32, max_evals_per_proposal: u32) -> Vec<ResidentMcC
                 0,
                 Some(LocalOptTermination::GradientConverged),
             )
+            .unwrap()
+            .with_heavy_atom_coords(vec![init_coord])
             .unwrap();
             let archive = CandidateArchiveRing::new(8, 0.35, Some(5.0)).unwrap();
             ResidentMcChainState::new(
@@ -449,6 +452,30 @@ fn archive_uses_heavy_atom_rmsd_and_error_rolls_back_rng() {
     assert!(ring.offer(0, &s0));
     assert!(ring.offer(0, &s1));
     assert!(!ring.offer(0, &s_near_worse));
+    // Missing or atom-count-mismatched heavy-atom coordinates cannot bypass RMSD deduplication.
+    let s_empty = McPoseSnapshot::from_evaluated(
+        LocalOptPoseF32 {
+            translation: [0.0, 0.0, 0.0],
+            orientation: [1.0, 0.0, 0.0, 0.0],
+            torsions: vec![],
+        },
+        -9.0,
+        0.0,
+        0.0,
+        -9.0,
+        1e-4,
+        0.0,
+        1e-4,
+        3,
+        Some(LocalOptTermination::GradientConverged),
+    )
+    .unwrap();
+    assert!(!ring.offer(0, &s_empty));
+    assert!(s_empty.clone().with_heavy_atom_coords(Vec::new()).is_err());
+    let s_mismatch = s_empty
+        .with_heavy_atom_coords(vec![[0.0, 0.0, 0.0]])
+        .unwrap();
+    assert!(!ring.offer(0, &s_mismatch));
     assert_eq!(ring.entries.len(), 2);
 
     struct ErrMinimizer;

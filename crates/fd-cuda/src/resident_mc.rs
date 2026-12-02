@@ -164,6 +164,11 @@ impl McPoseSnapshot {
 
     /// Attach validated Cartesian heavy-atom coordinates (in Ångströms) for archive RMSD filtering.
     pub fn with_heavy_atom_coords(mut self, coords: Vec<[f32; 3]>) -> Result<Self, CudaError> {
+        if coords.is_empty() {
+            return Err(CudaError::InvalidInput(
+                "heavy-atom coordinates must be non-empty",
+            ));
+        }
         if coords
             .iter()
             .any(|p| !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite())
@@ -514,6 +519,16 @@ impl CandidateArchiveRing {
             if snap.total_energy > new_best + win {
                 return false;
             }
+        }
+
+        if self.rmsd_cutoff_angstrom > 0.0
+            && (snap.heavy_atom_coords.is_empty()
+                || self
+                    .entries
+                    .first()
+                    .is_some_and(|e| e.heavy_atom_coords.len() != snap.heavy_atom_coords.len()))
+        {
+            return false;
         }
 
         // Reject near-duplicate poses strictly by Cartesian heavy-atom RMSD in angstroms.
