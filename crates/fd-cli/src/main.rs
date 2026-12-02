@@ -57,7 +57,8 @@ USAGE:
                   [--optimizer opt00|opt01|opt02|opt03] [--scoring vina|vinardo]
                   [--seed N] [--exhaustiveness N] [--num-modes N] [--mc-steps N]
                   [--local-evals N] [--spacing ANGSTROM] [--device-ordinal N]
-                  [--max-inflight N] [--grid-cache-entries N] [--overwrite]
+                  [--max-inflight N] [--grid-cache-entries N] [--prep-prefetch]
+                  [--host-budget-mib N] [--device-budget-mib N] [--overwrite]
 
 status      Show implemented capabilities; does not probe CUDA hardware.
 atom-types  List raw AD labels and explicit Vina XS parameters separately.
@@ -85,6 +86,8 @@ dock        Run single-complex MC + local docking on prepared .fdmol inputs into
 screen      Single-device streaming batch docking from a JSON task manifest into
             --out-dir/tasks/<task_id>/ plus batch_summary.tsv and batch_manifest.json.
             Receptor grids are cached by (receptor, box, spacing, scoring, backend).
+            --prep-prefetch overlaps one CPU prepared-input worker with docking;
+            resource budgets are nominal scheduler accounting, not RSS/VRAM guarantees.
             Exit 0 only if every task completed; exit 1 when any task failed (the batch
             files are still written); exit 2 for usage errors before any task runs.
 

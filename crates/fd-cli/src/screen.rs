@@ -16,6 +16,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
+use std::sync::mpsc::{sync_channel, TryRecvError};
 use std::time::Instant;
 
 use fd_core::Vec3;
@@ -322,6 +323,9 @@ struct ScreenArgs {
     spacing: f64,
     max_inflight: usize,
     grid_cache_entries: usize,
+    prep_prefetch: bool,
+    host_budget_bytes: u64,
+    device_budget_bytes: u64,
     overwrite: bool,
 }
 
@@ -341,16 +345,24 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         "--device-ordinal",
         "--max-inflight",
         "--grid-cache-entries",
+        "--host-budget-mib",
+        "--device-budget-mib",
     ];
     let mut values: BTreeMap<String, String> = BTreeMap::new();
     let mut overwrite = false;
+    let mut prep_prefetch = false;
     let mut items = args.iter();
     while let Some(key) = items.next() {
-        if values.contains_key(key) || (key == "--overwrite" && overwrite) {
+        if values.contains_key(key)
+            || (key == "--overwrite" && overwrite)
+            || (key == "--prep-prefetch" && prep_prefetch)
+        {
             return Err(usage_err(format!("duplicate option '{key}'")));
         }
         if key == "--overwrite" {
             overwrite = true;
+        } else if key == "--prep-prefetch" {
+            prep_prefetch = true;
         } else if valued.contains(&key.as_str()) {
             let value = items
                 .next()
@@ -417,6 +429,17 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             .ok_or_else(|| usage_err("--spacing must be finite and positive"))?,
         None => DEFAULT_SPACING,
     };
+    let budget = |flag: &str, default: u64| -> Result<u64, (u8, String)> {
+        match values.get(flag) {
+            None => Ok(default),
+            Some(value) => value
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .and_then(|n| n.checked_mul(1024 * 1024))
+                .ok_or_else(|| usage_err(format!("{flag} requires positive MiB without overflow"))),
+        }
+    };
     Ok(ScreenArgs {
         manifest: values
             .get("--manifest")
@@ -454,6 +477,9 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             "--grid-cache-entries",
             DEFAULT_GRID_CACHE_ENTRIES,
         )?,
+        prep_prefetch,
+        host_budget_bytes: budget("--host-budget-mib", HOST_BUDGET_BYTES)?,
+        device_budget_bytes: budget("--device-budget-mib", DEVICE_BUDGET_BYTES)?,
         overwrite,
     })
 }
@@ -889,10 +915,70 @@ fn failure_for(status: TerminalStatus) -> (&'static str, &'static str) {
     }
 }
 
+type PreparedInput = Result<(PreparedDock, String, u64, TaskSpec), (u8, String)>;
+
+fn prepare_one(index: usize, def: &TaskDef) -> PreparedInput {
+    PreparedDock::prepare(&def.dock).and_then(|p| {
+        let key = p.grid_identity()?;
+        let grid_bytes = p.grid_bytes()?;
+        let spec = task_spec(index, &p, &key)?;
+        Ok((p, key, grid_bytes, spec))
+    })
+}
+
 fn drive(
     cfg: &ScreenArgs,
     tasks: &[TaskDef],
     session: Option<&CudaSession>,
+) -> Result<Outcome, (u8, String)> {
+    if !cfg.prep_prefetch {
+        return drive_with_preparer(cfg, tasks, session, |index, _| {
+            Ok(Some(prepare_one(index, &tasks[index])))
+        });
+    }
+
+    // A rendezvous channel bounds the extra producer payload to one task.
+    // The producer never owns a CUDA context or a device buffer. Drop the
+    // receiver before joining so an early runtime error cannot strand send().
+    std::thread::scope(|scope| {
+        let (sender, receiver) = sync_channel::<(usize, PreparedInput)>(0);
+        let worker = scope.spawn(move || {
+            for (index, task) in tasks.iter().enumerate() {
+                if sender.send((index, prepare_one(index, task))).is_err() {
+                    return;
+                }
+            }
+        });
+        let result = drive_with_preparer(cfg, tasks, session, |index, block| {
+            let next = if block {
+                receiver.recv().map_err(|_| exec_err("preparation worker disconnected"))?
+            } else {
+                match receiver.try_recv() {
+                    Ok(next) => next,
+                    Err(TryRecvError::Empty) => return Ok(None),
+                    Err(TryRecvError::Disconnected) => {
+                        return Err(exec_err("preparation worker disconnected"));
+                    }
+                }
+            };
+            if next.0 != index {
+                return Err(exec_err("preparation worker returned an unexpected task ID"));
+            }
+            Ok(Some(next.1))
+        });
+        drop(receiver);
+        worker
+            .join()
+            .map_err(|_| exec_err("preparation worker panicked"))?;
+        result
+    })
+}
+
+fn drive_with_preparer(
+    cfg: &ScreenArgs,
+    tasks: &[TaskDef],
+    session: Option<&CudaSession>,
+    mut prepare_next: impl FnMut(usize, bool) -> Result<Option<PreparedInput>, (u8, String)>,
 ) -> Result<Outcome, (u8, String)> {
     let count = tasks.len();
     let device = u32::try_from(cfg.device_ordinal).unwrap_or(0);
@@ -900,10 +986,10 @@ fn drive(
         target_batch: cfg.max_inflight,
         max_wait: 0,
         host_items: cfg.max_inflight,
-        host_bytes: HOST_BUDGET_BYTES,
-        staging_bytes: HOST_BUDGET_BYTES / 4,
+        host_bytes: cfg.host_budget_bytes,
+        staging_bytes: cfg.host_budget_bytes / 4,
         output_items: cfg.max_inflight,
-        output_bytes: HOST_BUDGET_BYTES,
+        output_bytes: cfg.host_budget_bytes,
         alignment: 64,
         seed: cfg.seed,
     };
@@ -912,7 +998,7 @@ fn drive(
         vec![DeviceCapacity {
             ordinal: device,
             slots: 1,
-            bytes: DEVICE_BUDGET_BYTES,
+            bytes: cfg.device_budget_bytes,
             grid_entries: cfg.grid_cache_entries,
         }],
         (0..count as u64).map(TaskId),
@@ -923,6 +1009,7 @@ fn drive(
         exec_err(format!("streaming pipeline {what}: {e}"))
     };
     let mut pending: VecDeque<usize> = (0..count).collect();
+    let mut deferred: Option<PreparedInput> = None;
     let mut live: BTreeMap<usize, Live> = BTreeMap::new();
     let mut grids: BTreeMap<String, Rc<DockGrid>> = BTreeMap::new();
     let mut fresh: BTreeSet<String> = BTreeSet::new();
@@ -939,17 +1026,21 @@ fn drive(
         // A. Admit and prepare tasks while credits remain. At most
         // `max_inflight` prepared payloads are ever held.
         while live.len() < cfg.max_inflight {
-            let Some(index) = pending.pop_front() else {
+            let Some(&index) = pending.front() else {
                 break;
             };
+            // Do not wait for the next preparation when admitted work can
+            // already make progress. Keep the same manifest/task order.
+            let prepared = match deferred.take() {
+                Some(prepared) => prepared,
+                None => match prepare_next(index, live.is_empty())? {
+                    Some(prepared) => prepared,
+                    None => break,
+                },
+            };
+            pending.pop_front();
             progress = true;
             let def = &tasks[index];
-            let prepared = PreparedDock::prepare(&def.dock).and_then(|p| {
-                let key = p.grid_identity()?;
-                let grid_bytes = p.grid_bytes()?;
-                let spec = task_spec(index, &p, &key)?;
-                Ok((p, key, grid_bytes, spec))
-            });
             match prepared {
                 Err((_, message)) => {
                     pipeline
@@ -965,7 +1056,7 @@ fn drive(
                         Cache::None,
                     ));
                 }
-                Ok((prepared, key, grid_bytes, spec)) => match pipeline.admit(spec) {
+                Ok((prepared, key, grid_bytes, spec)) => match pipeline.admit(spec.clone()) {
                     Ok(()) => {
                         pipeline
                             .finish_preparation(TaskId(index as u64), Ok(()), now)
@@ -992,6 +1083,7 @@ fn drive(
                                 Cache::None,
                             ));
                         } else {
+                            deferred = Some(Ok((prepared, key, grid_bytes, spec)));
                             pending.push_front(index);
                             break;
                         }
@@ -1372,6 +1464,13 @@ fn format_batch_json(
         out,
         "    \"grid_cache_entries\": {},",
         cfg.grid_cache_entries
+    );
+    let _ = writeln!(out, "    \"prep_prefetch\": {},", cfg.prep_prefetch);
+    let _ = writeln!(out, "    \"host_budget_bytes\": {},", cfg.host_budget_bytes);
+    let _ = writeln!(
+        out,
+        "    \"device_budget_bytes\": {},",
+        cfg.device_budget_bytes
     );
     let _ = writeln!(out, "    \"devices\": 1");
     let _ = writeln!(out, "  }},");

@@ -607,3 +607,51 @@ fn cuda_local_evals_above_u32_is_rejected_before_execution() {
     assert!(!out_dir.exists());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn screen_prefetch_preserves_task_results_and_reports_resolved_budgets() {
+    let dir = scratch("prefetch");
+    let manifest = write_manifest(
+        &dir,
+        &[
+            task("a", "3ptb", r#", "seed": 1"#),
+            task("b", "3ptb", r#", "seed": 2"#),
+            task("c", "3ptb", r#", "seed": 3"#),
+        ],
+    );
+    let serial = dir.join("serial");
+    let overlapped = dir.join("overlapped");
+    let a = screen(&manifest, &serial, &FAST);
+    let b = screen(
+        &manifest,
+        &overlapped,
+        &[
+            &FAST[..],
+            &[
+                "--prep-prefetch",
+                "--max-inflight",
+                "1",
+                "--host-budget-mib",
+                "512",
+                "--device-budget-mib",
+                "1024",
+            ],
+        ]
+        .concat(),
+    );
+    assert!(a.status.success(), "{}", String::from_utf8_lossy(&a.stderr));
+    assert!(b.status.success(), "{}", String::from_utf8_lossy(&b.stderr));
+    assert_eq!(stdout_count(&b, "tasks_completed"), 3);
+    for id in ["a", "b", "c"] {
+        let relative = format!("tasks/{id}/poses.pdbqt");
+        assert_eq!(
+            fs::read(serial.join(&relative)).unwrap(),
+            fs::read(overlapped.join(relative)).unwrap()
+        );
+    }
+    let report = fs::read_to_string(overlapped.join("batch_manifest.json")).unwrap();
+    assert!(report.contains("\"prep_prefetch\": true"));
+    assert!(report.contains("\"host_budget_bytes\": 536870912"));
+    assert!(report.contains("\"device_budget_bytes\": 1073741824"));
+    let _ = fs::remove_dir_all(dir);
+}
