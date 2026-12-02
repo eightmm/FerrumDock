@@ -1,0 +1,57 @@
+# Next device search and heterogeneous execution increment
+
+This PR adds actual checked host packing of several independently typed
+ligands and their logical chains, with explicit flat ranges, local atom
+indices and task identity. It does not add a CUDA launch or change the
+bundled PTX. Existing single-ligand CUDA remains the correctness reference.
+
+## Cross-ligand kernel
+
+Use one grid/profile per first heterogeneous batch. Select by exact
+grid/profile/optimizer/precision identity, not by counts alone. Each thread
+or warp reads ChainOwner then the owning LigandRange, using local atom and
+pair/joint indices plus explicit base offsets. The moving-list offset is
+global. Use checked variable strides for atom work, torsion state, chart
+vectors and optimizer auxiliary history. Never assume the first ligand's
+dimensions or pivot. Keep one task's chain identity independent of physical
+lane. Compare each batched output to individual calls before profiling.
+The host estimate is only a planning number; derive exact device allocations
+from finalized kernel layout, include grid/scratch/inflight/allocator margin
+and query free capacity before submission.
+
+## GPU-resident MC
+
+Current fd-optim/mc_search.rs samples, mutates and accepts on host; CUDA
+local_opt kernels already run complete local minimizations on device. First
+extract shared device-callable local solve primitive (no nested kernel
+launch and no copy of scoring formulas). Keep per-chain current/trial/best
+pose, energy, RNG counter/state, proposals and evaluation ledger on device.
+Implement bounded chunks preserving existing mutation distributions,
+acceptance rule and budget, with explicit invalid trial status. Do not
+reinitialize RNG at chunk boundaries or equate local-solve failure with
+normal rejection. Start with deterministic injected proposal/random streams
+to compare CPU and CUDA transitions, then version the device RNG policy.
+Output per-chain candidate archive plus work counters; merge/rank/cluster
+with existing host reference first. Long persistent kernels, global
+candidate compression and alternative search schedules are later experiments.
+
+## Validation / implementation sequence
+
+1. Host pack spans and compatibility; tests in heterogeneous.rs.
+2. Implement single-receptor hetero local-solve kernel and checked C layout;
+   mixed atom/torsion/pair sizes, single vs batched numerical/pose parity.
+3. Generate PTX using the pinned toolchain and update ABI/build provenance;
+   don't hand-edit bundled PTX or advertise a kernel without matching source.
+4. Chunked MC on one ligand, injected random fixture, per-chain exact budget
+   and current/best/acceptance trace, real GPU validation and error tests.
+5. Connect hetero MC across ligands and per-device runtime, preserve
+   deterministic identity and per-task output even on partial failure.
+6. Measure 1/2/4 GPUs, one-complex and real many-ligand/paired workloads,
+   occupancy, register/local-memory spills, grid traffic, H2D/D2H events,
+   end-to-end wall time at matched docking quality. Then evaluate pinned
+   double-buffering and CUDA Graphs; no blanket performance claim.
+
+GPU kernels/PTX generation/live tests are not possible in the current
+editing environment. This PR establishes a reviewable host data boundary
+without fabricating device execution. Related runtime stack: #7, #9, #11.
+Related preparation and comparator: #8, #10.
