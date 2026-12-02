@@ -1,0 +1,24 @@
+name: preparation-policy tests
+on:
+  push:
+    paths:
+      - 'tools/prepare_input.py'
+      - 'tools/tests/**'
+      - '.github/workflows/preparation-policy.yml'
+  pull_request:
+    paths:
+      - 'tools/prepare_input.py'
+      - 'tools/tests/**'
+      - '.github/workflows/preparation-policy.yml'
+permissions:
+  contents: read
+jobs:
+  policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Dependency-free policy and metric tests
+        run: |
+          python3 -m py_compile tools/prepare_input.py
+          python3 -m unittest discover -s tools/tests -v
