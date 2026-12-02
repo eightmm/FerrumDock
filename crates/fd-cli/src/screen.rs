@@ -1,10 +1,10 @@
-//! `ferrumdock screen`: single-device streaming batch docking.
+//! `ferrumdock screen`: prepared-input batch docking with device-local workers.
 //!
 //! A [`StreamingPipeline`] owns admission credits, microbatching, the
 //! immutable receptor-grid cache lifecycle and exact terminal accounting; this
-//! module is its worker. Tasks run one at a time on the one device (the
-//! pipeline's batch only groups tasks that share a cached grid); there is no
-//! multi-GPU routing and no cross-ligand kernel batching.
+//! module is its worker. Each CUDA device has an independent owner thread and
+//! scheduler shard. Within each shard tasks run one at a time; cross-ligand
+//! kernel batching and dynamic work stealing are not implemented.
 //!
 //! Exit behavior: usage and manifest errors exit 2 before any task runs.
 //! Otherwise every task runs in isolation and `batch_summary.tsv` and
@@ -20,7 +20,7 @@ use std::sync::mpsc::{sync_channel, TryRecvError};
 use std::time::Instant;
 
 use fd_core::Vec3;
-use fd_cuda::CudaSession;
+use fd_cuda::{probe_cuda_devices, CudaSession};
 use fd_optim::mc_search::OptimizerVariant;
 use fd_optim::streaming::{
     BatchCompatibilityKey, BatchOutcome, DeviceCapacity, Failure, PipelineConfig, ScientificBudget,
@@ -308,11 +308,13 @@ fn parse_json(text: &str) -> Result<Json, String> {
 
 // --------------------------------------------------------------- arguments
 
+#[derive(Clone)]
 struct ScreenArgs {
     manifest: String,
     out_dir: String,
     backend: BackendKind,
     device_ordinal: i32,
+    devices: Vec<i32>,
     optimizer: OptimizerVariant,
     scoring: ScoringKind,
     seed: u64,
@@ -329,6 +331,23 @@ struct ScreenArgs {
     overwrite: bool,
 }
 
+fn parse_device_ordinals(raw: &str) -> Result<Vec<i32>, (u8, String)> {
+    let mut seen = BTreeSet::new();
+    let mut devices = Vec::new();
+    for token in raw.split(',') {
+        let ordinal = token
+            .parse::<i32>()
+            .ok()
+            .filter(|n| *n >= 0)
+            .ok_or_else(|| usage_err("devices must be comma-separated non-negative integers"))?;
+        if !seen.insert(ordinal) {
+            return Err(usage_err("duplicate device ordinal"));
+        }
+        devices.push(ordinal);
+    }
+    Ok(devices)
+}
+
 fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
     let valued = [
         "--manifest",
@@ -343,6 +362,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         "--local-evals",
         "--spacing",
         "--device-ordinal",
+        "--devices",
         "--max-inflight",
         "--grid-cache-entries",
         "--host-budget-mib",
@@ -382,18 +402,22 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             )))
         }
     };
-    let device_ordinal = match values.get("--device-ordinal") {
-        Some(raw) => {
-            if backend != BackendKind::Cuda {
-                return Err(usage_err("--device-ordinal applies only to --backend cuda"));
-            }
-            raw.parse::<i32>()
-                .ok()
-                .filter(|ordinal| *ordinal >= 0)
-                .ok_or_else(|| usage_err("--device-ordinal requires a non-negative integer"))?
-        }
-        None => 0,
+    if values.contains_key("--device-ordinal") && values.contains_key("--devices") {
+        return Err(usage_err("--devices and --device-ordinal are mutually exclusive"));
+    }
+    if backend != BackendKind::Cuda
+        && (values.contains_key("--devices") || values.contains_key("--device-ordinal"))
+    {
+        return Err(usage_err("device selection applies only to --backend cuda"));
+    }
+    let devices = match values.get("--devices").or_else(|| values.get("--device-ordinal")) {
+        Some(raw) => parse_device_ordinals(raw)?,
+        None => vec![0],
     };
+    if values.contains_key("--device-ordinal") && devices.len() != 1 {
+        return Err(usage_err("--device-ordinal selects exactly one device"));
+    }
+    let device_ordinal = devices[0];
     let optimizer = match values
         .get("--optimizer")
         .map(String::as_str)
@@ -451,6 +475,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             .ok_or_else(|| usage_err("screen requires --out-dir DIR"))?,
         backend,
         device_ordinal,
+        devices,
         optimizer,
         scoring,
         seed,
@@ -486,6 +511,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
 
 // ---------------------------------------------------------------- manifest
 
+#[derive(Clone)]
 struct TaskDef {
     id: String,
     dock: DockArgs,
@@ -809,6 +835,7 @@ struct Stats {
 
 struct Outcome {
     records: Vec<TaskRecord>,
+    assigned_devices: Vec<Option<i32>>,
     stats: Stats,
     credits_released: bool,
     drained: bool,
@@ -1361,9 +1388,155 @@ fn drive_with_preparer(
         && usage.output_bytes == 0;
     Ok(Outcome {
         records: records.into_iter().flatten().collect(),
+        assigned_devices: vec![
+            (cfg.backend == BackendKind::Cuda).then_some(cfg.device_ordinal);
+            count
+        ],
         stats,
         credits_released,
         drained: pipeline.is_drained(),
+    })
+}
+
+// -------------------------------------------------------- device ownership
+
+/// Deterministic static longest-work-first assignment. The estimate is a
+/// scheduling hint, never a scientific budget. Preserve input order per shard.
+fn partition_indices(tasks: &[TaskDef], devices: usize) -> Vec<Vec<usize>> {
+    let mut ordered: Vec<usize> = (0..tasks.len()).collect();
+    let cost = |index: usize| {
+        let dock = &tasks[index].dock;
+        (dock.exhaustiveness as u128)
+            .saturating_mul((dock.mc_steps as u128).saturating_add(1))
+            .saturating_mul(dock.local_evals as u128)
+    };
+    ordered.sort_by_key(|&index| (std::cmp::Reverse(cost(index)), index));
+    let mut shards = vec![Vec::new(); devices];
+    let mut loads = vec![0_u128; devices];
+    for index in ordered {
+        let worker = (0..devices)
+            .min_by_key(|&worker| (loads[worker], worker))
+            .expect("nonempty device list");
+        loads[worker] = loads[worker].saturating_add(cost(index));
+        shards[worker].push(index);
+    }
+    for shard in &mut shards {
+        shard.sort_unstable();
+    }
+    shards
+}
+
+fn add_stats(total: &mut Stats, source: &Stats) {
+    total.grid_cache_hits += source.grid_cache_hits;
+    total.grid_cache_misses += source.grid_cache_misses;
+    total.grid_evictions += source.grid_evictions;
+    total.grid_build_failures += source.grid_build_failures;
+    total.grid_build_ms += source.grid_build_ms;
+    total.batches += source.batches;
+    total.max_batch_tasks = total.max_batch_tasks.max(source.max_batch_tasks);
+}
+
+fn drive_multi(cfg: &ScreenArgs, tasks: &[TaskDef]) -> Result<Outcome, (u8, String)> {
+    let shards = partition_indices(tasks, cfg.devices.len());
+    let mut records: Vec<Option<TaskRecord>> = (0..tasks.len()).map(|_| None).collect();
+    let mut assigned_devices = vec![None; tasks.len()];
+    let mut stats = Stats::default();
+    let mut credits_released = true;
+    let mut drained = true;
+    // A CudaSession and every grid/workspace it owns stay on the creating
+    // thread. No unsafe Send/Sync wrappers or global CUDA context sharing.
+    std::thread::scope(|scope| -> Result<(), (u8, String)> {
+        let mut workers = Vec::new();
+        for (&ordinal, indices) in cfg.devices.iter().zip(shards) {
+            if indices.is_empty() {
+                continue;
+            }
+            let mut local_cfg = cfg.clone();
+            local_cfg.device_ordinal = ordinal;
+            local_cfg.devices = vec![ordinal];
+            local_cfg.host_budget_bytes /= cfg.devices.len() as u64;
+            let local_tasks: Vec<TaskDef> = indices
+                .iter()
+                .map(|&index| {
+                    let mut task = tasks[index].clone();
+                    task.dock.device_ordinal = ordinal;
+                    task
+                })
+                .collect();
+            let handle = scope.spawn(move || {
+                let session = match CudaSession::new(ordinal) {
+                    Ok(session) => session,
+                    Err(error) => {
+                        return Ok(Outcome {
+                            records: local_tasks
+                                .iter()
+                                .map(|task| {
+                                    TaskRecord::failed(
+                                        &task.id,
+                                        "device",
+                                        format!("CUDA device {ordinal} initialization failed: {error}"),
+                                        Cache::None,
+                                    )
+                                })
+                                .collect(),
+                            assigned_devices: vec![Some(ordinal); local_tasks.len()],
+                            stats: Stats::default(),
+                            credits_released: true,
+                            drained: true,
+                        });
+                    }
+                };
+                drive(&local_cfg, &local_tasks, Some(&session))
+            });
+            workers.push((ordinal, indices, handle));
+        }
+        let mut fatal = None;
+        for (ordinal, indices, handle) in workers {
+            let outcome = match handle.join() {
+                Ok(Ok(outcome)) => outcome,
+                Ok(Err(error)) => {
+                    fatal.get_or_insert(error);
+                    continue;
+                }
+                Err(_) => {
+                    fatal.get_or_insert_with(|| exec_err(format!("device {ordinal} worker panicked")));
+                    continue;
+                }
+            };
+            if outcome.records.len() != indices.len() {
+                fatal.get_or_insert_with(|| exec_err("device worker returned inconsistent task count"));
+                continue;
+            }
+            add_stats(&mut stats, &outcome.stats);
+            credits_released &= outcome.credits_released;
+            drained &= outcome.drained;
+            for (index, record) in indices.into_iter().zip(outcome.records) {
+                if record.id != tasks[index].id || records[index].is_some() {
+                    fatal.get_or_insert_with(|| exec_err("device worker task identity mismatch"));
+                    continue;
+                }
+                records[index] = Some(record);
+                assigned_devices[index] = Some(ordinal);
+            }
+        }
+        if let Some(error) = fatal {
+            // Do not manufacture terminal rows after an invariant violation.
+            // Per-task artifacts already published remain available, but the
+            // global batch completion manifest must not be written.
+            return Err(error);
+        }
+        Ok(())
+    })?;
+    let records = records
+        .into_iter()
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| exec_err("device workers did not account for every requested task"))?;
+    Ok(Outcome {
+        records,
+        assigned_devices,
+        stats,
+        credits_released,
+        drained,
     })
 }
 
@@ -1476,7 +1649,18 @@ fn format_batch_json(
         "    \"device_budget_bytes\": {},",
         cfg.device_budget_bytes
     );
-    let _ = writeln!(out, "    \"devices\": 1");
+    let _ = writeln!(out, "    \"devices\": {},", cfg.devices.len());
+    let _ = writeln!(out, "    \"device_ordinals\": {:?},", cfg.devices);
+    let _ = writeln!(out, "    \"max_inflight_per_device\": {},", cfg.max_inflight);
+    let _ = writeln!(
+        out,
+        "    \"routing\": {}",
+        json_escape(if cfg.devices.len() > 1 {
+            "static-estimated-work-shards"
+        } else {
+            "single-device"
+        })
+    );
     let _ = writeln!(out, "  }},");
     let _ = writeln!(out, "  \"accounting\": {{");
     let _ = writeln!(out, "    \"tasks_total\": {},", outcome.records.len());
@@ -1518,7 +1702,7 @@ fn format_batch_json(
             "    {{ \"task_id\": {}, \"status\": {}, \"failure_kind\": {}, \"message\": {}, \
              \"best_reported_score\": {}, \"modes_written\": {}, \"total_evaluations\": {}, \
              \"grid_cache\": {}, \"attempts\": {}, \"total_ms\": {:.3}, \"seed\": {}, \
-             \"receptor\": {}, \"ligand\": {}, \"artifact_dir\": {} }}{trailing}",
+             \"receptor\": {}, \"ligand\": {}, \"device_ordinal\": {}, \"artifact_dir\": {} }}{trailing}",
             json_escape(&record.id),
             json_escape(record.status),
             json_escape(record.failure_kind),
@@ -1532,6 +1716,7 @@ fn format_batch_json(
             def.dock.seed,
             json_escape(&def.dock.receptor_path),
             json_escape(&def.dock.ligand_path),
+            outcome.assigned_devices[index].map_or_else(|| "null".to_owned(), |n| n.to_string()),
             if record.has_artifacts() {
                 json_escape(&format!("tasks/{}", def.id))
             } else {
@@ -1598,8 +1783,21 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
             .map_err(|e| usage_err(e.to_string()))?;
     }
 
+    if cfg.backend == BackendKind::Cuda && cfg.devices.len() > 1 {
+        let visible = probe_cuda_devices()
+            .map_err(|error| exec_err(format!("CUDA device discovery failed: {error}")))?;
+        for &ordinal in &cfg.devices {
+            if !visible.iter().any(|device| device.ordinal == ordinal) {
+                return Err(exec_err(format!("CUDA ordinal {ordinal} is not visible")));
+            }
+        }
+        if cfg.host_budget_bytes / (cfg.devices.len() as u64) < 1024 * 1024 {
+            return Err(usage_err("host budget must provide at least one MiB per selected device"));
+        }
+    }
     let session = match cfg.backend {
         BackendKind::Cpu => None,
+        BackendKind::Cuda if cfg.devices.len() > 1 => None,
         BackendKind::Cuda => Some(CudaSession::new(cfg.device_ordinal).map_err(|err| {
             exec_err(format!(
                 "CUDA backend initialization failed on device {}: {err} (CPU fallback is disabled)",
@@ -1617,7 +1815,11 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         }
     }
 
-    let outcome = drive(&cfg, &tasks, session.as_ref())?;
+    let outcome = if cfg.devices.len() > 1 {
+        drive_multi(&cfg, &tasks)?
+    } else {
+        drive(&cfg, &tasks, session.as_ref())?
+    };
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
     let summary = format_summary_tsv(&tasks, &outcome.records);
     let batch = format_batch_json(&cfg, &tasks, &outcome, total_ms);
@@ -1634,7 +1836,7 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     let not_completed = outcome.records.len() - completed;
     let s = &outcome.stats;
     println!(
-        "FerrumDock {} screening finished (experimental single-device streaming baseline; analytic {} pair terms)",
+        "FerrumDock {} screening finished (experimental device-local screening; analytic {} pair terms)",
         cfg.backend.as_str().to_uppercase(),
         cfg.scoring.as_str()
     );

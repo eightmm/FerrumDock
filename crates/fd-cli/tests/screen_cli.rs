@@ -655,3 +655,51 @@ fn screen_prefetch_preserves_task_results_and_reports_resolved_budgets() {
     assert!(report.contains("\"device_budget_bytes\": 1073741824"));
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn device_list_validation_is_independent_of_cuda_availability() {
+    let dir = scratch("device-options");
+    let manifest = write_manifest(&dir, &[task("a", "3ptb", "")]);
+    for options in [
+        vec!["--devices", "0,1"],
+        vec!["--backend", "cuda", "--devices", "0,0"],
+        vec!["--backend", "cuda", "--devices", "0,"],
+        vec!["--backend", "cuda", "--devices", "-1,0"],
+        vec!["--backend", "cuda", "--devices", "0,1", "--device-ordinal", "0"],
+    ] {
+        let output = screen(&manifest, &dir.join("out"), &options);
+        assert_eq!(output.status.code(), Some(2));
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+#[ignore = "requires two visible NVIDIA CUDA devices"]
+fn live_two_device_screen_preserves_task_identity() {
+    let dir = scratch("two-devices");
+    let manifest = write_manifest(
+        &dir,
+        &[
+            task("a", "3ptb", r#", "seed": 1"#),
+            task("b", "3ptb", r#", "seed": 2"#),
+            task("c", "3ptb", r#", "seed": 3"#),
+            task("d", "3ptb", r#", "seed": 4"#),
+        ],
+    );
+    let out = dir.join("out");
+    let output = screen(
+        &manifest,
+        &out,
+        &[&FAST[..], &["--backend", "cuda", "--devices", "0,1", "--prep-prefetch"]].concat(),
+    );
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(stdout_count(&output, "tasks_completed"), 4);
+    let batch = fs::read_to_string(out.join("batch_manifest.json")).unwrap();
+    assert!(batch.contains("\"device_ordinals\": [0, 1]"));
+    assert!(batch.contains("\"device_ordinal\": 0"));
+    assert!(batch.contains("\"device_ordinal\": 1"));
+    for id in ["a", "b", "c", "d"] {
+        assert_task_artifacts(&out, id);
+    }
+    let _ = fs::remove_dir_all(dir);
+}

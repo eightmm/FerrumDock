@@ -56,7 +56,7 @@ USAGE:
   ferrumdock screen --manifest PATH --out-dir DIR [--backend cpu|cuda]
                   [--optimizer opt00|opt01|opt02|opt03] [--scoring vina|vinardo]
                   [--seed N] [--exhaustiveness N] [--num-modes N] [--mc-steps N]
-                  [--local-evals N] [--spacing ANGSTROM] [--device-ordinal N]
+                  [--local-evals N] [--spacing ANGSTROM] [--device-ordinal N | --devices 0,1]
                   [--max-inflight N] [--grid-cache-entries N] [--prep-prefetch]
                   [--host-budget-mib N] [--device-budget-mib N] [--overwrite]
 
@@ -83,9 +83,10 @@ inspect-input  Inspect a raw PDB/PDBQT/SDF file through the chemistry gateway: d
 dock        Run single-complex MC + local docking on prepared .fdmol inputs into --out-dir
             (CPU or CUDA, opt00..opt03, --scoring vina|vinardo; CUDA builds the receptor
             grid on the device and never falls back to CPU).
-screen      Single-device streaming batch docking from a JSON task manifest into
+screen      Prepared-input batch docking from a JSON task manifest into
             --out-dir/tasks/<task_id>/ plus batch_summary.tsv and batch_manifest.json.
             Receptor grids are cached by (receptor, box, spacing, scoring, backend).
+            --devices selects visible CUDA ordinals, with one owner per device.
             --prep-prefetch overlaps one CPU prepared-input worker with docking;
             resource budgets are nominal scheduler accounting, not RSS/VRAM guarantees.
             Exit 0 only if every task completed; exit 1 when any task failed (the batch
@@ -94,7 +95,7 @@ screen      Single-device streaming batch docking from a JSON task manifest into
 Prepared import requires externally declared chemistry; nothing is perceived.
 inspect-pdbqt reads atom records only and does not infer connectivity or XS types.
 dock and screen use analytic Vina/Vinardo-form pair terms (not upstream spline tables) and
-do not claim full Vina/GNINA parity, multi-GPU scaling, or AI rescoring.
+do not claim full Vina/GNINA parity, measured multi-GPU scaling, or AI rescoring.
 See docs/release-checklist.md for the verified support matrix.
 ";
 
