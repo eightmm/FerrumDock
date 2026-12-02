@@ -8,6 +8,7 @@
 //! weights are explicit errors, never a fallback to another strategy.
 
 use crate::csa::{run_csa_search, CsaConfig};
+use crate::lga::{run_lga_search, LgaConfig};
 use crate::mc_search::{
     run_mc_search_with_cancel, McSearchResult, PoseSearchEvaluator, SearchConfig, SearchError,
 };
@@ -26,6 +27,11 @@ pub const MC_CHAINS_V1: StrategyId = StrategyId {
 };
 pub const CSA_V1: StrategyId = StrategyId {
     name: "csa",
+    version: 1,
+};
+
+pub const LGA_V1: StrategyId = StrategyId {
+    name: "lga",
     version: 1,
 };
 
@@ -62,6 +68,7 @@ impl std::error::Error for StrategyError {}
 pub enum StrategyConfig {
     McChains,
     Csa(CsaConfig),
+    Lga(LgaConfig),
 }
 
 impl Default for StrategyConfig {
@@ -75,19 +82,34 @@ impl StrategyConfig {
         match self {
             Self::McChains => MC_CHAINS_V1,
             Self::Csa(_) => CSA_V1,
+            Self::Lga(_) => LGA_V1,
         }
     }
 
-    /// Resolve `name` and `version`. `csa` is required for the `csa` name and
-    /// forbidden for `mc-chains`, so a stray parameter set is never ignored.
+    /// Resolve `name` and `version` for strategies configured by at most a CSA
+    /// parameter set. `lga` needs [`Self::from_parts_lga`] and is rejected here.
+    /// `csa` is required for the `csa` name and forbidden for `mc-chains`, so a
+    /// stray parameter set is never ignored.
     pub fn from_parts(
         name: &str,
         version: u32,
         csa: Option<CsaConfig>,
     ) -> Result<Self, StrategyError> {
+        Self::from_parts_lga(name, version, csa, None)
+    }
+
+    /// Like [`Self::from_parts`] with an optional LGA parameter set, required
+    /// for `lga` and forbidden for every other strategy.
+    pub fn from_parts_lga(
+        name: &str,
+        version: u32,
+        csa: Option<CsaConfig>,
+        lga: Option<LgaConfig>,
+    ) -> Result<Self, StrategyError> {
         let id = match name {
             "mc-chains" => MC_CHAINS_V1,
             "csa" => CSA_V1,
+            "lga" => LGA_V1,
             other => return Err(StrategyError::UnknownStrategy(other.to_string())),
         };
         if version != id.version {
@@ -97,14 +119,24 @@ impl StrategyConfig {
                 supported: id.version,
             });
         }
-        match (id, csa) {
-            (MC_CHAINS_V1, None) => Ok(Self::McChains),
-            (MC_CHAINS_V1, Some(_)) => Err(StrategyError::ConfigMismatch(
-                "mc-chains takes no CSA configuration",
+        match (id, csa, lga) {
+            (MC_CHAINS_V1, None, None) => Ok(Self::McChains),
+            (MC_CHAINS_V1, _, _) => Err(StrategyError::ConfigMismatch(
+                "mc-chains takes no CSA or LGA configuration",
             )),
-            (_, Some(c)) => Ok(Self::Csa(c)),
-            (_, None) => Err(StrategyError::ConfigMismatch(
+            (CSA_V1, Some(c), None) => Ok(Self::Csa(c)),
+            (CSA_V1, None, _) => Err(StrategyError::ConfigMismatch(
                 "csa requires a CSA configuration",
+            )),
+            (CSA_V1, Some(_), Some(_)) => Err(StrategyError::ConfigMismatch(
+                "csa takes no LGA configuration",
+            )),
+            (_, None, Some(l)) => Ok(Self::Lga(l)),
+            (_, _, None) => Err(StrategyError::ConfigMismatch(
+                "lga requires an LGA configuration",
+            )),
+            (_, Some(_), Some(_)) => Err(StrategyError::ConfigMismatch(
+                "lga takes no CSA configuration",
             )),
         }
     }
@@ -127,6 +159,7 @@ impl StrategyConfig {
         match self {
             Self::McChains => Ok(()),
             Self::Csa(c) => c.validate(),
+            Self::Lga(c) => c.validate(),
         }
     }
 }
@@ -143,5 +176,6 @@ pub fn run_strategy<E: PoseSearchEvaluator + ?Sized>(
     match strategy {
         StrategyConfig::McChains => run_mc_search_with_cancel(evaluator, search, cancel),
         StrategyConfig::Csa(c) => run_csa_search(evaluator, search, c, cancel),
+        StrategyConfig::Lga(c) => run_lga_search(evaluator, search, c, cancel),
     }
 }

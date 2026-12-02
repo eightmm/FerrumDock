@@ -13,6 +13,7 @@ pub mod checkpoint;
 pub mod csa;
 pub mod decoy_dataset;
 pub mod geom_precond;
+pub mod lga;
 pub mod mc_search;
 pub mod rmsd;
 pub mod scheduler;

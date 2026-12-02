@@ -64,16 +64,21 @@ JIT-compiles the bundled `sm_75` PTX at runtime. Ordinary execution requires no
 - **Docking.** Choose analytic Vina or Vinardo pair terms and local optimizers
   `opt00` through `opt03`. For CUDA runs, `--cuda-kernels cpp|rust` selects the
   CUDA C++ bundled default (`cpp`) or opt-in experimental `cuda-oxide` PTX
-  (`rust`, requires `--backend cuda`). After either search backend, `--refine-direct`
+  (`rust`, requires `--backend cuda`), and `--resident-mc` opts into
+  device-resident Monte Carlo execution on Rust bundled PTX (`opt00`/`opt01`).
+  After either search backend, `--refine-direct`
   selects `none` (default), `rescore` (CPU direct scoring), or `minimize`
   (bounded CPU direct refinement). `--refine-top-k N` selects a positive number
   of diverse candidates for refinement and requires `rescore` or `minimize`.
   Upstream Vina spline tables are unimplemented
   and full Vina/GNINA parity remains unclaimed. AD4.2 has CPU pair scoring
-  (`score-pair --ad4`) and a CPU FP64 trilinear receptor grid (`fd_scoring::Ad4ReceptorGrid`),
+  (`score-pair --ad4`), a CPU FP64 trilinear receptor grid (`fd_scoring::Ad4ReceptorGrid`),
+  and strict AutoGrid `.map` parsing (`fd_scoring::ad4_map`),
   while AD4 GPU grids and `dock`/`screen` integration remain unimplemented. [Chemistry and scoring](docs/chemistry-and-scoring.md)
-- **Screening.** `screen` caches receptor grids and reports atom-count and
-  torsion buckets. `--prep-prefetch` overlaps prepared-input loading and
+- **Screening.** `screen` caches receptor grids (keyed with grid kernel and
+  PTX provenance) and reports atom-count and
+  torsion buckets. `--resident-mc` opts into single-device resident MC on
+  Rust bundled PTX (`opt00`/`opt01`). `--prep-prefetch` overlaps prepared-input loading and
   `--output-worker` overlaps artifact writing with docking. For CUDA,
   `--device-ordinals` (alias `--devices`) selects devices and statically shards
   work across multiple thread-owned CUDA sessions when given multiple ordinals.
@@ -91,15 +96,19 @@ JIT-compiles the bundled `sm_75` PTX at runtime. Ordinary execution requires no
   [Adapter contracts](docs/cli-and-artifacts.md)
 - **GPU and optimizer development.** Wave H integrates CR-00..CR-07
   `cuda-oxide` candidate kernels and library-side cooperative dispatch,
-  resident MC and host-side heterogeneous dispatch planning. The CLI still
-  uses host-controlled MC and the CUDA C++ bundled PTX default. CR-08 requires a separately
-  reviewed cutover and multi-complex FD-009 scale profiling.
+  resident MC and host-side heterogeneous dispatch planning; Waves L–N record
+  the 48-run CR-08 Blackwell comparison, wire opt-in `--resident-mc` into
+  `dock` and `screen`, and add library `fd-optim::lga`, `grid_binning`
+  cell-list neighbor acceleration, and F0/F1 custom profiles (`fd-scoring::custom`).
+  Default CLI execution still uses host-controlled MC, CUDA C++ bundled PTX,
+  and `opt00`. Full CR-08 cutover requires resolving multi-complex Rust-PTX
+  quality/parity differences first.
   `fd-core::geometry_metric` provides a fixed-chart CPU scaling reference.
   [Device search](docs/device-resident-search-next.md),
   [Geometry scaling](docs/geometry-aware-optimizer.md),
   [CUDA Rust migration RFC](docs/cuda-rust-migration.md)
 
-Wave I/J also add scoring, chemistry, optimization and research library
+Wave I–N also add scoring, chemistry, optimization and research library
 modules plus a standalone Pareto benchmark protocol; these are not additional
 CLI commands. [Integrated module inventory](PROJECT.md#workspace-and-implementation-evidence)
 
@@ -131,13 +140,19 @@ NVIDIA RTX PRO 6000 Blackwell Max-Q (compute capability 12.0), driver
   **36–37%**. With a warm cache, `opt01`
   raised throughput over `opt00` by **13.6%** for Vina and **20.8%** for
   Vinardo. [FD-010 screening report](benchmarks/fd010_screening_report.md)
-- **GPU utilization.** On 16 `3ptb` tasks, increasing `--max-inflight` from
-  1 to 16 left measured batch runtime near **2.17 s**. The single-device
-  screening CLI launches local optimization per ligand, and the small
-  pose batches leave GPU capacity unused. Wave H library candidates do not
-  establish an end-to-end CLI speedup.
+- **GPU utilization and opt-in resident MC.** On 16 `3ptb` tasks under the
+  default host-controlled MC path, increasing `--max-inflight` from 1 to 16 left
+  measured batch runtime near **2.17 s** (`FD-010`). Waves M/N add opt-in
+  `--resident-mc` (using `rust-bundled` PTX, `opt00`/`opt01`) to `dock` and
+  `screen`: on the same RTX PRO 6000 Blackwell host (`vina`/`opt00`, `8x8x128`,
+  spacing `0.5`, 5 tasks / 4 complexes), `screen --resident-mc` lowered wall
+  time from **3820.952 ms** (`1.309 tasks/s`, CUDA kernel **3273.433 ms**) to
+  **1459.325 ms** (`3.426 tasks/s`, CUDA kernel **924.091 ms**). Multi-complex
+  Rust-PTX quality/parity (`CR-08`) and single-launch heterogeneous batches
+  remain open, so host-MC and CUDA C++ PTX stay defaults.
   [FD-010 screening report](benchmarks/fd010_screening_report.md),
-  [FD-008 docking comparison](benchmarks/fd008_upstream_comparison.md)
+  [FD-008 docking comparison](benchmarks/fd008_upstream_comparison.md),
+  [CR-08 report](benchmarks/cr08_rust_vs_cpp_report.md)
 
 ## Architecture
 

@@ -338,6 +338,7 @@ struct ScreenArgs {
     manifest: String,
     out_dir: String,
     backend: BackendKind,
+    resident_mc: bool,
     device_ordinal: i32,
     devices: Vec<i32>,
     optimizer: OptimizerVariant,
@@ -404,19 +405,23 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         "--device-budget-mib",
     ];
     let mut values: BTreeMap<String, String> = BTreeMap::new();
+    let mut resident_mc = false;
     let mut overwrite = false;
     let mut prep_prefetch = false;
     let mut output_worker = false;
     let mut items = args.iter();
     while let Some(key) = items.next() {
-        if values.contains_key(key)
+        if (key == "--resident-mc" && resident_mc)
+            || values.contains_key(key)
             || (key == "--overwrite" && overwrite)
             || (key == "--prep-prefetch" && prep_prefetch)
             || (key == "--output-worker" && output_worker)
         {
             return Err(usage_err(format!("duplicate option '{key}'")));
         }
-        if key == "--overwrite" {
+        if key == "--resident-mc" {
+            resident_mc = true;
+        } else if key == "--overwrite" {
             overwrite = true;
         } else if key == "--prep-prefetch" {
             prep_prefetch = true;
@@ -487,6 +492,26 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             )))
         }
     };
+    if resident_mc && backend != BackendKind::Cuda {
+        return Err(usage_err("--resident-mc requires --backend cuda"));
+    }
+    if resident_mc
+        && !matches!(
+            optimizer,
+            OptimizerVariant::Opt00Bfgs | OptimizerVariant::Opt01Lbfgs
+        )
+    {
+        return Err(usage_err(
+            "--resident-mc supports only --optimizer opt00 or opt01",
+        ));
+    }
+    let mc_steps = parse_pos_usize(values.get("--mc-steps"), "--mc-steps", DEFAULT_MC_STEPS)?;
+    let local_evals = parse_pos_usize(
+        values.get("--local-evals"),
+        "--local-evals",
+        DEFAULT_LOCAL_EVALS,
+    )?;
+    validate_resident_budget(resident_mc, mc_steps, local_evals)?;
     let scoring = ScoringKind::parse(
         values
             .get("--scoring")
@@ -528,6 +553,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             .cloned()
             .ok_or_else(|| usage_err("screen requires --out-dir DIR"))?,
         backend,
+        resident_mc,
         device_ordinal,
         devices,
         optimizer,
@@ -539,12 +565,8 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             DEFAULT_EXHAUSTIVENESS,
         )?,
         num_modes: parse_pos_usize(values.get("--num-modes"), "--num-modes", DEFAULT_NUM_MODES)?,
-        mc_steps: parse_pos_usize(values.get("--mc-steps"), "--mc-steps", DEFAULT_MC_STEPS)?,
-        local_evals: parse_pos_usize(
-            values.get("--local-evals"),
-            "--local-evals",
-            DEFAULT_LOCAL_EVALS,
-        )?,
+        mc_steps,
+        local_evals,
         spacing,
         max_inflight: parse_pos_usize(
             values.get("--max-inflight"),
@@ -645,6 +667,20 @@ fn json_vec3(value: &Json, field: &str, task: usize) -> Result<Vec3, (u8, String
     )))
 }
 
+fn validate_resident_budget(enabled: bool, steps: usize, evals: usize) -> Result<(), (u8, String)> {
+    if enabled
+        && steps
+            .checked_add(4)
+            .and_then(|n| n.checked_mul(evals))
+            .is_none_or(|n| n > u32::MAX as usize)
+    {
+        return Err(usage_err(
+            "--resident-mc per-chain evaluation budget exceeds the u32 device limit",
+        ));
+    }
+    Ok(())
+}
+
 fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskDef>, (u8, String)> {
     let root =
         parse_json(text).map_err(|e| usage_err(format!("{}: invalid JSON: {e}", cfg.manifest)))?;
@@ -709,8 +745,12 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
             out_dir: String::new(),
             box_spec: BoxSpec::JsonFile(String::new()),
             backend: cfg.backend,
-            cuda_kernels: CudaKernelsKind::Cpp,
-            resident_mc: false,
+            cuda_kernels: if cfg.resident_mc {
+                CudaKernelsKind::Rust
+            } else {
+                CudaKernelsKind::Cpp
+            },
+            resident_mc: cfg.resident_mc,
             device_ordinal: cfg.device_ordinal,
             seed: cfg.seed,
             exhaustiveness: cfg.exhaustiveness,
@@ -806,6 +846,8 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
             .join(&id)
             .to_string_lossy()
             .into_owned();
+        validate_resident_budget(dock.resident_mc, dock.mc_steps, dock.local_evals)
+            .map_err(|(code, message)| (code, format!("task '{id}': {message}")))?;
         checked_effort_for_backend(
             dock.backend,
             dock.exhaustiveness,
@@ -2665,6 +2707,43 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
 mod tests {
     use super::*;
     use crate::dock::checked_effort;
+
+    #[test]
+    fn grid_identity_separates_cuda_kernel_implementations() {
+        let fixture = format!(
+            "{}/../../fixtures/pdb_complexes/3ptb",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let argv = [
+            "--manifest",
+            "unused",
+            "--out-dir",
+            "unused",
+            "--backend",
+            "cuda",
+        ]
+        .map(str::to_owned);
+        let cfg = parse_args(&argv).unwrap();
+        let text = format!(
+            r#"{{"tasks":[{{"task_id":"a","receptor":"{fixture}/receptor.fdmol","ligand":"{fixture}/ligand.fdmol","box_json":"{fixture}/box.json"}}]}}"#
+        );
+        let mut dock = parse_manifest(&text, Path::new("."), &cfg)
+            .unwrap()
+            .remove(0)
+            .dock;
+        let cpp = PreparedDock::prepare(&dock)
+            .unwrap()
+            .grid_identity()
+            .unwrap();
+        dock.cuda_kernels = CudaKernelsKind::Rust;
+        let rust = PreparedDock::prepare(&dock)
+            .unwrap()
+            .grid_identity()
+            .unwrap();
+        assert_ne!(cpp, rust);
+        assert!(cpp.contains("|kernels=cpp|ptx_sha256="));
+        assert!(rust.contains("|kernels=rust|ptx_sha256="));
+    }
 
     #[test]
     fn failed_preparation_defers_while_write_holds_credits_then_completes() {

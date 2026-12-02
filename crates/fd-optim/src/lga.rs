@@ -1,0 +1,577 @@
+//! LGA-inspired population global search (`lga` v1, experimental).
+//!
+//! A population of poses evolves for a fixed number of generations. Each
+//! generation keeps the `elite_count` best individuals, breeds the remainder
+//! by deterministic tournament selection, crossover (translation convex
+//! blend, shortest-arc quaternion NLERP, shortest-arc torsion blend wrapped to
+//! `(-pi, pi]`) and Gaussian mutation in the box / SO(3) / torsion chart, and
+//! locally minimizes each new individual with probability `local_search_rate`.
+//! Individuals not selected for local search are scored by one energy-only
+//! evaluation. Every evaluation is charged to the shared
+//! `search.max_total_evaluations` pool and to [`SearchAccounting`].
+//!
+//! This is Lamarckian in the sense that locally minimized poses replace their
+//! genotype; it is not a reproduction of AutoDock's LGA and its defaults are
+//! untuned. `search.num_chains`, `proposals_per_chain` and the MC Metropolis
+//! fields are unused. `proposals_accepted_mc` / `proposals_rejected_mc` count
+//! feasible / infeasible offspring entering the next generation. Random
+//! streams mix an LGA-specific domain into the ligand identity, so they never
+//! coincide with `mc-chains` or `csa` streams.
+
+use crate::mc_search::{
+    derive_stream_rng, CandidatePose, LocalTermination, McSearchResult, Pcg64, PoseEnergy,
+    PoseSearchEvaluator, RngPhase, SearchAccounting, SearchBoxBounds, SearchConfig, SearchError,
+    SearchStopReason,
+};
+use crate::rmsd::{cluster_top_k, ClusteringConfig, DiversePoseCandidate};
+use fd_core::{wrap_angle_pi, EvalError, Pose, UnitQuaternion, Vec3};
+use std::f64::consts::PI;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Mixed into `ligand_identity_hash` so LGA streams are disjoint from MC/CSA.
+const LGA_STREAM_DOMAIN: u64 = 0x16A0_0000_0000_0001;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LgaConfig {
+    pub population_size: usize,
+    pub generations: usize,
+    pub tournament_size: usize,
+    pub crossover_rate: f64,
+    /// Per-gene (translation, rotation, each torsion) mutation probability.
+    pub mutation_rate: f64,
+    /// Probability that a new individual is locally minimized.
+    pub local_search_rate: f64,
+    pub elite_count: usize,
+    pub translation_sigma_angstrom: f64,
+    pub rotation_sigma_rad: f64,
+    pub torsion_sigma_rad: f64,
+}
+
+impl Default for LgaConfig {
+    fn default() -> Self {
+        Self {
+            population_size: 16,
+            generations: 16,
+            tournament_size: 3,
+            crossover_rate: 0.8,
+            mutation_rate: 0.3,
+            local_search_rate: 0.25,
+            elite_count: 2,
+            translation_sigma_angstrom: 1.0,
+            rotation_sigma_rad: 0.5,
+            torsion_sigma_rad: 0.8,
+        }
+    }
+}
+
+impl LgaConfig {
+    pub fn validate(&self) -> Result<(), SearchError> {
+        if self.population_size == 0 {
+            return Err(SearchError::InvalidConfig(
+                "LGA population_size must be positive",
+            ));
+        }
+        if self.generations == 0 {
+            return Err(SearchError::InvalidConfig(
+                "LGA generations must be positive",
+            ));
+        }
+        if self.tournament_size == 0 || self.tournament_size > self.population_size {
+            return Err(SearchError::InvalidConfig(
+                "LGA tournament_size must be in 1..=population_size",
+            ));
+        }
+        if self.elite_count >= self.population_size {
+            return Err(SearchError::InvalidConfig(
+                "LGA elite_count must be less than population_size",
+            ));
+        }
+        let rate = |r: f64| r.is_finite() && (0.0..=1.0).contains(&r);
+        if !rate(self.crossover_rate) || !rate(self.mutation_rate) || !rate(self.local_search_rate)
+        {
+            return Err(SearchError::InvalidConfig(
+                "LGA rates must be finite and within [0, 1]",
+            ));
+        }
+        let scale = |s: f64| s.is_finite() && s >= 0.0;
+        if !scale(self.translation_sigma_angstrom)
+            || !scale(self.rotation_sigma_rad)
+            || !scale(self.torsion_sigma_rad)
+        {
+            return Err(SearchError::InvalidConfig(
+                "LGA mutation scales must be finite and non-negative",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Feasible before infeasible, then lower objective, then stable ids.
+fn fitness_order(a: &CandidatePose, b: &CandidatePose) -> std::cmp::Ordering {
+    b.feasible
+        .cmp(&a.feasible)
+        .then_with(|| {
+            (a.energy.search_objective + 0.0).total_cmp(&(b.energy.search_objective + 0.0))
+        })
+        .then_with(|| a.tie_break_key().cmp(&b.tie_break_key()))
+}
+
+fn sample_initial_pose(
+    rng: &mut Pcg64,
+    b: &SearchBoxBounds,
+    torsions: usize,
+) -> Result<Pose, EvalError> {
+    let (lo, hi) = (b.min_corner(), b.max_corner());
+    let translation = Vec3::new(
+        rng.uniform_range(lo.x, hi.x),
+        rng.uniform_range(lo.y, hi.y),
+        rng.uniform_range(lo.z, hi.z),
+    );
+    let orientation = rng.uniform_rotation()?;
+    let torsions = (0..torsions).map(|_| rng.uniform_range(-PI, PI)).collect();
+    Ok(Pose {
+        translation,
+        orientation,
+        torsions,
+    })
+}
+
+fn gaussian(rng: &mut Pcg64) -> f64 {
+    let (u1, u2) = (rng.next_f64_open01(), rng.next_f64_unit());
+    (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+}
+
+fn nlerp(a: UnitQuaternion, b: UnitQuaternion, t: f64) -> Result<UnitQuaternion, EvalError> {
+    let (qa, mut qb) = (a.as_array(), b.as_array());
+    let dot: f64 = qa.iter().zip(&qb).map(|(x, y)| x * y).sum();
+    if dot < 0.0 {
+        qb.iter_mut().for_each(|v| *v = -*v);
+    }
+    let m: Vec<f64> = qa
+        .iter()
+        .zip(&qb)
+        .map(|(x, y)| (1.0 - t) * x + t * y)
+        .collect();
+    UnitQuaternion::new_normalized(m[0], m[1], m[2], m[3]).map(UnitQuaternion::canonicalize)
+}
+
+fn crossover(a: &Pose, b: &Pose, rng: &mut Pcg64) -> Result<Pose, EvalError> {
+    let t = rng.next_f64_unit();
+    let translation = a.translation * (1.0 - t) + b.translation * t;
+    let orientation = nlerp(a.orientation, b.orientation, t)?;
+    let torsions = a
+        .torsions
+        .iter()
+        .zip(&b.torsions)
+        .map(|(&x, &y)| {
+            let s = rng.next_f64_unit();
+            wrap_angle_pi(x + s * wrap_angle_pi(y - x)?)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Pose {
+        translation,
+        orientation,
+        torsions,
+    })
+}
+
+fn mutate(pose: &Pose, rng: &mut Pcg64, cfg: &LgaConfig) -> Result<Pose, EvalError> {
+    let mut p = pose.clone();
+    if rng.next_f64_unit() < cfg.mutation_rate {
+        let d = Vec3::new(gaussian(rng), gaussian(rng), gaussian(rng));
+        p.translation = p.translation + d * cfg.translation_sigma_angstrom;
+    }
+    if rng.next_f64_unit() < cfg.mutation_rate {
+        let d = Vec3::new(gaussian(rng), gaussian(rng), gaussian(rng));
+        p.orientation = UnitQuaternion::from_rotation_vector(d * cfg.rotation_sigma_rad)?
+            .mul(p.orientation)
+            .canonicalize();
+    }
+    for t in &mut p.torsions {
+        if rng.next_f64_unit() < cfg.mutation_rate {
+            *t = wrap_angle_pi(*t + gaussian(rng) * cfg.torsion_sigma_rad)?;
+        }
+    }
+    Ok(p)
+}
+
+fn heavy_coords(atom_coords: &[Vec3], heavy: &[usize]) -> Option<Vec<Vec3>> {
+    heavy
+        .iter()
+        .map(|&i| atom_coords.get(i).copied().filter(|c| c.is_finite()))
+        .collect()
+}
+
+fn tournament<'a>(
+    pop: &'a [CandidatePose],
+    size: usize,
+    rng: &mut Pcg64,
+) -> Option<&'a CandidatePose> {
+    let mut best: Option<&CandidatePose> = None;
+    for _ in 0..size {
+        let c = &pop[(rng.next_u64() as usize) % pop.len()];
+        if best.is_none_or(|b| fitness_order(c, b).is_lt()) {
+            best = Some(c);
+        }
+    }
+    best
+}
+
+#[derive(Clone)]
+struct Raw {
+    pose: Pose,
+    energy: PoseEnergy,
+    atom_coords: Vec<Vec3>,
+    term: LocalTermination,
+    evals: usize,
+    iters: usize,
+}
+
+struct Runner<'a, E: PoseSearchEvaluator + ?Sized> {
+    evaluator: &'a E,
+    search: &'a SearchConfig,
+    heavy: &'a [usize],
+    remaining: usize,
+    acct: SearchAccounting,
+    next_id: u64,
+}
+
+impl<E: PoseSearchEvaluator + ?Sized> Runner<'_, E> {
+    /// Score `starts` (locally minimized where `local[i]`, else one
+    /// energy-only evaluation). Budgets are planned sequentially from the
+    /// shared pool; trailing starts that would get none are not run. Returns
+    /// usable candidates in input order and the number of starts run.
+    fn score(
+        &mut self,
+        starts: &[Pose],
+        local: &[bool],
+        slots: &[usize],
+        proposal_index: usize,
+    ) -> Result<(Vec<CandidatePose>, usize), SearchError> {
+        let mut plan = self.remaining;
+        let mut budgets = Vec::with_capacity(starts.len());
+        for &l in local {
+            let b = if l {
+                self.search.local_opt.max_evaluations.min(plan)
+            } else {
+                1.min(plan)
+            };
+            plan -= b;
+            budgets.push(b);
+        }
+        let run = budgets.iter().take_while(|&&b| b > 0).count();
+        if run == 0 {
+            return Ok((Vec::new(), 0));
+        }
+        let loc_idx: Vec<usize> = (0..run).filter(|&i| local[i]).collect();
+        let en_idx: Vec<usize> = (0..run).filter(|&i| !local[i]).collect();
+        let mut raw: Vec<Option<Raw>> = vec![None; run];
+        if !loc_idx.is_empty() {
+            let s: Vec<Pose> = loc_idx.iter().map(|&i| starts[i].clone()).collect();
+            let b: Vec<usize> = loc_idx.iter().map(|&i| budgets[i]).collect();
+            let outs = self
+                .evaluator
+                .optimize_batch(&s, &self.search.local_opt, &b)?;
+            if outs.len() != s.len() {
+                return Err(SearchError::EvaluatorMismatch(
+                    "optimize_batch returned mismatched result count",
+                ));
+            }
+            for (&i, res) in loc_idx.iter().zip(outs) {
+                match res {
+                    Ok(o) => {
+                        self.acct.total_joint_evaluations += o.evaluations;
+                        self.acct.total_local_iterations += o.iterations;
+                        self.remaining = self.remaining.saturating_sub(o.evaluations);
+                        if o.termination.is_eligible() && o.energy.is_finite() {
+                            raw[i] = Some(Raw {
+                                pose: o.pose,
+                                energy: o.energy,
+                                atom_coords: o.atom_coords,
+                                term: o.termination,
+                                evals: o.evaluations,
+                                iters: o.iterations,
+                            });
+                        }
+                    }
+                    Err(_) => {
+                        let charged = 1.min(self.remaining);
+                        self.acct.total_joint_evaluations += charged;
+                        self.remaining -= charged;
+                    }
+                }
+            }
+        }
+        if !en_idx.is_empty() {
+            let s: Vec<Pose> = en_idx.iter().map(|&i| starts[i].clone()).collect();
+            let outs = self.evaluator.evaluate_batch(&s);
+            if outs.len() != s.len() {
+                return Err(SearchError::EvaluatorMismatch(
+                    "evaluate_batch returned mismatched result count",
+                ));
+            }
+            for (&i, res) in en_idx.iter().zip(outs) {
+                self.acct.total_energy_only_evaluations += 1;
+                self.remaining = self.remaining.saturating_sub(1);
+                if let Ok(e) = res {
+                    if e.energy.is_finite() {
+                        raw[i] = Some(Raw {
+                            pose: starts[i].clone(),
+                            energy: e.energy,
+                            atom_coords: e.atom_coords,
+                            term: LocalTermination::BestStateNotConverged,
+                            evals: 0,
+                            iters: 0,
+                        });
+                    }
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for (i, r) in raw.into_iter().enumerate() {
+            let Some(Raw {
+                pose,
+                energy,
+                atom_coords,
+                term,
+                evals,
+                iters,
+            }) = r
+            else {
+                self.acct.proposals_rejected_local_failure += 1;
+                continue;
+            };
+            let Some(hc) = heavy_coords(&atom_coords, self.heavy) else {
+                self.acct.proposals_rejected_local_failure += 1;
+                continue;
+            };
+            if term.is_truncated() {
+                self.acct.proposals_truncated_local += 1;
+            }
+            let violation = self.search.search_box.max_violation(&hc);
+            out.push(CandidatePose {
+                candidate_id: self.next_id,
+                chain_id: slots[i],
+                proposal_index,
+                pose,
+                energy,
+                heavy_coords: hc,
+                atom_coords,
+                local_termination: term,
+                local_truncated: term.is_truncated(),
+                local_evaluations: evals,
+                local_iterations: iters,
+                max_box_violation_angstrom: violation,
+                feasible: violation <= self.search.search_box.feasibility_tolerance_angstrom,
+            });
+            self.next_id += 1;
+        }
+        Ok((out, run))
+    }
+}
+
+/// Run the LGA-inspired search. See the module documentation for semantics.
+pub fn run_lga_search<E: PoseSearchEvaluator + ?Sized>(
+    evaluator: &E,
+    search: &SearchConfig,
+    config: &LgaConfig,
+    cancel: Option<&AtomicBool>,
+) -> Result<McSearchResult, SearchError> {
+    search.validate()?;
+    config.validate()?;
+    let torsions = evaluator.active_torsions();
+    let heavy = evaluator.heavy_atom_indices();
+    if heavy.is_empty() {
+        return Err(SearchError::EvaluatorMismatch(
+            "evaluator must expose at least one heavy atom",
+        ));
+    }
+    let id_hash = search.ligand_identity_hash ^ LGA_STREAM_DOMAIN;
+    let is_cancelled = || cancel.is_some_and(|f| f.load(Ordering::Relaxed));
+    let mut run = Runner {
+        evaluator,
+        search,
+        heavy,
+        remaining: search.max_total_evaluations.unwrap_or(usize::MAX),
+        acct: SearchAccounting {
+            chains_requested: config.population_size,
+            ..SearchAccounting::default()
+        },
+        next_id: 1,
+    };
+    let mut pop: Vec<CandidatePose> = Vec::new();
+    let mut archive: Vec<CandidatePose> = Vec::new();
+    let mut best: Option<CandidatePose> = None;
+    let mut cancelled = false;
+    let mut budget_exhausted = false;
+
+    let record = |pop_new: &[CandidatePose],
+                  archive: &mut Vec<CandidatePose>,
+                  best: &mut Option<CandidatePose>| {
+        for c in pop_new {
+            if best.as_ref().is_none_or(|b| fitness_order(c, b).is_lt()) {
+                *best = Some(c.clone());
+            }
+            if c.feasible {
+                archive.push(c.clone());
+            }
+        }
+        archive.sort_by(fitness_order);
+        archive.truncate(search.archive_capacity);
+    };
+
+    // Initial population, retried up to the configured retries.
+    'init: for retry in 0..=search.max_init_retries_per_chain {
+        if is_cancelled() {
+            cancelled = true;
+            break;
+        }
+        let needed = config.population_size.saturating_sub(pop.len());
+        if needed == 0 || run.remaining == 0 {
+            break;
+        }
+        let mut starts = Vec::with_capacity(needed);
+        let mut local = Vec::with_capacity(needed);
+        let slots: Vec<usize> = (0..needed).collect();
+        for &slot in &slots {
+            let mut rng = derive_stream_rng(
+                search.seed,
+                id_hash,
+                slot,
+                RngPhase::Initialization,
+                retry,
+                pop.len(),
+            );
+            starts.push(sample_initial_pose(&mut rng, &search.search_box, torsions)?);
+            local.push(rng.next_f64_unit() < config.local_search_rate);
+        }
+        let (cands, ran) = run.score(&starts, &local, &slots, 0)?;
+        run.acct.init_attempts += ran;
+        record(&cands, &mut archive, &mut best);
+        for c in cands {
+            if !c.feasible {
+                run.acct.proposals_infeasible += 1;
+                continue;
+            }
+            pop.push(c);
+            if pop.len() >= config.population_size {
+                break 'init;
+            }
+        }
+    }
+    run.acct.chains_initialized = pop.len();
+    run.acct.chains_failed_initialization = config.population_size.saturating_sub(pop.len());
+
+    if pop.is_empty() {
+        run.acct.cancelled = cancelled;
+        return Ok(McSearchResult {
+            candidates: Vec::new(),
+            best_search_pose: best,
+            stop_reason: if cancelled {
+                SearchStopReason::Cancelled
+            } else {
+                SearchStopReason::AllChainsFailedInitialization
+            },
+            accounting: run.acct,
+        });
+    }
+
+    for generation in 1..=config.generations {
+        if is_cancelled() {
+            cancelled = true;
+            break;
+        }
+        if run.remaining == 0 {
+            budget_exhausted = true;
+            break;
+        }
+        pop.sort_by(fitness_order);
+        let elites = config.elite_count.min(pop.len());
+        let n_children = config.population_size.saturating_sub(elites);
+        let mut starts = Vec::with_capacity(n_children);
+        let mut local = Vec::with_capacity(n_children);
+        let slots: Vec<usize> = (elites..elites + n_children).collect();
+        for &slot in &slots {
+            let mut sel = derive_stream_rng(
+                search.seed,
+                id_hash,
+                slot,
+                RngPhase::MoveSelection,
+                generation,
+                0,
+            );
+            let mut val = derive_stream_rng(
+                search.seed,
+                id_hash,
+                slot,
+                RngPhase::MoveValue,
+                generation,
+                0,
+            );
+            let mut acc = derive_stream_rng(
+                search.seed,
+                id_hash,
+                slot,
+                RngPhase::Acceptance,
+                generation,
+                0,
+            );
+            let p1 = tournament(&pop, config.tournament_size, &mut sel)
+                .expect("population is non-empty and tournament_size >= 1");
+            let p2 = tournament(&pop, config.tournament_size, &mut sel)
+                .expect("population is non-empty and tournament_size >= 1");
+            let child = if sel.next_f64_unit() < config.crossover_rate {
+                crossover(&p1.pose, &p2.pose, &mut val)?
+            } else {
+                p1.pose.clone()
+            };
+            starts.push(mutate(&child, &mut val, config)?);
+            local.push(acc.next_f64_unit() < config.local_search_rate);
+        }
+        let (cands, ran) = run.score(&starts, &local, &slots, generation)?;
+        run.acct.proposals_attempted += ran;
+        record(&cands, &mut archive, &mut best);
+        let mut next: Vec<CandidatePose> = pop[..elites].to_vec();
+        for c in cands {
+            if c.feasible {
+                run.acct.proposals_accepted_mc += 1;
+                next.push(c);
+            } else {
+                run.acct.proposals_infeasible += 1;
+                run.acct.proposals_rejected_mc += 1;
+            }
+        }
+        if next.is_empty() {
+            // Every offspring failed and no elite was kept: keep the parents.
+            next = pop.clone();
+        }
+        pop = next;
+    }
+    if search.max_total_evaluations.is_some() && run.remaining == 0 {
+        budget_exhausted = true;
+    }
+
+    let final_cfg = ClusteringConfig {
+        rmsd_cutoff: search.archive_rmsd_cutoff,
+        max_modes: search.num_modes,
+        energy_window: search.energy_window,
+        metric: search.rmsd_metric.clone(),
+    };
+    let candidates = cluster_top_k(&archive, &final_cfg)?;
+    run.acct.cancelled = cancelled;
+    let stop_reason = if cancelled {
+        SearchStopReason::Cancelled
+    } else if candidates.is_empty() {
+        SearchStopReason::NoFeasiblePoses
+    } else if budget_exhausted {
+        SearchStopReason::EvaluationBudgetExhausted
+    } else {
+        SearchStopReason::Completed
+    };
+    Ok(McSearchResult {
+        candidates,
+        best_search_pose: best,
+        stop_reason,
+        accounting: run.acct,
+    })
+}

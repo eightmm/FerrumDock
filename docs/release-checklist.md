@@ -1,8 +1,8 @@
 # FerrumDock Release Checklist (FD-013)
 
-Engineering release gate for FD-013. Updated 2026-12-03 for integration
-baseline `4efcd4f`. The charter, CLI contract and compatibility report define
-the current support boundaries.
+Engineering release gate for FD-013. Updated 2026-12-03 for Waves L–N
+(Waves L `7662325`, M `52da337`, Wave N on base `52da337`). The charter, CLI
+contract and compatibility report define the current support boundaries.
 [Project charter](../PROJECT.md), [Runtime and release](runtime-and-release.md),
 [Compatibility](compatibility-and-validation.md), [CLI and artifacts](cli-and-artifacts.md)
 
@@ -14,20 +14,23 @@ the current support boundaries.
 | Vina/Vinardo empirical scoring (FD-003.04, FD-014.02) | CPU FP64 analytic pairs, direct scoring and trilinear grids. Four crystal-pose comparisons against Vina/Vinardo 1.2.7 include versioned `vinardo_reference.json` fixtures and release Vinardo grid convergence at 0.375, 0.25 and 0.1875 A. The CUDA grid proof traced the 8 A cutoff residual to FP32 input quantization. Upstream Vina spline tables are unimplemented, and full Vina/GNINA parity remains unclaimed. [Crystal poses and convergence](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison), [cutoff proof](compatibility-and-validation.md#93-gpu-grid-8-a-cutoff-residual-root-cause) |
 | Docking and final refinement (FD-008, Q-007) | Experimental single-complex CPU/CUDA grid MC + local search with `opt00`–`opt03`, Vina/Vinardo and PDBQT/SDF/TSV/JSON output. CUDA requires a real device and reports backend failure explicitly. `--refine-direct none\|rescore\|minimize` defaults to `none`. The optional CPU final stage reports grid and direct scores separately. `--refine-top-k N` selects a positive number of diverse candidates and requires `rescore` or `minimize`; it is absent from current top-level help. FD-008.04 records 86 total CUDA and PyPI `vina 1.2.7` runs on four complexes with different search budgets. [Q-007](open-decisions.md#q-007-resolution), [report](../benchmarks/fd008_upstream_comparison.md) |
 | Optimizers (FD-009) | Blackwell comparison with four complexes, seeds 42–44, automorphism-corrected RMSD and `opt01` histories `m = 3, 5, 7`. CUDA rejects `m = 11` at `FD_LBFGS_MAX_HISTORY=7`. `opt00` remains the default. [Report](../benchmarks/fd009_optimizer_report.md), [manifest](../benchmarks/fd009_manifest.json) |
-| Screening (FD-010, PRs #7/#11) | `screen` reports cache use, size/torsion buckets, stage timings and terminal outcomes. Opt-in `--prep-prefetch` and `--output-worker` overlap CPU work with search. `--host-budget-mib` and `--device-budget-mib` are nominal credits. The FD-010 report measures the single-device per-ligand path. The separate `cross_ligand` solver packs compatible identical-ligand requests per grid. [Report](../benchmarks/fd010_screening_report.md), [Prefetch](prepared-prefetch.md), [Output worker](output-worker.md) |
+| Screening (FD-010, PRs #7/#11, Wave N) | `screen` reports cache use (with grid kernel/PTX SHA-256 provenance), size/torsion buckets, stage timings and terminal outcomes. `--resident-mc` opts into device-resident MC on Rust bundled PTX (`opt00`/`opt01`); host-controlled MC + CUDA C++ PTX remain default. Opt-in `--prep-prefetch` and `--output-worker` overlap CPU work with search. `--host-budget-mib` and `--device-budget-mib` are nominal credits. [Report](../benchmarks/fd010_screening_report.md), [Prefetch](prepared-prefetch.md), [Output worker](output-worker.md) |
 | Device pool and CLI sharding (FD-011, PR #9) | The `multi_gpu` library has bounded device-local caches, one-live-ordinal tests and simulated 2/4-device fault coverage. `screen --devices`/`--device-ordinals` selects one device for one ordinal or static thread-owned shards for two or more visible ordinals. Manifest-order task records retain device assignment. Physical 2+ GPU execution and scaling remain unverified. [Runtime](multi-device-runtime.md), [CLI tests](../crates/fd-cli/tests/screen_cli.rs) |
-| Heterogeneous layout and geometry scaling (PRs #12/#13) | `fd-cuda::heterogeneous` validates host packing for distinct ligands. `fd-core::geometry_metric` supplies a fixed-chart CPU scaling reference. Wave H adds host-side heterogeneous dispatch planning and a library-side resident MC candidate. CLI integration, a single launch spanning distinct ligand layouts and molecular scaling remain open. [Device search](device-resident-search-next.md), [Geometry experiment](geometry-aware-optimizer.md) |
+| Heterogeneous layout and geometry scaling (PRs #12/#13) | `fd-cuda::heterogeneous` validates host packing for distinct ligands. `fd-core::geometry_metric` supplies a fixed-chart CPU scaling reference. Wave H adds host-side heterogeneous dispatch planning, and Waves M–N wire opt-in `--resident-mc` into `dock` and `screen`. A single launch spanning distinct ligand layouts and molecular scaling remain open. [Device search](device-resident-search-next.md), [Geometry experiment](geometry-aware-optimizer.md) |
 | External rescoring (FD-012.01/.02) | `rescore` uses the no-gradient `fd_scoring::rescore` subprocess runner with the `fd-rescore-batch-v1` contract. It joins predictions by pose ID and preserves direction-aware external predictions separately from empirical scores. The CLI verifies the SHA-256 and byte counts of the scores and poses against the completed dock manifest. Trained model weights remain unimplemented. [Contract](../crates/fd-scoring/src/rescore.rs) |
-| AD4/custom scoring (FD-014.03/.04) | `score-pair --ad4 --ad4-a TYPE --ad4-b TYPE --distance ANGSTROM` evaluates CPU AD4.2 pair energies and Cartesian gradients, and `fd_scoring::Ad4ReceptorGrid` provides a CPU FP64 trilinear AD4.2 receptor grid. The library provides seven composable CPU terms. AD4 GPU grids/docking remain unimplemented. [AD4](../crates/fd-scoring/src/ad4.rs), [AD4 grid](../crates/fd-scoring/src/ad4_grid.rs), [custom terms](../crates/fd-scoring/src/custom.rs) |
+| AD4/custom scoring (FD-014.03/.04, Wave M) | `score-pair --ad4 --ad4-a TYPE --ad4-b TYPE --distance ANGSTROM` evaluates CPU AD4.2 pair energies and Cartesian gradients, `fd_scoring::Ad4ReceptorGrid` provides a CPU FP64 trilinear AD4.2 receptor grid (with `grid_binning` receptor cell lists), and `fd_scoring::ad4_map` parses AutoGrid `.map` files. `fd_scoring::custom` adds seven composable CPU terms plus `ElementRadialProfile` and `ElementFeatureProfile`. AD4 GPU grids/docking remain unimplemented. [AD4](../crates/fd-scoring/src/ad4.rs), [AD4 grid](../crates/fd-scoring/src/ad4_grid.rs), [AD4 maps](../crates/fd-scoring/src/ad4_map.rs), [custom terms](../crates/fd-scoring/src/custom.rs) |
 | Raw-input inspection and preparation | `inspect-input` accepts `pdb`, `pdbqt`, `sdf` (V2000/V3000), `mmcif` (single-block `_atom_site`) and single-frame `xyz`. XYZ reports `inspected-only` without preparation policy enforcement because it carries no chain, bond or model state. `prepare-input` uses `fd_chem::prep_adapter` to run an external subprocess and validate its `fdmol-v1` and PDBQT output of the requested role and matching heavy-element sequence. [Parsers](../crates/fd-chem/src/gateway.rs), [preparation runner](../crates/fd-chem/src/prep_adapter.rs) |
 | Standalone Python tools (PRs #8/#10) | `tools/prepare_input.py` targets selected PDB/SDF/SMILES with pinned RDKit/Meeko. `benchmarks/compare_engines.py` covers prepared single-complex latency. Syntax and policy tests run in CI. Live pinned chemistry and GNINA/Uni-Dock tests remain open. [Preparation bridge](raw-preparation-bridge.md), [Engine runner](external-benchmark-runner.md) |
 | Output fidelity | Preserves prepared atom order, PDBQT serials/names/tree, and SDF V2000 authoritative bonds with `FERRUMDOCK_ATOM_SERIAL_MAP`. SDF export rejects unknown bond provenance |
 
 Wave H CR-00..CR-07 candidate kernels are bundled in
-[`fd_cuda_kernels.ptx`](../kernels/rust-ptx/fd_cuda_kernels.ptx). CR-08
-requires separately reviewed default cutover and multi-complex FD-009 scale
-profiling; CUDA C++ remains the default. The [module inventory](../PROJECT.md#workspace-and-implementation-evidence)
-distinguishes Wave I/J library and tool work from CLI capabilities. Recorded
+[`fd_cuda_kernels.ptx`](../kernels/rust-ptx/fd_cuda_kernels.ptx), and
+Waves M–N wire opt-in `--resident-mc` (using `rust-bundled` PTX,
+`opt00`/`opt01`) into `dock` and `screen`. CR-08 requires separately reviewed
+default cutover after closing multi-complex Rust-PTX quality/parity gaps;
+CUDA C++ bundled PTX and host-controlled MC remain the defaults. The
+[module inventory](../PROJECT.md#workspace-and-implementation-evidence)
+distinguishes Wave H–N library and tool work from CLI capabilities. Recorded
 GPU evidence is for one RTX PRO 6000 Blackwell Max-Q; physical 2+ GPU scaling
 remains open.
 
@@ -53,6 +56,25 @@ verification before rescoring.
 | Binary / container / crate publish | Clean-room artifact | Selected distribution license, preserved notices, reproducible build hashes, `publish = false` removed intentionally | Blocked on project license selection (`D-015`/`Q-019`) |
 
 ## 3. Recorded verification (2026-12-02)
+
+- **Waves L–N single-GPU RTX PRO 6000 Blackwell updates (2026-12-03):**
+  - Wave L (`7662325`): 48-run CR-08 Rust-vs-C++ PTX comparison recorded in
+    [CR-08 report](../benchmarks/cr08_rust_vs_cpp_report.md) and
+    [CR-08 manifest](../benchmarks/cr08_manifest.json).
+  - Wave M (`52da337`): opt-in `dock --resident-mc`, `grid_binning` receptor
+    cell lists, `custom` F0/F1 element profiles, and `ad4_map` reader; live
+    Blackwell `dock` check (`8x16x128`, seed 42, `opt00`, `vina`) measured
+    `3ptb` host (`kernel 116.956 ms`, `total 491.875 ms`) vs `--resident-mc`
+    (`kernel 49.161 ms`, `total 348.470 ms`) and `1stp` host (`kernel 454.269 ms`,
+    `total 735.739 ms`) vs `--resident-mc` (`kernel 164.054 ms`, `total 466.725 ms`).
+  - Wave N (on base `52da337`): `fd-optim::lga`, `screen --resident-mc`, and
+    `GridKey`/`grid_identity` kernel+PTX SHA-256 provenance; timed live
+    Blackwell 5-task batch (`3ptb-a`, `1stp`, `1hsg`, `10gs`, `3ptb-b`,
+    `vina`/`opt00`, `8x8x128`, spacing `0.5`) measured host-MC (`total_ms
+    3820.952`, `cuda_kernel_ms_total 3273.433`, `1.309 tasks/s`) vs
+    `--resident-mc` (`total_ms 1459.325`, `cuda_kernel_ms_total 924.091`,
+    `3.426 tasks/s`, `5/5` completed). Single-seed throughput only; CR-08
+    multi-complex quality parity remains open.
 
 On integration baseline `e684a00` with Rust 1.85.1,
 `cargo test --workspace --locked --offline` reported **330 passed, 0 failed,

@@ -861,7 +861,12 @@ impl PreparedDock {
             .joints()
             .iter()
             .try_fold(0usize, |acc, j| acc.checked_add(j.moving_atoms.len()))?;
-        fd_cuda::GpuLocalOptWorkspace::estimate_workspace_device_bytes(
+        let estimate = if self.cfg.resident_mc {
+            fd_cuda::GpuMcWorkspace::estimate_workspace_device_bytes
+        } else {
+            fd_cuda::GpuLocalOptWorkspace::estimate_workspace_device_bytes
+        };
+        estimate(
             self.cfg.exhaustiveness,
             self.ligand.atoms.len(),
             self.ligand.active_torsion_count,
@@ -902,7 +907,7 @@ impl PreparedDock {
         .map_err(exec_err)?;
         let bits = |v: f64| (v + 0.0).to_bits();
         let w = key.weights;
-        Ok(format!(
+        let mut identity = format!(
             "receptor={}|sites={:016x}|typing={}|profile={}|scorer={}|weights={:016x},{:016x},{:016x},{:016x},{:016x}|\
              cutoff={:016x}|center={:016x},{:016x},{:016x}|size={:016x},{:016x},{:016x}|stiffness={:016x}|spacing={:016x}|backend={}",
             key.receptor_sha256,
@@ -928,7 +933,15 @@ impl PreparedDock {
                 BackendKind::Cpu => "cpu-f64",
                 BackendKind::Cuda => "cuda-f32",
             },
-        ))
+        );
+        if self.cfg.backend == BackendKind::Cuda {
+            identity.push_str(&format!(
+                "|kernels={}|ptx_sha256={}",
+                self.cfg.cuda_kernels.as_str(),
+                fd_cuda::grid_ptx_sha256(self.cfg.cuda_kernels == CudaKernelsKind::Rust)
+            ));
+        }
+        Ok(identity)
     }
 
     /// Run the MC search with local optimization against `grid`.

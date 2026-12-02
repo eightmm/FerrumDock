@@ -256,8 +256,8 @@ The profile and adapter contracts are in
 | --- | --- | --- | --- |
 | FD-014.01 | FD-008 | Typed scorer/profile capability contract and native variant dispatch | Each profile owns types, radii, weights, cutoffs, corrections and gradient behavior |
 | FD-014.02 | .01 | Vinardo profile if prioritized | Independently pinned parameter/typing/objective/reporting fixtures and CPU/device comparison |
-| FD-014.03 | .01 | AD4 profile if prioritized | **CPU pair scope implemented:** typed AD4.2 radial energies and Cartesian gradients with explicit charges and a separate torsional reporting term. AD4 grids and docking remain open |
-| FD-014.04 | .01 | Documented custom term/weight extension mechanism | **CPU pair scope implemented:** validated weighted combinations of Gaussian, repulsion, hydrophobic, H-bond, Lennard-Jones 12–6, electrostatic and desolvation terms, with Cartesian derivatives. Device and molecular-search integration remain open |
+| FD-014.03 | .01 | AD4 profile if prioritized | **CPU pair + grid + map reader implemented:** typed AD4.2 radial energies and Cartesian gradients (`ad4`), CPU FP64 trilinear grid (`ad4_grid`) with `ReceptorCellList` binning, and strict AutoGrid `.map` parser/evaluator (`ad4_map`). AD4 GPU grids and `dock`/`screen` integration remain open |
+| FD-014.04 | .01 | Documented custom term/weight extension mechanism | **CPU pair scope + F0/F1 profiles implemented:** validated weighted combinations of Gaussian, repulsion, hydrophobic, H-bond, Lennard-Jones 12–6, electrostatic and desolvation terms plus `ElementRadialProfile` and `ElementFeatureProfile` (`custom`), with Cartesian derivatives. Device and molecular-search integration remain open |
 
 ## 5. Deferred topics, retained without making them release gates
 
@@ -266,7 +266,7 @@ The profile and adapter contracts are in
 | CLS, molecular geometry scaling, parallel trial evaluation | Use the existing CPU metric reference for an independent scaling ablation. CLS and parallel trials have separate baselines and accounting. [Geometry reference](geometry-aware-optimizer.md) |
 | FIRE, Adam, nonlinear CG, diagonal/BB methods, trust-region methods | A concrete weakness in the supported optimizer; no broad optimizer collection without evidence |
 | Coarse/fine hybrid minimization and adaptive budgets | Separate global-search behavior study because attraction basins/acceptance can change |
-| Alternative global search: GA, differential evolution, tempering | Measured search-quality limitation after a working baseline; CSA has a library implementation and LGA/CSA follow the [bounded staged experiment protocol](focused-search-optimizer-experiments.md) |
+| Alternative global search: GA, differential evolution, tempering | Measured search-quality limitation after a working baseline; `csa` and Wave N `lga` (`fd-optim::lga`, `StrategyConfig::Lga`) have library implementations following the [bounded staged experiment protocol](focused-search-optimizer-experiments.md) |
 | Flexible receptor residues, macrocycle closure, covalent docking, multiple ligands | New chemistry/geometry contract and fixtures; separate feature scope |
 | Specialized metal/water/cofactor models | Explicit preparation and scientific validation, beyond recognizing a raw label |
 | Checkpoint/resume | A library checkpoint module exists; end-to-end CLI resume and a supported state contract require validation |
@@ -276,8 +276,10 @@ The profile and adapter contracts are in
 ## 6. Next-session instruction
 
 Confirm the current source, then choose an eligible increment in the
-assigned workstream. FD-007/010 can validate and integrate candidate
-heterogeneous dispatch and resident MC into the CLI. FD-003.04 can close upstream per-term and
+assigned workstream. Opt-in `dock --resident-mc` and `screen --resident-mc` are
+wired on Rust bundled PTX; FD-007/010 can validate single-launch heterogeneous
+batches across distinct ligands and close multi-complex `CR-08` quality/parity.
+FD-003.04 can close upstream per-term and
 gradient comparisons. FD-009 can extend the evaluation-budget and
 time-to-target study before reconsidering `opt01`. FD-011 can run the
 two-device integration test when assigned hardware is available. Update

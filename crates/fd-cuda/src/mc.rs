@@ -275,6 +275,41 @@ pub struct GpuMcWorkspace {
 }
 
 impl GpuMcWorkspace {
+    /// Estimate all device allocations made by `new_rust`, with checked arithmetic.
+    pub fn estimate_workspace_device_bytes(
+        chains: usize,
+        atoms: usize,
+        torsions: usize,
+        moving: usize,
+        pairs: usize,
+    ) -> Option<u64> {
+        use std::mem::size_of;
+        let dim = 6usize.checked_add(torsions)?;
+        let atom_work = chains.checked_mul(atoms)?;
+        let tor_work = chains.checked_mul(torsions)?;
+        let vec_work = chains.checked_mul(8)?.checked_mul(dim)?;
+        let hess_work = crate::local_opt::local_opt_aux_stride(dim)?.checked_mul(chains)?;
+        let mut total = 0usize;
+        for (count, size) in [
+            (atoms, size_of::<FdLocalOptAtomF32>()),
+            (torsions.max(1), size_of::<FdTorsionJointU32>()),
+            (moving.max(1), size_of::<u32>()),
+            (pairs.max(1), size_of::<FdIntraPairU32>()),
+            (1, size_of::<FdVinaWeightsF32>()),
+            (1, size_of::<FdMcConfigF32>()),
+            (chains, size_of::<FdMcChainStateF32>()),
+            (chains.checked_mul(4)?, size_of::<FdVec3F32>()),
+            (chains.checked_mul(4)?, size_of::<FdVec4F32>()),
+            (tor_work.max(1).checked_mul(4)?, size_of::<f32>()),
+            (chains, size_of::<FdLocalOptSummaryF32>()),
+            (atom_work.checked_mul(2)?, size_of::<FdVec3F32>()),
+            (vec_work, size_of::<f32>()),
+            (hess_work, size_of::<f32>()),
+        ] {
+            total = total.checked_add(count.checked_mul(size)?)?;
+        }
+        u64::try_from(total).ok()
+    }
     /// Allocate GPU-resident MC chain workspace from the bundled `cuda-oxide`
     /// Rust PTX module containing `fd_vina_mc_chunk_f32`.
     pub fn new_rust(

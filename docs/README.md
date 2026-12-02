@@ -80,14 +80,15 @@ rather than editing them to imply that later checks were already run.
 | FD-010 and FD-011 CUDA screening | `screen` reports bucketing, stage timings and cache metrics. FD-010 timing covers the single-device per-ligand path. The CUDA library adds a shared-grid `cross_ligand` solver and a `multi_gpu` pool verified on one live GPU plus simulated 2/4-device tests. [Screening report](../benchmarks/fd010_screening_report.md), [CUDA tests](../crates/fd-cuda/tests/multi_gpu_and_batch.rs) |
 | FD-012.01/.02, FD-014.03/.04 and raw inputs | `rescore` runs a direction-aware `fd-rescore-batch-v1` subprocess. `score-pair --ad4` reports typed CPU AD4 pair energies and gradients. `prepare-input` runs an external preparation adapter and validates its output. `inspect-input` covers `pdb`, `pdbqt`, `sdf` (V2000/V3000), `mmcif` and `xyz`. XYZ remains `inspected-only` without preparation policy enforcement. [Status and component links](implementation-backlog.md#recorded-status-2026-12-02) |
 
-Wave H/I/J library and standalone tool additions are listed in the
+Wave H–N library, protocol, benchmark and CLI additions are listed in the
 [project module inventory](../PROJECT.md#workspace-and-implementation-evidence);
-CR-08 remains open for reviewed cutover and multi-complex FD-009 profiling.
-The CLI exposes `dock --refine-direct` and parser-supported `--refine-top-k`, raw inspection, `prepare-input`,
-`rescore` and AD4 pair scoring. G3–G5 harden the adapter file
-and subprocess boundaries and verify dock artifacts before rescoring.
-Physical 2+ GPU tests, CLI integration of candidate resident MC, upstream Vina spline tables,
-AD4 GPU grids/docking, trained weights and the project license
-(`D-015`/`Q-019`) remain open.
+CR-08 (48-run Blackwell report recorded in Wave L) remains open while multi-complex
+Rust-PTX quality/parity differences are resolved. The CLI exposes `dock --refine-direct`
+and parser-supported `--refine-top-k`, opt-in `--resident-mc` on `dock` and
+`screen`, raw inspection, `prepare-input`, `rescore` and AD4 pair scoring.
+G3–G5 harden the adapter file and subprocess boundaries and verify dock artifacts
+before rescoring. Physical 2+ GPU tests, single-launch heterogeneous GPU batches,
+upstream Vina spline tables, AD4 GPU grids/docking, trained weights and the
+project license (`D-015`/`Q-019`) remain open.
 [CLI and artifact integrity](cli-and-artifacts.md#5-failure-cancellation-and-output-integrity),
 [Release verification](release-checklist.md#3-recorded-verification-2026-12-02)

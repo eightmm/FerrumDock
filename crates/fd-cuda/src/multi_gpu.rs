@@ -150,13 +150,26 @@ pub struct GridKey {
     pub receptor_id: String,
     /// `CudaScoringProfile as u32`.
     pub profile: u32,
+    pub kernel_impl: String,
+    pub ptx_sha256: String,
 }
 
 impl GridKey {
     pub fn new(receptor_id: impl Into<String>, profile: crate::CudaScoringProfile) -> Self {
+        Self::with_kernel(receptor_id, profile, "cpp", crate::grid_ptx_sha256(false))
+    }
+
+    pub fn with_kernel(
+        receptor_id: impl Into<String>,
+        profile: crate::CudaScoringProfile,
+        kernel_impl: impl Into<String>,
+        ptx_sha256: impl Into<String>,
+    ) -> Self {
         Self {
             receptor_id: receptor_id.into(),
             profile: profile as u32,
+            kernel_impl: kernel_impl.into(),
+            ptx_sha256: ptx_sha256.into(),
         }
     }
 }

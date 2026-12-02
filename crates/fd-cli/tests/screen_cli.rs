@@ -1070,3 +1070,137 @@ fn cpu_manifest_reports_no_cuda_devices() {
     assert!(batch.contains("\"routing\": \"cpu\""), "{batch}");
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn resident_mc_screen_options_validate_before_io() {
+    let help = bin(&["--help"]);
+    assert!(String::from_utf8_lossy(&help.stdout)
+        .lines()
+        .any(|line| line.contains("ferrumdock screen") && line.contains("--resident-mc")));
+    for (args, expected) in [
+        (
+            vec![
+                "screen",
+                "--manifest",
+                "/missing",
+                "--out-dir",
+                "/missing",
+                "--backend",
+                "cpu",
+                "--resident-mc",
+            ],
+            "requires --backend cuda",
+        ),
+        (
+            vec![
+                "screen",
+                "--manifest",
+                "/missing",
+                "--out-dir",
+                "/missing",
+                "--backend",
+                "cuda",
+                "--optimizer",
+                "opt02",
+                "--resident-mc",
+            ],
+            "supports only --optimizer opt00 or opt01",
+        ),
+        (
+            vec![
+                "screen",
+                "--manifest",
+                "/missing",
+                "--out-dir",
+                "/missing",
+                "--backend",
+                "cuda",
+                "--resident-mc",
+                "--mc-steps",
+                "4294967295",
+            ],
+            "u32 device limit",
+        ),
+    ] {
+        let output = bin(&args);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+    }
+    let cpp = fd_cuda::multi_gpu::GridKey::new("same", fd_cuda::CudaScoringProfile::Vina);
+    let rust = fd_cuda::multi_gpu::GridKey::with_kernel(
+        "same",
+        fd_cuda::CudaScoringProfile::Vina,
+        "rust",
+        fd_cuda::grid_ptx_sha256(true),
+    );
+    assert_ne!(cpp, rust);
+    assert_ne!(cpp.ptx_sha256, rust.ptx_sha256);
+}
+
+#[test]
+fn resident_mc_rejects_manifest_budget_override() {
+    let dir = scratch("resident-budget");
+    let manifest = write_manifest(
+        &dir,
+        &[task("large", "3ptb", r#", "mc_steps": 4294967295"#)],
+    );
+    let output = screen(
+        &manifest,
+        &dir.join("out"),
+        &["--backend", "cuda", "--resident-mc"],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("u32 device limit"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+fn live_gpu_screen_four_complexes_resident_mc_with_cached_device_grids() {
+    let dir = scratch("gpu-resident");
+    let manifest = write_manifest(
+        &dir,
+        &[
+            task("3ptb-a", "3ptb", ""),
+            task("1stp", "1stp", ""),
+            task("1hsg", "1hsg", ""),
+            task("10gs", "10gs", ""),
+            task("3ptb-b", "3ptb", r#", "seed": 6"#),
+        ],
+    );
+    let out = dir.join("out");
+    let output = screen(
+        &manifest,
+        &out,
+        &[
+            "--backend",
+            "cuda",
+            "--resident-mc",
+            "--overwrite",
+            "--exhaustiveness",
+            "8",
+            "--mc-steps",
+            "8",
+            "--local-evals",
+            "128",
+            "--num-modes",
+            "5",
+            "--spacing",
+            "0.5",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout_count(&output, "tasks_completed"), 5);
+    assert_eq!(stdout_count(&output, "grid_cache_misses"), 4);
+    assert!(stdout_count(&output, "grid_cache_hits") >= 1);
+    for id in ["3ptb-a", "1stp", "1hsg", "10gs", "3ptb-b"] {
+        assert_task_artifacts(&out, id);
+        let text = fs::read_to_string(out.join("tasks").join(id).join("manifest.json")).unwrap();
+        assert!(text.contains("\"ptx_source\": \"rust-bundled\""), "{id}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

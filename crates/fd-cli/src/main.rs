@@ -64,7 +64,7 @@ USAGE:
                   [--cuda-kernels cpp|rust] [--resident-mc] [--scoring vina|vinardo]
                   [--device-ordinal N] [--spacing ANGSTROM]
                   [--refine-direct none|rescore|minimize] [--refine-top-k N] [--overwrite]
-  ferrumdock screen --manifest PATH --out-dir DIR [--backend cpu|cuda]
+  ferrumdock screen --manifest PATH --out-dir DIR [--backend cpu|cuda] [--resident-mc]
                   [--optimizer opt00|opt01|opt02|opt03] [--scoring vina|vinardo]
                   [--seed N] [--exhaustiveness N] [--num-modes N] [--mc-steps N]
                   [--local-evals N] [--spacing ANGSTROM]

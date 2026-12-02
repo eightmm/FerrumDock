@@ -1768,3 +1768,32 @@ fn live_cross_ligand_packed_matches_per_ligand_3ptb_1stp_10gs() {
     }
     let _ = run_plan::<fd_cuda::cross_ligand::CudaLauncher>;
 }
+
+#[test]
+fn grid_cache_separates_kernel_and_ptx_provenance() {
+    use fd_cuda::multi_gpu::{GridCache, GridCachePolicy};
+    let cpp = GridKey::new("receptor", CudaScoringProfile::Vina);
+    let other_kernel = GridKey::with_kernel(
+        "receptor",
+        CudaScoringProfile::Vina,
+        "rust",
+        &cpp.ptx_sha256,
+    );
+    let other_digest =
+        GridKey::with_kernel("receptor", CudaScoringProfile::Vina, "cpp", "different");
+    assert_eq!(
+        fd_cuda::grid_ptx_sha256(true),
+        fd_chem::sha256_hex(include_bytes!(
+            "../../../kernels/rust-ptx/fd_cuda_kernels.ptx"
+        ))
+    );
+    let mut cache = GridCache::new(GridCachePolicy {
+        max_grid_cache_bytes: 100,
+    });
+    for key in [&cpp, &other_kernel, &other_digest, &cpp] {
+        cache
+            .get_or_build::<MultiGpuError>(key, 1, || Ok(()))
+            .unwrap();
+    }
+    assert_eq!((cache.stats().hits, cache.stats().misses), (1, 3));
+}
