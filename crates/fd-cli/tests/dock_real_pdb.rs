@@ -569,7 +569,49 @@ fn live_gpu_dock_3ptb_rust_kernels_reports_rust_bundled_provenance() {
     );
     let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
     assert!(manifest.contains("\"ptx_source\": \"rust-bundled\""));
+    assert!(manifest.contains("\"cuda_kernels\": \"rust\""));
+    assert!(manifest.contains("\"search_execution\": \"resident-mc\""));
+    assert!(manifest.contains("\"rng_policy\": \"pcg32-device-splitmix-v1\""));
     fs::remove_dir_all(&dir).unwrap();
+
+    // Even with a single chain (--exhaustiveness 1), bounded sub-chunks harvest diverse modes.
+    let dir_single = temp_dir("gpu-3ptb-resident-single-chain");
+    let single = bin(&[
+        "dock",
+        "--receptor",
+        complex_file("3ptb", "receptor.fdmol").to_str().unwrap(),
+        "--ligand",
+        complex_file("3ptb", "ligand.fdmol").to_str().unwrap(),
+        "--box-json",
+        complex_file("3ptb", "box.json").to_str().unwrap(),
+        "--out-dir",
+        dir_single.to_str().unwrap(),
+        "--seed",
+        "42",
+        "--exhaustiveness",
+        "1",
+        "--mc-steps",
+        "16",
+        "--local-evals",
+        "64",
+        "--num-modes",
+        "9",
+        "--backend",
+        "cuda",
+        "--resident-mc",
+    ]);
+    assert!(
+        single.status.success(),
+        "{}",
+        String::from_utf8_lossy(&single.stderr)
+    );
+    let single_rows = tsv_rows(&dir_single);
+    assert!(
+        single_rows.len() > 1,
+        "expected sub-chunking to retain > 1 mode with 1 chain, got {}",
+        single_rows.len()
+    );
+    fs::remove_dir_all(&dir_single).unwrap();
 }
 
 #[test]
@@ -617,7 +659,49 @@ fn live_gpu_dock_3ptb_resident_mc_produces_feasible_poses() {
     assert!(rows.iter().all(|row| row["feasible"] == "true"));
     let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
     assert!(manifest.contains("\"ptx_source\": \"rust-bundled\""));
+    assert!(manifest.contains("\"cuda_kernels\": \"rust\""));
+    assert!(manifest.contains("\"search_execution\": \"resident-mc\""));
+    assert!(manifest.contains("\"rng_policy\": \"pcg32-device-splitmix-v1\""));
     fs::remove_dir_all(&dir).unwrap();
+
+    // Even with a single chain (--exhaustiveness 1), bounded sub-chunks harvest diverse modes.
+    let dir_single = temp_dir("gpu-3ptb-resident-single-chain");
+    let single = bin(&[
+        "dock",
+        "--receptor",
+        complex_file("3ptb", "receptor.fdmol").to_str().unwrap(),
+        "--ligand",
+        complex_file("3ptb", "ligand.fdmol").to_str().unwrap(),
+        "--box-json",
+        complex_file("3ptb", "box.json").to_str().unwrap(),
+        "--out-dir",
+        dir_single.to_str().unwrap(),
+        "--seed",
+        "42",
+        "--exhaustiveness",
+        "1",
+        "--mc-steps",
+        "16",
+        "--local-evals",
+        "64",
+        "--num-modes",
+        "9",
+        "--backend",
+        "cuda",
+        "--resident-mc",
+    ]);
+    assert!(
+        single.status.success(),
+        "{}",
+        String::from_utf8_lossy(&single.stderr)
+    );
+    let single_rows = tsv_rows(&dir_single);
+    assert!(
+        single_rows.len() > 1,
+        "expected sub-chunking to retain > 1 mode with 1 chain, got {}",
+        single_rows.len()
+    );
+    fs::remove_dir_all(&dir_single).unwrap();
 }
 
 #[test]

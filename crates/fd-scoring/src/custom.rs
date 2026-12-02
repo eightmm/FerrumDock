@@ -386,22 +386,24 @@ pub struct ElementFeatureSite {
     pub features: Option<ElementFeatures>,
 }
 
-/// Experimental feature pair terms (F1): `w * exp(-((d - d0)/sigma)^2) * S(r)`
-/// for hydrophobic-hydrophobic and donor-acceptor pairs. Weights are signed,
-/// in arbitrary research units.
+/// Experimental element+feature score (F1): retains F0's steric + radial
+/// contact potential and adds `w * exp(-((d - d0)/sigma)^2) * S(r)` for
+/// hydrophobic-hydrophobic and donor-acceptor pairs, in arbitrary research
+/// units.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ElementFeatureProfile {
+    radial: ElementRadialProfile,
     hydrophobic: (f64, f64, f64),
     hbond: (f64, f64, f64),
-    switch: QuinticSwitch,
 }
 
 impl ElementFeatureProfile {
-    /// Each term is `(weight, d0, sigma)`.
+    /// Compose feature terms on top of an F0 `radial` baseline. Each feature
+    /// tuple is `(weight, d0, sigma)`.
     pub fn new(
+        radial: ElementRadialProfile,
         hydrophobic: (f64, f64, f64),
         hbond: (f64, f64, f64),
-        switch: QuinticSwitch,
     ) -> Result<Self, EvalError> {
         for (w, d0, sigma) in [hydrophobic, hbond] {
             if !w.is_finite() || !d0.is_finite() || !sigma.is_finite() || sigma <= 0.0 {
@@ -409,10 +411,14 @@ impl ElementFeatureProfile {
             }
         }
         Ok(Self {
+            radial,
             hydrophobic,
             hbond,
-            switch,
         })
+    }
+
+    pub fn radial(&self) -> &ElementRadialProfile {
+        &self.radial
     }
 
     pub fn evaluate(
@@ -445,25 +451,26 @@ impl ElementFeatureProfile {
             &sites,
             pairs,
             |a, b, r, d| {
-                let (fa, fb) = (atoms[a].features, atoms[b].features);
-                let (Some(fa), Some(fb)) = (fa, fb) else {
-                    return Ok((0.0, 0.0));
-                };
-                let (s, ds) = self.switch.value_and_derivative(r);
-                let (mut u, mut du) = (0.0, 0.0);
-                if fa.hydrophobic && fb.hydrophobic {
-                    let (v, dv) = gauss(self.hydrophobic, d);
-                    u += v;
-                    du += dv;
+                let (mut energy, mut radial_grad) = self.radial.radial(r, d);
+                if let (Some(fa), Some(fb)) = (atoms[a].features, atoms[b].features) {
+                    let (s, ds) = self.radial.switch.value_and_derivative(r);
+                    let (mut u, mut du) = (0.0, 0.0);
+                    if fa.hydrophobic && fb.hydrophobic {
+                        let (v, dv) = gauss(self.hydrophobic, d);
+                        u += v;
+                        du += dv;
+                    }
+                    if (fa.donor && fb.acceptor) || (fa.acceptor && fb.donor) {
+                        let (v, dv) = gauss(self.hbond, d);
+                        u += v;
+                        du += dv;
+                    }
+                    energy += s * u;
+                    radial_grad += ds * u + s * du;
                 }
-                if (fa.donor && fb.acceptor) || (fa.acceptor && fb.donor) {
-                    let (v, dv) = gauss(self.hbond, d);
-                    u += v;
-                    du += dv;
-                }
-                Ok((s * u, ds * u + s * du))
+                Ok((energy, radial_grad))
             },
-            self.switch.r_off(),
+            self.radial.switch.r_off(),
         )
     }
 }

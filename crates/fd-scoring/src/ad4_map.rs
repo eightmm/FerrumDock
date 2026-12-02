@@ -3,7 +3,8 @@
 //! Values are used as written (AutoGrid already applies its weights and
 //! smoothing); this module neither recomputes nor validates them physically.
 //! Gradients are exact derivatives of the trilinear interpolant inside the
-//! containing cell; on a cell face the cell on the lower side is used.
+//! containing cell; on an interior cell face the upper cell is used, except on
+//! the upper box boundary where the last cell is used (matching `ad4_grid`).
 
 use crate::ad4::Ad4AtomType;
 use fd_core::{EvalError, Vec3};
@@ -185,19 +186,27 @@ impl Ad4GridMap {
         if !pos.is_finite() {
             return Err(EvalError::NonFinite("AutoGrid map sample position"));
         }
+        let min = self.min;
+        let max = self.max_corner();
+        if pos.x < min.x
+            || pos.x > max.x
+            || pos.y < min.y
+            || pos.y > max.y
+            || pos.z < min.z
+            || pos.z > max.z
+        {
+            return Err(EvalError::OutOfDomain("position outside AutoGrid map"));
+        }
         let s = self.metadata.spacing;
         let n = self.metadata.nelements;
         let t = [
-            (pos.x - self.min.x) / s,
-            (pos.y - self.min.y) / s,
-            (pos.z - self.min.z) / s,
+            ((pos.x - min.x) / s).clamp(0.0, n[0] as f64),
+            ((pos.y - min.y) / s).clamp(0.0, n[1] as f64),
+            ((pos.z - min.z) / s).clamp(0.0, n[2] as f64),
         ];
         let mut cell = [0usize; 3];
         let mut frac = [0.0; 3];
         for a in 0..3 {
-            if t[a] < 0.0 || t[a] > n[a] as f64 {
-                return Err(EvalError::OutOfDomain("position outside AutoGrid map"));
-            }
             let i = (t[a].floor() as usize).min(n[a] - 1);
             cell[a] = i;
             frac[a] = t[a] - i as f64;

@@ -184,6 +184,9 @@ pub struct RunManifestInput {
     pub status: RunStatus,
     pub exit_code: u8,
     pub backend: String,
+    pub cuda_kernels: Option<String>,
+    pub search_execution: String,
+    pub rng_policy: String,
     pub optimizer: String,
     /// `vina` or `vinardo`.
     pub scoring_profile: String,
@@ -397,7 +400,7 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
 
     let mut config_canonical = format!(
         "receptor={}|ligand={}|box=({:.6},{:.6},{:.6})x({:.6},{:.6},{:.6})|spacing={:.6}|\
-         seed={}|backend={}|optimizer={}|scoring={}|chains={}|mc_steps={}|local_evals={}|modes={}|rmsd={:.6}",
+         seed={}|backend={}|kernels={}|search_exec={}|rng={}|optimizer={}|scoring={}|chains={}|mc_steps={}|local_evals={}|modes={}|rmsd={:.6}",
         input.receptor.pdbqt_sha256,
         input.ligand.pdbqt_sha256,
         center[0],
@@ -409,6 +412,9 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         spacing,
         input.seed,
         input.backend,
+        input.cuda_kernels.as_deref().unwrap_or("none"),
+        input.search_execution,
+        input.rng_policy,
         input.optimizer,
         input.scoring_profile,
         input.effort.chains_requested,
@@ -553,6 +559,19 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
     );
     let _ = writeln!(out, "    \"seed\": {},", input.seed);
     let _ = writeln!(out, "    \"backend\": {},", json_escape(&input.backend));
+    if let Some(kernels) = &input.cuda_kernels {
+        let _ = writeln!(out, "    \"cuda_kernels\": {},", json_escape(kernels));
+    }
+    let _ = writeln!(
+        out,
+        "    \"search_execution\": {},",
+        json_escape(&input.search_execution)
+    );
+    let _ = writeln!(
+        out,
+        "    \"rng_policy\": {},",
+        json_escape(&input.rng_policy)
+    );
     let _ = writeln!(out, "    \"optimizer\": {},", json_escape(&input.optimizer));
     let _ = writeln!(
         out,
@@ -972,5 +991,98 @@ mod tests {
         assert!(check_output_dir_writable(&dir, &["manifest.json"], true).is_ok());
         fs::remove_file(path).unwrap();
         fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn host_and_resident_mc_rust_kernels_produce_distinct_config_hashes() {
+        let mol = |id: &str| MoleculeInputSummary {
+            fdmol_path: format!("{id}.fdmol"),
+            fdmol_sha256: "a".repeat(64),
+            pdbqt_sha256: "b".repeat(64),
+            molecule_id: id.to_owned(),
+            typing_policy: "xs-v1".to_owned(),
+            hydrogen_policy: "explicit",
+            bond_source: "fdmol",
+            atom_count: 10,
+            xs_site_count: 8,
+            active_torsion_count: 1,
+            reported_torsdof: Some(1),
+            vina_effective_torsions: 0.5,
+        };
+        let mut base = RunManifestInput {
+            status: RunStatus::Completed,
+            exit_code: 0,
+            backend: "cuda".to_owned(),
+            cuda_kernels: Some("rust".to_owned()),
+            search_execution: "host-mc".to_owned(),
+            rng_policy: "pcg64-host-v1".to_owned(),
+            optimizer: "opt00".to_owned(),
+            scoring_profile: "vina".to_owned(),
+            refine_direct: "none".to_owned(),
+            refine_selection: None,
+            grid_cache: "not-applicable".to_owned(),
+            seed: 42,
+            spacing_angstrom: 0.375,
+            grid_nodes: [16, 16, 16],
+            search_box: SearchBox::new(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap(),
+            box_source: "box.json".to_owned(),
+            local_max_evaluations: 64,
+            rmsd_cutoff_angstrom: 2.0,
+            mc_temperature_kcal_mol: 1.2,
+            receptor: mol("rec"),
+            ligand: mol("lig"),
+            effort: EffortSummary {
+                chains_requested: 4,
+                chains_completed: 4,
+                mc_proposals_requested: 16,
+                mc_proposals_completed: 16,
+                total_evaluations: 1000,
+                total_local_solves: 20,
+                converged_local_solves: 18,
+                truncated_local_solves: 2,
+                failed_local_solves: 0,
+                feasible_candidates_observed: 4,
+                num_modes_requested: 9,
+                num_modes_written: 1,
+            },
+            direct_refine_evaluations: 0,
+            timing_ms: TimingSummaryMs {
+                grid_build_ms: 1.0,
+                search_ms: 2.0,
+                write_ms: 0.5,
+                total_ms: 3.5,
+            },
+            refine_direct_ms: 0.0,
+            cuda_execution: None,
+            poses: vec![sample_pose()],
+            pose_refinements: Vec::new(),
+            artifacts: Vec::new(),
+            diagnostics: None,
+        };
+        let host_json = format_manifest_json(&base).unwrap();
+        assert!(host_json.contains("\"search_execution\": \"host-mc\""));
+        assert!(host_json.contains("\"rng_policy\": \"pcg64-host-v1\""));
+
+        base.search_execution = "resident-mc".to_owned();
+        base.rng_policy = "pcg32-device-splitmix-v1".to_owned();
+        let res_json = format_manifest_json(&base).unwrap();
+        assert!(res_json.contains("\"search_execution\": \"resident-mc\""));
+        assert!(res_json.contains("\"rng_policy\": \"pcg32-device-splitmix-v1\""));
+
+        let extract = |txt: &str, field: &str| {
+            txt.lines()
+                .find(|l| l.contains(field))
+                .unwrap()
+                .trim()
+                .to_owned()
+        };
+        assert_ne!(
+            extract(&host_json, "\"config_sha256\""),
+            extract(&res_json, "\"config_sha256\"")
+        );
+        assert_ne!(
+            extract(&host_json, "\"run_id\""),
+            extract(&res_json, "\"run_id\"")
+        );
     }
 }

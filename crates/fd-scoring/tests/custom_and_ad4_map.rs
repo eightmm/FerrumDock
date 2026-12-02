@@ -95,12 +95,9 @@ fn radial_rejections() {
 
 #[test]
 fn feature_gradient_and_rejections() {
-    let p = ElementFeatureProfile::new(
-        (-1.0, 0.3, 0.9),
-        (-2.0, 0.1, 0.5),
-        QuinticSwitch::new(4.0, 6.0).unwrap(),
-    )
-    .unwrap();
+    let f0 = ElementRadialProfile::new(2.5, 0.8, 0.1, 0.6, QuinticSwitch::new(4.0, 6.0).unwrap())
+        .unwrap();
+    let p = ElementFeatureProfile::new(f0.clone(), (-1.0, 0.3, 0.9), (-2.0, 0.1, 0.5)).unwrap();
     let f = |h, d, a| {
         Some(ElementFeatures {
             hydrophobic: h,
@@ -146,9 +143,27 @@ fn feature_gradient_and_rejections() {
     assert!(p
         .evaluate(&mk(50.0, None, f(true, false, false)), &[(0, 1)])
         .is_err());
-    // no matching flags: zero
-    let none = mk(3.0, f(false, false, false), f(true, false, false));
-    assert_eq!(p.evaluate(&none, &[(0, 1)]).unwrap().energy, 0.0);
+    // no matching feature flags still includes F0 steric/radial contribution
+    let unflagged = mk(2.4, f(false, false, false), f(true, false, false));
+    let f0_sites = [
+        ElementSite {
+            position: unflagged[0].position,
+            atomic_number: unflagged[0].atomic_number,
+        },
+        ElementSite {
+            position: unflagged[1].position,
+            atomic_number: unflagged[1].atomic_number,
+        },
+    ];
+    let got_unflagged = p.evaluate(&unflagged, &[(0, 1)]).unwrap();
+    let expected_f0 = f0.evaluate(&f0_sites, &[(0, 1)]).unwrap();
+    close(got_unflagged.energy, expected_f0.energy, 1e-12);
+    close(
+        got_unflagged.gradients[1].y,
+        expected_f0.gradients[1].y,
+        1e-12,
+    );
+    assert!(got_unflagged.energy > 0.0);
     let mut bad = mk(3.0, f(true, false, false), f(true, false, false));
     bad[0].atomic_number = 200;
     assert!(p.evaluate(&bad, &[(0, 1)]).is_err());
@@ -200,6 +215,32 @@ fn map_parse_sample_and_gradient() {
         Err(EvalError::OutOfDomain(_))
     ));
     assert!(m.sample(Vec3::new(0.5, 1.0, 0.5)).is_ok());
+
+    // Exact closed-box max_corner must succeed even when (max - min) / spacing rounds slightly > n.
+    let mut non_exact = String::from(
+        "GRID_PARAMETER_FILE a.gpf\nGRID_DATA_FILE a.maps.fld\nMACROMOLECULE rec.pdbqt\nSPACING 0.375\nNELEMENTS 2 2 2\nCENTER 0.628 0.628 0.628\n",
+    );
+    for idx in 0..27 {
+        non_exact += &format!("{}\n", idx as f64);
+    }
+    let mr = Ad4GridMap::parse_ascii(&non_exact).unwrap();
+    let max_c = mr.max_corner();
+    let mr_max = mr.sample(max_c).unwrap();
+    close(mr_max.energy, 26.0, 1e-12);
+
+    // Interior cell face uses upper cell (matching ad4_grid), returning right-hand derivative +1.0.
+    let mut v_face = String::from(
+        "GRID_PARAMETER_FILE a.gpf\nGRID_DATA_FILE a.maps.fld\nMACROMOLECULE rec.pdbqt\nSPACING 1.0\nNELEMENTS 2 2 2\nCENTER 0 0 0\n",
+    );
+    for _k in 0..3 {
+        for _j in 0..3 {
+            v_face += "1.0\n0.0\n1.0\n";
+        }
+    }
+    let mf = Ad4GridMap::parse_ascii(&v_face).unwrap();
+    let face_eval = mf.sample(Vec3::ZERO).unwrap();
+    close(face_eval.energy, 0.0, 1e-12);
+    close(face_eval.gradient.x, 1.0, 1e-12);
 }
 
 #[test]
