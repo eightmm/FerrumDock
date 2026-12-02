@@ -209,7 +209,9 @@ fn descriptor_inside(file: &fs::File, root: &Path) -> bool {
 }
 
 /// Unique staged temp file, removed on drop (the published hard link, if any,
-/// keeps the data). Only the inode recorded at creation is ever removed.
+/// keeps the data). Drop checks recorded `(dev, ino)` before path-based
+/// removal (best-effort under safe `std::fs` without `openat`/`unlinkat`,
+/// subject to a narrow check-then-unlink race).
 /// The open descriptor pins the staged inode until the guard drops, so its
 /// `(dev, ino)` cannot be recycled for a different object while checked.
 struct Staged {
@@ -265,8 +267,8 @@ fn stage(
         .mode(0o600)
         .open(&temp)
         .map_err(|error| (1, format!("cannot create {}: {error}", temp.display())))?;
-    // An unverified path is never unlinked: the guard exists only once the
-    // descriptor's identity is known.
+    // Construct the guard only once the descriptor's identity is known so Drop
+    // always checks `(dev, ino)` before path-based removal.
     let meta = file
         .metadata()
         .map_err(|error| (1, format!("cannot inspect {}: {error}", temp.display())))?;
@@ -336,7 +338,7 @@ fn publish(
             format!("cannot create {}: {error}", dest.display()),
         )
     })?;
-    // Rollback only ever removes an inode this run created.
+    // Rollback checks recorded (dev, ino) before path-based removal (best-effort under safe std::fs).
     rollback.files.push((dest.to_path_buf(), id));
     let published = open_nofollow(dest)
         .map_err(|error| (1, format!("cannot reopen {}: {error}", dest.display())))?;

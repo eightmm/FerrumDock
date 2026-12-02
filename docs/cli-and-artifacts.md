@@ -242,7 +242,7 @@ under the destination root. Preparation and rescoring subprocesses use
 `0o700` scratch and `0o600` private temporary files. Stdio is file-backed for
 adapter output in both runners and for the rescoring request. The CLI
 rescoring limit is 300 s, 16 MiB of stdout and a 4 MiB stderr file cap
-(`MAX_STDERR_FILE_BYTES`). The host polls the direct child: if the first poll
+(`MAX_STDERR_FILE_BYTES`). For rescoring, the host polls the direct child: if the first poll
 returns an exit status, it proceeds directly to output/status checks. When the
 first poll sees the child still running (`Ok(None)`), stdout/stderr size caps
 take precedence over `Timeout` (killing and reaping if still alive). Otherwise,
@@ -265,12 +265,13 @@ destination, writes and syncs it, then publishes the PDBQT and then
 `molecule.fdmol` with an atomic no-clobber `std::fs::hard_link`, so a partial
 file is never visible at the destination. The staged descriptor stays open
 until the guard drops. It takes each published file's `(dev, ino)` from the
-staged inode, records it for rollback immediately, checks the reopened
-descriptor's `/proc/self/fd` target exactly, and reopens with `O_NOFOLLOW |
-O_NONBLOCK`. It verifies bounded descriptor reads
-byte-for-byte against the in-memory adapter output already validated by
-`prepare_molecule`, then reconfirms that each published path still opens to the verified `(dev, ino)`,
-that its `/proc/self/fd` target equals exactly
+staged inode and records it for rollback immediately. `publish()` reopens
+with `O_NOFOLLOW | O_NONBLOCK` and checks `(dev, ino)` and `/proc/self/fd`
+root containment (`descriptor_inside`) before verifying bounded descriptor
+reads byte-for-byte against the in-memory adapter output already validated by
+`prepare_molecule`. Then `confirm_published()` performs a separate
+`O_NOFOLLOW | O_NONBLOCK` reopen after byte verification, checking `(dev, ino)`,
+that the `/proc/self/fd` target equals exactly
 `<canonical output dir>/<relative path>` (not merely a descendant of the
 root), and that the parent directories are unchanged, before committing
 rollback. Under `#![forbid(unsafe_code)]`, safe `std::fs` offers only

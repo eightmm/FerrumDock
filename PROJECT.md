@@ -103,12 +103,14 @@ select the static shard runtime, with batch rows in manifest order. Physical
   `0o600` on Unix. The Rust runners invoke the selected executable directly.
   Preparation uses file-backed stdout/stderr. Rescoring also feeds its request
   from a private stdin file. Runners poll child status and enforce limits.
-  On overflow or timeout, cleanup kills and reaps the direct child when still
-  running: if a first poll finds the child alive (`Ok(None)`), observed size-cap
-  overflow takes precedence over `Timeout`; otherwise an `elapsed_before_poll`
-  at or past `timeout` selects `Timeout` even if a second poll sees exit before
-  `kill()`, whereas a first poll returning an exit proceeds to output/status
-  checks. The executable runs
+  Preparation (`fd_chem::prep_adapter`) samples elapsed time after its single
+  status poll and kills and reaps the direct child directly on timeout or
+  overflow. Rescoring (`fd_scoring::rescore`) uses a two-poll rule: a first poll
+  returning an exit proceeds to output/status checks; on an alive first poll
+  (`Ok(None)`), observed size-cap overflow takes precedence over `Timeout`
+  (killing and reaping if still alive); otherwise `elapsed_before_poll >=
+  timeout` selects `Timeout` even if a second poll sees exit before `kill()`,
+  killing and reaping only if still alive. The executable runs
   with the caller's permissions.
 - Under `#![forbid(unsafe_code)]`, `prepare-input` records directory
   identities as `(dev, ino)`, stages each output as a `create_new` (`0o600`)
@@ -117,12 +119,13 @@ select the static shard runtime, with batch rows in manifest order. Physical
   file is never visible at the destination. The staged descriptor stays open
   until the guard drops, and the staged inode is checked before linking. Each
   published file's `(dev, ino)` is recorded for rollback immediately. On Linux
-  the reopened descriptor's `/proc/self/fd` target must equal the expected
-  canonical path (`O_NOFOLLOW | O_NONBLOCK`). Bounded descriptor reads are
-  verified byte-for-byte against the in-memory adapter output already
-  validated by `prepare_molecule`. Before committing rollback it reconfirms
-  that both published paths still resolve to the verified inodes and parent
-  directories. Safe `std::fs` exposes path-based
+  `publish()` reopens `dest` with `O_NOFOLLOW | O_NONBLOCK`, verifying
+  `(dev, ino)` and `/proc/self/fd` containment under the output root, before
+  bounded byte-for-byte comparison against `prepare_molecule`'s output. Then
+  `confirm_published()` performs a separate `O_NOFOLLOW | O_NONBLOCK` reopen
+  confirming the verified `(dev, ino)`, exact `/proc/self/fd` equality
+  (`<canonical output dir>/<relative path>`), and unchanged parent directories
+  before committing rollback. Safe `std::fs` exposes path-based
   `create_dir`/`create_new`/`hard_link`/`remove_file`, not raw
   `openat`/`linkat`/`unlinkat` FFI, so per-file link visibility at the
   destination is atomic and no-clobber (`hard_link`). Parent directories are
