@@ -49,20 +49,34 @@ fn quota_enforced_atomically_and_released_on_drop() {
 
 struct Recorder {
     order: Vec<StageId>,
-    done: HashSet<StageId>,
+    issued: HashSet<StageId>,
+    synced: HashSet<StageId>,
     fail_on: Option<StageKind>,
+    fail_sync_on: Option<StageKind>,
 }
 impl StageExecutor for Recorder {
     fn issue(&mut self, s: &Stage) -> Result<(), CudaError> {
         assert!(
-            s.waits_on.iter().all(|d| self.done.contains(d)),
-            "stage issued before its dependency events completed"
+            s.waits_on.iter().all(|d| self.issued.contains(d)),
+            "stage issued before its dependency events were recorded"
         );
         if Some(s.kind) == self.fail_on {
             return Err(CudaError::InvalidInput("injected"));
         }
         self.order.push(s.id);
-        self.done.insert(s.id);
+        self.issued.insert(s.id);
+        Ok(())
+    }
+
+    fn synchronize(&mut self, s: &Stage) -> Result<(), CudaError> {
+        assert!(self.issued.contains(&s.id));
+        if Some(s.kind) == self.fail_sync_on {
+            return Err(CudaError::DriverCallFailed {
+                fn_name: "cuStreamSynchronize",
+                code: 700,
+            });
+        }
+        self.synced.insert(s.id);
         Ok(())
     }
 }
@@ -72,12 +86,15 @@ fn pipeline_orders_stages_by_event_dependencies() {
     let plan = ExecutionPlan::pipeline(3).unwrap();
     let mut r = Recorder {
         order: vec![],
-        done: HashSet::new(),
+        issued: HashSet::new(),
+        synced: HashSet::new(),
         fail_on: None,
+        fail_sync_on: None,
     };
     let rep = execute_plan(&plan, &mut r).unwrap();
     assert!(rep.first_error().is_none());
     assert_eq!(r.order.len(), 1 + 3 * 3);
+    assert_eq!(r.synced.len(), 3);
     assert!((0..3).all(|b| rep.batch_readable(&plan, b)));
     // Kernel waits on grid + its own upload; readout only on its kernel.
     let k = &plan.stages()[2];
@@ -91,8 +108,10 @@ fn failure_propagates_to_dependents_only_without_fallback() {
     let plan = ExecutionPlan::pipeline(2).unwrap();
     let mut r = Recorder {
         order: vec![],
-        done: HashSet::new(),
+        issued: HashSet::new(),
+        synced: HashSet::new(),
         fail_on: Some(StageKind::Kernel { batch: 0 }),
+        fail_sync_on: None,
     };
     let rep = execute_plan(&plan, &mut r).unwrap();
     let (id, err) = rep.first_error().unwrap();
@@ -105,11 +124,30 @@ fn failure_propagates_to_dependents_only_without_fallback() {
         "independent batch still completes"
     );
 
+    // Deferred async error on synchronize makes batch 0 unreadable while batch 1 remains valid.
+    let mut r_sync = Recorder {
+        order: vec![],
+        issued: HashSet::new(),
+        synced: HashSet::new(),
+        fail_on: None,
+        fail_sync_on: Some(StageKind::D2hReadout { batch: 0 }),
+    };
+    let rep_sync = execute_plan(&plan, &mut r_sync).unwrap();
+    assert!(!rep_sync.batch_readable(&plan, 0));
+    assert!(rep_sync.batch_readable(&plan, 1));
+    assert!(matches!(
+        rep_sync.first_error(),
+        Some((sid, CudaError::DriverCallFailed { code: 700, .. }))
+            if plan.stages()[sid.0].kind == StageKind::D2hReadout { batch: 0 }
+    ));
+
     // A failed grid upload skips every kernel and readout.
     let mut r = Recorder {
         order: vec![],
-        done: HashSet::new(),
+        issued: HashSet::new(),
+        synced: HashSet::new(),
         fail_on: Some(StageKind::H2dGrid),
+        fail_sync_on: None,
     };
     let rep = execute_plan(&plan, &mut r).unwrap();
     assert!(!rep.batch_readable(&plan, 0) && !rep.batch_readable(&plan, 1));

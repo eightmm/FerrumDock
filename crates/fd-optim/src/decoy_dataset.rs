@@ -131,12 +131,16 @@ impl DatasetConfig {
 
 // ------------------------------------------------------------------- input
 
-/// Elements and bonds for the SDF writer, in the same atom order as every
-/// coordinate list. Bond orders are 1..=3.
+/// Elements, bonds, formal charges and isotopes for the SDF V2000 writer, in
+/// the same atom order as every coordinate list. Bond orders are 1..=3.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LigandTopology {
     pub elements: Vec<String>,
     pub bonds: Vec<(usize, usize, u8)>,
+    /// Per-atom formal charge in `-15..=15` (`0` = neutral).
+    pub formal_charges: Vec<i8>,
+    /// Per-atom mass number (`0` = natural isotope abundance; `1..=999` writes `M  ISO`).
+    pub isotopes: Vec<u16>,
 }
 
 /// Everything needed to reproduce and audit a dataset. String fields must be
@@ -367,6 +371,26 @@ impl DecoyInput {
             if !ok {
                 return Err(DatasetError::InvalidField("element symbol"));
             }
+        }
+        if t.formal_charges.len() != n {
+            return Err(DatasetError::InvalidField(
+                "topology formal_charges length must equal atom count",
+            ));
+        }
+        if t.formal_charges.iter().any(|&q| !(-15..=15).contains(&q)) {
+            return Err(DatasetError::InvalidField(
+                "formal charge exceeds SDF V2000 range -15..=15",
+            ));
+        }
+        if t.isotopes.len() != n {
+            return Err(DatasetError::InvalidField(
+                "topology isotopes length must equal atom count",
+            ));
+        }
+        if t.isotopes.iter().any(|&iso| iso > 999) {
+            return Err(DatasetError::InvalidField(
+                "isotope exceeds SDF V2000 width 0..=999",
+            ));
         }
         if t.bonds.len() > SDF_MAX_COUNT {
             return Err(DatasetError::InvalidField("bond count must be <= 999"));
@@ -700,6 +724,28 @@ fn record_json(r: &DecoyRecord) -> String {
     s
 }
 
+fn sdf_atom_charge_code(q: i8) -> u8 {
+    match q {
+        3 => 1,
+        2 => 2,
+        1 => 3,
+        -1 => 5,
+        -2 => 6,
+        -3 => 7,
+        _ => 0,
+    }
+}
+
+fn write_sdf_property_chunks(out: &mut String, tag: &str, entries: &[(usize, i32)]) {
+    for chunk in entries.chunks(8) {
+        let _ = write!(out, "M  {tag}{:>3}", chunk.len());
+        for &(atom_1based, value) in chunk {
+            let _ = write!(out, " {atom_1based:>3} {value:>3}");
+        }
+        let _ = writeln!(out);
+    }
+}
+
 fn sdf_block(d: &Decoy, topo: &LigandTopology) -> String {
     let r = &d.record;
     let mut s = String::new();
@@ -712,16 +758,33 @@ fn sdf_block(d: &Decoy, topo: &LigandTopology) -> String {
         d.atom_coords.len(),
         topo.bonds.len()
     );
-    for (c, el) in d.atom_coords.iter().zip(&topo.elements) {
+    let mut chg_entries = Vec::new();
+    let mut iso_entries = Vec::new();
+    for (idx, ((c, el), (&q, &iso))) in d
+        .atom_coords
+        .iter()
+        .zip(&topo.elements)
+        .zip(topo.formal_charges.iter().zip(&topo.isotopes))
+        .enumerate()
+    {
+        let chg_code = sdf_atom_charge_code(q);
         let _ = writeln!(
             s,
-            "{:10.4}{:10.4}{:10.4} {:<3} 0  0  0  0  0  0  0  0  0  0  0  0",
-            c.x, c.y, c.z, el
+            "{:10.4}{:10.4}{:10.4} {:<3} 0{:3}  0  0  0  0  0  0  0  0  0  0",
+            c.x, c.y, c.z, el, chg_code
         );
+        if q != 0 {
+            chg_entries.push((idx + 1, i32::from(q)));
+        }
+        if iso != 0 {
+            iso_entries.push((idx + 1, i32::from(iso)));
+        }
     }
     for &(a, b, order) in &topo.bonds {
         let _ = writeln!(s, "{:3}{:3}{:3}  0", a + 1, b + 1, order);
     }
+    write_sdf_property_chunks(&mut s, "CHG", &chg_entries);
+    write_sdf_property_chunks(&mut s, "ISO", &iso_entries);
     let _ = writeln!(s, "M  END");
     let mut tag = |name: &str, value: String| {
         let _ = writeln!(s, "> <{name}>\n{value}\n");

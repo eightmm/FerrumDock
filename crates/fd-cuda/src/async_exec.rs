@@ -120,13 +120,23 @@ impl fmt::Display for PlanError {
 }
 impl Error for PlanError {}
 
-/// Issues one stage on its stream after waiting on its dependency events.
+/// Issues one stage on its stream after waiting on its dependency events and
+/// verifies completion explicitly before a stage is reported completed.
 pub trait StageExecutor {
+    /// Submit `stage` onto its stream after waiting on `stage.waits_on`.
+    /// Returning `Ok(())` indicates stream submission only, never completion.
     fn issue(&mut self, stage: &Stage) -> Result<(), CudaError>;
+
+    /// Block until `stage` (and its stream dependencies) has completed on the
+    /// device and surface any deferred asynchronous error.
+    fn synchronize(&mut self, stage: &Stage) -> Result<(), CudaError>;
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StageOutcome {
+    /// Submitted to a stream; device completion is not yet verified.
+    Issued,
+    /// Device completion verified via [`StageExecutor::synchronize`].
     Completed,
     Failed(CudaError),
     /// Not issued because a dependency failed or was skipped.
@@ -158,6 +168,11 @@ impl ExecutionReport {
 }
 
 /// Run the plan; failures never abort unrelated batches and never fall back.
+///
+/// Async stream submission yields [`StageOutcome::Issued`]. Only after
+/// [`StageExecutor::synchronize`] verifies device completion of a
+/// [`StageKind::D2hReadout`] stage are that readout and its issued
+/// dependencies marked [`StageOutcome::Completed`].
 pub fn execute_plan<E: StageExecutor>(
     plan: &ExecutionPlan,
     executor: &mut E,
@@ -165,10 +180,12 @@ pub fn execute_plan<E: StageExecutor>(
     plan.validate()?;
     let mut outcomes: Vec<StageOutcome> = Vec::with_capacity(plan.stages.len());
     for stage in &plan.stages {
-        let blocked = stage
-            .waits_on
-            .iter()
-            .find(|d| !matches!(outcomes[d.0], StageOutcome::Completed));
+        let blocked = stage.waits_on.iter().find(|d| {
+            matches!(
+                outcomes[d.0],
+                StageOutcome::Failed(_) | StageOutcome::Skipped { .. }
+            )
+        });
         let outcome = match blocked {
             Some(&dep) => {
                 let root = match outcomes[dep.0] {
@@ -178,11 +195,43 @@ pub fn execute_plan<E: StageExecutor>(
                 StageOutcome::Skipped { caused_by: root }
             }
             None => match executor.issue(stage) {
-                Ok(()) => StageOutcome::Completed,
+                Ok(()) => StageOutcome::Issued,
                 Err(e) => StageOutcome::Failed(e),
             },
         };
         outcomes.push(outcome);
     }
+
+    // Verify completion at each issued D2H readout boundary; only after
+    // synchronize succeeds do readout and its transitive dependencies transition
+    // from Issued -> Completed.
+    let mut synced_deps: Vec<usize> = Vec::new();
+    for stage in &plan.stages {
+        if !matches!(stage.kind, StageKind::D2hReadout { .. }) {
+            continue;
+        }
+        if outcomes[stage.id.0] != StageOutcome::Issued {
+            continue;
+        }
+        match executor.synchronize(stage) {
+            Ok(()) => {
+                outcomes[stage.id.0] = StageOutcome::Completed;
+                let mut stack: Vec<usize> = stage.waits_on.iter().map(|d| d.0).collect();
+                while let Some(id) = stack.pop() {
+                    if outcomes[id] == StageOutcome::Issued {
+                        synced_deps.push(id);
+                        stack.extend(plan.stages[id].waits_on.iter().map(|d| d.0));
+                    }
+                }
+                for id in synced_deps.drain(..) {
+                    outcomes[id] = StageOutcome::Completed;
+                }
+            }
+            Err(e) => {
+                outcomes[stage.id.0] = StageOutcome::Failed(e);
+            }
+        }
+    }
+
     Ok(ExecutionReport { outcomes })
 }

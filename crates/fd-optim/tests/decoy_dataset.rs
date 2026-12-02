@@ -63,6 +63,8 @@ fn input(complex: &str) -> DecoyInput {
         topology: LigandTopology {
             elements: ["C", "C", "O", "N"].map(String::from).to_vec(),
             bonds: vec![(0, 1, 1), (1, 2, 1), (1, 3, 2)],
+            formal_charges: vec![0, 0, -1, 1],
+            isotopes: vec![0, 13, 0, 15],
         },
         provenance: provenance(complex),
     }
@@ -516,6 +518,7 @@ struct SdfBlock {
     title: String,
     atoms: Vec<(f64, f64, f64, String)>,
     bonds: Vec<(usize, usize, u8)>,
+    props: Vec<String>,
     tags: Vec<(String, String)>,
 }
 
@@ -549,9 +552,18 @@ fn parse_sdf(text: &str) -> Vec<SdfBlock> {
                     )
                 })
                 .collect();
-            assert_eq!(lines[4 + na + nb], "M  END");
+            let prop_start = 4 + na + nb;
+            let end_rel = lines[prop_start..]
+                .iter()
+                .position(|&l| l == "M  END")
+                .expect("M  END");
+            let end_idx = prop_start + end_rel;
+            let props = lines[prop_start..end_idx]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
             let mut tags = Vec::new();
-            let mut i = 5 + na + nb;
+            let mut i = end_idx + 1;
             while i < lines.len() {
                 if let Some(name) = lines[i]
                     .strip_prefix("> <")
@@ -567,6 +579,7 @@ fn parse_sdf(text: &str) -> Vec<SdfBlock> {
                 title: lines[0].to_string(),
                 atoms,
                 bonds,
+                props,
                 tags,
             }
         })
@@ -643,10 +656,12 @@ fn jsonl_roundtrip_matches_sdf_and_manifest() {
             coords_sha256(&d.atom_coords)
         );
         assert_eq!(tag(blk, "coords_sha256"), coords_sha256(&d.atom_coords));
-        // Atom order and topology are the input's, unchanged.
+        // Atom order and topology are the input's, unchanged, including M CHG / M ISO.
         let elems: Vec<&str> = blk.atoms.iter().map(|a| a.3.as_str()).collect();
         assert_eq!(elems, ["C", "C", "O", "N"]);
         assert_eq!(blk.bonds, inp.topology.bonds);
+        assert!(blk.props.iter().any(|l| l == "M  CHG  2   3  -1   4   1"));
+        assert!(blk.props.iter().any(|l| l == "M  ISO  2   2  13   4  15"));
     }
 
     // Manifest hashes and sizes match the files on disk.
@@ -859,6 +874,11 @@ fn reference_atom_count_mismatch_and_bad_inputs_are_errors() {
         Box::new(|i| i.topology.elements.pop().map(drop).unwrap_or(())),
         Box::new(|i| i.topology.elements[0] = "Carbon".into()),
         Box::new(|i| i.topology.elements[0] = "1".into()),
+        Box::new(|i| i.topology.formal_charges.pop().map(drop).unwrap_or(())),
+        Box::new(|i| i.topology.formal_charges[0] = 16),
+        Box::new(|i| i.topology.formal_charges[0] = -16),
+        Box::new(|i| i.topology.isotopes.pop().map(drop).unwrap_or(())),
+        Box::new(|i| i.topology.isotopes[0] = 1000),
         Box::new(|i| i.topology.bonds.push((0, 0, 1))),
         Box::new(|i| i.topology.bonds.push((0, 9, 1))),
         Box::new(|i| i.topology.bonds.push((0, 2, 4))),
