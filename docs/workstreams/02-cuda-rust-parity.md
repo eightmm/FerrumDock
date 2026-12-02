@@ -4,7 +4,7 @@ Status: Draft implementation plan; no implementation or new test execution. Base
 
 ## What already exists and what is missing
 
-CR-00..07, device/fd-cuda-kernels, bundled Rust PTX and explicit dock --cuda-kernels cpp|rust already exist. Resident MC opts into Rust. Do not redo a compiler PoC or adopt cuTile. [CR-08 report](../benchmarks/cr08_rust_vs_cpp_report.md) is in benchmarks/cr08_rust_vs_cpp_report.md (relative path from this document: ../../benchmarks/cr08_rust_vs_cpp_report.md). Historical 4 complexes x 3 seeds x 2 scoring profiles x 2 optimizers yielded Rust BFGS wall ratios cpp/rust 1.265x (Vina) and 1.229x (Vinardo), but raw top-1 success was lower in those BFGS arms. Random-start local energies diverged by up to 197.13 kcal/mol; near-crystal tests pass tighter limits. No verified cause: exp/sincos/FMA/line-search behavior are hypotheses. Grid pose benchmark skipped Vinardo in recorded grid_eval stage. Retain C++/host MC/opt00 defaults.
+CR-00..07, device/fd-cuda-kernels, bundled Rust PTX and explicit dock --cuda-kernels cpp|rust already exist. Resident MC opts into Rust. Do not redo a compiler PoC or adopt cuTile. [CR-08 report](../../benchmarks/cr08_rust_vs_cpp_report.md). Historical 4 complexes x 3 seeds x 2 scoring profiles x 2 optimizers yielded Rust BFGS wall ratios cpp/rust 1.265x (Vina) and 1.229x (Vinardo), but raw top-1 success was lower in those BFGS arms. Random-start local energies diverged by up to 197.13 kcal/mol; near-crystal tests pass tighter limits. No verified cause: exp/sincos/FMA/line-search behavior are hypotheses. Grid pose benchmark skipped Vinardo in recorded grid_eval stage. Retain C++/host MC/opt00 defaults.
 
 ## Incremental plan
 
