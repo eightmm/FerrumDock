@@ -30,6 +30,7 @@ checklist records the measured hardware and software boundaries.
 | [Scoring extensions](scoring-extension-spec.md) | Empirical profile boundaries, native dispatch, score/gradient metadata and external adapter design | FD-003, FD-012, FD-014 |
 | [CLI and artifacts](cli-and-artifacts.md) | CLI and artifact design, configuration, task accounting, output mapping and manifests | FD-008, FD-010 |
 | [Optimizer experiments](optimizers.md) | Full-BFGS baseline and separate L-BFGS, line-search and ADADELTA comparisons | FD-006, FD-009 |
+| [Focused search/optimizer experiments](focused-search-optimizer-experiments.md) | Proposed bounded sequential selection of L-BFGS, geometric scaling, adaptive MC and CSA; no Cartesian-product sweep | FD-007, FD-009 |
 | [Compatibility and validation](compatibility-and-validation.md) | Support matrix, fixture provenance, verification layers and numerical tolerance policy | FD-001 through FD-008 |
 | [Benchmark protocol](benchmarks.md) | Comparable workloads, timing boundaries, quality metrics, seed variation and result evidence | FD-005, FD-008 through FD-011 |
 | [Runtime and release](runtime-and-release.md) | Optional builds, environment matrix, bounded execution, packaging, versions and release gates | FD-004, FD-008, FD-010, FD-013 |
