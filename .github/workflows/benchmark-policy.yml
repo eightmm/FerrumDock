@@ -1,0 +1,24 @@
+name: benchmark-policy tests
+on:
+  push:
+    paths:
+      - 'benchmarks/compare_engines.py'
+      - 'benchmarks/tests/**'
+      - '.github/workflows/benchmark-policy.yml'
+  pull_request:
+    paths:
+      - 'benchmarks/compare_engines.py'
+      - 'benchmarks/tests/**'
+      - '.github/workflows/benchmark-policy.yml'
+permissions:
+  contents: read
+jobs:
+  policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Dependency-free policy and metric tests
+        run: |
+          python3 -m py_compile benchmarks/compare_engines.py
+          python3 -m unittest discover -s benchmarks/tests -v
