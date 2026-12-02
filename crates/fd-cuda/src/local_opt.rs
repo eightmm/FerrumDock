@@ -820,11 +820,9 @@ impl GpuLocalOptWorkspace {
         }
     }
 
-    /// Allocate reusable device workspace using a caller-supplied PTX module
-    /// (e.g. `kernels/rust-ptx/fd_cuda_kernels.ptx`).
-    pub fn with_ptx(
+    /// Allocate reusable device workspace using the bundled `cuda-oxide` Rust PTX module.
+    pub fn new_rust(
         grid: &GpuReceptorGrid,
-        ptx: &str,
         ligand: &LocalOptLigandDesc,
         weights: FdVinaWeightsF32,
         max_batch_size: usize,
@@ -840,11 +838,11 @@ impl GpuLocalOptWorkspace {
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         {
             let context = std::sync::Arc::clone(grid.context());
-            let module = crate::CudaModule::load(context, ptx)?;
+            let module = crate::CudaModule::load(context, crate::RUST_BUNDLED_PTX)?;
             Self::with_module_and_source(
                 grid,
                 module,
-                "custom-ptx",
+                "rust-bundled",
                 ligand,
                 weights,
                 max_batch_size,
@@ -852,7 +850,7 @@ impl GpuLocalOptWorkspace {
         }
         #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
         {
-            let _ = (grid, ptx);
+            let _ = grid;
             Err(CudaError::DriverLibraryUnavailable)
         }
     }

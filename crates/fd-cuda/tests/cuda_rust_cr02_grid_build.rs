@@ -1,13 +1,13 @@
 use fd_chem::{build_molecular_system_with_profile, load_prepared_molecule};
 use fd_core::Vec3;
 use fd_cuda::{
-    probe_cuda_devices, CudaScoringProfile, CudaSession, FdAtomSiteF32, FdGridHeaderF32,
+    evaluate_poses_grid_gpu, probe_cuda_devices, CudaError, CudaScoringProfile, CudaSession,
+    FdAtomSiteF32, FdGridHeaderF32, FdLigandAtomTemplateF32, FdVec3F32, GridKernelMapping,
 };
 use fd_scoring::{
     MolecularSystem, ReceptorGrid, ScoringProfileId, SearchBox, VinaPairScorer, XsSiteTemplate,
     XS_TYPE_COUNT,
 };
-use std::fs;
 use std::path::{Path, PathBuf};
 
 fn repo_root() -> PathBuf {
@@ -29,8 +29,6 @@ fn live_blackwell_3way_3ptb_grid_build_vina_and_vinardo() {
     );
 
     let root = repo_root();
-    let rust_ptx = fs::read_to_string(root.join("kernels/rust-ptx/fd_cuda_kernels.ptx"))
-        .expect("read Rust PTX");
     let receptor = load_prepared_molecule(&root.join("fixtures/pdb_complexes/3ptb/receptor.fdmol"))
         .expect("load 3ptb receptor");
     let ligand = load_prepared_molecule(&root.join("fixtures/pdb_complexes/3ptb/ligand.fdmol"))
@@ -149,17 +147,45 @@ fn live_blackwell_3way_3ptb_grid_build_vina_and_vinardo() {
             .build_grid_on_device(header, &gpu_sites, weights, cuda_profile)
             .expect("cpp warmup");
         let _ = session
-            .build_grid_on_device_with_ptx(&rust_ptx, header, &gpu_sites, weights, cuda_profile)
+            .build_grid_on_device_rust(header, &gpu_sites, weights, cuda_profile)
             .expect("rust warmup");
 
         let (cpp_grid, cpp_timing) = session
             .build_grid_on_device(header, &gpu_sites, weights, cuda_profile)
             .expect("cpp grid build");
         let (rust_grid, rust_timing) = session
-            .build_grid_on_device_with_ptx(&rust_ptx, header, &gpu_sites, weights, cuda_profile)
+            .build_grid_on_device_rust(header, &gpu_sites, weights, cuda_profile)
             .expect("rust grid build");
 
         let cpp_vals = cpp_grid.read_values().expect("read cpp grid");
+        assert_eq!(rust_timing.ptx_source, "rust-bundled");
+        assert_eq!(rust_grid.ptx_source(), "rust-bundled");
+        if cuda_profile == CudaScoringProfile::Vina {
+            let dummy_atom = FdLigandAtomTemplateF32 {
+                type_id: 0,
+                radius: 1.9,
+                flags: 1,
+                _pad: 0,
+            };
+            let dummy_coord = FdVec3F32 {
+                x: header.box_min_x + 1.0,
+                y: header.box_min_y + 1.0,
+                z: header.box_min_z + 1.0,
+                _pad: 0.0,
+            };
+            assert!(matches!(
+                evaluate_poses_grid_gpu(
+                    &rust_grid,
+                    &[dummy_atom],
+                    &[],
+                    weights,
+                    &[dummy_coord],
+                    1,
+                    GridKernelMapping::ThreadPerPose,
+                ),
+                Err(CudaError::InvalidInput(_))
+            ));
+        }
         let rust_vals = rust_grid.read_values().expect("read rust grid");
         assert_eq!(cpp_vals.len(), rust_vals.len());
         let node_count = nx * ny * nz;

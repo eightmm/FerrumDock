@@ -308,6 +308,7 @@ fn validate_batch(
 pub struct GpuReceptorGrid {
     context: std::sync::Arc<crate::CudaContext>,
     module: std::sync::Arc<crate::CudaModule>,
+    ptx_source: &'static str,
     values: crate::CudaBuffer<f32>,
     header: crate::CudaBuffer<FdGridHeaderF32>,
     host_header: FdGridHeaderF32,
@@ -317,6 +318,11 @@ pub struct GpuReceptorGrid {
 }
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 impl GpuReceptorGrid {
+    /// Provenance tag of the module that owns/built this grid (`"bundled"`,
+    /// `"nvcc"`, or `"rust-bundled"`).
+    pub fn ptx_source(&self) -> &'static str {
+        self.ptx_source
+    }
     /// Scoring profile of the grid values. Uploaded grids declare it; device
     /// builds compute with it.
     pub fn profile(&self) -> CudaScoringProfile {
@@ -355,6 +361,9 @@ pub struct GpuReceptorGrid {
 }
 #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
 impl GpuReceptorGrid {
+    pub fn ptx_source(&self) -> &'static str {
+        "unavailable"
+    }
     pub fn profile(&self) -> CudaScoringProfile {
         CudaScoringProfile::Vina
     }
@@ -402,9 +411,15 @@ impl crate::CudaSession {
         let device_header = crate::CudaBuffer::alloc(Arc::clone(&self.context), 1)?;
         device_values.copy_from_slice(values)?;
         device_header.copy_from_slice(&[header])?;
+        let ptx_source = if cfg!(fd_cuda_nvcc_ptx) {
+            "nvcc"
+        } else {
+            "bundled"
+        };
         Ok(GpuReceptorGrid {
             context: Arc::clone(&self.context),
             module: Arc::clone(&self.grid_module),
+            ptx_source,
             values: device_values,
             header: device_header,
             host_header: header,
@@ -446,20 +461,22 @@ impl crate::CudaSession {
         )
     }
 
-    /// Build all 19 probe-type grids in device memory using a caller-supplied
-    /// PTX module containing `fd_vina_build_grid_f32`.
-    pub fn build_grid_on_device_with_ptx(
+    /// Build all 19 probe-type grids in device memory using the bundled
+    /// `cuda-oxide` Rust PTX kernel `fd_vina_build_grid_f32`.
+    pub fn build_grid_on_device_rust(
         &self,
-        ptx: &str,
         header: FdGridHeaderF32,
         receptor_sites: &[FdAtomSiteF32],
         weights: FdVinaWeightsF32,
         profile: CudaScoringProfile,
     ) -> Result<(GpuReceptorGrid, PairBatchTiming), CudaError> {
-        let module = crate::CudaModule::load(std::sync::Arc::clone(&self.context), ptx)?;
+        let module = crate::CudaModule::load(
+            std::sync::Arc::clone(&self.context),
+            crate::RUST_BUNDLED_PTX,
+        )?;
         self.build_grid_with_module(
             &module,
-            "custom-ptx",
+            "rust-bundled",
             header,
             receptor_sites,
             weights,
@@ -519,6 +536,7 @@ impl crate::CudaSession {
         let grid = GpuReceptorGrid {
             context: Arc::clone(c),
             module: Arc::clone(module),
+            ptx_source,
             values,
             header: device_header,
             host_header: header,
@@ -562,15 +580,15 @@ pub fn evaluate_poses_grid_gpu(
     }
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     {
-        let ptx_source = if cfg!(fd_cuda_nvcc_ptx) {
-            "nvcc"
-        } else {
-            "bundled"
-        };
+        if grid.ptx_source == "rust-bundled" {
+            return Err(CudaError::InvalidInput(
+                "cannot evaluate rust-built grid via C++ bundled path; use evaluate_poses_grid_rust",
+            ));
+        }
         evaluate_with_module(
             grid,
             &grid.module,
-            ptx_source,
+            grid.ptx_source,
             atoms,
             intra_pairs,
             weights,
@@ -586,12 +604,10 @@ pub fn evaluate_poses_grid_gpu(
     }
 }
 
-/// Evaluate pose-major coordinates using a caller-supplied PTX module
-/// (e.g. `kernels/rust-ptx/fd_cuda_kernels.ptx`).
+/// Evaluate pose-major coordinates using the bundled `cuda-oxide` Rust PTX module.
 #[allow(clippy::too_many_arguments)]
-pub fn evaluate_poses_grid_with_ptx(
+pub fn evaluate_poses_grid_rust(
     grid: &GpuReceptorGrid,
-    ptx: &str,
     atoms: &[FdLigandAtomTemplateF32],
     intra_pairs: &[FdIntraPairU32],
     weights: FdVinaWeightsF32,
@@ -607,11 +623,14 @@ pub fn evaluate_poses_grid_with_ptx(
     }
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     {
-        let module = crate::CudaModule::load(std::sync::Arc::clone(&grid.context), ptx)?;
+        let module = crate::CudaModule::load(
+            std::sync::Arc::clone(&grid.context),
+            crate::RUST_BUNDLED_PTX,
+        )?;
         evaluate_with_module(
             grid,
             &module,
-            "custom-ptx",
+            "rust-bundled",
             atoms,
             intra_pairs,
             weights,
@@ -622,7 +641,7 @@ pub fn evaluate_poses_grid_with_ptx(
     }
     #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
     {
-        let _ = (grid, ptx, mapping);
+        let _ = (grid, mapping);
         Err(CudaError::DriverLibraryUnavailable)
     }
 }

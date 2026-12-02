@@ -112,6 +112,7 @@ mod linux {
         attribute: Attribute,
         primary_retain: PrimaryRetain,
         primary_release: PrimaryRelease,
+        #[allow(dead_code)]
         ctx_sync: CtxSync,
         ctx_set: HandleCall,
         alloc: Alloc,
@@ -283,6 +284,7 @@ mod linux {
                 (self.driver.ctx_set)(self.handle)
             })
         }
+        #[allow(dead_code)]
         pub fn synchronize(&self) -> Result<(), CudaError> {
             self.set_current()?;
             // SAFETY: the context is current and driver remains alive.
@@ -311,6 +313,7 @@ mod linux {
             })?;
             Ok(Self { context, handle })
         }
+        #[allow(dead_code)]
         pub fn synchronize(&self) -> Result<(), CudaError> {
             self.context.set_current()?;
             // SAFETY: stream belongs to the current live context.
@@ -353,6 +356,7 @@ mod linux {
                 (self.context.driver.event_record)(self.handle, stream.handle)
             })
         }
+        #[allow(dead_code)]
         pub fn synchronize(&self) -> Result<(), CudaError> {
             self.context.set_current()?;
             // SAFETY: event belongs to the current live context.
@@ -479,19 +483,6 @@ mod linux {
                 handle,
             })
         }
-        /// Launch the module's `fd_vina_pair_batch_f32` kernel against validated device buffers.
-        pub fn launch_pair_batch(
-            self: &Arc<Self>,
-            stream: &CudaStream,
-            left: &CudaBuffer<crate::FdAtomSiteF32>,
-            right: &CudaBuffer<crate::FdAtomSiteF32>,
-            weights: &CudaBuffer<crate::FdVinaWeightsF32>,
-            out: &CudaBuffer<crate::FdPairEvalOutF32>,
-            count: u32,
-        ) -> Result<(), CudaError> {
-            self.function("fd_vina_pair_batch_f32")?
-                .launch_pair_batch(stream, left, right, weights, out, count)
-        }
     }
     impl Drop for CudaModule {
         fn drop(&mut self) {
@@ -565,6 +556,7 @@ mod linux {
         pub fn len(&self) -> usize {
             self.len
         }
+        #[allow(dead_code)]
         pub fn is_empty(&self) -> bool {
             self.len == 0
         }
@@ -1270,8 +1262,8 @@ mod linux {
     }
 }
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-pub use linux::{
-    CudaBuffer, CudaContext, CudaDriver, CudaEvent, CudaFunction, CudaModule, CudaStream, CudaValue,
+pub(crate) use linux::{
+    CudaBuffer, CudaContext, CudaDriver, CudaEvent, CudaFunction, CudaModule, CudaStream,
 };
 
 /// Explicitly load the driver, initialize it and enumerate hardware.

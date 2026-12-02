@@ -367,9 +367,6 @@ fn live_blackwell_cr07_resident_mc_and_bench() {
         d0.name, d0.compute_major, d0.compute_minor, d0.driver_version, d0.multiprocessor_count
     );
 
-    let root = repo_root();
-    let rust_ptx =
-        fs::read_to_string(root.join("kernels/rust-ptx/fd_cuda_kernels.ptx")).expect("ptx");
     let session = CudaSession::new(0).expect("session");
     let weights = CudaScoringProfile::Vina.default_weights();
     let num_chains = 32usize;
@@ -398,12 +395,10 @@ fn live_blackwell_cr07_resident_mc_and_bench() {
             },
             ..McChunkOptions::default()
         };
-        let mut ws_a =
-            GpuMcWorkspace::with_ptx(&fx.gpu_grid, &rust_ptx, &fx.lig_desc, weights, num_chains)
-                .expect("mc ws a");
-        let mut ws_b =
-            GpuMcWorkspace::with_ptx(&fx.gpu_grid, &rust_ptx, &fx.lig_desc, weights, num_chains)
-                .expect("mc ws b");
+        let mut ws_a = GpuMcWorkspace::new_rust(&fx.gpu_grid, &fx.lig_desc, weights, num_chains)
+            .expect("mc ws a");
+        let mut ws_b = GpuMcWorkspace::new_rust(&fx.gpu_grid, &fx.lig_desc, weights, num_chains)
+            .expect("mc ws b");
         ws_a.init_chains(&initial_poses, 42, 0x9e37, Some(32 * 900))
             .expect("init a");
         ws_b.init_chains(&initial_poses, 42, 0x9e37, Some(32 * 900))
@@ -504,16 +499,11 @@ fn live_blackwell_cr07_resident_mc_and_bench() {
         let bench_chains = 64usize;
         let bench_poses = sample_initial_chain_poses(&fx.system, bench_chains, nt, 99);
         let mut ws_bench =
-            GpuMcWorkspace::with_ptx(&fx.gpu_grid, &rust_ptx, &fx.lig_desc, weights, bench_chains)
+            GpuMcWorkspace::new_rust(&fx.gpu_grid, &fx.lig_desc, weights, bench_chains)
                 .expect("mc ws bench");
-        let mut host_ws = GpuLocalOptWorkspace::with_ptx(
-            &fx.gpu_grid,
-            &rust_ptx,
-            &fx.lig_desc,
-            weights,
-            bench_chains,
-        )
-        .expect("host ws");
+        let mut host_ws =
+            GpuLocalOptWorkspace::new_rust(&fx.gpu_grid, &fx.lig_desc, weights, bench_chains)
+                .expect("host ws");
 
         for variant in [
             CudaLocalOptimizerVariant::Opt00Bfgs,

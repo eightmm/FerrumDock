@@ -273,9 +273,6 @@ fn live_blackwell_coop_warp_vs_thread_parity_and_bench() {
         dev.driver_version,
         dev.multiprocessor_count
     );
-
-    let rust_ptx = fs::read_to_string(repo_root().join("kernels/rust-ptx/fd_cuda_kernels.ptx"))
-        .expect("read Rust local_opt PTX");
     let weights = CudaScoringProfile::Vina.default_weights();
     let session = CudaSession::new(0).expect("create session");
 
@@ -300,9 +297,8 @@ fn live_blackwell_coop_warp_vs_thread_parity_and_bench() {
         let all_poses = generate_poses(256, nt);
         let mut ws_cpp =
             GpuLocalOptWorkspace::new(&fx.gpu_grid, &fx.lig_desc, weights, 256).expect("ws cpp");
-        let mut ws_rust =
-            GpuLocalOptWorkspace::with_ptx(&fx.gpu_grid, &rust_ptx, &fx.lig_desc, weights, 256)
-                .expect("ws rust");
+        let mut ws_rust = GpuLocalOptWorkspace::new_rust(&fx.gpu_grid, &fx.lig_desc, weights, 256)
+            .expect("ws rust");
 
         let params = LocalOptVariantParams::default();
 

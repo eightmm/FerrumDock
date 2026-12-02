@@ -177,7 +177,8 @@ pub struct McChunkResult {
     pub total_ms: f64,
 }
 
-/// SplitMix64 mixer matching `fd-optim` seed derivation for host-side chain initialization.
+/// SplitMix64 mixer used to seed device-side PCG32 `(rng_state, rng_inc)` streams per chain
+/// (distinct from `fd-optim`'s 128-bit host `Pcg64` seed expansion).
 fn splitmix64(state: &mut u64) -> u64 {
     *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut z = *state;
@@ -272,11 +273,10 @@ pub struct GpuMcWorkspace {
 }
 
 impl GpuMcWorkspace {
-    /// Allocate GPU-resident MC chain workspace from a caller-supplied Rust PTX module
-    /// containing `fd_vina_mc_chunk_f32`.
-    pub fn with_ptx(
+    /// Allocate GPU-resident MC chain workspace from the bundled `cuda-oxide`
+    /// Rust PTX module containing `fd_vina_mc_chunk_f32`.
+    pub fn new_rust(
         grid: &GpuReceptorGrid,
-        ptx: &str,
         ligand: &LocalOptLigandDesc,
         weights: FdVinaWeightsF32,
         max_chains: usize,
@@ -299,7 +299,7 @@ impl GpuMcWorkspace {
         {
             use std::sync::Arc;
             let context = Arc::clone(grid.context());
-            let module = crate::CudaModule::load(Arc::clone(&context), ptx)?;
+            let module = crate::CudaModule::load(Arc::clone(&context), crate::RUST_BUNDLED_PTX)?;
             let function = module.function("fd_vina_mc_chunk_f32")?;
             let stream = crate::CudaStream::create(Arc::clone(&context))?;
 
@@ -392,7 +392,7 @@ impl GpuMcWorkspace {
         }
         #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
         {
-            let _ = (grid, ptx);
+            let _ = grid;
             Err(CudaError::DriverLibraryUnavailable)
         }
     }

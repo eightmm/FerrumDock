@@ -1,18 +1,15 @@
 use fd_core::Vec3;
-use fd_cuda::driver::{CudaBuffer, CudaContext, CudaDriver, CudaModule, CudaStream};
 use fd_cuda::{
-    evaluate_pair_batch_gpu, probe_cuda_devices, CudaError, CudaScoringProfile, FdAtomSiteF32,
-    FdPairEvalOutF32, FdVinaWeightsF32,
+    evaluate_pair_batch_gpu, evaluate_pair_batch_rust_gpu, probe_cuda_devices, CudaError,
+    CudaScoringProfile, FdAtomSiteF32, FdVinaWeightsF32,
 };
 use fd_scoring::{AtomSite, VinaPairScorer, VinaWeights};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 const FD_PAIR_OK: u32 = 0;
 const FD_PAIR_SINGULAR: u32 = 1;
-const FD_PAIR_NONFINITE: u32 = 2;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -187,51 +184,15 @@ fn to_scoring_site(a: FdAtomSiteF32) -> AtomSite {
     }
 }
 
-#[allow(clippy::arc_with_non_send_sync)]
-fn run_rust_ptx_pair_batch(
-    context: &Arc<CudaContext>,
-    module: &Arc<CudaModule>,
-    stream: &CudaStream,
-    left: &[FdAtomSiteF32],
-    right: &[FdAtomSiteF32],
-    weights: FdVinaWeightsF32,
-) -> Result<Vec<FdPairEvalOutF32>, CudaError> {
-    assert_eq!(left.len(), right.len());
-    let d_left = CudaBuffer::alloc(Arc::clone(context), left.len())?;
-    let d_right = CudaBuffer::alloc(Arc::clone(context), right.len())?;
-    let d_weights = CudaBuffer::alloc(Arc::clone(context), 1)?;
-    let d_out = CudaBuffer::alloc(Arc::clone(context), left.len())?;
-
-    d_left.copy_from_slice(left)?;
-    d_right.copy_from_slice(right)?;
-    d_weights.copy_from_slice(&[weights])?;
-
-    module.launch_pair_batch(
-        stream,
-        &d_left,
-        &d_right,
-        &d_weights,
-        &d_out,
-        left.len() as u32,
-    )?;
-    stream.synchronize()?;
-
-    let mut out = vec![FdPairEvalOutF32::default(); left.len()];
-    d_out.copy_to_slice(&mut out)?;
-    Ok(out)
-}
-
 fn verify_three_way_batch(
     label: &str,
-    context: &Arc<CudaContext>,
-    module: &Arc<CudaModule>,
-    stream: &CudaStream,
     left: &[FdAtomSiteF32],
     right: &[FdAtomSiteF32],
     weights: FdVinaWeightsF32,
 ) {
-    let rust_out =
-        run_rust_ptx_pair_batch(context, module, stream, left, right, weights).expect("rust ptx");
+    let rust_res = evaluate_pair_batch_rust_gpu(0, left, right, weights).expect("rust ptx");
+    assert_eq!(rust_res.timing.ptx_source, "rust-bundled");
+    let rust_out = &rust_res.outputs;
     let cpp_res = evaluate_pair_batch_gpu(0, left, right, weights).expect("cpp ptx");
     let cpp_out = &cpp_res.outputs;
 
@@ -296,7 +257,6 @@ fn verify_three_way_batch(
 
 #[test]
 #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
-#[allow(clippy::arc_with_non_send_sync)]
 fn live_blackwell_3way_pair_parity() {
     let devices = probe_cuda_devices().expect("probe CUDA devices");
     let dev = &devices[0];
@@ -305,44 +265,20 @@ fn live_blackwell_3way_pair_parity() {
         dev.name, dev.compute_major, dev.compute_minor, dev.driver_version
     );
 
-    let ptx_path = repo_root().join("kernels/rust-ptx/fd_cuda_kernels.ptx");
-    let ptx = fs::read_to_string(ptx_path).expect("read Rust PTX");
-
-    let driver = Arc::new(CudaDriver::load().expect("load libcuda.so.1"));
-    let context = CudaContext::create(driver, 0).expect("create CUDA context");
-    let module = CudaModule::load(Arc::clone(&context), &ptx).expect("load Rust PTX module");
-    let stream = CudaStream::create(Arc::clone(&context)).expect("create CUDA stream");
-
     let vina_w = CudaScoringProfile::Vina.default_weights();
 
-    // 1. FD_PAIR_NONFINITE status check on overflow coordinates
+    // 1. Both wrappers reject nonfinite-overflow input before device launch
     let overflow_left = [atom(f32::MAX, 0.0, 0.0, 1.5, 0)];
     let overflow_right = [atom(-f32::MAX, 0.0, 0.0, 1.5, 0)];
-    let overflow_out = run_rust_ptx_pair_batch(
-        &context,
-        &module,
-        &stream,
-        &overflow_left,
-        &overflow_right,
-        vina_w,
-    )
-    .expect("launch overflow batch");
-    assert_eq!(overflow_out[0].status, FD_PAIR_NONFINITE);
-    assert_eq!(overflow_out[0].energy, 0.0);
-    assert_eq!(
-        [
-            overflow_out[0].grad_x,
-            overflow_out[0].grad_y,
-            overflow_out[0].grad_z
-        ],
-        [0.0; 3]
-    );
-    assert_eq!(overflow_out[0]._pad, 0);
     assert!(matches!(
         evaluate_pair_batch_gpu(0, &overflow_left, &overflow_right, vina_w),
         Err(CudaError::InvalidInput(_))
     ));
-    println!("PASS overflow -> status=2 (FD_PAIR_NONFINITE) and fd_cuda wrapper rejects nonfinite");
+    assert!(matches!(
+        evaluate_pair_batch_rust_gpu(0, &overflow_left, &overflow_right, vina_w),
+        Err(CudaError::InvalidInput(_))
+    ));
+    println!("PASS overflow rejected before launch in both C++ and Rust wrappers");
 
     // 2. 259-pair Vina batch (singular r=0, cutoff r=8.0, ramps, overlaps, tails)
     let mut left = Vec::with_capacity(259);
@@ -373,17 +309,8 @@ fn live_blackwell_3way_pair_parity() {
         right.push(atom(0.0, 0.0, 0.0, 1.5, flags.1));
     }
     // Warm up Rust PTX once before parity checks.
-    let _ =
-        run_rust_ptx_pair_batch(&context, &module, &stream, &left, &right, vina_w).expect("warmup");
-    verify_three_way_batch(
-        "vina_259_batch",
-        &context,
-        &module,
-        &stream,
-        &left,
-        &right,
-        vina_w,
-    );
+    let _ = evaluate_pair_batch_rust_gpu(0, &left, &right, vina_w).expect("warmup");
+    verify_three_way_batch("vina_259_batch", &left, &right, vina_w);
 
     // 3. Full 19x19 XS-type multi-radii matrix under Vina, Vinardo-weights, and custom weights
     let mut xs_left = Vec::with_capacity(19 * 19);
@@ -420,6 +347,6 @@ fn live_blackwell_3way_pair_parity() {
         ),
         ("xs_361_custom_scaled_weights", custom_w),
     ] {
-        verify_three_way_batch(label, &context, &module, &stream, &xs_left, &xs_right, w);
+        verify_three_way_batch(label, &xs_left, &xs_right, w);
     }
 }

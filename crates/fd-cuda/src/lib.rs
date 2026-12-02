@@ -11,12 +11,16 @@
 #![deny(unsafe_code)]
 
 #[allow(unsafe_code)]
-pub mod driver;
+mod driver;
 pub use driver::{probe_cuda_devices, CudaDeviceInfo, CudaError};
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-pub use driver::{
-    CudaBuffer, CudaContext, CudaDriver, CudaEvent, CudaFunction, CudaModule, CudaStream, CudaValue,
+pub(crate) use driver::{
+    CudaBuffer, CudaContext, CudaDriver, CudaEvent, CudaFunction, CudaModule, CudaStream,
 };
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub(crate) const RUST_BUNDLED_PTX: &str =
+    include_str!("../../../kernels/rust-ptx/fd_cuda_kernels.ptx");
 
 use std::error::Error;
 use std::fmt;
@@ -148,7 +152,18 @@ pub fn evaluate_pair_batch_gpu(
     weights: FdVinaWeightsF32,
 ) -> Result<PairBatchGpuResult, CudaError> {
     validate_pair_inputs(device_ordinal, left, right, weights)?;
-    evaluate_validated(device_ordinal, left, right, weights)
+    evaluate_validated(device_ordinal, left, right, weights, false)
+}
+
+/// Evaluate independent prepared atom pairs using the bundled `cuda-oxide` Rust PTX kernel.
+pub fn evaluate_pair_batch_rust_gpu(
+    device_ordinal: i32,
+    left: &[FdAtomSiteF32],
+    right: &[FdAtomSiteF32],
+    weights: FdVinaWeightsF32,
+) -> Result<PairBatchGpuResult, CudaError> {
+    validate_pair_inputs(device_ordinal, left, right, weights)?;
+    evaluate_validated(device_ordinal, left, right, weights, true)
 }
 
 fn validate_pair_inputs(
@@ -210,10 +225,36 @@ fn evaluate_validated(
     left: &[FdAtomSiteF32],
     right: &[FdAtomSiteF32],
     weights: FdVinaWeightsF32,
+    use_rust_ptx: bool,
 ) -> Result<PairBatchGpuResult, CudaError> {
     let start = std::time::Instant::now();
     let session = CudaSession::new(ordinal)?;
-    session.evaluate_pair_batch_validated(left, right, weights, start)
+    if use_rust_ptx {
+        let rust_module =
+            CudaModule::load(std::sync::Arc::clone(&session.context), RUST_BUNDLED_PTX)?;
+        session.evaluate_pair_batch_with_module(
+            &rust_module,
+            "rust-bundled",
+            left,
+            right,
+            weights,
+            start,
+        )
+    } else {
+        let ptx_source = if cfg!(fd_cuda_nvcc_ptx) {
+            "nvcc"
+        } else {
+            "bundled"
+        };
+        session.evaluate_pair_batch_with_module(
+            &session.pair_module,
+            ptx_source,
+            left,
+            right,
+            weights,
+            start,
+        )
+    }
 }
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -284,10 +325,24 @@ impl CudaSession {
         weights: FdVinaWeightsF32,
     ) -> Result<PairBatchGpuResult, CudaError> {
         validate_pair_inputs(self.info.ordinal, left, right, weights)?;
-        self.evaluate_pair_batch_validated(left, right, weights, std::time::Instant::now())
+        let ptx_source = if cfg!(fd_cuda_nvcc_ptx) {
+            "nvcc"
+        } else {
+            "bundled"
+        };
+        self.evaluate_pair_batch_with_module(
+            &self.pair_module,
+            ptx_source,
+            left,
+            right,
+            weights,
+            std::time::Instant::now(),
+        )
     }
-    fn evaluate_pair_batch_validated(
+    fn evaluate_pair_batch_with_module(
         &self,
+        module: &std::sync::Arc<CudaModule>,
+        ptx_source: &'static str,
         left: &[FdAtomSiteF32],
         right: &[FdAtomSiteF32],
         weights: FdVinaWeightsF32,
@@ -297,7 +352,6 @@ impl CudaSession {
         let context = Arc::clone(&self.context);
         let info = &self.info;
         let stream = CudaStream::create(Arc::clone(&context))?;
-        let module = &self.pair_module;
         let function = module.function("fd_vina_pair_batch_f32")?;
         let a = CudaBuffer::alloc(Arc::clone(&context), left.len())?;
         let b = CudaBuffer::alloc(Arc::clone(&context), right.len())?;
@@ -340,11 +394,7 @@ impl CudaSession {
                 device_name: info.name.clone(),
                 driver_version: info.driver_version,
                 compute_capability: (info.compute_major, info.compute_minor),
-                ptx_source: if cfg!(fd_cuda_nvcc_ptx) {
-                    "nvcc"
-                } else {
-                    "bundled"
-                },
+                ptx_source,
             },
         })
     }
@@ -355,6 +405,7 @@ fn evaluate_validated(
     _: &[FdAtomSiteF32],
     _: &[FdAtomSiteF32],
     _: FdVinaWeightsF32,
+    _: bool,
 ) -> Result<PairBatchGpuResult, CudaError> {
     Err(CudaError::DriverLibraryUnavailable)
 }
@@ -560,6 +611,40 @@ mod batch_tests {
             Err(CudaError::InvalidInput(_))
         ));
     }
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+    #[allow(clippy::arc_with_non_send_sync)]
+    fn live_rust_pair_kernel_reports_fd_pair_nonfinite_on_overflow() {
+        use std::sync::Arc;
+        let driver = Arc::new(CudaDriver::load().expect("load libcuda.so.1"));
+        let context = CudaContext::create(driver, 0).expect("create CUDA context");
+        let module =
+            CudaModule::load(Arc::clone(&context), RUST_BUNDLED_PTX).expect("load rust ptx");
+        let stream = CudaStream::create(Arc::clone(&context)).expect("create stream");
+        let d_left = CudaBuffer::alloc(Arc::clone(&context), 1).expect("left");
+        let d_right = CudaBuffer::alloc(Arc::clone(&context), 1).expect("right");
+        let d_weights = CudaBuffer::alloc(Arc::clone(&context), 1).expect("weights");
+        let d_out = CudaBuffer::alloc(Arc::clone(&context), 1).expect("out");
+        d_left
+            .copy_from_slice(&[atom(f32::MAX, 0.0, 0.0, 0)])
+            .expect("copy left");
+        d_right
+            .copy_from_slice(&[atom(-f32::MAX, 0.0, 0.0, 0)])
+            .expect("copy right");
+        d_weights.copy_from_slice(&[weights()]).expect("copy w");
+        module
+            .function("fd_vina_pair_batch_f32")
+            .expect("pair function")
+            .launch_pair_batch(&stream, &d_left, &d_right, &d_weights, &d_out, 1)
+            .expect("launch rust pair");
+        stream.synchronize().expect("sync");
+        let mut out = [FdPairEvalOutF32::default()];
+        d_out.copy_to_slice(&mut out).expect("dtoh");
+        assert_eq!(out[0].status, 2);
+        assert_eq!(out[0].energy, 0.0);
+        assert_eq!([out[0].grad_x, out[0].grad_y, out[0].grad_z], [0.0; 3]);
+    }
     #[test]
     #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
     fn live_gpu_pair_batch_matches_fp64_reference() {
@@ -618,7 +703,7 @@ pub mod multi_gpu;
 
 mod grid;
 pub use grid::{
-    evaluate_poses_grid_gpu, evaluate_poses_grid_with_ptx, CudaScoringProfile, FdGridHeaderF32,
+    evaluate_poses_grid_gpu, evaluate_poses_grid_rust, CudaScoringProfile, FdGridHeaderF32,
     FdIntraPairU32, FdLigandAtomTemplateF32, FdPoseEnergyGradOutF32, FdVec3F32, GpuReceptorGrid,
     GridKernelMapping, PoseGridBatchResult, MAX_GRID_VALUES,
 };

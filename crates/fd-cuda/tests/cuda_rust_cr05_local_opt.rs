@@ -10,7 +10,6 @@ use fd_scoring::{
     FixedChartObjective, MolecularSystem, ReceptorGrid, ScoringProfileId, SearchBox,
     VinaPairScorer, XsSiteTemplate, XS_TYPE_COUNT,
 };
-use std::fs;
 use std::path::{Path, PathBuf};
 
 fn repo_root() -> PathBuf {
@@ -145,8 +144,6 @@ fn live_blackwell_3way_3ptb_local_opt_parity() {
     );
 
     let root = repo_root();
-    let rust_ptx = fs::read_to_string(root.join("kernels/rust-ptx/fd_cuda_kernels.ptx"))
-        .expect("read Rust local_opt PTX");
     let receptor = load_prepared_molecule(&root.join("fixtures/pdb_complexes/3ptb/receptor.fdmol"))
         .expect("load 3ptb receptor");
     let ligand = load_prepared_molecule(&root.join("fixtures/pdb_complexes/3ptb/ligand.fdmol"))
@@ -269,9 +266,8 @@ fn live_blackwell_3way_3ptb_local_opt_parity() {
 
     let mut ws_cpp =
         GpuLocalOptWorkspace::new(&gpu_grid, &lig_desc, weights, poses.len()).expect("ws cpp");
-    let mut ws_rust =
-        GpuLocalOptWorkspace::with_ptx(&gpu_grid, &rust_ptx, &lig_desc, weights, poses.len())
-            .expect("ws rust");
+    let mut ws_rust = GpuLocalOptWorkspace::new_rust(&gpu_grid, &lig_desc, weights, poses.len())
+        .expect("ws rust");
 
     // 1. Short 3-iteration OPT-00 BFGS check: 3-way CPU fd-optim vs CUDA C++ vs CUDA Rust
     let short_opts = LocalOptOptions {

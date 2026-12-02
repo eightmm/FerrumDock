@@ -1,20 +1,10 @@
 use fd_core::Vec3;
 use fd_cuda::{
-    evaluate_poses_grid_gpu, evaluate_poses_grid_with_ptx, probe_cuda_devices, CudaScoringProfile,
+    evaluate_poses_grid_gpu, evaluate_poses_grid_rust, probe_cuda_devices, CudaScoringProfile,
     CudaSession, FdGridHeaderF32, FdIntraPairU32, FdLigandAtomTemplateF32, FdVec3F32,
     FdVinaWeightsF32, GpuReceptorGrid, GridKernelMapping,
 };
 use fd_scoring::{AtomSite, VinaPairScorer, VinaWeights};
-use std::fs;
-use std::path::{Path, PathBuf};
-
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root")
-        .to_path_buf()
-}
 
 struct CpuPoseEval {
     inter: f64,
@@ -188,7 +178,6 @@ fn verify_three_way_grid(
     label: &str,
     grid: &GpuReceptorGrid,
     grid_values: &[f32],
-    rust_ptx: &str,
     atoms: &[FdLigandAtomTemplateF32],
     pairs: &[FdIntraPairU32],
     weights: FdVinaWeightsF32,
@@ -205,17 +194,14 @@ fn verify_three_way_grid(
         // Warm up both C++ and Rust kernels before timed comparison.
         let _ = evaluate_poses_grid_gpu(grid, atoms, pairs, weights, coords, num_poses, mapping)
             .expect("cpp warmup");
-        let _ = evaluate_poses_grid_with_ptx(
-            grid, rust_ptx, atoms, pairs, weights, coords, num_poses, mapping,
-        )
-        .expect("rust warmup");
+        let _ = evaluate_poses_grid_rust(grid, atoms, pairs, weights, coords, num_poses, mapping)
+            .expect("rust warmup");
 
         let cpp = evaluate_poses_grid_gpu(grid, atoms, pairs, weights, coords, num_poses, mapping)
             .expect("cpp grid eval");
-        let rust = evaluate_poses_grid_with_ptx(
-            grid, rust_ptx, atoms, pairs, weights, coords, num_poses, mapping,
-        )
-        .expect("rust grid eval");
+        let rust =
+            evaluate_poses_grid_rust(grid, atoms, pairs, weights, coords, num_poses, mapping)
+                .expect("rust grid eval");
 
         let mut max_e_err_cpu = 0.0_f64;
         let mut max_e_rel_cpu = 0.0_f64;
@@ -311,9 +297,6 @@ fn live_blackwell_3way_grid_parity() {
         "GPU[0]: {} (CC {}.{}, driver={})",
         dev.name, dev.compute_major, dev.compute_minor, dev.driver_version
     );
-
-    let rust_ptx = fs::read_to_string(repo_root().join("kernels/rust-ptx/fd_cuda_kernels.ptx"))
-        .expect("read Rust grid PTX");
     let weights = CudaScoringProfile::Vina.default_weights();
     let session = CudaSession::new(0).expect("create CudaSession");
 
@@ -442,7 +425,6 @@ fn live_blackwell_3way_grid_parity() {
         "synthetic_clamping_box_xs19",
         &syn_grid,
         &values,
-        &rust_ptx,
         &syn_atoms,
         &syn_pairs,
         weights,
@@ -536,7 +518,6 @@ fn live_blackwell_3way_grid_parity() {
         "3ptb_subset_0.375A_36atoms",
         &ptb_grid,
         &ptb_values,
-        &rust_ptx,
         &ptb_atoms,
         &ptb_pairs,
         weights,
