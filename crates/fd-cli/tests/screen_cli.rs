@@ -659,3 +659,53 @@ fn cuda_local_evals_above_u32_is_rejected_before_execution() {
     assert!(!out_dir.exists());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn screen_validates_device_ordinals_before_running_anything() {
+    let dir = scratch("device-ordinals");
+    let out_dir = dir.join("out");
+    let manifest = write_manifest(&dir, &[task("a", "3ptb", "")]);
+    for (extra, code, needle) in [
+        (&["--device-ordinals", "0,0"][..], 2, "duplicate"),
+        (&["--device-ordinals", "-1"], 2, "negative"),
+        (&["--device-ordinals", "0,-2"], 2, "negative"),
+        (&["--device-ordinals", ""], 2, "comma-separated integers"),
+        (
+            &["--device-ordinals", "0,,1"],
+            2,
+            "comma-separated integers",
+        ),
+        (&["--device-ordinals", "a"], 2, "comma-separated integers"),
+        (
+            &["--device-ordinals", "99999999999"],
+            2,
+            "comma-separated integers",
+        ),
+        (
+            &["--device-ordinals", "0", "--device-ordinal", "0"],
+            2,
+            "mutually exclusive",
+        ),
+        (&["--device-ordinals"], 2, "missing value"),
+        // Valid list but not a CUDA run: rejected rather than ignored.
+        (&["--device-ordinals", "0"], 2, "only to --backend cuda"),
+        // 2+ valid devices: honest refusal, never a silent single-device or CPU run.
+        (
+            &["--backend", "cuda", "--device-ordinals", "0,1"],
+            1,
+            "multi-device CLI fan-out",
+        ),
+    ] {
+        let mut args = vec!["--seed", "1"];
+        args.extend_from_slice(extra);
+        let output = screen(&manifest, &out_dir, &args);
+        assert_eq!(output.status.code(), Some(code), "{extra:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(needle),
+            "{extra:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!out_dir.exists(), "{extra:?} must not create outputs");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}

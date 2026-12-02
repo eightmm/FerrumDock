@@ -19,6 +19,7 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use fd_core::Vec3;
+use fd_cuda::multi_gpu::MultiGpuConfig;
 use fd_cuda::CudaSession;
 use fd_optim::mc_search::OptimizerVariant;
 use fd_optim::streaming::{
@@ -325,6 +326,37 @@ struct ScreenArgs {
     overwrite: bool,
 }
 
+/// Parse and structurally validate `--device-ordinals` with the multi-GPU
+/// pool rules (non-empty, non-negative, unique). The result is a usage error
+/// before any file is touched. More than one device is rejected here as an
+/// execution error because `screen` does not fan tasks out across devices.
+fn parse_device_ordinals(raw: &str, cuda: bool) -> Result<Vec<i32>, (u8, String)> {
+    let mut ordinals = Vec::new();
+    for part in raw.split(',') {
+        let ordinal = part.trim().parse::<i32>().map_err(|_| {
+            usage_err(format!(
+                "--device-ordinals requires comma-separated integers, got '{part}'"
+            ))
+        })?;
+        ordinals.push(ordinal);
+    }
+    MultiGpuConfig::new(ordinals.clone(), 1)
+        .validate()
+        .map_err(|error| usage_err(format!("invalid --device-ordinals: {error}")))?;
+    if !cuda {
+        return Err(usage_err(
+            "--device-ordinals applies only to --backend cuda",
+        ));
+    }
+    if ordinals.len() > 1 {
+        return Err(exec_err(format!(
+            "--device-ordinals {raw}: {} devices requested, but screen executes on a single device; multi-device CLI fan-out is not wired or hardware-verified, and tasks are not silently reduced to one device or run on the CPU (use fd-cuda's MultiGpuPool directly or pass one ordinal)",
+            ordinals.len()
+        )));
+    }
+    Ok(ordinals)
+}
+
 fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
     let valued = [
         "--manifest",
@@ -339,6 +371,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         "--local-evals",
         "--spacing",
         "--device-ordinal",
+        "--device-ordinals",
         "--max-inflight",
         "--grid-cache-entries",
     ];
@@ -370,6 +403,15 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             )))
         }
     };
+    if values.contains_key("--device-ordinals") && values.contains_key("--device-ordinal") {
+        return Err(usage_err(
+            "--device-ordinals and --device-ordinal are mutually exclusive",
+        ));
+    }
+    let ordinal_list = match values.get("--device-ordinals") {
+        Some(raw) => Some(parse_device_ordinals(raw, backend == BackendKind::Cuda)?),
+        None => None,
+    };
     let device_ordinal = match values.get("--device-ordinal") {
         Some(raw) => {
             if backend != BackendKind::Cuda {
@@ -380,7 +422,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
                 .filter(|ordinal| *ordinal >= 0)
                 .ok_or_else(|| usage_err("--device-ordinal requires a non-negative integer"))?
         }
-        None => 0,
+        None => ordinal_list.as_ref().map_or(0, |list| list[0]),
     };
     let optimizer = match values
         .get("--optimizer")

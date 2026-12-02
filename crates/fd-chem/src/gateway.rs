@@ -13,8 +13,8 @@
 //! Rules enforced here:
 //! - [`detect_input_format`] needs a recognized extension *and* content that
 //!   validates as that format; disagreement is a [`FormatError`]. Detection is
-//!   not parse support ([`ParseSupport`]). SDF V3000, mmCIF and XYZ keep their
-//!   [`UnsupportedFormat`] tags (an existing public enum shape) but report
+//!   not parse support ([`ParseSupport`]). SDF V3000, mmCIF and XYZ have their own
+//!   [`InputFormat`] variants and report
 //!   [`ParseSupport::RawRecordReader`]: read them with [`parse_sdf_v3000`],
 //!   [`parse_mmcif_atom_sites`] and [`parse_xyz`]. [`parse_sdf_v2000`] still
 //!   rejects V3000 content.
@@ -78,22 +78,21 @@ pub enum InputFormat {
     Pdb,
     Smiles,
     Mol2,
+    /// SDF V3000, identified from the counts-line tag.
+    SdfV3000,
+    /// mmCIF, from the extension plus a `data_` block structural check.
+    Mmcif,
+    /// XYZ, from the extension plus a positive atom count first line.
+    Xyz,
     Unsupported(UnsupportedFormat),
 }
 
-/// Formats that do not have an [`InputFormat`] variant of their own. SDF V3000
-/// is identified from content; mmCIF and XYZ from the extension plus a
-/// structural check (`data_` block with an `_atom_site.` category, or a
-/// positive atom count followed by a comment line). InChI and FASTA are
+/// Recognized formats that have no reader. InChI and FASTA are
 /// extension-only and unread; text formats must be non-empty valid text that
 /// does not validate as a different known format, and compressed files must be
-/// non-empty (never decompressed). SDF V3000, mmCIF and XYZ are readable
-/// ([`ParseSupport::RawRecordReader`]); the rest are not.
+/// non-empty (never decompressed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnsupportedFormat {
-    SdfV3000,
-    Mmcif,
-    Xyz,
     InChI,
     Fasta,
     Compressed,
@@ -177,6 +176,8 @@ enum Expected {
     Pdb,
     Smiles,
     Mol2,
+    Mmcif,
+    Xyz,
     Unsupported(UnsupportedFormat),
 }
 
@@ -188,9 +189,8 @@ impl Expected {
             Self::Pdb => "PDB",
             Self::Smiles => "SMILES",
             Self::Mol2 => "MOL2",
-            Self::Unsupported(UnsupportedFormat::SdfV3000) => "SDF V3000",
-            Self::Unsupported(UnsupportedFormat::Mmcif) => "mmCIF",
-            Self::Unsupported(UnsupportedFormat::Xyz) => "XYZ",
+            Self::Mmcif => "mmCIF",
+            Self::Xyz => "XYZ",
             Self::Unsupported(UnsupportedFormat::InChI) => "InChI",
             Self::Unsupported(UnsupportedFormat::Fasta) => "FASTA",
             Self::Unsupported(UnsupportedFormat::Compressed) => "compressed",
@@ -214,8 +214,8 @@ pub fn detect_input_format(path: &Path, bytes: &[u8]) -> Result<FormatDetection,
         "pdb" | "ent" => Expected::Pdb,
         "smi" | "smiles" => Expected::Smiles,
         "mol2" => Expected::Mol2,
-        "cif" | "mmcif" | "pdbx" => Expected::Unsupported(UnsupportedFormat::Mmcif),
-        "xyz" => Expected::Unsupported(UnsupportedFormat::Xyz),
+        "cif" | "mmcif" | "pdbx" => Expected::Mmcif,
+        "xyz" => Expected::Xyz,
         "inchi" => Expected::Unsupported(UnsupportedFormat::InChI),
         "fasta" | "fa" | "faa" => Expected::Unsupported(UnsupportedFormat::Fasta),
         "gz" | "bz2" | "xz" | "zip" | "zst" => Expected::Unsupported(UnsupportedFormat::Compressed),
@@ -264,15 +264,13 @@ pub fn detect_input_format(path: &Path, bytes: &[u8]) -> Result<FormatDetection,
         (Expected::Sdf, ContentGuess::SdfV2000) => {
             (InputFormat::SdfV2000, ParseSupport::RawRecordReader)
         }
-        (Expected::Sdf, ContentGuess::SdfV3000) => (
-            InputFormat::Unsupported(UnsupportedFormat::SdfV3000),
-            ParseSupport::RawRecordReader,
-        ),
-        (Expected::Unsupported(kind @ UnsupportedFormat::Mmcif), ContentGuess::Mmcif)
-        | (Expected::Unsupported(kind @ UnsupportedFormat::Xyz), ContentGuess::Xyz) => (
-            InputFormat::Unsupported(kind),
-            ParseSupport::RawRecordReader,
-        ),
+        (Expected::Sdf, ContentGuess::SdfV3000) => {
+            (InputFormat::SdfV3000, ParseSupport::RawRecordReader)
+        }
+        (Expected::Mmcif, ContentGuess::Mmcif) => {
+            (InputFormat::Mmcif, ParseSupport::RawRecordReader)
+        }
+        (Expected::Xyz, ContentGuess::Xyz) => (InputFormat::Xyz, ParseSupport::RawRecordReader),
         (Expected::Pdb, ContentGuess::Pdb) => (InputFormat::Pdb, ParseSupport::RawRecordReader),
         (Expected::Smiles, ContentGuess::Smiles) => {
             (InputFormat::Smiles, ParseSupport::NotImplemented)

@@ -3,6 +3,8 @@
 mod dock;
 mod inspect_input;
 mod manifest;
+mod prepare_input;
+mod rescore_cmd;
 mod screen;
 mod writer;
 
@@ -18,6 +20,7 @@ use fd_chem::{
 };
 use fd_core::{Pose, Vec3};
 use fd_optim::{minimize, BfgsOptions};
+use fd_scoring::ad4::{Ad4AtomType, Ad4Profile, Ad4Site};
 use fd_scoring::{
     profile_for, report_score, AtomSite, Quadratic, ReceptorGrid, ReportingMode, ScoringProfileId,
     SearchBox, TorsionAccounting, VinaPairScorer,
@@ -34,7 +37,7 @@ USAGE:
   ferrumdock atom-types
   ferrumdock inspect-pdbqt PATH
   ferrumdock inspect-prepared PATH
-  ferrumdock inspect-input PATH [--format pdb|pdbqt|sdf] [--policy strict|auto]
+  ferrumdock inspect-input PATH [--format pdb|pdbqt|sdf|mmcif|xyz] [--policy strict|auto]
                         [--model N] [--chains A,B] [--json]
   ferrumdock score-complex --receptor PATH --ligand PATH [--mode direct|grid]
                         [--scoring vina|vinardo]
@@ -45,6 +48,13 @@ USAGE:
   ferrumdock score-pair --distance ANGSTROM [--radius-a ANGSTROM]
                         [--radius-b ANGSTROM] [--hydrophobic] [--hbond]
   ferrumdock score-pair --distance ANGSTROM --xs-a TYPE --xs-b TYPE
+  ferrumdock score-pair --ad4 --ad4-a TYPE --ad4-b TYPE --distance ANGSTROM
+                        [--charge-a Q] [--charge-b Q]
+  ferrumdock prepare-input --input PATH --role receptor|ligand
+                        --adapter-exe PATH --adapter-version VER --out-dir DIR
+                        [--adapter-arg ARG]... [--timeout-secs N] [--json]
+  ferrumdock rescore --run-dir DIR --adapter-exe PATH --model-name NAME
+                        --out-json PATH [--adapter-arg ARG]...
   ferrumdock demo [--max-iterations N]
   ferrumdock dock --receptor PATH --ligand PATH
                   (--box-json PATH | --center X,Y,Z --size X,Y,Z) --out-dir PATH
@@ -52,11 +62,13 @@ USAGE:
                   [--mc-steps N] [--local-evals N]
                   [--optimizer opt00|opt01|opt02|opt03] [--backend cpu|cuda]
                   [--scoring vina|vinardo]
-                  [--device-ordinal N] [--spacing ANGSTROM] [--overwrite]
+                  [--device-ordinal N] [--spacing ANGSTROM]
+                  [--refine-direct none|rescore|minimize] [--overwrite]
   ferrumdock screen --manifest PATH --out-dir DIR [--backend cpu|cuda]
                   [--optimizer opt00|opt01|opt02|opt03] [--scoring vina|vinardo]
                   [--seed N] [--exhaustiveness N] [--num-modes N] [--mc-steps N]
-                  [--local-evals N] [--spacing ANGSTROM] [--device-ordinal N]
+                  [--local-evals N] [--spacing ANGSTROM]
+                  [--device-ordinal N | --device-ordinals N[,N...]]
                   [--max-inflight N] [--grid-cache-entries N] [--overwrite]
 
 status      Show implemented capabilities; does not probe CUDA hardware.
@@ -73,26 +85,47 @@ score-complex  Score the identity pose (input coordinates) of a prepared recepto
 plan        Validate and print a proposed docking configuration (design-only dry run;
             never executes docking — use dock or screen to run).
 score-pair  Evaluate five analytic Vina pair terms on two explicitly typed sites.
+            With --ad4, evaluate the AutoDock 4.2 empirical pair terms (vdw, hbond,
+            elec, desolv) for two explicit AD4 types; --ad4 cannot be combined with
+            --xs-*, --radius-*, --hydrophobic or --hbond. Pair reference only: AD4
+            is not available in dock/screen and no GPU path exists.
 demo        Minimize a synthetic quadratic with CPU BFGS + Armijo.
-inspect-input  Inspect a raw PDB/PDBQT/SDF file through the chemistry gateway: detect or
+inspect-input  Inspect a raw PDB/PDBQT/SDF (V2000/V3000)/mmCIF/XYZ file through the chemistry gateway: detect or
             validate the format, report records, chains, models, altlocs, hetero
             residues and connectivity, and apply a preparation policy. Nothing is
             prepared: unresolved choices are reported and exit non-zero. --policy
             strict (default) requires every choice explicit; auto only logs
             unambiguous defaults. No adapter runs; no adapter cache key is computed.
+prepare-input  Run an external preparation adapter
+            (`<exe> <args...> <input> <output dir>`, no shell) on a raw input and accept
+            its output only if it is a valid fdmol-v1 manifest + PDBQT of the requested
+            role. The validated molecule.fdmol and PDBQT are written to --out-dir
+            (never overwritten) with the content-addressed cache key and provenance.
+            No chemistry is prepared or invented by FerrumDock.
+rescore     Run an external fd-rescore-batch-v1 adapter on the retained poses of a
+            completed dock --run-dir (poses.pdbqt, scores.tsv, manifest.json) and write
+            --out-json. External scores stay separate from the empirical score and are
+            never added to it. No trained model is bundled.
 dock        Run single-complex MC + local docking on prepared .fdmol inputs into --out-dir
             (CPU or CUDA, opt00..opt03, --scoring vina|vinardo; CUDA builds the receptor
-            grid on the device and never falls back to CPU).
+            grid on the device and never falls back to CPU). --refine-direct
+            none|rescore|minimize (default none) optionally re-evaluates or minimizes
+            the retained poses with the direct pair sum and reports it beside the grid score.
 screen      Single-device streaming batch docking from a JSON task manifest into
             --out-dir/tasks/<task_id>/ plus batch_summary.tsv and batch_manifest.json.
             Receptor grids are cached by (receptor, box, spacing, scoring, backend).
+            --device-ordinals validates a device list with the multi-GPU pool rules
+            (non-empty, non-negative, unique, mutually exclusive with --device-ordinal);
+            one ordinal runs on that device, 2+ ordinals are rejected with exit 1 because
+            multi-device CLI fan-out is not wired or verified on physical hardware.
             Exit 0 only if every task completed; exit 1 when any task failed (the batch
             files are still written); exit 2 for usage errors before any task runs.
 
 Prepared import requires externally declared chemistry; nothing is perceived.
 inspect-pdbqt reads atom records only and does not infer connectivity or XS types.
 dock and screen use analytic Vina/Vinardo-form pair terms (not upstream spline tables) and
-do not claim full Vina/GNINA parity, multi-GPU scaling, or AI rescoring.
+do not claim full Vina/GNINA parity or multi-GPU scaling; external AI rescoring is an
+adapter contract only (no model weights are shipped).
 See docs/release-checklist.md for the verified support matrix.
 ";
 
@@ -155,6 +188,10 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         "inspect-input" => {
             inspect_input::run(rest).map_err(|(code, message)| CliError { code, message })
         }
+        "prepare-input" => {
+            prepare_input::run(rest).map_err(|(code, message)| CliError { code, message })
+        }
+        "rescore" => rescore_cmd::run(rest).map_err(|(code, message)| CliError { code, message }),
         "screen" => screen::run(rest).map_err(|(code, message)| CliError { code, message }),
         "score-complex" => score_complex(rest),
         "plan" => plan(rest),
@@ -196,12 +233,25 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("Raw input gateway inspection (inspect-input): available");
     println!("Single-device receptor-cached streaming screening CLI (screen): available");
     println!(
+        "Input gateway formats (inspect-input): PDB, PDBQT, SDF V2000/V3000, mmCIF atom_site, XYZ"
+    );
+    println!("External preparation adapter runner (prepare-input): available (no bundled adapter)");
+    println!("External rescoring adapter contract fd-rescore-batch-v1 (rescore): available (no bundled model)");
+    println!("Direct-sum pose refinement (dock --refine-direct none|rescore|minimize): available");
+    println!("AutoDock 4.2 pair scoring (score-pair --ad4): available (CPU pair reference only)");
+    println!(
+        "Device list validation (screen --device-ordinals): available (single device executes)"
+    );
+    println!(
         "CUDA backend build status: implemented={}, reason=\"{}\"",
         cuda.implemented, cuda.reason
     );
     println!("CUDA hardware probed by status: {}", cuda.hardware_probed);
     println!(
         "Multi-GPU live hardware scaling, upstream Vina spline tables, external AI rescoring, project license (D-015): not implemented / open"
+    );
+    println!(
+        "Open gaps: physical 2+ GPU hardware validation and screen multi-device fan-out; upstream Vina spline tables; AD4 in dock/screen or on GPU; trained external ML model weights; project license (D-015)"
     );
     println!(
         "Analytic pair potential (not upstream spline tables); full Vina/GNINA parity not claimed"
@@ -585,11 +635,29 @@ fn plan(args: &[String]) -> Result<(), CliError> {
 fn score_pair(args: &[String]) -> Result<(), CliError> {
     let options = Options::parse(
         args,
-        &["--distance", "--radius-a", "--radius-b", "--xs-a", "--xs-b"],
-        &["--hydrophobic", "--hbond"],
+        &[
+            "--distance",
+            "--radius-a",
+            "--radius-b",
+            "--xs-a",
+            "--xs-b",
+            "--ad4-a",
+            "--ad4-b",
+            "--charge-a",
+            "--charge-b",
+        ],
+        &["--hydrophobic", "--hbond", "--ad4"],
     )?;
     if !options.values.contains_key("--distance") {
         return Err(CliError::usage("score-pair requires --distance ANGSTROM"));
+    }
+    if options.switches.contains("--ad4") {
+        return score_pair_ad4(&options);
+    }
+    for key in ["--ad4-a", "--ad4-b", "--charge-a", "--charge-b"] {
+        if options.values.contains_key(key) {
+            return Err(CliError::usage(format!("{key} requires --ad4")));
+        }
     }
     let distance = options.positive_float("--distance", 4.0)?;
     let (left, right, mode) = match (options.values.get("--xs-a"), options.values.get("--xs-b")) {
@@ -653,6 +721,81 @@ fn score_pair(args: &[String]) -> Result<(), CliError> {
     println!("gradient_right = {:?}", value.gradient_right);
     println!("unweighted_terms = {:?}", value.terms);
     println!("Gradients are derivatives, not forces. Features/radii were supplied, not chemically inferred.");
+    Ok(())
+}
+
+fn score_pair_ad4(options: &Options) -> Result<(), CliError> {
+    for key in ["--xs-a", "--xs-b", "--radius-a", "--radius-b"] {
+        if options.values.contains_key(key) {
+            return Err(CliError::usage(format!(
+                "--ad4 cannot be combined with {key}"
+            )));
+        }
+    }
+    for key in ["--hydrophobic", "--hbond"] {
+        if options.switches.contains(key) {
+            return Err(CliError::usage(format!(
+                "--ad4 cannot be combined with {key}"
+            )));
+        }
+    }
+    let distance = options.positive_float("--distance", 4.0)?;
+    let atom_type = |key: &str| -> Result<Ad4AtomType, CliError> {
+        let raw = options
+            .values
+            .get(key)
+            .ok_or_else(|| CliError::usage(format!("--ad4 requires {key} TYPE")))?;
+        raw.parse::<Ad4AtomType>()
+            .map_err(|error| CliError::usage(format!("invalid {key} '{raw}': {error}")))
+    };
+    let (type_a, type_b) = (atom_type("--ad4-a")?, atom_type("--ad4-b")?);
+    let charge = |key: &str| -> Result<f64, CliError> {
+        match options.values.get(key) {
+            None => Ok(0.0),
+            Some(raw) => raw
+                .parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite())
+                .ok_or_else(|| CliError::usage(format!("{key} requires a finite number"))),
+        }
+    };
+    let (charge_a, charge_b) = (charge("--charge-a")?, charge("--charge-b")?);
+    let left = Ad4Site {
+        position: Vec3::ZERO,
+        atom_type: type_a,
+        charge: charge_a,
+    };
+    let right = Ad4Site {
+        position: Vec3::new(distance, 0.0, 0.0),
+        atom_type: type_b,
+        charge: charge_b,
+    };
+    let profile = Ad4Profile::default();
+    let value = profile
+        .evaluate(&left, &right)
+        .map_err(CliError::execution)?;
+    println!("AutoDock 4.2 empirical pair reference — not a docking or affinity result");
+    println!("typing_mode = explicit AD4 types {type_a:?}, {type_b:?}; no chemical type inference");
+    println!("distance_angstrom = {distance:.8}");
+    println!("charge_a_e = {charge_a:.8}");
+    println!("charge_b_e = {charge_b:.8}");
+    println!("cutoff_angstrom = {:.8}", profile.cutoff_angstrom());
+    println!("weights = {:?}", profile.weights());
+    println!("unweighted_vdw = {:.12}", value.terms.vdw);
+    println!("unweighted_hbond = {:.12}", value.terms.hbond);
+    println!("unweighted_elec = {:.12}", value.terms.elec);
+    println!("unweighted_desolv = {:.12}", value.terms.desolv);
+    let weights = profile.weights();
+    println!("vdw = {:.12}", value.terms.vdw * weights.vdw);
+    println!("hbond = {:.12}", value.terms.hbond * weights.hbond);
+    println!("elec = {:.12}", value.terms.elec * weights.elec);
+    println!("desolv = {:.12}", value.terms.desolv * weights.desolv);
+    println!("total = {:.12}", value.energy);
+    println!("dE_dr_kcal_per_mol_angstrom = {:.12}", value.d_energy_dr);
+    println!("gradient_left = {:?}", value.gradient_left);
+    println!("gradient_right = {:?}", value.gradient_right);
+    println!("gradient_norm = {:.12}", value.gradient_left.norm());
+    println!("Pair terms only: no torsional penalty, intramolecular reference or docking. Gradients are derivatives, not forces.");
     Ok(())
 }
 

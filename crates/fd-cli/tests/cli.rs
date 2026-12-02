@@ -261,6 +261,10 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
         "CUDA backend build status: implemented=true, reason=\"experimental CUDA grid build and batched opt00..opt03 local optimization compiled (requires CUDA driver/GPU at runtime; never falls back to CPU)\"",
         "CUDA hardware probed by status: false",
         "Multi-GPU live hardware scaling, upstream Vina spline tables, external AI rescoring, project license (D-015): not implemented / open",
+        "Input gateway formats (inspect-input): PDB, PDBQT, SDF V2000/V3000, mmCIF atom_site, XYZ",
+        "Direct-sum pose refinement (dock --refine-direct none|rescore|minimize): available",
+        "AutoDock 4.2 pair scoring (score-pair --ad4): available (CPU pair reference only)",
+        "Device list validation (screen --device-ordinals): available (single device executes)",
     ] {
         assert!(text.lines().any(|found| found == line), "{line}");
     }
@@ -539,6 +543,12 @@ fn help_lists_wave2_commands_and_options() {
         "[--optimizer opt00|opt01|opt02|opt03|bfgs|lbfgs|adadelta]",
         "[--scoring vina|vinardo]",
         "--grid-cache-entries N",
+        "[--format pdb|pdbqt|sdf|mmcif|xyz]",
+        "ferrumdock prepare-input --input PATH --role receptor|ligand",
+        "ferrumdock rescore --run-dir DIR --adapter-exe PATH --model-name NAME",
+        "ferrumdock score-pair --ad4 --ad4-a TYPE --ad4-b TYPE --distance ANGSTROM",
+        "[--refine-direct none|rescore|minimize]",
+        "[--device-ordinal N | --device-ordinals N[,N...]]",
     ] {
         assert!(text.contains(needle), "{needle}");
     }
@@ -771,8 +781,12 @@ fn inspect_input_rejects_ambiguous_truncated_and_conflicting_inputs() {
         assert_eq!(output.status.code(), Some(2), "{args:?}");
         assert!(output.stdout.is_empty(), "{args:?}");
     }
-    let unsupported = write(&dir, "x.cif", "data_x\n");
+    let unsupported = write(&dir, "x.inchi", "InChI=1S/CH4/h1H4\n");
     assert_eq!(run(&["inspect-input", &unsupported]).status.code(), Some(2));
+    let compressed = write(&dir, "x.gz", "not decompressed\n");
+    assert_eq!(run(&["inspect-input", &compressed]).status.code(), Some(2));
+    let bad_cif = write(&dir, "x.cif", "data_x\n");
+    assert_eq!(run(&["inspect-input", &bad_cif]).status.code(), Some(2));
     let missing = dir.join("missing.pdb");
     assert_eq!(
         run(&["inspect-input", missing.to_str().unwrap()])
@@ -846,4 +860,601 @@ fn inspect_input_selects_blank_chain_id_explicitly_under_strict_policy() {
     ]);
     assert!(String::from_utf8_lossy(&both.stdout).contains("policy.chains = Only({' ', 'A'})"));
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+const V3000_ETHANOL: &str = "ethanol
+     RDKit          3D
+
+  0  0  0     0  0            999 V3000
+M  V30 BEGIN CTAB
+M  V30 COUNTS 3 2 0 0 0
+M  V30 BEGIN ATOM
+M  V30 1 C 0.0 0.0 0.0 0
+M  V30 2 C 1.5 0.0 0.0 0
+M  V30 3 O 2.1 1.2 0.0 0
+M  V30 END ATOM
+M  V30 BEGIN BOND
+M  V30 1 1 1 2
+M  V30 2 1 2 3
+M  V30 END BOND
+M  V30 END CTAB
+M  END
+$$$$
+";
+
+const MMCIF_MINIMAL: &str = "data_TEST
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.occupancy
+_atom_site.B_iso_or_equiv
+_atom_site.pdbx_formal_charge
+_atom_site.auth_seq_id
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . GLY A 1 ? 1.000 2.000 3.000 1.00 10.50 ? 7 A 1
+ATOM 2 C CA . GLY A 1 ? 1.500 2.500 3.500 1.00 11.00 ? 7 A 1
+#
+";
+
+const XYZ_WATER: &str =
+    "3\nwater\nO 0.000 0.000 0.000\nH 0.757 0.586 0.000\nH -0.757 0.586 0.000\n";
+
+fn field_text<'a>(text: &'a str, name: &str) -> &'a str {
+    text.lines()
+        .find_map(|line| line.strip_prefix(&format!("{name} = ")))
+        .unwrap_or_else(|| panic!("missing {name} in {text}"))
+}
+
+#[test]
+fn inspect_input_reads_sdf_v3000_mmcif_and_xyz() {
+    let dir = scratch("inspect-wave-f");
+    let sdf = write(&dir, "eth.sdf", V3000_ETHANOL);
+    let output = run(&["inspect-input", &sdf]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(field_text(&text, "format"), "sdf-v3000");
+    assert_eq!(field_text(&text, "parse_support"), "raw-record-reader");
+    assert_eq!(field_text(&text, "source_state.atoms"), "3");
+    assert_eq!(field_text(&text, "source_state.bonds"), "2");
+    // --format sdf accepts V3000 as well as V2000.
+    assert!(run(&["inspect-input", &sdf, "--format", "sdf"])
+        .status
+        .success());
+    assert_eq!(
+        run(&["inspect-input", &sdf, "--format", "pdb"])
+            .status
+            .code(),
+        Some(2)
+    );
+    let json = String::from_utf8(run(&["inspect-input", &sdf, "--json"]).stdout).unwrap();
+    assert!(json.contains("\"format\": \"sdf-v3000\""), "{json}");
+
+    let cif = write(&dir, "x.cif", MMCIF_MINIMAL);
+    let output = run(&["inspect-input", &cif, "--format", "mmcif", "--model", "1"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(field_text(&text, "format"), "mmcif");
+    assert_eq!(field_text(&text, "input.atom_records"), "2");
+    let json =
+        String::from_utf8(run(&["inspect-input", &cif, "--json", "--model", "1"]).stdout).unwrap();
+    assert!(json.contains("\"format\": \"mmcif\""), "{json}");
+    assert_eq!(
+        run(&["inspect-input", &cif, "--format", "xyz"])
+            .status
+            .code(),
+        Some(2)
+    );
+
+    let xyz = write(&dir, "water.xyz", XYZ_WATER);
+    let output = run(&["inspect-input", &xyz, "--format", "xyz"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(field_text(&text, "format"), "xyz");
+    assert_eq!(field_text(&text, "input.atom_count"), "3");
+    assert_eq!(field_text(&text, "input.elements.H"), "2");
+    let json = String::from_utf8(run(&["inspect-input", &xyz, "--json"]).stdout).unwrap();
+    assert!(
+        json.contains("\"format\": \"xyz\"") && json.contains("\"atom_count\": 3"),
+        "{json}"
+    );
+    // XYZ has no models or chains.
+    assert_eq!(
+        run(&["inspect-input", &xyz, "--chains", "A"]).status.code(),
+        Some(2)
+    );
+    let truncated = write(&dir, "bad.xyz", "3\nwater\nO 0 0 0\n");
+    assert_eq!(run(&["inspect-input", &truncated]).status.code(), Some(2));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn pair_field(text: &str, name: &str) -> f64 {
+    field_text(text, name).parse().unwrap()
+}
+
+#[test]
+fn score_pair_ad4_reports_terms_gradient_and_rejects_vina_options() {
+    let output = run(&[
+        "score-pair",
+        "--ad4",
+        "--ad4-a",
+        "C",
+        "--ad4-b",
+        "OA",
+        "--distance",
+        "3.6",
+        "--charge-a",
+        "0.2",
+        "--charge-b",
+        "-0.4",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    let sum = ["vdw", "hbond", "elec", "desolv"]
+        .iter()
+        .map(|term| pair_field(&text, term))
+        .sum::<f64>();
+    let total = pair_field(&text, "total");
+    assert!((sum - total).abs() < 1e-9, "{sum} vs {total}");
+    assert!(pair_field(&text, "vdw") != 0.0 && pair_field(&text, "elec") != 0.0);
+    // 1-D pair along x: the Cartesian gradient norm is |dE/dr|.
+    let derivative = pair_field(&text, "dE_dr_kcal_per_mol_angstrom");
+    assert!((pair_field(&text, "gradient_norm") - derivative.abs()).abs() < 1e-9);
+
+    // Beyond the AD4 cutoff everything is exactly zero.
+    let far = String::from_utf8(
+        run(&[
+            "score-pair",
+            "--ad4",
+            "--ad4-a",
+            "C",
+            "--ad4-b",
+            "C",
+            "--distance",
+            "9",
+        ])
+        .stdout,
+    )
+    .unwrap();
+    assert_eq!(pair_field(&far, "total"), 0.0);
+
+    for args in [
+        vec![
+            "score-pair",
+            "--ad4",
+            "--ad4-a",
+            "C",
+            "--ad4-b",
+            "C",
+            "--distance",
+            "3",
+            "--xs-a",
+            "C_H",
+        ],
+        vec![
+            "score-pair",
+            "--ad4",
+            "--ad4-a",
+            "C",
+            "--ad4-b",
+            "C",
+            "--distance",
+            "3",
+            "--hydrophobic",
+        ],
+        vec![
+            "score-pair",
+            "--ad4",
+            "--ad4-a",
+            "C",
+            "--ad4-b",
+            "C",
+            "--distance",
+            "3",
+            "--hbond",
+        ],
+        vec![
+            "score-pair",
+            "--ad4",
+            "--ad4-a",
+            "C",
+            "--ad4-b",
+            "C",
+            "--distance",
+            "3",
+            "--radius-a",
+            "1.9",
+        ],
+        vec!["score-pair", "--ad4", "--ad4-a", "C", "--distance", "3"],
+        vec![
+            "score-pair",
+            "--ad4",
+            "--ad4-a",
+            "C",
+            "--ad4-b",
+            "Xx",
+            "--distance",
+            "3",
+        ],
+        vec![
+            "score-pair",
+            "--ad4",
+            "--ad4-a",
+            "C",
+            "--ad4-b",
+            "C",
+            "--distance",
+            "3",
+            "--charge-a",
+            "nan",
+        ],
+        vec!["score-pair", "--ad4-a", "C", "--distance", "3"],
+        vec![
+            "score-pair",
+            "--ad4",
+            "--ad4-a",
+            "C",
+            "--ad4-b",
+            "C",
+            "--distance",
+            "0",
+        ],
+    ] {
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+    }
+}
+
+#[cfg(unix)]
+mod external {
+    use super::*;
+
+    fn complex(name: &str) -> String {
+        format!("{}/../../fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
+    }
+
+    /// Mock adapter run as `/bin/sh <script> ...`; no executable bit is needed.
+    fn script(dir: &std::path::Path, name: &str, body: &str) -> String {
+        write(dir, name, body)
+    }
+
+    #[test]
+    fn prepare_input_validates_adapter_output_and_never_fabricates_chemistry() {
+        let dir = scratch("prepare");
+        let input = write(&dir, "lig.xyz", XYZ_WATER);
+        let good = script(
+            &dir,
+            "good.sh",
+            &format!(
+                "cp '{}' \"$2/molecule.fdmol\"\ncp '{}' \"$2/rigid_ligand.pdbqt\"\n",
+                complex("rigid_ligand.fdmol"),
+                complex("rigid_ligand.pdbqt")
+            ),
+        );
+        let out_dir = dir.join("prepared");
+        let base = |out: &std::path::Path, script: &str, extra: &[&str]| {
+            let mut args = vec![
+                "prepare-input",
+                "--input",
+                input.as_str(),
+                "--role",
+                "ligand",
+                "--adapter-exe",
+                "/bin/sh",
+                "--adapter-version",
+                "mock-1",
+                "--adapter-arg",
+                script,
+                "--out-dir",
+                out.to_str().unwrap(),
+            ];
+            args.extend_from_slice(extra);
+            run(&args)
+        };
+        let output = base(&out_dir, &good, &[]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(field_text(&text, "cache_key").len(), 64);
+        assert_eq!(field_text(&text, "adapter_version"), "mock-1");
+        assert_eq!(field_text(&text, "atom_count"), "13");
+        assert!(out_dir.join("molecule.fdmol").is_file());
+        assert!(out_dir.join("rigid_ligand.pdbqt").is_file());
+        // The kept output is importable by the existing prepared importer.
+        let kept = out_dir.join("molecule.fdmol");
+        assert!(run(&["inspect-prepared", kept.to_str().unwrap()])
+            .status
+            .success());
+        // Never overwrites a previous result.
+        assert_eq!(base(&out_dir, &good, &[]).status.code(), Some(2));
+
+        let json = String::from_utf8(
+            base(
+                &dir.join("prepared-json"),
+                &good,
+                &["--json", "--timeout-secs", "30"],
+            )
+            .stdout,
+        )
+        .unwrap();
+        assert!(
+            json.contains("\"cache_key\"") && json.contains("\"atom_count\": 13"),
+            "{json}"
+        );
+
+        // Wrong role, non-zero exit, garbage output and a missing executable.
+        let wrong_role = dir.join("wrong-role");
+        let args = [
+            "prepare-input",
+            "--input",
+            input.as_str(),
+            "--role",
+            "receptor",
+            "--adapter-exe",
+            "/bin/sh",
+            "--adapter-version",
+            "mock-1",
+            "--adapter-arg",
+            good.as_str(),
+            "--out-dir",
+            wrong_role.to_str().unwrap(),
+        ];
+        assert_eq!(run(&args).status.code(), Some(2));
+        assert!(!wrong_role.exists());
+        let failing = script(&dir, "fail.sh", "echo boom >&2\nexit 3\n");
+        let failed = dir.join("failed");
+        let output = base(&failed, &failing, &[]);
+        assert_eq!(output.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("boom"));
+        assert!(!failed.exists());
+        let garbage = script(
+            &dir,
+            "garbage.sh",
+            "echo nonsense > \"$2/molecule.fdmol\"\n",
+        );
+        let invalid = dir.join("invalid");
+        assert_eq!(base(&invalid, &garbage, &[]).status.code(), Some(2));
+        assert!(!invalid.exists());
+        let missing = dir.join("missing");
+        let output = run(&[
+            "prepare-input",
+            "--input",
+            &input,
+            "--role",
+            "ligand",
+            "--adapter-exe",
+            "/nonexistent/ferrumdock-adapter",
+            "--adapter-version",
+            "1",
+            "--out-dir",
+            missing.to_str().unwrap(),
+        ]);
+        assert_eq!(output.status.code(), Some(1));
+        // Usage errors.
+        for args in [
+            vec!["prepare-input"],
+            vec![
+                "prepare-input",
+                "--input",
+                &input,
+                "--role",
+                "solvent",
+                "--adapter-exe",
+                "x",
+                "--adapter-version",
+                "1",
+                "--out-dir",
+                "o",
+            ],
+            vec![
+                "prepare-input",
+                "--input",
+                &input,
+                "--role",
+                "ligand",
+                "--adapter-exe",
+                "x",
+                "--adapter-version",
+                "1",
+                "--out-dir",
+                "o",
+                "--timeout-secs",
+                "0",
+            ],
+            vec!["prepare-input", "--bogus"],
+        ] {
+            assert_eq!(run(&args).status.code(), Some(2), "{args:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rescore_ranks_retained_poses_without_mixing_scores() {
+        let dir = scratch("rescore");
+        let run_dir = dir.join("dock");
+        let case = |name: &str| {
+            format!(
+                "{}/../../fixtures/pdb_complexes/3ptb/{name}",
+                env!("CARGO_MANIFEST_DIR")
+            )
+        };
+        let docked = run(&[
+            "dock",
+            "--receptor",
+            &case("receptor.fdmol"),
+            "--ligand",
+            &case("ligand.fdmol"),
+            "--box-json",
+            &case("box.json"),
+            "--out-dir",
+            run_dir.to_str().unwrap(),
+            "--seed",
+            "2",
+            "--exhaustiveness",
+            "2",
+            "--mc-steps",
+            "3",
+            "--local-evals",
+            "32",
+            "--num-modes",
+            "3",
+            "--spacing",
+            "1.0",
+            "--optimizer",
+            "opt01",
+        ]);
+        assert!(
+            docked.status.success(),
+            "{}",
+            String::from_utf8_lossy(&docked.stderr)
+        );
+        let poses = std::fs::read_to_string(run_dir.join("poses.pdbqt")).unwrap();
+        let models = poses
+            .lines()
+            .filter(|line| line.starts_with("MODEL"))
+            .count();
+        assert!(models >= 2, "need at least two poses");
+
+        // Higher-is-better adapter that echoes pose order with scores 1..n.
+        let adapter = script(
+            &dir,
+            "rescore.sh",
+            r#"input=$(cat)
+ids=$(printf '%s' "$input" | grep -o '"pose_id":"[^"]*"' | sed 's/"pose_id"://')
+n=0
+out=""
+for id in $ids; do
+  n=$((n+1))
+  out="$out${out:+,}{\"pose_id\":$id,\"raw_score\":$n}"
+done
+printf '{"schema_version":"fd-rescore-batch-v1","score_direction":"HigherIsBetter","unit":"mock-pK","predictions":[%s]}' "$out"
+"#,
+        );
+        let out_json = dir.join("rescored.json");
+        let output = run(&[
+            "rescore",
+            "--run-dir",
+            run_dir.to_str().unwrap(),
+            "--adapter-exe",
+            "/bin/sh",
+            "--adapter-arg",
+            &adapter,
+            "--model-name",
+            "mock-model",
+            "--out-json",
+            out_json.to_str().unwrap(),
+        ]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(
+            field_text(&text, "external_score_direction"),
+            "higher-is-better"
+        );
+        assert!(text.contains("were not combined"));
+        // Highest external score ranks first, so the last dock pose is external rank 1.
+        let first_row = text
+            .lines()
+            .skip_while(|line| !line.starts_with("external_rank"))
+            .nth(1)
+            .unwrap();
+        let columns: Vec<&str> = first_row.split('\t').collect();
+        assert_eq!(columns[0], "1");
+        assert_eq!(columns[1], format!("pose-{models}"));
+        assert_eq!(columns[2], models.to_string());
+        let json = std::fs::read_to_string(&out_json).unwrap();
+        assert!(json.contains("\"scores_combined\": false"), "{json}");
+        assert!(json.contains("\"external_unit\": \"mock-pK\""), "{json}");
+        assert!(json.contains("\"empirical_unit\": \"kcal/mol\""), "{json}");
+        // Never overwrites.
+        let again = run(&[
+            "rescore",
+            "--run-dir",
+            run_dir.to_str().unwrap(),
+            "--adapter-exe",
+            "/bin/sh",
+            "--adapter-arg",
+            &adapter,
+            "--model-name",
+            "mock-model",
+            "--out-json",
+            out_json.to_str().unwrap(),
+        ]);
+        assert_eq!(again.status.code(), Some(2));
+
+        // A response missing a pose, a failing adapter and bad run dirs are rejected.
+        let missing_pose = script(
+            &dir,
+            "short.sh",
+            "cat >/dev/null\nprintf '{\"schema_version\":\"fd-rescore-batch-v1\",\"score_direction\":\"LowerIsBetter\",\"unit\":\"u\",\"predictions\":[{\"pose_id\":\"pose-1\",\"raw_score\":1}]}'\n",
+        );
+        let failing = script(&dir, "fail.sh", "cat >/dev/null\necho nope >&2\nexit 4\n");
+        for (name, adapter_script, code) in [("short", &missing_pose, 1), ("fail", &failing, 1)] {
+            let out = dir.join(format!("{name}.json"));
+            let output = run(&[
+                "rescore",
+                "--run-dir",
+                run_dir.to_str().unwrap(),
+                "--adapter-exe",
+                "/bin/sh",
+                "--adapter-arg",
+                adapter_script,
+                "--model-name",
+                "m",
+                "--out-json",
+                out.to_str().unwrap(),
+            ]);
+            assert_eq!(output.status.code(), Some(code), "{name}");
+            assert!(!out.exists(), "{name}");
+        }
+        let empty = dir.join("empty-run");
+        std::fs::create_dir_all(&empty).unwrap();
+        let output = run(&[
+            "rescore",
+            "--run-dir",
+            empty.to_str().unwrap(),
+            "--adapter-exe",
+            "/bin/sh",
+            "--model-name",
+            "m",
+            "--out-json",
+            dir.join("none.json").to_str().unwrap(),
+        ]);
+        assert_eq!(output.status.code(), Some(1));
+        assert_eq!(run(&["rescore", "--run-dir", "x"]).status.code(), Some(2));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

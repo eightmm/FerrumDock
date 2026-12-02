@@ -1,4 +1,4 @@
-//! `ferrumdock inspect-input`: raw PDB/PDBQT/SDF inspection through
+//! `ferrumdock inspect-input`: raw PDB/PDBQT/SDF/mmCIF/XYZ inspection through
 //! [`fd_chem::gateway`]. Nothing is prepared, perceived or generated; the
 //! command reports what the records declare and which preparation choices
 //! remain unresolved.
@@ -11,10 +11,10 @@ use std::path::{Path, PathBuf};
 
 use fd_chem::gateway::{
     apply_preparation_policy, detect_input_format, parse_pdb_raw_records, parse_sdf_v2000,
-    AltlocPolicy, ChainPolicy, ChemicalState, ComponentPolicy, Connectivity, CoordinatePolicy,
-    DisulfidePolicy, FormalChargePolicy, FormatError, HeteroPolicy, InputFormat, ParseSupport,
-    PdbDialect, PdbModelSelection, PolicyIssue, PreparationMode, PreparationPolicy,
-    ProtonationPolicy, SourceSelection,
+    parse_sdf_v3000, parse_xyz, AltlocPolicy, ChainPolicy, ChemicalState, ComponentPolicy,
+    Connectivity, CoordinatePolicy, DisulfidePolicy, FormalChargePolicy, FormatError, HeteroPolicy,
+    InputFormat, ParseSupport, PdbDialect, PdbModelSelection, PolicyIssue, PreparationMode,
+    PreparationPolicy, ProtonationPolicy, SourceSelection,
 };
 
 use crate::manifest::json_escape;
@@ -121,6 +121,8 @@ enum Declared {
     Pdb,
     Pdbqt,
     Sdf,
+    Mmcif,
+    Xyz,
 }
 
 impl Declared {
@@ -129,11 +131,16 @@ impl Declared {
             Self::Pdb => "pdb",
             Self::Pdbqt => "pdbqt",
             Self::Sdf => "sdf",
+            Self::Mmcif => "mmcif",
+            Self::Xyz => "xyz",
         }
     }
 
     fn extension(self) -> &'static str {
-        self.name()
+        match self {
+            Self::Mmcif => "cif",
+            other => other.name(),
+        }
     }
 
     fn matches(self, format: InputFormat) -> bool {
@@ -141,7 +148,9 @@ impl Declared {
             (self, format),
             (Self::Pdb, InputFormat::Pdb)
                 | (Self::Pdbqt, InputFormat::PreparedPdbqtFdmol)
-                | (Self::Sdf, InputFormat::SdfV2000)
+                | (Self::Sdf, InputFormat::SdfV2000 | InputFormat::SdfV3000)
+                | (Self::Mmcif, InputFormat::Mmcif)
+                | (Self::Xyz, InputFormat::Xyz)
         )
     }
 }
@@ -187,9 +196,11 @@ fn parse_args(args: &[String]) -> Result<Args, (u8, String)> {
                     "pdb" => Declared::Pdb,
                     "pdbqt" => Declared::Pdbqt,
                     "sdf" => Declared::Sdf,
+                    "mmcif" => Declared::Mmcif,
+                    "xyz" => Declared::Xyz,
                     other => {
                         return Err(usage_err(format!(
-                            "unsupported --format '{other}'; choose pdb, pdbqt, sdf"
+                            "unsupported --format '{other}'; choose pdb, pdbqt, sdf, mmcif, xyz"
                         )))
                     }
                 })
@@ -259,6 +270,9 @@ fn format_name(format: InputFormat) -> String {
     match format {
         InputFormat::PreparedPdbqtFdmol => "pdbqt".to_owned(),
         InputFormat::SdfV2000 => "sdf-v2000".to_owned(),
+        InputFormat::SdfV3000 => "sdf-v3000".to_owned(),
+        InputFormat::Mmcif => "mmcif".to_owned(),
+        InputFormat::Xyz => "xyz".to_owned(),
         InputFormat::Pdb => "pdb".to_owned(),
         InputFormat::Smiles => "smiles".to_owned(),
         InputFormat::Mol2 => "mol2".to_owned(),
@@ -360,7 +374,11 @@ fn selection_name(selection: SourceSelection) -> String {
 
 /// Read at most `limit` bytes; one extra byte distinguishes "exactly at the
 /// limit" from "over it" without buffering an oversized input.
-fn read_bounded<R: Read>(reader: R, limit: usize, label: &str) -> Result<Vec<u8>, (u8, String)> {
+pub(crate) fn read_bounded<R: Read>(
+    reader: R,
+    limit: usize,
+    label: &str,
+) -> Result<Vec<u8>, (u8, String)> {
     let cap = (limit as u64).saturating_add(1);
     let mut bytes = Vec::new();
     reader
@@ -375,7 +393,7 @@ fn read_bounded<R: Read>(reader: R, limit: usize, label: &str) -> Result<Vec<u8>
     Ok(bytes)
 }
 
-fn read_bounded_file(path: &str) -> Result<Vec<u8>, (u8, String)> {
+pub(crate) fn read_bounded_file(path: &str) -> Result<Vec<u8>, (u8, String)> {
     let limit = fd_chem::gateway::MAX_INPUT_BYTES;
     let file = fs::File::open(path).map_err(|error| (1, format!("cannot read {path}: {error}")))?;
     if let Ok(meta) = file.metadata() {
@@ -396,7 +414,9 @@ pub fn run(args: &[String]) -> CliResult {
     let (is_pdb, dialect) = match detection.format {
         InputFormat::Pdb => (true, Some(PdbDialect::Pdb)),
         InputFormat::PreparedPdbqtFdmol => (true, Some(PdbDialect::PdbqtCoordinatesOnly)),
-        InputFormat::SdfV2000 => (false, None),
+        InputFormat::Mmcif => (true, Some(PdbDialect::Mmcif)),
+        InputFormat::SdfV2000 | InputFormat::SdfV3000 => (false, None),
+        InputFormat::Xyz => return inspect_xyz(&args, &bytes, &detection),
         other => {
             return Err(usage_err(format!(
                 "{}: format {} is recognized but has no reader (support: {})",
@@ -408,7 +428,7 @@ pub fn run(args: &[String]) -> CliResult {
     };
     if !is_pdb && (args.model.is_some() || args.chains.is_some()) {
         return Err(usage_err(
-            "--model and --chains apply only to PDB/PDBQT input; SDF records carry no models or chains",
+            "--model and --chains apply only to PDB/PDBQT/mmCIF input; SDF records carry no models or chains",
         ));
     }
 
@@ -496,8 +516,12 @@ pub fn run(args: &[String]) -> CliResult {
             .map_err(|e| usage_err(format!("{}: {e}", args.path)))?;
         (state, facts)
     } else {
-        let document =
-            parse_sdf_v2000(&bytes).map_err(|e| usage_err(format!("{}: {e}", args.path)))?;
+        let parsed = if detection.format == InputFormat::SdfV3000 {
+            parse_sdf_v3000(&bytes)
+        } else {
+            parse_sdf_v2000(&bytes)
+        };
+        let document = parsed.map_err(|e| usage_err(format!("{}: {e}", args.path)))?;
         let records: Vec<J> = document
             .records
             .iter()
@@ -648,6 +672,72 @@ pub fn run(args: &[String]) -> CliResult {
         Some(message) => Err(usage_err(message)),
         None => Ok(()),
     }
+}
+
+/// XYZ declares only element symbols and coordinates: there is no
+/// `ChemicalState` for it, so no preparation policy can be applied and no
+/// bonds, charges or dimensionality are reported or invented.
+fn inspect_xyz(
+    args: &Args,
+    bytes: &[u8],
+    detection: &fd_chem::gateway::FormatDetection,
+) -> CliResult {
+    if args.model.is_some() || args.chains.is_some() {
+        return Err(usage_err(
+            "--model and --chains apply only to PDB/PDBQT/mmCIF input; XYZ carries no models or chains",
+        ));
+    }
+    let document = parse_xyz(bytes).map_err(|e| usage_err(format!("{}: {e}", args.path)))?;
+    let mut elements = std::collections::BTreeMap::<&str, usize>::new();
+    for atom in &document.atoms {
+        *elements.entry(atom.symbol.as_str()).or_default() += 1;
+    }
+    let tree = J::obj(vec![
+        ("path", J::s(args.path.clone())),
+        ("format", J::S(format_name(detection.format))),
+        ("extension", J::S(detection.extension.clone())),
+        ("parse_support", J::s(support_name(detection.support))),
+        (
+            "input",
+            J::obj(vec![
+                ("source_sha256", J::S(document.source_sha256.clone())),
+                ("comment", J::s(document.comment.clone())),
+                ("atom_count", J::n(document.atoms.len())),
+                (
+                    "elements",
+                    J::O(
+                        elements
+                            .into_iter()
+                            .map(|(symbol, count)| (symbol.to_owned(), J::n(count)))
+                            .collect(),
+                    ),
+                ),
+                (
+                    "connectivity",
+                    J::s("none declared (XYZ has no bonds, charges, units or dimensionality)"),
+                ),
+            ]),
+        ),
+        (
+            "status",
+            J::s("inspected-only (no preparation policy applicable to XYZ)"),
+        ),
+        ("issues", J::A(Vec::new())),
+        (
+            "note",
+            J::s("Inspection only: coordinates are taken as Cartesian angstrom by convention; no bonds, hydrogens, charges or protonation were added or perceived."),
+        ),
+    ]);
+    let mut out = String::new();
+    if args.json {
+        tree.render_json(&mut out, 0);
+        out.push('\n');
+    } else {
+        out.push_str("Raw input gateway inspection\n");
+        tree.render_text("", &mut out);
+    }
+    print!("{out}");
+    Ok(())
 }
 
 #[cfg(test)]

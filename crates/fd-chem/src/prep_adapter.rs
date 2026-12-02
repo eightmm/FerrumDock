@@ -215,9 +215,9 @@ fn format_tag(format: InputFormat) -> Result<(&'static str, &'static str), PrepA
         InputFormat::Pdb => ("pdb", "pdb"),
         InputFormat::Smiles => ("smiles", "smi"),
         InputFormat::Mol2 => ("mol2", "mol2"),
-        InputFormat::Unsupported(UnsupportedFormat::SdfV3000) => ("sdf-v3000", "sdf"),
-        InputFormat::Unsupported(UnsupportedFormat::Mmcif) => ("mmcif", "cif"),
-        InputFormat::Unsupported(UnsupportedFormat::Xyz) => ("xyz", "xyz"),
+        InputFormat::SdfV3000 => ("sdf-v3000", "sdf"),
+        InputFormat::Mmcif => ("mmcif", "cif"),
+        InputFormat::Xyz => ("xyz", "xyz"),
         InputFormat::Unsupported(
             UnsupportedFormat::InChI | UnsupportedFormat::Fasta | UnsupportedFormat::Compressed,
         ) => return Err(PrepAdapterError::UnsupportedInputFormat(format)),

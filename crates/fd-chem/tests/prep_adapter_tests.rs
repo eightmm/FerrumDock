@@ -102,7 +102,7 @@ fn with_script(body: &str) -> Fixture {
 fn request(role: MoleculeRole) -> PrepRequest {
     PrepRequest {
         input: INPUT.to_vec(),
-        input_format: InputFormat::Unsupported(UnsupportedFormat::Xyz),
+        input_format: InputFormat::Xyz,
         role,
         policy_flags: BTreeMap::from([("ph".to_owned(), "7.4".to_owned())]),
         expected_heavy_atom_elements: None,

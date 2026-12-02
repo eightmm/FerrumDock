@@ -244,10 +244,7 @@ fn format_detection_requires_extension_and_content_to_agree() {
         InputFormat::SdfV2000
     );
     let v3000 = detect("lig.sdf", V3000.as_bytes()).unwrap();
-    assert_eq!(
-        v3000.format,
-        InputFormat::Unsupported(UnsupportedFormat::SdfV3000)
-    );
+    assert_eq!(v3000.format, InputFormat::SdfV3000);
     assert_eq!(v3000.support, ParseSupport::RawRecordReader);
     assert_eq!(&V3000.lines().nth(3).unwrap()[33..39], " V3000");
     assert_eq!(
@@ -264,7 +261,7 @@ fn format_detection_requires_extension_and_content_to_agree() {
     assert_eq!(mol2.format, InputFormat::Mol2);
     assert_eq!(
         detect("r.cif", b"data_x\n").unwrap().format,
-        InputFormat::Unsupported(UnsupportedFormat::Mmcif)
+        InputFormat::Mmcif
     );
     assert_eq!(
         detect("r.cif.gz", &[0x1f, 0x8b, 8, 0]).unwrap().format,
@@ -2260,10 +2257,7 @@ fn mmcif_atom_sites_parse_into_pdb_records() {
 
     // Format detection and the PDB-dialect entry point agree.
     let detected = detect_input_format(Path::new("r.mmcif"), MMCIF.as_bytes()).unwrap();
-    assert_eq!(
-        detected.format,
-        InputFormat::Unsupported(UnsupportedFormat::Mmcif)
-    );
+    assert_eq!(detected.format, InputFormat::Mmcif);
     assert_eq!(detected.support, ParseSupport::RawRecordReader);
     assert_eq!(
         parse_pdb_raw_records(MMCIF.as_bytes(), PdbDialect::Mmcif).unwrap(),
@@ -2563,10 +2557,7 @@ fn xyz_parses_exact_rows_and_rejects_malformed_input() {
 
     // Detection recognizes XYZ by extension plus a numeric first line.
     let detected = detect_input_format(Path::new("m.XYZ"), valid.as_bytes()).unwrap();
-    assert_eq!(
-        detected.format,
-        InputFormat::Unsupported(UnsupportedFormat::Xyz)
-    );
+    assert_eq!(detected.format, InputFormat::Xyz);
     assert_eq!(detected.support, ParseSupport::RawRecordReader);
     assert!(matches!(
         detect_input_format(Path::new("m.xyz"), GLY_3D.as_bytes()),
@@ -2605,10 +2596,7 @@ fn remaining_unsupported_formats_stay_explicit() {
         assert_eq!(detected.support, ParseSupport::NotImplemented, "{name}");
     }
     let sdf = detect("x.sdf", V3000_ETHANOL.as_bytes());
-    assert_eq!(
-        sdf.format,
-        InputFormat::Unsupported(UnsupportedFormat::SdfV3000)
-    );
+    assert_eq!(sdf.format, InputFormat::SdfV3000);
     assert_eq!(sdf.support, ParseSupport::RawRecordReader);
     assert_eq!(
         detect("x.sdf", GLY_3D.as_bytes()).format,
