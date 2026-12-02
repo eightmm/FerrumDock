@@ -209,21 +209,18 @@ fn descriptor_inside(file: &fs::File, root: &Path) -> bool {
 }
 
 /// Unique staged temp file, removed on drop (the published hard link, if any,
-/// keeps the data). Once the identity is known, only that inode is removed.
+/// keeps the data). Only the inode recorded at creation is ever removed.
 /// The open descriptor pins the staged inode until the guard drops, so its
 /// `(dev, ino)` cannot be recycled for a different object while checked.
 struct Staged {
     path: PathBuf,
-    id: Option<FileId>,
-    _file: Option<fs::File>,
+    id: FileId,
+    _file: fs::File,
 }
 
 impl Drop for Staged {
     fn drop(&mut self) {
-        let ours = self.id.is_none_or(|id| {
-            fs::symlink_metadata(&self.path).is_ok_and(|meta| file_id(&meta) == id)
-        });
-        if ours {
+        if fs::symlink_metadata(&self.path).is_ok_and(|meta| file_id(&meta) == self.id) {
             let _ = fs::remove_file(&self.path);
         }
     }
@@ -257,31 +254,28 @@ fn stage(
             std::process::id(),
             STAGE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
-        if !reserved.contains(&candidate.as_path()) {
+        if !reserved.contains(&candidate.as_path()) && fs::symlink_metadata(&candidate).is_err() {
             break candidate;
         }
     };
     verify_dirs(parents)?;
-    let mut file = fs::OpenOptions::new()
+    let file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(&temp)
         .map_err(|error| (1, format!("cannot create {}: {error}", temp.display())))?;
-    // Guard first: any later failure removes the file this call created.
+    // An unverified path is never unlinked: the guard exists only once the
+    // descriptor's identity is known.
+    let meta = file
+        .metadata()
+        .map_err(|error| (1, format!("cannot inspect {}: {error}", temp.display())))?;
     let mut staged = Staged {
+        id: file_id(&meta),
         path: temp,
-        id: None,
-        _file: None,
+        _file: file,
     };
-    let meta = file.metadata().map_err(|error| {
-        (
-            1,
-            format!("cannot inspect {}: {error}", staged.path.display()),
-        )
-    })?;
-    staged.id = Some(file_id(&meta));
-    if !descriptor_inside(&file, canonical_root) {
+    if !descriptor_inside(&staged._file, canonical_root) {
         return Err((
             1,
             format!(
@@ -290,15 +284,16 @@ fn stage(
             ),
         ));
     }
-    file.write_all(text.as_bytes())
-        .and_then(|()| file.sync_all())
+    staged
+        ._file
+        .write_all(text.as_bytes())
+        .and_then(|()| staged._file.sync_all())
         .map_err(|error| {
             (
                 1,
                 format!("cannot write {}: {error}", staged.path.display()),
             )
         })?;
-    staged._file = Some(file);
     Ok(staged)
 }
 
@@ -322,7 +317,7 @@ fn publish(
     canonical_root: &Path,
     rollback: &mut Rollback,
 ) -> Result<fs::File, (u8, String)> {
-    let id = staged.id.expect("staged file identity is recorded");
+    let id = staged.id;
     verify_dirs(parents)?;
     if !fs::symlink_metadata(&staged.path).is_ok_and(|meta| meta.is_file() && file_id(&meta) == id)
     {
@@ -401,7 +396,7 @@ fn confirm_published(
 }
 
 /// Bounded read of a verified published descriptor; it must equal the bytes
-/// the adapter layer already validated through `load_prepared_molecule`.
+/// the adapter layer already validated through `fd_chem::prep_adapter` (`prepare_molecule`).
 fn verify_published(mut file: fs::File, expected: &str, dest: &Path) -> CliResult {
     use std::io::Read as _;
     let mut actual = Vec::with_capacity(expected.len());
@@ -706,18 +701,17 @@ pub fn run(args: &[String]) -> CliResult {
     verify_published(pdbqt_file, &result.pdbqt_text, &pdbqt_out)?;
     verify_published(manifest_file, &result.manifest_text, &manifest_out)?;
     // A swap or unlink between publication and commit must roll back.
-    let confirm = |staged: &Staged| staged.id.ok_or((1, "staged identity missing".to_string()));
     confirm_published(
         &pdbqt_out,
         &canonical_out.join(&relative),
-        confirm(&staged_pdbqt)?,
+        staged_pdbqt.id,
         &pdbqt_chain,
         &canonical_out,
     )?;
     confirm_published(
         &manifest_out,
         &canonical_out.join(OUTPUT_MANIFEST_NAME),
-        confirm(&staged_manifest)?,
+        staged_manifest.id,
         &out_chain,
         &canonical_out,
     )?;

@@ -196,8 +196,11 @@ pub enum RescoreError {
         status: std::process::ExitStatus,
         stderr: String,
     },
-    /// The adapter ran longer than the configured limit (it may have been killed
-    /// or may have exited on its own after the deadline).
+    /// The host polled (every [`POLL_INTERVAL`], 20 ms) and still saw the child
+    /// running (`try_wait` returned `Ok(None)`) at or past the configured limit;
+    /// the child was then killed. `ExitStatus` carries no kernel exit timestamp,
+    /// so a child that exits on its own between polls (up to one poll interval
+    /// of latency) returns its status instead of being rejected speculatively.
     Timeout {
         limit: Duration,
         stderr: String,
@@ -261,8 +264,12 @@ impl std::error::Error for RescoreError {
 }
 
 /// Runs a caller-selected executable directly, passing arguments verbatim.
-/// The run is bounded: the adapter is killed after `timeout`, and stdout over
-/// `max_output_bytes` fails the batch instead of being buffered.
+/// The run is bounded: the host polls every [`POLL_INTERVAL`] (20 ms) and kills
+/// the adapter once a poll still observes it running at or past `timeout`
+/// (`RescoreError::Timeout`). A child that finishes on its own between polls
+/// (at most one poll interval of latency) returns its status, because
+/// `ExitStatus` has no exit timestamp. Stdout over `max_output_bytes` fails the
+/// batch instead of being buffered.
 ///
 /// Request, stdout and stderr are private (`0o600`) files in a private (`0o700`)
 /// scratch directory that is never passed to the adapter; the adapter's stdin,
@@ -370,7 +377,11 @@ impl ExternalRescorer {
         self
     }
 
-    /// Wall-clock limit for one run (default [`DEFAULT_TIMEOUT`]).
+    /// Wall-clock limit for one run (default [`DEFAULT_TIMEOUT`]). Host polling
+    /// every [`POLL_INTERVAL`] (20 ms) raises `Timeout` once a poll finds the
+    /// child still running (`Ok(None)`) at or past this limit; a child that
+    /// exits by itself between polls returns its status (at most one poll
+    /// interval of latency, as `ExitStatus` has no exit timestamp).
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self

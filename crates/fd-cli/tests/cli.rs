@@ -1250,17 +1250,16 @@ mod external {
         );
         assert!(out_dir.join("molecule.fdmol").is_file());
         assert!(out_dir.join("sub/rigid_ligand.pdbqt").is_file());
-        for folder in [out_dir.clone(), out_dir.join("sub")] {
-            for entry in std::fs::read_dir(folder).unwrap() {
-                let name = entry.unwrap().file_name().to_string_lossy().into_owned();
-                assert!(
-                    !name.contains(".tmp-")
-                        && !name.contains(".fd-stage-")
-                        && !name.ends_with(".tmp"),
-                    "leftover staged file {name}"
-                );
-            }
-        }
+        let names = |folder: std::path::PathBuf| {
+            let mut names: Vec<String> = std::fs::read_dir(folder)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(out_dir.clone()), vec!["molecule.fdmol", "sub"]);
+        assert_eq!(names(out_dir.join("sub")), vec!["rigid_ligand.pdbqt"]);
     }
 
     #[test]
