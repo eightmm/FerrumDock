@@ -61,9 +61,9 @@ USAGE:
                   [--seed N] [--exhaustiveness N] [--num-modes N]
                   [--mc-steps N] [--local-evals N]
                   [--optimizer opt00|opt01|opt02|opt03] [--backend cpu|cuda]
-                  [--scoring vina|vinardo]
+                  [--cuda-kernels cpp|rust] [--scoring vina|vinardo]
                   [--device-ordinal N] [--spacing ANGSTROM]
-                  [--refine-direct none|rescore|minimize] [--overwrite]
+                  [--refine-direct none|rescore|minimize] [--refine-top-k N] [--overwrite]
   ferrumdock screen --manifest PATH --out-dir DIR [--backend cpu|cuda]
                   [--optimizer opt00|opt01|opt02|opt03] [--scoring vina|vinardo]
                   [--seed N] [--exhaustiveness N] [--num-modes N] [--mc-steps N]
@@ -123,9 +123,12 @@ rescore     Run an external fd-rescore-batch-v1 adapter on the retained poses of
             inherited stdio handles. No trained model is bundled.
 dock        Run single-complex MC + local docking on prepared .fdmol inputs into --out-dir
             (CPU or CUDA, opt00..opt03, --scoring vina|vinardo; CUDA builds the receptor
-            grid on the device and never falls back to CPU). --refine-direct
+            grid on the device and never falls back to CPU). --cuda-kernels cpp|rust selects
+            CUDA kernels (default cpp; rust requires --backend cuda). --refine-direct
             none|rescore|minimize (default none) optionally re-evaluates or minimizes
             the retained poses with the direct pair sum and reports it beside the grid score.
+            --refine-top-k N selects up to N diverse poses for rescore or minimize;
+            it requires --refine-direct rescore or minimize.
 screen      Prepared-input batch docking from a JSON task manifest into
             --out-dir/tasks/<task_id>/ plus batch_summary.tsv and batch_manifest.json.
             Receptor grids are cached by (receptor, box, spacing, scoring, backend).

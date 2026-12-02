@@ -30,9 +30,10 @@ use fd_optim::streaming::{
 
 use crate::dock::{
     checked_effort_for_backend, exec_err, failed_search_total_ms, parse_pos_usize,
-    remove_stale_artifacts, usage_err, BackendKind, BoxSpec, DockArgs, DockGrid, GridCharge,
-    PreparedDock, RefineDirectMode, ScoringKind, SearchRun, TotalClock, DEFAULT_EXHAUSTIVENESS,
-    DEFAULT_LOCAL_EVALS, DEFAULT_MC_STEPS, DEFAULT_NUM_MODES, DEFAULT_SEED, DEFAULT_SPACING,
+    remove_stale_artifacts, usage_err, BackendKind, BoxSpec, CudaKernelsKind, DockArgs, DockGrid,
+    GridCharge, PreparedDock, RefineDirectMode, ScoringKind, SearchRun, TotalClock,
+    DEFAULT_EXHAUSTIVENESS, DEFAULT_LOCAL_EVALS, DEFAULT_MC_STEPS, DEFAULT_NUM_MODES, DEFAULT_SEED,
+    DEFAULT_SPACING,
 };
 use crate::manifest::{check_output_dir_writable, json_escape, write_atomic_artifact};
 
@@ -708,6 +709,7 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
             out_dir: String::new(),
             box_spec: BoxSpec::JsonFile(String::new()),
             backend: cfg.backend,
+            cuda_kernels: CudaKernelsKind::Cpp,
             device_ordinal: cfg.device_ordinal,
             seed: cfg.seed,
             exhaustiveness: cfg.exhaustiveness,
@@ -2915,6 +2917,7 @@ mod tests {
         let ok = format!(r#"{{"tasks": [{}]}}"#, task(r#", "seed": 7"#));
         let tasks = parse_manifest(&ok, base, &args).unwrap();
         assert_eq!(tasks[0].dock.seed, 7);
+        assert_eq!(tasks[0].dock.cuda_kernels, CudaKernelsKind::Cpp);
         assert!(tasks[0].dock.out_dir.ends_with("tasks/t"));
         let dup = format!(r#"{{"tasks": [{}, {}]}}"#, task(""), task(""));
         assert!(parse_manifest(&dup, base, &args)

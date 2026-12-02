@@ -85,6 +85,32 @@ pub(crate) enum BackendKind {
     Cuda,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CudaKernelsKind {
+    #[default]
+    Cpp,
+    Rust,
+}
+
+impl CudaKernelsKind {
+    pub(crate) fn parse(raw: &str) -> Result<Self, (u8, String)> {
+        match raw {
+            "cpp" => Ok(Self::Cpp),
+            "rust" => Ok(Self::Rust),
+            other => Err(usage_err(format!(
+                "unsupported --cuda-kernels '{other}'; choose cpp, rust"
+            ))),
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Cpp => "cpp",
+            Self::Rust => "rust",
+        }
+    }
+}
+
 /// Pinned pair-potential profile selected by `--scoring`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScoringKind {
@@ -141,6 +167,7 @@ pub(crate) struct DockArgs {
     pub(crate) out_dir: String,
     pub(crate) box_spec: BoxSpec,
     pub(crate) backend: BackendKind,
+    pub(crate) cuda_kernels: CudaKernelsKind,
     pub(crate) device_ordinal: i32,
     pub(crate) seed: u64,
     pub(crate) exhaustiveness: usize,
@@ -948,13 +975,25 @@ impl PreparedDock {
         let ligand_desc = build_cuda_ligand_desc(&self.ligand, &self.system, self.cfg.scoring)
             .map_err(SearchFailure::from)?;
         let weights = self.cfg.scoring.cuda().default_weights();
-        let workspace = session
-            .create_local_opt_workspace(gpu_grid, &ligand_desc, weights, self.cfg.exhaustiveness)
-            .map_err(|e| {
-                SearchFailure::from(exec_err(format!(
-                    "CUDA local optimizer workspace failed: {e}"
-                )))
-            })?;
+        let workspace = match self.cfg.cuda_kernels {
+            CudaKernelsKind::Cpp => session.create_local_opt_workspace(
+                gpu_grid,
+                &ligand_desc,
+                weights,
+                self.cfg.exhaustiveness,
+            ),
+            CudaKernelsKind::Rust => GpuLocalOptWorkspace::new_rust(
+                gpu_grid,
+                &ligand_desc,
+                weights,
+                self.cfg.exhaustiveness,
+            ),
+        }
+        .map_err(|e| {
+            SearchFailure::from(exec_err(format!(
+                "CUDA local optimizer workspace failed: {e}"
+            )))
+        })?;
         let evaluator = GpuGridEvaluator {
             system: &self.system,
             gpu_grid,
@@ -1660,9 +1699,21 @@ impl DockGrid {
                             .ok_or_else(|| exec_err("receptor XS type outside the CUDA table"))
                     })
                     .collect::<Result<Vec<FdAtomSiteF32>, _>>()?;
-                let (gpu_grid, timing) = session
-                    .build_grid_on_device(header, &sites, profile.default_weights(), profile)
-                    .map_err(|e| exec_err(format!("CUDA grid build failed: {e}")))?;
+                let (gpu_grid, timing) = match cfg.cuda_kernels {
+                    CudaKernelsKind::Cpp => session.build_grid_on_device(
+                        header,
+                        &sites,
+                        profile.default_weights(),
+                        profile,
+                    ),
+                    CudaKernelsKind::Rust => session.build_grid_on_device_rust(
+                        header,
+                        &sites,
+                        profile.default_weights(),
+                        profile,
+                    ),
+                }
+                .map_err(|e| exec_err(format!("CUDA grid build failed: {e}")))?;
                 Ok(Self {
                     data: GridData::Gpu(gpu_grid),
                     nodes,
@@ -1937,6 +1988,7 @@ fn parse_dock_args_with_refine(
         "--refine-direct",
         "--refine-top-k",
         "--backend",
+        "--cuda-kernels",
         "--device-ordinal",
         "--spacing",
         "--out",
@@ -1977,6 +2029,16 @@ fn parse_dock_args_with_refine(
             )));
         }
     };
+
+    let cuda_kernels = CudaKernelsKind::parse(
+        values
+            .get("--cuda-kernels")
+            .map(String::as_str)
+            .unwrap_or(CudaKernelsKind::default().as_str()),
+    )?;
+    if backend == BackendKind::Cpu && cuda_kernels == CudaKernelsKind::Rust {
+        return Err(usage_err("--cuda-kernels rust requires --backend cuda"));
+    }
 
     let device_ordinal = match values.get("--device-ordinal") {
         Some(raw) => {
@@ -2107,6 +2169,7 @@ fn parse_dock_args_with_refine(
             out_dir,
             box_spec,
             backend,
+            cuda_kernels,
             device_ordinal,
             seed,
             exhaustiveness,
@@ -2396,6 +2459,7 @@ mod tests {
             out_dir: "unused".to_owned(),
             box_spec: BoxSpec::JsonFile(box_path.to_str().unwrap().to_owned()),
             backend: BackendKind::Cpu,
+            cuda_kernels: CudaKernelsKind::Cpp,
             device_ordinal: 0,
             seed: 42,
             exhaustiveness: 1,

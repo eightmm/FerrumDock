@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 pub mod ad4;
+pub mod ad4_grid;
 pub mod custom;
 pub mod grid;
 pub mod grid_binning;
@@ -23,6 +24,7 @@ pub mod profiles;
 pub mod reporting;
 pub mod rescore;
 
+pub use ad4_grid::{Ad4GridEvaluation, Ad4ReceptorGrid};
 pub use grid::{GridCacheKey, ReceptorGrid};
 pub use molecular::{
     probe_parameters_for_profile, xs_probe_radius, EnergyBreakdown, EvaluationMode,

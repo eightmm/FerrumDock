@@ -62,14 +62,16 @@ JIT-compiles the bundled `sm_75` PTX at runtime. Ordinary execution requires no
 ## Execution and support
 
 - **Docking.** Choose analytic Vina or Vinardo pair terms and local optimizers
-  `opt00` through `opt03`. After either search backend, `--refine-direct`
+  `opt00` through `opt03`. For CUDA runs, `--cuda-kernels cpp|rust` selects the
+  CUDA C++ bundled default (`cpp`) or opt-in experimental `cuda-oxide` PTX
+  (`rust`, requires `--backend cuda`). After either search backend, `--refine-direct`
   selects `none` (default), `rescore` (CPU direct scoring), or `minimize`
   (bounded CPU direct refinement). `--refine-top-k N` selects a positive number
-  of diverse candidates for refinement and requires `rescore` or `minimize`;
-  it is accepted by the parser but omitted from the current top-level help.
+  of diverse candidates for refinement and requires `rescore` or `minimize`.
   Upstream Vina spline tables are unimplemented
-  and full Vina/GNINA parity remains unclaimed. AD4.2 is a CPU pair-only
-  reference exposed by `score-pair --ad4`. [Chemistry and scoring](docs/chemistry-and-scoring.md)
+  and full Vina/GNINA parity remains unclaimed. AD4.2 has CPU pair scoring
+  (`score-pair --ad4`) and a CPU FP64 trilinear receptor grid (`fd_scoring::Ad4ReceptorGrid`),
+  while AD4 GPU grids and `dock`/`screen` integration remain unimplemented. [Chemistry and scoring](docs/chemistry-and-scoring.md)
 - **Screening.** `screen` caches receptor grids and reports atom-count and
   torsion buckets. `--prep-prefetch` overlaps prepared-input loading and
   `--output-worker` overlaps artifact writing with docking. For CUDA,

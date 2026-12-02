@@ -550,6 +550,8 @@ fn help_lists_wave2_commands_and_options() {
         "ferrumdock rescore --run-dir DIR --adapter-exe PATH --model-name NAME",
         "ferrumdock score-pair --ad4 --ad4-a TYPE --ad4-b TYPE --distance ANGSTROM",
         "[--refine-direct none|rescore|minimize]",
+        "[--refine-top-k N]",
+        "[--cuda-kernels cpp|rust]",
         "[--device-ordinal N | --device-ordinals N[,N...]]",
         "[--devices N[,N...]]",
         "[--prep-prefetch] [--output-worker]",
@@ -1747,5 +1749,31 @@ printf '{"schema_version":"fd-rescore-batch-v1","score_direction":"HigherIsBette
         assert_eq!(rescore_run(&run_dir, &link).status.code(), Some(2));
         assert!(!target.exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn dock_rejects_invalid_cuda_kernel_selection_before_input_access() {
+    for (backend, kernels, expected) in [
+        ("cpu", "rust", "--cuda-kernels rust requires --backend cuda"),
+        ("cuda", "bad", "unsupported --cuda-kernels 'bad'"),
+    ] {
+        let output = run(&[
+            "dock",
+            "--backend",
+            backend,
+            "--cuda-kernels",
+            kernels,
+            "--receptor",
+            "missing",
+            "--ligand",
+            "missing",
+            "--box-json",
+            "missing",
+            "--out-dir",
+            "missing",
+        ]);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
     }
 }

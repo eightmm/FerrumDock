@@ -355,8 +355,15 @@ and production integration remain open. [Device search plan](device-resident-sea
 ## 7. Next gate
 
 Complete the CR-08 validation above before proposing production cutover.
-Keep CUDA C++ and bundled PTX available through that decision; retire sources
-only in a separate owner-approved reviewed change. The existing FD-009 report
-measures the C++ baseline and is not a Rust candidate quality sweep. Review
+Wave K adds `dock --cuda-kernels cpp|rust` (default `cpp`; opt-in `rust` emits
+`"rust-bundled"` provenance) and the matched comparison harness
+[`cr08_rust_vs_cpp_bench.rs`](../crates/fd-cuda/examples/cr08_rust_vs_cpp_bench.rs).
+In an initial RTX PRO 6000 Blackwell `3ptb` seed 42 smoke run (`opt00`,
+8 chains, 16 steps, 128 local evaluations), grid evaluation agreed (`dE = 0.0`)
+and resident `GpuMcWorkspace::new_rust` reached `-6.3245` in `46.97 ms`, while
+host-controlled `opt00` trajectories diverged (`top1 = -6.3245` cpp vs
+`-4.3540` rust). Keep CUDA C++ and bundled PTX as the validated default
+until multi-complex CR-08 quality and throughput parity are established; retire
+sources only in a separate owner-approved reviewed change. Review
 Apache-2.0 dependency notices and FerrumDock's unresolved distribution-license
 decision before distributing new artifacts.
