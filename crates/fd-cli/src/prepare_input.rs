@@ -297,6 +297,13 @@ fn publish(
 ) -> Result<fs::File, (u8, String)> {
     let id = staged.id.expect("staged file identity is recorded");
     verify_dirs(parents)?;
+    if !fs::symlink_metadata(&staged.path).is_ok_and(|meta| meta.is_file() && file_id(&meta) == id)
+    {
+        return Err((
+            1,
+            format!("{} changed before publication", staged.path.display()),
+        ));
+    }
     fs::hard_link(&staged.path, dest).map_err(|error| {
         (
             if error.kind() == std::io::ErrorKind::AlreadyExists {
@@ -307,10 +314,18 @@ fn publish(
             format!("cannot create {}: {error}", dest.display()),
         )
     })?;
-    // The link is this run's inode; rollback unlinks it only while it still is.
-    rollback.files.push((dest.to_path_buf(), id));
-    let published = open_nofollow(dest)
-        .map_err(|error| (1, format!("cannot reopen {}: {error}", dest.display())))?;
+    // Record the inode actually linked at `dest`, which differs from `id` if the
+    // staged path was swapped just before the link; rollback unlinks it only
+    // while it still is that inode.
+    let published = open_nofollow(dest);
+    let actual_id = published
+        .as_ref()
+        .ok()
+        .and_then(|file| file.metadata().ok())
+        .map_or(id, |meta| file_id(&meta));
+    rollback.files.push((dest.to_path_buf(), actual_id));
+    let published =
+        published.map_err(|error| (1, format!("cannot reopen {}: {error}", dest.display())))?;
     let same = published
         .metadata()
         .is_ok_and(|meta| meta.is_file() && file_id(&meta) == id);

@@ -872,6 +872,30 @@ mod rescoring {
         }
 
         #[test]
+        fn stderr_flood_with_nonzero_exit_reports_output_too_large() {
+            let fixture = AdapterFixture::new();
+            fs::write(
+                fixture.dir.join("stderr_flood_fail.sh"),
+                "head -c 5000000 /dev/zero | tr '\\0' 'e' >&2\nexit 1\n",
+            )
+            .unwrap();
+            let result = ExternalRescorer::new("/bin/sh")
+                .with_args([fixture.dir.join("stderr_flood_fail.sh")])
+                .run(&request());
+            assert!(
+                matches!(
+                    &result,
+                    Err(RescoreError::OutputTooLarge {
+                        stream: "stderr",
+                        limit: 4_194_304,
+                        ..
+                    })
+                ),
+                "{result:?}"
+            );
+        }
+
+        #[test]
         fn background_grandchild_holding_stdio_cannot_stall_the_host() {
             use std::time::{Duration, Instant};
             let fixture = AdapterFixture::new();

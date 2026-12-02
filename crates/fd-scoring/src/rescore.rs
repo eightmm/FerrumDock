@@ -450,13 +450,20 @@ impl ExternalRescorer {
             if let Some(mut stop) = stop {
                 // `killed` is true only when our SIGKILL ended the child, not
                 // when it exited on its own in the race window.
-                let exited_already = matches!(child.try_wait(), Ok(Some(_)));
-                if !exited_already {
-                    let _ = child.kill();
-                    let sigkilled = child.wait().is_ok_and(|status| was_sigkilled(&status));
-                    if let Stop::Overflow { killed, .. } = &mut stop {
-                        *killed = sigkilled;
+                let finished = match child.try_wait() {
+                    Ok(Some(status)) => Some(status),
+                    _ => {
+                        let _ = child.kill();
+                        child.wait().ok().filter(|status| !was_sigkilled(status))
                     }
+                };
+                match (&mut stop, finished) {
+                    // Exited on its own before any kill landed: report its real
+                    // outcome instead of fabricating a timeout.
+                    (Stop::Timeout, Some(status)) => break Ok(Ok(status)),
+                    (Stop::Overflow { .. }, Some(_)) => {}
+                    (Stop::Overflow { killed, .. }, None) => *killed = true,
+                    (Stop::Timeout, None) => {}
                 }
                 break Ok(Err(stop));
             }
@@ -486,12 +493,6 @@ impl ExternalRescorer {
                 })
             }
         };
-        if !status.success() {
-            return Err(RescoreError::AdapterFailed {
-                status,
-                stderr: stderr_text,
-            });
-        }
         // A fast-exiting adapter can overflow between the last poll and exit.
         if stdout_file.len().map_err(RescoreError::AdapterIo)? > limit as u64 {
             return Err(RescoreError::OutputTooLarge {
@@ -506,6 +507,12 @@ impl ExternalRescorer {
                 stream: "stderr",
                 limit: MAX_STDERR_FILE_BYTES as usize,
                 killed: false,
+                stderr: stderr_text,
+            });
+        }
+        if !status.success() {
+            return Err(RescoreError::AdapterFailed {
+                status,
                 stderr: stderr_text,
             });
         }

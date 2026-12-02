@@ -58,6 +58,39 @@ class InterResidueBonds(unittest.TestCase):
         PREP.validate_inter_residue_bonds(segs, [("A", "C", "C", "N")])
         PREP.validate_inter_residue_bonds(segs, [("A", "SG", "C", "SG")])
 
+    def test_parse_ssbonds(self):
+        raw = list(" " * 36)
+        for col, text in ((0, "SSBOND"), (15, "A"), (17, "   6"), (21, " "),
+                          (29, "B"), (31, " 127"), (35, " ")):
+            raw[col:col + len(text)] = text
+        raw = "".join(raw)
+        self.assertEqual(PREP.parse_ssbonds([raw, "SSBOND short"]),
+                         frozenset({frozenset({("A", "6", ""), ("B", "127", "")})}))
+
+    def test_explicit_atom_segments_ignore_synthetic_ter(self):
+        lines = [line(1), line(2, chain="B"), "TER", line(3, chain="C")]
+        self.assertEqual([seg for _, seg, _ in PREP.explicit_atom_segments(lines)], [0, 0, 1])
+
+    def test_explicit_ter_policy(self):
+        segs = {"A": 0, "B": 1, "C": 0}
+        explicit = {"A": 0, "B": 1, "C": 0}
+        keys = {"A": ("A", "1", ""), "B": ("B", "2", ""), "C": ("A", "3", "")}
+        declared = frozenset({frozenset((keys["A"], keys["B"]))})
+        ss = [("A", "SG", "B", "SG")]
+        cn = [("A", "C", "B", "N")]
+        with self.assertRaisesRegex(ValueError, "crosses explicit TER"):
+            PREP.validate_inter_residue_bonds(segs, cn, explicit, declared, keys)
+        with self.assertRaisesRegex(ValueError, "crosses explicit TER"):
+            PREP.validate_inter_residue_bonds(segs, ss, explicit, frozenset(), keys)
+        PREP.validate_inter_residue_bonds(segs, ss, explicit, declared, keys)
+
+    def test_synthetic_ter_policy(self):
+        segs = {"A": 0, "B": 1}
+        explicit = {"A": 0, "B": 0}
+        PREP.validate_inter_residue_bonds(segs, [("A", "SG", "B", "SG")], explicit)
+        with self.assertRaisesRegex(ValueError, "crosses explicit TER"):
+            PREP.validate_inter_residue_bonds(segs, [("A", "C", "B", "N")], explicit)
+
 
 class Publish(unittest.TestCase):
     def test_dangling_symlink_rejected_untouched(self):

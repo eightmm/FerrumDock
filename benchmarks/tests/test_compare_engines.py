@@ -39,10 +39,6 @@ class Metrics(unittest.TestCase):
                 BENCH.parse_poses(path)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class LoadCase(unittest.TestCase):
     ROOT = Path(__file__).resolve().parents[2] / "fixtures" / "pdb_complexes"
 
@@ -72,3 +68,7 @@ class LoadCase(unittest.TestCase):
         self.assertEqual(BENCH.ad_type_element("NA"), "N")
         for bad in ("Na", "cl", "XX"):
             self.assertIsNone(BENCH.ad_type_element(bad))
+
+
+if __name__ == "__main__":
+    unittest.main()
