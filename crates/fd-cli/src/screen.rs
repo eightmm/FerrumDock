@@ -150,12 +150,7 @@ impl JsonParser<'_> {
             Some(b'n') => self.literal("null", Json::Null),
             Some(b'-' | b'0'..=b'9') => {
                 let start = self.pos;
-                while matches!(
-                    self.bytes.get(self.pos),
-                    Some(b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
-                ) {
-                    self.pos += 1;
-                }
+                self.eat_number_grammar()?;
                 let text = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap_or("");
                 if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
                     if let Ok(exact) = text.parse::<u64>() {
@@ -169,6 +164,48 @@ impl JsonParser<'_> {
             }
             Some(_) => self.err("unexpected character"),
         }
+    }
+
+    /// Consume exactly one RFC 8259 number: `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?`.
+    fn eat_number_grammar(&mut self) -> Result<(), String> {
+        let digits = |p: &mut Self| {
+            let begin = p.pos;
+            while matches!(p.bytes.get(p.pos), Some(b'0'..=b'9')) {
+                p.pos += 1;
+            }
+            p.pos - begin
+        };
+        if self.bytes.get(self.pos) == Some(&b'-') {
+            self.pos += 1;
+        }
+        match self.bytes.get(self.pos) {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) {
+                    return self.err("invalid number: leading zero");
+                }
+            }
+            Some(b'1'..=b'9') => {
+                digits(self);
+            }
+            _ => return self.err("invalid number: missing integer digits"),
+        }
+        if self.bytes.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            if digits(self) == 0 {
+                return self.err("invalid number: missing fraction digits");
+            }
+        }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if digits(self) == 0 {
+                return self.err("invalid number: missing exponent digits");
+            }
+        }
+        Ok(())
     }
 
     fn hex4(&mut self) -> Result<u32, String> {
@@ -1503,7 +1540,11 @@ mod tests {
         assert!(bytes + DEVICE_TASK_OVERHEAD_BYTES > DEVICE_BUDGET_BYTES);
         let err = checked_effort(2, 9_007_199_254_740_992, 9_007_199_254_740_992).unwrap_err();
         assert_eq!(err.0, 2);
-        assert_eq!(checked_effort(2, 3, 32).unwrap(), (6, 256));
+        // 2 chains * (3 proposals + 5 init attempts) * 32 evals.
+        assert_eq!(checked_effort(2, 3, 32).unwrap(), (6, 512));
+        // FD-009 3ptb/opt01 regression: observed 17,601 > 8 * 17 * 128.
+        let (_, evals) = checked_effort(8, 16, 128).unwrap();
+        assert!(evals >= 17_601, "{evals}");
     }
 
     #[test]
@@ -1539,6 +1580,26 @@ mod tests {
         }
         let v = parse_json("[1, 2.5, -3]").unwrap();
         assert!(json_vec3(&v, "center", 0).is_ok());
+    }
+
+    #[test]
+    fn json_numbers_follow_strict_grammar() {
+        for bad in [
+            "01", "-01", "1.", "1e", "1e+", "-", "- 1", "+1", ".5", "--1", "1.e3",
+        ] {
+            assert!(parse_json(bad).is_err(), "{bad}");
+        }
+        for good in [
+            "0",
+            "-0.5",
+            "12",
+            "9007199254740993",
+            "1e-3",
+            "1E+2",
+            "0.25e1",
+        ] {
+            assert!(parse_json(good).is_ok(), "{good}");
+        }
     }
 
     #[test]

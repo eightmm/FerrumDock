@@ -154,8 +154,20 @@ pub(crate) fn checked_effort(
     let proposals = chains
         .checked_mul(to_u64(mc_steps)?)
         .ok_or_else(too_large)?;
+    // Each chain may spend up to `1 + max_init_retries_per_chain` initialization
+    // local optimizations before its `mc_steps` proposals; the search config
+    // owns that retry bound.
+    let init_attempts = SearchBoxBounds::new(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0))
+        .map(|bounds| SearchConfig::new(bounds).max_init_retries_per_chain)
+        .unwrap_or(4)
+        .checked_add(1)
+        .ok_or_else(too_large)?;
     let evaluations = chains
-        .checked_mul(to_u64(mc_steps)?.checked_add(1).ok_or_else(too_large)?)
+        .checked_mul(
+            to_u64(mc_steps)?
+                .checked_add(to_u64(init_attempts)?)
+                .ok_or_else(too_large)?,
+        )
         .and_then(|v| v.checked_mul(to_u64(local_evals).ok()?))
         .ok_or_else(too_large)?;
     Ok((proposals, evaluations))
@@ -769,6 +781,7 @@ impl PreparedDock {
         session: &CudaSession,
         charge: GridCharge,
     ) -> Result<SearchRun, (u8, String)> {
+        let start = Instant::now();
         let ligand_desc = build_cuda_ligand_desc(&self.ligand, &self.system, self.cfg.scoring)?;
         let weights = self.cfg.scoring.cuda().default_weights();
         let workspace = session
@@ -784,7 +797,6 @@ impl PreparedDock {
             timing_acc: RefCell::new(None),
             last_error: RefCell::new(None),
         };
-        let start = Instant::now();
         let search = run_mc_search(&evaluator, &self.search_cfg).map_err(|err| {
             if let Some(detail) = evaluator.last_error.borrow().as_deref() {
                 exec_err(format!("CUDA MC search failed: {err}: {detail}"))

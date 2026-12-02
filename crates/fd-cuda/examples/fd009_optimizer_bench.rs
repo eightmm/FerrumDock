@@ -897,6 +897,7 @@ enum J {
     Null,
     Bool(bool),
     Int(i64),
+    Uint(u64),
     Num(f64),
     Str(String),
     Arr(Vec<J>),
@@ -915,6 +916,9 @@ fn n(x: f64) -> J {
 fn i(x: usize) -> J {
     J::Int(x as i64)
 }
+fn u(x: u64) -> J {
+    J::Uint(x)
+}
 fn stats_json(d: &DistStats) -> J {
     obj(vec![
         ("mean", n(d.mean)),
@@ -931,6 +935,9 @@ fn write_json(j: &J, level: usize, out: &mut String) {
         J::Null => out.push_str("null"),
         J::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         J::Int(v) => {
+            let _ = write!(out, "{v}");
+        }
+        J::Uint(v) => {
             let _ = write!(out, "{v}");
         }
         J::Num(v) if v.is_finite() => {
@@ -1375,8 +1382,9 @@ fn opt_fmt(x: Option<f64>, width: usize, prec: usize) -> String {
     )
 }
 
-fn parse_pose_models(path: &Path) -> Vec<Vec<[f64; 3]>> {
-    let text = fs::read_to_string(path).expect("poses.pdbqt");
+fn parse_pose_models(path: &Path) -> Result<Vec<Vec<[f64; 3]>>, String> {
+    let text =
+        fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let mut models = Vec::new();
     let mut cur: Vec<[f64; 3]> = Vec::new();
     for line in text.lines() {
@@ -1389,11 +1397,19 @@ fn parse_pose_models(path: &Path) -> Vec<Vec<[f64; 3]>> {
             if ad == "H" || ad == "HD" {
                 continue;
             }
-            let c = |a: usize, b: usize| line[a..b].trim().parse::<f64>().expect("coord");
-            cur.push([c(30, 38), c(38, 46), c(46, 54)]);
+            let c = |a: usize, b: usize| {
+                line.get(a..b)
+                    .and_then(|t| t.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| format!("malformed pose coordinate in line: {line}"))
+            };
+            cur.push([c(30, 38)?, c(38, 46)?, c(46, 54)?]);
         }
     }
-    models
+    if !cur.is_empty() {
+        return Err("truncated poses.pdbqt: MODEL without ENDMDL".to_string());
+    }
+    Ok(models)
 }
 
 fn heavy_rmsd(a: &[[f64; 3]], b: &[[f64; 3]]) -> f64 {
@@ -1475,7 +1491,14 @@ fn run_dock(
                 }
             }
             let models = parse_pose_models(&out_dir.join("poses.pdbqt"));
-            if !models.is_empty() && models.iter().all(|m| m.len() == crystal.len()) {
+            if let Err(e) = &models {
+                out.error = e.clone();
+            }
+            let models = models.unwrap_or_default();
+            if out.error.is_empty()
+                && !models.is_empty()
+                && models.iter().all(|m| m.len() == crystal.len())
+            {
                 let r: Vec<f64> = models.iter().map(|m| heavy_rmsd(crystal, m)).collect();
                 out.rmsd_top1 = Some(r[0]).filter(|v| v.is_finite());
                 let (idx, min) =
@@ -1485,7 +1508,7 @@ fn run_dock(
                     );
                 out.rmsd_min = Some(min).filter(|v| v.is_finite());
                 out.rmsd_min_rank = Some(idx + 1);
-            } else {
+            } else if out.error.is_empty() {
                 out.error = "pose heavy-atom count differs from crystal ligand".to_string();
             }
         }
@@ -1505,7 +1528,7 @@ fn dock_json(spec: &DockSpec, o: &DockOut) -> J {
         ("exhaustiveness", i(spec.exhaustiveness as usize)),
         ("mc_steps", i(spec.mc_steps as usize)),
         ("local_evals", i(spec.local_evals as usize)),
-        ("seed", i(spec.seed as usize)),
+        ("seed", u(spec.seed)),
         ("completed", J::Bool(o.completed())),
         (
             "error",
