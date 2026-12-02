@@ -243,12 +243,13 @@ fn stage(
     canonical_root: &Path,
 ) -> Result<Staged, (u8, String)> {
     use std::os::unix::fs::OpenOptionsExt as _;
-    let name = dest
-        .file_name()
-        .ok_or_else(|| usage_err(format!("{} has no file name", dest.display())))?
-        .to_string_lossy();
+    if dest.file_name().is_none() {
+        return Err(usage_err(format!("{} has no file name", dest.display())));
+    }
+    // Fixed short name: a 255-byte destination basename must not push the
+    // sibling temp past NAME_MAX.
     let temp = dest.with_file_name(format!(
-        ".{name}.tmp-{}-{}",
+        ".fd-stage-{}-{}.tmp",
         std::process::id(),
         STAGE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));

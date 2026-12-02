@@ -270,8 +270,11 @@ the output root's device, that its `/proc/self/fd` target equals exactly
 root), and that the parent directories are unchanged, before committing
 rollback. Under `#![forbid(unsafe_code)]`, safe `std::fs` offers only
 path-based `create_dir`/`create_new`/`hard_link`/`remove_file`, not raw
-`openat`/`linkat`/`unlinkat` FFI. Publication is crash-atomic and no-clobber
-against benign readers; protection against a concurrent same-UID process
+`openat`/`linkat`/`unlinkat` FFI. Per-file link visibility at the destination
+is atomic and no-clobber (`hard_link`), but parent directories are not fsynced,
+and a crash between publishing the PDBQT link and `molecule.fdmol` can leave an
+orphaned PDBQT that makes retries reject `AlreadyExists` rather than overwrite.
+Protection against a concurrent same-UID process
 mutating `--out-dir` or staged temp paths is best-effort, and rollback leaves
 a narrow `(dev, ino)` check-then-unlink race. `rescore` requires a completed `fd-dock-run-v1` and verifies
 the SHA-256 and byte counts of `poses.pdbqt` and `scores.tsv` using

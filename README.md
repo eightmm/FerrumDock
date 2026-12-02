@@ -99,7 +99,7 @@ Project licensing remains open (D-015 / Q-019). The workspace sets
 
 ## Measured on one GPU
 
-The FD-008 and FD-009 reports measured revision `038d093`, and FD-010 measured the screening instrumentation built on base commit `038d0936aa54`, on a single
+The FD-008 report measured revision `038d093`, while the FD-009 and FD-010 reports measured binaries built on base commit `038d0936aa54` with added benchmark/screening instrumentation, on a single
 NVIDIA RTX PRO 6000 Blackwell Max-Q (compute capability 12.0), driver
 **580.178.04**, CUDA Driver API **13000**, and bundled PTX.
 

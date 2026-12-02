@@ -119,8 +119,11 @@ select the static shard runtime, with batch rows in manifest order. Physical
   that both published paths still resolve to the verified inodes and parent
   directories. Safe `std::fs` exposes path-based
   `create_dir`/`create_new`/`hard_link`/`remove_file`, not raw
-  `openat`/`linkat`/`unlinkat` FFI, so publication is crash-atomic and
-  no-clobber against benign readers, while protection against a concurrent
+  `openat`/`linkat`/`unlinkat` FFI, so per-file link visibility at the
+  destination is atomic and no-clobber (`hard_link`). Parent directories are
+  not fsynced, and a crash between publishing the PDBQT link and
+  `molecule.fdmol` can leave an orphaned PDBQT that makes retries reject
+  `AlreadyExists` rather than overwrite. Protection against a concurrent
   same-UID process mutating `--out-dir` or staged temp paths (including a
   narrow check-then-unlink race in rollback) is best-effort.
   [Preparation CLI](crates/fd-cli/src/prepare_input.rs)

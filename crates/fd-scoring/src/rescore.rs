@@ -196,7 +196,8 @@ pub enum RescoreError {
         status: std::process::ExitStatus,
         stderr: String,
     },
-    /// The adapter was killed after running longer than the configured limit.
+    /// The adapter ran longer than the configured limit (it may have been killed
+    /// or may have exited on its own after the deadline).
     Timeout {
         limit: Duration,
         stderr: String,
@@ -226,7 +227,7 @@ impl fmt::Display for RescoreError {
                 write!(f, "adapter exited with {status}: {stderr}")
             }
             Self::Timeout { limit, stderr } => {
-                write!(f, "adapter killed after the {limit:?} timeout: {stderr}")
+                write!(f, "adapter exceeded the {limit:?} timeout: {stderr}")
             }
             Self::OutputTooLarge {
                 stream,
@@ -417,7 +418,13 @@ impl ExternalRescorer {
         let mut timed_out = false;
         let waited: Result<std::process::ExitStatus, io::Error> = loop {
             match child.try_wait() {
-                Ok(Some(status)) => break Ok(status),
+                Ok(Some(status)) => {
+                    // An exit observed after the deadline is still a timeout.
+                    if started.elapsed() >= timeout {
+                        timed_out = true;
+                    }
+                    break Ok(status);
+                }
                 Ok(None) => {}
                 Err(error) => {
                     let _ = child.kill();
@@ -442,7 +449,10 @@ impl ExternalRescorer {
                 killed_by_us = kill_sent && was_sigkilled(&status);
                 break Ok(status);
             }
-            thread::sleep(POLL_INTERVAL);
+            let remaining = timeout.saturating_sub(started.elapsed());
+            if remaining > Duration::ZERO {
+                thread::sleep(POLL_INTERVAL.min(remaining));
+            }
         };
         let stderr_text =
             String::from_utf8_lossy(&stderr_file.read_head(MAX_STDERR_BYTES).unwrap_or_default())
