@@ -248,7 +248,7 @@ fn format_detection_requires_extension_and_content_to_agree() {
         v3000.format,
         InputFormat::Unsupported(UnsupportedFormat::SdfV3000)
     );
-    assert_eq!(v3000.support, ParseSupport::NotImplemented);
+    assert_eq!(v3000.support, ParseSupport::RawRecordReader);
     assert_eq!(&V3000.lines().nth(3).unwrap()[33..39], " V3000");
     assert_eq!(
         detect("rec.pdb", pdb.as_bytes()).unwrap().format,
@@ -1882,4 +1882,736 @@ fn retention_summary_counts_describe_retained_atoms_only() {
         .filter(|atom| atom.element.known().is_some_and(|s| s == "H"))
         .count();
     assert!(text(PolicyChoice::Protonation).contains(&format!("{hydrogens} declared H")));
+}
+
+// ---------------------------------------------------------------- Wave F1: V3000, mmCIF, XYZ
+
+/// Ethanol-like V3000 record: a continuation line (atom 3, `CHG=-1` split
+/// across lines), mass, radical, parity, a stereo bond and one data item.
+const V3000_ETHANOL: &str = "ethanol
+     RDKit          3D
+
+  0  0  0     0  0            999 V3000
+M  V30 BEGIN CTAB
+M  V30 COUNTS 3 2 0 0 1
+M  V30 BEGIN ATOM
+M  V30 1 C 0.0 0.0 0.0 0 MASS=13 CFG=1
+M  V30 2 C 1.5 0.0 0.0 0 RAD=2
+M  V30 3 O 2.1 1.2 0.0 0 -
+M  V30 CHG=-1 VAL=2
+M  V30 END ATOM
+M  V30 BEGIN BOND
+M  V30 1 1 1 2 CFG=1
+M  V30 2 4 2 3
+M  V30 END BOND
+M  V30 END CTAB
+M  END
+> <ID>
+eth-1
+
+$$$$
+";
+
+fn v3000_error(input: &str) -> SdfError {
+    parse_sdf_v3000(input.as_bytes()).expect_err("input must be rejected")
+}
+
+#[test]
+fn sdf_v3000_parses_atoms_bonds_and_options() {
+    let document = parse_sdf_v3000(V3000_ETHANOL.as_bytes()).unwrap();
+    assert_eq!(document.version, SdfVersion::V3000);
+    assert_eq!(document.source_sha256, sha256_hex(V3000_ETHANOL.as_bytes()));
+    let record = document.single().unwrap();
+    assert_eq!(record.dimensionality, Dimensionality::Declared3d);
+    assert!(record.chiral_flag);
+    assert_eq!(record.atoms.len(), 3);
+    let [c1, c2, o3] = [&record.atoms[0], &record.atoms[1], &record.atoms[2]];
+    assert_eq!((c1.number, c1.symbol.as_str()), (1, "C"));
+    assert_eq!(c1.isotope, Isotope::MassNumber(13));
+    assert_eq!(c1.stereo_parity, 1);
+    assert_eq!(c2.radical, Radical::Doublet);
+    assert_eq!(c2.position, fd_core::Vec3::new(1.5, 0.0, 0.0));
+    assert_eq!((o3.formal_charge, o3.declared_valence), (-1, 2));
+    assert_eq!(o3.line, 10, "atom line is where the logical line starts");
+    assert_eq!(record.bonds.len(), 2);
+    assert_eq!(record.bonds[0].order, DeclaredBondOrder::Single);
+    assert_eq!(record.bonds[0].stereo, BondStereo::Up);
+    assert_eq!(record.bonds[1].order, DeclaredBondOrder::Aromatic);
+    assert_eq!((record.bonds[1].first, record.bonds[1].second), (2, 3));
+    assert_eq!(record.data_items[0].name, "ID");
+
+    let state = ChemicalState::from_sdf_record(&document, 1).unwrap();
+    assert_eq!(state.provenance.reader, SourceReader::SdfV3000);
+    assert_eq!(state.atoms.len(), 3);
+    // The V2000 reader still refuses V3000 and vice versa.
+    assert_eq!(
+        parse_sdf_v2000(V3000_ETHANOL.as_bytes()).unwrap_err().kind,
+        SdfErrorKind::V3000Unsupported
+    );
+    assert!(matches!(
+        v3000_error(GLY_3D).kind,
+        SdfErrorKind::UnknownCountsVersion(version) if version == "V2000"
+    ));
+}
+
+#[test]
+fn sdf_v3000_rejects_malformed_input_with_line_numbers() {
+    let check = |from: &str, to: &str, line: usize, kind: SdfErrorKind| {
+        let error = v3000_error(&mutate(V3000_ETHANOL, from, to));
+        assert_eq!(error.kind, kind, "{from:?} -> {to:?}");
+        assert_eq!(error.line, line, "{from:?} -> {to:?}");
+        assert_eq!(error.record, 1);
+    };
+    // Truncated / mismatched counts.
+    check(
+        "COUNTS 3 2 0 0 1",
+        "COUNTS 4 2 0 0 1",
+        12,
+        SdfErrorKind::CountMismatch {
+            block: "ATOM",
+            declared: 4,
+            found: 3,
+        },
+    );
+    check(
+        "COUNTS 3 2 0 0 1",
+        "COUNTS 2 2 0 0 1",
+        10,
+        SdfErrorKind::CountMismatch {
+            block: "ATOM",
+            declared: 2,
+            found: 3,
+        },
+    );
+    check(
+        "COUNTS 3 2 0 0 1",
+        "COUNTS 3 3 0 0 1",
+        16,
+        SdfErrorKind::CountMismatch {
+            block: "BOND",
+            declared: 3,
+            found: 2,
+        },
+    );
+    check(
+        "COUNTS 3 2 0 0 1",
+        "COUNTS 3 2 1 0 1",
+        6,
+        SdfErrorKind::QueryOrReactionField {
+            field: "sgroup count",
+            value: 1,
+        },
+    );
+    // Bond endpoints out of range, self and duplicate bonds.
+    check(
+        "M  V30 2 4 2 3",
+        "M  V30 2 4 2 4",
+        15,
+        SdfErrorKind::BondAtomOutOfRange { atom: 4 },
+    );
+    check(
+        "M  V30 2 4 2 3",
+        "M  V30 2 4 2 2",
+        15,
+        SdfErrorKind::SelfBond { atom: 2 },
+    );
+    check(
+        "M  V30 2 4 2 3",
+        "M  V30 2 4 2 1",
+        15,
+        SdfErrorKind::DuplicateBond {
+            first: 2,
+            second: 1,
+        },
+    );
+    check(
+        "M  V30 2 4 2 3",
+        "M  V30 2 5 2 3",
+        15,
+        SdfErrorKind::QueryBondType(5),
+    );
+    // Non-finite and non-numeric coordinates, bad symbols and options.
+    for text in ["NaN", "inf", "1e999", "abc"] {
+        check(
+            "M  V30 2 C 1.5 0.0 0.0 0 RAD=2",
+            &format!("M  V30 2 C {text} 0.0 0.0 0 RAD=2"),
+            9,
+            SdfErrorKind::InvalidNumber {
+                field: "x",
+                text: text.to_owned(),
+            },
+        );
+    }
+    check(
+        "M  V30 2 C 1.5",
+        "M  V30 2 Xx 1.5",
+        9,
+        SdfErrorKind::UnsupportedAtomSymbol("Xx".to_owned()),
+    );
+    check(
+        "M  V30 2 C 1.5",
+        "M  V30 3 C 1.5",
+        9,
+        SdfErrorKind::AtomIndexNotSequential {
+            expected: 2,
+            found: 3,
+        },
+    );
+    check(
+        "RAD=2",
+        "RAD=9",
+        9,
+        SdfErrorKind::InvalidV30Option {
+            key: "RAD",
+            text: "9".to_owned(),
+        },
+    );
+    check(
+        "RAD=2",
+        "RGROUPS=(1 1)",
+        9,
+        SdfErrorKind::UnsupportedV30Option {
+            block: "atom",
+            key: "RGROUPS".to_owned(),
+        },
+    );
+    check(
+        "RAD=2",
+        "RAD=2 RAD=1",
+        9,
+        SdfErrorKind::DuplicateV30Option("RAD".to_owned()),
+    );
+    // Malformed prefix and continuation lines.
+    check(
+        "M  V30 2 C 1.5 0.0 0.0 0 RAD=2",
+        "M  V3 2 C 1.5 0.0 0.0 0 RAD=2",
+        9,
+        SdfErrorKind::MalformedV30Line,
+    );
+    check(
+        "M  V30 CHG=-1 VAL=2\nM  V30 END ATOM",
+        "M  V30 CHG=-1 VAL=2 -\nBOGUS\nM  V30 END ATOM",
+        12,
+        SdfErrorKind::MalformedContinuation,
+    );
+    // Block structure: END CTAB mismatches, unsupported and duplicate blocks.
+    check(
+        "M  V30 END CTAB\nM  END",
+        "M  V30 END BOND\nM  END",
+        17,
+        SdfErrorKind::UnexpectedBlockKeyword {
+            expected: "END CTAB",
+            found: "END BOND".to_owned(),
+        },
+    );
+    check(
+        "M  V30 END CTAB\n",
+        "",
+        17,
+        SdfErrorKind::UnexpectedBlockKeyword {
+            expected: "END CTAB",
+            found: "M  END".to_owned(),
+        },
+    );
+    check(
+        "M  V30 END CTAB",
+        "M  V30 BEGIN SGROUP\nM  V30 END SGROUP\nM  V30 END CTAB",
+        17,
+        SdfErrorKind::UnsupportedBlock("SGROUP".to_owned()),
+    );
+    check(
+        "M  V30 END CTAB",
+        "M  V30 BEGIN BOND\nM  V30 END BOND\nM  V30 END CTAB",
+        17,
+        SdfErrorKind::DuplicateBlock("BOND"),
+    );
+    check(
+        "M  V30 END BOND",
+        "M  V30 END ATOM",
+        16,
+        SdfErrorKind::UnexpectedBlockKeyword {
+            expected: "END BOND",
+            found: "END ATOM".to_owned(),
+        },
+    );
+    check("M  END\n", "", 18, SdfErrorKind::MissingMEnd);
+    // A continuation pending at end of file is malformed, not truncated data.
+    let dangling = "x\n     RDKit          3D\n\n  0  0  0     0  0            999 V3000\nM  V30 BEGIN CTAB -\n";
+    assert_eq!(
+        parse_sdf_v3000(dangling.as_bytes()).unwrap_err().kind,
+        SdfErrorKind::MalformedContinuation
+    );
+    // Truncation anywhere is an error, never a partial record.
+    let truncated = V3000_ETHANOL.lines().take(9).collect::<Vec<_>>().join("\n");
+    assert_eq!(
+        parse_sdf_v3000(truncated.as_bytes()).unwrap_err().kind,
+        SdfErrorKind::Truncated {
+            section: "atom block"
+        }
+    );
+    assert_eq!(parse_sdf_v3000(b"").unwrap_err().kind, SdfErrorKind::Empty);
+    // 2D header with a nonzero z is inconsistent.
+    let flat = mutate(V3000_ETHANOL, "RDKit          3D", "RDKit          2D");
+    let flat = mutate(&flat, "2.1 1.2 0.0", "2.1 1.2 0.5");
+    assert_eq!(
+        v3000_error(&flat).kind,
+        SdfErrorKind::InconsistentDimensionality
+    );
+}
+
+#[test]
+fn sdf_v3000_reads_multiple_records_and_empty_bond_block() {
+    let two = format!("{}{}", V3000, V3000.replacen("v3000", "second", 1));
+    let document = parse_sdf_v3000(two.as_bytes()).unwrap();
+    assert_eq!(document.records.len(), 2);
+    assert_eq!(document.records[1].title, "second");
+    assert!(document.records[0].bonds.is_empty());
+    assert_eq!(
+        document.single().unwrap_err(),
+        StateError::RecordSelectionRequired { records: 2 }
+    );
+}
+
+const MMCIF: &str = "data_TEST
+# comment
+loop_
+_atom_site.group_PDB
+_atom_site.id
+_atom_site.type_symbol
+_atom_site.label_atom_id
+_atom_site.label_alt_id
+_atom_site.label_comp_id
+_atom_site.label_asym_id
+_atom_site.label_seq_id
+_atom_site.pdbx_PDB_ins_code
+_atom_site.Cartn_x
+_atom_site.Cartn_y
+_atom_site.Cartn_z
+_atom_site.occupancy
+_atom_site.B_iso_or_equiv
+_atom_site.pdbx_formal_charge
+_atom_site.auth_seq_id
+_atom_site.auth_asym_id
+_atom_site.pdbx_PDB_model_num
+ATOM 1 N N . GLY A 1 ? 1.000 2.000 3.000 1.00 10.50 ? 7 A 1
+ATOM 2 C CA A GLY A 1 ? 1.500 2.500 3.500 0.60 11.00 ? 7 A 1
+ATOM 3 C CA B GLY A 1 ? 1.600 2.600 3.600 0.40 12.00 ? 7 A 1
+HETATM 4 O \"O5'\" . HOH B . ? 4.0 5.0 6.0 1.00 20.0 1 101 B 1
+HETATM 5 FE FE . HEM A . ? 7.0 8.0 9.0 1.00 ? 2 8 A 1
+ATOM 6 N N . GLY A 1 ? 1.0 2.0 3.0 1.00 10.5 ? 7 A 2
+#
+";
+
+fn mmcif_error(input: &str) -> PdbError {
+    parse_mmcif_atom_sites(input.as_bytes()).expect_err("input must be rejected")
+}
+
+#[test]
+fn mmcif_atom_sites_parse_into_pdb_records() {
+    let records = parse_mmcif_atom_sites(MMCIF.as_bytes()).unwrap();
+    assert_eq!(records.dialect, PdbDialect::Mmcif);
+    assert_eq!(records.source_sha256, sha256_hex(MMCIF.as_bytes()));
+    assert_eq!(records.atoms.len(), 6);
+    let models: Vec<_> = records.models.iter().map(|m| m.serial).collect();
+    assert_eq!(models, [1, 2]);
+    assert_eq!(records.models[0].model_line, 22);
+    assert_eq!(records.models[0].endmdl_line, 26);
+
+    let n = &records.atoms[0];
+    assert_eq!((n.ordinal, n.line), (1, 22));
+    assert_eq!(n.info.kind, AtomRecordKind::Atom);
+    assert_eq!(n.info.serial, 1);
+    assert_eq!(n.info.name, "N");
+    assert_eq!(
+        n.info.altloc, None,
+        "'.' is absent, not a blank altloc char"
+    );
+    assert_eq!(n.info.chain, 'A');
+    assert_eq!(n.info.residue_seq, 7, "auth_seq_id is preferred");
+    assert_eq!(n.info.insertion_code, None);
+    assert_eq!(n.info.occupancy, Some(1.0));
+    assert_eq!(n.info.b_factor, Some(10.5));
+    assert_eq!(n.info.model, Some(1));
+    assert_eq!(n.element, Declared::Known("N".to_owned()));
+    assert_eq!(
+        n.formal_charge,
+        Declared::Unknown,
+        "'?' is unknown, not zero"
+    );
+    assert_eq!(n.position, fd_core::Vec3::new(1.0, 2.0, 3.0));
+
+    assert_eq!(records.atoms[1].info.altloc, Some('A'));
+    assert_eq!(records.atoms[2].info.altloc, Some('B'));
+    let water = &records.atoms[3];
+    assert_eq!(water.info.kind, AtomRecordKind::Hetatm);
+    assert_eq!(
+        water.info.name, "O5'",
+        "double-quoted token keeps its apostrophe"
+    );
+    assert_eq!(water.info.chain, 'B');
+    assert_eq!(
+        water.info.residue_seq, 101,
+        "label_seq_id '.' falls back to auth"
+    );
+    assert_eq!(water.formal_charge, Declared::Known(1));
+    let iron = &records.atoms[4];
+    assert_eq!(iron.element, Declared::Known("Fe".to_owned()));
+    assert_eq!(iron.info.b_factor, None);
+
+    // Format detection and the PDB-dialect entry point agree.
+    let detected = detect_input_format(Path::new("r.mmcif"), MMCIF.as_bytes()).unwrap();
+    assert_eq!(
+        detected.format,
+        InputFormat::Unsupported(UnsupportedFormat::Mmcif)
+    );
+    assert_eq!(detected.support, ParseSupport::RawRecordReader);
+    assert_eq!(
+        parse_pdb_raw_records(MMCIF.as_bytes(), PdbDialect::Mmcif).unwrap(),
+        records
+    );
+    let inspection = records.inspect();
+    assert_eq!(inspection.models, [1, 2]);
+    assert_eq!(inspection.altlocs.get(&'A'), Some(&1));
+    assert_eq!(inspection.chains.get(&'A'), Some(&5));
+    assert_eq!(inspection.hetatm_records, 2);
+
+    // Existing model/chain/altloc selection applies unchanged.
+    assert_eq!(
+        ChemicalState::from_pdb_records(&records, PdbModelSelection::NoModelRecords),
+        Err(StateError::ModelSelectionRequired { models: vec![1, 2] })
+    );
+    let state = ChemicalState::from_pdb_records(&records, PdbModelSelection::Model(1)).unwrap();
+    assert_eq!(ids(&state), [1, 2, 3, 4, 5]);
+    assert_eq!(
+        state.provenance.reader,
+        SourceReader::Pdb(PdbDialect::Mmcif)
+    );
+    assert!(state.bonds.is_empty());
+    let mut policy = PreparationPolicy::unspecified(PreparationMode::Auto, "mmcif-test");
+    policy.altloc = AltlocPolicy::Select('A');
+    policy.chains = ChainPolicy::Only(BTreeSet::from(['A']));
+    let selected = apply_preparation_policy(&state, &policy).unwrap();
+    assert_eq!(ids(&selected), [1, 2, 5]);
+}
+
+#[test]
+fn mmcif_rejects_missing_columns_and_malformed_rows() {
+    let drop_column = |tag: &str| mutate(MMCIF, &format!("_atom_site.{tag}\n"), "");
+    // Dropping a column also shifts every row, so only the missing-column
+    // diagnostic (raised before rows are read) is asserted.
+    for (tag, name) in [
+        ("Cartn_z", "Cartn_z"),
+        ("id", "id"),
+        ("type_symbol", "type_symbol"),
+        ("group_PDB", "group_PDB"),
+    ] {
+        let error = mmcif_error(&drop_column(tag));
+        assert_eq!(error.kind, PdbErrorKind::MmcifMissingColumn(name), "{tag}");
+        assert_eq!(error.line, 3, "{tag}: reported at the loop");
+    }
+    let no_chain = mutate(
+        &drop_column("auth_asym_id"),
+        "_atom_site.label_asym_id\n",
+        "",
+    );
+    assert_eq!(
+        mmcif_error(&no_chain).kind,
+        PdbErrorKind::MmcifMissingColumn("auth_asym_id")
+    );
+
+    let row_error = |from: &str, to: &str, line: usize, kind: PdbErrorKind| {
+        let error = mmcif_error(&mutate(MMCIF, from, to));
+        assert_eq!(error.kind, kind, "{from:?} -> {to:?}");
+        assert_eq!(error.line, line, "{from:?} -> {to:?}");
+    };
+    row_error(
+        "ATOM 2 C CA A GLY A 1 ? 1.500 2.500 3.500 0.60 11.00 ? 7 A 1\n",
+        "ATOM 2 C CA A GLY A 1 ? 1.500 2.500 3.500 0.60 11.00 ? 7 A\n",
+        27,
+        PdbErrorKind::MmcifMalformedLoop {
+            columns: 18,
+            values: 6 * 18 - 1,
+        },
+    );
+    for text in ["NaN", "inf", "1e999", "x"] {
+        row_error(
+            "1.500 2.500 3.500",
+            &format!("{text} 2.500 3.500"),
+            23,
+            PdbErrorKind::InvalidNumber {
+                field: "x",
+                text: text.to_owned(),
+            },
+        );
+    }
+    row_error(
+        "ATOM 2 C CA",
+        "ATOM 2 C ?",
+        23,
+        PdbErrorKind::MissingField { field: "atom name" },
+    );
+    row_error(
+        "1.500 2.500 3.500",
+        "1.500 ? 3.500",
+        23,
+        PdbErrorKind::MissingField { field: "y" },
+    );
+    row_error(
+        "ATOM 2 C",
+        "ATOM 2 Zz",
+        23,
+        PdbErrorKind::InvalidElement("Zz".to_owned()),
+    );
+    row_error(
+        "ATOM 2 C",
+        "ATOM two C",
+        23,
+        PdbErrorKind::InvalidNumber {
+            field: "id",
+            text: "two".to_owned(),
+        },
+    );
+    row_error(
+        "ATOM 3 C CA B",
+        "ATOM 2 C CA B",
+        24,
+        PdbErrorKind::DuplicateSerial {
+            serial: 2,
+            first_line: 23,
+        },
+    );
+    // label_asym_id is shadowed by auth_asym_id, so only the auth chain counts.
+    assert!(parse_mmcif_atom_sites(
+        mutate(MMCIF, "ATOM 1 N N . GLY A", "ATOM 1 N N . GLY AA").as_bytes()
+    )
+    .is_ok());
+    row_error(
+        "? 7 A 1\nATOM 2",
+        "? 7 AA 1\nATOM 2",
+        22,
+        PdbErrorKind::MmcifInvalidValue {
+            field: "chain",
+            text: "AA".to_owned(),
+        },
+    );
+    row_error(
+        "ATOM 1 N",
+        "WATER 1 N",
+        22,
+        PdbErrorKind::MmcifInvalidValue {
+            field: "group_PDB",
+            text: "WATER".to_owned(),
+        },
+    );
+    row_error(
+        "HETATM 5 FE FE . HEM A . ? 7.0 8.0 9.0 1.00 ? 2 8 A 1",
+        "HETATM 5 FE FE . HEM A . ? 7.0 8.0 9.0 1.00 ? 2 8 A 1\nATOM 7 C C . GLY A 1 ? 0 0 0 1 1 ? 7 A 1\nATOM 8 C C . GLY A 1 ? 0 0 0 1 1 ? 7 A 2\nATOM 9 C C . GLY A 1 ? 0 0 0 1 1 ? 7 A 1",
+        29,
+        PdbErrorKind::DuplicateModel(1),
+    );
+    // Lexical errors.
+    let unterminated = mutate(MMCIF, "\"O5'\"", "\"O5'");
+    let error = mmcif_error(&unterminated);
+    assert_eq!(error.kind, PdbErrorKind::MmcifUnterminatedQuote);
+    assert_eq!(error.line, 25);
+    let text_field = format!("{MMCIF}_entry.title\n;never closed\n");
+    assert_eq!(
+        mmcif_error(&text_field).kind,
+        PdbErrorKind::MmcifUnterminatedTextField
+    );
+    // Structure errors.
+    assert_eq!(
+        mmcif_error("loop_\n_atom_site.id\n1\n").kind,
+        PdbErrorKind::MmcifNoDataBlock
+    );
+    assert_eq!(
+        mmcif_error(&format!("{MMCIF}data_second\n")).kind,
+        PdbErrorKind::MmcifMultipleDataBlocks
+    );
+    assert_eq!(
+        mmcif_error("data_x\n_atom_site.id 1\n").kind,
+        PdbErrorKind::MmcifAtomSiteNotLoop
+    );
+    assert_eq!(
+        mmcif_error("data_x\n_entry.id 1abc\n").kind,
+        PdbErrorKind::NoAtomRecords
+    );
+    assert_eq!(
+        mmcif_error("data_x\nloop_\n_atom_site.id\n_atom_site.id\n1 2\n").kind,
+        PdbErrorKind::MmcifDuplicateColumn("_atom_site.id".to_owned())
+    );
+    assert_eq!(
+        mmcif_error("\u{ff}\u{fe}").kind,
+        PdbErrorKind::MmcifNoDataBlock
+    );
+    assert_eq!(
+        parse_mmcif_atom_sites(&[0x64, 0xff]).unwrap_err().kind,
+        PdbErrorKind::InvalidUtf8
+    );
+    assert_eq!(
+        parse_pdb_raw_records(b"", PdbDialect::Mmcif)
+            .unwrap_err()
+            .kind,
+        PdbErrorKind::MmcifNoDataBlock
+    );
+}
+
+#[test]
+fn mmcif_text_fields_and_other_categories_are_skipped_safely() {
+    let input = format!(
+        "{}_entry.title\n;multi\nline\n;\nloop_\n_chem_comp.id\n_chem_comp.name\nGLY 'glycine, free'\nHEM ?\n",
+        MMCIF.trim_end_matches("#\n")
+    );
+    assert_eq!(
+        parse_mmcif_atom_sites(input.as_bytes())
+            .unwrap()
+            .atoms
+            .len(),
+        6
+    );
+}
+
+#[test]
+fn xyz_parses_exact_rows_and_rejects_malformed_input() {
+    let valid =
+        "3\nwater  molecule\nO 0.0 0.0 0.1173\nH 0.0 0.7572 -0.4692\nH 0.0 -0.7572 -0.4692\n\n";
+    let document = parse_xyz(valid.as_bytes()).unwrap();
+    assert_eq!(document.comment, "water  molecule");
+    assert_eq!(document.source_sha256, sha256_hex(valid.as_bytes()));
+    let symbols: Vec<_> = document.atoms.iter().map(|a| a.symbol.as_str()).collect();
+    assert_eq!(symbols, ["O", "H", "H"]);
+    assert_eq!(document.atoms[1].number, 2);
+    assert_eq!(document.atoms[1].line, 4);
+    assert_eq!(
+        document.atoms[2].position,
+        fd_core::Vec3::new(0.0, -0.7572, -0.4692)
+    );
+    // A blank comment line and CRLF endings are fine.
+    assert!(parse_xyz(b"1\r\n\r\nHe 1 2 3\r\n").is_ok());
+
+    let error = |input: &str| parse_xyz(input.as_bytes()).expect_err("input must be rejected");
+    let expect = |input: &str, line: usize, kind: XyzErrorKind| {
+        let found = error(input);
+        assert_eq!((found.line, found.kind), (line, kind), "{input:?}");
+    };
+    expect("", 0, XyzErrorKind::Empty);
+    expect("0\nc\n", 1, XyzErrorKind::InvalidAtomCount("0".to_owned()));
+    expect(
+        "-1\nc\n",
+        1,
+        XyzErrorKind::InvalidAtomCount("-1".to_owned()),
+    );
+    expect(
+        "2.5\nc\nC 0 0 0\n",
+        1,
+        XyzErrorKind::InvalidAtomCount("2.5".to_owned()),
+    );
+    expect(
+        "x\nc\nC 0 0 0\n",
+        1,
+        XyzErrorKind::InvalidAtomCount("x".to_owned()),
+    );
+    expect("1\n", 1, XyzErrorKind::MissingComment);
+    expect(
+        "2\nc\nC 0 0 0\n",
+        3,
+        XyzErrorKind::Truncated {
+            declared: 2,
+            found: 1,
+        },
+    );
+    expect("1\nc\nC 0 0 0\nH 1 1 1\n", 4, XyzErrorKind::TrailingContent);
+    expect(
+        "1\nc\nC 0 0\n",
+        3,
+        XyzErrorKind::MalformedAtomRow { fields: 3 },
+    );
+    expect(
+        "1\nc\nC 0 0 0 0\n",
+        3,
+        XyzErrorKind::MalformedAtomRow { fields: 5 },
+    );
+    expect(
+        "1\nc\nXx 0 0 0\n",
+        3,
+        XyzErrorKind::UnknownElement("Xx".to_owned()),
+    );
+    expect(
+        "1\nc\nc 0 0 0\n",
+        3,
+        XyzErrorKind::UnknownElement("c".to_owned()),
+    );
+    expect(
+        "1\nc\n6 0 0 0\n",
+        3,
+        XyzErrorKind::UnknownElement("6".to_owned()),
+    );
+    for text in ["NaN", "inf", "-inf", "1e999", "1,5"] {
+        expect(
+            &format!("1\nc\nC 0 {text} 0\n"),
+            3,
+            XyzErrorKind::InvalidCoordinate {
+                axis: "y",
+                text: text.to_owned(),
+            },
+        );
+    }
+    assert_eq!(
+        parse_xyz(&[b'1', b'\n', 0xff]).unwrap_err().kind,
+        XyzErrorKind::InvalidUtf8
+    );
+
+    // Detection recognizes XYZ by extension plus a numeric first line.
+    let detected = detect_input_format(Path::new("m.XYZ"), valid.as_bytes()).unwrap();
+    assert_eq!(
+        detected.format,
+        InputFormat::Unsupported(UnsupportedFormat::Xyz)
+    );
+    assert_eq!(detected.support, ParseSupport::RawRecordReader);
+    assert!(matches!(
+        detect_input_format(Path::new("m.xyz"), GLY_3D.as_bytes()),
+        Err(FormatError::ContentMismatch {
+            found: ContentGuess::SdfV2000,
+            ..
+        })
+    ));
+    assert!(matches!(
+        detect_input_format(Path::new("m.sdf"), valid.as_bytes()),
+        Err(FormatError::ContentMismatch {
+            found: ContentGuess::Xyz,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn remaining_unsupported_formats_stay_explicit() {
+    let detect = |name: &str, bytes: &[u8]| detect_input_format(Path::new(name), bytes).unwrap();
+    for (name, bytes, kind) in [
+        (
+            "x.inchi",
+            &b"InChI=1S/CH4/h1H4"[..],
+            UnsupportedFormat::InChI,
+        ),
+        ("x.fasta", b">seq\nMKV\n", UnsupportedFormat::Fasta),
+        (
+            "x.zst",
+            &[0x28, 0xb5, 0x2f, 0xfd],
+            UnsupportedFormat::Compressed,
+        ),
+    ] {
+        let detected = detect(name, bytes);
+        assert_eq!(detected.format, InputFormat::Unsupported(kind), "{name}");
+        assert_eq!(detected.support, ParseSupport::NotImplemented, "{name}");
+    }
+    let sdf = detect("x.sdf", V3000_ETHANOL.as_bytes());
+    assert_eq!(
+        sdf.format,
+        InputFormat::Unsupported(UnsupportedFormat::SdfV3000)
+    );
+    assert_eq!(sdf.support, ParseSupport::RawRecordReader);
+    assert_eq!(
+        detect("x.sdf", GLY_3D.as_bytes()).format,
+        InputFormat::SdfV2000
+    );
 }

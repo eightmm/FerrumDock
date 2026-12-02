@@ -24,6 +24,7 @@ pub mod document;
 pub mod gateway;
 pub mod manifest;
 pub mod molecule;
+pub mod prep_adapter;
 
 mod sha256;
 pub mod typing;

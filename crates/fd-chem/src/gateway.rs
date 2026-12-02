@@ -13,8 +13,11 @@
 //! Rules enforced here:
 //! - [`detect_input_format`] needs a recognized extension *and* content that
 //!   validates as that format; disagreement is a [`FormatError`]. Detection is
-//!   not parse support ([`ParseSupport`]). SDF V3000 content is reported as
-//!   [`UnsupportedFormat::SdfV3000`] and [`parse_sdf_v2000`] rejects it.
+//!   not parse support ([`ParseSupport`]). SDF V3000, mmCIF and XYZ keep their
+//!   [`UnsupportedFormat`] tags (an existing public enum shape) but report
+//!   [`ParseSupport::RawRecordReader`]: read them with [`parse_sdf_v3000`],
+//!   [`parse_mmcif_atom_sites`] and [`parse_xyz`]. [`parse_sdf_v2000`] still
+//!   rejects V3000 content.
 //! - SDF dimensionality comes only from the header-line-2 dimensional code
 //!   (columns 21-22). `3D` is three-dimensional even if every z is 0 (a planar
 //!   molecule); `2D` is a depiction and any nonzero z is an error; anything
@@ -30,6 +33,7 @@
 
 use crate::{sha256_hex, MoleculeRole};
 use fd_core::Vec3;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
@@ -77,11 +81,14 @@ pub enum InputFormat {
     Unsupported(UnsupportedFormat),
 }
 
-/// Formats recognized only so they can be reported explicitly. SDF V3000 is
-/// identified from content. The others come from the extension; their own
-/// structure is not validated because nothing reads them, but text formats
-/// must be non-empty valid text that does not validate as a different known
-/// format, and compressed files must be non-empty (never decompressed).
+/// Formats that do not have an [`InputFormat`] variant of their own. SDF V3000
+/// is identified from content; mmCIF and XYZ from the extension plus a
+/// structural check (`data_` block with an `_atom_site.` category, or a
+/// positive atom count followed by a comment line). InChI and FASTA are
+/// extension-only and unread; text formats must be non-empty valid text that
+/// does not validate as a different known format, and compressed files must be
+/// non-empty (never decompressed). SDF V3000, mmCIF and XYZ are readable
+/// ([`ParseSupport::RawRecordReader`]); the rest are not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnsupportedFormat {
     SdfV3000,
@@ -97,7 +104,8 @@ pub enum ParseSupport {
     /// `load_prepared_molecule` with its manifest; [`parse_pdb_raw_records`]
     /// with [`PdbDialect::PdbqtCoordinatesOnly`] reads coordinates only.
     PreparedImporterWithManifest,
-    /// [`parse_sdf_v2000`] or [`parse_pdb_raw_records`].
+    /// [`parse_sdf_v2000`], [`parse_sdf_v3000`], [`parse_pdb_raw_records`],
+    /// [`parse_mmcif_atom_sites`] or [`parse_xyz`].
     RawRecordReader,
     NotImplemented,
 }
@@ -111,6 +119,8 @@ pub enum ContentGuess {
     Pdbqt,
     Mol2,
     Smiles,
+    Mmcif,
+    Xyz,
     Unrecognized,
 }
 
@@ -256,7 +266,12 @@ pub fn detect_input_format(path: &Path, bytes: &[u8]) -> Result<FormatDetection,
         }
         (Expected::Sdf, ContentGuess::SdfV3000) => (
             InputFormat::Unsupported(UnsupportedFormat::SdfV3000),
-            ParseSupport::NotImplemented,
+            ParseSupport::RawRecordReader,
+        ),
+        (Expected::Unsupported(kind @ UnsupportedFormat::Mmcif), ContentGuess::Mmcif)
+        | (Expected::Unsupported(kind @ UnsupportedFormat::Xyz), ContentGuess::Xyz) => (
+            InputFormat::Unsupported(kind),
+            ParseSupport::RawRecordReader,
         ),
         (Expected::Pdb, ContentGuess::Pdb) => (InputFormat::Pdb, ParseSupport::RawRecordReader),
         (Expected::Smiles, ContentGuess::Smiles) => {
@@ -307,6 +322,17 @@ fn sniff_content(bytes: &[u8]) -> ContentGuess {
                 _ => {}
             }
         }
+    }
+    if first_meaningful.is_some_and(|line| line.bytes.starts_with(b"data_")) {
+        return ContentGuess::Mmcif;
+    }
+    if lines.len() >= 2
+        && lines.first().is_some_and(|line| {
+            let text = line.bytes.trim_ascii();
+            !text.is_empty() && text.iter().all(u8::is_ascii_digit)
+        })
+    {
+        return ContentGuess::Xyz;
     }
     let mut pdb_atoms = 0usize;
     let mut pdbqt_atoms = 0usize;
@@ -607,8 +633,16 @@ pub struct SdfRecord {
     pub data_items: Vec<SdfDataItem>,
 }
 
+/// CTfile connection-table dialect of every record in a document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SdfVersion {
+    V2000,
+    V3000,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct SdfDocument {
+    pub version: SdfVersion,
     pub source_sha256: String,
     pub records: Vec<SdfRecord>,
 }
@@ -688,6 +722,45 @@ pub enum SdfErrorKind {
     InconsistentDimensionality,
     MalformedDataHeader,
     UnexpectedDataLine,
+    /// V3000: a line inside the CTAB does not start with `M  V30 `.
+    MalformedV30Line,
+    /// V3000: a continuation line (`-` at end of line) is not followed by an
+    /// `M  V30 ` line, or the block ends while one is pending.
+    MalformedContinuation,
+    /// V3000: a `BEGIN`/`END` keyword other than the one required here.
+    UnexpectedBlockKeyword {
+        expected: &'static str,
+        found: String,
+    },
+    /// V3000: a block this reader does not support (SGROUP, COLLECTION, ...).
+    UnsupportedBlock(String),
+    /// V3000: declared and actual atom/bond line counts differ.
+    CountMismatch {
+        block: &'static str,
+        declared: usize,
+        found: usize,
+    },
+    /// V3000: a block appears twice.
+    DuplicateBlock(&'static str),
+    /// V3000: a COUNTS/atom/bond line has the wrong number of fields.
+    MalformedV30Fields {
+        block: &'static str,
+    },
+    /// V3000: atom indices must be exactly 1..=n in file order.
+    AtomIndexNotSequential {
+        expected: usize,
+        found: i64,
+    },
+    /// V3000: an `KEY=value` option this reader does not interpret.
+    UnsupportedV30Option {
+        block: &'static str,
+        key: String,
+    },
+    InvalidV30Option {
+        key: &'static str,
+        text: String,
+    },
+    DuplicateV30Option(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -737,6 +810,10 @@ impl SdfDocument {
 /// fields after the chiral flag other than the version are obsolete and
 /// ignored. Implicit hydrogen counts are not computed.
 pub fn parse_sdf_v2000(bytes: &[u8]) -> Result<SdfDocument, SdfError> {
+    parse_sdf_records(bytes, SdfVersion::V2000)
+}
+
+fn parse_sdf_records(bytes: &[u8], version: SdfVersion) -> Result<SdfDocument, SdfError> {
     let file_error = |kind| SdfError {
         record: 0,
         line: 0,
@@ -764,7 +841,11 @@ pub fn parse_sdf_v2000(bytes: &[u8]) -> Result<SdfDocument, SdfError> {
                 limit: MAX_SDF_RECORDS,
             }));
         }
-        let (record, next, terminated) = parse_sdf_record(&lines, cursor, records.len() + 1)?;
+        let ordinal = records.len() + 1;
+        let (record, next, terminated) = match version {
+            SdfVersion::V2000 => parse_sdf_record(&lines, cursor, ordinal)?,
+            SdfVersion::V3000 => parse_sdf_record_v3000(&lines, cursor, ordinal)?,
+        };
         records.push(record);
         cursor = next;
         if !terminated {
@@ -772,6 +853,7 @@ pub fn parse_sdf_v2000(bytes: &[u8]) -> Result<SdfDocument, SdfError> {
         }
     }
     Ok(SdfDocument {
+        version,
         source_sha256: sha256_hex(bytes),
         records,
     })
@@ -1194,8 +1276,36 @@ fn parse_sdf_record(
         }
     }
 
-    // Data items, through `$$$$` or end of file.
-    index += 1;
+    let (data_items, index, terminated) = parse_data_items(&cursor, lines, index + 1)?;
+
+    let record = SdfRecord {
+        ordinal,
+        first_line: title_line.number,
+        title: cursor.text(title_line)?,
+        program_line: cursor.text(program_line)?,
+        comment: cursor.text(comment_line)?,
+        dimensionality,
+        chiral_flag,
+        atoms,
+        bonds,
+        charge_source: if property_charges {
+            SdfChargeSource::PropertyBlock
+        } else {
+            SdfChargeSource::AtomBlock
+        },
+        superseded_atom_block_codes: superseded,
+        data_items,
+    };
+    Ok((record, index, terminated))
+}
+
+/// Data items through `$$$$` or end of file, starting at `index`. Returns the
+/// items, the index after the record and whether `$$$$` terminated it.
+fn parse_data_items(
+    cursor: &SdfCursor<'_, '_>,
+    lines: &[Line<'_>],
+    mut index: usize,
+) -> Result<(Vec<SdfDataItem>, usize, bool), SdfError> {
     let mut data_items = Vec::new();
     let terminated = loop {
         let Some(line) = lines.get(index) else {
@@ -1238,25 +1348,7 @@ fn parse_sdf_record(
         data_items.push(item);
     };
 
-    let record = SdfRecord {
-        ordinal,
-        first_line: title_line.number,
-        title: cursor.text(title_line)?,
-        program_line: cursor.text(program_line)?,
-        comment: cursor.text(comment_line)?,
-        dimensionality,
-        chiral_flag,
-        atoms,
-        bonds,
-        charge_source: if property_charges {
-            SdfChargeSource::PropertyBlock
-        } else {
-            SdfChargeSource::AtomBlock
-        },
-        superseded_atom_block_codes: superseded,
-        data_items,
-    };
-    Ok((record, index, terminated))
+    Ok((data_items, index, terminated))
 }
 
 /// `M  CHG`/`M  RAD`/`M  ISO`: `nn8` entry count (1-8), then atom/value pairs.
@@ -1311,6 +1403,9 @@ pub enum PdbDialect {
     /// interpreted, so element and formal charge are [`Declared::Unknown`].
     /// Torsion-tree records are retained uninterpreted.
     PdbqtCoordinatesOnly,
+    /// mmCIF `_atom_site` loop, read by [`parse_mmcif_atom_sites`]. Not a
+    /// column dialect: [`parse_pdb_raw_records`] delegates to that reader.
+    Mmcif,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1448,6 +1543,30 @@ pub enum PdbErrorKind {
     AtomsOutsideModel,
     ConectWithoutPartners,
     UnsupportedConectColumns,
+    /// mmCIF: no `data_` block before the first item.
+    MmcifNoDataBlock,
+    MmcifMultipleDataBlocks,
+    /// A required `_atom_site.` column is absent (the tag name).
+    MmcifMissingColumn(&'static str),
+    MmcifDuplicateColumn(String),
+    /// The `_atom_site` category is not a `loop_` (single-atom item form).
+    MmcifAtomSiteNotLoop,
+    /// A loop's value count is not a multiple of its column count.
+    MmcifMalformedLoop {
+        columns: usize,
+        values: usize,
+    },
+    MmcifUnterminatedQuote,
+    MmcifUnterminatedTextField,
+    MmcifUnexpectedToken(String),
+    /// A required value is `?`/`.`, or an identifier does not fit the PDB-shaped
+    /// atom model (e.g. a multi-character chain ID).
+    MmcifInvalidValue {
+        field: &'static str,
+        text: String,
+    },
+    /// `PdbDialect::Mmcif` reached the fixed-column atom parser.
+    NotAColumnDialect,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1695,6 +1814,7 @@ fn parse_pdb_atom(
             }
             (String::new(), Declared::Unknown, Declared::Unknown)
         }
+        PdbDialect::Mmcif => return Err(PdbErrorKind::NotAColumnDialect),
     };
     Ok(PdbAtomRecord {
         ordinal,
@@ -1772,6 +1892,9 @@ fn parse_conect(
 /// hydrogen-bond/salt-bridge partners) are rejected. Hybrid-36 serials are
 /// rejected as invalid numbers.
 pub fn parse_pdb_raw_records(bytes: &[u8], dialect: PdbDialect) -> Result<PdbRecords, PdbError> {
+    if dialect == PdbDialect::Mmcif {
+        return parse_mmcif_atom_sites(bytes);
+    }
     if bytes.len() > MAX_INPUT_BYTES {
         return Err(PdbError {
             line: 0,
@@ -2002,6 +2125,1272 @@ impl PdbRecords {
     }
 }
 
+// ---------------------------------------------------------------- SDF V3000
+
+/// Largest atom or bond count accepted in a V3000 COUNTS line.
+pub const MAX_V3000_ENTRIES: i64 = 5_000_000;
+
+/// Reads every record of an SDF/MOL V3000 file into the same [`SdfRecord`]
+/// model as [`parse_sdf_v2000`]. Strictness matches V2000: element symbols
+/// only; query atoms, atom lists, R-groups, Sgroups, 3D constraints,
+/// collections, reaction fields and bond types 5-8 are rejected, never
+/// dropped. Atom indices must be exactly `1..=n` in file order so atom IDs stay
+/// source ordinals. Atom options `CHG`, `RAD`, `MASS`, `CFG` (parity) and `VAL`
+/// and bond option `CFG` are interpreted; any other option is an error.
+/// Continuation lines (`-` at the end of an `M  V30` line) are joined. Counts
+/// must match the blocks exactly, and every `BEGIN` needs its `END`.
+pub fn parse_sdf_v3000(bytes: &[u8]) -> Result<SdfDocument, SdfError> {
+    parse_sdf_records(bytes, SdfVersion::V3000)
+}
+
+const V30_PREFIX: &[u8] = b"M  V30 ";
+
+/// Next logical `M  V30` line (continuations joined): its first line number
+/// and the text after the prefix.
+fn v30_next(
+    cursor: &SdfCursor<'_, '_>,
+    index: &mut usize,
+    section: &'static str,
+) -> Result<(usize, String), SdfError> {
+    let first = cursor.line(*index, section)?;
+    if first.bytes.trim_ascii_end() == b"M  END" {
+        return Err(cursor.error(
+            first.number,
+            SdfErrorKind::UnexpectedBlockKeyword {
+                expected: "END CTAB",
+                found: "M  END".to_owned(),
+            },
+        ));
+    }
+    let mut content = String::new();
+    let mut line = first;
+    let mut continuing = false;
+    loop {
+        let Some(body) = line.bytes.strip_prefix(V30_PREFIX) else {
+            let kind = if continuing {
+                SdfErrorKind::MalformedContinuation
+            } else {
+                SdfErrorKind::MalformedV30Line
+            };
+            return Err(cursor.error(line.number, kind));
+        };
+        let body = text_of(body)
+            .ok_or_else(|| cursor.error(line.number, SdfErrorKind::InvalidUtf8))?
+            .trim_end();
+        *index += 1;
+        match body.strip_suffix('-') {
+            Some(head) => {
+                content.push_str(head);
+                match cursor.lines.get(*index) {
+                    Some(next) => {
+                        line = next;
+                        continuing = true;
+                    }
+                    None => {
+                        return Err(cursor.error(line.number, SdfErrorKind::MalformedContinuation))
+                    }
+                }
+            }
+            None => {
+                content.push_str(body);
+                return Ok((first.number, content));
+            }
+        }
+    }
+}
+
+fn v30_int(
+    cursor: &SdfCursor<'_, '_>,
+    line: usize,
+    text: &str,
+    field: &'static str,
+) -> Result<i64, SdfError> {
+    text.parse::<i64>().map_err(|_| {
+        cursor.error(
+            line,
+            SdfErrorKind::InvalidNumber {
+                field,
+                text: text.to_owned(),
+            },
+        )
+    })
+}
+
+/// Splits `KEY=value` tokens, rejecting repeated keys.
+fn v30_options<'t>(
+    cursor: &SdfCursor<'_, '_>,
+    line: usize,
+    tokens: &[&'t str],
+    block: &'static str,
+) -> Result<BTreeMap<&'t str, &'t str>, SdfError> {
+    let mut options = BTreeMap::new();
+    let mut open_list = false;
+    for token in tokens {
+        // Continuation of a parenthesized list value such as `RGROUPS=(1 1)`.
+        if open_list {
+            open_list = !token.ends_with(')');
+            continue;
+        }
+        let (key, value) = token
+            .split_once('=')
+            .filter(|(key, value)| !key.is_empty() && !value.is_empty())
+            .ok_or_else(|| cursor.error(line, SdfErrorKind::MalformedV30Fields { block }))?;
+        open_list = value.starts_with('(') && !value.ends_with(')');
+        if options.insert(key, value).is_some() {
+            return Err(cursor.error(line, SdfErrorKind::DuplicateV30Option(key.to_owned())));
+        }
+    }
+    Ok(options)
+}
+
+fn v30_option_int(
+    cursor: &SdfCursor<'_, '_>,
+    line: usize,
+    key: &'static str,
+    text: &str,
+    range: std::ops::RangeInclusive<i64>,
+) -> Result<i64, SdfError> {
+    text.parse::<i64>()
+        .ok()
+        .filter(|value| range.contains(value))
+        .ok_or_else(|| {
+            cursor.error(
+                line,
+                SdfErrorKind::InvalidV30Option {
+                    key,
+                    text: text.to_owned(),
+                },
+            )
+        })
+}
+
+fn parse_v30_atom(
+    cursor: &SdfCursor<'_, '_>,
+    line: usize,
+    content: &str,
+    expected_index: usize,
+) -> Result<SdfAtom, SdfError> {
+    let tokens: Vec<&str> = content.split_whitespace().collect();
+    if tokens.len() < 6 {
+        return Err(cursor.error(line, SdfErrorKind::MalformedV30Fields { block: "atom" }));
+    }
+    let index = v30_int(cursor, line, tokens[0], "atom index")?;
+    if index != expected_index as i64 {
+        return Err(cursor.error(
+            line,
+            SdfErrorKind::AtomIndexNotSequential {
+                expected: expected_index,
+                found: index,
+            },
+        ));
+    }
+    let symbol = tokens[1];
+    if !is_element_symbol(symbol) {
+        return Err(cursor.error(line, SdfErrorKind::UnsupportedAtomSymbol(symbol.to_owned())));
+    }
+    let coordinate = |text: &str, field: &'static str| {
+        parse_finite(text).ok_or_else(|| {
+            cursor.error(
+                line,
+                SdfErrorKind::InvalidNumber {
+                    field,
+                    text: text.to_owned(),
+                },
+            )
+        })
+    };
+    let position = Vec3::new(
+        coordinate(tokens[2], "x")?,
+        coordinate(tokens[3], "y")?,
+        coordinate(tokens[4], "z")?,
+    );
+    let mapping = v30_int(cursor, line, tokens[5], "atom-atom mapping number")?;
+    if mapping != 0 {
+        return Err(cursor.error(
+            line,
+            SdfErrorKind::QueryOrReactionField {
+                field: "atom-atom mapping number",
+                value: mapping,
+            },
+        ));
+    }
+    let options = v30_options(cursor, line, &tokens[6..], "atom")?;
+    let mut atom = SdfAtom {
+        number: expected_index,
+        line,
+        symbol: symbol.to_owned(),
+        position,
+        formal_charge: 0,
+        radical: Radical::Absent,
+        isotope: Isotope::Default,
+        stereo_parity: 0,
+        declared_valence: 0,
+    };
+    for (key, value) in options {
+        match key {
+            "CHG" => {
+                atom.formal_charge = v30_option_int(cursor, line, "CHG", value, -15..=15)? as i8
+            }
+            "RAD" => {
+                atom.radical = match v30_option_int(cursor, line, "RAD", value, 0..=3)? {
+                    0 => Radical::Absent,
+                    1 => Radical::Singlet,
+                    2 => Radical::Doublet,
+                    _ => Radical::Triplet,
+                }
+            }
+            "MASS" => {
+                atom.isotope = Isotope::MassNumber(v30_option_int(
+                    cursor,
+                    line,
+                    "MASS",
+                    value,
+                    1..=999,
+                )? as u16)
+            }
+            "CFG" => atom.stereo_parity = v30_option_int(cursor, line, "CFG", value, 0..=3)? as u8,
+            "VAL" => {
+                atom.declared_valence = v30_option_int(cursor, line, "VAL", value, 0..=15)? as u8
+            }
+            other => {
+                return Err(cursor.error(
+                    line,
+                    SdfErrorKind::UnsupportedV30Option {
+                        block: "atom",
+                        key: other.to_owned(),
+                    },
+                ))
+            }
+        }
+    }
+    Ok(atom)
+}
+
+fn parse_v30_bond(
+    cursor: &SdfCursor<'_, '_>,
+    line: usize,
+    content: &str,
+    expected_index: usize,
+    atom_count: usize,
+) -> Result<SdfBond, SdfError> {
+    let tokens: Vec<&str> = content.split_whitespace().collect();
+    if tokens.len() < 4 {
+        return Err(cursor.error(line, SdfErrorKind::MalformedV30Fields { block: "bond" }));
+    }
+    let index = v30_int(cursor, line, tokens[0], "bond index")?;
+    if index != expected_index as i64 {
+        return Err(cursor.error(
+            line,
+            SdfErrorKind::OutOfRange {
+                field: "bond index",
+                value: index,
+            },
+        ));
+    }
+    let bond_type = v30_int(cursor, line, tokens[1], "bond type")?;
+    let order = match bond_type {
+        1 => DeclaredBondOrder::Single,
+        2 => DeclaredBondOrder::Double,
+        3 => DeclaredBondOrder::Triple,
+        4 => DeclaredBondOrder::Aromatic,
+        5..=8 => return Err(cursor.error(line, SdfErrorKind::QueryBondType(bond_type))),
+        other => return Err(cursor.error(line, SdfErrorKind::InvalidBondType(other))),
+    };
+    let endpoint = |text: &str, field| -> Result<usize, SdfError> {
+        let atom = v30_int(cursor, line, text, field)?;
+        if atom < 1 || atom as usize > atom_count {
+            return Err(cursor.error(line, SdfErrorKind::BondAtomOutOfRange { atom }));
+        }
+        Ok(atom as usize)
+    };
+    let first = endpoint(tokens[2], "bond first atom")?;
+    let second = endpoint(tokens[3], "bond second atom")?;
+    let mut stereo = BondStereo::None;
+    for (key, value) in v30_options(cursor, line, &tokens[4..], "bond")? {
+        if key != "CFG" {
+            return Err(cursor.error(
+                line,
+                SdfErrorKind::UnsupportedV30Option {
+                    block: "bond",
+                    key: key.to_owned(),
+                },
+            ));
+        }
+        let code = v30_option_int(cursor, line, "CFG", value, 0..=3)?;
+        stereo = match (bond_type, code) {
+            (_, 0) => BondStereo::None,
+            (1, 1) => BondStereo::Up,
+            (1, 2) => BondStereo::Either,
+            (1, 3) => BondStereo::Down,
+            (2, 2) => BondStereo::CisTransEither,
+            _ => {
+                return Err(cursor.error(
+                    line,
+                    SdfErrorKind::InvalidBondStereo {
+                        bond_type,
+                        stereo: code,
+                    },
+                ))
+            }
+        };
+    }
+    if first == second {
+        return Err(cursor.error(line, SdfErrorKind::SelfBond { atom: first }));
+    }
+    Ok(SdfBond {
+        line,
+        first,
+        second,
+        order,
+        stereo,
+    })
+}
+
+/// Reads `M  V30` lines of one block through its `END` keyword.
+fn v30_block<T>(
+    cursor: &SdfCursor<'_, '_>,
+    index: &mut usize,
+    name: &'static str,
+    declared: usize,
+    mut parse_entry: impl FnMut(usize, &str, usize) -> Result<T, SdfError>,
+) -> Result<Vec<T>, SdfError> {
+    let end = if name == "ATOM" {
+        "END ATOM"
+    } else {
+        "END BOND"
+    };
+    let mut entries = Vec::with_capacity(declared.min(4096));
+    loop {
+        let (line, content) = v30_next(cursor, index, name_section(name))?;
+        let content = content.trim();
+        if content == end {
+            if entries.len() != declared {
+                return Err(cursor.error(
+                    line,
+                    SdfErrorKind::CountMismatch {
+                        block: name,
+                        declared,
+                        found: entries.len(),
+                    },
+                ));
+            }
+            return Ok(entries);
+        }
+        if content.starts_with("END ") || content.starts_with("BEGIN ") {
+            return Err(cursor.error(
+                line,
+                SdfErrorKind::UnexpectedBlockKeyword {
+                    expected: end,
+                    found: content.to_owned(),
+                },
+            ));
+        }
+        if entries.len() == declared {
+            return Err(cursor.error(
+                line,
+                SdfErrorKind::CountMismatch {
+                    block: name,
+                    declared,
+                    found: entries.len() + 1,
+                },
+            ));
+        }
+        entries.push(parse_entry(line, content, entries.len() + 1)?);
+    }
+}
+
+fn name_section(name: &'static str) -> &'static str {
+    if name == "ATOM" {
+        "atom block"
+    } else {
+        "bond block"
+    }
+}
+
+fn parse_sdf_record_v3000(
+    lines: &[Line<'_>],
+    start: usize,
+    ordinal: usize,
+) -> Result<(SdfRecord, usize, bool), SdfError> {
+    let cursor = SdfCursor {
+        lines,
+        record: ordinal,
+    };
+    let title_line = cursor.line(start, "header")?;
+    let program_line = cursor.line(start + 1, "header")?;
+    let comment_line = cursor.line(start + 2, "header")?;
+    let counts = cursor.line(start + 3, "counts line")?;
+    match cursor.field(counts, 33, 39, "counts version")?.trim() {
+        "V3000" => {}
+        "" => return Err(cursor.error(counts.number, SdfErrorKind::MissingCountsVersion)),
+        other => {
+            return Err(cursor.error(
+                counts.number,
+                SdfErrorKind::UnknownCountsVersion(other.to_owned()),
+            ))
+        }
+    }
+    cursor.require_zero(counts, 0, "V3000 counts-line atom count")?;
+    cursor.require_zero(counts, 3, "V3000 counts-line bond count")?;
+    let code = cursor.field(program_line, 20, 22, "header dimensional code")?;
+    let dimensionality = match code {
+        "3D" => Dimensionality::Declared3d,
+        "2D" => Dimensionality::Declared2d,
+        _ => Dimensionality::Undeclared,
+    };
+
+    let mut index = start + 4;
+    let (line, content) = v30_next(&cursor, &mut index, "CTAB")?;
+    if content.trim() != "BEGIN CTAB" {
+        return Err(cursor.error(
+            line,
+            SdfErrorKind::UnexpectedBlockKeyword {
+                expected: "BEGIN CTAB",
+                found: content,
+            },
+        ));
+    }
+    let (line, content) = v30_next(&cursor, &mut index, "COUNTS")?;
+    let tokens: Vec<&str> = content.split_whitespace().collect();
+    if tokens.first() != Some(&"COUNTS") {
+        return Err(cursor.error(
+            line,
+            SdfErrorKind::UnexpectedBlockKeyword {
+                expected: "COUNTS",
+                found: content.clone(),
+            },
+        ));
+    }
+    if !(6..=7).contains(&tokens.len()) {
+        return Err(cursor.error(line, SdfErrorKind::MalformedV30Fields { block: "COUNTS" }));
+    }
+    let number = |position: usize, field| v30_int(&cursor, line, tokens[position], field);
+    let atom_count = number(1, "atom count")?;
+    let bond_count = number(2, "bond count")?;
+    let sgroups = number(3, "sgroup count")?;
+    let constraints = number(4, "3D constraint count")?;
+    let chiral = number(5, "chiral flag")?;
+    for (field, value, range) in [
+        ("atom count", atom_count, 1..=MAX_V3000_ENTRIES),
+        ("bond count", bond_count, 0..=MAX_V3000_ENTRIES),
+        ("chiral flag", chiral, 0..=1),
+    ] {
+        if !range.contains(&value) {
+            return Err(cursor.error(line, SdfErrorKind::OutOfRange { field, value }));
+        }
+    }
+    for (field, value) in [
+        ("sgroup count", sgroups),
+        ("3D constraint count", constraints),
+    ] {
+        if value != 0 {
+            return Err(cursor.error(line, SdfErrorKind::QueryOrReactionField { field, value }));
+        }
+    }
+    let (atom_count, bond_count) = (atom_count as usize, bond_count as usize);
+
+    let mut atoms: Option<Vec<SdfAtom>> = None;
+    let mut bonds: Option<Vec<SdfBond>> = None;
+    loop {
+        let (line, content) = v30_next(&cursor, &mut index, "CTAB")?;
+        match content.trim() {
+            "BEGIN ATOM" => {
+                if atoms.is_some() {
+                    return Err(cursor.error(line, SdfErrorKind::DuplicateBlock("ATOM")));
+                }
+                atoms = Some(v30_block(
+                    &cursor,
+                    &mut index,
+                    "ATOM",
+                    atom_count,
+                    |line, content, expected| parse_v30_atom(&cursor, line, content, expected),
+                )?);
+            }
+            "BEGIN BOND" => {
+                if atoms.is_none() {
+                    return Err(cursor.error(
+                        line,
+                        SdfErrorKind::UnexpectedBlockKeyword {
+                            expected: "BEGIN ATOM",
+                            found: "BEGIN BOND".to_owned(),
+                        },
+                    ));
+                }
+                if bonds.is_some() {
+                    return Err(cursor.error(line, SdfErrorKind::DuplicateBlock("BOND")));
+                }
+                let parsed = v30_block(
+                    &cursor,
+                    &mut index,
+                    "BOND",
+                    bond_count,
+                    |line, content, expected| {
+                        parse_v30_bond(&cursor, line, content, expected, atom_count)
+                    },
+                )?;
+                let mut seen = BTreeSet::new();
+                for bond in &parsed {
+                    if !seen.insert((bond.first.min(bond.second), bond.first.max(bond.second))) {
+                        return Err(cursor.error(
+                            bond.line,
+                            SdfErrorKind::DuplicateBond {
+                                first: bond.first,
+                                second: bond.second,
+                            },
+                        ));
+                    }
+                }
+                bonds = Some(parsed);
+            }
+            "END CTAB" => break,
+            other => {
+                return Err(cursor.error(
+                    line,
+                    match other.strip_prefix("BEGIN ") {
+                        Some(name) => SdfErrorKind::UnsupportedBlock(name.to_owned()),
+                        None => SdfErrorKind::UnexpectedBlockKeyword {
+                            expected: "END CTAB",
+                            found: other.to_owned(),
+                        },
+                    },
+                ))
+            }
+        }
+    }
+    let end_line = index;
+    let atoms = atoms.ok_or_else(|| {
+        cursor.error(
+            lines
+                .get(end_line.saturating_sub(1))
+                .map_or(0, |l| l.number),
+            SdfErrorKind::CountMismatch {
+                block: "ATOM",
+                declared: atom_count,
+                found: 0,
+            },
+        )
+    })?;
+    let bonds = match bonds {
+        Some(bonds) => bonds,
+        None if bond_count == 0 => Vec::new(),
+        None => {
+            return Err(cursor.error(
+                lines
+                    .get(end_line.saturating_sub(1))
+                    .map_or(0, |l| l.number),
+                SdfErrorKind::CountMismatch {
+                    block: "BOND",
+                    declared: bond_count,
+                    found: 0,
+                },
+            ))
+        }
+    };
+    if dimensionality == Dimensionality::Declared2d
+        && atoms.iter().any(|atom| atom.position.z != 0.0)
+    {
+        return Err(cursor.error(
+            program_line.number,
+            SdfErrorKind::InconsistentDimensionality,
+        ));
+    }
+
+    let end = cursor.line(index, "M  END")?;
+    if end.bytes.trim_ascii_end() != b"M  END" {
+        return Err(cursor.error(end.number, SdfErrorKind::MissingMEnd));
+    }
+    let (data_items, index, terminated) = parse_data_items(&cursor, lines, index + 1)?;
+    let record = SdfRecord {
+        ordinal,
+        first_line: title_line.number,
+        title: cursor.text(title_line)?,
+        program_line: cursor.text(program_line)?,
+        comment: cursor.text(comment_line)?,
+        dimensionality,
+        chiral_flag: chiral == 1,
+        atoms,
+        bonds,
+        charge_source: SdfChargeSource::AtomBlock,
+        superseded_atom_block_codes: Vec::new(),
+        data_items,
+    };
+    Ok((record, index, terminated))
+}
+
+// ---------------------------------------------------------------- XYZ
+
+/// Largest atom count accepted in one XYZ file.
+pub const MAX_XYZ_ATOMS: usize = MAX_PDB_ATOM_RECORDS;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct XyzAtom {
+    /// 1-based row ordinal, the stable atom ID.
+    pub number: usize,
+    pub line: usize,
+    pub symbol: String,
+    pub position: Vec3,
+}
+
+/// One XYZ frame. XYZ declares no charges, bonds, units or dimensionality; the
+/// coordinates are taken as Cartesian angstrom by convention only.
+#[derive(Clone, Debug, PartialEq)]
+pub struct XyzDocument {
+    pub source_sha256: String,
+    pub comment: String,
+    pub atoms: Vec<XyzAtom>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum XyzErrorKind {
+    InputTooLarge {
+        bytes: usize,
+        limit: usize,
+    },
+    Empty,
+    InvalidUtf8,
+    /// Line 1 is not a positive integer.
+    InvalidAtomCount(String),
+    TooManyAtoms {
+        limit: usize,
+    },
+    MissingComment,
+    /// Fewer atom rows than declared.
+    Truncated {
+        declared: usize,
+        found: usize,
+    },
+    /// Non-blank content after the declared rows (multi-frame files are not
+    /// read).
+    TrailingContent,
+    MalformedAtomRow {
+        fields: usize,
+    },
+    UnknownElement(String),
+    InvalidCoordinate {
+        axis: &'static str,
+        text: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct XyzError {
+    /// 1-based line; 0 when not tied to one line.
+    pub line: usize,
+    pub kind: XyzErrorKind,
+}
+
+impl fmt::Display for XyzError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "XYZ line {}: {:?}", self.line, self.kind)
+    }
+}
+
+impl std::error::Error for XyzError {}
+
+/// Reads a single-frame XYZ file: a positive atom count, one comment line and
+/// exactly that many `<element> <x> <y> <z>` rows. Element symbols are matched
+/// exactly (case-sensitive); numbers and extra columns are never guessed.
+pub fn parse_xyz(bytes: &[u8]) -> Result<XyzDocument, XyzError> {
+    let error = |line, kind| XyzError { line, kind };
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Err(error(
+            0,
+            XyzErrorKind::InputTooLarge {
+                bytes: bytes.len(),
+                limit: MAX_INPUT_BYTES,
+            },
+        ));
+    }
+    if std::str::from_utf8(bytes).is_err() {
+        return Err(error(0, XyzErrorKind::InvalidUtf8));
+    }
+    let lines = split_lines(bytes);
+    let Some(first) = lines.first().filter(|_| !bytes.trim_ascii().is_empty()) else {
+        return Err(error(0, XyzErrorKind::Empty));
+    };
+    let count_text = text_of(first.bytes).unwrap_or_default().trim();
+    let declared = count_text
+        .bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then(|| count_text.parse::<usize>().ok())
+        .flatten()
+        .filter(|count| *count > 0)
+        .ok_or_else(|| error(1, XyzErrorKind::InvalidAtomCount(count_text.to_owned())))?;
+    if declared > MAX_XYZ_ATOMS {
+        return Err(error(
+            1,
+            XyzErrorKind::TooManyAtoms {
+                limit: MAX_XYZ_ATOMS,
+            },
+        ));
+    }
+    let comment = lines
+        .get(1)
+        .ok_or_else(|| error(1, XyzErrorKind::MissingComment))?;
+    let mut atoms = Vec::with_capacity(declared.min(4096));
+    for row in 0..declared {
+        let Some(line) = lines.get(2 + row) else {
+            let last = lines.last().map_or(0, |line| line.number);
+            return Err(error(
+                last,
+                XyzErrorKind::Truncated {
+                    declared,
+                    found: atoms.len(),
+                },
+            ));
+        };
+        let text = text_of(line.bytes).unwrap_or_default();
+        let fields: Vec<&str> = text.split_whitespace().collect();
+        let [symbol, x, y, z] = fields.as_slice() else {
+            return Err(error(
+                line.number,
+                XyzErrorKind::MalformedAtomRow {
+                    fields: fields.len(),
+                },
+            ));
+        };
+        if !is_element_symbol(symbol) {
+            return Err(error(
+                line.number,
+                XyzErrorKind::UnknownElement((*symbol).to_owned()),
+            ));
+        }
+        let coordinate = |text: &str, axis| {
+            parse_finite(text).ok_or_else(|| {
+                error(
+                    line.number,
+                    XyzErrorKind::InvalidCoordinate {
+                        axis,
+                        text: text.to_owned(),
+                    },
+                )
+            })
+        };
+        atoms.push(XyzAtom {
+            number: row + 1,
+            line: line.number,
+            symbol: (*symbol).to_owned(),
+            position: Vec3::new(
+                coordinate(x, "x")?,
+                coordinate(y, "y")?,
+                coordinate(z, "z")?,
+            ),
+        });
+    }
+    if let Some(extra) = lines.iter().skip(2 + declared).find(|l| !is_blank(l.bytes)) {
+        return Err(error(extra.number, XyzErrorKind::TrailingContent));
+    }
+    Ok(XyzDocument {
+        source_sha256: sha256_hex(bytes),
+        comment: text_of(comment.bytes).unwrap_or_default().to_owned(),
+        atoms,
+    })
+}
+
+// ---------------------------------------------------------------- mmCIF
+
+struct CifToken<'a> {
+    text: Cow<'a, str>,
+    line: usize,
+    /// Quoted or text-field values are never placeholders or keywords.
+    quoted: bool,
+}
+
+/// Streaming CIF 1.1 tokenizer: whitespace-separated tokens, `'`/`"` quoting
+/// (a closing quote must be followed by whitespace or end of line), `;` text
+/// fields at line start and `#` comments.
+struct CifLexer<'a> {
+    lines: Vec<&'a str>,
+    row: usize,
+    col: usize,
+    peeked: Option<CifToken<'a>>,
+}
+
+impl<'a> CifLexer<'a> {
+    fn next(&mut self) -> Result<Option<CifToken<'a>>, PdbError> {
+        if let Some(token) = self.peeked.take() {
+            return Ok(Some(token));
+        }
+        self.scan()
+    }
+
+    fn peek(&mut self) -> Result<Option<&CifToken<'a>>, PdbError> {
+        if self.peeked.is_none() {
+            self.peeked = self.scan()?;
+        }
+        Ok(self.peeked.as_ref())
+    }
+
+    fn scan(&mut self) -> Result<Option<CifToken<'a>>, PdbError> {
+        loop {
+            let Some(&line) = self.lines.get(self.row) else {
+                return Ok(None);
+            };
+            let number = self.row + 1;
+            let bytes = line.as_bytes();
+            let error = |kind| PdbError { line: number, kind };
+            if self.col == 0 && bytes.first() == Some(&b';') {
+                let mut text = String::from(&line[1..]);
+                let mut end = self.row + 1;
+                loop {
+                    let Some(&next) = self.lines.get(end) else {
+                        return Err(error(PdbErrorKind::MmcifUnterminatedTextField));
+                    };
+                    if next.starts_with(';') {
+                        self.row = end;
+                        self.col = 1;
+                        return Ok(Some(CifToken {
+                            text: Cow::Owned(text),
+                            line: number,
+                            quoted: true,
+                        }));
+                    }
+                    text.push('\n');
+                    text.push_str(next);
+                    end += 1;
+                }
+            }
+            while bytes.get(self.col).is_some_and(u8::is_ascii_whitespace) {
+                self.col += 1;
+            }
+            match bytes.get(self.col) {
+                None | Some(b'#') => {
+                    self.row += 1;
+                    self.col = 0;
+                }
+                Some(&quote @ (b'\'' | b'"')) => {
+                    let start = self.col + 1;
+                    let close = (start..bytes.len()).find(|&at| {
+                        bytes[at] == quote && bytes.get(at + 1).is_none_or(u8::is_ascii_whitespace)
+                    });
+                    let Some(close) = close else {
+                        return Err(error(PdbErrorKind::MmcifUnterminatedQuote));
+                    };
+                    self.col = close + 1;
+                    return Ok(Some(CifToken {
+                        text: Cow::Borrowed(&line[start..close]),
+                        line: number,
+                        quoted: true,
+                    }));
+                }
+                Some(_) => {
+                    let start = self.col;
+                    let end = (start..bytes.len())
+                        .find(|&at| bytes[at].is_ascii_whitespace())
+                        .unwrap_or(bytes.len());
+                    self.col = end;
+                    return Ok(Some(CifToken {
+                        text: Cow::Borrowed(&line[start..end]),
+                        line: number,
+                        quoted: false,
+                    }));
+                }
+            }
+        }
+    }
+}
+
+fn cif_is_reserved(token: &CifToken<'_>) -> bool {
+    if token.quoted {
+        return false;
+    }
+    let lower = token.text.to_ascii_lowercase();
+    lower.starts_with('_')
+        || lower.starts_with("data_")
+        || lower.starts_with("save_")
+        || matches!(lower.as_str(), "loop_" | "global_" | "stop_")
+}
+
+/// Resolved `_atom_site` column positions.
+struct AtomSiteColumns {
+    group: usize,
+    serial: usize,
+    name: usize,
+    residue_name: usize,
+    chain: usize,
+    residue_seq: usize,
+    x: usize,
+    y: usize,
+    z: usize,
+    element: usize,
+    altloc: Option<usize>,
+    insertion: Option<usize>,
+    occupancy: Option<usize>,
+    b_factor: Option<usize>,
+    charge: Option<usize>,
+    model: Option<usize>,
+}
+
+impl AtomSiteColumns {
+    fn resolve(tags: &[(String, usize)]) -> Result<Self, PdbError> {
+        let mut index: BTreeMap<&str, usize> = BTreeMap::new();
+        for (position, (tag, line)) in tags.iter().enumerate() {
+            let name = tag.get("_atom_site.".len()..).unwrap_or_default();
+            if index.insert(name, position).is_some() {
+                return Err(PdbError {
+                    line: *line,
+                    kind: PdbErrorKind::MmcifDuplicateColumn(tag.clone()),
+                });
+            }
+        }
+        let find = |name: &str| index.get(name.to_ascii_lowercase().as_str()).copied();
+        let first_of = |names: &[&'static str]| -> Result<usize, PdbError> {
+            names.iter().find_map(|name| find(name)).ok_or(PdbError {
+                line: 0,
+                kind: PdbErrorKind::MmcifMissingColumn(names[0]),
+            })
+        };
+        Ok(Self {
+            group: first_of(&["group_PDB"])?,
+            serial: first_of(&["id"])?,
+            name: first_of(&["label_atom_id", "auth_atom_id"])?,
+            residue_name: first_of(&["label_comp_id", "auth_comp_id"])?,
+            chain: first_of(&["auth_asym_id", "label_asym_id"])?,
+            residue_seq: first_of(&["auth_seq_id", "label_seq_id"])?,
+            x: first_of(&["Cartn_x"])?,
+            y: first_of(&["Cartn_y"])?,
+            z: first_of(&["Cartn_z"])?,
+            element: first_of(&["type_symbol"])?,
+            altloc: find("label_alt_id"),
+            insertion: find("pdbx_PDB_ins_code"),
+            occupancy: find("occupancy"),
+            b_factor: find("B_iso_or_equiv"),
+            charge: find("pdbx_formal_charge"),
+            model: find("pdbx_PDB_model_num"),
+        })
+    }
+}
+
+/// Reads the `_atom_site` loop of a single-block mmCIF file into
+/// [`PdbRecords`] with [`PdbDialect::Mmcif`], so the model, chain, altloc and
+/// hetero policies of [`ChemicalState::from_pdb_records`] and
+/// [`apply_preparation_policy`] apply unchanged.
+///
+/// Required columns: `group_PDB`, `id`, `Cartn_x/y/z`, `type_symbol`, an atom
+/// name (`label_atom_id` or `auth_atom_id`), a component (`label_comp_id` or
+/// `auth_comp_id`), a chain (`auth_asym_id`, else `label_asym_id`) and a
+/// residue number (`auth_seq_id`, else `label_seq_id`). Optional columns:
+/// `label_alt_id`, `pdbx_PDB_ins_code`, `occupancy`, `B_iso_or_equiv`,
+/// `pdbx_formal_charge`, `pdbx_PDB_model_num`. Unquoted `?`/`.` mean absent:
+/// an error for required values, unknown for optional ones (never zero).
+///
+/// When the model-number column exists every atom carries `Some(model)`, so a
+/// state must name its model explicitly, even for a one-model file. Chain,
+/// altloc and insertion IDs must be one character (the shared atom model is
+/// PDB-shaped); longer IDs are rejected, not truncated. Only `_atom_site` is
+/// interpreted: other categories (`struct_conn`, `chem_comp_bond`, ...) are
+/// skipped, so the resulting state has no declared bonds.
+pub fn parse_mmcif_atom_sites(bytes: &[u8]) -> Result<PdbRecords, PdbError> {
+    let error = |line, kind| PdbError { line, kind };
+    if bytes.len() > MAX_INPUT_BYTES {
+        return Err(error(
+            0,
+            PdbErrorKind::InputTooLarge {
+                bytes: bytes.len(),
+                limit: MAX_INPUT_BYTES,
+            },
+        ));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| error(0, PdbErrorKind::InvalidUtf8))?;
+    let mut lexer = CifLexer {
+        lines: text
+            .split('\n')
+            .map(|line| line.strip_suffix('\r').unwrap_or(line))
+            .collect(),
+        row: 0,
+        col: 0,
+        peeked: None,
+    };
+    let mut seen_block = false;
+    let mut records: Option<(Vec<PdbAtomRecord>, Vec<PdbModelSpan>)> = None;
+    while let Some(token) = lexer.next()? {
+        let line = token.line;
+        let lower = token.text.to_ascii_lowercase();
+        if !token.quoted && lower.starts_with("data_") {
+            if seen_block {
+                return Err(error(line, PdbErrorKind::MmcifMultipleDataBlocks));
+            }
+            seen_block = true;
+            continue;
+        }
+        if !seen_block {
+            return Err(error(line, PdbErrorKind::MmcifNoDataBlock));
+        }
+        if !token.quoted && lower == "loop_" {
+            let mut tags: Vec<(String, usize)> = Vec::new();
+            while let Some(next) = lexer.peek()? {
+                if next.quoted || !next.text.starts_with('_') {
+                    break;
+                }
+                let (name, at) = (next.text.to_ascii_lowercase(), next.line);
+                tags.push((name, at));
+                lexer.next()?;
+            }
+            if tags.is_empty() {
+                return Err(error(
+                    line,
+                    PdbErrorKind::MmcifMalformedLoop {
+                        columns: 0,
+                        values: 0,
+                    },
+                ));
+            }
+            let site_tags = tags
+                .iter()
+                .filter(|(tag, _)| tag.starts_with("_atom_site."))
+                .count();
+            let mut values: Vec<CifToken<'_>> = Vec::new();
+            let mut last_line = line;
+            while let Some(next) = lexer.peek()? {
+                if cif_is_reserved(next) {
+                    break;
+                }
+                last_line = next.line;
+                if site_tags > 0 {
+                    if let Some(value) = lexer.next()? {
+                        values.push(value);
+                    }
+                } else {
+                    lexer.next()?;
+                }
+            }
+            if site_tags == 0 {
+                continue;
+            }
+            if site_tags != tags.len() {
+                return Err(error(
+                    line,
+                    PdbErrorKind::MmcifUnexpectedToken(
+                        tags.iter()
+                            .find(|(tag, _)| !tag.starts_with("_atom_site."))
+                            .map(|(tag, _)| tag.clone())
+                            .unwrap_or_default(),
+                    ),
+                ));
+            }
+            if records.is_some() {
+                return Err(error(
+                    line,
+                    PdbErrorKind::MmcifDuplicateColumn("_atom_site loop".to_owned()),
+                ));
+            }
+            records = Some(read_atom_site_rows(&tags, &values, line, last_line)?);
+            continue;
+        }
+        if !token.quoted && lower.starts_with('_') {
+            if lower.starts_with("_atom_site.") {
+                return Err(error(line, PdbErrorKind::MmcifAtomSiteNotLoop));
+            }
+            match lexer.next()? {
+                Some(value) if !cif_is_reserved(&value) => {}
+                _ => {
+                    return Err(error(
+                        line,
+                        PdbErrorKind::MmcifUnexpectedToken(token.text.into_owned()),
+                    ))
+                }
+            }
+            continue;
+        }
+        return Err(error(
+            line,
+            PdbErrorKind::MmcifUnexpectedToken(token.text.into_owned()),
+        ));
+    }
+    let (atoms, models) = records.ok_or_else(|| {
+        error(
+            0,
+            if seen_block {
+                PdbErrorKind::NoAtomRecords
+            } else {
+                PdbErrorKind::MmcifNoDataBlock
+            },
+        )
+    })?;
+    if atoms.is_empty() {
+        return Err(error(0, PdbErrorKind::NoAtomRecords));
+    }
+    Ok(PdbRecords {
+        source_sha256: sha256_hex(bytes),
+        dialect: PdbDialect::Mmcif,
+        atoms,
+        conect: Vec::new(),
+        ter_lines: Vec::new(),
+        end_line: None,
+        models,
+        other: Vec::new(),
+    })
+}
+
+fn read_atom_site_rows(
+    tags: &[(String, usize)],
+    values: &[CifToken<'_>],
+    loop_line: usize,
+    last_line: usize,
+) -> Result<(Vec<PdbAtomRecord>, Vec<PdbModelSpan>), PdbError> {
+    let columns = AtomSiteColumns::resolve(tags).map_err(|mut error| {
+        if error.line == 0 {
+            error.line = loop_line;
+        }
+        error
+    })?;
+    let width = tags.len();
+    if values.len() % width != 0 {
+        return Err(PdbError {
+            line: last_line,
+            kind: PdbErrorKind::MmcifMalformedLoop {
+                columns: width,
+                values: values.len(),
+            },
+        });
+    }
+    let mut atoms: Vec<PdbAtomRecord> = Vec::new();
+    let mut models: Vec<PdbModelSpan> = Vec::new();
+    let mut serials: BTreeMap<(Option<i64>, i64), usize> = BTreeMap::new();
+    for row in values.chunks_exact(width) {
+        let line = row.first().map_or(loop_line, |cell| cell.line);
+        let error = |kind| PdbError { line, kind };
+        if atoms.len() == MAX_PDB_ATOM_RECORDS {
+            return Err(error(PdbErrorKind::TooManyAtomRecords {
+                limit: MAX_PDB_ATOM_RECORDS,
+            }));
+        }
+        let cell = |at: usize| &row[at];
+        // `None` for the unquoted placeholders `?` and `.`.
+        let value = |at: usize| {
+            let token = cell(at);
+            (token.quoted || !matches!(token.text.as_ref(), "?" | ".")).then(|| token.text.trim())
+        };
+        let required = |at: usize, field: &'static str| {
+            value(at)
+                .filter(|text| !text.is_empty())
+                .ok_or_else(|| error(PdbErrorKind::MissingField { field }))
+        };
+        let single_char = |text: &str, field: &'static str| {
+            let mut chars = text.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) if c.is_ascii_graphic() => Ok(c),
+                _ => Err(error(PdbErrorKind::MmcifInvalidValue {
+                    field,
+                    text: text.to_owned(),
+                })),
+            }
+        };
+        let number = |text: &str, field: &'static str| {
+            parse_finite(text).ok_or_else(|| {
+                error(PdbErrorKind::InvalidNumber {
+                    field,
+                    text: text.to_owned(),
+                })
+            })
+        };
+        let integer = |text: &str, field: &'static str| {
+            text.parse::<i64>().map_err(|_| {
+                error(PdbErrorKind::InvalidNumber {
+                    field,
+                    text: text.to_owned(),
+                })
+            })
+        };
+
+        let kind = match required(columns.group, "group_PDB")? {
+            "ATOM" => AtomRecordKind::Atom,
+            "HETATM" => AtomRecordKind::Hetatm,
+            other => {
+                return Err(error(PdbErrorKind::MmcifInvalidValue {
+                    field: "group_PDB",
+                    text: other.to_owned(),
+                }))
+            }
+        };
+        let serial = integer(required(columns.serial, "id")?, "id")?;
+        let name = required(columns.name, "atom name")?;
+        let residue_name = required(columns.residue_name, "residue name")?;
+        let chain = single_char(required(columns.chain, "chain")?, "chain")?;
+        let seq_text = required(columns.residue_seq, "residue seq")?;
+        let residue_seq = i32::try_from(integer(seq_text, "residue seq")?).map_err(|_| {
+            error(PdbErrorKind::InvalidNumber {
+                field: "residue seq",
+                text: seq_text.to_owned(),
+            })
+        })?;
+        let optional_char = |at: Option<usize>, field: &'static str| {
+            at.and_then(value)
+                .filter(|text| !text.is_empty())
+                .map(|text| single_char(text, field))
+                .transpose()
+        };
+        let altloc = optional_char(columns.altloc, "label_alt_id")?;
+        let insertion_code = optional_char(columns.insertion, "pdbx_PDB_ins_code")?;
+        let optional_float = |at: Option<usize>, field: &'static str| {
+            at.and_then(value)
+                .map(|text| number(text, field))
+                .transpose()
+        };
+        let occupancy = optional_float(columns.occupancy, "occupancy")?;
+        let b_factor = optional_float(columns.b_factor, "B_iso_or_equiv")?;
+        let position = Vec3::new(
+            number(required(columns.x, "x")?, "x")?,
+            number(required(columns.y, "y")?, "y")?,
+            number(required(columns.z, "z")?, "z")?,
+        );
+        let element = match value(columns.element).filter(|text| !text.is_empty()) {
+            Some(text) => normalize_pdb_element(text).map_err(error)?,
+            None => Declared::Unknown,
+        };
+        let formal_charge = match columns.charge.and_then(value) {
+            Some(text) => i8::try_from(integer(text, "pdbx_formal_charge")?)
+                .ok()
+                .filter(|charge| (-15..=15).contains(charge))
+                .map(Declared::Known)
+                .ok_or_else(|| error(PdbErrorKind::InvalidCharge(text.to_owned())))?,
+            None => Declared::Unknown,
+        };
+        let model = match columns.model {
+            Some(at) => Some(integer(required(at, "model number")?, "model number")?),
+            None => None,
+        };
+        if let Some(serial_model) = model {
+            if let Some(span) = models.last_mut().filter(|span| span.serial == serial_model) {
+                span.endmdl_line = line;
+            } else if models.iter().any(|span| span.serial == serial_model) {
+                return Err(error(PdbErrorKind::DuplicateModel(serial_model)));
+            } else {
+                models.push(PdbModelSpan {
+                    serial: serial_model,
+                    model_line: line,
+                    endmdl_line: line,
+                });
+            }
+        }
+        if let Some(first_line) = serials.insert((model, serial), line) {
+            return Err(error(PdbErrorKind::DuplicateSerial { serial, first_line }));
+        }
+        atoms.push(PdbAtomRecord {
+            ordinal: atoms.len() + 1,
+            line,
+            info: PdbAtomInfo {
+                kind,
+                serial,
+                name: name.to_owned(),
+                altloc,
+                residue_name: residue_name.to_owned(),
+                chain,
+                residue_seq,
+                insertion_code,
+                occupancy,
+                b_factor,
+                segment: String::new(),
+                model,
+            },
+            position,
+            element,
+            formal_charge,
+        });
+    }
+    Ok((atoms, models))
+}
+
 // ---------------------------------------------------------------- chemical state
 
 /// Stable atom identifier: the 1-based source ordinal (SDF atom number, or
@@ -2012,6 +3401,7 @@ pub struct AtomId(pub usize);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceReader {
     SdfV2000,
+    SdfV3000,
     Pdb(PdbDialect),
 }
 
@@ -2245,7 +3635,10 @@ impl ChemicalState {
                 record.superseded_atom_block_codes
             ));
         }
-        let reader = SourceReader::SdfV2000;
+        let reader = match document.version {
+            SdfVersion::V2000 => SourceReader::SdfV2000,
+            SdfVersion::V3000 => SourceReader::SdfV3000,
+        };
         let selection = SourceSelection::SdfRecord(ordinal);
         Ok(Self {
             state_id: raw_state_id(&document.source_sha256, reader, selection),
@@ -2361,6 +3754,13 @@ impl ChemicalState {
             .cloned()
             .collect();
         let mut notes = Vec::new();
+        if records.dialect == PdbDialect::Mmcif {
+            notes.push(
+                "mmCIF _atom_site only: other categories (struct_conn, chem_comp_bond, ...) \
+                 are not read, so no bonds are declared"
+                    .to_owned(),
+            );
+        }
         if records.dialect == PdbDialect::PdbqtCoordinatesOnly {
             notes.push(
                 "PDBQT coordinate dialect: columns 67-80 (partial charge, AD type) not \
@@ -3111,7 +4511,9 @@ impl KeyEncoder {
 fn encode_reader(encoder: &mut KeyEncoder, reader: SourceReader) {
     let tag = match reader {
         SourceReader::SdfV2000 => "sdf-v2000",
+        SourceReader::SdfV3000 => "sdf-v3000",
         SourceReader::Pdb(PdbDialect::Pdb) => "pdb",
+        SourceReader::Pdb(PdbDialect::Mmcif) => "mmcif-atom-site",
         SourceReader::Pdb(PdbDialect::PdbqtCoordinatesOnly) => "pdbqt-coordinates-only",
     };
     encoder.text("reader", tag);
