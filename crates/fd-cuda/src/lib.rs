@@ -587,3 +587,5 @@ pub use local_opt::{
     LocalOptLigandDesc, LocalOptOptions, LocalOptPoseF32, LocalOptPoseResult, LocalOptTermination,
     LocalOptVariantParams, TorsionJointDesc, FD_LBFGS_MAX_HISTORY, FD_NO_XS_TYPE,
 };
+
+pub mod heterogeneous;
