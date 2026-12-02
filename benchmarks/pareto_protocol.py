@@ -31,6 +31,7 @@ import math
 import os
 import statistics
 import sys
+import tempfile
 from pathlib import Path
 
 SCHEMA = "fd-pareto-protocol-v1"
@@ -59,6 +60,12 @@ def _finite_positive(value):
 def _finite_nonneg(value):
     return (isinstance(value, (int, float)) and not isinstance(value, bool)
             and math.isfinite(value) and value >= 0)
+
+
+def _valid_digests(value):
+    return (isinstance(value, dict) and len(value) > 0
+            and all(isinstance(k, str) and k and isinstance(v, str) and v
+                    for k, v in value.items()))
 
 
 class Config:
@@ -97,13 +104,14 @@ class Config:
 
 def run_record(engine, case, seed, repeat, profile, status, wall_s, raw=None, sym=None,
                best_raw=None, best_sym=None, sym_exact=None, evaluations=None,
-               input_digests=None, output_sha256=None):
+               input_digests=None, output_sha256=None, timing_source=None):
     """The normalized run row every analysis function consumes."""
     return {"engine": engine, "case": case, "seed": seed, "repeat": repeat,
             "profile": profile, "status": status, "wall_s": wall_s,
             "top1_raw": raw, "top1_sym": sym, "best_raw": best_raw, "best_sym": best_sym,
             "sym_exact": sym_exact, "evaluations": evaluations,
-            "input_digests": input_digests, "output_sha256": output_sha256}
+            "input_digests": input_digests, "output_sha256": output_sha256,
+            "timing_source": timing_source}
 
 
 def _argv_value(argv, flag):
@@ -127,15 +135,23 @@ def runs_from_latency_report(report):
     for row in report.get("runs", []):
         metrics = row.get("metrics") or {}
         done = row.get("status") == "completed"
-        wall = row.get("process_wall_seconds") if done else row.get(
-            "wall_seconds_including_validation", row.get("process_wall_seconds"))
+        if done:
+            wall = row.get("process_wall_seconds")
+            timing_source = "process_wall_seconds"
+        elif "wall_seconds_including_validation" in row:
+            wall = row.get("wall_seconds_including_validation")
+            timing_source = "wall_seconds_including_validation"
+        else:
+            wall = row.get("process_wall_seconds")
+            timing_source = "process_wall_seconds"
         out.append(run_record(
             row.get("engine"), row.get("case"), row.get("seed"), row.get("repeat", 0),
             _argv_value(row.get("argv"), "--scoring"), row.get("status"), wall,
             metrics.get("top1_direct"), metrics.get("top1_graph_diagnostic"),
             metrics.get("best_direct"), metrics.get("best_graph_diagnostic"),
             metrics.get("graph_enumeration_complete"), None,
-            (report.get("cases") or {}).get(row.get("case")), row.get("output_sha256")))
+            (report.get("cases") or {}).get(row.get("case")), row.get("output_sha256"),
+            timing_source=timing_source))
     return out
 
 
@@ -151,23 +167,59 @@ def runs_from_fd008(doc, profile):
     for row in doc.get("runs", []):
         if row.get("profile") != profile:
             continue
-        total_ms = row.get("total_ms")
-        if total_ms is None:
-            total_ms = row.get("manifest_total_ms")
-        if total_ms is None:
-            total_ms = row.get("subprocess_wall_ms")
+        total_ms, timing_source = None, None
+        for field in ("total_ms", "manifest_total_ms", "subprocess_wall_ms"):
+            if row.get(field) is not None:
+                total_ms = row[field]
+                timing_source = field
+                break
+        status = row.get("status", "completed")
+        sym_exact = row["sym_exact"] if "sym_exact" in row else True
         out.append(run_record(
             row.get("tool"), row.get("complex"), row.get("seed"), 0, row.get("profile"),
-            "completed", None if total_ms is None else total_ms / 1000.0,
+            status, None if total_ms is None else total_ms / 1000.0,
             row.get("top1_raw_rmsd_a"), row.get("top1_sym_rmsd_a"),
-            row.get("best_raw_rmsd_a"), row.get("best_sym_rmsd_a"), True,
-            row.get("total_evaluations"), None, None))
+            row.get("best_raw_rmsd_a"), row.get("best_sym_rmsd_a"), sym_exact,
+            row.get("total_evaluations"), None, None, timing_source=timing_source))
     return out
+
+
+def declared_from_doc(doc, fd008_profile=None):
+    """Return ``(declared_runs, expected_units)`` from metadata, never row counts."""
+    schema = doc.get("schema")
+    if schema == "fd-engine-latency-v1":
+        expected_units = None
+        settings = doc.get("settings")
+        if isinstance(settings, dict):
+            cases = settings.get("cases")
+            seeds = settings.get("seeds")
+            repeats = settings.get("repeats", 1)
+            if isinstance(cases, list) and isinstance(seeds, list):
+                if not _is_int(repeats) or repeats < 1:
+                    raise ProtocolError(["settings.repeats must be a positive integer"])
+                expected_units = {
+                    (c, s, r) for c in cases for s in seeds for r in range(repeats)
+                }
+        declared = doc.get("declared_runs")
+        if declared is not None:
+            if not _is_int(declared) or declared < 0:
+                raise ProtocolError(["declared_runs must be a non-negative integer"])
+        elif expected_units is not None and isinstance(doc.get("engines"), dict) and doc["engines"]:
+            declared = len(doc["engines"]) * len(expected_units)
+        return declared, expected_units
+    if schema == "fd008-upstream-comparison-v1":
+        declared = doc.get("declared_runs")
+        if declared is None and isinstance(doc.get("declared_runs_by_profile"), dict):
+            declared = doc["declared_runs_by_profile"].get(fd008_profile)
+        if declared is not None and (not _is_int(declared) or declared < 0):
+            raise ProtocolError(["declared_runs must be a non-negative integer"])
+        return declared, None
+    return None, None
 
 
 # ---------------------------------------------------------------- validation
 
-def validate(runs, config, declared_runs=None):
+def validate(runs, config, declared_runs=None, expected_units=None):
     """Raise ProtocolError listing every problem; return the runs otherwise."""
     problems = []
     if declared_runs is not None and declared_runs != len(runs):
@@ -234,6 +286,14 @@ def validate(runs, config, declared_runs=None):
             extra = sorted(units[name] - reference, key=repr)
             problems.append(f"{name!r} and {config.baseline!r} differ in case/seed/repeat units "
                             f"(missing {missing[:3]}, extra {extra[:3]})")
+    if expected_units is not None:
+        for name in (config.baseline, config.candidate):
+            if name in units and units[name] != expected_units:
+                missing = sorted(expected_units - units[name], key=repr)
+                extra = sorted(units[name] - expected_units, key=repr)
+                problems.append(
+                    f"{name!r} does not cover declared settings units "
+                    f"(missing {missing[:3]}, extra {extra[:3]})")
     if reference is not None and len({(c, s) for c, s, _ in reference}) < config.min_units:
         problems.append(f"fewer than {config.min_units} (case, seed) units")
     digests = {}
@@ -242,6 +302,10 @@ def validate(runs, config, declared_runs=None):
         if d is None:
             if config.require_input_digests:
                 problems.append(f"{r.get('engine')}/{r.get('case')}: input digests are required but missing")
+            continue
+        if not _valid_digests(d):
+            problems.append(
+                f"{r.get('engine')}/{r.get('case')}: input digests must be a non-empty string mapping")
             continue
         prior = digests.setdefault(r.get("case"), d)
         if prior != d:
@@ -393,11 +457,24 @@ def seed_variance(runs, config):
     return {"stdev": "sample standard deviation (n-1) across seeds", "by_engine": out}
 
 
-def analyze(runs, config, declared_runs=None):
+def analyze(runs, config, declared_runs=None, expected_units=None):
     """Validate, then compute every protocol quantity. Pure and deterministic."""
-    validate(runs, config, declared_runs)
+    validate(runs, config, declared_runs, expected_units=expected_units)
     scope = [r for r in runs if r["engine"] in (config.baseline, config.candidate)]
     first = scope[0]
+    timing_sources = {
+        eng: sorted({r["timing_source"] for r in scope if r["engine"] == eng and r.get("timing_source")})
+        for eng in (config.baseline, config.candidate)
+    }
+    limits = [
+        "quality is RMSD to a crystal pose, not binding affinity",
+        "timings come from the recorded runs; hardware and effort settings are not normalized",
+        "symmetry values are graph-label diagnostics unless sym_exact is true",
+        "repeated seeds are not independent trials of an algorithm's variance across inputs",
+    ]
+    if (timing_sources[config.baseline] and timing_sources[config.candidate]
+            and timing_sources[config.baseline] != timing_sources[config.candidate]):
+        limits.append("baseline and candidate timings use different recorded timing fields")
     return {
         "schema": SCHEMA,
         "baseline": config.baseline, "candidate": config.candidate,
@@ -405,14 +482,12 @@ def analyze(runs, config, declared_runs=None):
         "units": len({(r["case"], r["seed"]) for r in scope if r["engine"] == config.baseline}),
         "runs_analyzed": len(scope),
         "ignored_engines": sorted({r["engine"] for r in runs} - {config.baseline, config.candidate}),
+        "timing_sources_by_engine": timing_sources,
         "matched_quality": matched_quality(scope, config),
         "fixed_time_success": fixed_time(scope, config),
         "symmetry_vs_raw": symmetry_vs_raw(scope, config),
         "seed_variance": seed_variance(scope, config),
-        "limits": ["quality is RMSD to a crystal pose, not binding affinity",
-                   "timings come from the recorded runs; hardware and effort settings are not normalized",
-                   "symmetry values are graph-label diagnostics unless sym_exact is true",
-                   "repeated seeds are not independent trials of an algorithm's variance across inputs"],
+        "limits": limits,
     }
 
 
@@ -442,25 +517,52 @@ def main(argv=None):
     p.add_argument("--quality-thresholds", nargs="+", type=float)
     p.add_argument("--time-budgets", nargs="+", type=float, default=[1, 2, 5, 10, 30, 60])
     p.add_argument("--expected-profile")
+    p.add_argument("--expected-runs", type=int)
     p.add_argument("--no-require-digests", action="store_true")
     p.add_argument("--exclude-inexact-symmetry", action="store_true")
     p.add_argument("--out")
     args = p.parse_args(argv)
     try:
-        runs, declared = [], 0
+        runs = []
+        expected_units = set()
+        has_expected_units = False
+        declared_sum = 0
+        all_docs_declared = True
+        per_doc_problems = []
         for path in args.report:
             doc = _load(path)
             if doc.get("schema") == "fd-engine-latency-v1":
-                runs += runs_from_latency_report(doc)
-                declared += len(doc.get("runs", []))
+                part = runs_from_latency_report(doc)
             else:
                 part = runs_from_fd008(doc, args.fd008_profile)
-                runs += part
-                declared += len(part)
+            runs += part
+            doc_declared, doc_units = declared_from_doc(doc, args.fd008_profile)
+            if doc_declared is not None:
+                if doc_declared != len(part):
+                    per_doc_problems.append(
+                        f"{path}: declared {doc_declared} runs but {len(part)} rows present")
+                declared_sum += doc_declared
+            else:
+                all_docs_declared = False
+            if doc_units is not None:
+                expected_units |= doc_units
+                has_expected_units = True
+        if per_doc_problems:
+            raise ProtocolError(per_doc_problems)
+        declared_runs = (
+            args.expected_runs
+            if args.expected_runs is not None
+            else (declared_sum if all_docs_declared else None)
+        )
         config = Config(args.baseline, args.candidate, args.success_rmsd, args.rmsd_kind,
                         args.quality_thresholds, args.time_budgets, args.expected_profile,
                         not args.no_require_digests, args.exclude_inexact_symmetry)
-        text = to_json(analyze(runs, config, declared))
+        text = to_json(analyze(
+            runs,
+            config,
+            declared_runs=declared_runs,
+            expected_units=(expected_units if has_expected_units else None),
+        ))
     except (ProtocolError, OSError, ValueError, KeyError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -469,9 +571,29 @@ def main(argv=None):
         if out.exists():
             print(f"error: {out} exists; refusing to overwrite", file=sys.stderr)
             return 2
-        temp = out.with_suffix(out.suffix + ".tmp")
-        temp.write_text(text)
-        os.replace(temp, out)
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=out.parent,
+                prefix=f".{out.name}.tmp-",
+                delete=False,
+            ) as handle:
+                tmp_path = Path(handle.name)
+                handle.write(text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.link(tmp_path, out)
+        except FileExistsError:
+            print(f"error: {out} exists; refusing to overwrite", file=sys.stderr)
+            return 2
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink()
+                except FileNotFoundError:
+                    pass
     else:
         sys.stdout.write(text)
     return 0

@@ -24,6 +24,9 @@ use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub const CHECKPOINT_SCHEMA_VERSION: u32 = 1;
 const MAGIC: &[u8; 8] = b"FDCKPT\0\x01";
@@ -467,11 +470,13 @@ pub fn write_checkpoint(path: &Path, cp: &SearchCheckpoint) -> Result<(), Checkp
         .ok_or(CheckpointError::InvalidField("path"))?
         .to_string_lossy()
         .into_owned();
-    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.tmp-{}-{seq}", std::process::id()));
+    let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     let result = (|| -> Result<(), CheckpointError> {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(&bytes)?;
         f.sync_all()?;
+        drop(f);
         fs::rename(&tmp, path)?;
         File::open(dir)?.sync_all()?;
         Ok(())

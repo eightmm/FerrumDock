@@ -851,6 +851,34 @@ fn checkpoint_file_write_read_atomic_and_overwrite() {
 }
 
 #[test]
+fn concurrent_checkpoint_writers_never_collide_or_corrupt() {
+    let t = TempDir::new();
+    let path = Arc::new(t.0.join("concurrent.fdckpt"));
+    let base = checkpoint();
+    let handles: Vec<_> = (0..6u64)
+        .map(|tid| {
+            let (path, mut cp) = (path.clone(), base.clone());
+            std::thread::spawn(move || {
+                for step in 0..8u64 {
+                    cp.seed = tid * 100 + step;
+                    write_checkpoint(&path, &cp).unwrap();
+                }
+            })
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap();
+    }
+    let decoded = read_checkpoint(&path, &base.run_digest).unwrap();
+    assert!(decoded.seed < 600);
+    let entries: Vec<_> = std::fs::read_dir(&t.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["concurrent.fdckpt"]);
+}
+
+#[test]
 fn hashing_and_digest_contract() {
     sha256_known_vectors();
     digest_hex_roundtrip_and_rejection();

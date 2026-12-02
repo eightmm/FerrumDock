@@ -49,6 +49,7 @@ fn same(a: &DockResult, b: &DockResult) -> bool {
 
 #[test]
 fn cpu_run_is_deterministic_and_independent_of_how_inputs_are_supplied() {
+    assert_eq!(request().optimizer, OptimizerVariant::Opt00Bfgs);
     let a = dock(&request(), None).expect("dock");
     let b = dock(&request(), None).expect("dock");
     assert!(same(&a, &b));
@@ -190,6 +191,33 @@ fn bad_inputs_are_input_errors_not_panics_or_silent_defaults() {
             ..
         })
     ));
+
+    // Malformed provenance digests return Input errors rather than panicking.
+    for bad_sha in ["", "abcd", "0123456789abcdef\u{00e9}"] {
+        let mut bad_lig = prepared("one_torsion_ligand.fdmol");
+        bad_lig.provenance.input_sha256 = bad_sha.to_string();
+        let mut r = request();
+        r.ligand = MoleculeSource::Prepared(Box::new(bad_lig));
+        assert!(matches!(
+            dock(&r, None),
+            Err(DockError::Input {
+                what: "ligand provenance",
+                ..
+            })
+        ));
+
+        let mut bad_rec = prepared("mini_receptor.fdmol");
+        bad_rec.provenance.input_sha256 = bad_sha.to_string();
+        let mut r = request();
+        r.receptor = MoleculeSource::Prepared(Box::new(bad_rec));
+        assert!(matches!(
+            dock(&r, None),
+            Err(DockError::Input {
+                what: "receptor provenance",
+                ..
+            })
+        ));
+    }
 }
 
 #[test]

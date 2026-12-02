@@ -562,8 +562,7 @@ impl DiskCache {
                         return Err(CacheError::UnexpectedPath(path));
                     }
                     if path.extension().and_then(|e| e.to_str()) != Some(ENTRY_EXT) {
-                        // Leftover temp files are ignored by eviction accounting
-                        // and removed only when stale (see `put`).
+                        // Leftover temp files are excluded from eviction accounting.
                         continue;
                     }
                     files.push((path, meta.len(), meta.modified()?));

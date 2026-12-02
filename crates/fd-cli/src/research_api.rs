@@ -114,7 +114,7 @@ impl DockRequest {
             search_box,
             profile: ScoringProfileId::Vina,
             backend: Backend::Cpu,
-            optimizer: OptimizerVariant::Opt01Lbfgs,
+            optimizer: OptimizerVariant::Opt00Bfgs,
             seed: 0,
             exhaustiveness: 8,
             mc_steps: 16,
@@ -314,6 +314,22 @@ fn load(source: &MoleculeSource, what: &'static str) -> Result<PreparedMolecule,
     }
 }
 
+fn validate_sha256_prefix(what: &'static str, sha: &str) -> Result<u64, DockError> {
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(DockError::Input {
+            what,
+            message: format!(
+                "provenance input_sha256 must be 64 ASCII hex digits, got length {}",
+                sha.len()
+            ),
+        });
+    }
+    u64::from_str_radix(&sha[..16], 16).map_err(|e| DockError::Input {
+        what,
+        message: format!("invalid provenance input_sha256 prefix: {e}"),
+    })
+}
+
 fn request_digest(req: &DockRequest, receptor_sha: &str, ligand_sha: &str) -> String {
     let bits = |v: f64| format!("{:016x}", (v + 0.0).to_bits());
     let b = &req.search_box;
@@ -363,6 +379,10 @@ pub fn dock(req: &DockRequest, cancel: Option<&AtomicBool>) -> Result<DockResult
     let prepare_start = Instant::now();
     let receptor = load(&req.receptor, "receptor")?;
     let ligand = load(&req.ligand, "ligand")?;
+    let _receptor_hash =
+        validate_sha256_prefix("receptor provenance", &receptor.provenance.input_sha256)?;
+    let ligand_identity_hash =
+        validate_sha256_prefix("ligand provenance", &ligand.provenance.input_sha256)?;
     let system = build_molecular_system_with_profile(
         &receptor,
         &ligand,
@@ -400,8 +420,7 @@ pub fn dock(req: &DockRequest, cancel: Option<&AtomicBool>) -> Result<DockResult
     bounds.feasibility_tolerance_angstrom = FEASIBILITY_BOX_TOLERANCE_ANGSTROM;
     let mut cfg = SearchConfig::new(bounds);
     cfg.seed = req.seed;
-    cfg.ligand_identity_hash =
-        u64::from_str_radix(&ligand.provenance.input_sha256[..16], 16).unwrap_or(0);
+    cfg.ligand_identity_hash = ligand_identity_hash;
     cfg.num_chains = req.exhaustiveness;
     cfg.proposals_per_chain = req.mc_steps;
     cfg.temperature_energy = MC_TEMPERATURE_KCAL_MOL;

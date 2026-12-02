@@ -166,9 +166,11 @@ class Validation(unittest.TestCase):
         self.assertTrue(any("mixed scoring profiles" in p for p in self.problems(mixed)))
         self.assertTrue(any("'vinardo' is required" in p for p in self.problems(base, expected_profile="vinardo")))
         self.assertTrue(any("name its scoring profile" in p for p in self.problems([dict(r, profile=None) for r in base])))
-        # Digests are mandatory unless explicitly waived.
+        # Digests are mandatory unless explicitly waived, and empty dicts never satisfy strict mode.
         no_digest = [dict(r, input_digests=None) for r in base]
         self.assertTrue(any("digests are required" in p for p in self.problems(no_digest)))
+        empty_digest = [dict(r, input_digests={}) for r in base]
+        self.assertTrue(any("non-empty string mapping" in p for p in self.problems(empty_digest)))
         PP.analyze(no_digest, cfg(require_input_digests=False))
         # Comparing an engine with itself, or naming an engine that has no runs.
         with self.assertRaises(PP.ProtocolError):
@@ -274,6 +276,20 @@ class Adapters(unittest.TestCase):
         self.assertTrue(ratio is None or ratio > 0)
         with self.assertRaises(PP.ProtocolError):
             PP.runs_from_fd008({"schema": "x"}, "vina")
+        # Explicit failed rows keep failure status and mixed timing sources are flagged.
+        synthetic = {
+            "schema": "fd008-upstream-comparison-v1",
+            "runs": [
+                {"tool": "vina-1.2.7-cpu8", "complex": "3ptb", "profile": "vina", "seed": 42,
+                 "total_ms": 500.0, "top1_raw_rmsd_a": 1.1, "status": "failed"},
+                {"tool": "ferrumdock-cuda-baseline", "complex": "3ptb", "profile": "vina", "seed": 42,
+                 "manifest_total_ms": 100.0, "top1_raw_rmsd_a": 1.2},
+            ],
+        }
+        srows = PP.runs_from_fd008(synthetic, "vina")
+        sout = PP.analyze(srows, PP.Config("vina-1.2.7-cpu8", "ferrumdock-cuda-baseline", require_input_digests=False))
+        self.assertEqual(sout["fixed_time_success"]["by_engine"]["vina-1.2.7-cpu8"]["60"]["successes"], 0)
+        self.assertIn("baseline and candidate timings use different recorded timing fields", sout["limits"])
 
 
 class Cli(unittest.TestCase):
@@ -306,6 +322,28 @@ class Cli(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertIn("differ in case/seed/repeat units", err.getvalue())
             self.assertFalse(target.exists())
+            # Truncated report missing a seed declared in settings is rejected, and existing .tmp is preserved.
+            sidecar_tmp = tmp / "fresh.json.tmp"
+            sidecar_tmp.write_text("keep-me")
+            truncated = Adapters().report()
+            truncated["settings"] = {"cases": ["3ptb"], "seeds": [1, 2], "repeats": 1}
+            truncated["engines"] = {"fd-opt00": {}, "fd-opt01": {}}
+            truncated["runs"] = [r for r in truncated["runs"] if r["seed"] == 1]
+            trunc_path = tmp / "trunc.json"
+            trunc_path.write_text(json.dumps(truncated))
+            fresh_out = tmp / "fresh.json"
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                code = PP.main(["--report", str(trunc_path), "--baseline", "fd-opt00", "--candidate", "fd-opt01",
+                                "--out", str(fresh_out)])
+            self.assertEqual(code, 2)
+            self.assertIn("declared 4 runs", err.getvalue())
+            # Verify --out leaves an unrelated <out>.tmp untouched on valid write.
+            report["settings"] = {"cases": ["3ptb"], "seeds": [1], "repeats": 1}
+            report["engines"] = {"fd-opt00": {}, "fd-opt01": {}}
+            path.write_text(json.dumps(report))
+            self.assertEqual(PP.main(["--report", str(path), "--baseline", "fd-opt00", "--candidate", "fd-opt01",
+                                      "--out", str(fresh_out)]), 0)
+            self.assertEqual(sidecar_tmp.read_text(), "keep-me")
 
 
 if __name__ == "__main__":
