@@ -585,3 +585,25 @@ fn live_gpu_screen_four_complexes_with_cached_device_grids() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn cuda_local_evals_above_u32_is_rejected_before_execution() {
+    let dir = scratch("cuda-local-evals");
+    let out_dir = dir.join("out");
+    let manifest = write_manifest(&dir, &[task("a", "3ptb", "")]);
+    let output = screen(
+        &manifest,
+        &out_dir,
+        &["--backend", "cuda", "--local-evals", "4294967296"],
+    );
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("local_evals"));
+    assert!(!out_dir.exists());
+
+    let manifest = write_manifest(&dir, &[task("a", "3ptb", r#", "local_evals": 4294967296"#)]);
+    let output = screen(&manifest, &out_dir, &["--backend", "cuda"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("local_evals"));
+    assert!(!out_dir.exists());
+    fs::remove_dir_all(dir).unwrap();
+}

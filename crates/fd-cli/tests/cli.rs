@@ -762,3 +762,55 @@ fn inspect_input_rejects_oversized_file_before_reading_it() {
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("limit"));
 }
+
+#[test]
+fn inspect_input_selects_blank_chain_id_explicitly_under_strict_policy() {
+    let dir = scratch("inspect-blank-chain");
+    let pdb = format!(
+        "{}{}END\n",
+        pdb_atom(1, " CA ", ' ', ' ', 1, 1.0),
+        pdb_atom(2, " CA ", ' ', 'A', 2, 3.0)
+    );
+    let path = write(&dir, "blank.pdb", &pdb);
+
+    let ambiguous = run(&["inspect-input", &path, "--policy", "strict"]);
+    assert_eq!(ambiguous.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&ambiguous.stdout).contains("status = policy-not-satisfied"));
+
+    for chains in [" ", " ,A"] {
+        let output = run(&[
+            "inspect-input",
+            &path,
+            "--policy",
+            "strict",
+            "--chains",
+            chains,
+        ]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{chains:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let blank_only = run(&[
+        "inspect-input",
+        &path,
+        "--policy",
+        "strict",
+        "--chains",
+        " ",
+    ]);
+    let text = String::from_utf8_lossy(&blank_only.stdout);
+    assert!(text.contains("policy.chains = Only({' '})"), "{text}");
+    let both = run(&[
+        "inspect-input",
+        &path,
+        "--policy",
+        "strict",
+        "--chains",
+        " ,A",
+    ]);
+    assert!(String::from_utf8_lossy(&both.stdout).contains("policy.chains = Only({' ', 'A'})"));
+    std::fs::remove_dir_all(dir).unwrap();
+}

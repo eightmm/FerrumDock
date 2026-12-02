@@ -218,7 +218,7 @@ fn parse_args(args: &[String]) -> Result<Args, (u8, String)> {
                 for part in raw.split(',') {
                     let mut letters = part.chars();
                     match (letters.next(), letters.next()) {
-                        (Some(chain), None) if chain.is_ascii_graphic() => {
+                        (Some(chain), None) if chain == ' ' || chain.is_ascii_graphic() => {
                             if !set.insert(chain) {
                                 return Err(usage_err(format!("duplicate chain '{chain}'")));
                             }

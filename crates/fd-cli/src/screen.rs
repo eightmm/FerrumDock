@@ -27,9 +27,10 @@ use fd_optim::streaming::{
 };
 
 use crate::dock::{
-    checked_effort, exec_err, parse_pos_usize, usage_err, BackendKind, BoxSpec, DockArgs, DockGrid,
-    GridCharge, PreparedDock, ScoringKind, SearchRun, TotalClock, DEFAULT_EXHAUSTIVENESS,
-    DEFAULT_LOCAL_EVALS, DEFAULT_MC_STEPS, DEFAULT_NUM_MODES, DEFAULT_SEED, DEFAULT_SPACING,
+    checked_effort_for_backend, exec_err, failed_search_total_ms, parse_pos_usize,
+    remove_stale_artifacts, usage_err, BackendKind, BoxSpec, DockArgs, DockGrid, GridCharge,
+    PreparedDock, ScoringKind, SearchRun, TotalClock, DEFAULT_EXHAUSTIVENESS, DEFAULT_LOCAL_EVALS,
+    DEFAULT_MC_STEPS, DEFAULT_NUM_MODES, DEFAULT_SEED, DEFAULT_SPACING,
 };
 use crate::manifest::{check_output_dir_writable, json_escape, write_atomic_artifact};
 
@@ -41,7 +42,7 @@ const DEFAULT_GRID_CACHE_ENTRIES: usize = 4;
 /// limits (`--max-inflight` is); the device budget bounds grids plus workspaces.
 const HOST_BUDGET_BYTES: u64 = 1 << 36;
 const DEVICE_BUDGET_BYTES: u64 = 4 << 30;
-const TASK_ARTIFACTS: [&str; 4] = ["poses.pdbqt", "poses.sdf", "scores.tsv", "manifest.json"];
+const TASK_ARTIFACTS: [&str; 4] = ["manifest.json", "poses.pdbqt", "poses.sdf", "scores.tsv"];
 const BATCH_SCHEMA: &str = "fd-screen-batch-v1";
 const MANIFEST_SCHEMA: &str = "fd-screen-manifest-v1";
 
@@ -696,8 +697,13 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
             .join(&id)
             .to_string_lossy()
             .into_owned();
-        checked_effort(dock.exhaustiveness, dock.mc_steps, dock.local_evals)
-            .map_err(|(code, message)| (code, format!("task '{id}': {message}")))?;
+        checked_effort_for_backend(
+            dock.backend,
+            dock.exhaustiveness,
+            dock.mc_steps,
+            dock.local_evals,
+        )
+        .map_err(|(code, message)| (code, format!("task '{id}': {message}")))?;
         tasks.push(TaskDef { id, dock });
     }
     Ok(tasks)
@@ -818,8 +824,12 @@ const DEVICE_TASK_OVERHEAD_BYTES: u64 = 1 << 20;
 fn task_spec(index: usize, prepared: &PreparedDock, key: &str) -> Result<TaskSpec, (u8, String)> {
     let cfg = &prepared.cfg;
     let atoms = prepared.ligand_atom_count() as u64;
-    let (proposals, max_evaluations) =
-        checked_effort(cfg.exhaustiveness, cfg.mc_steps, cfg.local_evals)?;
+    let (proposals, max_evaluations) = checked_effort_for_backend(
+        cfg.backend,
+        cfg.exhaustiveness,
+        cfg.mc_steps,
+        cfg.local_evals,
+    )?;
     let overflow = |what: &str| usage_err(format!("{what} overflows the 64-bit work estimate"));
     let device_bytes = match cfg.backend {
         BackendKind::Cpu => 0,
@@ -1051,6 +1061,7 @@ fn drive(
                     Cache::Hit => stats.grid_cache_hits += 1,
                     _ => stats.grid_cache_misses += 1,
                 }
+                let search_start = Instant::now();
                 match entry.prepared.search(&grid, session, charge) {
                     Ok(run) => {
                         runs.insert(index, (run, cache));
@@ -1060,6 +1071,11 @@ fn drive(
                         let mut record =
                             TaskRecord::failed(&tasks[index].id, "search", message, cache);
                         record.attempts = 1;
+                        record.total_ms = failed_search_total_ms(
+                            entry.prepared.prepare_ms(),
+                            charge.build_ms,
+                            search_start.elapsed().as_secs_f64() * 1000.0,
+                        );
                         records[index] = Some(record);
                         acks.push((attempt.id, attempt.attempt, Err(Failure::Toolkit)));
                     }
@@ -1490,24 +1506,9 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     // Only now (writable checks and CUDA init passed) invalidate prior-run
     // artifacts, so a failed or no-pose task cannot leave a stale completion.
     if cfg.overwrite {
-        let stale = |dir: &Path, names: &[&str]| -> Result<(), _> {
-            for name in names {
-                match fs::remove_file(dir.join(name)) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => {
-                        return Err(exec_err(format!(
-                            "cannot remove stale {}: {e}",
-                            dir.join(name).display()
-                        )))
-                    }
-                }
-            }
-            Ok(())
-        };
-        stale(out_dir, &["batch_summary.tsv", "batch_manifest.json"])?;
+        remove_stale_artifacts(out_dir, &["batch_manifest.json", "batch_summary.tsv"])?;
         for def in &tasks {
-            stale(Path::new(&def.dock.out_dir), &TASK_ARTIFACTS)?;
+            remove_stale_artifacts(Path::new(&def.dock.out_dir), &TASK_ARTIFACTS)?;
         }
     }
 
@@ -1562,6 +1563,16 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dock::checked_effort;
+
+    #[test]
+    fn failed_search_timing_and_artifact_order_are_preserved() {
+        assert_eq!(TASK_ARTIFACTS[0], "manifest.json");
+        assert_eq!(failed_search_total_ms(1.5, 2.0, 0.25), 3.75);
+        assert!(failed_search_total_ms(1.0, 1.0, 0.0) > 0.0);
+        assert!(checked_effort_for_backend(BackendKind::Cuda, 1, 1, 4_294_967_296).is_err());
+        assert!(checked_effort_for_backend(BackendKind::Cpu, 1, 1, 4_294_967_296).is_ok());
+    }
 
     #[test]
     fn large_cuda_workspace_exceeds_device_budget_and_budget_overflow_is_rejected() {

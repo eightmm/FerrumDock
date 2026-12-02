@@ -173,6 +173,50 @@ pub(crate) fn checked_effort(
     Ok((proposals, evaluations))
 }
 
+/// [`checked_effort`] plus the CUDA kernel's `u32` per-pose evaluation limit,
+/// so oversized budgets fail as usage errors before any grid is built.
+pub(crate) fn checked_effort_for_backend(
+    backend: BackendKind,
+    exhaustiveness: usize,
+    mc_steps: usize,
+    local_evals: usize,
+) -> Result<(u64, u64), (u8, String)> {
+    if backend == BackendKind::Cuda && u32::try_from(local_evals).is_err() {
+        return Err(usage_err(format!(
+            "local_evals {local_evals} exceeds the CUDA backend limit of {}",
+            u32::MAX
+        )));
+    }
+    checked_effort(exhaustiveness, mc_steps, local_evals)
+}
+
+/// Phase time charged to a task whose search failed: preparation, the grid
+/// build charged to it, and the failed search attempt.
+pub(crate) fn failed_search_total_ms(prepare_ms: f64, build_ms: f64, search_ms: f64) -> f64 {
+    prepare_ms + build_ms + search_ms
+}
+
+/// Removes completion manifests before any pose/score artifact so a partial
+/// cleanup can never leave a stale "completed" manifest.
+pub(crate) fn remove_stale_artifacts(dir: &Path, names: &[&str]) -> Result<(), (u8, String)> {
+    for name in names {
+        match fs::remove_file(dir.join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(exec_err(format!(
+                    "cannot remove stale {}: {e}",
+                    dir.join(name).display()
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) const RUN_ARTIFACTS: [&str; 4] =
+    ["manifest.json", "poses.pdbqt", "poses.sdf", "scores.tsv"];
+
 pub(crate) fn exec_err(msg: impl std::fmt::Display) -> (u8, String) {
     (1, msg.to_string())
 }
@@ -1127,12 +1171,8 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     let cfg = parse_dock_args(args)?;
 
     let out_dir = Path::new(&cfg.out_dir);
-    check_output_dir_writable(
-        out_dir,
-        &["poses.pdbqt", "poses.sdf", "scores.tsv", "manifest.json"],
-        cfg.overwrite,
-    )
-    .map_err(|e| usage_err(e.to_string()))?;
+    check_output_dir_writable(out_dir, &RUN_ARTIFACTS, cfg.overwrite)
+        .map_err(|e| usage_err(e.to_string()))?;
 
     // For CUDA, verify device/driver availability before reading large inputs or
     // building receptor grids, and never fall back to CPU on failure.
@@ -1145,6 +1185,10 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
             ))
         })?),
     };
+
+    if cfg.overwrite {
+        remove_stale_artifacts(out_dir, &RUN_ARTIFACTS)?;
+    }
 
     let prepared = PreparedDock::prepare(&cfg)?;
     let grid = DockGrid::build(&prepared, session.as_ref())?;
@@ -1490,7 +1534,7 @@ fn parse_dock_args(args: &[String]) -> Result<DockArgs, (u8, String)> {
         return Err(usage_err("--spacing must be finite and positive"));
     }
 
-    checked_effort(exhaustiveness, mc_steps, local_evals)?;
+    checked_effort_for_backend(backend, exhaustiveness, mc_steps, local_evals)?;
     Ok(DockArgs {
         receptor_path,
         ligand_path,
@@ -1673,6 +1717,16 @@ mod tests {
         .collect();
         args.extend(extra.iter().map(|s| (*s).to_owned()));
         args
+    }
+
+    #[test]
+    fn cuda_rejects_local_evals_above_u32_as_usage_error() {
+        let err = checked_effort_for_backend(BackendKind::Cuda, 1, 1, 4_294_967_296).unwrap_err();
+        assert_eq!(err.0, 2);
+        assert!(checked_effort_for_backend(BackendKind::Cuda, 1, 1, u32::MAX as usize).is_ok());
+        let mut args = base_args(&["--backend", "cuda", "--local-evals", "4294967296"]);
+        assert_eq!(parse_dock_args(&args).err().map(|e| e.0), Some(2));
+        args.clear();
     }
 
     #[test]
