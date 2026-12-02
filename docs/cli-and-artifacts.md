@@ -19,15 +19,21 @@ screening on prepared inputs. Run `ferrumdock --help` for command syntax and
 | `score-pair` | Evaluates one CPU reference pair using manual radii/features, explicit XS types, or explicit AD4 types with `--ad4`. | Pair energy and derivatives on stdout. |
 | `demo` | Runs CPU BFGS on a synthetic quadratic. | Solution, evaluation counts and termination on stdout. |
 | `dock` | Runs single-complex Monte Carlo search with local optimization on prepared inputs using the CPU or CUDA backend. | `poses.pdbqt`, `poses.sdf`, `scores.tsv` and `manifest.json` (`fd-dock-run-v1`) in `--out-dir` on completion. |
-| `screen` | Streams a JSON task manifest (`fd-screen-manifest-v1`) through single-device docking with receptor-grid caching. | Docking artifacts under `--out-dir/tasks/<task_id>/` as available, plus `batch_summary.tsv` and `batch_manifest.json` (`fd-screen-batch-v1`) in `--out-dir`. |
+| `screen` | Streams a JSON task manifest (`fd-screen-manifest-v1`) through CPU or CUDA docking with receptor-grid caching and optional CUDA sharding. | Docking artifacts under `--out-dir/tasks/<task_id>/` as available, plus `batch_summary.tsv` and `batch_manifest.json` (`fd-screen-batch-v1`) in `--out-dir`. |
 | `rescore` | Sends retained poses from a completed docking run to an external `fd-rescore-batch-v1` adapter. | `--out-json` (`fd-rescore-result-v1`) and a ranking on stdout. The result records the external score direction and unit alongside the separate empirical score. |
 
 ### Inputs, execution and exit codes
 
 - `inspect-input` reports unresolved preparation-policy choices with exit 2.
   XYZ reports `inspected-only` and skips preparation policy enforcement.
-  Inspection writes no prepared files. Chemical preparation remains the
-  responsibility of the external adapter used by `prepare-input`.
+  Inspection writes no prepared files. `prepare-input` uses
+  `fd_chem::prep_adapter` and invokes `<exe> <args...> <input> <output dir>`
+  directly. The CLI requires valid output of the requested role and matching
+  source non-hydrogen element sequence for PDB, mmCIF, SDF or XYZ. It rejects
+  multi-model, alternate-location and multi-record inputs. The adapter owns
+  chemistry decisions.
+  The standalone `tools/prepare_input.py` takes a different CLI and validates
+  its results with `inspect-prepared`. [Standalone bridge](raw-preparation-bridge.md)
 - `dock` takes prepared receptor and ligand `.fdmol` paths and an explicit box
   supplied with `--box-json` or with `--center` and `--size`.
   `dock` and `screen` support Vina and Vinardo with optimizers `opt00` through
@@ -39,36 +45,57 @@ screening on prepared inputs. Run `ferrumdock --help` for command syntax and
 - `screen --manifest` accepts a JSON object with a `tasks` array and optional
   `schema_version` set to `fd-screen-manifest-v1`, or a bare task array. Relative
   task paths resolve from the manifest's directory. Task-level seeds and work
-  limits override the corresponding batch CLI defaults. Each task gets a row
-  in the batch summary when the batch is written.
+  limits override the corresponding batch CLI defaults. `--prep-prefetch`
+  overlaps one prepared-input producer per active shard with docking.
+  `--output-worker` overlaps bounded CPU writing with subsequent work and
+  holds admission credits until the matching write acknowledgement. The
+  nominal `--host-budget-mib` (default 65536 MiB) is divided by selected
+  devices. The `--device-budget-mib` (default 4096 MiB) and `--max-inflight`
+  are per worker on the CUDA shard path. Credits estimate scheduler usage.
+  Observed RSS and free VRAM require separate measurement.
+  [Prefetch](prepared-prefetch.md),
+  [Output worker](output-worker.md), [Device runtime](multi-device-runtime.md)
 - `rescore` reads `manifest.json`, `scores.tsv` and `poses.pdbqt` from the
-  completed run. The adapter protocol is for final scoring without gradients.
-  External rank follows the adapter's declared score direction and retains each
-  pose's original dock rank. `prepare-input` and `rescore` protect existing
-  outputs from overwrite.
+  completed run and checks artifact digests and byte counts before sending
+  poses to the no-gradient `fd-rescore-batch-v1` adapter. External rank follows
+  the adapter's declared score direction and retains each pose's original dock
+  rank. `prepare-input` and `rescore` publish only to new paths.
+  [Integrity contract](#5-failure-cancellation-and-output-integrity)
 
 Exit 0 indicates success. Exit 1 covers execution failures, including a demo
 that fails to converge and a docking search with `no_valid_pose`. Exit 2 covers
-usage and validation errors. `screen` exits 0 only if every task completes and
-exits 1 after writing both batch files if any task fails. A batch-level failure
-such as CUDA initialization can exit 1 before batch files are written. Invalid
-batch arguments or manifest content exit 2 before tasks run.
+usage and validation errors.
+
+### Screening device selection
+
+CUDA execution requires a supported build, driver and device. Unavailable CUDA
+terminates without CPU fallback. `screen --device-ordinals` (alias `--devices`)
+requires CUDA and accepts a comma-separated list of unique, non-negative
+integers. Pass one list flag or `--device-ordinal`. One ordinal selects the
+single-device path. Two or more visible ordinals use deterministic static
+shards. Each nonempty shard's thread owns its CUDA session, grid cache and
+workspaces. Results retain original manifest order and device assignment.
+
+Invalid arguments, manifest contents and output conflicts exit 2 before CUDA
+discovery. A host budget below 1 MiB per selected device also exits 2. Missing
+or unreadable manifests, CUDA discovery failure and invisible ordinals exit 1.
+Discovery for multiple ordinals precedes overwrite invalidation. A completed
+batch writes both batch files and exits 0 if every task completed or 1 if a
+task failed. A fatal worker or batch-level error can exit 1 before the batch
+manifest is written. Physical 2+ GPU execution and scaling remain unverified.
+[Multi-device runtime](multi-device-runtime.md), [Screening tests](../crates/fd-cli/tests/screen_cli.rs)
 
 ### Support boundaries
 
-CUDA execution requires a supported build, driver and device. A failed CUDA
-request terminates without CPU fallback. `screen --device-ordinals` is CUDA-only
-and mutually exclusive with `--device-ordinal`. A list must contain unique,
-non-negative integers. A single ordinal selects that device. An invalid list
-exits 2. A valid list of two or more ordinals exits 1 before reading the
-manifest or writing artifacts.
-CLI fan-out and validation on two or more physical GPUs remain open.
-
 Docking uses analytic pair terms. Upstream Vina spline tables and full
-Vina/GNINA parity remain open. AD4 is limited to the CPU pair reference.
-External preparation and rescoring use caller-supplied adapters. The `rescore`
-command takes a model name. Model selection, trained weights, project license
-selection and release packaging remain open. [Verified environments and release gaps](release-checklist.md)
+Vina/GNINA parity remain open. AD4 and the seven composable custom terms
+are CPU pair references. The standalone latency runner compares prepared
+single complexes, and the FD-010 report uses the single-device per-ligand path.
+Heterogeneous host packing and the geometry metric remain library references.
+Model selection, trained weights, device-resident MC, project license and
+release packaging remain open. [External latency runner](external-benchmark-runner.md),
+[Heterogeneous packing](device-resident-search-next.md),
+[Geometry reference](geometry-aware-optimizer.md), [Verified environments](release-checklist.md)
 
 ## 2. Proposed command responsibilities
 
@@ -206,6 +233,28 @@ the completion marker; atomic rename of one file does not make a multi-file run
 transactional. Protect existing output by default and require an explicit
 overwrite policy. Validate output paths derived from task IDs rather than using
 raw molecule names as paths.
+
+On Linux, Rust preparation output and rescoring input files are opened with
+`O_NOFOLLOW | O_NONBLOCK` and checked as regular files. The preparation runner
+checks the opened descriptor via `/proc/self/fd` against its pre-child output
+root and device. CLI staging and publication also check descriptor containment
+under the destination root. Preparation and rescoring subprocesses use
+`0o700` scratch and `0o600` private temporary files. Stdio is file-backed for
+adapter output in both runners and for the rescoring request. The CLI
+rescoring limit is 300 s and 16 MiB of stdout. The host polls the direct
+child, which is the process killed and reaped on timeout. Executables run
+with the caller's permissions.
+
+`prepare-input` checks destination directories and staged files by `(dev, ino)`.
+It publishes the PDBQT and then `molecule.fdmol` using atomic no-clobber hard
+links per file, rechecks the published inode and reimports the pair. Rollback
+removes recorded files and empty directories only while their identities
+still match. `rescore` requires a completed `fd-dock-run-v1` and verifies
+the SHA-256 and byte counts of `poses.pdbqt` and `scores.tsv` using
+`manifest.json` as the trust anchor. The command then publishes the result
+JSON via a no-clobber hard link. [Preparation CLI](../crates/fd-cli/src/prepare_input.rs),
+[Preparation runner](../crates/fd-chem/src/prep_adapter.rs),
+[Rescoring CLI](../crates/fd-cli/src/rescore_cmd.rs)
 
 On cancellation or asynchronous GPU failure, do not free buffers still in use.
 The runtime must reach a defined completion/cleanup boundary before publishing

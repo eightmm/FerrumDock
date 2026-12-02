@@ -94,7 +94,7 @@ unimplemented, and full Vina/GNINA parity remains unclaimed.
 | Q-012 | RNG algorithm, seed derivation and schedule reproducibility | Version logical chain/mutation keys; preserve identity through compaction; prefer explicit per-chain quotas when repeatability matters | **Resolved** ([record](#q-012-resolution)) |
 | Q-013 | Initial-pose distribution, move sizes, temperature, quotas and diversity thresholds | Start with explicit versioned parameters for the documented MC state machine; never import an upstream default without checking its semantics | FD-007: distribution/unit tests, state-machine cases and seeded quality experiments; no numerical defaults are frozen here |
 | Q-014 | Optimizer acceptance/promotion criteria | Keep `opt00` (BFGS/Armijo) as the default | FD-009 tested graph-automorphism RMSD, three seeds and `opt01` history 3/5/7. History 11 was rejected at `FD_LBFGS_MAX_HISTORY=7`. A broader matched-quality and budget study remains open. [Report](../benchmarks/fd009_optimizer_report.md), [manifest](../benchmarks/fd009_manifest.json) |
-| Q-015 | Grid caching, OOM retry, cancellation and partial batches | Cache by scientific identity and preserve terminal records and per-task scientific effort. The CUDA pool has device-local cache budgets and explicit failure isolation | FD-010 recorded single-device cache/bucketing and stage timings. FD-011 has one live GPU and simulated 2/4-device fault coverage. Physical 2+ GPU validation, CLI fan-out and wider OOM/scaling coverage remain open. [Screening report](../benchmarks/fd010_screening_report.md), [pool](../crates/fd-cuda/src/multi_gpu.rs) |
+| Q-015 | Grid caching, OOM retry, cancellation and partial batches | Cache by scientific identity and preserve terminal records and per-task scientific effort. The CUDA pool has device-local cache budgets and explicit failure isolation | FD-010 recorded single-device cache/bucketing and stage timings. FD-011 has one live GPU and simulated 2/4-device fault coverage. Static CUDA sharding, prepared prefetch and bounded output workers are integrated. Physical 2+ GPU validation and wider memory, OOM and scaling evidence remain open. [Screening report](../benchmarks/fd010_screening_report.md), [pool](../crates/fd-cuda/src/multi_gpu.rs) |
 
 The feasibility report may recommend proceeding, revising a layout/contract, or
 pausing a costly implementation path. It must state which observation supports
@@ -122,7 +122,7 @@ end-to-end search questions.
 | ID | Choice | Working decision or starting point | Status and evidence |
 | --- | --- | --- | --- |
 | Q-016 | Molecular command flags, config format and output schema | Use the responsibilities and precedence in [CLI/artifacts](cli-and-artifacts.md); version manifests; one explicit result row for every task | **Resolved for single-complex & streaming CLI** ([record](#q-016-resolution)) |
-| Q-017 | Exact error codes and batch process exit policy | `screen` exits 0 on all complete, 1 on task failure with batch artifacts, and 2 on usage errors | A valid CUDA list of two or more ordinals also exits 1 before the manifest is read or artifacts are written. Malformed lists exit 2. [Q-016](#q-016-resolution), [CLI tests](../crates/fd-cli/tests/screen_cli.rs) |
+| Q-017 | Exact error codes and batch process exit policy | `screen` exits 0 on all complete, 1 on task failure with batch artifacts, and 2 on usage errors | Two or more visible ordinals use the sharded runtime. Invalid arguments, malformed manifest content and output conflicts exit 2 before discovery. CUDA discovery failures and invisible ordinals exit 1. [Q-016](#q-016-resolution), [CLI tests](../crates/fd-cli/tests/screen_cli.rs) |
 | Q-018 | Initial dataset, comparator builds, seed count and tolerances | Four prepared complexes. Pin PyPI `vina 1.2.7` and record matched inputs, seeds and the different search/reporting settings | FD-008.04 recorded 86 runs, and FD-003.04 measured Vinardo release grid convergence. Wider datasets, detailed upstream per-term/gradient comparisons and generalized tolerances remain open. [Docking comparison](../benchmarks/fd008_upstream_comparison.md), [scoring comparison](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison) |
 | Q-019 | Project license and distribution contents | Preserve independent implementation and upstream notices; record a deliberate owner license decision before a supported distribution | **Open (`D-015`):** no distribution license selected or `LICENSE` file committed yet (`publish = false` in `Cargo.toml`) |
 | Q-020 | Additional empirical scorer order and extension mechanism | Vina/Vinardo molecular scoring plus CPU AD4.2 typed pair energies/gradients and seven composable custom CPU terms | FD-014.03/.04 pair scope implemented. `score-pair --ad4 --ad4-a TYPE --ad4-b TYPE --distance ANGSTROM` uses `fd_scoring::ad4`. AD4 GPU grids/docking remain unimplemented. [AD4](../crates/fd-scoring/src/ad4.rs), [custom terms](../crates/fd-scoring/src/custom.rs) |
@@ -137,12 +137,31 @@ end-to-end search questions.
 - **Alternative not taken:** Implicit configuration-file discovery or single-file `--out` overwrites without `--overwrite`.
 - **Evidence:** `crates/fd-cli/src/main.rs`, `crates/fd-cli/src/dock.rs`, `crates/fd-cli/src/screen.rs`, `crates/fd-cli/src/manifest.rs`, `crates/fd-cli/tests/cli.rs`, `crates/fd-cli/tests/dock_real_pdb.rs`, `crates/fd-cli/tests/screen_cli.rs`.
 
-Wave G1 (`285db4f`) expanded the CLI in `crates/fd-cli` and added the existing
-`dock --refine-direct` option to top-level help.
-`screen --device-ordinals` uses `MultiGpuConfig` before execution. One ordinal
-selects the single-device CUDA path. A valid list of two or more exits with
-code 1 before any task runs. Physical 2+ GPU validation and CLI fan-out remain
-open. [CLI handoff](cli-handoff.md#current-and-wave-g-cli), [verification](release-checklist.md#3-recorded-verification-2026-12-02)
+Wave G1 (`285db4f`) added the raw-format inspection, subprocess and AD4
+entry points and exposed the existing direct refinement in top-level help.
+Wave G3–G5 added adapter containment, private file-backed stdio,
+inode-checked preparation publication/rollback and rescoring input artifact
+verification. `rescore` uses `manifest.json` as the trust anchor for SHA-256
+and byte checks on `scores.tsv` and `poses.pdbqt`.
+[CLI and artifact integrity](cli-and-artifacts.md#5-failure-cancellation-and-output-integrity)
+
+Baseline `e684a00` integrates PRs #7/#9/#11. `--device-ordinals` and
+`--devices` are aliases. One ordinal selects a single device. Multiple
+visible ordinals use static shards and thread-owned sessions with
+manifest-order aggregation. Host budget is nominal and divided by the
+number of selected devices. `--prep-prefetch` and `--output-worker` opt in
+to CPU overlap, and `--device-budget-mib` sets nominal device credits per
+worker. Physical 2+ GPU tests and measured scaling remain open.
+[Prefetch](prepared-prefetch.md), [Multi-device runtime](multi-device-runtime.md),
+[Output worker](output-worker.md)
+
+### Follow-up evidence
+
+| Area | Active boundary |
+| --- | --- |
+| Prepared graph and score compatibility (Q-001, Q-007, Q-018) | Wave F inspection includes SDF V3000, mmCIF and XYZ. `fd_chem::prep_adapter` enforces Rust import, role and heavy-element sequence. The standalone `tools/prepare_input.py` bridge still needs live pinned RDKit/Meeko verification and richer source-mapping evidence. FD-003.04 upstream per-term/gradient tests and spline agreement remain open. [Raw bridge](raw-preparation-bridge.md), [Validation](compatibility-and-validation.md) |
+| Benchmark scope (Q-018) | `benchmarks/compare_engines.py` implements prepared single-complex latency comparisons. FD-008.04 and FD-010 are existing measured evidence. Pinned GNINA/Uni-Dock runs and screening or paired-batch throughput comparisons remain open. [Runner](external-benchmark-runner.md), [FD-010](../benchmarks/fd010_screening_report.md) |
+| Optimizer and batching | FD-009 retains `opt00`. `fd-core::geometry_metric` is a CPU scaling reference, and `fd-cuda::heterogeneous` supplies checked host packing. Integrated geometry scaling, a heterogeneous CUDA kernel and device-resident MC require separate evidence. [Geometry experiment](geometry-aware-optimizer.md), [Device search](device-resident-search-next.md) |
 
 ## 4. Risks that must have an evidence owner
 

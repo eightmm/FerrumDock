@@ -1,10 +1,11 @@
 # Implementation backlog
 
-Updated 2026-12-02. This is the canonical detailed task list. The parent
-[implementation plan](implementation-plan.md) owns milestone ordering; these
-items define reviewable increments and completion evidence. Items are
-**planned** unless the status table below says otherwise. Documentation of an
-algorithm, schema or command does not mark its implementation complete.
+Updated 2026-12-02 for integration baseline `e684a00`. The project charter
+sets current workstream priorities. The milestone plan records dependencies
+and historical evidence. This backlog defines reviewable increments and their
+completion evidence. The default status is **planned**. Implementation status
+requires code and verification evidence.
+[Project charter](../PROJECT.md), [Milestone plan](implementation-plan.md)
 
 The historical starting point is the [bootstrap](bootstrap-validation.md).
 
@@ -23,25 +24,33 @@ The historical starting point is the [bootstrap](bootstrap-validation.md).
 | FD-007 | Implemented (`4f2cdda`, `988fa87`) | CPU MC search + RMSD; device used for batched local solves only |
 | FD-008 | Implemented for one complex | CPU/CUDA, `opt00`–`opt03`, Vina/Vinardo. Q-007 adds final CPU direct `--refine-direct none\|rescore\|minimize` (default `none`). FD-008.04 records 86 total runs across CUDA and PyPI `vina 1.2.7`. [Q-007](open-decisions.md#q-007-resolution), [report](../benchmarks/fd008_upstream_comparison.md) |
 | FD-009 | **Measured, no promotion** | Automorphism-corrected RMSD, seeds 42–44, and matched-start `opt01` history ablation (`m = 3, 5, 7` measured, `m = 11` rejected at `FD_LBFGS_MAX_HISTORY=7`). `opt00` stays the default. [Report](../benchmarks/fd009_optimizer_report.md), [manifest](../benchmarks/fd009_manifest.json) |
-| FD-010 | Single-device CLI measured, CUDA library solver implemented | `screen` records atom/torsion buckets and stage timings. `fd-cuda::cross_ligand` solves requests against one shared grid and packs compatible requests with identical ligands. The screening measurement used the per-ligand CLI path. [Report](../benchmarks/fd010_screening_report.md), [solver](../crates/fd-cuda/src/cross_ligand.rs) |
-| FD-011 | Device pool implemented, hardware validation partial | `fd-cuda::multi_gpu` has per-device state, bounded caches, task partitioning and failure isolation. Verified on one live GPU and with 2/4 simulated devices, including fault injection. Physical 2+ GPU execution/scaling and CLI fan-out remain open. [Pool](../crates/fd-cuda/src/multi_gpu.rs), [integration tests](../crates/fd-cuda/tests/multi_gpu_and_batch.rs) |
+| FD-010 | Single-device CLI measured, prefetch/output workers and CUDA library solver implemented | `screen` records atom/torsion buckets and stage timings. `fd-cuda::cross_ligand` solves requests against one shared grid and packs compatible requests with identical ligands. The screening measurement used the single-device per-ligand path. PRs #7/#11 add `--prep-prefetch`, nominal `--host-budget-mib`/`--device-budget-mib` and `--output-worker`. Overlap and actual memory remain unmeasured. [Report](../benchmarks/fd010_screening_report.md), [prefetch](prepared-prefetch.md), [output worker](output-worker.md), [solver](../crates/fd-cuda/src/cross_ligand.rs) |
+| FD-011 | Device pool and CLI sharding implemented, hardware validation partial | `fd-cuda::multi_gpu` has one-live-GPU and simulated 2/4-device evidence. PR #9 adds static `screen --devices`/`--device-ordinals` sharding, device-thread sessions and manifest-order aggregation. Physical 2+ GPU execution/scaling remain open. [Pool tests](../crates/fd-cuda/tests/multi_gpu_and_batch.rs), [CLI runtime](multi-device-runtime.md) |
 | FD-012.01/.02 | Library and CLI implemented | `rescore` uses the no-gradient `fd-rescore-batch-v1` subprocess contract, joins by pose ID and carries external score direction/scale separately from empirical scores. Stub adapters cover the CLI path. [Rescorer](../crates/fd-scoring/src/rescore.rs), [CLI tests](../crates/fd-cli/tests/cli.rs) |
-| FD-013 | Checklist current | [Release checklist](release-checklist.md); license `D-015`, packaging and CI matrix open |
+| FD-013 | Checklist current | Rust and Python policy CI are implemented. Packaging, broader hardware evidence and license `D-015` remain open. [Release checklist](release-checklist.md) |
 | FD-014.01/.02 | Vina/Vinardo CPU and CUDA profiles | CPU reference and profile oracle, CPU/CUDA grids, `score-complex`, `dock`, and `screen` with `--scoring vinardo`. [Crystal-pose comparison](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison) |
 | FD-014.03/.04 | CPU pair-level implementation | `score-pair --ad4` exposes typed AD4.2 pair energy and Cartesian gradients. The library provides seven composable CPU terms. AD4 GPU grids/docking remain unimplemented. [AD4](../crates/fd-scoring/src/ad4.rs), [custom terms](../crates/fd-scoring/src/custom.rs) |
 | Raw-input gateway and preparation | Library and CLI implemented | `inspect-input` covers PDB, PDBQT, both SDF versions via `sdf`, mmCIF `_atom_site` and single-frame XYZ. XYZ remains `inspected-only` without policy enforcement because it carries no chain, bond or model state. `prepare-input` runs an external adapter and validates its `fdmol-v1` and PDBQT output. [Gateway](../crates/fd-chem/src/gateway.rs), [preparation runner](../crates/fd-chem/src/prep_adapter.rs) |
+| Heterogeneous CUDA layout (PR #12) | Checked host packing | `fd-cuda::heterogeneous` packs independent ligands and chains. CUDA execution of this layout and GPU-resident MC remain open. [Device search](device-resident-search-next.md) |
+| Geometry scaling (PR #13) | CPU reference | `fd-core::geometry_metric` and `ScaledObjective` have fixed-chart derivative tests. Molecular integration and matched-quality ablations remain open. [Geometry experiment](geometry-aware-optimizer.md) |
+| Standalone Python tools (PRs #8/#10) | Prototype bridge and prepared latency runner | `tools/prepare_input.py` uses pinned RDKit/Meeko for selected PDB and SDF/SMILES. `benchmarks/compare_engines.py` records prepared single-complex latency. Dependency-free CI covers policy and metrics. Live bridge and comparator tests remain open. [Raw bridge](raw-preparation-bridge.md), [Engine runner](external-benchmark-runner.md) |
 
-Wave G1 (`285db4f`) integrated these entry points in `crates/fd-cli`. Top-level
-help lists `dock --refine-direct`. The CPU tests cover CUDA device-list
-validation for `screen --device-ordinals`. One ordinal selects the single-device
-path, and a valid list of two or more exits with code 1 before the run.
-[CLI handoff](cli-handoff.md), [verification](release-checklist.md#3-recorded-verification-2026-12-02)
+Wave E1 synchronized `status`, `plan` and CPU CI (`8e33d29`). Wave G1
+(`285db4f`) integrated the current 13-command CLI. Wave G3–G5 harden
+Linux adapter file opens, descriptor containment, private subprocess stdio,
+inode-pinned preparation publication/rollback and rescoring SHA-256 and byte
+checks against `manifest.json`. With the integrated CLI, one CUDA ordinal
+selects the single-device path and two or more visible ordinals use static
+shards. Argument, manifest-content and output-conflict checks exit 2 before
+probe. Unavailable CUDA or invisible ordinals exit 1.
+[CLI inventory](cli-and-artifacts.md#1-current-command-surface),
+[Integrity contract](cli-and-artifacts.md#5-failure-cancellation-and-output-integrity),
+[Release verification](release-checklist.md#3-recorded-verification-2026-12-02)
 
-Open or deferred work includes project licensing (`D-015`/`Q-019`), physical
-2+ GPU validation and CLI fan-out, scaling, the remaining FD-003.04 comparisons,
-device-resident Monte Carlo search, AD4 GPU grids/docking and trained external
-model weights. Vina/Vinardo pair terms remain analytic. Upstream Vina spline
-tables are unimplemented.
+Open work includes project licensing (`D-015`/`Q-019`), physical 2+ GPU
+validation and scaling, FD-003.04 upstream term/gradient comparisons and
+Vina spline tables, device-resident MC, AD4 GPU grids/docking and trained
+external model weights.
 
 ## 1. Priority and work rules
 
@@ -191,7 +200,7 @@ These tasks do not promote a method to default in advance.
 | --- | --- | --- | --- |
 | FD-010.01 | FD-008 | Bounded batch/queue scheduler and immutable receptor-grid reuse | Cache keys include scientific inputs; shared state cannot be mutated by another task |
 | FD-010.02 | .01 | Ligand-size/torsion bucketing and batch-width experiments | **Measured scope:** size/torsion buckets, stage timings, cache reuse and throughput/tail latency at fixed per-task effort in the single-device CLI. Shared-grid solver packing has separate library tests. Wider workload and device memory/occupancy characterization remain open. [Report](../benchmarks/fd010_screening_report.md) |
-| FD-010.03 | .01 | Overlap preparation/transfer/compute/output where useful | Correct stream completion and resource ownership; end-to-end timing includes pipeline stages |
+| FD-010.03 | .01 | Overlap preparation/transfer/compute/output where useful | **Partial:** prepared-input prefetch and bounded CPU writing use scoped workers and completion acknowledgements. Actual memory and transfer/compute overlap still need evidence. [Prefetch](prepared-prefetch.md), [output worker](output-worker.md) |
 | FD-010.04 | .01–.03 | Explicit continuation/retry policy and full batch accounting | Duplicate IDs, mixed failures, OOM and cancellation preserve task identity and requested budgets |
 
 ### FD-011 — Paired receptors and multiple GPUs
@@ -199,8 +208,8 @@ These tasks do not promote a method to default in advance.
 | ID | Depends on | Work | Completion evidence |
 | --- | --- | --- | --- |
 | FD-011.01 | FD-010 | Receptor-aware memory budget, grid lifetime and eviction | Per-device byte-bounded LRU and receptor/box identity are implemented. Cache accounting and eviction are covered in tests. Workload-level turnover costs remain open |
-| FD-011.02 | .01 | Independent paired-complex workload and Uni-Dock paired-batch comparator | Relevant upstream batch mode and scientific settings disclosed |
-| FD-011.03 | FD-010 | Multi-device task ownership and error isolation | Per-ordinal ownership and failure isolation are implemented. Single-GPU live coverage and simulated 2/4-device tests cover cache behavior and failures. Physical 2+ GPU validation remains open |
+| FD-011.02 | .01 | Independent paired-complex workload and Uni-Dock paired-batch comparator | PR #10 implements single-complex latency runs. A real paired-batch workload and comparable results remain open. [Runner](external-benchmark-runner.md) |
+| FD-011.03 | FD-010 | Multi-device task ownership and error isolation | CLI static shards and library per-ordinal ownership are implemented. Single-GPU live and simulated 2/4-device pool tests cover cache behavior and failures. The CLI two-device test awaits hardware. [Runtime](multi-device-runtime.md) |
 | FD-011.04 | .02, .03 | Fixed-work and scaled-work measurements | Device utilization, CPU/I/O limits, total cost and quality reported with scaling efficiency |
 
 ### FD-012 — External rescoring
@@ -208,7 +217,7 @@ These tasks do not promote a method to default in advance.
 | ID | Depends on | Work | Completion evidence |
 | --- | --- | --- | --- |
 | FD-012.01 | FD-008 plus a separately prioritized adapter task | Versioned pose-batch/score metadata and atom mapping contract | **Library implemented:** `fd-rescore-batch-v1` validates pose identity and mapping and preserves declared direction and units, with scores returned in request order |
-| FD-012.02 | .01 | First no-gradient final-rescoring adapter | **Library and CLI implemented.** `ferrumdock rescore` sends explicit coordinate copies through a synchronous UTF-8 JSON subprocess. The adapter owns any device work. Stub tests cover the library contract and CLI |
+| FD-012.02 | .01 | First no-gradient final-rescoring adapter | **Library and CLI implemented.** `ferrumdock rescore` sends explicit coordinate copies through a synchronous UTF-8 JSON subprocess. The adapter owns any device work. Stub tests cover the library contract and CLI, including artifact verification and file-backed stdio. Trained weights remain open |
 | FD-012.03 | .02 plus a demonstrated need | Gradient-refinement/chunked-search capability design | Energy/gradient consistency and execution budgets validated before any search integration |
 
 Do not make a model, PyTorch, Python SDK or DLPack integration a dependency of
@@ -222,7 +231,7 @@ Specification: [runtime and release](runtime-and-release.md).
 | ID | Depends on | Work | Completion evidence |
 | --- | --- | --- | --- |
 | FD-013.01 | FD-004, refined after FD-008 | Record supported toolchain/device/platform matrix | Observed build/runtime/numerical results for each advertised combination |
-| FD-013.02 | FD-008 | Separate fast CPU CI, GPU validation and benchmark artifact collection | Jobs run on appropriate environments and results identify tested code/input/device versions |
+| FD-013.02 | FD-008 | Separate fast CPU CI, GPU validation and benchmark artifact collection | CPU Rust checks and path-filtered Python policy checks run in CI. The recorded live GPU lane is separate. [Verification matrix](../PROJECT.md#ci-and-verification-matrix) |
 | FD-013.03 | FD-008 and project license decision | Source/binary/container distribution and dependency provenance | Clean install/run, matching source, checksums and applicable notices; no untested portability claims |
 | FD-013.04 | FD-008 | Version/schema policy, release notes, examples and troubleshooting | Unknown versions and migrations are explicit; examples match actual CLI capabilities |
 | FD-013.05 | .01–.04 | Release readiness review and reproducibility package | Scientific and runtime gates met for the declared subset; unsupported cases remain documented |
@@ -245,7 +254,7 @@ The profile and adapter contracts are in
 
 | Topic | Prerequisite and reason to revisit |
 | --- | --- |
-| CLS, geometric preconditioning, parallel trial evaluation | Established baseline and isolated evaluation/latency bottleneck; independent ablations |
+| CLS, molecular geometry scaling, parallel trial evaluation | Use the existing CPU metric reference for an independent scaling ablation. CLS and parallel trials have separate baselines and accounting. [Geometry reference](geometry-aware-optimizer.md) |
 | FIRE, Adam, nonlinear CG, diagonal/BB methods, trust-region methods | A concrete weakness in the supported optimizer; no broad optimizer collection without evidence |
 | Coarse/fine hybrid minimization and adaptive budgets | Separate global-search behavior study because attraction basins/acceptance can change |
 | Alternative global search: GA, differential evolution, tempering, CSA | Measured search-quality limitation after a working baseline |
@@ -257,14 +266,14 @@ The profile and adapter contracts are in
 
 ## 6. Next-session instruction
 
-Read [the document index](README.md), the status table above and
-[open-decisions.md](open-decisions.md), and confirm the actual code status
-first. The next eligible validation work includes the open part of FD-003.04,
-a broader FD-009 evaluation-budget and time-to-target study before reconsidering
-`opt01`, and FD-011 physical 2+ GPU verification when hardware is available.
-FD-011 CLI fan-out also remains open.
-Implement the smallest coherent increment, verify its invariants, and update
-only the task statuses demonstrated by that work.
+Confirm the current source, then choose an eligible increment in the
+assigned workstream. FD-007/010 can connect the heterogeneous host layout to
+a same-grid CUDA local solve. FD-003.04 can close upstream per-term and
+gradient comparisons. FD-009 can extend the evaluation-budget and
+time-to-target study before reconsidering `opt01`. FD-011 can run the
+two-device integration test when assigned hardware is available. Update
+the status for the work actually demonstrated.
+[Project roadmap](../PROJECT.md#execution-roadmap), [Open decisions](open-decisions.md)
 
 The draft schemas and proposed CUDA/search conventions may be refined during
 implementation. A necessary routine design choice can be resolved within the

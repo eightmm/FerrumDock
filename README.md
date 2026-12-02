@@ -8,11 +8,11 @@ and Monte Carlo search. CUDA kernels build receptor grids and run batched local
 optimization. External final rescoring is optional.
 
 현재는 **실험적 도킹** 단계입니다. 준비된 `fdmol-v1` 입력으로 CPU/CUDA
-단일 복합체 도킹(`dock`)과 단일 장치 배치 스크리닝(`screen`)을 실행할 수
-있습니다. Vina/Vinardo pair 항은 해석식이며 전체 Vina/GNINA 호환성은 검증
-범위 밖입니다. 다중 GPU 풀은 라이브러리에 구현되어 있고 물리 GPU 2대 이상의
-검증과 CLI 작업 분배는 남아 있습니다.
-[FD-009 최적화기 비교 보고서](benchmarks/fd009_optimizer_report.md)
+단일 복합체 도킹(`dock`)과 배치 스크리닝(`screen`)을 실행할 수 있습니다.
+CUDA 다중 장치 스크리닝은 장치별 스레드에 작업을 정적으로 분배합니다.
+기록된 실장치 검증은 GPU 1대이며 물리 GPU 2대 이상의 실행과 scaling은
+검증이 남아 있습니다. Vina/Vinardo는 해석식 pair 항을 사용합니다.
+[프로젝트 개요](PROJECT.md), [릴리스 검증](docs/release-checklist.md)
 
 ## Current status
 
@@ -26,26 +26,27 @@ unimplemented, and full Vina/GNINA parity remains unclaimed.
 | --- | --- |
 | Rust workspace, explicit errors, CLI and CPU CI | Implemented with zero external Cargo dependencies |
 | Prepared molecules (`fdmol-v1`) and pose transforms (FD-001/002) | Declared graph, torsion tree, XS typing and provenance, plus pose transforms, gradient projection and a fixed local chart |
-| CPU analytic Vina/Vinardo pair terms, direct objective and receptor grids (FD-003, FD-014.02) | Crystal-pose references for both profiles, including four versioned `vinardo_reference.json` fixtures and release Vinardo grid convergence from 0.375 to 0.1875 A. [Validation](docs/compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison) |
+| CPU analytic Vina/Vinardo pair terms, direct objective and receptor grids (FD-003.04, FD-014.02) | Crystal-pose references for both profiles, including four versioned `vinardo_reference.json` fixtures and release Vinardo grid convergence from 0.375 to 0.1875 A. [Validation](docs/compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison) |
 | CUDA receptor-grid build and fixed-chart local optimizers `opt00`–`opt03` | Single-GPU Blackwell evidence. FP32 grid inputs explain the Vina residual at the hard 8 A cutoff, with FP64 accumulation. [Cutoff proof](docs/compatibility-and-validation.md#93-gpu-grid-8-a-cutoff-residual-root-cause) |
 | Single-complex `dock` (FD-008, Q-007) | CPU/CUDA grid search, Vina/Vinardo, PDBQT/SDF/TSV/JSON artifacts, and optional CPU final direct rescoring or minimization via `--refine-direct none\|rescore\|minimize` (default `none`). FD-008.04 records 86 total CUDA and PyPI `vina 1.2.7` runs. [Comparison](benchmarks/fd008_upstream_comparison.md) |
 | Optimizer comparison (FD-009) | Four complexes, seeds 42–44 and automorphism-corrected RMSD. CUDA `opt01` history `m = 3, 5, 7` measured, `m = 11` rejected at `FD_LBFGS_MAX_HISTORY=7`. `opt00` remains the default. [Report](benchmarks/fd009_optimizer_report.md), [manifest](benchmarks/fd009_manifest.json) |
 | `screen` and CUDA batch solver (FD-010) | The single-device CLI records atom/torsion buckets, stage timings and receptor-grid cache metrics. The separate `cross_ligand` library solver can pack compatible requests for the same ligand into a shared-grid launch. [CLI benchmark](benchmarks/fd010_screening_report.md), [solver](crates/fd-cuda/src/cross_ligand.rs) |
-| CUDA device pool (FD-011) | Per-device workers and bounded grid caches. Verified on one live GPU and with simulated 2- and 4-device scheduling and failure tests. Physical 2+ GPU validation and CLI fan-out remain open. [Pool](crates/fd-cuda/src/multi_gpu.rs), [live test coverage](crates/fd-cuda/tests/multi_gpu_and_batch.rs) |
+| Screening runtime (FD-010/011, PRs #7/#9/#11) | `--prep-prefetch` and `--output-worker` enable CPU workers. `--host-budget-mib` and `--device-budget-mib` set nominal scheduler budgets. `--devices`/`--device-ordinals` routes tasks to thread-owned CUDA shards and returns rows in manifest order. The library pool has one-live-GPU and simulated 2/4-device tests. Physical 2+ GPU execution and scaling remain unverified. [Prefetch](docs/prepared-prefetch.md), [Device runtime](docs/multi-device-runtime.md), [Output worker](docs/output-worker.md) |
+| Heterogeneous packing and geometry scaling (PRs #12/#13) | `fd-cuda::heterogeneous` checks host ranges for different ligands, and `fd-core::geometry_metric` provides CPU fixed-chart scaling. A heterogeneous CUDA solver, device-resident MC and molecular use of the scaling reference remain open. [Device search](docs/device-resident-search-next.md), [Geometry experiment](docs/geometry-aware-optimizer.md) |
 | External final rescoring (FD-012.01/.02) | `rescore` runs the no-gradient `fd-rescore-batch-v1` subprocess through `fd_scoring::rescore`. External predictions retain their declared direction and scale separately from empirical scores. Trained model weights are unimplemented. [Rescorer](crates/fd-scoring/src/rescore.rs) |
 | AD4 and custom terms (FD-014.03/.04) | `score-pair --ad4 --ad4-a TYPE --ad4-b TYPE --distance ANGSTROM` evaluates CPU AutoDock 4.2 pair energies and Cartesian gradients via `fd_scoring::ad4`. The library also provides seven composable CPU pair terms. AD4 GPU grids and docking are unimplemented. [AD4](crates/fd-scoring/src/ad4.rs), [custom terms](crates/fd-scoring/src/custom.rs) |
 | Raw-input gateway and external preparation | `inspect-input` accepts `pdb`, `pdbqt`, `sdf` (V2000/V3000), `mmcif` (`_atom_site`) and single-frame `xyz`. XYZ reports `inspected-only` without preparation policy enforcement because it carries no chain, bond or model state. `prepare-input` uses the `fd_chem::prep_adapter` subprocess runner to validate external `fdmol-v1` and PDBQT output. [Gateway](crates/fd-chem/src/gateway.rs), [runner](crates/fd-chem/src/prep_adapter.rs) |
 
-Wave G1 expanded the CLI in `crates/fd-cli` and added the existing
-`dock --refine-direct` option to top-level `--help`. The recorded checks
-cover CPU CLI behavior, including stub adapters and CUDA device-list validation.
-[CLI handoff](docs/cli-handoff.md), [verification](docs/release-checklist.md#3-recorded-verification-2026-12-02)
+Optional standalone tools cover selected PDB/SDF/SMILES preparation under
+pinned RDKit/Meeko (PR #8) and prepared single-complex latency comparisons
+with local FerrumDock, GNINA and Uni-Dock binaries (PR #10). Current policy
+tests run without those dependencies. Live bridge and external-engine runs
+remain pending. [Preparation bridge](docs/raw-preparation-bridge.md),
+[Benchmark runner](docs/external-benchmark-runner.md)
 
-`ferrumdock dock --backend cuda` and `screen --backend cuda` probe and execute on a real
-CUDA driver/device and fail explicitly if unavailable. The checked-in PTX is JIT-compiled by the
-driver; `nvcc` is not required. See [docs/release-checklist.md](docs/release-checklist.md)
-for the verified environment matrix and [docs/implementation-plan.md](docs/implementation-plan.md)
-for milestone evidence.
+`dock --backend cuda` and `screen --backend cuda` require a real CUDA
+driver and device. The driver JIT-compiles bundled PTX, so ordinary CUDA
+execution needs no `nvcc`. [Verified environments](docs/release-checklist.md)
 
 ## Build and run
 
@@ -70,17 +71,20 @@ cargo run -p fd-cli -- score-complex --receptor fixtures/pdb_complexes/3ptb/rece
   --ligand fixtures/pdb_complexes/3ptb/ligand.fdmol --scoring vinardo
 cargo run --release -p fd-cli -- dock --receptor fixtures/pdb_complexes/3ptb/receptor.fdmol \
   --ligand fixtures/pdb_complexes/3ptb/ligand.fdmol --box-json fixtures/pdb_complexes/3ptb/box.json \
-  --out-dir /tmp/fd-dock-3ptb --backend cpu --optimizer opt00   # add --backend cuda on a CUDA host
+  --out-dir /tmp/fd-dock-3ptb --backend cpu --optimizer opt00   # use --backend cuda on a CUDA host
 ```
 
-`screen --manifest PATH --out-dir DIR` batch-docks a JSON task manifest on one device.
-`screen --backend cuda --device-ordinals N[,N...]` validates the list with
-`MultiGpuConfig` before the run. One ordinal selects the single-device CUDA
-path. A valid list with two or more ordinals exits with code 1 before any task runs.
-`dock --refine-direct rescore` evaluates the retained poses on the CPU after either
-search backend. `minimize` also attempts bounded CPU local refinement. Both
-modes rerank by the direct objective, with feasibility first, and record grid
-and direct score components separately.
+`screen --manifest PATH --out-dir DIR` batch-docks prepared tasks. With
+`--backend cuda`, list one CUDA ordinal to select that device or two or more
+visible ordinals to run static shards. `--devices` is an alias for
+`--device-ordinals`. Argument, manifest-content and output-conflict checks
+exit 2 before discovery. Driver discovery errors or invisible ordinals
+exit 1. [CLI and exit codes](docs/cli-and-artifacts.md#inputs-execution-and-exit-codes)
+
+`dock --refine-direct rescore` evaluates retained poses on the CPU after
+either search backend. `minimize` also attempts bounded CPU local refinement.
+Both modes rerank by the direct objective, with feasibility first, and record
+grid and direct score components separately.
 
 The `--offline` commands work after the pinned toolchain is installed. They do
 not install Rust itself. To build a standalone development CLI:
@@ -98,8 +102,9 @@ quadratic on the CPU. [Examples](examples/README.md)
 
 ## Design and implementation guide
 
-Start with the [documentation map](docs/README.md). It separates implemented
-behavior, detailed design drafts, remaining work and unresolved choices.
+See the project charter for scope and current gates, and the documentation
+map for component contracts and reports.
+[PROJECT.md](PROJECT.md), [AGENTS.md](AGENTS.md), [Documentation map](docs/README.md)
 
 | Read this | Purpose |
 | --- | --- |
@@ -120,16 +125,30 @@ behavior, detailed design drafts, remaining work and unresolved choices.
 | [Contributor guide](CONTRIBUTING.md) | Local checks, evidence and change discipline |
 | [Bootstrap validation](docs/bootstrap-validation.md) | Commands actually run for the bootstrap, and its limits |
 
+## CLI commands
+
+- Run docking or screening with `dock` and `screen`.
+- Inspect inputs and type registries with `atom-types`, `inspect-pdbqt`,
+  `inspect-prepared` and `inspect-input`.
+- Run external adapters with `prepare-input` and `rescore`.
+- Evaluate reference scores with `score-complex` and `score-pair`.
+- Check build capabilities, validate a dry-run configuration or exercise the
+  CPU optimizer with `status`, `plan` and `demo`.
+
+[Complete syntax and artifacts](docs/cli-and-artifacts.md#1-current-command-surface)
+
 ## Code map
 
 | Crate | Current responsibility |
 | --- | --- |
-| `fd-core` | Vectors, objective contract, errors, poses, torsion kinematics and `LocalChart` |
+| `fd-core` | Vectors, objective contract, errors, poses, torsion kinematics, `LocalChart` and the CPU geometry metric |
 | `fd-chem` | Prepared-input import, atom typing, provenance, molecular-system construction, raw-input parsers and the external preparation runner |
 | `fd-scoring` | Analytic Vina/Vinardo molecular scoring, grid and reporting, AD4 pair reference, custom pair terms and external rescoring |
 | `fd-optim` | CPU BFGS/L-BFGS/cautious-L-BFGS/ADADELTA, MC search, RMSD clustering, batch scheduler & streaming |
-| `fd-cuda` | CUDA driver wrappers, pair/grid kernels, device grid builder, fixed-chart local optimization, shared-grid batch solver and device pool |
-| `fd-cli` | `dock`, `screen` (`--backend cpu\|cuda`, `--scoring vina\|vinardo`), PDBQT/SDF/TSV/JSON writers, `inspect-input`, `inspect-prepared`, `prepare-input`, `rescore`, `score-complex`, `score-pair`, `status` |
+| `fd-cuda` | CUDA driver wrappers, pair/grid kernels, device grid builder, fixed-chart local optimization, shared-grid batch solver, heterogeneous host packing and device pool |
+| `fd-cli` | 13 commands, validation, prepared screening workers, PDBQT/SDF/TSV/JSON writers and adapters |
+| `kernels/` | CUDA C++ numerical kernels and bundled PTX |
+| Optional Python tools | `tools/prepare_input.py` and `benchmarks/compare_engines.py` |
 
 The prepared-input validation set contains `3ptb`, `1stp`, `1hsg`, and `10gs`.
 Project license selection (`D-015`/`Q-019`) and release packaging remain open. See the
@@ -144,7 +163,7 @@ comparators under pinned versions and disclosed preparation settings. Uni-Dock
 already supports paired receptor–ligand batches, so that workload is not claimed
 as a unique FerrumDock feature. See [references](docs/references.md).
 
-No upstream docking source has been copied into this bootstrap. Published pair
-equations are implemented independently. The project license has not yet been
-selected, and packages are not published to a registry. Future upstream source
-reuse must record provenance and preserve applicable notices.
+The empirical references independently implement published pair equations.
+The workspace sets `publish = false` while the project license is undecided.
+Future upstream source reuse must record provenance and preserve applicable
+notices.

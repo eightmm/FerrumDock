@@ -1,0 +1,177 @@
+# FerrumDock project charter and execution roadmap
+
+Integration baseline `e684a0032670355b763da34ae6dfbb402b7c821f` (2026-12-02).
+This revision integrates Waves E, F and G1–G5 and the work from PRs #7–#13.
+Read the repository rules and check the current revision before using this
+snapshot. [AGENTS.md](AGENTS.md), [Implementation plan](docs/implementation-plan.md),
+[Detailed backlog](docs/implementation-backlog.md), [Decision register](docs/open-decisions.md)
+
+## Mission
+
+FerrumDock is a Rust-hosted, CUDA-native empirical molecular docking engine for
+structure-based drug discovery. Deliver reproducible, high-throughput protein–
+small-molecule docking for both one receptor/many ligands and many independent
+receptor–ligand pairs. Make routine inputs easy to prepare and make additional
+empirical scoring functions, optimizers, and eventually AI rescoring easy to
+integrate without rewriting the search engine.
+
+Correctness and speed are joint requirements. Measure GPU execution and
+docking quality against pinned GNINA, Vina, Uni-Dock and relevant Vina-GPU
+or AutoDock-GPU modes using their applicable workloads.
+
+## Product scope
+
+| Experimental baseline | Follow-up gates | Deferred |
+| --- | --- | --- |
+| Rigid protein receptor, ordinary flexible small molecule, explicit box and declared prepared graph | Validate selected raw preparation workflows, source mapping and chemistry profiles with pinned tools | Flexible receptor, covalent docking, generalized protein or pocket prediction |
+| CPU/CUDA Vina/Vinardo-form scoring, host MC and independent local optimizers, CPU AD4/custom pair references | Upstream per-term and derivative comparisons, validated AD4 grids/docking, measured optimizer and geometry-scaling experiments | Neural gradients and learned search |
+| Prepared single-complex docking, one/many-receptor screening, optional prefetch and output workers, static CUDA sharding | Physical multi-GPU evidence, heterogeneous CUDA execution, device-resident MC, bounded measured pipeline, supported packaging | UI, web service and cluster orchestration |
+| External preparation and final-score subprocess contracts, standalone Python preparation and comparison tools | Live chemistry bridge and engine comparator runs, versioned support and reproducible latency/throughput | Trained ML weights and model integration as separate work |
+
+Formats describe the records the parser accepts. Chemistry profiles determine
+which molecules can be prepared, scored and docked. Metals, cofactors, waters,
+macrocycles, peptides, modified residues, salts and ambiguous state or stereo
+require explicit preparation policies and evidence.
+
+## Target architecture
+
+```mermaid
+flowchart TD
+    A[Raw receptor and ligand records] --> B[Optional preparation workers]
+    P[Validated prepared inputs] --> C[fd-chem canonical prepared graph]
+    B --> C
+    C --> D[Scorer-specific validated typed arrays]
+    D --> E[Bounded ready queues and compatible microbatches]
+    R[Immutable receptor grid cache] --> F[Device-local GPU workers]
+    E --> F
+    F --> G[GPU-resident MC and local optimizer target]
+    G --> H[Candidate ranking and CPU output workers]
+    H --> I[Pose files and task/attempt manifest]
+    I --> J[Reproducible benchmark evidence]
+```
+
+The current CPU controller owns MC initialization, mutation and acceptance.
+CUDA builds receptor grids and performs batched local solves per ligand.
+`screen` supports optional prepared-input prefetch and bounded CPU output
+writers. With a multi-ordinal list, it uses deterministic static shards and
+each nonempty shard owns its CUDA session, grid cache and workspaces on its
+worker thread. Preserve the independent scoring, search, optimization and
+execution contracts as the device path evolves.
+[Architecture](docs/architecture.md), [CUDA contract](docs/cuda-backend-spec.md),
+[Scoring extensions](docs/scoring-extension-spec.md)
+
+## Workspace and implementation evidence
+
+The six workspace crates use Rust std and workspace dependencies only.
+`Cargo.lock` lists zero external Cargo dependencies. `rust-toolchain.toml`
+pins Rust **1.85.1**. All five CPU crates use `#![forbid(unsafe_code)]`.
+`fd-cuda` uses `#![deny(unsafe_code)]` with its sole allowance on
+`crates/fd-cuda/src/driver.rs`. CPU builds need no CUDA toolkit. CUDA
+execution loads the driver and JITs bundled PTX.
+[Workspace](Cargo.toml), [Lockfile](Cargo.lock), [Toolchain](rust-toolchain.toml),
+[CUDA crate](crates/fd-cuda/src/lib.rs), [Driver](crates/fd-cuda/src/driver.rs)
+
+| Component | Current implementation |
+| --- | --- |
+| `fd-core` | Pose, torsion kinematics and fixed chart. PR #13 adds `geometry_metric` and a scaled-objective CPU reference. Molecular and CUDA optimizer integration remain open. [Geometry experiment](docs/geometry-aware-optimizer.md) |
+| `fd-chem` | Strict `fdmol-v1` + PDBQT import, contextual typing, provenance and `prep_adapter`. The inspection gateway accepts PDB, PDBQT, SDF V2000/V3000, mmCIF `_atom_site` and single-frame XYZ. XYZ reports `inspected-only`. [Input contract](docs/prepared-input-spec.md), [Adapter runner](crates/fd-chem/src/prep_adapter.rs) |
+| `fd-scoring` | Analytic Vina/Vinardo energy and derivatives, CPU AD4.2 pair scoring, seven composable CPU terms and the direction-aware `fd-rescore-batch-v1` subprocess contract. FD-003.04 records four crystal poses, Vinardo grid convergence and GPU 8 Å cutoff evidence. Per-term and gradient parity and upstream Vina splines remain open. [Validation](docs/compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison), [Cutoff evidence](docs/compatibility-and-validation.md#93-gpu-grid-8-a-cutoff-residual-root-cause) |
+| `fd-optim` | CPU optimizer reference, host-controlled MC, candidate diversity, scheduling and streaming. FD-009 covers four complexes, seeds 42–44 and L-BFGS histories 3/5/7. BFGS+Armijo (`opt00`) remains the default. [Optimizer comparison](benchmarks/fd009_optimizer_report.md) |
+| `fd-cuda` and `kernels/` | CUDA driver and ABI, device grid build, `opt00`–`opt03` local solvers, shared-grid `cross_ligand` solver with identical-ligand packing, and `multi_gpu` library coverage with one live GPU and simulated 2/4-device tests. PR #12 `heterogeneous` adds checked host ranges for different ligands. The heterogeneous CUDA kernel and device-resident MC remain open. [Kernel notes](kernels/README.md), [Device search increment](docs/device-resident-search-next.md) |
+| `fd-cli` | 13 subcommands, including CPU/CUDA `dock` and `screen`, `dock --refine-direct`, `prepare-input`, `rescore` and `score-pair --ad4`. PRs #7/#9/#11 add `--prep-prefetch`, nominal `--host-budget-mib`/`--device-budget-mib`, `--devices`/`--device-ordinals` and `--output-worker`. FD-008.04 records 86 CUDA and PyPI `vina 1.2.7` runs. FD-010 measurements cover the single-device per-ligand path. [CLI inventory](docs/cli-and-artifacts.md#1-current-command-surface), [Docking comparison](benchmarks/fd008_upstream_comparison.md), [Screening report](benchmarks/fd010_screening_report.md) |
+| Optional Python tools | PR #8 `tools/prepare_input.py` uses pinned RDKit/Meeko for selected PDB, SDF and SMILES. Its standalone CLI differs from the Rust adapter protocol. PR #10 `benchmarks/compare_engines.py` records prepared single-complex latency against local FerrumDock and optional GNINA/Uni-Dock binaries. Policy tests run without external packages. Live pinned bridge and external comparator runs remain pending. [Preparation bridge](docs/raw-preparation-bridge.md), [Benchmark runner](docs/external-benchmark-runner.md) |
+
+`screen` resolves argument, manifest-content and output-conflict checks
+(exit 2) before probing a multi-device list. Missing/unreadable manifest
+files and CUDA discovery or invisible ordinals are execution errors (exit 1).
+One ordinal selects single-device execution. Two or more visible ordinals
+select the static shard runtime, with batch rows in manifest order. Physical
+2+ GPU execution and scaling remain unverified on the recorded one-GPU host.
+[Multi-device runtime](docs/multi-device-runtime.md), [CLI tests](crates/fd-cli/tests/screen_cli.rs)
+
+## Filesystem and subprocess contracts
+
+- On Linux, preparation output and rescoring input opens use
+  `O_NOFOLLOW | O_NONBLOCK` and require regular files. Preparation validates
+  opened files under the captured output root with `/proc/self/fd` checks.
+- Adapter scratch directories use `0o700` and private input/log files use
+  `0o600` on Unix. The Rust runners invoke the selected executable directly.
+  Preparation uses file-backed stdout/stderr. Rescoring also feeds its request
+  from a private stdin file. Runners poll child status and enforce limits.
+  Timeout cleanup kills and reaps the direct child. The executable runs
+  with the caller's permissions.
+- `prepare-input` pins directories and staged files by `(dev, ino)`, uses
+  atomic no-clobber hard-link publication per file, rechecks the published
+  inode and containment, and re-imports the pair. Rollback checks object
+  identity before removing files and newly created empty directories.
+- `rescore` requires a completed `fd-dock-run-v1` manifest and verifies
+  `scores.tsv` and `poses.pdbqt` against their SHA-256 digests and byte
+  counts in `manifest.json`. The manifest is the caller-supplied trust
+  anchor. The result JSON publishes via a no-clobber hard link.
+
+[CLI and artifact checks](docs/cli-and-artifacts.md#5-failure-cancellation-and-output-integrity),
+[Preparation adapter tests](crates/fd-chem/tests/prep_adapter_tests.rs),
+[CLI tests](crates/fd-cli/tests/cli.rs)
+
+## CI and verification matrix
+
+| Lane | Checks and boundary |
+| --- | --- |
+| [Rust CI](.github/workflows/ci.yml) | Ubuntu CPU formatting, strict Clippy, locked offline workspace tests, FD-009 example tests, release build and smoke checks on Rust 1.85.1 |
+| [Preparation policy](.github/workflows/preparation-policy.yml) | Path-filtered Python syntax and unittest checks. Live RDKit/Meeko execution has a separate gate |
+| [Benchmark policy](.github/workflows/benchmark-policy.yml) | Path-filtered Python syntax and metric unit checks. Live pinned GNINA/Uni-Dock execution has a separate gate |
+| [Explicit live GPU lane](docs/release-checklist.md#4-cpu-vs-gpu-validation) | Recorded one RTX PRO 6000 Blackwell Max-Q (CC 12.0), driver 580.178.04, CUDA Driver API 13000 (13.0). Runs ignored device tests on assigned hardware outside CPU CI. Current counts and revision-specific results are in the [release checklist](docs/release-checklist.md#3-recorded-verification-2026-12-02) |
+
+On this baseline the ordinary workspace run had **330 passed, 0 failed,
+19 ignored**. The separate FD-009 example passed 3 tests. The preparation
+and benchmark policy suites passed 3 and 2 tests, respectively. Live device,
+pinned chemistry and external-engine checks are tracked separately.
+[Recorded verification](docs/release-checklist.md#3-recorded-verification-2026-12-02)
+
+License and distribution remain open (`D-015`/`Q-019`). The workspace
+sets `publish = false`. AD4 GPU grids/docking, trained ML weights, upstream
+Vina spline tables, physical 2+ GPU execution and device-resident MC have
+separate implementation or validation gates.
+[Open decisions](docs/open-decisions.md), [Release checklist](docs/release-checklist.md)
+
+## Execution roadmap
+
+Choose a reviewable increment within an assigned workstream. Reuse the
+existing scheduler, graph and numerical references. Record evidence in the
+detailed backlog and preserve revision-specific benchmark reports.
+
+| Lane | Next increment | Completion gate |
+| --- | --- | --- |
+| FD-007/010 GPU throughput | Connect checked heterogeneous ranges to a same-grid local solver, then implement bounded MC chunks with per-chain GPU state | Matching CUDA source and PTX, mixed-size per-ligand parity, stable RNG and effort accounting, live device tests |
+| FD-010/011 runtime | Validate the integrated prefetch, sharding and output stack. Measure capacity/latency and evaluate dynamic routing | Slow producer/writer and drain tests, bounded actual memory, per-task ledgers, 1/2/4-GPU workload evidence |
+| FD-001/003 and preparation proposals | Validate the standalone bridge with pinned backends and widen the typing oracle | Exact graph, charge/H and atom-map checks, explicit rejection of ambiguous inputs, independent per-term comparison |
+| FD-008/009/010 comparison | Run pinned external comparators, then add real screening and paired-batch workloads | All seeds and failures, validated RMSD, matched quality/time curves and end-to-end stage timing |
+| FD-009 optimizer | Expand the L-BFGS budget study and integrate the geometry metric into the CPU molecular reference for an isolated ablation | Fixed-chart derivatives and budgets, matched-start and matched-quality comparisons before default changes |
+| FD-014/013 and FD-012 | Validate additional scorer/device combinations, package an approved subset and evaluate a model adapter when prioritized | Profile-specific typing and derivatives, reproducible installation, license and notices, validated score IDs/units/direction |
+
+## Acceptance metrics and promotion
+
+Use the component contracts for the measured workload.
+[Benchmark protocol](docs/benchmarks.md), [Optimizer plan](docs/optimizers.md),
+[Prepared input](docs/prepared-input-spec.md), [Search and pose](docs/search-and-pose-spec.md),
+[Runtime and release](docs/runtime-and-release.md)
+
+| Gate | Minimum evidence |
+| --- | --- |
+| Numerical correctness | Independent atom typing/parameter/energy components, derivative sweeps, profile-specific CPU/GPU tolerance reports and invalid-input/error checks |
+| Scientific docking | Fixed receptor-frame RMSD (validated chemistry-aware symmetry where available), top-1/top-k success, score/pose validity and all attempted cases; multiple seeds |
+| Speed | Wall time including required preparation, grids, transfers, search and output; first committed result; steady throughput; matched-effort and matched-quality/time curves |
+| Scaling | Single GPU first, then 2/4 GPUs when authorized and available; CPU/I/O limits, per-stage queue/idle time, memory peaks and workload mix |
+| Runtime correctness | Stable task/atom/attempt IDs, deterministic seed policy, bounded memory, exact failure/cancel/output accounting, no silent fallback |
+| Release | Reproducible source/PTX/toolchain, CLI reflects actual support, CI + relevant GPU validation, license/packaging and documented unsupported cases |
+
+Record actual evaluations when external engines expose them. Compare scientific
+budget and quality explicitly when engine flags differ. Promote optimizer
+defaults only after representative, separately reviewed experiments.
+
+## Start a CLI coding session
+
+Check the branch, revision, working tree and relevant PR/CI evidence. Read
+the task, component contract and CLI handoff, then run the applicable checks.
+Record the base, work item, commands and results, limitations and next
+eligible increment. [AGENTS.md](AGENTS.md), [CLI handoff](docs/cli-handoff.md)

@@ -1,10 +1,10 @@
 # FerrumDock Release Checklist (FD-013)
 
-Status: engineering release gate and support-boundary checklist (FD-013). Updated 2026-12-02.
-This checklist follows [runtime-and-release.md](runtime-and-release.md),
-[compatibility-and-validation.md](compatibility-and-validation.md), and
-[cli-and-artifacts.md](cli-and-artifacts.md). No statement below expands support
-beyond commands and targets verified in an actual run.
+Engineering release gate for FD-013. Updated 2026-12-02 for integration
+baseline `e684a00`. The charter, CLI contract and compatibility report define
+the current support boundaries.
+[Project charter](../PROJECT.md), [Runtime and release](runtime-and-release.md),
+[Compatibility](compatibility-and-validation.md), [CLI and artifacts](cli-and-artifacts.md)
 
 ## 1. Support boundaries
 
@@ -14,17 +14,23 @@ beyond commands and targets verified in an actual run.
 | Vina/Vinardo empirical scoring (FD-003.04, FD-014.02) | CPU FP64 analytic pairs, direct scoring and trilinear grids. Four crystal-pose comparisons against Vina/Vinardo 1.2.7 include versioned `vinardo_reference.json` fixtures and release Vinardo grid convergence at 0.375, 0.25 and 0.1875 A. The CUDA grid proof traced the 8 A cutoff residual to FP32 input quantization. Upstream Vina spline tables are unimplemented, and full Vina/GNINA parity remains unclaimed. [Crystal poses and convergence](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison), [cutoff proof](compatibility-and-validation.md#93-gpu-grid-8-a-cutoff-residual-root-cause) |
 | Docking and final refinement (FD-008, Q-007) | Experimental single-complex CPU/CUDA grid MC + local search with `opt00`–`opt03`, Vina/Vinardo and PDBQT/SDF/TSV/JSON output. CUDA requires a real device and reports backend failure explicitly. `--refine-direct none\|rescore\|minimize` defaults to `none`. The optional CPU final stage reports grid and direct scores separately. FD-008.04 records 86 total CUDA and PyPI `vina 1.2.7` runs on four complexes with different search budgets. [Q-007](open-decisions.md#q-007-resolution), [report](../benchmarks/fd008_upstream_comparison.md) |
 | Optimizers (FD-009) | Blackwell comparison with four complexes, seeds 42–44, automorphism-corrected RMSD and `opt01` histories `m = 3, 5, 7`. CUDA rejects `m = 11` at `FD_LBFGS_MAX_HISTORY=7`. `opt00` remains the default. [Report](../benchmarks/fd009_optimizer_report.md), [manifest](../benchmarks/fd009_manifest.json) |
-| Screening (FD-010) | Single-device `screen` reports receptor-grid cache use, ligand size/torsion bucketing, stage timings and terminal outcomes. The separate `fd-cuda::cross_ligand` solver packs compatible requests for identical ligands and uses separate launches for distinct topologies. The screening report measures the CLI's per-ligand path. [Report](../benchmarks/fd010_screening_report.md), [solver](../crates/fd-cuda/src/cross_ligand.rs) |
-| Device pool (FD-011) | `fd-cuda::multi_gpu` has per-ordinal workers, memory-bounded grid caches and failure isolation. Verified on one live GPU, with simulated 2/4-device scheduling and fault injection. With `--backend cuda`, `screen --device-ordinals` validates lists via `MultiGpuConfig` before the run. One ordinal selects the single-device path, and a valid list of two or more exits with code 1 before any task runs. Physical 2+ GPU validation, CLI fan-out and scaling remain open. [Pool](../crates/fd-cuda/src/multi_gpu.rs), [CLI tests](../crates/fd-cli/tests/screen_cli.rs) |
-| External rescoring (FD-012.01/.02) | `rescore` uses the no-gradient `fd_scoring::rescore` subprocess runner with the `fd-rescore-batch-v1` contract. It joins predictions by pose ID and preserves direction-aware external predictions separately from empirical scores. Trained model weights remain unimplemented. [Contract](../crates/fd-scoring/src/rescore.rs) |
+| Screening (FD-010, PRs #7/#11) | `screen` reports cache use, size/torsion buckets, stage timings and terminal outcomes. Opt-in `--prep-prefetch` and `--output-worker` overlap CPU work with search. `--host-budget-mib` and `--device-budget-mib` are nominal credits. The FD-010 report measures the single-device per-ligand path. The separate `cross_ligand` solver packs compatible identical-ligand requests per grid. [Report](../benchmarks/fd010_screening_report.md), [Prefetch](prepared-prefetch.md), [Output worker](output-worker.md) |
+| Device pool and CLI sharding (FD-011, PR #9) | The `multi_gpu` library has bounded device-local caches, one-live-ordinal tests and simulated 2/4-device fault coverage. `screen --devices`/`--device-ordinals` selects one device for one ordinal or static thread-owned shards for two or more visible ordinals. Manifest-order task records retain device assignment. Physical 2+ GPU execution and scaling remain unverified. [Runtime](multi-device-runtime.md), [CLI tests](../crates/fd-cli/tests/screen_cli.rs) |
+| Heterogeneous layout and geometry scaling (PRs #12/#13) | `fd-cuda::heterogeneous` validates host packing for distinct ligands. `fd-core::geometry_metric` supplies a fixed-chart CPU scaling reference. Heterogeneous CUDA execution, device-resident MC and molecular scaling remain open. [Device search](device-resident-search-next.md), [Geometry experiment](geometry-aware-optimizer.md) |
+| External rescoring (FD-012.01/.02) | `rescore` uses the no-gradient `fd_scoring::rescore` subprocess runner with the `fd-rescore-batch-v1` contract. It joins predictions by pose ID and preserves direction-aware external predictions separately from empirical scores. The CLI verifies the SHA-256 and byte counts of the scores and poses against the completed dock manifest. Trained model weights remain unimplemented. [Contract](../crates/fd-scoring/src/rescore.rs) |
 | AD4/custom scoring (FD-014.03/.04) | `score-pair --ad4 --ad4-a TYPE --ad4-b TYPE --distance ANGSTROM` evaluates CPU AD4.2 pair energies and Cartesian gradients. The library provides seven composable CPU terms. AD4 GPU grids/docking remain unimplemented. [AD4](../crates/fd-scoring/src/ad4.rs), [custom terms](../crates/fd-scoring/src/custom.rs) |
-| Raw-input inspection and preparation | `inspect-input` accepts `pdb`, `pdbqt`, `sdf` (V2000/V3000), `mmcif` (single-block `_atom_site`) and single-frame `xyz`. XYZ reports `inspected-only` without preparation policy enforcement because it carries no chain, bond or model state. `prepare-input` uses `fd_chem::prep_adapter` to run an external subprocess and validate its `fdmol-v1` and PDBQT output. [Parsers](../crates/fd-chem/src/gateway.rs), [preparation runner](../crates/fd-chem/src/prep_adapter.rs) |
+| Raw-input inspection and preparation | `inspect-input` accepts `pdb`, `pdbqt`, `sdf` (V2000/V3000), `mmcif` (single-block `_atom_site`) and single-frame `xyz`. XYZ reports `inspected-only` without preparation policy enforcement because it carries no chain, bond or model state. `prepare-input` uses `fd_chem::prep_adapter` to run an external subprocess and validate its `fdmol-v1` and PDBQT output of the requested role and matching heavy-element sequence. [Parsers](../crates/fd-chem/src/gateway.rs), [preparation runner](../crates/fd-chem/src/prep_adapter.rs) |
+| Standalone Python tools (PRs #8/#10) | `tools/prepare_input.py` targets selected PDB/SDF/SMILES with pinned RDKit/Meeko. `benchmarks/compare_engines.py` covers prepared single-complex latency. Syntax and policy tests run in CI. Live pinned chemistry and GNINA/Uni-Dock tests remain open. [Preparation bridge](raw-preparation-bridge.md), [Engine runner](external-benchmark-runner.md) |
 | Output fidelity | Preserves prepared atom order, PDBQT serials/names/tree, and SDF V2000 authoritative bonds with `FERRUMDOCK_ATOM_SERIAL_MAP`. SDF export rejects unknown bond provenance |
 
-Wave G1 expanded inspection and added adapter and AD4 pair entry points and
-screening device-list validation in `crates/fd-cli`. CPU checks cover these
-paths and use stubs for the external adapters.
-[CLI handoff](cli-handoff.md#current-and-wave-g-cli)
+The CLI exposes 13 commands. Screen argument, manifest-content and output
+conflict errors exit 2 before CUDA discovery. Unavailable CUDA and invisible
+ordinals exit 1. Wave G3–G5 add Linux descriptor containment, private file-backed
+adapter stdio, inode-checked preparation publication/rollback and dock artifact
+verification before rescoring.
+[Command inventory](cli-and-artifacts.md#1-current-command-surface),
+[Screen device selection](cli-and-artifacts.md#screening-device-selection),
+[File and subprocess contracts](cli-and-artifacts.md#5-failure-cancellation-and-output-integrity)
 
 ## 2. Environment & Toolchain Matrix
 
@@ -32,13 +38,27 @@ paths and use stubs for the external adapters.
 | --- | --- | --- | --- |
 | Linux x86_64 CPU | Rust `1.85.1`, zero external Cargo deps (`--locked --offline`) | `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test --workspace`, real PDB smoke tests (`3ptb`, `10gs`) | Required gate on every PR/commit |
 | NVIDIA GPU hardware | NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition (CC 12.0, 188 SMs, 94.97 GiB) | Live GPU numerical agreement within declared tolerances vs FP64 CPU, OOM/capacity/error tests, warm-up & synchronized kernel/HtoD/DtoH timing, E2E docking smoke | Verified on RTX PRO 6000 Blackwell via `fd-cuda` live tests, `fd005_profile`, `dock_real_pdb` GPU E2E (`3ptb` RMSD 1.102 A, `10gs` RMSD 6.335 A) and the four-complex `fd009_optimizer_bench` (2026-12-02, one GPU) |
-| CUDA toolkit & driver | CUDA driver 13000 (Driver 580.178.04 / CUDA 13.0), bundled PTX (`sm_75`) | Compilation + runtime ABI layout checks + non-mocked device execution on that exact toolkit/driver pair | Verified on Driver 580.178.04 / CUDA 13.0 (live GPU lane: see section 3). The PTX is NVRTC 12.8.93 `compute_75` output JIT-compiled by the driver; no `nvcc` is installed on the verified host, so the `nvcc` PTX path (`FD_CUDA_COMPILE_NVCC=1`) is unverified |
+| CUDA toolkit & driver | CUDA Driver API 13000 (driver 580.178.04 / CUDA 13.0), bundled PTX (`sm_75`) | Compilation + runtime ABI layout checks + non-mocked device execution on that exact toolkit/driver pair | Verified on Driver 580.178.04 / CUDA 13.0 (live GPU lane: see section 3). The PTX is NVRTC 12.8.93 `compute_75` output JIT-compiled by the driver; no `nvcc` is installed on the verified host, so the `nvcc` PTX path (`FD_CUDA_COMPILE_NVCC=1`) is unverified |
 | Host C++ compiler/linker | System C/C++ toolchain on Linux x86_64 | Reproducible build and `#[repr(C)]` layout/alignment tests in `fd-cuda` | Checked in `fd-cuda` ABI tests |
-| Multi-GPU | 1..N visible CUDA device ordinals | Per-device context/stream isolation, deterministic work partitioning, failure isolation without fabricated success | FD-011 pool tested on one live ordinal and simulated 2/4-device configurations. Physical 2+ GPU validation and CLI fan-out remain open |
+| Multi-GPU | 1..N visible CUDA device ordinals | Per-device context/stream isolation, deterministic work partitioning, failure isolation without fabricated success | CLI static sharding is implemented. FD-011 pool tested on one live ordinal and simulated 2/4-device configurations. Physical 2+ GPU validation and scaling remain open |
 | Windows / macOS / non-NVIDIA | Out of initial release scope | Full platform-specific build, runtime, and numerical verification | Not supported; not implied by Rust portability |
 | Binary / container / crate publish | Clean-room artifact | Selected distribution license, preserved notices, reproducible build hashes, `publish = false` removed intentionally | Blocked on project license selection (`D-015`/`Q-019`) |
 
 ## 3. Recorded verification (2026-12-02)
+
+On integration baseline `e684a00` with Rust 1.85.1,
+`cargo test --workspace --locked --offline` reported **330 passed, 0 failed,
+19 ignored** across 18 test binaries. The ignored cases are 18 live-GPU
+tests (including the two-device test) and one release-only Vinardo grid
+convergence test. The separate `fd009_optimizer_bench` example passed all
+**3 tests**. Python syntax checks passed, with **3 preparation** and
+**2 benchmark** policy tests passing. Formatting, strict Clippy, release
+build and 13 release CLI smoke invocations passed. The development
+`status` and top-level `--help` ran with a temporary Cargo target directory
+and confirmed the 13-command surface. This integration run had no accessible
+NVIDIA driver.
+
+### Earlier single-device and comparison evidence
 
 On Wave G1 base `285db4f` with Rust 1.85.1,
 `cargo test --workspace --locked --offline` reported **309 passed, 0 failed,
@@ -66,29 +86,56 @@ single-device CLI, with no physical multi-GPU scaling evidence.
 [FD-009](../benchmarks/fd009_optimizer_report.md),
 [FD-010.02](../benchmarks/fd010_screening_report.md)
 
-## 4. CPU vs GPU CI Split
+## 4. CPU vs GPU validation
 
-CPU CI and GPU validation must remain strictly separated:
+The Ubuntu Rust workflow installs Rust 1.85.1 and runs the offline CPU gate
+on push and pull request, with a ten-minute job limit. It covers formatting,
+strict Clippy, workspace tests, the FD-009 harness, release build and CLI
+smoke checks. [Rust CI](../.github/workflows/ci.yml)
 
-1. **Fast CPU CI (runs on every change; no GPU required):**
-   ```bash
-   cargo fmt --all -- --check
-   cargo clippy --workspace --all-targets --locked --offline -- -D warnings
-   cargo test --workspace --locked --offline
-   cargo test -p fd-cuda --example fd009_optimizer_bench --locked --offline
-   cargo run -p fd-cli -- status
-   ```
-   - Must keep CPU builds independent of CUDA toolkits and driver libraries.
-   - Must never label CPU CI results as CUDA or GPU validation.
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+cargo test --workspace --locked --offline
+cargo test -p fd-cuda --example fd009_optimizer_bench --locked --offline
+cargo build --release --locked --offline -p fd-cli
+cargo run -p fd-cli --locked --offline -- status
+cargo run -p fd-cli --locked --offline -- --help
+```
 
-2. **Explicit GPU Validation Lane (runs only on a recorded NVIDIA GPU runner):**
-   ```bash
-   cargo test -p fd-cuda --locked --offline -- --include-ignored --test-threads=1 --nocapture
-   cargo test -p fd-cli --test dock_real_pdb --test screen_cli --locked --offline -- --ignored --test-threads=1
-   ```
-   - Record GPU model, driver version, CUDA toolkit/`nvcc` version, PTX source (`nvcc` vs bundled), precision (`f32`/`f64`), math flags, warm-up policy, and timing boundaries.
-   - Run OOM, invalid-handle, and non-finite device-output rejection checks on live hardware.
-   - Compare quality at fixed wall-clock time AND wall-clock time at matched pose quality against pinned baselines.
+The two Python policy jobs have five-minute limits and trigger for changes to
+each tool, its tests or its workflow. They check syntax and dependency-free
+unit tests. [Preparation policy](../.github/workflows/preparation-policy.yml),
+[Benchmark policy](../.github/workflows/benchmark-policy.yml)
+
+```bash
+python3 -m py_compile tools/prepare_input.py benchmarks/compare_engines.py
+python3 -m unittest discover -s tools/tests -v
+python3 -m unittest discover -s benchmarks/tests -v
+```
+
+Run the explicit GPU lane outside CPU CI on an assigned NVIDIA GPU. The
+recorded device is one RTX PRO 6000 Blackwell Max-Q (CC 12.0) with driver
+`580.178.04` and CUDA Driver API version `13000`.
+
+```bash
+cargo test -p fd-cuda --locked --offline -- --include-ignored --test-threads=1 --nocapture
+cargo test -p fd-cli --test dock_real_pdb --test screen_cli --locked --offline -- \
+  --ignored --test-threads=1 --skip live_two_device_screen_preserves_task_identity
+```
+
+With at least two assigned visible ordinals, run the two-device integration
+test and record task identity and device assignments.
+
+```bash
+cargo test -p fd-cli --test screen_cli --locked --offline -- \
+  live_two_device_screen_preserves_task_identity --ignored --test-threads=1
+```
+
+Record GPU model, driver, CUDA/compiler, PTX provenance, precision, math flags,
+workload, warm-up, synchronization/timing boundaries and a profile. Exercise
+live capacity, invalid-handle and non-finite output checks. Compare quality
+at fixed wall time and time at matched pose quality against pinned baselines.
 
 ## 5. License, Provenance, and Dependency Notices
 
@@ -112,7 +159,8 @@ Before tagging or distributing any milestone build:
 3. **Output integrity checks:**
    - Existing run directories are protected unless `--overwrite` is supplied.
    - `poses.pdbqt`, `poses.sdf`, and `scores.tsv` are staged atomically and checksummed before writing `manifest.json` as the completion marker.
-   - All JSON/TSV numbers are verified finite (no `NaN` or `Infinity`). Verify that direct-refinement mode retains grid and direct components and that external rescoring preserves a separate score direction, scale and prediction per pose.
+   - Check Linux `O_NOFOLLOW | O_NONBLOCK` regular-file reads and `/proc/self/fd` containment on preparation paths, `0o700` scratch and `0o600` file-backed `Stdio`, and `(dev, ino)`-checked no-clobber hard-link publication and rollback.
+   - Require `rescore` to reject invalid `manifest.json` metadata and mismatched SHA-256 or byte counts for `poses.pdbqt` and `scores.tsv`. Verify finite results, separate external score direction/units and both score components in direct-refinement output.
    - Atom order, PDBQT serials, SDF authoritative bond orders, and score breakdown separation (`intermolecular`, `intramolecular`, `intramolecular_reference`, `box_penalty`, `reported_score`) are verified by `crates/fd-cli/tests/dock_real_pdb.rs`.
 4. **Release note requirements:**
    - Disclose exact commit hash, toolchain, tested platform(s), supported chemical subset, known limitations, and unexecuted GPU/benchmark gates.

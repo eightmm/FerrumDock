@@ -1,15 +1,20 @@
 # CLI 구현 인계
 
-기준일 2026-12-02. [문서 목차](README.md), [작업 백로그](implementation-backlog.md),
-[결정 기록](open-decisions.md), [릴리스 체크리스트](release-checklist.md)에서
-작업 범위와 검증 근거를 확인한다.
+기준일 2026-12-02, 통합 기준 `e684a00`. 먼저 프로젝트 범위와 작업 규칙을
+읽고 실제 HEAD, working tree, 관련 PR의 base/head 및 CI를 확인한다.
+백로그에서 완료 근거와 선행조건을 확인해 다음 작업을 선택한다.
+[프로젝트 개요](../PROJECT.md), [에이전트 규칙](../AGENTS.md), [문서 목차](README.md),
+[작업 백로그](implementation-backlog.md), [결정 기록](open-decisions.md)
 
 ## 지금 실행할 명령
 
 ```bash
+git status --short --branch
+git log -1 --oneline
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked --offline -- -D warnings
 cargo test --workspace --locked --offline
+cargo test -p fd-cuda --example fd009_optimizer_bench --locked --offline
 cargo run -p fd-cli --locked --offline -- status
 cargo run -p fd-cli --locked --offline -- --help
 cargo run -p fd-cli --locked --offline -- inspect-input fixtures/pdb_complexes/3ptb/receptor.pdbqt --format pdbqt
@@ -23,22 +28,36 @@ cargo run --release -p fd-cli --locked --offline -- dock \
 고정 Rust 1.85.1 toolchain을 설치한 뒤에는 외부 Cargo crate 없이 offline 빌드가
 가능하다. `plan`은 설정 검사용이며 `demo`는 CPU 수치 예제다. 실제 도킹은
 `dock`으로 실행한다. `--backend cuda`는 실제 장치에서 실행하며 driver 또는
-장치 오류를 반환한다.
+장치 오류를 반환한다. Python 브리지·비교 도구는 각각 `tools/tests`,
+`benchmarks/tests`를 `python3 -m unittest discover -s`로 검증한다.
+실장치 테스트는 할당된 GPU에서 별도 실행한다.
+[GPU 검증 명령](release-checklist.md#4-cpu-vs-gpu-validation)
 
 ## Current and Wave G CLI
 
-Wave G1에서 아래 명령과 옵션을 `crates/fd-cli`에 통합했다. `status`와
-최상위 `--help`, CPU 통합 테스트에서 지원 범위를 확인했다.
+`status`, `--help`로 13개 명령을 확인한다. 입력/타입 조회는 `atom-types`,
+`inspect-pdbqt`, `inspect-prepared`, `inspect-input`을 사용한다. `score-complex`와
+`score-pair`는 점수 레퍼런스, `plan`과 `demo`는 설정 검증과 수치 예제다.
+`dock`, `screen`은 도킹을 실행하고 `prepare-input`, `rescore`는 외부
+어댑터를 호출한다.
+[명령과 산출물](cli-and-artifacts.md#1-current-command-surface)
 [릴리스 검증 기록](release-checklist.md#3-recorded-verification-2026-12-02)
 
 | 명령과 작업 | 현재 동작 |
 | --- | --- |
 | `dock`, Q-007 | 준비된 `fdmol-v1`로 CPU/CUDA grid search를 수행한다. CLI와 최상위 도움말에 `--refine-direct none\|rescore\|minimize`가 있으며 기본값은 `none`이다. `rescore`는 최종 후보의 CPU direct 점수를 계산하고, `minimize`는 제한된 CPU local refinement를 추가한다. 두 모드 모두 grid/direct 점수를 각각 기록한다. [Q-007](open-decisions.md#q-007-resolution) |
-| `screen`, FD-010/011 | `--manifest PATH --out-dir DIR`로 단일 장치에서 실행한다. receptor grid cache, atom/torsion bucket, stage timing을 기록한다. `cross_ligand` solver와 `multi_gpu` pool은 라이브러리에 있다. `--backend cuda --device-ordinals`는 실행 전에 `MultiGpuConfig`로 목록을 검증한다. ordinal 하나면 해당 장치에서 실행하고, 유효한 ordinal이 둘 이상이면 작업 시작 전에 종료 코드 1을 반환한다. 물리 GPU 2대 이상 검증, CLI 작업 분배, scaling은 남아 있다. [Screening 보고서](../benchmarks/fd010_screening_report.md), [CLI 테스트](../crates/fd-cli/tests/screen_cli.rs) |
+| `screen`, FD-010/011 | `--manifest PATH --out-dir DIR`에 준비된 작업을 지정한다. PR #7/#11의 `--prep-prefetch`와 `--output-worker`는 CPU 작업을 도킹과 겹쳐 실행한다. `--host-budget-mib`, `--device-budget-mib`는 스케줄러 추정치다. PR #9의 `--devices` 또는 `--device-ordinals`에서 ordinal 하나는 단일 장치를 선택한다. 표시되는 ordinal이 둘 이상이면 장치별 CUDA 소유 스레드가 정적 shard를 실행하고 원래 manifest 순서로 결과를 모은다. 인자, manifest 내용, 출력 충돌 검증은 종료 코드 2, 그 다음의 장치 탐색 실패나 보이지 않는 ordinal은 코드 1이다. 물리 GPU 2대 이상 실행과 scaling은 미검증이다. [다중 장치](multi-device-runtime.md), [Prefetch](prepared-prefetch.md), [Output worker](output-worker.md), [FD-010 보고서](../benchmarks/fd010_screening_report.md) |
 | `inspect-input` | `--format`은 `pdb`, `pdbqt`, `sdf`(V2000/V3000), `mmcif`(`_atom_site`), `xyz`(단일 프레임)를 받는다. XYZ에는 chain, bond, model 정보가 없으므로 준비 정책을 적용하지 않고 `inspected-only`로 보고한다. [Gateway](../crates/fd-chem/src/gateway.rs) |
 | `prepare-input` | `fd_chem::prep_adapter`로 외부 프로그램을 실행하고 요청한 역할의 `fdmol-v1`과 PDBQT를 검증한다. protonation, 수소, bond order, charge 결정은 외부 도구의 책임이다. [준비 어댑터](../crates/fd-chem/src/prep_adapter.rs) |
 | `rescore`, FD-012.01/.02 | 완료된 `dock`의 최종 pose를 `fd_scoring::rescore`의 `fd-rescore-batch-v1` subprocess로 평가한다. pose ID, 외부 점수 방향과 단위를 확인하고 empirical 점수를 별도로 보존한다. 학습된 외부 모델 가중치는 구현되어 있지 않다. [Rescore 계약](../crates/fd-scoring/src/rescore.rs) |
 | `score-pair --ad4`, FD-014.03/.04 | `--ad4-a TYPE --ad4-b TYPE --distance ANGSTROM`으로 `fd_scoring::ad4`의 AD4.2 CPU pair energy와 gradient를 계산한다. 라이브러리는 조합 가능한 CPU term 7개도 제공한다. AD4 GPU grid와 docking은 구현되어 있지 않다. [AD4](../crates/fd-scoring/src/ad4.rs), [custom terms](../crates/fd-scoring/src/custom.rs) |
+
+Wave G3–G5에서는 Linux에서 `O_NOFOLLOW | O_NONBLOCK`과
+`/proc/self/fd`로 준비 결과를 검증한다. 외부 프로세스는 private scratch의
+파일 디스크립터를 사용한다. 준비 결과는 `(dev, ino)`로 확인하며 hard link로
+게시하고 실패 시 확인된 객체만 정리한다. `rescore`는 `manifest.json`에
+기록된 `poses.pdbqt`, `scores.tsv`의 SHA-256과 byte 수를 먼저 검증한다.
+[파일 및 프로세스 경계](cli-and-artifacts.md#5-failure-cancellation-and-output-integrity)
 
 ## 비교 근거와 다음 작업
 
@@ -55,10 +74,26 @@ Wave G1에서 아래 명령과 옵션을 `crates/fd-cli`에 통합했다. `statu
   기록한다. `m = 11`은 `FD_LBFGS_MAX_HISTORY=7`에서 거절되며 기본값은
   `opt00`이다. [보고서](../benchmarks/fd009_optimizer_report.md),
   [manifest](../benchmarks/fd009_manifest.json)
-- 후속 작업은 FD-003.04의 남은 비교, 더 넓은 FD-009 quality/time 평가,
-  FD-011 물리 GPU 2대 이상 검증과 CLI 작업 분배다.
-  프로젝트 라이선스 결정(`D-015`/`Q-019`)과 배포는 열려 있다.
-  [작업 상태표](implementation-plan.md#task-graph)
+- FD-010의 `cross_ligand`는 같은 grid에서 호환되는 동일 ligand 요청을
+  묶으며, `multi_gpu` 라이브러리는 GPU 1대와 모의 2/4대 테스트 기록이
+  있다. PR #12의 `fd-cuda::heterogeneous`는 서로 다른 ligand의 host
+  packing까지 구현했다. 다음은 heterogeneous CUDA local solve와
+  device-resident MC, 그리고 FD-011 물리 2+ GPU 검증이다.
+  [다음 CUDA 작업](device-resident-search-next.md),
+  [Pool 검증](../crates/fd-cuda/tests/multi_gpu_and_batch.rs)
+- PR #13의 `fd-core::geometry_metric`은 CPU fixed-chart scaling
+  레퍼런스다. FD-009는 더 넓은 quality/time 비교와 별도 scaling 실험이
+  남아 있다. [기하 실험](geometry-aware-optimizer.md)
+- PR #8의 `tools/prepare_input.py`는 선택한 PDB, SDF, SMILES를 처리하는
+  별도 도구다. Rust `prepare-input`의 subprocess 인터페이스와 호출
+  형식이 다르다. PR #10의 `benchmarks/compare_engines.py`는 준비 입력의
+  단일 복합체 latency 비교를 실행한다. pinned chemistry 및 GNINA/Uni-Dock
+  실행 검증은 남아 있다. [준비 브리지](raw-preparation-bridge.md),
+  [외부 비교 도구](external-benchmark-runner.md)
+- 라이선스 `D-015`/`Q-019`와 배포는 열려 있다. 각 작업에서 실행한
+  명령, 정량 결과, 지원 범위, 미실행 검증과 다음 작업을 기록한다.
+  CUDA 작업은 source/PTX 일치와 실제 장치 검증을 확인한다.
+  [릴리스 기준](release-checklist.md), [작업 우선순위](../PROJECT.md#execution-roadmap)
 
 ## 작업별로 추가로 읽을 문서
 

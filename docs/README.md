@@ -1,26 +1,22 @@
 # FerrumDock documentation map
 
-Updated 2026-12-02. FerrumDock runs experimental single-complex CPU/CUDA docking
-and single-device screening on prepared inputs. Use runtime tests, source and
-reports to confirm the scope of each implementation.
+Updated 2026-12-02 for integration baseline `e684a00`. FerrumDock runs
+experimental CPU/CUDA docking and prepared-input screening. The release
+checklist records the measured hardware and software boundaries.
+[Project charter](../PROJECT.md), [Release checklist](release-checklist.md)
 
 ## Start here
 
-1. Read the [project README](../README.md) for what runs today and
-   [bootstrap validation](bootstrap-validation.md) for checks actually executed.
-2. Read [the architecture](architecture.md) and [accepted decisions](decisions.md)
-   for the empirical-docking-first scope and Rust/CUDA boundaries.
-3. Use [the milestone plan](implementation-plan.md) to locate the next eligible
-   stage, then [the implementation backlog](implementation-backlog.md) for its
-   exact work items, dependencies and completion evidence.
-4. Read the detailed contract for the component being changed. Resolve or
-   update the relevant [open decision](open-decisions.md) using implementation
-   evidence; do not silently turn a draft assumption into a compatibility claim.
-5. Use [the Korean CLI handoff](cli-handoff.md) to start the next coding session.
-
-The [task graph](implementation-plan.md#task-graph) and
-[backlog status](implementation-backlog.md#recorded-status-2026-12-02) record
-the implemented scope, including Wave G1 CLI integration and its validation limits.
+1. Read the charter and repository rules for scope, baseline and next gates.
+   [PROJECT.md](../PROJECT.md), [AGENTS.md](../AGENTS.md)
+2. Check the CLI and the current implementation on the checked-out revision.
+   [Project README](../README.md), [CLI handoff](cli-handoff.md),
+   [13-command inventory](cli-and-artifacts.md#1-current-command-surface)
+3. Use the milestone plan and current detailed status to locate an eligible
+   increment. Read the component contract and its relevant open decisions.
+   [Milestone plan](implementation-plan.md#task-graph),
+   [Recorded status](implementation-backlog.md#recorded-status-2026-12-02),
+   [Open decisions](open-decisions.md)
 
 ## Detailed contracts
 
@@ -37,12 +33,25 @@ the implemented scope, including Wave G1 CLI integration and its validation limi
 | [Benchmark protocol](benchmarks.md) | Comparable workloads, timing boundaries, quality metrics, seed variation and result evidence | FD-005, FD-008 through FD-011 |
 | [Runtime and release](runtime-and-release.md) | Optional builds, environment matrix, bounded execution, packaging, versions and release gates | FD-004, FD-008, FD-010, FD-013 |
 
+## Integrated runtime and experiments
+
+| Document | Current scope |
+| --- | --- |
+| [Prepared prefetch](prepared-prefetch.md) | PR #7 prepared-input worker, `--prep-prefetch`, `--host-budget-mib` and `--device-budget-mib` nominal credits |
+| [Multi-device runtime](multi-device-runtime.md) | PR #9 `--devices`/`--device-ordinals`, thread-owned CUDA sessions, deterministic static shards and manifest-order ledger. Physical 2+ GPU tests remain pending |
+| [Output worker](output-worker.md) | PR #11 `--output-worker`, bounded handoff and write acknowledgements |
+| [Raw preparation bridge](raw-preparation-bridge.md) | PR #8 standalone `tools/prepare_input.py` for selected PDB and SDF/SMILES with pinned RDKit/Meeko |
+| [External benchmark runner](external-benchmark-runner.md) | PR #10 `benchmarks/compare_engines.py` for prepared single-complex latency against local engines |
+| [Device-resident search](device-resident-search-next.md) | PR #12 `fd-cuda::heterogeneous` host packing and the proposed CUDA solver and MC path |
+| [Geometry-aware optimizer](geometry-aware-optimizer.md) | PR #13 `fd-core::geometry_metric` CPU reference and controlled integration plan |
+
 ## Planning and evidence
 
 | Document | Source of truth |
 | --- | --- |
 | [Implementation plan](implementation-plan.md) | Milestone order and coarse implementation status |
 | [Implementation backlog](implementation-backlog.md) | Canonical detailed task IDs, dependencies, status and acceptance evidence |
+| [Project charter](../PROJECT.md) | Current integration baseline and execution roadmap |
 | [Decisions](decisions.md) | Founding scope and accepted direction |
 | [Open decisions](open-decisions.md) | Draft defaults, choices still to settle and when evidence is needed |
 | [References](references.md) | Primary sources and pinned upstream revisions |
@@ -63,15 +72,14 @@ rather than editing them to imply that later checks were already run.
 | FD-003.04 scoring | Four crystal-pose Vina/Vinardo 1.2.7 comparisons, versioned Vinardo reference fixtures, and release Vinardo grid convergence from 0.375 to 0.1875 A. CUDA grid tests traced the hard 8 A cutoff residual to FP32 input rounding. [Crystal poses and convergence](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison), [cutoff proof](compatibility-and-validation.md#93-gpu-grid-8-a-cutoff-residual-root-cause) |
 | FD-008.04 and Q-007 docking | 86 total runs across FerrumDock CUDA and PyPI `vina 1.2.7` on four complexes. The current `dock` also supports `--refine-direct none\|rescore\|minimize` for optional final CPU direct scoring and optimization. [Comparison](../benchmarks/fd008_upstream_comparison.md), [Q-007](open-decisions.md#q-007-resolution) |
 | FD-009 optimizer comparison | Automorphism-corrected RMSD, `opt01` histories 3/5/7 and rejection of 11 at `FD_LBFGS_MAX_HISTORY=7`. Three seeds are recorded and `opt00` remains the default. [Report](../benchmarks/fd009_optimizer_report.md), [manifest](../benchmarks/fd009_manifest.json) |
-| FD-010 and FD-011 CUDA screening | `screen` has single-device bucketing and stage timings. The CUDA library adds a shared-grid `cross_ligand` solver and a `multi_gpu` pool verified on one live GPU plus simulated 2/4-device tests. [Screening report](../benchmarks/fd010_screening_report.md), [CUDA tests](../crates/fd-cuda/tests/multi_gpu_and_batch.rs) |
+| FD-010 and FD-011 CUDA screening | `screen` reports bucketing, stage timings and cache metrics. FD-010 timing covers the single-device per-ligand path. The CUDA library adds a shared-grid `cross_ligand` solver and a `multi_gpu` pool verified on one live GPU plus simulated 2/4-device tests. [Screening report](../benchmarks/fd010_screening_report.md), [CUDA tests](../crates/fd-cuda/tests/multi_gpu_and_batch.rs) |
 | FD-012.01/.02, FD-014.03/.04 and raw inputs | `rescore` runs a direction-aware `fd-rescore-batch-v1` subprocess. `score-pair --ad4` reports typed CPU AD4 pair energies and gradients. `prepare-input` runs an external preparation adapter and validates its output. `inspect-input` covers `pdb`, `pdbqt`, `sdf` (V2000/V3000), `mmcif` and `xyz`. XYZ remains `inspected-only` without preparation policy enforcement. [Status and component links](implementation-backlog.md#recorded-status-2026-12-02) |
 
-Wave G1 CLI integration is implemented in `crates/fd-cli` and covered by the
-CPU checks. Top-level help lists `dock --refine-direct`.
-`screen --device-ordinals` validates the list before execution, selects the
-single-device CUDA path for one ordinal, and exits with code 1 for a valid
-list of two or more. Physical 2+ GPU validation, CLI fan-out and project
-license selection (`D-015`/`Q-019`) remain open. Vina/Vinardo scoring uses
-analytic pair terms. Upstream Vina spline tables, AD4 GPU grids/docking and
-trained model weights are unimplemented.
-[CLI handoff](cli-handoff.md), [release checklist](release-checklist.md)
+Wave G1 exposes `dock --refine-direct`, raw inspection, `prepare-input`,
+`rescore` and AD4 pair scoring in the CLI. G3–G5 harden the adapter file
+and subprocess boundaries and verify dock artifacts before rescoring.
+Physical 2+ GPU tests, device-resident MC, upstream Vina spline tables,
+AD4 GPU grids/docking, trained weights and the project license
+(`D-015`/`Q-019`) remain open.
+[CLI and artifact integrity](cli-and-artifacts.md#5-failure-cancellation-and-output-integrity),
+[Release verification](release-checklist.md#3-recorded-verification-2026-12-02)
