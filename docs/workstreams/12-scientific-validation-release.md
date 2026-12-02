@@ -1,0 +1,53 @@
+# WS12 [P2] — Build representative scientific benchmark and reproducible supported release
+
+Status: Draft implementation plan; no implementation or new test execution. Baseline: [209ee5d6](https://github.com/eightmm/FerrumDock/commit/209ee5d68b2d9070f3c08c3178e1e1556114f59d), inspected 2026-12-02. Scope: O01–O08 / P01–P10. Dependencies: 01 baseline; reusable benchmark protocol now, measured gates depend on each implemented capability in 02–11; owner decision for license/default/release.
+
+## Existing evidence
+
+benchmarks/fd008_upstream_comparison.md: 86 runs on four prepared complexes incl PyPI vina 1.2.7. fd009_optimizer_report.md: four complexes, three seeds, retained-graph symmetry RMSD/history sweep; no optimizer promotion. fd010_screening_report.md: 12-task workload and cache data. cr08_rust_vs_cpp_report.md: 48 paired host-MC configurations and supplementary unmatched resident timings, parity not yet closed. Wave N 5-task resident screen timing is single seed. compare_engines.py already orchestrates prepared latency runs; pareto_protocol.py summarizes recorded paired comparisons, does not execute engines. Actual broad GNINA/Uni-Dock/AutoDock-GPU/Vina-GPU comparisons and physical multi-GPU scaling remain open. No project LICENSE committed; D-015/Q-019 decision outstanding; publish=false. Do not repeat four-case runs as a new independent result or claim benchmark plans are measured.
+
+## O — Benchmark implementation
+
+| Task | Increment |
+| --- | --- |
+| O01 | Extend Vina pinned comparison to representative prepared and end-to-end redocking, using exact score/profile, inputs, box, seeds, CPU threads, grid/refinement and actual work where available. Do not assume identical exhaustiveness semantics. |
+| O02 | Execute pinned GNINA classical-only comparison (disable CNN explicitly, record exact command and settings, distinguish CPU/GPU paths). |
+| O03 | Uni-Dock same-receptor many-ligand and paired-receptor batch comparisons, warm/cold cache and actual end-to-end throughput, all preparation/output included. |
+| O04 | AutoDock-GPU with actual AD4 maps and LGA/local-search configuration after WS07/04; compare scientifically compatible preparation and reporting; disclose distinct search work semantics. |
+| O05 | Vina-GPU comparison with pinned implementation/device/toolchain and supported scoring/search settings, disclose algorithm and prep differences. |
+| O06 | FerrumScore F0/F1/S0/S1/S2 fixed pose-pool ranking, local minimize and independent full docking, separately assess sampling, scoring/ranking, validity, interaction recovery and virtual screening. No parameter tuning on holdout. |
+| O07 | CR-08 paired Rust/C++ comparison at identical starts/grid/precision/actual work, then comparable quality/time and runtime settings; resident MC archive/RNG/launch changes are separate experiments. |
+| O08 | Actual 1/2/4 physical GPU scaling, fixed workload and scaled work, per-device tasks/bytes/idle/cache, preparation and I/O bottlenecks, quality and failures. If hardware unavailable mark blocked, not simulated success. |
+
+Use existing benchmarks/compare_engines.py and pareto_protocol.py, FD-009/CR-08 examples and versioned manifests; add executable workload adapters only for missing modes. Preserve old reports. Proposed representative sequence: 4 existing smoke complexes; frozen 12–24 development subset across ligand size/torsions/receptor complexity; independent 48–64 confirmation complexes and 5 paired seeds initially, then wider Astex/PoseBusters/PLINDER as appropriate. These sizes are reviewable design choices, not statistically guaranteed adequacy. Use licensed/available datasets; record selection and exclusions before outcomes. CASF for scoring/ranking/docking/screening as applicable; DUD-E and LIT-PCBA for virtual screening only with justified protocol, active/decoy biases and target coverage. Do not download data without explicit workflow/config. Keep development/test split and protein/ligand family leakage controls; no native ligand coordinates leaked into search (disclosed holo box definition may use reference). Preserve exact vs capped symmetry provenance and fixed receptor-frame heavy RMSD; independent chemical validity/PoseBusters checks.
+
+### Scientific protocol
+
+Compare (1) fixed actual evaluation budget when comparable, (2) fixed wall-time quality and (3) matched-quality runtime, using predeclared paired task/seed/repeat units. Distinguish joint/energy-only/gradient and unknown work per WS04; externally unmatched counts remain unknown. Both-engine-success runtime ratios are conditional; report candidate-only/baseline-only/neither successes and failed/timeouts in denominator. Record top-1/top-k <=2 A, score and best-of-K separately, feasibility/validity, coverage/diversity, confidence intervals via paired target-level resampling or equivalent, per-target distributions and severe regressions. For screening use target-level enrichment/ranking metrics, not raw energies across different profiles. All runs, failures, unsupported cases, manifests and logs retained. Report warm-up and synchronization, exact source/build/driver/device/kernel artifact/weights/config hashes, prep/box, actual stage wall and kernel times, memory, throughput/latency and resource counts. Do not equate kernel time with end-to-end speed. Predeclare practical/noninferiority thresholds before confirmation; do not treat inconclusive small sample as equivalence.
+
+## P — Release and maintenance
+
+| Task | Increment |
+| --- | --- |
+| P01 | Owner selects project license after upstream and cuda-oxide dependency/source, parameter table, fixture and data notice audit. Do not choose or add license without owner decision. Preserve publish=false until approved. |
+| P02 | Reproducible Rust PTX build: pinned isolated toolchain/source/dependencies and flags, generated artifact hashes, checked ABI, exact loaded module identity, clean build instructions. Root offline CPU build independent; no hand-edited PTX or unverifiable kernel. Keep C++ fallback explicit until CR-08 approval. |
+| P03 | Supported GPU/driver/PTX ISA/platform matrix from actual tested configurations, capability/version checks and explicit unsupported errors. Avoid implicit driver upgrade; distinguish recorded Blackwell hardware from wider unverified support. |
+| P04 | Reproducible Linux CLI binary/archive, checksums, source/notice and clean install/smoke on CPU-only and supported GPU environments without CUDA toolkit when using bundled PTX; no implicit dependency install. |
+| P05 | Optional container with separate pinned preparation environment and GPU runtime instructions; verify clean run, permissions and artifact provenance. Do not require container/Python for prepared-only core. |
+| P06 | Consolidated config/CLI defaults and versioned capability docs using WS03; explicit resolved request provenance, profile/search/backend/optimizer combinations and validation. No duplicate configuration engine. |
+| P07 | Schema version/read compatibility for prepared inputs, manifests, scores, journal/checkpoints and cache; migrations and unknown versions explicit, verified artifacts and safe failure. Coordinate WS03/04/11; no unsupported resume claim. |
+| P08 | Actionable user-facing diagnostics for invalid chemistry/config, unavailable device, OOM, failed/partial/local budget, interrupted or incompatible artifacts; preserve exit semantics and complete task accounting. |
+| P09 | Examples and docs reflect actual supported CLI/API paths; reproducible preparation/score/dock/screen workflows and limitations, benchmark reproduction, troubleshooting. WS01 owns shared documentation reconciliation. |
+| P10 | Separate supported-release review: required correctness, actual CPU/GPU evidence for advertised paths, license/packaging, clean install, versioned artifacts, rollback and supported scope. Do not block a narrow classical release on optional FerrumScore/AD4-native/AI/extra GPU research; do not advertise unfinished paths. |
+
+Ownership: benchmarks/, existing example harnesses and benchmark-policy workflow, release/build packaging and notices; WS01 owns shared CI/docs integration and status evidence, WS02 default cutover gate, WS03/04/11 effective config/ledger/schema. Do not change scientific algorithms in benchmark-only PR. Coordinate fixture/data use and owner permission.
+
+## Acceptance
+
+- Comparator policy tests validate missing/malformed/mismatched units, duplicate IDs, unsupported profiles, exact source digest, symmetry approximation and all failure denominators. Run actual pinned engines before citing results; executable and version/argv logs included, no success from stub adapter.
+- Paired frozen workload and complete raw artifacts plus summary; representative quality/time Pareto results and uncertainty, independent validity and exact hardware/precision/effort provenance. No claimed external or multi-GPU superiority from historical four-complex/one-device data.
+- CPU full CI and actual device validation for every advertised supported combination, reproducible artifact hashes and clean installation. License decision/notice and source redistribution verified, no automatic publication or default change. Blocked requirements explicitly reported; optional research remains labeled experimental/deferred.
+
+## Review rule
+
+Use existing FD/CR identifiers, recheck current main and active PRs before coding; no merge or default change is authorized by this design. Tests above are planned, not executed. This document-only PR changes only its own file. See [WS01 coordination #20](https://github.com/eightmm/FerrumDock/pull/20) and [WS03 common runtime #22](https://github.com/eightmm/FerrumDock/pull/22) for shared file ownership.
