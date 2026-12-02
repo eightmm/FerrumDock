@@ -154,7 +154,6 @@ fn sha256_known_vectors_and_coords_hash_properties() {
 
 // ------------------------------------------------------- 1. RMSD binning
 
-#[test]
 fn rmsd_bins_assignment_boundary() {
     let cands: Vec<_> = [0.0, 0.75, 1.0, 1.5, 2.0, 5.0]
         .iter()
@@ -186,7 +185,6 @@ fn rmsd_bins_assignment_boundary() {
     assert_eq!(b.unbinned, 0);
 }
 
-#[test]
 fn candidates_outside_every_bin_are_counted_not_forced_in() {
     let cands = [cand(1, 0.5, -1.0), cand(2, 1.5, -2.0), cand(3, 2.5, -3.0)];
     let b = build_decoys(&input("c"), &cands, &rmsd_cfg(&[(0.0, 1.0), (2.0, 3.0)], 5)).unwrap();
@@ -195,7 +193,6 @@ fn candidates_outside_every_bin_are_counted_not_forced_in() {
     assert!(!ids(&b).contains(&2));
 }
 
-#[test]
 fn invalid_bins_and_config_are_rejected() {
     let bad: Vec<Vec<(f64, f64)>> = vec![
         vec![],
@@ -231,7 +228,6 @@ fn invalid_bins_and_config_are_rejected() {
 
 // ------------------------------------------------------ 2. energy binning
 
-#[test]
 fn energy_bins_relative_to_best() {
     let mut cands = vec![
         cand(1, 0.0, -10.0),
@@ -268,7 +264,6 @@ fn energy_bins_relative_to_best() {
 
 // ---------------------------------------------------------- 3. shortfalls
 
-#[test]
 fn shortfall_reported_not_padded() {
     let cands = [cand(1, 0.25, -3.0), cand(2, 0.5, -2.0)];
     let b = build_decoys(&input("c"), &cands, &rmsd_cfg(&[(0.0, 1.0), (1.0, 2.0)], 3)).unwrap();
@@ -301,7 +296,6 @@ fn shortfall_reported_not_padded() {
     }
 }
 
-#[test]
 fn no_candidates_reports_every_bin_short() {
     let b = build_decoys(&input("c"), &[], &rmsd_cfg(&[(0.0, 1.0), (1.0, 2.0)], 2)).unwrap();
     assert!(b.decoys.is_empty());
@@ -314,7 +308,6 @@ fn no_candidates_reports_every_bin_short() {
 
 // --------------------------------------------------- 4. pairwise spacing
 
-#[test]
 fn min_pairwise_rmsd_enforced_within_bin() {
     let cands: Vec<_> = (0..6)
         .map(|i| cand(i + 1, i as f64 * 0.1, -1.0 - i as f64))
@@ -343,7 +336,6 @@ fn min_pairwise_rmsd_enforced_within_bin() {
 
 // ------------------------------------------------------ 5. symmetry-aware
 
-#[test]
 fn symmetric_ligand_uses_automorphism_rmsd() {
     let swapped = {
         let mut c = ref_coords();
@@ -380,7 +372,6 @@ fn symmetric_ligand_uses_automorphism_rmsd() {
 
 // ------------------------------------------------------- 6. determinism
 
-#[test]
 fn deterministic_same_seed_and_seed_changes_selection() {
     let cands: Vec<_> = (0..30)
         .map(|i| cand(i + 1, i as f64 * 0.03, -1.0 - i as f64 * 0.1))
@@ -605,7 +596,6 @@ fn sample_build() -> (DecoyInput, fd_optim::decoy_dataset::DecoyBuild) {
     (inp, b)
 }
 
-#[test]
 fn jsonl_roundtrip_matches_sdf_and_manifest() {
     let (inp, b) = sample_build();
     let t = TempDir::new();
@@ -708,7 +698,6 @@ fn parse_json_with_arrays(s: &str) -> &str {
 
 // ---------------------------------------------------- 7. provenance
 
-#[test]
 fn provenance_complete_in_jsonl_sdf_and_manifest() {
     let (inp, b) = sample_build();
     let t = TempDir::new();
@@ -753,7 +742,6 @@ fn provenance_complete_in_jsonl_sdf_and_manifest() {
     }
 }
 
-#[test]
 fn kernel_digest_none_is_null_and_invalid_provenance_is_rejected() {
     let mut inp = input("c");
     inp.provenance.kernel_digest = None;
@@ -794,7 +782,6 @@ fn kernel_digest_none_is_null_and_invalid_provenance_is_rejected() {
     }
 }
 
-#[test]
 fn json_strings_are_escaped() {
     let mut inp = input("a\"b\\c é");
     inp.provenance.strategy = "s\"q".into();
@@ -810,7 +797,6 @@ fn json_strings_are_escaped() {
 
 // ---------------------------------------------- 8. validity / exclusion
 
-#[test]
 fn infeasible_excluded_when_required_and_kept_otherwise() {
     let mut bad = cand(2, 0.5, -3.0);
     bad.feasible = false;
@@ -827,7 +813,6 @@ fn infeasible_excluded_when_required_and_kept_otherwise() {
     assert_eq!(both.excluded_infeasible, 0);
 }
 
-#[test]
 fn reference_atom_count_mismatch_and_bad_inputs_are_errors() {
     let mut short = cand(1, 0.0, -1.0);
     short.atom_coords.pop();
@@ -892,7 +877,6 @@ fn reference_atom_count_mismatch_and_bad_inputs_are_errors() {
 
 // ------------------------------------------------- 9. leakage / duplicates
 
-#[test]
 fn coordinate_collisions_across_complexes_are_detected() {
     let bins = [(0.0, 1.0)];
     let a = build_decoys(
@@ -917,7 +901,6 @@ fn coordinate_collisions_across_complexes_are_detected() {
     assert_eq!(col[0].1, vec!["A".to_string(), "C".to_string()]);
 }
 
-#[test]
 fn identical_coordinates_within_a_build_keep_the_lowest_id() {
     let cands = [cand(7, 0.5, -1.0), cand(3, 0.5, -2.0), cand(5, 0.25, -3.0)];
     let b = build_decoys(&input("c"), &cands, &rmsd_cfg(&[(0.0, 1.0)], 5)).unwrap();
@@ -929,7 +912,6 @@ fn identical_coordinates_within_a_build_keep_the_lowest_id() {
 
 // ---------------------------------------------------------- write rules
 
-#[test]
 fn write_refuses_existing_manifest_unless_overwrite_and_invalidates_first() {
     let (inp, b) = sample_build();
     let t = TempDir::new();
@@ -968,7 +950,6 @@ fn write_refuses_existing_manifest_unless_overwrite_and_invalidates_first() {
     }
 }
 
-#[test]
 fn write_rejects_decoys_that_do_not_match_their_hash_or_input() {
     let (inp, b) = sample_build();
     let t = TempDir::new();
@@ -984,7 +965,6 @@ fn write_rejects_decoys_that_do_not_match_their_hash_or_input() {
     );
 }
 
-#[test]
 fn empty_build_writes_valid_empty_files_and_shortfalls_in_manifest() {
     let inp = input("c");
     let b = build_decoys(&inp, &[], &rmsd_cfg(&[(0.0, 1.0), (1.0, 2.0)], 2)).unwrap();
@@ -997,7 +977,6 @@ fn empty_build_writes_valid_empty_files_and_shortfalls_in_manifest() {
     assert!(manifest.contains("\"requested\": 2, \"found\": 0"));
 }
 
-#[test]
 fn from_candidate_pose_carries_energies_and_coordinates() {
     let pose = CandidatePose {
         candidate_id: 11,
@@ -1028,4 +1007,53 @@ fn from_candidate_pose_carries_energies_and_coordinates() {
     assert_eq!(c.atom_coords, pose.atom_coords);
     let b = build_decoys(&input("c"), &[c], &rmsd_cfg(&[(0.0, 1.0)], 1)).unwrap();
     assert_eq!(b.decoys[0].record.rmsd_to_reference, 0.5);
+}
+
+#[test]
+fn binning_boundaries_and_shortfalls() {
+    rmsd_bins_assignment_boundary();
+    candidates_outside_every_bin_are_counted_not_forced_in();
+    invalid_bins_and_config_are_rejected();
+    energy_bins_relative_to_best();
+    shortfall_reported_not_padded();
+    no_candidates_reports_every_bin_short();
+}
+
+#[test]
+fn selection_diversity_symmetry_and_determinism() {
+    min_pairwise_rmsd_enforced_within_bin();
+    symmetric_ligand_uses_automorphism_rmsd();
+    deterministic_same_seed_and_seed_changes_selection();
+}
+
+#[test]
+fn jsonl_sdf_roundtrip_and_provenance() {
+    jsonl_roundtrip_matches_sdf_and_manifest();
+    provenance_complete_in_jsonl_sdf_and_manifest();
+    kernel_digest_none_is_null_and_invalid_provenance_is_rejected();
+    json_strings_are_escaped();
+}
+
+#[test]
+fn input_validation_and_infeasible_handling() {
+    infeasible_excluded_when_required_and_kept_otherwise();
+    reference_atom_count_mismatch_and_bad_inputs_are_errors();
+}
+
+#[test]
+fn coordinate_collision_detection() {
+    coordinate_collisions_across_complexes_are_detected();
+    identical_coordinates_within_a_build_keep_the_lowest_id();
+}
+
+#[test]
+fn write_overwrite_and_hash_verification() {
+    write_refuses_existing_manifest_unless_overwrite_and_invalidates_first();
+    write_rejects_decoys_that_do_not_match_their_hash_or_input();
+}
+
+#[test]
+fn empty_build_and_candidate_pose_conversion() {
+    empty_build_writes_valid_empty_files_and_shortfalls_in_manifest();
+    from_candidate_pose_carries_energies_and_coordinates();
 }

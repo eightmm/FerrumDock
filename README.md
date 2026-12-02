@@ -64,7 +64,10 @@ JIT-compiles the bundled `sm_75` PTX at runtime. Ordinary execution requires no
 - **Docking.** Choose analytic Vina or Vinardo pair terms and local optimizers
   `opt00` through `opt03`. After either search backend, `--refine-direct`
   selects `none` (default), `rescore` (CPU direct scoring), or `minimize`
-  (bounded CPU direct refinement). Upstream Vina spline tables are unimplemented
+  (bounded CPU direct refinement). `--refine-top-k N` selects a positive number
+  of diverse candidates for refinement and requires `rescore` or `minimize`;
+  it is accepted by the parser but omitted from the current top-level help.
+  Upstream Vina spline tables are unimplemented
   and full Vina/GNINA parity remains unclaimed. AD4.2 is a CPU pair-only
   reference exposed by `score-pair --ad4`. [Chemistry and scoring](docs/chemistry-and-scoring.md)
 - **Screening.** `screen` caches receptor grids and reports atom-count and
@@ -84,15 +87,19 @@ JIT-compiles the bundled `sm_75` PTX at runtime. Ordinary execution requires no
   ships no ML weights. The optional Python tools are standalone.
   [Preparation bridge](tools/prepare_input.py), [Engine comparator](benchmarks/compare_engines.py),
   [Adapter contracts](docs/cli-and-artifacts.md)
-- **GPU and optimizer development.** `fd-cuda::heterogeneous` validates and
-  packs host layouts for mixed ligands. `fd-core::geometry_metric` provides a
-  fixed-chart CPU scaling reference. The CUDA Rust migration RFC proposes
-  NVIDIA `cuda-oxide` as the first candidate and defines gates
-  `CR-00..CR-08`. The shipped kernels remain the validated CUDA C++ and
-  bundled PTX baseline.
+- **GPU and optimizer development.** Wave H integrates CR-00..CR-07
+  `cuda-oxide` candidate kernels and library-side cooperative dispatch,
+  resident MC and host-side heterogeneous dispatch planning. The CLI still
+  uses host-controlled MC and the CUDA C++ bundled PTX default. CR-08 requires a separately
+  reviewed cutover and multi-complex FD-009 scale profiling.
+  `fd-core::geometry_metric` provides a fixed-chart CPU scaling reference.
   [Device search](docs/device-resident-search-next.md),
   [Geometry scaling](docs/geometry-aware-optimizer.md),
   [CUDA Rust migration RFC](docs/cuda-rust-migration.md)
+
+Wave I/J also add scoring, chemistry, optimization and research library
+modules plus a standalone Pareto benchmark protocol; these are not additional
+CLI commands. [Integrated module inventory](PROJECT.md#workspace-and-implementation-evidence)
 
 Project licensing remains open (D-015 / Q-019). The workspace sets
 `publish = false`. [Open decisions](docs/open-decisions.md)
@@ -125,8 +132,8 @@ NVIDIA RTX PRO 6000 Blackwell Max-Q (compute capability 12.0), driver
 - **GPU utilization.** On 16 `3ptb` tasks, increasing `--max-inflight` from
   1 to 16 left measured batch runtime near **2.17 s**. The single-device
   screening CLI launches local optimization per ligand, and the small
-  pose batches leave GPU capacity unused. Wave H+ targets heterogeneous
-  GPU batching and device-resident Monte Carlo.
+  pose batches leave GPU capacity unused. Wave H library candidates do not
+  establish an end-to-end CLI speedup.
   [FD-010 screening report](benchmarks/fd010_screening_report.md),
   [FD-008 docking comparison](benchmarks/fd008_upstream_comparison.md)
 

@@ -5,7 +5,11 @@ inputs. CUDA screening supports static sharding across selected devices. The
 implementation also includes shared-grid CUDA batch solving, a CUDA device
 pool, CPU AD4/custom pair scoring, expanded raw-input inspection, and external
 preparation and rescoring commands. Wave G1 CLI integration and its verification
-are recorded below. Updated 2026-12-02.
+are recorded below. Updated 2026-12-03 for `4efcd4f`.
+
+Wave H/I/J add candidate device kernels and tested library/tool modules;
+see the [integrated module inventory](../PROJECT.md#workspace-and-implementation-evidence).
+These additions do not by themselves expose new CLI commands.
 
 See the [release checklist](release-checklist.md) for the support matrix and
 [bootstrap validation](bootstrap-validation.md) for historical checks.
@@ -31,8 +35,9 @@ next detailed [backlog item](implementation-backlog.md). Read its linked
 component specifications, including [chemistry-and-scoring.md](chemistry-and-scoring.md)
 for chemistry/scoring work. Inspect the current source and repository status
 before assuming a task is complete. Check `cargo run -p fd-cli -- status` and
-`cargo run -p fd-cli -- --help`. Both the `dock` parser and top-level help
-include `--refine-direct none|rescore|minimize`.
+`cargo run -p fd-cli -- --help`. The `dock` parser accepts `--refine-direct none|rescore|minimize` and
+`--refine-top-k N` (positive, requires rescore or minimize); top-level help
+currently omits `--refine-top-k`.
 
 The synthetic optimizer demo and pair-scoring command check development plumbing. They are not docking benchmarks. Build and tests should work on a machine without CUDA. Device-dependent checks belong in the explicit GPU suite.
 
@@ -65,7 +70,7 @@ All paths marked *planned* are proposed destinations, not existing implementatio
 | FD-010 | Batched screening and scheduling | FD-008 | `fd-optim` (`scheduler`, `streaming`), `fd-cli` (`screen`), `fd-cuda::cross_ligand` | CLI bucketing and stage timings measured on one device. The shared-grid CUDA solver has separate library coverage. [Single-device report](../benchmarks/fd010_screening_report.md) |
 | FD-011 | Receptor heterogeneity and multi-GPU | FD-010 | `fd-cuda::multi_gpu`, `fd-cli` (`screen`) | Pool implemented with live single-GPU and simulated 2/4-device tests. `screen --devices` / `--device-ordinals` validates selected ordinals before dispatching static CUDA shards. Live validation on 2+ physical GPUs, dynamic scheduling and scaling measurements remain open. [Runtime](multi-device-runtime.md) |
 | FD-012 | External rescoring adapter | FD-008, separately prioritized | `fd_scoring::rescore`, `fd-cli` | FD-012.01/.02 and `ferrumdock rescore` implement the no-gradient subprocess boundary. Trained weights and search integration remain open |
-| CR-00..CR-08 | Gated CUDA Rust migration workstream cross-cutting FD-004/006/007/009/010/011/013 | FD-004, FD-006 | [`cuda-rust-migration.md`](cuda-rust-migration.md) | **Proposed, not implemented.** Local CR-* IDs, no FD task status changes. CUDA C++/bundled PTX remains the validated default. [Q-023](open-decisions.md) |
+| CR-00..CR-08 | Gated CUDA Rust migration workstream cross-cutting FD-004/006/007/009/010/011/013 | FD-004, FD-006 | [`cuda-rust-migration.md`](cuda-rust-migration.md) | **CR-00..CR-07 candidate implemented.** CR-08 requires separately reviewed cutover and multi-complex FD-009 scale profiling. CUDA C++/bundled PTX remains the validated default. [Q-023](open-decisions.md) |
 | FD-013 | Initial supported release, environment matrix and packaging | FD-008, toolchain work begins with FD-004 | `docs/release-checklist.md`, CI | Checklist current. License (`D-015`/`Q-019`) and packaging remain open |
 | FD-014 | Additional empirical scorer profiles and native extension mechanism | FD-008, separately prioritized | `fd-scoring`, profile typing and CUDA variants | Vinardo on CPU/CUDA and CLI. FD-014.03/.04 add `score-pair --ad4` for CPU AD4.2 pair scoring and seven composable CPU terms in the library. AD4 GPU grids and docking remain unimplemented |
 | Raw-input gateway and preparation | Raw structure inspection and external preparation | FD-001 | `fd_chem::gateway`, `fd_chem::prep_adapter`, `fd-cli` | `inspect-input` covers PDB, PDBQT, SDF V2000/V3000, mmCIF and XYZ. `prepare-input` validates external preparation output. [CLI handoff](cli-handoff.md#current-and-wave-g-cli) |
@@ -290,7 +295,7 @@ Blackwell Max-Q (CC 12.0, driver 580.178.04), and bundled PTX. The
   ligands to `opt01`-`opt03`.
 - **FD-007 (`4f2cdda`, `988fa87`)**: deterministic CPU MC search, RMSD with
   automorphism handling, candidate retention. Search itself runs on the host and
-  calls the device for batched local solves; there is no device-resident MC.
+  calls the device for batched local solves. Wave H subsequently added a library-side resident MC candidate, not CLI wiring.
 - **FD-008 / Q-007**: CPU/CUDA `dock` produces PDBQT/SDF/TSV/JSON and builds
   the CUDA grid on the device when requested. The optional `--refine-direct`
   modes score or minimize retained poses with the CPU analytic objective and

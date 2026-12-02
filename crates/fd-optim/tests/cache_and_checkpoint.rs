@@ -40,7 +40,6 @@ fn hex(d: Digest256) -> String {
 
 // ---------------------------------------------------------------- SHA-256
 
-#[test]
 fn sha256_known_vectors() {
     assert_eq!(
         hex(sha256(b"")),
@@ -75,7 +74,6 @@ fn sha256_known_vectors() {
     );
 }
 
-#[test]
 fn digest_hex_roundtrip_and_rejection() {
     let d = sha256(b"x");
     assert_eq!(Digest256::from_hex(&d.to_string()), Some(d));
@@ -94,7 +92,6 @@ fn base(level: CacheLevel) -> CacheKeyBuilder {
         .unwrap()
 }
 
-#[test]
 fn key_golden_pins_encoding() {
     // Changing this value requires bumping CACHE_SCHEMA_VERSION.
     assert_eq!(CACHE_SCHEMA_VERSION, 1);
@@ -108,7 +105,6 @@ fn key_golden_pins_encoding() {
     assert_eq!(hex(k).len(), 64);
 }
 
-#[test]
 fn key_changes_with_every_field_and_level() {
     let reference = base(CacheLevel::Grid).finish();
     let edits: Vec<Digest256> = vec![
@@ -153,7 +149,6 @@ fn key_changes_with_every_field_and_level() {
     assert_eq!(all.len(), edits.len() + 1, "edits collide with each other");
 }
 
-#[test]
 fn field_boundaries_do_not_collide() {
     let a = CacheKeyBuilder::new(CacheLevel::Input)
         .str("a", "ab")
@@ -178,7 +173,6 @@ fn field_boundaries_do_not_collide() {
     assert_ne!(s, t);
 }
 
-#[test]
 fn float_fields_canonical_zero_and_reject_non_finite() {
     let pos = CacheKeyBuilder::new(CacheLevel::Grid)
         .f64("x", 0.0)
@@ -196,7 +190,6 @@ fn float_fields_canonical_zero_and_reject_non_finite() {
     }
 }
 
-#[test]
 fn parent_change_propagates_to_descendants() {
     let chain = |input: &[u8]| {
         let l0 = CacheKeyBuilder::new(CacheLevel::Input)
@@ -232,7 +225,6 @@ fn entry(level: CacheLevel, tag: &[u8], payload: Vec<u8>) -> CacheEntry {
     }
 }
 
-#[test]
 fn entry_roundtrip_and_tamper_detection() {
     let e = entry(CacheLevel::Grid, b"a", (0..=255u8).collect());
     let bytes = e.encode().unwrap();
@@ -251,7 +243,6 @@ fn entry_roundtrip_and_tamper_detection() {
     assert!(CacheEntry::decode(&extra).is_err());
 }
 
-#[test]
 fn entry_schema_mismatch_is_reported() {
     let e = entry(CacheLevel::Input, b"s", vec![1, 2, 3]);
     let mut bytes = e.encode().unwrap();
@@ -271,7 +262,6 @@ fn entry_schema_mismatch_is_reported() {
 
 // -------------------------------------------------------------------- disk
 
-#[test]
 fn disk_put_get_miss_and_levels_are_separate() {
     let t = TempDir::new();
     let c = DiskCache::open(&t.0).unwrap();
@@ -282,7 +272,6 @@ fn disk_put_get_miss_and_levels_are_separate() {
     assert_eq!(c.get(CacheLevel::Grid, &e.key).unwrap(), CacheLookup::Miss);
 }
 
-#[test]
 fn disk_corrupt_is_reported_not_miss_and_rebuilt() {
     let t = TempDir::new();
     let c = DiskCache::open(&t.0).unwrap();
@@ -331,7 +320,6 @@ fn find_entry(root: &std::path::Path) -> PathBuf {
     v.pop().unwrap()
 }
 
-#[test]
 fn disk_wrong_key_content_is_key_mismatch() {
     let t = TempDir::new();
     let c = DiskCache::open(&t.0).unwrap();
@@ -351,7 +339,6 @@ fn disk_wrong_key_content_is_key_mismatch() {
     );
 }
 
-#[test]
 fn get_or_build_hit_miss_and_build_error_leaves_no_entry() {
     let t = TempDir::new();
     let c = DiskCache::open(&t.0).unwrap();
@@ -381,7 +368,6 @@ fn get_or_build_hit_miss_and_build_error_leaves_no_entry() {
     assert_eq!(c.get(other.level, &other.key).unwrap(), CacheLookup::Miss);
 }
 
-#[test]
 fn stray_temp_file_is_ignored_by_get() {
     let t = TempDir::new();
     let c = DiskCache::open(&t.0).unwrap();
@@ -430,7 +416,6 @@ fn concurrent_put_get_same_key_never_torn() {
     ));
 }
 
-#[test]
 fn eviction_oldest_first_and_respects_budget() {
     let t = TempDir::new();
     let c = DiskCache::open(&t.0).unwrap();
@@ -491,7 +476,6 @@ fn eviction_oldest_first_and_respects_budget() {
     );
 }
 
-#[test]
 fn hit_refreshes_recency_for_lru() {
     let t = TempDir::new();
     let c = DiskCache::open(&t.0).unwrap();
@@ -564,7 +548,6 @@ fn payload() -> GridPayloadV1 {
     }
 }
 
-#[test]
 fn grid_payload_roundtrip_bit_exact() {
     let p = payload();
     let back = GridPayloadV1::decode(&p.encode().unwrap()).unwrap();
@@ -574,7 +557,6 @@ fn grid_payload_roundtrip_bit_exact() {
     }
 }
 
-#[test]
 fn grid_payload_rejects_bad_input() {
     let good = payload().encode().unwrap();
     assert_eq!(
@@ -718,7 +700,6 @@ fn assert_same_up_to_orientation_ulps(back: &SearchCheckpoint, orig: &SearchChec
     assert_eq!(&fixed, orig);
 }
 
-#[test]
 fn checkpoint_roundtrip_exact_except_orientation_ulps() {
     let cp = checkpoint();
     let bytes = cp.encode().unwrap();
@@ -729,7 +710,6 @@ fn checkpoint_roundtrip_exact_except_orientation_ulps() {
     assert_same_up_to_orientation_ulps(&again, &back);
 }
 
-#[test]
 fn checkpoint_empty_state_roundtrips() {
     let mut cp = checkpoint();
     cp.chains.clear();
@@ -742,7 +722,6 @@ fn checkpoint_empty_state_roundtrips() {
     );
 }
 
-#[test]
 fn checkpoint_every_byte_flip_and_truncation_rejected() {
     let cp = checkpoint();
     let bytes = cp.encode().unwrap();
@@ -762,7 +741,6 @@ fn checkpoint_every_byte_flip_and_truncation_rejected() {
     }
 }
 
-#[test]
 fn checkpoint_wrong_run_digest_is_run_mismatch() {
     let cp = checkpoint();
     let bytes = cp.encode().unwrap();
@@ -779,7 +757,6 @@ fn reseal(mut bytes: Vec<u8>) -> Vec<u8> {
     bytes
 }
 
-#[test]
 fn checkpoint_schema_mismatch_and_bad_magic() {
     let cp = checkpoint();
     let bytes = cp.encode().unwrap();
@@ -800,7 +777,6 @@ fn checkpoint_schema_mismatch_and_bad_magic() {
     );
 }
 
-#[test]
 fn checkpoint_resealed_forgeries_are_rejected_structurally() {
     let cp = checkpoint();
     let bytes = cp.encode().unwrap();
@@ -822,7 +798,6 @@ fn checkpoint_resealed_forgeries_are_rejected_structurally() {
     );
 }
 
-#[test]
 fn checkpoint_rejects_non_finite_on_encode() {
     let mut cp = checkpoint();
     cp.candidates[0].energy.search_objective = f64::NAN;
@@ -838,7 +813,6 @@ fn checkpoint_rejects_non_finite_on_encode() {
     assert!(cp.encode().is_err());
 }
 
-#[test]
 fn checkpoint_rejects_non_unit_quaternion_on_decode() {
     let cp = checkpoint();
     let bytes = cp.encode().unwrap();
@@ -874,4 +848,62 @@ fn checkpoint_file_write_read_atomic_and_overwrite() {
         read_checkpoint(&t.0.join("missing"), &cp.run_digest),
         Err(CheckpointError::Io(_))
     ));
+}
+
+#[test]
+fn hashing_and_digest_contract() {
+    sha256_known_vectors();
+    digest_hex_roundtrip_and_rejection();
+}
+
+#[test]
+fn key_encoding_contract() {
+    key_golden_pins_encoding();
+    key_changes_with_every_field_and_level();
+    field_boundaries_do_not_collide();
+    float_fields_canonical_zero_and_reject_non_finite();
+    parent_change_propagates_to_descendants();
+}
+
+#[test]
+fn entry_tamper_and_schema_detection() {
+    entry_roundtrip_and_tamper_detection();
+    entry_schema_mismatch_is_reported();
+}
+
+#[test]
+fn disk_cache_levels_corruption_and_build() {
+    disk_put_get_miss_and_levels_are_separate();
+    disk_corrupt_is_reported_not_miss_and_rebuilt();
+    disk_wrong_key_content_is_key_mismatch();
+    get_or_build_hit_miss_and_build_error_leaves_no_entry();
+    stray_temp_file_is_ignored_by_get();
+}
+
+#[test]
+fn lru_eviction_under_byte_budget() {
+    eviction_oldest_first_and_respects_budget();
+    hit_refreshes_recency_for_lru();
+}
+
+#[test]
+fn grid_payload_roundtrip_and_rejection() {
+    grid_payload_roundtrip_bit_exact();
+    grid_payload_rejects_bad_input();
+}
+
+#[test]
+fn checkpoint_roundtrips() {
+    checkpoint_roundtrip_exact_except_orientation_ulps();
+    checkpoint_empty_state_roundtrips();
+}
+
+#[test]
+fn checkpoint_tamper_and_forgery_rejection() {
+    checkpoint_every_byte_flip_and_truncation_rejected();
+    checkpoint_wrong_run_digest_is_run_mismatch();
+    checkpoint_schema_mismatch_and_bad_magic();
+    checkpoint_resealed_forgeries_are_rejected_structurally();
+    checkpoint_rejects_non_finite_on_encode();
+    checkpoint_rejects_non_unit_quaternion_on_decode();
 }

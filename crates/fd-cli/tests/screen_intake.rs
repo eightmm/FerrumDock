@@ -63,7 +63,6 @@ impl<R: Read> Read for Counting<R> {
 
 // ------------------------------------------------------------- JSONL happy
 
-#[test]
 fn jsonl_parses_all_fields_resolves_paths_and_counts() {
     let text = format!(
         "{}\r\n{}\n{}",
@@ -103,7 +102,6 @@ fn jsonl_parses_all_fields_resolves_paths_and_counts() {
 
 // ---------------------------------------------------------- malformed table
 
-#[test]
 fn malformed_records_are_explicit_errors_with_their_line_number() {
     let ok = task("ok");
     let long_id = "x".repeat(65);
@@ -163,7 +161,6 @@ fn malformed_records_are_explicit_errors_with_their_line_number() {
     }
 }
 
-#[test]
 fn utf8_pair_escape_is_accepted_and_invalid_utf8_is_rejected() {
     let pair = r#"{"task_id":"t","receptor":"😀","ligand":"l","box_json":"b"}"#;
     let got = tasks(&format!("{pair}\n")).pop().unwrap().unwrap();
@@ -177,7 +174,6 @@ fn utf8_pair_escape_is_accepted_and_invalid_utf8_is_rejected() {
     assert_eq!((e.kind, e.line), (K::InvalidUtf8, Some(2)));
 }
 
-#[test]
 fn failed_stream_is_finished_and_yields_nothing_more() {
     let text = format!("{}\nnot json\n{}\n", task("a"), task("b"));
     let mut it =
@@ -190,7 +186,6 @@ fn failed_stream_is_finished_and_yields_nothing_more() {
 
 // -------------------------------------------------------------- duplicates
 
-#[test]
 fn duplicate_task_ids_fail_preflight_including_case_collisions() {
     let text = format!(
         "{}\n{}\n{}\n{}\n",
@@ -221,7 +216,6 @@ fn duplicate_task_ids_fail_preflight_including_case_collisions() {
     );
 }
 
-#[test]
 fn preflight_rejection_happens_before_any_task_is_handed_out() {
     // Preflight consumes the whole source and yields no records at all; a bad
     // record at the end still rejects the batch of otherwise valid ones.
@@ -237,7 +231,6 @@ fn preflight_rejection_happens_before_any_task_is_handed_out() {
 
 // ---------------------------------------------------------------- limits
 
-#[test]
 fn unbounded_line_without_newline_is_cut_off_at_the_limit() {
     let served = Rc::new(Cell::new(0));
     let reader = BufReader::with_capacity(
@@ -256,7 +249,6 @@ fn unbounded_line_without_newline_is_cut_off_at_the_limit() {
     assert!(served.get() <= 512 + 2 * 16, "served {}", served.get());
 }
 
-#[test]
 fn line_exactly_at_the_limit_is_accepted_one_over_is_not() {
     let mut l = limits();
     l.max_line_bytes = task("a").len();
@@ -285,7 +277,6 @@ fn line_exactly_at_the_limit_is_accepted_one_over_is_not() {
     );
 }
 
-#[test]
 fn record_and_byte_limits_stop_reading_early() {
     let served = Rc::new(Cell::new(0));
     // Endless valid-looking lines with unique ids would never terminate without limits.
@@ -343,7 +334,6 @@ fn record_and_byte_limits_stop_reading_early() {
     ));
 }
 
-#[test]
 fn invalid_limits_are_rejected_up_front() {
     for edit in [
         |l: &mut IntakeLimits| l.max_line_bytes = 0,
@@ -364,7 +354,6 @@ fn invalid_limits_are_rejected_up_front() {
 
 // ------------------------------------------------------------ source change
 
-#[test]
 fn stream_bound_to_preflight_detects_a_changed_source() {
     let a = format!("{}\n{}\n", task("a"), task("b"));
     let report = preflight_jsonl(
@@ -422,7 +411,6 @@ fn sdf_records(
         .collect()
 }
 
-#[test]
 fn multi_sdf_records_split_on_exact_terminator_only() {
     let tricky = "mol1\n  p\n\n  0  0  0  0  0  0  0  0  0  0999 V2000\nM  END\n> <NOTE>\n$$$$ not a terminator\n$$$$$\n\n$$$$\r\n";
     let text = format!("{tricky}{}", sdf("mol2"));
@@ -443,7 +431,6 @@ fn multi_sdf_records_split_on_exact_terminator_only() {
     );
 }
 
-#[test]
 fn sdf_malformed_records_are_errors_not_skips() {
     let cases: Vec<(String, K)> = vec![
         (
@@ -486,7 +473,6 @@ fn sdf_malformed_records_are_errors_not_skips() {
         .all(|r| r.is_ok()));
 }
 
-#[test]
 fn sdf_duplicate_titles_fail_preflight_but_indexed_ids_are_unique() {
     let text = format!("{}{}{}", sdf("lig"), sdf("other"), sdf("LIG"));
     let e = preflight_sdf(
@@ -540,7 +526,6 @@ fn sdf_duplicate_titles_fail_preflight_but_indexed_ids_are_unique() {
     .is_err());
 }
 
-#[test]
 fn sdf_record_size_limit_applies_without_a_terminator() {
     let served = Rc::new(Cell::new(0));
     struct Lines;
@@ -570,7 +555,6 @@ fn sdf_record_size_limit_applies_without_a_terminator() {
     );
 }
 
-#[test]
 fn sdf_stream_bound_to_preflight_detects_change() {
     let text = format!("{}{}", sdf("a"), sdf("b"));
     let report = preflight_sdf(
@@ -631,7 +615,6 @@ fn bp(
     }
 }
 
-#[test]
 fn saturation_blocks_reads_and_release_restores_credit() {
     let pulled = Rc::new(Cell::new(0));
     let items: Vec<Item> = (0..20).map(|id| Item { id, bytes: 10 }).collect();
@@ -680,7 +663,6 @@ fn saturation_blocks_reads_and_release_restores_credit() {
     assert_eq!(intake.inflight(), (0, 0));
 }
 
-#[test]
 fn byte_limit_holds_one_record_without_losing_or_duplicating_it() {
     let pulled = Rc::new(Cell::new(0));
     let sizes = [100, 100, 100, 60, 100, 30];
@@ -717,7 +699,6 @@ fn byte_limit_holds_one_record_without_losing_or_duplicating_it() {
     assert!(stats.max_inflight_bytes <= 250);
 }
 
-#[test]
 fn record_that_can_never_fit_is_an_error_not_a_stall() {
     let pulled = Rc::new(Cell::new(0));
     let items = vec![Item { id: 0, bytes: 10 }, Item { id: 1, bytes: 500 }];
@@ -731,7 +712,6 @@ fn record_that_can_never_fit_is_an_error_not_a_stall() {
     assert_eq!(intake.poll_batch().unwrap_err().kind, K::Aborted);
 }
 
-#[test]
 fn source_error_mid_batch_aborts_without_delivering_a_partial_batch() {
     let mut n = 0;
     let src = std::iter::from_fn(move || {
@@ -751,7 +731,6 @@ fn source_error_mid_batch_aborts_without_delivering_a_partial_batch() {
     assert_eq!(intake.poll_batch().unwrap_err().kind, K::Aborted);
 }
 
-#[test]
 fn tickets_cannot_cross_intakes_and_finish_checks_credit() {
     let mk = || {
         BoundedIntake::new(
@@ -841,7 +820,6 @@ fn randomized_release_order_keeps_invariants_and_delivers_everything_once_in_ord
     assert!(stats.max_inflight_items <= 20 && stats.max_inflight_bytes <= 300);
 }
 
-#[test]
 fn backpressure_limits_are_validated() {
     for bad in [
         bp(0, 1, 1, 1),
@@ -889,4 +867,50 @@ fn real_jsonl_stream_flows_through_bounded_intake_with_accounting() {
     let s = intake.finish().unwrap();
     assert!(s.saturated_polls > 0 && s.max_inflight_items <= 8);
     assert!(s.bytes_emitted as usize <= bytes);
+}
+
+#[test]
+fn jsonl_parsing_and_error_reporting() {
+    jsonl_parses_all_fields_resolves_paths_and_counts();
+    malformed_records_are_explicit_errors_with_their_line_number();
+    utf8_pair_escape_is_accepted_and_invalid_utf8_is_rejected();
+    failed_stream_is_finished_and_yields_nothing_more();
+}
+
+#[test]
+fn preflight_duplicates_and_source_change_detection() {
+    duplicate_task_ids_fail_preflight_including_case_collisions();
+    preflight_rejection_happens_before_any_task_is_handed_out();
+    stream_bound_to_preflight_detects_a_changed_source();
+    sdf_stream_bound_to_preflight_detects_change();
+}
+
+#[test]
+fn jsonl_line_record_and_byte_limits() {
+    unbounded_line_without_newline_is_cut_off_at_the_limit();
+    line_exactly_at_the_limit_is_accepted_one_over_is_not();
+    record_and_byte_limits_stop_reading_early();
+    invalid_limits_are_rejected_up_front();
+}
+
+#[test]
+fn sdf_record_splitting_and_limits() {
+    multi_sdf_records_split_on_exact_terminator_only();
+    sdf_malformed_records_are_errors_not_skips();
+    sdf_duplicate_titles_fail_preflight_but_indexed_ids_are_unique();
+    sdf_record_size_limit_applies_without_a_terminator();
+}
+
+#[test]
+fn backpressure_saturation_release_and_limits() {
+    saturation_blocks_reads_and_release_restores_credit();
+    byte_limit_holds_one_record_without_losing_or_duplicating_it();
+    record_that_can_never_fit_is_an_error_not_a_stall();
+    backpressure_limits_are_validated();
+}
+
+#[test]
+fn mid_batch_failure_atomicity_and_ticket_ownership() {
+    source_error_mid_batch_aborts_without_delivering_a_partial_batch();
+    tickets_cannot_cross_intakes_and_finish_checks_credit();
 }

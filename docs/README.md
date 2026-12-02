@@ -26,7 +26,7 @@ checklist records the measured hardware and software boundaries.
 | [Prepared input](prepared-input-spec.md) | Proposed complete-molecule schema, authoritative topology, source maps, PDBQT tree state machine, unsupported inputs and fixtures | FD-001 |
 | [Pose and search](search-and-pose-spec.md) | Coordinate frame, rotations/torsions and derivatives, MC state, budgets, RNG identity and candidate diversity | FD-002, FD-006, FD-007 |
 | [CUDA backend](cuda-backend-spec.md) | Host/device layout, checked sizes, C ABI, ownership, streams, kernel stages, failures and measurements | FD-004, FD-006, FD-010, FD-011 |
-| [CUDA Rust migration](cuda-rust-migration.md) | Proposed (not implemented) gated `CR-00..CR-08` migration from the validated CUDA C++/bundled-PTX baseline to Rust-authored kernels | FD-004, FD-006, FD-007, FD-009, FD-010, FD-011, FD-013 |
+| [CUDA Rust migration](cuda-rust-migration.md) | Implemented `CR-00..CR-07` candidate and gated `CR-08` cutover from the validated CUDA C++/bundled-PTX baseline to Rust-authored kernels | FD-004, FD-006, FD-007, FD-009, FD-010, FD-011, FD-013 |
 | [Scoring extensions](scoring-extension-spec.md) | Empirical profile boundaries, native dispatch, score/gradient metadata and external adapter design | FD-003, FD-012, FD-014 |
 | [CLI and artifacts](cli-and-artifacts.md) | CLI and artifact design, configuration, task accounting, output mapping and manifests | FD-008, FD-010 |
 | [Optimizer experiments](optimizers.md) | Full-BFGS baseline and separate L-BFGS, line-search and ADADELTA comparisons | FD-006, FD-009 |
@@ -43,7 +43,7 @@ checklist records the measured hardware and software boundaries.
 | [Output worker](output-worker.md) | PR #11 `--output-worker`, bounded handoff and write acknowledgements |
 | [Raw preparation bridge](raw-preparation-bridge.md) | PR #8 standalone `tools/prepare_input.py` for selected PDB and SDF/SMILES with pinned RDKit/Meeko |
 | [External benchmark runner](external-benchmark-runner.md) | PR #10 `benchmarks/compare_engines.py` for prepared single-complex latency against local engines |
-| [Device-resident search](device-resident-search-next.md) | PR #12 `fd-cuda::heterogeneous` host packing and the proposed CUDA solver and MC path |
+| [Device-resident search](device-resident-search-next.md) | Historical device-search proposal; Wave H adds host-side heterogeneous dispatch planning and a library-side resident MC candidate |
 | [Geometry-aware optimizer](geometry-aware-optimizer.md) | PR #13 `fd-core::geometry_metric` CPU reference and controlled integration plan |
 
 ## Planning and evidence
@@ -76,10 +76,13 @@ rather than editing them to imply that later checks were already run.
 | FD-010 and FD-011 CUDA screening | `screen` reports bucketing, stage timings and cache metrics. FD-010 timing covers the single-device per-ligand path. The CUDA library adds a shared-grid `cross_ligand` solver and a `multi_gpu` pool verified on one live GPU plus simulated 2/4-device tests. [Screening report](../benchmarks/fd010_screening_report.md), [CUDA tests](../crates/fd-cuda/tests/multi_gpu_and_batch.rs) |
 | FD-012.01/.02, FD-014.03/.04 and raw inputs | `rescore` runs a direction-aware `fd-rescore-batch-v1` subprocess. `score-pair --ad4` reports typed CPU AD4 pair energies and gradients. `prepare-input` runs an external preparation adapter and validates its output. `inspect-input` covers `pdb`, `pdbqt`, `sdf` (V2000/V3000), `mmcif` and `xyz`. XYZ remains `inspected-only` without preparation policy enforcement. [Status and component links](implementation-backlog.md#recorded-status-2026-12-02) |
 
-Wave G1 exposes `dock --refine-direct`, raw inspection, `prepare-input`,
-`rescore` and AD4 pair scoring in the CLI. G3–G5 harden the adapter file
+Wave H/I/J library and standalone tool additions are listed in the
+[project module inventory](../PROJECT.md#workspace-and-implementation-evidence);
+CR-08 remains open for reviewed cutover and multi-complex FD-009 profiling.
+The CLI exposes `dock --refine-direct` and parser-supported `--refine-top-k`, raw inspection, `prepare-input`,
+`rescore` and AD4 pair scoring. G3–G5 harden the adapter file
 and subprocess boundaries and verify dock artifacts before rescoring.
-Physical 2+ GPU tests, device-resident MC, upstream Vina spline tables,
+Physical 2+ GPU tests, CLI integration of candidate resident MC, upstream Vina spline tables,
 AD4 GPU grids/docking, trained weights and the project license
 (`D-015`/`Q-019`) remain open.
 [CLI and artifact integrity](cli-and-artifacts.md#5-failure-cancellation-and-output-integrity),

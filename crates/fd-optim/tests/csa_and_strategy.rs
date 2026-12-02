@@ -209,7 +209,6 @@ fn small_csa() -> CsaConfig {
 
 // ------------------------------------------------------------ strategy ids
 
-#[test]
 fn strategy_ids_and_default() {
     assert_eq!(StrategyConfig::default(), StrategyConfig::McChains);
     assert_eq!(StrategyConfig::McChains.id(), MC_CHAINS_V1);
@@ -218,7 +217,6 @@ fn strategy_ids_and_default() {
     assert_eq!(CSA_V1.to_string(), "csa@1");
 }
 
-#[test]
 fn from_parts_rejects_unknown_name_version_and_config_mismatch() {
     assert_eq!(
         StrategyConfig::from_parts("mc-chains", 1, None),
@@ -252,7 +250,6 @@ fn from_parts_rejects_unknown_name_version_and_config_mismatch() {
     ));
 }
 
-#[test]
 fn parse_id_forms() {
     assert_eq!(
         StrategyConfig::parse_id("csa@1"),
@@ -294,7 +291,6 @@ fn mc_chains_v1_is_bit_identical_to_direct_call() {
     );
 }
 
-#[test]
 fn invalid_search_config_is_an_error_for_both_strategies() {
     let mut cfg = wells_config();
     cfg.num_chains = 0;
@@ -306,7 +302,6 @@ fn invalid_search_config_is_an_error_for_both_strategies() {
 
 // -------------------------------------------------------- config validation
 
-#[test]
 fn operator_weights_validation() {
     let w = |mutation, crossover| OperatorWeights {
         mutation,
@@ -336,7 +331,6 @@ fn operator_weights_validation() {
     }
 }
 
-#[test]
 fn csa_config_validation_table() {
     type Edit = Box<dyn Fn(&mut CsaConfig)>;
     let edits: Vec<Edit> = vec![
@@ -415,7 +409,6 @@ fn bank(capacity: usize) -> CsaBank {
     CsaBank::new(capacity, RmsdMetric::DirectAtomOrder).unwrap()
 }
 
-#[test]
 fn bank_fills_then_applies_nearest_and_worst_rules() {
     let mut b = bank(3);
     assert_eq!(
@@ -459,7 +452,6 @@ fn bank_fills_then_applies_nearest_and_worst_rules() {
     );
 }
 
-#[test]
 fn bank_cutoff_boundary_is_strict() {
     let mut b = bank(2);
     b.offer(cand(1, 0.0, -1.0), 1.0).unwrap();
@@ -470,7 +462,6 @@ fn bank_cutoff_boundary_is_strict() {
     );
 }
 
-#[test]
 fn bank_near_duplicate_while_filling_does_not_grow_bank() {
     let mut b = bank(4);
     b.offer(cand(1, 0.0, -1.0), 2.0).unwrap();
@@ -485,7 +476,6 @@ fn bank_near_duplicate_while_filling_does_not_grow_bank() {
     assert_eq!(b.len(), 1);
 }
 
-#[test]
 fn bank_equal_energy_is_not_a_replacement_unless_tie_break_wins() {
     let mut b = bank(1);
     b.offer(cand(5, 0.0, -1.0), 1.0).unwrap();
@@ -497,7 +487,6 @@ fn bank_equal_energy_is_not_a_replacement_unless_tie_break_wins() {
     assert_eq!(b.offer(higher, 1.0).unwrap(), BankDecision::Rejected);
 }
 
-#[test]
 fn bank_rejects_invalid_inputs_explicitly() {
     let mut b = bank(2);
     assert!(b.offer(cand(1, 0.0, f64::NAN), 1.0).is_err());
@@ -514,7 +503,6 @@ fn bank_rejects_invalid_inputs_explicitly() {
     assert!(b.offer(bad, 1.0).is_err());
 }
 
-#[test]
 fn bank_never_exceeds_capacity_and_is_deterministic() {
     let run = || {
         let mut b = bank(5);
@@ -533,7 +521,6 @@ fn bank_never_exceeds_capacity_and_is_deterministic() {
     assert_eq!(run(), run());
 }
 
-#[test]
 fn parent_selection_lowest_energy_marks_used_and_starts_new_sweeps() {
     let mut b = bank(4);
     for (i, e) in [-1.0, -4.0, -2.0, -3.0].into_iter().enumerate() {
@@ -557,7 +544,6 @@ fn parent_selection_lowest_energy_marks_used_and_starts_new_sweeps() {
     assert!(all.len() <= 4);
 }
 
-#[test]
 fn parent_selection_random_is_deterministic_and_in_range() {
     let make = || {
         let mut b = bank(6);
@@ -579,7 +565,6 @@ fn parent_selection_random_is_deterministic_and_in_range() {
     );
 }
 
-#[test]
 fn replaced_member_becomes_a_fresh_seed_again() {
     let mut b = bank(2);
     b.offer(cand(1, 0.0, -1.0), 1.0).unwrap();
@@ -593,7 +578,6 @@ fn replaced_member_becomes_a_fresh_seed_again() {
 
 // ------------------------------------------------------------ CSA search
 
-#[test]
 fn csa_is_deterministic_and_seed_sensitive() {
     let cfg = wells_config();
     let csa = small_csa();
@@ -610,7 +594,6 @@ fn csa_is_deterministic_and_seed_sensitive() {
     );
 }
 
-#[test]
 fn csa_uses_streams_disjoint_from_mc_chains() {
     // The first evaluated pose is the first random start of each strategy.
     let cfg = wells_config();
@@ -621,7 +604,6 @@ fn csa_uses_streams_disjoint_from_mc_chains() {
     assert_ne!(ec.first.get(), em.first.get());
 }
 
-#[test]
 fn csa_accounting_matches_evaluator_calls() {
     let cfg = wells_config();
     let e = WellsEval::new();
@@ -643,7 +625,6 @@ fn csa_accounting_matches_evaluator_calls() {
     assert_eq!(r.stop_reason, SearchStopReason::Completed);
 }
 
-#[test]
 fn csa_respects_the_shared_evaluation_budget() {
     for budget in [1usize, 25, 90, 300] {
         let mut cfg = wells_config();
@@ -673,7 +654,6 @@ fn csa_respects_the_shared_evaluation_budget() {
     assert_eq!(r.stop_reason, SearchStopReason::EvaluationBudgetExhausted);
 }
 
-#[test]
 fn csa_cancel_before_start_does_no_work() {
     let flag = AtomicBool::new(true);
     let e = WellsEval::new();
@@ -684,7 +664,6 @@ fn csa_cancel_before_start_does_no_work() {
     assert!(r.candidates.is_empty());
 }
 
-#[test]
 fn csa_all_infeasible_reports_initialization_failure_and_keeps_best_pose() {
     let r = run_csa_search(&OutOfBoxEval, &wells_config(), &small_csa(), None).unwrap();
     assert_eq!(
@@ -696,7 +675,6 @@ fn csa_all_infeasible_reports_initialization_failure_and_keeps_best_pose() {
     assert!(r.accounting.proposals_infeasible > 0);
 }
 
-#[test]
 fn csa_recovers_multiple_distinct_wells_on_synthetic_surface() {
     // Synthetic multi-well surface: mechanics check, not docking evidence.
     let cfg = wells_config();
@@ -727,7 +705,6 @@ fn csa_recovers_multiple_distinct_wells_on_synthetic_surface() {
     assert!(r.candidates.iter().all(|c| c.feasible));
 }
 
-#[test]
 fn csa_with_torsions_exercises_crossover_deterministically() {
     let cfg = mol_config();
     let csa = CsaConfig {
@@ -759,7 +736,6 @@ fn csa_with_torsions_exercises_crossover_deterministically() {
     assert_ne!(a.candidates, m.candidates);
 }
 
-#[test]
 fn crossover_only_weights_without_torsions_fall_back_to_mutation() {
     let csa = CsaConfig {
         operator_weights: OperatorWeights {
@@ -773,7 +749,6 @@ fn crossover_only_weights_without_torsions_fall_back_to_mutation() {
     assert!(!r.candidates.is_empty());
 }
 
-#[test]
 fn csa_parent_selection_modes_are_both_valid_and_differ() {
     let cfg = wells_config();
     let low = run_csa_search(&WellsEval::new(), &cfg, &small_csa(), None).unwrap();
@@ -801,4 +776,57 @@ fn run_strategy_dispatches_csa() {
     .unwrap();
     let direct = run_csa_search(&WellsEval::new(), &cfg, &csa, None).unwrap();
     assert_eq!(via, direct);
+}
+
+#[test]
+fn strategy_id_contract() {
+    strategy_ids_and_default();
+    from_parts_rejects_unknown_name_version_and_config_mismatch();
+    parse_id_forms();
+}
+
+#[test]
+fn config_validation_tables() {
+    invalid_search_config_is_an_error_for_both_strategies();
+    operator_weights_validation();
+    csa_config_validation_table();
+}
+
+#[test]
+fn bank_replacement_rules_and_invariants() {
+    bank_fills_then_applies_nearest_and_worst_rules();
+    bank_cutoff_boundary_is_strict();
+    bank_near_duplicate_while_filling_does_not_grow_bank();
+    bank_equal_energy_is_not_a_replacement_unless_tie_break_wins();
+    bank_rejects_invalid_inputs_explicitly();
+    bank_never_exceeds_capacity_and_is_deterministic();
+}
+
+#[test]
+fn parent_selection_and_seed_freshness() {
+    parent_selection_lowest_energy_marks_used_and_starts_new_sweeps();
+    parent_selection_random_is_deterministic_and_in_range();
+    replaced_member_becomes_a_fresh_seed_again();
+}
+
+#[test]
+fn determinism_and_stream_independence() {
+    csa_is_deterministic_and_seed_sensitive();
+    csa_uses_streams_disjoint_from_mc_chains();
+}
+
+#[test]
+fn budget_accounting_cancellation_and_infeasible() {
+    csa_accounting_matches_evaluator_calls();
+    csa_respects_the_shared_evaluation_budget();
+    csa_cancel_before_start_does_no_work();
+    csa_all_infeasible_reports_initialization_failure_and_keeps_best_pose();
+}
+
+#[test]
+fn csa_search_behaviour_and_operators() {
+    csa_recovers_multiple_distinct_wells_on_synthetic_surface();
+    csa_with_torsions_exercises_crossover_deterministically();
+    crossover_only_weights_without_torsions_fall_back_to_mutation();
+    csa_parent_selection_modes_are_both_valid_and_differ();
 }

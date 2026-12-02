@@ -1,7 +1,7 @@
 # FerrumDock project charter and execution roadmap
 
-Integration baseline `e684a0032670355b763da34ae6dfbb402b7c821f` (2026-12-02).
-This revision integrates Waves E, F and G1–G5 and the work from PRs #7–#13.
+Integration baseline `4efcd4f8914b8d3de6a53344c79953c1c0cba326` (2026-12-03).
+This revision integrates Waves E–J, including Wave H P0 and Wave I/J P1/P2 modules.
 Read the repository rules and check the current revision before using this
 snapshot. [AGENTS.md](AGENTS.md), [Implementation plan](docs/implementation-plan.md),
 [Detailed backlog](docs/implementation-backlog.md), [Decision register](docs/open-decisions.md)
@@ -25,7 +25,7 @@ or AutoDock-GPU modes using their applicable workloads.
 | --- | --- | --- |
 | Rigid protein receptor, ordinary flexible small molecule, explicit box and declared prepared graph | Validate selected raw preparation workflows, source mapping and chemistry profiles with pinned tools | Flexible receptor, covalent docking, generalized protein or pocket prediction |
 | CPU/CUDA Vina/Vinardo-form scoring, host MC and independent local optimizers, CPU AD4/custom pair references | Upstream per-term and derivative comparisons, validated AD4 grids/docking, measured optimizer and geometry-scaling experiments | Neural gradients and learned search |
-| Prepared single-complex docking, one/many-receptor screening, optional prefetch and output workers, static CUDA sharding | Physical multi-GPU evidence, heterogeneous CUDA execution, device-resident MC, bounded measured pipeline, supported packaging | UI, web service and cluster orchestration |
+| Prepared single-complex docking, one/many-receptor screening, optional prefetch and output workers, static CUDA sharding | Physical multi-GPU evidence, CLI integration and validation of heterogeneous dispatch planning and candidate resident MC, bounded measured pipeline, supported packaging | UI, web service and cluster orchestration |
 | External preparation and final-score subprocess contracts, standalone Python preparation and comparison tools | Live chemistry bridge and engine comparator runs, versioned support and reproducible latency/throughput | Trained ML weights and model integration as separate work |
 
 Formats describe the records the parser accepts. Chemistry profiles determine
@@ -57,11 +57,11 @@ writers. With a multi-ordinal list, it uses deterministic static shards and
 each nonempty shard owns its CUDA session, grid cache and workspaces on its
 worker thread. Preserve the independent scoring, search, optimization and
 execution contracts as the device path evolves.
-CUDA C++ with bundled PTX is the current validated device-kernel default. A
-gated Rust-first migration of device kernels (`CR-00..CR-08`, `cuda-oxide`
-candidate) is proposed, not implemented. It keeps the C++ baseline until its
-gates pass and uses a toolchain isolated from the root Rust 1.85.1 offline
-workspace. [CUDA Rust migration](docs/cuda-rust-migration.md)
+CUDA C++ with bundled PTX is the current validated device-kernel default.
+Wave H implements `CR-00..CR-07` Rust-authored `cuda-oxide` candidate
+kernels and library contracts, using a toolchain isolated from the root Rust
+1.85.1 offline workspace. CR-08 requires a separately reviewed default cutover
+and multi-complex FD-009 scale profiling; the C++ baseline remains in use. [CUDA Rust migration](docs/cuda-rust-migration.md)
 [Architecture](docs/architecture.md), [CUDA contract](docs/cuda-backend-spec.md),
 [Scoring extensions](docs/scoring-extension-spec.md)
 
@@ -82,9 +82,25 @@ execution loads the driver and JITs bundled PTX.
 | `fd-chem` | Strict `fdmol-v1` + PDBQT import, contextual typing, provenance and `prep_adapter`. The inspection gateway accepts PDB, PDBQT, SDF V2000/V3000, mmCIF `_atom_site` and single-frame XYZ. XYZ reports `inspected-only`. [Input contract](docs/prepared-input-spec.md), [Adapter runner](crates/fd-chem/src/prep_adapter.rs) |
 | `fd-scoring` | Analytic Vina/Vinardo energy and derivatives, CPU AD4.2 pair scoring, seven composable CPU terms and the direction-aware `fd-rescore-batch-v1` subprocess contract. FD-003.04 records four crystal poses, Vinardo grid convergence and GPU 8 Å cutoff evidence. Per-term and gradient parity and upstream Vina splines remain open. [Validation](docs/compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison), [Cutoff evidence](docs/compatibility-and-validation.md#93-gpu-grid-8-a-cutoff-residual-root-cause) |
 | `fd-optim` | CPU optimizer reference, host-controlled MC, candidate diversity, scheduling and streaming. FD-009 covers four complexes, seeds 42–44 and L-BFGS histories 3/5/7. BFGS+Armijo (`opt00`) remains the default. [Optimizer comparison](benchmarks/fd009_optimizer_report.md) |
-| `fd-cuda` and `kernels/` | CUDA driver and ABI, device grid build, `opt00`–`opt03` local solvers, shared-grid `cross_ligand` solver with identical-ligand packing, and `multi_gpu` library coverage with one live GPU and simulated 2/4-device tests. PR #12 `heterogeneous` adds checked host ranges for different ligands. The heterogeneous CUDA kernel and device-resident MC remain open. [Kernel notes](kernels/README.md), [Device search increment](docs/device-resident-search-next.md) |
-| `fd-cli` | 13 subcommands, including CPU/CUDA `dock` and `screen`, `dock --refine-direct`, `prepare-input`, `rescore` and `score-pair --ad4`. PRs #7/#9/#11 add `--prep-prefetch`, nominal `--host-budget-mib`/`--device-budget-mib`, `--devices`/`--device-ordinals` and `--output-worker`. FD-008.04 records 86 CUDA and PyPI `vina 1.2.7` runs. FD-010 measurements cover the single-device per-ligand path. [CLI inventory](docs/cli-and-artifacts.md#1-current-command-surface), [Docking comparison](benchmarks/fd008_upstream_comparison.md), [Screening report](benchmarks/fd010_screening_report.md) |
+| `fd-cuda` and `kernels/` | CUDA driver and ABI, device grid build, `opt00`–`opt03` local solvers, shared-grid `cross_ligand` solver with identical-ligand packing, and `multi_gpu` library coverage with one live GPU and simulated 2/4-device tests. PR #12 `heterogeneous` adds checked host ranges for different ligands. Wave H adds candidate `coop_dispatch`, `resident_mc`, `hetero_dispatch` planning, `resource_mgr` and `async_exec` library paths; their integration into CLI screening and a single launch spanning distinct ligand layouts remain open. [Kernel notes](kernels/README.md), [Device search increment](docs/device-resident-search-next.md) |
+| `fd-cli` | 13 subcommands, including CPU/CUDA `dock` and `screen`, `dock --refine-direct` / `--refine-top-k`, `prepare-input`, `rescore` and `score-pair --ad4`. PRs #7/#9/#11 add `--prep-prefetch`, nominal `--host-budget-mib`/`--device-budget-mib`, `--devices`/`--device-ordinals` and `--output-worker`. FD-008.04 records 86 CUDA and PyPI `vina 1.2.7` runs. FD-010 measurements cover the single-device per-ligand path. [CLI inventory](docs/cli-and-artifacts.md#1-current-command-surface), [Docking comparison](benchmarks/fd008_upstream_comparison.md), [Screening report](benchmarks/fd010_screening_report.md) |
 | Optional Python tools | PR #8 `tools/prepare_input.py` uses pinned RDKit/Meeko for selected PDB, SDF and SMILES. Its standalone CLI differs from the Rust adapter protocol. PR #10 `benchmarks/compare_engines.py` records prepared single-complex latency against local FerrumDock and optional GNINA/Uni-Dock binaries. Policy tests run without external packages. Live pinned bridge and external comparator runs remain pending. [Preparation bridge](docs/raw-preparation-bridge.md), [Benchmark runner](docs/external-benchmark-runner.md) |
+
+Wave H/I/J also integrate tested library and tool components at this revision;
+their presence does not add CLI subcommands or imply end-to-end validation:
+
+- `fd-cuda`: [candidate Rust PTX and manifest](kernels/rust-ptx/manifest.json),
+  `coop_dispatch`, `resident_mc`, host-only `hetero_dispatch` planning,
+  `resource_mgr` and `async_exec`. CR-07 supplies bounded device MC chunks;
+  the default CLI search remains host-controlled.
+- `fd-scoring`: `oracle`, `grid_binning` and `plugin_registry`;
+  `fd-chem`: `stereo` and `roundtrip`.
+- `fd-optim`: symmetry-aware `rmsd`, `cache`, `checkpoint`, `csa`,
+  `search_strategy`, `geom_precond`, `telemetry`, `slurm_shard` and
+  `decoy_dataset`; `fd-cli` library: `screen_intake` and `research_api`.
+- [Pareto protocol](benchmarks/pareto_protocol.py) is a standalone benchmark
+  tool. These modules have unit or integration coverage, not evidence of a
+  supported CLI workflow or a benchmarked speedup.
 
 `screen` resolves argument, manifest-content and output-conflict checks
 (exit 2) before probing a multi-device list. Missing/unreadable manifest
@@ -154,7 +170,7 @@ select the static shard runtime, with batch rows in manifest order. Physical
 | [Benchmark policy](.github/workflows/benchmark-policy.yml) | Path-filtered Python syntax and metric unit checks. Live pinned GNINA/Uni-Dock execution has a separate gate |
 | [Explicit live GPU lane](docs/release-checklist.md#4-cpu-vs-gpu-validation) | Recorded one RTX PRO 6000 Blackwell Max-Q (CC 12.0), driver 580.178.04, CUDA Driver API 13000 (13.0). Runs ignored device tests on assigned hardware outside CPU CI. Current counts and revision-specific results are in the [release checklist](docs/release-checklist.md#3-recorded-verification-2026-12-02) |
 
-On this baseline the ordinary workspace run had **330 passed, 0 failed,
+On the earlier `e684a00` baseline the ordinary workspace run had **330 passed, 0 failed,
 19 ignored**. The separate FD-009 example passed 3 tests. The preparation
 and benchmark policy suites passed 3 and 2 tests, respectively. Live device,
 pinned chemistry and external-engine checks are tracked separately.
@@ -164,7 +180,7 @@ License and distribution remain open (`D-015`/`Q-019`). The workspace
 sets `publish = false` and has no `LICENSE` file; the CUDA Rust migration does not
 change this. AD4 GPU grids/docking,
 trained ML weights, upstream Vina spline tables, physical 2+ GPU execution
-and device-resident MC have separate implementation or validation gates.
+and CLI adoption of candidate device-resident MC have separate implementation or validation gates.
 [Open decisions](docs/open-decisions.md), [Release checklist](docs/release-checklist.md)
 
 ## Execution roadmap
@@ -175,11 +191,11 @@ detailed backlog and preserve revision-specific benchmark reports.
 
 | Lane | Next increment | Completion gate |
 | --- | --- | --- |
-| FD-007/010 GPU throughput | Connect checked heterogeneous ranges to a same-grid local solver, then implement bounded MC chunks with per-chain GPU state | Matching CUDA source and PTX, mixed-size per-ligand parity, stable RNG and effort accounting, live device tests |
+| FD-007/010 GPU throughput | Validate and integrate candidate heterogeneous dispatch and bounded resident MC with the CLI | Matching CUDA source and PTX, mixed-size per-ligand parity, stable RNG and effort accounting, live device tests |
 | FD-010/011 runtime | Validate the integrated prefetch, sharding and output stack. Measure capacity/latency and evaluate dynamic routing | Slow producer/writer and drain tests, bounded actual memory, per-task ledgers, 1/2/4-GPU workload evidence |
 | FD-001/003 and preparation proposals | Validate the standalone bridge with pinned backends and widen the typing oracle | Exact graph, charge/H and atom-map checks, explicit rejection of ambiguous inputs, independent per-term comparison |
 | FD-008/009/010 comparison | Run pinned external comparators, then add real screening and paired-batch workloads | All seeds and failures, validated RMSD, matched quality/time curves and end-to-end stage timing |
-| CR-00..CR-08 CUDA Rust migration (proposed, with FD-004/006/007/009/010/011/013) | Pin and isolate the candidate toolchain, then prove numerical, execution, performance and maintenance gates per kernel class | Per-gate evidence in [CUDA Rust migration](docs/cuda-rust-migration.md); C++ stays the validated default and there is no silent fallback. Q-023 records the decision |
+| CR-08 CUDA Rust cutover (with FD-004/006/007/009/010/011/013) | Review the CR-00..CR-07 candidate and profile FD-009 at multi-complex scale before any default change | Per-gate evidence in [CUDA Rust migration](docs/cuda-rust-migration.md); C++ stays the validated default and there is no silent fallback. Q-023 records the decision |
 | FD-009 optimizer | Expand the L-BFGS budget study and integrate the geometry metric into the CPU molecular reference for an isolated ablation | Fixed-chart derivatives and budgets, matched-start and matched-quality comparisons before default changes |
 | FD-014/013 and FD-012 | Validate additional scorer/device combinations, package an approved subset and evaluate a model adapter when prioritized | Profile-specific typing and derivatives, reproducible installation, license and notices, validated score IDs/units/direction |
 

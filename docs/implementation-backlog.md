@@ -1,6 +1,6 @@
 # Implementation backlog
 
-Updated 2026-12-02 for integration baseline `e684a00`. The project charter
+Updated 2026-12-03 for integration baseline `4efcd4f`. The project charter
 sets current workstream priorities. The milestone plan records dependencies
 and historical evidence. This backlog defines reviewable increments and their
 completion evidence. The default status is **planned**. Implementation status
@@ -26,15 +26,20 @@ The historical starting point is the [bootstrap](bootstrap-validation.md).
 | FD-009 | **Measured, no promotion** | Automorphism-corrected RMSD, seeds 42–44, and matched-start `opt01` history ablation (`m = 3, 5, 7` measured, `m = 11` rejected at `FD_LBFGS_MAX_HISTORY=7`). `opt00` stays the default. [Report](../benchmarks/fd009_optimizer_report.md), [manifest](../benchmarks/fd009_manifest.json) |
 | FD-010 | Single-device CLI measured, prefetch/output workers and CUDA library solver implemented | `screen` records atom/torsion buckets and stage timings. `fd-cuda::cross_ligand` solves requests against one shared grid and packs compatible requests with identical ligands. The screening measurement used the single-device per-ligand path. PRs #7/#11 add `--prep-prefetch`, nominal `--host-budget-mib`/`--device-budget-mib` and `--output-worker`. Overlap and actual memory remain unmeasured. [Report](../benchmarks/fd010_screening_report.md), [prefetch](prepared-prefetch.md), [output worker](output-worker.md), [solver](../crates/fd-cuda/src/cross_ligand.rs) |
 | FD-011 | Device pool and CLI sharding implemented, hardware validation partial | `fd-cuda::multi_gpu` has one-live-GPU and simulated 2/4-device evidence. PR #9 adds static `screen --devices`/`--device-ordinals` sharding, device-thread sessions and manifest-order aggregation. Physical 2+ GPU execution/scaling remain open. [Pool tests](../crates/fd-cuda/tests/multi_gpu_and_batch.rs), [CLI runtime](multi-device-runtime.md) |
-| CR-00..CR-08 | Proposed, not implemented | Gated CUDA Rust migration cross-referencing FD-004/006/007/009/010/011/013. No Rust kernel exists, FD statuses above are unchanged and CUDA C++ remains the validated default. [RFC](cuda-rust-migration.md), [Q-023](open-decisions.md) |
+| CR-00..CR-08 | CR-00..CR-07 candidate implemented; CR-08 open | Rust-authored candidate PTX and library contracts are integrated. CR-08 requires separately reviewed default cutover and multi-complex FD-009 scale profiling; CUDA C++ remains the validated default. [RFC](cuda-rust-migration.md), [Q-023](open-decisions.md) |
 | FD-012.01/.02 | Library and CLI implemented | `rescore` uses the no-gradient `fd-rescore-batch-v1` subprocess contract, joins by pose ID and carries external score direction/scale separately from empirical scores. Stub adapters cover the CLI path. [Rescorer](../crates/fd-scoring/src/rescore.rs), [CLI tests](../crates/fd-cli/tests/cli.rs) |
 | FD-013 | Checklist current | Rust and Python policy CI are implemented. Packaging, broader hardware evidence and license `D-015` remain open. [Release checklist](release-checklist.md) |
 | FD-014.01/.02 | Vina/Vinardo CPU and CUDA profiles | CPU reference and profile oracle, CPU/CUDA grids, `score-complex`, `dock`, and `screen` with `--scoring vinardo`. [Crystal-pose comparison](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison) |
 | FD-014.03/.04 | CPU pair-level implementation | `score-pair --ad4` exposes typed AD4.2 pair energy and Cartesian gradients. The library provides seven composable CPU terms. AD4 GPU grids/docking remain unimplemented. [AD4](../crates/fd-scoring/src/ad4.rs), [custom terms](../crates/fd-scoring/src/custom.rs) |
 | Raw-input gateway and preparation | Library and CLI implemented | `inspect-input` covers PDB, PDBQT, both SDF versions via `sdf`, mmCIF `_atom_site` and single-frame XYZ. XYZ remains `inspected-only` without policy enforcement because it carries no chain, bond or model state. `prepare-input` runs an external adapter and validates its `fdmol-v1` and PDBQT output. [Gateway](../crates/fd-chem/src/gateway.rs), [preparation runner](../crates/fd-chem/src/prep_adapter.rs) |
-| Heterogeneous CUDA layout (PR #12) | Checked host packing | `fd-cuda::heterogeneous` packs independent ligands and chains. CUDA execution of this layout and GPU-resident MC remain open. [Device search](device-resident-search-next.md) |
+| Heterogeneous CUDA layout (PR #12 and Wave H) | Library candidates | `fd-cuda::heterogeneous` packs independent ligands and chains; `hetero_dispatch` adds host-side planning and `resident_mc` adds library-side contracts for bounded GPU MC chunks. A single launch spanning distinct ligand layouts and CLI integration remain open. [Device search](device-resident-search-next.md) |
 | Geometry scaling (PR #13) | CPU reference | `fd-core::geometry_metric` and `ScaledObjective` have fixed-chart derivative tests. Molecular integration and matched-quality ablations remain open. [Geometry experiment](geometry-aware-optimizer.md) |
 | Standalone Python tools (PRs #8/#10) | Prototype bridge and prepared latency runner | `tools/prepare_input.py` uses pinned RDKit/Meeko for selected PDB and SDF/SMILES. `benchmarks/compare_engines.py` records prepared single-complex latency. Dependency-free CI covers policy and metrics. Live bridge and comparator tests remain open. [Raw bridge](raw-preparation-bridge.md), [Engine runner](external-benchmark-runner.md) |
+
+Wave H/I/J integrate additional library modules and a standalone Pareto
+protocol; see the [module inventory](../PROJECT.md#workspace-and-implementation-evidence).
+The Rust candidate PTX is [bundled separately](../kernels/rust-ptx/fd_cuda_kernels.ptx);
+its default cutover is still gated by CR-08.
 
 Wave E1 synchronized `status`, `plan` and CPU CI (`8e33d29`). Wave G1
 (`285db4f`) integrated the current 13-command CLI. Wave G3–G5 harden
@@ -50,7 +55,7 @@ probe. Unavailable CUDA or invisible ordinals exit 1.
 
 Open work includes project licensing (`D-015`/`Q-019`), physical 2+ GPU
 validation and scaling, FD-003.04 upstream term/gradient comparisons and
-Vina spline tables, device-resident MC, AD4 GPU grids/docking and trained
+Vina spline tables, CLI integration of candidate resident MC, AD4 GPU grids/docking and trained
 external model weights.
 
 ## 1. Priority and work rules
@@ -258,18 +263,18 @@ The profile and adapter contracts are in
 | CLS, molecular geometry scaling, parallel trial evaluation | Use the existing CPU metric reference for an independent scaling ablation. CLS and parallel trials have separate baselines and accounting. [Geometry reference](geometry-aware-optimizer.md) |
 | FIRE, Adam, nonlinear CG, diagonal/BB methods, trust-region methods | A concrete weakness in the supported optimizer; no broad optimizer collection without evidence |
 | Coarse/fine hybrid minimization and adaptive budgets | Separate global-search behavior study because attraction basins/acceptance can change |
-| Alternative global search: GA, differential evolution, tempering, CSA | Measured search-quality limitation after a working baseline |
+| Alternative global search: GA, differential evolution, tempering | Measured search-quality limitation after a working baseline; CSA has a library implementation requiring further validation |
 | Flexible receptor residues, macrocycle closure, covalent docking, multiple ligands | New chemistry/geometry contract and fixtures; separate feature scope |
 | Specialized metal/water/cofactor models | Explicit preparation and scientific validation, beyond recognizing a raw label |
-| Checkpoint/resume | Long-run restart cost justifies a complete versioned state contract |
+| Checkpoint/resume | A library checkpoint module exists; end-to-end CLI resume and a supported state contract require validation |
 | Python/in-memory SDK and native binary plugins | Stable supported operations and an actual integration need |
 | Portable GPU backends, web UI, remote services or cluster orchestration | Separate prioritization after the CUDA CLI serves its intended workload |
 
 ## 6. Next-session instruction
 
 Confirm the current source, then choose an eligible increment in the
-assigned workstream. FD-007/010 can connect the heterogeneous host layout to
-a same-grid CUDA local solve. FD-003.04 can close upstream per-term and
+assigned workstream. FD-007/010 can validate and integrate candidate
+heterogeneous dispatch and resident MC into the CLI. FD-003.04 can close upstream per-term and
 gradient comparisons. FD-009 can extend the evaluation-budget and
 time-to-target study before reconsidering `opt01`. FD-011 can run the
 two-device integration test when assigned hardware is available. Update
