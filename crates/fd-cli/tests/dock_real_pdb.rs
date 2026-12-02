@@ -1,8 +1,17 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use fd_chem::{load_prepared_molecule, parse_ligand_pdbqt, sha256_hex};
+use fd_chem::{
+    build_molecular_system_with_profile, load_prepared_molecule, parse_ligand_pdbqt,
+    prepare_molecule, sha256_hex,
+};
+use fd_core::Pose;
+use fd_scoring::{
+    profile_for, report_score, ReportingMode, ScoringProfileId, SearchBox, TorsionAccounting,
+    VinaPairScorer,
+};
 
 fn bin(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
@@ -763,5 +772,412 @@ fn live_gpu_vinardo_end_to_end_on_3ptb_and_10gs() {
             "GPU {id} vinardo: reported={reported:.4} kcal/mol, crystal_rmsd={rmsd:.3} A\n{stdout}"
         );
         fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+fn tsv_rows(dir: &Path) -> Vec<BTreeMap<String, String>> {
+    let text = fs::read_to_string(dir.join("scores.tsv")).unwrap();
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines.next().unwrap().split('\t').collect();
+    lines
+        .map(|line| {
+            header
+                .iter()
+                .map(|h| (*h).to_owned())
+                .zip(line.split('\t').map(str::to_owned))
+                .collect()
+        })
+        .collect()
+}
+
+fn run_3ptb_refine(
+    out_dir: &Path,
+    backend: &str,
+    optimizer: &str,
+    scoring: &str,
+    refine_direct: Option<&str>,
+    budget: (&str, &str, &str, &str),
+) -> Output {
+    let (exhaustiveness, mc_steps, local_evals, num_modes) = budget;
+    let receptor = complex_file("3ptb", "receptor.fdmol");
+    let ligand = complex_file("3ptb", "ligand.fdmol");
+    let box_json = complex_file("3ptb", "box.json");
+    let mut args = vec![
+        "dock",
+        "--receptor",
+        receptor.to_str().unwrap(),
+        "--ligand",
+        ligand.to_str().unwrap(),
+        "--box-json",
+        box_json.to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+        "--seed",
+        "42",
+        "--exhaustiveness",
+        exhaustiveness,
+        "--mc-steps",
+        mc_steps,
+        "--local-evals",
+        local_evals,
+        "--num-modes",
+        num_modes,
+        "--optimizer",
+        optimizer,
+        "--scoring",
+        scoring,
+        "--backend",
+        backend,
+        "--spacing",
+        "0.375",
+    ];
+    if let Some(mode) = refine_direct {
+        args.push("--refine-direct");
+        args.push(mode);
+    }
+    bin(&args)
+}
+
+fn verify_refined_3ptb_outputs(
+    dir: &Path,
+    backend: &str,
+    optimizer: &str,
+    scoring: &str,
+    refine_mode: &str,
+) -> (f64, f64, f64, f64) {
+    let (reported, rmsd) = verify_complex_outputs(
+        dir,
+        "3ptb",
+        backend,
+        optimizer,
+        12,
+        1,
+        " 12 12  0  0  0  0  0  0  0  0999 V2000\n",
+    );
+    let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
+    assert!(manifest.contains(&format!("\"scoring_profile\": \"{scoring}\"")));
+    assert!(manifest.contains(&format!("\"refine_direct\": \"{refine_mode}\"")));
+    assert!(manifest.contains(&format!(
+        "\"evaluation_mode\": \"grid+direct-{refine_mode}\""
+    )));
+    assert!(manifest.contains("\"direct_refine_evaluations\":"));
+    assert!(manifest.contains("\"refine_direct_ms\":"));
+    assert!(manifest.contains("\"direct_intermolecular\":"));
+    assert!(manifest.contains("\"direct_intramolecular\":"));
+    assert!(manifest.contains("\"direct_reported_score\":"));
+    assert!(manifest.contains("\"grid_intermolecular\":"));
+    assert!(manifest.contains("\"grid_intramolecular\":"));
+    assert!(manifest.contains("\"grid_reported_score\":"));
+
+    let rows = tsv_rows(dir);
+    assert!(!rows.is_empty());
+    for (idx, row) in rows.iter().enumerate() {
+        assert_eq!(row["rank"], (idx + 1).to_string());
+        assert_eq!(row["evaluation_mode"], "direct");
+        assert_eq!(row["feasible"], "true");
+        let rep: f64 = row["reported_score"].parse().unwrap();
+        let d_rep: f64 = row["direct_reported_score"].parse().unwrap();
+        let d_inter: f64 = row["direct_intermolecular"].parse().unwrap();
+        let d_intra: f64 = row["direct_intramolecular"].parse().unwrap();
+        let g_rep: f64 = row["grid_reported_score"].parse().unwrap();
+        let g_inter: f64 = row["grid_intermolecular"].parse().unwrap();
+        let g_intra: f64 = row["grid_intramolecular"].parse().unwrap();
+        assert!([rep, d_rep, d_inter, d_intra, g_rep, g_inter, g_intra]
+            .iter()
+            .all(|v| v.is_finite()));
+        assert!((rep - d_rep).abs() < 1e-12);
+        assert!((row["intermolecular"].parse::<f64>().unwrap() - d_inter).abs() < 1e-12);
+        assert!((row["intramolecular"].parse::<f64>().unwrap() - d_intra).abs() < 1e-12);
+    }
+
+    // Rank 1 direct score matches independent CPU direct evaluation of the
+    // serialized rank-1 PDBQT pose within 3-decimal PDBQT coordinate rounding.
+    let pdbqt = fs::read_to_string(dir.join("poses.pdbqt")).unwrap();
+    let end = pdbqt.find("ENDMDL\n").unwrap();
+    let body: String = pdbqt[..end]
+        .lines()
+        .filter(|l| !l.starts_with("MODEL "))
+        .flat_map(|l| [l, "\n"])
+        .collect();
+    let fdmol_text = fs::read_to_string(complex_file("3ptb", "ligand.fdmol")).unwrap();
+    let unhashed: String = fdmol_text
+        .lines()
+        .filter(|l| !l.starts_with("input_sha256 "))
+        .flat_map(|l| [l, "\n"])
+        .collect();
+    let posed_ligand = prepare_molecule(&unhashed, &body).unwrap();
+    let receptor = load_prepared_molecule(&complex_file("3ptb", "receptor.fdmol")).unwrap();
+    let box_text = fs::read_to_string(complex_file("3ptb", "box.json")).unwrap();
+    let center_start = box_text.find("\"center\"").unwrap();
+    let parse_vec3 = |s: &str| -> fd_core::Vec3 {
+        let lb = s.find('[').unwrap();
+        let rb = s[lb + 1..].find(']').unwrap();
+        let nums: Vec<f64> = s[lb + 1..lb + 1 + rb]
+            .split(',')
+            .map(|p| p.trim().parse().unwrap())
+            .collect();
+        fd_core::Vec3::new(nums[0], nums[1], nums[2])
+    };
+    let size_start = box_text.find("\"size\"").unwrap();
+    let search_box = SearchBox::new(
+        parse_vec3(&box_text[center_start..]),
+        parse_vec3(&box_text[size_start..]),
+    )
+    .unwrap();
+    let profile = match scoring {
+        "vina" => ScoringProfileId::Vina,
+        "vinardo" => ScoringProfileId::Vinardo,
+        other => panic!("unexpected scoring {other}"),
+    };
+    let sys = build_molecular_system_with_profile(
+        &receptor,
+        &posed_ligand,
+        search_box,
+        VinaPairScorer::for_profile(profile),
+        profile,
+    )
+    .unwrap();
+    let direct_eval = sys
+        .evaluate_direct(&Pose::identity(posed_ligand.active_torsion_count))
+        .unwrap();
+    let exact_direct = report_score(
+        &direct_eval.breakdown,
+        ReportingMode::Docking {
+            best_pose_intra_energy: direct_eval.breakdown.intramolecular,
+        },
+        TorsionAccounting {
+            vina_effective_torsions: posed_ligand.vina_effective_torsions,
+            active_torsion_count: posed_ligand.active_torsion_count,
+            reported_torsdof: posed_ligand.reported_torsdof,
+        },
+        profile_for(profile).rotor_weight(),
+    )
+    .unwrap();
+
+    let best = &rows[0];
+    let direct_rep: f64 = best["direct_reported_score"].parse().unwrap();
+    let direct_inter: f64 = best["direct_intermolecular"].parse().unwrap();
+    let grid_rep: f64 = best["grid_reported_score"].parse().unwrap();
+    let grid_inter: f64 = best["grid_intermolecular"].parse().unwrap();
+    assert!((reported - direct_rep).abs() < 1e-12);
+    assert!(
+        (direct_inter - direct_eval.breakdown.intermolecular).abs() < 0.02,
+        "direct_inter={direct_inter} vs pdbqt_direct={}",
+        direct_eval.breakdown.intermolecular
+    );
+    assert!(
+        (direct_rep - exact_direct.reported_score).abs() < 0.02,
+        "direct_rep={direct_rep} vs pdbqt_direct={}",
+        exact_direct.reported_score
+    );
+    assert!(rmsd.is_finite());
+    (grid_rep, direct_rep, grid_inter, direct_inter)
+}
+
+#[test]
+fn dock_3ptb_refine_direct_cpu_vina_and_vinardo() {
+    let cpu_budget = ("2", "3", "48", "3");
+    for scoring in ["vina", "vinardo"] {
+        let dir_default = temp_dir(&format!("3ptb-refine-default-{scoring}"));
+        let dir_none = temp_dir(&format!("3ptb-refine-none-{scoring}"));
+        let dir_rescore = temp_dir(&format!("3ptb-refine-rescore-{scoring}"));
+        let dir_min_a = temp_dir(&format!("3ptb-refine-min-a-{scoring}"));
+        let dir_min_b = temp_dir(&format!("3ptb-refine-min-b-{scoring}"));
+
+        let out_default = run_3ptb_refine(&dir_default, "cpu", "opt00", scoring, None, cpu_budget);
+        assert!(out_default.status.success());
+        let out_none =
+            run_3ptb_refine(&dir_none, "cpu", "opt00", scoring, Some("none"), cpu_budget);
+        assert!(out_none.status.success());
+
+        // Default and explicit `--refine-direct none` are bit-identical.
+        assert_eq!(
+            fs::read_to_string(dir_default.join("poses.pdbqt")).unwrap(),
+            fs::read_to_string(dir_none.join("poses.pdbqt")).unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(dir_default.join("poses.sdf")).unwrap(),
+            fs::read_to_string(dir_none.join("poses.sdf")).unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(dir_default.join("scores.tsv")).unwrap(),
+            fs::read_to_string(dir_none.join("scores.tsv")).unwrap()
+        );
+        assert!(!fs::read_to_string(dir_none.join("scores.tsv"))
+            .unwrap()
+            .contains("direct_reported_score"));
+
+        let out_rescore = run_3ptb_refine(
+            &dir_rescore,
+            "cpu",
+            "opt00",
+            scoring,
+            Some("rescore"),
+            cpu_budget,
+        );
+        assert!(
+            out_rescore.status.success(),
+            "rescore {scoring} failed: {}",
+            String::from_utf8_lossy(&out_rescore.stderr)
+        );
+        let (rescore_grid, rescore_direct, rescore_g_inter, rescore_d_inter) =
+            verify_refined_3ptb_outputs(&dir_rescore, "cpu", "opt00", scoring, "rescore");
+        assert!(
+            (rescore_grid - rescore_direct).abs() > 0.01,
+            "{scoring}: rescore must expose non-zero grid-vs-direct bias (grid={rescore_grid}, direct={rescore_direct})"
+        );
+        assert!(
+            rescore_g_inter > rescore_d_inter,
+            "{scoring}: grid intermolecular ({rescore_g_inter}) should exceed direct ({rescore_d_inter})"
+        );
+
+        let out_min_a = run_3ptb_refine(
+            &dir_min_a,
+            "cpu",
+            "opt00",
+            scoring,
+            Some("minimize"),
+            cpu_budget,
+        );
+        assert!(
+            out_min_a.status.success(),
+            "minimize {scoring} failed: {}",
+            String::from_utf8_lossy(&out_min_a.stderr)
+        );
+        let out_min_b = run_3ptb_refine(
+            &dir_min_b,
+            "cpu",
+            "opt00",
+            scoring,
+            Some("minimize"),
+            cpu_budget,
+        );
+        assert!(out_min_b.status.success());
+
+        // Determinism of minimize outputs and manifest config_sha256 / poses.
+        assert_eq!(
+            fs::read_to_string(dir_min_a.join("poses.pdbqt")).unwrap(),
+            fs::read_to_string(dir_min_b.join("poses.pdbqt")).unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(dir_min_a.join("poses.sdf")).unwrap(),
+            fs::read_to_string(dir_min_b.join("poses.sdf")).unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(dir_min_a.join("scores.tsv")).unwrap(),
+            fs::read_to_string(dir_min_b.join("scores.tsv")).unwrap()
+        );
+        let man_a = fs::read_to_string(dir_min_a.join("manifest.json")).unwrap();
+        let man_b = fs::read_to_string(dir_min_b.join("manifest.json")).unwrap();
+        let cfg_sha = |m: &str| {
+            m.lines()
+                .find(|l| l.contains("\"config_sha256\""))
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(cfg_sha(&man_a), cfg_sha(&man_b));
+        assert_ne!(
+            cfg_sha(&man_a),
+            cfg_sha(&fs::read_to_string(dir_none.join("manifest.json")).unwrap())
+        );
+
+        let (min_grid, min_direct, _, _) =
+            verify_refined_3ptb_outputs(&dir_min_a, "cpu", "opt00", scoring, "minimize");
+        assert!(
+            min_direct <= rescore_direct + 1e-6,
+            "{scoring}: minimize ({min_direct}) should not worsen rescore ({rescore_direct})"
+        );
+        eprintln!(
+            "CPU 3PTB {scoring}: none/rescore grid={rescore_grid:.4}, rescore direct={rescore_direct:.4} (bias={:+.4}), minimize grid={min_grid:.4}, minimize direct={min_direct:.4}",
+            rescore_grid - rescore_direct
+        );
+
+        for d in [dir_default, dir_none, dir_rescore, dir_min_a, dir_min_b] {
+            fs::remove_dir_all(d).unwrap();
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+fn live_gpu_dock_3ptb_refine_direct_vina_and_vinardo() {
+    let gpu_budget = ("4", "6", "96", "5");
+    for scoring in ["vina", "vinardo"] {
+        let dir_none = temp_dir(&format!("gpu-3ptb-refine-none-{scoring}"));
+        let dir_rescore = temp_dir(&format!("gpu-3ptb-refine-rescore-{scoring}"));
+        let dir_min = temp_dir(&format!("gpu-3ptb-refine-min-{scoring}"));
+
+        let out_none = run_3ptb_refine(
+            &dir_none,
+            "cuda",
+            "opt02",
+            scoring,
+            Some("none"),
+            gpu_budget,
+        );
+        assert!(
+            out_none.status.success(),
+            "GPU none {scoring}: {}",
+            String::from_utf8_lossy(&out_none.stderr)
+        );
+        let (none_reported, _) = verify_complex_outputs(
+            &dir_none,
+            "3ptb",
+            "cuda",
+            "opt02",
+            12,
+            1,
+            " 12 12  0  0  0  0  0  0  0  0999 V2000\n",
+        );
+        assert_gpu_manifest(&dir_none, scoring);
+
+        let out_rescore = run_3ptb_refine(
+            &dir_rescore,
+            "cuda",
+            "opt02",
+            scoring,
+            Some("rescore"),
+            gpu_budget,
+        );
+        assert!(
+            out_rescore.status.success(),
+            "GPU rescore {scoring}: {}",
+            String::from_utf8_lossy(&out_rescore.stderr)
+        );
+        assert_gpu_manifest(&dir_rescore, scoring);
+        let (rescore_grid, rescore_direct, rescore_g_inter, rescore_d_inter) =
+            verify_refined_3ptb_outputs(&dir_rescore, "cuda", "opt02", scoring, "rescore");
+        assert!(
+            (rescore_grid - rescore_direct).abs() > 0.01,
+            "GPU {scoring}: rescore must eliminate grid-vs-direct bias"
+        );
+        assert!(rescore_g_inter > rescore_d_inter);
+
+        let out_min = run_3ptb_refine(
+            &dir_min,
+            "cuda",
+            "opt02",
+            scoring,
+            Some("minimize"),
+            gpu_budget,
+        );
+        assert!(
+            out_min.status.success(),
+            "GPU minimize {scoring}: {}",
+            String::from_utf8_lossy(&out_min.stderr)
+        );
+        assert_gpu_manifest(&dir_min, scoring);
+        let (min_grid, min_direct, _, _) =
+            verify_refined_3ptb_outputs(&dir_min, "cuda", "opt02", scoring, "minimize");
+        assert!(min_direct <= rescore_direct + 1e-6);
+
+        eprintln!(
+            "GPU 3PTB {scoring}: none={none_reported:.4}, rescore(grid={rescore_grid:.4}, direct={rescore_direct:.4}, bias={:+.4}), minimize(grid={min_grid:.4}, direct={min_direct:.4})",
+            rescore_grid - rescore_direct
+        );
+
+        for d in [dir_none, dir_rescore, dir_min] {
+            fs::remove_dir_all(d).unwrap();
+        }
     }
 }

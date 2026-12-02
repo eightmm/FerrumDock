@@ -19,22 +19,22 @@ use fd_cuda::{
     FD_NO_XS_TYPE,
 };
 use fd_optim::mc_search::{
-    run_mc_search, LocalOptConfig, LocalOptOutcome, LocalTermination, McSearchResult,
-    OptimizerVariant, PoseEnergy, PoseEvaluation, PoseSearchEvaluator, SearchBoxBounds,
-    SearchConfig, SearchError, SearchStopReason,
+    optimize_pose_local, run_mc_search, LocalOptConfig, LocalOptOutcome, LocalTermination,
+    McSearchResult, OptimizerVariant, PoseEnergy, PoseEvaluation, PoseSearchEvaluator,
+    SearchBoxBounds, SearchConfig, SearchError, SearchStopReason,
 };
 use fd_optim::rmsd::{direct_rmsd, DEFAULT_RMSD_CUTOFF_ANGSTROM};
 use fd_optim::MAX_BFGS_DIMENSION;
 use fd_scoring::{
     profile_for, report_score, EnergyBreakdown, EvaluationMode, MolecularSystem, ReceptorGrid,
-    ReportingMode, ScoringProfileId, SearchBox, TorsionAccounting, VinaPairScorer, XsSiteTemplate,
-    XS_TYPE_COUNT,
+    ReportedScore, ReportingMode, ScoringProfileId, SearchBox, TorsionAccounting, VinaPairScorer,
+    XsSiteTemplate, XS_TYPE_COUNT,
 };
 
 use crate::manifest::{
-    check_output_dir_writable, format_manifest_json, format_scores_tsv, write_atomic_artifact,
-    CudaExecutionSummary, EffortSummary, MoleculeInputSummary, RunManifestInput, RunStatus,
-    TimingSummaryMs,
+    check_output_dir_writable, format_manifest_json, format_scores_tsv_with_refinement,
+    write_atomic_artifact, CudaExecutionSummary, EffortSummary, MoleculeInputSummary,
+    PoseRefinementRecord, RunManifestInput, RunStatus, TimingSummaryMs,
 };
 use crate::writer::{format_poses_pdbqt, format_poses_sdf, OutputMetadata, PoseOutputRecord};
 
@@ -44,8 +44,38 @@ pub(crate) const DEFAULT_EXHAUSTIVENESS: usize = 8;
 pub(crate) const DEFAULT_NUM_MODES: usize = 9;
 pub(crate) const DEFAULT_MC_STEPS: usize = 16;
 pub(crate) const DEFAULT_LOCAL_EVALS: usize = 128;
+const MAX_DIRECT_REFINE_EVALS_PER_POSE: usize = 256;
 const DEFAULT_MC_TEMP_KCAL_MOL: f64 = 1.2;
 const FEASIBILITY_BOX_TOLERANCE_ANGSTROM: f64 = 1e-3;
+
+/// Post-search exact CPU direct-mode rescoring or local minimization (`--refine-direct`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RefineDirectMode {
+    None,
+    Rescore,
+    Minimize,
+}
+
+impl RefineDirectMode {
+    pub(crate) fn parse(raw: &str) -> Result<Self, (u8, String)> {
+        match raw {
+            "none" => Ok(Self::None),
+            "rescore" => Ok(Self::Rescore),
+            "minimize" => Ok(Self::Minimize),
+            other => Err(usage_err(format!(
+                "unsupported --refine-direct '{other}'; choose none, rescore, minimize"
+            ))),
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Rescore => "rescore",
+            Self::Minimize => "minimize",
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BackendKind {
@@ -221,6 +251,29 @@ pub(crate) fn exec_err(msg: impl std::fmt::Display) -> (u8, String) {
     (1, msg.to_string())
 }
 
+fn shift_pose_to_kinematics(system: &MolecularSystem, pose: &Pose) -> Pose {
+    Pose {
+        translation: pose.translation - system.kinematics.pivot_ref(),
+        orientation: pose.orientation,
+        torsions: pose.torsions.clone(),
+    }
+}
+
+fn to_pose_evaluation(eval: fd_scoring::MolecularEvaluation) -> PoseEvaluation {
+    let b = eval.breakdown;
+    PoseEvaluation {
+        energy: PoseEnergy {
+            intermolecular: b.intermolecular,
+            intramolecular: b.intramolecular,
+            box_penalty: b.box_penalty,
+            constraint_penalty: b.constraint_penalty,
+            search_objective: b.search_objective,
+        },
+        atom_coords: eval.atom_coords,
+        param_gradient: eval.param_gradient,
+    }
+}
+
 /// CPU [`ReceptorGrid`] adapter for [`fd_optim::mc_search::PoseSearchEvaluator`].
 ///
 /// `mc_search` represents `pose.translation` directly as the world-frame root
@@ -248,24 +301,34 @@ impl PoseSearchEvaluator for CpuGridEvaluator<'_> {
     fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
         self.observed_evaluations
             .set(self.observed_evaluations.get().saturating_add(1));
-        let shifted = Pose {
-            translation: pose.translation - self.system.kinematics.pivot_ref(),
-            orientation: pose.orientation,
-            torsions: pose.torsions.clone(),
-        };
-        let eval = self.system.evaluate_grid(self.grid, &shifted)?;
-        let b = eval.breakdown;
-        Ok(PoseEvaluation {
-            energy: PoseEnergy {
-                intermolecular: b.intermolecular,
-                intramolecular: b.intramolecular,
-                box_penalty: b.box_penalty,
-                constraint_penalty: b.constraint_penalty,
-                search_objective: b.search_objective,
-            },
-            atom_coords: eval.atom_coords,
-            param_gradient: eval.param_gradient,
-        })
+        let shifted = shift_pose_to_kinematics(self.system, pose);
+        Ok(to_pose_evaluation(
+            self.system.evaluate_grid(self.grid, &shifted)?,
+        ))
+    }
+}
+
+/// CPU exact direct-mode [`MolecularSystem`] adapter for [`PoseSearchEvaluator`].
+struct CpuDirectEvaluator<'a> {
+    system: &'a MolecularSystem,
+    heavy_indices: &'a [usize],
+    observed_evaluations: Cell<usize>,
+}
+
+impl PoseSearchEvaluator for CpuDirectEvaluator<'_> {
+    fn active_torsions(&self) -> usize {
+        self.system.kinematics.joints().len()
+    }
+
+    fn heavy_atom_indices(&self) -> &[usize] {
+        self.heavy_indices
+    }
+
+    fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+        self.observed_evaluations
+            .set(self.observed_evaluations.get().saturating_add(1));
+        let shifted = shift_pose_to_kinematics(self.system, pose);
+        Ok(to_pose_evaluation(self.system.evaluate_direct(&shifted)?))
     }
 }
 
@@ -622,6 +685,10 @@ pub(crate) struct SearchRun {
 pub(crate) struct DockSummary {
     pub(crate) modes_written: usize,
     pub(crate) best_reported_score: f64,
+    pub(crate) best_grid_reported_score: Option<f64>,
+    pub(crate) refine_direct: RefineDirectMode,
+    pub(crate) refine_direct_ms: f64,
+    pub(crate) direct_refine_evaluations: usize,
     pub(crate) total_evaluations: usize,
     pub(crate) total_ms: f64,
     cuda: Option<CudaExecutionSummary>,
@@ -924,6 +991,17 @@ impl PreparedDock {
         grid_cache: &str,
         clock: TotalClock,
     ) -> Result<DockSummary, (u8, String)> {
+        self.finish_with_refinement(grid, run, grid_cache, clock, RefineDirectMode::None)
+    }
+
+    pub(crate) fn finish_with_refinement(
+        &self,
+        grid: &DockGrid,
+        run: SearchRun,
+        grid_cache: &str,
+        clock: TotalClock,
+        refine_direct: RefineDirectMode,
+    ) -> Result<DockSummary, (u8, String)> {
         let cfg = &self.cfg;
         let out_dir = Path::new(&cfg.out_dir);
         let SearchRun {
@@ -934,9 +1012,11 @@ impl PreparedDock {
         } = run;
         let grid_build_ms = charge.build_ms;
         let prepare_ms = self.prepare_ms;
-        let total_ms = |write_ms: f64| match clock {
+        let total_ms = |write_ms: f64, refine_direct_ms: f64| match clock {
             TotalClock::Wall(start) => start.elapsed().as_secs_f64() * 1000.0,
-            TotalClock::Phases => prepare_ms + grid_build_ms + search_ms + write_ms,
+            TotalClock::Phases => {
+                prepare_ms + grid_build_ms + search_ms + refine_direct_ms + write_ms
+            }
         };
         let receptor_summary = MoleculeInputSummary::from_prepared(
             &cfg.receptor_path,
@@ -963,8 +1043,11 @@ impl PreparedDock {
             |status: RunStatus,
              exit_code: u8,
              effort: EffortSummary,
+             direct_refine_evaluations: usize,
+             refine_direct_ms: f64,
              write_ms: f64,
              poses: Vec<PoseOutputRecord>,
+             pose_refinements: Vec<PoseRefinementRecord>,
              artifacts: Vec<crate::manifest::ArtifactRecord>,
              diagnostics: Option<String>| RunManifestInput {
                 status,
@@ -972,6 +1055,7 @@ impl PreparedDock {
                 backend: cfg.backend.as_str().to_owned(),
                 optimizer: cfg.optimizer.as_str().to_owned(),
                 scoring_profile: cfg.scoring.as_str().to_owned(),
+                refine_direct: refine_direct.as_str().to_owned(),
                 grid_cache: grid_cache.to_owned(),
                 seed: cfg.seed,
                 spacing_angstrom: cfg.spacing,
@@ -984,14 +1068,17 @@ impl PreparedDock {
                 receptor: receptor_summary.clone(),
                 ligand: ligand_summary.clone(),
                 effort,
+                direct_refine_evaluations,
                 timing_ms: TimingSummaryMs {
                     grid_build_ms,
                     search_ms,
                     write_ms,
-                    total_ms: total_ms(write_ms),
+                    total_ms: total_ms(write_ms, refine_direct_ms),
                 },
+                refine_direct_ms,
                 cuda_execution: cuda_exec.clone(),
                 poses,
+                pose_refinements,
                 artifacts,
                 diagnostics,
             };
@@ -1004,7 +1091,13 @@ impl PreparedDock {
         {
             let write_start = Instant::now();
             let empty_poses: Vec<PoseOutputRecord> = Vec::new();
-            let tsv = format_scores_tsv(&empty_poses, cfg.optimizer.as_str()).map_err(exec_err)?;
+            let empty_refs: &[PoseRefinementRecord] = &[];
+            let tsv = format_scores_tsv_with_refinement(
+                &empty_poses,
+                (refine_direct != RefineDirectMode::None).then_some(empty_refs),
+                cfg.optimizer.as_str(),
+            )
+            .map_err(exec_err)?;
             let scores_art = write_atomic_artifact(out_dir, "scores.tsv", "tsv", tsv.as_bytes())
                 .map_err(exec_err)?;
             let write_ms = write_start.elapsed().as_secs_f64() * 1000.0;
@@ -1026,8 +1119,11 @@ impl PreparedDock {
                 RunStatus::NoValidPose,
                 1,
                 effort,
+                0,
+                0.0,
                 write_ms,
                 empty_poses,
+                Vec::new(),
                 vec![scores_art],
                 Some(format!(
                     "no feasible pose found inside the declared search box ({:?})",
@@ -1042,7 +1138,6 @@ impl PreparedDock {
             ));
         }
 
-        let best_intra = search.candidates[0].energy.intramolecular;
         let torsion_acc = TorsionAccounting {
             vina_effective_torsions: self.ligand.vina_effective_torsions,
             active_torsion_count: self.ligand.active_torsion_count,
@@ -1050,43 +1145,36 @@ impl PreparedDock {
         };
         let rotor_weight = profile_for(cfg.scoring.profile()).rotor_weight();
 
-        let mut pose_records = Vec::with_capacity(search.candidates.len());
-        for (idx, cand) in search.candidates.iter().enumerate() {
-            let breakdown = EnergyBreakdown {
-                intermolecular: cand.energy.intermolecular,
-                intramolecular: cand.energy.intramolecular,
-                box_penalty: cand.energy.box_penalty,
-                constraint_penalty: cand.energy.constraint_penalty,
-                search_objective: cand.energy.search_objective,
-                evaluation_mode: EvaluationMode::Grid,
-            };
-            let reported = report_score(
-                &breakdown,
-                ReportingMode::Docking {
-                    best_pose_intra_energy: best_intra,
-                },
-                torsion_acc,
-                rotor_weight,
-            )
-            .map_err(exec_err)?;
-            let rmsd_from_best = if idx == 0 {
-                0.0
-            } else {
-                direct_rmsd(&search.candidates[0].heavy_coords, &cand.heavy_coords)
-                    .map_err(exec_err)?
-            };
-            pose_records.push(PoseOutputRecord {
-                rank: idx + 1,
-                candidate_id: cand.candidate_id as usize,
-                chain_id: cand.chain_id,
-                proposal_index: cand.proposal_index,
-                coords: cand.atom_coords.clone(),
-                score: reported,
-                rmsd_from_best,
-                max_box_violation: cand.max_box_violation_angstrom,
-                feasible: cand.feasible,
-            });
-        }
+        let (
+            pose_records,
+            pose_refinements,
+            direct_refine_evaluations,
+            refine_direct_ms,
+            best_grid_reported_score,
+        ) = match refine_direct {
+            RefineDirectMode::None => {
+                let pose_records =
+                    build_grid_pose_records(&search.candidates, torsion_acc, rotor_weight)?;
+                (pose_records, Vec::new(), 0, 0.0, None)
+            }
+            RefineDirectMode::Rescore | RefineDirectMode::Minimize => {
+                let refine_start = Instant::now();
+                let outcome = self.refine_candidates_direct(
+                    &search.candidates,
+                    refine_direct,
+                    torsion_acc,
+                    rotor_weight,
+                )?;
+                let refine_direct_ms = refine_start.elapsed().as_secs_f64() * 1000.0;
+                (
+                    outcome.pose_records,
+                    outcome.pose_refinements,
+                    outcome.direct_evaluations,
+                    refine_direct_ms,
+                    Some(outcome.best_grid_reported_score),
+                )
+            }
+        };
 
         let out_meta = OutputMetadata {
             molecule_id: self.ligand.provenance.molecule_id.clone(),
@@ -1103,8 +1191,12 @@ impl PreparedDock {
             format_poses_pdbqt(&self.ligand, &pose_records, &out_meta).map_err(exec_err)?;
         let sdf_text =
             format_poses_sdf(&self.ligand, &pose_records, &out_meta).map_err(exec_err)?;
-        let tsv_text =
-            format_scores_tsv(&pose_records, cfg.optimizer.as_str()).map_err(exec_err)?;
+        let tsv_text = format_scores_tsv_with_refinement(
+            &pose_records,
+            (refine_direct != RefineDirectMode::None).then_some(pose_refinements.as_slice()),
+            cfg.optimizer.as_str(),
+        )
+        .map_err(exec_err)?;
 
         let art_pdbqt =
             write_atomic_artifact(out_dir, "poses.pdbqt", "pdbqt", pdbqt_text.as_bytes())
@@ -1135,8 +1227,11 @@ impl PreparedDock {
             RunStatus::Completed,
             0,
             effort,
+            direct_refine_evaluations,
+            refine_direct_ms,
             write_ms,
             pose_records.clone(),
+            pose_refinements,
             vec![art_pdbqt, art_sdf, art_tsv],
             None,
         ))
@@ -1147,11 +1242,331 @@ impl PreparedDock {
         Ok(DockSummary {
             modes_written: pose_records.len(),
             best_reported_score: pose_records[0].score.reported_score,
+            best_grid_reported_score,
+            refine_direct,
+            refine_direct_ms,
+            direct_refine_evaluations,
             total_evaluations: acc.total_joint_evaluations,
-            total_ms: total_ms(write_ms),
+            total_ms: total_ms(write_ms, refine_direct_ms),
             cuda: cuda_exec,
         })
     }
+
+    fn refine_candidates_direct(
+        &self,
+        candidates: &[fd_optim::mc_search::CandidatePose],
+        mode: RefineDirectMode,
+        torsion_acc: TorsionAccounting,
+        rotor_weight: f64,
+    ) -> Result<DirectRefineOutcome, (u8, String)> {
+        let best_grid_intra = candidates[0].energy.intramolecular;
+        let best_grid_score = report_score(
+            &grid_energy_breakdown(&candidates[0].energy),
+            ReportingMode::Docking {
+                best_pose_intra_energy: best_grid_intra,
+            },
+            torsion_acc,
+            rotor_weight,
+        )
+        .map_err(exec_err)?;
+
+        let direct_evaluator = CpuDirectEvaluator {
+            system: &self.system,
+            heavy_indices: &self.heavy_indices,
+            observed_evaluations: Cell::new(0),
+        };
+        let direct_eval_cap = self.cfg.local_evals.min(MAX_DIRECT_REFINE_EVALS_PER_POSE);
+        let mut refined = Vec::with_capacity(candidates.len());
+
+        for cand in candidates {
+            let grid_score = report_score(
+                &grid_energy_breakdown(&cand.energy),
+                ReportingMode::Docking {
+                    best_pose_intra_energy: best_grid_intra,
+                },
+                torsion_acc,
+                rotor_weight,
+            )
+            .map_err(exec_err)?;
+
+            let base_eval = direct_evaluator.evaluate_pose(&cand.pose).map_err(|e| {
+                exec_err(format!(
+                    "direct evaluation failed for candidate {}: {e}",
+                    cand.candidate_id
+                ))
+            })?;
+            let base_heavy = extract_checked_heavy_coords(
+                &base_eval.atom_coords,
+                &self.heavy_indices,
+                self.ligand.atoms.len(),
+            )?;
+            let base_violation = self.search_cfg.search_box.max_violation(&base_heavy);
+            let base_feasible =
+                base_violation <= self.search_cfg.search_box.feasibility_tolerance_angstrom;
+
+            let final_state = if mode == RefineDirectMode::Minimize {
+                self.try_minimize_candidate_direct(
+                    &direct_evaluator,
+                    &cand.pose,
+                    base_eval.energy.search_objective,
+                    base_violation,
+                    base_feasible,
+                    direct_eval_cap,
+                )
+            } else {
+                None
+            }
+            .unwrap_or(RefinedPoseState {
+                atom_coords: base_eval.atom_coords,
+                heavy_coords: base_heavy,
+                max_box_violation: base_violation,
+                feasible: base_feasible,
+                direct_energy: base_eval.energy,
+            });
+
+            refined.push(RefinedCandidate {
+                candidate_id: cand.candidate_id as usize,
+                chain_id: cand.chain_id,
+                proposal_index: cand.proposal_index,
+                atom_coords: final_state.atom_coords,
+                heavy_coords: final_state.heavy_coords,
+                max_box_violation: final_state.max_box_violation,
+                feasible: final_state.feasible,
+                grid_score,
+                direct_breakdown: direct_energy_breakdown(&final_state.direct_energy),
+            });
+        }
+
+        // Re-rank feasible poses first by direct search_objective, breaking ties deterministically.
+        refined.sort_by(|a, b| {
+            (!a.feasible)
+                .cmp(&(!b.feasible))
+                .then_with(|| {
+                    (a.direct_breakdown.search_objective + 0.0)
+                        .total_cmp(&(b.direct_breakdown.search_objective + 0.0))
+                })
+                .then_with(|| {
+                    (a.chain_id, a.proposal_index, a.candidate_id).cmp(&(
+                        b.chain_id,
+                        b.proposal_index,
+                        b.candidate_id,
+                    ))
+                })
+        });
+
+        let best_direct_intra = refined[0].direct_breakdown.intramolecular;
+        let mut pose_records = Vec::with_capacity(refined.len());
+        let mut pose_refinements = Vec::with_capacity(refined.len());
+        for (idx, item) in refined.iter().enumerate() {
+            let direct_score = report_score(
+                &item.direct_breakdown,
+                ReportingMode::Docking {
+                    best_pose_intra_energy: best_direct_intra,
+                },
+                torsion_acc,
+                rotor_weight,
+            )
+            .map_err(exec_err)?;
+            let rmsd_from_best = if idx == 0 {
+                0.0
+            } else {
+                direct_rmsd(&refined[0].heavy_coords, &item.heavy_coords).map_err(exec_err)?
+            };
+            pose_records.push(PoseOutputRecord {
+                rank: idx + 1,
+                candidate_id: item.candidate_id,
+                chain_id: item.chain_id,
+                proposal_index: item.proposal_index,
+                coords: item.atom_coords.clone(),
+                score: direct_score,
+                rmsd_from_best,
+                max_box_violation: item.max_box_violation,
+                feasible: item.feasible,
+            });
+            pose_refinements.push(PoseRefinementRecord {
+                direct_intermolecular: direct_score.intermolecular,
+                direct_intramolecular: direct_score.intramolecular,
+                direct_reported_score: direct_score.reported_score,
+                grid_intermolecular: item.grid_score.intermolecular,
+                grid_intramolecular: item.grid_score.intramolecular,
+                grid_reported_score: item.grid_score.reported_score,
+            });
+        }
+
+        Ok(DirectRefineOutcome {
+            pose_records,
+            pose_refinements,
+            direct_evaluations: direct_evaluator.observed_evaluations.get(),
+            best_grid_reported_score: best_grid_score.reported_score,
+        })
+    }
+
+    fn try_minimize_candidate_direct(
+        &self,
+        direct_evaluator: &CpuDirectEvaluator<'_>,
+        start_pose: &Pose,
+        base_search_objective: f64,
+        base_violation: f64,
+        base_feasible: bool,
+        direct_eval_cap: usize,
+    ) -> Option<RefinedPoseState> {
+        let mut opt_cfg = self.search_cfg.local_opt.clone();
+        opt_cfg.max_evaluations = direct_eval_cap;
+        opt_cfg.max_iterations = opt_cfg.max_iterations.min(direct_eval_cap);
+        let outcome =
+            optimize_pose_local(direct_evaluator, start_pose, &opt_cfg, direct_eval_cap).ok()?;
+        if !outcome.termination.is_eligible() || !outcome.energy.is_finite() {
+            return None;
+        }
+        if outcome.pose.validate().is_err()
+            || outcome.pose.torsions.len() != self.system.kinematics.joints().len()
+        {
+            return None;
+        }
+        // Re-evaluate the wrapped pose in exact direct mode so coordinates and
+        // energy match the serialized conformation and reject singularities.
+        let checked_eval = direct_evaluator.evaluate_pose(&outcome.pose).ok()?;
+        if !checked_eval.energy.is_finite() {
+            return None;
+        }
+        let heavy = extract_checked_heavy_coords(
+            &checked_eval.atom_coords,
+            &self.heavy_indices,
+            self.ligand.atoms.len(),
+        )
+        .ok()?;
+        let violation = self.search_cfg.search_box.max_violation(&heavy);
+        if !violation.is_finite() {
+            return None;
+        }
+        let tol = self.search_cfg.search_box.feasibility_tolerance_angstrom;
+        let feasible = violation <= tol;
+        if (base_feasible && !feasible) || (!base_feasible && violation > base_violation) {
+            return None;
+        }
+        if checked_eval.energy.search_objective > base_search_objective {
+            return None;
+        }
+        Some(RefinedPoseState {
+            atom_coords: checked_eval.atom_coords,
+            heavy_coords: heavy,
+            max_box_violation: violation,
+            feasible,
+            direct_energy: checked_eval.energy,
+        })
+    }
+}
+
+struct RefinedPoseState {
+    atom_coords: Vec<Vec3>,
+    heavy_coords: Vec<Vec3>,
+    max_box_violation: f64,
+    feasible: bool,
+    direct_energy: PoseEnergy,
+}
+
+struct RefinedCandidate {
+    candidate_id: usize,
+    chain_id: usize,
+    proposal_index: usize,
+    atom_coords: Vec<Vec3>,
+    heavy_coords: Vec<Vec3>,
+    max_box_violation: f64,
+    feasible: bool,
+    grid_score: ReportedScore,
+    direct_breakdown: EnergyBreakdown,
+}
+
+struct DirectRefineOutcome {
+    pose_records: Vec<PoseOutputRecord>,
+    pose_refinements: Vec<PoseRefinementRecord>,
+    direct_evaluations: usize,
+    best_grid_reported_score: f64,
+}
+
+fn breakdown_from_pose_energy(
+    energy: &PoseEnergy,
+    evaluation_mode: EvaluationMode,
+) -> EnergyBreakdown {
+    EnergyBreakdown {
+        intermolecular: energy.intermolecular,
+        intramolecular: energy.intramolecular,
+        box_penalty: energy.box_penalty,
+        constraint_penalty: energy.constraint_penalty,
+        search_objective: energy.search_objective,
+        evaluation_mode,
+    }
+}
+
+fn grid_energy_breakdown(energy: &PoseEnergy) -> EnergyBreakdown {
+    breakdown_from_pose_energy(energy, EvaluationMode::Grid)
+}
+
+fn direct_energy_breakdown(energy: &PoseEnergy) -> EnergyBreakdown {
+    breakdown_from_pose_energy(energy, EvaluationMode::Direct)
+}
+
+fn extract_checked_heavy_coords(
+    atom_coords: &[Vec3],
+    heavy_indices: &[usize],
+    expected_atom_count: usize,
+) -> Result<Vec<Vec3>, (u8, String)> {
+    if atom_coords.len() != expected_atom_count {
+        return Err(exec_err(format!(
+            "pose coordinate count {} does not match ligand atom count {expected_atom_count}",
+            atom_coords.len()
+        )));
+    }
+    if !atom_coords.iter().all(|c| c.is_finite()) {
+        return Err(exec_err("pose contains non-finite atom coordinates"));
+    }
+    let mut heavy = Vec::with_capacity(heavy_indices.len());
+    for &idx in heavy_indices {
+        let pos = atom_coords
+            .get(idx)
+            .copied()
+            .ok_or_else(|| exec_err("heavy-atom index out of range"))?;
+        heavy.push(pos);
+    }
+    Ok(heavy)
+}
+
+fn build_grid_pose_records(
+    candidates: &[fd_optim::mc_search::CandidatePose],
+    torsion_acc: TorsionAccounting,
+    rotor_weight: f64,
+) -> Result<Vec<PoseOutputRecord>, (u8, String)> {
+    let best_intra = candidates[0].energy.intramolecular;
+    let mut pose_records = Vec::with_capacity(candidates.len());
+    for (idx, cand) in candidates.iter().enumerate() {
+        let breakdown = grid_energy_breakdown(&cand.energy);
+        let reported = report_score(
+            &breakdown,
+            ReportingMode::Docking {
+                best_pose_intra_energy: best_intra,
+            },
+            torsion_acc,
+            rotor_weight,
+        )
+        .map_err(exec_err)?;
+        let rmsd_from_best = if idx == 0 {
+            0.0
+        } else {
+            direct_rmsd(&candidates[0].heavy_coords, &cand.heavy_coords).map_err(exec_err)?
+        };
+        pose_records.push(PoseOutputRecord {
+            rank: idx + 1,
+            candidate_id: cand.candidate_id as usize,
+            chain_id: cand.chain_id,
+            proposal_index: cand.proposal_index,
+            coords: cand.atom_coords.clone(),
+            score: reported,
+            rmsd_from_best,
+            max_box_violation: cand.max_box_violation_angstrom,
+            feasible: cand.feasible,
+        });
+    }
+    Ok(pose_records)
 }
 
 impl DockGrid {
@@ -1220,7 +1635,7 @@ impl DockGrid {
 /// Entry point for `ferrumdock dock`.
 pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     let total_start = Instant::now();
-    let cfg = parse_dock_args(args)?;
+    let (cfg, refine_direct) = parse_dock_args_with_refine(args)?;
 
     let out_dir = Path::new(&cfg.out_dir);
     check_output_dir_writable(out_dir, &RUN_ARTIFACTS, cfg.overwrite)
@@ -1246,10 +1661,21 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     let grid = DockGrid::build(&prepared, session.as_ref())?;
     let run = prepared.search(&grid, session.as_ref(), grid.charge)?;
     let grid_cache = "not-applicable";
-    let summary = prepared.finish(&grid, run, grid_cache, TotalClock::Wall(total_start))?;
+    let summary = prepared.finish_with_refinement(
+        &grid,
+        run,
+        grid_cache,
+        TotalClock::Wall(total_start),
+        refine_direct,
+    )?;
 
+    let stage_note = match summary.refine_direct {
+        RefineDirectMode::None => "experimental grid baseline",
+        RefineDirectMode::Rescore => "experimental grid search + CPU direct rescore",
+        RefineDirectMode::Minimize => "experimental grid search + CPU direct LocalChart minimize",
+    };
     println!(
-        "FerrumDock {} docking completed (experimental grid baseline; analytic {} pair terms, not full Vina/GNINA parity)",
+        "FerrumDock {} docking completed ({stage_note}; analytic {} pair terms, not full Vina/GNINA parity)",
         cfg.backend.as_str().to_uppercase(),
         cfg.scoring.as_str()
     );
@@ -1257,6 +1683,9 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     println!("backend = {}", cfg.backend.as_str());
     println!("optimizer = {}", cfg.optimizer.as_str());
     println!("scoring = {}", cfg.scoring.as_str());
+    if summary.refine_direct != RefineDirectMode::None {
+        println!("refine_direct = {}", summary.refine_direct.as_str());
+    }
     println!("seed = {}", cfg.seed);
     println!("grid_build_ms = {:.3}", grid.charge.build_ms);
     if let Some(cuda) = &summary.cuda {
@@ -1277,6 +1706,14 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         "best_reported_score_kcal_mol = {:.6}",
         summary.best_reported_score
     );
+    if let Some(best_grid) = summary.best_grid_reported_score {
+        println!("best_grid_reported_score_kcal_mol = {:.6}", best_grid);
+        println!(
+            "direct_refine_evaluations = {}",
+            summary.direct_refine_evaluations
+        );
+        println!("refine_direct_ms = {:.3}", summary.refine_direct_ms);
+    }
     println!("total_evaluations = {}", summary.total_evaluations);
     println!("total_ms = {:.3}", summary.total_ms);
     Ok(())
@@ -1428,7 +1865,14 @@ fn build_cuda_ligand_desc(
     Ok(desc)
 }
 
+#[cfg(test)]
 fn parse_dock_args(args: &[String]) -> Result<DockArgs, (u8, String)> {
+    parse_dock_args_with_refine(args).map(|(cfg, _)| cfg)
+}
+
+fn parse_dock_args_with_refine(
+    args: &[String],
+) -> Result<(DockArgs, RefineDirectMode), (u8, String)> {
     let valued = [
         "--receptor",
         "--ligand",
@@ -1443,6 +1887,7 @@ fn parse_dock_args(args: &[String]) -> Result<DockArgs, (u8, String)> {
         "--local-evals",
         "--optimizer",
         "--scoring",
+        "--refine-direct",
         "--backend",
         "--device-ordinal",
         "--spacing",
@@ -1522,6 +1967,12 @@ fn parse_dock_args(args: &[String]) -> Result<DockArgs, (u8, String)> {
             .map(String::as_str)
             .unwrap_or("vina"),
     )?;
+    let refine_direct = RefineDirectMode::parse(
+        values
+            .get("--refine-direct")
+            .map(String::as_str)
+            .unwrap_or("none"),
+    )?;
 
     let receptor_path = values
         .get("--receptor")
@@ -1587,23 +2038,26 @@ fn parse_dock_args(args: &[String]) -> Result<DockArgs, (u8, String)> {
     }
 
     checked_effort_for_backend(backend, exhaustiveness, mc_steps, local_evals)?;
-    Ok(DockArgs {
-        receptor_path,
-        ligand_path,
-        out_dir,
-        box_spec,
-        backend,
-        device_ordinal,
-        seed,
-        exhaustiveness,
-        num_modes,
-        mc_steps,
-        local_evals,
-        optimizer,
-        scoring,
-        spacing,
-        overwrite: flag_set.contains("--overwrite"),
-    })
+    Ok((
+        DockArgs {
+            receptor_path,
+            ligand_path,
+            out_dir,
+            box_spec,
+            backend,
+            device_ordinal,
+            seed,
+            exhaustiveness,
+            num_modes,
+            mc_steps,
+            local_evals,
+            optimizer,
+            scoring,
+            spacing,
+            overwrite: flag_set.contains("--overwrite"),
+        },
+        refine_direct,
+    ))
 }
 
 pub(crate) fn parse_pos_usize(
@@ -1672,7 +2126,6 @@ mod tests {
     use super::*;
     use fd_chem::build_molecular_system;
     use fd_core::UnitQuaternion;
-    use fd_optim::mc_search::optimize_pose_local;
     use std::path::PathBuf;
 
     fn fixture(rel: &str) -> PathBuf {
@@ -1847,5 +2300,102 @@ mod tests {
         .err()
         .unwrap();
         assert_eq!(conflict.0, 2);
+    }
+
+    #[test]
+    fn refine_direct_flag_defaults_to_none_and_rejects_unknown_values() {
+        let (_, default_mode) = parse_dock_args_with_refine(&base_args(&[])).unwrap();
+        assert_eq!(default_mode, RefineDirectMode::None);
+        for (raw, expected) in [
+            ("none", RefineDirectMode::None),
+            ("rescore", RefineDirectMode::Rescore),
+            ("minimize", RefineDirectMode::Minimize),
+        ] {
+            let (_, mode) =
+                parse_dock_args_with_refine(&base_args(&["--refine-direct", raw])).unwrap();
+            assert_eq!(mode, expected);
+        }
+        let err = parse_dock_args_with_refine(&base_args(&["--refine-direct", "invalid"]))
+            .err()
+            .unwrap();
+        assert_eq!(err.0, 2);
+        assert!(err.1.contains("none, rescore, minimize"));
+    }
+
+    #[test]
+    fn direct_refinement_preserves_valid_pose_when_update_is_rejected() {
+        let receptor_path = fixture("pdb_complexes/3ptb/receptor.fdmol");
+        let ligand_path = fixture("pdb_complexes/3ptb/ligand.fdmol");
+        let box_path = fixture("pdb_complexes/3ptb/box.json");
+        let cfg = DockArgs {
+            receptor_path: receptor_path.to_str().unwrap().to_owned(),
+            ligand_path: ligand_path.to_str().unwrap().to_owned(),
+            out_dir: "unused".to_owned(),
+            box_spec: BoxSpec::JsonFile(box_path.to_str().unwrap().to_owned()),
+            backend: BackendKind::Cpu,
+            device_ordinal: 0,
+            seed: 42,
+            exhaustiveness: 1,
+            num_modes: 1,
+            mc_steps: 1,
+            local_evals: 32,
+            optimizer: OptimizerVariant::Opt00Bfgs,
+            scoring: ScoringKind::Vina,
+            spacing: 0.5,
+            overwrite: false,
+        };
+        let prepared = PreparedDock::prepare(&cfg).unwrap();
+        let evaluator = CpuDirectEvaluator {
+            system: &prepared.system,
+            heavy_indices: &prepared.heavy_indices,
+            observed_evaluations: Cell::new(0),
+        };
+        let crystal_world = Pose {
+            translation: prepared.system.kinematics.pivot_ref(),
+            orientation: UnitQuaternion::IDENTITY,
+            torsions: vec![0.0],
+        };
+        let base_eval = evaluator.evaluate_pose(&crystal_world).unwrap();
+        let base_heavy = extract_checked_heavy_coords(
+            &base_eval.atom_coords,
+            &prepared.heavy_indices,
+            prepared.ligand.atoms.len(),
+        )
+        .unwrap();
+        let base_violation = prepared.search_cfg.search_box.max_violation(&base_heavy);
+        assert!(
+            base_violation
+                <= prepared
+                    .search_cfg
+                    .search_box
+                    .feasibility_tolerance_angstrom
+        );
+
+        // Passing an artificially low `base_search_objective` forces rejection
+        // of any update that does not beat it, preserving None (pre-refinement pose).
+        let rejected = prepared.try_minimize_candidate_direct(
+            &evaluator,
+            &crystal_world,
+            -1_000_000.0,
+            base_violation,
+            true,
+            16,
+        );
+        assert!(rejected.is_none());
+
+        // Under the real baseline energy, direct LocalChart minimization succeeds
+        // and stays feasible inside the box.
+        let accepted = prepared
+            .try_minimize_candidate_direct(
+                &evaluator,
+                &crystal_world,
+                base_eval.energy.search_objective,
+                base_violation,
+                true,
+                32,
+            )
+            .unwrap();
+        assert!(accepted.feasible, "minimized pose must stay box-feasible");
+        assert!(accepted.direct_energy.search_objective <= base_eval.energy.search_objective);
     }
 }

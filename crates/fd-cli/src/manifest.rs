@@ -121,6 +121,16 @@ pub struct CudaExecutionSummary {
     pub dtoh_ms: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PoseRefinementRecord {
+    pub direct_intermolecular: f64,
+    pub direct_intramolecular: f64,
+    pub direct_reported_score: f64,
+    pub grid_intermolecular: f64,
+    pub grid_intramolecular: f64,
+    pub grid_reported_score: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct RunManifestInput {
     pub status: RunStatus,
@@ -129,6 +139,8 @@ pub struct RunManifestInput {
     pub optimizer: String,
     /// `vina` or `vinardo`.
     pub scoring_profile: String,
+    /// `none`, `rescore`, or `minimize`.
+    pub refine_direct: String,
     /// `not-applicable` (single dock), `miss` (grid built for this task) or
     /// `hit` (immutable grid reused from the screening cache).
     pub grid_cache: String,
@@ -143,9 +155,12 @@ pub struct RunManifestInput {
     pub receptor: MoleculeInputSummary,
     pub ligand: MoleculeInputSummary,
     pub effort: EffortSummary,
+    pub direct_refine_evaluations: usize,
     pub timing_ms: TimingSummaryMs,
+    pub refine_direct_ms: f64,
     pub cuda_execution: Option<CudaExecutionSummary>,
     pub poses: Vec<PoseOutputRecord>,
+    pub pose_refinements: Vec<PoseRefinementRecord>,
     pub artifacts: Vec<ArtifactRecord>,
     pub diagnostics: Option<String>,
 }
@@ -153,6 +168,7 @@ pub struct RunManifestInput {
 #[derive(Debug)]
 pub enum ManifestWriteError {
     NonFinite(&'static str),
+    InvalidRefinementCount { poses: usize, refinements: usize },
     OutputExists(String),
     Io(io::Error),
 }
@@ -161,6 +177,10 @@ impl std::fmt::Display for ManifestWriteError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NonFinite(field) => write!(f, "cannot serialize non-finite {field} to JSON/TSV"),
+            Self::InvalidRefinementCount { poses, refinements } => write!(
+                f,
+                "pose refinement count {refinements} does not match pose count {poses}"
+            ),
             Self::OutputExists(path) => write!(
                 f,
                 "output file already exists: {path} (pass --overwrite to replace existing run artifacts)"
@@ -221,16 +241,42 @@ fn eval_mode_str(mode: EvaluationMode) -> &'static str {
 }
 
 /// Format per-pose score breakdown table (`scores.tsv`).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn format_scores_tsv(
     poses: &[PoseOutputRecord],
     optimizer: &str,
 ) -> Result<String, ManifestWriteError> {
+    format_scores_tsv_with_refinement(poses, None, optimizer)
+}
+
+/// Format per-pose score breakdown table (`scores.tsv`), appending explicit
+/// direct and grid breakdowns when `--refine-direct` is enabled.
+pub fn format_scores_tsv_with_refinement(
+    poses: &[PoseOutputRecord],
+    refinements: Option<&[PoseRefinementRecord]>,
+    optimizer: &str,
+) -> Result<String, ManifestWriteError> {
+    if let Some(refs) = refinements {
+        if refs.len() != poses.len() {
+            return Err(ManifestWriteError::InvalidRefinementCount {
+                poses: poses.len(),
+                refinements: refs.len(),
+            });
+        }
+    }
     let mut out = String::from(
         "rank\tcandidate_id\tchain_id\tproposal_index\treported_score\tintermolecular\t\
          intramolecular\tintramolecular_reference\tbox_penalty\tconstraint_penalty\t\
-         search_objective\trmsd_from_best\tmax_box_violation\tfeasible\tevaluation_mode\toptimizer\n",
+         search_objective\trmsd_from_best\tmax_box_violation\tfeasible\tevaluation_mode\toptimizer",
     );
-    for pose in poses {
+    if refinements.is_some() {
+        out.push_str(
+            "\tdirect_intermolecular\tdirect_intramolecular\tdirect_reported_score\t\
+             grid_intermolecular\tgrid_intramolecular\tgrid_reported_score",
+        );
+    }
+    out.push('\n');
+    for (idx, pose) in poses.iter().enumerate() {
         let s = &pose.score;
         let reported = check_finite(s.reported_score, "reported_score")?;
         let inter = check_finite(s.intermolecular, "intermolecular")?;
@@ -241,7 +287,7 @@ pub fn format_scores_tsv(
         let search_obj = check_finite(s.search_objective, "search_objective")?;
         let rmsd = check_finite(pose.rmsd_from_best, "rmsd_from_best")?;
         let max_viol = check_finite(pose.max_box_violation, "max_box_violation")?;
-        let _ = writeln!(
+        let _ = write!(
             out,
             "{}\t{}\t{}\t{}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{}\t{}\t{}",
             pose.rank,
@@ -261,12 +307,34 @@ pub fn format_scores_tsv(
             eval_mode_str(s.evaluation_mode),
             optimizer,
         );
+        if let Some(refs) = refinements {
+            let r = &refs[idx];
+            let d_inter = check_finite(r.direct_intermolecular, "direct_intermolecular")?;
+            let d_intra = check_finite(r.direct_intramolecular, "direct_intramolecular")?;
+            let d_rep = check_finite(r.direct_reported_score, "direct_reported_score")?;
+            let g_inter = check_finite(r.grid_intermolecular, "grid_intermolecular")?;
+            let g_intra = check_finite(r.grid_intramolecular, "grid_intramolecular")?;
+            let g_rep = check_finite(r.grid_reported_score, "grid_reported_score")?;
+            let _ = write!(
+                out,
+                "\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}",
+                d_inter, d_intra, d_rep, g_inter, g_intra, g_rep
+            );
+        }
+        out.push('\n');
     }
     Ok(out)
 }
 
 /// Format run manifest (`manifest.json`) with strict finiteness validation.
 pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, ManifestWriteError> {
+    let has_refinement = input.refine_direct != "none";
+    if has_refinement && input.pose_refinements.len() != input.poses.len() {
+        return Err(ManifestWriteError::InvalidRefinementCount {
+            poses: input.poses.len(),
+            refinements: input.pose_refinements.len(),
+        });
+    }
     let center = check_vec3(input.search_box.center, "box.center")?;
     let size = check_vec3(input.search_box.size, "box.size")?;
     let stiffness = check_finite(input.search_box.penalty_stiffness, "box.penalty_stiffness")?;
@@ -277,6 +345,7 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
     let search_ms = check_finite(input.timing_ms.search_ms, "search_ms")?;
     let write_ms = check_finite(input.timing_ms.write_ms, "write_ms")?;
     let total_ms = check_finite(input.timing_ms.total_ms, "total_ms")?;
+    let refine_ms = check_finite(input.refine_direct_ms, "refine_direct_ms")?;
     let lig_eff_torsions = check_finite(
         input.ligand.vina_effective_torsions,
         "ligand.vina_effective_torsions",
@@ -286,7 +355,7 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         "receptor.vina_effective_torsions",
     )?;
 
-    let config_canonical = format!(
+    let mut config_canonical = format!(
         "receptor={}|ligand={}|box=({:.6},{:.6},{:.6})x({:.6},{:.6},{:.6})|spacing={:.6}|\
          seed={}|backend={}|optimizer={}|scoring={}|chains={}|mc_steps={}|local_evals={}|modes={}|rmsd={:.6}",
         input.receptor.pdbqt_sha256,
@@ -308,6 +377,9 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         input.effort.num_modes_requested,
         rmsd_cutoff,
     );
+    if has_refinement {
+        let _ = write!(config_canonical, "|refine_direct={}", input.refine_direct);
+    }
     let config_sha256 = sha256_hex(config_canonical.as_bytes());
     let run_id = format!("fd-{}", &config_sha256[..16]);
     let build_profile = if cfg!(debug_assertions) {
@@ -334,7 +406,16 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
     );
     let _ = writeln!(out, "    \"profile\": {},", json_escape(build_profile));
     let _ = writeln!(out, "    \"backend\": {},", json_escape(&input.backend));
-    let _ = writeln!(out, "    \"evaluation_mode\": \"grid\"");
+    let eval_mode_label = if has_refinement {
+        format!("grid+direct-{}", input.refine_direct)
+    } else {
+        "grid".to_owned()
+    };
+    let _ = writeln!(
+        out,
+        "    \"evaluation_mode\": {}",
+        json_escape(&eval_mode_label)
+    );
     let _ = writeln!(out, "  }},");
 
     let _ = writeln!(out, "  \"inputs\": {{");
@@ -393,11 +474,21 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         VINA_ROTATIONAL_WEIGHT
     );
     let _ = writeln!(out, "    \"grid_spacing_angstrom\": {:.6},", spacing);
-    let _ = writeln!(
+    let _ = write!(
         out,
         "    \"grid_nodes\": [{}, {}, {}]",
         input.grid_nodes[0], input.grid_nodes[1], input.grid_nodes[2]
     );
+    if has_refinement {
+        let _ = writeln!(out, ",");
+        let _ = writeln!(
+            out,
+            "    \"refine_direct\": {}",
+            json_escape(&input.refine_direct)
+        );
+    } else {
+        let _ = writeln!(out);
+    }
     let _ = writeln!(out, "  }},");
 
     let _ = writeln!(out, "  \"configuration\": {{");
@@ -430,7 +521,17 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         input.effort.num_modes_requested
     );
     let _ = writeln!(out, "    \"rmsd_cutoff_angstrom\": {:.6},", rmsd_cutoff);
-    let _ = writeln!(out, "    \"mc_temperature_kcal_mol\": {:.6}", mc_temp);
+    let _ = write!(out, "    \"mc_temperature_kcal_mol\": {:.6}", mc_temp);
+    if has_refinement {
+        let _ = writeln!(out, ",");
+        let _ = writeln!(
+            out,
+            "    \"refine_direct\": {}",
+            json_escape(&input.refine_direct)
+        );
+    } else {
+        let _ = writeln!(out);
+    }
     let _ = writeln!(out, "  }},");
 
     let e = &input.effort;
@@ -474,14 +575,30 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         "    \"num_modes_requested\": {},",
         e.num_modes_requested
     );
-    let _ = writeln!(out, "    \"num_modes_written\": {}", e.num_modes_written);
+    let _ = write!(out, "    \"num_modes_written\": {}", e.num_modes_written);
+    if has_refinement {
+        let _ = writeln!(out, ",");
+        let _ = writeln!(
+            out,
+            "    \"direct_refine_evaluations\": {}",
+            input.direct_refine_evaluations
+        );
+    } else {
+        let _ = writeln!(out);
+    }
     let _ = writeln!(out, "  }},");
 
     let _ = writeln!(out, "  \"timing_ms\": {{");
     let _ = writeln!(out, "    \"grid_build_ms\": {:.3},", grid_ms);
     let _ = writeln!(out, "    \"search_ms\": {:.3},", search_ms);
     let _ = writeln!(out, "    \"write_ms\": {:.3},", write_ms);
-    let _ = writeln!(out, "    \"total_ms\": {:.3}", total_ms);
+    let _ = write!(out, "    \"total_ms\": {:.3}", total_ms);
+    if has_refinement {
+        let _ = writeln!(out, ",");
+        let _ = writeln!(out, "    \"refine_direct_ms\": {:.3}", refine_ms);
+    } else {
+        let _ = writeln!(out);
+    }
     let _ = writeln!(out, "  }},");
 
     match &input.cuda_execution {
@@ -552,7 +669,29 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         let _ = writeln!(out, "      \"search_objective\": {:.6},", search_obj);
         let _ = writeln!(out, "      \"rmsd_from_best\": {:.6},", rmsd);
         let _ = writeln!(out, "      \"max_box_violation\": {:.6},", max_viol);
-        let _ = writeln!(out, "      \"feasible\": {}", pose.feasible);
+        if has_refinement {
+            let r = &input.pose_refinements[idx];
+            let d_inter = check_finite(r.direct_intermolecular, "pose.direct_intermolecular")?;
+            let d_intra = check_finite(r.direct_intramolecular, "pose.direct_intramolecular")?;
+            let d_rep = check_finite(r.direct_reported_score, "pose.direct_reported_score")?;
+            let g_inter = check_finite(r.grid_intermolecular, "pose.grid_intermolecular")?;
+            let g_intra = check_finite(r.grid_intramolecular, "pose.grid_intramolecular")?;
+            let g_rep = check_finite(r.grid_reported_score, "pose.grid_reported_score")?;
+            let _ = writeln!(out, "      \"feasible\": {},", pose.feasible);
+            let _ = writeln!(
+                out,
+                "      \"evaluation_mode\": {},",
+                json_escape(eval_mode_str(s.evaluation_mode))
+            );
+            let _ = writeln!(out, "      \"direct_intermolecular\": {:.6},", d_inter);
+            let _ = writeln!(out, "      \"direct_intramolecular\": {:.6},", d_intra);
+            let _ = writeln!(out, "      \"direct_reported_score\": {:.6},", d_rep);
+            let _ = writeln!(out, "      \"grid_intermolecular\": {:.6},", g_inter);
+            let _ = writeln!(out, "      \"grid_intramolecular\": {:.6},", g_intra);
+            let _ = writeln!(out, "      \"grid_reported_score\": {:.6}", g_rep);
+        } else {
+            let _ = writeln!(out, "      \"feasible\": {}", pose.feasible);
+        }
         let _ = writeln!(out, "    }}{trailing}");
     }
     let _ = writeln!(out, "  ],");
@@ -733,10 +872,35 @@ mod tests {
         assert!(tsv.starts_with("rank\tcandidate_id\t"));
         assert!(tsv.contains("\tgrid\topt00\n"));
 
-        let mut bad = pose;
+        let mut bad = pose.clone();
         bad.score.reported_score = f64::NAN;
         assert!(matches!(
             format_scores_tsv(&[bad], "opt00"),
+            Err(ManifestWriteError::NonFinite(_))
+        ));
+
+        let ref_rec = PoseRefinementRecord {
+            direct_intermolecular: -5.9,
+            direct_intramolecular: -0.1,
+            direct_reported_score: -5.9 / 1.02923,
+            grid_intermolecular: -5.5,
+            grid_intramolecular: -0.1,
+            grid_reported_score: -5.5 / 1.02923,
+        };
+        let mut direct_pose = pose;
+        direct_pose.score.evaluation_mode = EvaluationMode::Direct;
+        direct_pose.score.intermolecular = ref_rec.direct_intermolecular;
+        direct_pose.score.reported_score = ref_rec.direct_reported_score;
+        let refined_tsv =
+            format_scores_tsv_with_refinement(&[direct_pose.clone()], Some(&[ref_rec]), "opt00")
+                .unwrap();
+        assert!(refined_tsv.contains("\tdirect_intermolecular\tdirect_intramolecular\tdirect_reported_score\tgrid_intermolecular\tgrid_intramolecular\tgrid_reported_score\n"));
+        assert!(refined_tsv.contains("\tdirect\topt00\t-5.900000\t-0.100000\t"));
+
+        let mut bad_ref = ref_rec;
+        bad_ref.direct_reported_score = f64::INFINITY;
+        assert!(matches!(
+            format_scores_tsv_with_refinement(&[direct_pose], Some(&[bad_ref]), "opt00"),
             Err(ManifestWriteError::NonFinite(_))
         ));
     }
