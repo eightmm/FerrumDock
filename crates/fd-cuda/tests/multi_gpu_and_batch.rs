@@ -1551,12 +1551,32 @@ impl AffinityExecutor<LiveTask, (f32, u64)> for LiveAffinityExec<'_> {
 #[test]
 #[ignore = "requires two assigned visible NVIDIA ordinals; set FD_AFFINITY_TEST_DEVICES and serialize GPU use"]
 fn live_two_ordinals_affinity_matches_static() {
-    let ordinals: Vec<i32> = std::env::var("FD_AFFINITY_TEST_DEVICES")
-        .expect("assign exactly two ordinals as ordinal,ordinal")
-        .split(',')
-        .map(|value| value.trim().parse().unwrap())
-        .collect();
-    assert_eq!(ordinals.len(), 2);
+    let ordinals: Vec<i32> = match std::env::var("FD_AFFINITY_TEST_DEVICES") {
+        Ok(raw) => {
+            let parsed: Vec<i32> = raw
+                .split(',')
+                .map(|value| value.trim().parse().expect("valid ordinal integer"))
+                .collect();
+            assert_eq!(
+                parsed.len(),
+                2,
+                "assign exactly two ordinals as ordinal,ordinal"
+            );
+            assert_ne!(parsed[0], parsed[1], "assign two distinct GPU ordinals");
+            parsed
+        }
+        Err(_) => {
+            let devices = fd_cuda::probe_cuda_devices().unwrap_or_default();
+            if devices.len() < 2 {
+                eprintln!(
+                    "skipping live_two_ordinals_affinity_matches_static: {} visible CUDA device(s) (< 2 required)",
+                    devices.len()
+                );
+                return;
+            }
+            vec![devices[0].ordinal, devices[1].ordinal]
+        }
+    };
     let fixtures: Vec<_> = LIVE_IDS.iter().map(|id| load(id)).collect();
     let (headers, sizes): (Vec<_>, Vec<_>) = fixtures.iter().map(spec_bytes).unzip();
     let cache_bytes = *sizes.iter().max().unwrap();

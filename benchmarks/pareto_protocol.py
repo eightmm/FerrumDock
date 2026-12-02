@@ -588,6 +588,9 @@ def main(argv=None):
         except FileExistsError:
             print(f"error: {out} exists; refusing to overwrite", file=sys.stderr)
             return 2
+        except OSError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         finally:
             if tmp_path is not None:
                 try:

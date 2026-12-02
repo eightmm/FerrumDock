@@ -965,6 +965,34 @@ fn write_rejects_decoys_that_do_not_match_their_hash_or_input() {
     );
 }
 
+fn concurrent_write_dataset_is_exclusive_and_consistent() {
+    let (inp, b) = sample_build();
+    let t = std::sync::Arc::new(TempDir::new());
+    let handles: Vec<_> = (0..6)
+        .map(|_| {
+            let (t, inp, b) = (t.clone(), inp.clone(), b.clone());
+            std::thread::spawn(move || write_dataset(&t.0, &inp, &b, false))
+        })
+        .collect();
+    let mut successes = 0usize;
+    let mut already_exists = 0usize;
+    for h in handles {
+        match h.join().unwrap() {
+            Ok(_) => successes += 1,
+            Err(DatasetError::AlreadyExists) => already_exists += 1,
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+    assert_eq!(successes, 1);
+    assert_eq!(already_exists, 5);
+    let mut entries: Vec<_> = std::fs::read_dir(&t.0)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, vec![JSONL_FILE, SDF_FILE, MANIFEST_FILE]);
+}
+
 fn empty_build_writes_valid_empty_files_and_shortfalls_in_manifest() {
     let inp = input("c");
     let b = build_decoys(&inp, &[], &rmsd_cfg(&[(0.0, 1.0), (1.0, 2.0)], 2)).unwrap();
@@ -1050,6 +1078,7 @@ fn coordinate_collision_detection() {
 fn write_overwrite_and_hash_verification() {
     write_refuses_existing_manifest_unless_overwrite_and_invalidates_first();
     write_rejects_decoys_that_do_not_match_their_hash_or_input();
+    concurrent_write_dataset_is_exclusive_and_consistent();
 }
 
 #[test]

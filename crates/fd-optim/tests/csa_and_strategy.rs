@@ -576,6 +576,23 @@ fn replaced_member_becomes_a_fresh_seed_again() {
     assert_eq!(next, vec![0]);
 }
 
+fn select_parents_across_sweep_boundary_never_duplicates_within_call() {
+    let mut b = bank(3);
+    b.offer(cand(1, 0.0, -1.0), 1.0).unwrap();
+    b.offer(cand(2, 10.0, -2.0), 1.0).unwrap();
+    b.offer(cand(3, 20.0, -3.0), 1.0).unwrap();
+    let mut rng = derive_stream_rng(1, 1, 0, RngPhase::MoveSelection, 1, 0);
+    let _ = b.select_parents(3, &mut rng, ParentSelection::LowestEnergyUnused);
+    // Replace slot 0 with a strictly better member: slot 0 is unused while 1 & 2 are used.
+    b.offer(cand(4, 0.1, -10.0), 1.0).unwrap();
+    let picked = b.select_parents(3, &mut rng, ParentSelection::LowestEnergyUnused);
+    assert_eq!(picked.len(), 3);
+    let mut sorted = picked.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted, vec![0, 1, 2]);
+}
+
 // ------------------------------------------------------------ CSA search
 
 fn csa_is_deterministic_and_seed_sensitive() {
@@ -807,6 +824,7 @@ fn parent_selection_and_seed_freshness() {
     parent_selection_lowest_energy_marks_used_and_starts_new_sweeps();
     parent_selection_random_is_deterministic_and_in_range();
     replaced_member_becomes_a_fresh_seed_again();
+    select_parents_across_sweep_boundary_never_duplicates_within_call();
 }
 
 #[test]

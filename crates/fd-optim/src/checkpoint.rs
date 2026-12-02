@@ -25,6 +25,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -470,8 +471,12 @@ pub fn write_checkpoint(path: &Path, cp: &SearchCheckpoint) -> Result<(), Checkp
         .ok_or(CheckpointError::InvalidField("path"))?
         .to_string_lossy()
         .into_owned();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
     let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = dir.join(format!(".{name}.tmp-{}-{seq}", std::process::id()));
+    let tmp = dir.join(format!(".{name}.tmp-{}-{nanos}-{seq}", std::process::id()));
     let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     let result = (|| -> Result<(), CheckpointError> {
         f.write_all(&bytes)?;

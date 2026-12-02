@@ -289,10 +289,14 @@ impl CsaBank {
     ) -> Vec<usize> {
         let mut chosen = Vec::new();
         for _ in 0..count.min(self.members.len()) {
-            let mut unused: Vec<usize> =
-                (0..self.members.len()).filter(|&i| !self.used[i]).collect();
+            let mut unused: Vec<usize> = (0..self.members.len())
+                .filter(|&i| !self.used[i] && !chosen.contains(&i))
+                .collect();
             if unused.is_empty() {
                 self.used.iter_mut().for_each(|u| *u = false);
+                for &idx in &chosen {
+                    self.used[idx] = true;
+                }
                 unused = (0..self.members.len())
                     .filter(|i| !chosen.contains(i))
                     .collect();

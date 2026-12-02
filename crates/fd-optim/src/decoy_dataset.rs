@@ -25,7 +25,11 @@ use std::collections::BTreeSet;
 use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub const DECOY_SCHEMA: &str = "fd-decoy/1";
 pub const MANIFEST_SCHEMA: &str = "fd-decoy-manifest/1";
@@ -741,18 +745,28 @@ fn sdf_block(d: &Decoy, topo: &LigandTopology) -> String {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), DatasetError> {
-    let dir = path.parent().unwrap_or(Path::new("."));
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let name = path
         .file_name()
         .ok_or(DatasetError::InvalidField("path"))?
         .to_string_lossy()
         .into_owned();
-    let tmp = dir.join(format!(".{name}.tmp-{}", std::process::id()));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.tmp-{}-{nanos}-{seq}", std::process::id()));
+    let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
     let result = (|| -> Result<(), DatasetError> {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        drop(f);
         fs::rename(&tmp, path)?;
+        File::open(dir)?.sync_all()?;
         Ok(())
     })();
     if result.is_err() {
@@ -761,12 +775,21 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), DatasetError> {
     result
 }
 
+struct PublishLock(PathBuf);
+
+impl Drop for PublishLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 /// Write `decoys.sdf`, `decoys.jsonl` and, last, `manifest.json` into `dir`.
 ///
-/// If a manifest already exists the call fails unless `overwrite` is set; with
-/// `overwrite` the old manifest is removed first, so an interrupted rewrite
-/// leaves no manifest that vouches for half-replaced data files. The manifest
-/// is written last and atomically.
+/// Acquires an exclusive publication lock inside `dir` so concurrent writers
+/// never interleave data files and manifests. If a manifest already exists the
+/// call fails unless `overwrite` is set; with `overwrite` the old manifest is
+/// removed first, so an interrupted rewrite leaves no manifest that vouches for
+/// half-replaced data files. The manifest is written last and atomically.
 pub fn write_dataset(
     dir: &Path,
     input: &DecoyInput,
@@ -791,6 +814,18 @@ pub fn write_dataset(
         )?;
     }
     fs::create_dir_all(dir)?;
+    let lock_path = dir.join(".fd-decoy-publish.lock");
+    let _lock = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+    {
+        Ok(_) => PublishLock(lock_path),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            return Err(DatasetError::AlreadyExists);
+        }
+        Err(e) => return Err(e.into()),
+    };
     let manifest_path = dir.join(MANIFEST_FILE);
     if manifest_path.exists() {
         if !overwrite {
