@@ -403,14 +403,19 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         }
     };
     if values.contains_key("--device-ordinal") && values.contains_key("--devices") {
-        return Err(usage_err("--devices and --device-ordinal are mutually exclusive"));
+        return Err(usage_err(
+            "--devices and --device-ordinal are mutually exclusive",
+        ));
     }
     if backend != BackendKind::Cuda
         && (values.contains_key("--devices") || values.contains_key("--device-ordinal"))
     {
         return Err(usage_err("device selection applies only to --backend cuda"));
     }
-    let devices = match values.get("--devices").or_else(|| values.get("--device-ordinal")) {
+    let devices = match values
+        .get("--devices")
+        .or_else(|| values.get("--device-ordinal"))
+    {
         Some(raw) => parse_device_ordinals(raw)?,
         None => vec![0],
     };
@@ -1474,7 +1479,9 @@ fn drive_multi(cfg: &ScreenArgs, tasks: &[TaskDef]) -> Result<Outcome, (u8, Stri
                                     TaskRecord::failed(
                                         &task.id,
                                         "device",
-                                        format!("CUDA device {ordinal} initialization failed: {error}"),
+                                        format!(
+                                            "CUDA device {ordinal} initialization failed: {error}"
+                                        ),
                                         Cache::None,
                                     )
                                 })
@@ -1499,12 +1506,16 @@ fn drive_multi(cfg: &ScreenArgs, tasks: &[TaskDef]) -> Result<Outcome, (u8, Stri
                     continue;
                 }
                 Err(_) => {
-                    fatal.get_or_insert_with(|| exec_err(format!("device {ordinal} worker panicked")));
+                    fatal.get_or_insert_with(|| {
+                        exec_err(format!("device {ordinal} worker panicked"))
+                    });
                     continue;
                 }
             };
             if outcome.records.len() != indices.len() {
-                fatal.get_or_insert_with(|| exec_err("device worker returned inconsistent task count"));
+                fatal.get_or_insert_with(|| {
+                    exec_err("device worker returned inconsistent task count")
+                });
                 continue;
             }
             add_stats(&mut stats, &outcome.stats);
@@ -1651,7 +1662,11 @@ fn format_batch_json(
     );
     let _ = writeln!(out, "    \"devices\": {},", cfg.devices.len());
     let _ = writeln!(out, "    \"device_ordinals\": {:?},", cfg.devices);
-    let _ = writeln!(out, "    \"max_inflight_per_device\": {},", cfg.max_inflight);
+    let _ = writeln!(
+        out,
+        "    \"max_inflight_per_device\": {},",
+        cfg.max_inflight
+    );
     let _ = writeln!(
         out,
         "    \"routing\": {}",
@@ -1792,7 +1807,9 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
             }
         }
         if cfg.host_budget_bytes / (cfg.devices.len() as u64) < 1024 * 1024 {
-            return Err(usage_err("host budget must provide at least one MiB per selected device"));
+            return Err(usage_err(
+                "host budget must provide at least one MiB per selected device",
+            ));
         }
     }
     let session = match cfg.backend {
