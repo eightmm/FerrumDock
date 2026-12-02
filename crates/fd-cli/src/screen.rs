@@ -16,7 +16,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
-use std::sync::mpsc::{sync_channel, TryRecvError};
+use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender, TryRecvError};
 use std::time::Instant;
 
 use fd_core::Vec3;
@@ -24,7 +24,7 @@ use fd_cuda::{probe_cuda_devices, CudaSession};
 use fd_optim::mc_search::OptimizerVariant;
 use fd_optim::streaming::{
     BatchCompatibilityKey, BatchOutcome, DeviceCapacity, Failure, PipelineConfig, ScientificBudget,
-    ShapeClass, StreamingPipeline, TaskId, TaskSpec, TerminalStatus, WorkEstimate,
+    ShapeClass, StreamingPipeline, TaskAttempt, TaskId, TaskSpec, TerminalStatus, WorkEstimate,
 };
 
 use crate::dock::{
@@ -326,6 +326,7 @@ struct ScreenArgs {
     max_inflight: usize,
     grid_cache_entries: usize,
     prep_prefetch: bool,
+    output_worker: bool,
     host_budget_bytes: u64,
     device_budget_bytes: u64,
     overwrite: bool,
@@ -371,11 +372,13 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
     let mut values: BTreeMap<String, String> = BTreeMap::new();
     let mut overwrite = false;
     let mut prep_prefetch = false;
+    let mut output_worker = false;
     let mut items = args.iter();
     while let Some(key) = items.next() {
         if values.contains_key(key)
             || (key == "--overwrite" && overwrite)
             || (key == "--prep-prefetch" && prep_prefetch)
+            || (key == "--output-worker" && output_worker)
         {
             return Err(usage_err(format!("duplicate option '{key}'")));
         }
@@ -383,6 +386,8 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             overwrite = true;
         } else if key == "--prep-prefetch" {
             prep_prefetch = true;
+        } else if key == "--output-worker" {
+            output_worker = true;
         } else if valued.contains(&key.as_str()) {
             let value = items
                 .next()
@@ -508,6 +513,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             DEFAULT_GRID_CACHE_ENTRIES,
         )?,
         prep_prefetch,
+        output_worker,
         host_budget_bytes: budget("--host-budget-mib", HOST_BUDGET_BYTES)?,
         device_budget_bytes: budget("--device-budget-mib", DEVICE_BUDGET_BYTES)?,
         overwrite,
@@ -1010,11 +1016,204 @@ fn drive(
     })
 }
 
+struct WriteJob {
+    attempt: TaskAttempt,
+    id: String,
+    prepared: PreparedDock,
+    run: SearchRun,
+    cache: Cache,
+    grid_nodes: [usize; 3],
+}
+
+struct WriteAck {
+    attempt: TaskAttempt,
+    record: TaskRecord,
+    status: Result<(), Failure>,
+}
+
+fn finish_job(job: WriteJob) -> WriteAck {
+    let WriteJob {
+        attempt,
+        id,
+        prepared,
+        run,
+        cache,
+        grid_nodes,
+    } = job;
+    let evals_spent = run.total_evaluations();
+    let phase_ms = prepared.prepare_ms() + run.charge_build_ms() + run.search_ms();
+    let finish_start = Instant::now();
+    let outcome = prepared.finish_nodes(grid_nodes, run, cache.as_str(), TotalClock::Phases);
+    let (record, status) = match outcome {
+        Ok(summary) => (
+            TaskRecord {
+                id,
+                status: "completed",
+                failure_kind: "",
+                message: String::new(),
+                best_score: Some(summary.best_reported_score),
+                modes_written: summary.modes_written,
+                total_evaluations: summary.total_evaluations,
+                cache,
+                total_ms: summary.total_ms,
+                attempts: 1,
+            },
+            Ok(()),
+        ),
+        Err((_, message)) => {
+            let no_pose = message.starts_with("no_valid_pose");
+            let mut record = TaskRecord::failed(
+                &id,
+                if no_pose { "no_valid_pose" } else { "write" },
+                message,
+                cache,
+            );
+            record.attempts = 1;
+            record.total_evaluations = evals_spent;
+            record.total_ms = phase_ms + finish_start.elapsed().as_secs_f64() * 1000.0;
+            (
+                record,
+                Err(if no_pose {
+                    Failure::Chemistry
+                } else {
+                    Failure::Writer
+                }),
+            )
+        }
+    };
+    WriteAck {
+        attempt,
+        record,
+        status,
+    }
+}
+
+/// Jobs carry only owned CPU data. The one-slot queue bounds waiting output;
+/// acknowledgements are bounded by the scheduler's admitted item credits.
+struct OutputQueue {
+    worker: Option<(SyncSender<WriteJob>, Receiver<WriteAck>)>,
+    outstanding: BTreeMap<TaskId, fd_optim::streaming::AttemptId>,
+    inline: VecDeque<WriteAck>,
+}
+
+impl OutputQueue {
+    fn new(worker: Option<(SyncSender<WriteJob>, Receiver<WriteAck>)>) -> Self {
+        Self {
+            worker,
+            outstanding: BTreeMap::new(),
+            inline: VecDeque::new(),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.outstanding.len()
+    }
+
+    fn submit(&mut self, job: WriteJob) -> Result<(), (u8, String)> {
+        if self
+            .outstanding
+            .insert(job.attempt.id, job.attempt.attempt)
+            .is_some()
+        {
+            return Err(exec_err("duplicate output ticket"));
+        }
+        if let Some((sender, _)) = &self.worker {
+            sender
+                .send(job)
+                .map_err(|_| exec_err("output worker disconnected"))?;
+        } else {
+            self.inline.push_back(finish_job(job));
+        }
+        Ok(())
+    }
+
+    fn drain(
+        &mut self,
+        pipeline: &mut StreamingPipeline,
+        records: &mut [Option<TaskRecord>],
+        wait: bool,
+    ) -> Result<bool, (u8, String)> {
+        let mut progressed = false;
+        while !self.outstanding.is_empty() {
+            let ack = if let Some((_, receiver)) = &self.worker {
+                if wait && !progressed {
+                    receiver
+                        .recv()
+                        .map_err(|_| exec_err("output worker disconnected"))?
+                } else {
+                    match receiver.try_recv() {
+                        Ok(ack) => ack,
+                        Err(TryRecvError::Empty) => break,
+                        Err(TryRecvError::Disconnected) => {
+                            return Err(exec_err("output worker disconnected"));
+                        }
+                    }
+                }
+            } else {
+                self.inline
+                    .pop_front()
+                    .ok_or_else(|| exec_err("missing inline output acknowledgement"))?
+            };
+            let index = ack.attempt.id.0 as usize;
+            if self.outstanding.remove(&ack.attempt.id) != Some(ack.attempt.attempt)
+                || index >= records.len()
+                || records[index].is_some()
+            {
+                return Err(exec_err("stale or duplicate output acknowledgement"));
+            }
+            pipeline
+                .finish_write(ack.attempt.id, ack.attempt.attempt, ack.status)
+                .map_err(|e| exec_err(format!("streaming pipeline finish_write: {e}")))?;
+            records[index] = Some(ack.record);
+            progressed = true;
+        }
+        Ok(progressed)
+    }
+}
+
 fn drive_with_preparer(
     cfg: &ScreenArgs,
     tasks: &[TaskDef],
     session: Option<&CudaSession>,
+    prepare_next: impl FnMut(usize, bool) -> Result<Option<PreparedInput>, (u8, String)>,
+) -> Result<Outcome, (u8, String)> {
+    if !cfg.output_worker {
+        return drive_loop(
+            cfg,
+            tasks,
+            session,
+            prepare_next,
+            &mut OutputQueue::new(None),
+        );
+    }
+    std::thread::scope(|scope| {
+        let (jobs_tx, jobs_rx) = sync_channel::<WriteJob>(1);
+        let (acks_tx, acks_rx) = channel::<WriteAck>();
+        let worker = scope.spawn(move || {
+            while let Ok(job) = jobs_rx.recv() {
+                if acks_tx.send(finish_job(job)).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut queue = OutputQueue::new(Some((jobs_tx, acks_rx)));
+        let result = drive_loop(cfg, tasks, session, prepare_next, &mut queue);
+        // Fatal runtime errors withhold the batch completion marker. Closing
+        // endpoints and joining prevents a writer surviving the command.
+        drop(queue);
+        worker
+            .join()
+            .map_err(|_| exec_err("output worker panicked"))?;
+        result
+    })
+}
+
+fn drive_loop(
+    cfg: &ScreenArgs,
+    tasks: &[TaskDef],
+    session: Option<&CudaSession>,
     mut prepare_next: impl FnMut(usize, bool) -> Result<Option<PreparedInput>, (u8, String)>,
+    writer: &mut OutputQueue,
 ) -> Result<Outcome, (u8, String)> {
     let count = tasks.len();
     let device = u32::try_from(cfg.device_ordinal).unwrap_or(0);
@@ -1057,11 +1256,11 @@ fn drive_with_preparer(
     let mut idle_rounds = 0;
 
     loop {
-        let mut progress = false;
+        let mut progress = writer.drain(&mut pipeline, &mut records, false)?;
 
         // A. Admit and prepare tasks while credits remain. At most
         // `max_inflight` prepared payloads are ever held.
-        while live.len() < cfg.max_inflight {
+        while live.len() + writer.len() < cfg.max_inflight {
             let Some(&index) = pending.front() else {
                 break;
             };
@@ -1217,56 +1416,19 @@ fn drive_with_preparer(
             for attempt in writes {
                 let index = attempt.id.0 as usize;
                 let (run, cache) = runs.remove(&index).expect("successful search");
-                let entry = &live[&index];
-                let evals_spent = run.total_evaluations();
-                let phase_ms =
-                    entry.prepared.prepare_ms() + run.charge_build_ms() + run.search_ms();
-                let finish_start = Instant::now();
-                let outcome = entry
-                    .prepared
-                    .finish(&grid, run, cache.as_str(), TotalClock::Phases);
-                let (record, ack) = match outcome {
-                    Ok(summary) => (
-                        TaskRecord {
-                            id: tasks[index].id.clone(),
-                            status: "completed",
-                            failure_kind: "",
-                            message: String::new(),
-                            best_score: Some(summary.best_reported_score),
-                            modes_written: summary.modes_written,
-                            total_evaluations: summary.total_evaluations,
-                            cache,
-                            total_ms: summary.total_ms,
-                            attempts: 1,
-                        },
-                        Ok(()),
-                    ),
-                    Err((_, message)) => {
-                        let no_pose = message.starts_with("no_valid_pose");
-                        let mut record = TaskRecord::failed(
-                            &tasks[index].id,
-                            if no_pose { "no_valid_pose" } else { "write" },
-                            message,
-                            cache,
-                        );
-                        record.attempts = 1;
-                        record.total_evaluations = evals_spent;
-                        record.total_ms = phase_ms + finish_start.elapsed().as_secs_f64() * 1000.0;
-                        (
-                            record,
-                            Err(if no_pose {
-                                Failure::Chemistry
-                            } else {
-                                Failure::Writer
-                            }),
-                        )
-                    }
-                };
-                records[index] = Some(record);
-                pipeline
-                    .finish_write(attempt.id, attempt.attempt, ack)
-                    .map_err(|e| pipe_err("finish_write", e))?;
+                let entry = live
+                    .remove(&index)
+                    .ok_or_else(|| exec_err("missing prepared payload for output ticket"))?;
+                writer.submit(WriteJob {
+                    attempt,
+                    id: tasks[index].id.clone(),
+                    prepared: entry.prepared,
+                    run,
+                    cache,
+                    grid_nodes: grid.nodes(),
+                })?;
             }
+            progress |= writer.drain(&mut pipeline, &mut records, false)?;
             // Release payloads of everything this batch settled.
             let done: Vec<usize> = live
                 .keys()
@@ -1331,8 +1493,12 @@ fn drive_with_preparer(
             closed = true;
             progress = true;
         }
-        if live.is_empty() && pending.is_empty() {
+        if live.is_empty() && pending.is_empty() && writer.len() == 0 {
             break;
+        }
+        // A slow writer is backpressure, not a scheduler stall.
+        if !progress && writer.len() > 0 {
+            progress |= writer.drain(&mut pipeline, &mut records, true)?;
         }
         if progress {
             idle_rounds = 0;
@@ -1654,6 +1820,7 @@ fn format_batch_json(
         cfg.grid_cache_entries
     );
     let _ = writeln!(out, "    \"prep_prefetch\": {},", cfg.prep_prefetch);
+    let _ = writeln!(out, "    \"output_worker\": {},", cfg.output_worker);
     let _ = writeln!(out, "    \"host_budget_bytes\": {},", cfg.host_budget_bytes);
     let _ = writeln!(
         out,

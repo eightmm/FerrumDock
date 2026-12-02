@@ -718,3 +718,39 @@ fn live_two_device_screen_preserves_task_identity() {
     }
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn output_worker_drains_before_batch_publication() {
+    let dir = scratch("output-worker");
+    let manifest = write_manifest(
+        &dir,
+        &[
+            task("a", "3ptb", r#", "seed": 1"#),
+            task("b", "3ptb", r#", "seed": 2"#),
+            task("c", "3ptb", r#", "seed": 3"#),
+        ],
+    );
+    let out = dir.join("out");
+    let output = screen(
+        &manifest,
+        &out,
+        &[
+            &FAST[..],
+            &["--prep-prefetch", "--output-worker", "--max-inflight", "2"],
+        ]
+        .concat(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let batch = fs::read_to_string(out.join("batch_manifest.json")).unwrap();
+    assert!(batch.contains("\"output_worker\": true"));
+    assert!(batch.contains("\"pipeline_drained\": true"));
+    assert!(batch.contains("\"credits_released\": true"));
+    for id in ["a", "b", "c"] {
+        assert_task_artifacts(&out, id);
+    }
+    let _ = fs::remove_dir_all(dir);
+}

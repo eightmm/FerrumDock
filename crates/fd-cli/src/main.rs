@@ -57,7 +57,7 @@ USAGE:
                   [--optimizer opt00|opt01|opt02|opt03] [--scoring vina|vinardo]
                   [--seed N] [--exhaustiveness N] [--num-modes N] [--mc-steps N]
                   [--local-evals N] [--spacing ANGSTROM] [--device-ordinal N | --devices 0,1]
-                  [--max-inflight N] [--grid-cache-entries N] [--prep-prefetch]
+                  [--max-inflight N] [--grid-cache-entries N] [--prep-prefetch] [--output-worker]
                   [--host-budget-mib N] [--device-budget-mib N] [--overwrite]
 
 status      Show implemented capabilities; does not probe CUDA hardware.
@@ -88,6 +88,7 @@ screen      Prepared-input batch docking from a JSON task manifest into
             Receptor grids are cached by (receptor, box, spacing, scoring, backend).
             --devices selects visible CUDA ordinals, with one owner per device.
             --prep-prefetch overlaps one CPU prepared-input worker with docking;
+            --output-worker overlaps CPU artifact writing with subsequent searches;
             resource budgets are nominal scheduler accounting, not RSS/VRAM guarantees.
             Exit 0 only if every task completed; exit 1 when any task failed (the batch
             files are still written); exit 2 for usage errors before any task runs.

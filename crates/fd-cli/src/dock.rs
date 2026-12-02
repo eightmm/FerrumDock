@@ -609,6 +609,12 @@ pub(crate) struct DockGrid {
     pub(crate) charge: GridCharge,
 }
 
+impl DockGrid {
+    pub(crate) fn nodes(&self) -> [usize; 3] {
+        self.nodes
+    }
+}
+
 /// Results of one MC + local-optimization search.
 pub(crate) struct SearchRun {
     search: McSearchResult,
@@ -924,6 +930,17 @@ impl PreparedDock {
         grid_cache: &str,
         clock: TotalClock,
     ) -> Result<DockSummary, (u8, String)> {
+        self.finish_nodes(grid.nodes(), run, grid_cache, clock)
+    }
+
+    /// CPU-only output path; a writer never receives CUDA handles.
+    pub(crate) fn finish_nodes(
+        &self,
+        grid_nodes: [usize; 3],
+        run: SearchRun,
+        grid_cache: &str,
+        clock: TotalClock,
+    ) -> Result<DockSummary, (u8, String)> {
         let cfg = &self.cfg;
         let out_dir = Path::new(&cfg.out_dir);
         let SearchRun {
@@ -975,7 +992,7 @@ impl PreparedDock {
                 grid_cache: grid_cache.to_owned(),
                 seed: cfg.seed,
                 spacing_angstrom: cfg.spacing,
-                grid_nodes: grid.nodes,
+                grid_nodes,
                 search_box: self.search_box,
                 box_source: self.box_source.clone(),
                 local_max_evaluations: cfg.local_evals,
