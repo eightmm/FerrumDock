@@ -93,6 +93,14 @@ const FAST: [&str; 10] = [
     "1.0",
 ];
 
+fn manifest_grid_build_ms(manifest: &str) -> f64 {
+    manifest
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("\"grid_build_ms\": "))
+        .map(|v| v.trim_end_matches(',').parse().unwrap())
+        .expect("grid_build_ms in task manifest")
+}
+
 fn assert_task_artifacts(out_dir: &Path, id: &str) {
     let dir = out_dir.join("tasks").join(id);
     for name in ["poses.pdbqt", "poses.sdf", "scores.tsv", "manifest.json"] {
@@ -145,6 +153,21 @@ fn cpu_screen_builds_each_receptor_grid_once_and_isolates_task_outputs() {
     assert!(task_c.contains("\"seed\": 3"));
     assert!(task_c.contains("\"num_modes\": 2"));
     assert!(task_c.contains("\"scoring_profile\": \"vina\""));
+    // Shared grid time is charged to the miss task only.
+    for row in &rows {
+        let manifest = fs::read_to_string(
+            out_dir
+                .join("tasks")
+                .join(&row["task_id"])
+                .join("manifest.json"),
+        )
+        .unwrap();
+        let build_ms = manifest_grid_build_ms(&manifest);
+        match row["grid_cache"].as_str() {
+            "hit" => assert_eq!(build_ms, 0.0, "{}", row["task_id"]),
+            _ => assert!(build_ms > 0.0, "{}", row["task_id"]),
+        }
+    }
     let batch = fs::read_to_string(out_dir.join("batch_manifest.json")).unwrap();
     assert!(batch.contains("\"schema_version\": \"fd-screen-batch-v1\""));
     assert!(batch.contains("\"hits\": 2"));
@@ -329,6 +352,17 @@ fn screen_rejects_bad_manifests_and_options_before_running_anything() {
                 task("u", "3ptb", r#", "box": {"center": [0,0,0], "size": [9,9,9]}"#)
             ),
         ),
+        (
+            "huge-budget",
+            format!(
+                "{{\"tasks\": [{}]}}",
+                task(
+                    "h",
+                    "3ptb",
+                    r#", "exhaustiveness": 2, "mc_steps": 9007199254740992, "local_evals": 9007199254740992"#
+                )
+            ),
+        ),
         ("missing-field", r#"{"tasks": [{"task_id": "m"}]}"#.to_owned()),
         ("empty", r#"{"tasks": []}"#.to_owned()),
         ("not-json", "tasks: []".to_owned()),
@@ -341,6 +375,10 @@ fn screen_rejects_bad_manifests_and_options_before_running_anything() {
         assert_eq!(output.status.code(), Some(2), "{label}");
         assert!(output.stdout.is_empty(), "{label}");
         assert!(!out_dir.exists(), "{label} must not create output");
+        assert!(
+            !String::from_utf8_lossy(&output.stderr).contains("panicked"),
+            "{label}"
+        );
     }
     let good = write_manifest(&dir, &[ok_task]);
     for extra in [
@@ -353,6 +391,12 @@ fn screen_rejects_bad_manifests_and_options_before_running_anything() {
         &["--spacing", "-1"],
         &["--seed", "-1"],
         &["--bogus"],
+        &[
+            "--mc-steps",
+            "9007199254740992",
+            "--local-evals",
+            "9007199254740992",
+        ],
     ] {
         assert_eq!(
             screen(&good, &out_dir, extra).status.code(),
@@ -440,6 +484,8 @@ fn live_gpu_screen_four_complexes_with_cached_device_grids() {
         }
         let cached = fs::read_to_string(out_dir.join("tasks/3ptb-b/manifest.json")).unwrap();
         assert!(cached.contains("\"grid_cache\": \"hit\""));
+        assert_eq!(manifest_grid_build_ms(&cached), 0.0);
+        assert!(cached.contains("\"grid_kernel_ms\": 0.000"));
         let rows = summary_rows(&out_dir);
         assert!(rows
             .iter()

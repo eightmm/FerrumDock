@@ -6,6 +6,7 @@
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use fd_chem::gateway::{
@@ -357,10 +358,40 @@ fn selection_name(selection: SourceSelection) -> String {
     }
 }
 
+/// Read at most `limit` bytes; one extra byte distinguishes "exactly at the
+/// limit" from "over it" without buffering an oversized input.
+fn read_bounded<R: Read>(reader: R, limit: usize, label: &str) -> Result<Vec<u8>, (u8, String)> {
+    let cap = (limit as u64).saturating_add(1);
+    let mut bytes = Vec::new();
+    reader
+        .take(cap)
+        .read_to_end(&mut bytes)
+        .map_err(|error| (1, format!("cannot read {label}: {error}")))?;
+    if bytes.len() > limit {
+        return Err(usage_err(format!(
+            "{label}: input exceeds the {limit}-byte limit"
+        )));
+    }
+    Ok(bytes)
+}
+
+fn read_bounded_file(path: &str) -> Result<Vec<u8>, (u8, String)> {
+    let limit = fd_chem::gateway::MAX_INPUT_BYTES;
+    let file = fs::File::open(path).map_err(|error| (1, format!("cannot read {path}: {error}")))?;
+    if let Ok(meta) = file.metadata() {
+        if meta.is_file() && meta.len() > limit as u64 {
+            return Err(usage_err(format!(
+                "{path}: input is {} bytes, over the {limit}-byte limit",
+                meta.len()
+            )));
+        }
+    }
+    read_bounded(file, limit, path)
+}
+
 pub fn run(args: &[String]) -> CliResult {
     let args = parse_args(args)?;
-    let bytes =
-        fs::read(&args.path).map_err(|error| (1, format!("cannot read {}: {error}", args.path)))?;
+    let bytes = read_bounded_file(&args.path)?;
     let detection = detect(&args, &bytes)?;
     let (is_pdb, dialect) = match detection.format {
         InputFormat::Pdb => (true, Some(PdbDialect::Pdb)),
@@ -616,5 +647,33 @@ pub fn run(args: &[String]) -> CliResult {
     match failure {
         Some(message) => Err(usage_err(message)),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod bounded_read_tests {
+    use super::read_bounded;
+    use std::io::{Cursor, Read};
+
+    #[test]
+    fn accepts_input_at_limit() {
+        let data = vec![7u8; 16];
+        assert_eq!(read_bounded(Cursor::new(&data), 16, "t").unwrap(), data);
+    }
+
+    #[test]
+    fn rejects_over_limit_without_reading_everything() {
+        struct Counting(u64);
+        impl Read for Counting {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0 += buf.len() as u64;
+                buf.fill(b'x');
+                Ok(buf.len())
+            }
+        }
+        // Endless source: only terminates because of the take() bound.
+        let err = read_bounded(Counting(0), 1024, "endless").unwrap_err();
+        assert_eq!(err.0, 2);
+        assert!(err.1.contains("exceeds"));
     }
 }

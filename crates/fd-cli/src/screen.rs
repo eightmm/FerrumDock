@@ -27,8 +27,8 @@ use fd_optim::streaming::{
 };
 
 use crate::dock::{
-    exec_err, parse_pos_usize, usage_err, BackendKind, BoxSpec, DockArgs, DockGrid, GridCharge,
-    PreparedDock, ScoringKind, SearchRun, DEFAULT_EXHAUSTIVENESS, DEFAULT_LOCAL_EVALS,
+    checked_effort, exec_err, parse_pos_usize, usage_err, BackendKind, BoxSpec, DockArgs, DockGrid,
+    GridCharge, PreparedDock, ScoringKind, SearchRun, DEFAULT_EXHAUSTIVENESS, DEFAULT_LOCAL_EVALS,
     DEFAULT_MC_STEPS, DEFAULT_NUM_MODES, DEFAULT_SEED, DEFAULT_SPACING,
 };
 use crate::manifest::{check_output_dir_writable, json_escape, write_atomic_artifact};
@@ -636,6 +636,8 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
             .join(&id)
             .to_string_lossy()
             .into_owned();
+        checked_effort(dock.exhaustiveness, dock.mc_steps, dock.local_evals)
+            .map_err(|(code, message)| (code, format!("task '{id}': {message}")))?;
         tasks.push(TaskDef { id, dock });
     }
     Ok(tasks)
@@ -749,11 +751,28 @@ fn placeholder_spec(index: usize) -> TaskSpec {
     }
 }
 
-fn task_spec(index: usize, prepared: &PreparedDock, key: &str) -> TaskSpec {
+/// Device bytes reserved for one task's CUDA local-optimizer workspace plus
+/// fixed ligand/scratch overhead (grid bytes are accounted separately).
+const DEVICE_TASK_OVERHEAD_BYTES: u64 = 1 << 20;
+
+fn task_spec(index: usize, prepared: &PreparedDock, key: &str) -> Result<TaskSpec, (u8, String)> {
     let cfg = &prepared.cfg;
     let atoms = prepared.ligand_atom_count() as u64;
-    let chains = cfg.exhaustiveness as u64;
-    TaskSpec {
+    let (proposals, max_evaluations) =
+        checked_effort(cfg.exhaustiveness, cfg.mc_steps, cfg.local_evals)?;
+    let overflow = |what: &str| usage_err(format!("{what} overflows the 64-bit work estimate"));
+    let device_bytes = match cfg.backend {
+        BackendKind::Cpu => 0,
+        BackendKind::Cuda => prepared
+            .cuda_workspace_device_bytes()
+            .and_then(|b| b.checked_add(DEVICE_TASK_OVERHEAD_BYTES))
+            .ok_or_else(|| overflow("CUDA workspace size"))?,
+    };
+    let output_bytes = (cfg.num_modes as u64)
+        .checked_mul(atoms * 160)
+        .and_then(|b| b.checked_add(65_536))
+        .ok_or_else(|| overflow("output size"))?;
+    Ok(TaskSpec {
         id: TaskId(index as u64),
         key: BatchCompatibilityKey {
             scorer_id: cfg.scoring.as_str().to_owned(),
@@ -772,18 +791,18 @@ fn task_spec(index: usize, prepared: &PreparedDock, key: &str) -> TaskSpec {
         },
         budget: ScientificBudget {
             chains: cfg.exhaustiveness as u32,
-            search_steps: (cfg.exhaustiveness * cfg.mc_steps) as u64,
-            max_evaluations: (cfg.exhaustiveness * (cfg.mc_steps + 1) * cfg.local_evals) as u64,
+            search_steps: proposals,
+            max_evaluations,
             retained_candidates: cfg.num_modes as u32,
         },
         work: WorkEstimate {
             host_bytes: (prepared.receptor_input_bytes() + prepared.ligand_input_bytes()) as u64
                 + 65_536,
             staging_bytes: 65_536,
-            device_bytes: chains * (atoms * 96 + 4096),
-            output_bytes: cfg.num_modes as u64 * atoms * 160 + 65_536,
+            device_bytes,
+            output_bytes,
         },
-    }
+    })
 }
 
 fn failure_for(status: TerminalStatus) -> (&'static str, &'static str) {
@@ -858,7 +877,8 @@ fn drive(
             let prepared = PreparedDock::prepare(&def.dock).and_then(|p| {
                 let key = p.grid_identity()?;
                 let grid_bytes = p.grid_bytes()?;
-                Ok((p, key, grid_bytes))
+                let spec = task_spec(index, &p, &key)?;
+                Ok((p, key, grid_bytes, spec))
             });
             match prepared {
                 Err((_, message)) => {
@@ -875,40 +895,38 @@ fn drive(
                         Cache::None,
                     ));
                 }
-                Ok((prepared, key, grid_bytes)) => {
-                    match pipeline.admit(task_spec(index, &prepared, &key)) {
-                        Ok(()) => {
-                            pipeline
-                                .finish_preparation(TaskId(index as u64), Ok(()), now)
-                                .map_err(|e| pipe_err("finish_preparation", e))?;
-                            live.insert(
-                                index,
-                                Live {
-                                    prepared,
-                                    key,
-                                    grid_bytes,
-                                },
-                            );
-                        }
-                        Err(error) => {
-                            if pipeline.ledger().terminal(TaskId(index as u64)).is_some() {
-                                let message = grid_errors
-                                    .get(&key)
-                                    .cloned()
-                                    .unwrap_or_else(|| format!("rejected at admission: {error}"));
-                                records[index] = Some(TaskRecord::failed(
-                                    &def.id,
-                                    "admission",
-                                    message,
-                                    Cache::None,
-                                ));
-                            } else {
-                                pending.push_front(index);
-                                break;
-                            }
+                Ok((prepared, key, grid_bytes, spec)) => match pipeline.admit(spec) {
+                    Ok(()) => {
+                        pipeline
+                            .finish_preparation(TaskId(index as u64), Ok(()), now)
+                            .map_err(|e| pipe_err("finish_preparation", e))?;
+                        live.insert(
+                            index,
+                            Live {
+                                prepared,
+                                key,
+                                grid_bytes,
+                            },
+                        );
+                    }
+                    Err(error) => {
+                        if pipeline.ledger().terminal(TaskId(index as u64)).is_some() {
+                            let message = grid_errors
+                                .get(&key)
+                                .cloned()
+                                .unwrap_or_else(|| format!("rejected at admission: {error}"));
+                            records[index] = Some(TaskRecord::failed(
+                                &def.id,
+                                "admission",
+                                message,
+                                Cache::None,
+                            ));
+                        } else {
+                            pending.push_front(index);
+                            break;
                         }
                     }
-                }
+                },
             }
         }
 
@@ -1434,6 +1452,18 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn large_cuda_workspace_exceeds_device_budget_and_budget_overflow_is_rejected() {
+        let bytes = fd_cuda::GpuLocalOptWorkspace::estimate_workspace_device_bytes(
+            16384, 300, 250, 300, 1000,
+        )
+        .unwrap();
+        assert!(bytes + DEVICE_TASK_OVERHEAD_BYTES > DEVICE_BUDGET_BYTES);
+        let err = checked_effort(2, 9_007_199_254_740_992, 9_007_199_254_740_992).unwrap_err();
+        assert_eq!(err.0, 2);
+        assert_eq!(checked_effort(2, 3, 32).unwrap(), (6, 256));
+    }
 
     #[test]
     fn json_parser_accepts_manifest_shapes_and_rejects_malformed_input() {

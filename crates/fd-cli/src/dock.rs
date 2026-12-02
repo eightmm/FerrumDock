@@ -131,6 +131,36 @@ pub(crate) fn usage_err(msg: impl Into<String>) -> (u8, String) {
     (2, msg.into())
 }
 
+/// Effort limits derived from the search parameters with checked arithmetic:
+/// `(mc_proposals, max_evaluations)`. Oversized values are a usage error.
+pub(crate) fn checked_effort(
+    exhaustiveness: usize,
+    mc_steps: usize,
+    local_evals: usize,
+) -> Result<(u64, u64), (u8, String)> {
+    let too_large = || {
+        usage_err(format!(
+            "search budget overflows: exhaustiveness={exhaustiveness}, mc_steps={mc_steps}, local_evals={local_evals}"
+        ))
+    };
+    let to_u64 = |v: usize| u64::try_from(v).map_err(|_| too_large());
+    let chains = to_u64(exhaustiveness)?;
+    if u32::try_from(exhaustiveness).is_err() {
+        return Err(usage_err(format!(
+            "exhaustiveness {exhaustiveness} exceeds the {} chain limit",
+            u32::MAX
+        )));
+    }
+    let proposals = chains
+        .checked_mul(to_u64(mc_steps)?)
+        .ok_or_else(too_large)?;
+    let evaluations = chains
+        .checked_mul(to_u64(mc_steps)?.checked_add(1).ok_or_else(too_large)?)
+        .and_then(|v| v.checked_mul(to_u64(local_evals).ok()?))
+        .ok_or_else(too_large)?;
+    Ok((proposals, evaluations))
+}
+
 pub(crate) fn exec_err(msg: impl std::fmt::Display) -> (u8, String) {
     (1, msg.to_string())
 }
@@ -480,6 +510,8 @@ pub(crate) struct SearchRun {
     search: McSearchResult,
     search_ms: f64,
     cuda: Option<CudaExecutionSummary>,
+    /// Grid cost attributed to this task (zero on a shared-grid cache hit).
+    charge: GridCharge,
 }
 
 /// Outcome of a completed run that wrote its artifacts.
@@ -547,6 +579,7 @@ impl PreparedDock {
         let ligand_hash =
             u64::from_str_radix(&ligand.provenance.input_sha256[..16], 16).unwrap_or(0);
 
+        checked_effort(cfg.exhaustiveness, cfg.mc_steps, cfg.local_evals)?;
         let mut search_cfg = SearchConfig::new(box_bounds);
         search_cfg.seed = cfg.seed;
         search_cfg.ligand_identity_hash = ligand_hash;
@@ -589,6 +622,24 @@ impl PreparedDock {
 
     pub(crate) fn ligand_input_bytes(&self) -> usize {
         self.ligand_bytes.len()
+    }
+
+    /// Device bytes the CUDA local-optimizer workspace allocates for this
+    /// ligand and `exhaustiveness` chains. `None` on arithmetic overflow.
+    pub(crate) fn cuda_workspace_device_bytes(&self) -> Option<u64> {
+        let moving: usize = self
+            .system
+            .kinematics
+            .joints()
+            .iter()
+            .try_fold(0usize, |acc, j| acc.checked_add(j.moving_atoms.len()))?;
+        fd_cuda::GpuLocalOptWorkspace::estimate_workspace_device_bytes(
+            self.cfg.exhaustiveness,
+            self.ligand.atoms.len(),
+            self.ligand.active_torsion_count,
+            moving,
+            self.system.intra_pairs.len(),
+        )
     }
 
     pub(crate) fn torsion_count(&self) -> usize {
@@ -673,6 +724,7 @@ impl PreparedDock {
                     search,
                     search_ms: start.elapsed().as_secs_f64() * 1000.0,
                     cuda: None,
+                    charge,
                 })
             }
             (GridData::Gpu(gpu_grid), Some(session)) => self.search_cuda(gpu_grid, session, charge),
@@ -717,6 +769,7 @@ impl PreparedDock {
             search,
             search_ms,
             cuda,
+            charge,
         })
     }
 
@@ -736,8 +789,9 @@ impl PreparedDock {
             search,
             search_ms,
             cuda: cuda_exec,
+            charge,
         } = run;
-        let grid_build_ms = grid.charge.build_ms;
+        let grid_build_ms = charge.build_ms;
         let receptor_summary = MoleculeInputSummary::from_prepared(
             &cfg.receptor_path,
             &self.receptor_bytes,
@@ -1386,6 +1440,7 @@ fn parse_dock_args(args: &[String]) -> Result<DockArgs, (u8, String)> {
         return Err(usage_err("--spacing must be finite and positive"));
     }
 
+    checked_effort(exhaustiveness, mc_steps, local_evals)?;
     Ok(DockArgs {
         receptor_path,
         ligand_path,

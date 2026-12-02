@@ -1275,22 +1275,101 @@ struct DockSpec {
     seed: u64,
 }
 
+/// Metrics are `None` until parsed from stdout/poses; unavailable values are
+/// serialized as JSON `null`, never as zero.
 #[derive(Default, Clone)]
 struct DockOut {
     ran: bool,
     error: String,
-    best_score: f64,
-    total_evaluations: f64,
-    gpu_kernel_ms: f64,
-    gpu_grid_kernel_ms: f64,
-    grid_build_ms: f64,
-    total_ms: f64,
+    best_score: Option<f64>,
+    total_evaluations: Option<f64>,
+    gpu_kernel_ms: Option<f64>,
+    gpu_grid_kernel_ms: Option<f64>,
+    grid_build_ms: Option<f64>,
+    total_ms: Option<f64>,
     wall_ms: f64,
-    modes: usize,
-    rmsd_top1: f64,
-    rmsd_min: f64,
-    rmsd_min_rank: usize,
+    modes: Option<usize>,
+    rmsd_top1: Option<f64>,
+    rmsd_min: Option<f64>,
+    rmsd_min_rank: Option<usize>,
     cuda_device: String,
+}
+
+impl DockOut {
+    /// A run counts as completed only when every required metric is finite.
+    fn completed(&self) -> bool {
+        let fin = |v: Option<f64>| v.is_some_and(f64::is_finite);
+        self.ran
+            && self.error.is_empty()
+            && fin(self.best_score)
+            && fin(self.total_evaluations)
+            && fin(self.gpu_kernel_ms)
+            && fin(self.total_ms)
+            && fin(self.rmsd_top1)
+            && fin(self.rmsd_min)
+    }
+
+    fn missing_metrics(&self) -> String {
+        let fin = |v: Option<f64>| v.is_some_and(f64::is_finite);
+        [
+            ("best_reported_score_kcal_mol", fin(self.best_score)),
+            ("total_evaluations", fin(self.total_evaluations)),
+            ("gpu_kernel_ms", fin(self.gpu_kernel_ms)),
+            ("total_ms", fin(self.total_ms)),
+            ("rmsd_top1", fin(self.rmsd_top1)),
+            ("rmsd_min", fin(self.rmsd_min)),
+        ]
+        .iter()
+        .filter(|(_, ok)| !ok)
+        .map(|(k, _)| *k)
+        .collect::<Vec<_>>()
+        .join(", ")
+    }
+}
+
+fn variant_params_json(p: &LocalOptVariantParams) -> J {
+    obj(vec![
+        ("lbfgs_history", i(p.lbfgs_history as usize)),
+        ("cautious_eps", n(f64::from(p.cautious_eps))),
+        ("curvature_c2", n(f64::from(p.curvature_c2))),
+        ("max_step", n(f64::from(p.max_step))),
+        ("adadelta_rho", n(f64::from(p.adadelta_rho))),
+        ("adadelta_eps", n(f64::from(p.adadelta_eps))),
+        (
+            "adadelta_max_step_norm",
+            n(f64::from(p.adadelta_max_step_norm)),
+        ),
+    ])
+}
+
+/// Effective parameters `ferrumdock dock` hands to the CUDA optimizer: the
+/// `fd-optim` defaults (history capped at 7), with `dock` overriding the
+/// ADADELTA regularizer and step cap for opt03 only (`dock.rs`).
+fn dock_effective_params(optimizer: &str) -> LocalOptVariantParams {
+    let mut p = LocalOptVariantParams::default();
+    if optimizer == "opt03" {
+        p.adadelta_eps = 1e-3;
+        p.adadelta_max_step_norm = 0.5;
+    }
+    p
+}
+
+fn opt_n(x: Option<f64>) -> J {
+    match x {
+        Some(v) if v.is_finite() => n(v),
+        _ => J::Null,
+    }
+}
+
+fn opt_i(x: Option<usize>) -> J {
+    x.map_or(J::Null, i)
+}
+
+fn opt_fmt(x: Option<f64>, width: usize, prec: usize) -> String {
+    x.map_or_else(
+        || format!("{:>width$}", "n/a"),
+        |v| format!("{v:>width$.prec$}"),
+    )
 }
 
 fn parse_pose_models(path: &Path) -> Vec<Vec<[f64; 3]>> {
@@ -1377,36 +1456,41 @@ fn run_dock(
                         .and_then(|t| t.parse::<f64>().ok())
                 };
                 match k {
-                    "best_reported_score_kcal_mol" => out.best_score = num().unwrap_or(f64::NAN),
-                    "total_evaluations" => out.total_evaluations = num().unwrap_or(f64::NAN),
-                    "gpu_kernel_ms" => out.gpu_kernel_ms = num().unwrap_or(f64::NAN),
-                    "gpu_grid_kernel_ms" => out.gpu_grid_kernel_ms = num().unwrap_or(f64::NAN),
-                    "grid_build_ms" => out.grid_build_ms = num().unwrap_or(f64::NAN),
-                    "total_ms" => out.total_ms = num().unwrap_or(f64::NAN),
-                    "modes_written" => out.modes = num().unwrap_or(0.0) as usize,
+                    "best_reported_score_kcal_mol" => {
+                        out.best_score = num().filter(|v| v.is_finite())
+                    }
+                    "total_evaluations" => out.total_evaluations = num().filter(|v| v.is_finite()),
+                    "gpu_kernel_ms" => out.gpu_kernel_ms = num().filter(|v| v.is_finite()),
+                    "gpu_grid_kernel_ms" => {
+                        out.gpu_grid_kernel_ms = num().filter(|v| v.is_finite())
+                    }
+                    "grid_build_ms" => out.grid_build_ms = num().filter(|v| v.is_finite()),
+                    "total_ms" => out.total_ms = num().filter(|v| v.is_finite()),
+                    "modes_written" => out.modes = num().filter(|v| *v >= 0.0).map(|v| v as usize),
                     "cuda_device" => out.cuda_device = v.to_string(),
                     _ => {}
                 }
             }
             let models = parse_pose_models(&out_dir.join("poses.pdbqt"));
-            out.rmsd_top1 = f64::NAN;
-            out.rmsd_min = f64::NAN;
             if !models.is_empty() && models.iter().all(|m| m.len() == crystal.len()) {
                 let r: Vec<f64> = models.iter().map(|m| heavy_rmsd(crystal, m)).collect();
-                out.rmsd_top1 = r[0];
+                out.rmsd_top1 = Some(r[0]).filter(|v| v.is_finite());
                 let (idx, min) =
                     r.iter().enumerate().fold(
                         (0, f64::MAX),
                         |a, (k, v)| if *v < a.1 { (k, *v) } else { a },
                     );
-                out.rmsd_min = min;
-                out.rmsd_min_rank = idx + 1;
+                out.rmsd_min = Some(min).filter(|v| v.is_finite());
+                out.rmsd_min_rank = Some(idx + 1);
             } else {
                 out.error = "pose heavy-atom count differs from crystal ligand".to_string();
             }
         }
     }
     let _ = fs::remove_dir_all(&out_dir);
+    if out.ran && out.error.is_empty() && !out.completed() {
+        out.error = format!("missing or non-finite metrics: {}", out.missing_metrics());
+    }
     out
 }
 
@@ -1419,7 +1503,7 @@ fn dock_json(spec: &DockSpec, o: &DockOut) -> J {
         ("mc_steps", i(spec.mc_steps as usize)),
         ("local_evals", i(spec.local_evals as usize)),
         ("seed", i(spec.seed as usize)),
-        ("completed", J::Bool(o.ran && o.error.is_empty())),
+        ("completed", J::Bool(o.completed())),
         (
             "error",
             if o.error.is_empty() {
@@ -1428,16 +1512,16 @@ fn dock_json(spec: &DockSpec, o: &DockOut) -> J {
                 s(&o.error)
             },
         ),
-        ("best_reported_score_kcal_mol", n(o.best_score)),
-        ("rmsd_top1_angstrom", n(o.rmsd_top1)),
-        ("rmsd_min_over_modes_angstrom", n(o.rmsd_min)),
-        ("rmsd_min_mode_rank", i(o.rmsd_min_rank)),
-        ("modes_written", i(o.modes)),
-        ("total_evaluations", n(o.total_evaluations)),
-        ("gpu_grid_kernel_ms", n(o.gpu_grid_kernel_ms)),
-        ("gpu_kernel_ms", n(o.gpu_kernel_ms)),
-        ("grid_build_ms", n(o.grid_build_ms)),
-        ("total_ms", n(o.total_ms)),
+        ("best_reported_score_kcal_mol", opt_n(o.best_score)),
+        ("rmsd_top1_angstrom", opt_n(o.rmsd_top1)),
+        ("rmsd_min_over_modes_angstrom", opt_n(o.rmsd_min)),
+        ("rmsd_min_mode_rank", opt_i(o.rmsd_min_rank)),
+        ("modes_written", opt_i(o.modes)),
+        ("total_evaluations", opt_n(o.total_evaluations)),
+        ("gpu_grid_kernel_ms", opt_n(o.gpu_grid_kernel_ms)),
+        ("gpu_kernel_ms", opt_n(o.gpu_kernel_ms)),
+        ("grid_build_ms", opt_n(o.grid_build_ms)),
+        ("total_ms", opt_n(o.total_ms)),
         ("process_wall_ms", n(o.wall_ms)),
     ])
 }
@@ -1460,10 +1544,11 @@ impl DockRunner<'_> {
         self.seq += 1;
         let out = run_dock(self.bin, fx, spec, crystal, self.seq);
         println!(
-            "  dock {:>4} {:>5} {:>7} ex={} mc={:>3} ev={} -> score {:>8.3} rmsd1 {:>6.2} min {:>6.2} gpu {:>8.1} ms total {:>8.1} ms{}",
+            "  dock {:>4} {:>5} {:>7} ex={} mc={:>3} ev={} -> score {} rmsd1 {} min {} gpu {} ms total {} ms{}",
             spec.complex, spec.optimizer, spec.scoring, spec.exhaustiveness, spec.mc_steps,
-            spec.local_evals, out.best_score, out.rmsd_top1, out.rmsd_min, out.gpu_kernel_ms,
-            out.total_ms,
+            spec.local_evals, opt_fmt(out.best_score, 8, 3), opt_fmt(out.rmsd_top1, 6, 2),
+            opt_fmt(out.rmsd_min, 6, 2), opt_fmt(out.gpu_kernel_ms, 8, 1),
+            opt_fmt(out.total_ms, 8, 1),
             if out.error.is_empty() { String::new() } else { format!(" ERROR {}", out.error) }
         );
         out
@@ -1648,8 +1733,11 @@ fn main() {
             println!(" calibrated equal-GPU-kernel-time (opt00 gpu_kernel_ms as target):");
             let t0 = base[0].1.gpu_kernel_ms;
             for (spec0, out0) in base.iter().skip(1) {
-                let scale = t0 / out0.gpu_kernel_ms;
-                let mc = if scale.is_finite() && out0.ran {
+                let scale = match (t0, out0.gpu_kernel_ms) {
+                    (Some(a), Some(b)) if b > 0.0 => a / b,
+                    _ => f64::NAN,
+                };
+                let mc = if scale.is_finite() && out0.completed() && base[0].1.completed() {
                     (16.0 * scale).round().clamp(1.0, 512.0) as u32
                 } else {
                     16
@@ -1723,6 +1811,14 @@ fn main() {
                 ("opt_pose_seed_base", s(&format!("{POSE_SEED:#x}"))),
                 ("opt_max_evaluations", i(LOCAL_EVALS as usize)),
                 ("opt_timed_repeats", i(OPT_REPEATS)),
+                ("part_b_variant_params", variant_params_json(&LocalOptVariantParams::default())),
+                ("part_c_dock_variant_params", obj(vec![
+                    ("opt00", variant_params_json(&dock_effective_params("opt00"))),
+                    ("opt01", variant_params_json(&dock_effective_params("opt01"))),
+                    ("opt02", variant_params_json(&dock_effective_params("opt02"))),
+                    ("opt03", variant_params_json(&dock_effective_params("opt03"))),
+                ])),
+                ("variant_params_note", s("Part B applies LocalOptVariantParams::default() to every variant, so its opt03 uses adadelta_eps=1e-6 and adadelta_max_step_norm=1.0. Part C runs the ferrumdock dock CLI, which overrides opt03 to adadelta_eps=1e-3 and adadelta_max_step_norm=0.5; opt00-opt02 are identical in both parts. Part B and Part C opt03 results are therefore not the same hyper-parameter set.")),
                 ("opt_options", s("LocalOptOptions::default() with max_evaluations=128; LocalOptVariantParams::default()")),
                 ("dock", s(&dock_note)),
                 ("rmsd", s("receptor-frame heavy-atom RMSD vs crystal_ligand_heavy.json in atom order, no symmetry correction")),

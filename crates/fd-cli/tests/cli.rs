@@ -749,3 +749,16 @@ fn inspect_input_rejects_ambiguous_truncated_and_conflicting_inputs() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn inspect_input_rejects_oversized_file_before_reading_it() {
+    let path = std::env::temp_dir().join(format!("fd-oversized-{}.pdb", std::process::id()));
+    // Sparse file one byte over the 512 MiB gateway limit; never read in full.
+    let file = std::fs::File::create(&path).unwrap();
+    file.set_len(512 * 1024 * 1024 + 1).unwrap();
+    drop(file);
+    let output = run(&["inspect-input", path.to_str().unwrap()]);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("limit"));
+}

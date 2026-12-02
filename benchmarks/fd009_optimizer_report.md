@@ -13,17 +13,22 @@ This report measures analytic Vina/Vinardo-form scoring on the repository's own 
 | Device PTX | `bundled` (checked-in PTX, no `nvcc` on the host): Cuda compilation tools, release 12.8, V12.8.93; .version 8.7; .target sm_75; JIT-compiled by the driver for CC 12.0 |
 | Math flags | NVRTC 12.8.93 default math (FMA contraction on, IEEE div/sqrt, no flush-to-zero); PTX JIT-compiled by the driver for the device |
 | Precision | FP32 pose/local-opt; FP64 accumulation in grid build (stored FP32) |
-| Host toolchain | rustc 1.85.1 (4eb161250 2025-03-15), `--release` (thin LTO), base commit `d79c623572de` |
+| Host toolchain | rustc 1.85.1 (4eb161250 2025-03-15), `--release` (thin LTO), base commit `3be3bad49720` |
 | Timing boundaries | Grid: `kernel` is CUDA-event time of the build kernel; `host wall` wraps the whole `build_grid_on_device` call (stream creation, allocation, host-to-device copy, kernel, nonfinite-validation read-back). Local opt: `kernel` is CUDA-event time reported by the workspace, `wall` wraps `minimize_batch_with_variant`. Dock: values printed by `ferrumdock dock` (`gpu_kernel_ms`, `total_ms`). |
 | Warm-up | Grid: 1 untimed build, then 5 timed builds. Local opt: 1 untimed batch per optimizer, then 3 timed batches (repeats were bitwise identical in every case). Dock: one process per run, no warm-up (includes context creation and PTX JIT inside `total_ms`, outside `gpu_kernel_ms`). |
-| Total harness wall time | 83.6 s |
+| Total harness wall time | 83.8 s |
+| Part B variant parameters | `LocalOptVariantParams::default()` for all four variants: `lbfgs_history` 7, `cautious_eps` 1e-6, `curvature_c2` 0.9, `max_step` 1e6, `adadelta_rho` 0.95, `adadelta_eps` 1e-6, `adadelta_max_step_norm` 1.0 |
+| Part C variant parameters | The `ferrumdock dock` CLI path: identical to Part B for opt00-opt02; **opt03 overrides `adadelta_eps` to 1e-3 and `adadelta_max_step_norm` to 0.5** (`dock.rs`). Part B opt03 and Part C opt03 therefore use different ADADELTA hyper-parameters; Part B does not test the dock override. Both sets are recorded under `settings.part_b_variant_params` / `settings.part_c_dock_variant_params` in the manifest. |
+| Missing values | A dock run is `completed` only if score, RMSD, evaluations, `gpu_kernel_ms` and `total_ms` were parsed and finite; otherwise unavailable metrics are JSON `null` (never `0`) and `error` names the missing fields. All 40 dock rows of this run completed with no `null` metrics. |
 
 Reproduce:
 
 ```bash
-CARGO_TARGET_DIR=/tmp/fd-target-w3 cargo build --release -p fd-cli --bin ferrumdock -p fd-cuda --example fd009_optimizer_bench --locked --offline
-/tmp/fd-target-w3/release/examples/fd009_optimizer_bench --ferrumdock-bin /tmp/fd-target-w3/release/ferrumdock --json benchmarks/fd009_manifest.json
+CARGO_TARGET_DIR=/tmp/fd-target-w4b cargo build --release -p fd-cli --bin ferrumdock -p fd-cuda --example fd009_optimizer_bench --locked --offline
+/tmp/fd-target-w4b/release/examples/fd009_optimizer_bench --ferrumdock-bin /tmp/fd-target-w4b/release/ferrumdock --json benchmarks/fd009_manifest.json
 ```
+
+> **Refresh note.** The manifest was regenerated on the same GPU after the harness changes above (3-seed averages quoted in Part C come from separate seed runs and were not regenerated). Dock scores, RMSD, evaluation counts and calibrated `mc_steps` are bit-identical to the previous run (seed 42 is deterministic). Wall-clock values (Parts A-C timings) moved by about 1% run to run; the tables below keep the earlier run's timings and the checked-in manifest holds the latest ones, so differences at the third significant figure between a table cell and the manifest are timing jitter, not a changed conclusion.
 
 ## Part A: device grid build vs FP64 CPU reference (0.375 A)
 
