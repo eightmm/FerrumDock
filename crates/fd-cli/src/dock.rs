@@ -651,6 +651,8 @@ pub(crate) struct SearchFailure {
     pub(crate) total_evaluations: usize,
     pub(crate) search_ms: f64,
     pub(crate) cuda_kernel_ms: f64,
+    pub(crate) cuda_htod_ms: f64,
+    pub(crate) cuda_dtoh_ms: f64,
 }
 
 impl From<(u8, String)> for SearchFailure {
@@ -661,6 +663,8 @@ impl From<(u8, String)> for SearchFailure {
             total_evaluations: 0,
             search_ms: 0.0,
             cuda_kernel_ms: 0.0,
+            cuda_htod_ms: 0.0,
+            cuda_dtoh_ms: 0.0,
         }
     }
 }
@@ -694,10 +698,14 @@ pub(crate) struct HomogeneousBatchKey {
     num_modes: usize,
 }
 
-fn zero_eval_batch_failures(
+fn zero_eval_batch_failures_with_timing(
     count: usize,
     exit_code: u8,
     message: String,
+    search_ms_per_task: f64,
+    cuda_kernel_ms_per_task: f64,
+    cuda_htod_ms_per_task: f64,
+    cuda_dtoh_ms_per_task: f64,
 ) -> Vec<Result<SearchRun, SearchFailure>> {
     (0..count)
         .map(|_| {
@@ -705,11 +713,21 @@ fn zero_eval_batch_failures(
                 exit_code,
                 message: message.clone(),
                 total_evaluations: 0,
-                search_ms: 0.0,
-                cuda_kernel_ms: 0.0,
+                search_ms: search_ms_per_task,
+                cuda_kernel_ms: cuda_kernel_ms_per_task,
+                cuda_htod_ms: cuda_htod_ms_per_task,
+                cuda_dtoh_ms: cuda_dtoh_ms_per_task,
             })
         })
         .collect()
+}
+
+fn zero_eval_batch_failures(
+    count: usize,
+    exit_code: u8,
+    message: String,
+) -> Vec<Result<SearchRun, SearchFailure>> {
+    zero_eval_batch_failures_with_timing(count, exit_code, message, 0.0, 0.0, 0.0, 0.0)
 }
 
 fn per_task_batch_failures(
@@ -718,6 +736,8 @@ fn per_task_batch_failures(
     task_evaluations: Vec<usize>,
     search_ms_per_task: f64,
     cuda_kernel_ms_per_task: f64,
+    cuda_htod_ms_per_task: f64,
+    cuda_dtoh_ms_per_task: f64,
 ) -> Vec<Result<SearchRun, SearchFailure>> {
     task_evaluations
         .into_iter()
@@ -728,6 +748,8 @@ fn per_task_batch_failures(
                 total_evaluations,
                 search_ms: search_ms_per_task,
                 cuda_kernel_ms: cuda_kernel_ms_per_task,
+                cuda_htod_ms: cuda_htod_ms_per_task,
+                cuda_dtoh_ms: cuda_dtoh_ms_per_task,
             })
         })
         .collect()
@@ -1151,6 +1173,8 @@ impl PreparedDock {
                         batch_err.task_evaluations,
                         wall_ms * inv,
                         0.0,
+                        0.0,
+                        0.0,
                     ),
                     0,
                 );
@@ -1336,9 +1360,19 @@ impl PreparedDock {
             } {
                 Ok(ws) => ws,
                 Err(e) => {
+                    let wall_ms = chunk_start.elapsed().as_secs_f64() * 1000.0;
+                    let inv = 1.0 / (chunk.len() as f64);
                     let (exit_code, msg) =
                         exec_err(format!("CUDA local optimizer workspace failed: {e}"));
-                    all_runs.extend(zero_eval_batch_failures(chunk.len(), exit_code, msg));
+                    all_runs.extend(zero_eval_batch_failures_with_timing(
+                        chunk.len(),
+                        exit_code,
+                        msg,
+                        wall_ms * inv,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ));
                     continue;
                 }
             };
@@ -1363,11 +1397,11 @@ impl PreparedDock {
                 Err(batch_err) => {
                     let wall_ms = chunk_start.elapsed().as_secs_f64() * 1000.0;
                     let inv = 1.0 / (chunk.len() as f64);
-                    let kernel_ms = evaluator
+                    let (kernel_ms, htod_ms, dtoh_ms) = evaluator
                         .timing_acc
                         .borrow()
                         .as_ref()
-                        .map_or(0.0, |c| c.kernel_ms);
+                        .map_or((0.0, 0.0, 0.0), |c| (c.kernel_ms, c.htod_ms, c.dtoh_ms));
                     let (exit_code, message) =
                         if let Some(detail) = evaluator.last_error.borrow().as_deref() {
                             exec_err(format!(
@@ -1383,6 +1417,8 @@ impl PreparedDock {
                         batch_err.task_evaluations,
                         wall_ms * inv,
                         kernel_ms * inv,
+                        htod_ms * inv,
+                        dtoh_ms * inv,
                     ));
                     continue;
                 }
@@ -1563,9 +1599,19 @@ impl PreparedDock {
             let mut ws = match GpuMcWorkspace::new_rust(grid, &desc, weights, total_chains) {
                 Ok(ws) => ws,
                 Err(e) => {
+                    let wall_ms = chunk_start.elapsed().as_secs_f64() * 1000.0;
+                    let inv = 1.0 / (c_tasks as f64);
                     let (exit_code, msg) =
                         exec_err(format!("CUDA resident MC workspace failed: {e}"));
-                    all_runs.extend(zero_eval_batch_failures(c_tasks, exit_code, msg));
+                    all_runs.extend(zero_eval_batch_failures_with_timing(
+                        c_tasks,
+                        exit_code,
+                        msg,
+                        wall_ms * inv,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ));
                     continue;
                 }
             };
@@ -1597,16 +1643,36 @@ impl PreparedDock {
                 }
             }
             if let Some((exit_code, msg)) = prep_err {
-                all_runs.extend(zero_eval_batch_failures(c_tasks, exit_code, msg));
+                let wall_ms = chunk_start.elapsed().as_secs_f64() * 1000.0;
+                let inv = 1.0 / (c_tasks as f64);
+                all_runs.extend(zero_eval_batch_failures_with_timing(
+                    c_tasks,
+                    exit_code,
+                    msg,
+                    wall_ms * inv,
+                    0.0,
+                    0.0,
+                    0.0,
+                ));
                 continue;
             }
 
             let init_ms = match ws.init_chains_with_specs(&poses, &specs) {
                 Ok(ms) => ms,
                 Err(e) => {
+                    let wall_ms = chunk_start.elapsed().as_secs_f64() * 1000.0;
+                    let inv = 1.0 / (c_tasks as f64);
                     let (exit_code, msg) =
                         exec_err(format!("CUDA resident MC initialization failed: {e}"));
-                    all_runs.extend(zero_eval_batch_failures(c_tasks, exit_code, msg));
+                    all_runs.extend(zero_eval_batch_failures_with_timing(
+                        c_tasks,
+                        exit_code,
+                        msg,
+                        wall_ms * inv,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ));
                     continue;
                 }
             };
@@ -1776,9 +1842,9 @@ impl PreparedDock {
             }
 
             if let Some((exit_code, message)) = exec_err_opt {
+                let wall_ms = chunk_start.elapsed().as_secs_f64() * 1000.0;
+                let inv = 1.0 / (c_tasks as f64);
                 if let Some(prev) = last_result.as_ref() {
-                    let wall_ms = chunk_start.elapsed().as_secs_f64() * 1000.0;
-                    let inv = 1.0 / (c_tasks as f64);
                     for t_idx in 0..c_tasks {
                         let slice = &prev.chains[t_idx * num_chains..(t_idx + 1) * num_chains];
                         let evals: usize = slice
@@ -1791,10 +1857,20 @@ impl PreparedDock {
                             total_evaluations: evals,
                             search_ms: wall_ms * inv,
                             cuda_kernel_ms: total_kernel_ms * inv,
+                            cuda_htod_ms: total_htod_ms * inv,
+                            cuda_dtoh_ms: total_dtoh_ms * inv,
                         }));
                     }
                 } else {
-                    all_runs.extend(zero_eval_batch_failures(c_tasks, exit_code, message));
+                    all_runs.extend(zero_eval_batch_failures_with_timing(
+                        c_tasks,
+                        exit_code,
+                        message,
+                        wall_ms * inv,
+                        total_kernel_ms * inv,
+                        total_htod_ms * inv,
+                        total_dtoh_ms * inv,
+                    ));
                 }
                 continue;
             }
@@ -1845,6 +1921,8 @@ impl PreparedDock {
                             total_evaluations: accounting.total_joint_evaluations,
                             search_ms: wall_ms * inv,
                             cuda_kernel_ms: total_kernel_ms * inv,
+                            cuda_htod_ms: total_htod_ms * inv,
+                            cuda_dtoh_ms: total_dtoh_ms * inv,
                         }));
                         continue;
                     }
@@ -3628,6 +3706,8 @@ mod tests {
             total_evaluations: observed,
             search_ms: 0.0,
             cuda_kernel_ms: 0.0,
+            cuda_htod_ms: 0.0,
+            cuda_dtoh_ms: 0.0,
         };
         assert_eq!(failure.total_evaluations, observed);
         let (code, msg): (u8, String) = failure.into();
@@ -3969,7 +4049,8 @@ mod tests {
 
     #[test]
     fn per_task_batch_failures_preserves_unequal_counts_and_timing() {
-        let outcomes = per_task_batch_failures(1, "boom".to_owned(), vec![4, 10], 12.5, 3.25);
+        let outcomes =
+            per_task_batch_failures(1, "boom".to_owned(), vec![4, 10], 12.5, 3.25, 1.5, 0.75);
         let evals: Vec<usize> = outcomes
             .iter()
             .map(|res| res.as_ref().err().unwrap().total_evaluations)
@@ -3979,12 +4060,17 @@ mod tests {
             let f = res.as_ref().err().unwrap();
             assert_eq!(f.search_ms, 12.5);
             assert_eq!(f.cuda_kernel_ms, 3.25);
+            assert_eq!(f.cuda_htod_ms, 1.5);
+            assert_eq!(f.cuda_dtoh_ms, 0.75);
         }
 
-        let zero_evals: Vec<usize> = zero_eval_batch_failures(3, 1, "setup".to_owned())
-            .into_iter()
-            .map(|res| res.err().unwrap().total_evaluations)
-            .collect();
-        assert_eq!(zero_evals, vec![0, 0, 0]);
+        let zero_outcomes =
+            zero_eval_batch_failures_with_timing(2, 1, "init".to_owned(), 5.0, 0.0, 1.25, 0.0);
+        for res in &zero_outcomes {
+            let f = res.as_ref().err().unwrap();
+            assert_eq!(f.total_evaluations, 0);
+            assert_eq!(f.search_ms, 5.0);
+            assert_eq!(f.cuda_htod_ms, 1.25);
+        }
     }
 }

@@ -1699,7 +1699,14 @@ fn drive_loop(
                                 record.ligand_bucket = entry.ligand_bucket.clone();
                                 record.prepare_ms = entry.prepared.prepare_ms();
                                 record.grid_build_ms = task_charge.build_ms;
-                                record.search_ms = search_ms * inv;
+                                record.search_ms = failure.search_ms.max(search_ms * inv);
+                                record.cuda_timings =
+                                    (cfg.backend == BackendKind::Cuda).then_some(CudaTaskTimings {
+                                        kernel_ms: failure.cuda_kernel_ms,
+                                        htod_ms: failure.cuda_htod_ms,
+                                        dtoh_ms: failure.cuda_dtoh_ms,
+                                        grid_kernel_ms: task_charge.kernel_ms,
+                                    });
                                 record.total_ms = failed_search_total_ms(
                                     record.prepare_ms,
                                     task_charge.build_ms,
@@ -1754,6 +1761,13 @@ fn drive_loop(
                         record.prepare_ms = entry.prepared.prepare_ms();
                         record.grid_build_ms = charge.build_ms;
                         record.search_ms = search_ms;
+                        record.cuda_timings =
+                            (cfg.backend == BackendKind::Cuda).then_some(CudaTaskTimings {
+                                kernel_ms: failure.cuda_kernel_ms,
+                                htod_ms: failure.cuda_htod_ms,
+                                dtoh_ms: failure.cuda_dtoh_ms,
+                                grid_kernel_ms: charge.kernel_ms,
+                            });
                         record.total_ms =
                             failed_search_total_ms(record.prepare_ms, charge.build_ms, search_ms);
                         records[index] = Some(record);
@@ -3227,5 +3241,37 @@ mod tests {
         assert_eq!(b.grid_cache_misses, 1);
         assert!((b.mean_task_ms - 75.0).abs() < 1e-9);
         assert!((b.max_task_ms - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn summarize_telemetry_retains_cuda_timings_from_failed_search_tasks() {
+        let mut rec = TaskRecord::failed("f1", "search", "mid-chunk failure", Cache::Miss);
+        rec.ligand_atoms = Some(12);
+        rec.torsions = Some(1);
+        rec.ligand_bucket = ligand_bucket_name(12, 1);
+        rec.prepare_ms = 2.0;
+        rec.grid_build_ms = 10.0;
+        rec.search_ms = 15.0;
+        rec.total_ms = 27.0;
+        rec.total_evaluations = 42;
+        rec.cuda_timings = Some(CudaTaskTimings {
+            kernel_ms: 9.5,
+            htod_ms: 1.25,
+            dtoh_ms: 0.75,
+            grid_kernel_ms: 8.0,
+        });
+        let outcome = Outcome {
+            records: vec![rec],
+            assigned_devices: vec![Some(0)],
+            stats: Stats::default(),
+            credits_released: true,
+            drained: true,
+        };
+        let t = summarize_telemetry(&outcome, 30.0);
+        assert!((t.cuda_kernel_ms_total - 9.5).abs() < 1e-9);
+        assert!((t.cuda_htod_ms_total - 1.25).abs() < 1e-9);
+        assert!((t.cuda_dtoh_ms_total - 0.75).abs() < 1e-9);
+        assert!((t.cuda_grid_kernel_ms_total - 8.0).abs() < 1e-9);
+        assert_eq!(t.total_evaluations, 42);
     }
 }
