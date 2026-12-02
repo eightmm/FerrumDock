@@ -199,17 +199,33 @@ impl Ad4GridMap {
         }
         let s = self.metadata.spacing;
         let n = self.metadata.nelements;
-        let t = [
-            ((pos.x - min.x) / s).clamp(0.0, n[0] as f64),
-            ((pos.y - min.y) / s).clamp(0.0, n[1] as f64),
-            ((pos.z - min.z) / s).clamp(0.0, n[2] as f64),
+        let pos_arr = [pos.x, pos.y, pos.z];
+        let min_arr = [min.x, min.y, min.z];
+        let cen_arr = [
+            self.metadata.center.x,
+            self.metadata.center.y,
+            self.metadata.center.z,
         ];
+        let face = |axis: usize, k: usize| -> f64 {
+            if k * 2 == n[axis] {
+                cen_arr[axis]
+            } else {
+                min_arr[axis] + k as f64 * s
+            }
+        };
         let mut cell = [0usize; 3];
         let mut frac = [0.0; 3];
         for a in 0..3 {
-            let i = (t[a].floor() as usize).min(n[a] - 1);
+            let t = ((pos_arr[a] - min_arr[a]) / s).clamp(0.0, n[a] as f64);
+            let mut i = (t.floor() as usize).min(n[a] - 1);
+            while i + 1 < n[a] && pos_arr[a] >= face(a, i + 1) {
+                i += 1;
+            }
+            while i > 0 && pos_arr[a] < face(a, i) {
+                i -= 1;
+            }
             cell[a] = i;
-            frac[a] = t[a] - i as f64;
+            frac[a] = ((pos_arr[a] - face(a, i)) / s).clamp(0.0, 1.0);
         }
         let (sx, sy) = (n[0] + 1, n[1] + 1);
         let at = |dx: usize, dy: usize, dz: usize| {

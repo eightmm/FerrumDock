@@ -241,6 +241,20 @@ fn map_parse_sample_and_gradient() {
     let face_eval = mf.sample(Vec3::ZERO).unwrap();
     close(face_eval.energy, 0.0, 1e-12);
     close(face_eval.gradient.x, 1.0, 1e-12);
+
+    // Decimal spacing/center where `(center - min) / spacing` rounds slightly below 1.0.
+    let mut dec_face = String::from(
+        "GRID_PARAMETER_FILE a.gpf\nGRID_DATA_FILE a.maps.fld\nMACROMOLECULE rec.pdbqt\nSPACING 0.1\nNELEMENTS 2 2 2\nCENTER 0.628 0.628 0.628\n",
+    );
+    for _k in 0..3 {
+        for _j in 0..3 {
+            dec_face += "1.0\n0.0\n1.0\n";
+        }
+    }
+    let m_dec = Ad4GridMap::parse_ascii(&dec_face).unwrap();
+    let dec_eval = m_dec.sample(Vec3::new(0.628, 0.628, 0.628)).unwrap();
+    close(dec_eval.energy, 0.0, 1e-12);
+    close(dec_eval.gradient.x, 10.0, 1e-12);
 }
 
 #[test]
