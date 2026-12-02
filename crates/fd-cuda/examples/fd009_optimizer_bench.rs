@@ -1675,6 +1675,13 @@ fn main() {
         }
     }
     let device = device_timing.expect("device timing");
+    if device.ptx_source != "bundled" {
+        eprintln!(
+            "fd009_optimizer_bench requires bundled PTX (got ptx_source={}); unset FD_CUDA_COMPILE_NVCC so manifest headers match the executed kernels",
+            device.ptx_source
+        );
+        std::process::exit(2);
+    }
 
     println!("== Part B: matched-start local optimization ({NUM_POSES} poses, max_evaluations={LOCAL_EVALS}) ==");
     let mut opt_rows = Vec::new();
@@ -1821,7 +1828,7 @@ fn main() {
                 ("ptx_source", s(device.ptx_source)),
                 ("local_opt_ptx", s(&gpu_ptx)),
                 ("grid_ptx", s(&grid_ptx)),
-                ("math", s("NVRTC 12.8.93 default math (FMA contraction on, IEEE div/sqrt, no flush-to-zero); PTX JIT-compiled by the driver for the device")),
+                ("math", s("Default NVVM/nvcc math recorded per-kernel in local_opt_ptx and grid_ptx (FMA contraction on, IEEE div/sqrt, no flush-to-zero); PTX JIT-compiled by the CUDA driver for the target device")),
                 ("precision", s("FP32 pose/local-opt; FP64 accumulation in grid build (stored FP32)")),
                 ("rustc", s(&tool_output("rustc", &["--version"]))),
                 ("git_head", s(&tool_output("git", &["rev-parse", "--short=12", "HEAD"]))),

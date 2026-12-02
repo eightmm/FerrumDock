@@ -1067,10 +1067,12 @@ fn drive(
                         runs.insert(index, (run, cache));
                         acks.push((attempt.id, attempt.attempt, Ok(())));
                     }
-                    Err((_, message)) => {
+                    Err(failure) => {
+                        let total_evaluations = failure.total_evaluations;
                         let mut record =
-                            TaskRecord::failed(&tasks[index].id, "search", message, cache);
+                            TaskRecord::failed(&tasks[index].id, "search", failure.message, cache);
                         record.attempts = 1;
+                        record.total_evaluations = total_evaluations;
                         record.total_ms = failed_search_total_ms(
                             entry.prepared.prepare_ms(),
                             charge.build_ms,

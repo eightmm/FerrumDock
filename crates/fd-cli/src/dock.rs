@@ -2,7 +2,7 @@
 //! minimization docking wired directly to [`fd_optim::mc_search`] and
 //! [`fd_optim::rmsd`], with atomic run-directory output.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -232,6 +232,8 @@ struct CpuGridEvaluator<'a> {
     system: &'a MolecularSystem,
     grid: &'a ReceptorGrid,
     heavy_indices: &'a [usize],
+    /// Evaluations executed so far, kept so a failed search still reports spent work.
+    observed_evaluations: Cell<usize>,
 }
 
 impl PoseSearchEvaluator for CpuGridEvaluator<'_> {
@@ -244,6 +246,8 @@ impl PoseSearchEvaluator for CpuGridEvaluator<'_> {
     }
 
     fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+        self.observed_evaluations
+            .set(self.observed_evaluations.get().saturating_add(1));
         let shifted = Pose {
             translation: pose.translation - self.system.kinematics.pivot_ref(),
             orientation: pose.orientation,
@@ -295,6 +299,8 @@ struct GpuGridEvaluator<'a> {
     charge: GridCharge,
     timing_acc: RefCell<Option<CudaExecutionSummary>>,
     last_error: RefCell<Option<String>>,
+    /// Evaluations from completed GPU batches, kept for failure accounting.
+    observed_evaluations: Cell<usize>,
 }
 
 impl PoseSearchEvaluator for GpuGridEvaluator<'_> {
@@ -454,6 +460,11 @@ impl PoseSearchEvaluator for GpuGridEvaluator<'_> {
             }
 
             for (orig_idx, gpu_out) in indices.into_iter().zip(batch_res.results) {
+                self.observed_evaluations.set(
+                    self.observed_evaluations
+                        .get()
+                        .saturating_add(gpu_out.evaluations as usize),
+                );
                 let outcome = (|| -> Result<LocalOptOutcome, SearchError> {
                     let offset = Vec3::new(
                         f64::from(gpu_out.pose.translation[0]),
@@ -531,6 +542,30 @@ impl PoseSearchEvaluator for GpuGridEvaluator<'_> {
             .into_iter()
             .map(|entry| entry.expect("all batch entries populated"))
             .collect())
+    }
+}
+
+/// A failed search with the evaluations already spent before the failure.
+#[derive(Debug)]
+pub(crate) struct SearchFailure {
+    pub(crate) exit_code: u8,
+    pub(crate) message: String,
+    pub(crate) total_evaluations: usize,
+}
+
+impl From<(u8, String)> for SearchFailure {
+    fn from((exit_code, message): (u8, String)) -> Self {
+        Self {
+            exit_code,
+            message,
+            total_evaluations: 0,
+        }
+    }
+}
+
+impl From<SearchFailure> for (u8, String) {
+    fn from(f: SearchFailure) -> Self {
+        (f.exit_code, f.message)
     }
 }
 
@@ -798,17 +833,24 @@ impl PreparedDock {
         grid: &DockGrid,
         session: Option<&CudaSession>,
         charge: GridCharge,
-    ) -> Result<SearchRun, (u8, String)> {
+    ) -> Result<SearchRun, SearchFailure> {
         match (&grid.data, session) {
             (GridData::Cpu(cpu_grid), None) => {
                 let evaluator = CpuGridEvaluator {
                     system: &self.system,
                     grid: cpu_grid,
                     heavy_indices: &self.heavy_indices,
+                    observed_evaluations: Cell::new(0),
                 };
                 let start = Instant::now();
-                let search = run_mc_search(&evaluator, &self.search_cfg)
-                    .map_err(|e| exec_err(format!("MC search failed: {e}")))?;
+                let search = run_mc_search(&evaluator, &self.search_cfg).map_err(|e| {
+                    let (exit_code, message) = exec_err(format!("MC search failed: {e}"));
+                    SearchFailure {
+                        exit_code,
+                        message,
+                        total_evaluations: evaluator.observed_evaluations.get(),
+                    }
+                })?;
                 Ok(SearchRun {
                     search,
                     search_ms: start.elapsed().as_secs_f64() * 1000.0,
@@ -817,9 +859,7 @@ impl PreparedDock {
                 })
             }
             (GridData::Gpu(gpu_grid), Some(session)) => self.search_cuda(gpu_grid, session, charge),
-            _ => Err(exec_err(
-                "grid backend does not match the requested backend",
-            )),
+            _ => Err(exec_err("grid backend does not match the requested backend").into()),
         }
     }
 
@@ -828,13 +868,18 @@ impl PreparedDock {
         gpu_grid: &GpuReceptorGrid,
         session: &CudaSession,
         charge: GridCharge,
-    ) -> Result<SearchRun, (u8, String)> {
+    ) -> Result<SearchRun, SearchFailure> {
         let start = Instant::now();
-        let ligand_desc = build_cuda_ligand_desc(&self.ligand, &self.system, self.cfg.scoring)?;
+        let ligand_desc = build_cuda_ligand_desc(&self.ligand, &self.system, self.cfg.scoring)
+            .map_err(SearchFailure::from)?;
         let weights = self.cfg.scoring.cuda().default_weights();
         let workspace = session
             .create_local_opt_workspace(gpu_grid, &ligand_desc, weights, self.cfg.exhaustiveness)
-            .map_err(|e| exec_err(format!("CUDA local optimizer workspace failed: {e}")))?;
+            .map_err(|e| {
+                SearchFailure::from(exec_err(format!(
+                    "CUDA local optimizer workspace failed: {e}"
+                )))
+            })?;
         let evaluator = GpuGridEvaluator {
             system: &self.system,
             gpu_grid,
@@ -844,12 +889,19 @@ impl PreparedDock {
             charge,
             timing_acc: RefCell::new(None),
             last_error: RefCell::new(None),
+            observed_evaluations: Cell::new(0),
         };
         let search = run_mc_search(&evaluator, &self.search_cfg).map_err(|err| {
-            if let Some(detail) = evaluator.last_error.borrow().as_deref() {
-                exec_err(format!("CUDA MC search failed: {err}: {detail}"))
-            } else {
-                exec_err(format!("CUDA MC search failed: {err}"))
+            let (exit_code, message) =
+                if let Some(detail) = evaluator.last_error.borrow().as_deref() {
+                    exec_err(format!("CUDA MC search failed: {err}: {detail}"))
+                } else {
+                    exec_err(format!("CUDA MC search failed: {err}"))
+                };
+            SearchFailure {
+                exit_code,
+                message,
+                total_evaluations: evaluator.observed_evaluations.get(),
             }
         })?;
         let search_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -1657,6 +1709,7 @@ mod tests {
             system: &system,
             grid: &grid,
             heavy_indices: &heavy_indices,
+            observed_evaluations: Cell::new(0),
         };
         let crystal_world = Pose {
             translation: system.kinematics.pivot_ref(),
@@ -1671,6 +1724,19 @@ mod tests {
             optimize_pose_local(&evaluator, &crystal_world, &LocalOptConfig::default(), 64)
                 .unwrap();
         assert!(outcome.energy.search_objective <= eval0.energy.search_objective);
+        // Every executed evaluation is observed, so a later failure in a search
+        // still reports the work already spent instead of zero.
+        let observed = evaluator.observed_evaluations.get();
+        assert!(observed > 1, "optimizer evaluations must be counted");
+        assert_eq!(observed, 1 + outcome.evaluations);
+        let failure = SearchFailure {
+            exit_code: 1,
+            message: "later batch failed".into(),
+            total_evaluations: observed,
+        };
+        assert_eq!(failure.total_evaluations, observed);
+        let (code, msg): (u8, String) = failure.into();
+        assert_eq!((code, msg.as_str()), (1, "later batch failed"));
     }
 
     #[test]
