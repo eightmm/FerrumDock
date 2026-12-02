@@ -1117,17 +1117,25 @@ impl PreparedDock {
             prob_torsion: config.mutation_probs.torsion as f32,
             feasibility_tolerance: config.search_box.feasibility_tolerance_angstrom as f32,
         };
-        // Run bounded sub-chunks while chain buffers remain resident on GPU so
-        // `cur_pose` + `best_pose` snapshots yield diverse candidates even when
-        // `num_chains < num_modes`, while cumulative state counters match 1:1.
-        let target_chunks = config.num_modes.div_ceil(config.num_chains).max(2);
-        let num_chunks = if config.proposals_per_chain == 0 {
-            1
+        // Schedule chunks so `best_pose` uses exact `st.best_step` and `cur_pose`
+        // snapshots are harvested ONLY from single-step chunks (`chunk_steps == 1`)
+        // when `proposals_accepted_mc` increments, guaranteeing exact originating
+        // `proposal_index` provenance in `scores.tsv` and `manifest.json`.
+        let max_single_chunks = config
+            .num_modes
+            .saturating_sub(config.num_chains)
+            .clamp(2, 16);
+        let single_chunks = config.proposals_per_chain.min(max_single_chunks);
+        let suffix_steps = config.proposals_per_chain - single_chunks;
+        let mut chunk_schedule: Vec<usize> = Vec::with_capacity(single_chunks + 1);
+        if config.proposals_per_chain == 0 {
+            chunk_schedule.push(0);
         } else {
-            target_chunks.min(config.proposals_per_chain)
-        };
-        let base_steps = config.proposals_per_chain / num_chunks;
-        let rem_steps = config.proposals_per_chain % num_chunks;
+            chunk_schedule.extend(std::iter::repeat_n(1usize, single_chunks));
+            if suffix_steps > 0 {
+                chunk_schedule.push(suffix_steps);
+            }
+        }
 
         let mut pool = Vec::new();
         let mut best: Option<CandidatePose> = None;
@@ -1135,14 +1143,11 @@ impl PreparedDock {
         let mut total_htod_ms = init_ms;
         let mut total_kernel_ms = 0.0;
         let mut total_dtoh_ms = 0.0;
+        let mut prev_accepted = vec![0u32; config.num_chains];
         let mut last_result = None;
+        let num_chunks = chunk_schedule.len();
 
-        for chunk_idx in 0..num_chunks {
-            let chunk_steps = if config.proposals_per_chain == 0 {
-                0
-            } else {
-                base_steps + usize::from(chunk_idx < rem_steps)
-            };
+        for chunk_steps in chunk_schedule {
             let mut chunk_opts = options;
             chunk_opts.chunk_steps = u32::try_from(chunk_steps).map_err(exec_err)?;
             let result = ws
@@ -1254,7 +1259,11 @@ impl PreparedDock {
                         st.best_feasible != 0,
                     );
                 }
-                if st.initialized == 1 {
+                let exact_cur_accept = chunk_steps == 1
+                    && st.initialized == 1
+                    && st.proposals_accepted_mc > prev_accepted[chain_id];
+                let exact_cur_init = chunk_steps == 0 && st.initialized == 1;
+                if exact_cur_accept || exact_cur_init {
                     let cur_device_feasible =
                         st.cur_max_box_violation <= options.feasibility_tolerance;
                     push_pose(
@@ -1267,6 +1276,7 @@ impl PreparedDock {
                         cur_device_feasible,
                     );
                 }
+                prev_accepted[chain_id] = st.proposals_accepted_mc;
             }
             last_result = Some(result);
         }

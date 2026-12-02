@@ -119,11 +119,10 @@ impl Ad4GridMap {
             .try_fold(1usize, |acc, &n| acc.checked_mul(n + 1))
             .filter(|&n| n <= MAX_MAP_NODES)
             .ok_or(EvalError::InvalidInput("AutoGrid map exceeds node limit"))?;
-        let half = |n: usize| spacing * n as f64 / 2.0;
         let min = Vec3::new(
-            center.x - half(nelements[0]),
-            center.y - half(nelements[1]),
-            center.z - half(nelements[2]),
+            Self::face_coord(center.x, nelements[0], spacing, 0),
+            Self::face_coord(center.y, nelements[1], spacing, 0),
+            Self::face_coord(center.z, nelements[2], spacing, 0),
         );
         if !min.is_finite() {
             return Err(EvalError::NonFinite("AutoGrid map bounds"));
@@ -172,14 +171,18 @@ impl Ad4GridMap {
     }
 
     #[inline]
+    fn face_coord(cen: f64, nelements: usize, spacing: f64, k: usize) -> f64 {
+        cen + (k as f64 - (nelements as f64) * 0.5) * spacing
+    }
+
+    #[inline]
     fn axis_face(&self, axis: usize, k: usize) -> f64 {
         let cen = [
             self.metadata.center.x,
             self.metadata.center.y,
             self.metadata.center.z,
         ][axis];
-        let half = (self.metadata.nelements[axis] as f64) * 0.5;
-        cen + (k as f64 - half) * self.metadata.spacing
+        Self::face_coord(cen, self.metadata.nelements[axis], self.metadata.spacing, k)
     }
 
     pub fn max_corner(&self) -> Vec3 {

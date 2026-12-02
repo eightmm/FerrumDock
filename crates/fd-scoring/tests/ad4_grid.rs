@@ -193,4 +193,15 @@ fn rejects_invalid_construction_and_queries() {
     ] {
         assert!(grid.evaluate_site(&bad).is_err());
     }
+
+    // Sparse receptor exceeding binning cell volume falls back to linear scan cleanly.
+    let sparse = [
+        site(0.75, 0.75, 0.75, T::C, 0.25),
+        site(2056.25, 2056.25, 2056.25, T::C, -0.25),
+    ];
+    let sparse_grid = new(&sparse, 0.5, &[T::C]).unwrap();
+    let probe = site(0.0, 0.0, 0.0, T::C, -0.3);
+    let eval = sparse_grid.evaluate_site(&probe).unwrap();
+    let direct = profile.evaluate(&probe, &sparse[0]).unwrap().energy;
+    assert!((eval.energy - direct).abs() < 1e-12);
 }

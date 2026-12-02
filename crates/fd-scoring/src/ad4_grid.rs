@@ -77,7 +77,12 @@ impl Ad4ReceptorGrid {
         let mut desolv = vec![0.0; count];
         let positions: Vec<Vec3> = receptor_sites.iter().map(|s| s.position).collect();
         let cells =
-            ReceptorCellList::new(&positions, conservative_cutoff(profile.cutoff_angstrom()))?;
+            match ReceptorCellList::new(&positions, conservative_cutoff(profile.cutoff_angstrom()))
+            {
+                Ok(list) => Some(list),
+                Err(EvalError::NonFinite("binning extent/cutoff ratio too large")) => None,
+                Err(err) => return Err(err),
+            };
         let mut near = Vec::new();
         let mut node = 0;
         for k in 0..nodes[2] {
@@ -85,7 +90,12 @@ impl Ad4ReceptorGrid {
                 for i in 0..nodes[0] {
                     let position =
                         origin + Vec3::new(i as f64, j as f64, k as f64) * spacing_angstrom;
-                    cells.neighbors_into(position, &mut near)?;
+                    if let Some(cells) = &cells {
+                        cells.neighbors_into(position, &mut near)?;
+                    } else {
+                        near.clear();
+                        near.extend(0..positions.len() as u32);
+                    }
                     for &index in &near {
                         let receptor = &receptor_sites[index as usize];
                         let mut neutral_desolv = 0.0;

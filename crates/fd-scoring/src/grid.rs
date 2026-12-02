@@ -170,14 +170,24 @@ impl ReceptorGrid {
         let mut values = vec![0.0; XS_TYPE_COUNT * node_count];
         let positions: Vec<Vec3> = system.receptor_sites.iter().map(|(p, _)| *p).collect();
         let cells =
-            ReceptorCellList::new(&positions, conservative_cutoff(profile.cutoff_angstrom()))?;
+            match ReceptorCellList::new(&positions, conservative_cutoff(profile.cutoff_angstrom()))
+            {
+                Ok(list) => Some(list),
+                Err(EvalError::NonFinite("binning extent/cutoff ratio too large")) => None,
+                Err(err) => return Err(err),
+            };
         let mut near = Vec::new();
         let mut node = 0;
         for k in 0..nodes[2] {
             for j in 0..nodes[1] {
                 for i in 0..nodes[0] {
                     let point = origin + Vec3::new(i as f64, j as f64, k as f64) * spacing_angstrom;
-                    cells.neighbors_into(point, &mut near)?;
+                    if let Some(cells) = &cells {
+                        cells.neighbors_into(point, &mut near)?;
+                    } else {
+                        near.clear();
+                        near.extend(0..positions.len() as u32);
+                    }
                     for &index in &near {
                         let (position, receptor) = &system.receptor_sites[index as usize];
                         let r = (point - *position).norm();
@@ -705,5 +715,13 @@ mod binning_tests {
             assert!((a - b).abs() <= 1e-12, "{a} vs {b}");
             assert_eq!(a.to_bits(), b.to_bits());
         }
+    }
+
+    #[test]
+    fn sparse_receptor_exceeding_cell_extent_falls_back_cleanly() {
+        let sys = system(vec![Vec3::ZERO, Vec3::new(2056.0, 2056.0, 2056.0)]);
+        let grid = ReceptorGrid::build(&sys, "hash", "policy", 0.5).unwrap();
+        let reference = brute(&sys, 0.5);
+        assert_eq!(grid.values, reference);
     }
 }
