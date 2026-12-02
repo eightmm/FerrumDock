@@ -314,6 +314,61 @@ fn cpu_screen_isolates_failed_tasks_and_reports_nonzero_exit() {
 }
 
 #[test]
+fn cpu_screen_overwrite_never_leaves_stale_completion_artifacts() {
+    let dir = scratch("stale");
+    let out_dir = dir.join("out");
+    let small_box = r#", "box": {"center": [-1.8555, 14.366, 16.748], "size": [0.5, 0.5, 0.5]}"#;
+    let inline = |id: &str, receptor: &str, boxed: bool| {
+        let box_part = if boxed {
+            small_box.trim_start_matches(", ").to_owned()
+        } else {
+            format!(r#""box_json": "{}""#, complex_file("3ptb", "box.json"))
+        };
+        format!(
+            r#"{{"task_id": "{id}", "receptor": "{receptor}", "ligand": "{}", {box_part}}}"#,
+            complex_file("3ptb", "ligand.fdmol"),
+        )
+    };
+    let receptor = complex_file("3ptb", "receptor.fdmol");
+
+    let first = write_manifest(
+        &dir,
+        &[
+            inline("t1", &receptor, false),
+            inline("t1_small", &receptor, false),
+        ],
+    );
+    let output = screen(&first, &out_dir, &FAST);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_task_artifacts(&out_dir, "t1");
+    assert_task_artifacts(&out_dir, "t1_small");
+
+    let missing = complex_file("3ptb", "no-such-receptor.fdmol");
+    let second = write_manifest(
+        &dir,
+        &[
+            inline("t1", &missing, false),
+            inline("t1_small", &receptor, true),
+        ],
+    );
+    let output = screen(&second, &out_dir, &[&FAST[..], &["--overwrite"]].concat());
+    assert_eq!(output.status.code(), Some(1));
+    let t1 = out_dir.join("tasks/t1");
+    assert!(!t1.join("manifest.json").exists());
+    assert!(!t1.join("poses.pdbqt").exists());
+    let small = out_dir.join("tasks/t1_small");
+    assert!(!small.join("poses.pdbqt").exists());
+    assert!(!small.join("poses.sdf").exists());
+    let small_manifest = fs::read_to_string(small.join("manifest.json")).unwrap();
+    assert!(small_manifest.contains("\"status\": \"no_valid_pose\""));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn cpu_screen_evicts_grids_cleanly_under_a_bounded_cache() {
     let dir = scratch("evict");
     let manifest = write_manifest(
@@ -390,6 +445,14 @@ fn screen_rejects_bad_manifests_and_options_before_running_anything() {
                     "3ptb",
                     r#", "exhaustiveness": 2, "mc_steps": 9007199254740992, "local_evals": 9007199254740992"#
                 )
+            ),
+        ),
+        (
+            "zero-box",
+            format!(
+                r#"{{"tasks": [{{"task_id": "z", "receptor": "{}", "ligand": "{}", "box": {{"center": [0,0,0], "size": [0, 9, 9]}}}}]}}"#,
+                complex_file("3ptb", "receptor.fdmol"),
+                complex_file("3ptb", "ligand.fdmol"),
             ),
         ),
         ("missing-field", r#"{"tasks": [{"task_id": "m"}]}"#.to_owned()),

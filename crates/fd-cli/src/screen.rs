@@ -680,7 +680,11 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
         dock.ligand_path = resolve_path(base, &ligand, "ligand", index)?;
         dock.box_spec = match (box_json, inline_box) {
             (Some(path), None) => BoxSpec::JsonFile(resolve_path(base, &path, "box_json", index)?),
-            (None, Some((center, size))) => BoxSpec::Explicit { center, size },
+            (None, Some((center, size))) => {
+                fd_scoring::SearchBox::new(center, size)
+                    .map_err(|err| usage_err(format!("task '{id}': invalid search box: {err}")))?;
+                BoxSpec::Explicit { center, size }
+            }
             _ => {
                 return Err(usage_err(format!(
                     "task '{id}': provide exactly one of box_json or box"
@@ -1071,6 +1075,7 @@ fn drive(
                 let evals_spent = run.total_evaluations();
                 let phase_ms =
                     entry.prepared.prepare_ms() + run.charge_build_ms() + run.search_ms();
+                let finish_start = Instant::now();
                 let outcome = entry
                     .prepared
                     .finish(&grid, run, cache.as_str(), TotalClock::Phases);
@@ -1100,7 +1105,7 @@ fn drive(
                         );
                         record.attempts = 1;
                         record.total_evaluations = evals_spent;
-                        record.total_ms = phase_ms;
+                        record.total_ms = phase_ms + finish_start.elapsed().as_secs_f64() * 1000.0;
                         (
                             record,
                             Err(if no_pose {
@@ -1481,6 +1486,30 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
             ))
         })?),
     };
+
+    // Only now (writable checks and CUDA init passed) invalidate prior-run
+    // artifacts, so a failed or no-pose task cannot leave a stale completion.
+    if cfg.overwrite {
+        let stale = |dir: &Path, names: &[&str]| -> Result<(), _> {
+            for name in names {
+                match fs::remove_file(dir.join(name)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(exec_err(format!(
+                            "cannot remove stale {}: {e}",
+                            dir.join(name).display()
+                        )))
+                    }
+                }
+            }
+            Ok(())
+        };
+        stale(out_dir, &["batch_summary.tsv", "batch_manifest.json"])?;
+        for def in &tasks {
+            stale(Path::new(&def.dock.out_dir), &TASK_ARTIFACTS)?;
+        }
+    }
 
     let outcome = drive(&cfg, &tasks, session.as_ref())?;
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
