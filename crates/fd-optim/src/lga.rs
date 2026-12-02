@@ -14,9 +14,11 @@
 //! genotype; it is not a reproduction of AutoDock's LGA and its defaults are
 //! untuned. `search.num_chains`, `proposals_per_chain` and the MC Metropolis
 //! fields are unused. `proposals_accepted_mc` / `proposals_rejected_mc` count
-//! feasible / infeasible offspring entering the next generation. Random
-//! streams mix an LGA-specific domain into the ligand identity, so they never
-//! coincide with `mc-chains` or `csa` streams.
+//! feasible / infeasible offspring (infeasible or failed offspring keep an
+//! eligible parent in that population slot), and failed local solves deduct
+//! their planned local budget so `max_total_evaluations` is strictly enforced.
+//! Random streams mix an LGA-specific domain into the ligand identity, so they
+//! never coincide with `mc-chains` or `csa` streams.
 
 use crate::mc_search::{
     derive_stream_rng, CandidatePose, LocalTermination, McSearchResult, Pcg64, PoseEnergy,
@@ -106,14 +108,18 @@ impl LgaConfig {
     }
 }
 
+/// Lower objective first, then stable tie-break ids (`best_search_pose` contract).
+fn objective_order(a: &CandidatePose, b: &CandidatePose) -> std::cmp::Ordering {
+    (a.energy.search_objective + 0.0)
+        .total_cmp(&(b.energy.search_objective + 0.0))
+        .then_with(|| a.tie_break_key().cmp(&b.tie_break_key()))
+}
+
 /// Feasible before infeasible, then lower objective, then stable ids.
 fn fitness_order(a: &CandidatePose, b: &CandidatePose) -> std::cmp::Ordering {
     b.feasible
         .cmp(&a.feasible)
-        .then_with(|| {
-            (a.energy.search_objective + 0.0).total_cmp(&(b.energy.search_objective + 0.0))
-        })
-        .then_with(|| a.tie_break_key().cmp(&b.tie_break_key()))
+        .then_with(|| objective_order(a, b))
 }
 
 fn sample_initial_pose(
@@ -415,7 +421,7 @@ pub fn run_lga_search<E: PoseSearchEvaluator + ?Sized>(
      -> Result<(), SearchError> {
         if best
             .as_ref()
-            .is_none_or(|b| fitness_order(candidate, b).is_lt())
+            .is_none_or(|b| objective_order(candidate, b).is_lt())
         {
             *best = Some(candidate.clone());
         }

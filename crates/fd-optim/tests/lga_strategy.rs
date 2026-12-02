@@ -385,3 +385,56 @@ fn failed_offspring_retain_eligible_parent_slots_across_generations() {
     assert_eq!(r.accounting.proposals_attempted, 6);
     assert_eq!(r.accounting.proposals_accepted_mc, 3);
 }
+
+#[test]
+fn best_search_pose_tracks_lowest_objective_even_when_infeasible() {
+    struct OutOfBoxLowerEval(Cell<usize>);
+    impl PoseSearchEvaluator for OutOfBoxLowerEval {
+        fn active_torsions(&self) -> usize {
+            0
+        }
+        fn heavy_atom_indices(&self) -> &[usize] {
+            &[0]
+        }
+        fn evaluate_pose(&self, _pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+            let call = self.0.get();
+            self.0.set(call + 1);
+            let (coord, energy) = if call == 0 {
+                // Out of box [-20, 20], lowest objective.
+                (Vec3::new(30.0, 0.0, 0.0), -10.0)
+            } else {
+                // Feasible inside box [0, 0, 0], higher objective.
+                (Vec3::new(0.0, 0.0, 0.0), -5.0)
+            };
+            Ok(PoseEvaluation {
+                energy: PoseEnergy {
+                    intermolecular: energy,
+                    intramolecular: 0.0,
+                    box_penalty: 0.0,
+                    constraint_penalty: 0.0,
+                    search_objective: energy,
+                },
+                atom_coords: vec![coord],
+                param_gradient: vec![0.0; 6],
+            })
+        }
+    }
+
+    let mut cfg = LgaConfig {
+        population_size: 2,
+        generations: 1,
+        elite_count: 1,
+        tournament_size: 1,
+        local_search_rate: 0.0,
+        ..LgaConfig::default()
+    };
+    cfg.crossover_rate = 0.0;
+    cfg.mutation_rate = 0.0;
+    let r = run_lga_search(&OutOfBoxLowerEval(Cell::new(0)), &search(), &cfg, None).unwrap();
+    let best = r.best_search_pose.expect("best_search_pose recorded");
+    assert!(!best.feasible);
+    assert!((best.energy.search_objective - (-10.0)).abs() < 1e-12);
+    assert!(!r.candidates.is_empty());
+    assert!(r.candidates.iter().all(|c| c.feasible));
+    assert!((r.candidates[0].energy.search_objective - (-5.0)).abs() < 1e-12);
+}
