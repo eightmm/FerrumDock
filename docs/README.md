@@ -1,14 +1,10 @@
 # FerrumDock documentation map
 
-Updated 2026-12-02. **The executable is a set of CPU references, not a docking
-engine.** This documentation describes both that implemented subset and the
-work required to build a measured CUDA docking engine. A proposed schema,
-algorithm, command or release gate is not evidence of implementation.
+Updated 2026-12-02. **Main contains an experimental CPU/CUDA empirical docking engine for prepared inputs.** See [PROJECT.md](../PROJECT.md) for a dated verified baseline, active PR dependencies and the next execution gates. A proposed schema, algorithm, command or release gate is not evidence of implementation.
 
 ## Start here
 
-1. Read the [project README](../README.md) for what runs today and
-   [bootstrap validation](bootstrap-validation.md) for checks actually executed.
+1. Read [PROJECT.md](../PROJECT.md), [AGENTS.md](../AGENTS.md), and the [project README](../README.md) for what runs today, the roadmap and agent rules. Use [release checks](release-checklist.md) and historical [bootstrap validation](bootstrap-validation.md) as revision-scoped evidence.
 2. Read [the architecture](architecture.md) and [accepted decisions](decisions.md)
    for the empirical-docking-first scope and Rust/CUDA boundaries.
 3. Use [the milestone plan](implementation-plan.md) to locate the next eligible
@@ -19,9 +15,7 @@ algorithm, command or release gate is not evidence of implementation.
    evidence; do not silently turn a draft assumption into a compatibility claim.
 5. Use [the Korean CLI handoff](cli-handoff.md) to start the next coding session.
 
-FD-001 through FD-003 have CPU implementations and FD-004a has prototype code.
-The next work is the remainder of FD-003.04 and the FD-004 completion evidence;
-see the [milestone plan](implementation-plan.md#task-graph).
+FD-001–008 are implemented in a narrow prepared, single-complex scope; full upstream parity and GPU-resident global search are still open. FD-009 has preliminary measured optimizer results, and FD-010/011 have scheduler foundations and single-device screen. Follow the current workstreams in [PROJECT.md](../PROJECT.md), not the old bootstrap order.
 
 ## Detailed contracts
 
@@ -42,6 +36,7 @@ see the [milestone plan](implementation-plan.md#task-graph).
 
 | Document | Source of truth |
 | --- | --- |
+| [Project charter and roadmap](../PROJECT.md) | Mission, dated main/PR snapshot, priorities and promotion gates |
 | [Implementation plan](implementation-plan.md) | Milestone order and coarse implementation status |
 | [Implementation backlog](implementation-backlog.md) | Canonical detailed task IDs, dependencies, status and acceptance evidence |
 | [Decisions](decisions.md) | Founding scope and accepted direction |
@@ -59,18 +54,12 @@ rather than editing them to imply that later checks were already run.
 
 ## Scope boundaries
 
-FD-000 is complete. Prepared input (`fdmol-v1`), CPU pose geometry and the CPU
-molecular objective exist within documented limits. A validated molecular
-optimization baseline, validated CUDA evaluation, Monte Carlo search and real
-pose output remain unfinished.
-
-The critical path is prepared chemistry → pose/reference math → small CUDA
-evaluation → a measured feasibility decision → optimizer/search → real docking
-and quality validation. It does not require building an entire independent CPU
-docking engine before measuring CUDA.
-
-Batch screening, optimizer improvements and a supported release follow that
-baseline. Additional empirical profiles are selectable later work. AI rescoring,
-model-driven search, flexible receptor geometry and other research features
-remain deferred unless explicitly prioritized. Their contracts are preserved
-without making them first-prototype dependencies.
+Main supports experimental prepared-input CPU/CUDA single-complex docking and
+single-device screen with Vina/Vinardo-form profiles. Raw format inspection is
+not chemical preparation. CUDA local solves are on device; Monte Carlo control
+remains on CPU and cross-ligand kernels are not implemented on the main snapshot.
+Separate draft PRs are not main capabilities. Current priorities are resident
+GPU search, true ligand batching, bounded streaming, raw chemistry and
+independent comparator validation, with multi-GPU hardware gates. AI rescoring,
+flexible receptor geometry and other research extensions remain deferred.
+See [PROJECT.md](../PROJECT.md) and [release checklist](release-checklist.md).

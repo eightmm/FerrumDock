@@ -1,6 +1,6 @@
 # Contributing
 
-Start with [AGENTS.md](AGENTS.md), the [documentation map](docs/README.md) and
+Start with [AGENTS.md](AGENTS.md), [PROJECT.md](PROJECT.md), the [documentation map](docs/README.md) and
 the [implementation backlog](docs/implementation-backlog.md).
 The first deliverable is empirical CUDA docking with reproducible numerical
 behavior. Keep feature proposals tied to that scope.
@@ -9,7 +9,7 @@ behavior. Keep feature proposals tied to that scope.
 
 Rust 1.85.1, rustfmt, Clippy and a native linker are sufficient for the current
 workspace. `rust-toolchain.toml` pins the toolchain. There are no external Rust
-dependencies. No CUDA build or runtime is linked yet.
+dependencies. CPU builds do not require CUDA. The experimental device backend loads the CUDA driver and bundled PTX at runtime; see [release checklist](docs/release-checklist.md) for verified targets.
 
 ```bash
 cargo fmt --all -- --check
@@ -26,9 +26,7 @@ change.
 
 State the concrete problem, supported input subset, what changed, and the
 verification performed. Include a numerical fixture or measured result when
-changing scoring, geometry, optimization or a GPU kernel. A separate test suite
-for large scientific datasets will be added when real docking exists; do not
-download datasets during ordinary unit tests.
+changing scoring, geometry, optimization or a GPU kernel. Use the existing real-PDB fixtures and benchmark protocol for scientific checks; do not download datasets during ordinary unit tests.
 
 Unimplemented capabilities must fail explicitly. Synthetic fixtures, prepared
 inputs and actual molecular predictions must be clearly labeled. Keep test

@@ -89,8 +89,7 @@ synthetic quadratic on the CPU. See [examples](examples/README.md).
 
 ## Design and implementation guide
 
-Start with the [documentation map](docs/README.md). It separates implemented
-behavior, detailed design drafts, remaining work and unresolved choices.
+Start with [PROJECT.md](PROJECT.md) for the current roadmap, verified main scope and active PR dependencies, and [AGENTS.md](AGENTS.md) for implementation rules. The [documentation map](docs/README.md) separates implemented behavior, design drafts, remaining work and unresolved choices.
 
 | Read this | Purpose |
 | --- | --- |
