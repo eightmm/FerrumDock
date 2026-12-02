@@ -4,7 +4,7 @@ This RFC remains **proposed and gated**. The 2026-12-02 integration snapshot
 `5e47a21169ae23b87fbc8798791a3dcd617b3d18` includes the PR #7–#14
 integrations and the PR #15 RFC. CUDA C++ with bundled `sm_75` PTX is the
 current validated default. Rust-authored kernels remain unimplemented.
-Promotion requires the CR-01 through CR-08 gates. The CR-* identifiers track
+Promotion requires the CR-00 through CR-08 gates. The CR-* identifiers track
 migration work within FD-004/006/007/009/010/011/013.
 
 ## Decision requested
@@ -125,7 +125,7 @@ developer workflow. Do not upgrade the root MSRV or switch driver libraries
 as part of the language experiment. Adopt cuda-core/cuda-async only through
 an independent host-runtime change if evidence warrants it.
 
-When CR-00 or CR-01 creates `device/fd-cuda-kernels`, add the following
+When CR-00 creates `device/fd-cuda-kernels`, add the following
 exclusion to the root `Cargo.toml` in the same change.
 
 ```toml

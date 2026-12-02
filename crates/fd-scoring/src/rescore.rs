@@ -447,25 +447,34 @@ impl ExternalRescorer {
             } else {
                 None
             };
-            if let Some(mut stop) = stop {
-                // `killed` is true only when our SIGKILL ended the child, not
-                // when it exited on its own in the race window.
-                let finished = match child.try_wait() {
-                    Ok(Some(status)) => Some(status),
-                    _ => {
-                        let _ = child.kill();
-                        child.wait().ok().filter(|status| !was_sigkilled(status))
-                    }
-                };
-                match (&mut stop, finished) {
-                    // Exited on its own before any kill landed: report its real
-                    // outcome instead of fabricating a timeout.
-                    (Stop::Timeout, Some(status)) => break Ok(Ok(status)),
-                    (Stop::Overflow { .. }, Some(_)) => {}
-                    (Stop::Overflow { killed, .. }, None) => *killed = true,
-                    (Stop::Timeout, None) => {}
+            if let Some(stop) = stop {
+                // Exited before any kill: always use the single post-exit
+                // pipeline below so the reported outcome is deterministic.
+                if let Some(status) = child.try_wait().map_err(RescoreError::AdapterIo)? {
+                    break Ok(Ok(status));
                 }
-                break Ok(Err(stop));
+                let kill_sent = child.kill().is_ok();
+                let status = child.wait().map_err(RescoreError::AdapterIo)?;
+                if !(kill_sent && was_sigkilled(&status)) {
+                    break Ok(Ok(status));
+                }
+                break Ok(Err(match stop {
+                    Stop::Timeout => Stop::Timeout,
+                    Stop::Overflow { .. } => {
+                        // Deterministic priority: stdout before stderr.
+                        let (stream, limit) =
+                            if stdout_file.len().map_err(RescoreError::AdapterIo)? > limit as u64 {
+                                ("stdout", limit)
+                            } else {
+                                ("stderr", MAX_STDERR_FILE_BYTES as usize)
+                            };
+                        Stop::Overflow {
+                            stream,
+                            limit,
+                            killed: true,
+                        }
+                    }
+                }));
             }
             thread::sleep(POLL_INTERVAL);
         };

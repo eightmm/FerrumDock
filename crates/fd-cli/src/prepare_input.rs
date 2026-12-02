@@ -208,7 +208,7 @@ fn descriptor_inside(file: &fs::File, root: &Path) -> bool {
     }
 }
 
-/// Unique sibling temp file, removed on drop (the published hard link, if any,
+/// Unique staged temp file, removed on drop (the published hard link, if any,
 /// keeps the data). Once the identity is known, only that inode is removed.
 struct Staged {
     path: PathBuf,
@@ -226,30 +226,84 @@ impl Drop for Staged {
     }
 }
 
-/// Writes `text` to a fresh sibling of `dest` with `create_new` (`O_NOFOLLOW`).
-/// The guard is armed right after creation, so a collision never unlinks a file
-/// this run does not own. The parent chain is re-verified first and the open
-/// descriptor must resolve inside `canonical_root`.
+static STAGE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Private (`0o700`) staging directory inside the output directory, so staged
+/// files share the destination filesystem but are unreachable by other users.
+/// On drop, remaining entries are removed only while the directory is still the
+/// one this run created.
+struct StagedDir {
+    path: PathBuf,
+    id: FileId,
+}
+
+impl StagedDir {
+    fn create(out_dir: &Path, parents: &[PinnedDir]) -> Result<Self, (u8, String)> {
+        use std::os::unix::fs::DirBuilderExt as _;
+        verify_dirs(parents)?;
+        let path = out_dir.join(format!(
+            ".fd-stage-{}-{}",
+            std::process::id(),
+            STAGE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map_err(|error| (1, format!("cannot create {}: {error}", path.display())))?;
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|error| (1, format!("cannot inspect {}: {error}", path.display())))?;
+        let guard = Self {
+            path,
+            id: file_id(&meta),
+        };
+        if !meta.is_dir() {
+            return Err((1, format!("{} is not a directory", guard.path.display())));
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for StagedDir {
+    fn drop(&mut self) {
+        let ours = fs::symlink_metadata(&self.path)
+            .is_ok_and(|meta| meta.is_dir() && file_id(&meta) == self.id);
+        if !ours {
+            return;
+        }
+        if let Ok(entries) = fs::read_dir(&self.path) {
+            for entry in entries.flatten() {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+        let _ = fs::remove_dir(&self.path);
+    }
+}
+
+/// Writes `text` into the private staging directory with `create_new` and mode
+/// `0o600`. The guard is armed right after creation, so a collision never
+/// unlinks a file this run does not own. The parent chain is re-verified first
+/// and the open descriptor must resolve inside `canonical_root`.
 fn stage(
     dest: &Path,
     text: &str,
+    stage_dir: &StagedDir,
     parents: &[PinnedDir],
     canonical_root: &Path,
 ) -> Result<Staged, (u8, String)> {
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    use std::os::unix::fs::OpenOptionsExt as _;
     let name = dest
         .file_name()
         .ok_or_else(|| usage_err(format!("{} has no file name", dest.display())))?
         .to_string_lossy();
-    let temp = dest.with_file_name(format!(
-        ".{name}.tmp-{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    let temp = stage_dir.path.join(format!(
+        ".{name}.tmp-{}",
+        STAGE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     verify_dirs(parents)?;
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
+        .mode(0o600)
         .open(&temp)
         .map_err(|error| (1, format!("cannot create {}: {error}", temp.display())))?;
     let mut staged = Staged {
@@ -285,7 +339,7 @@ fn stage(
 
 /// Publishes a staged file with a hard link, which fails if anything (including
 /// a symbolic link) already exists at `dest`; readers never see a partial file.
-/// The new link is recorded for rollback by identity immediately, then the
+/// The new link is recorded for rollback by the staged identity immediately, then the
 /// destination is reopened (`O_NOFOLLOW | O_NONBLOCK`) and must be the staged
 /// inode inside `canonical_root` under an unchanged parent chain.
 fn publish(
@@ -314,18 +368,10 @@ fn publish(
             format!("cannot create {}: {error}", dest.display()),
         )
     })?;
-    // Record the inode actually linked at `dest`, which differs from `id` if the
-    // staged path was swapped just before the link; rollback unlinks it only
-    // while it still is that inode.
-    let published = open_nofollow(dest);
-    let actual_id = published
-        .as_ref()
-        .ok()
-        .and_then(|file| file.metadata().ok())
-        .map_or(id, |meta| file_id(&meta));
-    rollback.files.push((dest.to_path_buf(), actual_id));
-    let published =
-        published.map_err(|error| (1, format!("cannot reopen {}: {error}", dest.display())))?;
+    // Rollback only ever removes an inode this run created.
+    rollback.files.push((dest.to_path_buf(), id));
+    let published = open_nofollow(dest)
+        .map_err(|error| (1, format!("cannot reopen {}: {error}", dest.display())))?;
     let same = published
         .metadata()
         .is_ok_and(|meta| meta.is_file() && file_id(&meta) == id);
@@ -650,10 +696,18 @@ pub fn run(args: &[String]) -> CliResult {
             format!("cannot resolve {}: {error}", args.out_dir.display()),
         )
     })?;
-    let staged_pdbqt = stage(&pdbqt_out, &result.pdbqt_text, &pdbqt_chain, &canonical_out)?;
+    let stage_dir = StagedDir::create(&args.out_dir, &out_chain)?;
+    let staged_pdbqt = stage(
+        &pdbqt_out,
+        &result.pdbqt_text,
+        &stage_dir,
+        &pdbqt_chain,
+        &canonical_out,
+    )?;
     let staged_manifest = stage(
         &manifest_out,
         &result.manifest_text,
+        &stage_dir,
         &out_chain,
         &canonical_out,
     )?;

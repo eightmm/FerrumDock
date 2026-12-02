@@ -67,9 +67,44 @@ class InterResidueBonds(unittest.TestCase):
         self.assertEqual(PREP.parse_ssbonds([raw, "SSBOND short"]),
                          frozenset({frozenset({("A", "6", ""), ("B", "127", "")})}))
 
-    def test_explicit_atom_segments_ignore_synthetic_ter(self):
-        lines = [line(1), line(2, chain="B"), "TER", line(3, chain="C")]
-        self.assertEqual([seg for _, seg, _ in PREP.explicit_atom_segments(lines)], [0, 0, 1])
+    def test_explicit_segments_ignore_synthetic_ter(self):
+        data = "\n".join([line(1), line(2, chain="B"), "TER", line(3, chain="C")]) + "\n"
+        entries = PREP.select_receptor_with_segments(data.encode(), None, False)[3]
+        self.assertEqual([seg for _, seg, _ in entries], [0, 0, 1])
+
+    def test_unselected_chain_is_never_parsed(self):
+        bad = line(2, chain="B")[:30] + "xxxxxxxx" + line(2, chain="B")[38:]
+        data = "\n".join([line(1), "TER", bad, line(3, chain="C", kind="HETATM")[:30] + "bad     " +
+                          line(3)[38:]]) + "\n"
+        _, selected, discarded, entries = PREP.select_receptor_with_segments(data.encode(), "A", True)
+        self.assertEqual(len(selected), 1)
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(entries[0][2], ("A", "1", ""))
+        self.assertEqual(len(discarded), 2)
+
+    def test_ssbond_symmetry_operators(self):
+        def raw(sym1, sym2):
+            text = list(" " * 72)
+            for col, value in ((0, "SSBOND"), (15, "A"), (17, "   6"), (29, "B"), (31, " 127"),
+                               (59, sym1), (66, sym2)):
+                text[col:col + len(value)] = value
+            return "".join(text)
+        pair = frozenset({frozenset({("A", "6", ""), ("B", "127", "")})})
+        self.assertEqual(PREP.parse_ssbonds([raw("", "")]), pair)
+        self.assertEqual(PREP.parse_ssbonds([raw("1555", "1555")]), pair)
+        self.assertEqual(PREP.parse_ssbonds([raw("1555", "2555")]), frozenset())
+        self.assertEqual(PREP.parse_ssbonds([raw("2555", "2555")]), frozenset())
+
+    def test_declared_ssbond_must_be_in_graph(self):
+        segs = {"A": 0, "B": 0}
+        explicit = {"A": 0, "B": 0}
+        keys = {"A": ("A", "1", ""), "B": ("B", "2", "")}
+        declared = frozenset({frozenset((keys["A"], keys["B"]))})
+        with self.assertRaisesRegex(ValueError, "missing from prepared receptor graph"):
+            PREP.validate_inter_residue_bonds(segs, [], explicit, declared, keys)
+        PREP.validate_inter_residue_bonds(segs, [("A", "SG", "B", "SG")], explicit, declared, keys)
+        other = frozenset({frozenset((keys["A"], ("Z", "9", "")))})
+        PREP.validate_inter_residue_bonds(segs, [], explicit, other, keys)
 
     def test_explicit_ter_policy(self):
         segs = {"A": 0, "B": 1, "C": 0}

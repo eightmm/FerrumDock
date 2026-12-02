@@ -244,10 +244,14 @@ adapter output in both runners and for the rescoring request. The CLI
 rescoring limit is 300 s, 16 MiB of stdout and a 4 MiB stderr file cap
 (`MAX_STDERR_FILE_BYTES`). The host polls the direct child, which is the
 process killed and reaped on timeout or overflow. An overflow seen while the
-child runs reports `adapter killed: <stream> exceeded <limit> bytes` and is
-marked killed only if our `SIGKILL` ended the child; an overflow found after
-the child exited on its own (including in the race window before the kill) is
-reported as `adapter output rejected: <stream> exceeded <limit> bytes`.
+child runs reports `adapter killed: <stream> exceeded <limit> bytes` and sets
+`killed` only when the host issued `kill()` and then observed `SIGKILL`
+termination; a child that exited on its own, including in the race window
+before the kill, flows into the post-exit checks and is reported as
+`adapter output rejected: <stream> exceeded <limit> bytes`. When both streams
+exceed their limits, the host reports `stdout` before `stderr`
+deterministically. `wait()` I/O errors are propagated, never reported as
+`killed`.
 Executables run with the caller's permissions.
 
 `prepare-input` checks destination directories and staged files by `(dev, ino)`.

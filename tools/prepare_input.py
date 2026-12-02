@@ -41,7 +41,15 @@ def read_bounded(path):
 
 
 def select_receptor(data, chains, drop_hetero):
-    """Only a single already-selected rigid protein model; no inferred repair."""
+    return select_receptor_with_segments(data, chains, drop_hetero)[:3]
+
+
+def select_receptor_with_segments(data, chains, drop_hetero):
+    """Only a single already-selected rigid protein model; no inferred repair.
+
+    Also returns (xyz, explicit-TER segment, (chain, resseq, icode)) for every
+    selected heavy atom; unselected chains and HETATM are never parsed.
+    """
     lines = data.decode("ascii").splitlines()
     models = [line for line in lines if line.startswith("MODEL ")]
     if len(models) > 1:
@@ -57,8 +65,13 @@ def select_receptor(data, chains, drop_hetero):
     encountered = set()
     previous = None
     out = []
+    explicit_entries = []
+    explicit_seg, seen = 0, False
     for line in lines:
         if line.startswith("TER"):
+            if seen:
+                explicit_seg += 1
+                seen = False
             if (previous is not None and out[-1] != "TER"
                     and (len(line) < 22 or line[21] in (" ", previous))):
                 out.append("TER")
@@ -79,11 +92,15 @@ def select_receptor(data, chains, drop_hetero):
             raise ValueError("select a consistent alternate location before preparation")
         if line[17:20].strip() not in STANDARD:
             raise ValueError(f"unsupported residue {line[17:20]!r}")
-        if not all(math.isfinite(value) for value in xyz(line)):
+        coords = xyz(line)
+        if not all(math.isfinite(value) for value in coords):
             raise ValueError("nonfinite receptor coordinates")
         if not line[76:78].strip():
             raise ValueError("missing element field")
         selected.append(line)
+        seen = True
+        if line[76:78].strip() not in ("H", "D"):
+            explicit_entries.append((coords, explicit_seg, (line[21], line[22:26].strip(), line[26].strip())))
         chain = line[21]
         if chain != previous:
             if chain in encountered:
@@ -102,7 +119,7 @@ def select_receptor(data, chains, drop_hetero):
         raise ValueError("duplicate selected atom serial")
     if out[-1] != "TER":
         out.append("TER")
-    return out, selected, discarded
+    return out, selected, discarded, explicit_entries
 
 
 def heavy_key(line):
@@ -282,32 +299,20 @@ def atom_segments(pdb_lines):
     return out
 
 
-def explicit_atom_segments(raw_lines):
-    """Heavy-atom (coords, explicit-TER segment, residue key) from source lines.
-
-    The segment advances only on TER records present in the source, never on
-    the synthetic chain-transition TER that select_receptor inserts.
-    """
-    seg, seen, out = 0, False, []
-    for line in raw_lines:
-        if line.startswith("ATOM  "):
-            seen = True
-            if len(line) >= 78 and line[76:78].strip() not in ("H", "D"):
-                out.append((xyz(line), seg, (line[21], line[22:26].strip(), line[26].strip())))
-        elif line.startswith("TER") and seen:
-            seg += 1
-            seen = False
-    return out
-
-
 def parse_ssbonds(raw_lines):
     """Declared SSBOND residue pairs as frozenset({(chain, resseq, icode), ...})."""
     pairs = set()
     for line in raw_lines:
         if not line.startswith("SSBOND") or len(line) < 36:
             continue
+        sym1 = line[59:65].strip() if len(line) > 59 else ""
+        sym2 = line[66:72].strip() if len(line) > 66 else ""
+        if sym1 not in ("", "1555") or sym2 not in ("", "1555") or sym1 != sym2:
+            continue
         first = (line[15], line[17:21].strip(), line[21].strip())
         second = (line[29], line[31:35].strip(), line[35].strip())
+        if not first[1] or not second[1]:
+            continue
         pairs.add(frozenset((first, second)))
     return frozenset(pairs)
 
@@ -347,10 +352,10 @@ def monomer_segments(pdb_lines, monomers):
     return result
 
 
-def monomer_explicit(raw_lines, monomers):
+def monomer_explicit(explicit_entries, monomers):
     """Explicit-TER segment and (chain, resseq, icode) key of every monomer."""
     segments, residues = {}, {}
-    for key, found in _match_monomers(explicit_atom_segments(raw_lines), monomers).items():
+    for key, found in _match_monomers(explicit_entries, monomers).items():
         if len({seg for seg, _ in found}) != 1:
             raise ValueError(f"monomer {key} spans multiple explicit TER segments")
         if len({res for _, res in found}) != 1:
@@ -372,9 +377,16 @@ def validate_inter_residue_bonds(segments, links, explicit_segments=None,
             if residue_keys is not None and frozenset((residue_keys[first], residue_keys[second])) in ssbonds:
                 continue
         raise ValueError(f"inter-residue bond {first}:{atom_a}-{second}:{atom_b} crosses explicit TER boundary")
+    if residue_keys is not None and ssbonds:
+        retained = set(residue_keys.values())
+        inferred_sg = {frozenset((residue_keys[first], residue_keys[second]))
+                       for first, atom_a, second, atom_b in links if atom_a == "SG" and atom_b == "SG"}
+        for pair in ssbonds:
+            if pair <= retained and pair not in inferred_sg:
+                raise ValueError(f"declared SSBOND {sorted(pair)} missing from prepared receptor graph")
 
 
-def prepare_receptor(pdb_lines, source_lines=None):
+def prepare_receptor(pdb_lines, explicit_entries=None, ssbonds=frozenset()):
     templates = ResidueChemTemplates.create_from_defaults()
     polymer = Polymer.from_pdb_string("\n".join(pdb_lines) + "\n", templates, MoleculePreparation())
     monomers = polymer.get_valid_monomers()
@@ -398,12 +410,12 @@ def prepare_receptor(pdb_lines, source_lines=None):
             editable.AddBond(offsets[first] + a, offsets[second] + b, Chem.BondType.SINGLE)
             links.append((first, monomers[first].atom_names[a], second, monomers[second].atom_names[b]))
 
-    if source_lines is None:
+    if explicit_entries is None:
         validate_inter_residue_bonds(monomer_segments(pdb_lines, monomers), links)
     else:
-        explicit, residues = monomer_explicit(source_lines, monomers)
+        explicit, residues = monomer_explicit(explicit_entries, monomers)
         validate_inter_residue_bonds(monomer_segments(pdb_lines, monomers), links,
-                                     explicit, parse_ssbonds(source_lines), residues)
+                                     explicit, ssbonds, residues)
 
     # Same iteration order as write_from_polymer, verified atom by atom.
     written = pdbqt_atoms(text)
@@ -529,8 +541,11 @@ def run(args):
     else:
         if args.format != "pdb" or args.record is not None or args.embed:
             raise ValueError("receptor supports only selected PDB; ligand options are invalid")
-        selected, original, dropped = select_receptor(data, args.chains, args.drop_hetero)
-        text, bonds, parents, metadata, details = prepare_receptor(selected, data.decode("ascii").splitlines())
+        source_lines = data.decode("ascii").splitlines()
+        selected, original, dropped, explicit_entries = select_receptor_with_segments(
+            data, args.chains, args.drop_hetero)
+        text, bonds, parents, metadata, details = prepare_receptor(
+            selected, explicit_entries, parse_ssbonds(source_lines))
         details["prepared_to_source_heavy_serial"] = validate_heavy_receptor(original, text)
         details["discarded_source_atoms"] = dropped
         details["chains"] = args.chains

@@ -872,6 +872,31 @@ mod rescoring {
         }
 
         #[test]
+        fn both_streams_over_limit_report_stdout_deterministically() {
+            let fixture = AdapterFixture::new();
+            fs::write(
+                fixture.dir.join("both_flood.sh"),
+                "head -c 5000 /dev/zero | tr '\\0' 'o'\nhead -c 5000000 /dev/zero | tr '\\0' 'e' >&2\nexit 0\n",
+            )
+            .unwrap();
+            let result = ExternalRescorer::new("/bin/sh")
+                .with_args([fixture.dir.join("both_flood.sh")])
+                .with_max_output_bytes(1024)
+                .run(&request());
+            assert!(
+                matches!(
+                    &result,
+                    Err(RescoreError::OutputTooLarge {
+                        stream: "stdout",
+                        limit: 1024,
+                        ..
+                    })
+                ),
+                "{result:?}"
+            );
+        }
+
+        #[test]
         fn stderr_flood_with_nonzero_exit_reports_output_too_large() {
             let fixture = AdapterFixture::new();
             fs::write(
