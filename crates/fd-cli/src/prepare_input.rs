@@ -418,7 +418,8 @@ fn verify_published(mut file: fs::File, expected: &str, dest: &Path) -> CliResul
 /// errors (ignored on drop) or a post-`create_new` metadata failure can still
 /// leave a file that blocks a retry. Entries are
 /// removed only while they still have the recorded `(dev, ino)`, so a
-/// replacement object is never deleted. Under `#![forbid(unsafe_code)]` this is
+/// replacement objects seen by that check are skipped (subject to the narrow
+/// safe-Rust path race below). Under `#![forbid(unsafe_code)]` this is
 /// a safe `std` `(dev, ino)` check followed by a path-based unlink, not an
 /// `unlinkat` on a pinned directory descriptor, so a narrow race between the
 /// check and the removal remains. `std::fs` offers no raw

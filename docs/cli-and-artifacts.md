@@ -242,10 +242,13 @@ under the destination root. Preparation and rescoring subprocesses use
 `0o700` scratch and `0o600` private temporary files. Stdio is file-backed for
 adapter output in both runners and for the rescoring request. The CLI
 rescoring limit is 300 s, 16 MiB of stdout and a 4 MiB stderr file cap
-(`MAX_STDERR_FILE_BYTES`). The host polls the direct child, killing and
-reaping it when it is still running on timeout or overflow (if the child exits on
-its own in the race window before kill, rescoring still returns Timeout once a
-poll observed it running past the limit). An overflow seen while the
+(`MAX_STDERR_FILE_BYTES`). The host polls the direct child: if the first poll
+returns an exit status, it proceeds directly to output/status checks. When the
+first poll sees the child still running (`Ok(None)`), stdout/stderr size caps
+take precedence over `Timeout` (killing and reaping if still alive). Otherwise,
+`elapsed_before_poll >= timeout` selects `Timeout` and kills/reaps if still
+alive (preserving `Timeout` even if a second poll sees the child exit right
+before `kill()`). An overflow seen while the
 child runs reports `adapter killed: <stream> exceeded <limit> bytes` and sets
 `killed` only when the host issued `kill()` and then observed `SIGKILL`
 termination; a child that exited on its own, including in the race window

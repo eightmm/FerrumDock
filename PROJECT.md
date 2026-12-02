@@ -103,9 +103,12 @@ select the static shard runtime, with batch rows in manifest order. Physical
   `0o600` on Unix. The Rust runners invoke the selected executable directly.
   Preparation uses file-backed stdout/stderr. Rescoring also feeds its request
   from a private stdin file. Runners poll child status and enforce limits.
-  Timeout and overflow cleanup kills and reaps the direct child when it is
-  still running (if it exits on its own right before kill, rescoring still returns
-  Timeout once a poll observed it running past the limit). The executable runs
+  On overflow or timeout, cleanup kills and reaps the direct child when still
+  running: if a first poll finds the child alive (`Ok(None)`), observed size-cap
+  overflow takes precedence over `Timeout`; otherwise an `elapsed_before_poll`
+  at or past `timeout` selects `Timeout` even if a second poll sees exit before
+  `kill()`, whereas a first poll returning an exit proceeds to output/status
+  checks. The executable runs
   with the caller's permissions.
 - Under `#![forbid(unsafe_code)]`, `prepare-input` records directory
   identities as `(dev, ino)`, stages each output as a `create_new` (`0o600`)
