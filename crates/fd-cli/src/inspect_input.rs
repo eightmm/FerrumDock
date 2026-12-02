@@ -480,7 +480,11 @@ pub fn run(args: &[String]) -> CliResult {
             ("conect_records", J::n(inspection.conect_records)),
             (
                 "connectivity",
-                J::s("partial-declared (CONECT only; standard-residue bonds are absent, not 'no bond')"),
+                J::s(if dialect == PdbDialect::Mmcif {
+                    "mmCIF _atom_site only (connectivity records skipped)"
+                } else {
+                    "partial-declared (CONECT only; standard-residue bonds are absent, not 'no bond')"
+                }),
             ),
             (
                 "chemistry_declarations",

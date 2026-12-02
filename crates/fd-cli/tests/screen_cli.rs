@@ -709,3 +709,107 @@ fn screen_validates_device_ordinals_before_running_anything() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn multi_device_refusal_comes_after_every_usage_error() {
+    let dir = scratch("device-ordinals-order");
+    let out_dir = dir.join("out");
+    let manifest = write_manifest(&dir, &[task("a", "3ptb", "")]);
+    let run = |args: &[&str]| {
+        let mut full = vec!["screen"];
+        full.extend_from_slice(args);
+        let output = bin(&full);
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let out = out_dir.to_str().unwrap();
+    let man = manifest.as_str();
+    for (args, needle) in [
+        (
+            vec![
+                "--backend",
+                "cuda",
+                "--device-ordinals",
+                "0,1",
+                "--out-dir",
+                out,
+            ],
+            "--manifest",
+        ),
+        (
+            vec![
+                "--backend",
+                "cuda",
+                "--device-ordinals",
+                "0,1",
+                "--manifest",
+                man,
+            ],
+            "--out-dir",
+        ),
+        (
+            vec![
+                "--backend",
+                "cuda",
+                "--device-ordinals",
+                "0,1",
+                "--manifest",
+                man,
+                "--out-dir",
+                out,
+                "--optimizer",
+                "nope",
+            ],
+            "--optimizer",
+        ),
+        (
+            vec![
+                "--backend",
+                "cuda",
+                "--device-ordinals",
+                "0,1",
+                "--manifest",
+                man,
+                "--out-dir",
+                out,
+                "--local-evals",
+                "0",
+            ],
+            "--local-evals",
+        ),
+        (
+            vec![
+                "--backend",
+                "cuda",
+                "--device-ordinals",
+                "0,1",
+                "--manifest",
+                man,
+                "--out-dir",
+                out,
+                "--bogus",
+                "1",
+            ],
+            "unknown option",
+        ),
+    ] {
+        let (code, stderr) = run(&args);
+        assert_eq!(code, Some(2), "{args:?}: {stderr}");
+        assert!(stderr.contains(needle), "{args:?}: {stderr}");
+    }
+    let (code, stderr) = run(&[
+        "--backend",
+        "cuda",
+        "--device-ordinals",
+        "0,1",
+        "--manifest",
+        man,
+        "--out-dir",
+        out,
+    ]);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(!out_dir.exists());
+    fs::remove_dir_all(dir).unwrap();
+}

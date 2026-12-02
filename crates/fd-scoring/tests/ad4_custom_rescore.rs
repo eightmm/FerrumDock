@@ -767,6 +767,42 @@ mod rescoring {
         }
 
         #[test]
+        fn subprocess_is_bounded_by_timeout_and_stdout_size() {
+            use std::time::{Duration, Instant};
+            let fixture = AdapterFixture::new();
+            fs::write(fixture.dir.join("hang.sh"), "sleep 30\n").unwrap();
+            let started = Instant::now();
+            let result = ExternalRescorer::new("/bin/sh")
+                .with_args([fixture.dir.join("hang.sh")])
+                .with_timeout(Duration::from_millis(200))
+                .run(&request());
+            assert!(
+                matches!(result, Err(RescoreError::Timeout { .. })),
+                "{result:?}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(10));
+
+            fs::write(
+                fixture.dir.join("flood.sh"),
+                "yes | head -c 5000000\nsleep 30\n",
+            )
+            .unwrap();
+            let started = Instant::now();
+            let result = ExternalRescorer::new("/bin/sh")
+                .with_args([fixture.dir.join("flood.sh")])
+                .with_max_output_bytes(1024)
+                .run(&request());
+            assert!(
+                matches!(
+                    result,
+                    Err(RescoreError::OutputTooLarge { limit: 1024, .. })
+                ),
+                "{result:?}"
+            );
+            assert!(started.elapsed() < Duration::from_secs(10));
+        }
+
+        #[test]
         fn subprocess_surfaces_launch_and_exit_failures() {
             let fixture = AdapterFixture::new();
             let missing = fixture.dir.join("missing");

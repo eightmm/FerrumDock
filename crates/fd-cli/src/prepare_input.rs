@@ -3,14 +3,16 @@
 //! `fdmol-v1` manifest plus PDBQT of the requested role. FerrumDock never
 //! prepares, repairs or invents chemistry here.
 
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use fd_chem::gateway::detect_input_format;
+use fd_chem::gateway::{
+    detect_input_format, parse_pdb_raw_records, parse_sdf_v2000, parse_sdf_v3000, parse_xyz,
+    InputFormat, PdbDialect,
+};
 use fd_chem::manifest::parse_manifest;
 use fd_chem::prep_adapter::{
     ExternalPrepAdapter, PrepAdapterConfig, PrepAdapterError, PrepRequest, OUTPUT_MANIFEST_NAME,
@@ -133,7 +135,7 @@ fn adapter_error(error: PrepAdapterError) -> (u8, String) {
 }
 
 /// Create a new file; an existing one is never replaced.
-fn write_new(path: &Path, text: &str) -> CliResult {
+fn write_new(path: &Path, text: &str, rollback: &mut Rollback) -> CliResult {
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -149,8 +151,147 @@ fn write_new(path: &Path, text: &str) -> CliResult {
                 message,
             )
         })?;
+    // Recorded only once this run owns the file; a pre-existing one is never removed.
+    rollback.files.push(path.to_path_buf());
     file.write_all(text.as_bytes())
         .map_err(|error| (1, format!("cannot write {}: {error}", path.display())))
+}
+
+/// Removes everything created for a run unless [`Rollback::commit`] is called,
+/// so a failed preparation never leaves a file that blocks a retry.
+#[derive(Default)]
+struct Rollback {
+    files: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+    committed: bool,
+}
+
+impl Rollback {
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for Rollback {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        for file in self.files.iter().rev() {
+            let _ = fs::remove_file(file);
+        }
+        // Only empty directories are removed: pre-existing content stays.
+        for dir in self.dirs.iter().rev() {
+            let _ = fs::remove_dir(dir);
+        }
+    }
+}
+
+/// Ensures `dir` is a real directory (never a symbolic link), creating it when
+/// missing and recording the creation for rollback.
+fn ensure_real_dir(dir: &Path, rollback: &mut Rollback) -> CliResult {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(usage_err(format!(
+            "{} is a symbolic link; prepare-input refuses to write through it",
+            dir.display()
+        ))),
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(usage_err(format!("{} is not a directory", dir.display()))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(dir)
+                .map_err(|error| (1, format!("cannot create {}: {error}", dir.display())))?;
+            rollback.dirs.push(dir.to_path_buf());
+            Ok(())
+        }
+        Err(error) => Err((1, format!("cannot inspect {}: {error}", dir.display()))),
+    }
+}
+
+/// Exact non-hydrogen element sequence of the raw input, in source order.
+/// Inputs whose atom identity cannot be read without guessing are rejected.
+fn source_heavy_elements(
+    format: InputFormat,
+    bytes: &[u8],
+    path: &str,
+) -> Result<Vec<String>, (u8, String)> {
+    let is_hydrogen = |symbol: &str| matches!(symbol, "H" | "D" | "T");
+    let canonical = |symbol: &str| {
+        let mut chars = symbol.trim().chars();
+        chars.next().map_or_else(String::new, |first| {
+            first.to_ascii_uppercase().to_string() + &chars.as_str().to_ascii_lowercase()
+        })
+    };
+    let mut elements = Vec::new();
+    let mut push = |symbol: &str| {
+        let symbol = canonical(symbol);
+        if !is_hydrogen(&symbol) {
+            elements.push(symbol);
+        }
+    };
+    match format {
+        InputFormat::Pdb | InputFormat::Mmcif => {
+            let dialect = if format == InputFormat::Pdb {
+                PdbDialect::Pdb
+            } else {
+                PdbDialect::Mmcif
+            };
+            let records = parse_pdb_raw_records(bytes, dialect)
+                .map_err(|e| usage_err(format!("{path}: line {}: {:?}", e.line, e.kind)))?;
+            if records.models.len() > 1 {
+                return Err(usage_err(format!(
+                    "{path}: {} models; prepare-input cannot tell which model the adapter prepares, split the input first",
+                    records.models.len()
+                )));
+            }
+            for atom in &records.atoms {
+                if atom.info.altloc.is_some() {
+                    return Err(usage_err(format!(
+                        "{path}: line {}: alternate locations make the prepared atom set ambiguous; resolve them first",
+                        atom.line
+                    )));
+                }
+                match &atom.element {
+                    fd_chem::gateway::Declared::Known(symbol) => push(symbol),
+                    fd_chem::gateway::Declared::Unknown => {
+                        return Err(usage_err(format!(
+                            "{path}: line {}: element is not declared; atom identity cannot be verified",
+                            atom.line
+                        )))
+                    }
+                }
+            }
+        }
+        InputFormat::SdfV2000 | InputFormat::SdfV3000 => {
+            let document = if format == InputFormat::SdfV2000 {
+                parse_sdf_v2000(bytes)
+            } else {
+                parse_sdf_v3000(bytes)
+            }
+            .map_err(|e| usage_err(format!("{path}: line {}: {:?}", e.line, e.kind)))?;
+            let [record] = document.records.as_slice() else {
+                return Err(usage_err(format!(
+                    "{path}: {} SDF records; prepare-input accepts exactly one",
+                    document.records.len()
+                )));
+            };
+            for atom in &record.atoms {
+                push(&atom.symbol);
+            }
+        }
+        InputFormat::Xyz => {
+            let document = parse_xyz(bytes)
+                .map_err(|e| usage_err(format!("{path}: line {}: {:?}", e.line, e.kind)))?;
+            for atom in &document.atoms {
+                push(&atom.symbol);
+            }
+        }
+        other => {
+            return Err(usage_err(format!(
+                "{path}: format {other:?} has no source atom reader, so heavy-atom identity cannot be verified; prepare-input needs PDB, mmCIF, SDF or XYZ input"
+            )))
+        }
+    }
+    Ok(elements)
 }
 
 pub fn run(args: &[String]) -> CliResult {
@@ -158,6 +299,7 @@ pub fn run(args: &[String]) -> CliResult {
     let bytes = read_bounded_file(&args.input)?;
     let detection = detect_input_format(Path::new(&args.input), &bytes)
         .map_err(|error| usage_err(format!("{}: {error}", args.input)))?;
+    let expected_heavy = source_heavy_elements(detection.format, &bytes, &args.input)?;
     let adapter = ExternalPrepAdapter::new(PrepAdapterConfig {
         executable: PathBuf::from(&args.adapter_exe),
         args: args.adapter_args.clone(),
@@ -172,7 +314,7 @@ pub fn run(args: &[String]) -> CliResult {
         input_format: detection.format,
         role: args.role,
         policy_flags: Default::default(),
-        expected_heavy_atom_elements: None,
+        expected_heavy_atom_elements: Some(expected_heavy),
     };
     let result = adapter.run(&request).map_err(adapter_error)?;
 
@@ -183,9 +325,11 @@ pub fn run(args: &[String]) -> CliResult {
     let relative = manifest
         .pdbqt_path
         .ok_or_else(|| usage_err("prepared manifest names no PDBQT"))?;
-    if !Path::new(&relative)
-        .components()
-        .all(|part| matches!(part, Component::Normal(_)))
+    let components: Vec<_> = Path::new(&relative).components().collect();
+    if components.is_empty()
+        || !components
+            .iter()
+            .all(|part| matches!(part, Component::Normal(_)))
         || relative == OUTPUT_MANIFEST_NAME
     {
         return Err(usage_err(format!("unsafe PDBQT path '{relative}'")));
@@ -193,23 +337,23 @@ pub fn run(args: &[String]) -> CliResult {
     let manifest_out = args.out_dir.join(OUTPUT_MANIFEST_NAME);
     let pdbqt_out = args.out_dir.join(&relative);
     for target in [&manifest_out, &pdbqt_out] {
-        if target.exists() {
+        // `symlink_metadata` also catches dangling symbolic links.
+        if fs::symlink_metadata(target).is_ok() {
             return Err(usage_err(format!(
                 "{} already exists; prepare-input never overwrites",
                 target.display()
             )));
         }
     }
-    for dir in [Some(args.out_dir.as_path()), pdbqt_out.parent()]
-        .into_iter()
-        .flatten()
-        .collect::<BTreeSet<_>>()
-    {
-        fs::create_dir_all(dir)
-            .map_err(|error| (1, format!("cannot create {}: {error}", dir.display())))?;
+    let mut rollback = Rollback::default();
+    ensure_real_dir(&args.out_dir, &mut rollback)?;
+    let mut parent = args.out_dir.clone();
+    for part in &components[..components.len() - 1] {
+        parent.push(part);
+        ensure_real_dir(&parent, &mut rollback)?;
     }
-    write_new(&pdbqt_out, &result.pdbqt_text)?;
-    write_new(&manifest_out, &result.manifest_text)?;
+    write_new(&pdbqt_out, &result.pdbqt_text, &mut rollback)?;
+    write_new(&manifest_out, &result.manifest_text, &mut rollback)?;
     // The kept files must pass the same importer that dock and screen use.
     let reloaded = load_prepared_molecule(&manifest_out).map_err(|error| {
         (
@@ -300,6 +444,7 @@ pub fn run(args: &[String]) -> CliResult {
         let _ = writeln!(out, "atom_count = {atom_count}");
         out.push_str("Validated as fdmol-v1; hydrogens, charges, bond orders and protonation are the adapter's declarations.\n");
     }
+    rollback.commit();
     print!("{out}");
     Ok(())
 }

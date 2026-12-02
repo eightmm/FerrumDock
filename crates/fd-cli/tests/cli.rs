@@ -260,7 +260,8 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
         "Single-device receptor-cached streaming screening CLI (screen): available",
         "CUDA backend build status: implemented=true, reason=\"experimental CUDA grid build and batched opt00..opt03 local optimization compiled (requires CUDA driver/GPU at runtime; never falls back to CPU)\"",
         "CUDA hardware probed by status: false",
-        "Multi-GPU live hardware scaling, upstream Vina spline tables, external AI rescoring, project license (D-015): not implemented / open",
+        "Multi-GPU CLI fan-out & 2+ GPU live hardware scaling, upstream Vina spline tables, AD4 GPU grids/docking, trained ML rescoring weights, project license (D-015): not implemented / open",
+        "External rescoring subprocess contract (rescore / fd-rescore-batch-v1): available (no bundled ML weights)",
         "Input gateway formats (inspect-input): PDB, PDBQT, SDF V2000/V3000, mmCIF atom_site, XYZ",
         "Direct-sum pose refinement (dock --refine-direct none|rescore|minimize): available",
         "AutoDock 4.2 pair scoring (score-pair --ad4): available (CPU pair reference only)",
@@ -549,6 +550,10 @@ fn help_lists_wave2_commands_and_options() {
         "ferrumdock score-pair --ad4 --ad4-a TYPE --ad4-b TYPE --distance ANGSTROM",
         "[--refine-direct none|rescore|minimize]",
         "[--device-ordinal N | --device-ordinals N[,N...]]",
+        "default to 0.0 e; they affect electrostatics",
+        "inspected-only",
+        "printed to stdout",
+        "synchronously and\n            bounded",
     ] {
         assert!(text.contains(needle), "{needle}");
     }
@@ -954,9 +959,29 @@ fn inspect_input_reads_sdf_v3000_mmcif_and_xyz() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert_eq!(field_text(&text, "format"), "mmcif");
     assert_eq!(field_text(&text, "input.atom_records"), "2");
+    assert_eq!(
+        field_text(&text, "input.connectivity"),
+        "mmCIF _atom_site only (connectivity records skipped)"
+    );
     let json =
         String::from_utf8(run(&["inspect-input", &cif, "--json", "--model", "1"]).stdout).unwrap();
     assert!(json.contains("\"format\": \"mmcif\""), "{json}");
+    assert!(!json.contains("CONECT only"), "{json}");
+
+    // CIF data-block keywords are case-insensitive.
+    let upper = write(
+        &dir,
+        "upper.cif",
+        &MMCIF_MINIMAL.replacen("data_", "DATA_", 1),
+    );
+    let output = run(&["inspect-input", &upper, "--model", "1"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(field_text(&text, "format"), "mmcif");
     assert_eq!(
         run(&["inspect-input", &cif, "--format", "xyz"])
             .status
@@ -1023,6 +1048,11 @@ fn score_pair_ad4_reports_terms_gradient_and_rejects_vina_options() {
     let total = pair_field(&text, "total");
     assert!((sum - total).abs() < 1e-9, "{sum} vs {total}");
     assert!(pair_field(&text, "vdw") != 0.0 && pair_field(&text, "elec") != 0.0);
+    assert!(
+        text.lines()
+            .any(|line| line == "charges_e = (0.20000000, -0.40000000)"),
+        "{text}"
+    );
     // 1-D pair along x: the Cartesian gradient norm is |dE/dr|.
     let derivative = pair_field(&text, "dE_dr_kcal_per_mol_angstrom");
     assert!((pair_field(&text, "gradient_norm") - derivative.abs()).abs() < 1e-9);
@@ -1148,7 +1178,13 @@ mod external {
     #[test]
     fn prepare_input_validates_adapter_output_and_never_fabricates_chemistry() {
         let dir = scratch("prepare");
-        let input = write(&dir, "lig.xyz", XYZ_WATER);
+        // Heavy atoms must equal the fixture's C C O N S C Cl; hydrogens are free.
+        let input = write(
+            &dir,
+            "lig.xyz",
+            "9\nsource\nC 0 0 0\nC 1.5 0 0\nO 2 1 0\nN 2 -1 0\nH 1.6 -2 0\nS 3.8 -1 0\nC 4.4 0.5 0\nCl 6 0.5 0\nH -0.3 1 0\n",
+        );
+        let mismatched = write(&dir, "water.xyz", XYZ_WATER);
         let good = script(
             &dir,
             "good.sh",
@@ -1197,6 +1233,50 @@ mod external {
             .success());
         // Never overwrites a previous result.
         assert_eq!(base(&out_dir, &good, &[]).status.code(), Some(2));
+
+        // Source heavy-atom identity: an adapter that returns another molecule fails.
+        let mismatch_out = dir.join("mismatch");
+        let output = run(&[
+            "prepare-input",
+            "--input",
+            &mismatched,
+            "--role",
+            "ligand",
+            "--adapter-exe",
+            "/bin/sh",
+            "--adapter-version",
+            "mock-1",
+            "--adapter-arg",
+            &good,
+            "--out-dir",
+            mismatch_out.to_str().unwrap(),
+        ]);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("AtomMappingMismatch"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(!mismatch_out.exists());
+
+        // A symbolic-link --out-dir is refused and its target stays untouched.
+        let real = dir.join("real-target");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.join("link-out");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(base(&link, &good, &[]).status.code(), Some(2));
+        assert_eq!(std::fs::read_dir(&real).unwrap().count(), 0);
+
+        // A pre-existing PDBQT target blocks the run before anything is written.
+        let partial = dir.join("partial");
+        std::fs::create_dir(&partial).unwrap();
+        std::fs::write(partial.join("rigid_ligand.pdbqt"), "old").unwrap();
+        assert_eq!(base(&partial, &good, &[]).status.code(), Some(2));
+        assert!(!partial.join("molecule.fdmol").exists());
+        assert_eq!(
+            std::fs::read_to_string(partial.join("rigid_ligand.pdbqt")).unwrap(),
+            "old"
+        );
 
         let json = String::from_utf8(
             base(
@@ -1455,6 +1535,74 @@ printf '{"schema_version":"fd-rescore-batch-v1","score_direction":"HigherIsBette
         ]);
         assert_eq!(output.status.code(), Some(1));
         assert_eq!(run(&["rescore", "--run-dir", "x"]).status.code(), Some(2));
+
+        // Tampered or stale artifacts fail the manifest sha256/bytes check.
+        let rescore_run = |run_dir: &std::path::Path, out: &std::path::Path| {
+            run(&[
+                "rescore",
+                "--run-dir",
+                run_dir.to_str().unwrap(),
+                "--adapter-exe",
+                "/bin/sh",
+                "--adapter-arg",
+                &adapter,
+                "--model-name",
+                "m",
+                "--out-json",
+                out.to_str().unwrap(),
+            ])
+        };
+        for name in ["poses.pdbqt", "scores.tsv"] {
+            let copy = dir.join(format!("tampered-{name}"));
+            std::fs::create_dir_all(&copy).unwrap();
+            for file in ["manifest.json", "poses.pdbqt", "scores.tsv"] {
+                std::fs::copy(run_dir.join(file), copy.join(file)).unwrap();
+            }
+            let mut text = std::fs::read_to_string(copy.join(name)).unwrap();
+            text.push('\n');
+            std::fs::write(copy.join(name), text).unwrap();
+            let out = dir.join(format!("tampered-{name}.json"));
+            let output = rescore_run(&copy, &out);
+            assert_eq!(output.status.code(), Some(2), "{name}");
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("does not match manifest.json"),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert!(!out.exists());
+        }
+
+        // An incomplete manifest, and a symlinked artifact, are refused.
+        let bad = dir.join("bad-manifest");
+        std::fs::create_dir_all(&bad).unwrap();
+        let manifest_text = std::fs::read_to_string(run_dir.join("manifest.json")).unwrap();
+        std::fs::write(
+            bad.join("manifest.json"),
+            manifest_text.replacen("\"status\": \"completed\"", "\"status\": \"failed\"", 1),
+        )
+        .unwrap();
+        assert_eq!(
+            rescore_run(&bad, &dir.join("bad.json")).status.code(),
+            Some(2)
+        );
+        let linked = dir.join("linked-run");
+        std::fs::create_dir_all(&linked).unwrap();
+        for file in ["manifest.json", "scores.tsv"] {
+            std::fs::copy(run_dir.join(file), linked.join(file)).unwrap();
+        }
+        std::os::unix::fs::symlink(run_dir.join("poses.pdbqt"), linked.join("poses.pdbqt"))
+            .unwrap();
+        assert_eq!(
+            rescore_run(&linked, &dir.join("linked.json")).status.code(),
+            Some(2)
+        );
+
+        // A symlinked --out-json is refused and its target untouched.
+        let target = dir.join("victim.json");
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(rescore_run(&run_dir, &link).status.code(), Some(2));
+        assert!(!target.exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

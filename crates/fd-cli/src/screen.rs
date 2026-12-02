@@ -50,7 +50,7 @@ const MANIFEST_SCHEMA: &str = "fd-screen-manifest-v1";
 // ------------------------------------------------------------------- JSON
 
 #[derive(Clone, Debug)]
-enum Json {
+pub(crate) enum Json {
     Null,
     /// Accepted by the parser; no manifest field takes a boolean.
     Bool,
@@ -293,7 +293,30 @@ impl JsonParser<'_> {
     }
 }
 
-fn parse_json(text: &str) -> Result<Json, String> {
+impl Json {
+    pub(crate) fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Str(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn as_u64(&self) -> Option<u64> {
+        match self {
+            Json::Uint(value) => Some(*value),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn parse_json(text: &str) -> Result<Json, String> {
     let mut parser = JsonParser {
         bytes: text.as_bytes(),
         pos: 0,
@@ -328,8 +351,8 @@ struct ScreenArgs {
 
 /// Parse and structurally validate `--device-ordinals` with the multi-GPU
 /// pool rules (non-empty, non-negative, unique). The result is a usage error
-/// before any file is touched. More than one device is rejected here as an
-/// execution error because `screen` does not fan tasks out across devices.
+/// before any file is touched. More than one device is rejected by the caller
+/// as an execution error, after every other option has been validated.
 fn parse_device_ordinals(raw: &str, cuda: bool) -> Result<Vec<i32>, (u8, String)> {
     let mut ordinals = Vec::new();
     for part in raw.split(',') {
@@ -347,12 +370,6 @@ fn parse_device_ordinals(raw: &str, cuda: bool) -> Result<Vec<i32>, (u8, String)
         return Err(usage_err(
             "--device-ordinals applies only to --backend cuda",
         ));
-    }
-    if ordinals.len() > 1 {
-        return Err(exec_err(format!(
-            "--device-ordinals {raw}: {} devices requested, but screen executes on a single device; multi-device CLI fan-out is not wired or hardware-verified, and tasks are not silently reduced to one device or run on the CPU (use fd-cuda's MultiGpuPool directly or pass one ordinal)",
-            ordinals.len()
-        )));
     }
     Ok(ordinals)
 }
@@ -459,7 +476,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             .ok_or_else(|| usage_err("--spacing must be finite and positive"))?,
         None => DEFAULT_SPACING,
     };
-    Ok(ScreenArgs {
+    let parsed = ScreenArgs {
         manifest: values
             .get("--manifest")
             .cloned()
@@ -497,7 +514,18 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             DEFAULT_GRID_CACHE_ENTRIES,
         )?,
         overwrite,
-    })
+    };
+    // Syntactically valid but unsupported: reported only after every usage
+    // error (exit 2) has had its chance.
+    if let (Some(raw), Some(list)) = (values.get("--device-ordinals"), ordinal_list.as_ref()) {
+        if list.len() > 1 {
+            return Err(exec_err(format!(
+                "--device-ordinals {raw}: {} devices requested, but screen executes on a single device; multi-device CLI fan-out is not wired or hardware-verified, and tasks are not silently reduced to one device or run on the CPU (use fd-cuda's MultiGpuPool directly or pass one ordinal)",
+                list.len()
+            )));
+        }
+    }
+    Ok(parsed)
 }
 
 // ---------------------------------------------------------------- manifest

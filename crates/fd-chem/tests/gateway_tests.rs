@@ -263,6 +263,14 @@ fn format_detection_requires_extension_and_content_to_agree() {
         detect("r.cif", b"data_x\n").unwrap().format,
         InputFormat::Mmcif
     );
+    // CIF data-block keywords are case-insensitive.
+    for header in [&b"DATA_X\n"[..], b"Data_x\n"] {
+        assert_eq!(
+            detect("r.cif", header).unwrap().format,
+            InputFormat::Mmcif,
+            "{header:?}"
+        );
+    }
     assert_eq!(
         detect("r.cif.gz", &[0x1f, 0x8b, 8, 0]).unwrap().format,
         InputFormat::Unsupported(UnsupportedFormat::Compressed)
@@ -2286,6 +2294,18 @@ fn mmcif_atom_sites_parse_into_pdb_records() {
     policy.chains = ChainPolicy::Only(BTreeSet::from(['A']));
     let selected = apply_preparation_policy(&state, &policy).unwrap();
     assert_eq!(ids(&selected), [1, 2, 5]);
+}
+
+#[test]
+fn uppercase_data_header_mmcif_is_detected_and_parsed() {
+    let upper = MMCIF.replacen("data_", "DATA_", 1);
+    assert!(upper.contains("DATA_"));
+    let detected = detect_input_format(Path::new("r.cif"), upper.as_bytes()).unwrap();
+    assert_eq!(detected.format, InputFormat::Mmcif);
+    assert_eq!(
+        parse_mmcif_atom_sites(upper.as_bytes()).unwrap().atoms,
+        parse_mmcif_atom_sites(MMCIF.as_bytes()).unwrap().atoms
+    );
 }
 
 #[test]

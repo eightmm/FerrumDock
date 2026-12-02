@@ -321,7 +321,9 @@ fn sniff_content(bytes: &[u8]) -> ContentGuess {
             }
         }
     }
-    if first_meaningful.is_some_and(|line| line.bytes.starts_with(b"data_")) {
+    if first_meaningful
+        .is_some_and(|line| line.bytes.len() >= 5 && line.bytes[..5].eq_ignore_ascii_case(b"data_"))
+    {
         return ContentGuess::Mmcif;
     }
     if lines.len() >= 2

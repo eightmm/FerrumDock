@@ -9,13 +9,15 @@ use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use fd_chem::parse_atom_record;
+use fd_chem::{parse_atom_record, sha256_hex};
 use fd_core::Vec3;
 use fd_scoring::rescore::{
     ExternalRescorer, RescoreError, RescorePose, RescoreRequest, ScoreDirection,
 };
 
-use crate::manifest::json_escape;
+use crate::inspect_input::read_bounded;
+use crate::manifest::{json_escape, RUN_MANIFEST_SCHEMA};
+use crate::screen::{parse_json, Json};
 
 type CliResult = Result<(), (u8, String)>;
 
@@ -75,30 +77,62 @@ fn parse_args(args: &[String]) -> Result<Args, (u8, String)> {
     })
 }
 
-fn read_run_file(dir: &Path, name: &str) -> Result<String, (u8, String)> {
+/// Reads a regular, non-symlink run file with a hard size bound.
+fn read_run_bytes(dir: &Path, name: &str) -> Result<Vec<u8>, (u8, String)> {
     let path = dir.join(name);
-    let meta = fs::metadata(&path)
-        .map_err(|error| exec_err(format!("cannot read {}: {error}", path.display())))?;
-    if meta.len() > MAX_RUN_FILE_BYTES {
+    let label = path.display().to_string();
+    let meta = fs::symlink_metadata(&path)
+        .map_err(|error| exec_err(format!("cannot read {label}: {error}")))?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(usage_err(format!(
-            "{}: file exceeds {MAX_RUN_FILE_BYTES} bytes",
-            path.display()
+            "{label}: not a regular file (symbolic links, FIFOs and sockets are refused)"
         )));
     }
-    fs::read_to_string(&path)
-        .map_err(|error| exec_err(format!("cannot read {}: {error}", path.display())))
+    let file =
+        fs::File::open(&path).map_err(|error| exec_err(format!("cannot read {label}: {error}")))?;
+    if !file.metadata().is_ok_and(|opened| opened.is_file()) {
+        return Err(usage_err(format!("{label}: not a regular file")));
+    }
+    read_bounded(file, MAX_RUN_FILE_BYTES as usize, &label)
 }
 
-/// The first string value of `"key"` after `"section"` in the run manifest
-/// (written by this program, so keys are unescaped and values single-line).
-fn manifest_string(text: &str, section: &str, key: &str) -> Option<String> {
-    let start = text.find(&format!("\"{section}\""))?;
-    let rest = &text[start..];
-    let at = rest.find(&format!("\"{key}\": \""))? + key.len() + 5;
-    let value = &rest[at..];
-    let end = value.find('"')?;
-    let value = &value[..end];
-    (!value.is_empty() && !value.contains('\\')).then(|| value.to_owned())
+fn utf8(bytes: Vec<u8>, name: &str) -> Result<String, (u8, String)> {
+    String::from_utf8(bytes).map_err(|_| usage_err(format!("{name} is not valid UTF-8")))
+}
+
+/// Reads `name` and checks it against the SHA-256 and byte count that the
+/// completed run's manifest recorded for it.
+fn read_verified_artifact(dir: &Path, manifest: &Json, name: &str) -> Result<String, (u8, String)> {
+    let entries = match manifest.get("artifacts") {
+        Some(Json::Arr(entries)) => entries,
+        _ => return Err(usage_err("manifest.json has no artifacts table")),
+    };
+    let mut matching = entries
+        .iter()
+        .filter(|entry| entry.get("name").and_then(Json::as_str) == Some(name));
+    let entry = matching
+        .next()
+        .ok_or_else(|| usage_err(format!("manifest.json lists no artifact '{name}'")))?;
+    if matching.next().is_some() {
+        return Err(usage_err(format!(
+            "manifest.json lists artifact '{name}' more than once"
+        )));
+    }
+    let want_sha = entry
+        .get("sha256")
+        .and_then(Json::as_str)
+        .ok_or_else(|| usage_err(format!("artifact '{name}' has no sha256")))?;
+    let want_bytes = entry
+        .get("bytes")
+        .and_then(Json::as_u64)
+        .ok_or_else(|| usage_err(format!("artifact '{name}' has no byte count")))?;
+    let bytes = read_run_bytes(dir, name)?;
+    if bytes.len() as u64 != want_bytes || sha256_hex(&bytes) != want_sha {
+        return Err(usage_err(format!(
+            "{name} does not match manifest.json (bytes or sha256 differ); the run directory is stale or tampered"
+        )));
+    }
+    utf8(bytes, name)
 }
 
 struct RetainedPose {
@@ -230,6 +264,43 @@ fn load_poses(text: &str, scores: &BTreeMap<u64, f64>) -> Result<Vec<RetainedPos
     Ok(poses)
 }
 
+/// Removes the temporary file unless the final link succeeded.
+struct TempGuard(PathBuf);
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// Writes a sibling temporary file, then hard-links it to `path`, which fails
+/// if anything (including a symbolic link) already exists there. A write
+/// failure never leaves a partial `path`.
+fn write_new_atomic(path: &Path, bytes: &[u8]) -> CliResult {
+    let name = path
+        .file_name()
+        .ok_or_else(|| usage_err(format!("{} has no file name", path.display())))?
+        .to_string_lossy();
+    let temp = path.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
+    let _guard = TempGuard(temp.clone());
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)
+        .map_err(|error| exec_err(format!("cannot create {}: {error}", temp.display())))?;
+    file.write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| exec_err(format!("cannot write {}: {error}", temp.display())))?;
+    fs::hard_link(&temp, path).map_err(|error| {
+        let code = if error.kind() == std::io::ErrorKind::AlreadyExists {
+            2
+        } else {
+            1
+        };
+        (code, format!("cannot create {}: {error}", path.display()))
+    })
+}
+
 fn rescore_error(error: RescoreError) -> (u8, String) {
     let code = match error {
         RescoreError::InvalidRequest(_) => 2,
@@ -247,19 +318,45 @@ fn direction_name(direction: ScoreDirection) -> &'static str {
 
 pub fn run(args: &[String]) -> CliResult {
     let args = parse_args(args)?;
-    let manifest = read_run_file(&args.run_dir, "manifest.json")?;
-    if !manifest.contains("\"status\": \"completed\"") {
+    let manifest_text = utf8(
+        read_run_bytes(&args.run_dir, "manifest.json")?,
+        "manifest.json",
+    )?;
+    let manifest = parse_json(&manifest_text)
+        .map_err(|error| usage_err(format!("manifest.json: invalid JSON: {error}")))?;
+    if manifest.get("schema_version").and_then(Json::as_str) != Some(RUN_MANIFEST_SCHEMA) {
+        return Err(usage_err(format!(
+            "manifest.json: schema_version is not {RUN_MANIFEST_SCHEMA}"
+        )));
+    }
+    if manifest.get("status").and_then(Json::as_str) != Some("completed") {
         return Err(usage_err(format!(
             "{}: manifest.json is not a completed dock run; refusing to rescore",
             args.run_dir.display()
         )));
     }
-    let target_id = manifest_string(&manifest, "receptor", "molecule_id")
+    let molecule_id = |section: &str| {
+        manifest
+            .get("inputs")
+            .and_then(|inputs| inputs.get(section))
+            .and_then(|value| value.get("molecule_id"))
+            .and_then(Json::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+    };
+    let target_id = molecule_id("receptor")
         .ok_or_else(|| usage_err("manifest.json declares no receptor molecule_id (target ID)"))?;
-    let ligand_id = manifest_string(&manifest, "ligand", "molecule_id").unwrap_or_default();
-    let scores = load_scores(&read_run_file(&args.run_dir, "scores.tsv")?)?;
-    let retained = load_poses(&read_run_file(&args.run_dir, "poses.pdbqt")?, &scores)?;
-    if args.out_json.exists() {
+    let ligand_id = molecule_id("ligand").unwrap_or_default();
+    let scores = load_scores(&read_verified_artifact(
+        &args.run_dir,
+        &manifest,
+        "scores.tsv",
+    )?)?;
+    let retained = load_poses(
+        &read_verified_artifact(&args.run_dir, &manifest, "poses.pdbqt")?,
+        &scores,
+    )?;
+    if fs::symlink_metadata(&args.out_json).is_ok() {
         return Err(usage_err(format!(
             "{} already exists; rescore never overwrites",
             args.out_json.display()
@@ -353,18 +450,7 @@ pub fn run(args: &[String]) -> CliResult {
         fs::create_dir_all(parent)
             .map_err(|error| exec_err(format!("cannot create {}: {error}", parent.display())))?;
     }
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&args.out_json)
-        .map_err(|error| {
-            exec_err(format!(
-                "cannot create {}: {error}",
-                args.out_json.display()
-            ))
-        })?;
-    file.write_all(json.as_bytes())
-        .map_err(|error| exec_err(format!("cannot write {}: {error}", args.out_json.display())))?;
+    write_new_atomic(&args.out_json, json.as_bytes())?;
 
     println!("External rescoring — adapter predictions, not empirical docking energy");
     println!("model_name = {}", args.model_name);

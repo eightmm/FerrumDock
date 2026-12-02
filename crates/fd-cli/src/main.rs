@@ -87,25 +87,35 @@ plan        Validate and print a proposed docking configuration (design-only dry
 score-pair  Evaluate five analytic Vina pair terms on two explicitly typed sites.
             With --ad4, evaluate the AutoDock 4.2 empirical pair terms (vdw, hbond,
             elec, desolv) for two explicit AD4 types; --ad4 cannot be combined with
-            --xs-*, --radius-*, --hydrophobic or --hbond. Pair reference only: AD4
-            is not available in dock/screen and no GPU path exists.
+            --xs-*, --radius-*, --hydrophobic or --hbond. [--charge-a Q --charge-b Q]
+            are partial charges in e and default to 0.0 e; they affect electrostatics
+            and charge-dependent desolvation, and both applied values are printed
+            (charges_e). Pair reference only: AD4 is not available in dock/screen and
+            no GPU path exists.
 demo        Minimize a synthetic quadratic with CPU BFGS + Armijo.
 inspect-input  Inspect a raw PDB/PDBQT/SDF (V2000/V3000)/mmCIF/XYZ file through the chemistry gateway: detect or
             validate the format, report records, chains, models, altlocs, hetero
             residues and connectivity, and apply a preparation policy. Nothing is
             prepared: unresolved choices are reported and exit non-zero. --policy
             strict (default) requires every choice explicit; auto only logs
-            unambiguous defaults. No adapter runs; no adapter cache key is computed.
+            unambiguous defaults. xyz input skips preparation policy (reported as
+            inspected-only). No adapter runs; no adapter cache key is computed.
 prepare-input  Run an external preparation adapter
             (`<exe> <args...> <input> <output dir>`, no shell) on a raw input and accept
             its output only if it is a valid fdmol-v1 manifest + PDBQT of the requested
-            role. The validated molecule.fdmol and PDBQT are written to --out-dir
-            (never overwritten) with the content-addressed cache key and provenance.
-            No chemistry is prepared or invented by FerrumDock.
+            role, with the same non-hydrogen element sequence as the raw input (PDB,
+            mmCIF, SDF or XYZ; multi-model, altloc or multi-record inputs are rejected).
+            The validated molecule.fdmol and PDBQT are written to --out-dir (never
+            overwritten; symbolic links refused; a failed run leaves nothing behind),
+            while the content-addressed cache key and provenance are printed to stdout
+            as text or JSON (--json). No chemistry is prepared or invented by FerrumDock.
 rescore     Run an external fd-rescore-batch-v1 adapter on the retained poses of a
             completed dock --run-dir (poses.pdbqt, scores.tsv, manifest.json) and write
             --out-json. External scores stay separate from the empirical score and are
-            never added to it. No trained model is bundled.
+            never added to it. manifest.json, poses.pdbqt and scores.tsv must match the
+            completed run's recorded sha256/bytes. The adapter runs synchronously and
+            bounded (300 s timeout, 16 MiB stdout; it is killed beyond either). No
+            trained model is bundled.
 dock        Run single-complex MC + local docking on prepared .fdmol inputs into --out-dir
             (CPU or CUDA, opt00..opt03, --scoring vina|vinardo; CUDA builds the receptor
             grid on the device and never falls back to CPU). --refine-direct
@@ -236,7 +246,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
         "Input gateway formats (inspect-input): PDB, PDBQT, SDF V2000/V3000, mmCIF atom_site, XYZ"
     );
     println!("External preparation adapter runner (prepare-input): available (no bundled adapter)");
-    println!("External rescoring adapter contract fd-rescore-batch-v1 (rescore): available (no bundled model)");
+    println!("External rescoring subprocess contract (rescore / fd-rescore-batch-v1): available (no bundled ML weights)");
     println!("Direct-sum pose refinement (dock --refine-direct none|rescore|minimize): available");
     println!("AutoDock 4.2 pair scoring (score-pair --ad4): available (CPU pair reference only)");
     println!(
@@ -248,7 +258,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     );
     println!("CUDA hardware probed by status: {}", cuda.hardware_probed);
     println!(
-        "Multi-GPU live hardware scaling, upstream Vina spline tables, external AI rescoring, project license (D-015): not implemented / open"
+        "Multi-GPU CLI fan-out & 2+ GPU live hardware scaling, upstream Vina spline tables, AD4 GPU grids/docking, trained ML rescoring weights, project license (D-015): not implemented / open"
     );
     println!(
         "Open gaps: physical 2+ GPU hardware validation and screen multi-device fan-out; upstream Vina spline tables; AD4 in dock/screen or on GPU; trained external ML model weights; project license (D-015)"
@@ -779,6 +789,7 @@ fn score_pair_ad4(options: &Options) -> Result<(), CliError> {
     println!("distance_angstrom = {distance:.8}");
     println!("charge_a_e = {charge_a:.8}");
     println!("charge_b_e = {charge_b:.8}");
+    println!("charges_e = ({charge_a:.8}, {charge_b:.8})");
     println!("cutoff_angstrom = {:.8}", profile.cutoff_angstrom());
     println!("weights = {:?}", profile.weights());
     println!("unweighted_vdw = {:.12}", value.terms.vdw);

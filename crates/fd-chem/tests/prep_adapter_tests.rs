@@ -445,6 +445,41 @@ fn role_and_output_path_are_enforced() {
         run_error(&linked, &request(MoleculeRole::Ligand)),
         PrepAdapterError::UnsafeOutputPath(path) if path == "link.pdbqt"
     ));
+
+    // Even a link that stays inside the output directory is rejected.
+    let inner = with_script(
+        "cp \"$1/rigid_ligand.pdbqt\" \"$3/real.pdbqt\"\n\
+         ln -s real.pdbqt \"$3/link.pdbqt\"\n\
+         sed 's#^pdbqt .*#pdbqt link.pdbqt#' \"$1/rigid_ligand.fdmol\" > \"$3/molecule.fdmol\"\n",
+    );
+    assert!(matches!(
+        run_error(&inner, &request(MoleculeRole::Ligand)),
+        PrepAdapterError::UnsafeOutputPath(path) if path == "link.pdbqt"
+    ));
+
+    // A symlinked manifest is rejected, not followed.
+    let manifest_link = with_script(
+        "cp \"$1/rigid_ligand.pdbqt\" \"$3/rigid_ligand.pdbqt\"\n\
+         ln -s \"$1/rigid_ligand.fdmol\" \"$3/molecule.fdmol\"\n",
+    );
+    assert!(matches!(
+        run_error(&manifest_link, &request(MoleculeRole::Ligand)),
+        PrepAdapterError::UnsafeOutputPath(path) if path == "molecule.fdmol"
+    ));
+}
+
+#[test]
+fn scratch_files_are_private_to_the_current_user() {
+    let fixture = with_script(
+        "stat -c '%a' \"$2\" \"$(dirname \"$2\")\" \"$3\" > \"$1/modes\"\n\
+         exit 9\n",
+    );
+    let _ = run_error(&fixture, &request(MoleculeRole::Ligand));
+    let modes = fs::read_to_string(fixture.payload.path().join("modes")).unwrap();
+    assert_eq!(
+        modes.split_whitespace().collect::<Vec<_>>(),
+        ["600", "700", "700"]
+    );
 }
 
 #[test]

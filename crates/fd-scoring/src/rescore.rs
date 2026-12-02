@@ -14,12 +14,22 @@ use fd_core::Vec3;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt::{self, Write as _};
-use std::io::{self, Write as _};
+use std::io::{self, Read, Write as _};
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::thread;
+use std::time::{Duration, Instant};
 
 pub const SCHEMA_VERSION: &str = "fd-rescore-batch-v1";
+/// Default wall-clock limit for one adapter run.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
+/// Default cap on adapter stdout bytes.
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_STDERR_BYTES: usize = 64 * 1024;
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
+const POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct RescorePose {
@@ -180,7 +190,20 @@ pub enum RescoreError {
     InvalidResponse(String),
     MissingExecutable(PathBuf),
     AdapterIo(io::Error),
-    AdapterFailed { status: ExitStatus, stderr: String },
+    AdapterFailed {
+        status: ExitStatus,
+        stderr: String,
+    },
+    /// The adapter was killed after running longer than the configured limit.
+    Timeout {
+        limit: Duration,
+        stderr: String,
+    },
+    /// The adapter was killed after writing more stdout than the limit allows.
+    OutputTooLarge {
+        limit: usize,
+        stderr: String,
+    },
 }
 
 impl fmt::Display for RescoreError {
@@ -197,6 +220,12 @@ impl fmt::Display for RescoreError {
             Self::AdapterFailed { status, stderr } => {
                 write!(f, "adapter exited with {status}: {stderr}")
             }
+            Self::Timeout { limit, stderr } => {
+                write!(f, "adapter killed after the {limit:?} timeout: {stderr}")
+            }
+            Self::OutputTooLarge { limit, stderr } => {
+                write!(f, "adapter killed: stdout exceeded {limit} bytes: {stderr}")
+            }
         }
     }
 }
@@ -211,12 +240,44 @@ impl std::error::Error for RescoreError {
 }
 
 /// Runs a caller-selected executable directly, passing arguments verbatim.
-/// This synchronous interface expects a trusted adapter that manages its
-/// execution time and response size.
+/// The run is bounded: the adapter is killed after `timeout`, and stdout over
+/// `max_output_bytes` fails the batch instead of being buffered.
 #[derive(Clone, Debug)]
 pub struct ExternalRescorer {
     executable: PathBuf,
     args: Vec<OsString>,
+    timeout: Duration,
+    max_output_bytes: usize,
+}
+
+/// Reads `reader` to the end, keeping at most `keep` bytes. Returns the kept
+/// bytes and whether more than `keep` bytes were seen. With `stop_on_overflow`
+/// the reader stops (and raises `overflow`) at the first excess byte.
+fn drain_bounded(
+    mut reader: impl Read,
+    keep: usize,
+    stop_on_overflow: bool,
+    overflow: &AtomicBool,
+) -> (Vec<u8>, bool) {
+    let mut kept = Vec::new();
+    let mut exceeded = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        let read = match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        let room = keep.saturating_sub(kept.len());
+        kept.extend_from_slice(&chunk[..read.min(room)]);
+        if read > room {
+            exceeded = true;
+            if stop_on_overflow {
+                overflow.store(true, Ordering::SeqCst);
+                break;
+            }
+        }
+    }
+    (kept, exceeded)
 }
 
 impl ExternalRescorer {
@@ -224,11 +285,25 @@ impl ExternalRescorer {
         Self {
             executable: executable.into(),
             args: Vec::new(),
+            timeout: DEFAULT_TIMEOUT,
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
         }
     }
 
     pub fn with_args(mut self, args: impl IntoIterator<Item = impl Into<OsString>>) -> Self {
         self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    /// Wall-clock limit for one run (default [`DEFAULT_TIMEOUT`]).
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Largest accepted adapter stdout (default [`DEFAULT_MAX_OUTPUT_BYTES`]).
+    pub fn with_max_output_bytes(mut self, max_output_bytes: usize) -> Self {
+        self.max_output_bytes = max_output_bytes;
         self
     }
 
@@ -249,25 +324,90 @@ impl ExternalRescorer {
             })?;
 
         // Drain stdout and stderr while writing stdin, even for a batch
-        // larger than a pipe buffer.
+        // larger than a pipe buffer; poll for exit, timeout and overflow.
+        // Detached threads, because a surviving grandchild can hold the pipes
+        // open after the adapter itself was killed.
         let mut stdin = child.stdin.take().expect("adapter stdin was piped");
-        let (output, write_result) = thread::scope(|scope| {
-            let writer = scope.spawn(move || stdin.write_all(json.as_bytes()));
-            let output = child.wait_with_output();
-            (
-                output,
-                writer.join().expect("adapter stdin writer panicked"),
-            )
+        let stdout = child.stdout.take().expect("adapter stdout was piped");
+        let stderr = child.stderr.take().expect("adapter stderr was piped");
+        let overflow = Arc::new(AtomicBool::new(false));
+        let (limit, timeout) = (self.max_output_bytes, self.timeout);
+        let writer = thread::spawn(move || stdin.write_all(json.as_bytes()));
+        let (out_tx, out_rx) = mpsc::channel();
+        let flag = Arc::clone(&overflow);
+        thread::spawn(move || {
+            let _ = out_tx.send(drain_bounded(stdout, limit, true, &flag));
         });
-        let output = output.map_err(RescoreError::AdapterIo)?;
-        if !output.status.success() {
+        let (err_tx, err_rx) = mpsc::channel();
+        let flag = Arc::clone(&overflow);
+        thread::spawn(move || {
+            let _ = err_tx.send(drain_bounded(stderr, MAX_STDERR_BYTES, false, &flag));
+        });
+        let started = Instant::now();
+        let waited: Result<Result<ExitStatus, ()>, io::Error> = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(Ok(status)),
+                Ok(None) => {}
+                Err(error) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break Err(error);
+                }
+            }
+            if overflow.load(Ordering::SeqCst) || started.elapsed() >= timeout {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Ok(Err(()));
+            }
+            thread::sleep(POLL_INTERVAL);
+        };
+        let out = out_rx.recv_timeout(DRAIN_GRACE).map_err(|_| {
+            RescoreError::AdapterIo(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "adapter stdout stayed open after the adapter exited",
+            ))
+        });
+        let err = err_rx.recv_timeout(DRAIN_GRACE).unwrap_or_default();
+        let write_result = if writer.is_finished() {
+            writer.join().expect("adapter stdin writer panicked")
+        } else {
+            Ok(())
+        };
+        let waited = waited.map_err(RescoreError::AdapterIo);
+        let out = match (&waited, out) {
+            (Ok(Err(())), Err(_)) => (Vec::new(), overflow.load(Ordering::SeqCst)),
+            (_, out) => out?,
+        };
+        let stderr_text = String::from_utf8_lossy(&err.0).into_owned();
+        let status = match waited? {
+            Ok(status) => status,
+            Err(()) if out.1 => {
+                return Err(RescoreError::OutputTooLarge {
+                    limit,
+                    stderr: stderr_text,
+                })
+            }
+            Err(()) => {
+                return Err(RescoreError::Timeout {
+                    limit: timeout,
+                    stderr: stderr_text,
+                })
+            }
+        };
+        if !status.success() {
             return Err(RescoreError::AdapterFailed {
-                status: output.status,
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                status,
+                stderr: stderr_text,
+            });
+        }
+        if out.1 {
+            return Err(RescoreError::OutputTooLarge {
+                limit,
+                stderr: stderr_text,
             });
         }
         write_result.map_err(RescoreError::AdapterIo)?;
-        let response = std::str::from_utf8(&output.stdout)
+        let response = std::str::from_utf8(&out.0)
             .map_err(|_| RescoreError::InvalidResponse("stdout must be UTF-8".into()))?;
         parse_response(response, request)
     }

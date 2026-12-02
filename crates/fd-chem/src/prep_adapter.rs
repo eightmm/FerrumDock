@@ -25,8 +25,8 @@ use crate::molecule::{prepare_molecule, MoleculeRole, PrepareError, PreparedMole
 use crate::sha256_hex;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -378,10 +378,17 @@ impl ExternalPrepAdapter {
         let input_dir = scratch.path.join("in");
         let output_dir = scratch.path.join("out");
         for dir in [&input_dir, &output_dir] {
-            fs::create_dir(dir).map_err(io("create scratch directory"))?;
+            create_private_dir(dir)?;
         }
+        // Immutable root captured before the child runs; output containment is
+        // judged against it, never against a path the child could re-point.
+        let original_out_dir = output_dir
+            .canonicalize()
+            .map_err(io("canonicalize output directory"))?;
         let input_path = input_dir.join(format!("input.{extension}"));
-        fs::write(&input_path, &request.input).map_err(io("write input file"))?;
+        create_private_file(&input_path)?
+            .write_all(&request.input)
+            .map_err(io("write input file"))?;
         let stdout_path = scratch.path.join("stdout.log");
         let stderr_path = scratch.path.join("stderr.log");
 
@@ -392,12 +399,8 @@ impl ExternalPrepAdapter {
             .arg(&output_dir)
             .current_dir(self.config.working_dir.as_deref().unwrap_or(&scratch.path))
             .stdin(Stdio::null())
-            .stdout(Stdio::from(
-                File::create(&stdout_path).map_err(io("create stdout log"))?,
-            ))
-            .stderr(Stdio::from(
-                File::create(&stderr_path).map_err(io("create stderr log"))?,
-            ));
+            .stdout(Stdio::from(create_private_file(&stdout_path)?))
+            .stderr(Stdio::from(create_private_file(&stderr_path)?));
         let started = Instant::now();
         let mut child = command.spawn().map_err(|error| match error.kind() {
             std::io::ErrorKind::NotFound => {
@@ -432,10 +435,12 @@ impl ExternalPrepAdapter {
         }
 
         let manifest_path = output_dir.join(OUTPUT_MANIFEST_NAME);
-        if !manifest_path.is_file() {
-            return Err(PrepAdapterError::MissingOutput(OUTPUT_MANIFEST_NAME));
-        }
-        let manifest_text = read_text(&manifest_path, OUTPUT_MANIFEST_NAME)?;
+        let manifest_text = read_output_text(
+            &original_out_dir,
+            &manifest_path,
+            OUTPUT_MANIFEST_NAME,
+            OUTPUT_MANIFEST_NAME,
+        )?;
         let manifest = parse_manifest(&manifest_text)
             .map_err(|error| PrepAdapterError::InvalidPreparedOutput(error.into()))?;
         let relative =
@@ -452,18 +457,12 @@ impl ExternalPrepAdapter {
             return Err(PrepAdapterError::UnsafeOutputPath(relative.to_owned()));
         }
         let pdbqt_path = output_dir.join(relative);
-        if !pdbqt_path.is_file() {
-            return Err(PrepAdapterError::MissingOutput("pdbqt named by manifest"));
-        }
-        // Symbolic links may not leave the output directory.
-        let inside = match (pdbqt_path.canonicalize(), output_dir.canonicalize()) {
-            (Ok(file), Ok(root)) => file.starts_with(root),
-            _ => false,
-        };
-        if !inside {
-            return Err(PrepAdapterError::UnsafeOutputPath(relative.to_owned()));
-        }
-        let pdbqt_text = read_text(&pdbqt_path, relative)?;
+        let pdbqt_text = read_output_text(
+            &original_out_dir,
+            &pdbqt_path,
+            relative,
+            "pdbqt named by manifest",
+        )?;
         let molecule = prepare_molecule(&manifest_text, &pdbqt_text)
             .map_err(PrepAdapterError::InvalidPreparedOutput)?;
 
@@ -532,6 +531,38 @@ fn io(what: &'static str) -> impl FnOnce(std::io::Error) -> PrepAdapterError {
     move |error| PrepAdapterError::Io { what, error }
 }
 
+/// Reads an adapter output file. Symbolic links (including in the final
+/// component) and non-regular files are rejected, the canonical path must stay
+/// inside `root` (the output directory canonicalized before the child ran),
+/// and the read is bounded.
+fn read_output_text(
+    root: &Path,
+    path: &Path,
+    name: &str,
+    missing: &'static str,
+) -> Result<String, PrepAdapterError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Err(PrepAdapterError::MissingOutput(missing));
+        }
+        Err(error) => {
+            return Err(PrepAdapterError::Io {
+                what: "stat adapter output",
+                error,
+            })
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(PrepAdapterError::UnsafeOutputPath(name.to_owned()));
+    }
+    let inside = path.canonicalize().is_ok_and(|file| file.starts_with(root));
+    if !inside {
+        return Err(PrepAdapterError::UnsafeOutputPath(name.to_owned()));
+    }
+    read_text(path, name)
+}
+
 /// Reads a bounded UTF-8 file; non-UTF-8 content is reported as I/O invalid data.
 fn read_text(path: &Path, name: &str) -> Result<String, PrepAdapterError> {
     let file = File::open(path).map_err(io("open adapter output"))?;
@@ -550,6 +581,30 @@ fn read_text(path: &Path, name: &str) -> Result<String, PrepAdapterError> {
         what: "adapter output is not UTF-8",
         error: std::io::ErrorKind::InvalidData.into(),
     })
+}
+
+/// Creates a directory readable only by the current user (`0o700` on Unix).
+fn create_private_dir(path: &Path) -> Result<(), PrepAdapterError> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path).map_err(io("create scratch directory"))
+}
+
+/// Creates a new file (never following or truncating an existing one) that is
+/// readable only by the current user (`0o600` on Unix).
+fn create_private_file(path: &Path) -> Result<File, PrepAdapterError> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path).map_err(io("create scratch file"))
 }
 
 /// Last bytes of a log file as lossy text; unreadable logs yield an empty string.
@@ -584,7 +639,7 @@ impl Scratch {
             std::process::id(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
-        fs::create_dir(&path).map_err(io("create scratch directory"))?;
+        create_private_dir(&path)?;
         Ok(Self { path })
     }
 }
