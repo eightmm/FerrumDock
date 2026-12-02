@@ -951,7 +951,9 @@ fn drive(
         });
         let result = drive_with_preparer(cfg, tasks, session, |index, block| {
             let next = if block {
-                receiver.recv().map_err(|_| exec_err("preparation worker disconnected"))?
+                receiver
+                    .recv()
+                    .map_err(|_| exec_err("preparation worker disconnected"))?
             } else {
                 match receiver.try_recv() {
                     Ok(next) => next,
@@ -962,7 +964,9 @@ fn drive(
                 }
             };
             if next.0 != index {
-                return Err(exec_err("preparation worker returned an unexpected task ID"));
+                return Err(exec_err(
+                    "preparation worker returned an unexpected task ID",
+                ));
             }
             Ok(Some(next.1))
         });
