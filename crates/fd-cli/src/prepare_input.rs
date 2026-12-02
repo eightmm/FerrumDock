@@ -17,7 +17,7 @@ use fd_chem::manifest::parse_manifest;
 use fd_chem::prep_adapter::{
     ExternalPrepAdapter, PrepAdapterConfig, PrepAdapterError, PrepRequest, OUTPUT_MANIFEST_NAME,
 };
-use fd_chem::{load_prepared_molecule, MoleculeRole};
+use fd_chem::MoleculeRole;
 
 use crate::inspect_input::read_bounded_file;
 use crate::manifest::json_escape;
@@ -294,7 +294,7 @@ fn publish(
     parents: &[PinnedDir],
     canonical_root: &Path,
     rollback: &mut Rollback,
-) -> CliResult {
+) -> Result<fs::File, (u8, String)> {
     let id = staged.id.expect("staged file identity is recorded");
     verify_dirs(parents)?;
     fs::hard_link(&staged.path, dest).map_err(|error| {
@@ -323,13 +323,38 @@ fn publish(
             ),
         ));
     }
-    verify_dirs(parents)
+    verify_dirs(parents)?;
+    Ok(published)
+}
+
+/// Bounded read of a verified published descriptor; it must equal the bytes
+/// the adapter layer already validated through `load_prepared_molecule`.
+fn verify_published(mut file: fs::File, expected: &str, dest: &Path) -> CliResult {
+    use std::io::Read as _;
+    let mut actual = Vec::with_capacity(expected.len());
+    (&mut file)
+        .take(expected.len() as u64 + 1)
+        .read_to_end(&mut actual)
+        .map_err(|error| (1, format!("cannot read {}: {error}", dest.display())))?;
+    if actual != expected.as_bytes() {
+        return Err((
+            1,
+            format!(
+                "{} differs from the validated adapter output",
+                dest.display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Removes everything created for a run unless [`Rollback::commit`] is called,
 /// so a failed preparation never leaves a file that blocks a retry. Entries are
 /// removed only while they still have the recorded `(dev, ino)`, so a
-/// replacement object is never deleted.
+/// replacement object is never deleted. Under `#![forbid(unsafe_code)]` this is
+/// a safe `std` `(dev, ino)` check followed by a path-based unlink, not an
+/// `unlinkat` on a pinned directory descriptor, so a narrow race between the
+/// check and the removal remains.
 #[derive(Default)]
 struct Rollback {
     files: Vec<(PathBuf, FileId)>,
@@ -578,32 +603,26 @@ pub fn run(args: &[String]) -> CliResult {
         &out_chain,
         &canonical_out,
     )?;
-    publish(
+    let pdbqt_file = publish(
         &staged_pdbqt,
         &pdbqt_out,
         &pdbqt_chain,
         &canonical_out,
         &mut rollback,
     )?;
-    publish(
+    let manifest_file = publish(
         &staged_manifest,
         &manifest_out,
         &out_chain,
         &canonical_out,
         &mut rollback,
     )?;
-    // The kept files must pass the same importer that dock and screen use.
-    let reloaded = load_prepared_molecule(&manifest_out).map_err(|error| {
-        (
-            2,
-            format!(
-                "{}: written output failed re-import: {error}",
-                manifest_out.display()
-            ),
-        )
-    })?;
+    // The kept files are checked through the pinned descriptors, never by
+    // reopening a path: content must match what `prepare_molecule` accepted.
+    verify_published(pdbqt_file, &result.pdbqt_text, &pdbqt_out)?;
+    verify_published(manifest_file, &result.manifest_text, &manifest_out)?;
     let provenance = &result.provenance;
-    let atom_count = reloaded.atoms.len();
+    let atom_count = result.molecule.atoms.len();
 
     let mut out = String::new();
     if args.json {

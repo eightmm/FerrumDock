@@ -392,7 +392,7 @@ impl ExternalRescorer {
 
         enum Stop {
             Timeout,
-            Overflow,
+            Overflow(usize),
         }
         let started = Instant::now();
         let waited: Result<Result<std::process::ExitStatus, Stop>, io::Error> = loop {
@@ -405,12 +405,13 @@ impl ExternalRescorer {
                     break Err(error);
                 }
             }
-            let stop = if stdout_file.len().is_ok_and(|len| len > limit as u64)
-                || stderr_file
-                    .len()
-                    .is_ok_and(|len| len > MAX_STDERR_FILE_BYTES)
+            let stop = if stdout_file.len().is_ok_and(|len| len > limit as u64) {
+                Some(Stop::Overflow(limit))
+            } else if stderr_file
+                .len()
+                .is_ok_and(|len| len > MAX_STDERR_FILE_BYTES)
             {
-                Some(Stop::Overflow)
+                Some(Stop::Overflow(MAX_STDERR_FILE_BYTES as usize))
             } else if started.elapsed() >= timeout {
                 Some(Stop::Timeout)
             } else {
@@ -428,9 +429,9 @@ impl ExternalRescorer {
                 .into_owned();
         let status = match waited.map_err(RescoreError::AdapterIo)? {
             Ok(status) => status,
-            Err(Stop::Overflow) => {
+            Err(Stop::Overflow(exceeded)) => {
                 return Err(RescoreError::OutputTooLarge {
-                    limit,
+                    limit: exceeded,
                     stderr: stderr_text,
                 })
             }
@@ -447,9 +448,16 @@ impl ExternalRescorer {
                 stderr: stderr_text,
             });
         }
+        // A fast-exiting adapter can overflow between the last poll and exit.
         if stdout_file.len().map_err(RescoreError::AdapterIo)? > limit as u64 {
             return Err(RescoreError::OutputTooLarge {
                 limit,
+                stderr: stderr_text,
+            });
+        }
+        if stderr_file.len().map_err(RescoreError::AdapterIo)? > MAX_STDERR_FILE_BYTES {
+            return Err(RescoreError::OutputTooLarge {
+                limit: MAX_STDERR_FILE_BYTES as usize,
                 stderr: stderr_text,
             });
         }

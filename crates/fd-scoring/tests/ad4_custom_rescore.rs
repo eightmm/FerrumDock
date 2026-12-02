@@ -803,6 +803,29 @@ mod rescoring {
         }
 
         #[test]
+        fn fast_exit_stderr_flood_is_rejected_after_clean_exit() {
+            let fixture = AdapterFixture::new();
+            fs::write(
+                fixture.dir.join("stderr_flood.sh"),
+                "head -c 5000000 /dev/zero | tr '\\0' 'e' >&2\nexit 0\n",
+            )
+            .unwrap();
+            let result = ExternalRescorer::new("/bin/sh")
+                .with_args([fixture.dir.join("stderr_flood.sh")])
+                .run(&request());
+            assert!(
+                matches!(
+                    result,
+                    Err(RescoreError::OutputTooLarge {
+                        limit: 4_194_304,
+                        ..
+                    })
+                ),
+                "{result:?}"
+            );
+        }
+
+        #[test]
         fn background_grandchild_holding_stdio_cannot_stall_the_host() {
             use std::time::{Duration, Instant};
             let fixture = AdapterFixture::new();

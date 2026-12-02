@@ -1,18 +1,20 @@
 # Optional CPU output worker
 
-Stacked on device workers (#9) and prepared prefetch (#7).
 `screen --output-worker` moves owned prepared molecular data and completed
-search results into a bounded CPU writer. Only grid dimensions are copied;
-no CUDA context, grid or device workspace is transferred. The owner may
-continue preparing/searching while output is produced. Output credits and
-host admission count remain held until matching write acknowledgement;
-the batch manifest requires all writes to be acknowledged. A slow writer
-blocks admission or submission rather than being treated as a scheduler stall.
+search results into a bounded CPU writer. The shard owner's CUDA context, grid
+and device workspaces stay on its thread. The writer receives a copy of the
+grid dimensions. The owner may continue preparing and searching while output
+is produced. Output credits and host admission count remain held until the
+matching write acknowledgement. The batch manifest requires acknowledgement
+of all writes. A slow writer can block admission or submission through normal
+scheduler backpressure.
 Fatal worker failures withhold the batch completion marker and join workers.
 
 The job channel has one waiting slot plus one active writer; acknowledgement
-count is bounded by admitted tasks. One optional writer per device is an
-initial implementation, not a shared I/O pool. This does not create true
-asynchronous CUDA transfer or cross-ligand kernels. Compare serial versus
-prefetch+writer wall time and output fidelity. No measured speedup or GPU
-validation is claimed.
+count is bounded by admitted tasks. Each active device shard has its own
+optional writer. Unsharded screening uses one writer when enabled. Shared I/O
+pooling, asynchronous CUDA transfer and cross-ligand kernel integration are
+outside the CPU writer's scope. Compare wall time and output fidelity for
+sequential execution and for prefetch with the writer enabled. Speedup and
+GPU validation of this overlap remain unverified.
+[Prepared prefetch](prepared-prefetch.md), [Multi-device runtime](multi-device-runtime.md)

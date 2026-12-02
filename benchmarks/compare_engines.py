@@ -100,6 +100,19 @@ def parse_poses(path):
     return poses
 
 
+AD_TYPE_ELEMENT = {"A": "C", "C": "C", "NA": "N", "N": "N", "OA": "O", "O": "O",
+                   "SA": "S", "S": "S", "HD": "H", "H": "H"}
+AD_TYPE_EXACT = {"P", "F", "CL", "BR", "I", "FE", "MG", "ZN", "MN", "CA"}
+
+
+def ad_type_element(ad_type):
+    """Element implied by an AutoDock4 atom type, or None if unknown."""
+    key = ad_type.strip().upper()
+    if key in AD_TYPE_ELEMENT:
+        return AD_TYPE_ELEMENT[key]
+    return key if key in AD_TYPE_EXACT else None
+
+
 def load_case(directory):
     directory = directory.resolve()
     paths = {name: directory / filename for name, filename in {
@@ -123,8 +136,9 @@ def load_case(directory):
     if any(not all(math.isfinite(v) for v in p) or len(p) != 3 for p in reference.values()):
         raise ValueError("invalid reference coordinates")
     for atom in ref:
-        if template[atom["serial"]][0][0] != atom["atom_name"].strip():
-            raise ValueError("reference atom name disagrees with prepared ligand")
+        expected = ad_type_element(template[atom["serial"]][0][1])
+        if expected is None or atom["element"].strip().upper() != expected:
+            raise ValueError("reference element disagrees with prepared ligand")
         if math.dist(template[atom["serial"]][1], reference[atom["serial"]]) > 0.002:
             raise ValueError("reference coordinates disagree with prepared input")
     for field in ("center", "size"):

@@ -1,5 +1,6 @@
 """Dependency-free policy tests; actual chemistry requires pinned tools."""
 import importlib.util
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -35,6 +36,35 @@ class ReceptorPolicy(unittest.TestCase):
         data = (line(1) + "\n" + line(1)).encode()
         with self.assertRaisesRegex(ValueError, "duplicate"):
             PREP.select_receptor(data, None, False)
+
+    def test_intra_chain_ter_preserved(self):
+        data = "\n".join([line(1), "TER", "TER", line(2), "TER   ", line(3, chain="B")]) + "\n"
+        records, selected, _ = PREP.select_receptor(data.encode(), None, False)
+        self.assertEqual(len(selected), 3)
+        self.assertEqual(records, [line(1), "TER", line(2), "TER", line(3, chain="B"), "TER"])
+
+
+class Publish(unittest.TestCase):
+    def test_existing_empty_directory_rejected_untouched(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage, out = Path(tmp) / "stage", Path(tmp) / "out"
+            stage.mkdir()
+            out.mkdir()
+            (stage / "a").write_text("x")
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                PREP.publish_staged(stage, out, ("a",))
+            self.assertEqual(list(out.iterdir()), [])
+
+    def test_publish_and_rollback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage, out = Path(tmp) / "stage", Path(tmp) / "out"
+            stage.mkdir()
+            (stage / "a").write_text("x")
+            with self.assertRaises(OSError):
+                PREP.publish_staged(stage, out, ("a", "missing"))
+            self.assertFalse(out.exists())
+            PREP.publish_staged(stage, out, ("a",))
+            self.assertEqual((out / "a").read_text(), "x")
 
 
 if __name__ == "__main__":

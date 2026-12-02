@@ -41,3 +41,30 @@ class Metrics(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LoadCase(unittest.TestCase):
+    ROOT = Path(__file__).resolve().parents[2] / "fixtures" / "pdb_complexes"
+
+    def test_default_fixtures_load(self):
+        for name in ("3ptb", "1stp", "1hsg", "10gs"):
+            with self.subTest(name=name):
+                BENCH.load_case(self.ROOT / name)
+
+    def test_element_mismatch_rejected(self):
+        import json
+        import shutil
+        with tempfile.TemporaryDirectory() as tmp:
+            case = Path(tmp) / "case"
+            shutil.copytree(self.ROOT / "3ptb", case)
+            path = case / "crystal_ligand_heavy.json"
+            ref = json.loads(path.read_text())
+            ref[0]["element"] = "FE"
+            path.write_text(json.dumps(ref))
+            with self.assertRaisesRegex(ValueError, "element"):
+                BENCH.load_case(case)
+
+    def test_ad_type_mapping(self):
+        self.assertEqual(BENCH.ad_type_element("OA"), "O")
+        self.assertEqual(BENCH.ad_type_element("Cl"), "CL")
+        self.assertIsNone(BENCH.ad_type_element("XX"))

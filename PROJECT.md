@@ -100,10 +100,16 @@ select the static shard runtime, with batch rows in manifest order. Physical
   from a private stdin file. Runners poll child status and enforce limits.
   Timeout cleanup kills and reaps the direct child. The executable runs
   with the caller's permissions.
-- `prepare-input` pins directories and staged files by `(dev, ino)`, uses
-  atomic no-clobber hard-link publication per file, rechecks the published
-  inode and containment, and re-imports the pair. Rollback checks object
-  identity before removing files and newly created empty directories.
+- Under `#![forbid(unsafe_code)]`, `prepare-input` records directory and staged
+  file identities as `(dev, ino)` and publishes the PDBQT followed by
+  `molecule.fdmol` with per-file atomic, no-clobber `std::fs::hard_link` calls.
+  On Linux it checks staging and publication descriptors against the output
+  root via `/proc/self/fd` and reopens published files with
+  `O_NOFOLLOW | O_NONBLOCK`. It verifies the published inode and parent
+  directory identities and re-imports the pair. Rollback checks recorded
+  identities before attempting path-based removal of files and newly created
+  empty directories. These checks provide best-effort containment in safe Rust.
+  [Preparation CLI](crates/fd-cli/src/prepare_input.rs)
 - `rescore` requires a completed `fd-dock-run-v1` manifest and verifies
   `scores.tsv` and `poses.pdbqt` against their SHA-256 digests and byte
   counts in `manifest.json`. The manifest is the caller-supplied trust
@@ -129,9 +135,9 @@ pinned chemistry and external-engine checks are tracked separately.
 [Recorded verification](docs/release-checklist.md#3-recorded-verification-2026-12-02)
 
 License and distribution remain open (`D-015`/`Q-019`). The workspace
-sets `publish = false`. AD4 GPU grids/docking, trained ML weights, upstream
-Vina spline tables, physical 2+ GPU execution and device-resident MC have
-separate implementation or validation gates.
+sets `publish = false` and has no `LICENSE` file. AD4 GPU grids/docking,
+trained ML weights, upstream Vina spline tables, physical 2+ GPU execution
+and device-resident MC have separate implementation or validation gates.
 [Open decisions](docs/open-decisions.md), [Release checklist](docs/release-checklist.md)
 
 ## Execution roadmap

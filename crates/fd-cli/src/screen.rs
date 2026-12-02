@@ -1447,14 +1447,23 @@ fn drive_loop(
                 },
             };
             pending.pop_front();
+            let progress_before = progress;
             progress = true;
             let def = &tasks[index];
             let (prepared, prep_elapsed_ms) = prepared;
             match prepared {
-                Err((_, message)) => {
-                    pipeline
-                        .admit(placeholder_spec(index))
-                        .map_err(|e| pipe_err("admit", e))?;
+                Err((code, message)) => {
+                    if let Err(error) = pipeline.admit(placeholder_spec(index)) {
+                        if pipeline.ledger().terminal(TaskId(index as u64)).is_none() {
+                            // Host-credit backpressure: retry once the writer
+                            // releases credits instead of aborting the batch.
+                            deferred = Some((Err((code, message)), prep_elapsed_ms));
+                            pending.push_front(index);
+                            progress = progress_before;
+                            break;
+                        }
+                        return Err(pipe_err("admit", error));
+                    }
                     pipeline
                         .finish_preparation(TaskId(index as u64), Err(Failure::Chemistry), now)
                         .map_err(|e| pipe_err("finish_preparation", e))?;
@@ -1504,6 +1513,7 @@ fn drive_loop(
                                 deferred =
                                     Some((Ok((prepared, key, grid_bytes, spec)), prep_elapsed_ms));
                                 pending.push_front(index);
+                                progress = progress_before;
                                 break;
                             }
                         }
@@ -1804,6 +1814,7 @@ fn add_stats(total: &mut Stats, source: &Stats) {
     total.grid_evictions += source.grid_evictions;
     total.grid_build_failures += source.grid_build_failures;
     total.grid_build_ms += source.grid_build_ms;
+    total.grid_build_failed_ms += source.grid_build_failed_ms;
     total.batches += source.batches;
     total.max_batch_tasks = total.max_batch_tasks.max(source.max_batch_tasks);
 }
@@ -2243,8 +2254,13 @@ fn format_batch_json(
         "    \"device_budget_bytes\": {},",
         cfg.device_budget_bytes
     );
-    let _ = writeln!(out, "    \"devices\": {},", cfg.devices.len());
-    let _ = writeln!(out, "    \"device_ordinals\": {:?},", cfg.devices);
+    let cuda_devices: &[i32] = if cfg.backend == BackendKind::Cuda {
+        &cfg.devices
+    } else {
+        &[]
+    };
+    let _ = writeln!(out, "    \"devices\": {},", cuda_devices.len());
+    let _ = writeln!(out, "    \"device_ordinals\": {:?},", cuda_devices);
     let _ = writeln!(
         out,
         "    \"max_inflight_per_device\": {},",
@@ -2253,7 +2269,9 @@ fn format_batch_json(
     let _ = writeln!(
         out,
         "    \"routing\": {}",
-        json_escape(if cfg.devices.len() > 1 {
+        json_escape(if cfg.backend != BackendKind::Cuda {
+            "cpu"
+        } else if cfg.devices.len() > 1 {
             "static-estimated-work-shards"
         } else {
             "single-device"

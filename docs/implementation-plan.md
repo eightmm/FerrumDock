@@ -1,10 +1,11 @@
 # Implementation plan and CLI handoff
 
-Status: experimental CPU/CUDA single-complex docking and single-device screening
-run on prepared inputs. The implementation also includes shared-grid CUDA batch
-solving, a CUDA device pool, CPU AD4/custom pair scoring, expanded raw-input
-inspection, and external preparation and rescoring commands. Wave G1 CLI
-integration and its verification are recorded below. Updated 2026-12-02.
+Experimental CPU/CUDA single-complex docking and screening run on prepared
+inputs. CUDA screening supports static sharding across selected devices. The
+implementation also includes shared-grid CUDA batch solving, a CUDA device
+pool, CPU AD4/custom pair scoring, expanded raw-input inspection, and external
+preparation and rescoring commands. Wave G1 CLI integration and its verification
+are recorded below. Updated 2026-12-02.
 
 See the [release checklist](release-checklist.md) for the support matrix and
 [bootstrap validation](bootstrap-validation.md) for historical checks.
@@ -39,8 +40,8 @@ The synthetic optimizer demo and pair-scoring command check development plumbing
 
 > The next validation work includes the FD-003.04 upstream per-term/gradient
 > comparison, a broader FD-009 budget and time-to-target study, and FD-011
-> physical validation when a 2+ GPU host is available. FD-011 also has open
-> CLI fan-out work.
+> live validation of static CLI sharding when a 2+ GPU host is available.
+> Dynamic scheduling and scaling measurements remain open for FD-011.
 > Record the actual device, driver and toolchain for each GPU measurement.
 
 Task completion requires source, tests, and evidence recorded together. A task is not complete because its future interface is declared. A later session should update this document with a commit or report link, rather than silently changing a checkbox.
@@ -61,8 +62,8 @@ All paths marked *planned* are proposed destinations, not existing implementatio
 | FD-007 | Monte Carlo search and candidate output | FD-006 | `fd-optim` (`mc_search`, `rmsd`) | Implemented (`4f2cdda`, `988fa87`): CPU MC + generic `PoseSearchEvaluator` batched trait |
 | FD-008 | Real docking CLI and baseline validation | FD-007 | `fd-cli` (`dock`, `writer`, `manifest`), `dock_real_pdb` | Experimental CPU/CUDA `dock`, Vina/Vinardo, optional CPU final direct refinement (Q-007), and [FD-008.04 86-run PyPI Vina 1.2.7 comparison](../benchmarks/fd008_upstream_comparison.md) |
 | FD-009 | Controlled optimizer comparisons | FD-008 | `fd-cuda` (`fd009_optimizer_bench`), `benchmarks/` | Blackwell measurements include symmetry-corrected RMSD, three seeds and history ablation. `opt00` remains the default. [Report](../benchmarks/fd009_optimizer_report.md) |
-| FD-010 | Batched screening and scheduling | FD-008 | `fd-optim` (`scheduler`, `streaming`), `fd-cli` (`screen`), `fd-cuda::cross_ligand` | Single-device CLI with bucketing and stage timings plus a separate shared-grid CUDA solver. [Single-device report](../benchmarks/fd010_screening_report.md) |
-| FD-011 | Receptor heterogeneity and multi-GPU | FD-010 | `fd-cuda::multi_gpu` | Pool implemented with live single-GPU and simulated 2/4-device tests. `screen --device-ordinals` validates before execution. Physical 2+ GPU validation, CLI fan-out and scaling remain open |
+| FD-010 | Batched screening and scheduling | FD-008 | `fd-optim` (`scheduler`, `streaming`), `fd-cli` (`screen`), `fd-cuda::cross_ligand` | CLI bucketing and stage timings measured on one device. The shared-grid CUDA solver has separate library coverage. [Single-device report](../benchmarks/fd010_screening_report.md) |
+| FD-011 | Receptor heterogeneity and multi-GPU | FD-010 | `fd-cuda::multi_gpu`, `fd-cli` (`screen`) | Pool implemented with live single-GPU and simulated 2/4-device tests. `screen --devices` / `--device-ordinals` validates selected ordinals before dispatching static CUDA shards. Live validation on 2+ physical GPUs, dynamic scheduling and scaling measurements remain open. [Runtime](multi-device-runtime.md) |
 | FD-012 | External rescoring adapter | FD-008, separately prioritized | `fd_scoring::rescore`, `fd-cli` | FD-012.01/.02 and `ferrumdock rescore` implement the no-gradient subprocess boundary. Trained weights and search integration remain open |
 | FD-013 | Initial supported release, environment matrix and packaging | FD-008, toolchain work begins with FD-004 | `docs/release-checklist.md`, CI | Checklist current. License (`D-015`/`Q-019`) and packaging remain open |
 | FD-014 | Additional empirical scorer profiles and native extension mechanism | FD-008, separately prioritized | `fd-scoring`, profile typing and CUDA variants | Vinardo on CPU/CUDA and CLI. FD-014.03/.04 add `score-pair --ad4` for CPU AD4.2 pair scoring and seven composable CPU terms in the library. AD4 GPU grids and docking remain unimplemented |
@@ -320,8 +321,9 @@ Blackwell Max-Q (CC 12.0, driver 580.178.04), and bundled PTX. The
 - **FD-011 (`01b30b4`)**: `multi_gpu` owns a worker and byte-bounded grid cache
   per ordinal, with static partitioning or a work queue and per-device failure
   records. Evidence covers a single live GPU and fault injection with 2/4
-  simulated devices. Physical multi-GPU validation, CLI fan-out, a paired-batch
-  comparator and scaling measurements remain open.
+  simulated devices. The CLI now runs static device shards. Live validation on
+  2+ physical GPUs, a paired-batch comparator, dynamic CLI scheduling and
+  scaling measurements remain open.
   [Device pool](../crates/fd-cuda/src/multi_gpu.rs), [integration tests](../crates/fd-cuda/tests/multi_gpu_and_batch.rs)
 - **FD-012.01/.02 (`075dc3a`)**: `fd-rescore-batch-v1` uses a synchronous
   subprocess with an explicit coordinate copy. It validates pose IDs and atom
@@ -350,11 +352,14 @@ The CPU verification includes subprocess stub tests for `prepare-input` and
 `rescore`, the typed AD4 CPU pair path, and raw-format inspection. Both SDF
 versions use `--format sdf`. XYZ remains `inspected-only` without preparation
 policy enforcement because it carries no chain, bond or model state.
-`screen --device-ordinals` uses `MultiGpuConfig` for pre-run validation. One
-ordinal selects the single-device CUDA path. A valid list of two or more
-exits with code 1 before any task runs. Vina/Vinardo still use the analytic
-pair potential. Upstream Vina spline tables are unimplemented.
-[CLI handoff](cli-handoff.md#current-and-wave-g-cli), [verification](release-checklist.md#3-recorded-verification-2026-12-02)
+At the Wave G1 revision, `screen --device-ordinals` used `MultiGpuConfig` for
+pre-run validation. One ordinal selected the single-device CUDA path, and a
+valid list of two or more exited with code 1 before any task ran. The current
+runtime dispatches static shards for two or more visible ordinals. Vina/Vinardo
+still use the analytic pair potential. Upstream Vina spline tables are
+unimplemented.
+[CLI handoff](cli-handoff.md#current-and-wave-g-cli), [verification](release-checklist.md#3-recorded-verification-2026-12-02),
+[Current runtime](multi-device-runtime.md)
 
 ## Required completion note
 

@@ -1002,3 +1002,71 @@ fn output_worker_drains_before_batch_publication() {
     }
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn failed_preparation_under_output_worker_backpressure_keeps_batch_files() {
+    let dir = scratch("prep-backpressure");
+    let missing = |id: &str| {
+        format!(
+            r#"{{"task_id": "{id}", "receptor": "{}", "ligand": "{}", "box_json": "{}"}}"#,
+            complex_file("3ptb", "no-such-receptor.fdmol"),
+            complex_file("3ptb", "ligand.fdmol"),
+            complex_file("3ptb", "box.json"),
+        )
+    };
+    let manifest = write_manifest(
+        &dir,
+        &[
+            task("good-1", "3ptb", ""),
+            missing("bad-1"),
+            missing("bad-2"),
+            task("good-2", "3ptb", r#", "seed": 9"#),
+            missing("bad-3"),
+        ],
+    );
+    let out = dir.join("out");
+    let output = screen(
+        &manifest,
+        &out,
+        &[
+            &FAST[..],
+            &["--prep-prefetch", "--output-worker", "--max-inflight", "1"],
+        ]
+        .concat(),
+    );
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout_count(&output, "tasks_completed"), 2);
+    assert_eq!(stdout_count(&output, "tasks_failed"), 3);
+    let rows = summary_rows(&out);
+    assert_eq!(rows.len(), 5);
+    for id in ["bad-1", "bad-2", "bad-3"] {
+        let row = rows.iter().find(|r| r["task_id"] == id).unwrap();
+        assert_eq!(row["failure_kind"], "preparation");
+    }
+    let batch = fs::read_to_string(out.join("batch_manifest.json")).unwrap();
+    assert!(batch.contains("\"credits_released\": true"));
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cpu_manifest_reports_no_cuda_devices() {
+    let dir = scratch("cpu-devices");
+    let manifest = write_manifest(&dir, &[task("a", "3ptb", "")]);
+    let out = dir.join("out");
+    let output = screen(&manifest, &out, &FAST);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let batch = fs::read_to_string(out.join("batch_manifest.json")).unwrap();
+    assert!(batch.contains("\"devices\": 0,"), "{batch}");
+    assert!(batch.contains("\"device_ordinals\": [],"), "{batch}");
+    assert!(batch.contains("\"routing\": \"cpu\""), "{batch}");
+    let _ = fs::remove_dir_all(dir);
+}

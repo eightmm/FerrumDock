@@ -664,3 +664,16 @@ fn large_stderr_is_drained_and_bounded() {
         other => panic!("unexpected {other:?}"),
     }
 }
+
+#[test]
+fn fast_exit_stderr_flood_is_rejected_after_clean_exit() {
+    let fixture = with_script("head -c 5000000 /dev/zero | tr '\\0' 'e' >&2\nexit 0\n");
+    match run_error(&fixture, &request(MoleculeRole::Ligand)) {
+        PrepAdapterError::OutputTooLarge { file, bytes, limit } => {
+            assert_eq!(file, "stderr");
+            assert_eq!(limit, 4 * 1024 * 1024);
+            assert!(bytes > limit);
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}

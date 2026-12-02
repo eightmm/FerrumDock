@@ -1,9 +1,9 @@
 # Next device search and heterogeneous execution increment
 
-This PR adds actual checked host packing of several independently typed
-ligands and their logical chains, with explicit flat ranges, local atom
-indices and task identity. It does not add a CUDA launch or change the
-bundled PTX. Existing single-ligand CUDA remains the correctness reference.
+`fd-cuda::heterogeneous` provides checked host packing of several independently
+typed ligands and their logical chains, with explicit flat ranges, local atom
+indices and task identity. CUDA launch support for this layout and the matching
+bundled PTX remain future work. Single-ligand CUDA is the correctness reference.
 
 ## Cross-ligand kernel
 
@@ -37,7 +37,8 @@ candidate compression and alternative search schedules are later experiments.
 
 ## Validation / implementation sequence
 
-1. Host pack spans and compatibility; tests in heterogeneous.rs.
+1. Checked host packing and compatibility are implemented and tested in
+   `heterogeneous.rs`.
 2. Implement single-receptor hetero local-solve kernel and checked C layout;
    mixed atom/torsion/pair sizes, single vs batched numerical/pose parity.
 3. Generate PTX using the pinned toolchain and update ABI/build provenance;
@@ -51,7 +52,7 @@ candidate compression and alternative search schedules are later experiments.
    end-to-end wall time at matched docking quality. Then evaluate pinned
    double-buffering and CUDA Graphs; no blanket performance claim.
 
-GPU kernels/PTX generation/live tests are not possible in the current
-editing environment. This PR establishes a reviewable host data boundary
-without fabricating device execution. Related runtime stack: #7, #9, #11.
-Related preparation and comparator: #8, #10.
+CUDA implementation, PTX generation and live device validation remain open.
+[Prepared prefetch](prepared-prefetch.md), [Multi-device runtime](multi-device-runtime.md),
+[Output worker](output-worker.md), [Raw preparation bridge](raw-preparation-bridge.md),
+[External benchmark runner](external-benchmark-runner.md)

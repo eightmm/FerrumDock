@@ -45,10 +45,23 @@ def select_receptor(data, chains, drop_hetero):
         raise ValueError("select one model before preparation")
     if any(line.startswith("ANISOU") and len(line) < 27 for line in lines):
         raise ValueError("truncated ANISOU record")
-    records = [line for line in lines if line.startswith(("ATOM  ", "HETATM"))]
     selected = []
     discarded = []
-    for line in records:
+    # Preserve original chain order; reject interleaved chains rather than
+    # silently reordering a structure or inventing missing TER semantics.
+    # Explicit source TER records after selected atoms of the current chain
+    # are kept once; chain transitions and EOF still emit TER.
+    encountered = set()
+    previous = None
+    out = []
+    for line in lines:
+        if line.startswith("TER"):
+            if (previous is not None and out[-1] != "TER"
+                    and (len(line) < 22 or line[21] in (" ", previous))):
+                out.append("TER")
+            continue
+        if not line.startswith(("ATOM  ", "HETATM")):
+            continue
         if len(line) < 78:
             raise ValueError("truncated coordinate or element field")
         if chains and line[21] not in chains:
@@ -68,6 +81,15 @@ def select_receptor(data, chains, drop_hetero):
         if not line[76:78].strip():
             raise ValueError("missing element field")
         selected.append(line)
+        chain = line[21]
+        if chain != previous:
+            if chain in encountered:
+                raise ValueError("interleaved chains are unsupported")
+            if previous is not None and out[-1] != "TER":
+                out.append("TER")
+            encountered.add(chain)
+            previous = chain
+        out.append(line)
     if not selected:
         raise ValueError("no selected protein atoms")
     if chains and set(chains) != {line[21] for line in selected}:
@@ -75,22 +97,8 @@ def select_receptor(data, chains, drop_hetero):
     serials = [int(line[6:11]) for line in selected]
     if len(set(serials)) != len(serials):
         raise ValueError("duplicate selected atom serial")
-    # Preserve original chain order; reject interleaved chains rather than
-    # silently reordering a structure or inventing missing TER semantics.
-    encountered = set()
-    previous = None
-    out = []
-    for line in selected:
-        chain = line[21]
-        if chain != previous:
-            if chain in encountered:
-                raise ValueError("interleaved chains are unsupported")
-            if previous is not None:
-                out.append("TER")
-            encountered.add(chain)
-            previous = chain
-        out.append(line)
-    out.append("TER")
+    if out[-1] != "TER":
+        out.append("TER")
     return out, selected, discarded
 
 
@@ -339,6 +347,28 @@ def prepare_ligand(mol):
     return text, bonds, parents, serial_of, len(rotatable)
 
 
+def publish_staged(stage, out, names):
+    """Create `out` exclusively and hard-link staged files into it.
+
+    An existing path (even an empty directory) is never adopted or modified;
+    on failure only the entries created here are removed.
+    """
+    try:
+        out.mkdir(exist_ok=False)
+    except FileExistsError:
+        raise ValueError(f"output already exists: {out}") from None
+    linked = []
+    try:
+        for name in names:
+            os.link(stage / name, out / name)
+            linked.append(name)
+    except BaseException:
+        for name in linked:
+            (out / name).unlink(missing_ok=True)
+        out.rmdir()
+        raise
+
+
 def run(args):
     data = read_bounded(args.input)
     load_backend()
@@ -404,9 +434,7 @@ def run(args):
                       "strict_validator": "inspect-prepared",
                       "validator_binary_sha256": sha256(Path(args.ferrumdock).read_bytes())}
         (stage / "preparation.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
-        if out.exists():
-            raise ValueError(f"output appeared during preparation: {out}")
-        os.rename(stage, out)
+        publish_staged(stage, out, (f"{role}.pdbqt", f"{role}.fdmol", "preparation.json"))
 
 
 def main():

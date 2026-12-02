@@ -1,8 +1,12 @@
-# Optional raw-input preparation bridge (FD-015/016)
+# Optional raw-input preparation bridge
 
-Prototype local CLI, not a completed automatic preparation runtime. It reuses
-the existing real-PDB fixture preparation logic and the strict Rust fdmol-v1
-importer. Install the exact fixture-tested RDKit/Meeko versions and their
+The standalone prototype supports the FD-001 prepared-input work on atom
+mapping (FD-001.01), charge and hydrogen state (FD-001.03), and fixture
+provenance (FD-001.06). It reuses the real-PDB fixture preparation logic and
+the strict Rust `fdmol-v1` importer.
+[Implementation backlog](implementation-backlog.md#fd-001--prepared-molecular-input)
+
+Install the exact fixture-tested RDKit/Meeko versions and their
 dependencies yourself in an isolated environment (see fixtures/pdb_complexes/prepare.py);
 the bridge checks RDKit 2026.9.3 and Meeko 0.8.0. No package installation or
 network access by the adapter. Its full dependency lock and live adapter test

@@ -387,14 +387,15 @@ impl ExternalPrepAdapter {
         let original_out_dir = output_dir
             .canonicalize()
             .map_err(io("canonicalize output directory"))?;
+        let root_dev = output_device(&original_out_dir)?;
         let input_path = input_dir.join(format!("input.{extension}"));
         create_private_file(&input_path)?
             .write_all(&request.input)
             .map_err(io("write input file"))?;
 
         // Child stdio goes to private files in a scratch directory outside the
-        // adapter output directory: no pipes, no reader threads, so a descendant
-        // that inherits stdio can neither block nor outlive the run's cleanup.
+        // adapter output directory: no pipes and no reader threads, so a
+        // descendant that inherits stdio cannot block the parent's I/O.
         // The parent keeps its own descriptors and never reopens by path.
         let log_dir = scratch.path.join("log");
         create_private_dir(&log_dir)?;
@@ -462,6 +463,17 @@ impl ExternalPrepAdapter {
             std::thread::sleep(POLL_INTERVAL);
         };
         let elapsed = started.elapsed();
+        // A fast-exiting child can flood stdio between the last poll and exit.
+        for (name, file) in [("stdout", &stdout_file), ("stderr", &stderr_file)] {
+            let len = file.metadata().map_or(0, |meta| meta.len());
+            if len > MAX_STDIO_LOG_BYTES {
+                return Err(PrepAdapterError::OutputTooLarge {
+                    file: name.to_owned(),
+                    bytes: len,
+                    limit: MAX_STDIO_LOG_BYTES,
+                });
+            }
+        }
         let stderr_bytes = read_log_head(&mut stderr_file);
         if !status.success() {
             return Err(PrepAdapterError::NonZeroExit {
@@ -472,6 +484,7 @@ impl ExternalPrepAdapter {
 
         let manifest_text = read_output_text(
             &original_out_dir,
+            root_dev,
             Path::new(OUTPUT_MANIFEST_NAME),
             OUTPUT_MANIFEST_NAME,
             OUTPUT_MANIFEST_NAME,
@@ -493,6 +506,7 @@ impl ExternalPrepAdapter {
         }
         let pdbqt_text = read_output_text(
             &original_out_dir,
+            root_dev,
             Path::new(relative),
             relative,
             "pdbqt named by manifest",
@@ -572,6 +586,7 @@ fn io(what: &'static str) -> impl FnOnce(std::io::Error) -> PrepAdapterError {
 /// regular file whose canonical path stays inside `root`, and the read is bounded.
 fn read_output_text(
     root: &Path,
+    root_dev: u64,
     relative: &Path,
     name: &str,
     missing: &'static str,
@@ -617,7 +632,7 @@ fn read_output_text(
     let inside = current
         .canonicalize()
         .is_ok_and(|file| file.starts_with(root));
-    if !regular || !inside || !descriptor_inside(&file, root) {
+    if !regular || !inside || !descriptor_inside(&file, root, root_dev) {
         return Err(unsafe_path());
     }
     read_text(file, name)
@@ -626,12 +641,12 @@ fn read_output_text(
 /// Validates the opened descriptor itself (not a path that could be re-pointed):
 /// on Linux its `/proc/self/fd` target must be a live absolute path under `root`
 /// on the same device. Other platforms rely on the path checks alone.
-fn descriptor_inside(file: &File, root: &Path) -> bool {
+fn descriptor_inside(file: &File, root: &Path, root_dev: u64) -> bool {
     #[cfg(target_os = "linux")]
     {
         use std::os::fd::AsRawFd;
         use std::os::unix::fs::MetadataExt;
-        let (Ok(meta), Ok(root_meta)) = (file.metadata(), fs::metadata(root)) else {
+        let Ok(meta) = file.metadata() else {
             return false;
         };
         let Ok(target) = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())) else {
@@ -640,12 +655,28 @@ fn descriptor_inside(file: &File, root: &Path) -> bool {
         target.is_absolute()
             && !target.to_string_lossy().ends_with(" (deleted)")
             && target.starts_with(root)
-            && meta.dev() == root_meta.dev()
+            && meta.dev() == root_dev
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (file, root);
+        let _ = (file, root, root_dev);
         true
+    }
+}
+
+/// Device of the output root, captured before the child runs (0 off Linux).
+fn output_device(root: &Path) -> Result<u64, PrepAdapterError> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(fs::metadata(root)
+            .map_err(io("stat output directory"))?
+            .dev())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = root;
+        Ok(0)
     }
 }
 
