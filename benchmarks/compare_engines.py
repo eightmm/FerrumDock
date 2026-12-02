@@ -100,17 +100,23 @@ def parse_poses(path):
     return poses
 
 
-AD_TYPE_ELEMENT = {"A": "C", "C": "C", "NA": "N", "N": "N", "OA": "O", "O": "O",
-                   "SA": "S", "S": "S", "HD": "H", "H": "H"}
-AD_TYPE_EXACT = {"P", "F", "CL", "BR", "I", "FE", "MG", "ZN", "MN", "CA"}
+AD_TYPE_TO_ELEMENT = {
+    "C": "C", "A": "C",
+    "N": "N", "NA": "N",
+    "O": "O", "OA": "O",
+    "P": "P",
+    "S": "S", "SA": "S",
+    "H": "H", "HD": "H",
+    "F": "F", "I": "I",
+    "Mg": "MG", "Mn": "MN", "Zn": "ZN", "Ca": "CA", "Fe": "FE",
+    "Cl": "CL", "Br": "BR",
+    "Si": "SI", "At": "AT",
+}
 
 
 def ad_type_element(ad_type):
-    """Element implied by an AutoDock4 atom type, or None if unknown."""
-    key = ad_type.strip().upper()
-    if key in AD_TYPE_ELEMENT:
-        return AD_TYPE_ELEMENT[key]
-    return key if key in AD_TYPE_EXACT else None
+    """Element implied by a case-sensitive AutoDock4 atom type, or None."""
+    return AD_TYPE_TO_ELEMENT.get(ad_type.strip())
 
 
 def load_case(directory):

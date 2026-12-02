@@ -792,13 +792,23 @@ mod rescoring {
                 .with_args([fixture.dir.join("flood.sh")])
                 .with_max_output_bytes(1024)
                 .run(&request());
-            assert!(
-                matches!(
-                    result,
-                    Err(RescoreError::OutputTooLarge { limit: 1024, .. })
-                ),
-                "{result:?}"
-            );
+            match &result {
+                Err(
+                    err @ RescoreError::OutputTooLarge {
+                        stream: "stdout",
+                        limit: 1024,
+                        killed: true,
+                        ..
+                    },
+                ) => {
+                    let text = err.to_string();
+                    assert!(
+                        text.contains("adapter killed: stdout exceeded 1024"),
+                        "{text}"
+                    );
+                }
+                other => panic!("{other:?}"),
+            }
             assert!(started.elapsed() < Duration::from_secs(10));
         }
 
@@ -813,16 +823,23 @@ mod rescoring {
             let result = ExternalRescorer::new("/bin/sh")
                 .with_args([fixture.dir.join("stderr_flood.sh")])
                 .run(&request());
-            assert!(
-                matches!(
-                    result,
-                    Err(RescoreError::OutputTooLarge {
+            match &result {
+                Err(
+                    err @ RescoreError::OutputTooLarge {
+                        stream: "stderr",
                         limit: 4_194_304,
+                        killed: false,
                         ..
-                    })
-                ),
-                "{result:?}"
-            );
+                    },
+                ) => {
+                    let text = err.to_string();
+                    assert!(text.contains("stderr exceeded"), "{text}");
+                    assert!(text.contains("output rejected"), "{text}");
+                    assert!(!text.contains("stdout"), "{text}");
+                    assert!(!text.contains("killed"), "{text}");
+                }
+                other => panic!("{other:?}"),
+            }
         }
 
         #[test]

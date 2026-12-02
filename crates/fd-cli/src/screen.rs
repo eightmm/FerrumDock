@@ -963,6 +963,7 @@ struct Stats {
     grid_build_failed_ms: f64,
     batches: usize,
     max_batch_tasks: usize,
+    prep_backpressure_deferrals: usize,
 }
 
 struct Outcome {
@@ -1457,6 +1458,7 @@ fn drive_loop(
                         if pipeline.ledger().terminal(TaskId(index as u64)).is_none() {
                             // Host-credit backpressure: retry once the writer
                             // releases credits instead of aborting the batch.
+                            stats.prep_backpressure_deferrals += 1;
                             deferred = Some((Err((code, message)), prep_elapsed_ms));
                             pending.push_front(index);
                             progress = progress_before;
@@ -2660,6 +2662,120 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
 mod tests {
     use super::*;
     use crate::dock::checked_effort;
+
+    #[test]
+    fn failed_preparation_defers_while_write_holds_credits_then_completes() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        const BUDGET: u64 = 64 << 20;
+        let fixtures = format!(
+            "{}/../../fixtures/pdb_complexes/3ptb",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let out = std::env::temp_dir().join(format!("fd-screen-bp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&out);
+        fs::create_dir_all(&out).unwrap();
+        let task = |id: &str| {
+            format!(
+                r#"{{"task_id": "{id}", "receptor": "{fixtures}/receptor.fdmol", "ligand": "{fixtures}/ligand.fdmol", "box_json": "{fixtures}/box.json"}}"#
+            )
+        };
+        let argv: Vec<String> = [
+            "--manifest",
+            "unused.json",
+            "--out-dir",
+            out.to_str().unwrap(),
+            "--exhaustiveness",
+            "2",
+            "--mc-steps",
+            "3",
+            "--local-evals",
+            "32",
+            "--num-modes",
+            "3",
+            "--spacing",
+            "1.0",
+            "--max-inflight",
+            "2",
+            "--host-budget-mib",
+            "64",
+            "--output-worker",
+        ]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+        let cfg = parse_args(&argv).unwrap();
+        let text = format!("{{\"tasks\": [{}, {}]}}", task("good"), task("bad"));
+        let tasks = parse_manifest(&text, Path::new("."), &cfg).unwrap();
+
+        // The writer withholds its acknowledgement until the failed
+        // preparation has been handed to admission. Credits are released only
+        // by the main thread's `drain`, which runs before admission, so the
+        // placeholder admission must meet `Backpressure`.
+        let write_started = Arc::new(AtomicBool::new(false));
+        let prep_delivered = Arc::new(AtomicBool::new(false));
+        let wait_for = |flag: &AtomicBool| {
+            for _ in 0..3000 {
+                if flag.load(SeqCst) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            panic!("timed out waiting for the admission handshake");
+        };
+        let outcome = std::thread::scope(|scope| {
+            let (jobs_tx, jobs_rx) = sync_channel::<WriteJob>(1);
+            let (acks_tx, acks_rx) = channel::<WriteAck>();
+            let (started, delivered) = (write_started.clone(), prep_delivered.clone());
+            let worker = scope.spawn(move || {
+                while let Ok(job) = jobs_rx.recv() {
+                    started.store(true, SeqCst);
+                    wait_for(&delivered);
+                    if acks_tx.send(finish_job(job)).is_err() {
+                        break;
+                    }
+                }
+            });
+            let mut queue = OutputQueue::new(Some((jobs_tx, acks_rx)));
+            let (started, delivered) = (write_started.clone(), prep_delivered.clone());
+            let outcome = drive_loop(
+                &cfg,
+                &tasks,
+                None,
+                |index, may_block| {
+                    if index == 0 {
+                        let (result, ms) = prepare_one(0, &tasks[0]);
+                        // The in-flight write owns the whole output byte budget.
+                        let result = result.map(|(p, key, grid_bytes, mut spec)| {
+                            spec.work.output_bytes = BUDGET;
+                            (p, key, grid_bytes, spec)
+                        });
+                        return Ok(Some((result, ms)));
+                    }
+                    if !may_block && !started.load(SeqCst) {
+                        return Ok(None);
+                    }
+                    wait_for(&started);
+                    delivered.store(true, SeqCst);
+                    Ok(Some((Err((1, "missing receptor".to_owned())), 0.0)))
+                },
+                &mut queue,
+            );
+            drop(queue);
+            worker.join().unwrap();
+            outcome
+        })
+        .unwrap();
+        let _ = fs::remove_dir_all(&out);
+
+        assert!(outcome.stats.prep_backpressure_deferrals >= 1);
+        assert!(outcome.credits_released && outcome.drained);
+        assert_eq!(outcome.records.len(), 2);
+        assert_eq!(outcome.records[0].status, "completed");
+        assert_eq!(outcome.records[1].failure_kind, "preparation");
+    }
 
     #[test]
     fn failed_search_timing_and_artifact_order_are_preserved() {

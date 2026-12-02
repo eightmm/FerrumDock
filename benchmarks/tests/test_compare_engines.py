@@ -67,4 +67,8 @@ class LoadCase(unittest.TestCase):
     def test_ad_type_mapping(self):
         self.assertEqual(BENCH.ad_type_element("OA"), "O")
         self.assertEqual(BENCH.ad_type_element("Cl"), "CL")
-        self.assertIsNone(BENCH.ad_type_element("XX"))
+        self.assertEqual(BENCH.ad_type_element("Si"), "SI")
+        self.assertEqual(BENCH.ad_type_element("At"), "AT")
+        self.assertEqual(BENCH.ad_type_element("NA"), "N")
+        for bad in ("Na", "cl", "XX"):
+            self.assertIsNone(BENCH.ad_type_element(bad))

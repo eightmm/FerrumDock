@@ -246,10 +246,15 @@ child, which is the process killed and reaped on timeout. Executables run
 with the caller's permissions.
 
 `prepare-input` checks destination directories and staged files by `(dev, ino)`.
-It publishes the PDBQT and then `molecule.fdmol` using atomic no-clobber hard
-links per file, rechecks the published inode and reimports the pair. Rollback
-removes recorded files and empty directories only while their identities
-still match. `rescore` requires a completed `fd-dock-run-v1` and verifies
+It publishes the PDBQT and then `molecule.fdmol` using atomic no-clobber
+`std::fs::hard_link` per file, checking descriptors via `O_NOFOLLOW |
+O_NONBLOCK` and `/proc/self/fd`. It verifies bounded descriptor reads
+byte-for-byte against the in-memory adapter output already validated by
+`prepare_molecule`, then reconfirms that both published paths still resolve to
+the verified inodes and parent directories before committing rollback. Under
+`#![forbid(unsafe_code)]`, rollback checks recorded `(dev, ino)` identities
+before path-based removal, which leaves a narrow check-then-unlink race rather
+than using raw C `unlinkat` FFI. `rescore` requires a completed `fd-dock-run-v1` and verifies
 the SHA-256 and byte counts of `poses.pdbqt` and `scores.tsv` using
 `manifest.json` as the trust anchor. The command then publishes the result
 JSON via a no-clobber hard link. [Preparation CLI](../crates/fd-cli/src/prepare_input.rs),

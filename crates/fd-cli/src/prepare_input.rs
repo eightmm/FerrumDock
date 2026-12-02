@@ -327,6 +327,34 @@ fn publish(
     Ok(published)
 }
 
+/// Re-resolves a published path and requires it to still be the verified inode
+/// inside the verified parent chain and output root.
+fn confirm_published(
+    dest: &Path,
+    expected_id: FileId,
+    parents: &[PinnedDir],
+    canonical_root: &Path,
+) -> CliResult {
+    let changed = || {
+        (
+            1,
+            format!(
+                "{} changed during publication; refusing to continue",
+                dest.display()
+            ),
+        )
+    };
+    let file = open_nofollow(dest).map_err(|_| changed())?;
+    let meta = file.metadata().map_err(|_| changed())?;
+    if !(meta.is_file()
+        && file_id(&meta) == expected_id
+        && descriptor_inside(&file, canonical_root))
+    {
+        return Err(changed());
+    }
+    verify_dirs(parents)
+}
+
 /// Bounded read of a verified published descriptor; it must equal the bytes
 /// the adapter layer already validated through `load_prepared_molecule`.
 fn verify_published(mut file: fs::File, expected: &str, dest: &Path) -> CliResult {
@@ -621,6 +649,20 @@ pub fn run(args: &[String]) -> CliResult {
     // reopening a path: content must match what `prepare_molecule` accepted.
     verify_published(pdbqt_file, &result.pdbqt_text, &pdbqt_out)?;
     verify_published(manifest_file, &result.manifest_text, &manifest_out)?;
+    // A swap or unlink between publication and commit must roll back.
+    let confirm = |staged: &Staged| staged.id.ok_or((1, "staged identity missing".to_string()));
+    confirm_published(
+        &pdbqt_out,
+        confirm(&staged_pdbqt)?,
+        &pdbqt_chain,
+        &canonical_out,
+    )?;
+    confirm_published(
+        &manifest_out,
+        confirm(&staged_manifest)?,
+        &out_chain,
+        &canonical_out,
+    )?;
     let provenance = &result.provenance;
     let atom_count = result.molecule.atoms.len();
 

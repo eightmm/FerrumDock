@@ -105,10 +105,14 @@ select the static shard runtime, with batch rows in manifest order. Physical
   `molecule.fdmol` with per-file atomic, no-clobber `std::fs::hard_link` calls.
   On Linux it checks staging and publication descriptors against the output
   root via `/proc/self/fd` and reopens published files with
-  `O_NOFOLLOW | O_NONBLOCK`. It verifies the published inode and parent
-  directory identities and re-imports the pair. Rollback checks recorded
-  identities before attempting path-based removal of files and newly created
-  empty directories. These checks provide best-effort containment in safe Rust.
+  `O_NOFOLLOW | O_NONBLOCK`. Bounded descriptor reads are verified
+  byte-for-byte against the in-memory adapter output already validated by
+  `prepare_molecule`. Before committing rollback it reconfirms that both
+  published paths still resolve to the verified inodes and parent directories.
+  Rollback checks recorded `(dev, ino)` identities before path-based removal of
+  files and newly created empty directories. Without raw C `unlinkat` FFI this
+  leaves a narrow check-then-unlink race, so containment is best-effort in
+  safe Rust.
   [Preparation CLI](crates/fd-cli/src/prepare_input.rs)
 - `rescore` requires a completed `fd-dock-run-v1` manifest and verifies
   `scores.tsv` and `poses.pdbqt` against their SHA-256 digests and byte

@@ -5,12 +5,15 @@ No downloads or automatic environment installation. Not a general chemistry
 toolkit, not a CLI runtime integration, and not proof of upstream score parity.
 """
 import argparse
+import ctypes
+import errno
 import hashlib
 import io
 import json
 import math
 import os
 import subprocess
+import sys
 import tempfile
 from collections import Counter
 from importlib.metadata import version
@@ -265,6 +268,52 @@ def graph_from(mol, serial_of, rotatable=frozenset()):
     return bonds, parents
 
 
+def atom_segments(pdb_lines):
+    """Heavy-atom (coords, TER-segment) pairs from ATOM records."""
+    seg, seen, out = 0, False, []
+    for line in pdb_lines:
+        if line.startswith("ATOM  "):
+            seen = True
+            if line[76:78].strip() not in ("H", "D"):
+                out.append((xyz(line), seg))
+        elif line.startswith("TER") and seen:
+            seg += 1
+            seen = False
+    return out
+
+
+def monomer_segments(pdb_lines, monomers):
+    """TER segment of every monomer, matched by heavy-atom coordinates."""
+    cells = {}
+    for coords, seg in atom_segments(pdb_lines):
+        cells.setdefault(tuple(round(c / 0.01) for c in coords), []).append((coords, seg))
+    result = {}
+    for key, monomer in monomers.items():
+        conformer = monomer.rdkit_mol.GetConformer()
+        found = set()
+        for atom in monomer.rdkit_mol.GetAtoms():
+            if atom.GetAtomicNum() <= 1:
+                continue
+            position = tuple(conformer.GetAtomPosition(atom.GetIdx()))
+            base = tuple(round(c / 0.01) for c in position)
+            matches = {seg for dx in (-1, 0, 1) for dy in (-1, 0, 1) for dz in (-1, 0, 1)
+                       for coords, seg in cells.get((base[0] + dx, base[1] + dy, base[2] + dz), ())
+                       if math.dist(coords, position) <= 2e-3}
+            if not matches:
+                raise ValueError(f"monomer {key} heavy atom {atom.GetIdx()} not found in receptor input")
+            found |= matches
+        if len(found) != 1:
+            raise ValueError(f"monomer {key} spans multiple TER segments")
+        result[key] = found.pop()
+    return result
+
+
+def validate_inter_residue_bonds(segments, links):
+    for first, atom_a, second, atom_b in links:
+        if segments[first] != segments[second] and not (atom_a == "SG" and atom_b == "SG"):
+            raise ValueError(f"inter-residue bond {first}:{atom_a}-{second}:{atom_b} crosses explicit TER boundary")
+
+
 def prepare_receptor(pdb_lines):
     templates = ResidueChemTemplates.create_from_defaults()
     polymer = Polymer.from_pdb_string("\n".join(pdb_lines) + "\n", templates, MoleculePreparation())
@@ -288,6 +337,8 @@ def prepare_receptor(pdb_lines):
             b = monomers[second].mapidx_from_raw[raw_b]
             editable.AddBond(offsets[first] + a, offsets[second] + b, Chem.BondType.SINGLE)
             links.append((first, monomers[first].atom_names[a], second, monomers[second].atom_names[b]))
+
+    validate_inter_residue_bonds(monomer_segments(pdb_lines, monomers), links)
 
     # Same iteration order as write_from_polymer, verified atom by atom.
     written = pdbqt_atoms(text)
@@ -347,26 +398,20 @@ def prepare_ligand(mol):
     return text, bonds, parents, serial_of, len(rotatable)
 
 
-def publish_staged(stage, out, names):
-    """Create `out` exclusively and hard-link staged files into it.
-
-    An existing path (even an empty directory) is never adopted or modified;
-    on failure only the entries created here are removed.
-    """
-    try:
-        out.mkdir(exist_ok=False)
-    except FileExistsError:
-        raise ValueError(f"output already exists: {out}") from None
-    linked = []
-    try:
-        for name in names:
-            os.link(stage / name, out / name)
-            linked.append(name)
-    except BaseException:
-        for name in linked:
-            (out / name).unlink(missing_ok=True)
-        out.rmdir()
-        raise
+def publish_directory(stage, out):
+    """Atomically rename `stage` to a non-existent `out` (Linux renameat2)."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if not sys.platform.startswith("linux") or not hasattr(libc, "renameat2"):
+        raise RuntimeError("atomic no-clobber directory publication requires Linux renameat2")
+    AT_FDCWD, RENAME_NOREPLACE = -100, 1
+    libc.renameat2.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+    libc.renameat2.restype = ctypes.c_int
+    rc = libc.renameat2(AT_FDCWD, os.fsencode(stage), AT_FDCWD, os.fsencode(out), RENAME_NOREPLACE)
+    if rc != 0:
+        err = ctypes.get_errno()
+        if err == errno.EEXIST:
+            raise ValueError(f"output already exists: {out}")
+        raise OSError(err, os.strerror(err), str(stage), None, str(out))
 
 
 def run(args):
@@ -434,7 +479,7 @@ def run(args):
                       "strict_validator": "inspect-prepared",
                       "validator_binary_sha256": sha256(Path(args.ferrumdock).read_bytes())}
         (stage / "preparation.json").write_text(json.dumps(provenance, indent=2) + "\n", encoding="utf-8")
-        publish_staged(stage, out, (f"{role}.pdbqt", f"{role}.fdmol", "preparation.json"))
+        publish_directory(stage, out)
 
 
 def main():

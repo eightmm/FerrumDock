@@ -1030,7 +1030,7 @@ fn failed_preparation_under_output_worker_backpressure_keeps_batch_files() {
         &out,
         &[
             &FAST[..],
-            &["--prep-prefetch", "--output-worker", "--max-inflight", "1"],
+            &["--prep-prefetch", "--output-worker", "--max-inflight", "2"],
         ]
         .concat(),
     );

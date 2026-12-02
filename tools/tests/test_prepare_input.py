@@ -44,6 +44,19 @@ class ReceptorPolicy(unittest.TestCase):
         self.assertEqual(records, [line(1), "TER", line(2), "TER", line(3, chain="B"), "TER"])
 
 
+class InterResidueBonds(unittest.TestCase):
+    def test_atom_segments_split_on_ter(self):
+        lines = [line(1), "TER", "TER", line(2, chain="B"), "TER"]
+        self.assertEqual([seg for _, seg in PREP.atom_segments(lines)], [0, 1])
+
+    def test_cross_ter_policy(self):
+        segs = {"A": 0, "B": 1, "C": 0}
+        with self.assertRaisesRegex(ValueError, "crosses explicit TER"):
+            PREP.validate_inter_residue_bonds(segs, [("A", "C", "B", "N")])
+        PREP.validate_inter_residue_bonds(segs, [("A", "SG", "B", "SG")])
+        PREP.validate_inter_residue_bonds(segs, [("A", "C", "C", "N")])
+
+
 class Publish(unittest.TestCase):
     def test_existing_empty_directory_rejected_untouched(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -52,20 +65,24 @@ class Publish(unittest.TestCase):
             out.mkdir()
             (stage / "a").write_text("x")
             with self.assertRaisesRegex(ValueError, "already exists"):
-                PREP.publish_staged(stage, out, ("a",))
+                PREP.publish_directory(stage, out)
             self.assertEqual(list(out.iterdir()), [])
+            self.assertTrue((stage / "a").exists())
 
-    def test_publish_and_rollback(self):
+    def test_existing_file_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stage, out = Path(tmp) / "stage", Path(tmp) / "out"
+            stage.mkdir()
+            out.write_text("keep")
+            with self.assertRaisesRegex(ValueError, "already exists"):
+                PREP.publish_directory(stage, out)
+            self.assertEqual(out.read_text(), "keep")
+
+    def test_publish_populated_stage(self):
         with tempfile.TemporaryDirectory() as tmp:
             stage, out = Path(tmp) / "stage", Path(tmp) / "out"
             stage.mkdir()
             (stage / "a").write_text("x")
-            with self.assertRaises(OSError):
-                PREP.publish_staged(stage, out, ("a", "missing"))
-            self.assertFalse(out.exists())
-            PREP.publish_staged(stage, out, ("a",))
+            PREP.publish_directory(stage, out)
             self.assertEqual((out / "a").read_text(), "x")
-
-
-if __name__ == "__main__":
-    unittest.main()
+            self.assertFalse(stage.exists())

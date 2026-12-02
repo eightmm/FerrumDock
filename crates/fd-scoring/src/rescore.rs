@@ -201,9 +201,12 @@ pub enum RescoreError {
         limit: Duration,
         stderr: String,
     },
-    /// The adapter was killed after writing more stdout than the limit allows.
+    /// The adapter wrote more stdout or stderr than the limit allows. `killed`
+    /// is false when the overflow was only found after a clean exit.
     OutputTooLarge {
+        stream: &'static str,
         limit: usize,
+        killed: bool,
         stderr: String,
     },
 }
@@ -225,9 +228,24 @@ impl fmt::Display for RescoreError {
             Self::Timeout { limit, stderr } => {
                 write!(f, "adapter killed after the {limit:?} timeout: {stderr}")
             }
-            Self::OutputTooLarge { limit, stderr } => {
-                write!(f, "adapter killed: stdout exceeded {limit} bytes: {stderr}")
-            }
+            Self::OutputTooLarge {
+                stream,
+                limit,
+                killed: true,
+                stderr,
+            } => write!(
+                f,
+                "adapter killed: {stream} exceeded {limit} bytes: {stderr}"
+            ),
+            Self::OutputTooLarge {
+                stream,
+                limit,
+                killed: false,
+                stderr,
+            } => write!(
+                f,
+                "adapter output rejected: {stream} exceeded {limit} bytes: {stderr}"
+            ),
         }
     }
 }
@@ -392,7 +410,7 @@ impl ExternalRescorer {
 
         enum Stop {
             Timeout,
-            Overflow(usize),
+            Overflow { stream: &'static str, limit: usize },
         }
         let started = Instant::now();
         let waited: Result<Result<std::process::ExitStatus, Stop>, io::Error> = loop {
@@ -406,12 +424,18 @@ impl ExternalRescorer {
                 }
             }
             let stop = if stdout_file.len().is_ok_and(|len| len > limit as u64) {
-                Some(Stop::Overflow(limit))
+                Some(Stop::Overflow {
+                    stream: "stdout",
+                    limit,
+                })
             } else if stderr_file
                 .len()
                 .is_ok_and(|len| len > MAX_STDERR_FILE_BYTES)
             {
-                Some(Stop::Overflow(MAX_STDERR_FILE_BYTES as usize))
+                Some(Stop::Overflow {
+                    stream: "stderr",
+                    limit: MAX_STDERR_FILE_BYTES as usize,
+                })
             } else if started.elapsed() >= timeout {
                 Some(Stop::Timeout)
             } else {
@@ -429,9 +453,11 @@ impl ExternalRescorer {
                 .into_owned();
         let status = match waited.map_err(RescoreError::AdapterIo)? {
             Ok(status) => status,
-            Err(Stop::Overflow(exceeded)) => {
+            Err(Stop::Overflow { stream, limit }) => {
                 return Err(RescoreError::OutputTooLarge {
-                    limit: exceeded,
+                    stream,
+                    limit,
+                    killed: true,
                     stderr: stderr_text,
                 })
             }
@@ -451,13 +477,17 @@ impl ExternalRescorer {
         // A fast-exiting adapter can overflow between the last poll and exit.
         if stdout_file.len().map_err(RescoreError::AdapterIo)? > limit as u64 {
             return Err(RescoreError::OutputTooLarge {
+                stream: "stdout",
                 limit,
+                killed: false,
                 stderr: stderr_text,
             });
         }
         if stderr_file.len().map_err(RescoreError::AdapterIo)? > MAX_STDERR_FILE_BYTES {
             return Err(RescoreError::OutputTooLarge {
+                stream: "stderr",
                 limit: MAX_STDERR_FILE_BYTES as usize,
+                killed: false,
                 stderr: stderr_text,
             });
         }
