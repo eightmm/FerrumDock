@@ -25,6 +25,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
       - name: CPU numerical and CLI tests
         run: cargo test --workspace --locked --offline
+      - name: Benchmark harness unit tests
+        run: cargo test -p fd-cuda --example fd009_optimizer_bench --locked --offline
       - name: Build CLI
         run: cargo build --release --locked --offline -p fd-cli
       - name: Reference smoke checks
@@ -33,6 +35,11 @@ jobs:
           ./target/release/ferrumdock atom-types
           ./target/release/ferrumdock inspect-pdbqt examples/atom-records.pdbqt
           ./target/release/ferrumdock plan --backend cuda --optimizer bfgs
+          ./target/release/ferrumdock plan --backend cuda --optimizer opt01
           ./target/release/ferrumdock demo
           ./target/release/ferrumdock score-pair --distance 4.0 --hydrophobic
           ./target/release/ferrumdock score-pair --distance 3.4 --xs-a N_D --xs-b O_A
+          ./target/release/ferrumdock inspect-input --help >/dev/null
+          ./target/release/ferrumdock score-complex --help >/dev/null
+          ./target/release/ferrumdock dock --help >/dev/null
+          ./target/release/ferrumdock screen --help >/dev/null

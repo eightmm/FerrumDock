@@ -1,7 +1,12 @@
-//! Availability boundary for the planned CUDA backend.
+//! Experimental CUDA backend boundary and host wrappers.
 //!
-//! CUDA hardware probing is explicit and dynamically loads the driver. Full
-//! docking remains unavailable and never falls back to a CPU demonstration.
+//! Provides dynamically loaded CUDA Driver API access (`libcuda.so.1` on
+//! 64-bit Linux) for pair evaluation, device receptor-grid construction (Vina
+//! and Vinardo), pose grid evaluation, and batched `opt00`..`opt03` local
+//! optimization. [`status`] and [`require_backend`] report build-time backend
+//! capability without probing hardware; runtime device access is explicit via
+//! [`probe_cuda_devices`] or [`CudaSession::new`] and never silently falls back
+//! to CPU.
 
 #![deny(unsafe_code)]
 
@@ -24,11 +29,30 @@ pub struct BackendStatus {
     pub reason: &'static str,
 }
 
+/// Report build-time CUDA backend capability without probing hardware.
+///
+/// On 64-bit Linux, experimental pair evaluation, device receptor-grid build,
+/// pose grid evaluation, and batched `opt00`..`opt03` local optimization
+/// kernels are compiled in with bundled `sm_75` PTX (or `nvcc` output when
+/// `FD_CUDA_COMPILE_NVCC=1`), while runtime driver/GPU presence is checked
+/// separately on execution and never silently falls back to CPU.
 pub const fn status() -> BackendStatus {
-    BackendStatus {
-        implemented: false,
-        hardware_probed: false,
-        reason: "CUDA docking is not implemented; see docs/implementation-plan.md",
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    {
+        BackendStatus {
+            implemented: true,
+            hardware_probed: false,
+            reason: "experimental CUDA grid build and batched opt00..opt03 local optimization compiled (requires CUDA driver/GPU at runtime; never falls back to CPU)",
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+    {
+        BackendStatus {
+            implemented: false,
+            hardware_probed: false,
+            reason:
+                "CUDA driver loading is only supported on 64-bit Linux; never falls back to CPU",
+        }
     }
 }
 
@@ -43,9 +67,17 @@ impl fmt::Display for BackendUnavailable {
 
 impl Error for BackendUnavailable {}
 
-/// Reject execution until real kernels and a validated runtime exist.
+/// Verify build-time CUDA backend support without probing hardware.
+///
+/// Succeeds when the experimental CUDA backend is compiled for this target;
+/// runtime driver loading and device checks happen explicitly in
+/// [`probe_cuda_devices`] and [`CudaSession::new`] with no CPU fallback.
 pub fn require_backend() -> Result<(), BackendUnavailable> {
-    Err(BackendUnavailable)
+    if status().implemented {
+        Ok(())
+    } else {
+        Err(BackendUnavailable)
+    }
 }
 
 /// A prepared atom site. Coordinates and radius are in angstroms.
@@ -387,10 +419,18 @@ mod abi_tests {
         );
     }
     #[test]
-    fn full_backend_remains_unavailable() {
-        assert!(!status().implemented);
-        assert!(!status().hardware_probed);
-        assert_eq!(require_backend(), Err(BackendUnavailable));
+    fn backend_status_reflects_build_capability_without_probing_hardware() {
+        let s = status();
+        assert!(!s.hardware_probed);
+        assert!(!s.reason.is_empty());
+        assert_eq!(BackendUnavailable.to_string(), s.reason);
+        if cfg!(all(target_os = "linux", target_pointer_width = "64")) {
+            assert!(s.implemented);
+            assert_eq!(require_backend(), Ok(()));
+        } else {
+            assert!(!s.implemented);
+            assert_eq!(require_backend(), Err(BackendUnavailable));
+        }
     }
 }
 

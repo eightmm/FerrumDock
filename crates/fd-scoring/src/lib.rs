@@ -1,8 +1,11 @@
-//! Analytic f64 references for five Vina pair terms and a synthetic objective.
+//! Analytic f64 Vina and Vinardo pair terms, rigid-receptor grids, molecular
+//! objectives, and Vina-form score reporting.
 //!
-//! This is **not** Vina/GNINA scoring parity. Atom typing, chemical preparation,
-//! intramolecular exclusions, torsional normalization, receptor grids, and full
-//! molecular scoring are not implemented. Inputs are already typed atom sites.
+//! This is **not** Vina/GNINA scoring parity: energies use analytic pair terms
+//! rather than upstream spline tables, and chemical perception/preparation are
+//! not implemented here (`fd-chem` imports externally prepared molecules with
+//! declared covalent graphs and assigns XS types; `fd-scoring` consumes already
+//! typed sites and explicit intramolecular pair lists).
 //! The functional forms and default weights are documented in AutoDock Vina:
 //! <https://github.com/forlilab/AutoDock-Vina/blob/bb64e5e26b520569a86360d69248069b5e665b3f/src/lib/potentials.h>
 //! and `src/lib/vina.h`. This code independently implements those equations.

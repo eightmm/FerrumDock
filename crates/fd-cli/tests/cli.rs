@@ -57,20 +57,50 @@ fn unavailable_docking_cannot_create_an_output_or_report_success() {
 
 #[test]
 fn valid_plans_never_claim_execution() {
-    let output = run(&[
-        "plan",
-        "--backend",
-        "cuda",
-        "--optimizer",
-        "lbfgs",
-        "--seed",
-        "0",
-    ]);
-    assert!(output.status.success());
-    let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.contains("executable = false"));
-    assert!(text.contains("optimizer = lbfgs"));
-    assert!(text.contains("seed = 0"));
+    let default_plan = run(&["plan"]);
+    assert!(default_plan.status.success());
+    let default_text = String::from_utf8(default_plan.stdout).unwrap();
+    assert!(default_text.contains("executable = false"));
+    assert!(default_text.contains("optimizer = opt00\n"));
+    assert!(!default_text.contains("remain unimplemented"));
+    assert!(default_text.contains("ferrumdock dock"));
+    assert!(default_text.contains("ferrumdock screen"));
+
+    for opt in ["opt00", "opt01", "opt02", "opt03"] {
+        let output = run(&[
+            "plan",
+            "--backend",
+            "cuda",
+            "--optimizer",
+            opt,
+            "--seed",
+            "0",
+        ]);
+        assert!(output.status.success(), "{opt}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("executable = false"));
+        assert!(text.contains(&format!("optimizer = {opt}\n")));
+        assert!(text.contains("seed = 0"));
+    }
+
+    for (alias, canonical) in [("bfgs", "opt00"), ("lbfgs", "opt01"), ("adadelta", "opt03")] {
+        let output = run(&[
+            "plan",
+            "--backend",
+            "cuda",
+            "--optimizer",
+            alias,
+            "--seed",
+            "0",
+        ]);
+        assert!(output.status.success(), "{alias}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("executable = false"));
+        assert!(text.contains(&format!(
+            "optimizer = {alias} (legacy alias for {canonical})\n"
+        )));
+        assert!(text.contains("seed = 0"));
+    }
 }
 
 #[test]
@@ -228,6 +258,8 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
         "Vinardo scoring profile (--scoring vinardo): available",
         "Raw input gateway inspection (inspect-input): available",
         "Single-device receptor-cached streaming screening CLI (screen): available",
+        "CUDA backend build status: implemented=true, reason=\"experimental CUDA grid build and batched opt00..opt03 local optimization compiled (requires CUDA driver/GPU at runtime; never falls back to CPU)\"",
+        "CUDA hardware probed by status: false",
         "Multi-GPU live hardware scaling, upstream Vina spline tables, external AI rescoring, project license (D-015): not implemented / open",
     ] {
         assert!(text.lines().any(|found| found == line), "{line}");
@@ -504,6 +536,7 @@ fn help_lists_wave2_commands_and_options() {
     for needle in [
         "ferrumdock inspect-input PATH",
         "ferrumdock screen --manifest PATH --out-dir DIR",
+        "[--optimizer opt00|opt01|opt02|opt03|bfgs|lbfgs|adadelta]",
         "[--scoring vina|vinardo]",
         "--grid-cache-entries N",
     ] {

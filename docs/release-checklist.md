@@ -33,10 +33,10 @@ beyond commands and targets verified in an actual run.
 ## 3. Current verified results (2026-12-02)
 
 CPU gate on this revision (`cargo test --workspace --locked --offline`, Rust
-1.85.1, debug profile): **235 passed, 0 failed, 13 ignored** (live-GPU tests that need a CUDA device) across 15 test binaries: fd-chem 37+27+5+8, fd-cli 11+21+5+5+4, fd-core 11, fd-cuda 20, fd-optim 31+22, fd-scoring 15+13; `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` also passed. Command-surface check (`ferrumdock status`/`--help`)
+1.85.1, debug profile): **249 passed, 0 failed, 13 ignored** (live-GPU tests that need a CUDA device) across 15 test binaries: fd-chem 37+27+5+8, fd-cli 19+23+5+5+6, fd-core 11, fd-cuda 21, fd-optim 31+22, fd-scoring 16+13; `cargo test -p fd-cuda --example fd009_optimizer_bench --locked --offline` (**1 passed**), `cargo fmt --all -- --check`, and `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` also passed. Command-surface check (`ferrumdock status`/`--help`)
 lists `dock`, `screen`, `inspect-input`, `score-complex --scoring vinardo`, `plan`,
 `score-pair`, `inspect-pdbqt`, `inspect-prepared`, `atom-types` and `demo`.
-GPU lane: `cargo test -p fd-cuda --locked --offline -- --include-ignored --test-threads=1` passed 29/29 (65 s) and `cargo test -p fd-cli --test dock_real_pdb --test screen_cli --locked --offline -- --ignored --test-threads=1` passed the 4 live-GPU tests (CUDA dock on `3ptb`/`10gs`, all four optimizers with device grids, Vinardo, and four-complex `screen` with cached device grids), on the RTX PRO 6000 Blackwell Max-Q (CC 12.0, driver 580.178.04). FD-009 measurements:
+GPU lane (recorded at `b141a18` prior to the `3be3bad`..`038d093` follow-up tests, which added 1 CPU unit test in `fd-cuda` for 21+9=30 total tests): `cargo test -p fd-cuda --locked --offline -- --include-ignored --test-threads=1` passed 29/29 (65 s) and `cargo test -p fd-cli --test dock_real_pdb --test screen_cli --locked --offline -- --ignored --test-threads=1` passed the 4 live-GPU tests (CUDA dock on `3ptb`/`10gs`, all four optimizers with device grids, Vinardo, and four-complex `screen` with cached device grids), on the RTX PRO 6000 Blackwell Max-Q (CC 12.0, driver 580.178.04). FD-009 measurements:
 [report](../benchmarks/fd009_optimizer_report.md).
 
 ## 4. CPU vs GPU CI Split
@@ -48,6 +48,7 @@ CPU CI and GPU validation must remain strictly separated:
    cargo fmt --all -- --check
    cargo clippy --workspace --all-targets --locked --offline -- -D warnings
    cargo test --workspace --locked --offline
+   cargo test -p fd-cuda --example fd009_optimizer_bench --locked --offline
    cargo run -p fd-cli -- status
    ```
    - Must keep CPU builds independent of CUDA toolkits and driver libraries.

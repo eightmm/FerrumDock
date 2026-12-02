@@ -40,8 +40,8 @@ USAGE:
                         [--scoring vina|vinardo]
                         [--spacing ANGSTROM] [--center X,Y,Z] [--size X,Y,Z]
   ferrumdock plan [--backend cpu|cuda] [--scoring vina|vinardo]
-                  [--optimizer bfgs|lbfgs|adadelta] [--seed N]
-                  [--chains N] [--max-evaluations N]
+                  [--optimizer opt00|opt01|opt02|opt03|bfgs|lbfgs|adadelta]
+                  [--seed N] [--chains N] [--max-evaluations N]
   ferrumdock score-pair --distance ANGSTROM [--radius-a ANGSTROM]
                         [--radius-b ANGSTROM] [--hydrophobic] [--hbond]
   ferrumdock score-pair --distance ANGSTROM --xs-a TYPE --xs-b TYPE
@@ -70,7 +70,8 @@ score-complex  Score the identity pose (input coordinates) of a prepared recepto
             ligand XS-atom bounding box, with 4 angstrom margin on each side.
             Box penalty stiffness is 1000 kcal/(mol angstrom^2). Direct mode
             rejects any evaluated pair of coincident atom centers.
-plan        Validate and print a proposed docking configuration; never executes it.
+plan        Validate and print a proposed docking configuration (design-only dry run;
+            never executes docking — use dock or screen to run).
 score-pair  Evaluate five analytic Vina pair terms on two explicitly typed sites.
 demo        Minimize a synthetic quadratic with CPU BFGS + Armijo.
 inspect-input  Inspect a raw PDB/PDBQT/SDF file through the chemistry gateway: detect or
@@ -179,11 +180,25 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("Molecular scoring / grids: available");
     println!("CPU grid MC + local molecular docking (opt00..opt03): available");
     println!(
-        "CUDA grid build + batched opt00..opt03 (--backend cuda --optimizer opt00|opt01|opt02|opt03): available (requires CUDA driver/GPU; never falls back to CPU)"
+        "CUDA grid build + batched opt00..opt03 (--backend cuda --optimizer opt00|opt01|opt02|opt03): {} ({})",
+        if cuda.implemented {
+            "available"
+        } else {
+            "unavailable"
+        },
+        if cuda.implemented {
+            "requires CUDA driver/GPU; never falls back to CPU"
+        } else {
+            cuda.reason
+        }
     );
     println!("Vinardo scoring profile (--scoring vinardo): available");
     println!("Raw input gateway inspection (inspect-input): available");
     println!("Single-device receptor-cached streaming screening CLI (screen): available");
+    println!(
+        "CUDA backend build status: implemented={}, reason=\"{}\"",
+        cuda.implemented, cuda.reason
+    );
     println!("CUDA hardware probed by status: {}", cuda.hardware_probed);
     println!(
         "Multi-GPU live hardware scaling, upstream Vina spline tables, external AI rescoring, project license (D-015): not implemented / open"
@@ -530,7 +545,19 @@ fn plan(args: &[String]) -> Result<(), CliError> {
     )?;
     let backend = options.choice("--backend", "cuda", &["cpu", "cuda"])?;
     let scoring = options.choice("--scoring", "vina", &["vina", "vinardo"])?;
-    let optimizer = options.choice("--optimizer", "bfgs", &["bfgs", "lbfgs", "adadelta"])?;
+    let optimizer = options.choice(
+        "--optimizer",
+        "opt00",
+        &[
+            "opt00", "opt01", "opt02", "opt03", "bfgs", "lbfgs", "adadelta",
+        ],
+    )?;
+    let canonical_optimizer = match optimizer {
+        "bfgs" => "opt00",
+        "lbfgs" => "opt01",
+        "adadelta" => "opt03",
+        other => other,
+    };
     let seed = options.unsigned("--seed", 42, false)?;
     let chains = options.unsigned("--chains", 64, true)?;
     let evaluations = options.unsigned("--max-evaluations", 256, true)?;
@@ -539,12 +566,18 @@ fn plan(args: &[String]) -> Result<(), CliError> {
     println!("executable = false");
     println!("backend = {backend}");
     println!("scoring = {scoring}");
-    println!("optimizer = {optimizer}");
+    if canonical_optimizer == optimizer {
+        println!("optimizer = {optimizer}");
+    } else {
+        println!("optimizer = {optimizer} (legacy alias for {canonical_optimizer})");
+    }
     println!("seed = {seed}");
     println!("chains = {chains}");
     println!("max_joint_evaluations_per_local_solve = {evaluations}");
     println!("These are proposed parameters, not calibrated performance defaults.");
-    println!("All docking combinations remain unimplemented; only CPU numerical references run.");
+    println!(
+        "Design-only dry run: no docking ran. Execute docking with `ferrumdock dock` or `ferrumdock screen`."
+    );
     println!("Next: docs/cli-handoff.md and docs/implementation-plan.md");
     Ok(())
 }

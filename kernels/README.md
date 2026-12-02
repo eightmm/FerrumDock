@@ -1,7 +1,11 @@
-# CUDA scoring prototypes
+# CUDA scoring and local-optimization kernels
 
-`fd-cuda` exposes explicit CUDA calls for analytic pair evaluation and batched
-pose evaluation. The CLI still reports full CUDA docking as unavailable.
+`fd-cuda` exposes explicit CUDA calls for analytic pair evaluation, device
+receptor-grid construction, batched pose grid evaluation, and batched
+`opt00`..`opt03` fixed-chart local optimization. `ferrumdock dock` and
+`ferrumdock screen` expose experimental CUDA docking (`--backend cuda`) using
+device grid building and batched local optimization (never falling back silently
+to CPU; multi-GPU scaling and device-resident MC search remain unimplemented).
 
 The grid evaluator consumes an immutable receptor grid in `[type][z][y][x]`
 order and prepared Cartesian coordinates in `[pose][atom]` order. Each pose
