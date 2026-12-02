@@ -67,7 +67,7 @@ verification before rescoring.
     `3ptb` host (`kernel 116.956 ms`, `total 491.875 ms`) vs `--resident-mc`
     (`kernel 49.161 ms`, `total 348.470 ms`) and `1stp` host (`kernel 454.269 ms`,
     `total 735.739 ms`) vs `--resident-mc` (`kernel 164.054 ms`, `total 466.725 ms`).
-  - Wave N (`209ee5d`): `fd-optim::lga`, `screen --resident-mc`, and
+  - Wave N (on base `52da337`): `fd-optim::lga`, `screen --resident-mc`, and
     `GridKey`/`grid_identity` kernel+PTX SHA-256 provenance; timed live
     Blackwell 5-task batch (`3ptb-a`, `1stp`, `1hsg`, `10gs`, `3ptb-b`,
     `vina`/`opt00`, `8x8x128`, spacing `0.5`) measured host-MC (`total_ms

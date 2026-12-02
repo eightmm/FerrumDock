@@ -287,6 +287,7 @@ const MULTISEED_ARTIFACTS: [&str; 6] = [
     "scores.tsv",
 ];
 const MULTISEED_SCHEMA: &str = "fd-dock-multiseed-v1";
+const MULTISEED_DEVICE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
 
 pub(crate) fn exec_err(msg: impl std::fmt::Display) -> (u8, String) {
     (1, msg.to_string())
@@ -679,7 +680,9 @@ impl From<SearchFailure> for (u8, String) {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct HomogeneousBatchKey {
     receptor_sha256: String,
+    receptor_pdbqt_sha256: String,
     ligand_sha256: String,
+    ligand_pdbqt_sha256: String,
     box_center_bits: [u64; 3],
     box_size_bits: [u64; 3],
     penalty_stiffness_bits: u64,
@@ -692,6 +695,26 @@ pub(crate) struct HomogeneousBatchKey {
     mc_steps: usize,
     local_evals: usize,
     num_modes: usize,
+}
+
+fn partition_batch_failure(
+    count: usize,
+    failure: SearchFailure,
+) -> Vec<Result<SearchRun, SearchFailure>> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let q = failure.total_evaluations / count;
+    let r = failure.total_evaluations % count;
+    (0..count)
+        .map(|pos| {
+            Err(SearchFailure {
+                exit_code: failure.exit_code,
+                message: failure.message.clone(),
+                total_evaluations: q + usize::from(pos < r),
+            })
+        })
+        .collect()
 }
 
 fn resident_chain_starts(
@@ -856,6 +879,10 @@ impl SearchRun {
 
     pub(crate) fn charge_build_ms(&self) -> f64 {
         self.charge.build_ms
+    }
+
+    pub(crate) fn cuda_kernel_ms(&self) -> f64 {
+        self.cuda.as_ref().map_or(0.0, |c| c.kernel_ms)
     }
 }
 
@@ -1062,9 +1089,9 @@ impl PreparedDock {
         tasks: &[&PreparedDock],
         cpu_grid: &ReceptorGrid,
         first_charge: GridCharge,
-    ) -> Result<(Vec<SearchRun>, usize), SearchFailure> {
+    ) -> (Vec<Result<SearchRun, SearchFailure>>, usize) {
         if tasks.is_empty() {
-            return Err(exec_err("homogeneous CPU batch requires at least one task").into());
+            return (Vec::new(), 0);
         }
         let lead = tasks[0];
         let evaluator = CpuGridEvaluator {
@@ -1075,31 +1102,37 @@ impl PreparedDock {
         };
         let cfgs: Vec<SearchConfig> = tasks.iter().map(|t| t.search_cfg.clone()).collect();
         let start = Instant::now();
-        let results = run_mc_search_batch(&evaluator, &cfgs, None).map_err(|e| {
-            let (exit_code, message) = exec_err(format!("MC search failed: {e}"));
-            SearchFailure {
-                exit_code,
-                message,
-                total_evaluations: evaluator.observed_evaluations.get(),
+        let results = match run_mc_search_batch(&evaluator, &cfgs, None) {
+            Ok(results) => results,
+            Err(e) => {
+                let (exit_code, message) = exec_err(format!("MC search failed: {e}"));
+                let failure = SearchFailure {
+                    exit_code,
+                    message,
+                    total_evaluations: evaluator.observed_evaluations.get(),
+                };
+                return (partition_batch_failure(tasks.len(), failure), 0);
             }
-        })?;
+        };
         let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
         let inv = 1.0 / (tasks.len() as f64);
         let runs = results
             .into_iter()
             .enumerate()
-            .map(|(i, search)| SearchRun {
-                search,
-                search_ms: wall_ms * inv,
-                cuda: None,
-                charge: if i == 0 {
-                    first_charge
-                } else {
-                    GridCharge::default()
-                },
+            .map(|(i, search)| {
+                Ok(SearchRun {
+                    search,
+                    search_ms: wall_ms * inv,
+                    cuda: None,
+                    charge: if i == 0 {
+                        first_charge
+                    } else {
+                        GridCharge::default()
+                    },
+                })
             })
             .collect();
-        Ok((runs, 1))
+        (runs, 1)
     }
 
     /// Run the MC search with local optimization against `grid`.
@@ -1144,9 +1177,14 @@ impl PreparedDock {
         session: &CudaSession,
         charge: GridCharge,
     ) -> Result<SearchRun, SearchFailure> {
-        let (mut runs, _) =
-            Self::search_homogeneous_batch_cuda(&[self], gpu_grid, session, charge, u64::MAX)?;
-        Ok(runs.pop().expect("single task produces one SearchRun"))
+        let (mut runs, _) = Self::search_homogeneous_batch_cuda(
+            &[self],
+            gpu_grid,
+            session,
+            charge,
+            MULTISEED_DEVICE_BUDGET_BYTES,
+        );
+        runs.pop().expect("single task produces one outcome")
     }
 
     pub(crate) fn homogeneous_batch_key(&self) -> HomogeneousBatchKey {
@@ -1159,7 +1197,9 @@ impl PreparedDock {
         };
         HomogeneousBatchKey {
             receptor_sha256: sha256_hex(&self.receptor_bytes),
+            receptor_pdbqt_sha256: self.receptor.provenance.input_sha256.clone(),
             ligand_sha256: sha256_hex(&self.ligand_bytes),
+            ligand_pdbqt_sha256: self.ligand.provenance.input_sha256.clone(),
             box_center_bits: [
                 bits(self.search_box.center.x),
                 bits(self.search_box.center.y),
@@ -1189,9 +1229,9 @@ impl PreparedDock {
         session: &CudaSession,
         first_charge: GridCharge,
         device_budget_bytes: u64,
-    ) -> Result<(Vec<SearchRun>, usize), SearchFailure> {
+    ) -> (Vec<Result<SearchRun, SearchFailure>>, usize) {
         if tasks.is_empty() {
-            return Err(exec_err("homogeneous GPU batch requires at least one task").into());
+            return (Vec::new(), 0);
         }
         if tasks[0].cfg.resident_mc {
             Self::search_homogeneous_batch_cuda_resident(
@@ -1217,10 +1257,13 @@ impl PreparedDock {
         session: &CudaSession,
         first_charge: GridCharge,
         device_budget_bytes: u64,
-    ) -> Result<(Vec<SearchRun>, usize), SearchFailure> {
+    ) -> (Vec<Result<SearchRun, SearchFailure>>, usize) {
         let lead = tasks[0];
-        let ligand_desc = build_cuda_ligand_desc(&lead.ligand, &lead.system, lead.cfg.scoring)
-            .map_err(SearchFailure::from)?;
+        let ligand_desc = match build_cuda_ligand_desc(&lead.ligand, &lead.system, lead.cfg.scoring)
+        {
+            Ok(desc) => desc,
+            Err(err) => return (partition_batch_failure(tasks.len(), err.into()), 0),
+        };
         let total_moving: usize = ligand_desc
             .joints
             .iter()
@@ -1242,84 +1285,99 @@ impl PreparedDock {
         let mut all_runs = Vec::with_capacity(tasks.len());
         let mut packed_launches = 0usize;
         for (chunk_idx, chunk) in tasks.chunks(max_tasks).enumerate() {
-            let chunk_start = Instant::now();
-            let total_poses = chunk.len() * num_chains;
-            let workspace = match lead.cfg.cuda_kernels {
-                CudaKernelsKind::Cpp => {
-                    session.create_local_opt_workspace(gpu_grid, &ligand_desc, weights, total_poses)
+            let chunk_res: Result<Vec<SearchRun>, SearchFailure> = (|| {
+                let chunk_start = Instant::now();
+                let total_poses = chunk.len() * num_chains;
+                let workspace = match lead.cfg.cuda_kernels {
+                    CudaKernelsKind::Cpp => session.create_local_opt_workspace(
+                        gpu_grid,
+                        &ligand_desc,
+                        weights,
+                        total_poses,
+                    ),
+                    CudaKernelsKind::Rust => {
+                        GpuLocalOptWorkspace::new_rust(gpu_grid, &ligand_desc, weights, total_poses)
+                    }
                 }
-                CudaKernelsKind::Rust => {
-                    GpuLocalOptWorkspace::new_rust(gpu_grid, &ligand_desc, weights, total_poses)
-                }
-            }
-            .map_err(|e| {
-                SearchFailure::from(exec_err(format!(
-                    "CUDA local optimizer workspace failed: {e}"
-                )))
-            })?;
-            let chunk_charge = if chunk_idx == 0 {
-                first_charge
-            } else {
-                GridCharge::default()
-            };
-            let evaluator = GpuGridEvaluator {
-                system: &lead.system,
-                gpu_grid,
-                workspace: RefCell::new(workspace),
-                heavy_indices: &lead.heavy_indices,
-                device_ordinal: lead.cfg.device_ordinal,
-                charge: chunk_charge,
-                timing_acc: RefCell::new(None),
-                last_error: RefCell::new(None),
-                observed_evaluations: Cell::new(0),
-            };
-            let cfgs: Vec<SearchConfig> = chunk.iter().map(|t| t.search_cfg.clone()).collect();
-            let results = run_mc_search_batch(&evaluator, &cfgs, None).map_err(|err| {
-                let (exit_code, message) =
-                    if let Some(detail) = evaluator.last_error.borrow().as_deref() {
-                        exec_err(format!("CUDA MC search failed: {err}: {detail}"))
-                    } else {
-                        exec_err(format!("CUDA MC search failed: {err}"))
-                    };
-                SearchFailure {
-                    exit_code,
-                    message,
-                    total_evaluations: evaluator.observed_evaluations.get(),
-                }
-            })?;
-            packed_launches += 1;
-            let wall_ms = chunk_start.elapsed().as_secs_f64() * 1000.0;
-            let inv = 1.0 / (chunk.len() as f64);
-            let shared_cuda = evaluator.timing_acc.borrow_mut().take();
-            for (local_idx, search) in results.into_iter().enumerate() {
-                let task_charge = if chunk_idx == 0 && local_idx == 0 {
+                .map_err(|e| {
+                    SearchFailure::from(exec_err(format!(
+                        "CUDA local optimizer workspace failed: {e}"
+                    )))
+                })?;
+                let chunk_charge = if chunk_idx == 0 {
                     first_charge
                 } else {
                     GridCharge::default()
                 };
-                let cuda = shared_cuda.as_ref().map(|c| CudaExecutionSummary {
-                    device_ordinal: c.device_ordinal,
-                    device_name: c.device_name.clone(),
-                    driver_version: c.driver_version,
-                    compute_capability: c.compute_capability,
-                    ptx_source: c.ptx_source.clone(),
-                    batches_executed: c.batches_executed,
-                    grid_upload_ms: task_charge.htod_ms,
-                    grid_kernel_ms: task_charge.kernel_ms,
-                    grid_validate_dtoh_ms: task_charge.dtoh_ms,
-                    htod_ms: c.htod_ms * inv,
-                    kernel_ms: c.kernel_ms * inv,
-                    dtoh_ms: c.dtoh_ms * inv,
-                });
-                all_runs.push(SearchRun {
-                    search,
-                    search_ms: wall_ms * inv,
-                    cuda,
-                    charge: task_charge,
-                });
+                let evaluator = GpuGridEvaluator {
+                    system: &lead.system,
+                    gpu_grid,
+                    workspace: RefCell::new(workspace),
+                    heavy_indices: &lead.heavy_indices,
+                    device_ordinal: lead.cfg.device_ordinal,
+                    charge: chunk_charge,
+                    timing_acc: RefCell::new(None),
+                    last_error: RefCell::new(None),
+                    observed_evaluations: Cell::new(0),
+                };
+                let cfgs: Vec<SearchConfig> = chunk.iter().map(|t| t.search_cfg.clone()).collect();
+                let results = run_mc_search_batch(&evaluator, &cfgs, None).map_err(|err| {
+                    let (exit_code, message) =
+                        if let Some(detail) = evaluator.last_error.borrow().as_deref() {
+                            exec_err(format!("CUDA MC search failed: {err}: {detail}"))
+                        } else {
+                            exec_err(format!("CUDA MC search failed: {err}"))
+                        };
+                    SearchFailure {
+                        exit_code,
+                        message,
+                        total_evaluations: evaluator.observed_evaluations.get(),
+                    }
+                })?;
+                let wall_ms = chunk_start.elapsed().as_secs_f64() * 1000.0;
+                let inv = 1.0 / (chunk.len() as f64);
+                let shared_cuda = evaluator.timing_acc.borrow_mut().take();
+                let mut runs = Vec::with_capacity(chunk.len());
+                for (local_idx, search) in results.into_iter().enumerate() {
+                    let task_charge = if chunk_idx == 0 && local_idx == 0 {
+                        first_charge
+                    } else {
+                        GridCharge::default()
+                    };
+                    let cuda = shared_cuda.as_ref().map(|c| CudaExecutionSummary {
+                        device_ordinal: c.device_ordinal,
+                        device_name: c.device_name.clone(),
+                        driver_version: c.driver_version,
+                        compute_capability: c.compute_capability,
+                        ptx_source: c.ptx_source.clone(),
+                        batches_executed: c.batches_executed,
+                        grid_upload_ms: task_charge.htod_ms,
+                        grid_kernel_ms: task_charge.kernel_ms,
+                        grid_validate_dtoh_ms: task_charge.dtoh_ms,
+                        htod_ms: c.htod_ms * inv,
+                        kernel_ms: c.kernel_ms * inv,
+                        dtoh_ms: c.dtoh_ms * inv,
+                    });
+                    runs.push(SearchRun {
+                        search,
+                        search_ms: wall_ms * inv,
+                        cuda,
+                        charge: task_charge,
+                    });
+                }
+                Ok(runs)
+            })();
+            match chunk_res {
+                Ok(runs) => {
+                    packed_launches += 1;
+                    all_runs.extend(runs.into_iter().map(Ok));
+                }
+                Err(failure) => {
+                    all_runs.extend(partition_batch_failure(chunk.len(), failure));
+                }
             }
         }
-        Ok((all_runs, packed_launches))
+        (all_runs, packed_launches)
     }
 
     fn search_homogeneous_batch_cuda_resident(
@@ -1327,11 +1385,13 @@ impl PreparedDock {
         grid: &GpuReceptorGrid,
         first_charge: GridCharge,
         device_budget_bytes: u64,
-    ) -> Result<(Vec<SearchRun>, usize), SearchFailure> {
+    ) -> (Vec<Result<SearchRun, SearchFailure>>, usize) {
         let lead = tasks[0];
         let config = &lead.search_cfg;
-        let desc = build_cuda_ligand_desc(&lead.ligand, &lead.system, lead.cfg.scoring)
-            .map_err(SearchFailure::from)?;
+        let desc = match build_cuda_ligand_desc(&lead.ligand, &lead.system, lead.cfg.scoring) {
+            Ok(desc) => desc,
+            Err(err) => return (partition_batch_failure(tasks.len(), err.into()), 0),
+        };
         let total_moving: usize = desc.joints.iter().map(|j| j.moving_atoms.len()).sum();
         let weights = lead.cfg.scoring.cuda().default_weights();
         let num_chains = config.num_chains;
@@ -1345,20 +1405,37 @@ impl PreparedDock {
                     desc.intra_pairs.len(),
                 )
             });
-        let budget = config
+        let budget = match config
             .max_total_evaluations
             .map(u32::try_from)
             .transpose()
-            .map_err(|_| exec_err("resident MC evaluation budget exceeds u32"))?;
+            .map_err(|_| exec_err("resident MC evaluation budget exceeds u32"))
+        {
+            Ok(b) => b,
+            Err(err) => return (partition_batch_failure(tasks.len(), err.into()), 0),
+        };
 
         let lc = &config.local_opt;
         let initial_step = (lc.initial_step as f32).max(1e-6);
+        let max_iterations = match u32::try_from(lc.max_iterations).map_err(exec_err) {
+            Ok(v) => v,
+            Err(err) => return (partition_batch_failure(tasks.len(), err.into()), 0),
+        };
+        let max_evaluations = match u32::try_from(lc.max_evaluations).map_err(exec_err) {
+            Ok(v) => v,
+            Err(err) => return (partition_batch_failure(tasks.len(), err.into()), 0),
+        };
+        let max_line_search_steps = match u32::try_from(lc.max_line_search_steps).map_err(exec_err)
+        {
+            Ok(v) => v,
+            Err(err) => return (partition_batch_failure(tasks.len(), err.into()), 0),
+        };
         let options = McChunkOptions {
             optimizer: cuda_variant(lc.variant),
             local_opt: LocalOptOptions {
-                max_iterations: u32::try_from(lc.max_iterations).map_err(exec_err)?,
-                max_evaluations: u32::try_from(lc.max_evaluations).map_err(exec_err)?,
-                max_line_search_steps: u32::try_from(lc.max_line_search_steps).map_err(exec_err)?,
+                max_iterations,
+                max_evaluations,
+                max_line_search_steps,
                 gradient_tolerance: (lc.gradient_tolerance as f32).max(1e-7),
                 initial_step,
                 min_step: (lc.min_step as f32).max(1e-10).min(initial_step),
@@ -1400,11 +1477,16 @@ impl PreparedDock {
         }
         let num_chunks = chunk_schedule.len();
         let pivot = lead.system.kinematics.pivot_ref();
-        let info = fd_cuda::probe_cuda_devices()
-            .map_err(exec_err)?
-            .into_iter()
-            .find(|d| d.ordinal == lead.cfg.device_ordinal)
-            .ok_or_else(|| exec_err("CUDA device disappeared"))?;
+        let info = match fd_cuda::probe_cuda_devices()
+            .map_err(exec_err)
+            .and_then(|devs| {
+                devs.into_iter()
+                    .find(|d| d.ordinal == lead.cfg.device_ordinal)
+                    .ok_or_else(|| exec_err("CUDA device disappeared"))
+            }) {
+            Ok(info) => info,
+            Err(err) => return (partition_batch_failure(tasks.len(), err.into()), 0),
+        };
 
         let mut all_runs = Vec::with_capacity(tasks.len());
         let mut packed_launches = 0usize;
@@ -1413,14 +1495,30 @@ impl PreparedDock {
             let chunk_start = Instant::now();
             let c_tasks = task_chunk.len();
             let total_chains = c_tasks * num_chains;
-            let mut ws = GpuMcWorkspace::new_rust(grid, &desc, weights, total_chains)
-                .map_err(|e| exec_err(format!("CUDA resident MC workspace failed: {e}")))?;
+            let mut last_result: Option<fd_cuda::McChunkResult> = None;
+
+            let mut ws = match GpuMcWorkspace::new_rust(grid, &desc, weights, total_chains) {
+                Ok(ws) => ws,
+                Err(e) => {
+                    let failure: SearchFailure =
+                        exec_err(format!("CUDA resident MC workspace failed: {e}")).into();
+                    all_runs.extend(partition_batch_failure(c_tasks, failure));
+                    continue;
+                }
+            };
 
             let mut poses = Vec::with_capacity(total_chains);
             let mut specs = Vec::with_capacity(total_chains);
+            let mut prep_err: Option<(u8, String)> = None;
             for task in task_chunk {
                 let tcfg = &task.search_cfg;
-                poses.extend(resident_chain_starts(tcfg, pivot, desc.joints.len())?);
+                match resident_chain_starts(tcfg, pivot, desc.joints.len()) {
+                    Ok(starts) => poses.extend(starts),
+                    Err(e) => {
+                        prep_err = Some(e);
+                        break;
+                    }
+                }
                 for chain_id in 0..num_chains {
                     let eval_budget = budget.map(|total| {
                         let base = total / (num_chains as u32);
@@ -1435,10 +1533,20 @@ impl PreparedDock {
                     });
                 }
             }
+            if let Some(err) = prep_err {
+                all_runs.extend(partition_batch_failure(c_tasks, err.into()));
+                continue;
+            }
 
-            let init_ms = ws
-                .init_chains_with_specs(&poses, &specs)
-                .map_err(|e| exec_err(format!("CUDA resident MC initialization failed: {e}")))?;
+            let init_ms = match ws.init_chains_with_specs(&poses, &specs) {
+                Ok(ms) => ms,
+                Err(e) => {
+                    let failure: SearchFailure =
+                        exec_err(format!("CUDA resident MC initialization failed: {e}")).into();
+                    all_runs.extend(partition_batch_failure(c_tasks, failure));
+                    continue;
+                }
+            };
 
             let mut pools: Vec<Vec<CandidatePose>> = vec![Vec::new(); c_tasks];
             let mut bests: Vec<Option<CandidatePose>> = vec![None; c_tasks];
@@ -1447,14 +1555,25 @@ impl PreparedDock {
             let mut total_htod_ms = init_ms;
             let mut total_kernel_ms = 0.0;
             let mut total_dtoh_ms = 0.0;
-            let mut last_result = None;
+            let mut exec_err_opt: Option<(u8, String)> = None;
 
             for chunk_steps in &chunk_schedule {
                 let mut chunk_opts = options;
-                chunk_opts.chunk_steps = u32::try_from(*chunk_steps).map_err(exec_err)?;
-                let result = ws
-                    .run_chunk(grid, chunk_opts)
-                    .map_err(|e| exec_err(format!("CUDA resident MC execution failed: {e}")))?;
+                chunk_opts.chunk_steps = match u32::try_from(*chunk_steps) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        exec_err_opt = Some(exec_err(e));
+                        break;
+                    }
+                };
+                let result = match ws.run_chunk(grid, chunk_opts) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        exec_err_opt =
+                            Some(exec_err(format!("CUDA resident MC execution failed: {e}")));
+                        break;
+                    }
+                };
                 total_htod_ms += result.htod_ms;
                 total_kernel_ms += result.kernel_ms;
                 total_dtoh_ms += result.dtoh_ms;
@@ -1593,6 +1712,33 @@ impl PreparedDock {
                 last_result = Some(result);
             }
 
+            if let Some((exit_code, message)) = exec_err_opt {
+                if let Some(prev) = last_result.as_ref() {
+                    for t_idx in 0..c_tasks {
+                        let slice = &prev.chains[t_idx * num_chains..(t_idx + 1) * num_chains];
+                        let evals: usize = slice
+                            .iter()
+                            .map(|c| c.state.total_evaluations as usize)
+                            .sum();
+                        all_runs.push(Err(SearchFailure {
+                            exit_code,
+                            message: message.clone(),
+                            total_evaluations: evals,
+                        }));
+                    }
+                } else {
+                    all_runs.extend(partition_batch_failure(
+                        c_tasks,
+                        SearchFailure {
+                            exit_code,
+                            message,
+                            total_evaluations: 0,
+                        },
+                    ));
+                }
+                continue;
+            }
+
             packed_launches += 1;
             let wall_ms = chunk_start.elapsed().as_secs_f64() * 1000.0;
             let inv = 1.0 / (c_tasks as f64);
@@ -1621,7 +1767,7 @@ impl PreparedDock {
                 }
                 accounting.chains_failed_initialization =
                     accounting.chains_requested - accounting.chains_initialized;
-                let candidates = cluster_top_k(
+                let candidates = match cluster_top_k(
                     &pools[t_idx],
                     &ClusteringConfig {
                         rmsd_cutoff: tcfg.archive_rmsd_cutoff,
@@ -1629,8 +1775,18 @@ impl PreparedDock {
                         energy_window: tcfg.energy_window,
                         metric: tcfg.rmsd_metric.clone(),
                     },
-                )
-                .map_err(exec_err)?;
+                ) {
+                    Ok(candidates) => candidates,
+                    Err(e) => {
+                        let (exit_code, message) = exec_err(e);
+                        all_runs.push(Err(SearchFailure {
+                            exit_code,
+                            message,
+                            total_evaluations: accounting.total_joint_evaluations,
+                        }));
+                        continue;
+                    }
+                };
                 let stop_reason = if candidates.is_empty() {
                     SearchStopReason::NoFeasiblePoses
                 } else if slice.iter().any(|c| c.state.budget_exhausted != 0) {
@@ -1657,7 +1813,7 @@ impl PreparedDock {
                     kernel_ms: total_kernel_ms * inv,
                     dtoh_ms: total_dtoh_ms * inv,
                 };
-                all_runs.push(SearchRun {
+                all_runs.push(Ok(SearchRun {
                     search: McSearchResult {
                         candidates,
                         best_search_pose: bests[t_idx].take(),
@@ -1667,10 +1823,10 @@ impl PreparedDock {
                     search_ms: wall_ms * inv,
                     cuda: Some(cuda),
                     charge: task_charge,
-                });
+                }));
             }
         }
-        Ok((all_runs, packed_launches))
+        (all_runs, packed_launches)
     }
 
     /// CPU-only output path; a writer never receives CUDA handles.
@@ -2527,9 +2683,9 @@ fn run_multiseed_dock(
 
     let grid = DockGrid::build(&prepared_seeds[0], session.as_ref())?;
     let prep_refs: Vec<&PreparedDock> = prepared_seeds.iter().collect();
-    let (runs, packed_launches) = match (&grid.data, session.as_ref()) {
+    let (run_outcomes, packed_launches) = match (&grid.data, session.as_ref()) {
         (GridData::Cpu(cpu_grid), None) => {
-            PreparedDock::search_homogeneous_batch_cpu(&prep_refs, cpu_grid, grid.charge)?
+            PreparedDock::search_homogeneous_batch_cpu(&prep_refs, cpu_grid, grid.charge)
         }
         (GridData::Gpu(gpu_grid), Some(cuda_session)) => {
             PreparedDock::search_homogeneous_batch_cuda(
@@ -2537,8 +2693,8 @@ fn run_multiseed_dock(
                 gpu_grid,
                 cuda_session,
                 grid.charge,
-                u64::MAX,
-            )?
+                MULTISEED_DEVICE_BUDGET_BYTES,
+            )
         }
         _ => {
             return Err(exec_err(
@@ -2547,56 +2703,123 @@ fn run_multiseed_dock(
         }
     };
 
-    let mut summaries = Vec::with_capacity(seeds.len());
-    for (idx, (prepared, search_run)) in prepared_seeds.iter().zip(runs).enumerate() {
+    enum SeedRunOutcome {
+        Completed(DockSummary),
+        Failed {
+            message: String,
+            total_evaluations: usize,
+            total_ms: f64,
+            cuda_kernel_ms: f64,
+        },
+    }
+
+    let mut outcomes = Vec::with_capacity(seeds.len());
+    for (idx, (prepared, search_outcome)) in prepared_seeds.iter().zip(run_outcomes).enumerate() {
         let grid_cache = if idx == 0 {
             "not-applicable"
         } else {
             "shared-multiseed-grid"
         };
-        let summary = prepared.finish_nodes_with_refinement(
-            grid.nodes(),
-            search_run,
-            grid_cache,
-            TotalClock::Phases,
-            refine_direct,
-            refine_selection,
-        )?;
-        summaries.push(summary);
+        let outcome = match search_outcome {
+            Ok(search_run) => {
+                let fallback_evals = search_run.total_evaluations();
+                let fallback_ms =
+                    prepared.prepare_ms() + search_run.charge_build_ms() + search_run.search_ms();
+                let fallback_kernel_ms = search_run.cuda_kernel_ms();
+                match prepared.finish_nodes_with_refinement(
+                    grid.nodes(),
+                    search_run,
+                    grid_cache,
+                    TotalClock::Phases,
+                    refine_direct,
+                    refine_selection,
+                ) {
+                    Ok(summary) => SeedRunOutcome::Completed(summary),
+                    Err((_, message)) => SeedRunOutcome::Failed {
+                        message,
+                        total_evaluations: fallback_evals,
+                        total_ms: fallback_ms,
+                        cuda_kernel_ms: fallback_kernel_ms,
+                    },
+                }
+            }
+            Err(failure) => {
+                let charge_ms = if idx == 0 { grid.charge.build_ms } else { 0.0 };
+                SeedRunOutcome::Failed {
+                    message: failure.message,
+                    total_evaluations: failure.total_evaluations,
+                    total_ms: prepared.prepare_ms() + charge_ms,
+                    cuda_kernel_ms: 0.0,
+                }
+            }
+        };
+        outcomes.push(outcome);
     }
 
     let total_wall_ms = total_start.elapsed().as_secs_f64() * 1000.0;
-    let total_evals: usize = summaries.iter().map(|s| s.total_evaluations).sum();
-    let gpu_kernel_ms: f64 = summaries
+    let total_evals: usize = outcomes
         .iter()
-        .filter_map(|s| s.cuda.as_ref().map(|c| c.kernel_ms))
+        .map(|o| match o {
+            SeedRunOutcome::Completed(s) => s.total_evaluations,
+            SeedRunOutcome::Failed {
+                total_evaluations, ..
+            } => *total_evaluations,
+        })
         .sum();
-    let best_idx = summaries
+    let gpu_kernel_ms: f64 = outcomes
+        .iter()
+        .map(|o| match o {
+            SeedRunOutcome::Completed(s) => s.cuda.as_ref().map_or(0.0, |c| c.kernel_ms),
+            SeedRunOutcome::Failed { cuda_kernel_ms, .. } => *cuda_kernel_ms,
+        })
+        .sum();
+
+    let completed_scores: Vec<(usize, f64)> = outcomes
         .iter()
         .enumerate()
-        .min_by(|(ia, a), (ib, b)| {
-            a.best_reported_score
-                .total_cmp(&b.best_reported_score)
-                .then_with(|| seeds[*ia].cmp(&seeds[*ib]))
+        .filter_map(|(i, o)| match o {
+            SeedRunOutcome::Completed(s) => Some((i, s.best_reported_score)),
+            SeedRunOutcome::Failed { .. } => None,
         })
-        .map(|(i, _)| i)
-        .expect("multiseed run has at least two seeds");
-    let best_seed = seeds[best_idx];
-    let best_score = summaries[best_idx].best_reported_score;
-    let mean_score =
-        summaries.iter().map(|s| s.best_reported_score).sum::<f64>() / (summaries.len() as f64);
+        .collect();
+    let completed_count = completed_scores.len();
+    let failed_count = outcomes.len() - completed_count;
+    let status_str = if failed_count == 0 {
+        "completed"
+    } else if completed_count > 0 {
+        "partial_failure"
+    } else {
+        "failed"
+    };
+    let best_pair = completed_scores
+        .iter()
+        .copied()
+        .min_by(|(ia, sa), (ib, sb)| sa.total_cmp(sb).then_with(|| seeds[*ia].cmp(&seeds[*ib])));
+    let best_seed = best_pair.map(|(i, _)| seeds[i]);
+    let best_score = best_pair.map(|(_, s)| s);
+    let mean_score = (!completed_scores.is_empty())
+        .then(|| completed_scores.iter().map(|(_, s)| *s).sum::<f64>() / (completed_count as f64));
 
     let mut tsv = String::from(
         "seed\tstatus\tbest_reported_score\tmodes_written\ttotal_evaluations\ttotal_ms\tout_dir\n",
     );
-    for (&seed, summary) in seeds.iter().zip(&summaries) {
-        tsv.push_str(&format!(
-            "{seed}\tcompleted\t{:.6}\t{}\t{}\t{:.3}\tseeds/seed_{seed}\n",
-            summary.best_reported_score,
-            summary.modes_written,
-            summary.total_evaluations,
-            summary.total_ms,
-        ));
+    for (&seed, outcome) in seeds.iter().zip(&outcomes) {
+        match outcome {
+            SeedRunOutcome::Completed(summary) => tsv.push_str(&format!(
+                "{seed}\tcompleted\t{:.6}\t{}\t{}\t{:.3}\tseeds/seed_{seed}\n",
+                summary.best_reported_score,
+                summary.modes_written,
+                summary.total_evaluations,
+                summary.total_ms,
+            )),
+            SeedRunOutcome::Failed {
+                total_evaluations,
+                total_ms,
+                ..
+            } => tsv.push_str(&format!(
+                "{seed}\tfailed\t-\t0\t{total_evaluations}\t{total_ms:.3}\tseeds/seed_{seed}\n",
+            )),
+        }
     }
     write_atomic_artifact(out_dir, "multi_seed_summary.tsv", "tsv", tsv.as_bytes())
         .map_err(exec_err)?;
@@ -2607,6 +2830,7 @@ fn run_multiseed_dock(
         "  \"schema_version\": {},\n",
         json_escape(MULTISEED_SCHEMA)
     ));
+    json.push_str(&format!("  \"status\": {},\n", json_escape(status_str)));
     json.push_str(&format!(
         "  \"backend\": {},\n",
         json_escape(cfg.backend.as_str())
@@ -2638,9 +2862,20 @@ fn run_multiseed_dock(
     ));
     json.push_str(&format!("  \"packed_launches\": {packed_launches},\n"));
     json.push_str(&format!("  \"seeds_total\": {},\n", seeds.len()));
-    json.push_str(&format!("  \"best_seed\": {best_seed},\n"));
-    json.push_str(&format!("  \"best_reported_score\": {best_score:.6},\n"));
-    json.push_str(&format!("  \"mean_best_score\": {mean_score:.6},\n"));
+    json.push_str(&format!("  \"seeds_completed\": {completed_count},\n"));
+    json.push_str(&format!("  \"seeds_failed\": {failed_count},\n"));
+    match best_seed {
+        Some(seed) => json.push_str(&format!("  \"best_seed\": {seed},\n")),
+        None => json.push_str("  \"best_seed\": null,\n"),
+    }
+    match best_score {
+        Some(score) => json.push_str(&format!("  \"best_reported_score\": {score:.6},\n")),
+        None => json.push_str("  \"best_reported_score\": null,\n"),
+    }
+    match mean_score {
+        Some(mean) => json.push_str(&format!("  \"mean_best_score\": {mean:.6},\n")),
+        None => json.push_str("  \"mean_best_score\": null,\n"),
+    }
     json.push_str(&format!(
         "  \"grid_build_ms\": {:.3},\n",
         grid.charge.build_ms
@@ -2649,25 +2884,38 @@ fn run_multiseed_dock(
     json.push_str(&format!("  \"total_evaluations\": {total_evals},\n"));
     json.push_str(&format!("  \"total_ms\": {total_wall_ms:.3},\n"));
     json.push_str("  \"runs\": [\n");
-    for (i, (&seed, summary)) in seeds.iter().zip(&summaries).enumerate() {
+    for (i, (&seed, outcome)) in seeds.iter().zip(&outcomes).enumerate() {
         let seed_rel = format!("seeds/seed_{seed}");
         let comma = if i + 1 < seeds.len() { "," } else { "" };
-        json.push_str(&format!(
-            "    {{\"seed\": {seed}, \"status\": \"completed\", \"best_reported_score\": {:.6}, \"modes_written\": {}, \"total_evaluations\": {}, \"total_ms\": {:.3}, \"out_dir\": {}}}{comma}\n",
-            summary.best_reported_score,
-            summary.modes_written,
-            summary.total_evaluations,
-            summary.total_ms,
-            json_escape(&seed_rel),
-        ));
+        match outcome {
+            SeedRunOutcome::Completed(summary) => json.push_str(&format!(
+                "    {{\"seed\": {seed}, \"status\": \"completed\", \"best_reported_score\": {:.6}, \"modes_written\": {}, \"total_evaluations\": {}, \"total_ms\": {:.3}, \"out_dir\": {}}}{comma}\n",
+                summary.best_reported_score,
+                summary.modes_written,
+                summary.total_evaluations,
+                summary.total_ms,
+                json_escape(&seed_rel),
+            )),
+            SeedRunOutcome::Failed {
+                message,
+                total_evaluations,
+                total_ms,
+                ..
+            } => json.push_str(&format!(
+                "    {{\"seed\": {seed}, \"status\": \"failed\", \"best_reported_score\": null, \"modes_written\": 0, \"total_evaluations\": {total_evaluations}, \"total_ms\": {total_ms:.3}, \"out_dir\": {}, \"error\": {}}}{comma}\n",
+                json_escape(&seed_rel),
+                json_escape(message),
+            )),
+        }
     }
     json.push_str("  ]\n}\n");
     write_atomic_artifact(out_dir, "multi_seed_manifest.json", "json", json.as_bytes())
         .map_err(exec_err)?;
 
     println!(
-        "FerrumDock {} multi-seed docking completed (analytic {} pair terms, not full Vina/GNINA parity)",
+        "FerrumDock {} multi-seed docking {} (analytic {} pair terms, not full Vina/GNINA parity)",
         cfg.backend.as_str().to_uppercase(),
+        status_str,
         cfg.scoring.as_str()
     );
     println!("out_dir = {}", cfg.out_dir);
@@ -2675,17 +2923,30 @@ fn run_multiseed_dock(
     println!("optimizer = {}", cfg.optimizer.as_str());
     println!("scoring = {}", cfg.scoring.as_str());
     println!("seeds_total = {}", seeds.len());
-    println!("seeds_completed = {}", summaries.len());
+    println!("seeds_completed = {completed_count}");
+    println!("seeds_failed = {failed_count}");
     println!("packed_launches = {packed_launches}");
-    println!("best_seed = {best_seed}");
-    println!("best_reported_score_kcal_mol = {best_score:.6}");
-    println!("mean_best_score_kcal_mol = {mean_score:.6}");
+    if let Some(seed) = best_seed {
+        println!("best_seed = {seed}");
+    }
+    if let Some(score) = best_score {
+        println!("best_reported_score_kcal_mol = {score:.6}");
+    }
+    if let Some(mean) = mean_score {
+        println!("mean_best_score_kcal_mol = {mean:.6}");
+    }
     println!("grid_build_ms = {:.3}", grid.charge.build_ms);
     if cfg.backend == BackendKind::Cuda {
         println!("gpu_kernel_ms = {gpu_kernel_ms:.3}");
     }
     println!("total_evaluations = {total_evals}");
     println!("total_ms = {total_wall_ms:.3}");
+    if failed_count > 0 {
+        return Err(exec_err(format!(
+            "{failed_count}/{} seeds failed in multi-seed dock",
+            seeds.len()
+        )));
+    }
     Ok(())
 }
 
@@ -3547,5 +3808,111 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(decompose_resident_chain_accounting(&s_mixed), (2, 2, 1));
+    }
+
+    #[test]
+    fn homogeneous_batch_key_distinguishes_modified_pdbqt_inputs() {
+        let receptor_fdmol = fixture("pdb_complexes/3ptb/receptor.fdmol");
+        let ligand_fdmol = fixture("pdb_complexes/3ptb/ligand.fdmol");
+        let ligand_pdbqt = fixture("pdb_complexes/3ptb/ligand.pdbqt");
+        let box_path = fixture("pdb_complexes/3ptb/box.json");
+
+        let fdmol_text = fs::read_to_string(&ligand_fdmol).unwrap();
+        let pdbqt_text = fs::read_to_string(&ligand_pdbqt).unwrap();
+        let alt_pdbqt = format!("REMARK modified\n{pdbqt_text}");
+        let orig_sha = sha256_hex(pdbqt_text.as_bytes());
+        let alt_sha = sha256_hex(alt_pdbqt.as_bytes());
+        assert_ne!(orig_sha, alt_sha);
+        let alt_fdmol = fdmol_text.replace(&orig_sha, &alt_sha);
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base_dir =
+            std::env::temp_dir().join(format!("ferrumdock-hb-key-{}-{stamp}", std::process::id()));
+        let d1 = base_dir.join("d1");
+        let d2 = base_dir.join("d2");
+        fs::create_dir_all(&d1).unwrap();
+        fs::create_dir_all(&d2).unwrap();
+
+        fs::write(d1.join("ligand.fdmol"), &fdmol_text).unwrap();
+        fs::write(d2.join("ligand.fdmol"), &alt_fdmol).unwrap();
+        fs::write(d1.join("ligand.pdbqt"), &pdbqt_text).unwrap();
+        fs::write(d2.join("ligand.pdbqt"), &alt_pdbqt).unwrap();
+
+        let make_cfg = |lig: &Path| DockArgs {
+            receptor_path: receptor_fdmol.to_str().unwrap().to_owned(),
+            ligand_path: lig.to_str().unwrap().to_owned(),
+            out_dir: "unused".to_owned(),
+            box_spec: BoxSpec::JsonFile(box_path.to_str().unwrap().to_owned()),
+            backend: BackendKind::Cpu,
+            cuda_kernels: CudaKernelsKind::Cpp,
+            resident_mc: false,
+            device_ordinal: 0,
+            seed: 42,
+            exhaustiveness: 1,
+            num_modes: 1,
+            mc_steps: 1,
+            local_evals: 8,
+            optimizer: OptimizerVariant::Opt00Bfgs,
+            scoring: ScoringKind::Vina,
+            spacing: 0.5,
+            overwrite: false,
+        };
+
+        let p1 = PreparedDock::prepare(&make_cfg(&d1.join("ligand.fdmol"))).unwrap();
+        let p2 = PreparedDock::prepare(&make_cfg(&d2.join("ligand.fdmol"))).unwrap();
+        assert_ne!(p1.homogeneous_batch_key(), p2.homogeneous_batch_key());
+
+        fs::remove_dir_all(&base_dir).unwrap();
+    }
+
+    #[test]
+    fn max_tasks_for_device_budget_splits_under_tight_budget() {
+        let per_pose = 1024_u64;
+        let max_tasks = max_tasks_for_device_budget(10, 8, 25_000, |poses| {
+            u64::try_from(poses)
+                .ok()
+                .and_then(|p| p.checked_mul(per_pose))
+        });
+        assert_eq!(max_tasks, 3);
+        let floor_one = max_tasks_for_device_budget(5, 8, 1, |poses| {
+            u64::try_from(poses)
+                .ok()
+                .and_then(|p| p.checked_mul(per_pose))
+        });
+        assert_eq!(floor_one, 1);
+    }
+
+    #[test]
+    fn partition_batch_failure_conserves_evaluations_without_duplication() {
+        let outcomes = partition_batch_failure(
+            3,
+            SearchFailure {
+                exit_code: 1,
+                message: "boom".to_owned(),
+                total_evaluations: 10,
+            },
+        );
+        let evals: Vec<usize> = outcomes
+            .into_iter()
+            .map(|res| res.err().unwrap().total_evaluations)
+            .collect();
+        assert_eq!(evals, vec![4, 3, 3]);
+        assert_eq!(evals.iter().sum::<usize>(), 10);
+
+        let zero_evals: Vec<usize> = partition_batch_failure(
+            4,
+            SearchFailure {
+                exit_code: 1,
+                message: "boom".to_owned(),
+                total_evaluations: 0,
+            },
+        )
+        .into_iter()
+        .map(|res| res.err().unwrap().total_evaluations)
+        .collect();
+        assert_eq!(zero_evals, vec![0, 0, 0, 0]);
     }
 }

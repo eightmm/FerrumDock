@@ -1513,9 +1513,15 @@ fn live_gpu_dock_3ptb_refine_direct_vina_and_vinardo() {
 
 fn parse_scores_best_and_evals(dir: &Path) -> (String, usize) {
     let scores = fs::read_to_string(dir.join("scores.tsv")).unwrap();
-    let best_line = scores.lines().nth(1).expect("mode 1 line");
+    let mut lines = scores.lines();
+    let header: Vec<&str> = lines.next().expect("scores header").split('\t').collect();
+    let score_col = header
+        .iter()
+        .position(|&h| h == "reported_score")
+        .expect("reported_score column in scores.tsv");
+    let best_line = lines.next().expect("mode 1 line");
     let cols: Vec<&str> = best_line.split('\t').collect();
-    let best_score = cols[2].to_owned();
+    let best_score = cols[score_col].to_owned();
     let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
     let evals = manifest
         .lines()
@@ -1684,4 +1690,65 @@ fn live_gpu_dock_multiseed_packed_matches_solo_host_and_resident_mc() {
             fs::remove_dir_all(d).unwrap();
         }
     }
+}
+
+#[test]
+fn dock_3ptb_multiseed_writes_summary_and_manifest_on_no_valid_pose() {
+    let dir = temp_dir("cpu-ms-novalid");
+    let rec = complex_file("3ptb", "receptor.fdmol").display().to_string();
+    let lig = complex_file("3ptb", "ligand.fdmol").display().to_string();
+    let out_dir = dir.display().to_string();
+    let out = bin(&[
+        "dock",
+        "--receptor",
+        &rec,
+        "--ligand",
+        &lig,
+        "--center",
+        "500,500,500",
+        "--size",
+        "0.5,0.5,0.5",
+        "--out-dir",
+        &out_dir,
+        "--backend",
+        "cpu",
+        "--seeds",
+        "42,43",
+        "--exhaustiveness",
+        "1",
+        "--mc-steps",
+        "1",
+        "--local-evals",
+        "8",
+        "--num-modes",
+        "2",
+        "--spacing",
+        "0.5",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+
+    let summary = fs::read_to_string(dir.join("multi_seed_summary.tsv")).unwrap();
+    let lines: Vec<&str> = summary.lines().collect();
+    assert_eq!(lines.len(), 3, "{summary}");
+    assert!(lines[1].starts_with("42\tfailed\t-\t0\t"), "{summary}");
+    assert!(lines[2].starts_with("43\tfailed\t-\t0\t"), "{summary}");
+
+    let ms_manifest = fs::read_to_string(dir.join("multi_seed_manifest.json")).unwrap();
+    assert!(
+        ms_manifest.contains("\"status\": \"failed\""),
+        "{ms_manifest}"
+    );
+    assert!(
+        ms_manifest.contains("\"seeds_completed\": 0"),
+        "{ms_manifest}"
+    );
+    assert!(ms_manifest.contains("\"seeds_failed\": 2"), "{ms_manifest}");
+
+    for seed in [42, 43] {
+        let seed_manifest =
+            fs::read_to_string(dir.join(format!("seeds/seed_{seed}/manifest.json"))).unwrap();
+        assert!(seed_manifest.contains("\"status\": \"no_valid_pose\""));
+    }
+
+    fs::remove_dir_all(dir).unwrap();
 }

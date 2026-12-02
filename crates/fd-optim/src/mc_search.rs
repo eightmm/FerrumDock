@@ -1058,6 +1058,7 @@ struct TaskSearchState<'a> {
     best_search_pose: Option<CandidatePose>,
     next_candidate_id: u64,
     budget_exhausted: bool,
+    cancelled: bool,
 }
 
 /// Run deterministic Metropolis Monte Carlo docking search.
@@ -1140,11 +1141,11 @@ pub fn run_mc_search_batch<E: PoseSearchEvaluator + ?Sized>(
                 best_search_pose: None,
                 next_candidate_id: 1,
                 budget_exhausted: false,
+                cancelled: false,
             }
         })
         .collect();
 
-    let mut cancelled = false;
     let is_cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
 
     // Stage 1: Bounded random chain initialization with batched local minimization.
@@ -1155,7 +1156,16 @@ pub fn run_mc_search_batch<E: PoseSearchEvaluator + ?Sized>(
         .unwrap_or(0);
     for retry in 0..=max_init_retries {
         if is_cancelled() {
-            cancelled = true;
+            for task in &mut tasks {
+                if retry <= task.config.max_init_retries_per_chain
+                    && task
+                        .chains
+                        .iter()
+                        .any(|c| !c.initialized && c.remaining_quota > 0)
+                {
+                    task.cancelled = true;
+                }
+            }
             break;
         }
         let mut batch_owners: Vec<(usize, usize)> = Vec::new();
@@ -1275,7 +1285,15 @@ pub fn run_mc_search_batch<E: PoseSearchEvaluator + ?Sized>(
         .unwrap_or(0);
     for proposal_idx in 1..=max_proposals {
         if is_cancelled() {
-            cancelled = true;
+            for task in &mut tasks {
+                if task.accounting.chains_initialized > 0
+                    && !task.budget_exhausted
+                    && !task.cancelled
+                    && proposal_idx <= task.config.proposals_per_chain
+                {
+                    task.cancelled = true;
+                }
+            }
             break;
         }
         let mut batch_owners: Vec<(usize, usize)> = Vec::new();
@@ -1444,11 +1462,11 @@ pub fn run_mc_search_batch<E: PoseSearchEvaluator + ?Sized>(
     let mut results = Vec::with_capacity(tasks.len());
     for mut task in tasks {
         if task.accounting.chains_initialized == 0 {
-            task.accounting.cancelled = cancelled;
+            task.accounting.cancelled = task.cancelled;
             results.push(McSearchResult {
                 candidates: Vec::new(),
                 best_search_pose: None,
-                stop_reason: if cancelled {
+                stop_reason: if task.cancelled {
                     SearchStopReason::Cancelled
                 } else {
                     SearchStopReason::AllChainsFailedInitialization
@@ -1473,9 +1491,9 @@ pub fn run_mc_search_batch<E: PoseSearchEvaluator + ?Sized>(
             metric: task.config.rmsd_metric.clone(),
         };
         let candidates = cluster_top_k(&task.archive_pool, &final_cfg)?;
-        task.accounting.cancelled = cancelled;
+        task.accounting.cancelled = task.cancelled;
 
-        let stop_reason = if cancelled {
+        let stop_reason = if task.cancelled {
             SearchStopReason::Cancelled
         } else if candidates.is_empty() {
             SearchStopReason::NoFeasiblePoses

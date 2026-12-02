@@ -483,9 +483,9 @@ impl GpuMcWorkspace {
         initial_poses: &[LocalOptPoseF32],
         specs: &[ChainInitSpec],
     ) -> Result<f64, CudaError> {
-        if initial_poses.is_empty() || initial_poses.len() > self.max_chains {
+        if initial_poses.is_empty() {
             return Err(CudaError::InvalidInput(
-                "initial_poses count must be in 1..=max_chains",
+                "initial_poses count must be positive",
             ));
         }
         if initial_poses.len() != specs.len() {
@@ -496,6 +496,11 @@ impl GpuMcWorkspace {
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         {
             use std::time::Instant;
+            if initial_poses.len() > self.max_chains {
+                return Err(CudaError::InvalidInput(
+                    "initial_poses count must be in 1..=max_chains",
+                ));
+            }
             let nt = self.num_torsions as usize;
             validate_poses(initial_poses, nt, self.num_atoms as usize)?;
             let nchains = initial_poses.len();

@@ -38,9 +38,12 @@ screening on prepared inputs. Run `ferrumdock --help` for command syntax and
   supplied with `--box-json` or with `--center` and `--size`.
   Optional `--seeds S1,S2,...` (unique list, mutually exclusive with `--seed`
   and `--num-seeds`) or `--num-seeds N` runs multiple seeds with a single
-  receptor grid build and bounded homogeneous CUDA batch packing, writing per-seed
+  receptor grid build and bounded homogeneous CUDA batch packing (512 MiB
+  workspace budget cap per launch), writing per-seed
   runs under `<out-dir>/seeds/seed_<S>/` alongside `multi_seed_summary.tsv` and
-  `multi_seed_manifest.json` (`fd-dock-multiseed-v1`).
+  `multi_seed_manifest.json` (`fd-dock-multiseed-v1`, reporting `status`,
+  `seeds_completed`, `seeds_failed`, and per-seed `error` details when any seed
+  yields `no_valid_pose` or fails before returning non-zero).
   `dock` and `screen` support Vina and Vinardo with optimizers `opt00` through
   `opt03`. After either search backend, `dock --refine-direct rescore` evaluates
   retained poses with the CPU direct objective and `minimize` also attempts

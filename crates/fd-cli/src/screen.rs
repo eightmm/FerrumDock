@@ -1659,47 +1659,38 @@ fn drive_loop(
                         .saturating_sub(live[&(attempts[0].id.0 as usize)].grid_bytes)
                         .max(1);
                     let search_start = Instant::now();
-                    match PreparedDock::search_homogeneous_batch_cuda(
+                    let (batch_outcomes, launches) = PreparedDock::search_homogeneous_batch_cuda(
                         &prep_refs,
                         gpu_grid,
                         cuda_session,
                         first_charge,
                         ws_budget_bytes,
-                    ) {
-                        Ok((batch_runs, launches)) => {
-                            stats.packed_launches += launches;
-                            stats.packed_tasks += attempts.len();
-                            for (pos, (attempt, run)) in attempts.iter().zip(batch_runs).enumerate()
-                            {
-                                let index = attempt.id.0 as usize;
-                                let cache = if first_miss && pos == 0 {
-                                    stats.grid_cache_misses += 1;
-                                    Cache::Miss
-                                } else {
-                                    stats.grid_cache_hits += 1;
-                                    Cache::Hit
-                                };
+                    );
+                    let search_ms = search_start.elapsed().as_secs_f64() * 1000.0;
+                    let inv = 1.0 / (attempts.len() as f64);
+                    stats.packed_launches += launches;
+                    for (pos, (attempt, outcome)) in attempts.iter().zip(batch_outcomes).enumerate()
+                    {
+                        let index = attempt.id.0 as usize;
+                        let (cache, task_charge) = if first_miss && pos == 0 {
+                            stats.grid_cache_misses += 1;
+                            (Cache::Miss, grid.charge)
+                        } else {
+                            stats.grid_cache_hits += 1;
+                            (Cache::Hit, GridCharge::default())
+                        };
+                        match outcome {
+                            Ok(run) => {
+                                stats.packed_tasks += 1;
                                 runs.insert(index, (run, cache));
                                 acks.push((attempt.id, attempt.attempt, Ok(())));
                             }
-                        }
-                        Err(failure) => {
-                            let search_ms = search_start.elapsed().as_secs_f64() * 1000.0;
-                            let inv = 1.0 / (attempts.len() as f64);
-                            for (pos, attempt) in attempts.iter().enumerate() {
-                                let index = attempt.id.0 as usize;
+                            Err(failure) => {
                                 let entry = &live[&index];
-                                let (cache, task_charge) = if first_miss && pos == 0 {
-                                    stats.grid_cache_misses += 1;
-                                    (Cache::Miss, grid.charge)
-                                } else {
-                                    stats.grid_cache_hits += 1;
-                                    (Cache::Hit, GridCharge::default())
-                                };
                                 let mut record = TaskRecord::failed(
                                     &tasks[index].id,
                                     "search",
-                                    failure.message.clone(),
+                                    failure.message,
                                     cache,
                                 );
                                 record.attempts = 1;
