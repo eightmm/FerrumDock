@@ -1,0 +1,599 @@
+//! No-gradient final rescoring over one UTF-8 JSON request on stdin and one
+//! UTF-8 JSON response on stdout. The host copies coordinates in angstroms in
+//! the target frame. The adapter resolves the receptor via the target ID and
+//! owns any preprocessing, device buffers and synchronization. A successful
+//! process exit completes the batch.
+//!
+//! Pose IDs are strings and atom IDs are unsigned 64-bit JSON integers.
+//! Each prediction may echo its full ordered `atom_ids` array. A batch with
+//! an invalid prediction fails as a whole. Unknown or duplicate response
+//! fields are rejected under this schema version.
+
+pub use fd_core::ScoreDirection;
+use fd_core::Vec3;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
+use std::fmt::{self, Write as _};
+use std::io::{self, Write as _};
+use std::path::PathBuf;
+use std::process::{Command, ExitStatus, Stdio};
+use std::thread;
+
+pub const SCHEMA_VERSION: &str = "fd-rescore-batch-v1";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RescorePose {
+    pub pose_id: String,
+    pub atom_ids: Vec<u64>,
+    /// Coordinates and optional label columns are positionally aligned to atom_ids.
+    pub coords: Vec<Vec3>,
+    pub element_labels: Option<Vec<String>>,
+    pub xs_labels: Option<Vec<String>>,
+    pub ad4_labels: Option<Vec<String>>,
+    pub empirical_reported_score: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RescoreRequest {
+    pub schema_version: String,
+    pub model_name: String,
+    pub target_id: String,
+    pub poses: Vec<RescorePose>,
+}
+
+impl RescoreRequest {
+    pub fn new(
+        model_name: impl Into<String>,
+        target_id: impl Into<String>,
+        poses: Vec<RescorePose>,
+    ) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION.into(),
+            model_name: model_name.into(),
+            target_id: target_id.into(),
+            poses,
+        }
+    }
+
+    fn validate(&self) -> Result<(), RescoreError> {
+        let invalid = RescoreError::InvalidRequest;
+        if self.schema_version != SCHEMA_VERSION {
+            return Err(invalid("unsupported schema_version".into()));
+        }
+        if self.model_name.trim().is_empty() || self.target_id.trim().is_empty() {
+            return Err(invalid("model_name and target_id are required".into()));
+        }
+        let mut pose_ids = HashSet::new();
+        for pose in &self.poses {
+            if pose.pose_id.trim().is_empty() || !pose_ids.insert(pose.pose_id.as_str()) {
+                return Err(invalid(format!(
+                    "empty or duplicate pose_id {:?}",
+                    pose.pose_id
+                )));
+            }
+            if pose.atom_ids.is_empty() || pose.atom_ids.len() != pose.coords.len() {
+                return Err(invalid(format!(
+                    "atom_ids and coords shape mismatch for {:?}",
+                    pose.pose_id
+                )));
+            }
+            let unique_atoms: HashSet<_> = pose.atom_ids.iter().collect();
+            if unique_atoms.len() != pose.atom_ids.len() {
+                return Err(invalid(format!("duplicate atom_id for {:?}", pose.pose_id)));
+            }
+            if !pose.empirical_reported_score.is_finite()
+                || pose.coords.iter().any(|p| !p.is_finite())
+            {
+                return Err(invalid(format!(
+                    "non-finite score or coordinates for {:?}",
+                    pose.pose_id
+                )));
+            }
+            for (name, labels) in pose.label_columns() {
+                if let Some(labels) = labels {
+                    if labels.len() != pose.atom_ids.len()
+                        || labels.iter().any(|label| label.trim().is_empty())
+                    {
+                        return Err(invalid(format!(
+                            "invalid {name} column for {:?}",
+                            pose.pose_id
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Encode one validated batch. Coordinates are arrays of three numbers
+    /// and each optional label column is omitted when absent.
+    pub fn to_json(&self) -> Result<String, RescoreError> {
+        self.validate()?;
+        let mut json = String::from("{\"schema_version\":");
+        write_string(&mut json, &self.schema_version);
+        json.push_str(",\"model_name\":");
+        write_string(&mut json, &self.model_name);
+        json.push_str(",\"target_id\":");
+        write_string(&mut json, &self.target_id);
+        json.push_str(",\"poses\":");
+        write_array(&mut json, &self.poses, |json, pose| {
+            json.push_str("{\"pose_id\":");
+            write_string(json, &pose.pose_id);
+            json.push_str(",\"atom_ids\":");
+            write_array(json, &pose.atom_ids, |json, id| {
+                write!(json, "{id}").unwrap()
+            });
+            json.push_str(",\"coords\":");
+            write_array(json, &pose.coords, |json, p| {
+                write!(json, "[{},{},{}]", p.x, p.y, p.z).unwrap()
+            });
+            for (name, labels) in pose.label_columns() {
+                if let Some(labels) = labels {
+                    write!(json, ",\"{name}\":").unwrap();
+                    write_array(json, labels, |json, label| write_string(json, label));
+                }
+            }
+            write!(
+                json,
+                ",\"empirical_reported_score\":{}}}",
+                pose.empirical_reported_score
+            )
+            .unwrap();
+        });
+        json.push_str("}\n");
+        Ok(json)
+    }
+}
+
+impl RescorePose {
+    fn label_columns(&self) -> [(&'static str, Option<&[String]>); 3] {
+        [
+            ("element_labels", self.element_labels.as_deref()),
+            ("xs_labels", self.xs_labels.as_deref()),
+            ("ad4_labels", self.ad4_labels.as_deref()),
+        ]
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RescoredPose {
+    pub pose_id: String,
+    pub empirical_score: f64,
+    pub external_score: f64,
+    pub confidence: Option<f64>,
+    /// Ascending keys rank best first. Equal scores have equal keys.
+    pub rank_key: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RescoredBatch {
+    pub score_direction: ScoreDirection,
+    /// Adapter-declared unit or scale, shared by all external scores.
+    pub unit: String,
+    /// Predictions joined by pose ID and returned in request order.
+    pub poses: Vec<RescoredPose>,
+}
+
+#[derive(Debug)]
+pub enum RescoreError {
+    InvalidRequest(String),
+    InvalidResponse(String),
+    MissingExecutable(PathBuf),
+    AdapterIo(io::Error),
+    AdapterFailed { status: ExitStatus, stderr: String },
+}
+
+impl fmt::Display for RescoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidRequest(message) => write!(f, "invalid rescoring request: {message}"),
+            Self::InvalidResponse(message) => write!(f, "invalid rescoring response: {message}"),
+            Self::MissingExecutable(path) => write!(
+                f,
+                "adapter executable or its interpreter was not found: {}",
+                path.display()
+            ),
+            Self::AdapterIo(error) => write!(f, "adapter I/O failed: {error}"),
+            Self::AdapterFailed { status, stderr } => {
+                write!(f, "adapter exited with {status}: {stderr}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for RescoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::AdapterIo(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+/// Runs a caller-selected executable directly, passing arguments verbatim.
+/// This synchronous interface expects a trusted adapter that manages its
+/// execution time and response size.
+#[derive(Clone, Debug)]
+pub struct ExternalRescorer {
+    executable: PathBuf,
+    args: Vec<OsString>,
+}
+
+impl ExternalRescorer {
+    pub fn new(executable: impl Into<PathBuf>) -> Self {
+        Self {
+            executable: executable.into(),
+            args: Vec::new(),
+        }
+    }
+
+    pub fn with_args(mut self, args: impl IntoIterator<Item = impl Into<OsString>>) -> Self {
+        self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    pub fn run(&self, request: &RescoreRequest) -> Result<RescoredBatch, RescoreError> {
+        let json = request.to_json()?;
+        let mut child = Command::new(&self.executable)
+            .args(&self.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|err| {
+                if err.kind() == io::ErrorKind::NotFound {
+                    RescoreError::MissingExecutable(self.executable.clone())
+                } else {
+                    RescoreError::AdapterIo(err)
+                }
+            })?;
+
+        // Drain stdout and stderr while writing stdin, even for a batch
+        // larger than a pipe buffer.
+        let mut stdin = child.stdin.take().expect("adapter stdin was piped");
+        let (output, write_result) = thread::scope(|scope| {
+            let writer = scope.spawn(move || stdin.write_all(json.as_bytes()));
+            let output = child.wait_with_output();
+            (
+                output,
+                writer.join().expect("adapter stdin writer panicked"),
+            )
+        });
+        let output = output.map_err(RescoreError::AdapterIo)?;
+        if !output.status.success() {
+            return Err(RescoreError::AdapterFailed {
+                status: output.status,
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            });
+        }
+        write_result.map_err(RescoreError::AdapterIo)?;
+        let response = std::str::from_utf8(&output.stdout)
+            .map_err(|_| RescoreError::InvalidResponse("stdout must be UTF-8".into()))?;
+        parse_response(response, request)
+    }
+}
+
+struct Prediction {
+    pose_id: String,
+    raw_score: f64,
+    confidence: Option<f64>,
+    atom_ids: Option<Vec<u64>>,
+}
+
+impl Prediction {
+    fn read(json: &mut JsonReader<'_>) -> Result<Self, RescoreError> {
+        let (mut pose_id, mut raw_score, mut confidence, mut atom_ids) = (None, None, None, None);
+        json.object(|json, key| {
+            match key {
+                "pose_id" => pose_id = Some(json.string()?),
+                "raw_score" => raw_score = Some(json.finite_number()?),
+                "confidence" => {
+                    if !json.eat("null") {
+                        confidence = Some(json.finite_number()?);
+                    }
+                }
+                "atom_ids" => atom_ids = Some(json.array(JsonReader::atom_id)?),
+                _ => return Err(invalid_field("unknown", key)),
+            }
+            Ok(())
+        })?;
+        Ok(Self {
+            pose_id: required(pose_id, "pose_id")?,
+            raw_score: required(raw_score, "raw_score")?,
+            confidence,
+            atom_ids,
+        })
+    }
+}
+
+fn parse_response(response: &str, request: &RescoreRequest) -> Result<RescoredBatch, RescoreError> {
+    let mut json = JsonReader { rest: response };
+    let (mut schema, mut score_direction, mut unit, mut predictions) = (None, None, None, None);
+    json.object(|json, key| {
+        match key {
+            "schema_version" => schema = Some(json.string()?),
+            "score_direction" => {
+                score_direction = Some(match json.string()?.as_str() {
+                    "LowerIsBetter" => ScoreDirection::LowerIsBetter,
+                    "HigherIsBetter" => ScoreDirection::HigherIsBetter,
+                    _ => return json.error("invalid score_direction"),
+                });
+            }
+            "unit" => unit = Some(json.string()?),
+            "predictions" => predictions = Some(json.array(Prediction::read)?),
+            _ => return Err(invalid_field("unknown", key)),
+        }
+        Ok(())
+    })?;
+    if !json.skip_whitespace().is_empty() {
+        return json.error("unexpected content after response");
+    }
+    if required(schema, "schema_version")? != SCHEMA_VERSION {
+        return json.error("unsupported schema_version");
+    }
+    let score_direction = required(score_direction, "score_direction")?;
+    let unit = required(unit, "unit")?;
+    if unit.trim().is_empty() {
+        return json.error("unit must be non-empty");
+    }
+
+    let predictions = required(predictions, "predictions")?;
+    let mut by_id = HashMap::with_capacity(predictions.len());
+    for prediction in &predictions {
+        let id = prediction.pose_id.as_str();
+        if by_id.insert(id, prediction).is_some() {
+            return Err(RescoreError::InvalidResponse(format!(
+                "duplicate pose_id {id:?}"
+            )));
+        }
+    }
+    let mut poses = Vec::with_capacity(request.poses.len());
+    for pose in &request.poses {
+        let prediction = by_id.remove(pose.pose_id.as_str()).ok_or_else(|| {
+            RescoreError::InvalidResponse(format!("missing pose_id {:?}", pose.pose_id))
+        })?;
+        if prediction
+            .atom_ids
+            .as_ref()
+            .is_some_and(|ids| ids != &pose.atom_ids)
+        {
+            return Err(RescoreError::InvalidResponse(format!(
+                "atom_ids mismatch for {:?}",
+                pose.pose_id
+            )));
+        }
+        let rank_key = match score_direction {
+            _ if prediction.raw_score == 0.0 => 0.0,
+            ScoreDirection::LowerIsBetter => prediction.raw_score,
+            ScoreDirection::HigherIsBetter => -prediction.raw_score,
+        };
+        poses.push(RescoredPose {
+            pose_id: pose.pose_id.clone(),
+            empirical_score: pose.empirical_reported_score,
+            external_score: prediction.raw_score,
+            confidence: prediction.confidence,
+            rank_key,
+        });
+    }
+    if let Some(id) = by_id.keys().min() {
+        return Err(RescoreError::InvalidResponse(format!(
+            "unexpected pose_id {id:?}"
+        )));
+    }
+    Ok(RescoredBatch {
+        score_direction,
+        unit,
+        poses,
+    })
+}
+
+fn required<T>(value: Option<T>, field: &str) -> Result<T, RescoreError> {
+    value.ok_or_else(|| invalid_field("missing", field))
+}
+
+fn invalid_field(reason: &str, field: &str) -> RescoreError {
+    RescoreError::InvalidResponse(format!("{reason} field {field:?}"))
+}
+
+fn write_string(out: &mut String, value: &str) {
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{0}'..='\u{1f}' => write!(out, "\\u{:04x}", u32::from(ch)).unwrap(),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+}
+
+fn write_array<T>(out: &mut String, values: &[T], mut write_item: impl FnMut(&mut String, &T)) {
+    out.push('[');
+    for (index, item) in values.iter().enumerate() {
+        if index != 0 {
+            out.push(',');
+        }
+        write_item(out, item);
+    }
+    out.push(']');
+}
+
+/// Reads the response schema directly, so arbitrary JSON trees are never
+/// constructed and nesting is limited to the protocol's fields.
+struct JsonReader<'a> {
+    rest: &'a str,
+}
+
+impl<'a> JsonReader<'a> {
+    fn error<T>(&self, message: &str) -> Result<T, RescoreError> {
+        Err(RescoreError::InvalidResponse(message.into()))
+    }
+
+    fn skip_whitespace(&mut self) -> &'a str {
+        self.rest = self.rest.trim_start_matches([' ', '\t', '\n', '\r']);
+        self.rest
+    }
+
+    fn eat(&mut self, token: &str) -> bool {
+        if let Some(rest) = self.skip_whitespace().strip_prefix(token) {
+            self.rest = rest;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect(&mut self, token: &str) -> Result<(), RescoreError> {
+        if self.eat(token) {
+            Ok(())
+        } else {
+            Err(RescoreError::InvalidResponse(format!("expected {token:?}")))
+        }
+    }
+
+    fn object(
+        &mut self,
+        mut member: impl FnMut(&mut Self, &str) -> Result<(), RescoreError>,
+    ) -> Result<(), RescoreError> {
+        self.expect("{")?;
+        if self.eat("}") {
+            return Ok(());
+        }
+        let mut keys = HashSet::new();
+        loop {
+            let name = self.string()?;
+            if keys.contains(&name) {
+                return Err(invalid_field("duplicate", &name));
+            }
+            self.expect(":")?;
+            member(self, &name)?;
+            keys.insert(name);
+            if self.eat("}") {
+                return Ok(());
+            }
+            self.expect(",")?;
+        }
+    }
+
+    fn array<T>(
+        &mut self,
+        mut item: impl FnMut(&mut Self) -> Result<T, RescoreError>,
+    ) -> Result<Vec<T>, RescoreError> {
+        self.expect("[")?;
+        let mut values = Vec::new();
+        if self.eat("]") {
+            return Ok(values);
+        }
+        loop {
+            values.push(item(self)?);
+            if self.eat("]") {
+                return Ok(values);
+            }
+            self.expect(",")?;
+        }
+    }
+
+    fn next_char(&mut self) -> Option<char> {
+        let ch = self.rest.chars().next()?;
+        self.rest = &self.rest[ch.len_utf8()..];
+        Some(ch)
+    }
+
+    fn string(&mut self) -> Result<String, RescoreError> {
+        self.expect("\"")?;
+        let mut value = String::new();
+        loop {
+            match self.next_char() {
+                Some('"') => return Ok(value),
+                Some('\\') => value.push(self.escape()?),
+                Some('\u{0}'..='\u{1f}') => return self.error("unescaped control character"),
+                Some(ch) => value.push(ch),
+                None => return self.error("unterminated string"),
+            }
+        }
+    }
+
+    fn escape(&mut self) -> Result<char, RescoreError> {
+        Ok(match self.next_char() {
+            Some(ch @ ('"' | '\\' | '/')) => ch,
+            Some('b') => '\u{8}',
+            Some('f') => '\u{c}',
+            Some('n') => '\n',
+            Some('r') => '\r',
+            Some('t') => '\t',
+            Some('u') => {
+                let mut code = self.hex_escape()?;
+                if (0xd800..=0xdbff).contains(&code) {
+                    self.rest = self.rest.strip_prefix("\\u").ok_or_else(|| {
+                        RescoreError::InvalidResponse("missing low surrogate".into())
+                    })?;
+                    let low = self.hex_escape()?;
+                    if !(0xdc00..=0xdfff).contains(&low) {
+                        return self.error("invalid low surrogate");
+                    }
+                    code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                }
+                char::from_u32(code)
+                    .ok_or_else(|| RescoreError::InvalidResponse("invalid Unicode scalar".into()))?
+            }
+            _ => return self.error("invalid string escape"),
+        })
+    }
+
+    fn hex_escape(&mut self) -> Result<u32, RescoreError> {
+        let digits = self
+            .rest
+            .get(..4)
+            .filter(|text| text.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let Some(code) = digits.and_then(|text| u32::from_str_radix(text, 16).ok()) else {
+            return self.error("invalid Unicode escape");
+        };
+        self.rest = &self.rest[4..];
+        Ok(code)
+    }
+
+    fn number_token(&mut self) -> Result<&'a str, RescoreError> {
+        let start = self.skip_whitespace();
+        self.rest = self.rest.strip_prefix('-').unwrap_or(self.rest);
+        if let Some(rest) = self.rest.strip_prefix('0') {
+            self.rest = rest;
+        } else {
+            self.digits()?;
+        }
+        if let Some(rest) = self.rest.strip_prefix('.') {
+            self.rest = rest;
+            self.digits()?;
+        }
+        if let Some(rest) = self.rest.strip_prefix(['e', 'E']) {
+            self.rest = rest.strip_prefix(['-', '+']).unwrap_or(rest);
+            self.digits()?;
+        }
+        Ok(&start[..start.len() - self.rest.len()])
+    }
+
+    fn digits(&mut self) -> Result<(), RescoreError> {
+        let rest = self.rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        if rest.len() == self.rest.len() {
+            return self.error("expected JSON number digits");
+        }
+        self.rest = rest;
+        Ok(())
+    }
+
+    fn finite_number(&mut self) -> Result<f64, RescoreError> {
+        match self.number_token()?.parse::<f64>() {
+            Ok(value) if value.is_finite() => Ok(value),
+            _ => self.error("non-finite or invalid prediction number"),
+        }
+    }
+
+    fn atom_id(&mut self) -> Result<u64, RescoreError> {
+        self.number_token()?.parse().map_err(|_| {
+            RescoreError::InvalidResponse("atom_id must be an unsigned 64-bit integer".into())
+        })
+    }
+}

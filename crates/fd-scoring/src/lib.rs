@@ -12,10 +12,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod ad4;
+pub mod custom;
 pub mod grid;
 pub mod molecular;
 pub mod profiles;
 pub mod reporting;
+pub mod rescore;
 
 pub use grid::{GridCacheKey, ReceptorGrid};
 pub use molecular::{
