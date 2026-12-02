@@ -613,6 +613,9 @@ mod batch_tests {
     }
 }
 
+pub mod cross_ligand;
+pub mod multi_gpu;
+
 mod grid;
 pub use grid::{
     evaluate_poses_grid_gpu, CudaScoringProfile, FdGridHeaderF32, FdIntraPairU32,
