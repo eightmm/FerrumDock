@@ -479,6 +479,19 @@ mod linux {
                 handle,
             })
         }
+        /// Launch the module's `fd_vina_pair_batch_f32` kernel against validated device buffers.
+        pub fn launch_pair_batch(
+            self: &Arc<Self>,
+            stream: &CudaStream,
+            left: &CudaBuffer<crate::FdAtomSiteF32>,
+            right: &CudaBuffer<crate::FdAtomSiteF32>,
+            weights: &CudaBuffer<crate::FdVinaWeightsF32>,
+            out: &CudaBuffer<crate::FdPairEvalOutF32>,
+            count: u32,
+        ) -> Result<(), CudaError> {
+            self.function("fd_vina_pair_batch_f32")?
+                .launch_pair_batch(stream, left, right, weights, out, count)
+        }
     }
     impl Drop for CudaModule {
         fn drop(&mut self) {
@@ -520,7 +533,9 @@ mod linux {
         crate::FdLocalOptAtomF32,
         crate::FdTorsionJointU32,
         crate::FdLocalOptConfigF32,
-        crate::FdLocalOptSummaryF32
+        crate::FdLocalOptSummaryF32,
+        crate::FdMcConfigF32,
+        crate::FdMcChainStateF32
     );
     pub struct CudaBuffer<T: CudaValue> {
         context: Arc<CudaContext>,
@@ -852,6 +867,7 @@ mod linux {
             num_pairs: u32,
             num_poses: u32,
             total_moving: usize,
+            mapping: crate::GridKernelMapping,
         ) -> Result<(), CudaError> {
             let context = &self.module.context;
             let dim = 6usize
@@ -989,12 +1005,244 @@ mod linux {
                 (&mut nposes as *mut u32).cast(),
             ];
             let block_size = 128u32;
-            let blocks = num_poses.div_ceil(block_size);
+            let per_block = match mapping {
+                crate::GridKernelMapping::ThreadPerPose => 128u32,
+                crate::GridKernelMapping::WarpPerPose => 4u32,
+            };
+            let blocks = num_poses.div_ceil(per_block);
             // SAFETY: Parameters match the shared ABI of every fd_vina_local_opt_*_thread_f32
             // entry point (this function handle is one of them). Every buffer belongs to the
             // active context and has the checked length, including work_hessian sized with the
             // kernel's FD_LOCAL_OPT_AUX_STRIDE rule; the caller keeps all buffers alive until
             // stream synchronization completes. Variant fields of the config were validated.
+            check("cuLaunchKernel", unsafe {
+                (context.driver.launch)(
+                    self.handle,
+                    blocks,
+                    1,
+                    1,
+                    block_size,
+                    1,
+                    1,
+                    0,
+                    stream.handle,
+                    args.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            })
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn launch_mc_chunk(
+            &self,
+            stream: &CudaStream,
+            grid: &CudaBuffer<f32>,
+            header: &CudaBuffer<crate::FdGridHeaderF32>,
+            atoms: &CudaBuffer<crate::FdLocalOptAtomF32>,
+            joints: &CudaBuffer<crate::FdTorsionJointU32>,
+            moving_atoms: &CudaBuffer<u32>,
+            pairs: &CudaBuffer<crate::FdIntraPairU32>,
+            weights: &CudaBuffer<crate::FdVinaWeightsF32>,
+            mc_config: &CudaBuffer<crate::FdMcConfigF32>,
+            chain_states: &CudaBuffer<crate::FdMcChainStateF32>,
+            cur_trans: &CudaBuffer<crate::FdVec3F32>,
+            cur_quat: &CudaBuffer<crate::FdVec4F32>,
+            cur_torsions: &CudaBuffer<f32>,
+            best_trans: &CudaBuffer<crate::FdVec3F32>,
+            best_quat: &CudaBuffer<crate::FdVec4F32>,
+            best_torsions: &CudaBuffer<f32>,
+            trial_in_trans: &CudaBuffer<crate::FdVec3F32>,
+            trial_in_quat: &CudaBuffer<crate::FdVec4F32>,
+            trial_in_torsions: &CudaBuffer<f32>,
+            trial_out_trans: &CudaBuffer<crate::FdVec3F32>,
+            trial_out_quat: &CudaBuffer<crate::FdVec4F32>,
+            trial_out_torsions: &CudaBuffer<f32>,
+            trial_out_summary: &CudaBuffer<crate::FdLocalOptSummaryF32>,
+            work_coords: &CudaBuffer<crate::FdVec3F32>,
+            work_atom_grads: &CudaBuffer<crate::FdVec3F32>,
+            work_vecs: &CudaBuffer<f32>,
+            work_hessian: &CudaBuffer<f32>,
+            num_atoms: u32,
+            num_torsions: u32,
+            num_pairs: u32,
+            num_chains: u32,
+            total_moving: usize,
+        ) -> Result<(), CudaError> {
+            let context = &self.module.context;
+            let dim = 6usize
+                .checked_add(num_torsions as usize)
+                .ok_or(CudaError::InvalidInput("mc dimension overflow"))?;
+            let atom_work = (num_atoms as usize)
+                .checked_mul(num_chains as usize)
+                .ok_or(CudaError::InvalidInput("mc atom work overflow"))?;
+            let tor_work = (num_torsions as usize)
+                .checked_mul(num_chains as usize)
+                .ok_or(CudaError::InvalidInput("mc torsion work overflow"))?;
+            let vec_work = (num_chains as usize)
+                .checked_mul(8)
+                .and_then(|n| n.checked_mul(dim))
+                .ok_or(CudaError::InvalidInput("mc vector work overflow"))?;
+            let hess_work = crate::local_opt::local_opt_aux_stride(dim)
+                .and_then(|n| n.checked_mul(num_chains as usize))
+                .ok_or(CudaError::InvalidInput("mc hessian work overflow"))?;
+            let nc = num_chains as usize;
+            if num_atoms == 0
+                || num_chains == 0
+                || header.len != 1
+                || weights.len != 1
+                || mc_config.len != 1
+                || atoms.len < num_atoms as usize
+                || joints.len < (num_torsions as usize).max(1)
+                || moving_atoms.len < total_moving.max(1)
+                || pairs.len < (num_pairs as usize).max(1)
+                || chain_states.len < nc
+                || cur_trans.len < nc
+                || cur_quat.len < nc
+                || cur_torsions.len < tor_work.max(1)
+                || best_trans.len < nc
+                || best_quat.len < nc
+                || best_torsions.len < tor_work.max(1)
+                || trial_in_trans.len < nc
+                || trial_in_quat.len < nc
+                || trial_in_torsions.len < tor_work.max(1)
+                || trial_out_trans.len < nc
+                || trial_out_quat.len < nc
+                || trial_out_torsions.len < tor_work.max(1)
+                || trial_out_summary.len < nc
+                || work_coords.len < atom_work
+                || work_atom_grads.len < atom_work
+                || work_vecs.len < vec_work
+                || work_hessian.len < hess_work
+                || ![
+                    &stream.context,
+                    &grid.context,
+                    &header.context,
+                    &atoms.context,
+                    &joints.context,
+                    &moving_atoms.context,
+                    &pairs.context,
+                    &weights.context,
+                    &mc_config.context,
+                    &chain_states.context,
+                    &cur_trans.context,
+                    &cur_quat.context,
+                    &cur_torsions.context,
+                    &best_trans.context,
+                    &best_quat.context,
+                    &best_torsions.context,
+                    &trial_in_trans.context,
+                    &trial_in_quat.context,
+                    &trial_in_torsions.context,
+                    &trial_out_trans.context,
+                    &trial_out_quat.context,
+                    &trial_out_torsions.context,
+                    &trial_out_summary.context,
+                    &work_coords.context,
+                    &work_atom_grads.context,
+                    &work_vecs.context,
+                    &work_hessian.context,
+                ]
+                .iter()
+                .all(|c| Arc::ptr_eq(context, c))
+            {
+                return Err(CudaError::InvalidInput(
+                    "invalid mc chunk launch buffers or contexts",
+                ));
+            }
+            context.set_current()?;
+            let (
+                mut p_grid,
+                mut p_hdr,
+                mut p_atoms,
+                mut p_joints,
+                mut p_moving,
+                mut p_pairs,
+                mut p_weights,
+                mut p_cfg,
+                mut p_states,
+                mut p_cur_t,
+                mut p_cur_q,
+                mut p_cur_tor,
+                mut p_best_t,
+                mut p_best_q,
+                mut p_best_tor,
+                mut p_tin_t,
+                mut p_tin_q,
+                mut p_tin_tor,
+                mut p_tout_t,
+                mut p_tout_q,
+                mut p_tout_tor,
+                mut p_tout_sum,
+                mut p_wcoords,
+                mut p_wgrads,
+                mut p_wvecs,
+                mut p_whess,
+            ) = (
+                grid.ptr,
+                header.ptr,
+                atoms.ptr,
+                joints.ptr,
+                moving_atoms.ptr,
+                pairs.ptr,
+                weights.ptr,
+                mc_config.ptr,
+                chain_states.ptr,
+                cur_trans.ptr,
+                cur_quat.ptr,
+                cur_torsions.ptr,
+                best_trans.ptr,
+                best_quat.ptr,
+                best_torsions.ptr,
+                trial_in_trans.ptr,
+                trial_in_quat.ptr,
+                trial_in_torsions.ptr,
+                trial_out_trans.ptr,
+                trial_out_quat.ptr,
+                trial_out_torsions.ptr,
+                trial_out_summary.ptr,
+                work_coords.ptr,
+                work_atom_grads.ptr,
+                work_vecs.ptr,
+                work_hessian.ptr,
+            );
+            let (mut na, mut nt, mut np, mut nchains) =
+                (num_atoms, num_torsions, num_pairs, num_chains);
+            let mut args = [
+                (&mut p_grid as *mut u64).cast(),
+                (&mut p_hdr as *mut u64).cast(),
+                (&mut p_atoms as *mut u64).cast(),
+                (&mut p_joints as *mut u64).cast(),
+                (&mut p_moving as *mut u64).cast(),
+                (&mut p_pairs as *mut u64).cast(),
+                (&mut p_weights as *mut u64).cast(),
+                (&mut p_cfg as *mut u64).cast(),
+                (&mut p_states as *mut u64).cast(),
+                (&mut p_cur_t as *mut u64).cast(),
+                (&mut p_cur_q as *mut u64).cast(),
+                (&mut p_cur_tor as *mut u64).cast(),
+                (&mut p_best_t as *mut u64).cast(),
+                (&mut p_best_q as *mut u64).cast(),
+                (&mut p_best_tor as *mut u64).cast(),
+                (&mut p_tin_t as *mut u64).cast(),
+                (&mut p_tin_q as *mut u64).cast(),
+                (&mut p_tin_tor as *mut u64).cast(),
+                (&mut p_tout_t as *mut u64).cast(),
+                (&mut p_tout_q as *mut u64).cast(),
+                (&mut p_tout_tor as *mut u64).cast(),
+                (&mut p_tout_sum as *mut u64).cast(),
+                (&mut p_wcoords as *mut u64).cast(),
+                (&mut p_wgrads as *mut u64).cast(),
+                (&mut p_wvecs as *mut u64).cast(),
+                (&mut p_whess as *mut u64).cast(),
+                (&mut na as *mut u32).cast(),
+                (&mut nt as *mut u32).cast(),
+                (&mut np as *mut u32).cast(),
+                (&mut nchains as *mut u32).cast(),
+            ];
+            let block_size = 128u32;
+            let blocks = num_chains.div_ceil(4);
+            // SAFETY: Arguments match `fd_vina_mc_chunk_f32` in `device/fd-cuda-kernels/src/lib.rs`,
+            // every buffer shares the active context and satisfies checked stride bounds,
+            // and callers synchronize the stream before reading/releasing buffers.
             check("cuLaunchKernel", unsafe {
                 (context.driver.launch)(
                     self.handle,

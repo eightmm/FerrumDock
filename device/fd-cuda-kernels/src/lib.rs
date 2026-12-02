@@ -1,0 +1,4873 @@
+#![no_std]
+#[cfg(test)]
+extern crate std;
+
+pub mod abi;
+
+use abi::{
+    FD_ACCEPTOR, FD_DONOR, FD_GRID_BUILD_TILE, FD_HYDROPHOBIC, FD_PAIR_NONFINITE, FD_PAIR_OK,
+    FD_PAIR_SINGULAR, FD_PROFILE_VINARDO, FD_XS_FLAGS, FD_XS_RADIUS, FdAtomSiteF32,
+    FdGridHeaderF32, FdIntraPairU32, FdLigandAtomTemplateF32, FdLocalOptAtomF32,
+    FdLocalOptConfigF32, FdLocalOptSummaryF32, FdMcChainStateF32, FdMcConfigF32, FdPairEvalOutF32,
+    FdPoseEnergyGradOutF32, FdTorsionJointU32, FdVec3F32, FdVec4F32, FdVinaWeightsF32,
+};
+use cuda_device::atomic::{AtomicOrdering, DeviceAtomicF32};
+use cuda_device::shared::SharedArray;
+use cuda_device::{float, kernel, thread, warp};
+
+#[inline(always)]
+fn exp_f32_ptx(x: f32) -> f32 {
+    const LOG2_E: f32 = 1.4426950408889634_f32;
+    float::ex2_approx_f32(x * LOG2_E)
+}
+
+#[inline(always)]
+fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+#[inline(always)]
+fn eval_vina_pair_core(
+    x: f32,
+    y: f32,
+    z: f32,
+    radius_a: f32,
+    radius_b: f32,
+    flags_a: u32,
+    flags_b: u32,
+    w: FdVinaWeightsF32,
+) -> FdPairEvalOutF32 {
+    let mut result = FdPairEvalOutF32 {
+        energy: 0.0,
+        grad_x: 0.0,
+        grad_y: 0.0,
+        grad_z: 0.0,
+        status: FD_PAIR_OK,
+        _pad: 0,
+    };
+
+    let d2 = x * x + y * y + z * z;
+    let r = float::sqrt_rn_f32(d2);
+
+    if !d2.is_finite() || !r.is_finite() {
+        result.status = FD_PAIR_NONFINITE;
+        return result;
+    }
+    if r == 0.0 {
+        result.status = FD_PAIR_SINGULAR;
+        return result;
+    }
+    if r >= w.cutoff {
+        return result;
+    }
+
+    let d = r - radius_a - radius_b;
+    let q = d - 3.0;
+    let d_sq = d * d;
+    let q_sq = q * q;
+    if !d.is_finite() || !q.is_finite() || !d_sq.is_finite() || !q_sq.is_finite() {
+        result.status = FD_PAIR_NONFINITE;
+        return result;
+    }
+
+    let g1 = exp_f32_ptx(-4.0 * d_sq);
+    let g2 = exp_f32_ptx(-0.25 * q_sq);
+    let mut energy = w.gauss1 * g1 + w.gauss2 * g2;
+    let mut derivative = w.gauss1 * (-8.0 * d * g1) + w.gauss2 * (-0.5 * q * g2);
+
+    if d < 0.0 {
+        energy += w.repulsion * d_sq;
+        derivative += w.repulsion * 2.0 * d;
+    }
+    if (flags_a & flags_b & FD_HYDROPHOBIC) != 0 {
+        if d <= 0.5 {
+            energy += w.hydrophobic;
+        } else if d < 1.5 {
+            energy += w.hydrophobic * (1.5 - d);
+            derivative -= w.hydrophobic;
+        }
+    }
+    if ((flags_a & FD_DONOR) != 0 && (flags_b & FD_ACCEPTOR) != 0)
+        || ((flags_b & FD_DONOR) != 0 && (flags_a & FD_ACCEPTOR) != 0)
+    {
+        if d <= -0.7 {
+            energy += w.hydrogen_bond;
+        } else if d < 0.0 {
+            energy += w.hydrogen_bond * (-d / 0.7);
+            derivative -= w.hydrogen_bond / 0.7;
+        }
+    }
+
+    result.energy = energy;
+    result.grad_x = (x / r) * derivative;
+    result.grad_y = (y / r) * derivative;
+    result.grad_z = (z / r) * derivative;
+
+    if !energy.is_finite()
+        || !derivative.is_finite()
+        || !result.grad_x.is_finite()
+        || !result.grad_y.is_finite()
+        || !result.grad_z.is_finite()
+    {
+        return FdPairEvalOutF32 {
+            energy: 0.0,
+            grad_x: 0.0,
+            grad_y: 0.0,
+            grad_z: 0.0,
+            status: FD_PAIR_NONFINITE,
+            _pad: 0,
+        };
+    }
+
+    result
+}
+
+/// Evaluate prepared atom pairs using the Vina pair-potential equations and
+/// caller-supplied `weights` (default Vina or custom weights).
+///
+/// # Safety
+/// `left`, `right`, and `out` must point to disjoint device allocations of at
+/// least `count` elements; `weights` must point to one device `FdVinaWeightsF32`.
+#[kernel]
+pub unsafe fn fd_vina_pair_batch_f32(
+    left: *const FdAtomSiteF32,
+    right: *const FdAtomSiteF32,
+    weights: *const FdVinaWeightsF32,
+    out: *mut FdPairEvalOutF32,
+    count: u32,
+) {
+    let i = thread::index_1d().get();
+    if i >= count as usize {
+        return;
+    }
+
+    let a = unsafe { *left.add(i) };
+    let b = unsafe { *right.add(i) };
+    let w = unsafe { *weights };
+    let result = eval_vina_pair_core(
+        a.x - b.x,
+        a.y - b.y,
+        a.z - b.z,
+        a.radius,
+        b.radius,
+        a.flags,
+        b.flags,
+        w,
+    );
+    unsafe { *out.add(i) = result };
+}
+
+/// Cell selection retains the interior one-sided derivative at both endpoints.
+#[inline(always)]
+fn grid_axis(x: f32, origin: f32, h: f32, n: u32) -> (u32, f32, f32) {
+    let top = (n - 1) as f32;
+    let upper = float::fma_rn_f32(h, top, origin);
+    let scale = if x < origin || x > upper {
+        0.0
+    } else {
+        1.0 / h
+    };
+    let raw_u = (x - origin) / h;
+    let u = if raw_u > 0.0 { raw_u } else { 0.0 };
+    if x >= upper || u >= top {
+        (n - 2, 1.0, scale)
+    } else {
+        let i = u as u32;
+        (i, u - (i as f32), scale)
+    }
+}
+
+#[inline(always)]
+unsafe fn atom_grid_eval(
+    grid: *const f32,
+    h: FdGridHeaderF32,
+    a: FdLigandAtomTemplateF32,
+    p: FdVec3F32,
+) -> (f32, f32, FdVec3F32) {
+    let (ix, x, sx) = grid_axis(p.x, h.origin_x, h.spacing, h.nx);
+    let (iy, y, sy) = grid_axis(p.y, h.origin_y, h.spacing, h.ny);
+    let (iz, z, sz) = grid_axis(p.z, h.origin_z, h.spacing, h.nz);
+
+    let mut e = 0.0_f32;
+    let mut gx = 0.0_f32;
+    let mut gy = 0.0_f32;
+    let mut gz = 0.0_f32;
+
+    let type_z_base = (a.type_id as usize) * (h.nz as usize);
+    let ny = h.ny as usize;
+    let nx = h.nx as usize;
+
+    let mut dz = 0u32;
+    while dz < 2 {
+        let wz = if dz != 0 { z } else { 1.0 - z };
+        let d_z = if dz != 0 { 1.0 } else { -1.0 };
+        let z_off = (type_z_base + (iz + dz) as usize) * ny;
+        let mut dy = 0u32;
+        while dy < 2 {
+            let wy = if dy != 0 { y } else { 1.0 - y };
+            let d_y = if dy != 0 { 1.0 } else { -1.0 };
+            let y_off = (z_off + (iy + dy) as usize) * nx + (ix as usize);
+            let mut dx = 0u32;
+            while dx < 2 {
+                let value = unsafe { *grid.add(y_off + dx as usize) };
+                let wx = if dx != 0 { x } else { 1.0 - x };
+                let d_x = if dx != 0 { 1.0 } else { -1.0 };
+                e += value * wx * wy * wz;
+                gx += value * d_x * wy * wz * sx;
+                gy += value * wx * d_y * wz * sy;
+                gz += value * wx * wy * d_z * sz;
+                dx += 1;
+            }
+            dy += 1;
+        }
+        dz += 1;
+    }
+
+    let bx = p.x - clamp_f32(p.x, h.box_min_x, h.box_max_x);
+    let by = p.y - clamp_f32(p.y, h.box_min_y, h.box_max_y);
+    let bz = p.z - clamp_f32(p.z, h.box_min_z, h.box_max_z);
+    let k = h.penalty_stiffness;
+    if k > 0.0 {
+        let px = k * bx;
+        let py = k * by;
+        let pz = k * bz;
+        let penalty = 0.5 * (px * bx + py * by + pz * bz);
+        (
+            e,
+            penalty,
+            FdVec3F32 {
+                x: gx + px,
+                y: gy + py,
+                z: gz + pz,
+                _pad: 0.0,
+            },
+        )
+    } else {
+        (
+            e,
+            0.0,
+            FdVec3F32 {
+                x: gx,
+                y: gy,
+                z: gz,
+                _pad: 0.0,
+            },
+        )
+    }
+}
+
+#[inline(always)]
+unsafe fn atomic_add_vec3(dst: *mut FdVec3F32, gx: f32, gy: f32, gz: f32) {
+    // SAFETY: `dst` is a valid device pointer to `FdVec3F32` (4-byte aligned f32 fields).
+    unsafe {
+        let px = core::ptr::addr_of_mut!((*dst).x);
+        let py = core::ptr::addr_of_mut!((*dst).y);
+        let pz = core::ptr::addr_of_mut!((*dst).z);
+        DeviceAtomicF32::from_ptr(px).fetch_add(gx, AtomicOrdering::Relaxed);
+        DeviceAtomicF32::from_ptr(py).fetch_add(gy, AtomicOrdering::Relaxed);
+        DeviceAtomicF32::from_ptr(pz).fetch_add(gz, AtomicOrdering::Relaxed);
+    }
+}
+
+/// Evaluate pose-major coordinates against a `[type][z][y][x]` Vina grid using
+/// one thread per pose (`GridKernelMapping::ThreadPerPose`).
+///
+/// # Safety
+/// All pointers must reference valid, disjoint device allocations sized per
+/// `kernels/fd_cuda_abi.h`.
+#[kernel]
+pub unsafe fn fd_vina_grid_pose_thread_f32(
+    grid: *const f32,
+    header: *const FdGridHeaderF32,
+    atoms: *const FdLigandAtomTemplateF32,
+    pairs: *const FdIntraPairU32,
+    weights: *const FdVinaWeightsF32,
+    pose_coords: *const FdVec3F32,
+    out: *mut FdPoseEnergyGradOutF32,
+    out_atom_grads: *mut FdVec3F32,
+    num_atoms: u32,
+    num_pairs: u32,
+    num_poses: u32,
+) {
+    let pose = thread::index_1d().get();
+    if pose >= num_poses as usize {
+        return;
+    }
+
+    let h = unsafe { *header };
+    let w = unsafe { *weights };
+    let base = pose * (num_atoms as usize);
+    let mut inter = 0.0_f32;
+    let mut intra = 0.0_f32;
+    let mut penalty = 0.0_f32;
+    let mut status = FD_PAIR_OK;
+
+    let mut i = 0usize;
+    while i < num_atoms as usize {
+        let a = unsafe { *atoms.add(i) };
+        let coord = unsafe { *pose_coords.add(base + i) };
+        let (e, p, grad) = unsafe { atom_grid_eval(grid, h, a, coord) };
+        inter += e;
+        penalty += p;
+        unsafe { *out_atom_grads.add(base + i) = grad };
+        i += 1;
+    }
+
+    let mut p_idx = 0usize;
+    while p_idx < num_pairs as usize {
+        let pair = unsafe { *pairs.add(p_idx) };
+        let a_idx = pair.atom_a as usize;
+        let b_idx = pair.atom_b as usize;
+        let left = base + a_idx;
+        let right = base + b_idx;
+        let ta = unsafe { *atoms.add(a_idx) };
+        let tb = unsafe { *atoms.add(b_idx) };
+        let pa = unsafe { *pose_coords.add(left) };
+        let pb = unsafe { *pose_coords.add(right) };
+        let v = eval_vina_pair_core(
+            pa.x - pb.x,
+            pa.y - pb.y,
+            pa.z - pb.z,
+            ta.radius,
+            tb.radius,
+            ta.flags,
+            tb.flags,
+            w,
+        );
+        intra += v.energy;
+        status |= v.status;
+        unsafe {
+            let ga = out_atom_grads.add(left);
+            let gb = out_atom_grads.add(right);
+            (*ga).x += v.grad_x;
+            (*ga).y += v.grad_y;
+            (*ga).z += v.grad_z;
+            (*gb).x -= v.grad_x;
+            (*gb).y -= v.grad_y;
+            (*gb).z -= v.grad_z;
+        }
+        p_idx += 1;
+    }
+
+    unsafe {
+        *out.add(pose) = FdPoseEnergyGradOutF32 {
+            inter_energy: inter,
+            intra_energy: intra,
+            box_penalty: penalty,
+            total_energy: inter + intra + penalty,
+            status,
+        };
+    }
+}
+
+/// Evaluate pose-major coordinates against a `[type][z][y][x]` Vina grid using
+/// one warp (32 lanes) per pose (`GridKernelMapping::WarpPerPose`).
+///
+/// # Safety
+/// Must be launched with 128 threads per block (4 warps per block). All pointers
+/// must reference valid, disjoint device allocations sized per `kernels/fd_cuda_abi.h`.
+#[kernel]
+pub unsafe fn fd_vina_grid_pose_warp_f32(
+    grid: *const f32,
+    header: *const FdGridHeaderF32,
+    atoms: *const FdLigandAtomTemplateF32,
+    pairs: *const FdIntraPairU32,
+    weights: *const FdVinaWeightsF32,
+    pose_coords: *const FdVec3F32,
+    out: *mut FdPoseEnergyGradOutF32,
+    out_atom_grads: *mut FdVec3F32,
+    num_atoms: u32,
+    num_pairs: u32,
+    num_poses: u32,
+) {
+    let lane = warp::lane_id();
+    let pose = (thread::blockIdx_x() as usize) * 4 + (warp::warp_id() as usize);
+    if pose >= num_poses as usize {
+        return;
+    }
+
+    let h = unsafe { *header };
+    let w = unsafe { *weights };
+    let base = pose * (num_atoms as usize);
+    let mut inter = 0.0_f32;
+    let mut intra = 0.0_f32;
+    let mut penalty = 0.0_f32;
+    let mut status = FD_PAIR_OK;
+
+    let mut i = lane as usize;
+    while i < num_atoms as usize {
+        let a = unsafe { *atoms.add(i) };
+        let coord = unsafe { *pose_coords.add(base + i) };
+        let (e, p, grad) = unsafe { atom_grid_eval(grid, h, a, coord) };
+        inter += e;
+        penalty += p;
+        unsafe { *out_atom_grads.add(base + i) = grad };
+        i += 32;
+    }
+
+    // Finish initializing every atom gradient before any pair adds to it.
+    warp::sync_mask(u32::MAX);
+
+    let mut p_idx = lane as usize;
+    while p_idx < num_pairs as usize {
+        let pair = unsafe { *pairs.add(p_idx) };
+        let a_idx = pair.atom_a as usize;
+        let b_idx = pair.atom_b as usize;
+        let left = base + a_idx;
+        let right = base + b_idx;
+        let ta = unsafe { *atoms.add(a_idx) };
+        let tb = unsafe { *atoms.add(b_idx) };
+        let pa = unsafe { *pose_coords.add(left) };
+        let pb = unsafe { *pose_coords.add(right) };
+        let v = eval_vina_pair_core(
+            pa.x - pb.x,
+            pa.y - pb.y,
+            pa.z - pb.z,
+            ta.radius,
+            tb.radius,
+            ta.flags,
+            tb.flags,
+            w,
+        );
+        intra += v.energy;
+        status |= v.status;
+        unsafe {
+            atomic_add_vec3(out_atom_grads.add(left), v.grad_x, v.grad_y, v.grad_z);
+            atomic_add_vec3(out_atom_grads.add(right), -v.grad_x, -v.grad_y, -v.grad_z);
+        }
+        p_idx += 32;
+    }
+
+    let mut offset = 16u32;
+    while offset > 0 {
+        inter += warp::shuffle_xor_f32_sync(u32::MAX, inter, offset);
+        intra += warp::shuffle_xor_f32_sync(u32::MAX, intra, offset);
+        penalty += warp::shuffle_xor_f32_sync(u32::MAX, penalty, offset);
+        status |= warp::shuffle_xor_sync(u32::MAX, status, offset);
+        offset /= 2;
+    }
+
+    if lane == 0 {
+        unsafe {
+            *out.add(pose) = FdPoseEnergyGradOutF32 {
+                inter_energy: inter,
+                intra_energy: intra,
+                box_penalty: penalty,
+                total_energy: inter + intra + penalty,
+                status,
+            };
+        }
+    }
+}
+
+/// Accurate `#![no_std]` `exp(x)` for non-positive `f64` arguments (`x <= 0`).
+#[inline(always)]
+fn exp_neg_f64(x: f64) -> f64 {
+    if x <= -745.1332191019412_f64 {
+        return 0.0;
+    }
+    if x == 0.0 {
+        return 1.0;
+    }
+    const LOG2_E: f64 = 1.4426950408889634_f64;
+    let ln2_hi = f64::from_bits(0x3fe6_2e42_fee0_0000);
+    let ln2_lo = f64::from_bits(0x3dea_39ef_3579_3c76);
+
+    let k = (x * LOG2_E - 0.5) as i32;
+    if k < -1074 {
+        return 0.0;
+    }
+    let kf = k as f64;
+    let r = (x - kf * ln2_hi) - kf * ln2_lo;
+
+    let mut p = 1.0_f64 / 479_001_600.0_f64;
+    p = p * r + (1.0_f64 / 39_916_800.0_f64);
+    p = p * r + (1.0_f64 / 3_628_800.0_f64);
+    p = p * r + (1.0_f64 / 362_880.0_f64);
+    p = p * r + (1.0_f64 / 40_320.0_f64);
+    p = p * r + (1.0_f64 / 5_040.0_f64);
+    p = p * r + (1.0_f64 / 720.0_f64);
+    p = p * r + (1.0_f64 / 120.0_f64);
+    p = p * r + (1.0_f64 / 24.0_f64);
+    p = p * r + (1.0_f64 / 6.0_f64);
+    p = p * r + 0.5_f64;
+    p = p * r + 1.0_f64;
+    p = p * r + 1.0_f64;
+
+    if k >= -1022 {
+        p * f64::from_bits(((1023 + k) as u64) << 52)
+    } else {
+        let scale_a = f64::from_bits(((1023 + k + 512) as u64) << 52);
+        let scale_b = f64::from_bits(((1023 - 512) as u64) << 52);
+        (p * scale_a) * scale_b
+    }
+}
+
+#[inline(always)]
+fn ramp_f64(x: f64, full: f64, zero: f64) -> f64 {
+    if x <= full {
+        1.0
+    } else if x >= zero {
+        0.0
+    } else {
+        (zero - x) / (zero - full)
+    }
+}
+
+#[inline(always)]
+fn pair_energy_f64(profile: u32, d: f64, fa: u32, fb: u32, w: FdVinaWeightsF32) -> f64 {
+    let hydrophobic = (fa & fb & FD_HYDROPHOBIC) != 0;
+    let hbond = ((fa & FD_DONOR) != 0 && (fb & FD_ACCEPTOR) != 0)
+        || ((fb & FD_DONOR) != 0 && (fa & FD_ACCEPTOR) != 0);
+    let mut e = if profile == FD_PROFILE_VINARDO {
+        let x = d / 0.8_f64;
+        let mut val = f64::from(w.gauss1) * exp_neg_f64(-x * x);
+        if hydrophobic {
+            val += f64::from(w.hydrophobic) * ramp_f64(d, 0.0, 2.5);
+        }
+        if hbond {
+            val += f64::from(w.hydrogen_bond) * ramp_f64(d, -0.6, 0.0);
+        }
+        val
+    } else {
+        let x1 = d / 0.5_f64;
+        let x2 = (d - 3.0_f64) / 2.0_f64;
+        let mut val = f64::from(w.gauss1) * exp_neg_f64(-x1 * x1)
+            + f64::from(w.gauss2) * exp_neg_f64(-x2 * x2);
+        if hydrophobic {
+            val += f64::from(w.hydrophobic) * ramp_f64(d, 0.5, 1.5);
+        }
+        if hbond {
+            val += f64::from(w.hydrogen_bond) * ramp_f64(d, -0.7, 0.0);
+        }
+        val
+    };
+    if d < 0.0 {
+        e += f64::from(w.repulsion) * d * d;
+    }
+    e
+}
+
+/// Build `[num_types][nz][ny][nx]` FP32 receptor grid values in device memory
+/// for scoring profile `0` (Vina) or `1` (Vinardo), accumulating in FP64.
+///
+/// # Safety
+/// Must be launched with `blockDim.x == 128`, `gridDim.y == header.num_types <= 19`.
+/// `receptor_atoms` must hold at least `num_receptor_atoms.max(1)` elements, and
+/// `out_grid_values` must hold `num_types * nx * ny * nz` elements.
+#[kernel]
+pub unsafe fn fd_vina_build_grid_f32(
+    num_receptor_atoms: u32,
+    receptor_atoms: *const FdAtomSiteF32,
+    header: FdGridHeaderF32,
+    weights: FdVinaWeightsF32,
+    profile_id: u32,
+    out_grid_values: *mut f32,
+) {
+    static mut TILE_X: SharedArray<f64, FD_GRID_BUILD_TILE> = SharedArray::UNINIT;
+    static mut TILE_Y: SharedArray<f64, FD_GRID_BUILD_TILE> = SharedArray::UNINIT;
+    static mut TILE_Z: SharedArray<f64, FD_GRID_BUILD_TILE> = SharedArray::UNINIT;
+    static mut TILE_R: SharedArray<f64, FD_GRID_BUILD_TILE> = SharedArray::UNINIT;
+    static mut TILE_F: SharedArray<u32, FD_GRID_BUILD_TILE> = SharedArray::UNINIT;
+
+    let node_count = (header.nx as u64) * (header.ny as u64) * (header.nz as u64);
+    let node = (thread::blockIdx_x() as u64) * (thread::blockDim_x() as u64)
+        + (thread::threadIdx_x() as u64);
+    let type_id = thread::blockIdx_y();
+    let profile = if profile_id == FD_PROFILE_VINARDO {
+        1u32
+    } else {
+        0u32
+    };
+    let active = node < node_count && type_id < header.num_types && type_id < 19;
+
+    let nx64 = header.nx as u64;
+    let ny64 = header.ny as u64;
+    let ix = if active { node % nx64 } else { 0 };
+    let iy = if active { (node / nx64) % ny64 } else { 0 };
+    let iz = if active { node / (nx64 * ny64) } else { 0 };
+
+    let h = f64::from(header.spacing);
+    let px = f64::from(header.origin_x) + (ix as f64) * h;
+    let py = f64::from(header.origin_y) + (iy as f64) * h;
+    let pz = f64::from(header.origin_z) + (iz as f64) * h;
+    let cutoff = f64::from(weights.cutoff);
+    let probe_idx = if active { type_id as usize } else { 0 };
+    let probe_radius = FD_XS_RADIUS[profile as usize][probe_idx];
+    let probe_flags = FD_XS_FLAGS[probe_idx];
+
+    let tid = thread::threadIdx_x() as usize;
+    let mut sum = 0.0_f64;
+    let mut base = 0u32;
+    while base < num_receptor_atoms {
+        let rem = num_receptor_atoms - base;
+        let count = if rem < (FD_GRID_BUILD_TILE as u32) {
+            rem
+        } else {
+            FD_GRID_BUILD_TILE as u32
+        };
+        thread::sync_threads();
+        if (tid as u32) < count {
+            let a = unsafe { *receptor_atoms.add((base as usize) + tid) };
+            unsafe {
+                TILE_X[tid] = f64::from(a.x);
+                TILE_Y[tid] = f64::from(a.y);
+                TILE_Z[tid] = f64::from(a.z);
+                TILE_R[tid] = f64::from(a.radius);
+                TILE_F[tid] = a.flags;
+            }
+        }
+        thread::sync_threads();
+        if active {
+            let mut i = 0usize;
+            while i < (count as usize) {
+                let (dx, dy, dz, tr, tf) = unsafe {
+                    (
+                        px - TILE_X[i],
+                        py - TILE_Y[i],
+                        pz - TILE_Z[i],
+                        TILE_R[i],
+                        TILE_F[i],
+                    )
+                };
+                let r = float::sqrt_rn_f64(dx * dx + dy * dy + dz * dz);
+                if r < cutoff {
+                    let d = r - probe_radius - tr;
+                    sum += pair_energy_f64(profile, d, probe_flags, tf, weights);
+                }
+                i += 1;
+            }
+        }
+        base += FD_GRID_BUILD_TILE as u32;
+    }
+
+    if active {
+        let out_idx = ((type_id as u64) * node_count + node) as usize;
+        unsafe { *out_grid_values.add(out_idx) = sum as f32 };
+    }
+}
+
+/// OPT-00: dense inverse-Hessian BFGS with Armijo backtracking, one pose per thread.
+///
+/// # Safety
+/// Parameter buffers and workspace strides must satisfy `kernels/fd_cuda_abi.h`.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn fd_vina_local_opt_bfgs_thread_f32(
+    grid: *const f32,
+    header: *const FdGridHeaderF32,
+    atoms: *const FdLocalOptAtomF32,
+    joints: *const FdTorsionJointU32,
+    moving_atoms: *const u32,
+    pairs: *const FdIntraPairU32,
+    weights: *const FdVinaWeightsF32,
+    config: *const FdLocalOptConfigF32,
+    in_trans: *const FdVec3F32,
+    in_quat: *const FdVec4F32,
+    in_torsions: *const f32,
+    out_trans: *mut FdVec3F32,
+    out_quat: *mut FdVec4F32,
+    out_torsions: *mut f32,
+    out_summary: *mut FdLocalOptSummaryF32,
+    work_coords: *mut FdVec3F32,
+    work_atom_grads: *mut FdVec3F32,
+    work_vecs: *mut f32,
+    work_hessian: *mut f32,
+    num_atoms: u32,
+    num_torsions: u32,
+    num_pairs: u32,
+    num_poses: u32,
+) {
+    let pose = thread::index_1d().get();
+    if pose >= num_poses as usize {
+        return;
+    }
+    unsafe {
+        local_opt::run_bfgs_thread(
+            pose,
+            grid,
+            header,
+            atoms,
+            joints,
+            moving_atoms,
+            pairs,
+            weights,
+            config,
+            in_trans,
+            in_quat,
+            in_torsions,
+            out_trans,
+            out_quat,
+            out_torsions,
+            out_summary,
+            work_coords,
+            work_atom_grads,
+            work_vecs,
+            work_hessian,
+            num_atoms,
+            num_torsions,
+            num_pairs,
+        );
+    }
+}
+
+/// OPT-01: L-BFGS (`m <= 7`) with Armijo backtracking, one pose per thread.
+///
+/// # Safety
+/// Parameter buffers and workspace strides must satisfy `kernels/fd_cuda_abi.h`.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn fd_vina_local_opt_lbfgs_thread_f32(
+    grid: *const f32,
+    header: *const FdGridHeaderF32,
+    atoms: *const FdLocalOptAtomF32,
+    joints: *const FdTorsionJointU32,
+    moving_atoms: *const u32,
+    pairs: *const FdIntraPairU32,
+    weights: *const FdVinaWeightsF32,
+    config: *const FdLocalOptConfigF32,
+    in_trans: *const FdVec3F32,
+    in_quat: *const FdVec4F32,
+    in_torsions: *const f32,
+    out_trans: *mut FdVec3F32,
+    out_quat: *mut FdVec4F32,
+    out_torsions: *mut f32,
+    out_summary: *mut FdLocalOptSummaryF32,
+    work_coords: *mut FdVec3F32,
+    work_atom_grads: *mut FdVec3F32,
+    work_vecs: *mut f32,
+    work_hessian: *mut f32,
+    num_atoms: u32,
+    num_torsions: u32,
+    num_pairs: u32,
+    num_poses: u32,
+) {
+    let pose = thread::index_1d().get();
+    if pose >= num_poses as usize {
+        return;
+    }
+    unsafe {
+        local_opt::run_lbfgs_thread(
+            false,
+            pose,
+            grid,
+            header,
+            atoms,
+            joints,
+            moving_atoms,
+            pairs,
+            weights,
+            config,
+            in_trans,
+            in_quat,
+            in_torsions,
+            out_trans,
+            out_quat,
+            out_torsions,
+            out_summary,
+            work_coords,
+            work_atom_grads,
+            work_vecs,
+            work_hessian,
+            num_atoms,
+            num_torsions,
+            num_pairs,
+        );
+    }
+}
+
+/// OPT-02: Cautious L-BFGS with weak-Wolfe bracketing, one pose per thread.
+///
+/// # Safety
+/// Parameter buffers and workspace strides must satisfy `kernels/fd_cuda_abi.h`.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn fd_vina_local_opt_cautious_lbfgs_thread_f32(
+    grid: *const f32,
+    header: *const FdGridHeaderF32,
+    atoms: *const FdLocalOptAtomF32,
+    joints: *const FdTorsionJointU32,
+    moving_atoms: *const u32,
+    pairs: *const FdIntraPairU32,
+    weights: *const FdVinaWeightsF32,
+    config: *const FdLocalOptConfigF32,
+    in_trans: *const FdVec3F32,
+    in_quat: *const FdVec4F32,
+    in_torsions: *const f32,
+    out_trans: *mut FdVec3F32,
+    out_quat: *mut FdVec4F32,
+    out_torsions: *mut f32,
+    out_summary: *mut FdLocalOptSummaryF32,
+    work_coords: *mut FdVec3F32,
+    work_atom_grads: *mut FdVec3F32,
+    work_vecs: *mut f32,
+    work_hessian: *mut f32,
+    num_atoms: u32,
+    num_torsions: u32,
+    num_pairs: u32,
+    num_poses: u32,
+) {
+    let pose = thread::index_1d().get();
+    if pose >= num_poses as usize {
+        return;
+    }
+    unsafe {
+        local_opt::run_lbfgs_thread(
+            true,
+            pose,
+            grid,
+            header,
+            atoms,
+            joints,
+            moving_atoms,
+            pairs,
+            weights,
+            config,
+            in_trans,
+            in_quat,
+            in_torsions,
+            out_trans,
+            out_quat,
+            out_torsions,
+            out_summary,
+            work_coords,
+            work_atom_grads,
+            work_vecs,
+            work_hessian,
+            num_atoms,
+            num_torsions,
+            num_pairs,
+        );
+    }
+}
+
+/// OPT-03: ADADELTA with step-norm cap, one pose per thread.
+///
+/// # Safety
+/// Parameter buffers and workspace strides must satisfy `kernels/fd_cuda_abi.h`.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn fd_vina_local_opt_adadelta_thread_f32(
+    grid: *const f32,
+    header: *const FdGridHeaderF32,
+    atoms: *const FdLocalOptAtomF32,
+    joints: *const FdTorsionJointU32,
+    moving_atoms: *const u32,
+    pairs: *const FdIntraPairU32,
+    weights: *const FdVinaWeightsF32,
+    config: *const FdLocalOptConfigF32,
+    in_trans: *const FdVec3F32,
+    in_quat: *const FdVec4F32,
+    in_torsions: *const f32,
+    out_trans: *mut FdVec3F32,
+    out_quat: *mut FdVec4F32,
+    out_torsions: *mut f32,
+    out_summary: *mut FdLocalOptSummaryF32,
+    work_coords: *mut FdVec3F32,
+    work_atom_grads: *mut FdVec3F32,
+    work_vecs: *mut f32,
+    work_hessian: *mut f32,
+    num_atoms: u32,
+    num_torsions: u32,
+    num_pairs: u32,
+    num_poses: u32,
+) {
+    let pose = thread::index_1d().get();
+    if pose >= num_poses as usize {
+        return;
+    }
+    unsafe {
+        local_opt::run_adadelta_thread(
+            pose,
+            grid,
+            header,
+            atoms,
+            joints,
+            moving_atoms,
+            pairs,
+            weights,
+            config,
+            in_trans,
+            in_quat,
+            in_torsions,
+            out_trans,
+            out_quat,
+            out_torsions,
+            out_summary,
+            work_coords,
+            work_atom_grads,
+            work_vecs,
+            work_hessian,
+            num_atoms,
+            num_torsions,
+            num_pairs,
+        );
+    }
+}
+
+/// OPT-00 (cooperative warp-per-pose): dense inverse-Hessian BFGS with Armijo
+/// backtracking, 32 lanes per pose (`blockDim.x == 128`, 4 warps/block).
+///
+/// # Safety
+/// Must be launched with 128 threads per block. Parameter buffers and workspace
+/// strides must satisfy `kernels/fd_cuda_abi.h`.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn fd_vina_local_opt_bfgs_warp_f32(
+    grid: *const f32,
+    header: *const FdGridHeaderF32,
+    atoms: *const FdLocalOptAtomF32,
+    joints: *const FdTorsionJointU32,
+    moving_atoms: *const u32,
+    pairs: *const FdIntraPairU32,
+    weights: *const FdVinaWeightsF32,
+    config: *const FdLocalOptConfigF32,
+    in_trans: *const FdVec3F32,
+    in_quat: *const FdVec4F32,
+    in_torsions: *const f32,
+    out_trans: *mut FdVec3F32,
+    out_quat: *mut FdVec4F32,
+    out_torsions: *mut f32,
+    out_summary: *mut FdLocalOptSummaryF32,
+    work_coords: *mut FdVec3F32,
+    work_atom_grads: *mut FdVec3F32,
+    work_vecs: *mut f32,
+    work_hessian: *mut f32,
+    num_atoms: u32,
+    num_torsions: u32,
+    num_pairs: u32,
+    num_poses: u32,
+) {
+    let lane = warp::lane_id();
+    let pose = (thread::blockIdx_x() as usize) * 4 + (warp::warp_id() as usize);
+    if pose >= num_poses as usize {
+        return;
+    }
+    unsafe {
+        local_opt::run_bfgs_warp(
+            pose,
+            lane,
+            grid,
+            header,
+            atoms,
+            joints,
+            moving_atoms,
+            pairs,
+            weights,
+            config,
+            in_trans,
+            in_quat,
+            in_torsions,
+            out_trans,
+            out_quat,
+            out_torsions,
+            out_summary,
+            work_coords,
+            work_atom_grads,
+            work_vecs,
+            work_hessian,
+            num_atoms,
+            num_torsions,
+            num_pairs,
+        );
+    }
+}
+
+/// OPT-01 (cooperative warp-per-pose): L-BFGS (`m <= 7`) with Armijo
+/// backtracking, 32 lanes per pose (`blockDim.x == 128`, 4 warps/block).
+///
+/// # Safety
+/// Must be launched with 128 threads per block. Parameter buffers and workspace
+/// strides must satisfy `kernels/fd_cuda_abi.h`.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn fd_vina_local_opt_lbfgs_warp_f32(
+    grid: *const f32,
+    header: *const FdGridHeaderF32,
+    atoms: *const FdLocalOptAtomF32,
+    joints: *const FdTorsionJointU32,
+    moving_atoms: *const u32,
+    pairs: *const FdIntraPairU32,
+    weights: *const FdVinaWeightsF32,
+    config: *const FdLocalOptConfigF32,
+    in_trans: *const FdVec3F32,
+    in_quat: *const FdVec4F32,
+    in_torsions: *const f32,
+    out_trans: *mut FdVec3F32,
+    out_quat: *mut FdVec4F32,
+    out_torsions: *mut f32,
+    out_summary: *mut FdLocalOptSummaryF32,
+    work_coords: *mut FdVec3F32,
+    work_atom_grads: *mut FdVec3F32,
+    work_vecs: *mut f32,
+    work_hessian: *mut f32,
+    num_atoms: u32,
+    num_torsions: u32,
+    num_pairs: u32,
+    num_poses: u32,
+) {
+    let lane = warp::lane_id();
+    let pose = (thread::blockIdx_x() as usize) * 4 + (warp::warp_id() as usize);
+    if pose >= num_poses as usize {
+        return;
+    }
+    unsafe {
+        local_opt::run_lbfgs_warp(
+            pose,
+            lane,
+            grid,
+            header,
+            atoms,
+            joints,
+            moving_atoms,
+            pairs,
+            weights,
+            config,
+            in_trans,
+            in_quat,
+            in_torsions,
+            out_trans,
+            out_quat,
+            out_torsions,
+            out_summary,
+            work_coords,
+            work_atom_grads,
+            work_vecs,
+            work_hessian,
+            num_atoms,
+            num_torsions,
+            num_pairs,
+        );
+    }
+}
+
+/// Bounded GPU-resident Metropolis Monte Carlo chunk search (`warp-per-chain`,
+/// `blockDim.x == 128`, 4 chains/block): runs optional initial minimization and
+/// up to `mc_config.chunk_steps` proposals of `(mutate -> local_opt -> best archive
+/// -> Metropolis acceptance)` per chain with zero host-device ping-pong inside the chunk.
+///
+/// # Safety
+/// Must be launched with 128 threads per block. All buffers must satisfy
+/// `fd-cuda` MC workspace stride and length invariants.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn fd_vina_mc_chunk_f32(
+    grid: *const f32,
+    header: *const FdGridHeaderF32,
+    atoms: *const FdLocalOptAtomF32,
+    joints: *const FdTorsionJointU32,
+    moving_atoms: *const u32,
+    pairs: *const FdIntraPairU32,
+    weights: *const FdVinaWeightsF32,
+    mc_config: *const FdMcConfigF32,
+    chain_states: *mut FdMcChainStateF32,
+    cur_trans: *mut FdVec3F32,
+    cur_quat: *mut FdVec4F32,
+    cur_torsions: *mut f32,
+    best_trans: *mut FdVec3F32,
+    best_quat: *mut FdVec4F32,
+    best_torsions: *mut f32,
+    trial_in_trans: *mut FdVec3F32,
+    trial_in_quat: *mut FdVec4F32,
+    trial_in_torsions: *mut f32,
+    trial_out_trans: *mut FdVec3F32,
+    trial_out_quat: *mut FdVec4F32,
+    trial_out_torsions: *mut f32,
+    trial_out_summary: *mut FdLocalOptSummaryF32,
+    work_coords: *mut FdVec3F32,
+    work_atom_grads: *mut FdVec3F32,
+    work_vecs: *mut f32,
+    work_hessian: *mut f32,
+    num_atoms: u32,
+    num_torsions: u32,
+    num_pairs: u32,
+    num_chains: u32,
+) {
+    let lane = warp::lane_id();
+    let chain = (thread::blockIdx_x() as usize) * 4 + (warp::warp_id() as usize);
+    if chain >= num_chains as usize {
+        return;
+    }
+    unsafe {
+        local_opt::run_mc_chunk(
+            chain,
+            lane,
+            grid,
+            header,
+            atoms,
+            joints,
+            moving_atoms,
+            pairs,
+            weights,
+            mc_config,
+            chain_states,
+            cur_trans,
+            cur_quat,
+            cur_torsions,
+            best_trans,
+            best_quat,
+            best_torsions,
+            trial_in_trans,
+            trial_in_quat,
+            trial_in_torsions,
+            trial_out_trans,
+            trial_out_quat,
+            trial_out_torsions,
+            trial_out_summary,
+            work_coords,
+            work_atom_grads,
+            work_vecs,
+            work_hessian,
+            num_atoms,
+            num_torsions,
+            num_pairs,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exp_neg_f64_matches_std() {
+        for i in 0..=400 {
+            let x = -(i as f64) * 0.25;
+            let got = exp_neg_f64(x);
+            let want = x.exp();
+            let rel = (got - want).abs() / want.max(1e-300);
+            assert!(rel < 1e-13, "x={x}: got={got}, want={want}, rel={rel}");
+        }
+        assert_eq!(exp_neg_f64(0.0), 1.0);
+        assert_eq!(exp_neg_f64(-750.0), 0.0);
+    }
+}
+
+mod local_opt {
+    use super::abi::{
+        FD_ACCEPTOR, FD_DONOR, FD_HYDROPHOBIC, FD_LBFGS_MAX_HISTORY, FD_MC_OPT_BFGS,
+        FD_MC_OPT_LBFGS, FD_NO_XS_TYPE, FD_OPT_BEST_STATE_NOT_CONVERGED, FD_OPT_CONVERGED,
+        FD_OPT_LINE_SEARCH_FAILED, FD_OPT_MAX_EVALUATIONS, FD_OPT_MAX_ITERATIONS,
+        FD_OPT_NUMERICAL_FAILURE, FD_PAIR_NONFINITE, FD_PAIR_OK, FD_PAIR_SINGULAR,
+        FD_PROFILE_VINARDO, FdGridHeaderF32, FdIntraPairU32, FdLocalOptAtomF32,
+        FdLocalOptConfigF32, FdLocalOptSummaryF32, FdMcChainStateF32, FdMcConfigF32,
+        FdPairEvalOutF32, FdTorsionJointU32, FdVec3F32, FdVec4F32, FdVinaWeightsF32,
+    };
+    use super::{atomic_add_vec3, clamp_f32, exp_f32_ptx, grid_axis};
+    use cuda_device::{float, warp};
+
+    #[inline(always)]
+    fn abs_f32(x: f32) -> f32 {
+        if x < 0.0 { -x } else { x }
+    }
+
+    #[inline(always)]
+    fn max_f32(a: f32, b: f32) -> f32 {
+        if a > b { a } else { b }
+    }
+
+    #[inline(always)]
+    fn min_f32(a: f32, b: f32) -> f32 {
+        if a < b { a } else { b }
+    }
+
+    /// Range-reduced `sincos(x)` in `#![no_std]` returning `(sin(x), cos(x))` to ~0.5 ULP `f32`.
+    #[inline(always)]
+    fn sincos_f32(x: f32) -> (f32, f32) {
+        const FRAC_2_PI: f64 = 0.6366197723675814_f64;
+        let pi_2_hi = f64::from_bits(0x3ff9_21fb_5440_0000);
+        let pi_2_lo = f64::from_bits(0x3dd0_b461_1a62_6331);
+        let xf = f64::from(x);
+        let qf = xf * FRAC_2_PI;
+        let q = if qf >= 0.0 {
+            (qf + 0.5) as i64
+        } else {
+            (qf - 0.5) as i64
+        };
+        let qd = q as f64;
+        let r = (xf - qd * pi_2_hi) - qd * pi_2_lo;
+        let r2 = r * r;
+
+        let sin_r = r
+            * (1.0_f64
+                + r2 * ((-1.0_f64 / 6.0_f64)
+                    + r2 * ((1.0_f64 / 120.0_f64)
+                        + r2 * ((-1.0_f64 / 5_040.0_f64)
+                            + r2 * ((1.0_f64 / 362_880.0_f64)
+                                + r2 * ((-1.0_f64 / 39_916_800.0_f64)
+                                    + r2 * (1.0_f64 / 6_227_020_800.0_f64)))))));
+        let cos_r = 1.0_f64
+            + r2 * (-0.5_f64
+                + r2 * ((1.0_f64 / 24.0_f64)
+                    + r2 * ((-1.0_f64 / 720.0_f64)
+                        + r2 * ((1.0_f64 / 40_320.0_f64)
+                            + r2 * ((-1.0_f64 / 3_628_800.0_f64)
+                                + r2 * ((1.0_f64 / 479_001_600.0_f64)
+                                    - r2 * (1.0_f64 / 87_178_291_200.0_f64)))))));
+        let (so, co) = match q.rem_euclid(4) {
+            0 => (sin_r, cos_r),
+            1 => (cos_r, -sin_r),
+            2 => (-sin_r, -cos_r),
+            _ => (-cos_r, sin_r),
+        };
+        (so as f32, co as f32)
+    }
+
+    #[inline(always)]
+    fn wrap_angle_pi_f32(angle: f32) -> f32 {
+        const PI: f32 = core::f32::consts::PI;
+        const TAU: f32 = core::f32::consts::TAU;
+        const TAU_F64: f64 = core::f64::consts::TAU;
+        let q = (f64::from(angle) / TAU_F64) as i64 as f64;
+        let mut a = (f64::from(angle) - q * TAU_F64) as f32;
+        if a <= -PI {
+            a += TAU;
+        } else if a > PI {
+            a -= TAU;
+        }
+        a + 0.0
+    }
+
+    #[inline(always)]
+    const fn local_opt_aux_stride(dim: usize) -> usize {
+        let sq = dim * dim;
+        let ring = 2 * (FD_LBFGS_MAX_HISTORY as usize) * (dim + 1);
+        if sq > ring { sq } else { ring }
+    }
+
+    #[inline(always)]
+    unsafe fn atom_eval(
+        grid: *const f32,
+        h: FdGridHeaderF32,
+        a: FdLocalOptAtomF32,
+        p: FdVec3F32,
+    ) -> (f32, f32, f32, FdVec3F32) {
+        let (ix, x, sx) = grid_axis(p.x, h.origin_x, h.spacing, h.nx);
+        let (iy, y, sy) = grid_axis(p.y, h.origin_y, h.spacing, h.ny);
+        let (iz, z, sz) = grid_axis(p.z, h.origin_z, h.spacing, h.nz);
+
+        let mut e = 0.0_f32;
+        let mut gx = 0.0_f32;
+        let mut gy = 0.0_f32;
+        let mut gz = 0.0_f32;
+
+        let type_z_base = (a.type_id as usize) * (h.nz as usize);
+        let ny = h.ny as usize;
+        let nx = h.nx as usize;
+
+        let mut dz = 0u32;
+        while dz < 2 {
+            let wz = if dz != 0 { z } else { 1.0 - z };
+            let d_z = if dz != 0 { 1.0 } else { -1.0 };
+            let z_off = (type_z_base + (iz + dz) as usize) * ny;
+            let mut dy = 0u32;
+            while dy < 2 {
+                let wy = if dy != 0 { y } else { 1.0 - y };
+                let d_y = if dy != 0 { 1.0 } else { -1.0 };
+                let y_off = (z_off + (iy + dy) as usize) * nx + (ix as usize);
+                let mut dx = 0u32;
+                while dx < 2 {
+                    let value = unsafe { *grid.add(y_off + dx as usize) };
+                    let wx = if dx != 0 { x } else { 1.0 - x };
+                    let d_x = if dx != 0 { 1.0 } else { -1.0 };
+                    e += value * wx * wy * wz;
+                    gx += value * d_x * wy * wz * sx;
+                    gy += value * wx * d_y * wz * sy;
+                    gz += value * wx * wy * d_z * sz;
+                    dx += 1;
+                }
+                dy += 1;
+            }
+            dz += 1;
+        }
+
+        let bx = p.x - clamp_f32(p.x, h.box_min_x, h.box_max_x);
+        let by = p.y - clamp_f32(p.y, h.box_min_y, h.box_max_y);
+        let bz = p.z - clamp_f32(p.z, h.box_min_z, h.box_max_z);
+        let max_viol = max_f32(abs_f32(bx), max_f32(abs_f32(by), abs_f32(bz)));
+
+        let k = h.penalty_stiffness;
+        if k > 0.0 {
+            let px = k * bx;
+            let py = k * by;
+            let pz = k * bz;
+            let penalty = 0.5 * (px * bx + py * by + pz * bz);
+            (
+                e,
+                penalty,
+                max_viol,
+                FdVec3F32 {
+                    x: gx + px,
+                    y: gy + py,
+                    z: gz + pz,
+                    _pad: 0.0,
+                },
+            )
+        } else {
+            (
+                e,
+                0.0,
+                max_viol,
+                FdVec3F32 {
+                    x: gx,
+                    y: gy,
+                    z: gz,
+                    _pad: 0.0,
+                },
+            )
+        }
+    }
+
+    #[inline(always)]
+    fn pair_eval_profile(
+        a: FdLocalOptAtomF32,
+        b: FdLocalOptAtomF32,
+        pa: FdVec3F32,
+        pb: FdVec3F32,
+        w: FdVinaWeightsF32,
+        profile_id: u32,
+    ) -> FdPairEvalOutF32 {
+        let mut result = FdPairEvalOutF32 {
+            energy: 0.0,
+            grad_x: 0.0,
+            grad_y: 0.0,
+            grad_z: 0.0,
+            status: FD_PAIR_OK,
+            _pad: 0,
+        };
+        let x = pa.x - pb.x;
+        let y = pa.y - pb.y;
+        let z = pa.z - pb.z;
+        let r2 = x * x + y * y + z * z;
+        if !r2.is_finite() {
+            result.status = FD_PAIR_NONFINITE;
+            return result;
+        }
+        let r = float::sqrt_rn_f32(r2);
+        if !r.is_finite() {
+            result.status = FD_PAIR_NONFINITE;
+            return result;
+        }
+        if r == 0.0 {
+            result.status = FD_PAIR_SINGULAR;
+            return result;
+        }
+        if r < w.cutoff {
+            let d = r - a.radius - b.radius;
+            let d2 = d * d;
+            if !d.is_finite() || !d2.is_finite() {
+                result.status = FD_PAIR_NONFINITE;
+                return result;
+            }
+            let hydrophobic = (a.flags & b.flags & FD_HYDROPHOBIC) != 0;
+            let hbond = ((a.flags & FD_DONOR) != 0 && (b.flags & FD_ACCEPTOR) != 0)
+                || ((b.flags & FD_DONOR) != 0 && (a.flags & FD_ACCEPTOR) != 0);
+
+            let (mut e, mut deriv) = if profile_id == FD_PROFILE_VINARDO {
+                let g1 = exp_f32_ptx(-1.5625 * d2);
+                let mut e = w.gauss1 * g1;
+                let mut deriv = w.gauss1 * (-3.125 * d * g1);
+                if d < 0.0 {
+                    e += w.repulsion * d2;
+                    deriv += w.repulsion * 2.0 * d;
+                }
+                if hydrophobic {
+                    if d <= 0.0 {
+                        e += w.hydrophobic;
+                    } else if d < 2.5 {
+                        e += w.hydrophobic * ((2.5 - d) / 2.5);
+                        deriv -= w.hydrophobic / 2.5;
+                    }
+                }
+                if hbond {
+                    if d <= -0.6 {
+                        e += w.hydrogen_bond;
+                    } else if d < 0.0 {
+                        e += w.hydrogen_bond * (-d / 0.6);
+                        deriv -= w.hydrogen_bond / 0.6;
+                    }
+                }
+                (e, deriv)
+            } else {
+                let q = d - 3.0;
+                let q2 = q * q;
+                if !q.is_finite() || !q2.is_finite() {
+                    result.status = FD_PAIR_NONFINITE;
+                    return result;
+                }
+                let g1 = exp_f32_ptx(-4.0 * d2);
+                let g2 = exp_f32_ptx(-0.25 * q2);
+                let mut e = w.gauss1 * g1 + w.gauss2 * g2;
+                let mut deriv = w.gauss1 * (-8.0 * d * g1) + w.gauss2 * (-0.5 * q * g2);
+                if d < 0.0 {
+                    e += w.repulsion * d2;
+                    deriv += w.repulsion * 2.0 * d;
+                }
+                if hydrophobic {
+                    if d <= 0.5 {
+                        e += w.hydrophobic;
+                    } else if d < 1.5 {
+                        e += w.hydrophobic * (1.5 - d);
+                        deriv -= w.hydrophobic;
+                    }
+                }
+                if hbond {
+                    if d <= -0.7 {
+                        e += w.hydrogen_bond;
+                    } else if d < 0.0 {
+                        e += w.hydrogen_bond * (-d / 0.7);
+                        deriv -= w.hydrogen_bond / 0.7;
+                    }
+                }
+                (e, deriv)
+            };
+            let _ = (&mut e, &mut deriv);
+            result.energy = e;
+            result.grad_x = (x / r) * deriv;
+            result.grad_y = (y / r) * deriv;
+            result.grad_z = (z / r) * deriv;
+        }
+        result
+    }
+
+    #[inline(always)]
+    fn quat_normalize(q: &mut FdVec4F32) -> bool {
+        if !q.w.is_finite() || !q.x.is_finite() || !q.y.is_finite() || !q.z.is_finite() {
+            return false;
+        }
+        let scale = max_f32(
+            max_f32(abs_f32(q.w), abs_f32(q.x)),
+            max_f32(abs_f32(q.y), abs_f32(q.z)),
+        );
+        if scale == 0.0 {
+            return false;
+        }
+        let mut w = q.w / scale;
+        let mut x = q.x / scale;
+        let mut y = q.y / scale;
+        let mut z = q.z / scale;
+        let n = float::sqrt_rn_f32(w * w + x * x + y * y + z * z);
+        if !n.is_finite() || n == 0.0 {
+            return false;
+        }
+        w /= n;
+        x /= n;
+        y /= n;
+        z /= n;
+        let sign = if w != 0.0 {
+            if w < 0.0 { -1.0 } else { 1.0 }
+        } else if x != 0.0 {
+            if x < 0.0 { -1.0 } else { 1.0 }
+        } else if y != 0.0 {
+            if y < 0.0 { -1.0 } else { 1.0 }
+        } else if z != 0.0 {
+            if z < 0.0 { -1.0 } else { 1.0 }
+        } else {
+            1.0
+        };
+        q.w = w * sign + 0.0;
+        q.x = x * sign + 0.0;
+        q.y = y * sign + 0.0;
+        q.z = z * sign + 0.0;
+        true
+    }
+
+    #[inline(always)]
+    fn quat_mul(a: FdVec4F32, b: FdVec4F32) -> FdVec4F32 {
+        FdVec4F32 {
+            w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+            x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+            y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+            z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        }
+    }
+
+    #[inline(always)]
+    fn quat_exp(px: f32, py: f32, pz: f32) -> Option<FdVec4F32> {
+        if !px.is_finite() || !py.is_finite() || !pz.is_finite() {
+            return None;
+        }
+        let r = float::sqrt_rn_f32(px * px + py * py + pz * pz);
+        if !r.is_finite() {
+            return None;
+        }
+        let (w, s) = if r < 0.05 {
+            let p2 = r * r;
+            (
+                1.0 - p2 * (1.0 / 8.0) + (p2 * p2) * (1.0 / 384.0),
+                0.5 - p2 * (1.0 / 48.0) + (p2 * p2) * (1.0 / 3840.0),
+            )
+        } else {
+            let (sin_h, cos_h) = sincos_f32(0.5 * r);
+            (cos_h, sin_h / r)
+        };
+        let mut out = FdVec4F32 {
+            w,
+            x: px * s,
+            y: py * s,
+            z: pz * s,
+        };
+        if quat_normalize(&mut out) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn rotate_vec(q: FdVec4F32, vx: f32, vy: f32, vz: f32) -> (f32, f32, f32) {
+        let tx = 2.0 * (q.y * vz - q.z * vy);
+        let ty = 2.0 * (q.z * vx - q.x * vz);
+        let tz = 2.0 * (q.x * vy - q.y * vx);
+        (
+            vx + q.w * tx + (q.y * tz - q.z * ty),
+            vy + q.w * ty + (q.z * tx - q.x * tz),
+            vz + q.w * tz + (q.x * ty - q.y * tx),
+        )
+    }
+
+    #[inline(always)]
+    fn j_left_transpose_mul(
+        px: f32,
+        py: f32,
+        pz: f32,
+        gx: f32,
+        gy: f32,
+        gz: f32,
+    ) -> (f32, f32, f32) {
+        let r = float::sqrt_rn_f32(px * px + py * py + pz * pz);
+        let (c1, c2) = if r < 0.05 {
+            let r2 = r * r;
+            (
+                0.5 - r2 * (1.0 / 24.0) + (r2 * r2) * (1.0 / 720.0),
+                (1.0 / 6.0) - r2 * (1.0 / 120.0) + (r2 * r2) * (1.0 / 5040.0),
+            )
+        } else {
+            let (sin_r, cos_r) = sincos_f32(r);
+            let r2 = r * r;
+            ((1.0 - cos_r) / r2, (r - sin_r) / (r2 * r))
+        };
+        let kx = py * gz - pz * gy;
+        let ky = pz * gx - px * gz;
+        let kz = px * gy - py * gx;
+        let k2x = py * kz - pz * ky;
+        let k2y = pz * kx - px * kz;
+        let k2z = px * ky - py * kx;
+        (
+            gx - c1 * kx + c2 * k2x,
+            gy - c1 * ky + c2 * k2y,
+            gz - c1 * kz + c2 * k2z,
+        )
+    }
+
+    #[inline(always)]
+    unsafe fn vec_norm(v: *const f32, dim: u32) -> f32 {
+        let mut max_abs = 0.0_f32;
+        let mut i = 0u32;
+        while i < dim {
+            let a = abs_f32(unsafe { *v.add(i as usize) });
+            if !a.is_finite() {
+                return a;
+            }
+            if a > max_abs {
+                max_abs = a;
+            }
+            i += 1;
+        }
+        if max_abs == 0.0 {
+            return 0.0;
+        }
+        let mut sum = 0.0_f32;
+        let mut j = 0u32;
+        while j < dim {
+            let s = unsafe { *v.add(j as usize) } / max_abs;
+            sum += s * s;
+            j += 1;
+        }
+        max_abs * float::sqrt_rn_f32(sum)
+    }
+
+    #[inline(always)]
+    unsafe fn vec_dot(a: *const f32, b: *const f32, dim: u32) -> f32 {
+        let mut sum = 0.0_f32;
+        let mut i = 0u32;
+        while i < dim {
+            sum += unsafe { *a.add(i as usize) * *b.add(i as usize) };
+            i += 1;
+        }
+        sum
+    }
+
+    #[inline(always)]
+    unsafe fn reset_identity(h: *mut f32, dim: u32) {
+        let d = dim as usize;
+        let mut i = 0usize;
+        while i < d {
+            let mut j = 0usize;
+            while j < d {
+                unsafe { *h.add(i * d + j) = if i == j { 1.0 } else { 0.0 } };
+                j += 1;
+            }
+            i += 1;
+        }
+    }
+
+    #[derive(Clone, Copy, Default)]
+    struct OptEval {
+        inter: f32,
+        intra: f32,
+        box_pen: f32,
+        total: f32,
+        viol: f32,
+    }
+
+    #[derive(Clone, Copy)]
+    struct OptCtx {
+        grid: *const f32,
+        hdr: FdGridHeaderF32,
+        atoms: *const FdLocalOptAtomF32,
+        joints: *const FdTorsionJointU32,
+        moving_atoms: *const u32,
+        pairs: *const FdIntraPairU32,
+        w: FdVinaWeightsF32,
+        cfg: FdLocalOptConfigF32,
+        t0: FdVec3F32,
+        q0: FdVec4F32,
+        theta0: *const f32,
+        num_atoms: u32,
+        num_torsions: u32,
+        num_pairs: u32,
+        dim: u32,
+        coords: *mut FdVec3F32,
+        atom_grads: *mut FdVec3F32,
+    }
+
+    #[inline(always)]
+    unsafe fn eval_chart_pose(c: &OptCtx, z: *const f32, grad_z: *mut f32) -> Option<OptEval> {
+        let na = c.num_atoms as usize;
+        let nt = c.num_torsions as usize;
+        let np = c.num_pairs as usize;
+
+        // 1. Reference coordinates.
+        let mut i = 0usize;
+        while i < na {
+            let a = unsafe { *c.atoms.add(i) };
+            unsafe {
+                *c.coords.add(i) = FdVec3F32 {
+                    x: a.ref_x,
+                    y: a.ref_y,
+                    z: a.ref_z,
+                    _pad: 0.0,
+                };
+            }
+            i += 1;
+        }
+
+        // 2. Torsions in parent-before-child order.
+        let mut j = 0usize;
+        while j < nt {
+            let jt = unsafe { *c.joints.add(j) };
+            let angle = unsafe { *c.theta0.add(j) + *z.add(6 + j) };
+            if !angle.is_finite() {
+                return None;
+            }
+            if angle != 0.0 {
+                let p = unsafe { *c.coords.add(jt.parent_atom as usize) };
+                let ch = unsafe { *c.coords.add(jt.child_atom as usize) };
+                let ax = ch.x - p.x;
+                let ay = ch.y - p.y;
+                let az = ch.z - p.z;
+                let len = float::sqrt_rn_f32(ax * ax + ay * ay + az * az);
+                if !len.is_finite() || len <= 1e-6 {
+                    return None;
+                }
+                let inv = 1.0 / len;
+                let (ux, uy, uz) = (ax * inv, ay * inv, az * inv);
+                let (s, cc) = sincos_f32(angle);
+                let omc = 1.0 - cc;
+                let mut m = 0usize;
+                while m < jt.moving_len as usize {
+                    let a_idx =
+                        unsafe { *c.moving_atoms.add(jt.moving_offset as usize + m) } as usize;
+                    let ca = unsafe { *c.coords.add(a_idx) };
+                    let vx = ca.x - ch.x;
+                    let vy = ca.y - ch.y;
+                    let vz = ca.z - ch.z;
+                    let udotv = ux * vx + uy * vy + uz * vz;
+                    let cx = uy * vz - uz * vy;
+                    let cy = uz * vx - ux * vz;
+                    let cz = ux * vy - uy * vx;
+                    unsafe {
+                        *c.coords.add(a_idx) = FdVec3F32 {
+                            x: ch.x + vx * cc + cx * s + ux * (udotv * omc),
+                            y: ch.y + vy * cc + cy * s + uy * (udotv * omc),
+                            z: ch.z + vz * cc + cz * s + uz * (udotv * omc),
+                            _pad: 0.0,
+                        };
+                    }
+                    m += 1;
+                }
+            }
+            j += 1;
+        }
+
+        // 3. Global rigid transformation in fixed local chart.
+        let q_delta = unsafe { quat_exp(*z.add(3), *z.add(4), *z.add(5)) }?;
+        let mut q = quat_mul(q_delta, c.q0);
+        if !quat_normalize(&mut q) {
+            return None;
+        }
+        let tx = c.t0.x + unsafe { *z };
+        let ty = c.t0.y + unsafe { *z.add(1) };
+        let tz = c.t0.z + unsafe { *z.add(2) };
+        let piv_wx = c.cfg.pivot_x + tx;
+        let piv_wy = c.cfg.pivot_y + ty;
+        let piv_wz = c.cfg.pivot_z + tz;
+        if !piv_wx.is_finite() || !piv_wy.is_finite() || !piv_wz.is_finite() {
+            return None;
+        }
+        let mut i = 0usize;
+        while i < na {
+            let ci = unsafe { *c.coords.add(i) };
+            let (rx, ry, rz) = rotate_vec(
+                q,
+                ci.x - c.cfg.pivot_x,
+                ci.y - c.cfg.pivot_y,
+                ci.z - c.cfg.pivot_z,
+            );
+            let wx = rx + piv_wx;
+            let wy = ry + piv_wy;
+            let wz = rz + piv_wz;
+            if !wx.is_finite() || !wy.is_finite() || !wz.is_finite() {
+                return None;
+            }
+            unsafe {
+                *c.coords.add(i) = FdVec3F32 {
+                    x: wx,
+                    y: wy,
+                    z: wz,
+                    _pad: 0.0,
+                };
+            }
+            i += 1;
+        }
+
+        // 4. Grid lookup, box penalty, and intramolecular pairs.
+        let mut inter = 0.0_f32;
+        let mut intra = 0.0_f32;
+        let mut box_pen = 0.0_f32;
+        let mut max_viol = 0.0_f32;
+        let mut i = 0usize;
+        while i < na {
+            let a = unsafe { *c.atoms.add(i) };
+            if a.type_id == FD_NO_XS_TYPE {
+                unsafe { *c.atom_grads.add(i) = FdVec3F32::default() };
+            } else {
+                let coord = unsafe { *c.coords.add(i) };
+                let (e, p, viol, g) = unsafe { atom_eval(c.grid, c.hdr, a, coord) };
+                if !e.is_finite()
+                    || !p.is_finite()
+                    || !viol.is_finite()
+                    || !g.x.is_finite()
+                    || !g.y.is_finite()
+                    || !g.z.is_finite()
+                {
+                    return None;
+                }
+                inter += e;
+                box_pen += p;
+                if viol > max_viol {
+                    max_viol = viol;
+                }
+                unsafe { *c.atom_grads.add(i) = g };
+            }
+            i += 1;
+        }
+        let mut k = 0usize;
+        while k < np {
+            let pair = unsafe { *c.pairs.add(k) };
+            let a_idx = pair.atom_a as usize;
+            let b_idx = pair.atom_b as usize;
+            let v = unsafe {
+                pair_eval_profile(
+                    *c.atoms.add(a_idx),
+                    *c.atoms.add(b_idx),
+                    *c.coords.add(a_idx),
+                    *c.coords.add(b_idx),
+                    c.w,
+                    c.cfg.profile_id,
+                )
+            };
+            if v.status != FD_PAIR_OK
+                || !v.energy.is_finite()
+                || !v.grad_x.is_finite()
+                || !v.grad_y.is_finite()
+                || !v.grad_z.is_finite()
+            {
+                return None;
+            }
+            intra += v.energy;
+            unsafe {
+                let ga = c.atom_grads.add(a_idx);
+                let gb = c.atom_grads.add(b_idx);
+                (*ga).x += v.grad_x;
+                (*ga).y += v.grad_y;
+                (*ga).z += v.grad_z;
+                (*gb).x -= v.grad_x;
+                (*gb).y -= v.grad_y;
+                (*gb).z -= v.grad_z;
+            }
+            k += 1;
+        }
+        let total = inter + intra + box_pen;
+        if !inter.is_finite() || !intra.is_finite() || !box_pen.is_finite() || !total.is_finite() {
+            return None;
+        }
+
+        // 5. Project Cartesian gradients into fixed local chart z = (delta_t, phi, eta).
+        let (mut gtx, mut gty, mut gtz) = (0.0_f32, 0.0_f32, 0.0_f32);
+        let (mut gwx, mut gwy, mut gwz) = (0.0_f32, 0.0_f32, 0.0_f32);
+        let mut i = 0usize;
+        while i < na {
+            let g = unsafe { *c.atom_grads.add(i) };
+            if !g.x.is_finite() || !g.y.is_finite() || !g.z.is_finite() {
+                return None;
+            }
+            gtx += g.x;
+            gty += g.y;
+            gtz += g.z;
+            let ci = unsafe { *c.coords.add(i) };
+            let rx = ci.x - piv_wx;
+            let ry = ci.y - piv_wy;
+            let rz = ci.z - piv_wz;
+            gwx += ry * g.z - rz * g.y;
+            gwy += rz * g.x - rx * g.z;
+            gwz += rx * g.y - ry * g.x;
+            i += 1;
+        }
+        let (gpx, gpy, gpz) =
+            unsafe { j_left_transpose_mul(*z.add(3), *z.add(4), *z.add(5), gwx, gwy, gwz) };
+        unsafe {
+            *grad_z = gtx;
+            *grad_z.add(1) = gty;
+            *grad_z.add(2) = gtz;
+            *grad_z.add(3) = gpx;
+            *grad_z.add(4) = gpy;
+            *grad_z.add(5) = gpz;
+        }
+
+        let mut j = 0usize;
+        while j < nt {
+            let jt = unsafe { *c.joints.add(j) };
+            let p = unsafe { *c.coords.add(jt.parent_atom as usize) };
+            let ch = unsafe { *c.coords.add(jt.child_atom as usize) };
+            let ax = ch.x - p.x;
+            let ay = ch.y - p.y;
+            let az = ch.z - p.z;
+            let len = float::sqrt_rn_f32(ax * ax + ay * ay + az * az);
+            if !len.is_finite() || len <= 1e-6 {
+                return None;
+            }
+            let inv = 1.0 / len;
+            let (ux, uy, uz) = (ax * inv, ay * inv, az * inv);
+            let (mut tqx, mut tqy, mut tqz) = (0.0_f32, 0.0_f32, 0.0_f32);
+            let mut m = 0usize;
+            while m < jt.moving_len as usize {
+                let a_idx = unsafe { *c.moving_atoms.add(jt.moving_offset as usize + m) } as usize;
+                let ca = unsafe { *c.coords.add(a_idx) };
+                let rx = ca.x - ch.x;
+                let ry = ca.y - ch.y;
+                let rz = ca.z - ch.z;
+                let g = unsafe { *c.atom_grads.add(a_idx) };
+                tqx += ry * g.z - rz * g.y;
+                tqy += rz * g.x - rx * g.z;
+                tqz += rx * g.y - ry * g.x;
+                m += 1;
+            }
+            unsafe { *grad_z.add(6 + j) = ux * tqx + uy * tqy + uz * tqz };
+            j += 1;
+        }
+
+        let mut k = 0usize;
+        while k < c.dim as usize {
+            if !unsafe { *grad_z.add(k) }.is_finite() {
+                return None;
+            }
+            k += 1;
+        }
+
+        Some(OptEval {
+            inter,
+            intra,
+            box_pen,
+            total,
+            viol: max_viol,
+        })
+    }
+
+    #[inline(always)]
+    unsafe fn make_trial(
+        c: &OptCtx,
+        z: *const f32,
+        direction: *const f32,
+        step: f32,
+        z_trial: *mut f32,
+    ) -> (bool, bool) {
+        let mut finite = true;
+        let mut any_changed = false;
+        let mut k = 0usize;
+        while k < c.dim as usize {
+            let zk = unsafe { *z.add(k) };
+            let cand = zk + step * unsafe { *direction.add(k) };
+            unsafe { *z_trial.add(k) = cand };
+            if !cand.is_finite() {
+                finite = false;
+            }
+            if cand != zk {
+                any_changed = true;
+            }
+            k += 1;
+        }
+        if !finite {
+            return (false, any_changed);
+        }
+        let (p3, p4, p5) = unsafe { (*z_trial.add(3), *z_trial.add(4), *z_trial.add(5)) };
+        let phi_norm = float::sqrt_rn_f32(p3 * p3 + p4 * p4 + p5 * p5);
+        let ok = phi_norm.is_finite() && phi_norm < c.cfg.max_chart_rotation_rad;
+        (ok, any_changed)
+    }
+
+    #[inline(always)]
+    unsafe fn write_failure(
+        c: &OptCtx,
+        pose: usize,
+        q_out: FdVec4F32,
+        wrap: bool,
+        evaluations: u32,
+        out_trans: *mut FdVec3F32,
+        out_quat: *mut FdVec4F32,
+        out_torsions: *mut f32,
+        out_summary: *mut FdLocalOptSummaryF32,
+    ) {
+        unsafe {
+            *out_trans.add(pose) = c.t0;
+            *out_quat.add(pose) = q_out;
+            let mut j = 0usize;
+            while j < c.num_torsions as usize {
+                let t = *c.theta0.add(j);
+                *out_torsions.add(pose * (c.num_torsions as usize) + j) =
+                    if wrap { wrap_angle_pi_f32(t) } else { t };
+                j += 1;
+            }
+            *out_summary.add(pose) = FdLocalOptSummaryF32 {
+                inter_energy: 0.0,
+                intra_energy: 0.0,
+                box_penalty: 0.0,
+                total_energy: 0.0,
+                gradient_norm: 0.0,
+                max_box_violation: 0.0,
+                iterations: 0,
+                evaluations,
+                line_search_steps: 0,
+                status: FD_OPT_NUMERICAL_FAILURE,
+            };
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn write_result(
+        c: &OptCtx,
+        pose: usize,
+        z: *const f32,
+        e: OptEval,
+        grad_norm: f32,
+        iterations: u32,
+        evaluations: u32,
+        line_search_steps: u32,
+        status: u32,
+        out_trans: *mut FdVec3F32,
+        out_quat: *mut FdVec4F32,
+        out_torsions: *mut f32,
+        out_summary: *mut FdLocalOptSummaryF32,
+    ) {
+        let mut q_out = c.q0;
+        if let Some(q_delta) = unsafe { quat_exp(*z.add(3), *z.add(4), *z.add(5)) } {
+            let mut q_prod = quat_mul(q_delta, c.q0);
+            if quat_normalize(&mut q_prod) {
+                q_out = q_prod;
+            }
+        }
+        unsafe {
+            *out_trans.add(pose) = FdVec3F32 {
+                x: c.t0.x + *z,
+                y: c.t0.y + *z.add(1),
+                z: c.t0.z + *z.add(2),
+                _pad: 0.0,
+            };
+            *out_quat.add(pose) = q_out;
+            let mut j = 0usize;
+            while j < c.num_torsions as usize {
+                *out_torsions.add(pose * (c.num_torsions as usize) + j) =
+                    wrap_angle_pi_f32(*c.theta0.add(j) + *z.add(6 + j));
+                j += 1;
+            }
+            *out_summary.add(pose) = FdLocalOptSummaryF32 {
+                inter_energy: e.inter,
+                intra_energy: e.intra,
+                box_penalty: e.box_pen,
+                total_energy: e.total,
+                gradient_norm: grad_norm,
+                max_box_violation: e.viol,
+                iterations,
+                evaluations,
+                line_search_steps,
+                status,
+            };
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn opt_begin(
+        pose: usize,
+        grid: *const f32,
+        header: *const FdGridHeaderF32,
+        atoms: *const FdLocalOptAtomF32,
+        joints: *const FdTorsionJointU32,
+        moving_atoms: *const u32,
+        pairs: *const FdIntraPairU32,
+        weights: *const FdVinaWeightsF32,
+        config: *const FdLocalOptConfigF32,
+        in_trans: *const FdVec3F32,
+        in_quat: *const FdVec4F32,
+        in_torsions: *const f32,
+        out_trans: *mut FdVec3F32,
+        out_quat: *mut FdVec4F32,
+        out_torsions: *mut f32,
+        out_summary: *mut FdLocalOptSummaryF32,
+        work_coords: *mut FdVec3F32,
+        work_atom_grads: *mut FdVec3F32,
+        work_vecs: *mut f32,
+        work_hessian: *mut f32,
+        num_atoms: u32,
+        num_torsions: u32,
+        num_pairs: u32,
+    ) -> Option<(OptCtx, *mut f32, *mut f32, OptEval)> {
+        let dim = 6u32 + num_torsions;
+        let dim_us = dim as usize;
+        let mut q0 = unsafe { *in_quat.add(pose) };
+        let t0 = unsafe { *in_trans.add(pose) };
+        let c = OptCtx {
+            grid,
+            hdr: unsafe { *header },
+            atoms,
+            joints,
+            moving_atoms,
+            pairs,
+            w: unsafe { *weights },
+            cfg: unsafe { *config },
+            t0,
+            q0,
+            theta0: unsafe { in_torsions.add(pose * (num_torsions as usize)) },
+            num_atoms,
+            num_torsions,
+            num_pairs,
+            dim,
+            coords: unsafe { work_coords.add(pose * (num_atoms as usize)) },
+            atom_grads: unsafe { work_atom_grads.add(pose * (num_atoms as usize)) },
+        };
+        let vecs = unsafe { work_vecs.add(pose * 8 * dim_us) };
+        let aux = unsafe { work_hessian.add(pose * local_opt_aux_stride(dim_us)) };
+
+        if !t0.x.is_finite() || !t0.y.is_finite() || !t0.z.is_finite() || !quat_normalize(&mut q0) {
+            unsafe {
+                write_failure(
+                    &c,
+                    pose,
+                    *in_quat.add(pose),
+                    false,
+                    0,
+                    out_trans,
+                    out_quat,
+                    out_torsions,
+                    out_summary,
+                );
+            }
+            return None;
+        }
+        let mut c = c;
+        c.q0 = q0;
+
+        let z = vecs;
+        let grad = unsafe { vecs.add(2 * dim_us) };
+        let mut k = 0usize;
+        while k < dim_us {
+            unsafe { *z.add(k) = 0.0 };
+            k += 1;
+        }
+        let Some(e0) = (unsafe { eval_chart_pose(&c, z, grad) }) else {
+            unsafe {
+                write_failure(
+                    &c,
+                    pose,
+                    c.q0,
+                    true,
+                    1,
+                    out_trans,
+                    out_quat,
+                    out_torsions,
+                    out_summary,
+                );
+            }
+            return None;
+        };
+        Some((c, vecs, aux, e0))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn run_bfgs_thread(
+        pose: usize,
+        grid: *const f32,
+        header: *const FdGridHeaderF32,
+        atoms: *const FdLocalOptAtomF32,
+        joints: *const FdTorsionJointU32,
+        moving_atoms: *const u32,
+        pairs: *const FdIntraPairU32,
+        weights: *const FdVinaWeightsF32,
+        config: *const FdLocalOptConfigF32,
+        in_trans: *const FdVec3F32,
+        in_quat: *const FdVec4F32,
+        in_torsions: *const f32,
+        out_trans: *mut FdVec3F32,
+        out_quat: *mut FdVec4F32,
+        out_torsions: *mut f32,
+        out_summary: *mut FdLocalOptSummaryF32,
+        work_coords: *mut FdVec3F32,
+        work_atom_grads: *mut FdVec3F32,
+        work_vecs: *mut f32,
+        work_hessian: *mut f32,
+        num_atoms: u32,
+        num_torsions: u32,
+        num_pairs: u32,
+    ) {
+        let Some((c, vecs, hessian, mut cur)) = (unsafe {
+            opt_begin(
+                pose,
+                grid,
+                header,
+                atoms,
+                joints,
+                moving_atoms,
+                pairs,
+                weights,
+                config,
+                in_trans,
+                in_quat,
+                in_torsions,
+                out_trans,
+                out_quat,
+                out_torsions,
+                out_summary,
+                work_coords,
+                work_atom_grads,
+                work_vecs,
+                work_hessian,
+                num_atoms,
+                num_torsions,
+                num_pairs,
+            )
+        }) else {
+            return;
+        };
+
+        let cfg = c.cfg;
+        let dim = c.dim;
+        let dim_us = dim as usize;
+        let z = vecs;
+        let z_trial = unsafe { vecs.add(dim_us) };
+        let grad = unsafe { vecs.add(2 * dim_us) };
+        let grad_trial = unsafe { vecs.add(3 * dim_us) };
+        let direction = unsafe { vecs.add(4 * dim_us) };
+        let s_vec = unsafe { vecs.add(5 * dim_us) };
+        let y_vec = unsafe { vecs.add(6 * dim_us) };
+        let hy_vec = unsafe { vecs.add(7 * dim_us) };
+        unsafe { reset_identity(hessian, dim) };
+
+        let mut iterations = 0u32;
+        let mut evaluations = 1u32;
+        let mut line_search_steps = 0u32;
+        let status;
+        let mut grad_norm: f32;
+
+        loop {
+            grad_norm = unsafe { vec_norm(grad, dim) };
+            if !grad_norm.is_finite() {
+                status = FD_OPT_NUMERICAL_FAILURE;
+                break;
+            }
+            if grad_norm <= cfg.gradient_tolerance {
+                status = FD_OPT_CONVERGED;
+                break;
+            }
+            if iterations >= cfg.max_iterations {
+                status = FD_OPT_MAX_ITERATIONS;
+                break;
+            }
+            if evaluations >= cfg.max_evaluations {
+                status = FD_OPT_MAX_EVALUATIONS;
+                break;
+            }
+
+            let mut dir_ok = true;
+            let mut i = 0usize;
+            while i < dim_us {
+                let mut sum = 0.0_f32;
+                let row = unsafe { hessian.add(i * dim_us) };
+                let mut j = 0usize;
+                while j < dim_us {
+                    sum += unsafe { *row.add(j) * *grad.add(j) };
+                    j += 1;
+                }
+                let d = -sum;
+                unsafe { *direction.add(i) = d };
+                if !d.is_finite() {
+                    dir_ok = false;
+                }
+                i += 1;
+            }
+
+            let mut dir_deriv = if dir_ok {
+                unsafe { vec_dot(grad, direction, dim) }
+            } else {
+                0.0
+            };
+            if !dir_ok || !dir_deriv.is_finite() || dir_deriv >= 0.0 {
+                unsafe { reset_identity(hessian, dim) };
+                let mut i = 0usize;
+                while i < dim_us {
+                    unsafe { *direction.add(i) = -*grad.add(i) };
+                    i += 1;
+                }
+                dir_deriv = unsafe { vec_dot(grad, direction, dim) };
+            }
+            if !dir_deriv.is_finite() || dir_deriv >= 0.0 {
+                status = FD_OPT_NUMERICAL_FAILURE;
+                break;
+            }
+
+            let mut step = cfg.initial_step;
+            let mut accepted = false;
+            let mut trial = OptEval::default();
+            let mut ls = 0u32;
+            while ls < cfg.max_line_search_steps {
+                if step < cfg.min_step || evaluations >= cfg.max_evaluations {
+                    break;
+                }
+                line_search_steps += 1;
+                let (chart_ok, any_changed) =
+                    unsafe { make_trial(&c, z, direction, step, z_trial) };
+                if chart_ok && any_changed {
+                    evaluations += 1;
+                    if let Some(ev) = unsafe { eval_chart_pose(&c, z_trial, grad_trial) } {
+                        let armijo_bound = cur.total + cfg.armijo_c1 * step * dir_deriv;
+                        if armijo_bound.is_finite() && ev.total <= armijo_bound {
+                            trial = ev;
+                            accepted = true;
+                            break;
+                        }
+                    }
+                }
+                step *= cfg.backtrack_factor;
+                ls += 1;
+            }
+
+            if !accepted {
+                status = if evaluations >= cfg.max_evaluations {
+                    FD_OPT_MAX_EVALUATIONS
+                } else {
+                    FD_OPT_LINE_SEARCH_FAILED
+                };
+                break;
+            }
+
+            let mut k = 0usize;
+            while k < dim_us {
+                unsafe {
+                    *s_vec.add(k) = *z_trial.add(k) - *z.add(k);
+                    *y_vec.add(k) = *grad_trial.add(k) - *grad.add(k);
+                }
+                k += 1;
+            }
+            let ys = unsafe { vec_dot(y_vec, s_vec, dim) };
+            let norm_s = unsafe { vec_norm(s_vec, dim) };
+            let norm_y = unsafe { vec_norm(y_vec, dim) };
+            let curvature_floor = 1e-7_f32 * norm_s * norm_y;
+            if !ys.is_finite() || !curvature_floor.is_finite() || ys <= 0.0 || ys <= curvature_floor
+            {
+                unsafe { reset_identity(hessian, dim) };
+            } else {
+                let mut i = 0usize;
+                while i < dim_us {
+                    let mut sum = 0.0_f32;
+                    let row = unsafe { hessian.add(i * dim_us) };
+                    let mut j = 0usize;
+                    while j < dim_us {
+                        sum += unsafe { *row.add(j) * *y_vec.add(j) };
+                        j += 1;
+                    }
+                    unsafe { *hy_vec.add(i) = sum };
+                    i += 1;
+                }
+                let yhy = unsafe { vec_dot(y_vec, hy_vec, dim) };
+                let coeff = (1.0 + yhy / ys) / ys;
+                if !yhy.is_finite() || !coeff.is_finite() {
+                    unsafe { reset_identity(hessian, dim) };
+                } else {
+                    let mut h_finite = true;
+                    let mut i = 0usize;
+                    while i < dim_us {
+                        let row = unsafe { hessian.add(i * dim_us) };
+                        let si = unsafe { *s_vec.add(i) };
+                        let hyi = unsafe { *hy_vec.add(i) };
+                        let mut j = 0usize;
+                        while j < dim_us {
+                            let sj = unsafe { *s_vec.add(j) };
+                            let hyj = unsafe { *hy_vec.add(j) };
+                            let updated = unsafe { *row.add(j) } + coeff * si * sj
+                                - (hyi * sj + si * hyj) / ys;
+                            unsafe { *row.add(j) = updated };
+                            if !updated.is_finite() {
+                                h_finite = false;
+                            }
+                            j += 1;
+                        }
+                        i += 1;
+                    }
+                    if !h_finite {
+                        unsafe { reset_identity(hessian, dim) };
+                    }
+                }
+            }
+
+            let mut k = 0usize;
+            while k < dim_us {
+                unsafe {
+                    *z.add(k) = *z_trial.add(k);
+                    *grad.add(k) = *grad_trial.add(k);
+                }
+                k += 1;
+            }
+            cur = trial;
+            iterations += 1;
+        }
+
+        unsafe {
+            write_result(
+                &c,
+                pose,
+                z,
+                cur,
+                grad_norm,
+                iterations,
+                evaluations,
+                line_search_steps,
+                status,
+                out_trans,
+                out_quat,
+                out_torsions,
+                out_summary,
+            );
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn lbfgs_direction(
+        grad: *const f32,
+        dim: u32,
+        s_ring: *const f32,
+        y_ring: *const f32,
+        rho: *const f32,
+        alpha: *mut f32,
+        head: u32,
+        count: u32,
+        cap: u32,
+        q: *mut f32,
+    ) {
+        let dim_us = dim as usize;
+        let mut k = 0usize;
+        while k < dim_us {
+            unsafe { *q.add(k) = *grad.add(k) };
+            k += 1;
+        }
+        let mut n = count;
+        while n > 0 {
+            let slot = ((head + n - 1) % cap) as usize;
+            let a = unsafe { *rho.add(slot) * vec_dot(s_ring.add(slot * dim_us), q, dim) };
+            unsafe { *alpha.add(slot) = a };
+            let y = unsafe { y_ring.add(slot * dim_us) };
+            let mut k = 0usize;
+            while k < dim_us {
+                unsafe { *q.add(k) -= a * *y.add(k) };
+                k += 1;
+            }
+            n -= 1;
+        }
+        let mut gamma = 1.0_f32;
+        if count > 0 {
+            let newest = ((head + count - 1) % cap) as usize;
+            let s = unsafe { s_ring.add(newest * dim_us) };
+            let y = unsafe { y_ring.add(newest * dim_us) };
+            let g = unsafe { vec_dot(s, y, dim) / vec_dot(y, y, dim) };
+            if g.is_finite() && g > 0.0 {
+                gamma = g;
+            }
+        }
+        let mut k = 0usize;
+        while k < dim_us {
+            unsafe { *q.add(k) *= gamma };
+            k += 1;
+        }
+        let mut n = 0u32;
+        while n < count {
+            let slot = ((head + n) % cap) as usize;
+            let beta = unsafe { *rho.add(slot) * vec_dot(y_ring.add(slot * dim_us), q, dim) };
+            let s = unsafe { s_ring.add(slot * dim_us) };
+            let a = unsafe { *alpha.add(slot) };
+            let mut k = 0usize;
+            while k < dim_us {
+                unsafe { *q.add(k) += *s.add(k) * (a - beta) };
+                k += 1;
+            }
+            n += 1;
+        }
+        let mut k = 0usize;
+        while k < dim_us {
+            unsafe { *q.add(k) = -*q.add(k) };
+            k += 1;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn run_lbfgs_thread(
+        cautious: bool,
+        pose: usize,
+        grid: *const f32,
+        header: *const FdGridHeaderF32,
+        atoms: *const FdLocalOptAtomF32,
+        joints: *const FdTorsionJointU32,
+        moving_atoms: *const u32,
+        pairs: *const FdIntraPairU32,
+        weights: *const FdVinaWeightsF32,
+        config: *const FdLocalOptConfigF32,
+        in_trans: *const FdVec3F32,
+        in_quat: *const FdVec4F32,
+        in_torsions: *const f32,
+        out_trans: *mut FdVec3F32,
+        out_quat: *mut FdVec4F32,
+        out_torsions: *mut f32,
+        out_summary: *mut FdLocalOptSummaryF32,
+        work_coords: *mut FdVec3F32,
+        work_atom_grads: *mut FdVec3F32,
+        work_vecs: *mut f32,
+        work_hessian: *mut f32,
+        num_atoms: u32,
+        num_torsions: u32,
+        num_pairs: u32,
+    ) {
+        let Some((c, vecs, aux, mut cur)) = (unsafe {
+            opt_begin(
+                pose,
+                grid,
+                header,
+                atoms,
+                joints,
+                moving_atoms,
+                pairs,
+                weights,
+                config,
+                in_trans,
+                in_quat,
+                in_torsions,
+                out_trans,
+                out_quat,
+                out_torsions,
+                out_summary,
+                work_coords,
+                work_atom_grads,
+                work_vecs,
+                work_hessian,
+                num_atoms,
+                num_torsions,
+                num_pairs,
+            )
+        }) else {
+            return;
+        };
+
+        let cfg = c.cfg;
+        let dim = c.dim;
+        let dim_us = dim as usize;
+        let cap = cfg.lbfgs_history;
+        let z = vecs;
+        let z_trial = unsafe { vecs.add(dim_us) };
+        let grad = unsafe { vecs.add(2 * dim_us) };
+        let grad_trial = unsafe { vecs.add(3 * dim_us) };
+        let direction = unsafe { vecs.add(4 * dim_us) };
+        let best_z = unsafe { vecs.add(5 * dim_us) };
+        let best_grad = unsafe { vecs.add(6 * dim_us) };
+        let s_ring = aux;
+        let y_ring = unsafe { aux.add((FD_LBFGS_MAX_HISTORY as usize) * dim_us) };
+        let rho = unsafe { aux.add(2 * (FD_LBFGS_MAX_HISTORY as usize) * dim_us) };
+        let alpha = unsafe { rho.add(FD_LBFGS_MAX_HISTORY as usize) };
+        let mut head = 0u32;
+        let mut count = 0u32;
+
+        let mut iterations = 0u32;
+        let mut evaluations = 1u32;
+        let mut line_search_steps = 0u32;
+        let status;
+        let mut grad_norm: f32;
+
+        loop {
+            grad_norm = unsafe { vec_norm(grad, dim) };
+            if !grad_norm.is_finite() {
+                status = FD_OPT_NUMERICAL_FAILURE;
+                break;
+            }
+            if grad_norm <= cfg.gradient_tolerance {
+                status = FD_OPT_CONVERGED;
+                break;
+            }
+            if iterations >= cfg.max_iterations {
+                status = FD_OPT_MAX_ITERATIONS;
+                break;
+            }
+            if evaluations >= cfg.max_evaluations {
+                status = FD_OPT_MAX_EVALUATIONS;
+                break;
+            }
+
+            unsafe {
+                lbfgs_direction(
+                    grad, dim, s_ring, y_ring, rho, alpha, head, count, cap, direction,
+                )
+            };
+            let mut dir_ok = true;
+            let mut k = 0usize;
+            while k < dim_us {
+                if !unsafe { *direction.add(k) }.is_finite() {
+                    dir_ok = false;
+                }
+                k += 1;
+            }
+            let mut slope = if dir_ok {
+                unsafe { vec_dot(grad, direction, dim) }
+            } else {
+                0.0
+            };
+            if !dir_ok || !slope.is_finite() || slope >= 0.0 {
+                head = 0;
+                count = 0;
+                let mut k = 0usize;
+                while k < dim_us {
+                    unsafe { *direction.add(k) = -*grad.add(k) };
+                    k += 1;
+                }
+                slope = unsafe { vec_dot(grad, direction, dim) };
+            }
+            if !slope.is_finite() || slope >= 0.0 {
+                status = FD_OPT_NUMERICAL_FAILURE;
+                break;
+            }
+
+            let mut step = cfg.initial_step;
+            let mut lo = 0.0_f32;
+            let mut hi = 0.0_f32;
+            let mut has_hi = false;
+            let mut accepted = false;
+            let mut has_best = false;
+            let mut trial = OptEval::default();
+            let mut best = OptEval::default();
+            let mut ls = 0u32;
+            while ls < cfg.max_line_search_steps {
+                if step < cfg.min_step || evaluations >= cfg.max_evaluations {
+                    break;
+                }
+                line_search_steps += 1;
+                let (chart_ok, any_changed) =
+                    unsafe { make_trial(&c, z, direction, step, z_trial) };
+                let mut armijo = false;
+                if chart_ok && any_changed {
+                    evaluations += 1;
+                    if let Some(ev) = unsafe { eval_chart_pose(&c, z_trial, grad_trial) } {
+                        let bound = cur.total + cfg.armijo_c1 * step * slope;
+                        armijo = bound.is_finite() && ev.total <= bound;
+                        if armijo {
+                            if !cautious
+                                || unsafe { vec_dot(grad_trial, direction, dim) }
+                                    >= cfg.curvature_c2 * slope
+                            {
+                                trial = ev;
+                                accepted = true;
+                                break;
+                            }
+                            if !has_best || ev.total < best.total {
+                                has_best = true;
+                                best = ev;
+                                let mut k = 0usize;
+                                while k < dim_us {
+                                    unsafe {
+                                        *best_z.add(k) = *z_trial.add(k);
+                                        *best_grad.add(k) = *grad_trial.add(k);
+                                    }
+                                    k += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                if !cautious {
+                    step *= cfg.backtrack_factor;
+                    ls += 1;
+                    continue;
+                }
+                let unchanged = !any_changed && chart_ok;
+                if armijo || unchanged {
+                    lo = step;
+                } else {
+                    hi = step;
+                    has_hi = true;
+                }
+                let next = if has_hi {
+                    lo + (hi - lo) * 0.5
+                } else {
+                    min_f32(step * 2.0, cfg.max_step)
+                };
+                if next == step || (has_hi && (next == lo || next == hi)) {
+                    break;
+                }
+                step = next;
+                ls += 1;
+            }
+            if !accepted && has_best {
+                accepted = true;
+                trial = best;
+                let mut k = 0usize;
+                while k < dim_us {
+                    unsafe {
+                        *z_trial.add(k) = *best_z.add(k);
+                        *grad_trial.add(k) = *best_grad.add(k);
+                    }
+                    k += 1;
+                }
+            }
+            if !accepted {
+                status = if evaluations >= cfg.max_evaluations {
+                    FD_OPT_MAX_EVALUATIONS
+                } else {
+                    FD_OPT_LINE_SEARCH_FAILED
+                };
+                break;
+            }
+
+            let s_vec = best_z;
+            let y_vec = best_grad;
+            let mut k = 0usize;
+            while k < dim_us {
+                unsafe {
+                    *s_vec.add(k) = *z_trial.add(k) - *z.add(k);
+                    *y_vec.add(k) = *grad_trial.add(k) - *grad.add(k);
+                }
+                k += 1;
+            }
+            let sy = unsafe { vec_dot(s_vec, y_vec, dim) };
+            let norm_s = unsafe { vec_norm(s_vec, dim) };
+            let floor = if cautious {
+                cfg.cautious_eps * grad_norm * norm_s * norm_s
+            } else {
+                1e-7_f32 * norm_s * unsafe { vec_norm(y_vec, dim) }
+            };
+            let inv = 1.0 / sy;
+            if sy.is_finite() && floor.is_finite() && sy > floor && sy > 0.0 && inv.is_finite() {
+                let slot = if count == cap {
+                    let s = head;
+                    head = (head + 1) % cap;
+                    s
+                } else {
+                    let s = (head + count) % cap;
+                    count += 1;
+                    s
+                } as usize;
+                let mut k = 0usize;
+                while k < dim_us {
+                    unsafe {
+                        *s_ring.add(slot * dim_us + k) = *s_vec.add(k);
+                        *y_ring.add(slot * dim_us + k) = *y_vec.add(k);
+                    }
+                    k += 1;
+                }
+                unsafe { *rho.add(slot) = inv };
+            }
+            let mut k = 0usize;
+            while k < dim_us {
+                unsafe {
+                    *z.add(k) = *z_trial.add(k);
+                    *grad.add(k) = *grad_trial.add(k);
+                }
+                k += 1;
+            }
+            cur = trial;
+            iterations += 1;
+        }
+
+        unsafe {
+            write_result(
+                &c,
+                pose,
+                z,
+                cur,
+                grad_norm,
+                iterations,
+                evaluations,
+                line_search_steps,
+                status,
+                out_trans,
+                out_quat,
+                out_torsions,
+                out_summary,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn run_adadelta_thread(
+        pose: usize,
+        grid: *const f32,
+        header: *const FdGridHeaderF32,
+        atoms: *const FdLocalOptAtomF32,
+        joints: *const FdTorsionJointU32,
+        moving_atoms: *const u32,
+        pairs: *const FdIntraPairU32,
+        weights: *const FdVinaWeightsF32,
+        config: *const FdLocalOptConfigF32,
+        in_trans: *const FdVec3F32,
+        in_quat: *const FdVec4F32,
+        in_torsions: *const f32,
+        out_trans: *mut FdVec3F32,
+        out_quat: *mut FdVec4F32,
+        out_torsions: *mut f32,
+        out_summary: *mut FdLocalOptSummaryF32,
+        work_coords: *mut FdVec3F32,
+        work_atom_grads: *mut FdVec3F32,
+        work_vecs: *mut f32,
+        work_hessian: *mut f32,
+        num_atoms: u32,
+        num_torsions: u32,
+        num_pairs: u32,
+    ) {
+        let Some((c, vecs, _aux, mut cur)) = (unsafe {
+            opt_begin(
+                pose,
+                grid,
+                header,
+                atoms,
+                joints,
+                moving_atoms,
+                pairs,
+                weights,
+                config,
+                in_trans,
+                in_quat,
+                in_torsions,
+                out_trans,
+                out_quat,
+                out_torsions,
+                out_summary,
+                work_coords,
+                work_atom_grads,
+                work_vecs,
+                work_hessian,
+                num_atoms,
+                num_torsions,
+                num_pairs,
+            )
+        }) else {
+            return;
+        };
+
+        let cfg = c.cfg;
+        let dim = c.dim;
+        let dim_us = dim as usize;
+        let z = vecs;
+        let z_trial = unsafe { vecs.add(dim_us) };
+        let grad = unsafe { vecs.add(2 * dim_us) };
+        let grad_trial = unsafe { vecs.add(3 * dim_us) };
+        let delta = unsafe { vecs.add(4 * dim_us) };
+        let eg = unsafe { vecs.add(5 * dim_us) };
+        let edx = unsafe { vecs.add(6 * dim_us) };
+        let best_z = unsafe { vecs.add(7 * dim_us) };
+        let rho = cfg.adadelta_rho;
+        let eps = cfg.adadelta_eps;
+
+        let mut k = 0usize;
+        while k < dim_us {
+            unsafe {
+                *eg.add(k) = 0.0;
+                *edx.add(k) = 0.0;
+                *best_z.add(k) = *z.add(k);
+            }
+            k += 1;
+        }
+
+        let mut iterations = 0u32;
+        let mut evaluations = 1u32;
+        let mut status;
+        let mut grad_norm = unsafe { vec_norm(grad, dim) };
+        let mut best = cur;
+        let mut best_norm = grad_norm;
+
+        loop {
+            grad_norm = unsafe { vec_norm(grad, dim) };
+            if !grad_norm.is_finite() {
+                status = FD_OPT_NUMERICAL_FAILURE;
+                break;
+            }
+            if grad_norm <= cfg.gradient_tolerance {
+                status = FD_OPT_CONVERGED;
+                break;
+            }
+            if iterations >= cfg.max_iterations {
+                status = FD_OPT_MAX_ITERATIONS;
+                break;
+            }
+            if evaluations >= cfg.max_evaluations {
+                status = FD_OPT_MAX_EVALUATIONS;
+                break;
+            }
+
+            let mut overflow = false;
+            let mut k = 0usize;
+            while k < dim_us {
+                let gk = unsafe { *grad.add(k) };
+                let eg_k = rho * unsafe { *eg.add(k) } + (1.0 - rho) * gk * gk;
+                let edx_k = unsafe { *edx.add(k) };
+                unsafe { *eg.add(k) = eg_k };
+                if !eg_k.is_finite() || !edx_k.is_finite() {
+                    overflow = true;
+                }
+                unsafe { *delta.add(k) = -float::sqrt_rn_f32((edx_k + eps) / (eg_k + eps)) * gk };
+                k += 1;
+            }
+            if overflow {
+                status = FD_OPT_NUMERICAL_FAILURE;
+                break;
+            }
+            let size = unsafe { vec_norm(delta, dim) };
+            if !size.is_finite() {
+                status = FD_OPT_LINE_SEARCH_FAILED;
+                break;
+            }
+            if size > cfg.adadelta_max_step_norm {
+                let scale = cfg.adadelta_max_step_norm / size;
+                let mut k = 0usize;
+                while k < dim_us {
+                    unsafe { *delta.add(k) *= scale };
+                    k += 1;
+                }
+            }
+            let (chart_ok, any_changed) = unsafe { make_trial(&c, z, delta, 1.0, z_trial) };
+            if !chart_ok || !any_changed {
+                status = FD_OPT_LINE_SEARCH_FAILED;
+                break;
+            }
+            evaluations += 1;
+            let Some(trial) = (unsafe { eval_chart_pose(&c, z_trial, grad_trial) }) else {
+                status = FD_OPT_LINE_SEARCH_FAILED;
+                break;
+            };
+            let mut k = 0usize;
+            while k < dim_us {
+                let dk = unsafe { *delta.add(k) };
+                let edx_k = rho * unsafe { *edx.add(k) } + (1.0 - rho) * dk * dk;
+                unsafe { *edx.add(k) = edx_k };
+                if !edx_k.is_finite() {
+                    overflow = true;
+                }
+                k += 1;
+            }
+            if overflow {
+                status = FD_OPT_NUMERICAL_FAILURE;
+                break;
+            }
+            let mut k = 0usize;
+            while k < dim_us {
+                unsafe {
+                    *z.add(k) = *z_trial.add(k);
+                    *grad.add(k) = *grad_trial.add(k);
+                }
+                k += 1;
+            }
+            cur = trial;
+            iterations += 1;
+            let norm = unsafe { vec_norm(grad, dim) };
+            if cur.total < best.total || (cur.total == best.total && norm < best_norm) {
+                best = cur;
+                best_norm = norm;
+                let mut k = 0usize;
+                while k < dim_us {
+                    unsafe { *best_z.add(k) = *z.add(k) };
+                    k += 1;
+                }
+            }
+        }
+
+        if status == FD_OPT_CONVERGED && !(best_norm <= cfg.gradient_tolerance) {
+            status = FD_OPT_BEST_STATE_NOT_CONVERGED;
+        } else if best_norm <= cfg.gradient_tolerance {
+            status = FD_OPT_CONVERGED;
+        }
+
+        unsafe {
+            write_result(
+                &c,
+                pose,
+                best_z,
+                best,
+                best_norm,
+                iterations,
+                evaluations,
+                0,
+                status,
+                out_trans,
+                out_quat,
+                out_torsions,
+                out_summary,
+            );
+        }
+    }
+
+    #[inline(always)]
+    fn warp_sum_f32(mut v: f32) -> f32 {
+        let mut offset = 16u32;
+        while offset > 0 {
+            v += warp::shuffle_xor_f32_sync(u32::MAX, v, offset);
+            offset /= 2;
+        }
+        warp::shuffle_f32_sync(u32::MAX, v, 0)
+    }
+
+    #[inline(always)]
+    fn warp_max_f32(mut v: f32) -> f32 {
+        let mut offset = 16u32;
+        while offset > 0 {
+            let other = warp::shuffle_xor_f32_sync(u32::MAX, v, offset);
+            v = max_f32(v, other);
+            offset /= 2;
+        }
+        warp::shuffle_f32_sync(u32::MAX, v, 0)
+    }
+
+    #[inline(always)]
+    unsafe fn vec_dot_warp(a: *const f32, b: *const f32, dim: u32, lane: u32) -> f32 {
+        let mut sum = 0.0_f32;
+        let mut k = lane as usize;
+        while k < dim as usize {
+            sum += unsafe { *a.add(k) * *b.add(k) };
+            k += 32;
+        }
+        warp_sum_f32(sum)
+    }
+
+    #[inline(always)]
+    unsafe fn vec_norm_warp(v: *const f32, dim: u32, lane: u32) -> f32 {
+        let mut local_max = 0.0_f32;
+        let mut local_finite = true;
+        let mut k = lane as usize;
+        while k < dim as usize {
+            let a = abs_f32(unsafe { *v.add(k) });
+            if !a.is_finite() {
+                local_finite = false;
+            } else if a > local_max {
+                local_max = a;
+            }
+            k += 32;
+        }
+        if !warp::all_sync(u32::MAX, local_finite) {
+            return f32::NAN;
+        }
+        let max_abs = warp_max_f32(local_max);
+        if max_abs == 0.0 {
+            return 0.0;
+        }
+        let mut sum = 0.0_f32;
+        let mut k = lane as usize;
+        while k < dim as usize {
+            let s = unsafe { *v.add(k) } / max_abs;
+            sum += s * s;
+            k += 32;
+        }
+        max_abs * float::sqrt_rn_f32(warp_sum_f32(sum))
+    }
+
+    #[inline(always)]
+    unsafe fn reset_identity_warp(h: *mut f32, dim: u32, lane: u32) {
+        let d = dim as usize;
+        let total = d * d;
+        let mut idx = lane as usize;
+        while idx < total {
+            let i = idx / d;
+            let j = idx % d;
+            unsafe { *h.add(idx) = if i == j { 1.0 } else { 0.0 } };
+            idx += 32;
+        }
+        warp::sync_mask(u32::MAX);
+    }
+
+    #[inline(never)]
+    unsafe fn eval_chart_pose_warp(
+        c: &OptCtx,
+        lane: u32,
+        z: *const f32,
+        grad_z: *mut f32,
+    ) -> Option<OptEval> {
+        let na = c.num_atoms as usize;
+        let nt = c.num_torsions as usize;
+        let np = c.num_pairs as usize;
+        let l = lane as usize;
+
+        // 1. Reference coordinates.
+        let mut i = l;
+        while i < na {
+            let a = unsafe { *c.atoms.add(i) };
+            unsafe {
+                *c.coords.add(i) = FdVec3F32 {
+                    x: a.ref_x,
+                    y: a.ref_y,
+                    z: a.ref_z,
+                    _pad: 0.0,
+                };
+            }
+            i += 32;
+        }
+        warp::sync_mask(u32::MAX);
+
+        // 2. Torsions in parent-before-child order (moving atoms split across warp).
+        let mut j = 0usize;
+        while j < nt {
+            let jt = unsafe { *c.joints.add(j) };
+            let angle = unsafe { *c.theta0.add(j) + *z.add(6 + j) };
+            if !angle.is_finite() {
+                return None;
+            }
+            if angle != 0.0 {
+                let p = unsafe { *c.coords.add(jt.parent_atom as usize) };
+                let ch = unsafe { *c.coords.add(jt.child_atom as usize) };
+                let ax = ch.x - p.x;
+                let ay = ch.y - p.y;
+                let az = ch.z - p.z;
+                let len = float::sqrt_rn_f32(ax * ax + ay * ay + az * az);
+                if !len.is_finite() || len <= 1e-6 {
+                    return None;
+                }
+                let inv = 1.0 / len;
+                let (ux, uy, uz) = (ax * inv, ay * inv, az * inv);
+                let (s, cc) = sincos_f32(angle);
+                let omc = 1.0 - cc;
+                let mut m = l;
+                while m < jt.moving_len as usize {
+                    let a_idx =
+                        unsafe { *c.moving_atoms.add(jt.moving_offset as usize + m) } as usize;
+                    let ca = unsafe { *c.coords.add(a_idx) };
+                    let vx = ca.x - ch.x;
+                    let vy = ca.y - ch.y;
+                    let vz = ca.z - ch.z;
+                    let udotv = ux * vx + uy * vy + uz * vz;
+                    let cx = uy * vz - uz * vy;
+                    let cy = uz * vx - ux * vz;
+                    let cz = ux * vy - uy * vx;
+                    unsafe {
+                        *c.coords.add(a_idx) = FdVec3F32 {
+                            x: ch.x + vx * cc + cx * s + ux * (udotv * omc),
+                            y: ch.y + vy * cc + cy * s + uy * (udotv * omc),
+                            z: ch.z + vz * cc + cz * s + uz * (udotv * omc),
+                            _pad: 0.0,
+                        };
+                    }
+                    m += 32;
+                }
+                warp::sync_mask(u32::MAX);
+            }
+            j += 1;
+        }
+
+        // 3. Global rigid transformation in fixed local chart.
+        let q_delta = unsafe { quat_exp(*z.add(3), *z.add(4), *z.add(5)) }?;
+        let mut q = quat_mul(q_delta, c.q0);
+        if !quat_normalize(&mut q) {
+            return None;
+        }
+        let tx = c.t0.x + unsafe { *z };
+        let ty = c.t0.y + unsafe { *z.add(1) };
+        let tz = c.t0.z + unsafe { *z.add(2) };
+        let piv_wx = c.cfg.pivot_x + tx;
+        let piv_wy = c.cfg.pivot_y + ty;
+        let piv_wz = c.cfg.pivot_z + tz;
+        if !piv_wx.is_finite() || !piv_wy.is_finite() || !piv_wz.is_finite() {
+            return None;
+        }
+        let mut local_ok = true;
+        let mut i = l;
+        while i < na {
+            let ci = unsafe { *c.coords.add(i) };
+            let (rx, ry, rz) = rotate_vec(
+                q,
+                ci.x - c.cfg.pivot_x,
+                ci.y - c.cfg.pivot_y,
+                ci.z - c.cfg.pivot_z,
+            );
+            let wx = rx + piv_wx;
+            let wy = ry + piv_wy;
+            let wz = rz + piv_wz;
+            if !wx.is_finite() || !wy.is_finite() || !wz.is_finite() {
+                local_ok = false;
+            }
+            unsafe {
+                *c.coords.add(i) = FdVec3F32 {
+                    x: wx,
+                    y: wy,
+                    z: wz,
+                    _pad: 0.0,
+                };
+            }
+            i += 32;
+        }
+        if !warp::all_sync(u32::MAX, local_ok) {
+            return None;
+        }
+        warp::sync_mask(u32::MAX);
+
+        // 4. Grid lookup, box penalty, and intramolecular pairs across warp.
+        let mut inter_lane = 0.0_f32;
+        let mut box_lane = 0.0_f32;
+        let mut viol_lane = 0.0_f32;
+        let mut grid_ok = true;
+        let mut i = l;
+        while i < na {
+            let a = unsafe { *c.atoms.add(i) };
+            if a.type_id == FD_NO_XS_TYPE {
+                unsafe { *c.atom_grads.add(i) = FdVec3F32::default() };
+            } else {
+                let coord = unsafe { *c.coords.add(i) };
+                let (e, p, viol, g) = unsafe { atom_eval(c.grid, c.hdr, a, coord) };
+                if !e.is_finite()
+                    || !p.is_finite()
+                    || !viol.is_finite()
+                    || !g.x.is_finite()
+                    || !g.y.is_finite()
+                    || !g.z.is_finite()
+                {
+                    grid_ok = false;
+                }
+                inter_lane += e;
+                box_lane += p;
+                if viol > viol_lane {
+                    viol_lane = viol;
+                }
+                unsafe { *c.atom_grads.add(i) = g };
+            }
+            i += 32;
+        }
+        if !warp::all_sync(u32::MAX, grid_ok) {
+            return None;
+        }
+        warp::sync_mask(u32::MAX);
+
+        let mut intra_lane = 0.0_f32;
+        let mut pair_ok = true;
+        let mut k = l;
+        while k < np {
+            let pair = unsafe { *c.pairs.add(k) };
+            let a_idx = pair.atom_a as usize;
+            let b_idx = pair.atom_b as usize;
+            let v = unsafe {
+                pair_eval_profile(
+                    *c.atoms.add(a_idx),
+                    *c.atoms.add(b_idx),
+                    *c.coords.add(a_idx),
+                    *c.coords.add(b_idx),
+                    c.w,
+                    c.cfg.profile_id,
+                )
+            };
+            if v.status != FD_PAIR_OK
+                || !v.energy.is_finite()
+                || !v.grad_x.is_finite()
+                || !v.grad_y.is_finite()
+                || !v.grad_z.is_finite()
+            {
+                pair_ok = false;
+            } else {
+                intra_lane += v.energy;
+                unsafe {
+                    atomic_add_vec3(c.atom_grads.add(a_idx), v.grad_x, v.grad_y, v.grad_z);
+                    atomic_add_vec3(c.atom_grads.add(b_idx), -v.grad_x, -v.grad_y, -v.grad_z);
+                }
+            }
+            k += 32;
+        }
+        if !warp::all_sync(u32::MAX, pair_ok) {
+            return None;
+        }
+        warp::sync_mask(u32::MAX);
+
+        let inter = warp_sum_f32(inter_lane);
+        let intra = warp_sum_f32(intra_lane);
+        let box_pen = warp_sum_f32(box_lane);
+        let max_viol = warp_max_f32(viol_lane);
+        let total = inter + intra + box_pen;
+        if !inter.is_finite() || !intra.is_finite() || !box_pen.is_finite() || !total.is_finite() {
+            return None;
+        }
+
+        // 5. Project Cartesian gradients into fixed local chart z = (delta_t, phi, eta).
+        let (mut gtx_l, mut gty_l, mut gtz_l) = (0.0_f32, 0.0_f32, 0.0_f32);
+        let (mut gwx_l, mut gwy_l, mut gwz_l) = (0.0_f32, 0.0_f32, 0.0_f32);
+        let mut grad_ok = true;
+        let mut i = l;
+        while i < na {
+            let g = unsafe { *c.atom_grads.add(i) };
+            if !g.x.is_finite() || !g.y.is_finite() || !g.z.is_finite() {
+                grad_ok = false;
+            }
+            gtx_l += g.x;
+            gty_l += g.y;
+            gtz_l += g.z;
+            let ci = unsafe { *c.coords.add(i) };
+            let rx = ci.x - piv_wx;
+            let ry = ci.y - piv_wy;
+            let rz = ci.z - piv_wz;
+            gwx_l += ry * g.z - rz * g.y;
+            gwy_l += rz * g.x - rx * g.z;
+            gwz_l += rx * g.y - ry * g.x;
+            i += 32;
+        }
+        if !warp::all_sync(u32::MAX, grad_ok) {
+            return None;
+        }
+        let gtx = warp_sum_f32(gtx_l);
+        let gty = warp_sum_f32(gty_l);
+        let gtz = warp_sum_f32(gtz_l);
+        let gwx = warp_sum_f32(gwx_l);
+        let gwy = warp_sum_f32(gwy_l);
+        let gwz = warp_sum_f32(gwz_l);
+        if lane == 0 {
+            let (gpx, gpy, gpz) =
+                unsafe { j_left_transpose_mul(*z.add(3), *z.add(4), *z.add(5), gwx, gwy, gwz) };
+            unsafe {
+                *grad_z = gtx;
+                *grad_z.add(1) = gty;
+                *grad_z.add(2) = gtz;
+                *grad_z.add(3) = gpx;
+                *grad_z.add(4) = gpy;
+                *grad_z.add(5) = gpz;
+            }
+        }
+
+        let mut j = 0usize;
+        while j < nt {
+            let jt = unsafe { *c.joints.add(j) };
+            let p = unsafe { *c.coords.add(jt.parent_atom as usize) };
+            let ch = unsafe { *c.coords.add(jt.child_atom as usize) };
+            let ax = ch.x - p.x;
+            let ay = ch.y - p.y;
+            let az = ch.z - p.z;
+            let len = float::sqrt_rn_f32(ax * ax + ay * ay + az * az);
+            if !len.is_finite() || len <= 1e-6 {
+                return None;
+            }
+            let inv = 1.0 / len;
+            let (ux, uy, uz) = (ax * inv, ay * inv, az * inv);
+            let (mut tqx_l, mut tqy_l, mut tqz_l) = (0.0_f32, 0.0_f32, 0.0_f32);
+            let mut m = l;
+            while m < jt.moving_len as usize {
+                let a_idx = unsafe { *c.moving_atoms.add(jt.moving_offset as usize + m) } as usize;
+                let ca = unsafe { *c.coords.add(a_idx) };
+                let rx = ca.x - ch.x;
+                let ry = ca.y - ch.y;
+                let rz = ca.z - ch.z;
+                let g = unsafe { *c.atom_grads.add(a_idx) };
+                tqx_l += ry * g.z - rz * g.y;
+                tqy_l += rz * g.x - rx * g.z;
+                tqz_l += rx * g.y - ry * g.x;
+                m += 32;
+            }
+            let proj = warp_sum_f32(ux * tqx_l + uy * tqy_l + uz * tqz_l);
+            if lane == 0 {
+                unsafe { *grad_z.add(6 + j) = proj };
+            }
+            j += 1;
+        }
+        warp::sync_mask(u32::MAX);
+
+        let mut gz_ok = true;
+        let mut k = l;
+        while k < c.dim as usize {
+            if !unsafe { *grad_z.add(k) }.is_finite() {
+                gz_ok = false;
+            }
+            k += 32;
+        }
+        if !warp::all_sync(u32::MAX, gz_ok) {
+            return None;
+        }
+
+        Some(OptEval {
+            inter,
+            intra,
+            box_pen,
+            total,
+            viol: max_viol,
+        })
+    }
+
+    #[inline(always)]
+    unsafe fn opt_begin_warp(
+        pose: usize,
+        lane: u32,
+        grid: *const f32,
+        header: *const FdGridHeaderF32,
+        atoms: *const FdLocalOptAtomF32,
+        joints: *const FdTorsionJointU32,
+        moving_atoms: *const u32,
+        pairs: *const FdIntraPairU32,
+        weights: *const FdVinaWeightsF32,
+        cfg_val: FdLocalOptConfigF32,
+        in_trans: *const FdVec3F32,
+        in_quat: *const FdVec4F32,
+        in_torsions: *const f32,
+        out_trans: *mut FdVec3F32,
+        out_quat: *mut FdVec4F32,
+        out_torsions: *mut f32,
+        out_summary: *mut FdLocalOptSummaryF32,
+        work_coords: *mut FdVec3F32,
+        work_atom_grads: *mut FdVec3F32,
+        work_vecs: *mut f32,
+        work_hessian: *mut f32,
+        num_atoms: u32,
+        num_torsions: u32,
+        num_pairs: u32,
+    ) -> Option<(OptCtx, *mut f32, *mut f32, OptEval)> {
+        let dim = 6u32 + num_torsions;
+        let dim_us = dim as usize;
+        let mut q0 = unsafe { *in_quat.add(pose) };
+        let t0 = unsafe { *in_trans.add(pose) };
+        let mut c = OptCtx {
+            grid,
+            hdr: unsafe { *header },
+            atoms,
+            joints,
+            moving_atoms,
+            pairs,
+            w: unsafe { *weights },
+            cfg: cfg_val,
+            t0,
+            q0,
+            theta0: unsafe { in_torsions.add(pose * (num_torsions as usize)) },
+            num_atoms,
+            num_torsions,
+            num_pairs,
+            dim,
+            coords: unsafe { work_coords.add(pose * (num_atoms as usize)) },
+            atom_grads: unsafe { work_atom_grads.add(pose * (num_atoms as usize)) },
+        };
+        let vecs = unsafe { work_vecs.add(pose * 8 * dim_us) };
+        let aux = unsafe { work_hessian.add(pose * local_opt_aux_stride(dim_us)) };
+
+        if !t0.x.is_finite() || !t0.y.is_finite() || !t0.z.is_finite() || !quat_normalize(&mut q0) {
+            if lane == 0 {
+                unsafe {
+                    write_failure(
+                        &c,
+                        pose,
+                        *in_quat.add(pose),
+                        false,
+                        0,
+                        out_trans,
+                        out_quat,
+                        out_torsions,
+                        out_summary,
+                    );
+                }
+            }
+            return None;
+        }
+        c.q0 = q0;
+
+        let z = vecs;
+        let grad = unsafe { vecs.add(2 * dim_us) };
+        let mut k = lane as usize;
+        while k < dim_us {
+            unsafe { *z.add(k) = 0.0 };
+            k += 32;
+        }
+        warp::sync_mask(u32::MAX);
+
+        let Some(e0) = (unsafe { eval_chart_pose_warp(&c, lane, z, grad) }) else {
+            if lane == 0 {
+                unsafe {
+                    write_failure(
+                        &c,
+                        pose,
+                        c.q0,
+                        true,
+                        1,
+                        out_trans,
+                        out_quat,
+                        out_torsions,
+                        out_summary,
+                    );
+                }
+            }
+            return None;
+        };
+        Some((c, vecs, aux, e0))
+    }
+
+    #[inline(always)]
+    unsafe fn make_trial_warp(
+        c: &OptCtx,
+        lane: u32,
+        z: *const f32,
+        direction: *const f32,
+        step: f32,
+        z_trial: *mut f32,
+    ) -> (bool, bool) {
+        let mut local_finite = true;
+        let mut local_changed = false;
+        let mut k = lane as usize;
+        while k < c.dim as usize {
+            let zk = unsafe { *z.add(k) };
+            let cand = zk + step * unsafe { *direction.add(k) };
+            unsafe { *z_trial.add(k) = cand };
+            if !cand.is_finite() {
+                local_finite = false;
+            }
+            if cand != zk {
+                local_changed = true;
+            }
+            k += 32;
+        }
+        warp::sync_mask(u32::MAX);
+        let finite = warp::all_sync(u32::MAX, local_finite);
+        let any_changed = warp::any_sync(u32::MAX, local_changed);
+        if !finite {
+            return (false, any_changed);
+        }
+        let (p3, p4, p5) = unsafe { (*z_trial.add(3), *z_trial.add(4), *z_trial.add(5)) };
+        let phi_norm = float::sqrt_rn_f32(p3 * p3 + p4 * p4 + p5 * p5);
+        let ok = phi_norm.is_finite() && phi_norm < c.cfg.max_chart_rotation_rad;
+        (ok, any_changed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn run_bfgs_warp(
+        pose: usize,
+        lane: u32,
+        grid: *const f32,
+        header: *const FdGridHeaderF32,
+        atoms: *const FdLocalOptAtomF32,
+        joints: *const FdTorsionJointU32,
+        moving_atoms: *const u32,
+        pairs: *const FdIntraPairU32,
+        weights: *const FdVinaWeightsF32,
+        config: *const FdLocalOptConfigF32,
+        in_trans: *const FdVec3F32,
+        in_quat: *const FdVec4F32,
+        in_torsions: *const f32,
+        out_trans: *mut FdVec3F32,
+        out_quat: *mut FdVec4F32,
+        out_torsions: *mut f32,
+        out_summary: *mut FdLocalOptSummaryF32,
+        work_coords: *mut FdVec3F32,
+        work_atom_grads: *mut FdVec3F32,
+        work_vecs: *mut f32,
+        work_hessian: *mut f32,
+        num_atoms: u32,
+        num_torsions: u32,
+        num_pairs: u32,
+    ) {
+        unsafe {
+            run_bfgs_warp_cfg(
+                pose,
+                lane,
+                grid,
+                header,
+                atoms,
+                joints,
+                moving_atoms,
+                pairs,
+                weights,
+                *config,
+                in_trans,
+                in_quat,
+                in_torsions,
+                out_trans,
+                out_quat,
+                out_torsions,
+                out_summary,
+                work_coords,
+                work_atom_grads,
+                work_vecs,
+                work_hessian,
+                num_atoms,
+                num_torsions,
+                num_pairs,
+            );
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_bfgs_warp_cfg(
+        pose: usize,
+        lane: u32,
+        grid: *const f32,
+        header: *const FdGridHeaderF32,
+        atoms: *const FdLocalOptAtomF32,
+        joints: *const FdTorsionJointU32,
+        moving_atoms: *const u32,
+        pairs: *const FdIntraPairU32,
+        weights: *const FdVinaWeightsF32,
+        cfg_val: FdLocalOptConfigF32,
+        in_trans: *const FdVec3F32,
+        in_quat: *const FdVec4F32,
+        in_torsions: *const f32,
+        out_trans: *mut FdVec3F32,
+        out_quat: *mut FdVec4F32,
+        out_torsions: *mut f32,
+        out_summary: *mut FdLocalOptSummaryF32,
+        work_coords: *mut FdVec3F32,
+        work_atom_grads: *mut FdVec3F32,
+        work_vecs: *mut f32,
+        work_hessian: *mut f32,
+        num_atoms: u32,
+        num_torsions: u32,
+        num_pairs: u32,
+    ) {
+        let Some((c, vecs, hessian, mut cur)) = (unsafe {
+            opt_begin_warp(
+                pose,
+                lane,
+                grid,
+                header,
+                atoms,
+                joints,
+                moving_atoms,
+                pairs,
+                weights,
+                cfg_val,
+                in_trans,
+                in_quat,
+                in_torsions,
+                out_trans,
+                out_quat,
+                out_torsions,
+                out_summary,
+                work_coords,
+                work_atom_grads,
+                work_vecs,
+                work_hessian,
+                num_atoms,
+                num_torsions,
+                num_pairs,
+            )
+        }) else {
+            return;
+        };
+
+        let cfg = c.cfg;
+        let dim = c.dim;
+        let dim_us = dim as usize;
+        let l = lane as usize;
+        let z = vecs;
+        let z_trial = unsafe { vecs.add(dim_us) };
+        let grad = unsafe { vecs.add(2 * dim_us) };
+        let grad_trial = unsafe { vecs.add(3 * dim_us) };
+        let direction = unsafe { vecs.add(4 * dim_us) };
+        let s_vec = unsafe { vecs.add(5 * dim_us) };
+        let y_vec = unsafe { vecs.add(6 * dim_us) };
+        let hy_vec = unsafe { vecs.add(7 * dim_us) };
+        unsafe { reset_identity_warp(hessian, dim, lane) };
+
+        let mut iterations = 0u32;
+        let mut evaluations = 1u32;
+        let mut line_search_steps = 0u32;
+        let status;
+        let mut grad_norm: f32;
+
+        loop {
+            grad_norm = unsafe { vec_norm_warp(grad, dim, lane) };
+            if !grad_norm.is_finite() {
+                status = FD_OPT_NUMERICAL_FAILURE;
+                break;
+            }
+            if grad_norm <= cfg.gradient_tolerance {
+                status = FD_OPT_CONVERGED;
+                break;
+            }
+            if iterations >= cfg.max_iterations {
+                status = FD_OPT_MAX_ITERATIONS;
+                break;
+            }
+            if evaluations >= cfg.max_evaluations {
+                status = FD_OPT_MAX_EVALUATIONS;
+                break;
+            }
+
+            // direction = -H * grad (parallel across rows i = lane, lane+32, ...)
+            let mut local_dir_ok = true;
+            let mut i = l;
+            while i < dim_us {
+                let mut sum = 0.0_f32;
+                let row = unsafe { hessian.add(i * dim_us) };
+                let mut j = 0usize;
+                while j < dim_us {
+                    sum += unsafe { *row.add(j) * *grad.add(j) };
+                    j += 1;
+                }
+                let d = -sum;
+                unsafe { *direction.add(i) = d };
+                if !d.is_finite() {
+                    local_dir_ok = false;
+                }
+                i += 32;
+            }
+            warp::sync_mask(u32::MAX);
+            let dir_ok = warp::all_sync(u32::MAX, local_dir_ok);
+
+            let mut dir_deriv = if dir_ok {
+                unsafe { vec_dot_warp(grad, direction, dim, lane) }
+            } else {
+                0.0
+            };
+            if !dir_ok || !dir_deriv.is_finite() || dir_deriv >= 0.0 {
+                unsafe { reset_identity_warp(hessian, dim, lane) };
+                let mut i = l;
+                while i < dim_us {
+                    unsafe { *direction.add(i) = -*grad.add(i) };
+                    i += 32;
+                }
+                warp::sync_mask(u32::MAX);
+                dir_deriv = unsafe { vec_dot_warp(grad, direction, dim, lane) };
+            }
+            if !dir_deriv.is_finite() || dir_deriv >= 0.0 {
+                status = FD_OPT_NUMERICAL_FAILURE;
+                break;
+            }
+
+            let mut step = cfg.initial_step;
+            let mut accepted = false;
+            let mut trial = OptEval::default();
+            let mut ls = 0u32;
+            while ls < cfg.max_line_search_steps {
+                if step < cfg.min_step || evaluations >= cfg.max_evaluations {
+                    break;
+                }
+                line_search_steps += 1;
+                let (chart_ok, any_changed) =
+                    unsafe { make_trial_warp(&c, lane, z, direction, step, z_trial) };
+                if chart_ok && any_changed {
+                    evaluations += 1;
+                    if let Some(ev) = unsafe { eval_chart_pose_warp(&c, lane, z_trial, grad_trial) }
+                    {
+                        let armijo_bound = cur.total + cfg.armijo_c1 * step * dir_deriv;
+                        if armijo_bound.is_finite() && ev.total <= armijo_bound {
+                            trial = ev;
+                            accepted = true;
+                            break;
+                        }
+                    }
+                }
+                step *= cfg.backtrack_factor;
+                ls += 1;
+            }
+
+            if !accepted {
+                status = if evaluations >= cfg.max_evaluations {
+                    FD_OPT_MAX_EVALUATIONS
+                } else {
+                    FD_OPT_LINE_SEARCH_FAILED
+                };
+                break;
+            }
+
+            let mut k = l;
+            while k < dim_us {
+                unsafe {
+                    *s_vec.add(k) = *z_trial.add(k) - *z.add(k);
+                    *y_vec.add(k) = *grad_trial.add(k) - *grad.add(k);
+                }
+                k += 32;
+            }
+            warp::sync_mask(u32::MAX);
+
+            let ys = unsafe { vec_dot_warp(y_vec, s_vec, dim, lane) };
+            let norm_s = unsafe { vec_norm_warp(s_vec, dim, lane) };
+            let norm_y = unsafe { vec_norm_warp(y_vec, dim, lane) };
+            let curvature_floor = 1e-7_f32 * norm_s * norm_y;
+            if !ys.is_finite() || !curvature_floor.is_finite() || ys <= 0.0 || ys <= curvature_floor
+            {
+                unsafe { reset_identity_warp(hessian, dim, lane) };
+            } else {
+                let mut i = l;
+                while i < dim_us {
+                    let mut sum = 0.0_f32;
+                    let row = unsafe { hessian.add(i * dim_us) };
+                    let mut j = 0usize;
+                    while j < dim_us {
+                        sum += unsafe { *row.add(j) * *y_vec.add(j) };
+                        j += 1;
+                    }
+                    unsafe { *hy_vec.add(i) = sum };
+                    i += 32;
+                }
+                warp::sync_mask(u32::MAX);
+
+                let yhy = unsafe { vec_dot_warp(y_vec, hy_vec, dim, lane) };
+                let coeff = (1.0 + yhy / ys) / ys;
+                if !yhy.is_finite() || !coeff.is_finite() {
+                    unsafe { reset_identity_warp(hessian, dim, lane) };
+                } else {
+                    let mut local_h_finite = true;
+                    let total_elems = dim_us * dim_us;
+                    let mut idx = l;
+                    while idx < total_elems {
+                        let i = idx / dim_us;
+                        let j = idx % dim_us;
+                        let si = unsafe { *s_vec.add(i) };
+                        let sj = unsafe { *s_vec.add(j) };
+                        let hyi = unsafe { *hy_vec.add(i) };
+                        let hyj = unsafe { *hy_vec.add(j) };
+                        let updated = unsafe { *hessian.add(idx) } + coeff * si * sj
+                            - (hyi * sj + si * hyj) / ys;
+                        unsafe { *hessian.add(idx) = updated };
+                        if !updated.is_finite() {
+                            local_h_finite = false;
+                        }
+                        idx += 32;
+                    }
+                    warp::sync_mask(u32::MAX);
+                    if !warp::all_sync(u32::MAX, local_h_finite) {
+                        unsafe { reset_identity_warp(hessian, dim, lane) };
+                    }
+                }
+            }
+
+            let mut k = l;
+            while k < dim_us {
+                unsafe {
+                    *z.add(k) = *z_trial.add(k);
+                    *grad.add(k) = *grad_trial.add(k);
+                }
+                k += 32;
+            }
+            warp::sync_mask(u32::MAX);
+            cur = trial;
+            iterations += 1;
+        }
+
+        if lane == 0 {
+            unsafe {
+                write_result(
+                    &c,
+                    pose,
+                    z,
+                    cur,
+                    grad_norm,
+                    iterations,
+                    evaluations,
+                    line_search_steps,
+                    status,
+                    out_trans,
+                    out_quat,
+                    out_torsions,
+                    out_summary,
+                );
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn lbfgs_direction_warp(
+        grad: *const f32,
+        dim: u32,
+        lane: u32,
+        s_ring: *const f32,
+        y_ring: *const f32,
+        rho: *const f32,
+        alpha: *mut f32,
+        head: u32,
+        count: u32,
+        cap: u32,
+        q: *mut f32,
+    ) {
+        let dim_us = dim as usize;
+        let l = lane as usize;
+        let mut k = l;
+        while k < dim_us {
+            unsafe { *q.add(k) = *grad.add(k) };
+            k += 32;
+        }
+        warp::sync_mask(u32::MAX);
+
+        let mut n = count;
+        while n > 0 {
+            let slot = ((head + n - 1) % cap) as usize;
+            let a =
+                unsafe { *rho.add(slot) * vec_dot_warp(s_ring.add(slot * dim_us), q, dim, lane) };
+            if lane == 0 {
+                unsafe { *alpha.add(slot) = a };
+            }
+            let y = unsafe { y_ring.add(slot * dim_us) };
+            let mut k = l;
+            while k < dim_us {
+                unsafe { *q.add(k) -= a * *y.add(k) };
+                k += 32;
+            }
+            warp::sync_mask(u32::MAX);
+            n -= 1;
+        }
+
+        let mut gamma = 1.0_f32;
+        if count > 0 {
+            let newest = ((head + count - 1) % cap) as usize;
+            let s = unsafe { s_ring.add(newest * dim_us) };
+            let y = unsafe { y_ring.add(newest * dim_us) };
+            let g = unsafe { vec_dot_warp(s, y, dim, lane) / vec_dot_warp(y, y, dim, lane) };
+            if g.is_finite() && g > 0.0 {
+                gamma = g;
+            }
+        }
+        let mut k = l;
+        while k < dim_us {
+            unsafe { *q.add(k) *= gamma };
+            k += 32;
+        }
+        warp::sync_mask(u32::MAX);
+
+        let mut n = 0u32;
+        while n < count {
+            let slot = ((head + n) % cap) as usize;
+            let beta =
+                unsafe { *rho.add(slot) * vec_dot_warp(y_ring.add(slot * dim_us), q, dim, lane) };
+            let s = unsafe { s_ring.add(slot * dim_us) };
+            let a = unsafe { *alpha.add(slot) };
+            let mut k = l;
+            while k < dim_us {
+                unsafe { *q.add(k) += *s.add(k) * (a - beta) };
+                k += 32;
+            }
+            warp::sync_mask(u32::MAX);
+            n += 1;
+        }
+        let mut k = l;
+        while k < dim_us {
+            unsafe { *q.add(k) = -*q.add(k) };
+            k += 32;
+        }
+        warp::sync_mask(u32::MAX);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn run_lbfgs_warp(
+        pose: usize,
+        lane: u32,
+        grid: *const f32,
+        header: *const FdGridHeaderF32,
+        atoms: *const FdLocalOptAtomF32,
+        joints: *const FdTorsionJointU32,
+        moving_atoms: *const u32,
+        pairs: *const FdIntraPairU32,
+        weights: *const FdVinaWeightsF32,
+        config: *const FdLocalOptConfigF32,
+        in_trans: *const FdVec3F32,
+        in_quat: *const FdVec4F32,
+        in_torsions: *const f32,
+        out_trans: *mut FdVec3F32,
+        out_quat: *mut FdVec4F32,
+        out_torsions: *mut f32,
+        out_summary: *mut FdLocalOptSummaryF32,
+        work_coords: *mut FdVec3F32,
+        work_atom_grads: *mut FdVec3F32,
+        work_vecs: *mut f32,
+        work_hessian: *mut f32,
+        num_atoms: u32,
+        num_torsions: u32,
+        num_pairs: u32,
+    ) {
+        unsafe {
+            run_lbfgs_warp_cfg(
+                pose,
+                lane,
+                grid,
+                header,
+                atoms,
+                joints,
+                moving_atoms,
+                pairs,
+                weights,
+                *config,
+                in_trans,
+                in_quat,
+                in_torsions,
+                out_trans,
+                out_quat,
+                out_torsions,
+                out_summary,
+                work_coords,
+                work_atom_grads,
+                work_vecs,
+                work_hessian,
+                num_atoms,
+                num_torsions,
+                num_pairs,
+            );
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_lbfgs_warp_cfg(
+        pose: usize,
+        lane: u32,
+        grid: *const f32,
+        header: *const FdGridHeaderF32,
+        atoms: *const FdLocalOptAtomF32,
+        joints: *const FdTorsionJointU32,
+        moving_atoms: *const u32,
+        pairs: *const FdIntraPairU32,
+        weights: *const FdVinaWeightsF32,
+        cfg_val: FdLocalOptConfigF32,
+        in_trans: *const FdVec3F32,
+        in_quat: *const FdVec4F32,
+        in_torsions: *const f32,
+        out_trans: *mut FdVec3F32,
+        out_quat: *mut FdVec4F32,
+        out_torsions: *mut f32,
+        out_summary: *mut FdLocalOptSummaryF32,
+        work_coords: *mut FdVec3F32,
+        work_atom_grads: *mut FdVec3F32,
+        work_vecs: *mut f32,
+        work_hessian: *mut f32,
+        num_atoms: u32,
+        num_torsions: u32,
+        num_pairs: u32,
+    ) {
+        let Some((c, vecs, aux, mut cur)) = (unsafe {
+            opt_begin_warp(
+                pose,
+                lane,
+                grid,
+                header,
+                atoms,
+                joints,
+                moving_atoms,
+                pairs,
+                weights,
+                cfg_val,
+                in_trans,
+                in_quat,
+                in_torsions,
+                out_trans,
+                out_quat,
+                out_torsions,
+                out_summary,
+                work_coords,
+                work_atom_grads,
+                work_vecs,
+                work_hessian,
+                num_atoms,
+                num_torsions,
+                num_pairs,
+            )
+        }) else {
+            return;
+        };
+
+        let cfg = c.cfg;
+        let dim = c.dim;
+        let dim_us = dim as usize;
+        let l = lane as usize;
+        let cap = cfg.lbfgs_history;
+        let z = vecs;
+        let z_trial = unsafe { vecs.add(dim_us) };
+        let grad = unsafe { vecs.add(2 * dim_us) };
+        let grad_trial = unsafe { vecs.add(3 * dim_us) };
+        let direction = unsafe { vecs.add(4 * dim_us) };
+        let s_vec = unsafe { vecs.add(5 * dim_us) };
+        let y_vec = unsafe { vecs.add(6 * dim_us) };
+        let s_ring = aux;
+        let y_ring = unsafe { aux.add((FD_LBFGS_MAX_HISTORY as usize) * dim_us) };
+        let rho = unsafe { aux.add(2 * (FD_LBFGS_MAX_HISTORY as usize) * dim_us) };
+        let alpha = unsafe { rho.add(FD_LBFGS_MAX_HISTORY as usize) };
+        let mut head = 0u32;
+        let mut count = 0u32;
+
+        let mut iterations = 0u32;
+        let mut evaluations = 1u32;
+        let mut line_search_steps = 0u32;
+        let status;
+        let mut grad_norm: f32;
+
+        loop {
+            grad_norm = unsafe { vec_norm_warp(grad, dim, lane) };
+            if !grad_norm.is_finite() {
+                status = FD_OPT_NUMERICAL_FAILURE;
+                break;
+            }
+            if grad_norm <= cfg.gradient_tolerance {
+                status = FD_OPT_CONVERGED;
+                break;
+            }
+            if iterations >= cfg.max_iterations {
+                status = FD_OPT_MAX_ITERATIONS;
+                break;
+            }
+            if evaluations >= cfg.max_evaluations {
+                status = FD_OPT_MAX_EVALUATIONS;
+                break;
+            }
+
+            unsafe {
+                lbfgs_direction_warp(
+                    grad, dim, lane, s_ring, y_ring, rho, alpha, head, count, cap, direction,
+                );
+            }
+            let mut local_dir_ok = true;
+            let mut k = l;
+            while k < dim_us {
+                if !unsafe { *direction.add(k) }.is_finite() {
+                    local_dir_ok = false;
+                }
+                k += 32;
+            }
+            let dir_ok = warp::all_sync(u32::MAX, local_dir_ok);
+            let mut slope = if dir_ok {
+                unsafe { vec_dot_warp(grad, direction, dim, lane) }
+            } else {
+                0.0
+            };
+            if !dir_ok || !slope.is_finite() || slope >= 0.0 {
+                head = 0;
+                count = 0;
+                let mut k = l;
+                while k < dim_us {
+                    unsafe { *direction.add(k) = -*grad.add(k) };
+                    k += 32;
+                }
+                warp::sync_mask(u32::MAX);
+                slope = unsafe { vec_dot_warp(grad, direction, dim, lane) };
+            }
+            if !slope.is_finite() || slope >= 0.0 {
+                status = FD_OPT_NUMERICAL_FAILURE;
+                break;
+            }
+
+            let mut step = cfg.initial_step;
+            let mut accepted = false;
+            let mut trial = OptEval::default();
+            let mut ls = 0u32;
+            while ls < cfg.max_line_search_steps {
+                if step < cfg.min_step || evaluations >= cfg.max_evaluations {
+                    break;
+                }
+                line_search_steps += 1;
+                let (chart_ok, any_changed) =
+                    unsafe { make_trial_warp(&c, lane, z, direction, step, z_trial) };
+                if chart_ok && any_changed {
+                    evaluations += 1;
+                    if let Some(ev) = unsafe { eval_chart_pose_warp(&c, lane, z_trial, grad_trial) }
+                    {
+                        let bound = cur.total + cfg.armijo_c1 * step * slope;
+                        if bound.is_finite() && ev.total <= bound {
+                            trial = ev;
+                            accepted = true;
+                            break;
+                        }
+                    }
+                }
+                step *= cfg.backtrack_factor;
+                ls += 1;
+            }
+            if !accepted {
+                status = if evaluations >= cfg.max_evaluations {
+                    FD_OPT_MAX_EVALUATIONS
+                } else {
+                    FD_OPT_LINE_SEARCH_FAILED
+                };
+                break;
+            }
+
+            let mut k = l;
+            while k < dim_us {
+                unsafe {
+                    *s_vec.add(k) = *z_trial.add(k) - *z.add(k);
+                    *y_vec.add(k) = *grad_trial.add(k) - *grad.add(k);
+                }
+                k += 32;
+            }
+            warp::sync_mask(u32::MAX);
+
+            let sy = unsafe { vec_dot_warp(s_vec, y_vec, dim, lane) };
+            let norm_s = unsafe { vec_norm_warp(s_vec, dim, lane) };
+            let norm_y = unsafe { vec_norm_warp(y_vec, dim, lane) };
+            let floor = 1e-7_f32 * norm_s * norm_y;
+            let inv = 1.0 / sy;
+            if sy.is_finite() && floor.is_finite() && sy > floor && sy > 0.0 && inv.is_finite() {
+                let slot = if count == cap {
+                    let s = head;
+                    head = (head + 1) % cap;
+                    s
+                } else {
+                    let s = (head + count) % cap;
+                    count += 1;
+                    s
+                } as usize;
+                let mut k = l;
+                while k < dim_us {
+                    unsafe {
+                        *s_ring.add(slot * dim_us + k) = *s_vec.add(k);
+                        *y_ring.add(slot * dim_us + k) = *y_vec.add(k);
+                    }
+                    k += 32;
+                }
+                if lane == 0 {
+                    unsafe { *rho.add(slot) = inv };
+                }
+                warp::sync_mask(u32::MAX);
+            }
+
+            let mut k = l;
+            while k < dim_us {
+                unsafe {
+                    *z.add(k) = *z_trial.add(k);
+                    *grad.add(k) = *grad_trial.add(k);
+                }
+                k += 32;
+            }
+            warp::sync_mask(u32::MAX);
+            cur = trial;
+            iterations += 1;
+        }
+
+        if lane == 0 {
+            unsafe {
+                write_result(
+                    &c,
+                    pose,
+                    z,
+                    cur,
+                    grad_norm,
+                    iterations,
+                    evaluations,
+                    line_search_steps,
+                    status,
+                    out_trans,
+                    out_quat,
+                    out_torsions,
+                    out_summary,
+                );
+            }
+        }
+    }
+
+    struct Pcg32 {
+        state: u64,
+        inc: u64,
+    }
+
+    impl Pcg32 {
+        const MULT: u64 = 6_364_136_223_846_793_005;
+
+        #[inline(always)]
+        fn next_u32(&mut self) -> u32 {
+            let old = self.state;
+            self.state = old.wrapping_mul(Self::MULT).wrapping_add(self.inc | 1);
+            let xorshifted = (((old >> 18) ^ old) >> 27) as u32;
+            let rot = (old >> 59) as u32;
+            xorshifted.rotate_right(rot)
+        }
+
+        #[inline(always)]
+        fn next_f32_unit(&mut self) -> f32 {
+            const SCALE: f32 = 1.0 / ((1_u32 << 24) as f32);
+            ((self.next_u32() >> 8) as f32) * SCALE
+        }
+
+        #[inline(always)]
+        fn next_f32_open01(&mut self) -> f32 {
+            const SCALE: f32 = 1.0 / ((1_u32 << 24) as f32);
+            (((self.next_u32() >> 8) as f32) + 0.5) * SCALE
+        }
+
+        #[inline(always)]
+        fn uniform_range(&mut self, lo: f32, hi: f32) -> f32 {
+            lo + (hi - lo) * self.next_f32_unit()
+        }
+
+        #[inline(always)]
+        fn uniform_ball(&mut self, radius: f32) -> (f32, f32, f32) {
+            let mut tries = 0u32;
+            while tries < 64 {
+                let x = 2.0 * self.next_f32_unit() - 1.0;
+                let y = 2.0 * self.next_f32_unit() - 1.0;
+                let z = 2.0 * self.next_f32_unit() - 1.0;
+                if x * x + y * y + z * z <= 1.0 {
+                    return (x * radius, y * radius, z * radius);
+                }
+                tries += 1;
+            }
+            (0.0, 0.0, 0.0)
+        }
+
+        #[inline(always)]
+        fn uniform_unit_sphere(&mut self) -> (f32, f32, f32) {
+            let mut tries = 0u32;
+            while tries < 64 {
+                let x = 2.0 * self.next_f32_unit() - 1.0;
+                let y = 2.0 * self.next_f32_unit() - 1.0;
+                let s = x * x + y * y;
+                if s > 0.0 && s < 1.0 {
+                    let factor = 2.0 * float::sqrt_rn_f32(1.0 - s);
+                    return (x * factor, y * factor, 1.0 - 2.0 * s);
+                }
+                tries += 1;
+            }
+            (1.0, 0.0, 0.0)
+        }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn copy_chain_pose(
+        chain: usize,
+        nt: usize,
+        src_t: *const FdVec3F32,
+        src_q: *const FdVec4F32,
+        src_tor: *const f32,
+        dst_t: *mut FdVec3F32,
+        dst_q: *mut FdVec4F32,
+        dst_tor: *mut f32,
+    ) {
+        unsafe {
+            *dst_t.add(chain) = *src_t.add(chain);
+            *dst_q.add(chain) = *src_q.add(chain);
+            let sb = src_tor.add(chain * nt);
+            let db = dst_tor.add(chain * nt);
+            let mut j = 0usize;
+            while j < nt {
+                *db.add(j) = *sb.add(j);
+                j += 1;
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn mutate_chain_pose(
+        chain: usize,
+        nt: usize,
+        mc: &FdMcConfigF32,
+        rng: &mut Pcg32,
+        cur_t: *const FdVec3F32,
+        cur_q: *const FdVec4F32,
+        cur_tor: *const f32,
+        trial_t: *mut FdVec3F32,
+        trial_q: *mut FdVec4F32,
+        trial_tor: *mut f32,
+    ) {
+        let mut t = unsafe { *cur_t.add(chain) };
+        let mut q = unsafe { *cur_q.add(chain) };
+        let sb = unsafe { cur_tor.add(chain * nt) };
+        let db = unsafe { trial_tor.add(chain * nt) };
+        let mut j = 0usize;
+        while j < nt {
+            unsafe { *db.add(j) = *sb.add(j) };
+            j += 1;
+        }
+
+        let p_t = mc.prob_translation;
+        let p_r = mc.prob_rotation;
+        let p_tor = if nt > 0 { mc.prob_torsion } else { 0.0 };
+        let total = p_t + p_r + p_tor;
+        let u = rng.next_f32_unit() * total;
+        if u < p_t {
+            let (dx, dy, dz) = rng.uniform_ball(mc.translation_step_angstrom);
+            t.x += dx;
+            t.y += dy;
+            t.z += dz;
+        } else if u < p_t + p_r {
+            let (ax, ay, az) = rng.uniform_unit_sphere();
+            let angle = rng.uniform_range(-mc.rotation_step_rad, mc.rotation_step_rad);
+            if let Some(q_rot) = quat_exp(ax * angle, ay * angle, az * angle) {
+                let mut next_q = quat_mul(q_rot, q);
+                if quat_normalize(&mut next_q) {
+                    if next_q.w < 0.0 {
+                        next_q.w = -next_q.w;
+                        next_q.x = -next_q.x;
+                        next_q.y = -next_q.y;
+                        next_q.z = -next_q.z;
+                    }
+                    q = next_q;
+                }
+            }
+        } else if nt > 0 {
+            let idx = (rng.next_u32() as usize) % nt;
+            let delta = rng.uniform_range(-mc.torsion_step_rad, mc.torsion_step_rad);
+            let prev = unsafe { *db.add(idx) };
+            unsafe { *db.add(idx) = wrap_angle_pi_f32(prev + delta) };
+        }
+
+        unsafe {
+            *trial_t.add(chain) = t;
+            *trial_q.add(chain) = q;
+        }
+    }
+
+    #[inline(always)]
+    fn opt_status_is_eligible(status: u32) -> bool {
+        status == FD_OPT_CONVERGED
+            || status == FD_OPT_MAX_ITERATIONS
+            || status == FD_OPT_MAX_EVALUATIONS
+            || status == FD_OPT_BEST_STATE_NOT_CONVERGED
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_opt_for_mc(
+        chain: usize,
+        lane: u32,
+        mc: &FdMcConfigF32,
+        step_cfg: FdLocalOptConfigF32,
+        grid: *const f32,
+        header: *const FdGridHeaderF32,
+        atoms: *const FdLocalOptAtomF32,
+        joints: *const FdTorsionJointU32,
+        moving_atoms: *const u32,
+        pairs: *const FdIntraPairU32,
+        weights: *const FdVinaWeightsF32,
+        in_trans: *const FdVec3F32,
+        in_quat: *const FdVec4F32,
+        in_torsions: *const f32,
+        out_trans: *mut FdVec3F32,
+        out_quat: *mut FdVec4F32,
+        out_torsions: *mut f32,
+        out_summary: *mut FdLocalOptSummaryF32,
+        work_coords: *mut FdVec3F32,
+        work_atom_grads: *mut FdVec3F32,
+        work_vecs: *mut f32,
+        work_hessian: *mut f32,
+        num_atoms: u32,
+        num_torsions: u32,
+        num_pairs: u32,
+    ) {
+        if mc.optimizer_variant == FD_MC_OPT_LBFGS {
+            unsafe {
+                run_lbfgs_warp_cfg(
+                    chain,
+                    lane,
+                    grid,
+                    header,
+                    atoms,
+                    joints,
+                    moving_atoms,
+                    pairs,
+                    weights,
+                    step_cfg,
+                    in_trans,
+                    in_quat,
+                    in_torsions,
+                    out_trans,
+                    out_quat,
+                    out_torsions,
+                    out_summary,
+                    work_coords,
+                    work_atom_grads,
+                    work_vecs,
+                    work_hessian,
+                    num_atoms,
+                    num_torsions,
+                    num_pairs,
+                );
+            }
+        } else {
+            let _ = FD_MC_OPT_BFGS;
+            unsafe {
+                run_bfgs_warp_cfg(
+                    chain,
+                    lane,
+                    grid,
+                    header,
+                    atoms,
+                    joints,
+                    moving_atoms,
+                    pairs,
+                    weights,
+                    step_cfg,
+                    in_trans,
+                    in_quat,
+                    in_torsions,
+                    out_trans,
+                    out_quat,
+                    out_torsions,
+                    out_summary,
+                    work_coords,
+                    work_atom_grads,
+                    work_vecs,
+                    work_hessian,
+                    num_atoms,
+                    num_torsions,
+                    num_pairs,
+                );
+            }
+        }
+        warp::sync_mask(u32::MAX);
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn update_best_from_summary(
+        chain: usize,
+        nt: usize,
+        st: &mut FdMcChainStateF32,
+        sum: FdLocalOptSummaryF32,
+        feasible: bool,
+        step_num: u32,
+        trial_out_t: *const FdVec3F32,
+        trial_out_q: *const FdVec4F32,
+        trial_out_tor: *const f32,
+        best_t: *mut FdVec3F32,
+        best_q: *mut FdVec4F32,
+        best_tor: *mut f32,
+    ) {
+        let better = st.has_best == 0
+            || (feasible && st.best_feasible == 0)
+            || ((feasible as u32) == st.best_feasible && sum.total_energy < st.best_total_energy);
+        if better {
+            unsafe {
+                copy_chain_pose(
+                    chain,
+                    nt,
+                    trial_out_t,
+                    trial_out_q,
+                    trial_out_tor,
+                    best_t,
+                    best_q,
+                    best_tor,
+                );
+            }
+            st.has_best = 1;
+            st.best_feasible = u32::from(feasible);
+            st.best_total_energy = sum.total_energy;
+            st.best_inter_energy = sum.inter_energy;
+            st.best_intra_energy = sum.intra_energy;
+            st.best_box_penalty = sum.box_penalty;
+            st.best_max_box_violation = sum.max_box_violation;
+            st.best_step = step_num;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn run_mc_chunk(
+        chain: usize,
+        lane: u32,
+        grid: *const f32,
+        header: *const FdGridHeaderF32,
+        atoms: *const FdLocalOptAtomF32,
+        joints: *const FdTorsionJointU32,
+        moving_atoms: *const u32,
+        pairs: *const FdIntraPairU32,
+        weights: *const FdVinaWeightsF32,
+        mc_config: *const FdMcConfigF32,
+        chain_states: *mut FdMcChainStateF32,
+        cur_trans: *mut FdVec3F32,
+        cur_quat: *mut FdVec4F32,
+        cur_torsions: *mut f32,
+        best_trans: *mut FdVec3F32,
+        best_quat: *mut FdVec4F32,
+        best_torsions: *mut f32,
+        trial_in_trans: *mut FdVec3F32,
+        trial_in_quat: *mut FdVec4F32,
+        trial_in_torsions: *mut f32,
+        trial_out_trans: *mut FdVec3F32,
+        trial_out_quat: *mut FdVec4F32,
+        trial_out_torsions: *mut f32,
+        trial_out_summary: *mut FdLocalOptSummaryF32,
+        work_coords: *mut FdVec3F32,
+        work_atom_grads: *mut FdVec3F32,
+        work_vecs: *mut f32,
+        work_hessian: *mut f32,
+        num_atoms: u32,
+        num_torsions: u32,
+        num_pairs: u32,
+    ) {
+        let mc = unsafe { *mc_config };
+        let nt = num_torsions as usize;
+
+        let mut st = FdMcChainStateF32::default();
+        let mut rng = Pcg32 { state: 0, inc: 1 };
+        if lane == 0 {
+            st = unsafe { *chain_states.add(chain) };
+            rng.state = st.rng_state;
+            rng.inc = st.rng_inc | 1;
+        }
+        warp::sync_mask(u32::MAX);
+
+        let mut init_retry = 0u32;
+        while init_retry < 4 {
+            let mut try_init = 0u32;
+            let mut init_budget = 0u32;
+            if lane == 0 && st.initialized == 0 {
+                if st.remaining_evals == 0 {
+                    st.budget_exhausted = 1;
+                } else {
+                    try_init = 1;
+                    init_budget = if mc.opt.max_evaluations < st.remaining_evals {
+                        mc.opt.max_evaluations
+                    } else {
+                        st.remaining_evals
+                    };
+                    if init_retry == 0 {
+                        unsafe {
+                            copy_chain_pose(
+                                chain,
+                                nt,
+                                cur_trans,
+                                cur_quat,
+                                cur_torsions,
+                                trial_in_trans,
+                                trial_in_quat,
+                                trial_in_torsions,
+                            );
+                        }
+                    } else {
+                        unsafe {
+                            mutate_chain_pose(
+                                chain,
+                                nt,
+                                &mc,
+                                &mut rng,
+                                cur_trans,
+                                cur_quat,
+                                cur_torsions,
+                                trial_in_trans,
+                                trial_in_quat,
+                                trial_in_torsions,
+                            );
+                        }
+                    }
+                }
+            }
+            warp::sync_mask(u32::MAX);
+            try_init = warp::shuffle_sync(u32::MAX, try_init, 0);
+            if try_init == 0 {
+                break;
+            }
+            init_budget = warp::shuffle_sync(u32::MAX, init_budget, 0);
+
+            let mut step_cfg = mc.opt;
+            step_cfg.max_evaluations = init_budget;
+            unsafe {
+                run_opt_for_mc(
+                    chain,
+                    lane,
+                    &mc,
+                    step_cfg,
+                    grid,
+                    header,
+                    atoms,
+                    joints,
+                    moving_atoms,
+                    pairs,
+                    weights,
+                    trial_in_trans,
+                    trial_in_quat,
+                    trial_in_torsions,
+                    trial_out_trans,
+                    trial_out_quat,
+                    trial_out_torsions,
+                    trial_out_summary,
+                    work_coords,
+                    work_atom_grads,
+                    work_vecs,
+                    work_hessian,
+                    num_atoms,
+                    num_torsions,
+                    num_pairs,
+                );
+            }
+            if lane == 0 {
+                let sum = unsafe { *trial_out_summary.add(chain) };
+                let used = sum.evaluations.min(st.remaining_evals);
+                st.remaining_evals -= used;
+                st.total_evaluations += used;
+                st.total_iterations += sum.iterations;
+                if opt_status_is_eligible(sum.status) && sum.total_energy.is_finite() {
+                    if sum.status == FD_OPT_MAX_ITERATIONS || sum.status == FD_OPT_MAX_EVALUATIONS {
+                        st.proposals_truncated_local += 1;
+                    }
+                    let feasible = sum.max_box_violation <= mc.feasibility_tolerance;
+                    if !feasible {
+                        st.proposals_infeasible += 1;
+                    }
+                    unsafe {
+                        copy_chain_pose(
+                            chain,
+                            nt,
+                            trial_out_trans,
+                            trial_out_quat,
+                            trial_out_torsions,
+                            cur_trans,
+                            cur_quat,
+                            cur_torsions,
+                        );
+                    }
+                    st.cur_total_energy = sum.total_energy;
+                    st.cur_inter_energy = sum.inter_energy;
+                    st.cur_intra_energy = sum.intra_energy;
+                    st.cur_box_penalty = sum.box_penalty;
+                    st.cur_max_box_violation = sum.max_box_violation;
+                    st.cur_grad_norm = sum.gradient_norm;
+                    st.initialized = 1;
+                    unsafe {
+                        update_best_from_summary(
+                            chain,
+                            nt,
+                            &mut st,
+                            sum,
+                            feasible,
+                            0,
+                            trial_out_trans,
+                            trial_out_quat,
+                            trial_out_torsions,
+                            best_trans,
+                            best_quat,
+                            best_torsions,
+                        );
+                    }
+                } else {
+                    st.proposals_rejected_local += 1;
+                }
+                if st.remaining_evals == 0 {
+                    st.budget_exhausted = 1;
+                }
+            }
+            warp::sync_mask(u32::MAX);
+            init_retry += 1;
+        }
+        if lane == 0 && st.initialized == 0 {
+            st.initialized = 2;
+        }
+        warp::sync_mask(u32::MAX);
+
+        let mut step = 0u32;
+        while step < mc.chunk_steps {
+            let mut active = 0u32;
+            let mut step_budget = 0u32;
+            if lane == 0 {
+                if st.initialized == 1 && st.remaining_evals > 0 {
+                    active = 1;
+                    step_budget = if mc.opt.max_evaluations < st.remaining_evals {
+                        mc.opt.max_evaluations
+                    } else {
+                        st.remaining_evals
+                    };
+                    st.proposals_attempted += 1;
+                    st.proposal_index += 1;
+                    unsafe {
+                        mutate_chain_pose(
+                            chain,
+                            nt,
+                            &mc,
+                            &mut rng,
+                            cur_trans,
+                            cur_quat,
+                            cur_torsions,
+                            trial_in_trans,
+                            trial_in_quat,
+                            trial_in_torsions,
+                        );
+                    }
+                } else if st.remaining_evals == 0 {
+                    st.budget_exhausted = 1;
+                }
+            }
+            warp::sync_mask(u32::MAX);
+            active = warp::shuffle_sync(u32::MAX, active, 0);
+            if active == 0 {
+                break;
+            }
+            step_budget = warp::shuffle_sync(u32::MAX, step_budget, 0);
+
+            let mut step_cfg = mc.opt;
+            step_cfg.max_evaluations = step_budget;
+            unsafe {
+                run_opt_for_mc(
+                    chain,
+                    lane,
+                    &mc,
+                    step_cfg,
+                    grid,
+                    header,
+                    atoms,
+                    joints,
+                    moving_atoms,
+                    pairs,
+                    weights,
+                    trial_in_trans,
+                    trial_in_quat,
+                    trial_in_torsions,
+                    trial_out_trans,
+                    trial_out_quat,
+                    trial_out_torsions,
+                    trial_out_summary,
+                    work_coords,
+                    work_atom_grads,
+                    work_vecs,
+                    work_hessian,
+                    num_atoms,
+                    num_torsions,
+                    num_pairs,
+                );
+            }
+
+            if lane == 0 {
+                let sum = unsafe { *trial_out_summary.add(chain) };
+                let used = sum.evaluations.min(st.remaining_evals);
+                st.remaining_evals -= used;
+                st.total_evaluations += used;
+                st.total_iterations += sum.iterations;
+
+                if !opt_status_is_eligible(sum.status) || !sum.total_energy.is_finite() {
+                    st.proposals_rejected_local += 1;
+                } else {
+                    if sum.status == FD_OPT_MAX_ITERATIONS || sum.status == FD_OPT_MAX_EVALUATIONS {
+                        st.proposals_truncated_local += 1;
+                    }
+                    let feasible = sum.max_box_violation <= mc.feasibility_tolerance;
+                    if !feasible {
+                        st.proposals_infeasible += 1;
+                    }
+                    let step_idx = st.proposal_index;
+                    unsafe {
+                        update_best_from_summary(
+                            chain,
+                            nt,
+                            &mut st,
+                            sum,
+                            feasible,
+                            step_idx,
+                            trial_out_trans,
+                            trial_out_quat,
+                            trial_out_torsions,
+                            best_trans,
+                            best_quat,
+                            best_torsions,
+                        );
+                    }
+                    let delta_e = sum.total_energy - st.cur_total_energy;
+                    let accepted = if delta_e <= 0.0 {
+                        true
+                    } else if mc.temperature_energy <= 0.0 {
+                        false
+                    } else {
+                        let u = rng.next_f32_open01();
+                        let exponent = -delta_e / mc.temperature_energy;
+                        exponent > -88.0 && u < exp_f32_ptx(exponent)
+                    };
+                    if accepted {
+                        unsafe {
+                            copy_chain_pose(
+                                chain,
+                                nt,
+                                trial_out_trans,
+                                trial_out_quat,
+                                trial_out_torsions,
+                                cur_trans,
+                                cur_quat,
+                                cur_torsions,
+                            );
+                        }
+                        st.cur_total_energy = sum.total_energy;
+                        st.cur_inter_energy = sum.inter_energy;
+                        st.cur_intra_energy = sum.intra_energy;
+                        st.cur_box_penalty = sum.box_penalty;
+                        st.cur_max_box_violation = sum.max_box_violation;
+                        st.cur_grad_norm = sum.gradient_norm;
+                        st.proposals_accepted_mc += 1;
+                    } else {
+                        st.proposals_rejected_mc += 1;
+                    }
+                }
+                if st.remaining_evals == 0 {
+                    st.budget_exhausted = 1;
+                }
+            }
+            warp::sync_mask(u32::MAX);
+            step += 1;
+        }
+
+        if lane == 0 {
+            st.rng_state = rng.state;
+            st.rng_inc = rng.inc;
+            unsafe { *chain_states.add(chain) = st };
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn sincos_and_wrap_match_std() {
+            for i in -200..=200 {
+                let x = (i as f32) * 0.137;
+                let (gs, gc) = sincos_f32(x);
+                let (ws, wc) = f64::from(x).sin_cos();
+                assert!((f64::from(gs) - ws).abs() < 1e-6, "sin({x}): {gs} vs {ws}");
+                assert!((f64::from(gc) - wc).abs() < 1e-6, "cos({x}): {gc} vs {wc}");
+            }
+            assert!(
+                (wrap_angle_pi_f32(3.5 * core::f32::consts::PI) + 0.5 * core::f32::consts::PI)
+                    .abs()
+                    < 1e-6
+            );
+            assert_eq!(
+                wrap_angle_pi_f32(-core::f32::consts::PI),
+                core::f32::consts::PI
+            );
+        }
+
+        #[test]
+        fn pcg32_unit_open01_and_ball_bounds() {
+            let mut rng = Pcg32 {
+                state: 0x1234_5678_9abc_def0,
+                inc: 0x0fed_cba9_8765_4321 | 1,
+            };
+            for _ in 0..1024 {
+                let u = rng.next_f32_unit();
+                assert!((0.0..1.0).contains(&u), "unit out of range: {u}");
+                let o = rng.next_f32_open01();
+                assert!(o > 0.0 && o < 1.0, "open01 out of range: {o}");
+                let (bx, by, bz) = rng.uniform_ball(2.0);
+                let r2 = bx * bx + by * by + bz * bz;
+                assert!(r2 <= 4.0 + 1e-5, "ball sample out of radius: r2={r2}");
+            }
+        }
+    }
+}

@@ -11,7 +11,7 @@
 #![deny(unsafe_code)]
 
 #[allow(unsafe_code)]
-mod driver;
+pub mod driver;
 pub use driver::{probe_cuda_devices, CudaDeviceInfo, CudaError};
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub use driver::{
@@ -618,9 +618,9 @@ pub mod multi_gpu;
 
 mod grid;
 pub use grid::{
-    evaluate_poses_grid_gpu, CudaScoringProfile, FdGridHeaderF32, FdIntraPairU32,
-    FdLigandAtomTemplateF32, FdPoseEnergyGradOutF32, FdVec3F32, GpuReceptorGrid, GridKernelMapping,
-    PoseGridBatchResult, MAX_GRID_VALUES,
+    evaluate_poses_grid_gpu, evaluate_poses_grid_with_ptx, CudaScoringProfile, FdGridHeaderF32,
+    FdIntraPairU32, FdLigandAtomTemplateF32, FdPoseEnergyGradOutF32, FdVec3F32, GpuReceptorGrid,
+    GridKernelMapping, PoseGridBatchResult, MAX_GRID_VALUES,
 };
 
 mod local_opt;
@@ -631,4 +631,13 @@ pub use local_opt::{
     LocalOptVariantParams, TorsionJointDesc, FD_LBFGS_MAX_HISTORY, FD_NO_XS_TYPE,
 };
 
+pub mod coop_dispatch;
+pub mod hetero_dispatch;
 pub mod heterogeneous;
+pub mod resident_mc;
+
+mod mc;
+pub use mc::{
+    derive_chain_rng_seed, FdMcChainStateF32, FdMcConfigF32, GpuMcWorkspace, McChainSnapshot,
+    McChunkOptions, McChunkResult,
+};

@@ -6,3 +6,9 @@ rust-version.workspace = true
 repository.workspace = true
 publish.workspace = true
 description = "Explicit availability boundary for the planned FerrumDock CUDA backend"
+
+[dev-dependencies]
+fd-chem = { path = "../fd-chem" }
+fd-core = { path = "../fd-core" }
+fd-optim = { path = "../fd-optim" }
+fd-scoring = { path = "../fd-scoring" }

@@ -1,0 +1,751 @@
+//! Bounded GPU-resident Metropolis Monte Carlo chunk search (`fd_vina_mc_chunk_f32`).
+//!
+//! Runs deterministic per-chain pose mutation + cooperative warp-per-pose local
+//! optimization (`OPT-00` BFGS or `OPT-01` L-BFGS) + best-pose tracking +
+//! Metropolis acceptance completely on the CUDA device across `chunk_steps`
+//! proposals without host-device ping-pong inside a chunk.
+
+use crate::local_opt::{validate_ligand_profile, validate_poses, validate_weights};
+use crate::{
+    CudaError, CudaLocalOptimizerVariant, CudaScoringProfile, FdIntraPairU32, FdLocalOptAtomF32,
+    FdLocalOptConfigF32, FdLocalOptSummaryF32, FdTorsionJointU32, FdVec3F32, FdVec4F32,
+    FdVinaWeightsF32, GpuReceptorGrid, LocalOptLigandDesc, LocalOptOptions, LocalOptPoseF32,
+    LocalOptVariantParams,
+};
+
+/// C ABI configuration for `fd_vina_mc_chunk_f32`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FdMcConfigF32 {
+    pub opt: FdLocalOptConfigF32,
+    pub temperature_energy: f32,
+    pub translation_step_angstrom: f32,
+    pub rotation_step_rad: f32,
+    pub torsion_step_rad: f32,
+    pub prob_translation: f32,
+    pub prob_rotation: f32,
+    pub prob_torsion: f32,
+    pub feasibility_tolerance: f32,
+    pub optimizer_variant: u32,
+    pub chunk_steps: u32,
+}
+
+/// C ABI per-chain Markov, best-pose, RNG, and evaluation budget state.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FdMcChainStateF32 {
+    pub rng_state: u64,
+    pub rng_inc: u64,
+    pub cur_total_energy: f32,
+    pub cur_inter_energy: f32,
+    pub cur_intra_energy: f32,
+    pub cur_box_penalty: f32,
+    pub cur_max_box_violation: f32,
+    pub cur_grad_norm: f32,
+    pub best_total_energy: f32,
+    pub best_inter_energy: f32,
+    pub best_intra_energy: f32,
+    pub best_box_penalty: f32,
+    pub best_max_box_violation: f32,
+    pub initialized: u32,
+    pub has_best: u32,
+    pub best_feasible: u32,
+    pub best_step: u32,
+    pub proposal_index: u32,
+    pub proposals_attempted: u32,
+    pub proposals_accepted_mc: u32,
+    pub proposals_rejected_mc: u32,
+    pub proposals_rejected_local: u32,
+    pub proposals_truncated_local: u32,
+    pub proposals_infeasible: u32,
+    pub remaining_evals: u32,
+    pub total_evaluations: u32,
+    pub total_iterations: u32,
+    pub budget_exhausted: u32,
+}
+
+/// Hyperparameters for [`GpuMcWorkspace::run_chunk`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct McChunkOptions {
+    pub optimizer: CudaLocalOptimizerVariant,
+    pub local_opt: LocalOptOptions,
+    pub local_opt_params: LocalOptVariantParams,
+    pub chunk_steps: u32,
+    pub temperature_energy: f32,
+    pub translation_step_angstrom: f32,
+    pub rotation_step_rad: f32,
+    pub torsion_step_rad: f32,
+    pub prob_translation: f32,
+    pub prob_rotation: f32,
+    pub prob_torsion: f32,
+    pub feasibility_tolerance: f32,
+}
+
+impl Default for McChunkOptions {
+    fn default() -> Self {
+        Self {
+            optimizer: CudaLocalOptimizerVariant::Opt00Bfgs,
+            local_opt: LocalOptOptions {
+                max_iterations: 100,
+                max_evaluations: 256,
+                ..LocalOptOptions::default()
+            },
+            local_opt_params: LocalOptVariantParams::default(),
+            chunk_steps: 16,
+            temperature_energy: 1.2,
+            translation_step_angstrom: 2.0,
+            rotation_step_rad: 1.0,
+            torsion_step_rad: std::f32::consts::PI,
+            prob_translation: 0.35,
+            prob_rotation: 0.35,
+            prob_torsion: 0.30,
+            feasibility_tolerance: 1e-4,
+        }
+    }
+}
+
+impl McChunkOptions {
+    /// Validate MC chunk configuration before CUDA upload.
+    pub fn validate(&self) -> Result<(), CudaError> {
+        if !matches!(
+            self.optimizer,
+            CudaLocalOptimizerVariant::Opt00Bfgs | CudaLocalOptimizerVariant::Opt01Lbfgs
+        ) {
+            return Err(CudaError::InvalidInput(
+                "resident MC chunk supports Opt00Bfgs and Opt01Lbfgs only",
+            ));
+        }
+        self.local_opt.validate()?;
+        self.local_opt_params
+            .validate(self.optimizer, &self.local_opt)?;
+        if !self.temperature_energy.is_finite() || self.temperature_energy < 0.0 {
+            return Err(CudaError::InvalidInput(
+                "temperature_energy must be finite and non-negative",
+            ));
+        }
+        if !self.translation_step_angstrom.is_finite() || self.translation_step_angstrom <= 0.0 {
+            return Err(CudaError::InvalidInput(
+                "translation_step_angstrom must be finite and positive",
+            ));
+        }
+        if !self.rotation_step_rad.is_finite() || self.rotation_step_rad <= 0.0 {
+            return Err(CudaError::InvalidInput(
+                "rotation_step_rad must be finite and positive",
+            ));
+        }
+        if !self.torsion_step_rad.is_finite() || self.torsion_step_rad <= 0.0 {
+            return Err(CudaError::InvalidInput(
+                "torsion_step_rad must be finite and positive",
+            ));
+        }
+        if ![self.prob_translation, self.prob_rotation, self.prob_torsion]
+            .iter()
+            .all(|v| v.is_finite() && *v >= 0.0)
+            || (self.prob_translation + self.prob_rotation) <= 0.0
+        {
+            return Err(CudaError::InvalidInput(
+                "mutation probabilities must be finite >= 0 with translation+rotation > 0",
+            ));
+        }
+        if !self.feasibility_tolerance.is_finite() || self.feasibility_tolerance < 0.0 {
+            return Err(CudaError::InvalidInput(
+                "feasibility_tolerance must be finite and non-negative",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Host snapshot of one resident chain after an MC chunk completes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct McChainSnapshot {
+    pub state: FdMcChainStateF32,
+    pub cur_pose: LocalOptPoseF32,
+    pub best_pose: LocalOptPoseF32,
+}
+
+/// Aggregate result and timings of one resident MC chunk invocation.
+#[derive(Debug, Clone)]
+pub struct McChunkResult {
+    pub chains: Vec<McChainSnapshot>,
+    pub best_feasible_chain: Option<usize>,
+    pub total_evaluations: u64,
+    pub total_iterations: u64,
+    pub htod_ms: f64,
+    pub kernel_ms: f64,
+    pub dtoh_ms: f64,
+    pub total_ms: f64,
+}
+
+/// SplitMix64 mixer matching `fd-optim` seed derivation for host-side chain initialization.
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Derive deterministic initial PCG32 `(rng_state, rng_inc)` for `chain_id`.
+pub fn derive_chain_rng_seed(seed: u64, ligand_identity_hash: u64, chain_id: usize) -> (u64, u64) {
+    let mut sm = seed ^ ligand_identity_hash.rotate_left(17) ^ ((chain_id as u64).rotate_left(31));
+    let raw_state = splitmix64(&mut sm);
+    let raw_inc = (splitmix64(&mut sm) << 1) | 1;
+    let init = raw_state.wrapping_add(raw_inc);
+    (init, raw_inc)
+}
+
+/// Persistent GPU workspace for bounded GPU-resident Metropolis MC chunks.
+pub struct GpuMcWorkspace {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    context: std::sync::Arc<crate::CudaContext>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    function: crate::CudaFunction,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    profile: CudaScoringProfile,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    stream: crate::CudaStream,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    atoms: crate::CudaBuffer<FdLocalOptAtomF32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    joints: crate::CudaBuffer<FdTorsionJointU32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    moving_atoms: crate::CudaBuffer<u32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    pairs: crate::CudaBuffer<FdIntraPairU32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    weights: crate::CudaBuffer<FdVinaWeightsF32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    mc_config: crate::CudaBuffer<FdMcConfigF32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    chain_states: crate::CudaBuffer<FdMcChainStateF32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    cur_trans: crate::CudaBuffer<FdVec3F32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    cur_quat: crate::CudaBuffer<FdVec4F32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    cur_torsions: crate::CudaBuffer<f32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    best_trans: crate::CudaBuffer<FdVec3F32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    best_quat: crate::CudaBuffer<FdVec4F32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    best_torsions: crate::CudaBuffer<f32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    trial_in_trans: crate::CudaBuffer<FdVec3F32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    trial_in_quat: crate::CudaBuffer<FdVec4F32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    trial_in_torsions: crate::CudaBuffer<f32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    trial_out_trans: crate::CudaBuffer<FdVec3F32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    trial_out_quat: crate::CudaBuffer<FdVec4F32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    trial_out_torsions: crate::CudaBuffer<f32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    trial_out_summary: crate::CudaBuffer<FdLocalOptSummaryF32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    work_coords: crate::CudaBuffer<FdVec3F32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    work_atom_grads: crate::CudaBuffer<FdVec3F32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    work_vecs: crate::CudaBuffer<f32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    work_hessian: crate::CudaBuffer<f32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    weights_host: FdVinaWeightsF32,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    pivot_ref: [f32; 3],
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    num_atoms: u32,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    num_torsions: u32,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    num_pairs: u32,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    total_moving: usize,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    max_chains: usize,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    active_chains: usize,
+}
+
+impl GpuMcWorkspace {
+    /// Allocate GPU-resident MC chain workspace from a caller-supplied Rust PTX module
+    /// containing `fd_vina_mc_chunk_f32`.
+    pub fn with_ptx(
+        grid: &GpuReceptorGrid,
+        ptx: &str,
+        ligand: &LocalOptLigandDesc,
+        weights: FdVinaWeightsF32,
+        max_chains: usize,
+    ) -> Result<Self, CudaError> {
+        ligand.validate()?;
+        validate_weights(weights)?;
+        validate_ligand_profile(ligand, grid.profile())?;
+        if grid.build_weights().is_some_and(|w| w != weights) {
+            return Err(CudaError::InvalidInput(
+                "mc workspace weights differ from the weights the grid was built with",
+            ));
+        }
+        if max_chains == 0 || u32::try_from(max_chains).is_err() {
+            return Err(CudaError::InvalidInput(
+                "max_chains must be in 1..=u32::MAX",
+            ));
+        }
+
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            use std::sync::Arc;
+            let context = Arc::clone(grid.context());
+            let module = crate::CudaModule::load(Arc::clone(&context), ptx)?;
+            let function = module.function("fd_vina_mc_chunk_f32")?;
+            let stream = crate::CudaStream::create(Arc::clone(&context))?;
+
+            let num_atoms = ligand.atoms.len();
+            let num_torsions = ligand.joints.len();
+            let dim = 6usize
+                .checked_add(num_torsions)
+                .ok_or(CudaError::InvalidInput("dimension overflow"))?;
+            let atom_work = max_chains
+                .checked_mul(num_atoms)
+                .ok_or(CudaError::InvalidInput("atom workspace overflow"))?;
+            let _ = u32::try_from(atom_work)
+                .map_err(|_| CudaError::InvalidInput("atom workspace > u32"))?;
+            let tor_work = max_chains
+                .checked_mul(num_torsions)
+                .ok_or(CudaError::InvalidInput("torsion buffer overflow"))?;
+            let vec_work = max_chains
+                .checked_mul(8)
+                .and_then(|n| n.checked_mul(dim))
+                .ok_or(CudaError::InvalidInput("vector workspace overflow"))?;
+            let hess_work = crate::local_opt::local_opt_aux_stride(dim)
+                .and_then(|n| n.checked_mul(max_chains))
+                .ok_or(CudaError::InvalidInput("hessian workspace overflow"))?;
+
+            let (flat_joints, flat_moving) = ligand.flatten_joints();
+            let total_moving = flat_moving.len();
+
+            let atoms_buf = crate::CudaBuffer::alloc(Arc::clone(&context), num_atoms)?;
+            let joints_buf =
+                crate::CudaBuffer::alloc(Arc::clone(&context), flat_joints.len().max(1))?;
+            let moving_buf = crate::CudaBuffer::alloc(Arc::clone(&context), total_moving.max(1))?;
+            let pairs_buf =
+                crate::CudaBuffer::alloc(Arc::clone(&context), ligand.intra_pairs.len().max(1))?;
+            let weights_buf = crate::CudaBuffer::alloc(Arc::clone(&context), 1)?;
+            let mc_config = crate::CudaBuffer::alloc(Arc::clone(&context), 1)?;
+
+            atoms_buf.copy_from_slice(&ligand.atoms)?;
+            if !flat_joints.is_empty() {
+                joints_buf.copy_from_slice(&flat_joints)?;
+            }
+            if !flat_moving.is_empty() {
+                moving_buf.copy_from_slice(&flat_moving)?;
+            }
+            if !ligand.intra_pairs.is_empty() {
+                pairs_buf.copy_from_slice(&ligand.intra_pairs)?;
+            }
+            weights_buf.copy_from_slice(&[weights])?;
+
+            Ok(Self {
+                chain_states: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
+                cur_trans: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
+                cur_quat: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
+                cur_torsions: crate::CudaBuffer::alloc(Arc::clone(&context), tor_work.max(1))?,
+                best_trans: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
+                best_quat: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
+                best_torsions: crate::CudaBuffer::alloc(Arc::clone(&context), tor_work.max(1))?,
+                trial_in_trans: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
+                trial_in_quat: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
+                trial_in_torsions: crate::CudaBuffer::alloc(Arc::clone(&context), tor_work.max(1))?,
+                trial_out_trans: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
+                trial_out_quat: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
+                trial_out_torsions: crate::CudaBuffer::alloc(
+                    Arc::clone(&context),
+                    tor_work.max(1),
+                )?,
+                trial_out_summary: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
+                work_coords: crate::CudaBuffer::alloc(Arc::clone(&context), atom_work)?,
+                work_atom_grads: crate::CudaBuffer::alloc(Arc::clone(&context), atom_work)?,
+                work_vecs: crate::CudaBuffer::alloc(Arc::clone(&context), vec_work)?,
+                work_hessian: crate::CudaBuffer::alloc(Arc::clone(&context), hess_work)?,
+                context,
+                function,
+                profile: grid.profile(),
+                stream,
+                atoms: atoms_buf,
+                joints: joints_buf,
+                moving_atoms: moving_buf,
+                pairs: pairs_buf,
+                weights: weights_buf,
+                mc_config,
+                weights_host: weights,
+                pivot_ref: ligand.pivot_ref,
+                num_atoms: num_atoms as u32,
+                num_torsions: num_torsions as u32,
+                num_pairs: ligand.intra_pairs.len() as u32,
+                total_moving,
+                max_chains,
+                active_chains: 0,
+            })
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        {
+            let _ = (grid, ptx);
+            Err(CudaError::DriverLibraryUnavailable)
+        }
+    }
+
+    /// Seed and upload initial chain poses + evaluation quotas to device memory once.
+    ///
+    /// Chains start unminimized (`initialized = 0`); the first [`Self::run_chunk`] call
+    /// minimizes them on-device and initializes each chain's Markov and best-pose state.
+    pub fn init_chains(
+        &mut self,
+        initial_poses: &[LocalOptPoseF32],
+        seed: u64,
+        ligand_identity_hash: u64,
+        total_eval_budget: Option<u32>,
+    ) -> Result<f64, CudaError> {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            use std::time::Instant;
+            if initial_poses.is_empty() || initial_poses.len() > self.max_chains {
+                return Err(CudaError::InvalidInput(
+                    "initial_poses count must be in 1..=max_chains",
+                ));
+            }
+            let nt = self.num_torsions as usize;
+            validate_poses(initial_poses, nt, self.num_atoms as usize)?;
+            let nchains = initial_poses.len();
+
+            let trans: Vec<FdVec3F32> = initial_poses
+                .iter()
+                .map(|p| FdVec3F32 {
+                    x: p.translation[0],
+                    y: p.translation[1],
+                    z: p.translation[2],
+                    _pad: 0.0,
+                })
+                .collect();
+            let quats: Vec<FdVec4F32> = initial_poses
+                .iter()
+                .map(|p| FdVec4F32 {
+                    w: p.orientation[0],
+                    x: p.orientation[1],
+                    y: p.orientation[2],
+                    z: p.orientation[3],
+                })
+                .collect();
+            let mut torsions = Vec::with_capacity(nchains * nt);
+            for p in initial_poses {
+                torsions.extend_from_slice(&p.torsions);
+            }
+
+            let mut states = Vec::with_capacity(nchains);
+            for chain_id in 0..nchains {
+                let (rng_state, rng_inc) =
+                    derive_chain_rng_seed(seed, ligand_identity_hash, chain_id);
+                let quota = match total_eval_budget {
+                    Some(total) => {
+                        let base = total / (nchains as u32);
+                        let rem = total % (nchains as u32);
+                        base + u32::from((chain_id as u32) < rem)
+                    }
+                    None => u32::MAX,
+                };
+                states.push(FdMcChainStateF32 {
+                    rng_state,
+                    rng_inc,
+                    remaining_evals: quota,
+                    ..FdMcChainStateF32::default()
+                });
+            }
+
+            let t0 = Instant::now();
+            self.chain_states.copy_from_slice(&states)?;
+            self.cur_trans.copy_from_slice(&trans)?;
+            self.cur_quat.copy_from_slice(&quats)?;
+            if !torsions.is_empty() {
+                self.cur_torsions.copy_from_slice(&torsions)?;
+            }
+            self.best_trans.copy_from_slice(&trans)?;
+            self.best_quat.copy_from_slice(&quats)?;
+            if !torsions.is_empty() {
+                self.best_torsions.copy_from_slice(&torsions)?;
+            }
+            self.stream.synchronize()?;
+            self.active_chains = nchains;
+            Ok(t0.elapsed().as_secs_f64() * 1000.0)
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        {
+            let _ = (initial_poses, seed, ligand_identity_hash, total_eval_budget);
+            Err(CudaError::DriverLibraryUnavailable)
+        }
+    }
+
+    /// Execute one bounded GPU-resident MC chunk on the chains initialized via [`Self::init_chains`].
+    ///
+    /// Resident chain states (`cur_*`, `best_*`, `chain_states`) remain on device so consecutive
+    /// `run_chunk` calls continue seamlessly across chunk boundaries.
+    pub fn run_chunk(
+        &mut self,
+        grid: &GpuReceptorGrid,
+        options: McChunkOptions,
+    ) -> Result<McChunkResult, CudaError> {
+        options.validate()?;
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            use std::{sync::Arc, time::Instant};
+            if self.active_chains == 0 {
+                return Err(CudaError::InvalidInput(
+                    "call init_chains before launching run_chunk",
+                ));
+            }
+            if grid.profile() != self.profile {
+                return Err(CudaError::InvalidInput(
+                    "grid scoring profile differs from the MC workspace profile",
+                ));
+            }
+            if grid.build_weights().is_some_and(|w| w != self.weights_host) {
+                return Err(CudaError::InvalidInput(
+                    "MC workspace weights differ from the weights the grid was built with",
+                ));
+            }
+            if !Arc::ptr_eq(&self.context, grid.context()) {
+                return Err(CudaError::InvalidInput(
+                    "grid belongs to a different CUDA context than MC workspace",
+                ));
+            }
+
+            let total_start = Instant::now();
+            let opt_cfg = FdLocalOptConfigF32 {
+                pivot_x: self.pivot_ref[0],
+                pivot_y: self.pivot_ref[1],
+                pivot_z: self.pivot_ref[2],
+                gradient_tolerance: options.local_opt.gradient_tolerance,
+                initial_step: options.local_opt.initial_step,
+                min_step: options.local_opt.min_step,
+                armijo_c1: options.local_opt.armijo_c1,
+                backtrack_factor: options.local_opt.backtrack_factor,
+                max_chart_rotation_rad: options.local_opt.max_chart_rotation_rad,
+                max_iterations: options.local_opt.max_iterations,
+                max_evaluations: options.local_opt.max_evaluations,
+                max_line_search_steps: options.local_opt.max_line_search_steps,
+                lbfgs_history: options.local_opt_params.lbfgs_history,
+                profile_id: self.profile as u32,
+                cautious_eps: options.local_opt_params.cautious_eps,
+                curvature_c2: options.local_opt_params.curvature_c2,
+                max_step: options.local_opt_params.max_step,
+                adadelta_rho: options.local_opt_params.adadelta_rho,
+                adadelta_eps: options.local_opt_params.adadelta_eps,
+                adadelta_max_step_norm: options.local_opt_params.adadelta_max_step_norm,
+            };
+            let mc_cfg = FdMcConfigF32 {
+                opt: opt_cfg,
+                temperature_energy: options.temperature_energy,
+                translation_step_angstrom: options.translation_step_angstrom,
+                rotation_step_rad: options.rotation_step_rad,
+                torsion_step_rad: options.torsion_step_rad,
+                prob_translation: options.prob_translation,
+                prob_rotation: options.prob_rotation,
+                prob_torsion: options.prob_torsion,
+                feasibility_tolerance: options.feasibility_tolerance,
+                optimizer_variant: match options.optimizer {
+                    CudaLocalOptimizerVariant::Opt01Lbfgs => 1,
+                    _ => 0,
+                },
+                chunk_steps: options.chunk_steps,
+            };
+
+            let htod_start = Instant::now();
+            self.mc_config.copy_from_slice(&[mc_cfg])?;
+            self.stream.synchronize()?;
+            let htod_ms = htod_start.elapsed().as_secs_f64() * 1000.0;
+
+            let begin = crate::CudaEvent::create(Arc::clone(&self.context))?;
+            let end = crate::CudaEvent::create(Arc::clone(&self.context))?;
+            begin.record(&self.stream)?;
+            self.function.launch_mc_chunk(
+                &self.stream,
+                grid.values(),
+                grid.header(),
+                &self.atoms,
+                &self.joints,
+                &self.moving_atoms,
+                &self.pairs,
+                &self.weights,
+                &self.mc_config,
+                &self.chain_states,
+                &self.cur_trans,
+                &self.cur_quat,
+                &self.cur_torsions,
+                &self.best_trans,
+                &self.best_quat,
+                &self.best_torsions,
+                &self.trial_in_trans,
+                &self.trial_in_quat,
+                &self.trial_in_torsions,
+                &self.trial_out_trans,
+                &self.trial_out_quat,
+                &self.trial_out_torsions,
+                &self.trial_out_summary,
+                &self.work_coords,
+                &self.work_atom_grads,
+                &self.work_vecs,
+                &self.work_hessian,
+                self.num_atoms,
+                self.num_torsions,
+                self.num_pairs,
+                self.active_chains as u32,
+                self.total_moving,
+            )?;
+            if let Err(err) = end.record(&self.stream).and_then(|()| end.synchronize()) {
+                let _ = self.stream.synchronize();
+                return Err(err);
+            }
+            let kernel_ms = f64::from(begin.elapsed_ms(&end)?);
+
+            let dtoh_start = Instant::now();
+            let n = self.active_chains;
+            let nt = self.num_torsions as usize;
+            let mut host_states = vec![FdMcChainStateF32::default(); n];
+            let mut host_cur_t = vec![FdVec3F32::default(); n];
+            let mut host_cur_q = vec![FdVec4F32::default(); n];
+            let mut host_cur_tor = vec![0.0f32; n * nt];
+            let mut host_best_t = vec![FdVec3F32::default(); n];
+            let mut host_best_q = vec![FdVec4F32::default(); n];
+            let mut host_best_tor = vec![0.0f32; n * nt];
+
+            self.chain_states.copy_to_slice(&mut host_states)?;
+            self.cur_trans.copy_to_slice(&mut host_cur_t)?;
+            self.cur_quat.copy_to_slice(&mut host_cur_q)?;
+            if !host_cur_tor.is_empty() {
+                self.cur_torsions.copy_to_slice(&mut host_cur_tor)?;
+            }
+            self.best_trans.copy_to_slice(&mut host_best_t)?;
+            self.best_quat.copy_to_slice(&mut host_best_q)?;
+            if !host_best_tor.is_empty() {
+                self.best_torsions.copy_to_slice(&mut host_best_tor)?;
+            }
+            let dtoh_ms = dtoh_start.elapsed().as_secs_f64() * 1000.0;
+
+            let mut chains = Vec::with_capacity(n);
+            let mut best_feasible_chain: Option<usize> = None;
+            let mut total_evaluations = 0u64;
+            let mut total_iterations = 0u64;
+
+            for i in 0..n {
+                let st = host_states[i];
+                total_evaluations += u64::from(st.total_evaluations);
+                total_iterations += u64::from(st.total_iterations);
+                if st.has_best != 0 && st.best_feasible != 0 {
+                    let replace = match best_feasible_chain {
+                        None => true,
+                        Some(prev) => st.best_total_energy < host_states[prev].best_total_energy,
+                    };
+                    if replace {
+                        best_feasible_chain = Some(i);
+                    }
+                }
+                let tor_slice = |buf: &[f32]| {
+                    if nt == 0 {
+                        Vec::new()
+                    } else {
+                        buf[i * nt..(i + 1) * nt].to_vec()
+                    }
+                };
+                chains.push(McChainSnapshot {
+                    state: st,
+                    cur_pose: LocalOptPoseF32 {
+                        translation: [host_cur_t[i].x, host_cur_t[i].y, host_cur_t[i].z],
+                        orientation: [
+                            host_cur_q[i].w,
+                            host_cur_q[i].x,
+                            host_cur_q[i].y,
+                            host_cur_q[i].z,
+                        ],
+                        torsions: tor_slice(&host_cur_tor),
+                    },
+                    best_pose: LocalOptPoseF32 {
+                        translation: [host_best_t[i].x, host_best_t[i].y, host_best_t[i].z],
+                        orientation: [
+                            host_best_q[i].w,
+                            host_best_q[i].x,
+                            host_best_q[i].y,
+                            host_best_q[i].z,
+                        ],
+                        torsions: tor_slice(&host_best_tor),
+                    },
+                });
+            }
+
+            Ok(McChunkResult {
+                chains,
+                best_feasible_chain,
+                total_evaluations,
+                total_iterations,
+                htod_ms,
+                kernel_ms,
+                dtoh_ms,
+                total_ms: total_start.elapsed().as_secs_f64() * 1000.0,
+            })
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        {
+            let _ = grid;
+            Err(CudaError::DriverLibraryUnavailable)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::{align_of, offset_of, size_of};
+
+    #[test]
+    fn mc_abi_layouts_match_device_crate() {
+        assert_eq!(
+            (size_of::<FdMcConfigF32>(), align_of::<FdMcConfigF32>()),
+            (120, 4)
+        );
+        assert_eq!(offset_of!(FdMcConfigF32, temperature_energy), 80);
+        assert_eq!(offset_of!(FdMcConfigF32, optimizer_variant), 112);
+        assert_eq!(offset_of!(FdMcConfigF32, chunk_steps), 116);
+
+        assert_eq!(
+            (
+                size_of::<FdMcChainStateF32>(),
+                align_of::<FdMcChainStateF32>()
+            ),
+            (120, 8)
+        );
+        assert_eq!(offset_of!(FdMcChainStateF32, rng_inc), 8);
+        assert_eq!(offset_of!(FdMcChainStateF32, cur_total_energy), 16);
+        assert_eq!(offset_of!(FdMcChainStateF32, best_total_energy), 40);
+        assert_eq!(offset_of!(FdMcChainStateF32, initialized), 60);
+        assert_eq!(offset_of!(FdMcChainStateF32, remaining_evals), 104);
+        assert_eq!(offset_of!(FdMcChainStateF32, budget_exhausted), 116);
+    }
+
+    #[test]
+    fn mc_options_reject_invalid_parameters() {
+        let mut opts = McChunkOptions::default();
+        assert!(opts.validate().is_ok());
+
+        opts.optimizer = CudaLocalOptimizerVariant::Opt02CautiousLbfgs;
+        assert!(matches!(opts.validate(), Err(CudaError::InvalidInput(_))));
+
+        opts = McChunkOptions::default();
+        opts.temperature_energy = -0.1;
+        assert!(matches!(opts.validate(), Err(CudaError::InvalidInput(_))));
+
+        opts = McChunkOptions::default();
+        opts.prob_translation = 0.0;
+        opts.prob_rotation = 0.0;
+        assert!(matches!(opts.validate(), Err(CudaError::InvalidInput(_))));
+    }
+}

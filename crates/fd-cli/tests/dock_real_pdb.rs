@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use fd_chem::{
-    build_molecular_system_with_profile, load_prepared_molecule, parse_ligand_pdbqt,
-    prepare_molecule, sha256_hex,
+    build_molecular_system_with_profile, load_prepared_molecule, parse_atom_record,
+    parse_ligand_pdbqt, prepare_molecule, sha256_hex, Element,
 };
 use fd_core::Pose;
 use fd_scoring::{
@@ -790,6 +790,39 @@ fn tsv_rows(dir: &Path) -> Vec<BTreeMap<String, String>> {
         .collect()
 }
 
+fn pdbqt_heavy_models(dir: &Path) -> Vec<Vec<[f64; 3]>> {
+    fs::read_to_string(dir.join("poses.pdbqt"))
+        .unwrap()
+        .split_terminator("ENDMDL\n")
+        .map(|model| {
+            model
+                .lines()
+                .filter(|line| line.starts_with("ATOM  ") || line.starts_with("HETATM"))
+                .map(|line| parse_atom_record(line).unwrap())
+                .filter(|atom| atom.ad_type.element() != Element::H)
+                .map(|atom| {
+                    let p = atom.position_angstrom;
+                    [p.x, p.y, p.z]
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn run_3ptb(command: &str, options: &[&str]) -> Output {
+    let receptor = complex_file("3ptb", "receptor.fdmol");
+    let ligand = complex_file("3ptb", "ligand.fdmol");
+    let mut args = vec![
+        command,
+        "--receptor",
+        receptor.to_str().unwrap(),
+        "--ligand",
+        ligand.to_str().unwrap(),
+    ];
+    args.extend_from_slice(options);
+    bin(&args)
+}
+
 fn run_3ptb_refine(
     out_dir: &Path,
     backend: &str,
@@ -799,15 +832,8 @@ fn run_3ptb_refine(
     budget: (&str, &str, &str, &str),
 ) -> Output {
     let (exhaustiveness, mc_steps, local_evals, num_modes) = budget;
-    let receptor = complex_file("3ptb", "receptor.fdmol");
-    let ligand = complex_file("3ptb", "ligand.fdmol");
     let box_json = complex_file("3ptb", "box.json");
     let mut args = vec![
-        "dock",
-        "--receptor",
-        receptor.to_str().unwrap(),
-        "--ligand",
-        ligand.to_str().unwrap(),
         "--box-json",
         box_json.to_str().unwrap(),
         "--out-dir",
@@ -835,7 +861,7 @@ fn run_3ptb_refine(
         args.push("--refine-direct");
         args.push(mode);
     }
-    bin(&args)
+    run_3ptb("dock", &args)
 }
 
 fn verify_refined_3ptb_outputs(
@@ -1022,6 +1048,7 @@ fn dock_3ptb_refine_direct_cpu_vina_and_vinardo() {
         );
         let (rescore_grid, rescore_direct, rescore_g_inter, rescore_d_inter) =
             verify_refined_3ptb_outputs(&dir_rescore, "cpu", "opt00", scoring, "rescore");
+        assert_eq!(tsv_rows(&dir_rescore).len(), tsv_rows(&dir_none).len());
         assert!(
             (rescore_grid - rescore_direct).abs() > 0.01,
             "{scoring}: rescore must expose non-zero grid-vs-direct bias (grid={rescore_grid}, direct={rescore_direct})"
@@ -1096,6 +1123,169 @@ fn dock_3ptb_refine_direct_cpu_vina_and_vinardo() {
             fs::remove_dir_all(d).unwrap();
         }
     }
+}
+
+#[test]
+fn dock_3ptb_prefilters_diverse_top_k_before_direct_refinement() {
+    let grid = temp_dir("3ptb-top-k-grid");
+    let rescore = temp_dir("3ptb-top-k-rescore");
+    let minimize = temp_dir("3ptb-top-k-minimize");
+    let box_json = complex_file("3ptb", "box.json");
+    let run = |dir: &Path, selection: Option<(&str, &str)>| {
+        let mut args = vec![
+            "--box-json",
+            box_json.to_str().unwrap(),
+            "--out-dir",
+            dir.to_str().unwrap(),
+        ];
+        args.extend(["--seed", "1", "--exhaustiveness", "4", "--mc-steps", "6"]);
+        args.extend([
+            "--local-evals",
+            "64",
+            "--num-modes",
+            "8",
+            "--spacing",
+            "0.75",
+        ]);
+        if let Some((mode, k)) = selection {
+            args.extend(["--refine-direct", mode, "--refine-top-k", k]);
+        }
+        run_3ptb("dock", &args)
+    };
+    let invalid = run(&rescore, Some(("rescore", "0")));
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("--refine-top-k"));
+    assert!(!rescore.exists());
+    for (dir, selection) in [
+        (&grid, None),
+        (&rescore, Some(("rescore", "3"))),
+        (&minimize, Some(("minimize", "3"))),
+    ] {
+        let output = run(dir, selection);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let grid_rows = tsv_rows(&grid);
+    let grid_models = pdbqt_heavy_models(&grid);
+    // Seed 1 places grid rank 3 within 3 Å of rank 2. Rank 4 fills its slot.
+    assert!(rmsd_heavy(&grid_models[1], &grid_models[2]) < 3.0);
+    for (a, b) in [(0, 1), (0, 3), (1, 3)] {
+        assert!(rmsd_heavy(&grid_models[a], &grid_models[b]) >= 3.0);
+    }
+    let rescore_rows = tsv_rows(&rescore);
+    let rescore_models = pdbqt_heavy_models(&rescore);
+    let min_rows = tsv_rows(&minimize);
+    let min_models = pdbqt_heavy_models(&minimize);
+    assert_eq!(rescore_rows.len(), 3);
+    assert_eq!(min_rows.len(), 3);
+    let manifest = fs::read_to_string(rescore.join("manifest.json")).unwrap();
+    assert!(manifest.contains("\"refine_top_k\": 3,"));
+    assert!(manifest.contains("\"refine_rmsd_cutoff_angstrom\": 3.000000"));
+    assert!(manifest.contains("\"direct_refine_evaluations\": 3"));
+
+    let find = |rows: &[BTreeMap<String, String>], key: &str| {
+        rows.iter()
+            .position(|row| row["candidate_id"] == key)
+            .unwrap()
+    };
+    let manifest = fs::read_to_string(minimize.join("manifest.json")).unwrap();
+    let (_, poses) = manifest.split_once("  \"poses\": [\n").unwrap();
+    let pose_objects: Vec<_> = poses
+        .split_once("\n  ],")
+        .unwrap()
+        .0
+        .split("    {")
+        .skip(1)
+        .collect();
+    let mut moved_and_improved = false;
+    for idx in [0, 1, 3] {
+        let grid_row = &grid_rows[idx];
+        let rescore_idx = find(&rescore_rows, &grid_row["candidate_id"]);
+        let min_idx = find(&min_rows, &grid_row["candidate_id"]);
+        let before = &rescore_rows[rescore_idx];
+        let after = &min_rows[min_idx];
+        for field in ["chain_id", "proposal_index"] {
+            assert_eq!(before[field], grid_row[field]);
+            assert_eq!(after[field], grid_row[field]);
+        }
+        assert_eq!(rescore_models[rescore_idx], grid_models[idx]);
+        assert_eq!(before["energy_delta"], "0.000000");
+        assert_eq!(before["refinement_rmsd_delta_angstrom"], "0.000000");
+        assert_eq!(before["direct_pre_score"], before["direct_post_score"]);
+        assert_eq!(after["direct_pre_score"], before["direct_post_score"]);
+        assert_eq!(before["search_score"], grid_row["search_objective"]);
+        assert_eq!(after["search_score"], grid_row["search_objective"]);
+        assert_eq!(after["direct_post_score"], after["search_objective"]);
+
+        let value = |field: &str| after[field].parse::<f64>().unwrap();
+        let delta = value("energy_delta");
+        let rmsd = value("refinement_rmsd_delta_angstrom");
+        assert!(delta <= 0.0);
+        assert!((delta - (value("direct_post_score") - value("direct_pre_score"))).abs() < 2e-6);
+        assert!((rmsd - rmsd_heavy(&grid_models[idx], &min_models[min_idx])).abs() < 0.002);
+        moved_and_improved |= delta < -1e-3 && rmsd > 1e-3;
+        for field in [
+            "candidate_id",
+            "search_score",
+            "direct_pre_score",
+            "direct_post_score",
+            "energy_delta",
+            "refinement_rmsd_delta_angstrom",
+        ] {
+            let expected = format!("\"{field}\": {}", after[field]);
+            assert!(pose_objects[min_idx]
+                .lines()
+                .any(|line| line.trim().trim_end_matches(',') == expected));
+        }
+    }
+    assert!(moved_and_improved);
+    for dir in [grid, rescore, minimize] {
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
+fn grid_spacing_converges_to_direct_3ptb_crystal_pose() {
+    // Compare the same crystal pose on a compact box to isolate interpolation error.
+    let evaluate = |extra: &[&str]| {
+        let mut args = vec!["--scoring", "vinardo", "--size", "10,5,5"];
+        args.extend_from_slice(extra);
+        let output = run_3ptb("score-complex", &args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let objective = |stdout: &str| {
+        assert!(stdout
+            .lines()
+            .any(|line| line == "box_penalty = 0.000000000000"));
+        stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("search_objective = "))
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+    };
+    let direct = objective(&evaluate(&["--mode", "direct"]));
+    let coarse = evaluate(&["--mode", "grid", "--spacing", "0.75"]);
+    let default = evaluate(&["--mode", "grid"]);
+    let fine = evaluate(&["--mode", "grid", "--spacing", "0.1875"]);
+    assert!(default
+        .lines()
+        .any(|line| line == "grid_spacing_angstrom = 0.375"));
+    let [coarse_error, default_error, fine_error] =
+        [&coarse, &default, &fine].map(|stdout| (objective(stdout) - direct).abs());
+    assert!(
+        coarse_error > default_error && default_error > fine_error && fine_error < 0.1,
+        "grid objective errors at 0.75, 0.375, 0.1875 Å: {coarse_error}, {default_error}, {fine_error}"
+    );
 }
 
 #[test]

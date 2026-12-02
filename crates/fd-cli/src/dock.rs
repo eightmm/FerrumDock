@@ -19,11 +19,11 @@ use fd_cuda::{
     FD_NO_XS_TYPE,
 };
 use fd_optim::mc_search::{
-    optimize_pose_local, run_mc_search, LocalOptConfig, LocalOptOutcome, LocalTermination,
-    McSearchResult, OptimizerVariant, PoseEnergy, PoseEvaluation, PoseSearchEvaluator,
-    SearchBoxBounds, SearchConfig, SearchError, SearchStopReason,
+    optimize_pose_local, run_mc_search, CandidatePose, LocalOptConfig, LocalOptOutcome,
+    LocalTermination, McSearchResult, OptimizerVariant, PoseEnergy, PoseEvaluation,
+    PoseSearchEvaluator, SearchBoxBounds, SearchConfig, SearchError, SearchStopReason,
 };
-use fd_optim::rmsd::{direct_rmsd, DEFAULT_RMSD_CUTOFF_ANGSTROM};
+use fd_optim::rmsd::{cluster_top_k, direct_rmsd, ClusteringConfig, DEFAULT_RMSD_CUTOFF_ANGSTROM};
 use fd_optim::MAX_BFGS_DIMENSION;
 use fd_scoring::{
     profile_for, report_score, EnergyBreakdown, EvaluationMode, MolecularSystem, ReceptorGrid,
@@ -34,7 +34,7 @@ use fd_scoring::{
 use crate::manifest::{
     check_output_dir_writable, format_manifest_json, format_scores_tsv_with_refinement,
     write_atomic_artifact, CudaExecutionSummary, EffortSummary, MoleculeInputSummary,
-    PoseRefinementRecord, RunManifestInput, RunStatus, TimingSummaryMs,
+    PoseRefinementRecord, RefinementSelection, RunManifestInput, RunStatus, TimingSummaryMs,
 };
 use crate::writer::{format_poses_pdbqt, format_poses_sdf, OutputMetadata, PoseOutputRecord};
 
@@ -45,6 +45,8 @@ pub(crate) const DEFAULT_NUM_MODES: usize = 9;
 pub(crate) const DEFAULT_MC_STEPS: usize = 16;
 pub(crate) const DEFAULT_LOCAL_EVALS: usize = 128;
 const MAX_DIRECT_REFINE_EVALS_PER_POSE: usize = 256;
+// The opt-in shortlist uses a stricter cutoff than the 2 Å search archive.
+const REFINE_RMSD_CUTOFF_ANGSTROM: f64 = 3.0;
 const DEFAULT_MC_TEMP_KCAL_MOL: f64 = 1.2;
 const FEASIBILITY_BOX_TOLERANCE_ANGSTROM: f64 = 1e-3;
 
@@ -987,20 +989,6 @@ impl PreparedDock {
         })
     }
 
-    /// Write `poses.*`, `scores.tsv` and `manifest.json` atomically. A search
-    /// without a feasible pose writes `scores.tsv` and a `no_valid_pose`
-    /// manifest and returns an execution error.
-    pub(crate) fn finish_with_refinement(
-        &self,
-        grid: &DockGrid,
-        run: SearchRun,
-        grid_cache: &str,
-        clock: TotalClock,
-        refine_direct: RefineDirectMode,
-    ) -> Result<DockSummary, (u8, String)> {
-        self.finish_nodes(grid.nodes(), run, grid_cache, clock, refine_direct)
-    }
-
     /// CPU-only output path; a writer never receives CUDA handles.
     pub(crate) fn finish_nodes(
         &self,
@@ -1009,6 +997,21 @@ impl PreparedDock {
         grid_cache: &str,
         clock: TotalClock,
         refine_direct: RefineDirectMode,
+    ) -> Result<DockSummary, (u8, String)> {
+        self.finish_nodes_with_refinement(grid_nodes, run, grid_cache, clock, refine_direct, None)
+    }
+
+    /// Write `poses.*`, `scores.tsv` and `manifest.json` atomically. A search
+    /// without a feasible pose writes `scores.tsv` and a `no_valid_pose`
+    /// manifest and returns an execution error.
+    fn finish_nodes_with_refinement(
+        &self,
+        grid_nodes: [usize; 3],
+        run: SearchRun,
+        grid_cache: &str,
+        clock: TotalClock,
+        refine_direct: RefineDirectMode,
+        refine_selection: Option<RefinementSelection>,
     ) -> Result<DockSummary, (u8, String)> {
         let cfg = &self.cfg;
         let out_dir = Path::new(&cfg.out_dir);
@@ -1064,6 +1067,7 @@ impl PreparedDock {
                 optimizer: cfg.optimizer.as_str().to_owned(),
                 scoring_profile: cfg.scoring.as_str().to_owned(),
                 refine_direct: refine_direct.as_str().to_owned(),
+                refine_selection,
                 grid_cache: grid_cache.to_owned(),
                 seed: cfg.seed,
                 spacing_angstrom: cfg.spacing,
@@ -1167,8 +1171,23 @@ impl PreparedDock {
             }
             RefineDirectMode::Rescore | RefineDirectMode::Minimize => {
                 let refine_start = Instant::now();
+                let selected;
+                let candidates = if let Some(selection) = refine_selection {
+                    selected = cluster_top_k(
+                        &search.candidates,
+                        &ClusteringConfig {
+                            max_modes: selection.top_k,
+                            rmsd_cutoff: selection.rmsd_cutoff_angstrom,
+                            ..ClusteringConfig::default()
+                        },
+                    )
+                    .map_err(exec_err)?;
+                    selected.as_slice()
+                } else {
+                    &search.candidates
+                };
                 let outcome = self.refine_candidates_direct(
-                    &search.candidates,
+                    candidates,
                     refine_direct,
                     torsion_acc,
                     rotor_weight,
@@ -1262,7 +1281,7 @@ impl PreparedDock {
 
     fn refine_candidates_direct(
         &self,
-        candidates: &[fd_optim::mc_search::CandidatePose],
+        candidates: &[CandidatePose],
         mode: RefineDirectMode,
         torsion_acc: TorsionAccounting,
         rotor_weight: f64,
@@ -1312,25 +1331,35 @@ impl PreparedDock {
             let base_feasible =
                 base_violation <= self.search_cfg.search_box.feasibility_tolerance_angstrom;
 
-            let final_state = if mode == RefineDirectMode::Minimize {
+            let direct_pre_score = base_eval.energy.search_objective;
+            let minimized = if mode == RefineDirectMode::Minimize {
                 self.try_minimize_candidate_direct(
                     &direct_evaluator,
                     &cand.pose,
-                    base_eval.energy.search_objective,
+                    direct_pre_score,
                     base_violation,
                     base_feasible,
                     direct_eval_cap,
                 )
             } else {
                 None
-            }
-            .unwrap_or(RefinedPoseState {
-                atom_coords: base_eval.atom_coords,
-                heavy_coords: base_heavy,
-                max_box_violation: base_violation,
-                feasible: base_feasible,
-                direct_energy: base_eval.energy,
-            });
+            };
+            let (final_state, refinement_rmsd_delta_angstrom) = match minimized {
+                Some(state) => {
+                    let rmsd = direct_rmsd(&base_heavy, &state.heavy_coords).map_err(exec_err)?;
+                    (state, rmsd)
+                }
+                None => (
+                    RefinedPoseState {
+                        atom_coords: base_eval.atom_coords,
+                        heavy_coords: base_heavy,
+                        max_box_violation: base_violation,
+                        feasible: base_feasible,
+                        direct_energy: base_eval.energy,
+                    },
+                    0.0,
+                ),
+            };
 
             refined.push(RefinedCandidate {
                 candidate_id: cand.candidate_id as usize,
@@ -1341,6 +1370,8 @@ impl PreparedDock {
                 max_box_violation: final_state.max_box_violation,
                 feasible: final_state.feasible,
                 grid_score,
+                direct_pre_score,
+                refinement_rmsd_delta_angstrom,
                 direct_breakdown: direct_energy_breakdown(&final_state.direct_energy),
             });
         }
@@ -1398,6 +1429,11 @@ impl PreparedDock {
                 grid_intermolecular: item.grid_score.intermolecular,
                 grid_intramolecular: item.grid_score.intramolecular,
                 grid_reported_score: item.grid_score.reported_score,
+                search_score: item.grid_score.search_objective,
+                direct_pre_score: item.direct_pre_score,
+                direct_post_score: direct_score.search_objective,
+                energy_delta: direct_score.search_objective - item.direct_pre_score,
+                refinement_rmsd_delta_angstrom: item.refinement_rmsd_delta_angstrom,
             });
         }
 
@@ -1482,6 +1518,8 @@ struct RefinedCandidate {
     max_box_violation: f64,
     feasible: bool,
     grid_score: ReportedScore,
+    direct_pre_score: f64,
+    refinement_rmsd_delta_angstrom: f64,
     direct_breakdown: EnergyBreakdown,
 }
 
@@ -1540,7 +1578,7 @@ fn extract_checked_heavy_coords(
 }
 
 fn build_grid_pose_records(
-    candidates: &[fd_optim::mc_search::CandidatePose],
+    candidates: &[CandidatePose],
     torsion_acc: TorsionAccounting,
     rotor_weight: f64,
 ) -> Result<Vec<PoseOutputRecord>, (u8, String)> {
@@ -1643,7 +1681,7 @@ impl DockGrid {
 /// Entry point for `ferrumdock dock`.
 pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     let total_start = Instant::now();
-    let (cfg, refine_direct) = parse_dock_args_with_refine(args)?;
+    let (cfg, refine_direct, refine_selection) = parse_dock_args_with_refine(args)?;
 
     let out_dir = Path::new(&cfg.out_dir);
     check_output_dir_writable(out_dir, &RUN_ARTIFACTS, cfg.overwrite)
@@ -1669,12 +1707,13 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     let grid = DockGrid::build(&prepared, session.as_ref())?;
     let run = prepared.search(&grid, session.as_ref(), grid.charge)?;
     let grid_cache = "not-applicable";
-    let summary = prepared.finish_with_refinement(
-        &grid,
+    let summary = prepared.finish_nodes_with_refinement(
+        grid.nodes(),
         run,
         grid_cache,
         TotalClock::Wall(total_start),
         refine_direct,
+        refine_selection,
     )?;
 
     let stage_note = match summary.refine_direct {
@@ -1875,12 +1914,12 @@ fn build_cuda_ligand_desc(
 
 #[cfg(test)]
 fn parse_dock_args(args: &[String]) -> Result<DockArgs, (u8, String)> {
-    parse_dock_args_with_refine(args).map(|(cfg, _)| cfg)
+    parse_dock_args_with_refine(args).map(|(cfg, _, _)| cfg)
 }
 
 fn parse_dock_args_with_refine(
     args: &[String],
-) -> Result<(DockArgs, RefineDirectMode), (u8, String)> {
+) -> Result<(DockArgs, RefineDirectMode, Option<RefinementSelection>), (u8, String)> {
     let valued = [
         "--receptor",
         "--ligand",
@@ -1896,6 +1935,7 @@ fn parse_dock_args_with_refine(
         "--optimizer",
         "--scoring",
         "--refine-direct",
+        "--refine-top-k",
         "--backend",
         "--device-ordinal",
         "--spacing",
@@ -1981,6 +2021,20 @@ fn parse_dock_args_with_refine(
             .map(String::as_str)
             .unwrap_or("none"),
     )?;
+    let refine_selection = if let Some(raw) = values.get("--refine-top-k") {
+        let top_k = parse_pos_usize(Some(raw), "--refine-top-k", 1)?;
+        if refine_direct == RefineDirectMode::None {
+            return Err(usage_err(
+                "--refine-top-k requires --refine-direct rescore or minimize",
+            ));
+        }
+        Some(RefinementSelection {
+            top_k,
+            rmsd_cutoff_angstrom: REFINE_RMSD_CUTOFF_ANGSTROM,
+        })
+    } else {
+        None
+    };
 
     let receptor_path = values
         .get("--receptor")
@@ -2065,6 +2119,7 @@ fn parse_dock_args_with_refine(
             overwrite: flag_set.contains("--overwrite"),
         },
         refine_direct,
+        refine_selection,
     ))
 }
 
@@ -2312,14 +2367,14 @@ mod tests {
 
     #[test]
     fn refine_direct_flag_defaults_to_none_and_rejects_unknown_values() {
-        let (_, default_mode) = parse_dock_args_with_refine(&base_args(&[])).unwrap();
+        let (_, default_mode, _) = parse_dock_args_with_refine(&base_args(&[])).unwrap();
         assert_eq!(default_mode, RefineDirectMode::None);
         for (raw, expected) in [
             ("none", RefineDirectMode::None),
             ("rescore", RefineDirectMode::Rescore),
             ("minimize", RefineDirectMode::Minimize),
         ] {
-            let (_, mode) =
+            let (_, mode, _) =
                 parse_dock_args_with_refine(&base_args(&["--refine-direct", raw])).unwrap();
             assert_eq!(mode, expected);
         }

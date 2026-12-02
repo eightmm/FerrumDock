@@ -28,6 +28,12 @@ version = "0.1.0"
 [[package]]
 name = "fd-cuda"
 version = "0.1.0"
+dependencies = [
+ "fd-chem",
+ "fd-core",
+ "fd-optim",
+ "fd-scoring",
+]
 
 [[package]]
 name = "fd-optim"

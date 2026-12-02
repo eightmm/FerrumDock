@@ -7,6 +7,7 @@ members = [
     "crates/fd-cuda",
     "crates/fd-cli",
 ]
+exclude = ["device/fd-cuda-kernels"]
 resolver = "2"
 
 [workspace.package]

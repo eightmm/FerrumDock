@@ -129,6 +129,54 @@ pub struct PoseRefinementRecord {
     pub grid_intermolecular: f64,
     pub grid_intramolecular: f64,
     pub grid_reported_score: f64,
+    /// Grid objective at the original search pose.
+    pub search_score: f64,
+    /// Direct objective at the same pose, before any local minimization.
+    pub direct_pre_score: f64,
+    /// Direct objective at the written pose.
+    pub direct_post_score: f64,
+    /// Direct post-refinement objective minus the direct starting objective.
+    pub energy_delta: f64,
+    /// Receptor-frame, atom-order heavy-atom RMSD from the starting pose.
+    pub refinement_rmsd_delta_angstrom: f64,
+}
+
+impl PoseRefinementRecord {
+    const COLUMNS: [&'static str; 11] = [
+        "direct_intermolecular",
+        "direct_intramolecular",
+        "direct_reported_score",
+        "grid_intermolecular",
+        "grid_intramolecular",
+        "grid_reported_score",
+        "search_score",
+        "direct_pre_score",
+        "direct_post_score",
+        "energy_delta",
+        "refinement_rmsd_delta_angstrom",
+    ];
+
+    fn fields(&self) -> impl Iterator<Item = (&'static str, f64)> + '_ {
+        Self::COLUMNS.into_iter().zip([
+            self.direct_intermolecular,
+            self.direct_intramolecular,
+            self.direct_reported_score,
+            self.grid_intermolecular,
+            self.grid_intramolecular,
+            self.grid_reported_score,
+            self.search_score,
+            self.direct_pre_score,
+            self.direct_post_score,
+            self.energy_delta,
+            self.refinement_rmsd_delta_angstrom,
+        ])
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct RefinementSelection {
+    pub top_k: usize,
+    pub rmsd_cutoff_angstrom: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -141,6 +189,7 @@ pub struct RunManifestInput {
     pub scoring_profile: String,
     /// `none`, `rescore`, or `minimize`.
     pub refine_direct: String,
+    pub refine_selection: Option<RefinementSelection>,
     /// `not-applicable` (single dock), `miss` (grid built for this task) or
     /// `hit` (immutable grid reused from the screening cache).
     pub grid_cache: String,
@@ -270,10 +319,9 @@ pub fn format_scores_tsv_with_refinement(
          search_objective\trmsd_from_best\tmax_box_violation\tfeasible\tevaluation_mode\toptimizer",
     );
     if refinements.is_some() {
-        out.push_str(
-            "\tdirect_intermolecular\tdirect_intramolecular\tdirect_reported_score\t\
-             grid_intermolecular\tgrid_intramolecular\tgrid_reported_score",
-        );
+        for name in PoseRefinementRecord::COLUMNS {
+            let _ = write!(out, "\t{name}");
+        }
     }
     out.push('\n');
     for (idx, pose) in poses.iter().enumerate() {
@@ -308,18 +356,10 @@ pub fn format_scores_tsv_with_refinement(
             optimizer,
         );
         if let Some(refs) = refinements {
-            let r = &refs[idx];
-            let d_inter = check_finite(r.direct_intermolecular, "direct_intermolecular")?;
-            let d_intra = check_finite(r.direct_intramolecular, "direct_intramolecular")?;
-            let d_rep = check_finite(r.direct_reported_score, "direct_reported_score")?;
-            let g_inter = check_finite(r.grid_intermolecular, "grid_intermolecular")?;
-            let g_intra = check_finite(r.grid_intramolecular, "grid_intramolecular")?;
-            let g_rep = check_finite(r.grid_reported_score, "grid_reported_score")?;
-            let _ = write!(
-                out,
-                "\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}\t{:.6}",
-                d_inter, d_intra, d_rep, g_inter, g_intra, g_rep
-            );
+            for (name, value) in refs[idx].fields() {
+                let value = check_finite(value, name)?;
+                let _ = write!(out, "\t{value:.6}");
+            }
         }
         out.push('\n');
     }
@@ -380,6 +420,20 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
     if has_refinement {
         let _ = write!(config_canonical, "|refine_direct={}", input.refine_direct);
     }
+    let refine_selection = if let Some(selection) = input.refine_selection {
+        let top_k = selection.top_k;
+        let cutoff = check_finite(
+            selection.rmsd_cutoff_angstrom,
+            "refine_rmsd_cutoff_angstrom",
+        )?;
+        let _ = write!(
+            config_canonical,
+            "|refine_top_k={top_k}|refine_rmsd_cutoff_angstrom={cutoff:.6}"
+        );
+        Some((top_k, cutoff))
+    } else {
+        None
+    };
     let config_sha256 = sha256_hex(config_canonical.as_bytes());
     let run_id = format!("fd-{}", &config_sha256[..16]);
     let build_profile = if cfg!(debug_assertions) {
@@ -524,14 +578,18 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
     let _ = write!(out, "    \"mc_temperature_kcal_mol\": {:.6}", mc_temp);
     if has_refinement {
         let _ = writeln!(out, ",");
-        let _ = writeln!(
+        let _ = write!(
             out,
             "    \"refine_direct\": {}",
             json_escape(&input.refine_direct)
         );
-    } else {
-        let _ = writeln!(out);
     }
+    if let Some((top_k, cutoff)) = refine_selection {
+        let _ = writeln!(out, ",");
+        let _ = writeln!(out, "    \"refine_top_k\": {top_k},");
+        let _ = write!(out, "    \"refine_rmsd_cutoff_angstrom\": {cutoff:.6}");
+    }
+    let _ = writeln!(out);
     let _ = writeln!(out, "  }},");
 
     let e = &input.effort;
@@ -670,25 +728,18 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         let _ = writeln!(out, "      \"rmsd_from_best\": {:.6},", rmsd);
         let _ = writeln!(out, "      \"max_box_violation\": {:.6},", max_viol);
         if has_refinement {
-            let r = &input.pose_refinements[idx];
-            let d_inter = check_finite(r.direct_intermolecular, "pose.direct_intermolecular")?;
-            let d_intra = check_finite(r.direct_intramolecular, "pose.direct_intramolecular")?;
-            let d_rep = check_finite(r.direct_reported_score, "pose.direct_reported_score")?;
-            let g_inter = check_finite(r.grid_intermolecular, "pose.grid_intermolecular")?;
-            let g_intra = check_finite(r.grid_intramolecular, "pose.grid_intramolecular")?;
-            let g_rep = check_finite(r.grid_reported_score, "pose.grid_reported_score")?;
             let _ = writeln!(out, "      \"feasible\": {},", pose.feasible);
-            let _ = writeln!(
+            let _ = write!(
                 out,
-                "      \"evaluation_mode\": {},",
+                "      \"evaluation_mode\": {}",
                 json_escape(eval_mode_str(s.evaluation_mode))
             );
-            let _ = writeln!(out, "      \"direct_intermolecular\": {:.6},", d_inter);
-            let _ = writeln!(out, "      \"direct_intramolecular\": {:.6},", d_intra);
-            let _ = writeln!(out, "      \"direct_reported_score\": {:.6},", d_rep);
-            let _ = writeln!(out, "      \"grid_intermolecular\": {:.6},", g_inter);
-            let _ = writeln!(out, "      \"grid_intramolecular\": {:.6},", g_intra);
-            let _ = writeln!(out, "      \"grid_reported_score\": {:.6}", g_rep);
+            for (name, value) in input.pose_refinements[idx].fields() {
+                let value = check_finite(value, name)?;
+                let _ = writeln!(out, ",");
+                let _ = write!(out, "      \"{name}\": {value:.6}");
+            }
+            let _ = writeln!(out);
         } else {
             let _ = writeln!(out, "      \"feasible\": {}", pose.feasible);
         }
@@ -886,6 +937,11 @@ mod tests {
             grid_intermolecular: -5.5,
             grid_intramolecular: -0.1,
             grid_reported_score: -5.5 / 1.02923,
+            search_score: -5.6,
+            direct_pre_score: -5.8,
+            direct_post_score: -6.0,
+            energy_delta: -0.2,
+            refinement_rmsd_delta_angstrom: 0.3,
         };
         let mut direct_pose = pose;
         direct_pose.score.evaluation_mode = EvaluationMode::Direct;
@@ -894,7 +950,7 @@ mod tests {
         let refined_tsv =
             format_scores_tsv_with_refinement(&[direct_pose.clone()], Some(&[ref_rec]), "opt00")
                 .unwrap();
-        assert!(refined_tsv.contains("\tdirect_intermolecular\tdirect_intramolecular\tdirect_reported_score\tgrid_intermolecular\tgrid_intramolecular\tgrid_reported_score\n"));
+        assert!(refined_tsv.contains("\tdirect_intermolecular\tdirect_intramolecular\tdirect_reported_score\tgrid_intermolecular\tgrid_intramolecular\tgrid_reported_score\t"));
         assert!(refined_tsv.contains("\tdirect\topt00\t-5.900000\t-0.100000\t"));
 
         let mut bad_ref = ref_rec;

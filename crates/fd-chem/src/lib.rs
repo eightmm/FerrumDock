@@ -25,8 +25,10 @@ pub mod gateway;
 pub mod manifest;
 pub mod molecule;
 pub mod prep_adapter;
+pub mod roundtrip;
 
 mod sha256;
+pub mod stereo;
 pub mod typing;
 
 pub use document::{

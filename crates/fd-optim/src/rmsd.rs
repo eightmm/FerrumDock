@@ -6,7 +6,7 @@
 //! orientations are preserved.
 
 use fd_core::{Pose, Vec3};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
 /// Default RMSD diversity clustering threshold in angstroms.
@@ -272,6 +272,839 @@ impl AutomorphismGroup {
             exact: !truncated,
         })
     }
+
+    /// Enumerate graph automorphisms preserving `labels`, undirected typed `bonds`,
+    /// and declared stereochemistry/equivalence constraints (`stereo`), stopping once
+    /// more than `max_automorphisms` valid permutations exist.
+    ///
+    /// When `max_automorphisms == 0`, returns the trivial identity group with
+    /// [`RmsdSymmetryStatus::RawFallback`].
+    pub fn compute_stereo(
+        labels: &[GraphNodeLabel],
+        bonds: &[(usize, usize, u8)],
+        stereo: &StereoConstraints,
+        max_automorphisms: usize,
+    ) -> Result<(Self, RmsdSymmetryStatus), RmsdError> {
+        let n = labels.len();
+        if n == 0 {
+            return Err(RmsdError::EmptyCoordinates);
+        }
+        let adj = build_adjacency(n, bonds)?;
+        stereo.validate(n)?;
+        if max_automorphisms == 0 {
+            return Ok((Self::identity(n)?, RmsdSymmetryStatus::RawFallback));
+        }
+
+        let mut atom_eq_class: Vec<Option<u32>> = vec![None; n];
+        for eq in &stereo.equivalence_classes {
+            for &atom in &eq.atom_indices {
+                atom_eq_class[atom] = Some(eq.class_id);
+            }
+        }
+
+        let mut chiral_by_center: Vec<Option<&ChiralCenterConstraint>> = vec![None; n];
+        for center in &stereo.tetrahedral_centers {
+            chiral_by_center[center.center_atom] = Some(center);
+        }
+
+        let mut double_bonds_by_pair: BTreeMap<(usize, usize), &DoubleBondConstraint> =
+            BTreeMap::new();
+        let mut double_bonds_incident: Vec<Vec<&DoubleBondConstraint>> = vec![Vec::new(); n];
+        let mut double_bonds_involved: Vec<Vec<&DoubleBondConstraint>> = vec![Vec::new(); n];
+        for db in &stereo.double_bonds {
+            let pair = (db.atom_a.min(db.atom_b), db.atom_a.max(db.atom_b));
+            double_bonds_by_pair.insert(pair, db);
+            double_bonds_incident[db.atom_a].push(db);
+            double_bonds_incident[db.atom_b].push(db);
+            double_bonds_involved[db.atom_a].push(db);
+            double_bonds_involved[db.atom_b].push(db);
+            if let Some(ra) = db.ref_a {
+                double_bonds_involved[ra].push(db);
+            }
+            if let Some(rb) = db.ref_b {
+                double_bonds_involved[rb].push(db);
+            }
+        }
+
+        let mut chiral_involved: Vec<Vec<&ChiralCenterConstraint>> = vec![Vec::new(); n];
+        for center in &stereo.tetrahedral_centers {
+            chiral_involved[center.center_atom].push(center);
+            for &nb in &center.neighbors {
+                chiral_involved[nb].push(center);
+            }
+        }
+
+        #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+        struct AtomSig {
+            label: GraphNodeLabel,
+            eq_class: Option<u32>,
+            chiral_sig: Option<(bool, usize, bool)>,
+            db_sig: Vec<(u8, bool)>,
+            neighbors: Vec<(u8, GraphNodeLabel)>,
+        }
+
+        let signatures: Vec<AtomSig> = (0..n)
+            .map(|i| {
+                let mut neigh: Vec<(u8, GraphNodeLabel)> =
+                    adj[i].iter().map(|(&nb, &tag)| (tag, labels[nb])).collect();
+                neigh.sort();
+                let chiral_sig = chiral_by_center[i].map(|c| {
+                    (
+                        c.implicit_hydrogen,
+                        c.neighbors.len(),
+                        c.parity != StereoParity::Unspecified,
+                    )
+                });
+                let mut db_sig: Vec<(u8, bool)> = double_bonds_incident[i]
+                    .iter()
+                    .map(|db| {
+                        let family = match db.stereo {
+                            DoubleBondParity::E | DoubleBondParity::Z => 1,
+                            DoubleBondParity::Cis | DoubleBondParity::Trans => 2,
+                            DoubleBondParity::None => 3,
+                            DoubleBondParity::Unspecified => 4,
+                        };
+                        (family, db.ref_a.is_some() && db.ref_b.is_some())
+                    })
+                    .collect();
+                db_sig.sort();
+                AtomSig {
+                    label: labels[i],
+                    eq_class: atom_eq_class[i],
+                    chiral_sig,
+                    db_sig,
+                    neighbors: neigh,
+                }
+            })
+            .collect();
+
+        let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for i in 0..n {
+            for j in 0..n {
+                if signatures[i] == signatures[j] {
+                    buckets[i].push(j);
+                }
+            }
+            if let Some(pos) = buckets[i].iter().position(|&x| x == i) {
+                buckets[i].swap(0, pos);
+            }
+        }
+
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by_key(|&i| (buckets[i].len(), usize::MAX - adj[i].len(), i));
+
+        let mut perm = vec![usize::MAX; n];
+        let mut used = vec![false; n];
+        let mut permutations = Vec::new();
+        let mut truncated = false;
+
+        struct StereoCtx<'a> {
+            order: &'a [usize],
+            adj: &'a [BTreeMap<usize, u8>],
+            buckets: &'a [Vec<usize>],
+            chiral_by_center: &'a [Option<&'a ChiralCenterConstraint>],
+            chiral_involved: &'a [Vec<&'a ChiralCenterConstraint>],
+            double_bonds_by_pair: &'a BTreeMap<(usize, usize), &'a DoubleBondConstraint>,
+            double_bonds_involved: &'a [Vec<&'a DoubleBondConstraint>],
+            max_automorphisms: usize,
+            perm: &'a mut [usize],
+            used: &'a mut [bool],
+            permutations: &'a mut Vec<Vec<usize>>,
+            truncated: &'a mut bool,
+        }
+
+        fn dfs_stereo(depth: usize, ctx: &mut StereoCtx<'_>) {
+            if *ctx.truncated {
+                return;
+            }
+            if depth == ctx.order.len() {
+                if ctx.permutations.len() >= ctx.max_automorphisms {
+                    *ctx.truncated = true;
+                    return;
+                }
+                ctx.permutations.push(ctx.perm.to_vec());
+                return;
+            }
+            let u = ctx.order[depth];
+            for &v in &ctx.buckets[u] {
+                if ctx.used[v] {
+                    continue;
+                }
+                let adj_ok = ctx.adj[u].iter().all(|(&u_nb, &tag)| {
+                    let v_nb = ctx.perm[u_nb];
+                    v_nb == usize::MAX || ctx.adj[v].get(&v_nb) == Some(&tag)
+                });
+                if !adj_ok {
+                    continue;
+                }
+                ctx.perm[u] = v;
+                ctx.used[v] = true;
+
+                let chiral_ok = ctx.chiral_involved[u]
+                    .iter()
+                    .all(|center| check_chiral_when_ready(ctx.perm, center, ctx.chiral_by_center));
+                let db_ok = chiral_ok
+                    && ctx.double_bonds_involved[u].iter().all(|db| {
+                        check_double_bond_when_ready(ctx.perm, db, ctx.double_bonds_by_pair)
+                    });
+
+                if db_ok {
+                    dfs_stereo(depth + 1, ctx);
+                }
+
+                ctx.used[v] = false;
+                ctx.perm[u] = usize::MAX;
+                if *ctx.truncated {
+                    return;
+                }
+            }
+        }
+
+        let mut ctx = StereoCtx {
+            order: &order,
+            adj: &adj,
+            buckets: &buckets,
+            chiral_by_center: &chiral_by_center,
+            chiral_involved: &chiral_involved,
+            double_bonds_by_pair: &double_bonds_by_pair,
+            double_bonds_involved: &double_bonds_involved,
+            max_automorphisms,
+            perm: &mut perm,
+            used: &mut used,
+            permutations: &mut permutations,
+            truncated: &mut truncated,
+        };
+        dfs_stereo(0, &mut ctx);
+
+        let status = if truncated {
+            RmsdSymmetryStatus::Bounded {
+                cap: max_automorphisms,
+                truncated: true,
+            }
+        } else {
+            RmsdSymmetryStatus::Exact {
+                count: permutations.len(),
+            }
+        };
+
+        Ok((
+            Self {
+                atom_count: n,
+                permutations,
+                exact: !truncated,
+            },
+            status,
+        ))
+    }
+}
+
+fn build_adjacency(
+    n: usize,
+    bonds: &[(usize, usize, u8)],
+) -> Result<Vec<BTreeMap<usize, u8>>, RmsdError> {
+    let mut adj: Vec<BTreeMap<usize, u8>> = vec![BTreeMap::new(); n];
+    for &(a, b, tag) in bonds {
+        if a >= n || b >= n || a == b {
+            return Err(RmsdError::InvalidInput("invalid bond endpoint in graph"));
+        }
+        if adj[a].insert(b, tag).is_some() {
+            return Err(RmsdError::InvalidInput("duplicate bond in graph"));
+        }
+        adj[b].insert(a, tag);
+    }
+    Ok(adj)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StereoParity {
+    Cw,
+    Ccw,
+    #[default]
+    Unspecified,
+}
+
+impl StereoParity {
+    pub const fn flipped(self) -> Self {
+        match self {
+            Self::Cw => Self::Ccw,
+            Self::Ccw => Self::Cw,
+            Self::Unspecified => Self::Unspecified,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DoubleBondParity {
+    E,
+    Z,
+    Cis,
+    Trans,
+    None,
+    #[default]
+    Unspecified,
+}
+
+impl DoubleBondParity {
+    pub const fn flipped(self) -> Self {
+        match self {
+            Self::E => Self::Z,
+            Self::Z => Self::E,
+            Self::Cis => Self::Trans,
+            Self::Trans => Self::Cis,
+            Self::None => Self::None,
+            Self::Unspecified => Self::Unspecified,
+        }
+    }
+
+    pub const fn is_directional(self) -> bool {
+        matches!(self, Self::E | Self::Z | Self::Cis | Self::Trans)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ChiralCenterConstraint {
+    pub center_atom: usize,
+    pub neighbors: Vec<usize>,
+    pub parity: StereoParity,
+    pub implicit_hydrogen: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DoubleBondConstraint {
+    pub atom_a: usize,
+    pub atom_b: usize,
+    pub ref_a: Option<usize>,
+    pub ref_b: Option<usize>,
+    pub stereo: DoubleBondParity,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EquivalenceClassConstraint {
+    pub class_id: u32,
+    pub atom_indices: Vec<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct StereoConstraints {
+    pub tetrahedral_centers: Vec<ChiralCenterConstraint>,
+    pub double_bonds: Vec<DoubleBondConstraint>,
+    pub equivalence_classes: Vec<EquivalenceClassConstraint>,
+}
+
+impl StereoConstraints {
+    pub fn validate(&self, atom_count: usize) -> Result<(), RmsdError> {
+        let mut seen_centers = BTreeSet::new();
+        for c in &self.tetrahedral_centers {
+            if c.center_atom >= atom_count {
+                return Err(RmsdError::InvalidInput("chiral center_atom out of range"));
+            }
+            if !seen_centers.insert(c.center_atom) {
+                return Err(RmsdError::InvalidInput("duplicate chiral center_atom"));
+            }
+            let expected_deg = if c.implicit_hydrogen { 3 } else { 4 };
+            if c.neighbors.len() != expected_deg {
+                return Err(RmsdError::InvalidInput(
+                    "chiral center neighbor count mismatch",
+                ));
+            }
+            let mut uniq = BTreeSet::new();
+            for &nb in &c.neighbors {
+                if nb >= atom_count || nb == c.center_atom || !uniq.insert(nb) {
+                    return Err(RmsdError::InvalidInput(
+                        "invalid or duplicate chiral center neighbor",
+                    ));
+                }
+            }
+        }
+
+        let mut seen_bonds = BTreeSet::new();
+        for db in &self.double_bonds {
+            if db.atom_a >= atom_count || db.atom_b >= atom_count || db.atom_a == db.atom_b {
+                return Err(RmsdError::InvalidInput(
+                    "double bond endpoint out of range or self-loop",
+                ));
+            }
+            let pair = (db.atom_a.min(db.atom_b), db.atom_a.max(db.atom_b));
+            if !seen_bonds.insert(pair) {
+                return Err(RmsdError::InvalidInput("duplicate double bond constraint"));
+            }
+            if let Some(ra) = db.ref_a {
+                if ra >= atom_count || ra == db.atom_a || ra == db.atom_b {
+                    return Err(RmsdError::InvalidInput(
+                        "double bond ref_a out of range or equals endpoint",
+                    ));
+                }
+            }
+            if let Some(rb) = db.ref_b {
+                if rb >= atom_count || rb == db.atom_a || rb == db.atom_b {
+                    return Err(RmsdError::InvalidInput(
+                        "double bond ref_b out of range or equals endpoint",
+                    ));
+                }
+            }
+            if let (Some(ra), Some(rb)) = (db.ref_a, db.ref_b) {
+                if ra == rb {
+                    return Err(RmsdError::InvalidInput(
+                        "double bond ref_a and ref_b must be distinct",
+                    ));
+                }
+            }
+        }
+
+        let mut seen_classes = BTreeSet::new();
+        let mut seen_atoms = BTreeSet::new();
+        for eq in &self.equivalence_classes {
+            if !seen_classes.insert(eq.class_id) {
+                return Err(RmsdError::InvalidInput("duplicate equivalence class_id"));
+            }
+            if eq.atom_indices.is_empty() {
+                return Err(RmsdError::InvalidInput(
+                    "equivalence class atom_indices must not be empty",
+                ));
+            }
+            for &atom in &eq.atom_indices {
+                if atom >= atom_count {
+                    return Err(RmsdError::InvalidInput(
+                        "equivalence class atom index out of range",
+                    ));
+                }
+                if !seen_atoms.insert(atom) {
+                    return Err(RmsdError::InvalidInput(
+                        "atom appears in multiple equivalence classes or twice in one class",
+                    ));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    fn canonicalize(&self) -> Self {
+        let mut tetrahedral_centers = self.tetrahedral_centers.clone();
+        tetrahedral_centers.sort_by_key(|c| c.center_atom);
+
+        let mut double_bonds = self.double_bonds.clone();
+        double_bonds.sort_by_key(|db| (db.atom_a.min(db.atom_b), db.atom_a.max(db.atom_b)));
+
+        let mut equivalence_classes: Vec<EquivalenceClassConstraint> = self
+            .equivalence_classes
+            .iter()
+            .map(|eq| {
+                let mut atoms = eq.atom_indices.clone();
+                atoms.sort_unstable();
+                EquivalenceClassConstraint {
+                    class_id: eq.class_id,
+                    atom_indices: atoms,
+                }
+            })
+            .collect();
+        equivalence_classes.sort_by_key(|eq| eq.class_id);
+
+        Self {
+            tetrahedral_centers,
+            double_bonds,
+            equivalence_classes,
+        }
+    }
+}
+
+fn induced_perm_sign(mapped: &[usize], target: &[usize]) -> Option<i8> {
+    let k = mapped.len();
+    if k != target.len() || k > 4 {
+        return None;
+    }
+    let mut pos = [0usize; 4];
+    let mut used = [false; 4];
+    for (i, &val) in mapped.iter().enumerate() {
+        let j = target.iter().position(|&t| t == val)?;
+        if used[j] {
+            return None;
+        }
+        used[j] = true;
+        pos[i] = j;
+    }
+    let mut inversions = 0usize;
+    for i in 0..k {
+        for j in (i + 1)..k {
+            if pos[i] > pos[j] {
+                inversions += 1;
+            }
+        }
+    }
+    Some(if inversions % 2 == 0 { 1 } else { -1 })
+}
+
+fn check_chiral_when_ready(
+    perm: &[usize],
+    src: &ChiralCenterConstraint,
+    chiral_by_center: &[Option<&ChiralCenterConstraint>],
+) -> bool {
+    let dst_atom = perm[src.center_atom];
+    if dst_atom == usize::MAX {
+        return true;
+    }
+    let Some(dst) = chiral_by_center[dst_atom] else {
+        return false;
+    };
+    if src.implicit_hydrogen != dst.implicit_hydrogen || src.neighbors.len() != dst.neighbors.len()
+    {
+        return false;
+    }
+    let mut mapped = [0usize; 4];
+    let k = src.neighbors.len();
+    for (i, &nb) in src.neighbors.iter().enumerate() {
+        let m = perm[nb];
+        if m == usize::MAX {
+            return true;
+        }
+        mapped[i] = m;
+    }
+    let Some(sign) = induced_perm_sign(&mapped[..k], &dst.neighbors) else {
+        return false;
+    };
+    match (src.parity, dst.parity) {
+        (StereoParity::Unspecified, StereoParity::Unspecified) => true,
+        (StereoParity::Unspecified, _) | (_, StereoParity::Unspecified) => false,
+        (a, b) if a == b => sign == 1,
+        _ => sign == -1,
+    }
+}
+
+fn check_double_bond_when_ready(
+    perm: &[usize],
+    src: &DoubleBondConstraint,
+    double_bonds_by_pair: &BTreeMap<(usize, usize), &DoubleBondConstraint>,
+) -> bool {
+    let a_prime = perm[src.atom_a];
+    let b_prime = perm[src.atom_b];
+    if a_prime == usize::MAX || b_prime == usize::MAX {
+        return true;
+    }
+    let key = (a_prime.min(b_prime), a_prime.max(b_prime));
+    let Some(&dst) = double_bonds_by_pair.get(&key) else {
+        return false;
+    };
+    if !src.stereo.is_directional() {
+        return dst.stereo == src.stereo;
+    }
+    let (target_ref_a, target_ref_b) = if a_prime == dst.atom_a && b_prime == dst.atom_b {
+        (dst.ref_a, dst.ref_b)
+    } else {
+        (dst.ref_b, dst.ref_a)
+    };
+    match (src.ref_a, src.ref_b, target_ref_a, target_ref_b) {
+        (Some(sra), Some(srb), Some(dra), Some(drb)) => {
+            let mra = perm[sra];
+            let mrb = perm[srb];
+            if mra == usize::MAX || mrb == usize::MAX {
+                return true;
+            }
+            let flipped = (mra != dra) ^ (mrb != drb);
+            let expected = if flipped {
+                src.stereo.flipped()
+            } else {
+                src.stereo
+            };
+            dst.stereo == expected
+        }
+        (None, None, None, None) => dst.stereo == src.stereo,
+        _ => false,
+    }
+}
+
+fn signed_tetra_volume(
+    coords: &[Vec3],
+    center: usize,
+    neighbors: &[usize],
+    implicit_h: bool,
+) -> f64 {
+    if implicit_h {
+        if neighbors.len() != 3 {
+            return 0.0;
+        }
+        let c = coords[center];
+        let v0 = coords[neighbors[0]] - c;
+        let v1 = coords[neighbors[1]] - c;
+        let v2 = coords[neighbors[2]] - c;
+        v0.dot(v1.cross(v2))
+    } else {
+        if neighbors.len() != 4 {
+            return 0.0;
+        }
+        let p0 = coords[neighbors[0]];
+        let v1 = coords[neighbors[1]] - p0;
+        let v2 = coords[neighbors[2]] - p0;
+        let v3 = coords[neighbors[3]] - p0;
+        v1.dot(v2.cross(v3))
+    }
+}
+
+/// Symmetry enumeration completeness and fallback status for stereo-aware RMSD.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RmsdSymmetryStatus {
+    Exact { count: usize },
+    Bounded { cap: usize, truncated: bool },
+    RawFallback,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StereoRmsdMeasurement {
+    pub rmsd_angstrom: f64,
+    pub status: RmsdSymmetryStatus,
+    pub best_permutation: Vec<usize>,
+    pub cache_hit: bool,
+    pub metric_name: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct AutomorphismCacheKey {
+    labels: Vec<GraphNodeLabel>,
+    bonds: Vec<(usize, usize, u8)>,
+    stereo: StereoConstraints,
+    max_automorphisms: usize,
+}
+
+impl AutomorphismCacheKey {
+    fn from_parts(
+        labels: &[GraphNodeLabel],
+        bonds: &[(usize, usize, u8)],
+        stereo: &StereoConstraints,
+        max_automorphisms: usize,
+    ) -> Self {
+        let mut canon_bonds: Vec<(usize, usize, u8)> = bonds
+            .iter()
+            .map(|&(a, b, tag)| (a.min(b), a.max(b), tag))
+            .collect();
+        canon_bonds.sort_unstable();
+        Self {
+            labels: labels.to_vec(),
+            bonds: canon_bonds,
+            stereo: stereo.canonicalize(),
+            max_automorphisms,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CachedAutomorphisms {
+    group: AutomorphismGroup,
+    status: RmsdSymmetryStatus,
+}
+
+/// Deterministic bounded LRU cache for stereo-aware molecular graph automorphisms.
+#[derive(Clone, Debug)]
+pub struct AutomorphismCache {
+    max_entries: usize,
+    entries: BTreeMap<AutomorphismCacheKey, CachedAutomorphisms>,
+    lru_order: VecDeque<AutomorphismCacheKey>,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+impl Default for AutomorphismCache {
+    fn default() -> Self {
+        Self {
+            max_entries: 128,
+            entries: BTreeMap::new(),
+            lru_order: VecDeque::new(),
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        }
+    }
+}
+
+impl AutomorphismCache {
+    pub fn new(max_entries: usize) -> Result<Self, RmsdError> {
+        if max_entries == 0 {
+            return Err(RmsdError::InvalidInput(
+                "automorphism cache max_entries must be at least 1",
+            ));
+        }
+        Ok(Self {
+            max_entries,
+            entries: BTreeMap::new(),
+            lru_order: VecDeque::new(),
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        })
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.max_entries
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    pub fn misses(&self) -> u64 {
+        self.misses
+    }
+
+    pub fn evictions(&self) -> u64 {
+        self.evictions
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.lru_order.clear();
+    }
+
+    fn touch_lru(&mut self, key: &AutomorphismCacheKey) {
+        if let Some(pos) = self.lru_order.iter().position(|k| k == key) {
+            self.lru_order.remove(pos);
+        }
+        self.lru_order.push_back(key.clone());
+    }
+
+    pub fn get_or_compute(
+        &mut self,
+        labels: &[GraphNodeLabel],
+        bonds: &[(usize, usize, u8)],
+        stereo: &StereoConstraints,
+        max_automorphisms: usize,
+    ) -> Result<(AutomorphismGroup, RmsdSymmetryStatus, bool), RmsdError> {
+        let key = AutomorphismCacheKey::from_parts(labels, bonds, stereo, max_automorphisms);
+        if let Some(found) = self.entries.get(&key).cloned() {
+            self.hits += 1;
+            self.touch_lru(&key);
+            return Ok((found.group, found.status, true));
+        }
+        self.misses += 1;
+        let (group, status) =
+            AutomorphismGroup::compute_stereo(labels, bonds, stereo, max_automorphisms)?;
+        if self.entries.len() >= self.max_entries {
+            if let Some(evicted) = self.lru_order.pop_front() {
+                self.entries.remove(&evicted);
+                self.evictions += 1;
+            }
+        }
+        self.lru_order.push_back(key.clone());
+        self.entries.insert(
+            key,
+            CachedAutomorphisms {
+                group: group.clone(),
+                status,
+            },
+        );
+        Ok((group, status, false))
+    }
+}
+
+/// Compute receptor-frame heavy-atom RMSD over stereo-preserving graph automorphisms.
+///
+/// Rejects any candidate atom permutation that violates chiral center parity
+/// (permutation parity flip or 3D signed-volume inversion), double-bond E/Z
+/// stereochemistry, or chemical equivalence class membership.
+///
+/// Setting `max_automorphisms == 0` disables automorphism search and explicitly
+/// returns [`RmsdSymmetryStatus::RawFallback`] using direct atom order.
+pub fn sym_rmsd_stereo(
+    a: &[Vec3],
+    b: &[Vec3],
+    labels: &[GraphNodeLabel],
+    bonds: &[(usize, usize, u8)],
+    stereo: &StereoConstraints,
+    max_automorphisms: usize,
+    cache: Option<&mut AutomorphismCache>,
+) -> Result<StereoRmsdMeasurement, RmsdError> {
+    validate_coord_pair(a, b)?;
+    let n = a.len();
+    if labels.len() != n {
+        return Err(RmsdError::LengthMismatch {
+            expected: n,
+            actual: labels.len(),
+        });
+    }
+    if max_automorphisms == 0 {
+        build_adjacency(n, bonds)?;
+        stereo.validate(n)?;
+        return Ok(StereoRmsdMeasurement {
+            rmsd_angstrom: direct_rmsd(a, b)?,
+            status: RmsdSymmetryStatus::RawFallback,
+            best_permutation: (0..n).collect(),
+            cache_hit: false,
+            metric_name: "direct-atom-order-raw-fallback",
+        });
+    }
+
+    let (group, mut status, cache_hit) = match cache {
+        Some(c) => c.get_or_compute(labels, bonds, stereo, max_automorphisms)?,
+        None => {
+            let (g, s) =
+                AutomorphismGroup::compute_stereo(labels, bonds, stereo, max_automorphisms)?;
+            (g, s, false)
+        }
+    };
+
+    const VOL_EPS: f64 = 1e-6;
+    let mut best_sq = f64::INFINITY;
+    let mut best_perm: Option<Vec<usize>> = None;
+    let mut valid_3d_count = 0usize;
+
+    for perm in &group.permutations {
+        let vol_ok = stereo.tetrahedral_centers.iter().all(|src| {
+            if src.parity == StereoParity::Unspecified {
+                return true;
+            }
+            let v_src =
+                signed_tetra_volume(a, src.center_atom, &src.neighbors, src.implicit_hydrogen);
+            if v_src.abs() <= VOL_EPS {
+                return true;
+            }
+            let dst_atom = perm[src.center_atom];
+            let mapped_neighbors: Vec<usize> = src.neighbors.iter().map(|&nb| perm[nb]).collect();
+            let v_dst = signed_tetra_volume(a, dst_atom, &mapped_neighbors, src.implicit_hydrogen);
+            v_dst.abs() <= VOL_EPS || v_src.signum() == v_dst.signum()
+        });
+        if !vol_ok {
+            continue;
+        }
+        valid_3d_count += 1;
+        let sum_sq: f64 = (0..n).map(|i| (a[i] - b[perm[i]]).norm_sq()).sum();
+        if !sum_sq.is_finite() {
+            return Err(RmsdError::NonFiniteCoordinates);
+        }
+        if sum_sq < best_sq {
+            best_sq = sum_sq;
+            best_perm = Some(perm.clone());
+        }
+    }
+
+    let Some(best_permutation) = best_perm else {
+        return Err(RmsdError::EmptyAutomorphisms);
+    };
+
+    if let RmsdSymmetryStatus::Exact { .. } = status {
+        status = RmsdSymmetryStatus::Exact {
+            count: valid_3d_count,
+        };
+    }
+
+    let metric_name = match status {
+        RmsdSymmetryStatus::Exact { .. } => "stereo-automorphism-exact-rmsd",
+        RmsdSymmetryStatus::Bounded { .. } => "stereo-automorphism-bounded-rmsd",
+        RmsdSymmetryStatus::RawFallback => "direct-atom-order-raw-fallback",
+    };
+
+    Ok(StereoRmsdMeasurement {
+        rmsd_angstrom: (best_sq / n as f64).sqrt(),
+        status,
+        best_permutation,
+        cache_hit,
+        metric_name,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

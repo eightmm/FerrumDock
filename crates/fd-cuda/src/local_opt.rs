@@ -77,7 +77,7 @@ pub struct FdTorsionJointU32 {
 
 /// Device local optimization parameters and pivot in C layout.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FdLocalOptConfigF32 {
     pub pivot_x: f32,
     pub pivot_y: f32,
@@ -383,7 +383,7 @@ impl LocalOptVariantParams {
 }
 
 /// Reject XS atoms whose radius or flags differ from `profile`'s table.
-fn validate_ligand_profile(
+pub(crate) fn validate_ligand_profile(
     ligand: &LocalOptLigandDesc,
     profile: CudaScoringProfile,
 ) -> Result<(), CudaError> {
@@ -557,7 +557,7 @@ impl LocalOptLigandDesc {
         Ok(())
     }
 
-    fn flatten_joints(&self) -> (Vec<FdTorsionJointU32>, Vec<u32>) {
+    pub(crate) fn flatten_joints(&self) -> (Vec<FdTorsionJointU32>, Vec<u32>) {
         let mut joints = Vec::with_capacity(self.joints.len());
         let mut moving = Vec::new();
         for joint in &self.joints {
@@ -623,7 +623,7 @@ pub struct LocalOptBatchResult {
     pub timing: PairBatchTiming,
 }
 
-fn validate_weights(weights: FdVinaWeightsF32) -> Result<(), CudaError> {
+pub(crate) fn validate_weights(weights: FdVinaWeightsF32) -> Result<(), CudaError> {
     if ![
         weights.gauss1,
         weights.gauss2,
@@ -643,7 +643,7 @@ fn validate_weights(weights: FdVinaWeightsF32) -> Result<(), CudaError> {
     Ok(())
 }
 
-fn validate_poses(
+pub(crate) fn validate_poses(
     poses: &[LocalOptPoseF32],
     num_torsions: usize,
     num_atoms: usize,
@@ -706,6 +706,7 @@ fn validate_poses(
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub struct GpuLocalOptWorkspace {
     context: std::sync::Arc<crate::CudaContext>,
+    module: std::sync::Arc<crate::CudaModule>,
     /// Indexed like [`CudaLocalOptimizerVariant::ALL`].
     functions: [crate::CudaFunction; 4],
     profile: CudaScoringProfile,
@@ -734,6 +735,7 @@ pub struct GpuLocalOptWorkspace {
     num_pairs: u32,
     total_moving: usize,
     max_batch_size: usize,
+    ptx_source: &'static str,
 }
 
 #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
@@ -804,7 +806,12 @@ impl GpuLocalOptWorkspace {
         {
             let context = std::sync::Arc::clone(grid.context());
             let module = crate::CudaModule::load(context, LOCAL_OPT_PTX)?;
-            Self::with_module(grid, module, ligand, weights, max_batch_size)
+            let ptx_source = if cfg!(fd_cuda_nvcc_ptx) {
+                "nvcc"
+            } else {
+                "bundled"
+            };
+            Self::with_module_and_source(grid, module, ptx_source, ligand, weights, max_batch_size)
         }
         #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
         {
@@ -813,10 +820,64 @@ impl GpuLocalOptWorkspace {
         }
     }
 
+    /// Allocate reusable device workspace using a caller-supplied PTX module
+    /// (e.g. `kernels/rust-ptx/fd_cuda_kernels.ptx`).
+    pub fn with_ptx(
+        grid: &GpuReceptorGrid,
+        ptx: &str,
+        ligand: &LocalOptLigandDesc,
+        weights: FdVinaWeightsF32,
+        max_batch_size: usize,
+    ) -> Result<Self, CudaError> {
+        ligand.validate()?;
+        validate_weights(weights)?;
+        validate_ligand_profile(ligand, grid.profile())?;
+        if max_batch_size == 0 || u32::try_from(max_batch_size).is_err() {
+            return Err(CudaError::InvalidInput(
+                "max_batch_size must be in 1..=u32::MAX",
+            ));
+        }
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            let context = std::sync::Arc::clone(grid.context());
+            let module = crate::CudaModule::load(context, ptx)?;
+            Self::with_module_and_source(
+                grid,
+                module,
+                "custom-ptx",
+                ligand,
+                weights,
+                max_batch_size,
+            )
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        {
+            let _ = (grid, ptx);
+            Err(CudaError::DriverLibraryUnavailable)
+        }
+    }
+
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     pub(crate) fn with_module(
         grid: &GpuReceptorGrid,
         module: std::sync::Arc<crate::CudaModule>,
+        ligand: &LocalOptLigandDesc,
+        weights: FdVinaWeightsF32,
+        max_batch_size: usize,
+    ) -> Result<Self, CudaError> {
+        let ptx_source = if cfg!(fd_cuda_nvcc_ptx) {
+            "nvcc"
+        } else {
+            "bundled"
+        };
+        Self::with_module_and_source(grid, module, ptx_source, ligand, weights, max_batch_size)
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn with_module_and_source(
+        grid: &GpuReceptorGrid,
+        module: std::sync::Arc<crate::CudaModule>,
+        ptx_source: &'static str,
         ligand: &LocalOptLigandDesc,
         weights: FdVinaWeightsF32,
         max_batch_size: usize,
@@ -902,6 +963,7 @@ impl GpuLocalOptWorkspace {
 
         Ok(Self {
             context,
+            module,
             functions,
             profile,
             stream,
@@ -929,6 +991,7 @@ impl GpuLocalOptWorkspace {
             num_pairs: ligand.intra_pairs.len() as u32,
             total_moving,
             max_batch_size,
+            ptx_source,
         })
     }
 
@@ -967,6 +1030,27 @@ impl GpuLocalOptWorkspace {
         &mut self,
         grid: &GpuReceptorGrid,
         variant: CudaLocalOptimizerVariant,
+        poses: &[LocalOptPoseF32],
+        options: LocalOptOptions,
+        params: LocalOptVariantParams,
+    ) -> Result<LocalOptBatchResult, CudaError> {
+        self.minimize_batch_with_variant_and_mapping(
+            grid,
+            variant,
+            crate::GridKernelMapping::ThreadPerPose,
+            poses,
+            options,
+            params,
+        )
+    }
+
+    /// Minimize a batch with an explicit optimizer variant and execution mapping
+    /// (`ThreadPerPose` vs cooperative `WarpPerPose`).
+    pub fn minimize_batch_with_variant_and_mapping(
+        &mut self,
+        grid: &GpuReceptorGrid,
+        variant: CudaLocalOptimizerVariant,
+        mapping: crate::GridKernelMapping,
         poses: &[LocalOptPoseF32],
         options: LocalOptOptions,
         params: LocalOptVariantParams,
@@ -1058,7 +1142,23 @@ impl GpuLocalOptWorkspace {
             let begin = crate::CudaEvent::create(Arc::clone(&self.context))?;
             let end = crate::CudaEvent::create(Arc::clone(&self.context))?;
             begin.record(&self.stream)?;
-            let function = &self.functions[variant as usize];
+            let warp_function;
+            let function = match mapping {
+                crate::GridKernelMapping::ThreadPerPose => &self.functions[variant as usize],
+                crate::GridKernelMapping::WarpPerPose => {
+                    let warp_name = match variant {
+                        CudaLocalOptimizerVariant::Opt00Bfgs => "fd_vina_local_opt_bfgs_warp_f32",
+                        CudaLocalOptimizerVariant::Opt01Lbfgs => "fd_vina_local_opt_lbfgs_warp_f32",
+                        _ => {
+                            return Err(CudaError::InvalidInput(
+                                "warp-per-pose mapping is only supported for OPT-00 BFGS and OPT-01 L-BFGS",
+                            ));
+                        }
+                    };
+                    warp_function = self.module.function(warp_name)?;
+                    &warp_function
+                }
+            };
             function.launch_local_opt(
                 &self.stream,
                 grid.values(),
@@ -1085,6 +1185,7 @@ impl GpuLocalOptWorkspace {
                 self.num_pairs,
                 poses.len() as u32,
                 self.total_moving,
+                mapping,
             )?;
             if let Err(err) = end.record(&self.stream).and_then(|()| end.synchronize()) {
                 let _ = self.stream.synchronize();
@@ -1164,11 +1265,7 @@ impl GpuLocalOptWorkspace {
                     device_name: info.name.clone(),
                     driver_version: info.driver_version,
                     compute_capability: (info.compute_major, info.compute_minor),
-                    ptx_source: if cfg!(fd_cuda_nvcc_ptx) {
-                        "nvcc"
-                    } else {
-                        "bundled"
-                    },
+                    ptx_source: self.ptx_source,
                 },
             })
         }

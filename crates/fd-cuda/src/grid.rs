@@ -431,12 +431,57 @@ impl crate::CudaSession {
         weights: FdVinaWeightsF32,
         profile: CudaScoringProfile,
     ) -> Result<(GpuReceptorGrid, PairBatchTiming), CudaError> {
+        let ptx_source = if cfg!(fd_cuda_nvcc_ptx) {
+            "nvcc"
+        } else {
+            "bundled"
+        };
+        self.build_grid_with_module(
+            &self.grid_module,
+            ptx_source,
+            header,
+            receptor_sites,
+            weights,
+            profile,
+        )
+    }
+
+    /// Build all 19 probe-type grids in device memory using a caller-supplied
+    /// PTX module containing `fd_vina_build_grid_f32`.
+    pub fn build_grid_on_device_with_ptx(
+        &self,
+        ptx: &str,
+        header: FdGridHeaderF32,
+        receptor_sites: &[FdAtomSiteF32],
+        weights: FdVinaWeightsF32,
+        profile: CudaScoringProfile,
+    ) -> Result<(GpuReceptorGrid, PairBatchTiming), CudaError> {
+        let module = crate::CudaModule::load(std::sync::Arc::clone(&self.context), ptx)?;
+        self.build_grid_with_module(
+            &module,
+            "custom-ptx",
+            header,
+            receptor_sites,
+            weights,
+            profile,
+        )
+    }
+
+    fn build_grid_with_module(
+        &self,
+        module: &std::sync::Arc<crate::CudaModule>,
+        ptx_source: &'static str,
+        header: FdGridHeaderF32,
+        receptor_sites: &[FdAtomSiteF32],
+        weights: FdVinaWeightsF32,
+        profile: CudaScoringProfile,
+    ) -> Result<(GpuReceptorGrid, PairBatchTiming), CudaError> {
         use std::{sync::Arc, time::Instant};
         let len = validate_grid_build(self.info.ordinal, header, receptor_sites, weights)?;
         let start = Instant::now();
         let c = &self.context;
         let stream = crate::CudaStream::create(Arc::clone(c))?;
-        let function = self.grid_module.function("fd_vina_build_grid_f32")?;
+        let function = module.function("fd_vina_build_grid_f32")?;
         let sites = crate::CudaBuffer::alloc(Arc::clone(c), receptor_sites.len().max(1))?;
         let values = crate::CudaBuffer::alloc(Arc::clone(c), len)?;
         let device_header = crate::CudaBuffer::alloc(Arc::clone(c), 1)?;
@@ -473,7 +518,7 @@ impl crate::CudaSession {
         }
         let grid = GpuReceptorGrid {
             context: Arc::clone(c),
-            module: Arc::clone(&self.grid_module),
+            module: Arc::clone(module),
             values,
             header: device_header,
             host_header: header,
@@ -489,11 +534,7 @@ impl crate::CudaSession {
             device_name: self.info.name.clone(),
             driver_version: self.info.driver_version,
             compute_capability: (self.info.compute_major, self.info.compute_minor),
-            ptx_source: if cfg!(fd_cuda_nvcc_ptx) {
-                "nvcc"
-            } else {
-                "bundled"
-            },
+            ptx_source,
         };
         Ok((grid, timing))
     }
@@ -521,8 +562,15 @@ pub fn evaluate_poses_grid_gpu(
     }
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     {
-        evaluate(
+        let ptx_source = if cfg!(fd_cuda_nvcc_ptx) {
+            "nvcc"
+        } else {
+            "bundled"
+        };
+        evaluate_with_module(
             grid,
+            &grid.module,
+            ptx_source,
             atoms,
             intra_pairs,
             weights,
@@ -537,9 +585,54 @@ pub fn evaluate_poses_grid_gpu(
         Err(CudaError::DriverLibraryUnavailable)
     }
 }
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-fn evaluate(
+
+/// Evaluate pose-major coordinates using a caller-supplied PTX module
+/// (e.g. `kernels/rust-ptx/fd_cuda_kernels.ptx`).
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_poses_grid_with_ptx(
     grid: &GpuReceptorGrid,
+    ptx: &str,
+    atoms: &[FdLigandAtomTemplateF32],
+    intra_pairs: &[FdIntraPairU32],
+    weights: FdVinaWeightsF32,
+    pose_coords: &[FdVec3F32],
+    num_poses: usize,
+    mapping: GridKernelMapping,
+) -> Result<PoseGridBatchResult, CudaError> {
+    validate_batch(atoms, intra_pairs, weights, pose_coords, num_poses)?;
+    if grid.profile() != CudaScoringProfile::Vina {
+        return Err(CudaError::InvalidInput(
+            "pose grid evaluation supports only Vina intramolecular terms",
+        ));
+    }
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    {
+        let module = crate::CudaModule::load(std::sync::Arc::clone(&grid.context), ptx)?;
+        evaluate_with_module(
+            grid,
+            &module,
+            "custom-ptx",
+            atoms,
+            intra_pairs,
+            weights,
+            pose_coords,
+            num_poses,
+            mapping,
+        )
+    }
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+    {
+        let _ = (grid, ptx, mapping);
+        Err(CudaError::DriverLibraryUnavailable)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[allow(clippy::too_many_arguments)]
+fn evaluate_with_module(
+    grid: &GpuReceptorGrid,
+    module: &std::sync::Arc<crate::CudaModule>,
+    ptx_source: &'static str,
     atoms: &[FdLigandAtomTemplateF32],
     pairs: &[FdIntraPairU32],
     weights: FdVinaWeightsF32,
@@ -551,7 +644,7 @@ fn evaluate(
     let start = Instant::now();
     let c = &grid.context;
     let stream = crate::CudaStream::create(Arc::clone(c))?;
-    let function = grid.module.function(match mapping {
+    let function = module.function(match mapping {
         GridKernelMapping::ThreadPerPose => "fd_vina_grid_pose_thread_f32",
         GridKernelMapping::WarpPerPose => "fd_vina_grid_pose_warp_f32",
     })?;
@@ -626,11 +719,7 @@ fn evaluate(
             device_name: grid.info.name.clone(),
             driver_version: grid.info.driver_version,
             compute_capability: (grid.info.compute_major, grid.info.compute_minor),
-            ptx_source: if cfg!(fd_cuda_nvcc_ptx) {
-                "nvcc"
-            } else {
-                "bundled"
-            },
+            ptx_source,
         },
     })
 }

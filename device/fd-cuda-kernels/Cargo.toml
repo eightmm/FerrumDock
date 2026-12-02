@@ -1,0 +1,14 @@
+[package]
+name = "fd-cuda-kernels"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Standalone workspace so host FerrumDock remains pinned to 1.85.1.
+[workspace]
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]
+cuda-device = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "32b93c104dc6e6445a9884f8e16f4862f2da951f" }
