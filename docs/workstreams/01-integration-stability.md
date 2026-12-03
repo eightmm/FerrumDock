@@ -81,3 +81,114 @@ Additional Draft PRs, independently based on 25590a9f:
 - [#38 WS19](https://github.com/eightmm/FerrumDock/pull/38): conditional initialization and staged scientific search effort.
 
 Implementation order: #22/#23 common evaluator and ledger first; #32 shared prepared identity and #36 finalization follow the common boundary; #34 archive implements the selection policy consumed by them. #33 owns geometry-specific optimization, #35 owns CPU workspace/parallel execution and #27 owns equivalent scoring arithmetic. Device kernels are integrated after #21 parity and in coordination with #24/#25 resource and launch layouts. #37/#38 are opt-in research, not initial release gates. #31 owns comparative measurement; do not combine optional algorithms into a Cartesian-product sweep. Recheck all branches at execution time and serialize overlapping code edits. These designs require neither automatic merge nor default cutover.
+
+
+## Owner priority update — 2026-12-03: execution and search first
+
+Current main inspected at [890fb4d6](https://github.com/eightmm/FerrumDock/commit/890fb4d6b53b26a6cf947a0d4053de5cd7c6d601),
+not the original WS01 base. This is the controlling priority for the next
+implementation increments; the other workstream documents describe details,
+not separate competing execution roadmaps.
+
+**Do not start dataset acquisition, large-scale decoy generation, feature
+matrix export, parameter fitting, hard-negative mining or affinity training
+(CAL-01..08 in #40) now.** Keep #40 for later explicit owner activation.
+Use already available prepared fixtures and synthetic inputs for correctness,
+profiling, small controlled search/quality comparisons and EFF component
+oracle tests. This is not a restriction on ordinary chemistry preparation
+needed for a supported classical workload. No new neural inference or ML
+dependencies. Keep fixed, versioned EFF-Dock-derived Physical parameters for
+the FerrumScore lane (#28/#39); changes to runtime computation should not
+silently change its functional form or the reference scoring profiles.
+
+### New baseline: reuse, do not rebuild
+
+- Main 53b663e0 added CPU grid slabs, ligand-type-masked grids, CPU search
+  parallelism and resolved DOF-scaled budgets. Regress exact work and score
+  semantics before additional CPU tuning.
+- Main 890fb4d6 adds opt-in resident-MC concurrency for distinct-ligand
+  homogeneous groups via multiple CUDA streams, pinned host buffers and
+  asynchronous H2D/D2H calls. This is NOT yet a single ragged kernel launch
+  over distinct ligand topologies. Do not create another stream executor.
+  The latest [CI](https://github.com/eightmm/FerrumDock/actions/runs/47064468793)
+  was in progress when inspected; live multi-stream throughput, correctness
+  and memory safety are not established by that commit message.
+- Previous full CPU CI at 30aed15b failed; the known 3ptb prefilter assertion
+  at dock_real_pdb.rs:1314 also fails in #39. Diagnose the fixed-seed
+  trajectory/fixture assumption before changing tests. #39 contains a
+  proposed CPU direct S0 and partial S1 reference, not a supported
+  CUDA/docking profile. Preserve its experimental isolation.
+- CR-08 still gates Rust as the default GPU implementation. No new C++
+  optimization fork and no cuTile project: cuda-oxide remains the Rust-first
+  direction, with validated C++/PTX retained for differential comparison
+  and explicit fallback selection until promotion.
+
+### Execution sequence and concrete exit gates
+
+| Priority | Existing owners | Next implementation increment and evidence |
+| --- | --- | --- |
+| P0-0 correctness/safety | #20, #21, #25, #36 | Recover full CPU CI. Review new async DMA ownership and all failure paths, run real-GPU solo vs concurrent equivalence and memory/race checks; do not optimize over unresolved correctness. Instrument CR-08 first-divergence tracing with exact starts, chart, grid, value/gradient, trial acceptance and curvature reset. |
+| P0-1 common hot path | #22, #23, #32 | Extract incremental prepared task, evaluator and result/ledger boundaries, share immutable preparation/grid across seeds, use reusable typed workspace and stable logical IDs. No second runtime or broad framework; preserve current CLI and exact seed/effort semantics. |
+| P0-2 GPU kernel compute | #21, #27, #33, #29 | Profile existing Rust thread/warp kernels on small, medium and high-DOF fixtures; measure grid build, pair and coordinate/projected gradient, line-search trials, optimizer updates. Reuse cell bins and precomputed pair coefficients; exact sparse cutoffs, coalesced layouts, fragment-tree forward kinematics and postorder torque accumulation, energy-only trial fast path only when it evaluates the identical scalar. Select warp/thread/block mapping from measurements; block is conditional, not an assumed existing variant. |
+| P0-3 GPU resident/throughput | #24, #25, #34 | Validate the new multi-stream path as a baseline; add actual same-grid heterogeneous device ABI/launch using existing checked spans, per-chain scratch and caps. Extend to resident MC with independent RNG, bounded chunks, candidate archives and safe leases. Compare sequential, homogeneous, multi-stream and mixed-layout paths; retain whichever wins for each workload. Multi-grid mixing only after same-grid correctness and demonstrated need. |
+| P0-4 search and local solver | #23, #29, #32, #34, #36, #38 | First make MC + BFGS/L-BFGS work/termination comparable. Test L-BFGS histories, geometry-aware scaling, safeguarded Armijo/energy-only trials, exact gradient projection; preserve distinct current/best and candidates rejected by MC when required by archive policy. Test deterministic initial sampling, DOF-aware and staged budgets under fixed total work/time. Finalize with validity, direct refine and symmetry-aware rerank/cluster. Use host MC/CSA/LGA library comparisons only after baseline; port a winning strategy to GPU conditionally. |
+| P1 fixed-parameter custom SF | #28, #39, #22, #27 | Complete chosen EFF-inspired terms and validated chemistry features/gradient projection in CPU FP64; integrate direct scorer and local solve using common executor, then device implementation. No fitted parameters. Add radial/channel grids only for exactly factorizable terms; direct sparse directional/group/saturated terms and their actual derivatives. Keep Vina/Vinardo/AD4 independent. |
+| P1 scaling/runtime | #25, #30, #35 | Reuse pinned pools, event-owned buffers and workspace, measure free VRAM and hard credit limits, actual overlap, dynamic GPU affinity scheduling and task recovery. Bound CPU threads across workers and use existing exact CPU oracle; no duplicate scheduler. Verify physical 1/2/4 GPU scaling only on assigned hardware. |
+| Continuous evidence | #31 | Tiny reproducible workload and profile captures alongside every hot-path change; independent quality/time checks on fixed existing fixtures. No bulk dataset preparation or weight fitting. |
+
+P0-0/P0-1 unblock the shared integration surfaces. CPU-only reference,
+instrumentation, and isolated math work may proceed concurrently without
+touching the same device/kernel files. P0-2/3/4 are iterative: choose measured
+bottlenecks and scientific quality limits, not a blanket order that stalls
+all useful work. #28/#39 reference work can proceed independently with fixed
+parameters; prioritize only features necessary to evaluate the chosen score
+correctly, not the later CAL pipeline.
+
+### Specific safety gate for the new driver path
+
+In 890fb4d6 driver.rs, copy_from_pinned_async/copy_to_pinned_async return
+Result<(), CudaError> while pinned memory exposes as_slice/as_mut_slice and
+Drop. Context and length checks do not by themselves enforce the lifetime or
+exclusivity of the underlying host/device allocation until DMA completion.
+mc.rs has in-flight/poisoned state and PendingMcChunk/GpuMcWorkspace Drop
+synchronization; audit all enqueue, partial-failure, collect, abort, event
+error and drop paths and the safe API exposure before widening concurrency.
+The source observation is an API invariant concern, not a reproduced race.
+
+Use a narrow owner-controlled async boundary or an owning in-flight transfer
+with inaccessible buffers until confirmed completion, including the device
+buffer and grid leases. Do not rely on a safe borrowed guard whose destructor
+alone is required for soundness (it can be forgotten). No host read/write or
+buffer reuse/free while DMA is outstanding; synchronization failure must
+quarantine/retain resources or safely terminate the context rather than
+treat them as completed. Ensure attempted work and failed timings are
+settled once. Add regressions for early errors and cancellation after enqueue,
+context mismatch, duplicate/stale completion, premature reuse and grid
+eviction. Profile only after these invariants hold.
+
+### Measurement protocol: performance is quality-constrained
+
+Use one fixed revision and exact input/parameter/artifact identity per arm.
+Existing 3ptb/1stp/1hsg/10gs and synthetic mixed-topology cases are initial
+smoke/profile fixtures, not a population-wide quality claim. Include same-grid
+distinct ligands, paired receptors, high torsion counts and multi-seed
+homogeneous workloads as supported; record unsupported cases. Compare
+explicit fixed effort first, then fixed wall-time or matched quality with
+separate run budgets. Maintain exact evaluation/proposal/attempt accounting,
+RNG scope, pose validity, top-1/top-k and candidate diversity; do not call a
+smaller scientific workload a kernel acceleration.
+
+Record release build and PTX hashes, GPU/driver/compiler, precision/math
+mode, seeds, stage wall time, launches, transfer bytes, registers/spills,
+achieved occupancy, memory peak/bandwidth and divergence where measurable,
+p50/p95 task latency, throughput, and all failures. Distinguish overlapping
+stage sums from actual wall time. Warm/cold cache and initialization separately;
+use small paired repeats with warm-up. Require no scientific regression
+within predeclared tolerances and measured benefit before promoting any
+fast path/default. No numerical speedup target is an achieved result.
+
+#40 activation remains blocked until a stable fixed-parameter reference,
+validated native execution/search and representative quality/time evidence
+exist and the owner explicitly reprioritizes data. No CAL implementation,
+data download or fitting is part of this update. Main source is unchanged
+by this documentation increment.
