@@ -33,9 +33,9 @@ use fd_optim::mc_search::{
     SearchConfig, SearchError, SearchStopReason,
 };
 use fd_optim::rmsd::{
-    cluster_top_k, compute_rmsd, direct_rmsd, AutomorphismGroup, ClusteringConfig,
-    DiversePoseCandidate, GraphNodeLabel, RmsdMetric, RmsdSymmetryStatus, StereoConstraints,
-    DEFAULT_RMSD_CUTOFF_ANGSTROM,
+    cluster_top_k, compute_rmsd, direct_rmsd, AutomorphismGroup, ChiralCenterConstraint,
+    ClusteringConfig, DiversePoseCandidate, DoubleBondConstraint, DoubleBondParity, GraphNodeLabel,
+    RmsdMetric, RmsdSymmetryStatus, StereoConstraints, StereoParity, DEFAULT_RMSD_CUTOFF_ANGSTROM,
 };
 use fd_optim::search_strategy::{run_strategy, StrategyConfig};
 use fd_optim::MAX_BFGS_DIMENSION;
@@ -259,6 +259,63 @@ pub(crate) fn strategy_workspace_poses(
 const MAX_RMSD_AUTOMORPHISMS: usize = 1024;
 const RESIDENT_SUFFIX_CHUNK_MAX_STEPS: usize = 32;
 
+/// O(1)-memory schedule dividing resident MC proposals into initial 1-step
+/// diversity snapshots followed by bounded suffix chunks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResidentChunkSchedule {
+    proposals_per_chain: usize,
+    single_chunks: usize,
+    suffix_steps: usize,
+    suffix_chunks: usize,
+}
+
+impl ResidentChunkSchedule {
+    fn new(num_modes: usize, num_chains: usize, proposals_per_chain: usize) -> Self {
+        if proposals_per_chain == 0 {
+            return Self {
+                proposals_per_chain: 0,
+                single_chunks: 0,
+                suffix_steps: 0,
+                suffix_chunks: 0,
+            };
+        }
+        let max_single_chunks = num_modes.saturating_sub(num_chains).clamp(2, 16);
+        let single_chunks = proposals_per_chain.min(max_single_chunks);
+        let suffix_steps = proposals_per_chain - single_chunks;
+        let suffix_chunks = suffix_steps.div_ceil(RESIDENT_SUFFIX_CHUNK_MAX_STEPS);
+        Self {
+            proposals_per_chain,
+            single_chunks,
+            suffix_steps,
+            suffix_chunks,
+        }
+    }
+
+    fn len(self) -> usize {
+        if self.proposals_per_chain == 0 {
+            1
+        } else {
+            self.single_chunks + self.suffix_chunks
+        }
+    }
+
+    fn steps_at(self, round: usize) -> Option<usize> {
+        if round >= self.len() {
+            return None;
+        }
+        if self.proposals_per_chain == 0 {
+            return Some(0);
+        }
+        if round < self.single_chunks {
+            Some(1)
+        } else {
+            let suffix_idx = round - self.single_chunks;
+            let done = suffix_idx * RESIDENT_SUFFIX_CHUNK_MAX_STEPS;
+            Some((self.suffix_steps - done).min(RESIDENT_SUFFIX_CHUNK_MAX_STEPS))
+        }
+    }
+}
+
 fn element_atomic_number(element: Element) -> u64 {
     match element {
         Element::H => 1,
@@ -281,13 +338,187 @@ fn element_atomic_number(element: Element) -> u64 {
     }
 }
 
+#[derive(Clone)]
+struct RmsdMetricInfo {
+    metric: RmsdMetric,
+    metric_name: &'static str,
+    exact: bool,
+    automorphism_count: usize,
+    symmetry_fallback: Option<&'static str>,
+}
+
+const TETRA_STEREO_MIN_VOLUME_A3: f64 = 0.2;
+
+fn heavy_signed_tetra_volume(
+    coords: &[Vec3],
+    center: usize,
+    neighbors: &[usize],
+    implicit_h: bool,
+) -> f64 {
+    if implicit_h {
+        if neighbors.len() != 3 {
+            return 0.0;
+        }
+        let c = coords[center];
+        let v0 = coords[neighbors[0]] - c;
+        let v1 = coords[neighbors[1]] - c;
+        let v2 = coords[neighbors[2]] - c;
+        v0.dot(v1.cross(v2))
+    } else {
+        if neighbors.len() != 4 {
+            return 0.0;
+        }
+        let p0 = coords[neighbors[0]];
+        let v1 = coords[neighbors[1]] - p0;
+        let v2 = coords[neighbors[2]] - p0;
+        let v3 = coords[neighbors[3]] - p0;
+        v1.dot(v2.cross(v3))
+    }
+}
+
+/// Derive tetrahedral and E/Z stereochemical constraints from the declared
+/// covalent graph and 3D reference coordinates so constitutional automorphisms
+/// cannot invert chiral centers or double bonds.
+fn derive_stereo_constraints(
+    ligand: &PreparedMolecule,
+    heavy_indices: &[usize],
+    heavy_arom: &[bool],
+    attached_h: &[u16],
+    heavy_adj: &[Vec<(usize, BondOrder, bool)>],
+) -> StereoConstraints {
+    let heavy_coords: Vec<Vec3> = heavy_indices
+        .iter()
+        .map(|&idx| ligand.atoms[idx].raw.position_angstrom)
+        .collect();
+    let mut tetrahedral_centers = Vec::new();
+    for (hi, adj) in heavy_adj.iter().enumerate() {
+        if heavy_arom[hi] {
+            continue;
+        }
+        if adj
+            .iter()
+            .any(|&(_, order, arom)| arom || matches!(order, BondOrder::Double | BondOrder::Triple))
+        {
+            continue;
+        }
+        let mut neighbors: Vec<usize> = adj.iter().map(|&(nb, _, _)| nb).collect();
+        neighbors.sort_unstable();
+        match (neighbors.len(), attached_h[hi]) {
+            (4, 0) => {
+                let vol = heavy_signed_tetra_volume(&heavy_coords, hi, &neighbors, false);
+                if vol.abs() > TETRA_STEREO_MIN_VOLUME_A3 {
+                    tetrahedral_centers.push(ChiralCenterConstraint {
+                        center_atom: hi,
+                        neighbors,
+                        parity: if vol > 0.0 {
+                            StereoParity::Cw
+                        } else {
+                            StereoParity::Ccw
+                        },
+                        implicit_hydrogen: false,
+                    });
+                }
+            }
+            // Handles both explicit-H degree-3 centers (attached_h == 1) and
+            // united-atom CH chiral centers (attached_h == 0).
+            (3, 0 | 1) => {
+                let vol = heavy_signed_tetra_volume(&heavy_coords, hi, &neighbors, true);
+                if vol.abs() > TETRA_STEREO_MIN_VOLUME_A3 {
+                    tetrahedral_centers.push(ChiralCenterConstraint {
+                        center_atom: hi,
+                        neighbors,
+                        parity: if vol > 0.0 {
+                            StereoParity::Cw
+                        } else {
+                            StereoParity::Ccw
+                        },
+                        implicit_hydrogen: true,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut double_bonds = Vec::new();
+    let mut seen_db = BTreeSet::new();
+    for (ha, adj_a) in heavy_adj.iter().enumerate() {
+        for &(hb, order, arom) in adj_a {
+            if arom || order != BondOrder::Double || ha >= hb {
+                continue;
+            }
+            if !seen_db.insert((ha, hb)) {
+                continue;
+            }
+            let na: Vec<usize> = adj_a
+                .iter()
+                .map(|&(nb, _, _)| nb)
+                .filter(|&nb| nb != hb)
+                .collect();
+            let nb: Vec<usize> = heavy_adj[hb]
+                .iter()
+                .map(|&(nc, _, _)| nc)
+                .filter(|&nc| nc != ha)
+                .collect();
+            if na.is_empty() || nb.is_empty() {
+                continue;
+            }
+            let ra = na[0];
+            let rb = nb[0];
+            if ra == rb {
+                continue;
+            }
+            let u = heavy_coords[hb] - heavy_coords[ha];
+            let u_norm_sq = u.norm_sq();
+            if u_norm_sq <= 1e-6 {
+                continue;
+            }
+            let va = heavy_coords[ra] - heavy_coords[ha];
+            let vb = heavy_coords[rb] - heavy_coords[hb];
+            let va_perp = va - u * (va.dot(u) / u_norm_sq);
+            let vb_perp = vb - u * (vb.dot(u) / u_norm_sq);
+            if va_perp.norm() > 0.1 && vb_perp.norm() > 0.1 {
+                let dot = va_perp.dot(vb_perp);
+                if dot.abs() > 1e-3 {
+                    double_bonds.push(DoubleBondConstraint {
+                        atom_a: ha,
+                        atom_b: hb,
+                        ref_a: Some(ra),
+                        ref_b: Some(rb),
+                        stereo: if dot > 0.0 {
+                            DoubleBondParity::Z
+                        } else {
+                            DoubleBondParity::E
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    StereoConstraints {
+        tetrahedral_centers,
+        double_bonds,
+        ..StereoConstraints::default()
+    }
+}
+
 fn build_rmsd_metric(
     ligand: &PreparedMolecule,
     heavy_indices: &[usize],
     kind: RmsdMetricKind,
-) -> Result<RmsdMetric, (u8, String)> {
+) -> Result<RmsdMetricInfo, (u8, String)> {
     match kind {
-        RmsdMetricKind::Direct => Ok(RmsdMetric::DirectAtomOrder),
+        RmsdMetricKind::Direct => {
+            let metric = RmsdMetric::DirectAtomOrder;
+            Ok(RmsdMetricInfo {
+                metric_name: metric.metric_name(),
+                exact: metric.is_exact(),
+                automorphism_count: 1,
+                symmetry_fallback: None,
+                metric,
+            })
+        }
         RmsdMetricKind::Symmetry => {
             let mut full_to_heavy = vec![None; ligand.atoms.len()];
             for (hi, &full_idx) in heavy_indices.iter().enumerate() {
@@ -295,12 +526,16 @@ fn build_rmsd_metric(
             }
             let mut heavy_arom = vec![false; heavy_indices.len()];
             let mut attached_h = vec![0u16; heavy_indices.len()];
+            let mut heavy_adj: Vec<Vec<(usize, BondOrder, bool)>> =
+                vec![Vec::new(); heavy_indices.len()];
             let mut heavy_bonds = Vec::new();
             for b in &ligand.bonds {
                 match (full_to_heavy[b.atom_a], full_to_heavy[b.atom_b]) {
                     (Some(ha), Some(hb)) => {
                         heavy_arom[ha] |= b.aromatic;
                         heavy_arom[hb] |= b.aromatic;
+                        heavy_adj[ha].push((hb, b.order, b.aromatic));
+                        heavy_adj[hb].push((ha, b.order, b.aromatic));
                         let order_tag = match b.order {
                             BondOrder::Single => 1u8,
                             BondOrder::Double => 2u8,
@@ -332,10 +567,17 @@ fn build_rmsd_metric(
                     }
                 })
                 .collect();
+            let stereo = derive_stereo_constraints(
+                ligand,
+                heavy_indices,
+                &heavy_arom,
+                &attached_h,
+                &heavy_adj,
+            );
             let (group, status) = AutomorphismGroup::compute_stereo(
                 &heavy_labels,
                 &heavy_bonds,
-                &StereoConstraints::default(),
+                &stereo,
                 MAX_RMSD_AUTOMORPHISMS,
             )
             .map_err(|e| {
@@ -343,19 +585,46 @@ fn build_rmsd_metric(
                     "symmetry RMSD automorphism computation failed: {e}"
                 ))
             })?;
-            let group = match status {
-                RmsdSymmetryStatus::RawFallback => AutomorphismGroup::identity(heavy_indices.len())
-                    .map_err(|e| exec_err(format!("symmetry RMSD fallback failed: {e}")))?,
-                RmsdSymmetryStatus::Exact { .. } | RmsdSymmetryStatus::Bounded { .. } => {
+            let (group, symmetry_fallback) = match status {
+                RmsdSymmetryStatus::RawFallback => (
+                    AutomorphismGroup::identity(heavy_indices.len())
+                        .map_err(|e| exec_err(format!("symmetry RMSD fallback failed: {e}")))?,
+                    Some("raw-direct-fallback"),
+                ),
+                RmsdSymmetryStatus::Bounded { .. } => {
                     if group.permutations.is_empty() {
-                        AutomorphismGroup::identity(heavy_indices.len())
-                            .map_err(|e| exec_err(format!("symmetry RMSD fallback failed: {e}")))?
+                        (
+                            AutomorphismGroup::identity(heavy_indices.len()).map_err(|e| {
+                                exec_err(format!("symmetry RMSD fallback failed: {e}"))
+                            })?,
+                            Some("raw-direct-fallback"),
+                        )
                     } else {
-                        group
+                        (group, Some("bounded-automorphism-cap-1024"))
+                    }
+                }
+                RmsdSymmetryStatus::Exact { .. } => {
+                    if group.permutations.is_empty() {
+                        (
+                            AutomorphismGroup::identity(heavy_indices.len()).map_err(|e| {
+                                exec_err(format!("symmetry RMSD fallback failed: {e}"))
+                            })?,
+                            Some("raw-direct-fallback"),
+                        )
+                    } else {
+                        (group, None)
                     }
                 }
             };
-            Ok(RmsdMetric::SymmetryAware(group))
+            let automorphism_count = group.permutations.len();
+            let metric = RmsdMetric::SymmetryAware(group);
+            Ok(RmsdMetricInfo {
+                metric_name: metric.metric_name(),
+                exact: metric.is_exact(),
+                automorphism_count,
+                symmetry_fallback,
+                metric,
+            })
         }
     }
 }
@@ -969,6 +1238,8 @@ struct GpuGridEvaluator<'a> {
     charge: GridCharge,
     timing_acc: RefCell<Option<CudaExecutionSummary>>,
     last_error: RefCell<Option<String>>,
+    fatal_cuda_error: RefCell<Option<String>>,
+    observed_evaluations: Cell<usize>,
 }
 
 impl GpuGridEvaluator<'_> {
@@ -1020,6 +1291,11 @@ impl PoseSearchEvaluator for GpuGridEvaluator<'_> {
     fn evaluate_batch(&self, poses: &[Pose]) -> Vec<Result<PoseEvaluation, EvalError>> {
         if poses.is_empty() {
             return Vec::new();
+        }
+        if self.fatal_cuda_error.borrow().is_some() {
+            return (0..poses.len())
+                .map(|_| Err(EvalError::InvalidInput("CUDA execution previously failed")))
+                .collect();
         }
         let pivot = self.system.kinematics.pivot_ref();
         let expected_torsions = self.active_torsions();
@@ -1095,25 +1371,32 @@ impl PoseSearchEvaluator for GpuGridEvaluator<'_> {
                 ) {
                 Ok(res) => res,
                 Err(err) => {
-                    *self.last_error.borrow_mut() = Some(err.to_string());
+                    let msg = err.to_string();
+                    *self.last_error.borrow_mut() = Some(msg.clone());
+                    *self.fatal_cuda_error.borrow_mut() = Some(msg);
                     for &orig_idx in idx_chunk {
                         outcomes[orig_idx] = Some(Err(EvalError::InvalidInput(
                             "CUDA evaluate_batch execution failed",
                         )));
                     }
-                    continue;
+                    break;
                 }
             };
             self.record_cuda_timing(&batch_res.timing);
             if batch_res.results.len() != idx_chunk.len() {
+                let msg = "CUDA evaluate_batch returned mismatched result count".to_owned();
+                *self.last_error.borrow_mut() = Some(msg.clone());
+                *self.fatal_cuda_error.borrow_mut() = Some(msg);
                 for &orig_idx in idx_chunk {
                     outcomes[orig_idx] = Some(Err(EvalError::InvalidInput(
                         "CUDA evaluate_batch returned mismatched result count",
                     )));
                 }
-                continue;
+                break;
             }
             for (&orig_idx, gpu_out) in idx_chunk.iter().zip(batch_res.results) {
+                self.observed_evaluations
+                    .set(self.observed_evaluations.get().saturating_add(1));
                 let eval = (|| -> Result<PoseEvaluation, EvalError> {
                     if gpu_out.termination == LocalOptTermination::NumericalFailure {
                         return Err(EvalError::NonFinite(
@@ -1172,7 +1455,11 @@ impl PoseSearchEvaluator for GpuGridEvaluator<'_> {
 
         outcomes
             .into_iter()
-            .map(|entry| entry.expect("all batch entries populated"))
+            .map(|entry| {
+                entry.unwrap_or(Err(EvalError::InvalidInput(
+                    "CUDA evaluate_batch aborted after earlier device error",
+                )))
+            })
             .collect()
     }
 
@@ -1182,6 +1469,11 @@ impl PoseSearchEvaluator for GpuGridEvaluator<'_> {
         config: &LocalOptConfig,
         max_evaluations_per_pose: &[usize],
     ) -> Result<Vec<Result<LocalOptOutcome, SearchError>>, SearchError> {
+        if self.fatal_cuda_error.borrow().is_some() {
+            return Err(SearchError::Evaluation(EvalError::InvalidInput(
+                "CUDA execution previously failed",
+            )));
+        }
         if starts.len() != max_evaluations_per_pose.len() {
             return Err(SearchError::InvalidConfig(
                 "starts and max_evaluations_per_pose lengths must match",
@@ -1279,7 +1571,9 @@ impl PoseSearchEvaluator for GpuGridEvaluator<'_> {
                         variant_params,
                     )
                     .map_err(|err| {
-                        *self.last_error.borrow_mut() = Some(err.to_string());
+                        let msg = err.to_string();
+                        *self.last_error.borrow_mut() = Some(msg.clone());
+                        *self.fatal_cuda_error.borrow_mut() = Some(msg);
                         SearchError::Evaluation(EvalError::InvalidInput(
                             "CUDA minimize_batch execution failed",
                         ))
@@ -1288,12 +1582,24 @@ impl PoseSearchEvaluator for GpuGridEvaluator<'_> {
                 self.record_cuda_timing(&batch_res.timing);
 
                 if batch_res.results.len() != sub_indices.len() {
+                    let msg = format!(
+                        "CUDA minimize_batch returned mismatched result count: expected {}, got {}",
+                        sub_indices.len(),
+                        batch_res.results.len()
+                    );
+                    *self.last_error.borrow_mut() = Some(msg.clone());
+                    *self.fatal_cuda_error.borrow_mut() = Some(msg);
                     return Err(SearchError::EvaluatorMismatch(
                         "CUDA minimize_batch returned mismatched result count",
                     ));
                 }
 
                 for (&orig_idx, gpu_out) in sub_indices.iter().zip(batch_res.results) {
+                    self.observed_evaluations.set(
+                        self.observed_evaluations
+                            .get()
+                            .saturating_add(gpu_out.evaluations as usize),
+                    );
                     let outcome = (|| -> Result<LocalOptOutcome, SearchError> {
                         let offset = Vec3::new(
                             f64::from(gpu_out.pose.translation[0]),
@@ -1599,6 +1905,7 @@ pub(crate) struct PreparedDock {
     resolved_mc_steps: usize,
     resolved_local_evals: usize,
     search_cfg: SearchConfig,
+    rmsd_info: RmsdMetricInfo,
     /// Wall time spent in `prepare` (file reads, parsing, system construction).
     prepare_ms: f64,
 }
@@ -1777,7 +2084,7 @@ impl PreparedDock {
             ));
         }
 
-        let rmsd_metric = build_rmsd_metric(&ligand, &heavy_indices, cfg.rmsd_metric)?;
+        let rmsd_info = build_rmsd_metric(&ligand, &heavy_indices, cfg.rmsd_metric)?;
         let mut search_cfg = SearchConfig::new(box_bounds);
         search_cfg.seed = cfg.seed;
         search_cfg.ligand_identity_hash = ligand_hash;
@@ -1788,7 +2095,7 @@ impl PreparedDock {
         search_cfg.archive_rmsd_cutoff = DEFAULT_RMSD_CUTOFF_ANGSTROM;
         search_cfg.energy_window = None;
         search_cfg.num_modes = cfg.num_modes;
-        search_cfg.rmsd_metric = rmsd_metric;
+        search_cfg.rmsd_metric = rmsd_info.metric.clone();
         search_cfg.local_opt.variant = cfg.optimizer;
         search_cfg.local_opt.max_evaluations = resolved_local_evals;
         search_cfg.local_opt.max_iterations = resolved_local_evals;
@@ -1810,6 +2117,7 @@ impl PreparedDock {
             resolved_mc_steps,
             resolved_local_evals,
             search_cfg,
+            rmsd_info,
             prepare_ms: prepare_start.elapsed().as_secs_f64() * 1000.0,
         })
     }
@@ -1837,6 +2145,7 @@ impl PreparedDock {
             resolved_mc_steps: self.resolved_mc_steps,
             resolved_local_evals: self.resolved_local_evals,
             search_cfg,
+            rmsd_info: self.rmsd_info.clone(),
             prepare_ms: 0.0,
         }
     }
@@ -2261,12 +2570,16 @@ impl PreparedDock {
                 charge: GridCharge::default(),
                 timing_acc: RefCell::new(None),
                 last_error: RefCell::new(None),
+                fatal_cuda_error: RefCell::new(None),
+                observed_evaluations: Cell::new(0),
             };
             let mut all_runs = Vec::with_capacity(tasks.len());
             for (idx, task) in tasks.iter().enumerate() {
                 let task_start = Instant::now();
                 *evaluator.timing_acc.borrow_mut() = None;
                 *evaluator.last_error.borrow_mut() = None;
+                *evaluator.fatal_cuda_error.borrow_mut() = None;
+                evaluator.observed_evaluations.set(0);
                 let task_charge = if idx == 0 {
                     first_charge
                 } else {
@@ -2280,6 +2593,33 @@ impl PreparedDock {
                 match run_strategy(&evaluator, &task.search_cfg, &strategy_cfg, None) {
                     Ok(search) => {
                         let wall_ms = task_start.elapsed().as_secs_f64() * 1000.0;
+                        if let Some(fatal) = evaluator.fatal_cuda_error.borrow().clone() {
+                            let (kernel_ms, htod_ms, dtoh_ms) = evaluator
+                                .timing_acc
+                                .borrow()
+                                .as_ref()
+                                .map_or((0.0, 0.0, 0.0), |c| (c.kernel_ms, c.htod_ms, c.dtoh_ms));
+                            let acc_evals = search
+                                .accounting
+                                .total_joint_evaluations
+                                .saturating_add(search.accounting.total_energy_only_evaluations);
+                            let label = task.cfg.search_strategy.as_str().to_uppercase();
+                            let (exit_code, message) =
+                                exec_err(format!("CUDA {label} search failed: {fatal}"));
+                            all_runs.push(Err(SearchFailure {
+                                exit_code,
+                                message,
+                                total_evaluations: evaluator
+                                    .observed_evaluations
+                                    .get()
+                                    .max(acc_evals),
+                                search_ms: wall_ms,
+                                cuda_kernel_ms: kernel_ms,
+                                cuda_htod_ms: htod_ms,
+                                cuda_dtoh_ms: dtoh_ms,
+                            }));
+                            continue;
+                        }
                         let cuda = evaluator.timing_acc.borrow_mut().take().map(|mut c| {
                             c.grid_upload_ms = task_charge.htod_ms;
                             c.grid_kernel_ms = task_charge.kernel_ms;
@@ -2301,16 +2641,20 @@ impl PreparedDock {
                             .as_ref()
                             .map_or((0.0, 0.0, 0.0), |c| (c.kernel_ms, c.htod_ms, c.dtoh_ms));
                         let label = task.cfg.search_strategy.as_str().to_uppercase();
-                        let (exit_code, message) =
-                            if let Some(detail) = evaluator.last_error.borrow().as_deref() {
-                                exec_err(format!("CUDA {label} search failed: {err}: {detail}"))
-                            } else {
-                                exec_err(format!("CUDA {label} search failed: {err}"))
-                            };
+                        let detail = evaluator
+                            .last_error
+                            .borrow()
+                            .clone()
+                            .or_else(|| evaluator.fatal_cuda_error.borrow().clone());
+                        let (exit_code, message) = if let Some(detail) = detail {
+                            exec_err(format!("CUDA {label} search failed: {err}: {detail}"))
+                        } else {
+                            exec_err(format!("CUDA {label} search failed: {err}"))
+                        };
                         all_runs.push(Err(SearchFailure {
                             exit_code,
                             message,
-                            total_evaluations: 0,
+                            total_evaluations: evaluator.observed_evaluations.get(),
                             search_ms: wall_ms,
                             cuda_kernel_ms: kernel_ms,
                             cuda_htod_ms: htod_ms,
@@ -2403,6 +2747,8 @@ impl PreparedDock {
                 charge: chunk_charge,
                 timing_acc: RefCell::new(None),
                 last_error: RefCell::new(None),
+                fatal_cuda_error: RefCell::new(None),
+                observed_evaluations: Cell::new(0),
             };
             let cfgs: Vec<SearchConfig> = chunk.iter().map(|t| t.search_cfg.clone()).collect();
             let results = match run_mc_search_batch_with_evals(&evaluator, &cfgs, None) {
@@ -2515,7 +2861,7 @@ impl PreparedDock {
             desc: LocalOptLigandDesc,
             weights: fd_cuda::FdVinaWeightsF32,
             options: McChunkOptions,
-            chunk_schedule: Vec<usize>,
+            chunk_schedule: ResidentChunkSchedule,
             budget: Option<u32>,
             num_chains: usize,
             pivot: Vec3,
@@ -2601,23 +2947,11 @@ impl PreparedDock {
                 }
             };
 
-            let max_single_chunks = config.num_modes.saturating_sub(num_chains).clamp(2, 16);
-            let single_chunks = config.proposals_per_chain.min(max_single_chunks);
-            let suffix_steps = config.proposals_per_chain - single_chunks;
-            let suffix_chunks = suffix_steps.div_ceil(RESIDENT_SUFFIX_CHUNK_MAX_STEPS);
-            let mut chunk_schedule: Vec<usize> =
-                Vec::with_capacity(single_chunks + suffix_chunks.max(1));
-            if config.proposals_per_chain == 0 {
-                chunk_schedule.push(0);
-            } else {
-                chunk_schedule.extend(std::iter::repeat_n(1usize, single_chunks));
-                let mut rem_suffix = suffix_steps;
-                while rem_suffix > 0 {
-                    let step = rem_suffix.min(RESIDENT_SUFFIX_CHUNK_MAX_STEPS);
-                    chunk_schedule.push(step);
-                    rem_suffix -= step;
-                }
-            }
+            let chunk_schedule = ResidentChunkSchedule::new(
+                config.num_modes,
+                num_chains,
+                config.proposals_per_chain,
+            );
             let pivot = lead.system.kinematics.pivot_ref();
 
             let mut task_offset = 0usize;
@@ -2645,7 +2979,7 @@ impl PreparedDock {
                     desc: desc.clone(),
                     weights,
                     options,
-                    chunk_schedule: chunk_schedule.clone(),
+                    chunk_schedule,
                     budget,
                     num_chains,
                     pivot,
@@ -2681,6 +3015,7 @@ impl PreparedDock {
             bests: Vec<Option<CandidatePose>>,
             next_ids: Vec<u64>,
             prev_accepts: Vec<Vec<u32>>,
+            prev_best_keys: Vec<Vec<Option<(u32, u32)>>>,
             total_htod_ms: f64,
             total_kernel_ms: f64,
             total_dtoh_ms: f64,
@@ -2803,6 +3138,7 @@ impl PreparedDock {
                     bests: vec![None; c_tasks],
                     next_ids: vec![1; c_tasks],
                     prev_accepts: vec![vec![0u32; num_chains]; c_tasks],
+                    prev_best_keys: vec![vec![None; num_chains]; c_tasks],
                     total_htod_ms: init_ms,
                     total_kernel_ms: 0.0,
                     total_dtoh_ms: 0.0,
@@ -2824,10 +3160,12 @@ impl PreparedDock {
                 let mut launched: Vec<(usize, PendingMcChunk<'_>)> =
                     Vec::with_capacity(active.len());
                 for (s_idx, slot) in active.iter_mut().enumerate() {
-                    if slot.exec_err.is_some() || round >= slot.sc.chunk_schedule.len() {
+                    let Some(chunk_steps) = slot.sc.chunk_schedule.steps_at(round) else {
+                        continue;
+                    };
+                    if slot.exec_err.is_some() {
                         continue;
                     }
-                    let chunk_steps = slot.sc.chunk_schedule[round];
                     let mut chunk_opts = slot.sc.options;
                     chunk_opts.chunk_steps = match u32::try_from(chunk_steps) {
                         Ok(v) => v,
@@ -2854,8 +3192,12 @@ impl PreparedDock {
                             slot.total_htod_ms += result.htod_ms;
                             slot.total_kernel_ms += result.kernel_ms;
                             slot.total_dtoh_ms += result.dtoh_ms;
-                            let chunk_steps = slot.sc.chunk_schedule[round];
-                            extract_resident_chunk_candidates(
+                            let chunk_steps = slot
+                                .sc
+                                .chunk_schedule
+                                .steps_at(round)
+                                .expect("launched round exists in schedule");
+                            let extract_res = extract_resident_chunk_candidates(
                                 slot.sc.tasks,
                                 slot.sc.num_chains,
                                 slot.sc.pivot,
@@ -2866,8 +3208,12 @@ impl PreparedDock {
                                 &mut slot.bests,
                                 &mut slot.next_ids,
                                 &mut slot.prev_accepts,
+                                &mut slot.prev_best_keys,
                             );
                             slot.last_result = Some(result);
+                            if let Err(e) = extract_res {
+                                slot.exec_err = Some(exec_err(e));
+                            }
                         }
                         Err(e) => {
                             slot.exec_err =
@@ -3097,7 +3443,8 @@ impl PreparedDock {
         let acc_total_evals = acc
             .total_joint_evaluations
             .saturating_add(acc.total_energy_only_evaluations);
-        let total_local_solves = acc.init_attempts + acc.proposals_attempted;
+        let total_attempts = acc.init_attempts + acc.proposals_attempted;
+        let total_local_solves = total_attempts.saturating_sub(acc.total_energy_only_evaluations);
         let failed_local_solves = acc.proposals_rejected_local_failure
             + acc.init_attempts.saturating_sub(acc.chains_initialized);
         let truncated_local_solves = acc.proposals_truncated_local;
@@ -3135,6 +3482,10 @@ impl PreparedDock {
                 .to_owned(),
                 search_strategy: cfg.search_strategy.strategy_id_str().to_owned(),
                 rmsd_metric: cfg.rmsd_metric.as_str().to_owned(),
+                rmsd_metric_name: self.rmsd_info.metric_name.to_owned(),
+                rmsd_metric_exact: self.rmsd_info.exact,
+                rmsd_automorphism_count: self.rmsd_info.automorphism_count,
+                rmsd_symmetry_fallback: self.rmsd_info.symmetry_fallback.map(str::to_owned),
                 rng_policy: if cfg.resident_mc {
                     "pcg32-device-splitmix-v1"
                 } else {
@@ -3196,6 +3547,7 @@ impl PreparedDock {
                 mc_proposals_requested: cfg.exhaustiveness * self.resolved_mc_steps,
                 mc_proposals_completed: acc.proposals_attempted,
                 total_evaluations: acc_total_evals,
+                energy_only_evaluations: acc.total_energy_only_evaluations,
                 total_local_solves,
                 converged_local_solves,
                 truncated_local_solves,
@@ -3317,13 +3669,14 @@ impl PreparedDock {
         let write_ms = write_start.elapsed().as_secs_f64() * 1000.0;
 
         let feasible_observed =
-            total_local_solves.saturating_sub(failed_local_solves + acc.proposals_infeasible);
+            total_attempts.saturating_sub(failed_local_solves + acc.proposals_infeasible);
         let effort = EffortSummary {
             chains_requested: acc.chains_requested,
             chains_completed: acc.chains_initialized,
             mc_proposals_requested: cfg.exhaustiveness * self.resolved_mc_steps,
             mc_proposals_completed: acc.proposals_attempted,
             total_evaluations: acc_total_evals,
+            energy_only_evaluations: acc.total_energy_only_evaluations,
             total_local_solves,
             converged_local_solves,
             truncated_local_solves,
@@ -3901,6 +4254,15 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         cfg.search_strategy.strategy_id_str()
     );
     println!("rmsd_metric = {}", cfg.rmsd_metric.as_str());
+    println!("rmsd_metric_name = {}", prepared.rmsd_info.metric_name);
+    println!("rmsd_metric_exact = {}", prepared.rmsd_info.exact);
+    println!(
+        "rmsd_automorphism_count = {}",
+        prepared.rmsd_info.automorphism_count
+    );
+    if let Some(fallback) = prepared.rmsd_info.symmetry_fallback {
+        println!("rmsd_symmetry_fallback = {fallback}");
+    }
     println!("optimizer = {}", cfg.optimizer.as_str());
     println!("scoring = {}", cfg.scoring.as_str());
     if summary.refine_direct != RefineDirectMode::None {
@@ -4191,10 +4553,27 @@ fn run_multiseed_dock(
         "  \"search_strategy\": {},\n",
         json_escape(cfg.search_strategy.strategy_id_str())
     ));
+    let rmsd_info = &prepared_seeds[0].rmsd_info;
     json.push_str(&format!(
         "  \"rmsd_metric\": {},\n",
         json_escape(cfg.rmsd_metric.as_str())
     ));
+    json.push_str(&format!(
+        "  \"rmsd_metric_name\": {},\n",
+        json_escape(rmsd_info.metric_name)
+    ));
+    json.push_str(&format!("  \"rmsd_metric_exact\": {},\n", rmsd_info.exact));
+    json.push_str(&format!(
+        "  \"rmsd_automorphism_count\": {},\n",
+        rmsd_info.automorphism_count
+    ));
+    match rmsd_info.symmetry_fallback {
+        Some(fallback) => json.push_str(&format!(
+            "  \"rmsd_symmetry_fallback\": {},\n",
+            json_escape(fallback)
+        )),
+        None => json.push_str("  \"rmsd_symmetry_fallback\": null,\n"),
+    }
     json.push_str(&format!(
         "  \"optimizer\": {},\n",
         json_escape(cfg.optimizer.as_str())
@@ -4280,6 +4659,12 @@ fn run_multiseed_dock(
         cfg.search_strategy.strategy_id_str()
     );
     println!("rmsd_metric = {}", cfg.rmsd_metric.as_str());
+    println!("rmsd_metric_name = {}", rmsd_info.metric_name);
+    println!("rmsd_metric_exact = {}", rmsd_info.exact);
+    println!("rmsd_automorphism_count = {}", rmsd_info.automorphism_count);
+    if let Some(fallback) = rmsd_info.symmetry_fallback {
+        println!("rmsd_symmetry_fallback = {fallback}");
+    }
     println!("optimizer = {}", cfg.optimizer.as_str());
     println!("scoring = {}", cfg.scoring.as_str());
     println!(
@@ -4950,7 +5335,8 @@ fn extract_resident_chunk_candidates(
     bests: &mut [Option<CandidatePose>],
     next_ids: &mut [u64],
     prev_accepts: &mut [Vec<u32>],
-) {
+    prev_best_keys: &mut [Vec<Option<(u32, u32)>>],
+) -> Result<(), SearchError> {
     let lead = tasks[0];
     for (t_idx, task) in tasks.iter().enumerate() {
         let tcfg = &task.search_cfg;
@@ -5046,17 +5432,21 @@ fn extract_resident_chunk_candidates(
             };
 
             if st.has_best != 0 {
-                push_pose(
-                    &snapshot.best_pose,
-                    st.best_inter_energy,
-                    st.best_intra_energy,
-                    st.best_box_penalty,
-                    st.best_total_energy,
-                    st.best_step as usize,
-                    st.best_feasible != 0,
-                );
+                let best_key = (st.best_step, st.best_total_energy.to_bits());
+                if prev_best_keys[t_idx][chain_id] != Some(best_key) {
+                    prev_best_keys[t_idx][chain_id] = Some(best_key);
+                    push_pose(
+                        &snapshot.best_pose,
+                        st.best_inter_energy,
+                        st.best_intra_energy,
+                        st.best_box_penalty,
+                        st.best_total_energy,
+                        st.best_step as usize,
+                        st.best_feasible != 0,
+                    );
+                }
             }
-            let exact_cur_accept = chunk_steps >= 1
+            let exact_cur_accept = chunk_steps == 1
                 && st.initialized == 1
                 && st.proposals_accepted_mc > prev_accepts[t_idx][chain_id];
             let exact_cur_init = chunk_steps == 0 && st.initialized == 1;
@@ -5074,7 +5464,19 @@ fn extract_resident_chunk_candidates(
             }
             prev_accepts[t_idx][chain_id] = st.proposals_accepted_mc;
         }
+        if pools[t_idx].len() > tcfg.archive_capacity {
+            pools[t_idx] = cluster_top_k(
+                &pools[t_idx],
+                &ClusteringConfig {
+                    rmsd_cutoff: tcfg.archive_rmsd_cutoff,
+                    max_modes: tcfg.archive_capacity,
+                    energy_window: tcfg.energy_window,
+                    metric: tcfg.rmsd_metric.clone(),
+                },
+            )?;
+        }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -6028,6 +6430,8 @@ mod tests {
                 charge: GridCharge::default(),
                 timing_acc: RefCell::new(None),
                 last_error: RefCell::new(None),
+                fatal_cuda_error: RefCell::new(None),
+                observed_evaluations: Cell::new(0),
             };
             let poses = vec![
                 Pose {
@@ -6046,6 +6450,8 @@ mod tests {
             let cpu_outs = cpu_eval.evaluate_batch(&poses);
             let gpu_outs = gpu_eval.evaluate_batch(&poses);
             assert_eq!(cpu_outs.len(), gpu_outs.len());
+            assert_eq!(gpu_eval.observed_evaluations.get(), poses.len());
+            assert!(gpu_eval.fatal_cuda_error.borrow().is_none());
             for (c, g) in cpu_outs.into_iter().zip(gpu_outs) {
                 let c = c.unwrap();
                 let g = g.unwrap();
@@ -6066,6 +6472,392 @@ mod tests {
                     "pose must not be mutated (max_coord_diff={max_coord_diff})"
                 );
             }
+            // Once fatal_cuda_error is latched, subsequent batches must fail explicitly.
+            *gpu_eval.fatal_cuda_error.borrow_mut() =
+                Some("injected fatal device error".to_owned());
+            let aborted_evals = gpu_eval.evaluate_batch(&poses);
+            assert!(aborted_evals.iter().all(Result::is_err));
+            assert!(gpu_eval
+                .optimize_batch(&poses, &LocalOptConfig::default(), &[4, 4])
+                .is_err());
         }
+    }
+
+    fn make_synthetic_molecule_from_template(
+        template: &PreparedMolecule,
+        atom_specs: &[(Element, Vec3)],
+        bonds: &[(usize, usize, fd_chem::BondOrder)],
+    ) -> PreparedMolecule {
+        let base_atom = template.atoms[0].clone();
+        let atoms = atom_specs
+            .iter()
+            .enumerate()
+            .map(|(idx, &(element, pos))| {
+                let mut atom = base_atom.clone();
+                atom.raw.serial = (idx + 1) as u32;
+                atom.raw.position_angstrom = pos;
+                atom.element = element;
+                atom.formal_charge = None;
+                atom.isotope = None;
+                atom.xs_type = Some(fd_chem::XsAtomType::CH);
+                atom.rigid_fragment = 0;
+                atom
+            })
+            .collect();
+        let mol_bonds = bonds
+            .iter()
+            .map(|&(a, b, order)| fd_chem::Bond {
+                atom_a: a,
+                atom_b: b,
+                order,
+                aromatic: false,
+                rotatable: false,
+            })
+            .collect();
+        let mut mol = template.clone();
+        mol.atoms = atoms;
+        mol.bonds = mol_bonds;
+        mol.active_torsion_count = 0;
+        mol.reported_torsdof = Some(0);
+        mol.vina_effective_torsions = 0.0;
+        mol
+    }
+
+    #[test]
+    fn symmetry_rmsd_preserves_chiral_and_ez_stereo_and_discloses_cap() {
+        for rel in ["3ptb", "1stp", "10gs", "1hsg"] {
+            let ligand =
+                load_prepared_molecule(&fixture(&format!("pdb_complexes/{rel}/ligand.fdmol")))
+                    .unwrap();
+            let heavy_indices: Vec<usize> = ligand
+                .atoms
+                .iter()
+                .enumerate()
+                .filter(|(_, a)| a.element != Element::H)
+                .map(|(i, _)| i)
+                .collect();
+            let info =
+                build_rmsd_metric(&ligand, &heavy_indices, RmsdMetricKind::Symmetry).unwrap();
+            assert_eq!(info.metric_name, "automorphism-exact-rmsd", "{rel}");
+            assert!(info.exact, "{rel}");
+            assert!(info.automorphism_count >= 1, "{rel}");
+            assert!(info.symmetry_fallback.is_none(), "{rel}");
+        }
+
+        let template = load_prepared_molecule(&fixture("pdb_complexes/3ptb/ligand.fdmol")).unwrap();
+
+        // Synthetic chiral + E-double-bond sanity:
+        // (1) Two constitutionally identical chiral centers in (R,S) meso configuration:
+        //     F-CH(Cl)-CH(Cl)-F where center 0 has parity +1 and center 3 has parity -1.
+        //     Swapping halves maps R->S, so stereo constraints must reject the improper swap
+        //     and leave only the identity automorphism (count == 1).
+        let meso_atoms = [
+            (Element::C, Vec3::new(-0.75, 0.0, 0.0)),  // 0: C1
+            (Element::F, Vec3::new(-1.3, 1.0, 0.8)),   // 1: F1
+            (Element::Cl, Vec3::new(-1.3, -1.0, 0.8)), // 2: Cl1
+            (Element::C, Vec3::new(0.75, 0.0, 0.0)),   // 3: C2
+            (Element::F, Vec3::new(1.3, 1.0, 0.8)), // 4: F2 (mirror across x=0 -> opposite parity)
+            (Element::Cl, Vec3::new(1.3, -1.0, 0.8)), // 5: Cl2
+        ];
+        let meso_bonds = [
+            (0, 1, fd_chem::BondOrder::Single),
+            (0, 2, fd_chem::BondOrder::Single),
+            (0, 3, fd_chem::BondOrder::Single),
+            (3, 4, fd_chem::BondOrder::Single),
+            (3, 5, fd_chem::BondOrder::Single),
+        ];
+        let meso_mol = make_synthetic_molecule_from_template(&template, &meso_atoms, &meso_bonds);
+        let meso_heavy: Vec<usize> = (0..meso_atoms.len()).collect();
+        let meso_info =
+            build_rmsd_metric(&meso_mol, &meso_heavy, RmsdMetricKind::Symmetry).unwrap();
+        assert_eq!(meso_info.automorphism_count, 1);
+        assert!(meso_info.exact);
+
+        // (2) E-double-bond derivative (Cl-C=C-Cl) derives a double-bond constraint.
+        let ez_atoms = [
+            (Element::C, Vec3::new(-0.67, 0.0, 0.0)),
+            (Element::C, Vec3::new(0.67, 0.0, 0.0)),
+            (Element::Cl, Vec3::new(-1.2, 1.1, 0.0)),
+            (Element::Cl, Vec3::new(1.2, -1.1, 0.0)),
+        ];
+        let ez_bonds = [
+            (0, 1, fd_chem::BondOrder::Double),
+            (0, 2, fd_chem::BondOrder::Single),
+            (1, 3, fd_chem::BondOrder::Single),
+        ];
+        let ez_mol = make_synthetic_molecule_from_template(&template, &ez_atoms, &ez_bonds);
+        let ez_adj = vec![
+            vec![
+                (1, fd_chem::BondOrder::Double, false),
+                (2, fd_chem::BondOrder::Single, false),
+            ],
+            vec![
+                (0, fd_chem::BondOrder::Double, false),
+                (3, fd_chem::BondOrder::Single, false),
+            ],
+            vec![(0, fd_chem::BondOrder::Single, false)],
+            vec![(1, fd_chem::BondOrder::Single, false)],
+        ];
+        let ez_stereo =
+            derive_stereo_constraints(&ez_mol, &[0, 1, 2, 3], &[false; 4], &[0; 4], &ez_adj);
+        assert_eq!(ez_stereo.double_bonds.len(), 1);
+        assert_eq!(ez_stereo.double_bonds[0].stereo, DoubleBondParity::E);
+
+        // (3) C(CF3)4 has 4! * (3!)^4 = 31,104 automorphisms (> 1024 cap), so
+        //     metadata must explicitly mark exact=false and disclose the cap.
+        let mut cap_atoms = vec![(Element::C, Vec3::ZERO)];
+        let mut cap_bonds = Vec::new();
+        let dirs = [
+            Vec3::new(1.0, 1.0, 1.0),
+            Vec3::new(1.0, -1.0, -1.0),
+            Vec3::new(-1.0, 1.0, -1.0),
+            Vec3::new(-1.0, -1.0, 1.0),
+        ];
+        for d in dirs {
+            let c_idx = cap_atoms.len();
+            cap_atoms.push((Element::C, d));
+            cap_bonds.push((0, c_idx, fd_chem::BondOrder::Single));
+            for k in 0..3 {
+                let offset = match k {
+                    0 => Vec3::new(0.8, 0.0, 0.0),
+                    1 => Vec3::new(0.0, 0.8, 0.0),
+                    _ => Vec3::new(0.0, 0.0, 0.8),
+                };
+                let f_idx = cap_atoms.len();
+                cap_atoms.push((Element::F, d + offset));
+                cap_bonds.push((c_idx, f_idx, fd_chem::BondOrder::Single));
+            }
+        }
+        let cap_mol = make_synthetic_molecule_from_template(&template, &cap_atoms, &cap_bonds);
+        let cap_heavy: Vec<usize> = (0..cap_atoms.len()).collect();
+        let cap_info = build_rmsd_metric(&cap_mol, &cap_heavy, RmsdMetricKind::Symmetry).unwrap();
+        assert_eq!(cap_info.metric_name, "automorphism-capped-rmsd");
+        assert!(!cap_info.exact);
+        assert_eq!(cap_info.automorphism_count, MAX_RMSD_AUTOMORPHISMS);
+        assert_eq!(
+            cap_info.symmetry_fallback,
+            Some("bounded-automorphism-cap-1024")
+        );
+    }
+
+    #[test]
+    fn resident_chunk_schedule_is_o1_and_sums_to_proposals() {
+        for (modes, chains, proposals) in [
+            (9, 8, 0),
+            (9, 8, 1),
+            (9, 8, 2),
+            (9, 8, 16),
+            (9, 8, 237),
+            (9, 4, 1000),
+        ] {
+            let sched = ResidentChunkSchedule::new(modes, chains, proposals);
+            assert!(sched.len() >= 1);
+            assert_eq!(sched.steps_at(sched.len()), None);
+            let steps: Vec<usize> = (0..sched.len())
+                .map(|r| sched.steps_at(r).unwrap())
+                .collect();
+            let sum: usize = steps.iter().sum();
+            assert_eq!(sum, proposals);
+            for &s in &steps {
+                assert!(s <= RESIDENT_SUFFIX_CHUNK_MAX_STEPS);
+            }
+        }
+    }
+
+    #[test]
+    fn extract_resident_chunk_candidates_dedups_best_and_bounds_pool() {
+        let mut cfg = parse_dock_args(&[
+            "--receptor".into(),
+            fixture("pdb_complexes/3ptb/receptor.fdmol")
+                .to_string_lossy()
+                .into_owned(),
+            "--ligand".into(),
+            fixture("pdb_complexes/3ptb/ligand.fdmol")
+                .to_string_lossy()
+                .into_owned(),
+            "--out-dir".into(),
+            "/tmp/fd-unused-resident-extract".into(),
+            "--box-json".into(),
+            fixture("pdb_complexes/3ptb/box.json")
+                .to_string_lossy()
+                .into_owned(),
+        ])
+        .unwrap();
+        cfg.exhaustiveness = 1;
+        let mut prepared = PreparedDock::prepare(&cfg).unwrap();
+        prepared.search_cfg.archive_capacity = 4;
+        let pivot = prepared.system.kinematics.pivot_ref();
+        let torsions = vec![0.0_f32; prepared.ligand.active_torsion_count];
+
+        let make_chunk =
+            |best_dx: f32, best_step: u32, best_energy: f32, cur_dx: f32, accepted: u32| {
+                fd_cuda::McChunkResult {
+                    chains: vec![fd_cuda::McChainSnapshot {
+                        state: fd_cuda::FdMcChainStateF32 {
+                            initialized: 1,
+                            has_best: 1,
+                            best_feasible: 1,
+                            best_step,
+                            best_total_energy: best_energy,
+                            best_inter_energy: best_energy,
+                            cur_total_energy: -0.5,
+                            cur_inter_energy: -0.5,
+                            proposal_index: 5,
+                            proposals_accepted_mc: accepted,
+                            ..fd_cuda::FdMcChainStateF32::default()
+                        },
+                        cur_pose: LocalOptPoseF32 {
+                            translation: [cur_dx, 0.0, 0.0],
+                            orientation: [1.0, 0.0, 0.0, 0.0],
+                            torsions: torsions.clone(),
+                        },
+                        best_pose: LocalOptPoseF32 {
+                            translation: [best_dx, 0.0, 0.0],
+                            orientation: [1.0, 0.0, 0.0, 0.0],
+                            torsions: torsions.clone(),
+                        },
+                    }],
+                    best_feasible_chain: Some(0),
+                    total_evaluations: 1,
+                    total_iterations: 1,
+                    htod_ms: 0.0,
+                    kernel_ms: 0.0,
+                    dtoh_ms: 0.0,
+                    total_ms: 0.0,
+                }
+            };
+
+        let tasks = [&prepared];
+        let mut pools = vec![Vec::new()];
+        let mut bests = vec![None];
+        let mut next_ids = vec![1u64];
+        let mut prev_accepts = vec![vec![0u32]];
+        let mut prev_best_keys = vec![vec![None]];
+
+        // Chunk 1 (1 step): pushes both best_pose and cur_pose (since accepted incremented).
+        let c1 = make_chunk(0.0, 1, -2.0, 2.5, 1);
+        extract_resident_chunk_candidates(
+            &tasks,
+            1,
+            pivot,
+            1e-4,
+            1,
+            &c1,
+            &mut pools,
+            &mut bests,
+            &mut next_ids,
+            &mut prev_accepts,
+            &mut prev_best_keys,
+        )
+        .unwrap();
+        assert_eq!(pools[0].len(), 2);
+
+        // Chunk 2 (32 steps): unchanged best_key must NOT duplicate best_pose,
+        // and multi-step chunk (> 1) must NOT push cur_pose even if accepted grew.
+        let c2 = make_chunk(0.0, 1, -2.0, 4.0, 3);
+        extract_resident_chunk_candidates(
+            &tasks,
+            1,
+            pivot,
+            1e-4,
+            32,
+            &c2,
+            &mut pools,
+            &mut bests,
+            &mut next_ids,
+            &mut prev_accepts,
+            &mut prev_best_keys,
+        )
+        .unwrap();
+        assert_eq!(pools[0].len(), 2);
+
+        // Feed many distinct well-separated best poses -> pool must stay bounded by archive_capacity (4).
+        for step in 2..12u32 {
+            let dx = (step as f32 - 5.0) * 1.5;
+            let ci = make_chunk(dx, step, -2.0 - (step as f32) * 0.1, 0.0, 3);
+            extract_resident_chunk_candidates(
+                &tasks,
+                1,
+                pivot,
+                1e-4,
+                32,
+                &ci,
+                &mut pools,
+                &mut bests,
+                &mut next_ids,
+                &mut prev_accepts,
+                &mut prev_best_keys,
+            )
+            .unwrap();
+        }
+        assert!(pools[0].len() <= prepared.search_cfg.archive_capacity);
+    }
+
+    #[test]
+    fn lga_effort_summary_separates_energy_only_evaluations_from_local_solves() {
+        let out_dir =
+            std::env::temp_dir().join(format!("fd-cli-lga-effort-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&out_dir);
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let cfg = parse_dock_args(&[
+            "--receptor".into(),
+            fixture("pdb_complexes/3ptb/receptor.fdmol")
+                .to_string_lossy()
+                .into_owned(),
+            "--ligand".into(),
+            fixture("pdb_complexes/3ptb/ligand.fdmol")
+                .to_string_lossy()
+                .into_owned(),
+            "--out-dir".into(),
+            out_dir.to_string_lossy().into_owned(),
+            "--box-json".into(),
+            fixture("pdb_complexes/3ptb/box.json")
+                .to_string_lossy()
+                .into_owned(),
+            "--search-strategy".into(),
+            "lga".into(),
+            "--exhaustiveness".into(),
+            "2".into(),
+            "--mc-steps".into(),
+            "4".into(),
+            "--local-evals".into(),
+            "8".into(),
+            "--seed".into(),
+            "42".into(),
+            "--overwrite".into(),
+        ])
+        .unwrap();
+
+        let prepared = PreparedDock::prepare(&cfg).unwrap();
+        let grid = DockGrid::build_for_dock(&prepared, None).unwrap();
+        let run = prepared.search(&grid, None, grid.charge).unwrap();
+        let acc = run.search.accounting.clone();
+        assert!(acc.total_energy_only_evaluations > 0);
+        let _summary = prepared
+            .finish_nodes(
+                grid.nodes(),
+                run,
+                "not-applicable",
+                TotalClock::Phases,
+                RefineDirectMode::None,
+            )
+            .unwrap();
+
+        let manifest = fs::read_to_string(out_dir.join("manifest.json")).unwrap();
+        assert!(manifest.contains("\"search_strategy\": \"lga@1\""));
+        assert!(manifest.contains(&format!(
+            "\"energy_only_evaluations\": {}",
+            acc.total_energy_only_evaluations
+        )));
+        let expected_local_solves =
+            (acc.init_attempts + acc.proposals_attempted) - acc.total_energy_only_evaluations;
+        assert!(manifest.contains(&format!("\"total_local_solves\": {expected_local_solves}")));
+        assert!(manifest.contains("\"rmsd_metric_name\": \"direct-atom-order-rmsd\""));
+        assert!(manifest.contains("\"rmsd_metric_exact\": true"));
+        assert!(manifest.contains("\"rmsd_automorphism_count\": 1"));
+        assert!(!manifest.contains("\"rmsd_symmetry_fallback\""));
+
+        let _ = fs::remove_dir_all(&out_dir);
     }
 }

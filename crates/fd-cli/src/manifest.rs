@@ -76,6 +76,7 @@ pub struct EffortSummary {
     pub mc_proposals_requested: usize,
     pub mc_proposals_completed: usize,
     pub total_evaluations: usize,
+    pub energy_only_evaluations: usize,
     pub total_local_solves: usize,
     pub converged_local_solves: usize,
     pub truncated_local_solves: usize,
@@ -190,6 +191,10 @@ pub struct RunManifestInput {
     pub search_execution: String,
     pub search_strategy: String,
     pub rmsd_metric: String,
+    pub rmsd_metric_name: String,
+    pub rmsd_metric_exact: bool,
+    pub rmsd_automorphism_count: usize,
+    pub rmsd_symmetry_fallback: Option<String>,
     pub rng_policy: String,
     pub optimizer: String,
     /// `vina` or `vinardo`.
@@ -404,7 +409,7 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
 
     let mut config_canonical = format!(
         "receptor={}|ligand={}|box=({:.6},{:.6},{:.6})x({:.6},{:.6},{:.6})|spacing={:.6}|\
-         seed={}|backend={}|kernels={}|search_exec={}|search_strategy={}|rmsd_metric={}|rng={}|optimizer={}|scoring={}|chains={}|mc_steps={}|local_evals={}|modes={}|rmsd={:.6}",
+         seed={}|backend={}|kernels={}|search_exec={}|search_strategy={}|rmsd_metric={}|rmsd_name={}|rmsd_exact={}|rng={}|optimizer={}|scoring={}|chains={}|mc_steps={}|local_evals={}|modes={}|rmsd={:.6}",
         input.receptor.pdbqt_sha256,
         input.ligand.pdbqt_sha256,
         center[0],
@@ -420,6 +425,8 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         input.search_execution,
         input.search_strategy,
         input.rmsd_metric,
+        input.rmsd_metric_name,
+        input.rmsd_metric_exact,
         input.rng_policy,
         input.optimizer,
         input.scoring_profile,
@@ -591,6 +598,28 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
     );
     let _ = writeln!(
         out,
+        "    \"rmsd_metric_name\": {},",
+        json_escape(&input.rmsd_metric_name)
+    );
+    let _ = writeln!(
+        out,
+        "    \"rmsd_metric_exact\": {},",
+        input.rmsd_metric_exact
+    );
+    let _ = writeln!(
+        out,
+        "    \"rmsd_automorphism_count\": {},",
+        input.rmsd_automorphism_count
+    );
+    if let Some(fallback) = &input.rmsd_symmetry_fallback {
+        let _ = writeln!(
+            out,
+            "    \"rmsd_symmetry_fallback\": {},",
+            json_escape(fallback)
+        );
+    }
+    let _ = writeln!(
+        out,
         "    \"rng_policy\": {},",
         json_escape(&input.rng_policy)
     );
@@ -648,6 +677,11 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         e.mc_proposals_completed
     );
     let _ = writeln!(out, "    \"total_evaluations\": {},", e.total_evaluations);
+    let _ = writeln!(
+        out,
+        "    \"energy_only_evaluations\": {},",
+        e.energy_only_evaluations
+    );
     let _ = writeln!(out, "    \"total_local_solves\": {},", e.total_local_solves);
     let _ = writeln!(
         out,
@@ -1045,6 +1079,10 @@ mod tests {
             search_execution: "host-mc".to_owned(),
             search_strategy: "mc-chains@1".to_owned(),
             rmsd_metric: "direct".to_owned(),
+            rmsd_metric_name: "direct-atom-order-rmsd".to_owned(),
+            rmsd_metric_exact: true,
+            rmsd_automorphism_count: 1,
+            rmsd_symmetry_fallback: None,
             rng_policy: "pcg64-host-v1".to_owned(),
             optimizer: "opt00".to_owned(),
             scoring_profile: "vina".to_owned(),
@@ -1067,6 +1105,7 @@ mod tests {
                 mc_proposals_requested: 16,
                 mc_proposals_completed: 16,
                 total_evaluations: 1000,
+                energy_only_evaluations: 0,
                 total_local_solves: 20,
                 converged_local_solves: 18,
                 truncated_local_solves: 2,

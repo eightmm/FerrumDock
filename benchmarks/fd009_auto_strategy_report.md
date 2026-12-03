@@ -25,8 +25,8 @@ All pair scoring uses FerrumDock's analytic Vina-form potential (`--scoring vina
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | CPU 8T `mc` `opt00` | `mc-chains@1` / `host-mc` | 12/12 | -11.044 | -7.815 | 1.786 | 1.581 | 8/12 (66.7%) | 8/12 (66.7%) | 9/12 (75.0%) | 155.96 | 12996.8 | 12717.7 | 0.0 | 4,095,623 |
 | CPU 8T `mc` `opt01` | `mc-chains@1` / `host-mc` | 12/12 | -10.480 | -7.573 | 3.924 | 3.653 | 7/12 (58.3%) | 7/12 (58.3%) | 7/12 (58.3%) | 204.47 | 17039.0 | 16703.0 | 0.0 | 4,347,430 |
-| CUDA `--resident-mc` `opt00` | `mc-chains@1` / `resident-mc` | 12/12 | -11.056 | -7.660 | 2.140 | 1.865 | 9/12 (75.0%) | 9/12 (75.0%) | 9/12 (75.0%) | 165.28 | 13773.6 | 13197.5 | 13190.4 | 4,293,129 |
-| CUDA `--resident-mc` `opt01` | `mc-chains@1` / `resident-mc` | 12/12 | -10.853 | -7.489 | 3.726 | 3.459 | 6/12 (50.0%) | 6/12 (50.0%) | 6/12 (50.0%) | 166.75 | 13896.1 | 13432.1 | 13427.1 | 4,398,147 |
+| CUDA `--resident-mc` `opt00` | `mc-chains@1` / `resident-mc` | 12/12 | -11.056 | -7.660 | 2.164 | 2.070 | 9/12 (75.0%) | 9/12 (75.0%) | 9/12 (75.0%) | 163.52 | 13627.0 | 13183.6 | 13178.6 | 4,293,129 |
+| CUDA `--resident-mc` `opt01` | `mc-chains@1` / `resident-mc` | 12/12 | -10.853 | -7.489 | 3.749 | 3.665 | 6/12 (50.0%) | 6/12 (50.0%) | 6/12 (50.0%) | 166.66 | 13888.7 | 13436.0 | 13431.1 | 4,398,147 |
 | CUDA Rust-Auto `mc` `opt00` | `mc-chains@1` / `host-mc` | 12/12 | -11.059 | -7.945 | 3.446 | 3.149 | 8/12 (66.7%) | 8/12 (66.7%) | 10/12 (83.3%) | 172.26 | 14355.0 | 13890.3 | 13864.4 | 4,376,794 |
 | CUDA Rust-Auto `lga` `opt00` | `lga@1` / `host-mc` | 12/12 | -11.040 | -7.644 | 2.411 | 2.233 | 8/12 (66.7%) | 8/12 (66.7%) | 10/12 (83.3%) | 168.03 | 14002.7 | 13533.8 | 13242.1 | 1,896,784 |
 | CUDA Rust-Auto `csa` `opt00` | `csa@1` / `host-mc` | 12/12 | -11.055 | -7.967 | 1.922 | 1.710 | 9/12 (75.0%) | 9/12 (75.0%) | 12/12 (100.0%) | 92.29 | 7691.2 | 7170.9 | 7149.8 | 4,348,442 |
@@ -45,14 +45,14 @@ All pair scoring uses FerrumDock's analytic Vina-form potential (`--scoring vina
 | CPU 8T `mc` `opt01` | `1stp` | -7.573 | -7.463 | 0.734 | 0.734 | 3/3 / 3/3 | 3742.4 | 162,542 |
 | CPU 8T `mc` `opt01` | `10gs` | -7.726 | -6.962 | 5.631 | 5.599 | 0/3 / 0/3 | 42805.4 | 667,064 |
 | CPU 8T `mc` `opt01` | `1hsg` | -10.480 | -9.973 | 7.621 | 7.488 | 1/3 / 1/3 | 20536.7 | 575,223 |
-| CUDA `--resident-mc` `opt00` | `3ptb` | -5.934 | -5.894 | 1.712 | 0.791 | 3/3 / 3/3 | 717.0 | 46,482 |
-| CUDA `--resident-mc` `opt00` | `1stp` | -7.711 | -7.707 | 0.991 | 0.991 | 3/3 / 3/3 | 2098.1 | 163,056 |
-| CUDA `--resident-mc` `opt00` | `10gs` | -6.574 | -6.336 | 4.185 | 4.004 | 1/3 / 1/3 | 22875.6 | 663,100 |
-| CUDA `--resident-mc` `opt00` | `1hsg` | -11.056 | -10.702 | 1.673 | 1.673 | 2/3 / 2/3 | 29403.5 | 558,406 |
-| CUDA `--resident-mc` `opt01` | `3ptb` | -5.934 | -5.894 | 1.712 | 0.790 | 3/3 / 3/3 | 572.4 | 46,690 |
-| CUDA `--resident-mc` `opt01` | `1stp` | -7.692 | -6.635 | 3.096 | 3.096 | 2/3 / 2/3 | 2053.2 | 164,073 |
-| CUDA `--resident-mc` `opt01` | `10gs` | -7.589 | -7.399 | 6.871 | 6.842 | 0/3 / 0/3 | 23330.6 | 668,846 |
-| CUDA `--resident-mc` `opt01` | `1hsg` | -10.853 | -10.029 | 3.224 | 3.108 | 1/3 / 1/3 | 29628.1 | 586,441 |
+| CUDA `--resident-mc` `opt00` | `3ptb` | -5.934 | -5.894 | 1.805 | 1.612 | 3/3 / 3/3 | 519.9 | 46,482 |
+| CUDA `--resident-mc` `opt00` | `1stp` | -7.711 | -7.707 | 0.991 | 0.991 | 3/3 / 3/3 | 1922.9 | 163,056 |
+| CUDA `--resident-mc` `opt00` | `10gs` | -6.574 | -6.336 | 4.185 | 4.004 | 1/3 / 1/3 | 22771.6 | 663,100 |
+| CUDA `--resident-mc` `opt00` | `1hsg` | -11.056 | -10.702 | 1.673 | 1.673 | 2/3 / 2/3 | 29293.7 | 558,406 |
+| CUDA `--resident-mc` `opt01` | `3ptb` | -5.934 | -5.894 | 1.804 | 1.613 | 3/3 / 3/3 | 576.6 | 46,690 |
+| CUDA `--resident-mc` `opt01` | `1stp` | -7.692 | -6.635 | 3.096 | 3.096 | 2/3 / 2/3 | 2030.3 | 164,073 |
+| CUDA `--resident-mc` `opt01` | `10gs` | -7.589 | -7.399 | 6.871 | 6.842 | 0/3 / 0/3 | 23296.3 | 668,846 |
+| CUDA `--resident-mc` `opt01` | `1hsg` | -10.853 | -10.029 | 3.224 | 3.108 | 1/3 / 1/3 | 29651.8 | 586,441 |
 
 ### 3.2 `mc` vs `lga` vs `csa` under `opt00` (`--backend cuda --cuda-kernels rust --cuda-mapping auto`)
 
@@ -76,7 +76,7 @@ All pair scoring uses FerrumDock's analytic Vina-form potential (`--scoring vina
 1. **Keep `opt00` (BFGS+Armijo) as default**:
    - Across both CPU 8T and CUDA `--resident-mc` under `auto` budgets, `opt00` clearly beats `opt01` (L-BFGS):
      - CPU 8T: `8/12` vs `7/12` success@2.0 Å, mean score `-7.815` vs `-7.573` kcal/mol, mean sym RMSD `1.581` vs `3.653` Å, and `1.31x` faster wall time (`155.96 s` vs `204.47 s`). On `1hsg`, `opt00` succeeds `3/3` (`0.766` Å mean sym RMSD) vs `opt01` `1/3` (`7.488` Å).
-     - CUDA `--resident-mc`: `9/12` vs `6/12` success@2.0 Å, mean score `-7.660` vs `-7.489` kcal/mol, mean sym RMSD `1.865` vs `3.459` Å, at slightly lower wall time (`165.28 s` vs `166.75 s`).
+     - CUDA `--resident-mc`: `9/12` vs `6/12` success@2.0 Å, mean score `-7.660` vs `-7.489` kcal/mol, mean sym RMSD `2.070` vs `3.665` Å, at slightly lower wall time (`163.52 s` vs `166.66 s`).
    - Full inverse-Hessian curvature in `opt00` converges more reliably in high-DOF torsion spaces (`1hsg`, `10gs`) than 7-vector L-BFGS (`opt01`), so `opt00` must remain the default.
 
 2. **Keep `mc` (`mc-chains@1`) as default for now, while highlighting `csa` (`csa@1`) as the leading candidate**:
