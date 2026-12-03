@@ -1,9 +1,13 @@
 # FerrumScore: data-driven empirical parameter calibration
 
-Status: proposed implementation plan, not trained parameters or measured
-performance. Inspected 2026-12-03, main [30aed15b](https://github.com/eightmm/FerrumDock/tree/30aed15b8a3ee63b1015075bb7cdaa81e8f8a79f).
-This is a separately prioritized offline classical scoring calibration increment
-under FD-014.04 / WS09, following the owner's request. It does not activate
+Status: **deferred by owner, 2026-12-03**. Proposed future implementation
+plan, not trained parameters or measured performance. Do not start CAL-01..08,
+download training data, generate a bulk decoy corpus, implement training-only
+feature export or fit coefficients now. Kernel/search/optimizer/runtime
+optimization and fixed-parameter FerrumScore validation take priority.
+See [WS01 execution priority #20](https://github.com/eightmm/FerrumDock/pull/20). Inspected 2026-12-03, main [30aed15b](https://github.com/eightmm/FerrumDock/tree/30aed15b8a3ee63b1015075bb7cdaa81e8f8a79f).
+This preserves the requested future offline classical scoring calibration
+increment under FD-014.04 / WS09, now explicitly deferred. It does not activate
 FD-012 neural inference, learned search, or a general ML framework.
 
 ## 1. Scope, existing work, and scientific objective
@@ -398,7 +402,10 @@ Potential future usage (NOT implemented commands; settle CLI via WS03):
     ferrumdock <score-or-dock> --scoring <supported-ferrum-profile> \
       --score-parameters <frozen-params.json> ...
 
-Immediate action: recover CI and finish selected FerrumScore components,
-validate EFF/chemical feature equivalence, then admit a small real dataset
-and implement CAL-01..04. Do not launch expensive acquisition/training
-before these checks, or claim this plan has produced fitted parameters.
+Activation only after the owner separately reprioritizes data: require a stable
+fixed-parameter scorer, validated native kernels/search/optimizer and measured
+quality/time baseline. Continue existing small fixtures, component/gradient
+oracle tests and performance profiling now; those are not CAL training work.
+After activation, audit available datasets and implement CAL-01..04. Do not
+launch acquisition or training before the activation and correctness gates. No
+fitted parameters have been produced.
