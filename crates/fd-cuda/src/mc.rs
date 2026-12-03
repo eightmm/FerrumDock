@@ -782,11 +782,10 @@ impl GpuMcWorkspace {
             // Once an async enqueue is attempted, use the same drain path as
             // a later launch failure; a driver error may follow queued work.
             self.in_flight = true;
-            if let Err(err) = self.mc_config.copy_from_pinned_async(
-                &self.pinned_mc_cfg,
-                1,
-                &self.stream,
-            ) {
+            if let Err(err) =
+                self.mc_config
+                    .copy_from_pinned_async(&self.pinned_mc_cfg, 1, &self.stream)
+            {
                 if self.stream.synchronize().is_err() {
                     self.poisoned = true;
                 } else {
