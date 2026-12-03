@@ -443,11 +443,374 @@ fn component_ids_without(skip: usize, heavy_adj: &[Vec<(usize, BondOrder, bool)>
     comp
 }
 
+const MAX_BRANCH_ISO_VISITS: usize = 16_384;
+
+fn local_induced_perm_sign(mapped: &[usize], target: &[usize]) -> Option<i8> {
+    let k = mapped.len();
+    if k != target.len() || k > 4 {
+        return None;
+    }
+    let mut pos = [0usize; 4];
+    let mut used = [false; 4];
+    for (i, &val) in mapped.iter().enumerate() {
+        let j = target.iter().position(|&t| t == val)?;
+        if used[j] {
+            return None;
+        }
+        used[j] = true;
+        pos[i] = j;
+    }
+    let mut inversions = 0usize;
+    for i in 0..k {
+        for j in (i + 1)..k {
+            if pos[i] > pos[j] {
+                inversions += 1;
+            }
+        }
+    }
+    Some(if inversions % 2 == 0 { 1 } else { -1 })
+}
+
+fn local_chiral_ready(
+    perm: &[usize],
+    src: &ChiralCenterConstraint,
+    chiral_by_center: &[Option<&ChiralCenterConstraint>],
+) -> bool {
+    let dst_atom = perm[src.center_atom];
+    if dst_atom == usize::MAX {
+        return true;
+    }
+    let Some(dst) = chiral_by_center[dst_atom] else {
+        return false;
+    };
+    if src.implicit_hydrogen != dst.implicit_hydrogen || src.neighbors.len() != dst.neighbors.len()
+    {
+        return false;
+    }
+    let mut mapped = [0usize; 4];
+    let k = src.neighbors.len();
+    for (i, &nb) in src.neighbors.iter().enumerate() {
+        let m = perm[nb];
+        if m == usize::MAX {
+            return true;
+        }
+        mapped[i] = m;
+    }
+    let Some(sign) = local_induced_perm_sign(&mapped[..k], &dst.neighbors) else {
+        return false;
+    };
+    match (src.parity, dst.parity) {
+        (StereoParity::Unspecified, StereoParity::Unspecified) => true,
+        (StereoParity::Unspecified, _) | (_, StereoParity::Unspecified) => false,
+        (a, b) if a == b => sign == 1,
+        _ => sign == -1,
+    }
+}
+
+fn local_double_bond_ready(
+    perm: &[usize],
+    src: &DoubleBondConstraint,
+    db_by_pair: &BTreeMap<(usize, usize), &DoubleBondConstraint>,
+) -> bool {
+    let a_prime = perm[src.atom_a];
+    let b_prime = perm[src.atom_b];
+    if a_prime == usize::MAX || b_prime == usize::MAX {
+        return true;
+    }
+    let key = (a_prime.min(b_prime), a_prime.max(b_prime));
+    let Some(&dst) = db_by_pair.get(&key) else {
+        return false;
+    };
+    if !src.stereo.is_directional() {
+        return dst.stereo == src.stereo;
+    }
+    let (target_ref_a, target_ref_b) = if a_prime == dst.atom_a && b_prime == dst.atom_b {
+        (dst.ref_a, dst.ref_b)
+    } else {
+        (dst.ref_b, dst.ref_a)
+    };
+    match (src.ref_a, src.ref_b, target_ref_a, target_ref_b) {
+        (Some(sra), Some(srb), Some(dra), Some(drb)) => {
+            let mra = perm[sra];
+            let mrb = perm[srb];
+            if mra == usize::MAX || mrb == usize::MAX {
+                return true;
+            }
+            let flipped = (mra != dra) ^ (mrb != drb);
+            let expected = if flipped {
+                src.stereo.flipped()
+            } else {
+                src.stereo
+            };
+            dst.stereo == expected
+        }
+        (None, None, None, None) => dst.stereo == src.stereo,
+        _ => false,
+    }
+}
+
+struct TetraCandidate {
+    constraint: ChiralCenterConstraint,
+    comp: Vec<usize>,
+    repeated_ring_comps: Vec<usize>,
+    terminal_chalcogen: Vec<Option<(Element, Option<u16>)>>,
+    can_res_chalcogen: bool,
+}
+
+struct DoubleBondCandidate {
+    constraint: DoubleBondConstraint,
+    na: Vec<usize>,
+    nb: Vec<usize>,
+    comp_a: Vec<usize>,
+    comp_b: Vec<usize>,
+}
+
+/// Check whether two disjoint branches rooted at `a` and `b` off `hi`
+/// (`comp[a] != comp[b]` and `heavy_colors[a] == heavy_colors[b]`) admit at least
+/// one stereo-preserving rooted isomorphism mapping `hi -> hi` and `a -> b`.
+#[allow(clippy::too_many_arguments)]
+fn are_acyclic_branches_stereo_equiv(
+    hi: usize,
+    a: usize,
+    b: usize,
+    comp: &[usize],
+    heavy_colors: &[usize],
+    bond_tag_adj: &[BTreeMap<usize, u8>],
+    tetra_candidates: &[TetraCandidate],
+    keep_tetra: &[bool],
+    db_candidates: &[DoubleBondCandidate],
+    keep_db: &[bool],
+) -> bool {
+    if heavy_colors[a] != heavy_colors[b] || bond_tag_adj[hi].get(&a) != bond_tag_adj[hi].get(&b) {
+        return false;
+    }
+    let n = heavy_colors.len();
+    let comp_a = comp[a];
+    let comp_b = comp[b];
+    if comp_a == comp_b {
+        return false;
+    }
+    let mut va = Vec::new();
+    let mut vb = Vec::new();
+    let mut in_va = vec![false; n];
+    let mut in_vb = vec![false; n];
+    for (v, &c) in comp.iter().enumerate() {
+        if c == comp_a {
+            in_va[v] = true;
+            va.push(v);
+        } else if c == comp_b {
+            in_vb[v] = true;
+            vb.push(v);
+        }
+    }
+    if va.len() != vb.len() {
+        return false;
+    }
+
+    let mut chiral_by_center: Vec<Option<&ChiralCenterConstraint>> = vec![None; n];
+    let mut chiral_involved: Vec<Vec<&ChiralCenterConstraint>> = vec![Vec::new(); n];
+    let mut chiral_a_count = 0usize;
+    let mut chiral_b_count = 0usize;
+    for (cand, &kept) in tetra_candidates.iter().zip(keep_tetra.iter()) {
+        if !kept {
+            continue;
+        }
+        let c = &cand.constraint;
+        if in_va[c.center_atom] {
+            chiral_a_count += 1;
+            chiral_by_center[c.center_atom] = Some(c);
+            chiral_involved[c.center_atom].push(c);
+            for &nb in &c.neighbors {
+                chiral_involved[nb].push(c);
+            }
+        } else if in_vb[c.center_atom] {
+            chiral_b_count += 1;
+            chiral_by_center[c.center_atom] = Some(c);
+        }
+    }
+
+    let mut db_by_pair: BTreeMap<(usize, usize), &DoubleBondConstraint> = BTreeMap::new();
+    let mut db_inc_count = vec![0usize; n];
+    let mut db_involved: Vec<Vec<&DoubleBondConstraint>> = vec![Vec::new(); n];
+    let mut db_a_count = 0usize;
+    let mut db_b_count = 0usize;
+    for (cand, &kept) in db_candidates.iter().zip(keep_db.iter()) {
+        if !kept {
+            continue;
+        }
+        let db = &cand.constraint;
+        let in_a_both = in_va[db.atom_a] && in_va[db.atom_b];
+        let in_b_both = in_vb[db.atom_a] && in_vb[db.atom_b];
+        if in_a_both {
+            db_a_count += 1;
+            db_inc_count[db.atom_a] += 1;
+            db_inc_count[db.atom_b] += 1;
+            db_involved[db.atom_a].push(db);
+            db_involved[db.atom_b].push(db);
+            if let Some(ra) = db.ref_a {
+                db_involved[ra].push(db);
+            }
+            if let Some(rb) = db.ref_b {
+                db_involved[rb].push(db);
+            }
+        } else if in_b_both {
+            db_b_count += 1;
+            db_inc_count[db.atom_a] += 1;
+            db_inc_count[db.atom_b] += 1;
+            let key = (db.atom_a.min(db.atom_b), db.atom_a.max(db.atom_b));
+            db_by_pair.insert(key, db);
+        }
+    }
+
+    if chiral_a_count != chiral_b_count || db_a_count != db_b_count {
+        return false;
+    }
+    if chiral_a_count == 0 && db_a_count == 0 {
+        return true;
+    }
+
+    let chiral_sig = |u: usize| {
+        chiral_by_center[u].map(|c| {
+            (
+                c.implicit_hydrogen,
+                c.neighbors.len(),
+                c.parity != StereoParity::Unspecified,
+            )
+        })
+    };
+    if chiral_sig(a) != chiral_sig(b) || db_inc_count[a] != db_inc_count[b] {
+        return false;
+    }
+
+    let mut order: Vec<usize> = va.into_iter().filter(|&u| u != a).collect();
+    let vb_rem: Vec<usize> = vb.into_iter().filter(|&v| v != b).collect();
+    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &u in &order {
+        let sig_u = (heavy_colors[u], chiral_sig(u), db_inc_count[u]);
+        for &v in &vb_rem {
+            if sig_u == (heavy_colors[v], chiral_sig(v), db_inc_count[v]) {
+                buckets[u].push(v);
+            }
+        }
+        if buckets[u].is_empty() {
+            return false;
+        }
+    }
+
+    order.sort_by_key(|&u| {
+        let is_stereo = chiral_by_center[u].is_some()
+            || !chiral_involved[u].is_empty()
+            || !db_involved[u].is_empty();
+        (
+            buckets[u].len(),
+            !is_stereo,
+            usize::MAX - bond_tag_adj[u].len(),
+            u,
+        )
+    });
+
+    let mut perm = vec![usize::MAX; n];
+    let mut used = vec![false; n];
+    perm[hi] = hi;
+    used[hi] = true;
+    perm[a] = b;
+    used[b] = true;
+
+    let seed_ok = chiral_involved[a]
+        .iter()
+        .all(|c| local_chiral_ready(&perm, c, &chiral_by_center))
+        && db_involved[a]
+            .iter()
+            .all(|db| local_double_bond_ready(&perm, db, &db_by_pair));
+    if !seed_ok {
+        return false;
+    }
+
+    struct IsoCtx<'a> {
+        order: &'a [usize],
+        bond_tag_adj: &'a [BTreeMap<usize, u8>],
+        buckets: &'a [Vec<usize>],
+        chiral_by_center: &'a [Option<&'a ChiralCenterConstraint>],
+        chiral_involved: &'a [Vec<&'a ChiralCenterConstraint>],
+        db_by_pair: &'a BTreeMap<(usize, usize), &'a DoubleBondConstraint>,
+        db_involved: &'a [Vec<&'a DoubleBondConstraint>],
+        perm: &'a mut [usize],
+        used: &'a mut [bool],
+        visits: usize,
+        found: bool,
+        aborted: bool,
+    }
+
+    fn dfs_iso(depth: usize, ctx: &mut IsoCtx<'_>) {
+        if ctx.found || ctx.aborted {
+            return;
+        }
+        ctx.visits += 1;
+        if ctx.visits > MAX_BRANCH_ISO_VISITS {
+            ctx.aborted = true;
+            return;
+        }
+        if depth == ctx.order.len() {
+            ctx.found = true;
+            return;
+        }
+        let u = ctx.order[depth];
+        for &v in &ctx.buckets[u] {
+            if ctx.used[v] {
+                continue;
+            }
+            let adj_ok = ctx.bond_tag_adj[u].iter().all(|(&u_nb, &tag)| {
+                let v_nb = ctx.perm[u_nb];
+                v_nb == usize::MAX || ctx.bond_tag_adj[v].get(&v_nb) == Some(&tag)
+            });
+            if !adj_ok {
+                continue;
+            }
+            ctx.perm[u] = v;
+            ctx.used[v] = true;
+
+            let stereo_ok = ctx.chiral_involved[u]
+                .iter()
+                .all(|c| local_chiral_ready(ctx.perm, c, ctx.chiral_by_center))
+                && ctx.db_involved[u]
+                    .iter()
+                    .all(|db| local_double_bond_ready(ctx.perm, db, ctx.db_by_pair));
+            if stereo_ok {
+                dfs_iso(depth + 1, ctx);
+            }
+
+            ctx.used[v] = false;
+            ctx.perm[u] = usize::MAX;
+            if ctx.found || ctx.aborted {
+                return;
+            }
+        }
+    }
+
+    let mut ctx = IsoCtx {
+        order: &order,
+        bond_tag_adj,
+        buckets: &buckets,
+        chiral_by_center: &chiral_by_center,
+        chiral_involved: &chiral_involved,
+        db_by_pair: &db_by_pair,
+        db_involved: &db_involved,
+        perm: &mut perm,
+        used: &mut used,
+        visits: 0,
+        found: false,
+        aborted: false,
+    };
+    dfs_iso(0, &mut ctx);
+    ctx.found
+}
+
 /// Derive tetrahedral and E/Z stereochemical constraints from the declared
 /// covalent graph and 3D reference coordinates so constitutional automorphisms
-/// cannot invert true chiral centers or ring para-stereocenters (e.g.
-/// 1,4-dimethylcyclohexane) while leaving achiral symmetric branches
-/// (tert-butyl, isopropyl, gem-dimethyl, benzhydryl) unconstrained.
+/// cannot invert true chiral centers, pseudoasymmetric centers, or ring
+/// para-stereocenters (e.g. 1,4-dimethylcyclohexane) while leaving achiral
+/// symmetric branches (tert-butyl, isopropyl, gem-dimethyl, benzhydryl)
+/// unconstrained.
 fn derive_stereo_constraints(
     ligand: &PreparedMolecule,
     heavy_indices: &[usize],
@@ -457,22 +820,19 @@ fn derive_stereo_constraints(
     attached_h: &[u16],
     heavy_adj: &[Vec<(usize, BondOrder, bool)>],
 ) -> StereoConstraints {
+    let n = heavy_indices.len();
     let heavy_colors = wl_heavy_colors(heavy_labels, heavy_bonds);
+    let mut bond_tag_adj: Vec<BTreeMap<usize, u8>> = vec![BTreeMap::new(); n];
+    for &(a, b, tag) in heavy_bonds {
+        bond_tag_adj[a].insert(b, tag);
+        bond_tag_adj[b].insert(a, tag);
+    }
     let heavy_coords: Vec<Vec3> = heavy_indices
         .iter()
         .map(|&idx| ligand.atoms[idx].raw.position_angstrom)
         .collect();
 
-    struct TetraCandidate {
-        center_atom: usize,
-        neighbors: Vec<usize>,
-        parity: StereoParity,
-        implicit_hydrogen: bool,
-        comp: Vec<usize>,
-        repeated_ring_comps: Vec<usize>,
-    }
-
-    let mut candidates: Vec<TetraCandidate> = Vec::new();
+    let mut tetra_candidates: Vec<TetraCandidate> = Vec::new();
     for (hi, adj) in heavy_adj.iter().enumerate() {
         if heavy_arom[hi] {
             continue;
@@ -536,106 +896,51 @@ fn derive_stereo_constraints(
             continue;
         }
         let comp = component_ids_without(hi, heavy_adj);
-        let mut has_acyclic_duplicate = false;
+        let can_res_chalcogen = matches!(elem, Element::P | Element::S) && double_bond_count >= 1;
+        let terminal_chalcogen: Vec<Option<(Element, Option<u16>)>> = neighbors
+            .iter()
+            .map(|&nb| {
+                let nb_atom = &ligand.atoms[heavy_indices[nb]];
+                (heavy_adj[nb].len() == 1
+                    && attached_h[nb] == 0
+                    && matches!(nb_atom.element, Element::O | Element::S))
+                .then_some((nb_atom.element, nb_atom.isotope))
+            })
+            .collect();
         let mut repeated_ring_comps = Vec::new();
-        let is_terminal_chalcogen = |nb: usize| -> Option<(Element, Option<u16>)> {
-            let nb_atom = &ligand.atoms[heavy_indices[nb]];
-            (heavy_adj[nb].len() == 1
-                && attached_h[nb] == 0
-                && matches!(nb_atom.element, Element::O | Element::S))
-            .then_some((nb_atom.element, nb_atom.isotope))
-        };
         for (i, &a) in neighbors.iter().enumerate() {
-            for &b in &neighbors[i + 1..] {
-                let res_chalcogen_equiv = matches!(elem, Element::P | Element::S)
-                    && double_bond_count >= 1
-                    && is_terminal_chalcogen(a).is_some()
-                    && is_terminal_chalcogen(a) == is_terminal_chalcogen(b);
-                if heavy_colors[a] == heavy_colors[b] || res_chalcogen_equiv {
-                    if comp[a] != comp[b] {
-                        // Two constitutionally or resonance-equivalent neighbors in separate
-                        // components of G \ {hi} (e.g. tert-butyl, i-Pr, gem-Me2, P(=O)(O-)).
-                        has_acyclic_duplicate = true;
-                        break;
-                    } else if !repeated_ring_comps.contains(&comp[a]) {
-                        repeated_ring_comps.push(comp[a]);
-                    }
+            for (j, &b) in neighbors.iter().enumerate().skip(i + 1) {
+                let res_chalcogen_equiv = can_res_chalcogen
+                    && terminal_chalcogen[i].is_some()
+                    && terminal_chalcogen[i] == terminal_chalcogen[j];
+                if comp[a] == comp[b]
+                    && (heavy_colors[a] == heavy_colors[b] || res_chalcogen_equiv)
+                    && !repeated_ring_comps.contains(&comp[a])
+                {
+                    repeated_ring_comps.push(comp[a]);
                 }
             }
-            if has_acyclic_duplicate {
-                break;
-            }
         }
-        // Any color class of size >= 3 (e.g. adamantane or bicyclo[2.2.2]octane
-        // bridgeheads) cannot be stereogenic or para-stereogenic. Remaining ring
-        // equal-color pairs (including 2+2 spiro centers) stay eligible for pruning.
-        let has_triple_equal_neighbors = neighbors.iter().any(|&a| {
-            neighbors
-                .iter()
-                .filter(|&&b| heavy_colors[b] == heavy_colors[a])
-                .count()
-                >= 3
-        });
-        if has_acyclic_duplicate || has_triple_equal_neighbors {
-            continue;
-        }
-        candidates.push(TetraCandidate {
-            center_atom: hi,
-            neighbors,
-            parity: if vol > 0.0 {
-                StereoParity::Cw
-            } else {
-                StereoParity::Ccw
+        tetra_candidates.push(TetraCandidate {
+            constraint: ChiralCenterConstraint {
+                center_atom: hi,
+                neighbors,
+                parity: if vol > 0.0 {
+                    StereoParity::Cw
+                } else {
+                    StereoParity::Ccw
+                },
+                implicit_hydrogen,
             },
-            implicit_hydrogen,
             comp,
             repeated_ring_comps,
+            terminal_chalcogen,
+            can_res_chalcogen,
         });
     }
 
-    // Ring para-stereocenters (like 1,4- or 1,3-dimethylcyclohexane) require at
-    // least one other surviving stereogenic/para-stereogenic atom inside the
-    // shared ring component; solitary ring centers (e.g. methylcyclohexane) are pruned.
-    let mut keep = vec![true; candidates.len()];
-    loop {
-        let mut changed = false;
-        for i in 0..candidates.len() {
-            if !keep[i] || candidates[i].repeated_ring_comps.is_empty() {
-                continue;
-            }
-            let valid = candidates[i].repeated_ring_comps.iter().all(|&rc| {
-                (0..candidates.len()).any(|j| {
-                    j != i && keep[j] && candidates[i].comp[candidates[j].center_atom] == rc
-                })
-            });
-            if !valid {
-                keep[i] = false;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    let tetrahedral_centers: Vec<ChiralCenterConstraint> = candidates
-        .into_iter()
-        .zip(keep)
-        .filter(|(_, k)| *k)
-        .map(|(c, _)| ChiralCenterConstraint {
-            center_atom: c.center_atom,
-            neighbors: c.neighbors,
-            parity: c.parity,
-            implicit_hydrogen: c.implicit_hydrogen,
-        })
-        .collect();
-
-    let mut double_bonds = Vec::new();
+    let mut db_candidates: Vec<DoubleBondCandidate> = Vec::new();
     let mut seen_db = BTreeSet::new();
-    let has_distinct_end_substituents = |end: usize, nx: &[usize]| -> bool {
-        (nx.len() == 1 && attached_h[end] <= 1)
-            || (nx.len() == 2 && attached_h[end] == 0 && heavy_colors[nx[0]] != heavy_colors[nx[1]])
-    };
     for (ha, adj_a) in heavy_adj.iter().enumerate() {
         for &(hb, order, arom) in adj_a {
             if arom || order != BondOrder::Double || ha >= hb {
@@ -654,7 +959,10 @@ fn derive_stereo_constraints(
                 .map(|&(nc, _, _)| nc)
                 .filter(|&nc| nc != ha)
                 .collect();
-            if !has_distinct_end_substituents(ha, &na) || !has_distinct_end_substituents(hb, &nb) {
+            let valid_end = |end: usize, nx: &[usize]| -> bool {
+                (nx.len() == 1 && attached_h[end] <= 1) || (nx.len() == 2 && attached_h[end] == 0)
+            };
+            if !valid_end(ha, &na) || !valid_end(hb, &nb) {
                 continue;
             }
             let ra = na[0];
@@ -674,21 +982,155 @@ fn derive_stereo_constraints(
             if va_perp.norm() > 0.1 && vb_perp.norm() > 0.1 {
                 let dot = va_perp.dot(vb_perp);
                 if dot.abs() > 1e-3 {
-                    double_bonds.push(DoubleBondConstraint {
-                        atom_a: ha,
-                        atom_b: hb,
-                        ref_a: Some(ra),
-                        ref_b: Some(rb),
-                        stereo: if dot > 0.0 {
-                            DoubleBondParity::Z
-                        } else {
-                            DoubleBondParity::E
+                    db_candidates.push(DoubleBondCandidate {
+                        constraint: DoubleBondConstraint {
+                            atom_a: ha,
+                            atom_b: hb,
+                            ref_a: Some(ra),
+                            ref_b: Some(rb),
+                            stereo: if dot > 0.0 {
+                                DoubleBondParity::Z
+                            } else {
+                                DoubleBondParity::E
+                            },
                         },
+                        na,
+                        nb,
+                        comp_a: component_ids_without(ha, heavy_adj),
+                        comp_b: component_ids_without(hb, heavy_adj),
                     });
                 }
             }
         }
     }
+
+    // Jointly prune non-stereogenic tetrahedral candidates and geometric double bonds
+    // until a fixed point: two constitutionally equal acyclic branches only collapse
+    // a tetrahedral center or E/Z bond when they also admit a stereo-preserving
+    // isomorphism under surviving constraints, preserving pseudoasymmetric centers
+    // (r/s, E/Z) while dropping true achiral/ring-solitary centers.
+    let mut keep_tetra = vec![true; tetra_candidates.len()];
+    let mut keep_db = vec![true; db_candidates.len()];
+    loop {
+        let mut changed = false;
+        for i in 0..tetra_candidates.len() {
+            if !keep_tetra[i] {
+                continue;
+            }
+            let cand = &tetra_candidates[i];
+            let hi = cand.constraint.center_atom;
+            let k = cand.constraint.neighbors.len();
+            let mut has_acyclic_duplicate = false;
+            let mut equiv = [[false; 4]; 4];
+            for r in 0..k {
+                equiv[r][r] = true;
+                for c in (r + 1)..k {
+                    let a = cand.constraint.neighbors[r];
+                    let b = cand.constraint.neighbors[c];
+                    let res_equiv = cand.can_res_chalcogen
+                        && cand.terminal_chalcogen[r].is_some()
+                        && cand.terminal_chalcogen[r] == cand.terminal_chalcogen[c];
+                    let is_eq = if cand.comp[a] == cand.comp[b] {
+                        res_equiv || heavy_colors[a] == heavy_colors[b]
+                    } else {
+                        res_equiv
+                            || (heavy_colors[a] == heavy_colors[b]
+                                && are_acyclic_branches_stereo_equiv(
+                                    hi,
+                                    a,
+                                    b,
+                                    &cand.comp,
+                                    &heavy_colors,
+                                    &bond_tag_adj,
+                                    &tetra_candidates,
+                                    &keep_tetra,
+                                    &db_candidates,
+                                    &keep_db,
+                                ))
+                    };
+                    if is_eq {
+                        equiv[r][c] = true;
+                        equiv[c][r] = true;
+                        if cand.comp[a] != cand.comp[b] {
+                            has_acyclic_duplicate = true;
+                            break;
+                        }
+                    }
+                }
+                if has_acyclic_duplicate {
+                    break;
+                }
+            }
+            let has_triple_equal =
+                (0..k).any(|r| equiv[r][..k].iter().filter(|&&e| e).count() >= 3);
+            let ring_valid = cand.repeated_ring_comps.iter().all(|&rc| {
+                (0..tetra_candidates.len()).any(|j| {
+                    j != i
+                        && keep_tetra[j]
+                        && cand.comp[tetra_candidates[j].constraint.center_atom] == rc
+                })
+            });
+            if has_acyclic_duplicate || has_triple_equal || !ring_valid {
+                keep_tetra[i] = false;
+                changed = true;
+            }
+        }
+
+        for d in 0..db_candidates.len() {
+            if !keep_db[d] {
+                continue;
+            }
+            let cand = &db_candidates[d];
+            let end_has_equiv = |end: usize, nx: &[usize], comp_end: &[usize]| -> bool {
+                if nx.len() != 2 {
+                    return false;
+                }
+                let (x, y) = (nx[0], nx[1]);
+                if heavy_colors[x] != heavy_colors[y] {
+                    return false;
+                }
+                if comp_end[x] == comp_end[y] {
+                    true
+                } else {
+                    are_acyclic_branches_stereo_equiv(
+                        end,
+                        x,
+                        y,
+                        comp_end,
+                        &heavy_colors,
+                        &bond_tag_adj,
+                        &tetra_candidates,
+                        &keep_tetra,
+                        &db_candidates,
+                        &keep_db,
+                    )
+                }
+            };
+            if end_has_equiv(cand.constraint.atom_a, &cand.na, &cand.comp_a)
+                || end_has_equiv(cand.constraint.atom_b, &cand.nb, &cand.comp_b)
+            {
+                keep_db[d] = false;
+                changed = true;
+            }
+        }
+
+        if !changed {
+            break;
+        }
+    }
+
+    let tetrahedral_centers: Vec<ChiralCenterConstraint> = tetra_candidates
+        .into_iter()
+        .zip(keep_tetra)
+        .filter(|(_, k)| *k)
+        .map(|(c, _)| c.constraint)
+        .collect();
+    let double_bonds: Vec<DoubleBondConstraint> = db_candidates
+        .into_iter()
+        .zip(keep_db)
+        .filter(|(_, k)| *k)
+        .map(|(c, _)| c.constraint)
+        .collect();
 
     StereoConstraints {
         tetrahedral_centers,
@@ -7531,7 +7973,7 @@ mod tests {
             .automorphism_count,
             2
         );
-        // Kekule bis-phosphodiester P(=O)(O-): resonance-equivalent terminal =O and -O-
+        // Kekule bis-phosphinate P(=O)(O-): resonance-equivalent terminal =O and -O-
         // leave P unconstrained so C2 half-swap remains permitted even with mixed 3D parity.
         let mut pdiester_atoms = p_ox_meso_atoms;
         pdiester_atoms[3].0 = Element::O;
@@ -7748,6 +8190,198 @@ mod tests {
             .unwrap()
             .automorphism_count,
             8
+        );
+        // (3i) Pseudoasymmetric (r/s) centers with enantiomorphic (R)/(S) branches:
+        //      F[C@]([C@H](Cl)Br)([C@@H](Cl)Br)[C@](F)([C@H](Cl)Br)[C@@H](Cl)Br (r,s -> 1)
+        //      vs C2-symmetric (s,s -> 2) vs achiral (R,R) center (2).
+        let mut pseudo_atoms = vec![
+            (Element::C, Vec3::new(-1.0, 0.0, 0.0)),   // 0: C1
+            (Element::F, Vec3::new(-1.4, -1.2, 0.4)),  // 1: F1
+            (Element::C, Vec3::new(-1.5, 0.9, 1.0)),   // 2: Ca1 (R)
+            (Element::Cl, Vec3::new(-1.0, 1.9, 1.2)),  // 3: Cl_a1
+            (Element::Br, Vec3::new(-2.6, 0.9, 1.5)),  // 4: Br_a1
+            (Element::C, Vec3::new(-1.5, 0.9, -1.0)),  // 5: Cb1 (S)
+            (Element::Cl, Vec3::new(-1.0, 1.9, -1.2)), // 6: Cl_b1
+            (Element::Br, Vec3::new(-2.6, 0.9, -1.5)), // 7: Br_b1
+            (Element::C, Vec3::new(1.0, 0.0, 0.0)),    // 8: C2
+            (Element::F, Vec3::new(1.4, 1.2, -0.4)),   // 9: F2 (flipped y -> opposite parity)
+            (Element::C, Vec3::new(1.5, 0.9, -1.0)),   // 10: Ca2 (R)
+            (Element::Cl, Vec3::new(1.0, 1.9, -1.2)),  // 11: Cl_a2
+            (Element::Br, Vec3::new(2.6, 0.9, -1.5)),  // 12: Br_a2
+            (Element::C, Vec3::new(1.5, 0.9, 1.0)),    // 13: Cb2 (S)
+            (Element::Cl, Vec3::new(1.0, 1.9, 1.2)),   // 14: Cl_b2
+            (Element::Br, Vec3::new(2.6, 0.9, 1.5)),   // 15: Br_b2
+        ];
+        let pseudo_bonds = [
+            (0, 8, fd_chem::BondOrder::Single),
+            (0, 1, fd_chem::BondOrder::Single),
+            (0, 2, fd_chem::BondOrder::Single),
+            (2, 3, fd_chem::BondOrder::Single),
+            (2, 4, fd_chem::BondOrder::Single),
+            (0, 5, fd_chem::BondOrder::Single),
+            (5, 6, fd_chem::BondOrder::Single),
+            (5, 7, fd_chem::BondOrder::Single),
+            (8, 9, fd_chem::BondOrder::Single),
+            (8, 10, fd_chem::BondOrder::Single),
+            (10, 11, fd_chem::BondOrder::Single),
+            (10, 12, fd_chem::BondOrder::Single),
+            (8, 13, fd_chem::BondOrder::Single),
+            (13, 14, fd_chem::BondOrder::Single),
+            (13, 15, fd_chem::BondOrder::Single),
+        ];
+        let pseudo_rs =
+            make_synthetic_molecule_from_template(&template, &pseudo_atoms, &pseudo_bonds);
+        assert_eq!(
+            build_rmsd_metric(
+                &pseudo_rs,
+                &(0..16).collect::<Vec<_>>(),
+                RmsdMetricKind::Symmetry
+            )
+            .unwrap()
+            .automorphism_count,
+            1
+        );
+        pseudo_atoms[9].1.y = -pseudo_atoms[9].1.y;
+        let pseudo_c2 =
+            make_synthetic_molecule_from_template(&template, &pseudo_atoms, &pseudo_bonds);
+        assert_eq!(
+            build_rmsd_metric(
+                &pseudo_c2,
+                &(0..16).collect::<Vec<_>>(),
+                RmsdMetricKind::Symmetry
+            )
+            .unwrap()
+            .automorphism_count,
+            2
+        );
+        // Achiral single center with two identical (R)-CH(Cl)Br branches permits swapping (-> 2).
+        let achiral_rr_atoms = [
+            (Element::C, Vec3::new(-1.0, 0.0, 0.0)),
+            (Element::F, Vec3::new(-1.4, -1.2, 0.4)),
+            (Element::C, Vec3::new(-1.5, 0.9, 1.0)),
+            (Element::Cl, Vec3::new(-1.0, 1.9, 1.2)),
+            (Element::Br, Vec3::new(-2.6, 0.9, 1.5)),
+            (Element::C, Vec3::new(-1.5, 0.9, -1.0)),
+            (Element::Br, Vec3::new(-1.0, 1.9, -1.2)),
+            (Element::Cl, Vec3::new(-2.6, 0.9, -1.5)),
+            (Element::C, Vec3::new(1.0, 0.0, 0.0)),
+        ];
+        let achiral_rr_bonds = [
+            (0, 8, fd_chem::BondOrder::Single),
+            (0, 1, fd_chem::BondOrder::Single),
+            (0, 2, fd_chem::BondOrder::Single),
+            (2, 3, fd_chem::BondOrder::Single),
+            (2, 4, fd_chem::BondOrder::Single),
+            (0, 5, fd_chem::BondOrder::Single),
+            (5, 6, fd_chem::BondOrder::Single),
+            (5, 7, fd_chem::BondOrder::Single),
+        ];
+        let achiral_rr =
+            make_synthetic_molecule_from_template(&template, &achiral_rr_atoms, &achiral_rr_bonds);
+        assert_eq!(
+            build_rmsd_metric(
+                &achiral_rr,
+                &(0..9).collect::<Vec<_>>(),
+                RmsdMetricKind::Symmetry
+            )
+            .unwrap()
+            .automorphism_count,
+            2
+        );
+        // Geometric E/Z double bond with (R)/(S) branches stays constrained (-> 1), whereas
+        // (R)/(R) branches make the double bond non-stereogenic (-> 2).
+        let mut ez_rs_atoms = [
+            (Element::C, Vec3::new(-0.7, 0.0, 0.0)),   // 0: C_left
+            (Element::C, Vec3::new(0.7, 0.0, 0.0)),    // 1: C_right
+            (Element::F, Vec3::new(1.5, 1.0, 0.0)),    // 2: F
+            (Element::Cl, Vec3::new(1.5, -1.0, 0.0)),  // 3: Cl_right
+            (Element::C, Vec3::new(-1.5, 1.0, 0.0)),   // 4: Ca (R)
+            (Element::Cl, Vec3::new(-1.0, 1.9, 1.2)),  // 5: Cl_a
+            (Element::Br, Vec3::new(-2.6, 1.0, 1.5)),  // 6: Br_a
+            (Element::C, Vec3::new(-1.5, -1.0, 0.0)),  // 7: Cb (S)
+            (Element::Cl, Vec3::new(-1.0, -1.9, 1.2)), // 8: Cl_b
+            (Element::Br, Vec3::new(-2.6, -1.0, 1.5)), // 9: Br_b
+        ];
+        let ez_bonds = [
+            (0, 1, fd_chem::BondOrder::Double),
+            (1, 2, fd_chem::BondOrder::Single),
+            (1, 3, fd_chem::BondOrder::Single),
+            (0, 4, fd_chem::BondOrder::Single),
+            (4, 5, fd_chem::BondOrder::Single),
+            (4, 6, fd_chem::BondOrder::Single),
+            (0, 7, fd_chem::BondOrder::Single),
+            (7, 8, fd_chem::BondOrder::Single),
+            (7, 9, fd_chem::BondOrder::Single),
+        ];
+        let ez_rs = make_synthetic_molecule_from_template(&template, &ez_rs_atoms, &ez_bonds);
+        assert_eq!(
+            build_rmsd_metric(
+                &ez_rs,
+                &(0..10).collect::<Vec<_>>(),
+                RmsdMetricKind::Symmetry
+            )
+            .unwrap()
+            .automorphism_count,
+            1
+        );
+        ez_rs_atoms[8].1.z = -ez_rs_atoms[8].1.z;
+        ez_rs_atoms[9].1.z = -ez_rs_atoms[9].1.z;
+        let ez_rr = make_synthetic_molecule_from_template(&template, &ez_rs_atoms, &ez_bonds);
+        assert_eq!(
+            build_rmsd_metric(
+                &ez_rr,
+                &(0..10).collect::<Vec<_>>(),
+                RmsdMetricKind::Symmetry
+            )
+            .unwrap()
+            .automorphism_count,
+            2
+        );
+        // Tetrahedral center carrying (E)-propenyl vs (Z)-propenyl branches stays stereogenic (-> 1),
+        // whereas (E)/(E) drops the center (-> 2).
+        let mut ez_pseudo_atoms = [
+            (Element::C, Vec3::ZERO),                // 0: C0
+            (Element::F, Vec3::new(0.0, -1.2, 0.6)), // 1: F
+            (Element::C, Vec3::new(-1.2, 0.6, 0.3)), // 2: C1a
+            (Element::C, Vec3::new(-2.4, 0.6, 0.3)), // 3: C2a
+            (Element::C, Vec3::new(-2.8, 1.7, 0.3)), // 4: C3a (E)
+            (Element::C, Vec3::new(1.2, 0.6, 0.3)),  // 5: C1b
+            (Element::C, Vec3::new(2.4, 0.6, 0.3)),  // 6: C2b
+            (Element::C, Vec3::new(2.8, -1.7, 0.3)), // 7: C3b (Z)
+        ];
+        let ez_pseudo_bonds = [
+            (0, 1, fd_chem::BondOrder::Single),
+            (0, 2, fd_chem::BondOrder::Single),
+            (2, 3, fd_chem::BondOrder::Double),
+            (3, 4, fd_chem::BondOrder::Single),
+            (0, 5, fd_chem::BondOrder::Single),
+            (5, 6, fd_chem::BondOrder::Double),
+            (6, 7, fd_chem::BondOrder::Single),
+        ];
+        let ez_pseudo =
+            make_synthetic_molecule_from_template(&template, &ez_pseudo_atoms, &ez_pseudo_bonds);
+        assert_eq!(
+            build_rmsd_metric(
+                &ez_pseudo,
+                &(0..8).collect::<Vec<_>>(),
+                RmsdMetricKind::Symmetry
+            )
+            .unwrap()
+            .automorphism_count,
+            1
+        );
+        ez_pseudo_atoms[7].1.y = 1.7;
+        let ez_same =
+            make_synthetic_molecule_from_template(&template, &ez_pseudo_atoms, &ez_pseudo_bonds);
+        assert_eq!(
+            build_rmsd_metric(
+                &ez_same,
+                &(0..8).collect::<Vec<_>>(),
+                RmsdMetricKind::Symmetry
+            )
+            .unwrap()
+            .automorphism_count,
+            2
         );
 
         // (4) C(CF3)4 has 0 stereogenic centers (all 4 CF3 substituents are equivalent under
