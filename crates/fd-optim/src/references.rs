@@ -220,11 +220,13 @@ struct Pair {
     y: Vec<f64>,
     rho: f64,
 }
-fn direction(gradient: &[f64], history: &VecDeque<Pair>) -> Vec<f64> {
-    let mut q = gradient.to_vec();
-    let mut alphas = Vec::with_capacity(history.len());
+/// Two-loop recursion into `q` (the descent direction); `alphas` is scratch.
+fn direction(gradient: &[f64], history: &VecDeque<Pair>, q: &mut Vec<f64>, alphas: &mut Vec<f64>) {
+    q.clear();
+    q.extend_from_slice(gradient);
+    alphas.clear();
     for pair in history.iter().rev() {
-        let alpha = pair.rho * dot(&pair.s, &q);
+        let alpha = pair.rho * dot(&pair.s, q);
         alphas.push(alpha);
         for (v, y) in q.iter_mut().zip(&pair.y) {
             *v -= alpha * y;
@@ -235,19 +237,18 @@ fn direction(gradient: &[f64], history: &VecDeque<Pair>) -> Vec<f64> {
         .map(|p| dot(&p.s, &p.y) / dot(&p.y, &p.y))
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(1.0);
-    for v in &mut q {
+    for v in q.iter_mut() {
         *v *= gamma;
     }
-    for (pair, alpha) in history.iter().zip(alphas.into_iter().rev()) {
-        let beta = pair.rho * dot(&pair.y, &q);
+    for (pair, &alpha) in history.iter().zip(alphas.iter().rev()) {
+        let beta = pair.rho * dot(&pair.y, q);
         for (v, s) in q.iter_mut().zip(&pair.s) {
             *v += s * (alpha - beta);
         }
     }
-    for v in &mut q {
+    for v in q.iter_mut() {
         *v = -*v;
     }
-    q
 }
 
 /// Minimize with limited-memory BFGS and Armijo backtracking.
@@ -288,6 +289,8 @@ fn lbfgs<O: Objective + ?Sized>(
     // Line-search scratch, fully rewritten before each use.
     let mut trial = vec![0.0; state.point.len()];
     let mut grad = vec![0.0; state.point.len()];
+    let mut p: Vec<f64> = Vec::with_capacity(state.point.len());
+    let mut alphas: Vec<f64> = Vec::with_capacity(options.history_size);
     loop {
         if let Some(reason) = stopping(
             &state,
@@ -298,11 +301,12 @@ fn lbfgs<O: Objective + ?Sized>(
             state.termination = reason;
             return Ok(state);
         }
-        let mut p = direction(&state.gradient, &history);
+        direction(&state.gradient, &history, &mut p, &mut alphas);
         let mut slope = dot(&state.gradient, &p);
         if !p.iter().all(|v| v.is_finite()) || !slope.is_finite() || slope >= 0.0 {
             history.clear();
-            p = state.gradient.iter().map(|g| -g).collect();
+            p.clear();
+            p.extend(state.gradient.iter().map(|g| -g));
             slope = dot(&state.gradient, &p);
         }
         if !slope.is_finite() || slope >= 0.0 {
@@ -420,6 +424,9 @@ pub fn minimize_adadelta<O: Objective + ?Sized>(
     let mut best = state.clone();
     let mut eg = vec![0.0; initial.len()];
     let mut edx = vec![0.0_f64; initial.len()];
+    let mut delta = vec![0.0; initial.len()];
+    let mut trial = vec![0.0; initial.len()];
+    let mut grad = vec![0.0; initial.len()];
     let termination = loop {
         if let Some(reason) = stopping(
             &state,
@@ -429,7 +436,6 @@ pub fn minimize_adadelta<O: Objective + ?Sized>(
         )? {
             break reason;
         }
-        let mut delta = Vec::with_capacity(initial.len());
         for i in 0..initial.len() {
             eg[i] = options.rho * eg[i] + (1.0 - options.rho) * state.gradient[i].powi(2);
             if !eg[i].is_finite() || !edx[i].is_finite() {
@@ -437,10 +443,8 @@ pub fn minimize_adadelta<O: Objective + ?Sized>(
                     "adadelta accumulator overflow",
                 ));
             }
-            delta.push(
-                -((edx[i] + options.epsilon) / (eg[i] + options.epsilon)).sqrt()
-                    * state.gradient[i],
-            );
+            delta[i] = -((edx[i] + options.epsilon) / (eg[i] + options.epsilon)).sqrt()
+                * state.gradient[i];
         }
         let size = norm(&delta);
         if !size.is_finite() {
@@ -451,11 +455,12 @@ pub fn minimize_adadelta<O: Objective + ?Sized>(
                 *d *= options.max_step_norm / size;
             }
         }
-        let trial: Vec<_> = state.point.iter().zip(&delta).map(|(x, d)| x + d).collect();
+        for ((t, x), d) in trial.iter_mut().zip(&state.point).zip(&delta) {
+            *t = x + d;
+        }
         if !trial.iter().all(|v| v.is_finite()) || trial == state.point {
             break Termination::LineSearchFailed;
         }
-        let mut grad = vec![0.0; initial.len()];
         state.evaluations += 1;
         let energy = match evaluate_checked(objective, &trial, &mut grad) {
             Ok(energy) => energy,
@@ -472,8 +477,8 @@ pub fn minimize_adadelta<O: Objective + ?Sized>(
                 ));
             }
         }
-        state.point = trial;
-        state.gradient = grad;
+        std::mem::swap(&mut state.point, &mut trial);
+        std::mem::swap(&mut state.gradient, &mut grad);
         state.energy = energy;
         state.gradient_norm = norm(&state.gradient);
         state.iterations += 1;

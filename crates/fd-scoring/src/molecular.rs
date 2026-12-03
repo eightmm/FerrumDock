@@ -694,7 +694,13 @@ pub struct FixedChartObjective<'a> {
     objective: PoseObjective<'a>,
     chart: LocalChart,
     /// Set by [`Self::prepared_grid`]: validation hoisted, buffers reused.
-    prepared: Option<(PreparedGridEvaluator<'a>, RefCell<GridEvalScratch>)>,
+    prepared: Option<(PreparedKind<'a>, RefCell<GridEvalScratch>)>,
+}
+
+#[derive(Clone, Debug)]
+enum PreparedKind<'a> {
+    Grid(PreparedGridEvaluator<'a>),
+    Direct(PreparedDirectEvaluator<'a>),
 }
 
 impl<'a> FixedChartObjective<'a> {
@@ -733,11 +739,27 @@ impl<'a> FixedChartObjective<'a> {
     /// The objective is not `Sync`; give each thread its own.
     pub fn prepared_grid(
         evaluator: PreparedGridEvaluator<'a>,
-        grid: &'a ReceptorGrid,
         base: Pose,
     ) -> Result<Self, EvalError> {
-        let mut objective = Self::new(PoseObjective::grid(evaluator.system(), grid), base)?;
-        objective.prepared = Some((evaluator, RefCell::new(GridEvalScratch::new())));
+        let mut objective = Self::new(PoseObjective::grid(evaluator.system, evaluator.grid), base)?;
+        objective.prepared = Some((
+            PreparedKind::Grid(evaluator),
+            RefCell::new(GridEvalScratch::new()),
+        ));
+        Ok(objective)
+    }
+
+    /// Same values and gradients as [`Self::direct`], bit for bit, with the
+    /// system validated once and receptor sites binned into a cell list.
+    pub fn prepared_direct(
+        evaluator: PreparedDirectEvaluator<'a>,
+        base: Pose,
+    ) -> Result<Self, EvalError> {
+        let mut objective = Self::new(PoseObjective::direct(evaluator.system), base)?;
+        objective.prepared = Some((
+            PreparedKind::Direct(evaluator),
+            RefCell::new(GridEvalScratch::new()),
+        ));
         Ok(objective)
     }
 
@@ -756,7 +778,10 @@ impl Objective for FixedChartObjective<'_> {
         let pose = self.chart.pose_at(point)?;
         if let Some((evaluator, scratch)) = &self.prepared {
             let scratch = &mut *scratch.borrow_mut();
-            let view = evaluator.evaluate_pose_with_scratch(&pose, scratch)?;
+            let view = match evaluator {
+                PreparedKind::Grid(e) => e.evaluate_pose_with_scratch(&pose, scratch)?,
+                PreparedKind::Direct(e) => e.evaluate_pose_with_scratch(&pose, scratch)?,
+            };
             if view.param_gradient.len() != self.dimension() {
                 return Err(EvalError::Dimension {
                     expected: self.dimension(),
@@ -1051,10 +1076,17 @@ mod tests {
         let checked = FixedChartObjective::grid(&system, &grid, base.clone()).unwrap();
         let prepared = FixedChartObjective::prepared_grid(
             PreparedGridEvaluator::new(&system, &grid).unwrap(),
-            &grid,
+            base.clone(),
+        )
+        .unwrap();
+        let checked_direct = FixedChartObjective::direct(&system, base.clone()).unwrap();
+        let prepared_direct = FixedChartObjective::prepared_direct(
+            PreparedDirectEvaluator::new(&system).unwrap(),
             base,
         )
         .unwrap();
+        let mut g3 = vec![0.0; checked.dimension()];
+        let mut g4 = g3.clone();
         let dim = checked.dimension();
         let (mut g1, mut g2) = (vec![0.0; dim], vec![0.0; dim]);
         for k in 0..20 {
@@ -1065,6 +1097,15 @@ mod tests {
             let b = prepared.evaluate(&z, &mut g2).unwrap();
             assert_eq!(a.to_bits(), b.to_bits());
             assert!(g1.iter().zip(&g2).all(|(x, y)| x.to_bits() == y.to_bits()));
+            let c = checked_direct.evaluate(&z, &mut g3);
+            let d = prepared_direct.evaluate(&z, &mut g4);
+            match (c, d) {
+                (Ok(c), Ok(d)) => {
+                    assert_eq!(c.to_bits(), d.to_bits());
+                    assert!(g3.iter().zip(&g4).all(|(x, y)| x.to_bits() == y.to_bits()));
+                }
+                (c, d) => assert_eq!(c.err(), d.err()),
+            }
         }
         let mut short = vec![0.0; dim - 1];
         assert!(prepared.evaluate(&vec![0.0; dim], &mut short).is_err());
