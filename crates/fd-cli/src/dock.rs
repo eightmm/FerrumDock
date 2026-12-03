@@ -39,7 +39,9 @@ use fd_optim::rmsd::{
     StereoConstraints, StereoParity, DEFAULT_RMSD_CUTOFF_ANGSTROM,
 };
 use fd_optim::search_strategy::{run_strategy, StrategyConfig};
+use fd_optim::stratified_init::HaltonPoseSampler;
 use fd_optim::MAX_BFGS_DIMENSION;
+use fd_scoring::RestraintSet;
 use fd_scoring::{
     default_cpu_threads, profile_for, report_score, EnergyBreakdown, EvaluationMode,
     MolecularSystem, ReceptorGrid, ReportedScore, ReportingMode, ScoringProfileId, SearchBox,
@@ -47,12 +49,14 @@ use fd_scoring::{
     XS_TYPE_COUNT,
 };
 
+use crate::manifest::SearchOptInSummary;
 use crate::manifest::{
     check_output_dir_writable, format_manifest_json, format_scores_tsv_with_refinement,
     json_escape, write_atomic_artifact, CudaExecutionSummary, EffortSummary, MoleculeInputSummary,
     PoseGeometrySummary, PoseRefinementRecord, RefinementSelection, RunManifestInput, RunStatus,
     SearchStrategyBudget, TimingSummaryMs,
 };
+use crate::restraints_json::{load_restraints_file, RestraintsFile};
 use crate::writer::{format_poses_pdbqt, format_poses_sdf, OutputMetadata, PoseOutputRecord};
 use fd_cli::cpu_runtime::{
     configure_local_opt, heavy_atom_indices, opt00_dof_exceeds_limit, CpuDirectEvaluator,
@@ -1872,6 +1876,83 @@ impl RefineDirectMode {
     }
 }
 
+/// Start-pose generator for the CPU search (`--init-sampler`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum InitSamplerKind {
+    /// Each strategy's own seeded random initialization (default).
+    #[default]
+    Random,
+    /// Deterministic scrambled Halton cohort inside the search box (WS19).
+    Halton,
+}
+
+impl InitSamplerKind {
+    pub(crate) fn parse(raw: &str) -> Result<Self, (u8, String)> {
+        match raw {
+            "random" => Ok(Self::Random),
+            "halton" => Ok(Self::Halton),
+            other => Err(usage_err(format!(
+                "unsupported --init-sampler '{other}'; choose random, halton"
+            ))),
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Random => "random",
+            Self::Halton => "halton",
+        }
+    }
+}
+
+/// Local-solve coordinate scaling (`--precondition`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PreconditionKind {
+    #[default]
+    None,
+    /// Diagonal geometry metric with `opt00`/`opt01` (WS10).
+    Diagonal,
+}
+
+impl PreconditionKind {
+    pub(crate) fn parse(raw: &str) -> Result<Self, (u8, String)> {
+        match raw {
+            "none" => Ok(Self::None),
+            "diagonal" => Ok(Self::Diagonal),
+            other => Err(usage_err(format!(
+                "unsupported --precondition '{other}'; choose none, diagonal"
+            ))),
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Diagonal => "diagonal",
+        }
+    }
+}
+
+/// Opt-in CPU search features. The default is every feature off, which leaves
+/// manifests, `config_sha256` and results identical to a run without them.
+#[derive(Clone, Default)]
+pub(crate) struct SearchOptIns {
+    pub(crate) restraints: Option<std::sync::Arc<RestraintsFile>>,
+    pub(crate) init_sampler: InitSamplerKind,
+    pub(crate) precondition: PreconditionKind,
+}
+
+impl SearchOptIns {
+    pub(crate) fn summary(&self) -> SearchOptInSummary {
+        SearchOptInSummary {
+            restraint_count: self.restraints.as_ref().map_or(0, |r| r.count()),
+            restraints_sha256: self.restraints.as_ref().map(|r| r.sha256.clone()),
+            init_sampler: self.init_sampler.as_str().to_owned(),
+            precondition: self.precondition.as_str().to_owned(),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BackendKind {
     Cpu,
@@ -2164,6 +2245,7 @@ pub(crate) struct DockArgs {
     pub(crate) scoring: ScoringKind,
     pub(crate) spacing: f64,
     pub(crate) overwrite: bool,
+    pub(crate) opt_ins: SearchOptIns,
 }
 
 #[derive(Clone)]
@@ -2872,11 +2954,55 @@ fn per_task_batch_failures(
         .collect()
 }
 
+/// Number of start poses the strategy's initialization consumes.
+fn strategy_initial_pose_count(
+    strategy: SearchStrategyKind,
+    exhaustiveness: usize,
+    resolved_mc_steps: usize,
+) -> usize {
+    match strategy_config_for(strategy, exhaustiveness, resolved_mc_steps) {
+        StrategyConfig::McChains => exhaustiveness.max(1),
+        StrategyConfig::Lga(cfg) => cfg.population_size,
+        StrategyConfig::Csa(cfg) => cfg.bank_size,
+    }
+}
+
+/// `--init-sampler halton`: replace each strategy's random initialization with
+/// a deterministic scrambled Halton cohort inside the search box (WS19). Explicit
+/// starts require zero initialization retries, so a start that fails its first
+/// local solve fails its chain instead of being redrawn. A no-op for `random`.
+fn apply_init_sampler(
+    search_cfg: &mut SearchConfig,
+    cfg: &DockArgs,
+    torsions: usize,
+) -> Result<(), (u8, String)> {
+    if cfg.opt_ins.init_sampler != InitSamplerKind::Halton {
+        return Ok(());
+    }
+    // Population and bank sizes depend only on exhaustiveness, not on the budget.
+    let count = strategy_initial_pose_count(cfg.search_strategy, cfg.exhaustiveness, 1);
+    let sampler = HaltonPoseSampler::scrambled(search_cfg.search_box, torsions, search_cfg.seed)
+        .map_err(|e| usage_err(format!("--init-sampler halton: {e}")))?;
+    let poses = sampler
+        .poses(1, count)
+        .map_err(|e| usage_err(format!("--init-sampler halton: {e}")))?;
+    search_cfg.initial_poses = Some(poses);
+    search_cfg.max_init_retries_per_chain = 0;
+    Ok(())
+}
+
 fn resident_chain_starts(
     config: &SearchConfig,
     pivot: Vec3,
     torsions: usize,
 ) -> Result<Vec<LocalOptPoseF32>, (u8, String)> {
+    if config.initial_poses.is_some() {
+        // The resident kernel draws its own starts; ignoring explicit ones
+        // would silently replace the requested cohort with random poses.
+        return Err(usage_err(
+            "explicit initial poses are not supported by --resident-mc",
+        ));
+    }
     let min = config.search_box.min_corner();
     let max = config.search_box.max_corner();
     let mut poses = Vec::with_capacity(config.num_chains);
@@ -2981,6 +3107,8 @@ pub(crate) struct PreparedDock {
     resolved_mc_steps: usize,
     resolved_local_evals: usize,
     search_cfg: SearchConfig,
+    /// Opt-in restraints resolved to prepared atom order (WS18); CPU search only.
+    restraint_set: Option<RestraintSet>,
     rmsd_info: RmsdMetricInfo,
     /// Wall time spent in `prepare` (file reads, parsing, system construction).
     prepare_ms: f64,
@@ -3165,6 +3293,13 @@ impl PreparedDock {
             profile,
         )
         .map_err(|e| usage_err(format!("cannot construct molecular system: {e}")))?;
+        let restraint_set = match &cfg.opt_ins.restraints {
+            Some(file) => Some(
+                file.resolve(&receptor, &ligand, &system)
+                    .map_err(|e| usage_err(format!("--restraints-json: {e}")))?,
+            ),
+            None => None,
+        };
         if opt00_dof_exceeds_limit(cfg.optimizer, ligand.active_torsion_count) {
             return Err(usage_err(format!(
                 "ligand DOF {} exceeds opt00 full-BFGS limit {MAX_BFGS_DIMENSION}; use --optimizer opt01|opt02|opt03",
@@ -3219,6 +3354,7 @@ impl PreparedDock {
         search_cfg.num_modes = cfg.num_modes;
         search_cfg.rmsd_metric = rmsd_info.metric.clone();
         configure_local_opt(&mut search_cfg, cfg.optimizer, resolved_local_evals);
+        apply_init_sampler(&mut search_cfg, cfg, ligand.active_torsion_count)?;
 
         Ok(Self {
             cfg: cfg.clone(),
@@ -3233,6 +3369,7 @@ impl PreparedDock {
             resolved_mc_steps,
             resolved_local_evals,
             search_cfg,
+            restraint_set,
             rmsd_info,
             prepare_ms: prepare_start.elapsed().as_secs_f64() * 1000.0,
         })
@@ -3248,6 +3385,9 @@ impl PreparedDock {
         cfg.out_dir = out_dir;
         let mut search_cfg = self.search_cfg.clone();
         search_cfg.seed = seed;
+        // The Halton cohort is scrambled by the seed, so it follows it.
+        apply_init_sampler(&mut search_cfg, &cfg, self.ligand.active_torsion_count)
+            .expect("the Halton cohort was valid for the base seed");
         Self {
             cfg,
             receptor: self.receptor.clone(),
@@ -3261,6 +3401,7 @@ impl PreparedDock {
             resolved_mc_steps: self.resolved_mc_steps,
             resolved_local_evals: self.resolved_local_evals,
             search_cfg,
+            restraint_set: self.restraint_set.clone(),
             rmsd_info: self.rmsd_info.clone(),
             prepare_ms: 0.0,
         }
@@ -3379,6 +3520,30 @@ impl PreparedDock {
         Ok(identity)
     }
 
+    /// The CPU grid evaluator with this task's opt-in restraints and
+    /// preconditioning attached. Refinement builds its own direct evaluator and
+    /// never sees restraints.
+    fn cpu_grid_evaluator<'a>(
+        &'a self,
+        grid: &'a ReceptorGrid,
+    ) -> Result<CpuGridEvaluator<'a>, (u8, String)> {
+        let mut evaluator = CpuGridEvaluator::new(
+            &self.system,
+            grid,
+            &self.heavy_indices,
+            self.cfg.cpu_threads,
+        );
+        if let Some(set) = &self.restraint_set {
+            evaluator = evaluator
+                .with_restraints(set)
+                .map_err(|e| usage_err(format!("--restraints-json: {e}")))?;
+        }
+        if self.cfg.opt_ins.precondition == PreconditionKind::Diagonal {
+            evaluator = evaluator.with_diagonal_precondition();
+        }
+        Ok(evaluator)
+    }
+
     pub(crate) fn search_homogeneous_batch_cpu(
         tasks: &[&PreparedDock],
         cpu_grid: &ReceptorGrid,
@@ -3388,12 +3553,23 @@ impl PreparedDock {
             return (Vec::new(), 0);
         }
         let lead = tasks[0];
-        let evaluator = CpuGridEvaluator::new(
-            &lead.system,
-            cpu_grid,
-            &lead.heavy_indices,
-            lead.cfg.cpu_threads,
-        );
+        let evaluator = match lead.cpu_grid_evaluator(cpu_grid) {
+            Ok(evaluator) => evaluator,
+            Err((exit_code, message)) => {
+                return (
+                    per_task_batch_failures(
+                        exit_code,
+                        message,
+                        vec![0; tasks.len()],
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ),
+                    0,
+                );
+            }
+        };
         if lead.cfg.search_strategy == SearchStrategyKind::Mc {
             let cfgs: Vec<SearchConfig> = tasks.iter().map(|t| t.search_cfg.clone()).collect();
             let start = Instant::now();
@@ -4667,6 +4843,7 @@ impl PreparedDock {
                 scoring_profile: cfg.scoring.as_str().to_owned(),
                 refine_direct: refine_direct.as_str().to_owned(),
                 refine_selection,
+                opt_ins: cfg.opt_ins.summary(),
                 grid_cache: grid_cache.to_owned(),
                 seed: cfg.seed,
                 spacing_angstrom: cfg.spacing,
@@ -6221,17 +6398,77 @@ fn parse_seed_list(raw: &str) -> Result<Vec<u64>, (u8, String)> {
 }
 
 #[allow(clippy::type_complexity)]
-fn parse_dock_args_full(
-    args: &[String],
-) -> Result<
-    (
-        DockArgs,
-        Vec<u64>,
-        RefineDirectMode,
-        Option<RefinementSelection>,
-    ),
-    (u8, String),
-> {
+/// Parse and cross-validate the opt-in CPU search flags. Every rejection is a
+/// usage error raised before any input is read or any GPU work starts.
+fn parse_search_opt_ins(
+    values: &BTreeMap<String, String>,
+    backend: BackendKind,
+    optimizer: OptimizerVariant,
+    resident_mc: bool,
+    search_strategy: SearchStrategyKind,
+) -> Result<SearchOptIns, (u8, String)> {
+    let init_sampler = InitSamplerKind::parse(
+        values
+            .get("--init-sampler")
+            .map(String::as_str)
+            .unwrap_or("random"),
+    )?;
+    let precondition = PreconditionKind::parse(
+        values
+            .get("--precondition")
+            .map(String::as_str)
+            .unwrap_or("none"),
+    )?;
+    let restraints_path = values.get("--restraints-json");
+    let cuda_reject = |flag: &str| {
+        usage_err(format!(
+            "{flag} is implemented only for --backend cpu; the CUDA search ignores it"
+        ))
+    };
+    if backend == BackendKind::Cuda {
+        if restraints_path.is_some() {
+            return Err(cuda_reject("--restraints-json"));
+        }
+        if init_sampler != InitSamplerKind::Random {
+            return Err(cuda_reject("--init-sampler halton"));
+        }
+        if precondition != PreconditionKind::None {
+            return Err(cuda_reject("--precondition diagonal"));
+        }
+    }
+    debug_assert!(!resident_mc || backend == BackendKind::Cuda);
+    let _ = (resident_mc, search_strategy);
+    if precondition == PreconditionKind::Diagonal
+        && !matches!(
+            optimizer,
+            OptimizerVariant::Opt00Bfgs | OptimizerVariant::Opt01Lbfgs
+        )
+    {
+        return Err(usage_err(
+            "--precondition diagonal supports only --optimizer opt00 or opt01",
+        ));
+    }
+    let restraints = match restraints_path {
+        Some(path) => Some(std::sync::Arc::new(
+            load_restraints_file(path).map_err(usage_err)?,
+        )),
+        None => None,
+    };
+    Ok(SearchOptIns {
+        restraints,
+        init_sampler,
+        precondition,
+    })
+}
+
+type ParsedDockArgs = (
+    DockArgs,
+    Vec<u64>,
+    RefineDirectMode,
+    Option<RefinementSelection>,
+);
+
+fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)> {
     let valued = [
         "--receptor",
         "--ligand",
@@ -6254,6 +6491,9 @@ fn parse_dock_args_full(
         "--scoring",
         "--refine-direct",
         "--refine-top-k",
+        "--restraints-json",
+        "--init-sampler",
+        "--precondition",
         "--backend",
         "--cuda-kernels",
         "--cuda-mapping",
@@ -6376,6 +6616,8 @@ fn parse_dock_args_full(
     } else {
         None
     };
+
+    let opt_ins = parse_search_opt_ins(&values, backend, optimizer, resident_mc, search_strategy)?;
 
     let receptor_path = values
         .get("--receptor")
@@ -6515,6 +6757,7 @@ fn parse_dock_args_full(
             scoring,
             spacing,
             overwrite: flag_set.contains("--overwrite"),
+            opt_ins,
         },
         seeds,
         refine_direct,
@@ -6898,6 +7141,91 @@ mod tests {
     }
 
     #[test]
+    fn diagonal_preconditioned_local_solve_matches_the_contract_and_restraints_stay_opt_in() {
+        use fd_cli::cpu_runtime::optimize_pose_local_diagonal;
+        let receptor =
+            load_prepared_molecule(&fixture("pdb_complexes/3ptb/receptor.fdmol")).unwrap();
+        let ligand = load_prepared_molecule(&fixture("pdb_complexes/3ptb/ligand.fdmol")).unwrap();
+        let box_path = fixture("pdb_complexes/3ptb/box.json");
+        let search_box = load_box_json(box_path.to_str().unwrap()).unwrap();
+        let system =
+            build_molecular_system(&receptor, &ligand, search_box, VinaPairScorer::default())
+                .unwrap();
+        let grid = ReceptorGrid::build(
+            &system,
+            &receptor.provenance.input_sha256,
+            &receptor.provenance.typing_policy,
+            0.5,
+        )
+        .unwrap();
+        let heavy = heavy_atom_indices(&ligand);
+        let start = Pose {
+            translation: system.kinematics.pivot_ref() + Vec3::new(0.6, -0.4, 0.5),
+            orientation: UnitQuaternion::IDENTITY,
+            torsions: vec![0.4],
+        };
+        for variant in [OptimizerVariant::Opt00Bfgs, OptimizerVariant::Opt01Lbfgs] {
+            let evaluator = CpuGridEvaluator::new(&system, &grid, &heavy, 1);
+            let before = evaluator.evaluate_pose(&start).unwrap();
+            let mut config = LocalOptConfig::default();
+            config.variant = variant;
+            let spent_before = evaluator.evaluations();
+            let outcome =
+                optimize_pose_local_diagonal(&evaluator, &system, &start, &config, 200).unwrap();
+            assert!(outcome.pose.validate().is_ok());
+            assert!(outcome.energy.search_objective < before.energy.search_objective);
+            assert!(outcome.gradient_norm.is_finite());
+            // Every objective call and the final re-evaluation are counted.
+            assert_eq!(
+                evaluator.evaluations() - spent_before,
+                outcome.evaluations,
+                "{variant:?}"
+            );
+            assert!(outcome.evaluations <= 201);
+        }
+        // A fresh evaluator rejects optimizers the metric does not support.
+        let mut config = LocalOptConfig::default();
+        config.variant = OptimizerVariant::Opt02CautiousLbfgs;
+        let evaluator = CpuGridEvaluator::new(&system, &grid, &heavy, 1);
+        assert!(optimize_pose_local_diagonal(&evaluator, &system, &start, &config, 50).is_err());
+
+        // Restraints are opt-in: none reproduces the plain evaluator exactly,
+        // an empty set adds exactly zero and an active one only adds penalty.
+        let plain = CpuGridEvaluator::new(&system, &grid, &heavy, 1);
+        let empty = RestraintSet::default();
+        let with_empty = CpuGridEvaluator::new(&system, &grid, &heavy, 1)
+            .with_restraints(&empty)
+            .unwrap();
+        let a = plain.evaluate_pose(&start).unwrap();
+        let b = with_empty.evaluate_pose(&start).unwrap();
+        assert_eq!(a, b);
+        let set = RestraintSet::new(vec![fd_scoring::DistanceRestraint {
+            ligand_atom: 0,
+            target: fd_scoring::RestraintTarget::Point(Vec3::new(40.0, 40.0, 40.0)),
+            lower_angstrom: 0.0,
+            upper_angstrom: 1.0,
+            force_constant: 2.0,
+        }]);
+        let held = CpuGridEvaluator::new(&system, &grid, &heavy, 1)
+            .with_restraints(&set)
+            .unwrap();
+        let c = held.evaluate_pose(&start).unwrap();
+        assert!(c.energy.constraint_penalty > 0.0);
+        assert_eq!(c.energy.intermolecular, a.energy.intermolecular);
+        assert_eq!(
+            c.energy.search_objective,
+            a.energy.search_objective + c.energy.constraint_penalty
+        );
+        let bad = RestraintSet::new(vec![fd_scoring::DistanceRestraint {
+            ligand_atom: 10_000,
+            ..set.restraints()[0]
+        }]);
+        assert!(CpuGridEvaluator::new(&system, &grid, &heavy, 1)
+            .with_restraints(&bad)
+            .is_err());
+    }
+
+    #[test]
     fn cpu_grid_evaluator_aligns_world_anchor_and_lowers_energy() {
         let receptor =
             load_prepared_molecule(&fixture("pdb_complexes/3ptb/receptor.fdmol")).unwrap();
@@ -7111,6 +7439,7 @@ mod tests {
             scoring: ScoringKind::Vina,
             spacing: 0.5,
             overwrite: false,
+            opt_ins: SearchOptIns::default(),
         };
         let prepared = PreparedDock::prepare(&cfg).unwrap();
         let evaluator = CpuDirectEvaluator::new(&prepared.system, &prepared.heavy_indices);
@@ -7250,6 +7579,7 @@ mod tests {
             scoring: ScoringKind::Vina,
             spacing: 0.5,
             overwrite: false,
+            opt_ins: SearchOptIns::default(),
         };
 
         let p1 = PreparedDock::prepare(&make_cfg(&d1.join("ligand.fdmol"))).unwrap();
@@ -7634,6 +7964,7 @@ mod tests {
             scoring: ScoringKind::Vina,
             spacing: 0.5,
             overwrite: false,
+            opt_ins: SearchOptIns::default(),
         };
         let prepared = PreparedDock::prepare(&cfg).unwrap();
         match &prepared.search_cfg.rmsd_metric {

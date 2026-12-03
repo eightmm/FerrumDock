@@ -1,0 +1,355 @@
+//! Opt-in CPU search features on `dock` (WS18 restraints, WS19 Halton starts,
+//! WS10 diagonal preconditioning): validation, provenance and behavior on 3ptb.
+//! Every case runs on the CPU; none needs a GPU.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use fd_chem::sha256_hex;
+
+fn bin(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn fixture(name: &str) -> String {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/pdb_complexes/3ptb")
+        .join(name)
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn scratch(label: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ferrumdock-optin-{label}-{}", std::process::id()));
+    if dir.exists() {
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Fast 3ptb CPU dock with extra flags; returns the process output.
+fn dock(out: &Path, extra: &[&str]) -> Output {
+    let (receptor, ligand, boxj) = (
+        fixture("receptor.fdmol"),
+        fixture("ligand.fdmol"),
+        fixture("box.json"),
+    );
+    let mut args = vec![
+        "dock",
+        "--receptor",
+        &receptor,
+        "--ligand",
+        &ligand,
+        "--box-json",
+        &boxj,
+        "--out-dir",
+        out.to_str().unwrap(),
+        "--overwrite",
+        "--exhaustiveness",
+        "4",
+        "--mc-steps",
+        "40",
+        "--seed",
+        "11",
+    ];
+    args.extend_from_slice(extra);
+    bin(&args)
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn manifest(dir: &Path) -> String {
+    fs::read_to_string(dir.join("manifest.json")).unwrap()
+}
+
+fn json_string(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\": \"");
+    let start = text.find(&needle)? + needle.len();
+    Some(text[start..start + text[start..].find('"')?].to_owned())
+}
+
+fn assert_finite_scores(dir: &Path) {
+    let scores = fs::read_to_string(dir.join("scores.tsv")).unwrap();
+    let rows: Vec<&str> = scores.lines().skip(1).collect();
+    assert!(!rows.is_empty());
+    for row in rows {
+        for field in row.split('\t').skip(1) {
+            if let Ok(v) = field.parse::<f64>() {
+                assert!(v.is_finite(), "{row}");
+            }
+        }
+    }
+}
+
+/// Coordinates of PDBQT atom `serial` in the first MODEL.
+fn first_model_atom(dir: &Path, serial: u32) -> [f64; 3] {
+    let text = fs::read_to_string(dir.join("poses.pdbqt")).unwrap();
+    for line in text.lines() {
+        if line.starts_with("ENDMDL") {
+            break;
+        }
+        if (line.starts_with("ATOM") || line.starts_with("HETATM"))
+            && line[6..11].trim().parse::<u32>() == Ok(serial)
+        {
+            let c = |a: usize, b: usize| line[a..b].trim().parse::<f64>().unwrap();
+            return [c(30, 38), c(38, 46), c(46, 54)];
+        }
+    }
+    panic!("serial {serial} not in the first model");
+}
+
+fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+fn write_restraints(dir: &Path, name: &str, text: &str) -> String {
+    let path = dir.join(name);
+    fs::write(&path, text).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+// Ligand atom 1 sits at (-2.193, 13.627, 15.496) in the crystal pose; the
+// target is 6 A away along +x, well outside where Vina places it.
+const FAR_RESTRAINT: &str = r#"{"schema":"fd-restraints-v1","restraints":[
+  {"ligand_serial":1,"point":[3.807,13.627,15.496],
+   "lower_angstrom":0.0,"upper_angstrom":0.5,"force_constant":50.0}]}"#;
+const FAR_TARGET: [f64; 3] = [3.807, 13.627, 15.496];
+
+#[test]
+fn defaults_leave_the_manifest_free_of_opt_in_keys() {
+    let dir = scratch("defaults");
+    let out = dir.join("run");
+    let output = dock(&out, &[]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = manifest(&out);
+    for key in [
+        "restraint_count",
+        "restraints_sha256",
+        "init_sampler",
+        "precondition",
+    ] {
+        assert!(!text.contains(key), "default manifest must not carry {key}");
+    }
+    assert_finite_scores(&out);
+}
+
+#[test]
+fn incompatible_combinations_are_usage_errors_before_any_work() {
+    let dir = scratch("reject");
+    let valid = write_restraints(&dir, "ok.json", FAR_RESTRAINT);
+    let cases: Vec<(Vec<&str>, &str)> = vec![
+        (
+            vec!["--backend", "cuda", "--restraints-json", &valid],
+            "--restraints-json",
+        ),
+        (
+            vec!["--backend", "cuda", "--init-sampler", "halton"],
+            "--init-sampler",
+        ),
+        (
+            vec![
+                "--backend",
+                "cuda",
+                "--resident-mc",
+                "--init-sampler",
+                "halton",
+            ],
+            "--init-sampler",
+        ),
+        (
+            vec!["--backend", "cuda", "--precondition", "diagonal"],
+            "--precondition",
+        ),
+        (
+            vec!["--precondition", "diagonal", "--optimizer", "opt02"],
+            "opt00 or opt01",
+        ),
+        (
+            vec!["--precondition", "diagonal", "--optimizer", "opt03"],
+            "opt00 or opt01",
+        ),
+        (
+            vec!["--init-sampler", "sobol"],
+            "unsupported --init-sampler",
+        ),
+        (vec!["--precondition", "full"], "unsupported --precondition"),
+        (
+            vec!["--restraints-json", "/nonexistent/restraints.json"],
+            "cannot read",
+        ),
+    ];
+    for (n, (extra, needle)) in cases.iter().enumerate() {
+        let output = dock(&dir.join(format!("case{n}")), extra);
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{extra:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            stderr(&output).contains(needle),
+            "{extra:?}: {}",
+            stderr(&output)
+        );
+        assert!(
+            !dir.join(format!("case{n}")).join("manifest.json").exists(),
+            "{extra:?} wrote a manifest"
+        );
+    }
+}
+
+#[test]
+fn malformed_and_unresolvable_restraint_files_are_usage_errors() {
+    let dir = scratch("badfile");
+    let bad = [
+        (
+            r#"{"schema":"fd-restraints-v1","restraints":[],"extra":1}"#,
+            "unknown key",
+        ),
+        (
+            r#"{"schema":"fd-restraints-v1","restraints":[{"ligand_serial":1,"point":[0,0,0],"lower_angstrom":2,"upper_angstrom":1,"force_constant":1}]}"#,
+            "lower <= upper",
+        ),
+        (
+            r#"{"schema":"fd-restraints-v1","restraints":[{"ligand_serial":9999,"point":[0,0,0],"lower_angstrom":0,"upper_angstrom":1,"force_constant":1}]}"#,
+            "ligand_serial 9999",
+        ),
+        (
+            r#"{"schema":"fd-restraints-v1","restraints":[{"ligand_serial":1,"receptor_serial":99999,"lower_angstrom":0,"upper_angstrom":1,"force_constant":1}]}"#,
+            "receptor_serial 99999",
+        ),
+        (
+            r#"{"schema":"fd-restraints-v1","restraints":[{"ligand_serial":1,"point":[0,0,0],"lower_angstrom":0,"upper_angstrom":1,"force_constant":-1}]}"#,
+            "non-negative",
+        ),
+    ];
+    for (n, (text, needle)) in bad.iter().enumerate() {
+        let path = write_restraints(&dir, &format!("bad{n}.json"), text);
+        let output = dock(&dir.join(format!("run{n}")), &["--restraints-json", &path]);
+        assert_eq!(output.status.code(), Some(2), "{text}: {}", stderr(&output));
+        assert!(
+            stderr(&output).contains(needle),
+            "{text}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+fn restraints_are_recorded_and_steer_the_search() {
+    let dir = scratch("restrain");
+    let file = write_restraints(&dir, "restraints.json", FAR_RESTRAINT);
+    let (base, held) = (dir.join("base"), dir.join("held"));
+    assert!(dock(&base, &[]).status.success());
+    let output = dock(&held, &["--restraints-json", &file]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_finite_scores(&held);
+
+    let text = manifest(&held);
+    let digest = sha256_hex(FAR_RESTRAINT.as_bytes());
+    assert_eq!(
+        json_string(&text, "restraints_sha256").as_deref(),
+        Some(digest.as_str())
+    );
+    assert!(text.contains("\"restraint_count\": 1"));
+    assert_ne!(
+        json_string(&text, "config_sha256"),
+        json_string(&manifest(&base), "config_sha256"),
+        "restraints change the configuration hash"
+    );
+
+    let free = distance(first_model_atom(&base, 1), FAR_TARGET);
+    let pulled = distance(first_model_atom(&held, 1), FAR_TARGET);
+    assert!(
+        pulled < free - 1.0,
+        "restraint must pull atom 1 toward its target: free {free:.2} A, restrained {pulled:.2} A"
+    );
+}
+
+#[test]
+fn an_inactive_zero_force_restraint_changes_only_provenance() {
+    let dir = scratch("inactive");
+    let file = write_restraints(
+        &dir,
+        "zero.json",
+        r#"{"schema":"fd-restraints-v1","restraints":[
+  {"ligand_serial":1,"point":[3.807,13.627,15.496],
+   "lower_angstrom":0.0,"upper_angstrom":0.5,"force_constant":0.0}]}"#,
+    );
+    let (base, held) = (dir.join("base"), dir.join("held"));
+    assert!(dock(&base, &[]).status.success());
+    assert!(dock(&held, &["--restraints-json", &file]).status.success());
+    for name in ["scores.tsv", "poses.pdbqt", "poses.sdf"] {
+        assert_eq!(
+            fs::read(base.join(name)).unwrap(),
+            fs::read(held.join(name)).unwrap(),
+            "{name}"
+        );
+    }
+    assert!(manifest(&held).contains("\"restraint_count\": 1"));
+}
+
+#[test]
+fn halton_starts_are_deterministic_recorded_and_work_for_every_strategy() {
+    let dir = scratch("halton");
+    let (a, b, base) = (dir.join("a"), dir.join("b"), dir.join("base"));
+    assert!(dock(&base, &[]).status.success());
+    for out in [&a, &b] {
+        let output = dock(out, &["--init-sampler", "halton"]);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_finite_scores(out);
+    }
+    assert_eq!(
+        fs::read(a.join("scores.tsv")).unwrap(),
+        fs::read(b.join("scores.tsv")).unwrap(),
+        "Halton starts are deterministic"
+    );
+    let text = manifest(&a);
+    assert_eq!(
+        json_string(&text, "init_sampler").as_deref(),
+        Some("halton")
+    );
+    assert_ne!(
+        json_string(&text, "config_sha256"),
+        json_string(&manifest(&base), "config_sha256")
+    );
+    for strategy in ["lga", "csa"] {
+        let out = dir.join(strategy);
+        let output = dock(
+            &out,
+            &["--init-sampler", "halton", "--search-strategy", strategy],
+        );
+        assert!(output.status.success(), "{strategy}: {}", stderr(&output));
+        assert_finite_scores(&out);
+    }
+}
+
+#[test]
+fn diagonal_preconditioning_runs_with_opt00_and_opt01_and_is_recorded() {
+    let dir = scratch("precond");
+    let base = dir.join("base");
+    assert!(dock(&base, &[]).status.success());
+    for optimizer in ["opt00", "opt01"] {
+        let out = dir.join(optimizer);
+        let output = dock(
+            &out,
+            &["--precondition", "diagonal", "--optimizer", optimizer],
+        );
+        assert!(output.status.success(), "{optimizer}: {}", stderr(&output));
+        assert_finite_scores(&out);
+        let text = manifest(&out);
+        assert_eq!(
+            json_string(&text, "precondition").as_deref(),
+            Some("diagonal")
+        );
+        assert!(text.contains("\"mc_proposals_completed\""));
+    }
+    assert!(!manifest(&base).contains("precondition"));
+}

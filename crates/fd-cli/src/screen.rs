@@ -38,7 +38,7 @@ use crate::dock::{
     validate_search_strategy_options, BackendKind, BoxSpec, BudgetValue, CudaKernelsKind,
     CudaMappingKind, DockArgs, DockGrid, GridCharge, HomogeneousBatchKey, PreparedDock,
     RefineDirectMode, RefinementSpend, ResidentGroupInput, RmsdMetricKind, ScoringKind,
-    SearchFailure, SearchRun, SearchStrategyKind, TotalClock, DEFAULT_EXHAUSTIVENESS,
+    SearchFailure, SearchOptIns, SearchRun, SearchStrategyKind, TotalClock, DEFAULT_EXHAUSTIVENESS,
     DEFAULT_NUM_MODES, DEFAULT_SEED, DEFAULT_SPACING, MAX_CONCURRENT_RESIDENT_STREAMS,
     REFINE_RMSD_CUTOFF_ANGSTROM,
 };
@@ -853,6 +853,7 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
             scoring: cfg.scoring,
             spacing: cfg.spacing,
             overwrite: cfg.overwrite,
+            opt_ins: SearchOptIns::default(),
         };
         for (key, value) in fields {
             let text_field = |value: &Json| match value {
@@ -3901,6 +3902,7 @@ mod tests {
             scoring: ScoringKind::Vina,
             spacing: 1.0,
             overwrite: true,
+            opt_ins: SearchOptIns::default(),
         };
         let prepared = PreparedDock::prepare(&cfg).unwrap();
         let grid = DockGrid::build_for_dock(&prepared, None).unwrap();

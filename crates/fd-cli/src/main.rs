@@ -6,6 +6,7 @@ mod inspect_input;
 mod manifest;
 mod prepare_input;
 mod rescore_cmd;
+mod restraints_json;
 mod screen;
 mod writer;
 

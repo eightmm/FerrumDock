@@ -7,15 +7,19 @@ use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fd_chem::{Element, PreparedMolecule};
-use fd_core::{EvalError, Pose};
+use fd_core::geometry_metric::geometry_diagonal;
+use fd_core::{EvalError, LocalChart, Objective, Pose, Vec3};
+use fd_optim::geom_precond::{
+    minimize_preconditioned_bfgs, minimize_preconditioned_lbfgs, DiagonalMetric,
+};
 use fd_optim::mc_search::{
     optimize_pose_local, LocalOptConfig, LocalOptOutcome, OptimizerVariant, PoseEnergy,
     PoseEvaluation, PoseSearchEvaluator, SearchConfig, SearchError,
 };
-use fd_optim::MAX_BFGS_DIMENSION;
+use fd_optim::{BfgsOptions, LbfgsOptions, MAX_BFGS_DIMENSION};
 use fd_scoring::{
     GridEvalScratch, MolecularSystem, PoseEvalView, PreparedDirectEvaluator, PreparedGridEvaluator,
-    ReceptorGrid, MAX_CPU_THREADS,
+    ReceptorGrid, RestraintSet, MAX_CPU_THREADS,
 };
 
 pub fn shift_pose_to_kinematics(system: &MolecularSystem, pose: &Pose) -> Pose {
@@ -85,6 +89,10 @@ pub struct CpuGridEvaluator<'a> {
     /// system or grid fails validation: evaluations then take the checked path
     /// and report that error exactly as before.
     pub prepared: Option<PreparedGridEvaluator<'a>>,
+    /// Opt-in distance restraints (WS18); they enter the search objective only.
+    restraints: Option<&'a RestraintSet>,
+    /// Opt-in diagonal geometric preconditioning of the local solves (WS10).
+    precondition: bool,
     heavy_indices: &'a [usize],
     /// Evaluations executed so far, kept so a failed search still reports spent work.
     pub observed_evaluations: AtomicUsize,
@@ -115,6 +123,37 @@ pub fn pose_evaluation_from_view(view: PoseEvalView<'_>) -> PoseEvaluation {
 }
 
 impl<'a> CpuGridEvaluator<'a> {
+    /// Attach validated restraints. Evaluations then include `constraint_penalty`.
+    pub fn with_restraints(mut self, restraints: &'a RestraintSet) -> Result<Self, EvalError> {
+        restraints.validate(self.system)?;
+        self.prepared = match self.prepared.take() {
+            Some(prepared) => Some(prepared.with_restraints(restraints)?),
+            None => None,
+        };
+        self.restraints = Some(restraints);
+        Ok(self)
+    }
+
+    /// Solve each local optimization in diagonal geometry-scaled coordinates
+    /// (`opt00`/`opt01` only; the caller validates the optimizer).
+    pub fn with_diagonal_precondition(mut self) -> Self {
+        self.precondition = true;
+        self
+    }
+
+    fn optimize_one(
+        &self,
+        start: &Pose,
+        config: &LocalOptConfig,
+        budget: usize,
+    ) -> Result<LocalOptOutcome, SearchError> {
+        if self.precondition {
+            optimize_pose_local_diagonal(self, self.system, start, config, budget)
+        } else {
+            optimize_pose_local(self, start, config, budget)
+        }
+    }
+
     /// Evaluations executed so far, including failed ones.
     pub fn evaluations(&self) -> usize {
         self.observed_evaluations.load(Ordering::Relaxed)
@@ -130,6 +169,8 @@ impl<'a> CpuGridEvaluator<'a> {
             system,
             grid,
             prepared: PreparedGridEvaluator::new(system, grid).ok(),
+            restraints: None,
+            precondition: false,
             heavy_indices,
             observed_evaluations: AtomicUsize::new(0),
             failed_energy_only_evaluations: AtomicUsize::new(0),
@@ -156,9 +197,11 @@ impl PoseSearchEvaluator for CpuGridEvaluator<'_> {
                 let view = prepared.evaluate_pose_with_scratch(&shifted, &mut scratch)?;
                 Ok(pose_evaluation_from_view(view))
             }),
-            None => Ok(to_pose_evaluation(
-                self.system.evaluate_grid(self.grid, &shifted)?,
-            )),
+            None => Ok(to_pose_evaluation(self.system.evaluate_grid_restrained(
+                self.restraints,
+                self.grid,
+                &shifted,
+            )?)),
         }
     }
 
@@ -198,7 +241,7 @@ impl PoseSearchEvaluator for CpuGridEvaluator<'_> {
             return Ok(starts
                 .iter()
                 .zip(max_evaluations_per_pose)
-                .map(|(start, &budget)| optimize_pose_local(self, start, config, budget))
+                .map(|(start, &budget)| self.optimize_one(start, config, budget))
                 .collect());
         }
         type ChunkOutcomes = Vec<Result<LocalOptOutcome, SearchError>>;
@@ -206,7 +249,7 @@ impl PoseSearchEvaluator for CpuGridEvaluator<'_> {
             pose_chunk
                 .iter()
                 .zip(budget_chunk)
-                .map(|(start, &budget)| optimize_pose_local(self, start, config, budget))
+                .map(|(start, &budget)| self.optimize_one(start, config, budget))
                 .collect()
         };
         let chunk_len = starts.len().div_ceil(threads);
@@ -286,4 +329,139 @@ impl PoseSearchEvaluator for CpuDirectEvaluator<'_> {
             None => Ok(to_pose_evaluation(self.system.evaluate_direct(&shifted)?)),
         }
     }
+}
+
+/// Damping added to the geometry diagonal so redundant DOFs stay finite.
+const PRECONDITION_DAMPING: f64 = 1e-3;
+
+/// Chart objective over the evaluator in the search's world frame.
+struct WorldChartObjective<'a, E: PoseSearchEvaluator + ?Sized> {
+    evaluator: &'a E,
+    /// Chart based at the start pose expressed in the kinematics frame.
+    chart: LocalChart,
+    pivot: Vec3,
+    calls: Cell<usize>,
+}
+
+impl<E: PoseSearchEvaluator + ?Sized> WorldChartObjective<'_, E> {
+    fn world_pose(&self, z: &[f64]) -> Result<Pose, EvalError> {
+        let mut pose = self.chart.pose_at(z)?;
+        pose.translation = pose.translation + self.pivot;
+        Ok(pose)
+    }
+}
+
+impl<E: PoseSearchEvaluator + ?Sized> Objective for WorldChartObjective<'_, E> {
+    fn dimension(&self) -> usize {
+        self.chart.dimension()
+    }
+
+    fn evaluate(&self, z: &[f64], gradient: &mut [f64]) -> Result<f64, EvalError> {
+        fd_core::validate_buffers(z, gradient, self.dimension())?;
+        let pose = self.world_pose(z)?;
+        self.calls.set(self.calls.get().saturating_add(1));
+        let evaluation = self.evaluator.evaluate_pose(&pose)?;
+        self.chart
+            .pullback_gradient(z, &evaluation.param_gradient, gradient)?;
+        Ok(evaluation.energy.search_objective)
+    }
+}
+
+/// Local optimization of one start pose in diagonal geometry-scaled
+/// coordinates (`fd_optim::geom_precond`), for `opt00` (BFGS) and `opt01`
+/// (L-BFGS). It reproduces [`optimize_pose_local`]'s contract (same chart,
+/// budgets and outcome) with one extra evaluation at the accepted point to
+/// recover its energy and coordinates; that evaluation is counted.
+pub fn optimize_pose_local_diagonal<E: PoseSearchEvaluator + ?Sized>(
+    evaluator: &E,
+    system: &MolecularSystem,
+    start: &Pose,
+    config: &LocalOptConfig,
+    max_evaluations: usize,
+) -> Result<LocalOptOutcome, SearchError> {
+    config.validate()?;
+    if max_evaluations == 0 {
+        return Err(SearchError::InvalidConfig(
+            "max_evaluations budget must be positive",
+        ));
+    }
+    start.validate()?;
+    if start.torsions.len() != evaluator.active_torsions() {
+        return Err(SearchError::EvaluatorMismatch(
+            "start_pose torsion count disagrees with evaluator",
+        ));
+    }
+    let pivot = system.kinematics.pivot_ref();
+    let mut base = start.clone();
+    base.translation = base.translation - pivot;
+    let chart = LocalChart::new(base)?;
+    let dim = chart.dimension();
+    let zeros = vec![0.0; dim];
+    let mut weights = vec![0.0; system.kinematics.reference_coords().len()];
+    for &index in evaluator.heavy_atom_indices() {
+        weights[index] = 1.0;
+    }
+    let diagonal = geometry_diagonal(
+        &system.kinematics,
+        &chart,
+        &zeros,
+        &weights,
+        PRECONDITION_DAMPING,
+    )?;
+    let metric = DiagonalMetric::from_geometry(&diagonal)?;
+    let objective = WorldChartObjective {
+        evaluator,
+        chart,
+        pivot,
+        calls: Cell::new(0),
+    };
+    let result = match config.variant {
+        OptimizerVariant::Opt00Bfgs => minimize_preconditioned_bfgs(
+            &objective,
+            &metric,
+            &zeros,
+            &BfgsOptions {
+                max_iterations: config.max_iterations,
+                max_evaluations,
+                max_line_search_steps: config.max_line_search_steps,
+                gradient_tolerance: config.gradient_tolerance,
+                initial_step: config.initial_step,
+                min_step: config.min_step,
+                armijo_c1: config.armijo_c1,
+                backtrack_factor: config.backtrack_factor,
+            },
+        )?,
+        OptimizerVariant::Opt01Lbfgs => minimize_preconditioned_lbfgs(
+            &objective,
+            &metric,
+            &zeros,
+            &LbfgsOptions {
+                history_size: config.lbfgs_history,
+                max_iterations: config.max_iterations,
+                max_evaluations,
+                max_line_search_steps: config.max_line_search_steps,
+                gradient_tolerance: config.gradient_tolerance,
+                initial_step: config.initial_step,
+                min_step: config.min_step,
+                armijo_c1: config.armijo_c1,
+                backtrack_factor: config.backtrack_factor,
+            },
+        )?,
+        OptimizerVariant::Opt02CautiousLbfgs | OptimizerVariant::Opt03Adadelta => {
+            return Err(SearchError::InvalidConfig(
+                "diagonal preconditioning supports only opt00 and opt01",
+            ))
+        }
+    };
+    let pose = objective.world_pose(&result.point)?;
+    let accepted = evaluator.evaluate_pose(&pose)?;
+    Ok(LocalOptOutcome {
+        pose,
+        energy: accepted.energy,
+        atom_coords: accepted.atom_coords,
+        gradient_norm: result.gradient_norm,
+        iterations: result.iterations,
+        evaluations: objective.calls.get().saturating_add(1),
+        termination: result.termination.into(),
+    })
 }

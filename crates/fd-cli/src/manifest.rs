@@ -218,6 +218,35 @@ pub struct RefinementSelection {
     pub rmsd_cutoff_angstrom: f64,
 }
 
+/// Opt-in CPU search features recorded in the manifest. All-default values emit
+/// nothing and leave `config_sha256` unchanged.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchOptInSummary {
+    pub restraint_count: usize,
+    pub restraints_sha256: Option<String>,
+    /// `random` or `halton`.
+    pub init_sampler: String,
+    /// `none` or `diagonal`.
+    pub precondition: String,
+}
+
+impl Default for SearchOptInSummary {
+    fn default() -> Self {
+        Self {
+            restraint_count: 0,
+            restraints_sha256: None,
+            init_sampler: "random".to_owned(),
+            precondition: "none".to_owned(),
+        }
+    }
+}
+
+impl SearchOptInSummary {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RunManifestInput {
     pub status: RunStatus,
@@ -240,6 +269,7 @@ pub struct RunManifestInput {
     /// `none`, `rescore`, or `minimize`.
     pub refine_direct: String,
     pub refine_selection: Option<RefinementSelection>,
+    pub opt_ins: SearchOptInSummary,
     /// `not-applicable` (single dock), `miss` (grid built for this task) or
     /// `hit` (immutable grid reused from the screening cache).
     pub grid_cache: String,
@@ -527,6 +557,27 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
     } else {
         None
     };
+    if let Some(sha) = &input.opt_ins.restraints_sha256 {
+        let _ = write!(
+            config_canonical,
+            "|restraint_count={}|restraints_sha256={sha}",
+            input.opt_ins.restraint_count
+        );
+    }
+    if input.opt_ins.init_sampler != "random" {
+        let _ = write!(
+            config_canonical,
+            "|init_sampler={}",
+            input.opt_ins.init_sampler
+        );
+    }
+    if input.opt_ins.precondition != "none" {
+        let _ = write!(
+            config_canonical,
+            "|precondition={}",
+            input.opt_ins.precondition
+        );
+    }
     let config_sha256 = sha256_hex(config_canonical.as_bytes());
     let run_id = format!("fd-{}", &config_sha256[..16]);
     let build_profile = if cfg!(debug_assertions) {
@@ -773,6 +824,33 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         let _ = writeln!(out, ",");
         let _ = writeln!(out, "    \"refine_top_k\": {top_k},");
         let _ = write!(out, "    \"refine_rmsd_cutoff_angstrom\": {cutoff:.6}");
+    }
+    if !input.opt_ins.is_default() {
+        if let Some(sha) = &input.opt_ins.restraints_sha256 {
+            let _ = writeln!(out, ",");
+            let _ = writeln!(
+                out,
+                "    \"restraint_count\": {},",
+                input.opt_ins.restraint_count
+            );
+            let _ = write!(out, "    \"restraints_sha256\": {}", json_escape(sha));
+        }
+        if input.opt_ins.init_sampler != "random" {
+            let _ = writeln!(out, ",");
+            let _ = write!(
+                out,
+                "    \"init_sampler\": {}",
+                json_escape(&input.opt_ins.init_sampler)
+            );
+        }
+        if input.opt_ins.precondition != "none" {
+            let _ = writeln!(out, ",");
+            let _ = write!(
+                out,
+                "    \"precondition\": {}",
+                json_escape(&input.opt_ins.precondition)
+            );
+        }
     }
     let _ = writeln!(out);
     let _ = writeln!(out, "  }},");
@@ -1253,6 +1331,7 @@ mod tests {
             scoring_profile: "vina".to_owned(),
             refine_direct: "none".to_owned(),
             refine_selection: None,
+            opt_ins: SearchOptInSummary::default(),
             grid_cache: "not-applicable".to_owned(),
             seed: 42,
             spacing_angstrom: 0.375,
