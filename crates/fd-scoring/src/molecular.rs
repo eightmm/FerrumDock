@@ -11,6 +11,7 @@
 
 use crate::grid_binning::{conservative_cutoff, ReceptorCellList};
 use crate::profiles::{profile_for, ScorerSiteType};
+use crate::restraints::RestraintSet;
 use crate::{AtomSite, ReceptorGrid, ScoringProfileId, VinaPairScorer, VinaWeights};
 use fd_core::{
     validate_buffers, EvalError, LocalChart, MolecularKinematics, Objective, Pose, Vec3,
@@ -223,7 +224,7 @@ pub struct EnergyBreakdown {
     pub intermolecular: f64,
     pub intramolecular: f64,
     pub box_penalty: f64,
-    /// No constraint terms exist yet, so evaluators report zero.
+    /// Sum of opt-in [`RestraintSet`] energies; zero without restraints.
     pub constraint_penalty: f64,
     pub search_objective: f64,
     pub evaluation_mode: EvaluationMode,
@@ -311,26 +312,41 @@ impl MolecularSystem {
 
     /// Objective with analytic receptor-ligand pairs.
     pub fn evaluate_direct(&self, pose: &Pose) -> Result<MolecularEvaluation, EvalError> {
-        self.evaluate_with(pose, EvaluationMode::Direct, |ligand, position, _| {
-            let left = ligand.site_at(position);
-            let mut energy = 0.0;
-            let mut gradient = Vec3::ZERO;
-            for (receptor_position, receptor) in &self.receptor_sites {
-                let pair = self.scorer.evaluate_profile_pair(
-                    self.scoring_profile(),
-                    &left,
-                    &receptor.site_at(*receptor_position),
-                )?;
-                energy += pair.energy;
-                gradient = gradient + pair.gradient_left;
-            }
-            let (box_energy, box_gradient) = self.search_box.penalty(position);
-            Ok(SiteEnergy {
-                intermolecular: energy,
-                box_penalty: box_energy,
-                gradient: gradient + box_gradient,
-            })
-        })
+        self.evaluate_direct_restrained(None, pose)
+    }
+
+    /// [`Self::evaluate_direct`] plus optional distance restraints, which enter
+    /// `constraint_penalty`, the search objective and every gradient.
+    pub fn evaluate_direct_restrained(
+        &self,
+        restraints: Option<&RestraintSet>,
+        pose: &Pose,
+    ) -> Result<MolecularEvaluation, EvalError> {
+        self.evaluate_with(
+            pose,
+            EvaluationMode::Direct,
+            restraints,
+            |ligand, position, _| {
+                let left = ligand.site_at(position);
+                let mut energy = 0.0;
+                let mut gradient = Vec3::ZERO;
+                for (receptor_position, receptor) in &self.receptor_sites {
+                    let pair = self.scorer.evaluate_profile_pair(
+                        self.scoring_profile(),
+                        &left,
+                        &receptor.site_at(*receptor_position),
+                    )?;
+                    energy += pair.energy;
+                    gradient = gradient + pair.gradient_left;
+                }
+                let (box_energy, box_gradient) = self.search_box.penalty(position);
+                Ok(SiteEnergy {
+                    intermolecular: energy,
+                    box_penalty: box_energy,
+                    gradient: gradient + box_gradient,
+                })
+            },
+        )
     }
 
     /// Objective with receptor-ligand energy and box penalty from `grid`, which
@@ -340,21 +356,39 @@ impl MolecularSystem {
         grid: &ReceptorGrid,
         pose: &Pose,
     ) -> Result<MolecularEvaluation, EvalError> {
+        self.evaluate_grid_restrained(None, grid, pose)
+    }
+
+    /// [`Self::evaluate_grid`] plus optional distance restraints.
+    pub fn evaluate_grid_restrained(
+        &self,
+        restraints: Option<&RestraintSet>,
+        grid: &ReceptorGrid,
+        pose: &Pose,
+    ) -> Result<MolecularEvaluation, EvalError> {
         grid.check_matches(self)?;
-        self.evaluate_with(pose, EvaluationMode::Grid, |ligand, position, _| {
-            grid.sample(ligand.xs_type_id, position)
-        })
+        self.evaluate_with(
+            pose,
+            EvaluationMode::Grid,
+            restraints,
+            |ligand, position, _| grid.sample(ligand.xs_type_id, position),
+        )
     }
 
     fn evaluate_with(
         &self,
         pose: &Pose,
         evaluation_mode: EvaluationMode,
+        restraints: Option<&RestraintSet>,
         external: impl FnMut(&XsSiteTemplate, Vec3, &mut Vec<u32>) -> Result<SiteEnergy, EvalError>,
     ) -> Result<MolecularEvaluation, EvalError> {
         self.validate()?;
+        if let Some(set) = restraints {
+            set.validate(self)?;
+        }
         let mut scratch = GridEvalScratch::new();
-        let breakdown = self.evaluate_unchecked(pose, evaluation_mode, &mut scratch, external)?;
+        let breakdown =
+            self.evaluate_unchecked(pose, evaluation_mode, restraints, &mut scratch, external)?;
         Ok(MolecularEvaluation {
             breakdown,
             atom_coords: scratch.atom_coords,
@@ -370,6 +404,7 @@ impl MolecularSystem {
         &self,
         pose: &Pose,
         evaluation_mode: EvaluationMode,
+        restraints: Option<&RestraintSet>,
         scratch: &mut GridEvalScratch,
         mut external: impl FnMut(&XsSiteTemplate, Vec3, &mut Vec<u32>) -> Result<SiteEnergy, EvalError>,
     ) -> Result<EnergyBreakdown, EvalError> {
@@ -406,7 +441,10 @@ impl MolecularSystem {
                 atom_gradients[right.atom_index] + pair.gradient_right;
         }
 
-        let constraint_penalty = 0.0;
+        let constraint_penalty = match restraints {
+            Some(set) => set.accumulate(self, atom_coords, atom_gradients)?,
+            None => 0.0,
+        };
         let search_objective = intermolecular + intramolecular + box_penalty + constraint_penalty;
         if !search_objective.is_finite() {
             return Err(EvalError::NonFinite("molecular objective"));
@@ -481,13 +519,25 @@ impl GridEvalScratch {
 pub struct PreparedGridEvaluator<'a> {
     system: &'a MolecularSystem,
     grid: &'a ReceptorGrid,
+    restraints: Option<&'a RestraintSet>,
 }
 
 impl<'a> PreparedGridEvaluator<'a> {
     pub fn new(system: &'a MolecularSystem, grid: &'a ReceptorGrid) -> Result<Self, EvalError> {
         system.validate()?;
         grid.check_matches(system)?;
-        Ok(Self { system, grid })
+        Ok(Self {
+            system,
+            grid,
+            restraints: None,
+        })
+    }
+
+    /// Add distance restraints, validated once against the system.
+    pub fn with_restraints(mut self, restraints: &'a RestraintSet) -> Result<Self, EvalError> {
+        restraints.validate(self.system)?;
+        self.restraints = Some(restraints);
+        Ok(self)
     }
 
     pub fn system(&self) -> &'a MolecularSystem {
@@ -524,6 +574,7 @@ impl<'a> PreparedGridEvaluator<'a> {
         self.system.evaluate_unchecked(
             pose,
             EvaluationMode::Grid,
+            self.restraints,
             scratch,
             |ligand, position, _| grid.sample(ligand.xs_type_id, position),
         )
@@ -540,6 +591,7 @@ impl<'a> PreparedGridEvaluator<'a> {
 pub struct PreparedDirectEvaluator<'a> {
     system: &'a MolecularSystem,
     cells: Option<ReceptorCellList>,
+    restraints: Option<&'a RestraintSet>,
 }
 
 impl<'a> PreparedDirectEvaluator<'a> {
@@ -556,7 +608,18 @@ impl<'a> PreparedDirectEvaluator<'a> {
             )) => None,
             Err(error) => return Err(error),
         };
-        Ok(Self { system, cells })
+        Ok(Self {
+            system,
+            cells,
+            restraints: None,
+        })
+    }
+
+    /// Add distance restraints, validated once against the system.
+    pub fn with_restraints(mut self, restraints: &'a RestraintSet) -> Result<Self, EvalError> {
+        restraints.validate(self.system)?;
+        self.restraints = Some(restraints);
+        Ok(self)
     }
 
     pub fn evaluate_pose(&self, pose: &Pose) -> Result<MolecularEvaluation, EvalError> {
@@ -589,6 +652,7 @@ impl<'a> PreparedDirectEvaluator<'a> {
         system.evaluate_unchecked(
             pose,
             EvaluationMode::Direct,
+            self.restraints,
             scratch,
             |ligand, position, neighbors| {
                 let left = ligand.site_at(position);
@@ -655,18 +719,31 @@ pub(crate) struct SiteEnergy {
 pub struct PoseObjective<'a> {
     system: &'a MolecularSystem,
     grid: Option<&'a ReceptorGrid>,
+    restraints: Option<&'a RestraintSet>,
 }
 
 impl<'a> PoseObjective<'a> {
     pub fn direct(system: &'a MolecularSystem) -> Self {
-        Self { system, grid: None }
+        Self {
+            system,
+            grid: None,
+            restraints: None,
+        }
     }
 
     pub fn grid(system: &'a MolecularSystem, grid: &'a ReceptorGrid) -> Self {
         Self {
             system,
             grid: Some(grid),
+            restraints: None,
         }
+    }
+
+    /// Add distance restraints, validated against the system.
+    pub fn with_restraints(mut self, restraints: &'a RestraintSet) -> Result<Self, EvalError> {
+        restraints.validate(self.system)?;
+        self.restraints = Some(restraints);
+        Ok(self)
     }
 
     pub fn dimension(&self) -> usize {
@@ -683,8 +760,12 @@ impl<'a> PoseObjective<'a> {
             });
         }
         let evaluation = match self.grid {
-            Some(grid) => self.system.evaluate_grid(grid, pose)?,
-            None => self.system.evaluate_direct(pose)?,
+            Some(grid) => self
+                .system
+                .evaluate_grid_restrained(self.restraints, grid, pose)?,
+            None => self
+                .system
+                .evaluate_direct_restrained(self.restraints, pose)?,
         };
         gradient.copy_from_slice(&evaluation.param_gradient);
         Ok(evaluation.breakdown.search_objective)
@@ -777,6 +858,18 @@ impl<'a> FixedChartObjective<'a> {
         Ok(objective)
     }
 
+    /// Add distance restraints to an unprepared objective. Prepared objectives
+    /// take them from their evaluator ([`PreparedGridEvaluator::with_restraints`]).
+    pub fn with_restraints(mut self, restraints: &'a RestraintSet) -> Result<Self, EvalError> {
+        if self.prepared.is_some() {
+            return Err(EvalError::InvalidInput(
+                "attach restraints to the prepared evaluator instead",
+            ));
+        }
+        self.objective = self.objective.with_restraints(restraints)?;
+        Ok(self)
+    }
+
     pub fn chart(&self) -> &LocalChart {
         &self.chart
     }
@@ -816,6 +909,7 @@ impl Objective for FixedChartObjective<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::restraints::{DistanceRestraint, RestraintTarget};
 
     fn system() -> MolecularSystem {
         let carbon = |index| XsSiteTemplate::from_type_id(index, 0).unwrap();
@@ -1164,5 +1258,290 @@ mod tests {
             assert_eq!(actual.is_ok(), expected.is_ok());
             assert_eq!(actual.unwrap(), expected.unwrap());
         }
+    }
+
+    fn restraint(
+        atom: usize,
+        target: RestraintTarget,
+        lo: f64,
+        hi: f64,
+        k: f64,
+    ) -> DistanceRestraint {
+        DistanceRestraint {
+            ligand_atom: atom,
+            target,
+            lower_angstrom: lo,
+            upper_angstrom: hi,
+            force_constant: k,
+        }
+    }
+
+    /// Restraints around the current positions so that each regime is hit.
+    fn restraint_cases(system: &MolecularSystem, pose: &Pose) -> Vec<(&'static str, RestraintSet)> {
+        let coords = system.evaluate_direct(pose).unwrap().atom_coords;
+        let anchor = Vec3::new(1.0, -2.0, 0.5);
+        let d = |atom: usize| (coords[atom] - anchor).norm();
+        let point = RestraintTarget::Point(anchor);
+        let site = RestraintTarget::ReceptorSite(7);
+        let ds = (coords[2] - system.receptor_sites[7].0).norm();
+        vec![
+            (
+                "interior",
+                RestraintSet::new(vec![restraint(0, point, d(0) - 1.0, d(0) + 1.0, 30.0)]),
+            ),
+            (
+                "lower",
+                RestraintSet::new(vec![restraint(1, point, d(1) + 0.7, d(1) + 2.0, 12.5)]),
+            ),
+            (
+                "upper",
+                RestraintSet::new(vec![restraint(3, point, 0.0, d(3) - 0.6, 7.0)]),
+            ),
+            (
+                "site-upper",
+                RestraintSet::new(vec![restraint(2, site, 0.0, ds - 1.1, 20.0)]),
+            ),
+            (
+                "multiple",
+                RestraintSet::new(vec![
+                    restraint(0, point, d(0) + 0.4, d(0) + 1.4, 11.0),
+                    restraint(0, site, 0.5, 1.0, 3.0),
+                    restraint(3, point, 0.0, d(3) - 0.3, 5.0),
+                    restraint(2, point, d(2) - 1.0, d(2) + 1.0, 50.0),
+                ]),
+            ),
+        ]
+    }
+
+    #[test]
+    fn restraint_gradients_match_central_finite_differences() {
+        let system = lattice_system();
+        let grid = ReceptorGrid::build(&system, "hash", "policy", 0.75).unwrap();
+        for pose in lattice_poses().into_iter().skip(3).step_by(9) {
+            for (name, set) in restraint_cases(&system, &pose) {
+                let plain = system.evaluate_direct(&pose).unwrap();
+                let with = system
+                    .evaluate_direct_restrained(Some(&set), &pose)
+                    .unwrap();
+                let penalty = with.breakdown.constraint_penalty;
+                assert_eq!(
+                    with.breakdown.intermolecular,
+                    plain.breakdown.intermolecular
+                );
+                assert_eq!(
+                    with.breakdown.search_objective,
+                    plain.breakdown.search_objective + penalty
+                );
+                if name == "interior" {
+                    assert_eq!(penalty, 0.0, "{name}");
+                } else {
+                    assert!(penalty > 0.0, "{name}");
+                }
+                let analytic: Vec<f64> = with
+                    .param_gradient
+                    .iter()
+                    .zip(&plain.param_gradient)
+                    .map(|(a, b)| a - b)
+                    .collect();
+                let h = 1e-6;
+                for dof in 0..pose.dof() {
+                    let shifted = |step: f64| {
+                        let mut delta = vec![0.0; pose.dof()];
+                        delta[dof] = step;
+                        let p = pose.retract(&delta).unwrap();
+                        system
+                            .evaluate_direct_restrained(Some(&set), &p)
+                            .unwrap()
+                            .breakdown
+                            .constraint_penalty
+                    };
+                    let numeric = (shifted(h) - shifted(-h)) / (2.0 * h);
+                    assert!(
+                        (numeric - analytic[dof]).abs() < 1e-6,
+                        "{name} dof {dof}: {numeric} vs {}",
+                        analytic[dof]
+                    );
+                }
+                // The grid path adds the identical restraint term.
+                let g_plain = system.evaluate_grid(&grid, &pose).unwrap();
+                let g_with = system
+                    .evaluate_grid_restrained(Some(&set), &grid, &pose)
+                    .unwrap();
+                assert_eq!(g_with.breakdown.constraint_penalty, penalty);
+                for ((a, b), c) in g_with
+                    .param_gradient
+                    .iter()
+                    .zip(&g_plain.param_gradient)
+                    .zip(&analytic)
+                {
+                    assert!((a - b - c).abs() < 1e-9);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn cartesian_restraint_gradient_matches_finite_differences() {
+        let system = lattice_system();
+        let pose = lattice_poses()[11].clone();
+        let coords = system.evaluate_direct(&pose).unwrap().atom_coords;
+        for (name, set) in restraint_cases(&system, &pose) {
+            let energy = |c: &[Vec3]| {
+                let mut g = vec![Vec3::ZERO; c.len()];
+                set.accumulate(&system, c, &mut g).unwrap()
+            };
+            let mut grad = vec![Vec3::ZERO; coords.len()];
+            set.accumulate(&system, &coords, &mut grad).unwrap();
+            let h = 1e-6;
+            for atom in 0..coords.len() {
+                for axis in 0..3 {
+                    let moved = |step: f64| {
+                        let mut c = coords.clone();
+                        let v = &mut c[atom];
+                        match axis {
+                            0 => v.x += step,
+                            1 => v.y += step,
+                            _ => v.z += step,
+                        }
+                        energy(&c)
+                    };
+                    let numeric = (moved(h) - moved(-h)) / (2.0 * h);
+                    let g = [grad[atom].x, grad[atom].y, grad[atom].z][axis];
+                    assert!((numeric - g).abs() < 1e-6, "{name} atom {atom} axis {axis}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_or_absent_restraints_change_nothing_bit_for_bit() {
+        let system = lattice_system();
+        let grid = ReceptorGrid::build(&system, "hash", "policy", 0.75).unwrap();
+        let empty = RestraintSet::default();
+        for pose in lattice_poses() {
+            let direct = system.evaluate_direct(&pose).unwrap();
+            let grid_eval = system.evaluate_grid(&grid, &pose).unwrap();
+            assert_eq!(
+                system
+                    .evaluate_direct_restrained(Some(&empty), &pose)
+                    .unwrap(),
+                direct
+            );
+            assert_eq!(
+                system
+                    .evaluate_grid_restrained(Some(&empty), &grid, &pose)
+                    .unwrap(),
+                grid_eval
+            );
+            assert_eq!(direct.breakdown.constraint_penalty, 0.0);
+        }
+    }
+
+    #[test]
+    fn restraints_are_validated() {
+        let system = lattice_system();
+        let pose = Pose::identity(1);
+        let anchor = RestraintTarget::Point(Vec3::ZERO);
+        let bad = |r: DistanceRestraint| {
+            system
+                .evaluate_direct_restrained(Some(&RestraintSet::new(vec![r])), &pose)
+                .unwrap_err()
+        };
+        assert!(matches!(
+            bad(restraint(4, anchor, 0.0, 1.0, 1.0)),
+            EvalError::InvalidInput(_)
+        ));
+        assert!(matches!(
+            bad(restraint(
+                0,
+                RestraintTarget::ReceptorSite(125),
+                0.0,
+                1.0,
+                1.0
+            )),
+            EvalError::InvalidInput(_)
+        ));
+        assert!(matches!(
+            bad(restraint(0, anchor, 2.0, 1.0, 1.0)),
+            EvalError::InvalidInput(_)
+        ));
+        assert!(matches!(
+            bad(restraint(0, anchor, -0.5, 1.0, 1.0)),
+            EvalError::InvalidInput(_)
+        ));
+        assert!(matches!(
+            bad(restraint(0, anchor, 0.0, 1.0, -1.0)),
+            EvalError::InvalidInput(_)
+        ));
+        assert!(matches!(
+            bad(restraint(0, anchor, 0.0, 1.0, f64::NAN)),
+            EvalError::NonFinite(_)
+        ));
+        assert!(matches!(
+            bad(restraint(0, anchor, 0.0, f64::INFINITY, 1.0)),
+            EvalError::NonFinite(_)
+        ));
+        let nan_target = RestraintTarget::Point(Vec3::new(f64::NAN, 0.0, 0.0));
+        assert!(matches!(
+            bad(restraint(0, nan_target, 0.0, 1.0, 1.0)),
+            EvalError::NonFinite(_)
+        ));
+        // An active lower bound at the target has no direction.
+        let at_atom = RestraintTarget::Point(system.evaluate_direct(&pose).unwrap().atom_coords[0]);
+        assert!(matches!(
+            bad(restraint(0, at_atom, 1.0, 2.0, 1.0)),
+            EvalError::SingularGeometry(_)
+        ));
+        let grid = ReceptorGrid::build(&system, "hash", "policy", 0.75).unwrap();
+        let set = RestraintSet::new(vec![restraint(9, anchor, 0.0, 1.0, 1.0)]);
+        assert!(PreparedGridEvaluator::new(&system, &grid)
+            .unwrap()
+            .with_restraints(&set)
+            .is_err());
+        assert!(PreparedDirectEvaluator::new(&system)
+            .unwrap()
+            .with_restraints(&set)
+            .is_err());
+        assert!(FixedChartObjective::direct(&system, pose)
+            .unwrap()
+            .with_restraints(&set)
+            .is_err());
+    }
+
+    #[test]
+    fn prepared_and_fixed_chart_paths_include_restraints_bit_for_bit() {
+        let system = lattice_system();
+        let grid = ReceptorGrid::build(&system, "hash", "policy", 0.75).unwrap();
+        let base = lattice_poses()[6].clone();
+        let (_, set) = restraint_cases(&system, &base).remove(4);
+        let prepared_grid = PreparedGridEvaluator::new(&system, &grid)
+            .unwrap()
+            .with_restraints(&set)
+            .unwrap();
+        let prepared_direct = PreparedDirectEvaluator::new(&system)
+            .unwrap()
+            .with_restraints(&set)
+            .unwrap();
+        for pose in lattice_poses() {
+            let g = system
+                .evaluate_grid_restrained(Some(&set), &grid, &pose)
+                .unwrap();
+            assert_eq!(prepared_grid.evaluate_pose(&pose).unwrap(), g);
+            let d = system.evaluate_direct_restrained(Some(&set), &pose);
+            assert_eq!(prepared_direct.evaluate_pose(&pose).ok(), d.ok());
+        }
+        let plain = FixedChartObjective::grid(&system, &grid, base.clone()).unwrap();
+        let checked = FixedChartObjective::grid(&system, &grid, base.clone())
+            .unwrap()
+            .with_restraints(&set)
+            .unwrap();
+        let fast = FixedChartObjective::prepared_grid(prepared_grid, base.clone()).unwrap();
+        let z = vec![0.05; checked.dimension()];
+        let (mut g0, mut g1, mut g2) = (vec![0.0; z.len()], vec![0.0; z.len()], vec![0.0; z.len()]);
+        let e0 = plain.evaluate(&z, &mut g0).unwrap();
+        let e1 = checked.evaluate(&z, &mut g1).unwrap();
+        let e2 = fast.evaluate(&z, &mut g2).unwrap();
+        assert_ne!(e0, e1);
+        assert_eq!((e1.to_bits(), &g1), (e2.to_bits(), &g2));
     }
 }

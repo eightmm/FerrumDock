@@ -19,6 +19,7 @@ pub mod rmsd;
 pub mod scheduler;
 pub mod search_strategy;
 pub mod slurm_shard;
+pub mod stratified_init;
 pub mod telemetry;
 
 mod references;

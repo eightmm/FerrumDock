@@ -24,6 +24,7 @@ pub mod plugin_registry;
 pub mod profiles;
 pub mod reporting;
 pub mod rescore;
+pub mod restraints;
 
 pub use ad4_grid::{Ad4GridEvaluation, Ad4ReceptorGrid};
 pub use grid::{
@@ -42,6 +43,7 @@ pub use profiles::{
 pub use reporting::{
     report_score, ReportedScore, ReportingMode, TorsionAccounting, VINA_ROTATIONAL_WEIGHT,
 };
+pub use restraints::{DistanceRestraint, RestraintSet, RestraintTarget};
 
 /// The pinned pair-potential profile a scorer, grid and system agree on.
 /// Same type as [`profiles::ScorerProfileId`].
