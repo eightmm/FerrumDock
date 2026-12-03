@@ -18767,5 +18767,2525 @@
         "rust_success": 0
       }
     }
-  ]
+  ],
+  "wave_o11": {
+    "baseline_revision": "f5b1c2a78e839f2e6c0107d4c562abfe28b44bd5",
+    "baseline_ptx": {
+      "path": "kernels/rust-ptx/fd_cuda_kernels.ptx",
+      "sha256": "e28df409c7a62beae2cb45ad46fb70a0e9556712e2ef34e3bb8b27cac9a9d1c9",
+      "isa_version": "7.0",
+      "target": "sm_75"
+    },
+    "baseline_resource_profile": {
+      "example_counts": {
+        "batch_times_chains": [
+          [
+            1,
+            8
+          ],
+          [
+            16,
+            8
+          ]
+        ],
+        "total_chains_or_local_opt_poses": [
+          8,
+          128
+        ]
+      },
+      "fixtures": {
+        "3ptb": {
+          "ligand_gpu_atoms": 12,
+          "ligand_scoring_sites": 9,
+          "receptor_scoring_sites_before_grid_reach_filter": 1630,
+          "active_torsions": 1,
+          "dof": 7,
+          "intra_pairs": 6,
+          "objective_atom_plus_pair_work_units": 18,
+          "work_vectors_f32_per_pose_or_chain": 56,
+          "bfgs_aux_f32_per_pose": 49,
+          "lbfgs_aux_f32_per_pose_at_max_history_7": 112,
+          "allocated_aux_stride_f32_per_pose_or_chain": 112,
+          "box_size_angstrom": [
+            20.0,
+            20.0,
+            20.0
+          ],
+          "grid_spacing_angstrom": 0.375,
+          "grid_nodes_xyz": [
+            55,
+            55,
+            55
+          ],
+          "grid_nodes_per_type": 166375,
+          "grid_xs_types": 19
+        },
+        "1hsg": {
+          "ligand_gpu_atoms": 49,
+          "ligand_scoring_sites": 45,
+          "receptor_scoring_sites_before_grid_reach_filter": 1514,
+          "active_torsions": 14,
+          "dof": 20,
+          "intra_pairs": 786,
+          "objective_atom_plus_pair_work_units": 835,
+          "work_vectors_f32_per_pose_or_chain": 160,
+          "bfgs_aux_f32_per_pose": 400,
+          "lbfgs_aux_f32_per_pose_at_max_history_7": 294,
+          "allocated_aux_stride_f32_per_pose_or_chain": 400,
+          "box_size_angstrom": [
+            22.854,
+            20.0,
+            20.0
+          ],
+          "grid_spacing_angstrom": 0.375,
+          "grid_nodes_xyz": [
+            62,
+            55,
+            55
+          ],
+          "grid_nodes_per_type": 187550,
+          "grid_xs_types": 19
+        }
+      },
+      "driver_jit": {
+        "device": {
+          "ordinal": 0,
+          "name": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+          "driver_version": "580.178.04",
+          "driver_api_version": 13000,
+          "max_threads_per_block": 1024,
+          "max_shared_bytes_per_block": 49152,
+          "warp_size": 32,
+          "registers_per_block": 65536,
+          "sm_count": 188,
+          "max_threads_per_sm": 1536,
+          "compute_major": 12,
+          "compute_minor": 0,
+          "max_shared_bytes_per_sm": 102400,
+          "registers_per_sm": 65536,
+          "max_blocks_per_sm": 24
+        },
+        "functions": {
+          "fd_vina_build_grid_checked_f32": {
+            "max_threads_per_block": 768,
+            "static_shared_bytes_per_block": 4608,
+            "local_bytes_per_thread": 0,
+            "registers_per_thread": 80,
+            "ptx_version_attribute": 75,
+            "binary_version_attribute": 120,
+            "max_dynamic_shared_bytes_per_block": 44544
+          },
+          "fd_vina_local_opt_bfgs_thread_f32": {
+            "max_threads_per_block": 256,
+            "static_shared_bytes_per_block": 0,
+            "local_bytes_per_thread": 0,
+            "registers_per_thread": 206,
+            "ptx_version_attribute": 75,
+            "binary_version_attribute": 120,
+            "max_dynamic_shared_bytes_per_block": 49152
+          },
+          "fd_vina_local_opt_bfgs_warp_f32": {
+            "max_threads_per_block": 256,
+            "static_shared_bytes_per_block": 0,
+            "local_bytes_per_thread": 560,
+            "registers_per_thread": 198,
+            "ptx_version_attribute": 75,
+            "binary_version_attribute": 120,
+            "max_dynamic_shared_bytes_per_block": 49152
+          },
+          "fd_vina_local_opt_lbfgs_thread_f32": {
+            "max_threads_per_block": 256,
+            "static_shared_bytes_per_block": 0,
+            "local_bytes_per_thread": 0,
+            "registers_per_thread": 196,
+            "ptx_version_attribute": 75,
+            "binary_version_attribute": 120,
+            "max_dynamic_shared_bytes_per_block": 49152
+          },
+          "fd_vina_local_opt_lbfgs_warp_f32": {
+            "max_threads_per_block": 256,
+            "static_shared_bytes_per_block": 0,
+            "local_bytes_per_thread": 560,
+            "registers_per_thread": 182,
+            "ptx_version_attribute": 75,
+            "binary_version_attribute": 120,
+            "max_dynamic_shared_bytes_per_block": 49152
+          },
+          "fd_vina_mc_chunk_f32": {
+            "max_threads_per_block": 256,
+            "static_shared_bytes_per_block": 0,
+            "local_bytes_per_thread": 1304,
+            "registers_per_thread": 255,
+            "ptx_version_attribute": 75,
+            "binary_version_attribute": 120,
+            "max_dynamic_shared_bytes_per_block": 49152
+          },
+          "fd_vina_mc_chunk_warp_f32": {
+            "max_threads_per_block": 256,
+            "static_shared_bytes_per_block": 0,
+            "local_bytes_per_thread": 1304,
+            "registers_per_thread": 255,
+            "ptx_version_attribute": 75,
+            "binary_version_attribute": 120,
+            "max_dynamic_shared_bytes_per_block": 49152
+          }
+        },
+        "launch_occupancy": [
+          {
+            "symbol": "fd_vina_mc_chunk_f32",
+            "case": "legacy (one warp per chain)",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 8,
+            "work_items_per_block": 4,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              2,
+              1,
+              1
+            ],
+            "grid_blocks_total": 2,
+            "dynamic_shared_bytes_per_block": 0,
+            "blocks_per_sm": 2,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.08865248226950355,
+            "default_mc_mode_for_fixture_and_chain_count": "legacy"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "1 warps/block (one warp per chain)",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 8,
+            "work_items_per_block": 1,
+            "block_xyz": [
+              32,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              8,
+              1,
+              1
+            ],
+            "grid_blocks_total": 8,
+            "dynamic_shared_bytes_per_block": 768,
+            "blocks_per_sm": 8,
+            "warps_per_block": 1,
+            "blocks_per_sm_at_zero_dynamic_shared": 8,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.08865248226950355,
+            "default_mc_mode_for_fixture_and_chain_count": "legacy"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "2 warps/block (one warp per chain)",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 8,
+            "work_items_per_block": 2,
+            "block_xyz": [
+              64,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              4,
+              1,
+              1
+            ],
+            "grid_blocks_total": 4,
+            "dynamic_shared_bytes_per_block": 1152,
+            "blocks_per_sm": 4,
+            "warps_per_block": 2,
+            "blocks_per_sm_at_zero_dynamic_shared": 4,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.08865248226950355,
+            "default_mc_mode_for_fixture_and_chain_count": "legacy"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "4 warps/block (one warp per chain)",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 8,
+            "work_items_per_block": 4,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              2,
+              1,
+              1
+            ],
+            "grid_blocks_total": 2,
+            "dynamic_shared_bytes_per_block": 1920,
+            "blocks_per_sm": 2,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.08865248226950355,
+            "default_mc_mode_for_fixture_and_chain_count": "legacy"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "8 warps/block (one warp per chain)",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 8,
+            "work_items_per_block": 8,
+            "block_xyz": [
+              256,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              1,
+              1,
+              1
+            ],
+            "grid_blocks_total": 1,
+            "dynamic_shared_bytes_per_block": 3456,
+            "blocks_per_sm": 1,
+            "warps_per_block": 8,
+            "blocks_per_sm_at_zero_dynamic_shared": 1,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.08865248226950355,
+            "default_mc_mode_for_fixture_and_chain_count": "legacy"
+          },
+          {
+            "symbol": "fd_vina_local_opt_bfgs_thread_f32",
+            "case": "thread per pose",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 8,
+            "work_items_per_block": 128,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              1,
+              1,
+              1
+            ],
+            "grid_blocks_total": 1,
+            "dynamic_shared_bytes_per_block": 0,
+            "blocks_per_sm": 2,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.044326241134751775,
+            "default_mc_mode_for_fixture_and_chain_count": null
+          },
+          {
+            "symbol": "fd_vina_local_opt_bfgs_warp_f32",
+            "case": "warp per pose",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 8,
+            "work_items_per_block": 4,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              2,
+              1,
+              1
+            ],
+            "grid_blocks_total": 2,
+            "dynamic_shared_bytes_per_block": 0,
+            "blocks_per_sm": 2,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.08865248226950355,
+            "default_mc_mode_for_fixture_and_chain_count": null
+          },
+          {
+            "symbol": "fd_vina_local_opt_lbfgs_thread_f32",
+            "case": "thread per pose",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 8,
+            "work_items_per_block": 128,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              1,
+              1,
+              1
+            ],
+            "grid_blocks_total": 1,
+            "dynamic_shared_bytes_per_block": 0,
+            "blocks_per_sm": 2,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.044326241134751775,
+            "default_mc_mode_for_fixture_and_chain_count": null
+          },
+          {
+            "symbol": "fd_vina_local_opt_lbfgs_warp_f32",
+            "case": "warp per pose",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 8,
+            "work_items_per_block": 4,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              2,
+              1,
+              1
+            ],
+            "grid_blocks_total": 2,
+            "dynamic_shared_bytes_per_block": 0,
+            "blocks_per_sm": 2,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.08865248226950355,
+            "default_mc_mode_for_fixture_and_chain_count": null
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_f32",
+            "case": "legacy (one warp per chain)",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 128,
+            "work_items_per_block": 4,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              32,
+              1,
+              1
+            ],
+            "grid_blocks_total": 32,
+            "dynamic_shared_bytes_per_block": 0,
+            "blocks_per_sm": 2,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 1.4184397163120568,
+            "default_mc_mode_for_fixture_and_chain_count": "legacy"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "1 warps/block (one warp per chain)",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 128,
+            "work_items_per_block": 1,
+            "block_xyz": [
+              32,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_blocks_total": 128,
+            "dynamic_shared_bytes_per_block": 768,
+            "blocks_per_sm": 8,
+            "warps_per_block": 1,
+            "blocks_per_sm_at_zero_dynamic_shared": 8,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 1.4184397163120568,
+            "default_mc_mode_for_fixture_and_chain_count": "legacy"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "2 warps/block (one warp per chain)",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 128,
+            "work_items_per_block": 2,
+            "block_xyz": [
+              64,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              64,
+              1,
+              1
+            ],
+            "grid_blocks_total": 64,
+            "dynamic_shared_bytes_per_block": 1152,
+            "blocks_per_sm": 4,
+            "warps_per_block": 2,
+            "blocks_per_sm_at_zero_dynamic_shared": 4,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 1.4184397163120568,
+            "default_mc_mode_for_fixture_and_chain_count": "legacy"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "4 warps/block (one warp per chain)",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 128,
+            "work_items_per_block": 4,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              32,
+              1,
+              1
+            ],
+            "grid_blocks_total": 32,
+            "dynamic_shared_bytes_per_block": 1920,
+            "blocks_per_sm": 2,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 1.4184397163120568,
+            "default_mc_mode_for_fixture_and_chain_count": "legacy"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "8 warps/block (one warp per chain)",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 128,
+            "work_items_per_block": 8,
+            "block_xyz": [
+              256,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              16,
+              1,
+              1
+            ],
+            "grid_blocks_total": 16,
+            "dynamic_shared_bytes_per_block": 3456,
+            "blocks_per_sm": 1,
+            "warps_per_block": 8,
+            "blocks_per_sm_at_zero_dynamic_shared": 1,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 1.4184397163120568,
+            "default_mc_mode_for_fixture_and_chain_count": "legacy"
+          },
+          {
+            "symbol": "fd_vina_local_opt_bfgs_thread_f32",
+            "case": "thread per pose",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 128,
+            "work_items_per_block": 128,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              1,
+              1,
+              1
+            ],
+            "grid_blocks_total": 1,
+            "dynamic_shared_bytes_per_block": 0,
+            "blocks_per_sm": 2,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.044326241134751775,
+            "default_mc_mode_for_fixture_and_chain_count": null
+          },
+          {
+            "symbol": "fd_vina_local_opt_bfgs_warp_f32",
+            "case": "warp per pose",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 128,
+            "work_items_per_block": 4,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              32,
+              1,
+              1
+            ],
+            "grid_blocks_total": 32,
+            "dynamic_shared_bytes_per_block": 0,
+            "blocks_per_sm": 2,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 1.4184397163120568,
+            "default_mc_mode_for_fixture_and_chain_count": null
+          },
+          {
+            "symbol": "fd_vina_local_opt_lbfgs_thread_f32",
+            "case": "thread per pose",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 128,
+            "work_items_per_block": 128,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              1,
+              1,
+              1
+            ],
+            "grid_blocks_total": 1,
+            "dynamic_shared_bytes_per_block": 0,
+            "blocks_per_sm": 2,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.044326241134751775,
+            "default_mc_mode_for_fixture_and_chain_count": null
+          },
+          {
+            "symbol": "fd_vina_local_opt_lbfgs_warp_f32",
+            "case": "warp per pose",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 128,
+            "work_items_per_block": 4,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              32,
+              1,
+              1
+            ],
+            "grid_blocks_total": 32,
+            "dynamic_shared_bytes_per_block": 0,
+            "blocks_per_sm": 2,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 1.4184397163120568,
+            "default_mc_mode_for_fixture_and_chain_count": null
+          },
+          {
+            "symbol": "fd_vina_build_grid_checked_f32",
+            "case": "one thread per lattice node and grid.y per XS type",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 166375,
+            "work_items_per_block": 128,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              1300,
+              19,
+              1
+            ],
+            "grid_blocks_total": 24700,
+            "dynamic_shared_bytes_per_block": 0,
+            "blocks_per_sm": 6,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 6,
+            "max_active_warps_per_sm": 24,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 50.0,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 50.0,
+            "default_mc_mode_for_fixture_and_chain_count": null
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_f32",
+            "case": "legacy (one warp per chain)",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 8,
+            "work_items_per_block": 4,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              2,
+              1,
+              1
+            ],
+            "grid_blocks_total": 2,
+            "dynamic_shared_bytes_per_block": 0,
+            "blocks_per_sm": 2,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.08865248226950355,
+            "default_mc_mode_for_fixture_and_chain_count": "2 warps/block"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "1 warps/block (one warp per chain)",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 8,
+            "work_items_per_block": 1,
+            "block_xyz": [
+              32,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              8,
+              1,
+              1
+            ],
+            "grid_blocks_total": 8,
+            "dynamic_shared_bytes_per_block": 3136,
+            "blocks_per_sm": 8,
+            "warps_per_block": 1,
+            "blocks_per_sm_at_zero_dynamic_shared": 8,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.08865248226950355,
+            "default_mc_mode_for_fixture_and_chain_count": "2 warps/block"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "2 warps/block (one warp per chain)",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 8,
+            "work_items_per_block": 2,
+            "block_xyz": [
+              64,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              4,
+              1,
+              1
+            ],
+            "grid_blocks_total": 4,
+            "dynamic_shared_bytes_per_block": 4704,
+            "blocks_per_sm": 4,
+            "warps_per_block": 2,
+            "blocks_per_sm_at_zero_dynamic_shared": 4,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.08865248226950355,
+            "default_mc_mode_for_fixture_and_chain_count": "2 warps/block"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "4 warps/block (one warp per chain)",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 8,
+            "work_items_per_block": 4,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              2,
+              1,
+              1
+            ],
+            "grid_blocks_total": 2,
+            "dynamic_shared_bytes_per_block": 7840,
+            "blocks_per_sm": 2,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.08865248226950355,
+            "default_mc_mode_for_fixture_and_chain_count": "2 warps/block"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "8 warps/block (one warp per chain)",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 8,
+            "work_items_per_block": 8,
+            "block_xyz": [
+              256,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              1,
+              1,
+              1
+            ],
+            "grid_blocks_total": 1,
+            "dynamic_shared_bytes_per_block": 14112,
+            "blocks_per_sm": 1,
+            "warps_per_block": 8,
+            "blocks_per_sm_at_zero_dynamic_shared": 1,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.08865248226950355,
+            "default_mc_mode_for_fixture_and_chain_count": "2 warps/block"
+          },
+          {
+            "symbol": "fd_vina_local_opt_bfgs_thread_f32",
+            "case": "thread per pose",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 8,
+            "work_items_per_block": 128,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              1,
+              1,
+              1
+            ],
+            "grid_blocks_total": 1,
+            "dynamic_shared_bytes_per_block": 0,
+            "blocks_per_sm": 2,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.044326241134751775,
+            "default_mc_mode_for_fixture_and_chain_count": null
+          },
+          {
+            "symbol": "fd_vina_local_opt_bfgs_warp_f32",
+            "case": "warp per pose",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 8,
+            "work_items_per_block": 4,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              2,
+              1,
+              1
+            ],
+            "grid_blocks_total": 2,
+            "dynamic_shared_bytes_per_block": 0,
+            "blocks_per_sm": 2,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.08865248226950355,
+            "default_mc_mode_for_fixture_and_chain_count": null
+          },
+          {
+            "symbol": "fd_vina_local_opt_lbfgs_thread_f32",
+            "case": "thread per pose",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 8,
+            "work_items_per_block": 128,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              1,
+              1,
+              1
+            ],
+            "grid_blocks_total": 1,
+            "dynamic_shared_bytes_per_block": 0,
+            "blocks_per_sm": 2,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.044326241134751775,
+            "default_mc_mode_for_fixture_and_chain_count": null
+          },
+          {
+            "symbol": "fd_vina_local_opt_lbfgs_warp_f32",
+            "case": "warp per pose",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 8,
+            "work_items_per_block": 4,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              2,
+              1,
+              1
+            ],
+            "grid_blocks_total": 2,
+            "dynamic_shared_bytes_per_block": 0,
+            "blocks_per_sm": 2,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.08865248226950355,
+            "default_mc_mode_for_fixture_and_chain_count": null
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_f32",
+            "case": "legacy (one warp per chain)",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 128,
+            "work_items_per_block": 4,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              32,
+              1,
+              1
+            ],
+            "grid_blocks_total": 32,
+            "dynamic_shared_bytes_per_block": 0,
+            "blocks_per_sm": 2,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 1.4184397163120568,
+            "default_mc_mode_for_fixture_and_chain_count": "2 warps/block"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "1 warps/block (one warp per chain)",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 128,
+            "work_items_per_block": 1,
+            "block_xyz": [
+              32,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_blocks_total": 128,
+            "dynamic_shared_bytes_per_block": 3136,
+            "blocks_per_sm": 8,
+            "warps_per_block": 1,
+            "blocks_per_sm_at_zero_dynamic_shared": 8,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 1.4184397163120568,
+            "default_mc_mode_for_fixture_and_chain_count": "2 warps/block"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "2 warps/block (one warp per chain)",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 128,
+            "work_items_per_block": 2,
+            "block_xyz": [
+              64,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              64,
+              1,
+              1
+            ],
+            "grid_blocks_total": 64,
+            "dynamic_shared_bytes_per_block": 4704,
+            "blocks_per_sm": 4,
+            "warps_per_block": 2,
+            "blocks_per_sm_at_zero_dynamic_shared": 4,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 1.4184397163120568,
+            "default_mc_mode_for_fixture_and_chain_count": "2 warps/block"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "4 warps/block (one warp per chain)",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 128,
+            "work_items_per_block": 4,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              32,
+              1,
+              1
+            ],
+            "grid_blocks_total": 32,
+            "dynamic_shared_bytes_per_block": 7840,
+            "blocks_per_sm": 2,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 1.4184397163120568,
+            "default_mc_mode_for_fixture_and_chain_count": "2 warps/block"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "8 warps/block (one warp per chain)",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 128,
+            "work_items_per_block": 8,
+            "block_xyz": [
+              256,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              16,
+              1,
+              1
+            ],
+            "grid_blocks_total": 16,
+            "dynamic_shared_bytes_per_block": 14112,
+            "blocks_per_sm": 1,
+            "warps_per_block": 8,
+            "blocks_per_sm_at_zero_dynamic_shared": 1,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 1.4184397163120568,
+            "default_mc_mode_for_fixture_and_chain_count": "2 warps/block"
+          },
+          {
+            "symbol": "fd_vina_local_opt_bfgs_thread_f32",
+            "case": "thread per pose",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 128,
+            "work_items_per_block": 128,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              1,
+              1,
+              1
+            ],
+            "grid_blocks_total": 1,
+            "dynamic_shared_bytes_per_block": 0,
+            "blocks_per_sm": 2,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.044326241134751775,
+            "default_mc_mode_for_fixture_and_chain_count": null
+          },
+          {
+            "symbol": "fd_vina_local_opt_bfgs_warp_f32",
+            "case": "warp per pose",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 128,
+            "work_items_per_block": 4,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              32,
+              1,
+              1
+            ],
+            "grid_blocks_total": 32,
+            "dynamic_shared_bytes_per_block": 0,
+            "blocks_per_sm": 2,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 1.4184397163120568,
+            "default_mc_mode_for_fixture_and_chain_count": null
+          },
+          {
+            "symbol": "fd_vina_local_opt_lbfgs_thread_f32",
+            "case": "thread per pose",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 128,
+            "work_items_per_block": 128,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              1,
+              1,
+              1
+            ],
+            "grid_blocks_total": 1,
+            "dynamic_shared_bytes_per_block": 0,
+            "blocks_per_sm": 2,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.044326241134751775,
+            "default_mc_mode_for_fixture_and_chain_count": null
+          },
+          {
+            "symbol": "fd_vina_local_opt_lbfgs_warp_f32",
+            "case": "warp per pose",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 128,
+            "work_items_per_block": 4,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              32,
+              1,
+              1
+            ],
+            "grid_blocks_total": 32,
+            "dynamic_shared_bytes_per_block": 0,
+            "blocks_per_sm": 2,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 8,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 16.666666666666668,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 1.4184397163120568,
+            "default_mc_mode_for_fixture_and_chain_count": null
+          },
+          {
+            "symbol": "fd_vina_build_grid_checked_f32",
+            "case": "one thread per lattice node and grid.y per XS type",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 187550,
+            "work_items_per_block": 128,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              1466,
+              19,
+              1
+            ],
+            "grid_blocks_total": 27854,
+            "dynamic_shared_bytes_per_block": 0,
+            "blocks_per_sm": 6,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 6,
+            "max_active_warps_per_sm": 24,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 50.0,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 50.0,
+            "default_mc_mode_for_fixture_and_chain_count": null
+          }
+        ]
+      },
+      "offline_ptxas": {
+        "version": "CUDA ptxas 13.5, V13.5.37",
+        "flags": [
+          "-v",
+          "-O3",
+          "-arch=sm_120"
+        ],
+        "entries": {
+          "fd_vina_local_opt_cautious_lbfgs_thread_f32": {
+            "stack_frame_bytes": 0,
+            "spill_store_bytes": 0,
+            "spill_load_bytes": 0,
+            "registers_per_thread": 205,
+            "barriers": 0,
+            "helper_properties_within_entry": {
+              "fd_cuda_kernels__local_opt__sincos_f32_cold": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0
+              },
+              "fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0
+              }
+            }
+          },
+          "fd_vina_local_opt_adadelta_thread_f32": {
+            "stack_frame_bytes": 0,
+            "spill_store_bytes": 0,
+            "spill_load_bytes": 0,
+            "registers_per_thread": 162,
+            "barriers": 0,
+            "helper_properties_within_entry": {
+              "fd_cuda_kernels__local_opt__sincos_f32_cold": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0
+              },
+              "fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0
+              }
+            }
+          },
+          "fd_vina_grid_pose_thread_f32": {
+            "stack_frame_bytes": 0,
+            "spill_store_bytes": 0,
+            "spill_load_bytes": 0,
+            "registers_per_thread": 56,
+            "barriers": 0,
+            "helper_properties_within_entry": {}
+          },
+          "fd_vina_local_opt_lbfgs_thread_f32": {
+            "stack_frame_bytes": 0,
+            "spill_store_bytes": 0,
+            "spill_load_bytes": 0,
+            "registers_per_thread": 196,
+            "barriers": 0,
+            "helper_properties_within_entry": {
+              "fd_cuda_kernels__local_opt__sincos_f32_cold": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0
+              },
+              "fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0
+              }
+            }
+          },
+          "fd_vina_local_opt_bfgs_thread_f32": {
+            "stack_frame_bytes": 0,
+            "spill_store_bytes": 0,
+            "spill_load_bytes": 0,
+            "registers_per_thread": 206,
+            "barriers": 0,
+            "helper_properties_within_entry": {
+              "fd_cuda_kernels__local_opt__sincos_f32_cold": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0
+              },
+              "fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0
+              }
+            }
+          },
+          "fd_vina_build_grid_checked_f32": {
+            "stack_frame_bytes": 0,
+            "spill_store_bytes": 0,
+            "spill_load_bytes": 0,
+            "registers_per_thread": 80,
+            "barriers": 1,
+            "helper_properties_within_entry": {}
+          },
+          "fd_vina_grid_pose_warp_f32": {
+            "stack_frame_bytes": 0,
+            "spill_store_bytes": 0,
+            "spill_load_bytes": 0,
+            "registers_per_thread": 79,
+            "barriers": 0,
+            "helper_properties_within_entry": {}
+          },
+          "fd_vina_local_opt_lbfgs_warp_f32": {
+            "stack_frame_bytes": 560,
+            "spill_store_bytes": 0,
+            "spill_load_bytes": 0,
+            "registers_per_thread": 182,
+            "barriers": 0,
+            "helper_properties_within_entry": {
+              "fd_cuda_kernels__local_opt__eval_chart_pose_warp": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0
+              },
+              "fd_cuda_kernels__local_opt__run_lbfgs_warp_cfg": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0
+              },
+              "fd_cuda_kernels__local_opt__sincos_f32_cold": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0
+              },
+              "fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0
+              }
+            }
+          },
+          "fd_vina_mc_chunk_warp_f32": {
+            "stack_frame_bytes": 1304,
+            "spill_store_bytes": 372,
+            "spill_load_bytes": 468,
+            "registers_per_thread": 255,
+            "barriers": 1,
+            "helper_properties_within_entry": {
+              "fd_cuda_kernels__local_opt__eval_chart_pose_warp": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0
+              },
+              "fd_cuda_kernels__local_opt__run_bfgs_warp_cfg": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 232,
+                "spill_load_bytes": 232
+              },
+              "fd_cuda_kernels__local_opt__run_lbfgs_warp_cfg": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 224,
+                "spill_load_bytes": 224
+              },
+              "fd_cuda_kernels__local_opt__run_opt_for_mc": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 8
+              },
+              "fd_cuda_kernels__local_opt__sincos_f32_cold": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0
+              },
+              "fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0
+              }
+            }
+          },
+          "fd_vina_local_opt_bfgs_warp_f32": {
+            "stack_frame_bytes": 560,
+            "spill_store_bytes": 0,
+            "spill_load_bytes": 0,
+            "registers_per_thread": 198,
+            "barriers": 0,
+            "helper_properties_within_entry": {
+              "fd_cuda_kernels__local_opt__eval_chart_pose_warp": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0
+              },
+              "fd_cuda_kernels__local_opt__run_bfgs_warp_cfg": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0
+              },
+              "fd_cuda_kernels__local_opt__sincos_f32_cold": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0
+              },
+              "fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0
+              }
+            }
+          },
+          "fd_vina_mc_chunk_f32": {
+            "stack_frame_bytes": 1304,
+            "spill_store_bytes": 356,
+            "spill_load_bytes": 460,
+            "registers_per_thread": 255,
+            "barriers": 0,
+            "helper_properties_within_entry": {
+              "fd_cuda_kernels__local_opt__eval_chart_pose_warp": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0
+              },
+              "fd_cuda_kernels__local_opt__run_bfgs_warp_cfg": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 232,
+                "spill_load_bytes": 232
+              },
+              "fd_cuda_kernels__local_opt__run_lbfgs_warp_cfg": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 224,
+                "spill_load_bytes": 224
+              },
+              "fd_cuda_kernels__local_opt__run_opt_for_mc": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 8
+              },
+              "fd_cuda_kernels__local_opt__sincos_f32_cold": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0
+              },
+              "fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold": {
+                "stack_frame_bytes": 0,
+                "spill_store_bytes": 0,
+                "spill_load_bytes": 0
+              }
+            }
+          },
+          "fd_vina_build_grid_f32": {
+            "stack_frame_bytes": 0,
+            "spill_store_bytes": 0,
+            "spill_load_bytes": 0,
+            "registers_per_thread": 80,
+            "barriers": 1,
+            "helper_properties_within_entry": {}
+          },
+          "fd_vina_pair_batch_f32": {
+            "stack_frame_bytes": 0,
+            "spill_store_bytes": 0,
+            "spill_load_bytes": 0,
+            "registers_per_thread": 29,
+            "barriers": 0,
+            "helper_properties_within_entry": {}
+          }
+        }
+      },
+      "fp64_ptx_audit": {
+        "count_method": "Static emitted PTX opcodes with an f64 suffix component, including conversion, comparison and typed memory ops. Excludes declarations. Each reachable helper is counted once. SASS and dynamic counts unmeasured.",
+        "precision": "The checked and unchecked grids deliberately use FP64 coordinate/pair calculation and accumulation with FP32 grid storage. The two out-of-line angle-wrap and sincos helpers are cold FP64 range-reduction paths.",
+        "bodies": {
+          "fd_vina_pair_batch_f32": {
+            "fp64_instructions": 0,
+            "opcode_counts": {},
+            "direct_callees": []
+          },
+          "fd_vina_build_grid_f32": {
+            "fp64_instructions": 147,
+            "opcode_counts": {
+              "abs.f64": 1,
+              "add.f64": 3,
+              "cvt.f64.f32": 14,
+              "cvt.rn.f32.f64": 1,
+              "cvt.rn.f64.s32": 3,
+              "cvt.rn.f64.u64": 3,
+              "cvt.rzi.s32.f64": 3,
+              "div.rn.f64": 4,
+              "fma.rn.f64": 57,
+              "max.f64": 3,
+              "min.f64": 3,
+              "mul.f64": 17,
+              "neg.f64": 3,
+              "selp.f64": 1,
+              "setp.eq.f64": 3,
+              "setp.ge.f64": 4,
+              "setp.geu.f64": 3,
+              "setp.gtu.f64": 4,
+              "setp.le.f64": 3,
+              "setp.nan.f64": 3,
+              "setp.ne.f64": 1,
+              "sqrt.rn.f64": 1,
+              "sub.f64": 9
+            },
+            "direct_callees": []
+          },
+          "fd_vina_mc_chunk_f32": {
+            "fp64_instructions": 0,
+            "opcode_counts": {},
+            "direct_callees": [
+              "fd_cuda_kernels__local_opt__run_opt_for_mc",
+              "fd_cuda_kernels__local_opt__sincos_f32_cold",
+              "fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold"
+            ]
+          },
+          "fd_vina_local_opt_bfgs_warp_f32": {
+            "fp64_instructions": 0,
+            "opcode_counts": {},
+            "direct_callees": [
+              "fd_cuda_kernels__local_opt__run_bfgs_warp_cfg"
+            ]
+          },
+          "fd_vina_mc_chunk_warp_f32": {
+            "fp64_instructions": 0,
+            "opcode_counts": {},
+            "direct_callees": [
+              "fd_cuda_kernels__local_opt__run_opt_for_mc",
+              "fd_cuda_kernels__local_opt__sincos_f32_cold",
+              "fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold"
+            ]
+          },
+          "fd_vina_local_opt_lbfgs_warp_f32": {
+            "fp64_instructions": 0,
+            "opcode_counts": {},
+            "direct_callees": [
+              "fd_cuda_kernels__local_opt__run_lbfgs_warp_cfg"
+            ]
+          },
+          "fd_vina_grid_pose_warp_f32": {
+            "fp64_instructions": 0,
+            "opcode_counts": {},
+            "direct_callees": []
+          },
+          "fd_vina_build_grid_checked_f32": {
+            "fp64_instructions": 147,
+            "opcode_counts": {
+              "abs.f64": 1,
+              "add.f64": 3,
+              "cvt.f64.f32": 14,
+              "cvt.rn.f32.f64": 1,
+              "cvt.rn.f64.s32": 3,
+              "cvt.rn.f64.u64": 3,
+              "cvt.rzi.s32.f64": 3,
+              "div.rn.f64": 4,
+              "fma.rn.f64": 57,
+              "max.f64": 3,
+              "min.f64": 3,
+              "mul.f64": 17,
+              "neg.f64": 3,
+              "selp.f64": 1,
+              "setp.eq.f64": 3,
+              "setp.ge.f64": 4,
+              "setp.geu.f64": 3,
+              "setp.gtu.f64": 4,
+              "setp.le.f64": 3,
+              "setp.nan.f64": 3,
+              "setp.ne.f64": 1,
+              "sqrt.rn.f64": 1,
+              "sub.f64": 9
+            },
+            "direct_callees": []
+          },
+          "fd_vina_local_opt_bfgs_thread_f32": {
+            "fp64_instructions": 0,
+            "opcode_counts": {},
+            "direct_callees": [
+              "fd_cuda_kernels__local_opt__sincos_f32_cold",
+              "fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold"
+            ]
+          },
+          "fd_vina_local_opt_lbfgs_thread_f32": {
+            "fp64_instructions": 0,
+            "opcode_counts": {},
+            "direct_callees": [
+              "fd_cuda_kernels__local_opt__sincos_f32_cold",
+              "fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold"
+            ]
+          },
+          "fd_vina_grid_pose_thread_f32": {
+            "fp64_instructions": 0,
+            "opcode_counts": {},
+            "direct_callees": []
+          },
+          "fd_vina_local_opt_adadelta_thread_f32": {
+            "fp64_instructions": 0,
+            "opcode_counts": {},
+            "direct_callees": [
+              "fd_cuda_kernels__local_opt__sincos_f32_cold",
+              "fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold"
+            ]
+          },
+          "fd_vina_local_opt_cautious_lbfgs_thread_f32": {
+            "fp64_instructions": 0,
+            "opcode_counts": {},
+            "direct_callees": [
+              "fd_cuda_kernels__local_opt__sincos_f32_cold",
+              "fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold"
+            ]
+          },
+          "fd_cuda_kernels__local_opt__run_opt_for_mc": {
+            "fp64_instructions": 0,
+            "opcode_counts": {},
+            "direct_callees": [
+              "fd_cuda_kernels__local_opt__run_bfgs_warp_cfg",
+              "fd_cuda_kernels__local_opt__run_lbfgs_warp_cfg"
+            ]
+          },
+          "fd_cuda_kernels__local_opt__run_bfgs_warp_cfg": {
+            "fp64_instructions": 0,
+            "opcode_counts": {},
+            "direct_callees": [
+              "fd_cuda_kernels__local_opt__eval_chart_pose_warp",
+              "fd_cuda_kernels__local_opt__sincos_f32_cold",
+              "fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold"
+            ]
+          },
+          "fd_cuda_kernels__local_opt__run_lbfgs_warp_cfg": {
+            "fp64_instructions": 0,
+            "opcode_counts": {},
+            "direct_callees": [
+              "fd_cuda_kernels__local_opt__eval_chart_pose_warp",
+              "fd_cuda_kernels__local_opt__sincos_f32_cold",
+              "fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold"
+            ]
+          },
+          "fd_cuda_kernels__local_opt__eval_chart_pose_warp": {
+            "fp64_instructions": 0,
+            "opcode_counts": {},
+            "direct_callees": [
+              "fd_cuda_kernels__local_opt__sincos_f32_cold"
+            ]
+          },
+          "fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold": {
+            "fp64_instructions": 11,
+            "opcode_counts": {
+              "cvt.f64.f32": 1,
+              "cvt.rn.f32.f64": 1,
+              "cvt.rn.f64.s64": 1,
+              "cvt.rzi.s64.f64": 1,
+              "div.rn.f64": 1,
+              "fma.rn.f64": 1,
+              "setp.gt.f64": 2,
+              "setp.le.f64": 1,
+              "setp.ltu.f64": 1,
+              "setp.nan.f64": 1
+            },
+            "direct_callees": []
+          },
+          "fd_cuda_kernels__local_opt__sincos_f32_cold": {
+            "fp64_instructions": 37,
+            "opcode_counts": {
+              "add.f64": 2,
+              "cvt.f64.f32": 1,
+              "cvt.rn.f32.f64": 2,
+              "cvt.rn.f64.s64": 1,
+              "cvt.rzi.s64.f64": 2,
+              "fma.rn.f64": 15,
+              "mul.f64": 3,
+              "neg.f64": 4,
+              "setp.gt.f64": 2,
+              "setp.lt.f64": 1,
+              "setp.ltu.f64": 2,
+              "setp.nan.f64": 2
+            },
+            "direct_callees": []
+          }
+        },
+        "entries": {
+          "fd_vina_pair_batch_f32": {
+            "entry_fp64_instructions": 0,
+            "reachable_helper_fp64_instructions": {}
+          },
+          "fd_vina_grid_pose_thread_f32": {
+            "entry_fp64_instructions": 0,
+            "reachable_helper_fp64_instructions": {}
+          },
+          "fd_vina_grid_pose_warp_f32": {
+            "entry_fp64_instructions": 0,
+            "reachable_helper_fp64_instructions": {}
+          },
+          "fd_vina_build_grid_f32": {
+            "entry_fp64_instructions": 147,
+            "reachable_helper_fp64_instructions": {}
+          },
+          "fd_vina_build_grid_checked_f32": {
+            "entry_fp64_instructions": 147,
+            "reachable_helper_fp64_instructions": {}
+          },
+          "fd_vina_local_opt_bfgs_thread_f32": {
+            "entry_fp64_instructions": 0,
+            "reachable_helper_fp64_instructions": {
+              "fd_cuda_kernels__local_opt__sincos_f32_cold": 37,
+              "fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold": 11
+            }
+          },
+          "fd_vina_local_opt_lbfgs_thread_f32": {
+            "entry_fp64_instructions": 0,
+            "reachable_helper_fp64_instructions": {
+              "fd_cuda_kernels__local_opt__sincos_f32_cold": 37,
+              "fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold": 11
+            }
+          },
+          "fd_vina_local_opt_cautious_lbfgs_thread_f32": {
+            "entry_fp64_instructions": 0,
+            "reachable_helper_fp64_instructions": {
+              "fd_cuda_kernels__local_opt__sincos_f32_cold": 37,
+              "fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold": 11
+            }
+          },
+          "fd_vina_local_opt_adadelta_thread_f32": {
+            "entry_fp64_instructions": 0,
+            "reachable_helper_fp64_instructions": {
+              "fd_cuda_kernels__local_opt__sincos_f32_cold": 37,
+              "fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold": 11
+            }
+          },
+          "fd_vina_local_opt_bfgs_warp_f32": {
+            "entry_fp64_instructions": 0,
+            "reachable_helper_fp64_instructions": {
+              "fd_cuda_kernels__local_opt__eval_chart_pose_warp": 0,
+              "fd_cuda_kernels__local_opt__run_bfgs_warp_cfg": 0,
+              "fd_cuda_kernels__local_opt__sincos_f32_cold": 37,
+              "fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold": 11
+            }
+          },
+          "fd_vina_local_opt_lbfgs_warp_f32": {
+            "entry_fp64_instructions": 0,
+            "reachable_helper_fp64_instructions": {
+              "fd_cuda_kernels__local_opt__eval_chart_pose_warp": 0,
+              "fd_cuda_kernels__local_opt__run_lbfgs_warp_cfg": 0,
+              "fd_cuda_kernels__local_opt__sincos_f32_cold": 37,
+              "fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold": 11
+            }
+          },
+          "fd_vina_mc_chunk_f32": {
+            "entry_fp64_instructions": 0,
+            "reachable_helper_fp64_instructions": {
+              "fd_cuda_kernels__local_opt__eval_chart_pose_warp": 0,
+              "fd_cuda_kernels__local_opt__run_bfgs_warp_cfg": 0,
+              "fd_cuda_kernels__local_opt__run_lbfgs_warp_cfg": 0,
+              "fd_cuda_kernels__local_opt__run_opt_for_mc": 0,
+              "fd_cuda_kernels__local_opt__sincos_f32_cold": 37,
+              "fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold": 11
+            }
+          },
+          "fd_vina_mc_chunk_warp_f32": {
+            "entry_fp64_instructions": 0,
+            "reachable_helper_fp64_instructions": {
+              "fd_cuda_kernels__local_opt__eval_chart_pose_warp": 0,
+              "fd_cuda_kernels__local_opt__run_bfgs_warp_cfg": 0,
+              "fd_cuda_kernels__local_opt__run_lbfgs_warp_cfg": 0,
+              "fd_cuda_kernels__local_opt__run_opt_for_mc": 0,
+              "fd_cuda_kernels__local_opt__sincos_f32_cold": 37,
+              "fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold": 11
+            }
+          }
+        }
+      },
+      "scope": "Geometry and calculated resource limits for the seven Driver-queried entries. Achieved occupancy and dynamic spill traffic were not measured."
+    },
+    "local_mapping": {
+      "scope": "Rust BFGS and L-BFGS local optimization",
+      "reduction_order": "Thread-per-pose serial accumulation and warp-per-pose lane-strided FP32 reductions can change rounding for contributing pairs and change decisions on near-equal energies.",
+      "resident_mc_override": {
+        "name": "FD_CUDA_MC_WARPS_PER_BLOCK",
+        "values": [
+          "legacy",
+          "1",
+          "2",
+          "4",
+          "8"
+        ],
+        "read_at": "Once at Rust MC workspace creation",
+        "unset": "Automatic selection: two tuned warps at compute major 12 with 32–64 atoms, at least eight active torsions and a positive chain count when ceil(active_chains / 4) < SM_count; otherwise legacy.",
+        "invalid": "InvalidInput for any other value, including empty or non-UTF-8 values."
+      }
+    },
+    "launch_bound_experiment": {
+      "source": "device/fd-cuda-kernels/src/lib.rs:1284",
+      "candidate_source_basis": "Uncommitted launch-bound change against baseline_revision",
+      "candidate_source_sha256": "22eb0ade34e06e2328a7e4e86e1d7ac0743154c517e0c7e24c0918204b75353b",
+      "entry": "fd_vina_mc_chunk_warp_f32",
+      "change": "launch_bounds(256) -> launch_bounds(256, 2)",
+      "ptx_checks": {
+        "generator_outputs_identical_two_runs": true,
+        "only_directive_changed": ".minnctapersm 2",
+        "executable_ptx_instructions_identical": true,
+        "no_new_fp64": true
+      },
+      "baseline_offline_entry": {
+        "ptx_sha256": "e28df409c7a62beae2cb45ad46fb70a0e9556712e2ef34e3bb8b27cac9a9d1c9",
+        "registers_per_thread": 255,
+        "stack_frame_bytes": 1304,
+        "spill_store_bytes": 372,
+        "spill_load_bytes": 468,
+        "barriers": 1
+      },
+      "candidate_offline_entry": {
+        "ptx_sha256": "76cd20d6d0f8f71721c5c6dd4b9b7c31f9f6e98adda15b0d9a6ef272d9d5e905",
+        "registers_per_thread": 128,
+        "stack_frame_bytes": 1816,
+        "spill_store_bytes": 768,
+        "spill_load_bytes": 1036,
+        "barriers": 1
+      },
+      "candidate_driver_jit": {
+        "device": {
+          "ordinal": 0,
+          "name": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+          "driver_version": "580.178.04",
+          "driver_api_version": 13000,
+          "max_threads_per_block": 1024,
+          "max_shared_bytes_per_block": 49152,
+          "warp_size": 32,
+          "registers_per_block": 65536,
+          "sm_count": 188,
+          "max_threads_per_sm": 1536,
+          "compute_major": 12,
+          "compute_minor": 0,
+          "max_shared_bytes_per_sm": 102400,
+          "registers_per_sm": 65536,
+          "max_blocks_per_sm": 24
+        },
+        "functions": {
+          "fd_vina_mc_chunk_warp_f32": {
+            "max_threads_per_block": 256,
+            "static_shared_bytes_per_block": 0,
+            "local_bytes_per_thread": 1816,
+            "registers_per_thread": 128,
+            "ptx_version_attribute": 75,
+            "binary_version_attribute": 120,
+            "max_dynamic_shared_bytes_per_block": 49152
+          }
+        },
+        "launch_occupancy": [
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "1 warps/block (one warp per chain)",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 8,
+            "work_items_per_block": 1,
+            "block_xyz": [
+              32,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              8,
+              1,
+              1
+            ],
+            "grid_blocks_total": 8,
+            "dynamic_shared_bytes_per_block": 768,
+            "blocks_per_sm": 16,
+            "warps_per_block": 1,
+            "blocks_per_sm_at_zero_dynamic_shared": 16,
+            "max_active_warps_per_sm": 16,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 33.333333333333336,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.08865248226950355,
+            "default_mc_mode_for_fixture_and_chain_count": "legacy"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "2 warps/block (one warp per chain)",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 8,
+            "work_items_per_block": 2,
+            "block_xyz": [
+              64,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              4,
+              1,
+              1
+            ],
+            "grid_blocks_total": 4,
+            "dynamic_shared_bytes_per_block": 1152,
+            "blocks_per_sm": 8,
+            "warps_per_block": 2,
+            "blocks_per_sm_at_zero_dynamic_shared": 8,
+            "max_active_warps_per_sm": 16,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 33.333333333333336,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.08865248226950355,
+            "default_mc_mode_for_fixture_and_chain_count": "legacy"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "4 warps/block (one warp per chain)",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 8,
+            "work_items_per_block": 4,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              2,
+              1,
+              1
+            ],
+            "grid_blocks_total": 2,
+            "dynamic_shared_bytes_per_block": 1920,
+            "blocks_per_sm": 4,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 4,
+            "max_active_warps_per_sm": 16,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 33.333333333333336,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.08865248226950355,
+            "default_mc_mode_for_fixture_and_chain_count": "legacy"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "8 warps/block (one warp per chain)",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 8,
+            "work_items_per_block": 8,
+            "block_xyz": [
+              256,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              1,
+              1,
+              1
+            ],
+            "grid_blocks_total": 1,
+            "dynamic_shared_bytes_per_block": 3456,
+            "blocks_per_sm": 2,
+            "warps_per_block": 8,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 16,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 33.333333333333336,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.08865248226950355,
+            "default_mc_mode_for_fixture_and_chain_count": "legacy"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "1 warps/block (one warp per chain)",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 128,
+            "work_items_per_block": 1,
+            "block_xyz": [
+              32,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_blocks_total": 128,
+            "dynamic_shared_bytes_per_block": 768,
+            "blocks_per_sm": 16,
+            "warps_per_block": 1,
+            "blocks_per_sm_at_zero_dynamic_shared": 16,
+            "max_active_warps_per_sm": 16,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 33.333333333333336,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 1.4184397163120568,
+            "default_mc_mode_for_fixture_and_chain_count": "legacy"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "2 warps/block (one warp per chain)",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 128,
+            "work_items_per_block": 2,
+            "block_xyz": [
+              64,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              64,
+              1,
+              1
+            ],
+            "grid_blocks_total": 64,
+            "dynamic_shared_bytes_per_block": 1152,
+            "blocks_per_sm": 8,
+            "warps_per_block": 2,
+            "blocks_per_sm_at_zero_dynamic_shared": 8,
+            "max_active_warps_per_sm": 16,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 33.333333333333336,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 1.4184397163120568,
+            "default_mc_mode_for_fixture_and_chain_count": "legacy"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "4 warps/block (one warp per chain)",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 128,
+            "work_items_per_block": 4,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              32,
+              1,
+              1
+            ],
+            "grid_blocks_total": 32,
+            "dynamic_shared_bytes_per_block": 1920,
+            "blocks_per_sm": 4,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 4,
+            "max_active_warps_per_sm": 16,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 33.333333333333336,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 1.4184397163120568,
+            "default_mc_mode_for_fixture_and_chain_count": "legacy"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "8 warps/block (one warp per chain)",
+            "fixture": "3ptb",
+            "work_count_per_grid_y": 128,
+            "work_items_per_block": 8,
+            "block_xyz": [
+              256,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              16,
+              1,
+              1
+            ],
+            "grid_blocks_total": 16,
+            "dynamic_shared_bytes_per_block": 3456,
+            "blocks_per_sm": 2,
+            "warps_per_block": 8,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 16,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 33.333333333333336,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 1.4184397163120568,
+            "default_mc_mode_for_fixture_and_chain_count": "legacy"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "1 warps/block (one warp per chain)",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 8,
+            "work_items_per_block": 1,
+            "block_xyz": [
+              32,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              8,
+              1,
+              1
+            ],
+            "grid_blocks_total": 8,
+            "dynamic_shared_bytes_per_block": 3136,
+            "blocks_per_sm": 16,
+            "warps_per_block": 1,
+            "blocks_per_sm_at_zero_dynamic_shared": 16,
+            "max_active_warps_per_sm": 16,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 33.333333333333336,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.08865248226950355,
+            "default_mc_mode_for_fixture_and_chain_count": "2 warps/block"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "2 warps/block (one warp per chain)",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 8,
+            "work_items_per_block": 2,
+            "block_xyz": [
+              64,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              4,
+              1,
+              1
+            ],
+            "grid_blocks_total": 4,
+            "dynamic_shared_bytes_per_block": 4704,
+            "blocks_per_sm": 8,
+            "warps_per_block": 2,
+            "blocks_per_sm_at_zero_dynamic_shared": 8,
+            "max_active_warps_per_sm": 16,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 33.333333333333336,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.08865248226950355,
+            "default_mc_mode_for_fixture_and_chain_count": "2 warps/block"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "4 warps/block (one warp per chain)",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 8,
+            "work_items_per_block": 4,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              2,
+              1,
+              1
+            ],
+            "grid_blocks_total": 2,
+            "dynamic_shared_bytes_per_block": 7840,
+            "blocks_per_sm": 4,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 4,
+            "max_active_warps_per_sm": 16,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 33.333333333333336,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.08865248226950355,
+            "default_mc_mode_for_fixture_and_chain_count": "2 warps/block"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "8 warps/block (one warp per chain)",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 8,
+            "work_items_per_block": 8,
+            "block_xyz": [
+              256,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              1,
+              1,
+              1
+            ],
+            "grid_blocks_total": 1,
+            "dynamic_shared_bytes_per_block": 14112,
+            "blocks_per_sm": 2,
+            "warps_per_block": 8,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 16,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 33.333333333333336,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 0.08865248226950355,
+            "default_mc_mode_for_fixture_and_chain_count": "2 warps/block"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "1 warps/block (one warp per chain)",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 128,
+            "work_items_per_block": 1,
+            "block_xyz": [
+              32,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_blocks_total": 128,
+            "dynamic_shared_bytes_per_block": 3136,
+            "blocks_per_sm": 16,
+            "warps_per_block": 1,
+            "blocks_per_sm_at_zero_dynamic_shared": 16,
+            "max_active_warps_per_sm": 16,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 33.333333333333336,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 1.4184397163120568,
+            "default_mc_mode_for_fixture_and_chain_count": "2 warps/block"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "2 warps/block (one warp per chain)",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 128,
+            "work_items_per_block": 2,
+            "block_xyz": [
+              64,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              64,
+              1,
+              1
+            ],
+            "grid_blocks_total": 64,
+            "dynamic_shared_bytes_per_block": 4704,
+            "blocks_per_sm": 8,
+            "warps_per_block": 2,
+            "blocks_per_sm_at_zero_dynamic_shared": 8,
+            "max_active_warps_per_sm": 16,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 33.333333333333336,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 1.4184397163120568,
+            "default_mc_mode_for_fixture_and_chain_count": "2 warps/block"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "4 warps/block (one warp per chain)",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 128,
+            "work_items_per_block": 4,
+            "block_xyz": [
+              128,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              32,
+              1,
+              1
+            ],
+            "grid_blocks_total": 32,
+            "dynamic_shared_bytes_per_block": 7840,
+            "blocks_per_sm": 4,
+            "warps_per_block": 4,
+            "blocks_per_sm_at_zero_dynamic_shared": 4,
+            "max_active_warps_per_sm": 16,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 33.333333333333336,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 1.4184397163120568,
+            "default_mc_mode_for_fixture_and_chain_count": "2 warps/block"
+          },
+          {
+            "symbol": "fd_vina_mc_chunk_warp_f32",
+            "case": "8 warps/block (one warp per chain)",
+            "fixture": "1hsg",
+            "work_count_per_grid_y": 128,
+            "work_items_per_block": 8,
+            "block_xyz": [
+              256,
+              1,
+              1
+            ],
+            "grid_xyz": [
+              16,
+              1,
+              1
+            ],
+            "grid_blocks_total": 16,
+            "dynamic_shared_bytes_per_block": 14112,
+            "blocks_per_sm": 2,
+            "warps_per_block": 8,
+            "blocks_per_sm_at_zero_dynamic_shared": 2,
+            "max_active_warps_per_sm": 16,
+            "hardware_max_warps_per_sm": 48,
+            "theoretical_occupancy_percent_per_sm": 33.333333333333336,
+            "grid_wide_resident_warp_fraction_upper_bound_percent": 1.4184397163120568,
+            "default_mc_mode_for_fixture_and_chain_count": "2 warps/block"
+          }
+        ]
+      },
+      "paired_resident_mc": {
+        "parameters": [
+          "--device",
+          "0",
+          "--cases",
+          "3ptb,1hsg",
+          "--scoring",
+          "vina",
+          "--optimizer",
+          "opt00",
+          "--chains",
+          "8",
+          "--steps",
+          "16",
+          "--local-evals",
+          "128",
+          "--spacing",
+          "0.375",
+          "--include-mc-chunk"
+        ],
+        "forced_warps_per_block": 2,
+        "order": [
+          [
+            42,
+            "baseline"
+          ],
+          [
+            42,
+            "candidate"
+          ],
+          [
+            43,
+            "candidate"
+          ],
+          [
+            43,
+            "baseline"
+          ],
+          [
+            44,
+            "baseline"
+          ],
+          [
+            44,
+            "candidate"
+          ],
+          [
+            45,
+            "candidate"
+          ],
+          [
+            45,
+            "baseline"
+          ]
+        ],
+        "samples": {
+          "3ptb": {
+            "42": {
+              "baseline": {
+                "wall_ms": 34.080211999999996,
+                "kernel_ms": 34.033470153808594,
+                "evaluations": 16823,
+                "best_total_energy": -6.324330806732178
+              },
+              "candidate": {
+                "wall_ms": 35.485679,
+                "kernel_ms": 35.44758224487305,
+                "evaluations": 16823,
+                "best_total_energy": -6.324330806732178
+              }
+            },
+            "43": {
+              "candidate": {
+                "wall_ms": 34.926080999999996,
+                "kernel_ms": 34.877601623535156,
+                "evaluations": 16921,
+                "best_total_energy": -6.324495792388916
+              },
+              "baseline": {
+                "wall_ms": 33.802828999999996,
+                "kernel_ms": 33.76540756225586,
+                "evaluations": 16921,
+                "best_total_energy": -6.324495792388916
+              }
+            },
+            "44": {
+              "baseline": {
+                "wall_ms": 34.925512999999995,
+                "kernel_ms": 34.81840133666992,
+                "evaluations": 16916,
+                "best_total_energy": -6.322471618652344
+              },
+              "candidate": {
+                "wall_ms": 36.104981,
+                "kernel_ms": 36.002174377441406,
+                "evaluations": 16916,
+                "best_total_energy": -6.322471618652344
+              }
+            },
+            "45": {
+              "candidate": {
+                "wall_ms": 35.22429,
+                "kernel_ms": 35.165855407714844,
+                "evaluations": 17106,
+                "best_total_energy": -6.197032451629639
+              },
+              "baseline": {
+                "wall_ms": 34.061429000000004,
+                "kernel_ms": 34.0214729309082,
+                "evaluations": 17106,
+                "best_total_energy": -6.197032451629639
+              }
+            }
+          },
+          "1hsg": {
+            "42": {
+              "baseline": {
+                "wall_ms": 404.765533,
+                "kernel_ms": 404.71392822265625,
+                "evaluations": 17039,
+                "best_total_energy": -19.48002052307129
+              },
+              "candidate": {
+                "wall_ms": 427.848738,
+                "kernel_ms": 427.76922607421875,
+                "evaluations": 17039,
+                "best_total_energy": -19.48002052307129
+              }
+            },
+            "43": {
+              "candidate": {
+                "wall_ms": 421.08341199999995,
+                "kernel_ms": 421.0225830078125,
+                "evaluations": 17407,
+                "best_total_energy": -17.886898040771484
+              },
+              "baseline": {
+                "wall_ms": 398.648155,
+                "kernel_ms": 398.53076171875,
+                "evaluations": 17407,
+                "best_total_energy": -17.886898040771484
+              }
+            },
+            "44": {
+              "baseline": {
+                "wall_ms": 393.786338,
+                "kernel_ms": 393.6927185058594,
+                "evaluations": 17027,
+                "best_total_energy": -17.807647705078125
+              },
+              "candidate": {
+                "wall_ms": 414.81949099999997,
+                "kernel_ms": 414.71484375,
+                "evaluations": 17027,
+                "best_total_energy": -17.807647705078125
+              }
+            },
+            "45": {
+              "candidate": {
+                "wall_ms": 431.94213299999996,
+                "kernel_ms": 431.86572265625,
+                "evaluations": 17108,
+                "best_total_energy": -18.73928451538086
+              },
+              "baseline": {
+                "wall_ms": 407.42810599999996,
+                "kernel_ms": 407.3775939941406,
+                "evaluations": 17108,
+                "best_total_energy": -18.73928451538086
+              }
+            }
+          }
+        },
+        "summary": {
+          "3ptb": {
+            "baseline": {
+              "wall_ms": {
+                "median": 34.070820499999996,
+                "min": 33.802828999999996,
+                "max": 34.925512999999995
+              },
+              "kernel_ms": {
+                "median": 34.0274715423584,
+                "min": 33.76540756225586,
+                "max": 34.81840133666992
+              }
+            },
+            "candidate": {
+              "wall_ms": {
+                "median": 35.3549845,
+                "min": 34.926080999999996,
+                "max": 36.104981
+              },
+              "kernel_ms": {
+                "median": 35.306718826293945,
+                "min": 34.877601623535156,
+                "max": 36.002174377441406
+              }
+            }
+          },
+          "1hsg": {
+            "baseline": {
+              "wall_ms": {
+                "median": 401.706844,
+                "min": 393.786338,
+                "max": 407.42810599999996
+              },
+              "kernel_ms": {
+                "median": 401.6223449707031,
+                "min": 393.6927185058594,
+                "max": 407.3775939941406
+              }
+            },
+            "candidate": {
+              "wall_ms": {
+                "median": 424.466075,
+                "min": 414.81949099999997,
+                "max": 431.94213299999996
+              },
+              "kernel_ms": {
+                "median": 424.3959045410156,
+                "min": 414.71484375,
+                "max": 431.86572265625
+              }
+            }
+          }
+        },
+        "completed_evaluations_match_per_seed": true,
+        "best_total_energy_matches_per_seed": true
+      },
+      "decision": "Reject launch-bound change. Keep the baseline runtime and bundled PTX.",
+      "decision_evidence": "Both fixtures were slower on every paired seed in resident-chunk wall and kernel time at matching completed evaluations and best energies."
+    },
+    "verification": {
+      "scope": "O11 unchanged-runtime source and bundled PTX only",
+      "workspace_release_tests": {
+        "passed": 537,
+        "failed": 0,
+        "ignored": 45
+      },
+      "fd_cuda_release_live_lane": {
+        "passed": 98,
+        "failed": 0,
+        "ignored": 0
+      },
+      "rustfmt": "passed",
+      "strict_clippy": "passed",
+      "fd009_optimizer_example": {
+        "passed": 3,
+        "failed": 0,
+        "ignored": 0
+      },
+      "release_cli_build": "passed",
+      "cli_status_and_help": "passed"
+    }
+  }
 }

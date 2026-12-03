@@ -221,6 +221,18 @@ from the root workspace and pins `cuda-device` in its separate lockfile.
 | CR-07 | Bounded GPU-resident MC chunk kernel and workspace, supporting BFGS and L-BFGS, plus separate host checkpoint, budget and cancellation contracts. [MC test](../crates/fd-cuda/tests/cuda_rust_cr07_resident_mc.rs), [GPU workspace](../crates/fd-cuda/src/mc.rs), [host contracts](../crates/fd-cuda/src/resident_mc.rs) |
 | CR-08 | Open: complete section 5 promotion gates (multi-complex FD-009 quality/throughput sweep with <=5% median regression rule, paired multi-seed parity, `--cuda-kernels cpp\|rust` CLI integration and explicit provenance without silent fallback, Compute Sanitizer and resource profiling, supported devices, repeatability, clear rollback artifacts, and D-015/Apache-2.0 licensing); no C++ source removal before owner approval. |
 
+For `GpuMcWorkspace::new_rust`, `FD_CUDA_MC_WARPS_PER_BLOCK` is read once
+when each workspace is created. With the variable unset, compute capability
+major 12, 32–64 atoms, at least 8 torsions, and a positive chain count select
+two warps per block when `ceil(active_chains / 4)` is below the device SM
+count. Other workloads use the legacy four-warp kernel. Set `legacy` to
+force that kernel or set `1`, `2`, `4`, or `8` to force that many warps on
+the alternate kernel. Any other value, including `auto`, returns an input
+error. The override applies only to Rust resident-MC workspace kernel
+selection. The live test `live_mc_warp_modes_preserve_bitwise_chain_snapshots`
+observed bitwise-equal snapshots for its tested fixtures, chain counts,
+optimizers, modes and chunk sequence.
+
 The live tests above are ignored by ordinary CPU runs and exercise the
 candidate on a live NVIDIA GPU; the Wave H work reports Blackwell testing.
 The cooperative test uses 3PTB and 1HSG, and the MC test uses 3PTB and 1STP
@@ -255,7 +267,11 @@ not claim a new measurement from the documentation update itself.
   Test just below, at and above the explicit cutoff guard
   (`r >= 8.0` Å for the standard Vina/Vinardo weights, using the supplied
   cutoff for configurable weights). Compare scores, derivatives and status
-  codes against the CPU and C++ references. [Pair source](../kernels/vina_pair_batch.cu),
+  codes against the CPU and C++ references. In FP32, changing thread or warp
+  mappings can change reduction and atomic update order. When multiple
+  interaction pairs contribute nearly equal scores or forces, the changed
+  order can shift rounding and potentially change line-search or MC
+  acceptance outcomes, or tie-break results. [Pair source](../kernels/vina_pair_batch.cu),
   [Grid source](../kernels/vina_grid_eval.cu), [Local optimization source](../kernels/vina_local_opt.cu)
 
 ## 5. Scientific regression and performance promotion gates
@@ -277,7 +293,9 @@ because the new compiler fails. Include:
   score versus re-evaluation, infeasible/nonfinite trials, exact counts and
   termination statuses. Distinguish search objective from reported score.
 - Same logical seed/chain IDs and effort accounting; bitwise equality across
-  compilers is not required. Check deterministic repeats within each
+  compilers or thread/warp mappings is not required. Any bitwise test is a
+  bounded observation for its tested fixtures and configuration, not a
+  general equivalence guarantee. Check deterministic repeats within each
   backend where promised, and compare pose/quality distributions over paired
   seeds. Preserve independent FP64 reference and external oracle tests.
 - CUDA safety: repeated runs, heterogeneous size and tail batches, bounds

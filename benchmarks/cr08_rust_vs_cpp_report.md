@@ -110,8 +110,12 @@ warp barrier after loading chain state. The allocation is
 global scratch. The baseline entry remains available as `legacy`.
 With the environment variable unset, compute major 12, 32–64 atoms, at
 least 8 active torsions and a positive chain count select two warps when
-`ceil(active_chains / 4) < SM_count`. Other shapes use legacy. An explicit
-`FD_CUDA_MC_WARPS_PER_BLOCK=legacy|1|2|4|8` overrides selection.
+`ceil(active_chains / 4) < SM_count`. Other shapes use legacy. A Rust
+resident-MC workspace reads `FD_CUDA_MC_WARPS_PER_BLOCK` once at creation.
+Set `FD_CUDA_MC_WARPS_PER_BLOCK=legacy|1|2|4|8` to select one of the
+supported modes. `legacy` uses the original four-warp entry. The numeric
+values select the tuned entry with that many warps per block. Any other
+value, including `auto` or an empty value, returns `InvalidInput`.
 [Selection policy](../crates/fd-cuda/src/mc.rs) · [Shared layout and entry contracts](../device/fd-cuda-kernels/src/lib.rs)
 
 Fixed Vina/BFGS workload, 49 ligand atoms, 14 torsions, eight chains per
@@ -274,6 +278,12 @@ illustrates measurement noise.
 | 16,384 | ThreadPerPose | 6.053757 / 5.657911 | 1.081872 / 1.072288 |
 | 16,384 | WarpPerPose | 5.443497 / 4.915908 | 0.570528 / 0.570528 |
 
+For Rust local optimization, thread-per-pose and warp-per-pose accumulate
+contributing intramolecular pairs in different FP32 reduction orders.
+Rounding can change near-equal energy comparisons, including line-search
+acceptance and downstream candidate selection. The resident-MC bitwise
+tests cover their selected fixtures and modes.
+
 ## Verification and scope
 
 The recorded release lanes had 518 workspace passes and 45 ignored tests,
@@ -435,3 +445,171 @@ These runs use the same receptor grid and `17k`-scale evaluation budget but are 
   - `cr06` (`3ptb` & `1hsg`, `batch=16, 256`): all 3-step and full convergence checks pass (`1hsg batch=256 Opt00Bfgs` `6.81x` faster than C++ thread at `mean_thread=-19.3447` vs `mean_warp=-19.3436`; `Opt01Lbfgs` `3.29x` faster at `-20.4456` vs `-20.4604`; `3ptb batch=16/256 Opt01Lbfgs` `2.95x` / `2.75x`).
 - **Colliding random-start trajectory divergence (observed evaluation-cap behavior & hypothesis):** Recorded in `local_evals_probe` of [`cr08_manifest.json`](cr08_manifest.json) (`3ptb,1stp s42`, `vina opt00`, `--local-evals 1,2,4,8,16`), `local_evals=1,2,4,8` showed `local_opt dE = 0.000` on both complexes (`grid_eval dE = 0.000`), while `mc` top-1 scores matched at `le=1,2,4` and diverged at `le=8` on `1stp` (`-3.6106` vs `-3.2056`) and at `le=16` on `3ptb` (`local_opt dE = 7.629e-6`, `top1` `-3.8125` vs `-4.1051`, growing up to `148.29 kcal/mol` on unconstrained 128-eval runs). Because `agreement_check` logs only final energy/pose deltas without intermediate gradients, Armijo decisions, or curvature resets, it remains a **hypothesis** that small FP32 rounding differences on colliding starts cross an Armijo or curvature-reset boundary between `8` and `16` evaluations.
 - **Honest CR-08 verdict:** Wave O6 closes both the FP64 stall and grid-readback regressions: Rust PTX (`--cuda-kernels rust`) now finishes in less wall time than CUDA C++ bundled PTX across all four host-MC sweeps (`1.037x–1.327x` geomean, `1.032x–1.338x` median), ties `19/48` `success@2A`, speeds grid build up `1.38x–2.86x` (`0.011–0.034 ms` atomic readback), and passes `cr01`, `cr02`, `cr05`, `cr06`, `cr07`, and `dock_real_pdb`. Retain CUDA C++ (`cpp`) as the validated default until broader target diversity, Compute Sanitizer checks, and `D-015` licensing are resolved before full CR-08 cutover.
+
+## Wave O11 · Rust PTX resource profile and launch-bound experiment
+
+Reject the launch-bound candidate. All four matched seeds on each of
+`3ptb` and `1hsg` took longer in both resident-chunk wall and kernel time
+at identical evaluation counts and reported best energies. The O11
+runtime and bundled PTX stay at the baseline. [Raw O11 evidence](cr08_manifest.json)
+
+Baseline source `f5b1c2a78e839f2e6c0107d4c562abfe28b44bd5`, bundled
+`kernels/rust-ptx/fd_cuda_kernels.ptx` SHA-256
+`e28df409c7a62beae2cb45ad46fb70a0e9556712e2ef34e3bb8b27cac9a9d1c9`
+(PTX ISA 7.0, target `sm_75`). The candidate is an uncommitted change
+against that source revision. It changes `launch_bounds(256)` to
+`launch_bounds(256, 2)` on `fd_vina_mc_chunk_warp_f32`. Two generator
+runs produced identical output. Only `.minnctapersm 2` was added. PTX
+instructions were identical and the audit found no new FP64.
+Candidate PTX SHA-256
+`76cd20d6d0f8f71721c5c6dd4b9b7c31f9f6e98adda15b0d9a6ef272d9d5e905`.
+
+### Baseline resources and launch geometry
+
+Driver JIT attributes below are from an RTX PRO 6000 Blackwell Max-Q
+Workstation Edition (188 SMs, compute capability 12.0, driver 580.178.04,
+Driver API 13000). The offline columns are from `ptxas` V13.5.37
+(`-v -O3 -arch=sm_120`). Spill bytes are static assembler diagnostics
+for the entry body. The manifest also records helper diagnostics.
+No achieved occupancy or dynamic spill traffic was measured.
+
+| Entry (omit `fd_vina_` and `_f32`) | JIT registers/thread | JIT static shared B/block | JIT local B/thread | Offline registers/thread | Offline stack B | Offline spill store / load B |
+|---|---:|---:|---:|---:|---:|---:|
+| `build_grid_checked` | 80 | 4,608 | 0 | 80 | 0 | 0 / 0 |
+| `local_opt_bfgs_thread` | 206 | 0 | 0 | 206 | 0 | 0 / 0 |
+| `local_opt_bfgs_warp` | 198 | 0 | 560 | 198 | 560 | 0 / 0 |
+| `local_opt_lbfgs_thread` | 196 | 0 | 0 | 196 | 0 | 0 / 0 |
+| `local_opt_lbfgs_warp` | 182 | 0 | 560 | 182 | 560 | 0 / 0 |
+| `mc_chunk` | 255 | 0 | 1,304 | 255 | 1,304 | 356 / 460 |
+| `mc_chunk_warp` | 255 | 0 | 1,304 | 255 | 1,304 | 372 / 468 |
+
+| Fixture | GPU atoms | Active torsions / DOFs | Intra pairs | Atom + pair work units | Grid nodes per type (19 XS types, 0.375 Å spacing) |
+|---|---:|---:|---:|---:|---|
+| `3ptb` | 12 | 1 / 7 | 6 | 18 | 55 × 55 × 55 = 166,375 |
+| `1hsg` | 49 | 14 / 20 | 786 | 835 | 62 × 55 × 55 = 187,550 |
+
+The sample launch counts are 8 and 128 chains or local-opt poses, representing
+one or 16 jobs of eight. The Driver occupancy API used each launch's block
+size and dynamic shared bytes. Both fixtures give the same per-SM limits
+below. Each SM supports up to 48 resident warps.
+
+| Mapping | Threads/block | Blocks at 8 / 128 | Dynamic shared B/block, 3ptb / 1hsg | Resident blocks / warps per SM |
+|---|---:|---:|---:|---:|
+| MC legacy (4 chains/block) | 128 | 2 / 32 | 0 / 0 | 2 / 8 |
+| MC tuned (1 chain/block) | 32 | 8 / 128 | 768 / 3,136 | 8 / 8 |
+| MC tuned (2 chains/block) | 64 | 4 / 64 | 1,152 / 4,704 | 4 / 8 |
+| MC tuned (4 chains/block) | 128 | 2 / 32 | 1,920 / 7,840 | 2 / 8 |
+| MC tuned (8 chains/block) | 256 | 1 / 16 | 3,456 / 14,112 | 1 / 8 |
+| BFGS or L-BFGS, thread per pose | 128 | 1 / 1 | 0 / 0 | 2 / 8 |
+| BFGS or L-BFGS, warp per pose | 128 | 2 / 32 | 0 / 0 | 2 / 8 |
+
+The checked grid builder uses 128 threads/block, zero dynamic shared, and
+grid dimensions `(1300, 19, 1)` for `3ptb` or `(1466, 19, 1)` for
+`1hsg`. Both calculate 6 blocks and 24 warps per SM (50%). MC and local
+optimization calculate 8 warps per SM (16.7%). Those small launch grids
+have fewer blocks than the device has SMs. At two warps per MC block,
+4 or 64 blocks can cover at most 4 or 64 of 188 SMs, and the device-wide
+resident warp upper bounds are about 0.089% and 1.418%. Changing MC
+packing changes potential SM coverage even when the per-SM limit is
+constant. Thread-per-pose and warp-per-pose also expose different amounts
+of parallel work. These geometry examples compare resource limits only.
+
+Offline, the candidate's tuned entry moves from 255 to 128 registers per
+thread, 1,304 to 1,816 stack bytes, and 372 / 468 to 768 / 1,036 static
+spill store / load bytes. The candidate Driver JIT reports 128 registers
+per thread, zero static shared bytes per block and 1,816 local bytes per
+thread for the tuned entry. With the
+same block sizes and dynamic shared allocations above, the candidate
+calculates 16, 8, 4 and 2 resident blocks/SM at 1, 2, 4 and 8 warps/block
+on both fixtures. All four calculate 16 warps/SM (33.3%). The queried
+block limits for both builds are the same with and without the sample
+dynamic shared allocations. At the measured two-warp packing, both builds
+launch four blocks for eight chains. The higher per-SM limit leaves the
+grid coverage and device-wide resident warp bound at four SMs and 0.089%.
+
+### Matched resident-MC timings
+
+Vina/BFGS (`opt00`), two warps/block forced in both builds, eight chains,
+16 proposals per chain and 128 local evaluations per solve. Seeds
+42–45 alternate baseline-first and candidate-first. Cells give the median
+[min–max] across the four seeds in milliseconds.
+
+| Fixture | Baseline wall | Candidate wall | Baseline kernel | Candidate kernel |
+|---|---:|---:|---:|---:|
+| `3ptb` | 34.071 [33.803–34.926] | 35.355 [34.926–36.105] | 34.027 [33.765–34.818] | 35.307 [34.878–36.002] |
+| `1hsg` | 401.707 [393.786–407.428] | 424.466 [414.819–431.942] | 401.622 [393.693–407.378] | 424.396 [414.715–431.866] |
+
+Candidate median wall time increased by 3.77% on `3ptb` and 5.67% on
+`1hsg`. Per-seed wall increases were 3.32–4.12% and 5.34–6.02%,
+respectively. Kernel increases spanned 3.29–4.16% and 5.34–6.01%.
+The equal outputs for each pair are listed below in seed order. Energies
+are rounded here, with full recorded precision in the manifest.
+
+| Fixture | Completed evaluations, seeds 42–45 | Best total energy, seeds 42–45 |
+|---|---|---|
+| `3ptb` | 16,823 / 16,921 / 16,916 / 17,106 | −6.324331 / −6.324496 / −6.322472 / −6.197032 |
+| `1hsg` | 17,039 / 17,407 / 17,027 / 17,108 | −19.480021 / −17.886898 / −17.807648 / −18.739285 |
+
+This experiment covers one GPU and two fixtures at eight chains. The
+128-chain rows provide calculated residency only. Runtime attribution,
+achieved occupancy, spill traffic and cross-device parity remain
+unmeasured. CR-08 cutover remains open.
+
+### Reproduction
+
+Use separate checkouts for the baseline and candidate. In the candidate
+checkout, apply the launch-bound change described above and run
+`tools/build-kernels/build_rust_ptx.sh` with `CARGO_OXIDE` pointing to the
+pinned executable. Use separate host build output directories for the two
+bundles. The offline diagnostics assemble each checkout's generated PTX.
+
+```bash
+export CARGO_TARGET_DIR=/tmp/fd-target-o11 PYTHONDONTWRITEBYTECODE=1
+out=$(mktemp -d)
+sha256sum kernels/rust-ptx/fd_cuda_kernels.ptx
+ptxas -v -O3 -arch=sm_120 kernels/rust-ptx/fd_cuda_kernels.ptx -o "$out/sm120.cubin"
+```
+
+Run the Driver probe under `flock /tmp/fd-gpu-bench.lock`. Initialize the
+assigned device with `cuInit`, `cuDeviceGet`, `cuDevicePrimaryCtxRetain` and
+`cuCtxSetCurrent`. Load the bundled PTX with `cuModuleLoadDataEx` (zero JIT
+options). Resolve the table entries with `cuModuleGetFunction`. Query
+`NUM_REGS`, `SHARED_SIZE_BYTES` and `LOCAL_SIZE_BYTES` via
+`cuFuncGetAttribute`. For each geometry call
+`cuOccupancyMaxActiveBlocksPerMultiprocessor` with the thread count and
+dynamic shared bytes above, then repeat with zero dynamic shared as a
+control. Unload the module and release the primary context.
+
+Build the release `fd-cuda` example with `cargo build --release --locked
+--offline -p fd-cuda --example cr08_rust_vs_cpp_bench` in each checkout.
+Set and export `baseline` and `candidate` to the resulting executables,
+`device` to the assigned visible ordinal, and `out` to an existing
+output directory. The lock covers the full alternating series.
+
+```bash
+flock /tmp/fd-gpu-bench.lock bash -euc '
+  for seed in 42 43 44 45; do
+    order=(baseline candidate)
+    if (( seed % 2 )); then order=(candidate baseline); fi
+    for variant in "${order[@]}"; do
+      FD_CUDA_MC_WARPS_PER_BLOCK=2 "${!variant}" \
+        --device "$device" --cases 3ptb,1hsg --scoring vina --optimizer opt00 \
+        --chains 8 --steps 16 --local-evals 128 --spacing 0.375 \
+        --include-mc-chunk --seeds "$seed" --json "$out/$seed-$variant.json"
+    done
+  done
+'
+```
+
+Read `cases[].runs[].rust_mc_chunk` from each output. The harness warms up
+one resident chunk, resets chain state, then reports wall time for
+initialization plus chunk execution and the CUDA-event kernel time.
+
+### O11 verification
+
+On the O11 unchanged-runtime branch, workspace release tests had 537 passes
+and 45 ignored tests. The `fd-cuda` release live lane had 98 passes and zero
+ignored tests. Both lanes had zero failures. Workspace formatting, strict
+Clippy, the three FD-009 example tests, the release CLI build, and CLI
+`status` and `--help` passed. These totals are independent of the historical
+O7 verification above. [O11 verification record](cr08_manifest.json)
