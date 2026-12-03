@@ -412,3 +412,92 @@ fn s1_is_s0_plus_interactions_with_matching_gradients() {
     assert_eq!(bare.terms.total(), s0.terms.total());
     assert_eq!(bare.ligand_gradients, s0.ligand_gradients);
 }
+
+/// Collinear geometry with the ligand donor's axis pointing away from the
+/// receptor acceptor (cosine -1 on both cones), the pole of the gate.
+fn pole_fixture(
+    target: f64,
+    offset: Vec3,
+) -> (
+    Vec<FerrumAtom>,
+    Vec<FerrumAtom>,
+    InteractionFeatures,
+    InteractionFeatures,
+) {
+    let rec = vec![atom(8, 2.9, 0.0, 0.0), atom(6, 1.65, 0.0, 0.0)];
+    let lig = vec![
+        FerrumAtom {
+            atomic_number: 7,
+            position: Vec3::new(0.0, 0.0, 0.0) + offset,
+        },
+        atom(6, 1.4, 0.0, 0.0),
+    ];
+    let rf = InteractionFeatures {
+        hbond: HbondFeatures {
+            donors: vec![],
+            acceptors: vec![site(0, &[1], target)],
+        },
+        ..Default::default()
+    };
+    let lf = InteractionFeatures {
+        hbond: HbondFeatures {
+            donors: vec![site(0, &[1], target)],
+            acceptors: vec![],
+        },
+        ..Default::default()
+    };
+    (rec, lig, rf, lf)
+}
+
+#[test]
+fn cone_gate_is_continuous_and_differentiable_at_the_cosine_poles() {
+    for target in [-1.0, -0.9999, -0.99] {
+        let energy = |offset: Vec3| {
+            let (rec, lig, rf, lf) = pole_fixture(target, offset);
+            evaluate(&rec, &lig, &rf, &lf).unwrap()
+        };
+        // Ideal alignment: unit gates give a full-strength bond (~ -1).
+        let ideal = energy(Vec3::ZERO);
+        if target == -1.0 {
+            close(ideal.hydrogen_bond, -1.0, 1e-6);
+        }
+        assert!(
+            ideal.hydrogen_bond < -0.99 || target > -1.0,
+            "{target}: {}",
+            ideal.hydrogen_bond
+        );
+        // A 1e-6 A lateral move changes the energy smoothly (no jump to 0).
+        let nudged = energy(Vec3::new(0.0, 1e-6, 0.0));
+        assert!(
+            (nudged.hydrogen_bond - ideal.hydrogen_bond).abs() < 1e-6,
+            "{target}: {} -> {}",
+            ideal.hydrogen_bond,
+            nudged.hydrogen_bond
+        );
+        // Analytic gradients against central differences, on and off axis.
+        for offset in [
+            Vec3::ZERO,
+            Vec3::new(0.0, 0.3, 0.1),
+            Vec3::new(0.2, -0.4, 0.3),
+        ] {
+            let (rec, lig, rf, lf) = pole_fixture(target, offset);
+            let g = evaluate(&rec, &lig, &rf, &lf).unwrap().ligand_gradients;
+            let h = 1e-6;
+            for i in 0..lig.len() {
+                for axis in 0..3 {
+                    let at = |delta: f64| {
+                        let mut changed = lig.clone();
+                        match axis {
+                            0 => changed[i].position.x += delta,
+                            1 => changed[i].position.y += delta,
+                            _ => changed[i].position.z += delta,
+                        }
+                        evaluate(&rec, &changed, &rf, &lf).unwrap().hydrogen_bond
+                    };
+                    let numeric = (at(h) - at(-h)) / (2.0 * h);
+                    close([g[i].x, g[i].y, g[i].z][axis], numeric, 1e-6);
+                }
+            }
+        }
+    }
+}

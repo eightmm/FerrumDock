@@ -236,8 +236,22 @@ fn cone_gate(cosine: f64, target: f64, half_width_deg: f64) -> (f64, f64) {
     let target = target.clamp(-1.0, 1.0);
     let angle = target.acos();
     let half = half_width_deg.to_radians();
-    let lower = (angle + half).min(std::f64::consts::PI).cos();
-    let upper = (angle - half).max(0.0).cos();
+    // Unwrap the cone window past the poles instead of clamping its edges: a
+    // clamped edge coincides with the target at `target = +-1` and makes the
+    // gate jump from 1 to 0 next to the target. Windows that stay inside
+    // `[0, pi]` are unchanged; a gate whose window crosses a pole stays C2.
+    let lo_angle = angle + half;
+    let lower = if lo_angle <= std::f64::consts::PI {
+        lo_angle.cos()
+    } else {
+        -2.0 - lo_angle.cos()
+    };
+    let hi_angle = angle - half;
+    let upper = if hi_angle >= 0.0 {
+        hi_angle.cos()
+    } else {
+        2.0 - hi_angle.cos()
+    };
     let (gate, slope) = if c <= target {
         let denominator = (target - lower).max(GATE_EPSILON);
         let (v, d) = q5((c - lower) / denominator);

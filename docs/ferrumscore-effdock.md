@@ -74,7 +74,9 @@ elements or XS labels.
   `-1.0 * sum_rows softOR(w)`: ligand donors saturate over receptor acceptors
   and receptor donors over ligand acceptors, as in the pinned reference. The
   gradient flows through the site atom and every neighbor that defines its axis.
-  Sites need at least one distinct heavy neighbor; a site without a canonical
+  The cone window is unwrapped past the poles (`target_cosine` near +-1) rather
+  than clamped, so the gate stays C2 and equals 1 at the target; windows inside
+  `[0, pi]` are unchanged. Sites need at least one distinct heavy neighbor; a site without a canonical
   direction must be omitted by the feature producer.
 
 Verification at this revision: central finite differences of the hydrophobic +
