@@ -1752,3 +1752,111 @@ fn dock_3ptb_multiseed_writes_summary_and_manifest_on_no_valid_pose() {
 
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn dock_3ptb_cpu_multithread_matches_single_thread_bit_for_bit() {
+    let dir_1 = temp_dir("cpu-1t");
+    let dir_4 = temp_dir("cpu-4t");
+    let rec = complex_file("3ptb", "receptor.fdmol").display().to_string();
+    let lig = complex_file("3ptb", "ligand.fdmol").display().to_string();
+    let box_json = complex_file("3ptb", "box.json").display().to_string();
+
+    for (threads, out_dir) in [("1", &dir_1), ("4", &dir_4)] {
+        let out_str = out_dir.display().to_string();
+        let out = bin(&[
+            "dock",
+            "--receptor",
+            &rec,
+            "--ligand",
+            &lig,
+            "--box-json",
+            &box_json,
+            "--out-dir",
+            &out_str,
+            "--backend",
+            "cpu",
+            "--cpu-threads",
+            threads,
+            "--seed",
+            "42",
+            "--exhaustiveness",
+            "4",
+            "--mc-steps",
+            "6",
+            "--local-evals",
+            "64",
+            "--num-modes",
+            "5",
+            "--spacing",
+            "0.5",
+        ]);
+        assert!(
+            out.status.success(),
+            "{threads}T dock failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let scores_1 = fs::read_to_string(dir_1.join("scores.tsv")).unwrap();
+    let scores_4 = fs::read_to_string(dir_4.join("scores.tsv")).unwrap();
+    assert_eq!(scores_1, scores_4);
+    assert_eq!(
+        parse_scores_best_and_evals(&dir_1),
+        parse_scores_best_and_evals(&dir_4)
+    );
+
+    fs::remove_dir_all(dir_1).unwrap();
+    fs::remove_dir_all(dir_4).unwrap();
+}
+
+#[test]
+fn dock_3ptb_auto_budget_resolves_dof_scaled_effort() {
+    let dir = temp_dir("cpu-auto-budget");
+    let rec = complex_file("3ptb", "receptor.fdmol").display().to_string();
+    let lig = complex_file("3ptb", "ligand.fdmol").display().to_string();
+    let box_json = complex_file("3ptb", "box.json").display().to_string();
+    let out_str = dir.display().to_string();
+
+    let out = bin(&[
+        "dock",
+        "--receptor",
+        &rec,
+        "--ligand",
+        &lig,
+        "--box-json",
+        &box_json,
+        "--out-dir",
+        &out_str,
+        "--backend",
+        "cpu",
+        "--cpu-threads",
+        "4",
+        "--seed",
+        "42",
+        "--exhaustiveness",
+        "2",
+        "--spacing",
+        "0.5",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("budget_policy = dof-scaled-v1"), "{stdout}");
+    assert!(stdout.contains("mc_steps = 45"), "{stdout}");
+    assert!(stdout.contains("local_evals = 128"), "{stdout}");
+
+    let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
+    assert!(
+        manifest.contains("\"mc_proposals_requested\": 90"),
+        "{manifest}"
+    );
+    assert!(
+        manifest.contains("\"local_max_evaluations\": 128"),
+        "{manifest}"
+    );
+
+    fs::remove_dir_all(dir).unwrap();
+}

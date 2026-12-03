@@ -28,12 +28,14 @@ use fd_optim::streaming::{
     ShapeClass, StreamingPipeline, TaskAttempt, TaskId, TaskSpec, TerminalStatus, WorkEstimate,
 };
 
+use fd_scoring::default_cpu_threads;
+
 use crate::dock::{
-    checked_effort_for_backend, exec_err, failed_search_total_ms, parse_pos_usize,
-    remove_stale_artifacts, usage_err, BackendKind, BoxSpec, CudaKernelsKind, DockArgs, DockGrid,
-    GridCharge, HomogeneousBatchKey, PreparedDock, RefineDirectMode, ScoringKind, SearchRun,
-    TotalClock, DEFAULT_EXHAUSTIVENESS, DEFAULT_LOCAL_EVALS, DEFAULT_MC_STEPS, DEFAULT_NUM_MODES,
-    DEFAULT_SEED, DEFAULT_SPACING,
+    checked_effort_for_backend, exec_err, failed_search_total_ms, parse_bounded_threads,
+    parse_pos_usize, remove_stale_artifacts, usage_err, BackendKind, BoxSpec, BudgetValue,
+    CudaKernelsKind, DockArgs, DockGrid, GridCharge, HomogeneousBatchKey, PreparedDock,
+    RefineDirectMode, ScoringKind, SearchRun, TotalClock, DEFAULT_EXHAUSTIVENESS,
+    DEFAULT_NUM_MODES, DEFAULT_SEED, DEFAULT_SPACING,
 };
 use crate::manifest::{check_output_dir_writable, json_escape, write_atomic_artifact};
 
@@ -346,8 +348,9 @@ struct ScreenArgs {
     seed: u64,
     exhaustiveness: usize,
     num_modes: usize,
-    mc_steps: usize,
-    local_evals: usize,
+    mc_steps: BudgetValue,
+    local_evals: BudgetValue,
+    cpu_threads: usize,
     spacing: f64,
     max_inflight: usize,
     grid_cache_entries: usize,
@@ -395,6 +398,8 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         "--num-modes",
         "--mc-steps",
         "--local-evals",
+        "--cpu-threads",
+        "--cpu",
         "--spacing",
         "--device-ordinal",
         "--device-ordinals",
@@ -505,13 +510,24 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             "--resident-mc supports only --optimizer opt00 or opt01",
         ));
     }
-    let mc_steps = parse_pos_usize(values.get("--mc-steps"), "--mc-steps", DEFAULT_MC_STEPS)?;
-    let local_evals = parse_pos_usize(
+    let mc_steps =
+        BudgetValue::parse_cli(values.get("--mc-steps"), "--mc-steps", BudgetValue::Auto)?;
+    let local_evals = BudgetValue::parse_cli(
         values.get("--local-evals"),
         "--local-evals",
-        DEFAULT_LOCAL_EVALS,
+        BudgetValue::Auto,
     )?;
-    validate_resident_budget(resident_mc, mc_steps, local_evals)?;
+    let cpu_threads = match (values.get("--cpu-threads"), values.get("--cpu")) {
+        (Some(_), Some(_)) => {
+            return Err(usage_err(
+                "--cpu-threads and --cpu are aliases; pass only one",
+            ));
+        }
+        (Some(raw), None) => parse_bounded_threads(raw, "--cpu-threads")?,
+        (None, Some(raw)) => parse_bounded_threads(raw, "--cpu")?,
+        (None, None) => default_cpu_threads(),
+    };
+    validate_resident_budget_value(resident_mc, mc_steps, local_evals)?;
     let scoring = ScoringKind::parse(
         values
             .get("--scoring")
@@ -567,6 +583,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         num_modes: parse_pos_usize(values.get("--num-modes"), "--num-modes", DEFAULT_NUM_MODES)?,
         mc_steps,
         local_evals,
+        cpu_threads,
         spacing,
         max_inflight: parse_pos_usize(
             values.get("--max-inflight"),
@@ -667,11 +684,23 @@ fn json_vec3(value: &Json, field: &str, task: usize) -> Result<Vec3, (u8, String
     )))
 }
 
-fn validate_resident_budget(enabled: bool, steps: usize, evals: usize) -> Result<(), (u8, String)> {
+fn validate_resident_budget_value(
+    enabled: bool,
+    steps: BudgetValue,
+    evals: BudgetValue,
+) -> Result<(), (u8, String)> {
+    let check_steps = match steps {
+        BudgetValue::Explicit(n) => n,
+        BudgetValue::Auto => 32,
+    };
+    let check_evals = match evals {
+        BudgetValue::Explicit(n) => n,
+        BudgetValue::Auto => 128,
+    };
     if enabled
-        && steps
+        && check_steps
             .checked_add(4)
-            .and_then(|n| n.checked_mul(evals))
+            .and_then(|n| n.checked_mul(check_evals))
             .is_none_or(|n| n > u32::MAX as usize)
     {
         return Err(usage_err(
@@ -679,6 +708,16 @@ fn validate_resident_budget(enabled: bool, steps: usize, evals: usize) -> Result
         ));
     }
     Ok(())
+}
+
+fn parse_budget_json(value: &Json, field: &str, task: usize) -> Result<BudgetValue, (u8, String)> {
+    match value {
+        Json::Str(s) if s == "auto" => Ok(BudgetValue::Auto),
+        Json::Str(_) => Err(usage_err(format!(
+            "task #{task}: {field} requires a positive integer or \"auto\""
+        ))),
+        other => Ok(BudgetValue::Explicit(get_usize(other, field, task, false)?)),
+    }
 }
 
 fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskDef>, (u8, String)> {
@@ -757,6 +796,7 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
             num_modes: cfg.num_modes,
             mc_steps: cfg.mc_steps,
             local_evals: cfg.local_evals,
+            cpu_threads: cfg.cpu_threads,
             optimizer: cfg.optimizer,
             scoring: cfg.scoring,
             spacing: cfg.spacing,
@@ -808,8 +848,8 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
                     }
                 }
                 "exhaustiveness" => dock.exhaustiveness = get_usize(&value, &key, index, false)?,
-                "mc_steps" => dock.mc_steps = get_usize(&value, &key, index, false)?,
-                "local_evals" => dock.local_evals = get_usize(&value, &key, index, false)?,
+                "mc_steps" => dock.mc_steps = parse_budget_json(&value, &key, index)?,
+                "local_evals" => dock.local_evals = parse_budget_json(&value, &key, index)?,
                 "num_modes" => dock.num_modes = get_usize(&value, &key, index, false)?,
                 other => return Err(usage_err(format!("task #{index}: unknown key '{other}'"))),
             }
@@ -846,15 +886,18 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
             .join(&id)
             .to_string_lossy()
             .into_owned();
-        validate_resident_budget(dock.resident_mc, dock.mc_steps, dock.local_evals)
+        validate_resident_budget_value(dock.resident_mc, dock.mc_steps, dock.local_evals)
             .map_err(|(code, message)| (code, format!("task '{id}': {message}")))?;
-        checked_effort_for_backend(
-            dock.backend,
-            dock.exhaustiveness,
-            dock.mc_steps,
-            dock.local_evals,
-        )
-        .map_err(|(code, message)| (code, format!("task '{id}': {message}")))?;
+        let check_steps = match dock.mc_steps {
+            BudgetValue::Explicit(n) => n,
+            BudgetValue::Auto => 32,
+        };
+        let check_evals = match dock.local_evals {
+            BudgetValue::Explicit(n) => n,
+            BudgetValue::Auto => 128,
+        };
+        checked_effort_for_backend(dock.backend, dock.exhaustiveness, check_steps, check_evals)
+            .map_err(|(code, message)| (code, format!("task '{id}': {message}")))?;
         tasks.push(TaskDef { id, dock });
     }
     Ok(tasks)
@@ -1060,8 +1103,8 @@ fn task_spec(index: usize, prepared: &PreparedDock, key: &str) -> Result<TaskSpe
     let (proposals, max_evaluations) = checked_effort_for_backend(
         cfg.backend,
         cfg.exhaustiveness,
-        cfg.mc_steps,
-        cfg.local_evals,
+        prepared.resolved_mc_steps(),
+        prepared.resolved_local_evals(),
     )?;
     let overflow = |what: &str| usage_err(format!("{what} overflows the 64-bit work estimate"));
     let device_bytes = match cfg.backend {
@@ -1949,9 +1992,17 @@ fn partition_indices(tasks: &[TaskDef], devices: usize) -> Vec<Vec<usize>> {
     let mut ordered: Vec<usize> = (0..tasks.len()).collect();
     let cost = |index: usize| {
         let dock = &tasks[index].dock;
+        let est_steps = match dock.mc_steps {
+            BudgetValue::Explicit(n) => n,
+            BudgetValue::Auto => 64,
+        };
+        let est_evals = match dock.local_evals {
+            BudgetValue::Explicit(n) => n,
+            BudgetValue::Auto => 192,
+        };
         (dock.exhaustiveness as u128)
-            .saturating_mul((dock.mc_steps as u128).saturating_add(1))
-            .saturating_mul(dock.local_evals as u128)
+            .saturating_mul((est_steps as u128).saturating_add(1))
+            .saturating_mul(est_evals as u128)
     };
     ordered.sort_by_key(|&index| (std::cmp::Reverse(cost(index)), index));
     let mut shards = vec![Vec::new(); devices];
@@ -3121,9 +3172,14 @@ mod tests {
                 r#"{{"task_id": "t", "receptor": "r", "ligand": "l", "box": {{"center": [0,0,0], "size": [9,9,9]}}{extra}}}"#
             )
         };
-        let ok = format!(r#"{{"tasks": [{}]}}"#, task(r#", "seed": 7"#));
+        let ok = format!(
+            r#"{{"tasks": [{}]}}"#,
+            task(r#", "seed": 7, "mc_steps": "auto", "local_evals": "auto""#)
+        );
         let tasks = parse_manifest(&ok, base, &args).unwrap();
         assert_eq!(tasks[0].dock.seed, 7);
+        assert_eq!(tasks[0].dock.mc_steps, BudgetValue::Auto);
+        assert_eq!(tasks[0].dock.local_evals, BudgetValue::Auto);
         assert_eq!(tasks[0].dock.cuda_kernels, CudaKernelsKind::Cpp);
         assert!(tasks[0].dock.out_dir.ends_with("tasks/t"));
         let dup = format!(r#"{{"tasks": [{}, {}]}}"#, task(""), task(""));
@@ -3136,6 +3192,7 @@ mod tests {
             format!(r#"{{"tasks": [{}]}}"#, task(r#", "color": 1"#)),
             format!(r#"{{"tasks": [{}]}}"#, task(r#", "box_json": "b.json""#)),
             format!(r#"{{"tasks": [{}]}}"#, task(r#", "mc_steps": 0"#)),
+            format!(r#"{{"tasks": [{}]}}"#, task(r#", "mc_steps": "5""#)),
             r#"{"tasks": []}"#.to_owned(),
             r#"{"tasks": [{"task_id": "t", "ligand": "l", "box_json": "b"}]}"#.to_owned(),
             r#"{"tasks": [{"task_id": "../t", "receptor": "r", "ligand": "l", "box_json": "b"}]}"#

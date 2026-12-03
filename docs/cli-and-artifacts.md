@@ -45,7 +45,14 @@ screening on prepared inputs. Run `ferrumdock --help` for command syntax and
   `seeds_completed`, `seeds_failed`, and per-seed `error` details when any seed
   yields `no_valid_pose` or fails before returning non-zero).
   `dock` and `screen` support Vina and Vinardo with optimizers `opt00` through
-  `opt03`. After either search backend, `dock --refine-direct rescore` evaluates
+  `opt03`. Search effort defaults to `--mc-steps auto` (`dof-scaled-v1`:
+  `(24 + heavy_atoms + 12 * active_torsions).clamp(32, 512)`) and
+  `--local-evals auto` (`(96 + 16 * active_torsions).clamp(128, 384)`), or
+  accepts positive integers to override either budget. CPU docking and CPU
+  grid construction run in parallel across `--cpu-threads N` (`--cpu N`,
+  default `available_parallelism()`), and single/multi-seed CPU `dock` builds
+  only the XS probe types present in the ligand (`build_for_ligand_types`).
+  After either search backend, `dock --refine-direct rescore` evaluates
   retained poses with the CPU direct objective and `minimize` also attempts
   bounded CPU local optimization. The default `none` uses grid scoring for the
   final results. The optional stage records grid and direct scores separately.
@@ -53,7 +60,9 @@ screening on prepared inputs. Run `ferrumdock --help` for command syntax and
 - `screen --manifest` accepts a JSON object with a `tasks` array and optional
   `schema_version` set to `fd-screen-manifest-v1`, or a bare task array. Relative
   task paths resolve from the manifest's directory. Task-level seeds and work
-  limits override the corresponding batch CLI defaults. Ready CUDA tasks on the
+  limits (integers or `"auto"` for `mc_steps` and `local_evals`) override the
+  corresponding batch CLI defaults, and `--cpu-threads N` (`--cpu N`) configures
+  CPU grid/search parallelism. Ready CUDA tasks on the
   same resident grid with matching ligand, box, spacing, scoring, optimizer,
   kernel, and budget parameters pack into bounded homogeneous GPU launches
   (`packed_launches`, `packed_tasks`) with exact sequential parity. `--prep-prefetch`

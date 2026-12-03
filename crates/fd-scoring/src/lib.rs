@@ -26,7 +26,10 @@ pub mod reporting;
 pub mod rescore;
 
 pub use ad4_grid::{Ad4GridEvaluation, Ad4ReceptorGrid};
-pub use grid::{GridCacheKey, ReceptorGrid};
+pub use grid::{
+    default_cpu_threads, ligand_xs_type_mask, GridCacheKey, ReceptorGrid, ALL_XS_TYPES_MASK,
+    MAX_CPU_THREADS,
+};
 pub use molecular::{
     probe_parameters_for_profile, xs_probe_radius, EnergyBreakdown, EvaluationMode,
     FixedChartObjective, MolecularEvaluation, MolecularSystem, PoseObjective, SearchBox,
@@ -306,6 +309,24 @@ impl VinaPairScorer {
         Ok(energy)
     }
 
+    /// Pre-validated energy-only pair evaluation used by hot grid-build loops.
+    /// Computes the exact same `f64` sum as [`Self::evaluate_profile_energy_at_distance`]
+    /// without redundant validation or unused derivative terms.
+    #[inline]
+    pub(crate) fn evaluate_profile_energy_unchecked(
+        &self,
+        shapes: &TermShapes,
+        r: f64,
+        left_radius: f64,
+        right_radius: f64,
+        hydrophobic: bool,
+        hbond: bool,
+    ) -> f64 {
+        let d = r - left_radius - right_radius;
+        pair_energy_terms_at_surface_distance(shapes, d, hydrophobic, hbond)
+            .weighted_sum(self.weights)
+    }
+
     pub(crate) fn validate_weights(&self) -> Result<(), EvalError> {
         if ![
             self.weights.gauss1,
@@ -320,6 +341,40 @@ impl VinaPairScorer {
             return Err(EvalError::NonFinite("pair weights"));
         }
         Ok(())
+    }
+}
+
+#[inline]
+fn pair_energy_terms_at_surface_distance(
+    shapes: &TermShapes,
+    d: f64,
+    hydrophobic: bool,
+    hbond: bool,
+) -> PairTerms {
+    let gaussian = |shape: GaussianShape| {
+        let x = d - shape.offset;
+        (-(x / shape.width).powi(2)).exp()
+    };
+    let gauss1 = gaussian(shapes.gauss1);
+    let gauss2 = shapes.gauss2.map_or(0.0, gaussian);
+    let x = d - shapes.repulsion_offset;
+    let repulsion = if x < 0.0 { x * x } else { 0.0 };
+    let hydrophobic_val = if hydrophobic {
+        descending_ramp(d, shapes.hydrophobic.full, shapes.hydrophobic.zero).0
+    } else {
+        0.0
+    };
+    let hbond_val = if hbond {
+        descending_ramp(d, shapes.hydrogen_bond.full, shapes.hydrogen_bond.zero).0
+    } else {
+        0.0
+    };
+    PairTerms {
+        gauss1,
+        gauss2,
+        repulsion,
+        hydrophobic: hydrophobic_val,
+        hydrogen_bond: hbond_val,
     }
 }
 

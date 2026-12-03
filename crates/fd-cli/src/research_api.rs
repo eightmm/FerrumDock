@@ -106,7 +106,9 @@ pub struct DockRequest {
 
 impl DockRequest {
     /// A small, valid request for the given inputs; every field is public and
-    /// meant to be adjusted.
+    /// meant to be adjusted. `DockRequest::new` keeps explicit fixed defaults
+    /// (`mc_steps = 16`, `local_evals = 128`), whereas the CLI defaults to
+    /// `auto` (`dof-scaled-v1`).
     pub fn new(receptor: MoleculeSource, ligand: MoleculeSource, search_box: BoxSpec) -> Self {
         Self {
             receptor,
@@ -504,12 +506,13 @@ pub fn dock(req: &DockRequest, cancel: Option<&AtomicBool>) -> Result<DockResult
     let prepare_ms = prepare_start.elapsed().as_secs_f64() * 1000.0;
 
     let grid_start = Instant::now();
-    let grid = ReceptorGrid::build_with_profile(
+    let grid = ReceptorGrid::build_for_ligand_types(
         &system,
         &receptor.provenance.input_sha256,
         &receptor.provenance.typing_policy,
         req.grid_spacing_angstrom,
         req.profile,
+        fd_scoring::default_cpu_threads(),
     )
     .map_err(|e| DockError::Input {
         what: "receptor grid",

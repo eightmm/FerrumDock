@@ -1274,3 +1274,66 @@ fn live_gpu_screen_homogeneous_batch_packed_matches_sequential() {
         fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[test]
+fn screen_auto_budget_scales_per_ligand_in_manifest() {
+    let dir = scratch("cpu-auto-screen");
+    let manifest = write_manifest(
+        &dir,
+        &[
+            task(
+                "t_3ptb",
+                "3ptb",
+                r#", "mc_steps": "auto", "local_evals": "auto""#,
+            ),
+            task(
+                "t_1stp",
+                "1stp",
+                r#", "mc_steps": "auto", "local_evals": "auto""#,
+            ),
+        ],
+    );
+    let out_dir = dir.join("out");
+    let out = screen(
+        &manifest,
+        &out_dir,
+        &[
+            "--backend",
+            "cpu",
+            "--cpu-threads",
+            "4",
+            "--exhaustiveness",
+            "1",
+            "--spacing",
+            "0.5",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(stdout_count(&out, "tasks_completed"), 2);
+
+    let m_3ptb = fs::read_to_string(out_dir.join("tasks/t_3ptb/manifest.json")).unwrap();
+    assert!(
+        m_3ptb.contains("\"mc_proposals_requested\": 45"),
+        "{m_3ptb}"
+    );
+    assert!(
+        m_3ptb.contains("\"local_max_evaluations\": 128"),
+        "{m_3ptb}"
+    );
+
+    let m_1stp = fs::read_to_string(out_dir.join("tasks/t_1stp/manifest.json")).unwrap();
+    assert!(
+        m_1stp.contains("\"mc_proposals_requested\": 112"),
+        "{m_1stp}"
+    );
+    assert!(
+        m_1stp.contains("\"local_max_evaluations\": 192"),
+        "{m_1stp}"
+    );
+
+    fs::remove_dir_all(dir).unwrap();
+}

@@ -90,6 +90,22 @@ verification before rescoring.
     `488.057 ms`, `1stp` `643.632 ms`). Single-threaded CPU `--backend cpu`
     baseline (`8x16x128`, spacing `0.375`, seed `42`) measured `5724.124 ms`
     (`3ptb`), `5651.496 ms` (`1stp`), `6914.398 ms` (`10gs`), `6490.190 ms` (`1hsg`).
+  - **CPU grid/search optimization and DOF-scaled `auto` budgets (above base `25590a9`)**:
+    Adding parallel active-ligand-type FP64 grid construction (`build_for_ligand_types`
+    with early `norm_sq()` cutoff culling and energy-only term evaluation),
+    parallel CPU chain optimization (`--cpu-threads` / `--cpu`), and default
+    `dof-scaled-v1` budgets (`--mc-steps auto`, `--local-evals auto`) preserves
+    bit-for-bit FP64 grid and single/multi-thread pose parity while cutting
+    fixed `8x16x128` CPU release runtime (`seed=42`, `spacing=0.375`, `vina`/`opt00`)
+    from `5.65-6.91 s` to `0.547-0.901 s` (`--cpu-threads 8`, grid `210.7-272.1 ms`)
+    and `0.450-0.805 s` (default 20 threads, grid `108.5-154.4 ms`). Under
+    `--mc-steps auto --local-evals auto` (`8x249x352` on `10gs` = `1992`
+    proposals, `8x237x320` on `1hsg` = `1896` proposals), CPU 8-thread `1hsg`
+    reaches `17.35 s` with top-1 Sym-RMSD `0.43 A` and score `-11.044` (`-11.610`
+    with `--refine-direct minimize`, vs Vina 1.2.7 `cpu=8` `23.90 s`, `0.49 A`,
+    `-11.555`), while single-complex `--resident-mc` reaches `0.42 s` (`3ptb`),
+    `1.79 s` (`1stp`), `21.98 s` (`10gs`), and `29.00 s` (`1hsg`) (8-chain GPU runs
+    remain occupancy-bound compared to batched GPU multi-seed/screening workloads).
 
 On integration baseline `e684a00` with Rust 1.85.1,
 `cargo test --workspace --locked --offline` reported **330 passed, 0 failed,

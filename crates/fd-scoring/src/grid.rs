@@ -46,6 +46,9 @@ pub struct GridCacheKey {
     pub box_penalty_stiffness: f64,
     pub spacing_angstrom: f64,
     pub precision: &'static str,
+    /// Bitmask of XS probe types populated in the grid (matches `ALL_XS_TYPES_MASK`
+    /// for full grids or a ligand-specific mask for masked builds).
+    pub active_type_mask: u32,
 }
 
 impl GridCacheKey {
@@ -80,6 +83,7 @@ impl PartialEq for GridCacheKey {
             && self.scorer_name == other.scorer_name
             && self.scoring_profile == other.scoring_profile
             && self.precision == other.precision
+            && self.active_type_mask == other.active_type_mask
             && self.float_bits() == other.float_bits()
     }
 }
@@ -107,6 +111,30 @@ fn fingerprint(sites: &[(Vec3, XsSiteTemplate)]) -> u64 {
         })
 }
 
+/// Bitmask covering all 19 Vina XS probe types (`0..XS_TYPE_COUNT`).
+pub const ALL_XS_TYPES_MASK: u32 = (1u32 << XS_TYPE_COUNT) - 1;
+
+/// Safe upper bound on CPU worker threads spawned for grid build or local search.
+pub const MAX_CPU_THREADS: usize = 1024;
+
+/// Default CPU thread count used when callers do not pass an explicit override.
+pub fn default_cpu_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .clamp(1, MAX_CPU_THREADS)
+}
+
+/// Bitmask of valid XS probe types present in `ligand_sites`.
+pub fn ligand_xs_type_mask(ligand_sites: &[XsSiteTemplate]) -> u32 {
+    let mut mask = 0u32;
+    for site in ligand_sites {
+        if usize::from(site.xs_type_id) < XS_TYPE_COUNT {
+            mask |= 1u32 << site.xs_type_id;
+        }
+    }
+    mask
+}
+
 #[derive(Clone, Debug)]
 pub struct ReceptorGrid {
     key: GridCacheKey,
@@ -114,6 +142,8 @@ pub struct ReceptorGrid {
     search_box: SearchBox,
     origin: Vec3,
     nodes: [usize; 3],
+    /// Bitmask of XS probe types populated in `values`.
+    populated_type_mask: u32,
     /// `[type][k][j][i]`, x fastest.
     values: Vec<f64>,
 }
@@ -149,63 +179,268 @@ impl ReceptorGrid {
         spacing_angstrom: f64,
         scoring_profile: ScoringProfileId,
     ) -> Result<Self, EvalError> {
+        Self::build_with_profile_and_types(
+            system,
+            receptor_sha256,
+            typing_policy,
+            spacing_angstrom,
+            scoring_profile,
+            ALL_XS_TYPES_MASK,
+            default_cpu_threads(),
+        )
+    }
+
+    /// Build only the XS probe types present in `system.ligand_sites` using
+    /// `num_threads` CPU worker threads. Unpopulated probe types return an
+    /// explicit error if sampled.
+    pub fn build_for_ligand_types(
+        system: &MolecularSystem,
+        receptor_sha256: &str,
+        typing_policy: &str,
+        spacing_angstrom: f64,
+        scoring_profile: ScoringProfileId,
+        num_threads: usize,
+    ) -> Result<Self, EvalError> {
+        let mask = ligand_xs_type_mask(&system.ligand_sites);
+        if mask == 0 {
+            return Err(EvalError::InvalidInput(
+                "ligand has no valid XS site types for grid build",
+            ));
+        }
+        Self::build_with_profile_and_types(
+            system,
+            receptor_sha256,
+            typing_policy,
+            spacing_angstrom,
+            scoring_profile,
+            mask,
+            num_threads,
+        )
+    }
+
+    /// Build the exact receptor grid for the XS probe types selected in
+    /// `active_type_mask`, parallelized across `num_threads` contiguous node slabs.
+    pub fn build_with_profile_and_types(
+        system: &MolecularSystem,
+        receptor_sha256: &str,
+        typing_policy: &str,
+        spacing_angstrom: f64,
+        scoring_profile: ScoringProfileId,
+        active_type_mask: u32,
+        num_threads: usize,
+    ) -> Result<Self, EvalError> {
         system.validate()?;
         if scoring_profile != system.scoring_profile() {
             return Err(EvalError::InvalidInput(
                 "grid and molecular system scoring profiles differ",
             ));
         }
+        if active_type_mask == 0 || (active_type_mask & !ALL_XS_TYPES_MASK) != 0 {
+            return Err(EvalError::InvalidInput(
+                "active_type_mask must select at least one valid XS probe type",
+            ));
+        }
         let profile = profile_for(scoring_profile);
-        let key = Self::cache_key(system, receptor_sha256, typing_policy, spacing_angstrom)?;
+        let cutoff = profile.cutoff_angstrom();
+        let cutoff2_pad = cutoff * cutoff + 1e-9;
+        let shapes = profile.shapes();
+        let key = Self::cache_key_for_types(
+            system,
+            receptor_sha256,
+            typing_policy,
+            spacing_angstrom,
+            active_type_mask,
+        )?;
         let nodes = node_counts(&system.search_box, spacing_angstrom)?;
         let node_count = nodes[0] * nodes[1] * nodes[2];
         let origin = system.search_box.min_corner();
-        let mut probes = Vec::with_capacity(XS_TYPE_COUNT);
+
+        let mut active_type_ids = Vec::with_capacity(XS_TYPE_COUNT);
+        let mut active_probes = Vec::with_capacity(XS_TYPE_COUNT);
         for type_id in 0..XS_TYPE_COUNT as u8 {
-            probes.push(
-                XsSiteTemplate::from_type_id_with_profile(0, type_id, scoring_profile)?
-                    .site_at(Vec3::ZERO),
-            );
+            if (active_type_mask & (1u32 << type_id)) != 0 {
+                let probe = XsSiteTemplate::from_type_id_with_profile(0, type_id, scoring_profile)?
+                    .site_at(Vec3::ZERO);
+                if !probe.radius_angstrom.is_finite() || probe.radius_angstrom <= 0.0 {
+                    return Err(EvalError::InvalidInput(
+                        "atom radius must be finite and positive",
+                    ));
+                }
+                active_type_ids.push(type_id as usize);
+                active_probes.push(probe);
+            }
         }
+        let n_active = active_type_ids.len();
+
+        #[derive(Clone, Copy)]
+        struct PrecomputedReceptorSite {
+            pos: Vec3,
+            radius: f64,
+            hydrophobic: bool,
+            donor: bool,
+            acceptor: bool,
+        }
+
+        let mut receptor_sites = Vec::with_capacity(system.receptor_sites.len());
+        for (pos, template) in &system.receptor_sites {
+            let site = template.site_at(*pos);
+            if !site.radius_angstrom.is_finite() || site.radius_angstrom <= 0.0 {
+                return Err(EvalError::InvalidInput(
+                    "atom radius must be finite and positive",
+                ));
+            }
+            receptor_sites.push(PrecomputedReceptorSite {
+                pos: *pos,
+                radius: site.radius_angstrom,
+                hydrophobic: site.hydrophobic,
+                donor: site.donor,
+                acceptor: site.acceptor,
+            });
+        }
+
         let mut values = vec![0.0; XS_TYPE_COUNT * node_count];
         let positions: Vec<Vec3> = system.receptor_sites.iter().map(|(p, _)| *p).collect();
-        let cells =
-            match ReceptorCellList::new(&positions, conservative_cutoff(profile.cutoff_angstrom()))
-            {
-                Ok(list) => Some(list),
-                Err(EvalError::NonFinite("binning extent/cutoff ratio too large")) => None,
-                Err(err) => return Err(err),
-            };
-        let mut near = Vec::new();
-        let mut node = 0;
-        for k in 0..nodes[2] {
-            for j in 0..nodes[1] {
-                for i in 0..nodes[0] {
-                    let point = origin + Vec3::new(i as f64, j as f64, k as f64) * spacing_angstrom;
-                    if let Some(cells) = &cells {
-                        cells.neighbors_into(point, &mut near)?;
-                    } else {
-                        near.clear();
-                        near.extend(0..positions.len() as u32);
+        let cells = match ReceptorCellList::new(&positions, conservative_cutoff(cutoff)) {
+            Ok(list) => Some(list),
+            Err(EvalError::NonFinite("binning extent/cutoff ratio too large")) => None,
+            Err(err) => return Err(err),
+        };
+
+        struct GridEvalCtx<'a> {
+            scorer: &'a VinaPairScorer,
+            shapes: &'a crate::TermShapes,
+            cells: &'a Option<ReceptorCellList>,
+            receptor_sites: &'a [PrecomputedReceptorSite],
+            active_probes: &'a [crate::AtomSite],
+            origin: Vec3,
+            nodes: [usize; 3],
+            spacing_angstrom: f64,
+            cutoff: f64,
+            cutoff2_pad: f64,
+        }
+
+        fn eval_range_with<F: FnMut(usize, usize, f64)>(
+            ctx: &GridEvalCtx<'_>,
+            start: usize,
+            end: usize,
+            mut add: F,
+        ) -> Result<(), EvalError> {
+            let [nx, ny, _] = ctx.nodes;
+            let mut near = Vec::new();
+            for (local_node, node) in (start..end).enumerate() {
+                let i = node % nx;
+                let tmp = node / nx;
+                let j = tmp % ny;
+                let k = tmp / ny;
+                let point =
+                    ctx.origin + Vec3::new(i as f64, j as f64, k as f64) * ctx.spacing_angstrom;
+                if let Some(cells_ref) = ctx.cells {
+                    cells_ref.neighbors_into(point, &mut near)?;
+                } else if local_node == 0 {
+                    near.extend(0..ctx.receptor_sites.len() as u32);
+                }
+                for &index in &near {
+                    let rec = &ctx.receptor_sites[index as usize];
+                    let diff = point - rec.pos;
+                    if diff.norm_sq() > ctx.cutoff2_pad {
+                        continue;
                     }
-                    for &index in &near {
-                        let (position, receptor) = &system.receptor_sites[index as usize];
-                        let r = (point - *position).norm();
-                        if r >= profile.cutoff_angstrom() {
-                            continue;
-                        }
-                        let right = receptor.site_at(*position);
-                        for (type_id, probe) in probes.iter().enumerate() {
-                            values[type_id * node_count + node] +=
-                                system.scorer.evaluate_profile_energy_at_distance(
-                                    scoring_profile,
-                                    r,
-                                    probe,
-                                    &right,
-                                )?;
+                    let r = diff.norm();
+                    if r >= ctx.cutoff {
+                        continue;
+                    }
+                    let right_radius = rec.radius;
+                    for (a_idx, probe) in ctx.active_probes.iter().enumerate() {
+                        let hydrophobic = probe.hydrophobic && rec.hydrophobic;
+                        let hbond = (probe.donor && rec.acceptor) || (rec.donor && probe.acceptor);
+                        let e = ctx.scorer.evaluate_profile_energy_unchecked(
+                            ctx.shapes,
+                            r,
+                            probe.radius_angstrom,
+                            right_radius,
+                            hydrophobic,
+                            hbond,
+                        );
+                        add(a_idx, local_node, e);
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        let ctx = GridEvalCtx {
+            scorer: &system.scorer,
+            shapes: &shapes,
+            cells: &cells,
+            receptor_sites: &receptor_sites,
+            active_probes: &active_probes,
+            origin,
+            nodes,
+            spacing_angstrom,
+            cutoff,
+            cutoff2_pad,
+        };
+        let eval_slab = |start: usize, end: usize| -> Result<Vec<f64>, EvalError> {
+            let len = end - start;
+            let mut slab = vec![0.0_f64; n_active * len];
+            eval_range_with(&ctx, start, end, |a_idx, local_node, e| {
+                slab[a_idx * len + local_node] += e;
+            })?;
+            Ok(slab)
+        };
+
+        let threads = num_threads.clamp(1, MAX_CPU_THREADS).min(node_count.max(1));
+        if threads <= 1 || node_count <= 1 {
+            eval_range_with(&ctx, 0, node_count, |a_idx, node, e| {
+                let type_id = active_type_ids[a_idx];
+                values[type_id * node_count + node] += e;
+            })?;
+        } else {
+            // Bound temporary multi-thread slab memory to ~16 MiB even on large 19-type grids.
+            let tile_nodes = (2_097_152usize / n_active.max(1))
+                .max(1024)
+                .min(node_count.max(1));
+            for tile_start in (0..node_count).step_by(tile_nodes) {
+                let tile_end = (tile_start + tile_nodes).min(node_count);
+                let tile_len = tile_end - tile_start;
+                let tile_threads = threads.min(tile_len);
+                let slab_len_base = tile_len.div_ceil(tile_threads);
+                let mut ranges = Vec::with_capacity(tile_threads);
+                let mut s = tile_start;
+                while s < tile_end {
+                    let e = (s + slab_len_base).min(tile_end);
+                    ranges.push((s, e));
+                    s = e;
+                }
+                let slabs: Vec<Result<Vec<f64>, EvalError>> = std::thread::scope(|scope| {
+                    let mut slots: Vec<Option<Result<Vec<f64>, EvalError>>> =
+                        (0..ranges.len()).map(|_| None).collect();
+                    let mut handles = Vec::with_capacity(ranges.len());
+                    for (idx, &(s, e)) in ranges.iter().enumerate() {
+                        match std::thread::Builder::new()
+                            .spawn_scoped(scope, move || eval_slab(s, e))
+                        {
+                            Ok(handle) => handles.push((idx, handle)),
+                            // Fall back to synchronous evaluation if OS thread creation fails.
+                            Err(_) => slots[idx] = Some(eval_slab(s, e)),
                         }
                     }
-                    node += 1;
+                    for (idx, handle) in handles {
+                        slots[idx] = Some(
+                            handle
+                                .join()
+                                .unwrap_or(Err(EvalError::InvalidInput("grid worker panicked"))),
+                        );
+                    }
+                    slots.into_iter().map(|s| s.unwrap()).collect()
+                });
+                for ((s, e), slab_res) in ranges.into_iter().zip(slabs) {
+                    let slab = slab_res?;
+                    let len = e - s;
+                    for (a_idx, &type_id) in active_type_ids.iter().enumerate() {
+                        values[type_id * node_count + s..type_id * node_count + e]
+                            .copy_from_slice(&slab[a_idx * len..(a_idx + 1) * len]);
+                    }
                 }
             }
         }
@@ -218,6 +453,7 @@ impl ReceptorGrid {
             search_box: system.search_box,
             origin,
             nodes,
+            populated_type_mask: active_type_mask,
             values,
         })
     }
@@ -229,8 +465,31 @@ impl ReceptorGrid {
         typing_policy: &str,
         spacing_angstrom: f64,
     ) -> Result<GridCacheKey, EvalError> {
+        Self::cache_key_for_types(
+            system,
+            receptor_sha256,
+            typing_policy,
+            spacing_angstrom,
+            ALL_XS_TYPES_MASK,
+        )
+    }
+
+    /// The identity [`Self::build_with_profile_and_types`] would give for a
+    /// non-empty XS probe-type bitmask `active_type_mask`, without computing any node.
+    pub fn cache_key_for_types(
+        system: &MolecularSystem,
+        receptor_sha256: &str,
+        typing_policy: &str,
+        spacing_angstrom: f64,
+        active_type_mask: u32,
+    ) -> Result<GridCacheKey, EvalError> {
         system.search_box.validate()?;
         system.scorer.validate_weights()?;
+        if active_type_mask == 0 || (active_type_mask & !ALL_XS_TYPES_MASK) != 0 {
+            return Err(EvalError::InvalidInput(
+                "active_type_mask must select at least one valid XS probe type",
+            ));
+        }
         if !spacing_angstrom.is_finite() || spacing_angstrom <= 0.0 {
             return Err(EvalError::InvalidInput(
                 "grid spacing must be finite and positive",
@@ -254,6 +513,7 @@ impl ReceptorGrid {
             box_penalty_stiffness: system.search_box.penalty_stiffness,
             spacing_angstrom,
             precision: "f64",
+            active_type_mask,
         })
     }
 
@@ -268,6 +528,11 @@ impl ReceptorGrid {
     /// Lattice node counts along x, y and z.
     pub fn node_counts(&self) -> [usize; 3] {
         self.nodes
+    }
+
+    /// Bitmask of XS probe types populated in this grid.
+    pub fn populated_type_mask(&self) -> u32 {
+        self.populated_type_mask
     }
 
     /// Reject use with another receptor, scorer or box. The receptor hash and
@@ -306,6 +571,11 @@ impl ReceptorGrid {
     pub(crate) fn sample(&self, xs_type_id: u8, pos: Vec3) -> Result<SiteEnergy, EvalError> {
         if usize::from(xs_type_id) >= XS_TYPE_COUNT {
             return Err(EvalError::InvalidInput("unknown XS type ID"));
+        }
+        if (self.populated_type_mask & (1u32 << xs_type_id)) == 0 {
+            return Err(EvalError::InvalidInput(
+                "XS type was not populated in this receptor grid",
+            ));
         }
         if !pos.is_finite() {
             return Err(EvalError::NonFinite("grid query position"));
@@ -570,7 +840,7 @@ mod tests {
             ReceptorGrid::cache_key(&system(), "hash", "policy", 0.5).unwrap()
         );
         assert_eq!(&base, build(&system(), 0.5).key());
-        let edits: [fn(&mut GridCacheKey); 19] = [
+        let edits: [fn(&mut GridCacheKey); 20] = [
             |k| k.receptor_sha256.push('x'),
             |k| k.receptor_site_fingerprint ^= 1,
             |k| k.typing_policy.push('x'),
@@ -590,6 +860,7 @@ mod tests {
             |k| k.box_penalty_stiffness += 1e-9,
             |k| k.spacing_angstrom += 1e-9,
             |k| k.precision = "f32",
+            |k| k.active_type_mask ^= 1,
         ];
         for (index, edit) in edits.iter().enumerate() {
             let mut changed = base.clone();
@@ -723,5 +994,94 @@ mod binning_tests {
         let grid = ReceptorGrid::build(&sys, "hash", "policy", 0.5).unwrap();
         let reference = brute(&sys, 0.5);
         assert_eq!(grid.values, reference);
+    }
+
+    #[test]
+    fn parallel_and_masked_grid_match_single_thread_full_grid_bit_for_bit() {
+        let sys = system(vec![
+            Vec3::new(-1.2, 0.4, 0.7),
+            Vec3::new(0.8, -0.9, 0.3),
+            Vec3::new(2.1, 1.1, -0.5),
+        ]);
+        let g1 = ReceptorGrid::build_with_profile_and_types(
+            &sys,
+            "hash",
+            "policy",
+            0.5,
+            sys.scoring_profile(),
+            ALL_XS_TYPES_MASK,
+            1,
+        )
+        .unwrap();
+        let g4 = ReceptorGrid::build_with_profile_and_types(
+            &sys,
+            "hash",
+            "policy",
+            0.5,
+            sys.scoring_profile(),
+            ALL_XS_TYPES_MASK,
+            4,
+        )
+        .unwrap();
+        assert_eq!(g1.values.len(), g4.values.len());
+        for (a, b) in g1.values.iter().zip(&g4.values) {
+            assert_eq!(a.to_bits(), b.to_bits());
+        }
+
+        let g_lig = ReceptorGrid::build_for_ligand_types(
+            &sys,
+            "hash",
+            "policy",
+            0.5,
+            sys.scoring_profile(),
+            4,
+        )
+        .unwrap();
+        assert_eq!(g_lig.populated_type_mask(), 1u32 << 3);
+        assert_ne!(g_lig.key(), g1.key());
+        assert_eq!(
+            g_lig.key(),
+            &ReceptorGrid::cache_key_for_types(&sys, "hash", "policy", 0.5, 1u32 << 3).unwrap()
+        );
+        let g_other = ReceptorGrid::build_with_profile_and_types(
+            &sys,
+            "hash",
+            "policy",
+            0.5,
+            sys.scoring_profile(),
+            1u32 << 0,
+            1,
+        )
+        .unwrap();
+        assert_ne!(g_other.key(), g_lig.key());
+        let (e_full, gr_full) = g1.evaluate_point(3, Vec3::new(0.1, -0.2, 0.3)).unwrap();
+        let (e_lig, gr_lig) = g_lig.evaluate_point(3, Vec3::new(0.1, -0.2, 0.3)).unwrap();
+        assert_eq!(e_full.to_bits(), e_lig.to_bits());
+        assert_eq!(gr_full.x.to_bits(), gr_lig.x.to_bits());
+        assert_eq!(gr_full.y.to_bits(), gr_lig.y.to_bits());
+        assert_eq!(gr_full.z.to_bits(), gr_lig.z.to_bits());
+
+        // Unpopulated probe types and invalid masks must fail explicitly.
+        assert!(g_lig.evaluate_point(0, Vec3::ZERO).is_err());
+        assert!(ReceptorGrid::build_with_profile_and_types(
+            &sys,
+            "hash",
+            "policy",
+            0.5,
+            sys.scoring_profile(),
+            0,
+            1,
+        )
+        .is_err());
+        assert!(ReceptorGrid::build_with_profile_and_types(
+            &sys,
+            "hash",
+            "policy",
+            0.5,
+            sys.scoring_profile(),
+            ALL_XS_TYPES_MASK | (1u32 << XS_TYPE_COUNT),
+            1,
+        )
+        .is_err());
     }
 }

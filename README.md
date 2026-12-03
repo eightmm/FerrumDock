@@ -62,7 +62,9 @@ JIT-compiles the bundled `sm_75` PTX at runtime. Ordinary execution requires no
 ## Execution and support
 
 - **Docking.** Choose analytic Vina or Vinardo pair terms and local optimizers
-  `opt00` through `opt03`, plus multi-seed `--seeds S1,S2,...` or `--num-seeds N`
+  `opt00` through `opt03`, DOF-scaled default budgets (`--mc-steps auto`,
+  `--local-evals auto`), configurable CPU threads (`--cpu-threads` / `--cpu`),
+  plus multi-seed `--seeds S1,S2,...` or `--num-seeds N`
   (writing `<out-dir>/seeds/seed_<S>/` plus `multi_seed_summary.tsv` and
   `multi_seed_manifest.json`). For CUDA runs, `--cuda-kernels cpp|rust` selects the
   CUDA C++ bundled default (`cpp`) or opt-in experimental `cuda-oxide` PTX

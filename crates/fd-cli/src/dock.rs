@@ -6,6 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use fd_chem::{
@@ -28,9 +29,10 @@ use fd_optim::mc_search::{
 use fd_optim::rmsd::{cluster_top_k, direct_rmsd, ClusteringConfig, DEFAULT_RMSD_CUTOFF_ANGSTROM};
 use fd_optim::MAX_BFGS_DIMENSION;
 use fd_scoring::{
-    profile_for, report_score, EnergyBreakdown, EvaluationMode, MolecularSystem, ReceptorGrid,
-    ReportedScore, ReportingMode, ScoringProfileId, SearchBox, TorsionAccounting, VinaPairScorer,
-    XsSiteTemplate, XS_TYPE_COUNT,
+    default_cpu_threads, profile_for, report_score, EnergyBreakdown, EvaluationMode,
+    MolecularSystem, ReceptorGrid, ReportedScore, ReportingMode, ScoringProfileId, SearchBox,
+    TorsionAccounting, VinaPairScorer, XsSiteTemplate, ALL_XS_TYPES_MASK, MAX_CPU_THREADS,
+    XS_TYPE_COUNT,
 };
 
 use crate::manifest::{
@@ -44,8 +46,74 @@ pub(crate) const DEFAULT_SPACING: f64 = 0.375;
 pub(crate) const DEFAULT_SEED: u64 = 0;
 pub(crate) const DEFAULT_EXHAUSTIVENESS: usize = 8;
 pub(crate) const DEFAULT_NUM_MODES: usize = 9;
-pub(crate) const DEFAULT_MC_STEPS: usize = 16;
-pub(crate) const DEFAULT_LOCAL_EVALS: usize = 128;
+
+/// Positive explicit effort override or automatic DOF-scaled default (`auto`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BudgetValue {
+    Auto,
+    Explicit(usize),
+}
+
+impl BudgetValue {
+    pub(crate) fn parse_cli(
+        raw: Option<&String>,
+        key: &str,
+        default: Self,
+    ) -> Result<Self, (u8, String)> {
+        match raw {
+            None => Ok(default),
+            Some(text) if text == "auto" => Ok(Self::Auto),
+            Some(text) => {
+                let v = text.parse::<usize>().map_err(|_| {
+                    usage_err(format!("{key} requires a positive integer or 'auto'"))
+                })?;
+                if v == 0 {
+                    return Err(usage_err(format!("{key} must be greater than zero")));
+                }
+                Ok(Self::Explicit(v))
+            }
+        }
+    }
+
+    pub(crate) fn resolve_mc_steps(self, heavy_atoms: usize, active_torsions: usize) -> usize {
+        match self {
+            Self::Auto => resolve_auto_mc_steps(heavy_atoms, active_torsions),
+            Self::Explicit(n) => n,
+        }
+    }
+
+    pub(crate) fn resolve_local_evals(self, active_torsions: usize) -> usize {
+        match self {
+            Self::Auto => resolve_auto_local_evals(active_torsions),
+            Self::Explicit(n) => n,
+        }
+    }
+}
+
+/// Deterministic Vina-style complexity scaling (`dof-scaled-v1`) for MC
+/// proposals per chain based on ligand heavy atoms and rotatable bonds.
+pub(crate) fn resolve_auto_mc_steps(heavy_atoms: usize, active_torsions: usize) -> usize {
+    24usize
+        .saturating_add(heavy_atoms)
+        .saturating_add(active_torsions.saturating_mul(12))
+        .clamp(32, 512)
+}
+
+/// Deterministic Vina-style complexity scaling (`dof-scaled-v1`) for local
+/// optimization evaluations per launch based on active torsions.
+pub(crate) fn resolve_auto_local_evals(active_torsions: usize) -> usize {
+    96usize
+        .saturating_add(active_torsions.saturating_mul(16))
+        .clamp(128, 384)
+}
+
+pub(crate) fn budget_policy_label(mc: BudgetValue, local: BudgetValue) -> &'static str {
+    match (mc, local) {
+        (BudgetValue::Auto, BudgetValue::Auto) => "dof-scaled-v1",
+        (BudgetValue::Explicit(_), BudgetValue::Explicit(_)) => "explicit",
+        _ => "mixed",
+    }
+}
 const MAX_DIRECT_REFINE_EVALS_PER_POSE: usize = 256;
 // The opt-in shortlist uses a stricter cutoff than the 2 Å search archive.
 const REFINE_RMSD_CUTOFF_ANGSTROM: f64 = 3.0;
@@ -175,8 +243,9 @@ pub(crate) struct DockArgs {
     pub(crate) seed: u64,
     pub(crate) exhaustiveness: usize,
     pub(crate) num_modes: usize,
-    pub(crate) mc_steps: usize,
-    pub(crate) local_evals: usize,
+    pub(crate) mc_steps: BudgetValue,
+    pub(crate) local_evals: BudgetValue,
+    pub(crate) cpu_threads: usize,
     pub(crate) optimizer: OptimizerVariant,
     pub(crate) scoring: ScoringKind,
     pub(crate) spacing: f64,
@@ -328,7 +397,8 @@ struct CpuGridEvaluator<'a> {
     grid: &'a ReceptorGrid,
     heavy_indices: &'a [usize],
     /// Evaluations executed so far, kept so a failed search still reports spent work.
-    observed_evaluations: Cell<usize>,
+    observed_evaluations: AtomicUsize,
+    num_threads: usize,
 }
 
 impl PoseSearchEvaluator for CpuGridEvaluator<'_> {
@@ -341,12 +411,75 @@ impl PoseSearchEvaluator for CpuGridEvaluator<'_> {
     }
 
     fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
-        self.observed_evaluations
-            .set(self.observed_evaluations.get().saturating_add(1));
+        self.observed_evaluations.fetch_add(1, Ordering::Relaxed);
         let shifted = shift_pose_to_kinematics(self.system, pose);
         Ok(to_pose_evaluation(
             self.system.evaluate_grid(self.grid, &shifted)?,
         ))
+    }
+
+    fn optimize_batch(
+        &self,
+        starts: &[Pose],
+        config: &LocalOptConfig,
+        max_evaluations_per_pose: &[usize],
+    ) -> Result<Vec<Result<LocalOptOutcome, SearchError>>, SearchError> {
+        if starts.len() != max_evaluations_per_pose.len() {
+            return Err(SearchError::InvalidConfig(
+                "starts and max_evaluations_per_pose lengths must match",
+            ));
+        }
+        let threads = self
+            .num_threads
+            .clamp(1, MAX_CPU_THREADS)
+            .min(starts.len().max(1));
+        if threads <= 1 || starts.len() <= 1 {
+            return Ok(starts
+                .iter()
+                .zip(max_evaluations_per_pose)
+                .map(|(start, &budget)| optimize_pose_local(self, start, config, budget))
+                .collect());
+        }
+        type ChunkOutcomes = Vec<Result<LocalOptOutcome, SearchError>>;
+        let eval_chunk = |pose_chunk: &[Pose], budget_chunk: &[usize]| -> ChunkOutcomes {
+            pose_chunk
+                .iter()
+                .zip(budget_chunk)
+                .map(|(start, &budget)| optimize_pose_local(self, start, config, budget))
+                .collect()
+        };
+        let chunk_len = starts.len().div_ceil(threads);
+        let num_chunks = starts.len().div_ceil(chunk_len);
+        let chunks: Vec<Result<ChunkOutcomes, SearchError>> = std::thread::scope(|scope| {
+            let mut slots: Vec<Option<Result<ChunkOutcomes, SearchError>>> =
+                (0..num_chunks).map(|_| None).collect();
+            let mut handles = Vec::with_capacity(num_chunks);
+            for (idx, (pose_chunk, budget_chunk)) in starts
+                .chunks(chunk_len)
+                .zip(max_evaluations_per_pose.chunks(chunk_len))
+                .enumerate()
+            {
+                match std::thread::Builder::new()
+                    .spawn_scoped(scope, move || eval_chunk(pose_chunk, budget_chunk))
+                {
+                    Ok(handle) => handles.push((idx, handle)),
+                    // Fall back serially on caller thread if OS refuses additional threads.
+                    Err(_) => slots[idx] = Some(Ok(eval_chunk(pose_chunk, budget_chunk))),
+                }
+            }
+            for (idx, handle) in handles {
+                slots[idx] =
+                    Some(handle.join().map_err(|_| {
+                        SearchError::InvalidConfig("CPU search worker thread panicked")
+                    }));
+            }
+            slots.into_iter().map(|slot| slot.unwrap()).collect()
+        });
+        let mut out = Vec::with_capacity(starts.len());
+        for chunk in chunks {
+            out.extend(chunk?);
+        }
+        Ok(out)
     }
 }
 
@@ -861,6 +994,8 @@ pub(crate) struct PreparedDock {
     box_source: String,
     system: MolecularSystem,
     heavy_indices: Vec<usize>,
+    resolved_mc_steps: usize,
+    resolved_local_evals: usize,
     search_cfg: SearchConfig,
     /// Wall time spent in `prepare` (file reads, parsing, system construction).
     prepare_ms: f64,
@@ -1004,20 +1139,42 @@ impl PreparedDock {
         let ligand_hash =
             u64::from_str_radix(&ligand.provenance.input_sha256[..16], 16).unwrap_or(0);
 
-        checked_effort(cfg.exhaustiveness, cfg.mc_steps, cfg.local_evals)?;
+        let resolved_mc_steps = cfg
+            .mc_steps
+            .resolve_mc_steps(heavy_indices.len(), ligand.active_torsion_count);
+        let resolved_local_evals = cfg
+            .local_evals
+            .resolve_local_evals(ligand.active_torsion_count);
+        checked_effort_for_backend(
+            cfg.backend,
+            cfg.exhaustiveness,
+            resolved_mc_steps,
+            resolved_local_evals,
+        )?;
+        if cfg.resident_mc
+            && resolved_mc_steps
+                .checked_add(4)
+                .and_then(|n| n.checked_mul(resolved_local_evals))
+                .is_none_or(|n| n > u32::MAX as usize)
+        {
+            return Err(usage_err(
+                "--resident-mc per-chain evaluation budget exceeds the u32 device limit",
+            ));
+        }
+
         let mut search_cfg = SearchConfig::new(box_bounds);
         search_cfg.seed = cfg.seed;
         search_cfg.ligand_identity_hash = ligand_hash;
         search_cfg.num_chains = cfg.exhaustiveness;
-        search_cfg.proposals_per_chain = cfg.mc_steps;
+        search_cfg.proposals_per_chain = resolved_mc_steps;
         search_cfg.temperature_energy = DEFAULT_MC_TEMP_KCAL_MOL;
         search_cfg.archive_capacity = cfg.num_modes.max(64);
         search_cfg.archive_rmsd_cutoff = DEFAULT_RMSD_CUTOFF_ANGSTROM;
         search_cfg.energy_window = None;
         search_cfg.num_modes = cfg.num_modes;
         search_cfg.local_opt.variant = cfg.optimizer;
-        search_cfg.local_opt.max_evaluations = cfg.local_evals;
-        search_cfg.local_opt.max_iterations = cfg.local_evals;
+        search_cfg.local_opt.max_evaluations = resolved_local_evals;
+        search_cfg.local_opt.max_iterations = resolved_local_evals;
         if cfg.optimizer == OptimizerVariant::Opt03Adadelta {
             search_cfg.local_opt.adadelta_eps = 1e-3;
             search_cfg.local_opt.adadelta_max_step_norm = 0.5;
@@ -1033,9 +1190,19 @@ impl PreparedDock {
             box_source,
             system,
             heavy_indices,
+            resolved_mc_steps,
+            resolved_local_evals,
             search_cfg,
             prepare_ms: prepare_start.elapsed().as_secs_f64() * 1000.0,
         })
+    }
+
+    pub(crate) fn resolved_mc_steps(&self) -> usize {
+        self.resolved_mc_steps
+    }
+
+    pub(crate) fn resolved_local_evals(&self) -> usize {
+        self.resolved_local_evals
     }
 
     pub(crate) fn ligand_atom_count(&self) -> usize {
@@ -1155,7 +1322,8 @@ impl PreparedDock {
             system: &lead.system,
             grid: cpu_grid,
             heavy_indices: &lead.heavy_indices,
-            observed_evaluations: Cell::new(0),
+            observed_evaluations: AtomicUsize::new(0),
+            num_threads: lead.cfg.cpu_threads,
         };
         let cfgs: Vec<SearchConfig> = tasks.iter().map(|t| t.search_cfg.clone()).collect();
         let start = Instant::now();
@@ -1269,8 +1437,8 @@ impl PreparedDock {
             cuda_kernels: self.cfg.cuda_kernels.as_str(),
             resident_mc: self.cfg.resident_mc,
             exhaustiveness: self.cfg.exhaustiveness,
-            mc_steps: self.cfg.mc_steps,
-            local_evals: self.cfg.local_evals,
+            mc_steps: self.resolved_mc_steps,
+            local_evals: self.resolved_local_evals,
             num_modes: self.cfg.num_modes,
         }
     }
@@ -2068,7 +2236,7 @@ impl PreparedDock {
                 grid_nodes,
                 search_box: self.search_box,
                 box_source: self.box_source.clone(),
-                local_max_evaluations: cfg.local_evals,
+                local_max_evaluations: self.resolved_local_evals,
                 rmsd_cutoff_angstrom: DEFAULT_RMSD_CUTOFF_ANGSTROM,
                 mc_temperature_kcal_mol: DEFAULT_MC_TEMP_KCAL_MOL,
                 receptor: receptor_summary.clone(),
@@ -2110,7 +2278,7 @@ impl PreparedDock {
             let effort = EffortSummary {
                 chains_requested: acc.chains_requested,
                 chains_completed: acc.chains_initialized,
-                mc_proposals_requested: cfg.exhaustiveness * cfg.mc_steps,
+                mc_proposals_requested: cfg.exhaustiveness * self.resolved_mc_steps,
                 mc_proposals_completed: acc.proposals_attempted,
                 total_evaluations: acc.total_joint_evaluations,
                 total_local_solves,
@@ -2233,7 +2401,7 @@ impl PreparedDock {
         let effort = EffortSummary {
             chains_requested: acc.chains_requested,
             chains_completed: acc.chains_initialized,
-            mc_proposals_requested: cfg.exhaustiveness * cfg.mc_steps,
+            mc_proposals_requested: cfg.exhaustiveness * self.resolved_mc_steps,
             mc_proposals_completed: acc.proposals_attempted,
             total_evaluations: acc.total_joint_evaluations,
             total_local_solves,
@@ -2296,7 +2464,9 @@ impl PreparedDock {
             heavy_indices: &self.heavy_indices,
             observed_evaluations: Cell::new(0),
         };
-        let direct_eval_cap = self.cfg.local_evals.min(MAX_DIRECT_REFINE_EVALS_PER_POSE);
+        let direct_eval_cap = self
+            .resolved_local_evals
+            .min(MAX_DIRECT_REFINE_EVALS_PER_POSE);
         let mut refined = Vec::with_capacity(candidates.len());
 
         for cand in candidates {
@@ -2610,23 +2780,52 @@ fn build_grid_pose_records(
 }
 
 impl DockGrid {
-    /// Build the receptor grid: CPU `ReceptorGrid` or direct device
-    /// construction with `CudaSession::build_grid_on_device`.
+    /// Build the full 19-type receptor grid (for heterogeneous `screen` caching)
+    /// or direct device construction with `CudaSession::build_grid_on_device`.
     pub(crate) fn build(
         prepared: &PreparedDock,
         session: Option<&CudaSession>,
+    ) -> Result<Self, (u8, String)> {
+        Self::build_internal(prepared, session, false)
+    }
+
+    /// Build only the active ligand XS probe types on CPU (or all 19 types on CUDA).
+    pub(crate) fn build_for_dock(
+        prepared: &PreparedDock,
+        session: Option<&CudaSession>,
+    ) -> Result<Self, (u8, String)> {
+        Self::build_internal(prepared, session, true)
+    }
+
+    fn build_internal(
+        prepared: &PreparedDock,
+        session: Option<&CudaSession>,
+        ligand_types_only_on_cpu: bool,
     ) -> Result<Self, (u8, String)> {
         let cfg = &prepared.cfg;
         let start = Instant::now();
         match session {
             None => {
-                let grid = ReceptorGrid::build_with_profile(
-                    &prepared.system,
-                    &prepared.receptor.provenance.input_sha256,
-                    &prepared.receptor.provenance.typing_policy,
-                    cfg.spacing,
-                    cfg.scoring.profile(),
-                )
+                let grid = if ligand_types_only_on_cpu {
+                    ReceptorGrid::build_for_ligand_types(
+                        &prepared.system,
+                        &prepared.receptor.provenance.input_sha256,
+                        &prepared.receptor.provenance.typing_policy,
+                        cfg.spacing,
+                        cfg.scoring.profile(),
+                        cfg.cpu_threads,
+                    )
+                } else {
+                    ReceptorGrid::build_with_profile_and_types(
+                        &prepared.system,
+                        &prepared.receptor.provenance.input_sha256,
+                        &prepared.receptor.provenance.typing_policy,
+                        cfg.spacing,
+                        cfg.scoring.profile(),
+                        ALL_XS_TYPES_MASK,
+                        cfg.cpu_threads,
+                    )
+                }
                 .map_err(|e| exec_err(format!("grid build failed: {e}")))?;
                 let nodes = grid.node_counts();
                 Ok(Self {
@@ -2713,7 +2912,7 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     }
 
     let prepared = PreparedDock::prepare(&cfg)?;
-    let grid = DockGrid::build(&prepared, session.as_ref())?;
+    let grid = DockGrid::build_for_dock(&prepared, session.as_ref())?;
     let run = prepared.search(&grid, session.as_ref(), grid.charge)?;
     let grid_cache = "not-applicable";
     let summary = prepared.finish_nodes_with_refinement(
@@ -2743,6 +2942,15 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         println!("refine_direct = {}", summary.refine_direct.as_str());
     }
     println!("seed = {}", cfg.seed);
+    println!(
+        "budget_policy = {}",
+        budget_policy_label(cfg.mc_steps, cfg.local_evals)
+    );
+    println!("mc_steps = {}", prepared.resolved_mc_steps());
+    println!("local_evals = {}", prepared.resolved_local_evals());
+    if cfg.backend == BackendKind::Cpu {
+        println!("cpu_threads = {}", cfg.cpu_threads);
+    }
     println!("grid_build_ms = {:.3}", grid.charge.build_ms);
     if let Some(cuda) = &summary.cuda {
         println!(
@@ -2821,7 +3029,7 @@ fn run_multiseed_dock(
         prepared_seeds.push(PreparedDock::prepare(&seed_cfg)?);
     }
 
-    let grid = DockGrid::build(&prepared_seeds[0], session.as_ref())?;
+    let grid = DockGrid::build_for_dock(&prepared_seeds[0], session.as_ref())?;
     let prep_refs: Vec<&PreparedDock> = prepared_seeds.iter().collect();
     let (run_outcomes, packed_launches) = match (&grid.data, session.as_ref()) {
         (GridData::Cpu(cpu_grid), None) => {
@@ -3000,6 +3208,18 @@ fn run_multiseed_dock(
         "  \"scoring_profile\": {},\n",
         json_escape(cfg.scoring.as_str())
     ));
+    json.push_str(&format!(
+        "  \"budget_policy\": {},\n",
+        json_escape(budget_policy_label(cfg.mc_steps, cfg.local_evals))
+    ));
+    json.push_str(&format!(
+        "  \"mc_steps\": {},\n",
+        prepared_seeds[0].resolved_mc_steps()
+    ));
+    json.push_str(&format!(
+        "  \"local_evals\": {},\n",
+        prepared_seeds[0].resolved_local_evals()
+    ));
     json.push_str(&format!("  \"packed_launches\": {packed_launches},\n"));
     json.push_str(&format!("  \"seeds_total\": {},\n", seeds.len()));
     json.push_str(&format!("  \"seeds_completed\": {completed_count},\n"));
@@ -3062,6 +3282,15 @@ fn run_multiseed_dock(
     println!("backend = {}", cfg.backend.as_str());
     println!("optimizer = {}", cfg.optimizer.as_str());
     println!("scoring = {}", cfg.scoring.as_str());
+    println!(
+        "budget_policy = {}",
+        budget_policy_label(cfg.mc_steps, cfg.local_evals)
+    );
+    println!("mc_steps = {}", prepared_seeds[0].resolved_mc_steps());
+    println!("local_evals = {}", prepared_seeds[0].resolved_local_evals());
+    if cfg.backend == BackendKind::Cpu {
+        println!("cpu_threads = {}", cfg.cpu_threads);
+    }
     println!("seeds_total = {}", seeds.len());
     println!("seeds_completed = {completed_count}");
     println!("seeds_failed = {failed_count}");
@@ -3296,6 +3525,8 @@ fn parse_dock_args_full(
         "--num-modes",
         "--mc-steps",
         "--local-evals",
+        "--cpu-threads",
+        "--cpu",
         "--optimizer",
         "--scoring",
         "--refine-direct",
@@ -3500,12 +3731,23 @@ fn parse_dock_args_full(
         DEFAULT_EXHAUSTIVENESS,
     )?;
     let num_modes = parse_pos_usize(values.get("--num-modes"), "--num-modes", DEFAULT_NUM_MODES)?;
-    let mc_steps = parse_pos_usize(values.get("--mc-steps"), "--mc-steps", DEFAULT_MC_STEPS)?;
-    let local_evals = parse_pos_usize(
+    let mc_steps =
+        BudgetValue::parse_cli(values.get("--mc-steps"), "--mc-steps", BudgetValue::Auto)?;
+    let local_evals = BudgetValue::parse_cli(
         values.get("--local-evals"),
         "--local-evals",
-        DEFAULT_LOCAL_EVALS,
+        BudgetValue::Auto,
     )?;
+    let cpu_threads = match (values.get("--cpu-threads"), values.get("--cpu")) {
+        (Some(_), Some(_)) => {
+            return Err(usage_err(
+                "--cpu-threads and --cpu are aliases; pass only one",
+            ));
+        }
+        (Some(raw), None) => parse_bounded_threads(raw, "--cpu-threads")?,
+        (None, Some(raw)) => parse_bounded_threads(raw, "--cpu")?,
+        (None, None) => default_cpu_threads(),
+    };
 
     let spacing = match values.get("--spacing") {
         Some(raw) => raw
@@ -3517,11 +3759,19 @@ fn parse_dock_args_full(
         return Err(usage_err("--spacing must be finite and positive"));
     }
 
-    checked_effort_for_backend(backend, exhaustiveness, mc_steps, local_evals)?;
+    let check_steps = match mc_steps {
+        BudgetValue::Explicit(n) => n,
+        BudgetValue::Auto => 32,
+    };
+    let check_evals = match local_evals {
+        BudgetValue::Explicit(n) => n,
+        BudgetValue::Auto => 128,
+    };
+    checked_effort_for_backend(backend, exhaustiveness, check_steps, check_evals)?;
     if resident_mc
-        && mc_steps
+        && check_steps
             .checked_add(4)
-            .and_then(|n| n.checked_mul(local_evals))
+            .and_then(|n| n.checked_mul(check_evals))
             .is_none_or(|n| n > u32::MAX as usize)
     {
         return Err(usage_err(
@@ -3543,6 +3793,7 @@ fn parse_dock_args_full(
             num_modes,
             mc_steps,
             local_evals,
+            cpu_threads,
             optimizer,
             scoring,
             spacing,
@@ -3571,6 +3822,21 @@ pub(crate) fn parse_pos_usize(
         }
         None => Ok(default),
     }
+}
+
+pub(crate) fn parse_bounded_threads(raw: &str, key: &str) -> Result<usize, (u8, String)> {
+    let v = raw
+        .parse::<usize>()
+        .map_err(|_| usage_err(format!("{key} requires a positive integer")))?;
+    if v == 0 {
+        return Err(usage_err(format!("{key} must be greater than zero")));
+    }
+    if v > MAX_CPU_THREADS {
+        return Err(usage_err(format!(
+            "{key} must be at most {MAX_CPU_THREADS}"
+        )));
+    }
+    Ok(v)
 }
 
 pub(crate) fn parse_triple(raw: &str, key: &str) -> Result<Vec3, (u8, String)> {
@@ -3680,7 +3946,8 @@ mod tests {
             system: &system,
             grid: &grid,
             heavy_indices: &heavy_indices,
-            observed_evaluations: Cell::new(0),
+            observed_evaluations: AtomicUsize::new(0),
+            num_threads: 1,
         };
         let crystal_world = Pose {
             translation: system.kinematics.pivot_ref(),
@@ -3697,7 +3964,7 @@ mod tests {
         assert!(outcome.energy.search_objective <= eval0.energy.search_objective);
         // Every executed evaluation is observed, so a later failure in a search
         // still reports the work already spent instead of zero.
-        let observed = evaluator.observed_evaluations.get();
+        let observed = evaluator.observed_evaluations.load(Ordering::Relaxed);
         assert!(observed > 1, "optimizer evaluations must be counted");
         assert_eq!(observed, 1 + outcome.evaluations);
         let failure = SearchFailure {
@@ -3861,8 +4128,9 @@ mod tests {
             seed: 42,
             exhaustiveness: 1,
             num_modes: 1,
-            mc_steps: 1,
-            local_evals: 32,
+            mc_steps: BudgetValue::Explicit(1),
+            local_evals: BudgetValue::Explicit(32),
+            cpu_threads: 1,
             optimizer: OptimizerVariant::Opt00Bfgs,
             scoring: ScoringKind::Vina,
             spacing: 0.5,
@@ -4000,8 +4268,9 @@ mod tests {
             seed: 42,
             exhaustiveness: 1,
             num_modes: 1,
-            mc_steps: 1,
-            local_evals: 8,
+            mc_steps: BudgetValue::Explicit(1),
+            local_evals: BudgetValue::Explicit(8),
+            cpu_threads: 1,
             optimizer: OptimizerVariant::Opt00Bfgs,
             scoring: ScoringKind::Vina,
             spacing: 0.5,
@@ -4072,5 +4341,64 @@ mod tests {
             assert_eq!(f.search_ms, 5.0);
             assert_eq!(f.cuda_htod_ms, 1.25);
         }
+    }
+
+    #[test]
+    fn auto_budget_scales_monotonically_with_ligand_complexity() {
+        // 3ptb (9 heavy, 1 tor) -> 1stp (16, 6) -> 10gs (33, 16) -> 1hsg (45, 14)
+        let s_3ptb = resolve_auto_mc_steps(9, 1);
+        let s_1stp = resolve_auto_mc_steps(16, 6);
+        let s_1hsg = resolve_auto_mc_steps(45, 14);
+        assert_eq!(s_3ptb, 45);
+        assert_eq!(s_1stp, 112);
+        assert_eq!(s_1hsg, 237);
+        assert!(s_3ptb < s_1stp && s_1stp < s_1hsg);
+
+        assert_eq!(resolve_auto_local_evals(1), 128);
+        assert_eq!(resolve_auto_local_evals(6), 192);
+        assert_eq!(resolve_auto_local_evals(14), 320);
+        assert_eq!(resolve_auto_local_evals(30), 384);
+        assert_eq!(resolve_auto_mc_steps(100, 100), 512);
+    }
+
+    #[test]
+    fn dock_parses_auto_and_explicit_budgets_and_cpu_threads() {
+        let def = parse_dock_args(&base_args(&[])).unwrap();
+        assert_eq!(def.mc_steps, BudgetValue::Auto);
+        assert_eq!(def.local_evals, BudgetValue::Auto);
+        assert!(def.cpu_threads >= 1);
+
+        let exp = parse_dock_args(&base_args(&[
+            "--mc-steps",
+            "16",
+            "--local-evals",
+            "auto",
+            "--cpu-threads",
+            "4",
+        ]))
+        .unwrap();
+        assert_eq!(exp.mc_steps, BudgetValue::Explicit(16));
+        assert_eq!(exp.local_evals, BudgetValue::Auto);
+        assert_eq!(exp.cpu_threads, 4);
+
+        let alias = parse_dock_args(&base_args(&["--cpu", "2"])).unwrap();
+        assert_eq!(alias.cpu_threads, 2);
+
+        let conflict = parse_dock_args(&base_args(&["--cpu", "2", "--cpu-threads", "4"]))
+            .err()
+            .unwrap();
+        assert_eq!(conflict.0, 2);
+        let zero = parse_dock_args(&base_args(&["--cpu-threads", "0"]))
+            .err()
+            .unwrap();
+        assert_eq!(zero.0, 2);
+        let too_many = parse_dock_args(&base_args(&["--cpu-threads", "100000"]))
+            .err()
+            .unwrap();
+        assert_eq!(too_many.0, 2);
+        let bad_mc = parse_dock_args(&base_args(&["--mc-steps", "abc"]))
+            .err()
+            .unwrap();
+        assert_eq!(bad_mc.0, 2);
     }
 }
