@@ -709,6 +709,8 @@ pub struct GpuLocalOptWorkspace {
     module: std::sync::Arc<crate::CudaModule>,
     /// Indexed like [`CudaLocalOptimizerVariant::ALL`].
     functions: [crate::CudaFunction; 4],
+    /// Optional cooperative warp kernels (`opt00`, `opt01`), present in Rust PTX.
+    warp_functions: [Option<crate::CudaFunction>; 2],
     profile: CudaScoringProfile,
     stream: crate::CudaStream,
     atoms: crate::CudaBuffer<FdLocalOptAtomF32>,
@@ -924,6 +926,10 @@ impl GpuLocalOptWorkspace {
             module.function(CudaLocalOptimizerVariant::ALL[2].kernel_name())?,
             module.function(CudaLocalOptimizerVariant::ALL[3].kernel_name())?,
         ];
+        let warp_functions = [
+            module.function("fd_vina_local_opt_bfgs_warp_f32").ok(),
+            module.function("fd_vina_local_opt_lbfgs_warp_f32").ok(),
+        ];
         let (flat_joints, flat_moving) = ligand.flatten_joints();
         let total_moving = flat_moving.len();
 
@@ -963,6 +969,7 @@ impl GpuLocalOptWorkspace {
             context,
             module,
             functions,
+            warp_functions,
             profile,
             stream,
             atoms: atoms_buf,
@@ -1140,22 +1147,34 @@ impl GpuLocalOptWorkspace {
             let begin = crate::CudaEvent::create(Arc::clone(&self.context))?;
             let end = crate::CudaEvent::create(Arc::clone(&self.context))?;
             begin.record(&self.stream)?;
-            let warp_function;
+            let fallback_warp_fn;
             let function = match mapping {
                 crate::GridKernelMapping::ThreadPerPose => &self.functions[variant as usize],
-                crate::GridKernelMapping::WarpPerPose => {
-                    let warp_name = match variant {
-                        CudaLocalOptimizerVariant::Opt00Bfgs => "fd_vina_local_opt_bfgs_warp_f32",
-                        CudaLocalOptimizerVariant::Opt01Lbfgs => "fd_vina_local_opt_lbfgs_warp_f32",
-                        _ => {
-                            return Err(CudaError::InvalidInput(
-                                "warp-per-pose mapping is only supported for OPT-00 BFGS and OPT-01 L-BFGS",
-                            ));
+                crate::GridKernelMapping::WarpPerPose => match variant {
+                    CudaLocalOptimizerVariant::Opt00Bfgs => {
+                        if let Some(f) = self.warp_functions[0].as_ref() {
+                            f
+                        } else {
+                            fallback_warp_fn =
+                                self.module.function("fd_vina_local_opt_bfgs_warp_f32")?;
+                            &fallback_warp_fn
                         }
-                    };
-                    warp_function = self.module.function(warp_name)?;
-                    &warp_function
-                }
+                    }
+                    CudaLocalOptimizerVariant::Opt01Lbfgs => {
+                        if let Some(f) = self.warp_functions[1].as_ref() {
+                            f
+                        } else {
+                            fallback_warp_fn =
+                                self.module.function("fd_vina_local_opt_lbfgs_warp_f32")?;
+                            &fallback_warp_fn
+                        }
+                    }
+                    _ => {
+                        return Err(CudaError::InvalidInput(
+                            "warp-per-pose mapping is only supported for OPT-00 BFGS and OPT-01 L-BFGS",
+                        ));
+                    }
+                },
             };
             function.launch_local_opt(
                 &self.stream,

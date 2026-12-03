@@ -1860,3 +1860,200 @@ fn dock_3ptb_auto_budget_resolves_dof_scaled_effort() {
 
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+fn live_gpu_dock_rust_warp_mapping_3ptb_and_1hsg() {
+    for (id, optimizer, mapping, atoms, branches, counts, expected_mapping) in [
+        (
+            "3ptb",
+            "opt00",
+            "warp",
+            12usize,
+            1usize,
+            " 12 12  0  0  0  0  0  0  0  0999 V2000\n",
+            "warp-per-pose",
+        ),
+        (
+            "1hsg",
+            "opt01",
+            "auto",
+            49usize,
+            14usize,
+            " 49 53  0  0  0  0  0  0  0  0999 V2000\n",
+            "warp-per-pose",
+        ),
+    ] {
+        let dir = temp_dir(&format!("gpu-{id}-{optimizer}-{mapping}"));
+        let rec = complex_file(id, "receptor.fdmol").display().to_string();
+        let lig = complex_file(id, "ligand.fdmol").display().to_string();
+        let box_json = complex_file(id, "box.json").display().to_string();
+        let out_str = dir.display().to_string();
+        let out = bin(&[
+            "dock",
+            "--receptor",
+            &rec,
+            "--ligand",
+            &lig,
+            "--box-json",
+            &box_json,
+            "--out-dir",
+            &out_str,
+            "--seed",
+            "42",
+            "--exhaustiveness",
+            "4",
+            "--mc-steps",
+            "4",
+            "--local-evals",
+            "64",
+            "--num-modes",
+            "3",
+            "--optimizer",
+            optimizer,
+            "--spacing",
+            "0.5",
+            "--backend",
+            "cuda",
+            "--cuda-kernels",
+            "rust",
+            "--cuda-mapping",
+            mapping,
+        ]);
+        assert!(
+            out.status.success(),
+            "{id} {optimizer} {mapping}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let (reported, _rmsd) =
+            verify_complex_outputs(&dir, id, "cuda", optimizer, atoms, branches, counts);
+        assert!(reported.is_finite());
+        let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
+        assert!(
+            manifest.contains("\"ptx_source\": \"rust-bundled\""),
+            "{manifest}"
+        );
+        assert!(
+            manifest.contains("\"cuda_kernels\": \"rust\""),
+            "{manifest}"
+        );
+        assert!(
+            manifest.contains(&format!("\"cuda_mapping\": \"{expected_mapping}\"")),
+            "{manifest}"
+        );
+        assert!(
+            manifest.contains(&format!("\"kernel_mapping\": \"{expected_mapping}\"")),
+            "{manifest}"
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(&format!("cuda_mapping = {expected_mapping}")),
+            "{stdout}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // Verify that packed multi-seed execution with `--cuda-kernels rust --cuda-mapping auto`
+    // resolves the exact same mapping as solo execution and preserves bit-identical outcomes
+    // and config_sha256.
+    let dir_solo = temp_dir("gpu-rust-auto-solo");
+    let dir_packed = temp_dir("gpu-rust-auto-packed");
+    let rec = complex_file("3ptb", "receptor.fdmol").display().to_string();
+    let lig = complex_file("3ptb", "ligand.fdmol").display().to_string();
+    let box_json = complex_file("3ptb", "box.json").display().to_string();
+    let solo_out = bin(&[
+        "dock",
+        "--receptor",
+        &rec,
+        "--ligand",
+        &lig,
+        "--box-json",
+        &box_json,
+        "--out-dir",
+        &dir_solo.display().to_string(),
+        "--seed",
+        "42",
+        "--exhaustiveness",
+        "4",
+        "--mc-steps",
+        "4",
+        "--local-evals",
+        "64",
+        "--num-modes",
+        "3",
+        "--optimizer",
+        "opt00",
+        "--spacing",
+        "0.5",
+        "--backend",
+        "cuda",
+        "--cuda-kernels",
+        "rust",
+        "--cuda-mapping",
+        "auto",
+    ]);
+    assert!(
+        solo_out.status.success(),
+        "solo rust auto failed: {}",
+        String::from_utf8_lossy(&solo_out.stderr)
+    );
+    let packed_out = bin(&[
+        "dock",
+        "--receptor",
+        &rec,
+        "--ligand",
+        &lig,
+        "--box-json",
+        &box_json,
+        "--out-dir",
+        &dir_packed.display().to_string(),
+        "--seeds",
+        "42,43",
+        "--exhaustiveness",
+        "4",
+        "--mc-steps",
+        "4",
+        "--local-evals",
+        "64",
+        "--num-modes",
+        "3",
+        "--optimizer",
+        "opt00",
+        "--spacing",
+        "0.5",
+        "--backend",
+        "cuda",
+        "--cuda-kernels",
+        "rust",
+        "--cuda-mapping",
+        "auto",
+    ]);
+    assert!(
+        packed_out.status.success(),
+        "packed rust auto failed: {}",
+        String::from_utf8_lossy(&packed_out.stderr)
+    );
+    let packed_seed_dir = dir_packed.join("seeds").join("seed_42");
+    assert_eq!(
+        parse_scores_best_and_evals(&packed_seed_dir),
+        parse_scores_best_and_evals(&dir_solo),
+        "packed rust auto seed 42 must match solo bit-for-bit"
+    );
+    let solo_manifest = fs::read_to_string(dir_solo.join("manifest.json")).unwrap();
+    let packed_manifest = fs::read_to_string(packed_seed_dir.join("manifest.json")).unwrap();
+    assert!(solo_manifest.contains("\"cuda_mapping\": \"warp-per-pose\""));
+    assert!(packed_manifest.contains("\"cuda_mapping\": \"warp-per-pose\""));
+    let extract_line = |text: &str, key: &str| {
+        text.lines()
+            .find(|l| l.contains(key))
+            .unwrap_or_else(|| panic!("missing {key} in {text}"))
+            .to_owned()
+    };
+    assert_eq!(
+        extract_line(&packed_manifest, "\"config_sha256\":"),
+        extract_line(&solo_manifest, "\"config_sha256\":"),
+        "packed vs solo config_sha256 must match"
+    );
+    fs::remove_dir_all(&dir_solo).unwrap();
+    fs::remove_dir_all(&dir_packed).unwrap();
+}

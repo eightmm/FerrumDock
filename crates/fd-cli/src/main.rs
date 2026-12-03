@@ -62,10 +62,11 @@ USAGE:
                   [--exhaustiveness N] [--num-modes N]
                   [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N | --cpu N]
                   [--optimizer opt00|opt01|opt02|opt03] [--backend cpu|cuda]
-                  [--cuda-kernels cpp|rust] [--resident-mc] [--scoring vina|vinardo]
-                  [--device-ordinal N] [--spacing ANGSTROM]
+                  [--cuda-kernels cpp|rust] [--cuda-mapping auto|thread|warp] [--resident-mc]
+                  [--scoring vina|vinardo] [--device-ordinal N] [--spacing ANGSTROM]
                   [--refine-direct none|rescore|minimize] [--refine-top-k N] [--overwrite]
   ferrumdock screen --manifest PATH --out-dir DIR [--backend cpu|cuda] [--resident-mc]
+                  [--cuda-kernels cpp|rust] [--cuda-mapping auto|thread|warp]
                   [--optimizer opt00|opt01|opt02|opt03] [--scoring vina|vinardo]
                   [--seed N] [--exhaustiveness N] [--num-modes N]
                   [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N | --cpu N]
@@ -126,7 +127,9 @@ rescore     Run an external fd-rescore-batch-v1 adapter on the retained poses of
 dock        Run single-complex MC + local docking on prepared .fdmol inputs into --out-dir
             (CPU or CUDA, opt00..opt03, --scoring vina|vinardo; CUDA builds the receptor
             grid on the device and never falls back to CPU). --cuda-kernels cpp|rust selects
-            CUDA kernels (default cpp; rust requires --backend cuda). --resident-mc uses
+            CUDA kernels (default cpp; rust requires --backend cuda). --cuda-mapping
+            auto|thread|warp selects host-MC CUDA local-optimization mapping (default auto;
+            warp requires --cuda-kernels rust and opt00|opt01). --resident-mc uses
             Rust PTX and requires CUDA and optimizer opt00 or opt01. --refine-direct
             none|rescore|minimize (default none) optionally re-evaluates or minimizes
             the retained poses with the direct pair sum and reports it beside the grid score.

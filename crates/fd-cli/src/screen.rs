@@ -34,11 +34,11 @@ use fd_scoring::default_cpu_threads;
 
 use crate::dock::{
     checked_effort_for_backend, exec_err, failed_search_total_ms, parse_bounded_threads,
-    parse_pos_usize, remove_stale_artifacts, usage_err, BackendKind, BoxSpec, BudgetValue,
-    CudaKernelsKind, DockArgs, DockGrid, GridCharge, HomogeneousBatchKey, PreparedDock,
-    RefineDirectMode, ResidentGroupInput, ScoringKind, SearchFailure, SearchRun, TotalClock,
-    DEFAULT_EXHAUSTIVENESS, DEFAULT_NUM_MODES, DEFAULT_SEED, DEFAULT_SPACING,
-    MAX_CONCURRENT_RESIDENT_STREAMS,
+    parse_pos_usize, remove_stale_artifacts, usage_err, validate_cuda_execution_options,
+    BackendKind, BoxSpec, BudgetValue, CudaKernelsKind, CudaMappingKind, DockArgs, DockGrid,
+    GridCharge, HomogeneousBatchKey, PreparedDock, RefineDirectMode, ResidentGroupInput,
+    ScoringKind, SearchFailure, SearchRun, TotalClock, DEFAULT_EXHAUSTIVENESS, DEFAULT_NUM_MODES,
+    DEFAULT_SEED, DEFAULT_SPACING, MAX_CONCURRENT_RESIDENT_STREAMS,
 };
 use crate::manifest::{check_output_dir_writable, json_escape, write_atomic_artifact};
 
@@ -343,6 +343,8 @@ struct ScreenArgs {
     manifest: String,
     out_dir: String,
     backend: BackendKind,
+    cuda_kernels: CudaKernelsKind,
+    cuda_mapping: CudaMappingKind,
     resident_mc: bool,
     device_ordinal: i32,
     devices: Vec<i32>,
@@ -394,6 +396,8 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         "--manifest",
         "--out-dir",
         "--backend",
+        "--cuda-kernels",
+        "--cuda-mapping",
         "--optimizer",
         "--scoring",
         "--seed",
@@ -500,19 +504,13 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             )))
         }
     };
-    if resident_mc && backend != BackendKind::Cuda {
-        return Err(usage_err("--resident-mc requires --backend cuda"));
-    }
-    if resident_mc
-        && !matches!(
-            optimizer,
-            OptimizerVariant::Opt00Bfgs | OptimizerVariant::Opt01Lbfgs
-        )
-    {
-        return Err(usage_err(
-            "--resident-mc supports only --optimizer opt00 or opt01",
-        ));
-    }
+    let (cuda_kernels, cuda_mapping) = validate_cuda_execution_options(
+        backend,
+        resident_mc,
+        values.get("--cuda-kernels").map(String::as_str),
+        values.get("--cuda-mapping").map(String::as_str),
+        optimizer,
+    )?;
     let mc_steps =
         BudgetValue::parse_cli(values.get("--mc-steps"), "--mc-steps", BudgetValue::Auto)?;
     let local_evals = BudgetValue::parse_cli(
@@ -572,6 +570,8 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             .cloned()
             .ok_or_else(|| usage_err("screen requires --out-dir DIR"))?,
         backend,
+        cuda_kernels,
+        cuda_mapping,
         resident_mc,
         device_ordinal,
         devices,
@@ -787,11 +787,8 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
             out_dir: String::new(),
             box_spec: BoxSpec::JsonFile(String::new()),
             backend: cfg.backend,
-            cuda_kernels: if cfg.resident_mc {
-                CudaKernelsKind::Rust
-            } else {
-                CudaKernelsKind::Cpp
-            },
+            cuda_kernels: cfg.cuda_kernels,
+            cuda_mapping: cfg.cuda_mapping,
             resident_mc: cfg.resident_mc,
             device_ordinal: cfg.device_ordinal,
             seed: cfg.seed,
@@ -2736,12 +2733,18 @@ fn format_batch_json(
     let _ = writeln!(out, "    \"resident_mc\": {},", cfg.resident_mc);
     let cuda_kernels = if cfg.backend != BackendKind::Cuda {
         "none"
-    } else if cfg.resident_mc {
-        "rust"
     } else {
-        "cpp"
+        cfg.cuda_kernels.as_str()
     };
     let _ = writeln!(out, "    \"cuda_kernels\": {},", json_escape(cuda_kernels));
+    let cuda_mapping = if cfg.backend != BackendKind::Cuda {
+        "none"
+    } else if cfg.resident_mc {
+        "warp-per-chain"
+    } else {
+        cfg.cuda_mapping.as_str()
+    };
+    let _ = writeln!(out, "    \"cuda_mapping\": {},", json_escape(cuda_mapping));
     let _ = writeln!(
         out,
         "    \"optimizer\": {},",
@@ -3621,5 +3624,49 @@ mod tests {
         assert!((t.cuda_dtoh_ms_total - 0.75).abs() < 1e-9);
         assert!((t.cuda_grid_kernel_ms_total - 8.0).abs() < 1e-9);
         assert_eq!(t.total_evaluations, 42);
+    }
+
+    #[test]
+    fn screen_parses_and_propagates_cuda_kernels_and_mapping() {
+        let args = parse_args(&[
+            "--manifest".into(),
+            "m.json".into(),
+            "--out-dir".into(),
+            "out".into(),
+            "--backend".into(),
+            "cuda".into(),
+            "--cuda-kernels".into(),
+            "rust".into(),
+            "--cuda-mapping".into(),
+            "warp".into(),
+        ])
+        .unwrap();
+        assert_eq!(args.cuda_kernels, CudaKernelsKind::Rust);
+        assert_eq!(args.cuda_mapping, CudaMappingKind::Warp);
+        let text = r#"{"tasks":[{"task_id":"a","receptor":"r","ligand":"l","box":{"center":[0,0,0],"size":[9,9,9]}}]}"#;
+        let tasks = parse_manifest(text, Path::new("."), &args).unwrap();
+        assert_eq!(tasks[0].dock.cuda_kernels, CudaKernelsKind::Rust);
+        assert_eq!(tasks[0].dock.cuda_mapping, CudaMappingKind::Warp);
+
+        for bad in [
+            vec!["--cuda-kernels", "rust"],
+            vec!["--backend", "cuda", "--cuda-mapping", "warp"],
+            vec![
+                "--backend",
+                "cuda",
+                "--resident-mc",
+                "--cuda-mapping",
+                "thread",
+            ],
+        ] {
+            let mut full = vec![
+                "--manifest".into(),
+                "m.json".into(),
+                "--out-dir".into(),
+                "out".into(),
+            ];
+            full.extend(bad.into_iter().map(str::to_owned));
+            assert_eq!(parse_args(&full).err().map(|e| e.0), Some(2));
+        }
     }
 }

@@ -280,6 +280,10 @@ impl CudaSession {
             info,
         })
     }
+    /// Hardware properties of the CUDA device bound to this session.
+    pub fn device_info(&self) -> &CudaDeviceInfo {
+        &self.info
+    }
     /// Create a reusable GPU local-optimization workspace bound to this session and `grid`.
     pub fn create_local_opt_workspace(
         &self,

@@ -109,6 +109,7 @@ pub struct CudaExecutionSummary {
     pub driver_version: i32,
     pub compute_capability: (i32, i32),
     pub ptx_source: String,
+    pub kernel_mapping: String,
     pub batches_executed: usize,
     /// Host-to-device transfer of receptor sites and header for the grid build.
     pub grid_upload_ms: f64,
@@ -185,6 +186,7 @@ pub struct RunManifestInput {
     pub exit_code: u8,
     pub backend: String,
     pub cuda_kernels: Option<String>,
+    pub cuda_mapping: Option<String>,
     pub search_execution: String,
     pub rng_policy: String,
     pub optimizer: String,
@@ -423,6 +425,9 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         input.effort.num_modes_requested,
         rmsd_cutoff,
     );
+    if let Some(mapping) = &input.cuda_mapping {
+        let _ = write!(config_canonical, "|cuda_mapping={mapping}");
+    }
     if has_refinement {
         let _ = write!(config_canonical, "|refine_direct={}", input.refine_direct);
     }
@@ -561,6 +566,9 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
     let _ = writeln!(out, "    \"backend\": {},", json_escape(&input.backend));
     if let Some(kernels) = &input.cuda_kernels {
         let _ = writeln!(out, "    \"cuda_kernels\": {},", json_escape(kernels));
+    }
+    if let Some(mapping) = &input.cuda_mapping {
+        let _ = writeln!(out, "    \"cuda_mapping\": {},", json_escape(mapping));
     }
     let _ = writeln!(
         out,
@@ -704,6 +712,11 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
                 out,
                 "    \"ptx_source\": {},",
                 json_escape(&cuda.ptx_source)
+            );
+            let _ = writeln!(
+                out,
+                "    \"kernel_mapping\": {},",
+                json_escape(&cuda.kernel_mapping)
             );
             let _ = writeln!(out, "    \"batches_executed\": {},", cuda.batches_executed);
             let _ = writeln!(out, "    \"grid_upload_ms\": {:.3},", upload_ms);
@@ -1014,6 +1027,7 @@ mod tests {
             exit_code: 0,
             backend: "cuda".to_owned(),
             cuda_kernels: Some("rust".to_owned()),
+            cuda_mapping: Some("thread-per-pose".to_owned()),
             search_execution: "host-mc".to_owned(),
             rng_policy: "pcg64-host-v1".to_owned(),
             optimizer: "opt00".to_owned(),
@@ -1083,6 +1097,17 @@ mod tests {
         assert_ne!(
             extract(&host_json, "\"run_id\""),
             extract(&res_json, "\"run_id\"")
+        );
+
+        let warp_json = {
+            let mut warp = base.clone();
+            warp.cuda_mapping = Some("warp-per-pose".to_owned());
+            format_manifest_json(&warp).unwrap()
+        };
+        assert!(warp_json.contains("\"cuda_mapping\": \"warp-per-pose\""));
+        assert_ne!(
+            extract(&res_json, "\"config_sha256\""),
+            extract(&warp_json, "\"config_sha256\"")
         );
     }
 }

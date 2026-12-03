@@ -14,11 +14,15 @@ use fd_chem::{
     PreparedMolecule,
 };
 use fd_core::{wrap_angle_pi, EvalError, Pose, UnitQuaternion, Vec3};
+use fd_cuda::coop_dispatch::{
+    select_execution_mapping, CoopWorkloadSpec, DeviceLaunchProfile, ExecutionMapping,
+};
 use fd_cuda::{
     ChainInitSpec, CudaLocalOptimizerVariant, CudaScoringProfile, CudaSession, FdAtomSiteF32,
     FdGridHeaderF32, FdIntraPairU32, FdLocalOptAtomF32, GpuLocalOptWorkspace, GpuMcWorkspace,
-    GpuReceptorGrid, LocalOptLigandDesc, LocalOptOptions, LocalOptPoseF32, LocalOptTermination,
-    LocalOptVariantParams, McChunkOptions, PendingMcChunk, TorsionJointDesc, FD_NO_XS_TYPE,
+    GpuReceptorGrid, GridKernelMapping, LocalOptLigandDesc, LocalOptOptions, LocalOptPoseF32,
+    LocalOptTermination, LocalOptVariantParams, McChunkOptions, PendingMcChunk, TorsionJointDesc,
+    FD_NO_XS_TYPE,
 };
 use fd_optim::mc_search::{
     derive_stream_rng, optimize_pose_local, run_mc_search_batch_with_evals, CandidatePose,
@@ -181,6 +185,194 @@ impl CudaKernelsKind {
     }
 }
 
+/// Requested CUDA kernel execution mapping for host-MC local optimization.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CudaMappingKind {
+    #[default]
+    Auto,
+    Thread,
+    Warp,
+}
+
+impl CudaMappingKind {
+    pub(crate) fn parse(raw: &str) -> Result<Self, (u8, String)> {
+        match raw {
+            "auto" => Ok(Self::Auto),
+            "thread" => Ok(Self::Thread),
+            "warp" => Ok(Self::Warp),
+            other => Err(usage_err(format!(
+                "unsupported --cuda-mapping '{other}'; choose auto, thread, warp"
+            ))),
+        }
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Thread => "thread",
+            Self::Warp => "warp",
+        }
+    }
+}
+
+pub(crate) fn grid_kernel_mapping_label(mapping: GridKernelMapping) -> &'static str {
+    match mapping {
+        GridKernelMapping::ThreadPerPose => "thread-per-pose",
+        GridKernelMapping::WarpPerPose => "warp-per-pose",
+    }
+}
+
+/// Shared CLI validation for CUDA kernel implementation (`--cuda-kernels`),
+/// resident search (`--resident-mc`), and kernel mapping (`--cuda-mapping`).
+pub(crate) fn validate_cuda_execution_options(
+    backend: BackendKind,
+    resident_mc: bool,
+    raw_kernels: Option<&str>,
+    raw_mapping: Option<&str>,
+    optimizer: OptimizerVariant,
+) -> Result<(CudaKernelsKind, CudaMappingKind), (u8, String)> {
+    if resident_mc && backend != BackendKind::Cuda {
+        return Err(usage_err("--resident-mc requires --backend cuda"));
+    }
+    let cuda_kernels = CudaKernelsKind::parse(raw_kernels.unwrap_or(if resident_mc {
+        CudaKernelsKind::Rust.as_str()
+    } else {
+        CudaKernelsKind::default().as_str()
+    }))?;
+    if resident_mc && cuda_kernels != CudaKernelsKind::Rust {
+        return Err(usage_err(
+            "--resident-mc requires Rust PTX kernels (--cuda-kernels rust)",
+        ));
+    }
+    if backend == BackendKind::Cpu && cuda_kernels == CudaKernelsKind::Rust {
+        return Err(usage_err("--cuda-kernels rust requires --backend cuda"));
+    }
+    if raw_mapping.is_some() && backend != BackendKind::Cuda {
+        return Err(usage_err("--cuda-mapping applies only to --backend cuda"));
+    }
+    let cuda_mapping = CudaMappingKind::parse(raw_mapping.unwrap_or("auto"))?;
+    if resident_mc && cuda_mapping == CudaMappingKind::Thread {
+        return Err(usage_err(
+            "--resident-mc always executes warp-per-chain kernels; --cuda-mapping thread is unsupported with --resident-mc",
+        ));
+    }
+    if cuda_mapping == CudaMappingKind::Warp && cuda_kernels != CudaKernelsKind::Rust {
+        return Err(usage_err(
+            "--cuda-mapping warp requires --cuda-kernels rust",
+        ));
+    }
+    if cuda_mapping == CudaMappingKind::Warp
+        && !matches!(
+            optimizer,
+            OptimizerVariant::Opt00Bfgs | OptimizerVariant::Opt01Lbfgs
+        )
+    {
+        return Err(usage_err(
+            "--cuda-mapping warp supports only --optimizer opt00 or opt01",
+        ));
+    }
+    if resident_mc
+        && !matches!(
+            optimizer,
+            OptimizerVariant::Opt00Bfgs | OptimizerVariant::Opt01Lbfgs
+        )
+    {
+        return Err(usage_err(
+            "--resident-mc supports only --optimizer opt00 or opt01",
+        ));
+    }
+    Ok((cuda_kernels, cuda_mapping))
+}
+
+/// Deterministically resolve the host-MC CUDA local-optimization mapping from
+/// the requested policy, PTX backend, optimizer variant, ligand size, per-task
+/// chain count (`exhaustiveness`), and hardware SM count.
+///
+/// Crucially, `per_task_chains` is the single-task `exhaustiveness`, NOT the
+/// packed homogeneous chunk size (`chunk.len() * exhaustiveness`). Because
+/// `thread-per-pose` and `warp-per-pose` kernels differ slightly in FP32
+/// reduction order, resolving solely from per-task inputs guarantees that a
+/// task executed inside a packed `screen` or `dock --seeds` batch (whether in a
+/// full chunk or a remainder chunk) selects the exact same kernel mapping and
+/// produces bit-identical outcomes and `config_sha256` as running that task
+/// solo in `dock`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_cuda_local_opt_mapping(
+    requested: CudaMappingKind,
+    cuda_kernels: CudaKernelsKind,
+    optimizer: OptimizerVariant,
+    atom_count: usize,
+    active_torsions: usize,
+    intra_pair_count: usize,
+    per_task_chains: usize,
+    sm_count: Option<u32>,
+) -> GridKernelMapping {
+    match requested {
+        CudaMappingKind::Thread => GridKernelMapping::ThreadPerPose,
+        CudaMappingKind::Warp => GridKernelMapping::WarpPerPose,
+        CudaMappingKind::Auto => {
+            if cuda_kernels != CudaKernelsKind::Rust
+                || !matches!(
+                    optimizer,
+                    OptimizerVariant::Opt00Bfgs | OptimizerVariant::Opt01Lbfgs
+                )
+            {
+                return GridKernelMapping::ThreadPerPose;
+            }
+            let Ok(spec) = CoopWorkloadSpec::new(
+                u32::try_from(atom_count.max(1)).unwrap_or(u32::MAX),
+                u32::try_from(active_torsions).unwrap_or(u32::MAX),
+                u32::try_from(intra_pair_count).unwrap_or(u32::MAX),
+                u32::try_from(per_task_chains.max(1)).unwrap_or(u32::MAX),
+                cuda_variant(optimizer),
+            ) else {
+                return GridKernelMapping::ThreadPerPose;
+            };
+            let mut profile = DeviceLaunchProfile::default();
+            if let Some(sms) = sm_count.filter(|&n| n > 0) {
+                profile.sm_count = sms;
+            }
+            match select_execution_mapping(spec, profile) {
+                Ok(plan) => match plan.selected {
+                    ExecutionMapping::ThreadPerPose => GridKernelMapping::ThreadPerPose,
+                    // Bundled Rust PTX implements ThreadPerPose and WarpPerPose kernels
+                    // (no BlockPerPose kernel yet), so BlockPerPose plans lower to the
+                    // highest available cooperative granularity (WarpPerPose).
+                    ExecutionMapping::WarpPerPose | ExecutionMapping::BlockPerPose => {
+                        GridKernelMapping::WarpPerPose
+                    }
+                },
+                Err(_) => GridKernelMapping::ThreadPerPose,
+            }
+        }
+    }
+}
+
+/// Canonical manifest fallback label when no CUDA batch executed (for example
+/// a failure before device execution). Uses resolved kernel-mapping labels
+/// whenever deterministic from CLI flags alone.
+fn fallback_cuda_mapping_label(cfg: &DockArgs) -> &'static str {
+    if cfg.resident_mc {
+        return "warp-per-chain";
+    }
+    match cfg.cuda_mapping {
+        CudaMappingKind::Thread => grid_kernel_mapping_label(GridKernelMapping::ThreadPerPose),
+        CudaMappingKind::Warp => grid_kernel_mapping_label(GridKernelMapping::WarpPerPose),
+        CudaMappingKind::Auto => {
+            if cfg.cuda_kernels != CudaKernelsKind::Rust
+                || !matches!(
+                    cfg.optimizer,
+                    OptimizerVariant::Opt00Bfgs | OptimizerVariant::Opt01Lbfgs
+                )
+            {
+                grid_kernel_mapping_label(GridKernelMapping::ThreadPerPose)
+            } else {
+                "auto"
+            }
+        }
+    }
+}
+
 /// Pinned pair-potential profile selected by `--scoring`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScoringKind {
@@ -238,6 +430,7 @@ pub(crate) struct DockArgs {
     pub(crate) box_spec: BoxSpec,
     pub(crate) backend: BackendKind,
     pub(crate) cuda_kernels: CudaKernelsKind,
+    pub(crate) cuda_mapping: CudaMappingKind,
     pub(crate) resident_mc: bool,
     pub(crate) device_ordinal: i32,
     pub(crate) seed: u64,
@@ -532,6 +725,7 @@ struct GpuGridEvaluator<'a> {
     system: &'a MolecularSystem,
     gpu_grid: &'a GpuReceptorGrid,
     workspace: RefCell<GpuLocalOptWorkspace>,
+    mapping: GridKernelMapping,
     heavy_indices: &'a [usize],
     device_ordinal: i32,
     charge: GridCharge,
@@ -594,6 +788,7 @@ impl PoseSearchEvaluator for GpuGridEvaluator<'_> {
 
         let pivot = self.system.kinematics.pivot_ref();
         let num_atoms = self.system.kinematics.reference_coords().len();
+        let max_batch_size = self.workspace.borrow().max_batch_size().max(1);
         let mut outcomes: Vec<Option<Result<LocalOptOutcome, SearchError>>> =
             (0..starts.len()).map(|_| None).collect();
 
@@ -625,147 +820,151 @@ impl PoseSearchEvaluator for GpuGridEvaluator<'_> {
                 ));
             }
 
-            let mut gpu_starts = Vec::with_capacity(indices.len());
-            for &idx in &indices {
-                let start = &starts[idx];
-                start.validate()?;
-                if start.torsions.len() != self.active_torsions() {
+            for sub_indices in indices.chunks(max_batch_size) {
+                let mut gpu_starts = Vec::with_capacity(sub_indices.len());
+                for &idx in sub_indices {
+                    let start = &starts[idx];
+                    start.validate()?;
+                    if start.torsions.len() != self.active_torsions() {
+                        return Err(SearchError::EvaluatorMismatch(
+                            "start pose torsion count disagrees with evaluator",
+                        ));
+                    }
+                    let offset = start.translation - pivot;
+                    let q = start.orientation.canonicalize();
+                    gpu_starts.push(LocalOptPoseF32 {
+                        translation: [offset.x as f32, offset.y as f32, offset.z as f32],
+                        orientation: [q.w() as f32, q.x() as f32, q.y() as f32, q.z() as f32],
+                        torsions: start.torsions.iter().map(|&t| t as f32).collect(),
+                    });
+                }
+
+                let batch_res = self
+                    .workspace
+                    .borrow_mut()
+                    .minimize_batch_with_variant_and_mapping(
+                        self.gpu_grid,
+                        variant,
+                        self.mapping,
+                        &gpu_starts,
+                        gpu_opts,
+                        variant_params,
+                    )
+                    .map_err(|err| {
+                        *self.last_error.borrow_mut() = Some(err.to_string());
+                        SearchError::Evaluation(EvalError::InvalidInput(
+                            "CUDA minimize_batch execution failed",
+                        ))
+                    })?;
+
+                {
+                    let t = &batch_res.timing;
+                    let mut acc = self.timing_acc.borrow_mut();
+                    match acc.as_mut() {
+                        Some(summary) => {
+                            summary.batches_executed += 1;
+                            summary.htod_ms += t.htod_ms;
+                            summary.kernel_ms += t.kernel_ms;
+                            summary.dtoh_ms += t.dtoh_ms;
+                        }
+                        None => {
+                            *acc = Some(CudaExecutionSummary {
+                                device_ordinal: self.device_ordinal,
+                                device_name: t.device_name.clone(),
+                                driver_version: t.driver_version,
+                                compute_capability: t.compute_capability,
+                                ptx_source: t.ptx_source.to_owned(),
+                                kernel_mapping: grid_kernel_mapping_label(self.mapping).to_owned(),
+                                batches_executed: 1,
+                                grid_upload_ms: self.charge.htod_ms,
+                                grid_kernel_ms: self.charge.kernel_ms,
+                                grid_validate_dtoh_ms: self.charge.dtoh_ms,
+                                htod_ms: t.htod_ms,
+                                kernel_ms: t.kernel_ms,
+                                dtoh_ms: t.dtoh_ms,
+                            });
+                        }
+                    }
+                }
+
+                if batch_res.results.len() != sub_indices.len() {
                     return Err(SearchError::EvaluatorMismatch(
-                        "start pose torsion count disagrees with evaluator",
+                        "CUDA minimize_batch returned mismatched result count",
                     ));
                 }
-                let offset = start.translation - pivot;
-                let q = start.orientation.canonicalize();
-                gpu_starts.push(LocalOptPoseF32 {
-                    translation: [offset.x as f32, offset.y as f32, offset.z as f32],
-                    orientation: [q.w() as f32, q.x() as f32, q.y() as f32, q.z() as f32],
-                    torsions: start.torsions.iter().map(|&t| t as f32).collect(),
-                });
-            }
 
-            let batch_res = self
-                .workspace
-                .borrow_mut()
-                .minimize_batch_with_variant(
-                    self.gpu_grid,
-                    variant,
-                    &gpu_starts,
-                    gpu_opts,
-                    variant_params,
-                )
-                .map_err(|err| {
-                    *self.last_error.borrow_mut() = Some(err.to_string());
-                    SearchError::Evaluation(EvalError::InvalidInput(
-                        "CUDA minimize_batch execution failed",
-                    ))
-                })?;
+                for (&orig_idx, gpu_out) in sub_indices.iter().zip(batch_res.results) {
+                    let outcome = (|| -> Result<LocalOptOutcome, SearchError> {
+                        let offset = Vec3::new(
+                            f64::from(gpu_out.pose.translation[0]),
+                            f64::from(gpu_out.pose.translation[1]),
+                            f64::from(gpu_out.pose.translation[2]),
+                        );
+                        let orientation = UnitQuaternion::new_normalized(
+                            f64::from(gpu_out.pose.orientation[0]),
+                            f64::from(gpu_out.pose.orientation[1]),
+                            f64::from(gpu_out.pose.orientation[2]),
+                            f64::from(gpu_out.pose.orientation[3]),
+                        )?
+                        .canonicalize();
+                        let torsions = gpu_out
+                            .pose
+                            .torsions
+                            .iter()
+                            .map(|&t| wrap_angle_pi(f64::from(t)))
+                            .collect::<Result<Vec<_>, _>>()?;
 
-            {
-                let t = &batch_res.timing;
-                let mut acc = self.timing_acc.borrow_mut();
-                match acc.as_mut() {
-                    Some(summary) => {
-                        summary.batches_executed += 1;
-                        summary.htod_ms += t.htod_ms;
-                        summary.kernel_ms += t.kernel_ms;
-                        summary.dtoh_ms += t.dtoh_ms;
-                    }
-                    None => {
-                        *acc = Some(CudaExecutionSummary {
-                            device_ordinal: self.device_ordinal,
-                            device_name: t.device_name.clone(),
-                            driver_version: t.driver_version,
-                            compute_capability: t.compute_capability,
-                            ptx_source: t.ptx_source.to_owned(),
-                            batches_executed: 1,
-                            grid_upload_ms: self.charge.htod_ms,
-                            grid_kernel_ms: self.charge.kernel_ms,
-                            grid_validate_dtoh_ms: self.charge.dtoh_ms,
-                            htod_ms: t.htod_ms,
-                            kernel_ms: t.kernel_ms,
-                            dtoh_ms: t.dtoh_ms,
-                        });
-                    }
+                        let kinematics_pose = Pose {
+                            translation: offset,
+                            orientation,
+                            torsions: torsions.clone(),
+                        };
+                        let mut atom_coords = vec![Vec3::ZERO; num_atoms];
+                        self.system
+                            .kinematics
+                            .apply_pose(&kinematics_pose, &mut atom_coords)?;
+
+                        let world_pose = Pose {
+                            translation: offset + pivot,
+                            orientation,
+                            torsions,
+                        };
+                        let termination = match gpu_out.termination {
+                            LocalOptTermination::GradientConverged => {
+                                LocalTermination::GradientConverged
+                            }
+                            LocalOptTermination::BestStateNotConverged => {
+                                LocalTermination::BestStateNotConverged
+                            }
+                            LocalOptTermination::MaximumIterations => {
+                                LocalTermination::MaximumIterations
+                            }
+                            LocalOptTermination::MaximumEvaluations => {
+                                LocalTermination::MaximumEvaluations
+                            }
+                            LocalOptTermination::LineSearchFailed
+                            | LocalOptTermination::NumericalFailure => {
+                                LocalTermination::LineSearchFailed
+                            }
+                        };
+                        Ok(LocalOptOutcome {
+                            pose: world_pose,
+                            energy: PoseEnergy {
+                                intermolecular: f64::from(gpu_out.inter_energy),
+                                intramolecular: f64::from(gpu_out.intra_energy),
+                                box_penalty: f64::from(gpu_out.box_penalty),
+                                constraint_penalty: 0.0,
+                                search_objective: f64::from(gpu_out.total_energy),
+                            },
+                            atom_coords,
+                            gradient_norm: f64::from(gpu_out.gradient_norm),
+                            iterations: gpu_out.iterations as usize,
+                            evaluations: gpu_out.evaluations as usize,
+                            termination,
+                        })
+                    })();
+                    outcomes[orig_idx] = Some(outcome);
                 }
-            }
-
-            if batch_res.results.len() != indices.len() {
-                return Err(SearchError::EvaluatorMismatch(
-                    "CUDA minimize_batch returned mismatched result count",
-                ));
-            }
-
-            for (orig_idx, gpu_out) in indices.into_iter().zip(batch_res.results) {
-                let outcome = (|| -> Result<LocalOptOutcome, SearchError> {
-                    let offset = Vec3::new(
-                        f64::from(gpu_out.pose.translation[0]),
-                        f64::from(gpu_out.pose.translation[1]),
-                        f64::from(gpu_out.pose.translation[2]),
-                    );
-                    let orientation = UnitQuaternion::new_normalized(
-                        f64::from(gpu_out.pose.orientation[0]),
-                        f64::from(gpu_out.pose.orientation[1]),
-                        f64::from(gpu_out.pose.orientation[2]),
-                        f64::from(gpu_out.pose.orientation[3]),
-                    )?
-                    .canonicalize();
-                    let torsions = gpu_out
-                        .pose
-                        .torsions
-                        .iter()
-                        .map(|&t| wrap_angle_pi(f64::from(t)))
-                        .collect::<Result<Vec<_>, _>>()?;
-
-                    let kinematics_pose = Pose {
-                        translation: offset,
-                        orientation,
-                        torsions: torsions.clone(),
-                    };
-                    let mut atom_coords = vec![Vec3::ZERO; num_atoms];
-                    self.system
-                        .kinematics
-                        .apply_pose(&kinematics_pose, &mut atom_coords)?;
-
-                    let world_pose = Pose {
-                        translation: offset + pivot,
-                        orientation,
-                        torsions,
-                    };
-                    let termination = match gpu_out.termination {
-                        LocalOptTermination::GradientConverged => {
-                            LocalTermination::GradientConverged
-                        }
-                        LocalOptTermination::BestStateNotConverged => {
-                            LocalTermination::BestStateNotConverged
-                        }
-                        LocalOptTermination::MaximumIterations => {
-                            LocalTermination::MaximumIterations
-                        }
-                        LocalOptTermination::MaximumEvaluations => {
-                            LocalTermination::MaximumEvaluations
-                        }
-                        LocalOptTermination::LineSearchFailed
-                        | LocalOptTermination::NumericalFailure => {
-                            LocalTermination::LineSearchFailed
-                        }
-                    };
-                    Ok(LocalOptOutcome {
-                        pose: world_pose,
-                        energy: PoseEnergy {
-                            intermolecular: f64::from(gpu_out.inter_energy),
-                            intramolecular: f64::from(gpu_out.intra_energy),
-                            box_penalty: f64::from(gpu_out.box_penalty),
-                            constraint_penalty: 0.0,
-                            search_objective: f64::from(gpu_out.total_energy),
-                        },
-                        atom_coords,
-                        gradient_norm: f64::from(gpu_out.gradient_norm),
-                        iterations: gpu_out.iterations as usize,
-                        evaluations: gpu_out.evaluations as usize,
-                        termination,
-                    })
-                })();
-                outcomes[orig_idx] = Some(outcome);
             }
         }
 
@@ -824,6 +1023,7 @@ pub(crate) struct HomogeneousBatchKey {
     scoring: &'static str,
     optimizer: &'static str,
     cuda_kernels: &'static str,
+    cuda_mapping: &'static str,
     resident_mc: bool,
     exhaustiveness: usize,
     mc_steps: usize,
@@ -1445,6 +1645,7 @@ impl PreparedDock {
             scoring: self.cfg.scoring.as_str(),
             optimizer: self.cfg.optimizer.as_str(),
             cuda_kernels: self.cfg.cuda_kernels.as_str(),
+            cuda_mapping: self.cfg.cuda_mapping.as_str(),
             resident_mc: self.cfg.resident_mc,
             exhaustiveness: self.cfg.exhaustiveness,
             mc_steps: self.resolved_mc_steps,
@@ -1526,6 +1727,22 @@ impl PreparedDock {
             }
         };
 
+        // Resolve kernel mapping once from per-task inputs (`num_chains`, NOT
+        // `chunk.len() * num_chains`) so every task in a homogeneous batch
+        // (full chunks and remainder chunks alike) executes the exact same
+        // kernel mapping as a solo `dock` run.
+        let sm_count = u32::try_from(session.device_info().multiprocessor_count).ok();
+        let mapping = resolve_cuda_local_opt_mapping(
+            lead.cfg.cuda_mapping,
+            lead.cfg.cuda_kernels,
+            lead.cfg.optimizer,
+            ligand_desc.atoms.len(),
+            ligand_desc.joints.len(),
+            ligand_desc.intra_pairs.len(),
+            num_chains,
+            sm_count,
+        );
+
         let mut all_runs = Vec::with_capacity(tasks.len());
         let mut packed_launches = 0usize;
         for (chunk_idx, chunk) in tasks.chunks(max_tasks).enumerate() {
@@ -1566,6 +1783,7 @@ impl PreparedDock {
                 system: &lead.system,
                 gpu_grid,
                 workspace: RefCell::new(workspace),
+                mapping,
                 heavy_indices: &lead.heavy_indices,
                 device_ordinal: lead.cfg.device_ordinal,
                 charge: chunk_charge,
@@ -1620,6 +1838,7 @@ impl PreparedDock {
                     driver_version: c.driver_version,
                     compute_capability: c.compute_capability,
                     ptx_source: c.ptx_source.clone(),
+                    kernel_mapping: c.kernel_mapping.clone(),
                     batches_executed: c.batches_executed,
                     grid_upload_ms: task_charge.htod_ms,
                     grid_kernel_ms: task_charge.kernel_ms,
@@ -2161,6 +2380,7 @@ impl PreparedDock {
                         driver_version: info.driver_version,
                         compute_capability: (info.compute_major, info.compute_minor),
                         ptx_source: "rust-bundled".to_owned(),
+                        kernel_mapping: "warp-per-chain".to_owned(),
                         batches_executed: num_chunks,
                         grid_upload_ms: task_charge.htod_ms,
                         grid_kernel_ms: task_charge.kernel_ms,
@@ -2278,6 +2498,13 @@ impl PreparedDock {
                 backend: cfg.backend.as_str().to_owned(),
                 cuda_kernels: (cfg.backend == BackendKind::Cuda)
                     .then(|| cfg.cuda_kernels.as_str().to_owned()),
+                cuda_mapping: cuda_exec
+                    .as_ref()
+                    .map(|c| c.kernel_mapping.clone())
+                    .or_else(|| {
+                        (cfg.backend == BackendKind::Cuda)
+                            .then(|| fallback_cuda_mapping_label(cfg).to_owned())
+                    }),
                 search_execution: if cfg.resident_mc {
                     "resident-mc"
                 } else {
@@ -3018,14 +3245,16 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     println!("grid_build_ms = {:.3}", grid.charge.build_ms);
     if let Some(cuda) = &summary.cuda {
         println!(
-            "cuda_device = {} ({}, CC {}.{}, driver {}, ptx={})",
+            "cuda_device = {} ({}, CC {}.{}, driver {}, ptx={}, mapping={})",
             cuda.device_ordinal,
             cuda.device_name,
             cuda.compute_capability.0,
             cuda.compute_capability.1,
             cuda.driver_version,
-            cuda.ptx_source
+            cuda.ptx_source,
+            cuda.kernel_mapping
         );
+        println!("cuda_mapping = {}", cuda.kernel_mapping);
         println!("gpu_grid_kernel_ms = {:.3}", cuda.grid_kernel_ms);
         println!("gpu_kernel_ms = {:.3}", cuda.kernel_ms);
     }
@@ -3255,6 +3484,19 @@ fn run_multiseed_dock(
     json.push_str(&format!(
         "  \"cuda_kernels\": {},\n",
         json_escape(cuda_kernels_str)
+    ));
+    let cuda_mapping_str = if cfg.backend == BackendKind::Cuda {
+        if cfg.resident_mc {
+            "warp-per-chain"
+        } else {
+            cfg.cuda_mapping.as_str()
+        }
+    } else {
+        "none"
+    };
+    json.push_str(&format!(
+        "  \"cuda_mapping\": {},\n",
+        json_escape(cuda_mapping_str)
     ));
     json.push_str(&format!(
         "  \"search_execution\": {},\n",
@@ -3597,6 +3839,7 @@ fn parse_dock_args_full(
         "--refine-top-k",
         "--backend",
         "--cuda-kernels",
+        "--cuda-mapping",
         "--device-ordinal",
         "--spacing",
         "--out",
@@ -3639,26 +3882,6 @@ fn parse_dock_args_full(
     };
 
     let resident_mc = flag_set.contains("--resident-mc");
-    if resident_mc && backend != BackendKind::Cuda {
-        return Err(usage_err("--resident-mc requires --backend cuda"));
-    }
-    let cuda_kernels =
-        CudaKernelsKind::parse(values.get("--cuda-kernels").map(String::as_str).unwrap_or(
-            if resident_mc {
-                CudaKernelsKind::Rust.as_str()
-            } else {
-                CudaKernelsKind::default().as_str()
-            },
-        ))?;
-    if resident_mc && cuda_kernels != CudaKernelsKind::Rust {
-        return Err(usage_err(
-            "--resident-mc requires Rust PTX kernels (--cuda-kernels rust)",
-        ));
-    }
-    if backend == BackendKind::Cpu && cuda_kernels == CudaKernelsKind::Rust {
-        return Err(usage_err("--cuda-kernels rust requires --backend cuda"));
-    }
-
     let device_ordinal = match values.get("--device-ordinal") {
         Some(raw) => {
             if backend != BackendKind::Cuda {
@@ -3690,16 +3913,13 @@ fn parse_dock_args_full(
             )));
         }
     };
-    if resident_mc
-        && !matches!(
-            optimizer,
-            OptimizerVariant::Opt00Bfgs | OptimizerVariant::Opt01Lbfgs
-        )
-    {
-        return Err(usage_err(
-            "--resident-mc supports only --optimizer opt00 or opt01",
-        ));
-    }
+    let (cuda_kernels, cuda_mapping) = validate_cuda_execution_options(
+        backend,
+        resident_mc,
+        values.get("--cuda-kernels").map(String::as_str),
+        values.get("--cuda-mapping").map(String::as_str),
+        optimizer,
+    )?;
     let scoring = ScoringKind::parse(
         values
             .get("--scoring")
@@ -3850,6 +4070,7 @@ fn parse_dock_args_full(
             box_spec,
             backend,
             cuda_kernels,
+            cuda_mapping,
             resident_mc,
             device_ordinal,
             seed,
@@ -4363,6 +4584,7 @@ mod tests {
             box_spec: BoxSpec::JsonFile(box_path.to_str().unwrap().to_owned()),
             backend: BackendKind::Cpu,
             cuda_kernels: CudaKernelsKind::Cpp,
+            cuda_mapping: CudaMappingKind::Auto,
             resident_mc: false,
             device_ordinal: 0,
             seed: 42,
@@ -4503,6 +4725,7 @@ mod tests {
             box_spec: BoxSpec::JsonFile(box_path.to_str().unwrap().to_owned()),
             backend: BackendKind::Cpu,
             cuda_kernels: CudaKernelsKind::Cpp,
+            cuda_mapping: CudaMappingKind::Auto,
             resident_mc: false,
             device_ordinal: 0,
             seed: 42,
@@ -4640,5 +4863,155 @@ mod tests {
             .err()
             .unwrap();
         assert_eq!(bad_mc.0, 2);
+    }
+
+    #[test]
+    fn dock_parses_and_validates_cuda_mapping_and_auto_selector() {
+        let def_cpu = parse_dock_args(&base_args(&[])).unwrap();
+        assert_eq!(def_cpu.cuda_mapping, CudaMappingKind::Auto);
+
+        let warp = parse_dock_args(&base_args(&[
+            "--backend",
+            "cuda",
+            "--cuda-kernels",
+            "rust",
+            "--cuda-mapping",
+            "warp",
+        ]))
+        .unwrap();
+        assert_eq!(warp.cuda_kernels, CudaKernelsKind::Rust);
+        assert_eq!(warp.cuda_mapping, CudaMappingKind::Warp);
+
+        for bad in [
+            vec!["--cuda-mapping", "warp"],
+            vec!["--backend", "cuda", "--cuda-mapping", "warp"],
+            vec![
+                "--backend",
+                "cuda",
+                "--cuda-kernels",
+                "rust",
+                "--optimizer",
+                "opt02",
+                "--cuda-mapping",
+                "warp",
+            ],
+            vec![
+                "--backend",
+                "cuda",
+                "--resident-mc",
+                "--cuda-mapping",
+                "thread",
+            ],
+            vec![
+                "--backend",
+                "cuda",
+                "--cuda-kernels",
+                "rust",
+                "--cuda-mapping",
+                "block",
+            ],
+        ] {
+            let err = parse_dock_args(&base_args(&bad)).err().unwrap();
+            assert_eq!(err.0, 2, "{bad:?}");
+        }
+
+        // cpp / opt02 / explicit thread always resolve to ThreadPerPose
+        assert_eq!(
+            resolve_cuda_local_opt_mapping(
+                CudaMappingKind::Auto,
+                CudaKernelsKind::Cpp,
+                OptimizerVariant::Opt00Bfgs,
+                40,
+                14,
+                80,
+                8,
+                Some(64),
+            ),
+            GridKernelMapping::ThreadPerPose
+        );
+        assert_eq!(
+            resolve_cuda_local_opt_mapping(
+                CudaMappingKind::Auto,
+                CudaKernelsKind::Rust,
+                OptimizerVariant::Opt02CautiousLbfgs,
+                40,
+                14,
+                80,
+                8,
+                Some(64),
+            ),
+            GridKernelMapping::ThreadPerPose
+        );
+        assert_eq!(
+            resolve_cuda_local_opt_mapping(
+                CudaMappingKind::Warp,
+                CudaKernelsKind::Rust,
+                OptimizerVariant::Opt01Lbfgs,
+                12,
+                1,
+                4,
+                1024,
+                Some(64),
+            ),
+            GridKernelMapping::WarpPerPose
+        );
+        // Rust Auto: small batch on large GPU -> WarpPerPose; huge batch of tiny rigid ligand -> ThreadPerPose;
+        // moderate flexible ligand -> WarpPerPose.
+        assert_eq!(
+            resolve_cuda_local_opt_mapping(
+                CudaMappingKind::Auto,
+                CudaKernelsKind::Rust,
+                OptimizerVariant::Opt00Bfgs,
+                12,
+                1,
+                4,
+                8,
+                Some(128),
+            ),
+            GridKernelMapping::WarpPerPose
+        );
+        assert_eq!(
+            resolve_cuda_local_opt_mapping(
+                CudaMappingKind::Auto,
+                CudaKernelsKind::Rust,
+                OptimizerVariant::Opt00Bfgs,
+                14,
+                2,
+                6,
+                65_536,
+                Some(64),
+            ),
+            GridKernelMapping::ThreadPerPose
+        );
+        assert_eq!(
+            resolve_cuda_local_opt_mapping(
+                CudaMappingKind::Auto,
+                CudaKernelsKind::Rust,
+                OptimizerVariant::Opt01Lbfgs,
+                45,
+                14,
+                100,
+                512,
+                Some(64),
+            ),
+            GridKernelMapping::WarpPerPose
+        );
+
+        // Fallback manifest labels use resolved kernel-mapping vocabulary whenever
+        // deterministic from CLI flags alone.
+        let mut cfg = warp;
+        assert_eq!(fallback_cuda_mapping_label(&cfg), "warp-per-pose");
+        cfg.cuda_mapping = CudaMappingKind::Thread;
+        assert_eq!(fallback_cuda_mapping_label(&cfg), "thread-per-pose");
+        cfg.cuda_mapping = CudaMappingKind::Auto;
+        assert_eq!(fallback_cuda_mapping_label(&cfg), "auto");
+        cfg.optimizer = OptimizerVariant::Opt02CautiousLbfgs;
+        assert_eq!(fallback_cuda_mapping_label(&cfg), "thread-per-pose");
+        cfg.optimizer = OptimizerVariant::Opt00Bfgs;
+        cfg.cuda_kernels = CudaKernelsKind::Cpp;
+        assert_eq!(fallback_cuda_mapping_label(&cfg), "thread-per-pose");
+        cfg.resident_mc = true;
+        cfg.cuda_kernels = CudaKernelsKind::Rust;
+        assert_eq!(fallback_cuda_mapping_label(&cfg), "warp-per-chain");
     }
 }
