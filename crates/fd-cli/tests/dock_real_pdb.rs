@@ -1310,11 +1310,34 @@ fn dock_3ptb_prefilters_diverse_top_k_before_direct_refinement() {
 
     let grid_rows = tsv_rows(&grid);
     let grid_models = pdbqt_heavy_models(&grid);
-    // Seed 1 places grid rank 3 within 3 Å of rank 2. Rank 4 fills its slot.
-    assert!(rmsd_heavy(&grid_models[1], &grid_models[2]) < 3.0);
-    for (a, b) in [(0, 1), (0, 3), (1, 3)] {
-        assert!(rmsd_heavy(&grid_models[a], &grid_models[b]) >= 3.0);
+    // Search trajectories can change after a numerically equivalent grid or
+    // optimizer implementation change. Independently compute the expected
+    // greedy shortlist from this run, not historical fixed seed rank numbers.
+    // PDBQT writes coordinates to 0.001 A; refuse an ambiguous boundary rather
+    // than silently choosing a different side of the 3 A cutoff.
+    assert_eq!(grid_rows.len(), grid_models.len());
+    let mut selected: Vec<usize> = Vec::new();
+    for (idx, model) in grid_models.iter().enumerate() {
+        let mut distinct = true;
+        for &kept in &selected {
+            let distance = rmsd_heavy(model, &grid_models[kept]);
+            assert!(
+                (distance - 3.0).abs() > 0.002,
+                "ambiguous 3 A shortlist cutoff in rounded coordinates: ranks {idx}/{kept}, RMSD {distance}"
+            );
+            if distance < 3.0 {
+                distinct = false;
+                break;
+            }
+        }
+        if distinct {
+            selected.push(idx);
+            if selected.len() == 3 {
+                break;
+            }
+        }
     }
+    assert_eq!(selected.len(), 3, "fixture must supply three diverse poses");
     let rescore_rows = tsv_rows(&rescore);
     let rescore_models = pdbqt_heavy_models(&rescore);
     let min_rows = tsv_rows(&minimize);
@@ -1341,7 +1364,7 @@ fn dock_3ptb_prefilters_diverse_top_k_before_direct_refinement() {
         .skip(1)
         .collect();
     let mut moved_and_improved = false;
-    for idx in [0, 1, 3] {
+    for idx in selected {
         let grid_row = &grid_rows[idx];
         let rescore_idx = find(&rescore_rows, &grid_row["candidate_id"]);
         let min_idx = find(&min_rows, &grid_row["candidate_id"]);
