@@ -61,12 +61,14 @@ USAGE:
                   [--seed N] [--seeds S1,S2,...] [--num-seeds N]
                   [--exhaustiveness N] [--num-modes N]
                   [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N | --cpu N]
+                  [--search-strategy mc|lga|csa] [--rmsd-metric direct|symmetry]
                   [--optimizer opt00|opt01|opt02|opt03] [--backend cpu|cuda]
                   [--cuda-kernels cpp|rust] [--cuda-mapping auto|thread|warp] [--resident-mc]
                   [--scoring vina|vinardo] [--device-ordinal N] [--spacing ANGSTROM]
                   [--refine-direct none|rescore|minimize] [--refine-top-k N] [--overwrite]
   ferrumdock screen --manifest PATH --out-dir DIR [--backend cpu|cuda] [--resident-mc]
                   [--cuda-kernels cpp|rust] [--cuda-mapping auto|thread|warp]
+                  [--search-strategy mc|lga|csa] [--rmsd-metric direct|symmetry]
                   [--optimizer opt00|opt01|opt02|opt03] [--scoring vina|vinardo]
                   [--seed N] [--exhaustiveness N] [--num-modes N]
                   [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N | --cpu N]
@@ -127,13 +129,15 @@ rescore     Run an external fd-rescore-batch-v1 adapter on the retained poses of
             private temporary file on stdin. Kill terminates only the direct child
             process, so adapters must not spawn detached grandchildren that hold
             inherited stdio handles. No trained model is bundled.
-dock        Run single-complex MC + local docking on prepared .fdmol inputs into --out-dir
+dock        Run single-complex global + local docking on prepared .fdmol inputs into --out-dir
             (CPU or CUDA, opt00..opt03, --scoring vina|vinardo; CUDA builds the receptor
-            grid on the device and never falls back to CPU). --cuda-kernels cpp|rust selects
+            grid on the device and never falls back to CPU). --search-strategy mc|lga|csa
+            selects global search (default mc). --rmsd-metric direct|symmetry selects
+            heavy-atom RMSD for clustering and rmsd_from_best (default direct). --cuda-kernels cpp|rust selects
             CUDA kernels (default cpp; rust requires --backend cuda). --cuda-mapping
             auto|thread|warp selects host-MC CUDA local-optimization mapping (default auto;
             warp requires --cuda-kernels rust and opt00|opt01). --resident-mc uses
-            Rust PTX and requires CUDA and optimizer opt00 or opt01. --refine-direct
+            Rust PTX and requires CUDA, --search-strategy mc, and optimizer opt00 or opt01. --refine-direct
             none|rescore|minimize (default none) optionally re-evaluates or minimizes
             the retained poses with the direct pair sum and reports it beside the grid score.
             --refine-top-k N selects up to N diverse poses for rescore or minimize;
@@ -141,6 +145,7 @@ dock        Run single-complex MC + local docking on prepared .fdmol inputs into
 screen      Prepared-input batch docking from a JSON task manifest into
             --out-dir/tasks/<task_id>/ plus batch_summary.tsv and batch_manifest.json.
             Receptor grids are cached by (receptor, box, spacing, scoring, backend).
+            Supports --search-strategy mc|lga|csa and --rmsd-metric direct|symmetry.
             --device-ordinals (alias --devices) validates a device list with the multi-GPU
             pool rules (non-empty, non-negative, unique, mutually exclusive with
             --device-ordinal). One ordinal runs on that device; 2+ ordinals start one

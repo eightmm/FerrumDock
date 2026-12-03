@@ -2057,3 +2057,199 @@ fn live_gpu_dock_rust_warp_mapping_3ptb_and_1hsg() {
     fs::remove_dir_all(&dir_solo).unwrap();
     fs::remove_dir_all(&dir_packed).unwrap();
 }
+
+#[test]
+fn cpu_dock_3ptb_lga_csa_and_symmetry_rmsd_end_to_end() {
+    let rec = complex_file("3ptb", "receptor.fdmol").display().to_string();
+    let lig = complex_file("3ptb", "ligand.fdmol").display().to_string();
+    let box_json = complex_file("3ptb", "box.json").display().to_string();
+
+    for (strategy, expected_id) in [("lga", "lga@1"), ("csa", "csa@1")] {
+        let dir_a = temp_dir(&format!("cpu-3ptb-{strategy}-a"));
+        let dir_b = temp_dir(&format!("cpu-3ptb-{strategy}-b"));
+        for dir in [&dir_a, &dir_b] {
+            let out = bin(&[
+                "dock",
+                "--receptor",
+                &rec,
+                "--ligand",
+                &lig,
+                "--box-json",
+                &box_json,
+                "--out-dir",
+                dir.to_str().unwrap(),
+                "--seed",
+                "42",
+                "--exhaustiveness",
+                "2",
+                "--mc-steps",
+                "4",
+                "--local-evals",
+                "64",
+                "--num-modes",
+                "4",
+                "--spacing",
+                "0.75",
+                "--backend",
+                "cpu",
+                "--cpu-threads",
+                "2",
+                "--search-strategy",
+                strategy,
+                "--rmsd-metric",
+                "symmetry",
+            ]);
+            assert!(
+                out.status.success(),
+                "{strategy} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(stdout.contains(&format!("search_strategy = {expected_id}")));
+            assert!(stdout.contains("rmsd_metric = symmetry"));
+            let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
+            assert!(manifest.contains(&format!("\"search_strategy\": \"{expected_id}\"")));
+            assert!(manifest.contains("\"rmsd_metric\": \"symmetry\""));
+            let (reported, rmsd) = verify_complex_outputs(
+                dir,
+                "3ptb",
+                "cpu",
+                "opt00",
+                12,
+                1,
+                " 12 12  0  0  0  0  0  0  0  0999 V2000\n",
+            );
+            assert!(reported < 0.0, "{strategy} reported={reported}");
+            assert!(rmsd.is_finite());
+        }
+        assert_eq!(
+            fs::read_to_string(dir_a.join("scores.tsv")).unwrap(),
+            fs::read_to_string(dir_b.join("scores.tsv")).unwrap()
+        );
+        fs::remove_dir_all(&dir_a).unwrap();
+        fs::remove_dir_all(&dir_b).unwrap();
+    }
+
+    // Multi-seed with non-MC strategy and symmetry RMSD exercises single-parse clone_for_seed.
+    let ms_dir = temp_dir("cpu-3ptb-ms-csa");
+    let ms_out = bin(&[
+        "dock",
+        "--receptor",
+        &rec,
+        "--ligand",
+        &lig,
+        "--box-json",
+        &box_json,
+        "--out-dir",
+        ms_dir.to_str().unwrap(),
+        "--seeds",
+        "42,43",
+        "--exhaustiveness",
+        "2",
+        "--mc-steps",
+        "4",
+        "--local-evals",
+        "64",
+        "--num-modes",
+        "3",
+        "--spacing",
+        "0.75",
+        "--backend",
+        "cpu",
+        "--search-strategy",
+        "csa",
+        "--rmsd-metric",
+        "symmetry",
+    ]);
+    assert!(
+        ms_out.status.success(),
+        "multiseed csa failed: {}",
+        String::from_utf8_lossy(&ms_out.stderr)
+    );
+    let ms_manifest = fs::read_to_string(ms_dir.join("multi_seed_manifest.json")).unwrap();
+    assert!(ms_manifest.contains("\"search_strategy\": \"csa@1\""));
+    assert!(ms_manifest.contains("\"rmsd_metric\": \"symmetry\""));
+    assert!(ms_manifest.contains("\"seeds_completed\": 2"));
+    fs::remove_dir_all(&ms_dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+fn live_gpu_dock_3ptb_lga_csa_and_symmetry_rmsd() {
+    let rec = complex_file("3ptb", "receptor.fdmol").display().to_string();
+    let lig = complex_file("3ptb", "ligand.fdmol").display().to_string();
+    let box_json = complex_file("3ptb", "box.json").display().to_string();
+
+    for (strategy, expected_id, kernels) in [
+        ("lga", "lga@1", "cpp"),
+        ("lga", "lga@1", "rust"),
+        ("csa", "csa@1", "rust"),
+    ] {
+        let dir = temp_dir(&format!("gpu-3ptb-{strategy}-{kernels}"));
+        let out = bin(&[
+            "dock",
+            "--receptor",
+            &rec,
+            "--ligand",
+            &lig,
+            "--box-json",
+            &box_json,
+            "--out-dir",
+            dir.to_str().unwrap(),
+            "--seed",
+            "42",
+            "--exhaustiveness",
+            "4",
+            "--mc-steps",
+            "4",
+            "--local-evals",
+            "64",
+            "--num-modes",
+            "4",
+            "--spacing",
+            "0.5",
+            "--backend",
+            "cuda",
+            "--cuda-kernels",
+            kernels,
+            "--cuda-mapping",
+            "auto",
+            "--search-strategy",
+            strategy,
+            "--rmsd-metric",
+            "symmetry",
+        ]);
+        assert!(
+            out.status.success(),
+            "gpu {strategy}/{kernels} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
+        assert!(manifest.contains(&format!("\"search_strategy\": \"{expected_id}\"")));
+        assert!(manifest.contains("\"rmsd_metric\": \"symmetry\""));
+        assert!(!manifest.contains("\"cuda_execution\": null"));
+        assert!(manifest.contains(&format!("\"cuda_kernels\": \"{kernels}\"")));
+        if kernels == "rust" {
+            assert!(manifest.contains("\"ptx_source\": \"rust-bundled\""));
+        } else {
+            assert!(
+                manifest.contains("\"ptx_source\": \"bundled\"")
+                    || manifest.contains("\"ptx_source\": \"nvcc\"")
+            );
+        }
+        let (reported, _) = verify_complex_outputs(
+            &dir,
+            "3ptb",
+            "cuda",
+            "opt00",
+            12,
+            1,
+            " 12 12  0  0  0  0  0  0  0  0999 V2000\n",
+        );
+        assert!(
+            reported < 0.0,
+            "gpu {strategy}/{kernels} reported={reported}"
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

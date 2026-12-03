@@ -35,10 +35,11 @@ use fd_scoring::default_cpu_threads;
 use crate::dock::{
     checked_effort_for_backend, exec_err, failed_search_total_ms, parse_bounded_threads,
     parse_pos_usize, remove_stale_artifacts, usage_err, validate_cuda_execution_options,
-    BackendKind, BoxSpec, BudgetValue, CudaKernelsKind, CudaMappingKind, DockArgs, DockGrid,
-    GridCharge, HomogeneousBatchKey, PreparedDock, RefineDirectMode, ResidentGroupInput,
-    ScoringKind, SearchFailure, SearchRun, TotalClock, DEFAULT_EXHAUSTIVENESS, DEFAULT_NUM_MODES,
-    DEFAULT_SEED, DEFAULT_SPACING, MAX_CONCURRENT_RESIDENT_STREAMS,
+    validate_search_strategy_options, BackendKind, BoxSpec, BudgetValue, CudaKernelsKind,
+    CudaMappingKind, DockArgs, DockGrid, GridCharge, HomogeneousBatchKey, PreparedDock,
+    RefineDirectMode, ResidentGroupInput, RmsdMetricKind, ScoringKind, SearchFailure, SearchRun,
+    SearchStrategyKind, TotalClock, DEFAULT_EXHAUSTIVENESS, DEFAULT_NUM_MODES, DEFAULT_SEED,
+    DEFAULT_SPACING, MAX_CONCURRENT_RESIDENT_STREAMS,
 };
 use crate::manifest::{check_output_dir_writable, json_escape, write_atomic_artifact};
 
@@ -346,6 +347,8 @@ struct ScreenArgs {
     cuda_kernels: CudaKernelsKind,
     cuda_mapping: CudaMappingKind,
     resident_mc: bool,
+    search_strategy: SearchStrategyKind,
+    rmsd_metric: RmsdMetricKind,
     device_ordinal: i32,
     devices: Vec<i32>,
     optimizer: OptimizerVariant,
@@ -398,6 +401,8 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         "--backend",
         "--cuda-kernels",
         "--cuda-mapping",
+        "--search-strategy",
+        "--rmsd-metric",
         "--optimizer",
         "--scoring",
         "--seed",
@@ -511,6 +516,19 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         values.get("--cuda-mapping").map(String::as_str),
         optimizer,
     )?;
+    let search_strategy = SearchStrategyKind::parse(
+        values
+            .get("--search-strategy")
+            .map(String::as_str)
+            .unwrap_or("mc"),
+    )?;
+    validate_search_strategy_options(search_strategy, resident_mc)?;
+    let rmsd_metric = RmsdMetricKind::parse(
+        values
+            .get("--rmsd-metric")
+            .map(String::as_str)
+            .unwrap_or("direct"),
+    )?;
     let mc_steps =
         BudgetValue::parse_cli(values.get("--mc-steps"), "--mc-steps", BudgetValue::Auto)?;
     let local_evals = BudgetValue::parse_cli(
@@ -573,6 +591,8 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         cuda_kernels,
         cuda_mapping,
         resident_mc,
+        search_strategy,
+        rmsd_metric,
         device_ordinal,
         devices,
         optimizer,
@@ -790,6 +810,8 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
             cuda_kernels: cfg.cuda_kernels,
             cuda_mapping: cfg.cuda_mapping,
             resident_mc: cfg.resident_mc,
+            search_strategy: cfg.search_strategy,
+            rmsd_metric: cfg.rmsd_metric,
             device_ordinal: cfg.device_ordinal,
             seed: cfg.seed,
             exhaustiveness: cfg.exhaustiveness,
@@ -1972,7 +1994,9 @@ fn drive_loop(
                                 };
                                 match outcome {
                                     Ok(run) => {
-                                        stats.packed_tasks += 1;
+                                        if launches > 0 {
+                                            stats.packed_tasks += 1;
+                                        }
                                         per_ticket_runs[ticket_pos].insert(index, (run, cache));
                                         per_ticket_acks[ticket_pos].push((
                                             attempt.id,
@@ -2731,6 +2755,16 @@ fn format_batch_json(
         json_escape(cfg.backend.as_str())
     );
     let _ = writeln!(out, "    \"resident_mc\": {},", cfg.resident_mc);
+    let _ = writeln!(
+        out,
+        "    \"search_strategy\": {},",
+        json_escape(cfg.search_strategy.strategy_id_str())
+    );
+    let _ = writeln!(
+        out,
+        "    \"rmsd_metric\": {},",
+        json_escape(cfg.rmsd_metric.as_str())
+    );
     let cuda_kernels = if cfg.backend != BackendKind::Cuda {
         "none"
     } else {
@@ -3107,6 +3141,11 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     );
     println!("out_dir = {}", cfg.out_dir);
     println!("backend = {}", cfg.backend.as_str());
+    println!(
+        "search_strategy = {}",
+        cfg.search_strategy.strategy_id_str()
+    );
+    println!("rmsd_metric = {}", cfg.rmsd_metric.as_str());
     println!("optimizer = {}", cfg.optimizer.as_str());
     println!("scoring = {}", cfg.scoring.as_str());
     println!("tasks_total = {}", outcome.records.len());
@@ -3658,6 +3697,22 @@ mod tests {
                 "--cuda-mapping",
                 "thread",
             ],
+            vec![
+                "--backend",
+                "cuda",
+                "--resident-mc",
+                "--search-strategy",
+                "lga",
+            ],
+            vec![
+                "--backend",
+                "cuda",
+                "--resident-mc",
+                "--search-strategy",
+                "csa",
+            ],
+            vec!["--search-strategy", "bad"],
+            vec!["--rmsd-metric", "bad"],
         ] {
             let mut full = vec![
                 "--manifest".into(),
@@ -3668,5 +3723,19 @@ mod tests {
             full.extend(bad.into_iter().map(str::to_owned));
             assert_eq!(parse_args(&full).err().map(|e| e.0), Some(2));
         }
+
+        let strat_args = parse_args(&[
+            "--manifest".into(),
+            "m.json".into(),
+            "--out-dir".into(),
+            "out".into(),
+            "--search-strategy".into(),
+            "lga".into(),
+            "--rmsd-metric".into(),
+            "symmetry".into(),
+        ])
+        .unwrap();
+        assert_eq!(strat_args.search_strategy, SearchStrategyKind::Lga);
+        assert_eq!(strat_args.rmsd_metric, RmsdMetricKind::Symmetry);
     }
 }

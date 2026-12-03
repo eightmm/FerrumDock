@@ -188,6 +188,8 @@ pub struct RunManifestInput {
     pub cuda_kernels: Option<String>,
     pub cuda_mapping: Option<String>,
     pub search_execution: String,
+    pub search_strategy: String,
+    pub rmsd_metric: String,
     pub rng_policy: String,
     pub optimizer: String,
     /// `vina` or `vinardo`.
@@ -402,7 +404,7 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
 
     let mut config_canonical = format!(
         "receptor={}|ligand={}|box=({:.6},{:.6},{:.6})x({:.6},{:.6},{:.6})|spacing={:.6}|\
-         seed={}|backend={}|kernels={}|search_exec={}|rng={}|optimizer={}|scoring={}|chains={}|mc_steps={}|local_evals={}|modes={}|rmsd={:.6}",
+         seed={}|backend={}|kernels={}|search_exec={}|search_strategy={}|rmsd_metric={}|rng={}|optimizer={}|scoring={}|chains={}|mc_steps={}|local_evals={}|modes={}|rmsd={:.6}",
         input.receptor.pdbqt_sha256,
         input.ligand.pdbqt_sha256,
         center[0],
@@ -416,6 +418,8 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         input.backend,
         input.cuda_kernels.as_deref().unwrap_or("none"),
         input.search_execution,
+        input.search_strategy,
+        input.rmsd_metric,
         input.rng_policy,
         input.optimizer,
         input.scoring_profile,
@@ -574,6 +578,16 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         out,
         "    \"search_execution\": {},",
         json_escape(&input.search_execution)
+    );
+    let _ = writeln!(
+        out,
+        "    \"search_strategy\": {},",
+        json_escape(&input.search_strategy)
+    );
+    let _ = writeln!(
+        out,
+        "    \"rmsd_metric\": {},",
+        json_escape(&input.rmsd_metric)
     );
     let _ = writeln!(
         out,
@@ -1029,6 +1043,8 @@ mod tests {
             cuda_kernels: Some("rust".to_owned()),
             cuda_mapping: Some("thread-per-pose".to_owned()),
             search_execution: "host-mc".to_owned(),
+            search_strategy: "mc-chains@1".to_owned(),
+            rmsd_metric: "direct".to_owned(),
             rng_policy: "pcg64-host-v1".to_owned(),
             optimizer: "opt00".to_owned(),
             scoring_profile: "vina".to_owned(),

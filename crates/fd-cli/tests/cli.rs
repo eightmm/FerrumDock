@@ -2101,3 +2101,72 @@ fn score_complex_ad4_rejects_unknown_type_and_dock_still_rejects_ad4() {
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn search_strategy_and_rmsd_metric_help_and_invalid_options() {
+    let help = run(&["--help"]);
+    assert!(help.status.success());
+    let help_text = String::from_utf8_lossy(&help.stdout);
+    assert!(help_text.contains("--search-strategy mc|lga|csa"));
+    assert!(help_text.contains("--rmsd-metric direct|symmetry"));
+
+    for (args, expected) in [
+        (
+            vec!["dock", "--search-strategy", "bad"],
+            "unsupported --search-strategy 'bad'",
+        ),
+        (
+            vec!["dock", "--rmsd-metric", "bad"],
+            "unsupported --rmsd-metric 'bad'",
+        ),
+        (
+            vec![
+                "dock",
+                "--backend",
+                "cuda",
+                "--resident-mc",
+                "--search-strategy",
+                "lga",
+            ],
+            "--resident-mc supports only --search-strategy mc",
+        ),
+        (
+            vec![
+                "dock",
+                "--backend",
+                "cuda",
+                "--resident-mc",
+                "--search-strategy",
+                "csa",
+            ],
+            "--resident-mc supports only --search-strategy mc",
+        ),
+        (
+            vec!["screen", "--search-strategy", "bad"],
+            "unsupported --search-strategy 'bad'",
+        ),
+        (
+            vec!["screen", "--rmsd-metric", "bad"],
+            "unsupported --rmsd-metric 'bad'",
+        ),
+        (
+            vec![
+                "screen",
+                "--backend",
+                "cuda",
+                "--resident-mc",
+                "--search-strategy",
+                "lga",
+            ],
+            "--resident-mc supports only --search-strategy mc",
+        ),
+    ] {
+        let result = run(&args);
+        assert_eq!(result.status.code(), Some(2), "args={args:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(expected),
+            "stderr={}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+}

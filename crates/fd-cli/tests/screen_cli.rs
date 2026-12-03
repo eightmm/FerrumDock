@@ -1407,3 +1407,40 @@ fn live_gpu_screen_concurrent_distinct_ligands_resident_mc_matches_sequential() 
 
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn cpu_screen_records_search_strategy_and_symmetry_rmsd() {
+    let dir = scratch("cpu-lga-sym");
+    let manifest = write_manifest(
+        &dir,
+        &[
+            task("a", "3ptb", r#", "seed": 1"#),
+            task("b", "3ptb", r#", "seed": 2"#),
+        ],
+    );
+    let out_dir = dir.join("out");
+    let out = screen(
+        &manifest,
+        &out_dir,
+        &[
+            &FAST[..],
+            &["--search-strategy", "lga", "--rmsd-metric", "symmetry"],
+        ]
+        .concat(),
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("search_strategy = lga@1"));
+    assert!(stdout.contains("rmsd_metric = symmetry"));
+    let batch_manifest = fs::read_to_string(out_dir.join("batch_manifest.json")).unwrap();
+    assert!(batch_manifest.contains("\"search_strategy\": \"lga@1\""));
+    assert!(batch_manifest.contains("\"rmsd_metric\": \"symmetry\""));
+    let task_a = fs::read_to_string(out_dir.join("tasks/a/manifest.json")).unwrap();
+    assert!(task_a.contains("\"search_strategy\": \"lga@1\""));
+    assert!(task_a.contains("\"rmsd_metric\": \"symmetry\""));
+    fs::remove_dir_all(dir).unwrap();
+}
