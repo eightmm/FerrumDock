@@ -631,37 +631,6 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
     if let Some(kernels) = &input.cuda_kernels {
         let _ = writeln!(out, "    \"cuda_kernels\": {},", json_escape(kernels));
     }
-    if let Some(budget) = input.search_strategy_budget {
-        match budget {
-            SearchStrategyBudget::Lga {
-                exhaustiveness,
-                mc_steps,
-                population_size,
-                generations,
-                elite_count,
-                offspring_per_generation,
-            } => {
-                let _ = write!(
-                    config_canonical,
-                    "|exh={exhaustiveness}|mc_steps={mc_steps}|lga_pop={population_size}|lga_gen={generations}|lga_elites={elite_count}|lga_offspring={offspring_per_generation}"
-                );
-            }
-            SearchStrategyBudget::Csa {
-                exhaustiveness,
-                mc_steps,
-                bank_size,
-                rounds,
-                seeds_per_round,
-                children_per_seed,
-                cutoff_decay_rounds,
-            } => {
-                let _ = write!(
-                    config_canonical,
-                    "|exh={exhaustiveness}|mc_steps={mc_steps}|csa_bank={bank_size}|csa_rounds={rounds}|csa_seeds={seeds_per_round}|csa_children={children_per_seed}|csa_decay={cutoff_decay_rounds}"
-                );
-            }
-        }
-    }
     if let Some(mapping) = &input.cuda_mapping {
         let _ = writeln!(out, "    \"cuda_mapping\": {},", json_escape(mapping));
     }
