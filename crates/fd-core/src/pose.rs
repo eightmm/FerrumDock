@@ -737,12 +737,30 @@ impl MolecularKinematics {
         atom_gradients: &[Vec3],
         out_param_grad: &mut [f64],
     ) -> Result<(), EvalError> {
-        let args = (pose, current_coords, atom_gradients, out_param_grad);
-        match &self.tree {
-            None => self.project_gradient_reference(args.0, args.1, args.2, args.3),
+        let args = (pose, current_coords, atom_gradients, &mut *out_param_grad);
+        let result = match &self.tree {
+            None => {
+                return self.project_gradient_reference(
+                    pose,
+                    current_coords,
+                    atom_gradients,
+                    args.3,
+                )
+            }
             Some(t) if self.joints.len() < 8 => self.project_gradient_tree::<9>(t, args),
             Some(t) if self.joints.len() < 24 => self.project_gradient_tree::<25>(t, args),
             Some(t) => self.project_gradient_tree::<{ TREE_MAX_JOINTS + 1 }>(t, args),
+        };
+        // Moment sums can overflow where the per-joint sums do not; the
+        // reference path then decides, so both agree on every finite input.
+        match result {
+            Err(EvalError::NonFinite(_)) => self.project_gradient_reference(
+                pose,
+                current_coords,
+                atom_gradients,
+                out_param_grad,
+            ),
+            other => other,
         }
     }
 
@@ -807,11 +825,18 @@ impl MolecularKinematics {
     /// of all moving-subtree sizes. Agrees with [`Self::apply_pose_reference`]
     /// to roundoff and copies the reference exactly for the identity pose.
     pub fn apply_pose(&self, pose: &Pose, out_coords: &mut [Vec3]) -> Result<(), EvalError> {
-        match &self.tree {
-            None => self.apply_pose_reference(pose, out_coords),
+        let result = match &self.tree {
+            None => return self.apply_pose_reference(pose, out_coords),
             Some(t) if self.joints.len() < 8 => self.apply_pose_tree::<9>(t, pose, out_coords),
             Some(t) if self.joints.len() < 24 => self.apply_pose_tree::<25>(t, pose, out_coords),
             Some(t) => self.apply_pose_tree::<{ TREE_MAX_JOINTS + 1 }>(t, pose, out_coords),
+        };
+        // Composed transforms can overflow for coordinates near `f64::MAX`
+        // where the sequential rotations stay finite; the reference path then
+        // decides, so both agree on every finite input.
+        match result {
+            Err(EvalError::NonFinite(_)) => self.apply_pose_reference(pose, out_coords),
+            other => other,
         }
     }
 
@@ -1456,5 +1481,39 @@ mod fragment_tree_tests {
         assert!(k
             .project_gradient_reference(&pose, &slow, &zero_grad, &mut grad)
             .is_err());
+    }
+
+    #[test]
+    fn extreme_coordinates_fall_back_to_the_reference_path() {
+        let big = 1e308;
+        let coords = vec![Vec3::new(big, big, 0.0), Vec3::new(big, big, 1.0)];
+        let joints = vec![TorsionJoint {
+            parent_atom: 0,
+            child_atom: 1,
+            moving_atoms: vec![],
+        }];
+        let k = MolecularKinematics::new(coords, Vec3::new(big, big, 0.0), joints).unwrap();
+        assert!(k.tree.is_some());
+        let pose = Pose {
+            translation: Vec3::ZERO,
+            orientation: UnitQuaternion::from_rotation_vector(Vec3::new(0.0, 0.0, PI / 2.0))
+                .unwrap(),
+            torsions: vec![0.0],
+        };
+        let mut fast = vec![Vec3::ZERO; 2];
+        let mut slow = vec![Vec3::ZERO; 2];
+        k.apply_pose(&pose, &mut fast).unwrap();
+        k.apply_pose_reference(&pose, &mut slow).unwrap();
+        assert!(fast.iter().all(|v| v.is_finite()));
+        assert_eq!(fast, slow);
+        // Gradients with huge moments take the same fallback and agree too.
+        let grads = vec![Vec3::new(1.0, 2.0, 3.0); 2];
+        let (mut g_fast, mut g_slow) = (vec![0.0; 7], vec![0.0; 7]);
+        let a = k.project_gradient(&pose, &slow, &grads, &mut g_fast);
+        let b = k.project_gradient_reference(&pose, &slow, &grads, &mut g_slow);
+        assert_eq!(a.is_ok(), b.is_ok());
+        if a.is_ok() {
+            assert_eq!(g_fast, g_slow);
+        }
     }
 }

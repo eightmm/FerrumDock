@@ -17,7 +17,7 @@ UFF reference: Rappe et al., JACS 1992, DOI 10.1021/ja00051a040.
 Radius provenance: Bondi/Mantina/RDKit as frozen by EFF-FF.
 FerrumDock's own license decision remains separate (D-015).
 
-## S0: actual CPU direct score-complex route
+## S0: CPU direct reference (CLI route pending)
 
 - Heavy-atom soft-core UFF-style LJ: rho=sqrt(r^2+0.75^2);
   x_ij=sqrt(x_i*x_j), D_ij=sqrt(D_i*D_j), q=(x_ij/rho)^6.
@@ -38,7 +38,13 @@ FerrumDock's own license decision remains separate (D-015).
   The score is lower-is-better, in source energy units (kcal/mol), not free
   energy, and is not passed through Vina's score reporting/rotor correction.
 
-Usage after build:
+Status at this revision: the library and chemistry APIs (`fd_chem::ferrum`,
+`fd_scoring::ferrum`, `fd_scoring::ferrum_interactions`) are implemented and
+tested. The `score-complex --scoring ferrum-s0` CLI route below is the queued
+`fd-cli` follow-up (`ferrum_cmd.rs`); `crates/fd-cli/src/main.rs` currently
+accepts only `vina`, `vinardo` and `ad4`, so the command does not work yet.
+
+Intended usage once that route is wired:
 ```sh
 ferrumdock score-complex --receptor fixtures/pdb_complexes/1stp/receptor.fdmol \
   --ligand fixtures/pdb_complexes/1stp/ligand.fdmol --scoring ferrum-s0
