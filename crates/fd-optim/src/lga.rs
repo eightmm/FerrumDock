@@ -390,6 +390,7 @@ pub fn run_lga_search<E: PoseSearchEvaluator + ?Sized>(
     search.validate()?;
     config.validate()?;
     let torsions = evaluator.active_torsions();
+    search.validate_initial_poses(config.population_size, torsions)?;
     let heavy = evaluator.heavy_atom_indices();
     if heavy.is_empty() {
         return Err(SearchError::EvaluatorMismatch(
@@ -462,7 +463,10 @@ pub fn run_lga_search<E: PoseSearchEvaluator + ?Sized>(
                 retry,
                 pop.len(),
             );
-            starts.push(sample_initial_pose(&mut rng, &search.search_box, torsions)?);
+            starts.push(match &search.initial_poses {
+                Some(poses) => poses[slot].clone(),
+                None => sample_initial_pose(&mut rng, &search.search_box, torsions)?,
+            });
             local.push(rng.next_f64_unit() < config.local_search_rate);
         }
         let (cands, ran) = run.score(&starts, &local, &slots, 0)?;
