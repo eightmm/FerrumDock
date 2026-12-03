@@ -21,6 +21,7 @@
 #![forbid(unsafe_code)]
 
 pub mod document;
+pub mod ensemble;
 pub mod ferrum;
 pub mod gateway;
 pub mod manifest;

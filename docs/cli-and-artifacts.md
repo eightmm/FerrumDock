@@ -22,7 +22,7 @@ Run `ferrumdock --help` for command syntax and
 | `plan` | Validates a design-only docking configuration as a dry run. | Plan on stdout. |
 | `score-pair` | Evaluates one CPU reference pair using manual radii/features, explicit XS types, or explicit AD4 types with `--ad4`. | Pair energy and derivatives on stdout. |
 | `demo` | Runs CPU BFGS on a synthetic quadratic. | Solution, evaluation counts and termination on stdout. |
-| `dock` | Runs single- or multi-seed Monte Carlo search (`--seeds`/`--num-seeds`) with local optimization on prepared inputs using the CPU or CUDA backend. | `poses.pdbqt`, `poses.sdf`, `scores.tsv` and `manifest.json` (`fd-dock-run-v1`) in `--out-dir` (or per-seed under `<out-dir>/seeds/seed_<S>/` plus `multi_seed_summary.tsv` and `multi_seed_manifest.json` `fd-dock-multiseed-v1`) on completion. |
+| `dock` | Runs single- or multi-seed Monte Carlo search (`--seeds`/`--num-seeds`) with local optimization on prepared inputs using the CPU or CUDA backend; experimental external double-ensemble mode accepts receptor and ligand `fdensemble-v1` manifests. | Singleton and multi-seed artifacts as described above, or `manifest.json` (`fd-dock-ensemble-v1`) plus selected ligand poses and matched receptor snapshots for double-ensemble runs. |
 | `screen` | Streams a JSON task manifest (`fd-screen-manifest-v1`) through CPU or CUDA docking with receptor-grid caching and optional CUDA sharding. | Docking artifacts under `--out-dir/tasks/<task_id>/` as available, plus `batch_summary.tsv` and `batch_manifest.json` (`fd-screen-batch-v1`) in `--out-dir`. |
 | `rescore` | Sends retained poses from a completed docking run to an external `fd-rescore-batch-v1` adapter. | `--out-json` (`fd-rescore-result-v1`) and a ranking on stdout. The result records the external score direction and unit alongside the separate empirical score. |
 
@@ -138,6 +138,95 @@ Run `ferrumdock --help` for command syntax and
   the adapter's declared score direction and retains each pose's original dock
   rank. `prepare-input` and `rescore` publish only to new paths.
   [Integrity contract](#5-failure-cancellation-and-output-integrity)
+
+#### External double-ensemble `dock` (experimental, Wave O18)
+
+This mode searches supplied receptor and ligand conformer ensembles. It does
+not generate conformers, flex receptor atoms, infer state relationships or
+calibrate a binding free energy. Use the two versioned manifests and a new
+output directory:
+
+```text
+ferrumdock dock --receptor-ensemble PATH --ligand-ensemble PATH \
+  --out-dir NEW --mc-steps N --local-evals N \
+  --ensemble-max-proposals N --ensemble-max-evaluations N \
+  [--ensemble-starts N] [--seed N] [--spacing A] [--num-modes N] \
+  [--backend cpu|cuda] [--device-ordinal N] [--cpu-threads N | --cpu N]
+```
+
+All four work limits and `--ensemble-starts` are positive integers.
+`--ensemble-starts` defaults to 1. `--device-ordinal` is CUDA-only, while
+`--cpu-threads`/`--cpu` are CPU-only. The path uses Vina `opt00` with
+host-controlled Monte Carlo. Each logical pair/start gets one explicit ligand
+conformer start, initialized with seeded rigid translation and rotation and
+zero torsion offsets. Initialization retries are disabled. Member pairs and
+starts are visited in lexicographic order. Splitting or reordering execution
+preserves each logical start's deterministic seed. Each receptor group gets a
+full, separate grid. The common box and coordinate frame come from the two
+manifests; no automatic alignment is performed.
+
+The proposal reservation is `starts * mc_steps`; the evaluation reservation is
+`starts * ((mc_steps + 1) * local_evals + 1)`, checked before dispatch. The
+candidate-pool objective is matched-receptor raw Vina direct intermolecular
+plus intramolecular energy. Search penalties, pose validity and per-start
+reported scores remain separate. One best feasible candidate is retained per
+start, then CPU direct rescoring is performed once per candidate. Clustering
+uses exact symmetry-aware ligand heavy-atom RMSD in the receptor frame. It
+keeps the first basin within the configured cutoff and retains the best
+candidate per receptor in each basin, with the final set capped by
+`--num-modes`.
+
+Both inputs use ASCII `fdensemble-v1` manifests with `key=value` headers and
+space-delimited member and mapping rows. This example maps a single atom in a
+synthetic receptor member.
+
+```text
+fdensemble-v1
+role=receptor
+state_id=state-A
+reference=rec-A1
+frame=prepared-frame-1
+center=1.0,2.0,3.0
+size=20.0,20.0,20.0
+member rec-A1 members/rec-A1.fdmol prep-tool-1.0
+atom rec-A1 C1 1
+```
+
+The ligand manifest uses `role=ligand`; its member and atom rows have the same
+shape. `reference` and `frame` are
+preparer-declared identifiers. Member paths
+are relative `fdmol-v1` paths rooted at the manifest directory and may not
+contain symlinks, `.` or `..` traversal. Keep the input files and their
+directory tree stable during loading. `member` rows declare member ID,
+relative path and generator ID. `atom` rows map every atom, including
+hydrogens, from member ID and canonical atom ID to prepared serial. Receptor
+`mobile CANONICAL_ID` rows identify optional mobile side-chain atoms across the
+ensemble. Inputs are capped
+at 32 members per ensemble, 1024 pairs, 4096 logical starts, and 64 MiB of
+original snapshots per ensemble. Fixed atoms use a 0.001 A tolerance.
+
+Members must retain the same prepared graph/types and exact numeric partial
+charges. Optional formal charge, isotope and retained-parent identity must
+match, including the absence of an annotation. The loader checks relative
+stereochemistry and recognized Meeko atom and hydrogen mappings. The preparer
+establishes absolute stereochemistry and chemical state and declares the
+common frame. Receptors stay rigid, and ranking uses an empirical objective.
+
+The command reserves a new output directory before search.
+`work-ledger.jsonl` (`fd-dock-ensemble-work-v1`) records the reserved work,
+dispatched attempts, and completed outcomes. After an interruption, use
+newline-terminated rows as evidence and treat a dispatch without a terminal
+row as having unknown effort. Automatic resume remains open. An existing
+destination is rejected before another search starts.
+
+`manifest.json` (`fd-dock-ensemble-v1`) is published last. It records input and
+molecular artifact SHA-256 digests, per-start and per-candidate outcomes, and the known
+portion of any interrupted work. Each selected ligand pose links to a matched
+receptor PDBQT and a loadable `fdmol-v1` snapshot. Invalid combinations such as
+singleton inputs, explicit CLI box arguments, automatic budgets, `--resident-mc`,
+and overwrite options exit 2 before dispatch. Runtime failures exit 1. See
+[WS20](workstreams/20-double-ensemble-docking.md) for the remaining comparison
+and implementation gates.
 
 Exit 0 indicates success. Exit 1 covers execution failures, including a demo
 that fails to converge and a docking search with `no_valid_pose`. Exit 2 covers

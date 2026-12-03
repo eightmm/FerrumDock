@@ -280,6 +280,24 @@ The profile and adapter contracts are in
 | FD-014.03 | .01 | AD4 profile if prioritized | **CPU pair + grid + map reader implemented:** typed AD4.2 radial energies and Cartesian gradients (`ad4`), CPU FP64 trilinear grid (`ad4_grid`) with `ReceptorCellList` binning, and strict AutoGrid `.map` parser/evaluator (`ad4_map`). AD4 GPU grids and `dock`/`screen` integration remain open |
 | FD-014.04 | .01 | Documented custom term/weight extension mechanism | **CPU pair scope + F0/F1 profiles implemented:** validated weighted combinations of Gaussian, repulsion, hydrophobic, H-bond, Lennard-Jones 12–6, electrostatic and desolvation terms plus `ElementRadialProfile` and `ElementFeatureProfile` (`custom`), with Cartesian derivatives. Device and molecular-search integration remain open |
 
+## WS20 — External double-ensemble docking (Wave O18)
+
+The experimental `dock --receptor-ensemble ... --ligand-ensemble ...` path
+accepts externally prepared `fdensemble-v1` inputs and writes
+`fd-dock-ensemble-v1` output. The initial E20-01–03 scope covers validation of
+member identity and chemistry, bounded deterministic pair/start planning,
+CPU/CUDA execution with independent receptor grids, common-reference candidate
+pooling, symmetry-aware clustering, matched receptor snapshots, and partial
+work accounting. It uses Vina host-MC `opt00` with external conformers and
+rigid receptor members. Physical multi-GPU execution and comparative
+performance or quality remain open. [CLI contract](cli-and-artifacts.md#external-double-ensemble-dock-experimental-wave-o18),
+[Release evidence](release-checklist.md),
+[WS20 plan](workstreams/20-double-ensemble-docking.md)
+
+E20-04–08 remain deferred: optional conformer generators, adaptive search,
+flexible receptor refinement, grid optimization and comparative scientific /
+performance evidence. Project decision #40 also remains deferred.
+
 ## 5. Deferred topics, retained without making them release gates
 
 | Topic | Prerequisite and reason to revisit |

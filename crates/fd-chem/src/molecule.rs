@@ -18,7 +18,8 @@ use fd_core::{EvalError, MolecularKinematics, TorsionJoint, Vec3};
 use fd_scoring::{MolecularSystem, ScoringProfileId, SearchBox, VinaPairScorer, XsSiteTemplate};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
 use std::path::{Component, Path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -349,6 +350,7 @@ pub enum PrepareError {
         serial: u32,
         parent_serial: u32,
     },
+    ResourceLimit(&'static str),
 }
 
 impl fmt::Display for PrepareError {
@@ -445,6 +447,7 @@ impl fmt::Display for PrepareError {
                 "retained_parent {parent_serial} is not the bonded heavy parent of hydrogen \
                  serial {serial}"
             ),
+            Self::ResourceLimit(limit) => write!(f, "prepared snapshot exceeds {limit}"),
         }
     }
 }
@@ -493,7 +496,7 @@ pub fn load_prepared_molecule(manifest_path: &Path) -> Result<PreparedMolecule, 
         .unwrap_or_else(|| Path::new(""))
         .join(relative);
     let bytes = fs::read(&pdbqt_path).map_err(io(&pdbqt_path))?;
-    prepare_from_bytes(manifest, &bytes)
+    prepare_from_bytes(manifest, &bytes, None)
 }
 
 /// Prepare from in-memory manifest and PDBQT text. A `pdbqt` path in the
@@ -502,10 +505,230 @@ pub fn prepare_molecule(
     manifest_text: &str,
     pdbqt_text: &str,
 ) -> Result<PreparedMolecule, PrepareError> {
-    prepare_from_bytes(parse_manifest(manifest_text)?, pdbqt_text.as_bytes())
+    prepare_from_bytes(parse_manifest(manifest_text)?, pdbqt_text.as_bytes(), None)
 }
 
-fn prepare_from_bytes(manifest: Manifest, bytes: &[u8]) -> Result<PreparedMolecule, PrepareError> {
+/// The ensemble supplies credits before parsing, including a limit for the
+/// derived bonded exclusions, whose count does not scale with file size alone.
+pub(crate) struct SnapshotLimits {
+    pub atoms: usize,
+    pub branches: usize,
+    pub manifest_bytes: usize,
+    pub pdbqt_bytes: usize,
+    pub total_bytes: usize,
+    pub exclusions: usize,
+    pub remark_count: usize,
+    pub remark_bytes: usize,
+}
+
+#[derive(Debug)]
+pub(crate) struct PreparedSnapshot {
+    pub molecule: PreparedMolecule,
+    pub manifest_bytes: Vec<u8>,
+    pub pdbqt_bytes: Vec<u8>,
+}
+
+pub(crate) fn load_prepared_snapshot(
+    root: &Path,
+    relative: &Path,
+    limits: &SnapshotLimits,
+) -> Result<PreparedSnapshot, PrepareError> {
+    let manifest_bytes = read_snapshot_file(
+        root,
+        relative,
+        limits.manifest_bytes.min(limits.total_bytes),
+    )?;
+    let manifest_text = std::str::from_utf8(&manifest_bytes).map_err(|_| ParseError::NonAscii)?;
+    let bond_limit = limits
+        .atoms
+        .checked_mul(4)
+        .ok_or(PrepareError::ResourceLimit("fdmol bond count"))?;
+    let mut atom_metadata = 0;
+    let mut bonds = 0;
+    for line in manifest_text.lines() {
+        match line.trim_start().split(' ').next() {
+            Some("atom") => atom_metadata += 1,
+            Some("bond") => bonds += 1,
+            _ => {}
+        }
+        if atom_metadata > limits.atoms || bonds > bond_limit {
+            return Err(PrepareError::ResourceLimit(
+                "fdmol atom metadata or bond count",
+            ));
+        }
+    }
+    let manifest = parse_manifest(manifest_text)?;
+    let pdbqt = manifest
+        .pdbqt_path
+        .as_deref()
+        .ok_or(PrepareError::MissingPdbqtPath)?;
+    let pdbqt = Path::new(pdbqt);
+    if !safe_snapshot_path(pdbqt) {
+        return Err(PrepareError::UnsafePdbqtPath(pdbqt.display().to_string()));
+    }
+    let pdbqt = relative
+        .parent()
+        .unwrap_or_else(|| Path::new(""))
+        .join(pdbqt);
+    let pdbqt_bytes = read_snapshot_file(
+        root,
+        &pdbqt,
+        limits
+            .pdbqt_bytes
+            .min(limits.total_bytes - manifest_bytes.len()),
+    )?;
+    let pdbqt_text = std::str::from_utf8(&pdbqt_bytes).map_err(|_| ParseError::NonAscii)?;
+    let mut atoms = 0;
+    let mut branches = 0;
+    let mut remark_count = 0;
+    let mut remark_bytes = 0;
+    for line in pdbqt_text.lines() {
+        if line.starts_with("ATOM") || line.starts_with("HETATM") {
+            atoms += 1;
+        }
+        match line.split_ascii_whitespace().next() {
+            Some("BRANCH") => branches += 1,
+            Some("REMARK") => {
+                // Match the document readers, including indented records.
+                remark_count += 1;
+                remark_bytes += line.len();
+                if remark_count > limits.remark_count {
+                    return Err(PrepareError::ResourceLimit("PDBQT REMARK count limit"));
+                }
+                if remark_bytes > limits.remark_bytes {
+                    return Err(PrepareError::ResourceLimit("PDBQT REMARK text byte limit"));
+                }
+            }
+            _ => {}
+        }
+        if atoms > limits.atoms || branches > limits.branches {
+            return Err(PrepareError::ResourceLimit(
+                "PDBQT atom or active branch count",
+            ));
+        }
+    }
+    let molecule = prepare_from_bytes(manifest, &pdbqt_bytes, Some(limits.exclusions))?;
+    Ok(PreparedSnapshot {
+        molecule,
+        manifest_bytes,
+        pdbqt_bytes,
+    })
+}
+
+fn safe_snapshot_path(relative: &Path) -> bool {
+    relative.to_str().is_some_and(|path| {
+        !path.is_empty()
+            && path.is_ascii()
+            && !path
+                .bytes()
+                .any(|b| b.is_ascii_control() || matches!(b, b'\\' | b':'))
+            && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+            && relative
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+    })
+}
+
+/// Read exact bytes through one regular-file descriptor under a canonical root.
+/// This path-based check assumes the caller keeps the input tree stable
+/// throughout the load. It does not pin the root directory's identity or
+/// provide a transactional snapshot of concurrently modified files.
+/// Linux also verifies the opened descriptor's location and uses a nonblocking
+/// no-follow open to handle a final path swapped after the initial stat.
+/// Elsewhere an open racing with replacement by a special file can block
+/// before the descriptor's type is checked.
+pub(crate) fn read_snapshot_file(
+    root: &Path,
+    relative: &Path,
+    limit: usize,
+) -> Result<Vec<u8>, PrepareError> {
+    let path = root.join(relative);
+    let io_error = |error| PrepareError::Io {
+        path: path.display().to_string(),
+        error,
+    };
+    let unsafe_path = || {
+        io_error(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "snapshot requires a regular file under the manifest directory without symlinks",
+        ))
+    };
+    if !safe_snapshot_path(relative) {
+        return Err(unsafe_path());
+    }
+    let mut current = root.to_path_buf();
+    let mut parts = relative.components().peekable();
+    while let Some(part) = parts.next() {
+        current.push(part);
+        let kind = fs::symlink_metadata(&current)
+            .map_err(io_error)?
+            .file_type();
+        let valid = if parts.peek().is_some() {
+            kind.is_dir()
+        } else {
+            kind.is_file()
+        };
+        if !valid {
+            return Err(unsafe_path());
+        }
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW differs between ARM and the supported x86 Linux targets.
+        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+        const O_NOFOLLOW: i32 = 0x8000;
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+        const O_NOFOLLOW: i32 = 0x20000;
+        const O_NONBLOCK: i32 = 0x800;
+        options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    let file = options.open(&path).map_err(io_error)?;
+    let meta = file.metadata().map_err(io_error)?;
+    if !meta.is_file() || path.canonicalize().map_err(io_error)? != path {
+        return Err(unsafe_path());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let target =
+            fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).map_err(io_error)?;
+        if target != path {
+            return Err(unsafe_path());
+        }
+    }
+    let byte_limit = || {
+        io_error(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("snapshot exceeds its remaining or per-file limit of {limit} bytes"),
+        ))
+    };
+    if meta.len() > limit as u64 {
+        return Err(byte_limit());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(io_error)?;
+    if bytes.len() > limit {
+        return Err(byte_limit());
+    }
+    if bytes.split(|&b| b == b'\n').any(|line| line.len() > 4096) {
+        return Err(io_error(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "snapshot line exceeds 4096 bytes",
+        )));
+    }
+    Ok(bytes)
+}
+
+fn prepare_from_bytes(
+    manifest: Manifest,
+    bytes: &[u8],
+    max_exclusions: Option<usize>,
+) -> Result<PreparedMolecule, PrepareError> {
     let computed = sha256_hex(bytes);
     if let Some(declared) = &manifest.declared_sha256 {
         if *declared != computed {
@@ -656,7 +879,7 @@ fn prepare_from_bytes(manifest: Manifest, bytes: &[u8]) -> Result<PreparedMolecu
 
     let vina_effective_torsions = effective_torsions(&raw_atoms, &adjacency, &bond_by_pair);
     let fragments = rigid_fragments(&adjacency, &bond_by_pair);
-    let bonded_exclusions = bonded_exclusions(&adjacency);
+    let bonded_exclusions = bonded_exclusions(&adjacency, max_exclusions)?;
     let atoms = raw_atoms
         .into_iter()
         .zip(xs_types)
@@ -840,7 +1063,10 @@ fn rigid_fragments(
     fragments.into_iter().flatten().collect()
 }
 
-fn bonded_exclusions(adjacency: &[Vec<usize>]) -> BTreeMap<(usize, usize), u8> {
+fn bonded_exclusions(
+    adjacency: &[Vec<usize>],
+    limit: Option<usize>,
+) -> Result<BTreeMap<(usize, usize), u8>, PrepareError> {
     let mut pairs = BTreeMap::new();
     for source in 0..adjacency.len() {
         let mut distance = BTreeMap::from([(source, 0_u8)]);
@@ -856,12 +1082,12 @@ fn bonded_exclusions(adjacency: &[Vec<usize>]) -> BTreeMap<(usize, usize), u8> {
                 });
             }
         }
-        pairs.extend(
-            distance
-                .into_iter()
-                .filter(|&(target, _)| target > source)
-                .map(|(target, depth)| ((source, target), depth)),
-        );
+        for (target, depth) in distance.into_iter().filter(|&(target, _)| target > source) {
+            if limit == Some(pairs.len()) {
+                return Err(PrepareError::ResourceLimit("total bonded exclusion count"));
+            }
+            pairs.insert((source, target), depth);
+        }
     }
-    pairs
+    Ok(pairs)
 }

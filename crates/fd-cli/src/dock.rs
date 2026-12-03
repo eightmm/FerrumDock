@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
+use fd_chem::ensemble::EnsembleMember;
 use fd_chem::{
     build_molecular_system_with_profile, load_prepared_molecule, sha256_hex, BondOrder, Element,
     PreparedMolecule,
@@ -27,10 +28,10 @@ use fd_cuda::{
 use fd_optim::csa::CsaConfig;
 use fd_optim::lga::LgaConfig;
 use fd_optim::mc_search::{
-    derive_stream_rng, optimize_pose_local, run_mc_search_batch_with_evals, CandidatePose,
-    LocalOptConfig, LocalOptOutcome, LocalTermination, McSearchResult, OptimizerVariant,
-    PoseEnergy, PoseEvaluation, PoseSearchEvaluator, RngPhase, SearchAccounting, SearchBoxBounds,
-    SearchConfig, SearchError, SearchStopReason,
+    derive_stream_rng, optimize_pose_local, run_mc_search, run_mc_search_batch_with_evals,
+    CandidatePose, LocalOptConfig, LocalOptOutcome, LocalTermination, McSearchResult,
+    OptimizerVariant, PoseEnergy, PoseEvaluation, PoseSearchEvaluator, RngPhase, SearchAccounting,
+    SearchBoxBounds, SearchConfig, SearchError, SearchStopReason,
 };
 use fd_optim::rmsd::{
     cluster_top_k, compute_rmsd, direct_rmsd, validate_pose_geometry, AutomorphismGroup,
@@ -49,6 +50,8 @@ use fd_scoring::{
     XS_TYPE_COUNT,
 };
 
+use crate::ensemble_dock::PairAttempts;
+use crate::ensemble_output::{PairCandidate, SearchEvaluations, StartRecord};
 use crate::manifest::SearchOptInSummary;
 use crate::manifest::{
     check_output_dir_writable, format_manifest_json, format_scores_tsv_with_refinement,
@@ -2374,6 +2377,44 @@ impl GpuGridEvaluator<'_> {
     }
 }
 
+/// Explicit-start MC has one initialization solve, followed by one solve per
+/// proposal. Count attempted proposals at the evaluator boundary so a search
+/// error does not drop the proposals already handed to the optimizer.
+struct EnsembleMcEvaluator<'a, E> {
+    inner: &'a E,
+    local_solves: Cell<usize>,
+}
+
+impl<E: PoseSearchEvaluator> PoseSearchEvaluator for EnsembleMcEvaluator<'_, E> {
+    fn active_torsions(&self) -> usize {
+        self.inner.active_torsions()
+    }
+
+    fn heavy_atom_indices(&self) -> &[usize] {
+        self.inner.heavy_atom_indices()
+    }
+
+    fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+        self.inner.evaluate_pose(pose)
+    }
+
+    fn evaluate_batch(&self, poses: &[Pose]) -> Vec<Result<PoseEvaluation, EvalError>> {
+        self.inner.evaluate_batch(poses)
+    }
+
+    fn optimize_batch(
+        &self,
+        starts: &[Pose],
+        config: &LocalOptConfig,
+        max_evaluations_per_pose: &[usize],
+    ) -> Result<Vec<Result<LocalOptOutcome, SearchError>>, SearchError> {
+        self.local_solves
+            .set(self.local_solves.get() + starts.len());
+        self.inner
+            .optimize_batch(starts, config, max_evaluations_per_pose)
+    }
+}
+
 impl PoseSearchEvaluator for GpuGridEvaluator<'_> {
     fn active_torsions(&self) -> usize {
         self.system.kinematics.joints().len()
@@ -3079,6 +3120,22 @@ enum GridData {
     Gpu(GpuReceptorGrid),
 }
 
+enum PreparedBoxSource {
+    Json,
+    Flags,
+    Ensemble,
+}
+
+impl PreparedBoxSource {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Json => "box-json",
+            Self::Flags => "cli-flags",
+            Self::Ensemble => "ensemble-manifest",
+        }
+    }
+}
+
 /// A built receptor grid plus the cost of building it.
 pub(crate) struct DockGrid {
     data: GridData,
@@ -3224,14 +3281,48 @@ impl PreparedDock {
             .map_err(|e| usage_err(format!("{}: {e}", cfg.ligand_path)))?;
 
         let (search_box, box_source) = match &cfg.box_spec {
-            BoxSpec::JsonFile(path) => (load_box_json(path)?, "box-json".to_owned()),
+            BoxSpec::JsonFile(path) => (load_box_json(path)?, PreparedBoxSource::Json),
             BoxSpec::Explicit { center, size } => (
                 SearchBox::new(*center, *size)
                     .map_err(|e| usage_err(format!("invalid box: {e}")))?,
-                "cli-flags".to_owned(),
+                PreparedBoxSource::Flags,
             ),
         };
+        Self::prepare_loaded(
+            cfg,
+            (receptor, receptor_bytes),
+            (ligand, ligand_bytes),
+            search_box,
+            box_source,
+            prepare_start,
+        )
+    }
 
+    pub(crate) fn prepare_ensemble_pair(
+        cfg: &DockArgs,
+        receptor: &EnsembleMember,
+        ligand: &EnsembleMember,
+        search_box: SearchBox,
+    ) -> Result<Self, (u8, String)> {
+        let prepare_start = Instant::now();
+        Self::prepare_loaded(
+            cfg,
+            (receptor.molecule.clone(), receptor.manifest_bytes.clone()),
+            (ligand.molecule.clone(), ligand.manifest_bytes.clone()),
+            search_box,
+            PreparedBoxSource::Ensemble,
+            prepare_start,
+        )
+    }
+
+    fn prepare_loaded(
+        cfg: &DockArgs,
+        (receptor, receptor_bytes): (PreparedMolecule, Vec<u8>),
+        (ligand, ligand_bytes): (PreparedMolecule, Vec<u8>),
+        search_box: SearchBox,
+        box_source: PreparedBoxSource,
+        prepare_start: Instant,
+    ) -> Result<Self, (u8, String)> {
         let profile = cfg.scoring.profile();
         let system = build_molecular_system_with_profile(
             &receptor,
@@ -3271,12 +3362,16 @@ impl PreparedDock {
         let resolved_local_evals = cfg
             .local_evals
             .resolve_local_evals(ligand.active_torsion_count);
-        checked_effort_for_backend(
-            cfg.backend,
-            cfg.exhaustiveness,
-            resolved_mc_steps,
-            resolved_local_evals,
-        )?;
+        // The ensemble planner has already checked effort for explicit
+        // initialization, which has no legacy random-start retries.
+        if !matches!(box_source, PreparedBoxSource::Ensemble) {
+            checked_effort_for_backend(
+                cfg.backend,
+                cfg.exhaustiveness,
+                resolved_mc_steps,
+                resolved_local_evals,
+            )?;
+        }
         if cfg.resident_mc
             && resolved_mc_steps
                 .checked_add(4)
@@ -3308,7 +3403,7 @@ impl PreparedDock {
             receptor_bytes,
             ligand_bytes,
             search_box,
-            box_source,
+            box_source: box_source.as_str().to_owned(),
             system,
             heavy_indices,
             resolved_mc_steps,
@@ -3486,6 +3581,226 @@ impl PreparedDock {
             evaluator = evaluator.with_diagonal_precondition();
         }
         Ok(evaluator)
+    }
+
+    pub(crate) fn ensemble_rmsd_metric(
+        ligand: &PreparedMolecule,
+    ) -> Result<RmsdMetric, (u8, String)> {
+        let heavy_indices = heavy_atom_indices(ligand);
+        if heavy_indices.is_empty() {
+            return Err(usage_err(
+                "ensemble reference ligand contains no heavy atoms",
+            ));
+        }
+        let info = build_rmsd_metric(ligand, &heavy_indices, RmsdMetricKind::Symmetry)?;
+        if !info.exact || info.symmetry_fallback.is_some() {
+            return Err(usage_err(format!(
+                "ensemble reference ligand requires exact symmetry RMSD ({}; {})",
+                info.metric_name,
+                info.symmetry_fallback
+                    .unwrap_or("inexact automorphism group")
+            )));
+        }
+        Ok(info.metric)
+    }
+
+    /// Run one explicit-start chain at a time. A pair reuses its own evaluator
+    /// and CUDA workspace while the enclosing receptor group owns the grid.
+    pub(crate) fn search_ensemble_pair(
+        &self,
+        grid: &DockGrid,
+        session: Option<&CudaSession>,
+        device_budget_bytes: u64,
+        attempts: &mut PairAttempts<'_>,
+    ) -> Result<(), (u8, String)> {
+        match (&grid.data, session) {
+            (GridData::Cpu(grid), None) => {
+                let evaluator = match self.cpu_grid_evaluator(grid) {
+                    Ok(evaluator) => evaluator,
+                    Err((_, error)) => return attempts.fail_before_search(&error),
+                };
+                self.run_ensemble_starts(
+                    &evaluator,
+                    || {
+                        (
+                            evaluator.observed_evaluations.swap(0, Ordering::Relaxed),
+                            None,
+                        )
+                    },
+                    attempts,
+                )
+            }
+            (GridData::Gpu(grid), Some(session)) => {
+                let evaluator =
+                    match self.ensemble_gpu_evaluator(grid, session, device_budget_bytes) {
+                        Ok(evaluator) => evaluator,
+                        Err((_, error)) => return attempts.fail_before_search(&error),
+                    };
+                self.run_ensemble_starts(
+                    &evaluator,
+                    || {
+                        (
+                            evaluator.observed_evaluations.replace(0),
+                            evaluator.fatal_cuda_error.borrow().clone(),
+                        )
+                    },
+                    attempts,
+                )
+            }
+            _ => attempts.fail_before_search("grid backend does not match the requested backend"),
+        }
+    }
+
+    fn ensemble_gpu_evaluator<'a>(
+        &'a self,
+        grid: &'a GpuReceptorGrid,
+        session: &CudaSession,
+        device_budget_bytes: u64,
+    ) -> Result<GpuGridEvaluator<'a>, (u8, String)> {
+        let ligand_desc = build_cuda_ligand_desc(&self.ligand, &self.system, self.cfg.scoring)?;
+        if self
+            .cuda_workspace_device_bytes()
+            .is_none_or(|n| n > device_budget_bytes)
+        {
+            return Err(usage_err(
+                "ensemble CUDA grid and local optimizer workspace exceed the device memory limit",
+            ));
+        }
+        let mapping = resolve_cuda_local_opt_mapping(
+            self.cfg.cuda_mapping,
+            self.cfg.optimizer,
+            ligand_desc.atoms.len(),
+            ligand_desc.joints.len(),
+            ligand_desc.intra_pairs.len(),
+            self.cfg.exhaustiveness,
+            u32::try_from(session.device_info().multiprocessor_count).ok(),
+        );
+        let workspace = session
+            .create_local_opt_workspace(
+                grid,
+                &ligand_desc,
+                self.cfg.scoring.cuda().default_weights(),
+                self.cfg.exhaustiveness,
+            )
+            .map_err(|e| exec_err(format!("CUDA local optimizer workspace failed: {e}")))?;
+        Ok(GpuGridEvaluator {
+            system: &self.system,
+            gpu_grid: grid,
+            workspace: RefCell::new(workspace),
+            mapping,
+            heavy_indices: &self.heavy_indices,
+            device_ordinal: self.cfg.device_ordinal,
+            charge: GridCharge::default(),
+            timing_acc: RefCell::new(None),
+            last_error: RefCell::new(None),
+            fatal_cuda_error: RefCell::new(None),
+            observed_evaluations: Cell::new(0),
+            failed_energy_only_evaluations: Cell::new(0),
+        })
+    }
+
+    pub(super) fn run_ensemble_starts<E: PoseSearchEvaluator>(
+        &self,
+        evaluator: &E,
+        observed_work: impl Fn() -> (usize, Option<String>),
+        attempts: &mut PairAttempts<'_>,
+    ) -> Result<(), (u8, String)> {
+        let evaluator = EnsembleMcEvaluator {
+            inner: evaluator,
+            local_solves: Cell::new(0),
+        };
+        let mut device_failed = false;
+        for (offset, record) in attempts.records.iter_mut().enumerate() {
+            let ordinal = attempts.first_ordinal + offset;
+            let mut config = self.search_cfg.clone();
+            let mut candidate_count = 0;
+            if device_failed {
+                record.error = Some("CUDA workspace previously failed in this pair".to_owned());
+            } else if let Err(error) = crate::ensemble_dock::configure_start(
+                &record.id,
+                &mut config,
+                evaluator.active_torsions(),
+            ) {
+                record.error = Some(format!("explicit conformer start failed: {error}"));
+            } else {
+                attempts.ledger.dispatch(ordinal, record)?;
+                evaluator.local_solves.set(0);
+                let result = run_mc_search(&evaluator, &config);
+                record.proposals = Some(evaluator.local_solves.get().saturating_sub(1));
+                let (observed, device_failure) = observed_work();
+                if let Some(error) = device_failure {
+                    device_failed = true;
+                    record.search_evaluations = SearchEvaluations::AtLeast(observed);
+                    record.error = Some(format!(
+                        "CUDA MC search failed after {observed} observed search evaluations (remaining work unknown): {error}"
+                    ));
+                } else {
+                    record.search_evaluations = SearchEvaluations::Known(observed);
+                    let candidate = result
+                        .map_err(|e| format!("MC search failed: {e}"))
+                        .and_then(|search| {
+                            self.ensemble_candidate(&search, ordinal, record)
+                                .map_err(|(_, error)| error)
+                        });
+                    match candidate {
+                        Ok(candidate) => {
+                            attempts.candidates.push(candidate);
+                            candidate_count = 1;
+                        }
+                        Err(error) => record.error = Some(error),
+                    }
+                }
+            }
+            attempts.ledger.terminal(ordinal, record, candidate_count)?;
+        }
+        Ok(())
+    }
+
+    fn ensemble_candidate(
+        &self,
+        search: &McSearchResult,
+        start_ordinal: usize,
+        record: &mut StartRecord,
+    ) -> Result<PairCandidate, (u8, String)> {
+        let candidate = search.candidates.first().ok_or_else(|| {
+            exec_err(format!(
+                "no_valid_pose: {:?} with zero feasible candidates",
+                search.stop_reason
+            ))
+        })?;
+        let direct_evaluator = CpuDirectEvaluator::new(&self.system, &self.heavy_indices);
+        let direct = direct_evaluator.evaluate_pose(&candidate.pose);
+        record.direct_evaluations = direct_evaluator.observed_evaluations.get();
+        let direct = direct_energy_breakdown(
+            &direct
+                .map_err(|e| {
+                    exec_err(format!(
+                        "direct evaluation failed for candidate {}: {e}",
+                        candidate.candidate_id
+                    ))
+                })?
+                .energy,
+        );
+        let torsion_acc = TorsionAccounting {
+            vina_effective_torsions: self.ligand.vina_effective_torsions,
+            active_torsion_count: self.ligand.active_torsion_count,
+            reported_torsdof: self.ligand.reported_torsdof,
+        };
+        let original = build_grid_pose_records(
+            std::slice::from_ref(candidate),
+            torsion_acc,
+            profile_for(self.cfg.scoring.profile()).rotor_weight(),
+            &self.search_cfg.rmsd_metric,
+        )?
+        .pop()
+        .expect("one candidate produces one grid pose record");
+        Ok(PairCandidate {
+            start_ordinal,
+            receptor_index: record.receptor_index,
+            ligand_index: record.ligand_index,
+            original,
+            direct,
+        })
     }
 
     pub(crate) fn search_homogeneous_batch_cpu(
@@ -5572,6 +5887,9 @@ impl DockGrid {
 
 /// Entry point for `ferrumdock dock`.
 pub fn run(args: &[String]) -> Result<(), (u8, String)> {
+    if crate::ensemble_dock::requested(args) {
+        return crate::ensemble_dock::run(args);
+    }
     let total_start = Instant::now();
     let (cfg, seeds, refine_direct, refine_selection) = parse_dock_args_full(args)?;
     if seeds.len() >= 2 {
@@ -6145,7 +6463,10 @@ fn run_multiseed_dock(
 }
 
 /// Grid node counts along each axis, matching `ReceptorGrid`'s lattice.
-fn grid_node_counts(search_box: &SearchBox, spacing: f64) -> Result<[usize; 3], (u8, String)> {
+pub(crate) fn grid_node_counts(
+    search_box: &SearchBox,
+    spacing: f64,
+) -> Result<[usize; 3], (u8, String)> {
     if !spacing.is_finite() || spacing <= 0.0 {
         return Err(usage_err("grid spacing must be finite and positive"));
     }

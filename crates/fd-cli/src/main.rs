@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod dock;
+mod ensemble_dock;
+mod ensemble_output;
 mod ferrum_cmd;
 mod ferrum_features;
 mod inspect_input;
@@ -73,6 +75,11 @@ USAGE:
                   [--refine-direct none|rescore|minimize] [--refine-top-k N]
                   [--restraints-json PATH] [--init-sampler random|halton]
                   [--precondition none|diagonal] [--overwrite]
+  ferrumdock dock --receptor-ensemble PATH --ligand-ensemble PATH --out-dir DIR
+                  --mc-steps N --local-evals N
+                  --ensemble-max-proposals N --ensemble-max-evaluations N
+                  [--ensemble-starts N] [--backend cpu|cuda] [--device-ordinal N]
+                  [--spacing ANGSTROM] [--num-modes N] [--seed N] [--cpu-threads N | --cpu N]
   ferrumdock screen --manifest PATH --out-dir DIR [--backend cpu|cuda] [--resident-mc]
                   [--cuda-mapping auto|thread|warp]
                   [--search-strategy mc|lga|csa] [--rmsd-metric direct|symmetry]
@@ -163,6 +170,12 @@ dock        Run single-complex global + local docking on prepared .fdmol inputs 
             scrambled Halton cohort (no initialization retries); --precondition diagonal
             solves local optimizations in geometry-scaled coordinates (opt00|opt01 only).
             Defaults are unchanged: no restraints, random starts, no preconditioning.
+            Double-ensemble docking uses prepared fdensemble-v1 manifests and their shared
+            box. It uses Vina scoring, host MC and opt00 with one chain per logical
+            start (default one start per member pair). Explicit positive proposal and
+            local evaluation counts and request-wide caps are required. --num-modes
+            caps the written poses. --cpu-threads (alias --cpu) applies to CPU docking.
+            --resident-mc is incompatible with explicit conformer starts.
 screen      Prepared-input batch docking from a JSON task manifest into
             --out-dir/tasks/<task_id>/ plus batch_summary.tsv and batch_manifest.json.
             Receptor grids are cached by receptor, box, spacing, scoring, backend, and CUDA grid PTX.
