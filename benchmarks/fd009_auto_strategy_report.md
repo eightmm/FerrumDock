@@ -1,6 +1,6 @@
 # FD-009 Auto-Budget Optimizer & Search Strategy Benchmark (`mc` / `lga` / `csa`)
 
-Status: measured 2026-12-03 on live Blackwell workstation (`feat/search-strategy-and-quality` branched from `031a048`).
+Status: measured 2026-12-03 on live Blackwell workstation (`feat/search-strategy-and-quality`, branched from `031a048`; `--resident-mc` rows re-verified post-fix at `74fbcc8`).
 Binary: `ferrumdock` (`--release`, `rustc 1.85.1 (4eb161250 2025-03-15)`).
 
 This report evaluates the controlled 3-seed docking quality and runtime under `dof-scaled-v1` `auto` search budgets (`--exhaustiveness 8 --spacing 0.375 --num-modes 9`, default `--mc-steps auto --local-evals auto`) across all four benchmark complexes (`3ptb`, `1stp`, `10gs`, `1hsg`) and seeds `42, 43, 44` (84 runs total, 0 failures).

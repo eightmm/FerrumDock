@@ -376,16 +376,74 @@ fn heavy_signed_tetra_volume(
     }
 }
 
+/// Deterministic 1-WL color refinement on the heavy-atom graph so achiral
+/// centers with constitutionally equivalent substituents (e.g. tert-butyl,
+/// isopropyl, `-C(CH3)2=`) are not falsely constrained as stereogenic.
+fn wl_heavy_colors(
+    heavy_labels: &[GraphNodeLabel],
+    heavy_bonds: &[(usize, usize, u8)],
+) -> Vec<usize> {
+    let n = heavy_labels.len();
+    let mut adj: Vec<Vec<(u8, usize)>> = vec![Vec::new(); n];
+    for &(a, b, tag) in heavy_bonds {
+        adj[a].push((tag, b));
+        adj[b].push((tag, a));
+    }
+    let mut colors = vec![0usize; n];
+    {
+        let mut init_map: BTreeMap<GraphNodeLabel, usize> = BTreeMap::new();
+        for (i, &lbl) in heavy_labels.iter().enumerate() {
+            let next_id = init_map.len();
+            colors[i] = *init_map.entry(lbl).or_insert(next_id);
+        }
+    }
+    for _ in 0..n {
+        let mut sigs: Vec<(usize, Vec<(u8, usize)>)> = Vec::with_capacity(n);
+        for i in 0..n {
+            let mut neigh: Vec<(u8, usize)> =
+                adj[i].iter().map(|&(tag, nb)| (tag, colors[nb])).collect();
+            neigh.sort_unstable();
+            sigs.push((colors[i], neigh));
+        }
+        let mut map: BTreeMap<(usize, Vec<(u8, usize)>), usize> = BTreeMap::new();
+        let mut next_colors = vec![0usize; n];
+        for (i, sig) in sigs.into_iter().enumerate() {
+            let next_id = map.len();
+            next_colors[i] = *map.entry(sig).or_insert(next_id);
+        }
+        if next_colors == colors {
+            break;
+        }
+        colors = next_colors;
+    }
+    colors
+}
+
+fn has_pairwise_distinct_colors(neighbors: &[usize], colors: &[usize]) -> bool {
+    for (i, &a) in neighbors.iter().enumerate() {
+        for &b in &neighbors[i + 1..] {
+            if colors[a] == colors[b] {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Derive tetrahedral and E/Z stereochemical constraints from the declared
 /// covalent graph and 3D reference coordinates so constitutional automorphisms
-/// cannot invert chiral centers or double bonds.
+/// cannot invert true chiral centers or double bonds without locking achiral
+/// symmetric groups (such as tert-butyl or geminal dimethyl).
 fn derive_stereo_constraints(
     ligand: &PreparedMolecule,
     heavy_indices: &[usize],
+    heavy_labels: &[GraphNodeLabel],
+    heavy_bonds: &[(usize, usize, u8)],
     heavy_arom: &[bool],
     attached_h: &[u16],
     heavy_adj: &[Vec<(usize, BondOrder, bool)>],
 ) -> StereoConstraints {
+    let heavy_colors = wl_heavy_colors(heavy_labels, heavy_bonds);
     let heavy_coords: Vec<Vec3> = heavy_indices
         .iter()
         .map(|&idx| ligand.atoms[idx].raw.position_angstrom)
@@ -403,6 +461,9 @@ fn derive_stereo_constraints(
         }
         let mut neighbors: Vec<usize> = adj.iter().map(|&(nb, _, _)| nb).collect();
         neighbors.sort_unstable();
+        if !has_pairwise_distinct_colors(&neighbors, &heavy_colors) {
+            continue;
+        }
         match (neighbors.len(), attached_h[hi]) {
             (4, 0) => {
                 let vol = heavy_signed_tetra_volume(&heavy_coords, hi, &neighbors, false);
@@ -442,6 +503,10 @@ fn derive_stereo_constraints(
 
     let mut double_bonds = Vec::new();
     let mut seen_db = BTreeSet::new();
+    let has_distinct_end_substituents = |end: usize, nx: &[usize]| -> bool {
+        (nx.len() == 1 && attached_h[end] <= 1)
+            || (nx.len() == 2 && attached_h[end] == 0 && heavy_colors[nx[0]] != heavy_colors[nx[1]])
+    };
     for (ha, adj_a) in heavy_adj.iter().enumerate() {
         for &(hb, order, arom) in adj_a {
             if arom || order != BondOrder::Double || ha >= hb {
@@ -460,7 +525,7 @@ fn derive_stereo_constraints(
                 .map(|&(nc, _, _)| nc)
                 .filter(|&nc| nc != ha)
                 .collect();
-            if na.is_empty() || nb.is_empty() {
+            if !has_distinct_end_substituents(ha, &na) || !has_distinct_end_substituents(hb, &nb) {
                 continue;
             }
             let ra = na[0];
@@ -570,6 +635,8 @@ fn build_rmsd_metric(
             let stereo = derive_stereo_constraints(
                 ligand,
                 heavy_indices,
+                &heavy_labels,
+                &heavy_bonds,
                 &heavy_arom,
                 &attached_h,
                 &heavy_adj,
@@ -618,9 +685,14 @@ fn build_rmsd_metric(
             };
             let automorphism_count = group.permutations.len();
             let metric = RmsdMetric::SymmetryAware(group);
+            let (metric_name, exact) = if symmetry_fallback == Some("raw-direct-fallback") {
+                ("raw-direct-fallback-rmsd", false)
+            } else {
+                (metric.metric_name(), metric.is_exact())
+            };
             Ok(RmsdMetricInfo {
-                metric_name: metric.metric_name(),
-                exact: metric.is_exact(),
+                metric_name,
+                exact,
                 automorphism_count,
                 symmetry_fallback,
                 metric,
@@ -2599,20 +2671,15 @@ impl PreparedDock {
                                 .borrow()
                                 .as_ref()
                                 .map_or((0.0, 0.0, 0.0), |c| (c.kernel_ms, c.htod_ms, c.dtoh_ms));
-                            let acc_evals = search
-                                .accounting
-                                .total_joint_evaluations
-                                .saturating_add(search.accounting.total_energy_only_evaluations);
+                            let observed = evaluator.observed_evaluations.get();
                             let label = task.cfg.search_strategy.as_str().to_uppercase();
-                            let (exit_code, message) =
-                                exec_err(format!("CUDA {label} search failed: {fatal}"));
+                            let (exit_code, message) = exec_err(format!(
+                                "CUDA {label} search failed (observed_evaluations={observed}): {fatal}"
+                            ));
                             all_runs.push(Err(SearchFailure {
                                 exit_code,
                                 message,
-                                total_evaluations: evaluator
-                                    .observed_evaluations
-                                    .get()
-                                    .max(acc_evals),
+                                total_evaluations: observed,
                                 search_ms: wall_ms,
                                 cuda_kernel_ms: kernel_ms,
                                 cuda_htod_ms: htod_ms,
@@ -3445,8 +3512,19 @@ impl PreparedDock {
             .saturating_add(acc.total_energy_only_evaluations);
         let total_attempts = acc.init_attempts + acc.proposals_attempted;
         let total_local_solves = total_attempts.saturating_sub(acc.total_energy_only_evaluations);
-        let failed_local_solves = acc.proposals_rejected_local_failure
-            + acc.init_attempts.saturating_sub(acc.chains_initialized);
+        // MC tracks failed init solves only via `init_attempts - chains_initialized`,
+        // whereas LGA/CSA already record init & proposal evaluation failures directly
+        // in `proposals_rejected_local_failure` (and `chains_initialized` is post-
+        // feasibility / post-diversity bank occupancy).
+        let failed_local_solves = match cfg.search_strategy {
+            SearchStrategyKind::Mc => {
+                acc.proposals_rejected_local_failure
+                    + acc.init_attempts.saturating_sub(acc.chains_initialized)
+            }
+            SearchStrategyKind::Lga | SearchStrategyKind::Csa => {
+                acc.proposals_rejected_local_failure.min(total_local_solves)
+            }
+        };
         let truncated_local_solves = acc.proposals_truncated_local;
         let converged_local_solves =
             total_local_solves.saturating_sub(truncated_local_solves + failed_local_solves);
@@ -3668,8 +3746,13 @@ impl PreparedDock {
             .map_err(exec_err)?;
         let write_ms = write_start.elapsed().as_secs_f64() * 1000.0;
 
-        let feasible_observed =
-            total_attempts.saturating_sub(failed_local_solves + acc.proposals_infeasible);
+        let feasible_observed = match cfg.search_strategy {
+            SearchStrategyKind::Mc => {
+                total_attempts.saturating_sub(failed_local_solves + acc.proposals_infeasible)
+            }
+            SearchStrategyKind::Lga | SearchStrategyKind::Csa => total_attempts
+                .saturating_sub(acc.proposals_rejected_local_failure + acc.proposals_infeasible),
+        };
         let effort = EffortSummary {
             chains_requested: acc.chains_requested,
             chains_completed: acc.chains_initialized,
@@ -4567,12 +4650,11 @@ fn run_multiseed_dock(
         "  \"rmsd_automorphism_count\": {},\n",
         rmsd_info.automorphism_count
     ));
-    match rmsd_info.symmetry_fallback {
-        Some(fallback) => json.push_str(&format!(
+    if let Some(fallback) = rmsd_info.symmetry_fallback {
+        json.push_str(&format!(
             "  \"rmsd_symmetry_fallback\": {},\n",
             json_escape(fallback)
-        )),
-        None => json.push_str("  \"rmsd_symmetry_fallback\": null,\n"),
+        ));
     }
     json.push_str(&format!(
         "  \"optimizer\": {},\n",
@@ -6525,7 +6607,7 @@ mod tests {
 
     #[test]
     fn symmetry_rmsd_preserves_chiral_and_ez_stereo_and_discloses_cap() {
-        for rel in ["3ptb", "1stp", "10gs", "1hsg"] {
+        for (rel, expected_auts) in [("3ptb", 2), ("1stp", 1), ("10gs", 4), ("1hsg", 12)] {
             let ligand =
                 load_prepared_molecule(&fixture(&format!("pdb_complexes/{rel}/ligand.fdmol")))
                     .unwrap();
@@ -6540,7 +6622,7 @@ mod tests {
                 build_rmsd_metric(&ligand, &heavy_indices, RmsdMetricKind::Symmetry).unwrap();
             assert_eq!(info.metric_name, "automorphism-exact-rmsd", "{rel}");
             assert!(info.exact, "{rel}");
-            assert!(info.automorphism_count >= 1, "{rel}");
+            assert_eq!(info.automorphism_count, expected_auts, "{rel}");
             assert!(info.symmetry_fallback.is_none(), "{rel}");
         }
 
@@ -6586,6 +6668,37 @@ mod tests {
             (1, 3, fd_chem::BondOrder::Single),
         ];
         let ez_mol = make_synthetic_molecule_from_template(&template, &ez_atoms, &ez_bonds);
+        let ez_labels = vec![
+            GraphNodeLabel {
+                element_key: 6 << 16,
+                formal_charge: None,
+                isotope: None,
+                aromatic: false,
+                xs_type_id: None,
+            },
+            GraphNodeLabel {
+                element_key: 6 << 16,
+                formal_charge: None,
+                isotope: None,
+                aromatic: false,
+                xs_type_id: None,
+            },
+            GraphNodeLabel {
+                element_key: 17 << 16,
+                formal_charge: None,
+                isotope: None,
+                aromatic: false,
+                xs_type_id: None,
+            },
+            GraphNodeLabel {
+                element_key: 17 << 16,
+                formal_charge: None,
+                isotope: None,
+                aromatic: false,
+                xs_type_id: None,
+            },
+        ];
+        let ez_graph_bonds = vec![(0, 1, 2 << 1), (0, 2, 1 << 1), (1, 3, 1 << 1)];
         let ez_adj = vec![
             vec![
                 (1, fd_chem::BondOrder::Double, false),
@@ -6598,12 +6711,40 @@ mod tests {
             vec![(0, fd_chem::BondOrder::Single, false)],
             vec![(1, fd_chem::BondOrder::Single, false)],
         ];
-        let ez_stereo =
-            derive_stereo_constraints(&ez_mol, &[0, 1, 2, 3], &[false; 4], &[0; 4], &ez_adj);
+        let ez_stereo = derive_stereo_constraints(
+            &ez_mol,
+            &[0, 1, 2, 3],
+            &ez_labels,
+            &ez_graph_bonds,
+            &[false; 4],
+            &[0; 4],
+            &ez_adj,
+        );
         assert_eq!(ez_stereo.double_bonds.len(), 1);
         assert_eq!(ez_stereo.double_bonds[0].stereo, DoubleBondParity::E);
 
-        // (3) C(CF3)4 has 4! * (3!)^4 = 31,104 automorphisms (> 1024 cap), so
+        // (3) Achiral tert-butyl and gem-dimethyl groups leave all symmetric permutations intact
+        //     (1hsg above matches RDKit's 12 automorphisms; gem-dichloroalkene keeps 2).
+        let gem_atoms = [
+            (Element::C, Vec3::new(-0.67, 0.0, 0.0)),
+            (Element::C, Vec3::new(0.67, 0.0, 0.0)),
+            (Element::Cl, Vec3::new(-1.2, 1.1, 0.0)),
+            (Element::Cl, Vec3::new(-1.2, -1.1, 0.0)),
+            (Element::F, Vec3::new(1.2, 1.1, 0.0)),
+        ];
+        let gem_bonds = [
+            (0, 1, fd_chem::BondOrder::Double),
+            (0, 2, fd_chem::BondOrder::Single),
+            (0, 3, fd_chem::BondOrder::Single),
+            (1, 4, fd_chem::BondOrder::Single),
+        ];
+        let gem_mol = make_synthetic_molecule_from_template(&template, &gem_atoms, &gem_bonds);
+        let gem_info =
+            build_rmsd_metric(&gem_mol, &[0, 1, 2, 3, 4], RmsdMetricKind::Symmetry).unwrap();
+        assert_eq!(gem_info.automorphism_count, 2);
+
+        // (4) C(CF3)4 has 0 stereogenic centers (all 4 CF3 substituents are equivalent under
+        //     1-WL refinement), giving 4! * (3!)^4 = 31,104 automorphisms (> 1024 cap), so
         //     metadata must explicitly mark exact=false and disclose the cap.
         let mut cap_atoms = vec![(Element::C, Vec3::ZERO)];
         let mut cap_bonds = Vec::new();
@@ -6853,6 +6994,11 @@ mod tests {
         let expected_local_solves =
             (acc.init_attempts + acc.proposals_attempted) - acc.total_energy_only_evaluations;
         assert!(manifest.contains(&format!("\"total_local_solves\": {expected_local_solves}")));
+        assert!(manifest.contains(&format!(
+            "\"failed_local_solves\": {}",
+            acc.proposals_rejected_local_failure
+                .min(expected_local_solves)
+        )));
         assert!(manifest.contains("\"rmsd_metric_name\": \"direct-atom-order-rmsd\""));
         assert!(manifest.contains("\"rmsd_metric_exact\": true"));
         assert!(manifest.contains("\"rmsd_automorphism_count\": 1"));
