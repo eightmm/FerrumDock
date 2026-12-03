@@ -87,13 +87,17 @@ screening on prepared inputs. Run `ferrumdock --help` for command syntax and
   Observed RSS and free VRAM require separate measurement.
   `screen` also accepts `--refine-direct none|rescore|minimize` and
   `--refine-top-k N` (same semantics as `dock`; `--refine-top-k` requires
-  `rescore` or `minimize`), applied to every completed task and recorded in
-  `batch_manifest.json`. Each task and every bucket and batch total report
-  `direct_refine_evaluations` and `refine_direct_ms` (`refine_direct_ms_total`)
-  separately; both are 0 when refinement is off or the task did not complete.
+  `rescore` or `minimize`), applied to every task that reaches the output stage
+  and recorded in `batch_manifest.json`. Each task and every bucket and batch
+  total report `direct_refine_evaluations` and `refine_direct_ms`
+  (`refine_direct_ms_total`) separately. Both are 0 when refinement is off or
+  never ran (for example a search or preparation failure), and they keep any
+  refinement work already spent when a task fails during or after refinement,
+  such as an output publication failure.
   `total_evaluations` counts search evaluations only, and `write_ms` covers
-  serialization and file writing only. A completed task's `total_ms` is the sum
-  of `prepare_ms`, `grid_build_ms`, `search_ms`, `refine_direct_ms` and `write_ms`.
+  serialization and file writing only. For a task that reaches the output stage,
+  `total_ms` is the sum of `prepare_ms`, `grid_build_ms`, `search_ms`,
+  `refine_direct_ms` and `write_ms`; stages that did not run are 0.
   [Prefetch](prepared-prefetch.md),
   [Output worker](output-worker.md), [Device runtime](multi-device-runtime.md)
 - `rescore` reads `manifest.json`, `scores.tsv` and `poses.pdbqt` from the

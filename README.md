@@ -95,7 +95,7 @@ JIT-compiles the bundled `sm_75` PTX at runtime. Ordinary execution requires no
   (bounded CPU direct refinement). `--refine-top-k N` selects a positive number
   of diverse candidates for refinement and requires `rescore` or `minimize`.
   `screen` accepts the same `--refine-direct` / `--refine-top-k` options for
-  every completed task. CPU `dock` and `screen` evaluate through the prepared
+  every task that reaches the output stage. CPU `dock` and `screen` evaluate through the prepared
   evaluators (system, grid and receptor fingerprint validated once, buffers
   reused): outputs are byte-identical and whole-process wall time on the four
   pinned complexes fell 3.5–15.7× (CPU only; see the
