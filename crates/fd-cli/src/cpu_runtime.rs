@@ -14,8 +14,9 @@ use fd_optim::geom_precond::{
 };
 use fd_optim::mc_search::{
     optimize_pose_local, LocalOptConfig, LocalOptOutcome, OptimizerVariant, PoseEnergy,
-    PoseEvaluation, PoseSearchEvaluator, SearchConfig, SearchError,
+    PoseEvaluation, PoseSearchEvaluator, SearchBoxBounds, SearchConfig, SearchError,
 };
+use fd_optim::rmsd::DEFAULT_RMSD_CUTOFF_ANGSTROM;
 use fd_optim::{BfgsOptions, LbfgsOptions, MAX_BFGS_DIMENSION};
 use fd_scoring::{
     GridEvalScratch, MolecularSystem, PoseEvalView, PreparedDirectEvaluator, PreparedGridEvaluator,
@@ -43,6 +44,37 @@ pub fn to_pose_evaluation(eval: fd_scoring::MolecularEvaluation) -> PoseEvaluati
         atom_coords: eval.atom_coords,
         param_gradient: eval.param_gradient,
     }
+}
+
+/// Metropolis temperature `k_B T` of every CPU Monte Carlo search, kcal/mol.
+pub const MC_TEMPERATURE_KCAL_MOL: f64 = 1.2;
+/// Box tolerance for pose feasibility, angstrom.
+pub const FEASIBILITY_BOX_TOLERANCE_ANGSTROM: f64 = 1e-3;
+
+/// The search configuration fields shared by `dock`, `screen` and
+/// `research_api`: box with feasibility tolerance, chain/proposal counts,
+/// temperature, archive sizing and the RMSD cutoff. Callers add their own
+/// seed-independent extras (RMSD metric, evaluation cap) afterwards.
+pub fn base_search_config(
+    mut bounds: SearchBoxBounds,
+    seed: u64,
+    ligand_identity_hash: u64,
+    chains: usize,
+    proposals_per_chain: usize,
+    num_modes: usize,
+) -> SearchConfig {
+    bounds.feasibility_tolerance_angstrom = FEASIBILITY_BOX_TOLERANCE_ANGSTROM;
+    let mut cfg = SearchConfig::new(bounds);
+    cfg.seed = seed;
+    cfg.ligand_identity_hash = ligand_identity_hash;
+    cfg.num_chains = chains;
+    cfg.proposals_per_chain = proposals_per_chain;
+    cfg.temperature_energy = MC_TEMPERATURE_KCAL_MOL;
+    cfg.archive_capacity = num_modes.max(64);
+    cfg.archive_rmsd_cutoff = DEFAULT_RMSD_CUTOFF_ANGSTROM;
+    cfg.energy_window = None;
+    cfg.num_modes = num_modes;
+    cfg
 }
 
 /// Indices of the non-hydrogen ligand atoms in prepared order; the shared

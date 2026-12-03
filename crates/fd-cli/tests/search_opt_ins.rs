@@ -109,6 +109,25 @@ fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
+fn tsv_rows(dir: &Path) -> Vec<std::collections::BTreeMap<String, String>> {
+    let text = fs::read_to_string(dir.join("scores.tsv")).unwrap();
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines.next().unwrap().split('\t').collect();
+    lines
+        .map(|line| {
+            header
+                .iter()
+                .zip(line.split('\t'))
+                .map(|(k, v)| ((*k).to_owned(), v.to_owned()))
+                .collect()
+        })
+        .collect()
+}
+
+fn column(row: &std::collections::BTreeMap<String, String>, key: &str) -> f64 {
+    row[key].parse().unwrap()
+}
+
 fn write_restraints(dir: &Path, name: &str, text: &str) -> String {
     let path = dir.join(name);
     fs::write(&path, text).unwrap();
@@ -265,6 +284,37 @@ fn restraints_are_recorded_and_steer_the_search() {
         "restraints change the configuration hash"
     );
 
+    // Reported scores never include the restraint penalty: every row's
+    // (inter + intra - intra_reference) / reported_score is the same
+    // conformational divisor even though the penalties differ per row, while
+    // the search objective does include it.
+    let rows = tsv_rows(&held);
+    assert!(rows.len() >= 2);
+    let divisors: Vec<f64> = rows
+        .iter()
+        .map(|r| {
+            (column(r, "intermolecular") + column(r, "intramolecular")
+                - column(r, "intramolecular_reference"))
+                / column(r, "reported_score")
+        })
+        .collect();
+    for d in &divisors {
+        assert!((d - divisors[0]).abs() < 1e-5, "{divisors:?}");
+    }
+    let penalties: Vec<f64> = rows
+        .iter()
+        .map(|r| column(r, "constraint_penalty"))
+        .collect();
+    assert!(penalties.iter().any(|p| *p > 0.0));
+    assert!(penalties.windows(2).any(|w| (w[0] - w[1]).abs() > 1e-6));
+    for r in &rows {
+        let objective = column(r, "intermolecular")
+            + column(r, "intramolecular")
+            + column(r, "box_penalty")
+            + column(r, "constraint_penalty");
+        assert!((objective - column(r, "search_objective")).abs() < 1e-5);
+    }
+
     let free = distance(first_model_atom(&base, 1), FAR_TARGET);
     let pulled = distance(first_model_atom(&held, 1), FAR_TARGET);
     assert!(
@@ -352,4 +402,97 @@ fn diagonal_preconditioning_runs_with_opt00_and_opt01_and_is_recorded() {
         assert!(text.contains("\"mc_proposals_completed\""));
     }
     assert!(!manifest(&base).contains("precondition"));
+}
+
+#[test]
+fn halton_and_preconditioning_actually_change_the_search_for_every_strategy() {
+    let dir = scratch("acts");
+    for strategy in ["mc", "lga", "csa"] {
+        let base = dir.join(format!("{strategy}-base"));
+        let strategy_args = ["--search-strategy", strategy, "--local-evals", "8"];
+        let output = dock(&base, &strategy_args);
+        assert!(output.status.success(), "{strategy}: {}", stderr(&output));
+        let baseline = fs::read(base.join("scores.tsv")).unwrap();
+        for (label, extra) in [
+            ("halton", ["--init-sampler", "halton"]),
+            ("precond", ["--precondition", "diagonal"]),
+        ] {
+            let out = dir.join(format!("{strategy}-{label}"));
+            let mut args = strategy_args.to_vec();
+            args.extend(extra);
+            let output = dock(&out, &args);
+            assert!(
+                output.status.success(),
+                "{strategy}/{label}: {}",
+                stderr(&output)
+            );
+            assert_finite_scores(&out);
+            assert_ne!(
+                fs::read(out.join("scores.tsv")).unwrap(),
+                baseline,
+                "{strategy}/{label} left the search unchanged"
+            );
+            // Rerunning is bit-identical (determinism of the opt-in path).
+            let again = dir.join(format!("{strategy}-{label}-again"));
+            assert!(dock(&again, &args).status.success());
+            assert_eq!(
+                fs::read(out.join("scores.tsv")).unwrap(),
+                fs::read(again.join("scores.tsv")).unwrap(),
+                "{strategy}/{label} is not deterministic"
+            );
+        }
+    }
+}
+
+#[test]
+fn all_opt_ins_work_together_across_seeds() {
+    let dir = scratch("seeds");
+    let file = write_restraints(&dir, "restraints.json", FAR_RESTRAINT);
+    let out = dir.join("multi");
+    let (receptor, ligand, boxj) = (
+        fixture("receptor.fdmol"),
+        fixture("ligand.fdmol"),
+        fixture("box.json"),
+    );
+    let output = bin(&[
+        "dock",
+        "--receptor",
+        &receptor,
+        "--ligand",
+        &ligand,
+        "--box-json",
+        &boxj,
+        "--out-dir",
+        out.to_str().unwrap(),
+        "--overwrite",
+        "--exhaustiveness",
+        "4",
+        "--mc-steps",
+        "40",
+        "--seeds",
+        "3,4",
+        "--restraints-json",
+        &file,
+        "--init-sampler",
+        "halton",
+        "--precondition",
+        "diagonal",
+    ]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    for seed in ["3", "4"] {
+        let run = out.join("seeds").join(format!("seed_{seed}"));
+        assert_finite_scores(&run);
+        let text = manifest(&run);
+        assert!(text.contains("\"restraint_count\": 1"), "seed {seed}");
+        assert!(text.contains("\"init_sampler\": \"halton\""), "seed {seed}");
+        assert!(
+            text.contains("\"precondition\": \"diagonal\""),
+            "seed {seed}"
+        );
+    }
+    // The Halton cohort follows each seed, so the seeds search differently.
+    assert_ne!(
+        fs::read(out.join("seeds/seed_3/scores.tsv")).unwrap(),
+        fs::read(out.join("seeds/seed_4/scores.tsv")).unwrap()
+    );
 }

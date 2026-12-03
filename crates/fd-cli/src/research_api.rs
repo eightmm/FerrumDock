@@ -31,7 +31,8 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use crate::cpu_runtime::{
-    configure_local_opt, heavy_atom_indices, opt00_dof_exceeds_limit, CpuGridEvaluator,
+    base_search_config, configure_local_opt, heavy_atom_indices, opt00_dof_exceeds_limit,
+    CpuGridEvaluator,
 };
 use fd_chem::{
     build_molecular_system_with_profile, load_prepared_molecule, sha256_hex, BondSource,
@@ -40,18 +41,16 @@ use fd_chem::{
 use fd_core::Vec3;
 use fd_cuda::CudaSession;
 use fd_optim::mc_search::{
-    run_mc_search_with_cancel, OptimizerVariant, SearchAccounting, SearchBoxBounds, SearchConfig,
+    run_mc_search_with_cancel, OptimizerVariant, SearchAccounting, SearchBoxBounds,
     SearchStopReason,
 };
-use fd_optim::rmsd::{direct_rmsd, DEFAULT_RMSD_CUTOFF_ANGSTROM};
+use fd_optim::rmsd::direct_rmsd;
 use fd_optim::MAX_BFGS_DIMENSION;
 use fd_scoring::{
     profile_for, report_score, EnergyBreakdown, EvaluationMode, ReceptorGrid, ReportedScore,
     ReportingMode, ScoringProfileId, SearchBox, TorsionAccounting, VinaPairScorer,
 };
 
-const MC_TEMPERATURE_KCAL_MOL: f64 = 1.2;
-const FEASIBILITY_BOX_TOLERANCE_ANGSTROM: f64 = 1e-3;
 const MAX_EFFORT_FIELD: usize = 1 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -436,19 +435,16 @@ pub fn dock(req: &DockRequest, cancel: Option<&AtomicBool>) -> Result<DockResult
             message: "ligand contains no heavy atoms".into(),
         });
     }
-    let mut bounds = SearchBoxBounds::new(search_box.center, search_box.size)
+    let bounds = SearchBoxBounds::new(search_box.center, search_box.size)
         .map_err(|e| DockError::InvalidRequest(format!("invalid search box: {e}")))?;
-    bounds.feasibility_tolerance_angstrom = FEASIBILITY_BOX_TOLERANCE_ANGSTROM;
-    let mut cfg = SearchConfig::new(bounds);
-    cfg.seed = req.seed;
-    cfg.ligand_identity_hash = ligand_identity_hash;
-    cfg.num_chains = req.exhaustiveness;
-    cfg.proposals_per_chain = req.mc_steps;
-    cfg.temperature_energy = MC_TEMPERATURE_KCAL_MOL;
-    cfg.archive_capacity = req.num_modes.max(64);
-    cfg.archive_rmsd_cutoff = DEFAULT_RMSD_CUTOFF_ANGSTROM;
-    cfg.energy_window = None;
-    cfg.num_modes = req.num_modes;
+    let mut cfg = base_search_config(
+        bounds,
+        req.seed,
+        ligand_identity_hash,
+        req.exhaustiveness,
+        req.mc_steps,
+        req.num_modes,
+    );
     cfg.max_total_evaluations = req.evaluation_budget;
     configure_local_opt(&mut cfg, req.optimizer, req.local_evals);
     let prepare_ms = prepare_start.elapsed().as_secs_f64() * 1000.0;

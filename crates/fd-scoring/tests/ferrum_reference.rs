@@ -174,6 +174,9 @@ fn hbond_fixture() -> (
         atom(7, 0.0, 0.0, 8.0),
         atom(6, 1.172, 0.7, 8.03),
         atom(6, 3.0, 6.4, 0.0),
+        // A second, off-axis acceptor for the ligand donor (neighbor C7).
+        atom(8, 0.27, 0.35, -2.08),
+        atom(6, -0.23, -0.45, -2.88),
     ];
     let lig = vec![
         atom(7, 1.55, 2.431, 0.12),
@@ -181,6 +184,8 @@ fn hbond_fixture() -> (
         atom(6, 0.65, 3.774, 0.08),
         atom(8, -0.1, -2.78, 8.1),
         atom(6, 1.125, -3.565, 8.04),
+        // A second, off-axis acceptor for the receptor donor (neighbor C4).
+        atom(8, 2.06, -2.45, 8.0),
     ];
     let rf = InteractionFeatures {
         hydrophobes: vec![5],
@@ -190,7 +195,7 @@ fn hbond_fixture() -> (
         }],
         hbond: HbondFeatures {
             donors: vec![site(3, &[2, 4], 1.0)],
-            acceptors: vec![site(1, &[0], 0.5)],
+            acceptors: vec![site(1, &[0], 0.5), site(6, &[7], 0.5)],
         },
     };
     let lf = InteractionFeatures {
@@ -201,7 +206,7 @@ fn hbond_fixture() -> (
         }],
         hbond: HbondFeatures {
             donors: vec![site(0, &[1, 2], 1.0)],
-            acceptors: vec![site(3, &[4], 0.5)],
+            acceptors: vec![site(3, &[4], 0.5), site(5, &[4], 0.5)],
         },
     };
     (rec, lig, rf, lf)
@@ -239,32 +244,58 @@ fn hydrogen_bond_terms_are_active_and_gradients_match_finite_differences() {
     close(donor_only + acceptor_only, e.hydrogen_bond, 1e-12);
 
     // Every ligand coordinate, including the neighbor atoms that define the
-    // cone axes, against central differences of the total interaction energy.
+    // cone axes, against central differences, over several jittered poses. The
+    // second partner per row exercises the multi-column soft-OR coefficient.
     let h = 1e-6;
-    let total = |ligand: &[FerrumAtom]| {
-        let e = evaluate(&rec, ligand, &rf, &lf).unwrap();
-        e.hydrophobic + e.hydrogen_bond + e.screened_formal_charge
-    };
     let mut worst: f64 = 0.0;
-    for i in 0..lig.len() {
-        for axis in 0..3 {
-            let shifted = |delta: f64| {
-                let mut changed = lig.clone();
-                match axis {
-                    0 => changed[i].position.x += delta,
-                    1 => changed[i].position.y += delta,
-                    _ => changed[i].position.z += delta,
-                }
-                total(&changed)
-            };
-            let numeric = (shifted(h) - shifted(-h)) / (2.0 * h);
-            let g = e.ligand_gradients[i];
-            let analytic = [g.x, g.y, g.z][axis];
-            worst = worst.max((analytic - numeric).abs());
-            close(analytic, numeric, 1e-6);
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut jitter = move || {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((state >> 33) as f64 / (1u64 << 31) as f64 - 0.5) * 0.3
+    };
+    for pose in 0..8 {
+        let lig: Vec<FerrumAtom> = if pose == 0 {
+            lig.clone()
+        } else {
+            lig.iter()
+                .map(|a| FerrumAtom {
+                    position: a.position + Vec3::new(jitter(), jitter(), jitter()),
+                    ..*a
+                })
+                .collect()
+        };
+        let e = evaluate(&rec, &lig, &rf, &lf).unwrap();
+        assert!(
+            e.hydrogen_bond < -0.01,
+            "pose {pose}: inactive {}",
+            e.hydrogen_bond
+        );
+        let total = |ligand: &[FerrumAtom]| {
+            let e = evaluate(&rec, ligand, &rf, &lf).unwrap();
+            e.hydrophobic + e.hydrogen_bond + e.screened_formal_charge
+        };
+        for i in 0..lig.len() {
+            for axis in 0..3 {
+                let shifted = |delta: f64| {
+                    let mut changed = lig.clone();
+                    match axis {
+                        0 => changed[i].position.x += delta,
+                        1 => changed[i].position.y += delta,
+                        _ => changed[i].position.z += delta,
+                    }
+                    total(&changed)
+                };
+                let numeric = (shifted(h) - shifted(-h)) / (2.0 * h);
+                let g = e.ligand_gradients[i];
+                let analytic = [g.x, g.y, g.z][axis];
+                worst = worst.max((analytic - numeric).abs());
+                close(analytic, numeric, 1e-6);
+            }
         }
     }
-    println!("hbond+hydrophobic+charge worst FD error {worst:e}");
+    println!("hbond+hydrophobic+charge worst FD error over 8 poses {worst:e}");
     assert!(worst < 1e-6, "worst finite-difference error {worst:e}");
     // The neighbor-defined axes carry real gradient (not only the site atom).
     assert!(e.ligand_gradients[1].norm() > 1e-4 && e.ligand_gradients[4].norm() > 1e-4);

@@ -181,7 +181,7 @@ were checked with a script: 0 broken.
 
 Rust 1.85.1, `--locked --offline`, one RTX PRO 6000 Blackwell Max-Q. Formatting
 and Clippy with warnings denied passed. `cargo test --workspace --release`
-reported **591 passed, 0 failed, 47 ignored**. The GPU lane (same command and
+reported **593 passed, 0 failed, 47 ignored**. The GPU lane (same command and
 skip as Wave O12) passed **9 + 4** live tests; the two-device test was not run
 (one visible GPU). CPU `dock` artifacts (`scores.tsv`, `poses.pdbqt`,
 `poses.sdf`) and `config_sha256` are byte-identical to a `d5b2561` binary on
@@ -189,12 +189,16 @@ skip as Wave O12) passed **9 + 4** live tests; the two-device test was not run
 opt01`, and for `--rmsd-metric symmetry --refine-direct minimize
 --refine-top-k 2` (seed 5, `--mc-steps 40`, 2 threads). New coverage:
 `crates/fd-cli/tests/search_opt_ins.rs` (exit-2 rejections, provenance, steering,
-Halton determinism for `mc`/`lga`/`csa`, preconditioning with `opt00`/`opt01`),
+artifact change and rerun determinism for Halton and `--precondition diagonal`
+under `mc`/`lga`/`csa` at `--local-evals 8`, a two-seed run with all three
+opt-ins, and restraint penalties kept out of reported scores),
 `ferrum_reference.rs` (S1 components and finite differences) and
-`ferrum_score.rs` (`ferrum-s1`). The S1 finite-difference oracle error over
-every ligand coordinate is 1.6e-9 for the interaction terms and 1.2e-8 for the
-S1 total (bound 1e-6); numerical parity with the EFF Python reference is
-unverified. Relative Markdown links and `#fragment` anchors across all tracked
+`ferrum_score.rs` (`ferrum-s1`). The new test targets also pass in a debug
+build. The S1 finite-difference oracle error over every ligand coordinate,
+eight jittered poses and two partners per saturation row is 1.5e-9 for the
+interaction terms and 1.1e-8 for the S1 total (bound 1e-6); numerical parity
+with the EFF Python reference is unverified (no reference environment was
+available). Relative Markdown links and `#fragment` anchors across all tracked
 `.md` files were checked with a script.
 
 ## 4. CPU vs GPU validation

@@ -79,8 +79,9 @@ elements or XS labels.
 
 Verification at this revision: central finite differences of the hydrophobic +
 H-bond + charge energy over every ligand coordinate, including cone-defining
-neighbors, with every component non-zero and the gates on their slopes, give a
-worst error of 1.6e-9 (S1 total including S0: 1.2e-8; test bound 1e-6). This is
+neighbors, on eight jittered poses with two partners per saturation row and
+every component non-zero, give a worst error of 1.5e-9 (S1 total including S0:
+1.1e-8; test bound 1e-6). This is
 internal analytic-versus-numeric consistency. **Numerical parity with the EFF
 Python reference is not verified**: no EFF fixture values were available, so
 claims are limited to "FD-verified gradients".

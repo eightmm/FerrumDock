@@ -59,8 +59,8 @@ use crate::manifest::{
 use crate::restraints_json::{load_restraints_file, RestraintsFile};
 use crate::writer::{format_poses_pdbqt, format_poses_sdf, OutputMetadata, PoseOutputRecord};
 use fd_cli::cpu_runtime::{
-    configure_local_opt, heavy_atom_indices, opt00_dof_exceeds_limit, CpuDirectEvaluator,
-    CpuGridEvaluator,
+    base_search_config, configure_local_opt, heavy_atom_indices, opt00_dof_exceeds_limit,
+    CpuDirectEvaluator, CpuGridEvaluator,
 };
 
 pub(crate) const DEFAULT_SPACING: f64 = 0.375;
@@ -138,8 +138,7 @@ pub(crate) fn budget_policy_label(mc: BudgetValue, local: BudgetValue) -> &'stat
 const MAX_DIRECT_REFINE_EVALS_PER_POSE: usize = 256;
 // The opt-in shortlist uses a stricter cutoff than the 2 Å search archive.
 pub(crate) const REFINE_RMSD_CUTOFF_ANGSTROM: f64 = 3.0;
-const DEFAULT_MC_TEMP_KCAL_MOL: f64 = 1.2;
-const FEASIBILITY_BOX_TOLERANCE_ANGSTROM: f64 = 1e-3;
+use fd_cli::cpu_runtime::MC_TEMPERATURE_KCAL_MOL as DEFAULT_MC_TEMP_KCAL_MOL;
 
 /// Global search strategy selected by `--search-strategy`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -3312,9 +3311,8 @@ impl PreparedDock {
             return Err(usage_err("ligand contains no heavy atoms"));
         }
 
-        let mut box_bounds = SearchBoxBounds::new(search_box.center, search_box.size)
+        let box_bounds = SearchBoxBounds::new(search_box.center, search_box.size)
             .map_err(|e| usage_err(format!("invalid search box: {e}")))?;
-        box_bounds.feasibility_tolerance_angstrom = FEASIBILITY_BOX_TOLERANCE_ANGSTROM;
         let ligand_hash =
             u64::from_str_radix(&ligand.provenance.input_sha256[..16], 16).unwrap_or(0);
 
@@ -3342,16 +3340,14 @@ impl PreparedDock {
         }
 
         let rmsd_info = build_rmsd_metric(&ligand, &heavy_indices, cfg.rmsd_metric)?;
-        let mut search_cfg = SearchConfig::new(box_bounds);
-        search_cfg.seed = cfg.seed;
-        search_cfg.ligand_identity_hash = ligand_hash;
-        search_cfg.num_chains = cfg.exhaustiveness;
-        search_cfg.proposals_per_chain = resolved_mc_steps;
-        search_cfg.temperature_energy = DEFAULT_MC_TEMP_KCAL_MOL;
-        search_cfg.archive_capacity = cfg.num_modes.max(64);
-        search_cfg.archive_rmsd_cutoff = DEFAULT_RMSD_CUTOFF_ANGSTROM;
-        search_cfg.energy_window = None;
-        search_cfg.num_modes = cfg.num_modes;
+        let mut search_cfg = base_search_config(
+            box_bounds,
+            cfg.seed,
+            ligand_hash,
+            cfg.exhaustiveness,
+            resolved_mc_steps,
+            cfg.num_modes,
+        );
         search_cfg.rmsd_metric = rmsd_info.metric.clone();
         configure_local_opt(&mut search_cfg, cfg.optimizer, resolved_local_evals);
         apply_init_sampler(&mut search_cfg, cfg, ligand.active_torsion_count)?;
