@@ -1,0 +1,1615 @@
+//! Reproducible CPU comparison of the experimental MC/LGA/CSA policies.
+//!
+//! Run with `cargo run --release --locked --offline -p fd-cli --example
+//! search_policy_bench -- --output results.jsonl`. Use `--help` for a smoke run.
+//! This compares complete native policies, with a shared raw-start cohort and a
+//! common output-only selection over every eligible local minimum. Selection
+//! never feeds back into the native chain, population, or bank. These prepared
+//! four-complex measurements are not raw-input end-to-end or GPU benchmarks.
+
+use fd_chem::{
+    build_molecular_system_with_profile, load_prepared_molecule, sha256_hex, BondOrder, Element,
+    PreparedMolecule,
+};
+use fd_core::{EvalError, Pose, Vec3};
+use fd_optim::csa::CsaConfig;
+use fd_optim::lga::LgaConfig;
+use fd_optim::mc_search::{
+    derive_stream_rng, optimize_pose_local, CandidatePose, LocalOptConfig, LocalOptOutcome,
+    OptimizerVariant, PoseEnergy, PoseEvaluation, PoseSearchEvaluator, RngPhase, SearchBoxBounds,
+    SearchConfig, SearchError,
+};
+use fd_optim::rmsd::{
+    automorphism_rmsd, cluster_top_k, direct_rmsd, validate_pose_geometry, AutomorphismGroup,
+    ClusteringConfig, GeometryCheckConfig, GraphNodeLabel, RmsdMetric,
+};
+use fd_optim::search_strategy::{run_strategy, StrategyConfig};
+use fd_scoring::{
+    profile_for, report_score, EnergyBreakdown, EvaluationMode, GridEvalScratch, MolecularSystem,
+    PreparedGridEvaluator, ReceptorGrid, ReportingMode, ScoringProfileId, SearchBox,
+    TorsionAccounting, VinaPairScorer,
+};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::error::Error;
+use std::f64::consts::PI;
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+type AnyResult<T> = Result<T, Box<dyn Error>>;
+const STARTS: usize = 16;
+const MODES: usize = 9;
+const GRID_SPACING: f64 = 0.375;
+const BOX_TOLERANCE: f64 = 1e-3;
+const CLUSTER_CUTOFF: f64 = 2.0;
+const SUCCESS_RMSD: f64 = 2.0;
+
+struct Options {
+    fixtures: PathBuf,
+    complexes: Vec<String>,
+    seeds: Vec<u64>,
+    budgets: Vec<usize>,
+    time_budgets_ms: Vec<f64>,
+    time_evaluation_cap: usize,
+    local_evals: usize,
+    repeats: usize,
+    grid_threads: usize,
+    output: Option<PathBuf>,
+    source_revision: String,
+}
+
+impl Options {
+    fn parse() -> AnyResult<Option<Self>> {
+        let mut o = Self {
+            fixtures: PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../fixtures/pdb_complexes"),
+            complexes: ["3ptb", "1stp", "1hsg", "10gs"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+            seeds: vec![42, 43, 44],
+            budgets: vec![8192, 32768],
+            time_budgets_ms: Vec::new(),
+            time_evaluation_cap: 4_194_304,
+            local_evals: 128,
+            repeats: 3,
+            grid_threads: 1,
+            output: None,
+            source_revision: "unspecified".into(),
+        };
+        let mut args = std::env::args().skip(1);
+        let mut explicit_eval_budgets = false;
+        let mut explicit_time_cap = false;
+        while let Some(key) = args.next() {
+            if key == "--help" || key == "-h" {
+                println!(
+                    "CPU MC/LGA/CSA benchmark, JSONL output\n\
+                     --complexes 3ptb,1stp,1hsg,10gs --seeds 42,43,44\n\
+                     --budgets 8192,32768 --local-evals 128 --repeats 3\n\
+                     OR --time-budgets-ms 500,2000 --time-eval-cap 4194304\n\
+                     --fixtures PATH --grid-threads 1 --output FILE\n\
+                     --source-revision COMMIT\n\
+                     Smoke: --complexes 3ptb --seeds 42 --budgets 2048 \
+                     --local-evals 32 --repeats 1\n\
+                     Evaluation caps must be >= 16 * local-evals. --budgets and\n\
+                     --time-budgets-ms are mutually exclusive. Time includes initialization;\n\
+                     an incomplete initialization remains a reported failure. Existing output files are rejected."
+                );
+                return Ok(None);
+            }
+            let value = args
+                .next()
+                .ok_or_else(|| format!("missing value for {key}"))?;
+            match key.as_str() {
+                "--fixtures" => o.fixtures = value.into(),
+                "--complexes" => o.complexes = value.split(',').map(str::to_string).collect(),
+                "--seeds" => {
+                    o.seeds = value.split(',').map(str::parse).collect::<Result<_, _>>()?
+                }
+                "--budgets" => {
+                    explicit_eval_budgets = true;
+                    o.budgets = value.split(',').map(str::parse).collect::<Result<_, _>>()?
+                }
+                "--time-budgets-ms" => {
+                    o.time_budgets_ms =
+                        value.split(',').map(str::parse).collect::<Result<_, _>>()?
+                }
+                "--time-eval-cap" => {
+                    explicit_time_cap = true;
+                    o.time_evaluation_cap = value.parse()?;
+                }
+                "--local-evals" => o.local_evals = value.parse()?,
+                "--repeats" => o.repeats = value.parse()?,
+                "--grid-threads" => o.grid_threads = value.parse()?,
+                "--output" => o.output = Some(value.into()),
+                "--source-revision" => o.source_revision = value,
+                _ => return Err(format!("unknown argument {key}").into()),
+            }
+        }
+        if explicit_eval_budgets && !o.time_budgets_ms.is_empty() {
+            return Err("--budgets and --time-budgets-ms are mutually exclusive".into());
+        }
+        if explicit_time_cap && o.time_budgets_ms.is_empty() {
+            return Err("--time-eval-cap requires --time-budgets-ms".into());
+        }
+        for &ms in &o.time_budgets_ms {
+            if !ms.is_finite()
+                || ms <= 0.0
+                || ms > 86_400_000.0
+                || Duration::from_secs_f64(ms / 1000.0).is_zero()
+            {
+                return Err("time budgets must be finite, positive, nonzero at clock resolution, and <= 1 day".into());
+            }
+        }
+        if o.local_evals == 0
+            || o.local_evals > 1_048_576
+            || o.repeats == 0
+            || o.grid_threads == 0
+            || o.grid_threads > 256
+        {
+            return Err(
+                "positive local-evals <= 1048576, repeats, and grid-threads <= 256 required".into(),
+            );
+        }
+        if o.complexes.is_empty()
+            || o.seeds.is_empty()
+            || o.budgets.is_empty()
+            || o.complexes
+                .iter()
+                .any(|s| s.is_empty() || s.contains('/') || s.contains('\\'))
+            || o.conditions()
+                .iter()
+                .any(|&(b, _)| b < STARTS * o.local_evals)
+        {
+            return Err(
+                "nonempty fixture/seed/budget lists and budget >= 16 * local-evals required".into(),
+            );
+        }
+        if o.complexes.iter().collect::<BTreeSet<_>>().len() != o.complexes.len()
+            || o.seeds.iter().collect::<BTreeSet<_>>().len() != o.seeds.len()
+            || o.budgets.iter().collect::<BTreeSet<_>>().len() != o.budgets.len()
+            || o.time_budgets_ms
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<BTreeSet<_>>()
+                .len()
+                != o.time_budgets_ms.len()
+        {
+            return Err(
+                "duplicate fixture, seed, or budget would create ambiguous paired units".into(),
+            );
+        }
+        Ok(Some(o))
+    }
+
+    fn budget_mode(&self) -> &'static str {
+        if self.time_budgets_ms.is_empty() {
+            "evaluations"
+        } else {
+            "search_time"
+        }
+    }
+
+    fn conditions(&self) -> Vec<(usize, Option<f64>)> {
+        if self.time_budgets_ms.is_empty() {
+            self.budgets.iter().map(|&cap| (cap, None)).collect()
+        } else {
+            self.time_budgets_ms
+                .iter()
+                .map(|&ms| (self.time_evaluation_cap, Some(ms)))
+                .collect()
+        }
+    }
+}
+
+// The repository's fixture JSON has fixed numeric-only center/size/coords
+// arrays. This deliberately small reader is not a general JSON input gateway.
+fn json_value<'a>(text: &'a str, key: &str) -> AnyResult<&'a str> {
+    let needle = format!("\"{key}\"");
+    let (prefix, rest) = text
+        .split_once(&needle)
+        .ok_or_else(|| format!("missing {key}"))?;
+    let _ = prefix;
+    if rest.contains(&needle) {
+        return Err(format!("duplicate {key}").into());
+    }
+    Ok(rest
+        .trim_start()
+        .strip_prefix(':')
+        .ok_or("missing JSON colon")?
+        .trim_start())
+}
+
+fn json_vec3(text: &str, key: &str) -> AnyResult<Vec3> {
+    let rest = json_value(text, key)?
+        .strip_prefix('[')
+        .ok_or("expected array")?;
+    let end = rest.find(']').ok_or("unterminated array")?;
+    let values = rest[..end]
+        .split(',')
+        .map(|s| s.trim().parse::<f64>())
+        .collect::<Result<Vec<_>, _>>()?;
+    match values.as_slice() {
+        &[x, y, z] if Vec3::new(x, y, z).is_finite() => Ok(Vec3::new(x, y, z)),
+        _ => Err(format!("{key} requires three finite numbers").into()),
+    }
+}
+
+fn crystal_reference(
+    path: &Path,
+    ligand: &PreparedMolecule,
+    heavy: &[usize],
+) -> AnyResult<Vec<Vec3>> {
+    let text = fs::read_to_string(path)?;
+    let mut by_serial = BTreeMap::new();
+    for record in text.split('{').skip(1) {
+        let object = record.split_once('}').ok_or("unterminated crystal atom")?.0;
+        let raw_serial = json_value(object, "serial")?;
+        let serial: u32 = raw_serial
+            .split([',', '\n', '\r'])
+            .next()
+            .ok_or("missing crystal serial")?
+            .trim()
+            .parse()?;
+        if by_serial
+            .insert(serial, json_vec3(object, "coords")?)
+            .is_some()
+        {
+            return Err(format!("duplicate crystal serial {serial}").into());
+        }
+    }
+    if by_serial.len() != heavy.len() {
+        return Err("crystal reference heavy-atom count does not match prepared input".into());
+    }
+    heavy
+        .iter()
+        .map(|&i| {
+            by_serial
+                .get(&ligand.atoms[i].raw.serial)
+                .copied()
+                .ok_or_else(|| {
+                    format!("missing crystal serial {}", ligand.atoms[i].raw.serial).into()
+                })
+        })
+        .collect()
+}
+
+fn heavy_graph(ligand: &PreparedMolecule, heavy: &[usize]) -> AnyResult<AutomorphismGroup> {
+    let mut mapping = vec![None; ligand.atoms.len()];
+    for (i, &atom) in heavy.iter().enumerate() {
+        mapping[atom] = Some(i);
+    }
+    let mut aromatic = vec![false; heavy.len()];
+    let mut attached_h = vec![0_u32; heavy.len()];
+    let mut bonds = Vec::new();
+    for b in &ligand.bonds {
+        match (mapping[b.atom_a], mapping[b.atom_b]) {
+            (Some(a), Some(c)) => {
+                aromatic[a] |= b.aromatic;
+                aromatic[c] |= b.aromatic;
+                let order = match b.order {
+                    BondOrder::Single => 1,
+                    BondOrder::Double => 2,
+                    BondOrder::Triple => 3,
+                    BondOrder::Aromatic => 4,
+                };
+                bonds.push((a, c, (order << 1) | u8::from(b.aromatic)));
+            }
+            (Some(a), None) => attached_h[a] += 1,
+            (None, Some(a)) => attached_h[a] += 1,
+            (None, None) => {}
+        }
+    }
+    let labels: Vec<_> = heavy
+        .iter()
+        .enumerate()
+        .map(|(i, &atom)| {
+            let a = &ligand.atoms[atom];
+            GraphNodeLabel {
+                // element_key is an equality label. Include retained attached H
+                // count so chemically different retained H states cannot permute.
+                element_key: ((a.element as u64) << 32) | u64::from(attached_h[i]),
+                formal_charge: a.formal_charge,
+                isotope: a.isotope,
+                aromatic: aromatic[i],
+                xs_type_id: a.xs_type.map(|t| t as u8),
+            }
+        })
+        .collect();
+    Ok(AutomorphismGroup::compute(&labels, &bonds, 4096)?)
+}
+
+struct Fixture {
+    name: String,
+    ligand: PreparedMolecule,
+    heavy: Vec<usize>,
+    crystal: Vec<Vec3>,
+    all_reference: Vec<Vec3>,
+    graph: AutomorphismGroup,
+    system: MolecularSystem,
+    grid: ReceptorGrid,
+    bounds: SearchBoxBounds,
+    identity: u64,
+    input_hashes: String,
+    load_ms: f64,
+    grid_ms: f64,
+    setup_ms: f64,
+}
+
+impl Fixture {
+    fn load(options: &Options, name: &str) -> AnyResult<Self> {
+        let start = Instant::now();
+        let dir = options.fixtures.join(name);
+        let receptor = load_prepared_molecule(&dir.join("receptor.fdmol"))?;
+        let ligand = load_prepared_molecule(&dir.join("ligand.fdmol"))?;
+        let raw_box = fs::read_to_string(dir.join("box.json"))?;
+        let search_box =
+            SearchBox::new(json_vec3(&raw_box, "center")?, json_vec3(&raw_box, "size")?)?;
+        let mut bounds = SearchBoxBounds::new(search_box.center, search_box.size)?;
+        bounds.feasibility_tolerance_angstrom = BOX_TOLERANCE;
+        let heavy: Vec<_> = ligand
+            .atoms
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| (a.element != Element::H).then_some(i))
+            .collect();
+        let crystal = crystal_reference(&dir.join("crystal_ligand_heavy.json"), &ligand, &heavy)?;
+        let all_reference = ligand
+            .atoms
+            .iter()
+            .map(|a| a.raw.position_angstrom)
+            .collect();
+        let graph = heavy_graph(&ligand, &heavy)?;
+        let system = build_molecular_system_with_profile(
+            &receptor,
+            &ligand,
+            search_box,
+            VinaPairScorer::for_profile(ScoringProfileId::Vina),
+            ScoringProfileId::Vina,
+        )?;
+        let identity = u64::from_str_radix(&ligand.provenance.input_sha256[..16], 16)?;
+        let mut hashes = Json::new();
+        for file in [
+            "receptor.fdmol",
+            "ligand.fdmol",
+            "receptor.pdbqt",
+            "ligand.pdbqt",
+            "box.json",
+            "crystal_ligand_heavy.json",
+        ] {
+            hashes.string(file, &sha256_hex(&fs::read(dir.join(file))?));
+        }
+        let load_ms = elapsed_ms(start);
+        let grid_start = Instant::now();
+        let grid = ReceptorGrid::build_for_ligand_types(
+            &system,
+            &receptor.provenance.input_sha256,
+            &receptor.provenance.typing_policy,
+            GRID_SPACING,
+            ScoringProfileId::Vina,
+            options.grid_threads,
+        )?;
+        let grid_ms = elapsed_ms(grid_start);
+        PreparedGridEvaluator::new(&system, &grid)?;
+        Ok(Self {
+            name: name.into(),
+            ligand,
+            heavy,
+            crystal,
+            all_reference,
+            graph,
+            system,
+            grid,
+            bounds,
+            identity,
+            input_hashes: hashes.finish(),
+            load_ms,
+            grid_ms,
+            setup_ms: elapsed_ms(start),
+        })
+    }
+
+    fn cohort(&self, seed: u64) -> AnyResult<Vec<Pose>> {
+        let lo = self.bounds.min_corner();
+        let hi = self.bounds.max_corner();
+        (0..STARTS)
+            .map(|slot| {
+                let mut rng =
+                    derive_stream_rng(seed, self.identity, slot, RngPhase::Initialization, 0, 0);
+                Ok(Pose {
+                    translation: Vec3::new(
+                        rng.uniform_range(lo.x, hi.x),
+                        rng.uniform_range(lo.y, hi.y),
+                        rng.uniform_range(lo.z, hi.z),
+                    ),
+                    orientation: rng.uniform_rotation()?,
+                    torsions: (0..self.ligand.active_torsion_count)
+                        .map(|_| rng.uniform_range(-PI, PI))
+                        .collect(),
+                })
+            })
+            .collect()
+    }
+
+    fn cohort_digest(&self, poses: &[Pose]) -> String {
+        // Typed/length-delimited little-endian numeric bytes, with canonical +0.
+        // Input content hashes bind graph, atom order, reference frame and box.
+        let mut bytes = b"fd-search-cohort-v1\0".to_vec();
+        bytes.extend(self.input_hashes.as_bytes());
+        bytes.extend((poses.len() as u64).to_le_bytes());
+        for p in poses {
+            let q = p.orientation;
+            bytes.extend((p.torsions.len() as u64).to_le_bytes());
+            for value in [
+                p.translation.x,
+                p.translation.y,
+                p.translation.z,
+                q.w(),
+                q.x(),
+                q.y(),
+                q.z(),
+            ]
+            .into_iter()
+            .chain(p.torsions.iter().copied())
+            {
+                bytes.extend((value + 0.0).to_bits().to_le_bytes());
+            }
+        }
+        sha256_hex(&bytes)
+    }
+}
+
+fn shifted_pose(pose: &Pose, system: &MolecularSystem) -> Pose {
+    Pose {
+        translation: pose.translation - system.kinematics.pivot_ref(),
+        orientation: pose.orientation,
+        torsions: pose.torsions.clone(),
+    }
+}
+
+struct MeasuredEvaluator<'a> {
+    fixture: &'a Fixture,
+    prepared: PreparedGridEvaluator<'a>,
+    scratch: RefCell<GridEvalScratch>,
+    calls: Cell<usize>,
+    backend_errors: Cell<usize>,
+    prevented_calls: Cell<usize>,
+    prevented_deadline_calls: Cell<usize>,
+    search_started: Cell<Option<Instant>>,
+    deadline: Cell<Option<Instant>>,
+    first_deadline_guard_ms: Cell<Option<f64>>,
+    deadline_interrupted_solves: Cell<usize>,
+    local_calls: Cell<usize>,
+    local_errors: Cell<usize>,
+    failed_local_calls: Cell<usize>,
+    local_ms: Cell<f64>,
+    pool: RefCell<Vec<CandidatePose>>,
+    initial_observed: RefCell<Vec<Pose>>,
+    initial_with_work: Cell<usize>,
+    initial_completed: Cell<usize>,
+    initial_errors: Cell<usize>,
+    initial_deadline_interrupted: Cell<bool>,
+    initial_phase_ms: Cell<Option<f64>>,
+    terminations: RefCell<BTreeMap<String, usize>>,
+    cap: usize,
+    cancel: &'a AtomicBool,
+}
+
+impl<'a> MeasuredEvaluator<'a> {
+    fn new(fixture: &'a Fixture, cap: usize, cancel: &'a AtomicBool) -> AnyResult<Self> {
+        Ok(Self {
+            fixture,
+            prepared: PreparedGridEvaluator::new(&fixture.system, &fixture.grid)?,
+            scratch: RefCell::new(GridEvalScratch::new()),
+            calls: Cell::new(0),
+            backend_errors: Cell::new(0),
+            prevented_calls: Cell::new(0),
+            prevented_deadline_calls: Cell::new(0),
+            search_started: Cell::new(None),
+            deadline: Cell::new(None),
+            first_deadline_guard_ms: Cell::new(None),
+            deadline_interrupted_solves: Cell::new(0),
+            local_calls: Cell::new(0),
+            local_errors: Cell::new(0),
+            failed_local_calls: Cell::new(0),
+            local_ms: Cell::new(0.0),
+            pool: RefCell::new(Vec::new()),
+            initial_observed: RefCell::new(Vec::new()),
+            initial_with_work: Cell::new(0),
+            initial_completed: Cell::new(0),
+            initial_errors: Cell::new(0),
+            initial_deadline_interrupted: Cell::new(false),
+            initial_phase_ms: Cell::new(None),
+            terminations: RefCell::new(BTreeMap::new()),
+            cap,
+            cancel,
+        })
+    }
+
+    fn begin_search(&self, start: Instant, time_budget_ms: Option<f64>) -> AnyResult<()> {
+        self.search_started.set(Some(start));
+        if let Some(ms) = time_budget_ms {
+            let deadline = start
+                .checked_add(Duration::from_secs_f64(ms / 1000.0))
+                .ok_or("search deadline overflows the monotonic clock")?;
+            self.deadline.set(Some(deadline));
+        }
+        Ok(())
+    }
+}
+
+impl PoseSearchEvaluator for MeasuredEvaluator<'_> {
+    fn active_torsions(&self) -> usize {
+        self.fixture.ligand.active_torsion_count
+    }
+    fn heavy_atom_indices(&self) -> &[usize] {
+        &self.fixture.heavy
+    }
+
+    fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+        if self.calls.get() >= self.cap {
+            self.prevented_calls.set(self.prevented_calls.get() + 1);
+            self.cancel.store(true, Ordering::Relaxed);
+            return Err(EvalError::InvalidInput(
+                "independent benchmark evaluation cap reached",
+            ));
+        }
+        if let Some(deadline) = self.deadline.get() {
+            let now = Instant::now();
+            if now >= deadline {
+                self.prevented_deadline_calls
+                    .set(self.prevented_deadline_calls.get() + 1);
+                if self.first_deadline_guard_ms.get().is_none() {
+                    self.first_deadline_guard_ms.set(
+                        self.search_started
+                            .get()
+                            .map(|start| now.duration_since(start).as_secs_f64() * 1000.0),
+                    );
+                }
+                self.cancel.store(true, Ordering::Relaxed);
+                // This is a prevented request, not a backend evaluation error.
+                return Err(EvalError::InvalidInput(
+                    "benchmark search-time deadline reached",
+                ));
+            }
+        }
+        self.calls.set(self.calls.get() + 1);
+        let shifted = shifted_pose(pose, &self.fixture.system);
+        let mut scratch = self.scratch.borrow_mut();
+        let result = self
+            .prepared
+            .evaluate_pose_with_scratch(&shifted, &mut scratch);
+        match result {
+            Ok(view) => {
+                let b = view.breakdown;
+                Ok(PoseEvaluation {
+                    energy: PoseEnergy {
+                        intermolecular: b.intermolecular,
+                        intramolecular: b.intramolecular,
+                        box_penalty: b.box_penalty,
+                        constraint_penalty: b.constraint_penalty,
+                        search_objective: b.search_objective,
+                    },
+                    atom_coords: view.atom_coords.to_vec(),
+                    param_gradient: view.param_gradient.to_vec(),
+                })
+            }
+            Err(error) => {
+                self.backend_errors.set(self.backend_errors.get() + 1);
+                Err(error)
+            }
+        }
+    }
+
+    fn optimize_batch(
+        &self,
+        starts: &[Pose],
+        config: &LocalOptConfig,
+        budgets: &[usize],
+    ) -> Result<Vec<Result<LocalOptOutcome, SearchError>>, SearchError> {
+        if starts.len() != budgets.len() {
+            return Err(SearchError::InvalidConfig("local batch length mismatch"));
+        }
+        let mut results = Vec::with_capacity(starts.len());
+        for (pose, &budget) in starts.iter().zip(budgets) {
+            let local_id = self.local_calls.get();
+            if local_id < STARTS {
+                self.initial_observed.borrow_mut().push(pose.clone());
+            }
+            self.local_calls.set(local_id + 1);
+            let before = self.calls.get();
+            let deadline_before = self.prevented_deadline_calls.get();
+            let start = Instant::now();
+            let result = optimize_pose_local(self, pose, config, budget);
+            self.local_ms.set(self.local_ms.get() + elapsed_ms(start));
+            let interrupted = self.prevented_deadline_calls.get() > deadline_before;
+            if interrupted {
+                self.deadline_interrupted_solves
+                    .set(self.deadline_interrupted_solves.get() + 1);
+            }
+            if local_id < STARTS {
+                if self.calls.get() > before {
+                    self.initial_with_work.set(self.initial_with_work.get() + 1);
+                }
+                if result.is_ok() {
+                    self.initial_completed.set(self.initial_completed.get() + 1);
+                } else {
+                    self.initial_errors.set(self.initial_errors.get() + 1);
+                }
+                if interrupted {
+                    self.initial_deadline_interrupted.set(true);
+                }
+                if local_id + 1 == STARTS {
+                    self.initial_phase_ms
+                        .set(self.search_started.get().map(elapsed_ms));
+                }
+            }
+            match &result {
+                Ok(outcome) => {
+                    *self
+                        .terminations
+                        .borrow_mut()
+                        .entry(format!("{:?}", outcome.termination))
+                        .or_default() += 1;
+                    let heavy: Vec<_> = self
+                        .fixture
+                        .heavy
+                        .iter()
+                        .map(|&i| outcome.atom_coords[i])
+                        .collect();
+                    let violation = self.fixture.bounds.max_violation(&heavy);
+                    if outcome.termination.is_eligible()
+                        && outcome.energy.is_finite()
+                        && outcome.atom_coords.iter().all(|c| c.is_finite())
+                        && violation <= BOX_TOLERANCE
+                    {
+                        self.pool.borrow_mut().push(CandidatePose {
+                            candidate_id: local_id as u64,
+                            chain_id: 0,
+                            proposal_index: local_id,
+                            pose: outcome.pose.clone(),
+                            energy: outcome.energy,
+                            heavy_coords: heavy,
+                            atom_coords: outcome.atom_coords.clone(),
+                            local_termination: outcome.termination,
+                            local_truncated: outcome.termination.is_truncated(),
+                            local_evaluations: outcome.evaluations,
+                            local_iterations: outcome.iterations,
+                            max_box_violation_angstrom: violation,
+                            feasible: true,
+                        });
+                    }
+                }
+                Err(_) => {
+                    self.local_errors.set(self.local_errors.get() + 1);
+                    self.failed_local_calls
+                        .set(self.failed_local_calls.get() + self.calls.get() - before);
+                }
+            }
+            results.push(result);
+        }
+        Ok(results)
+    }
+}
+
+struct Quality {
+    summary: String,
+    candidates: Vec<String>,
+}
+
+fn quality(f: &Fixture, candidates: &[CandidatePose]) -> AnyResult<Quality> {
+    let bonds: Vec<_> = f
+        .ligand
+        .bonds
+        .iter()
+        .map(|b| (b.atom_a, b.atom_b))
+        .collect();
+    let mut candidate_records = Vec::new();
+    let mut direct = Vec::new();
+    let mut symmetry = Vec::new();
+    let mut valid = Vec::new();
+    let mut reported = Vec::new();
+    let torsions = TorsionAccounting {
+        vina_effective_torsions: f.ligand.vina_effective_torsions,
+        active_torsion_count: f.ligand.active_torsion_count,
+        reported_torsdof: f.ligand.reported_torsdof,
+    };
+    for (rank, c) in candidates.iter().enumerate() {
+        let d = direct_rmsd(&c.heavy_coords, &f.crystal)?;
+        let s = automorphism_rmsd(&c.heavy_coords, &f.crystal, &f.graph.permutations)?;
+        // This library checker receives all retained atoms: its clash threshold
+        // therefore covers those atoms, despite the report's legacy field name.
+        let geometry = validate_pose_geometry(
+            Some(&c.pose),
+            &c.atom_coords,
+            Some(&f.all_reference),
+            &bonds,
+            Some((f.bounds.center, f.bounds.size)),
+            &GeometryCheckConfig {
+                min_interatomic_distance: Some(0.5),
+                bond_length_tolerance: 1e-4,
+                box_feasibility_tolerance: BOX_TOLERANCE,
+            },
+        )?;
+        let score = report_score(
+            &EnergyBreakdown {
+                intermolecular: c.energy.intermolecular,
+                intramolecular: c.energy.intramolecular,
+                box_penalty: c.energy.box_penalty,
+                constraint_penalty: c.energy.constraint_penalty,
+                search_objective: c.energy.search_objective,
+                evaluation_mode: EvaluationMode::Grid,
+            },
+            ReportingMode::Docking {
+                best_pose_intra_energy: candidates[0].energy.intramolecular,
+            },
+            torsions,
+            profile_for(ScoringProfileId::Vina).rotor_weight(),
+        )?;
+        let mut j = Json::new();
+        j.number("rank", rank + 1);
+        j.number("candidate_id", c.candidate_id);
+        j.number("chain_id", c.chain_id);
+        j.number("proposal_index", c.proposal_index);
+        j.float("search_objective_kcal_mol", c.energy.search_objective);
+        j.float("reported_vina_score_kcal_mol", score.reported_score);
+        j.float("intermolecular_kcal_mol", c.energy.intermolecular);
+        j.float("intramolecular_kcal_mol", c.energy.intramolecular);
+        j.float("box_penalty_kcal_mol", c.energy.box_penalty);
+        j.float("constraint_penalty_kcal_mol", c.energy.constraint_penalty);
+        j.float(
+            "intramolecular_reference_kcal_mol",
+            score.intramolecular_reference,
+        );
+        j.float("direct_rmsd_angstrom", d);
+        j.float("retained_graph_rmsd_angstrom", s);
+        j.boolean("geometry_valid", geometry.valid);
+        j.number("geometry_violations", geometry.violations.len());
+        j.string(
+            "geometry_violation_detail",
+            &format!("{:?}", geometry.violations),
+        );
+        j.float(
+            "max_bond_deviation_angstrom",
+            geometry.max_bond_deviation_angstrom.unwrap_or(0.0),
+        );
+        j.float(
+            "max_all_atom_box_violation_angstrom",
+            geometry.max_box_violation_angstrom,
+        );
+        j.string("local_termination", &format!("{:?}", c.local_termination));
+        j.number("local_joint_evaluations", c.local_evaluations);
+        j.raw("pose", pose_json(&c.pose));
+        j.raw("atom_coords_angstrom", coords_json(&c.atom_coords));
+        candidate_records.push(j.finish());
+        direct.push(d);
+        symmetry.push(s);
+        valid.push(geometry.valid);
+        reported.push(score.reported_score);
+    }
+    let mut j = Json::new();
+    j.number("returned_count", candidates.len());
+    j.optional_float(
+        "top1_objective_kcal_mol",
+        candidates.first().map(|c| c.energy.search_objective),
+    );
+    j.optional_float(
+        "top1_reported_vina_score_kcal_mol",
+        reported.first().copied(),
+    );
+    j.optional_float("top1_direct_rmsd_angstrom", direct.first().copied());
+    j.optional_float(
+        "top1_retained_graph_rmsd_angstrom",
+        symmetry.first().copied(),
+    );
+    j.optional_float(
+        "topk_best_direct_rmsd_angstrom",
+        direct.iter().copied().reduce(f64::min),
+    );
+    j.optional_float(
+        "topk_best_retained_graph_rmsd_angstrom",
+        symmetry.iter().copied().reduce(f64::min),
+    );
+    j.boolean(
+        "top1_success_2a",
+        symmetry.first().is_some_and(|&s| s <= SUCCESS_RMSD),
+    );
+    j.boolean(
+        "topk_success_2a",
+        symmetry.iter().any(|&s| s <= SUCCESS_RMSD),
+    );
+    j.boolean(
+        "top1_geometry_valid",
+        valid.first().copied().unwrap_or(false),
+    );
+    j.boolean(
+        "top1_valid_success_2a",
+        valid.first().copied().unwrap_or(false)
+            && symmetry.first().is_some_and(|&s| s <= SUCCESS_RMSD),
+    );
+    j.boolean(
+        "topk_valid_success_2a",
+        symmetry
+            .iter()
+            .zip(&valid)
+            .any(|(&s, &v)| v && s <= SUCCESS_RMSD),
+    );
+    j.number("geometry_valid_count", valid.iter().filter(|&&v| v).count());
+    Ok(Quality {
+        summary: j.finish(),
+        candidates: candidate_records,
+    })
+}
+
+fn config(
+    f: &Fixture,
+    cohort: &[Pose],
+    seed: u64,
+    budget: usize,
+    local_evals: usize,
+) -> SearchConfig {
+    let mut c = SearchConfig::new(f.bounds);
+    c.seed = seed;
+    c.ligand_identity_hash = f.identity;
+    c.num_chains = STARTS;
+    // At least one real evaluation per solve bounds useful iterations by cap.
+    c.proposals_per_chain = budget;
+    c.max_init_retries_per_chain = 0;
+    c.initial_poses = Some(cohort.to_vec());
+    c.max_total_evaluations = Some(budget);
+    c.local_opt.variant = OptimizerVariant::Opt00Bfgs;
+    c.local_opt.max_evaluations = local_evals;
+    c.local_opt.max_iterations = local_evals;
+    c.archive_capacity = 64;
+    c.archive_rmsd_cutoff = CLUSTER_CUTOFF;
+    c.energy_window = None;
+    c.num_modes = MODES;
+    c.rmsd_metric = RmsdMetric::SymmetryAware(f.graph.clone());
+    c
+}
+
+fn strategy(arm: usize, budget: usize) -> (&'static str, StrategyConfig) {
+    match arm {
+        0 => ("mc-chains-v1", StrategyConfig::McChains),
+        1 => (
+            "lga-v1",
+            StrategyConfig::Lga(LgaConfig {
+                population_size: STARTS,
+                generations: budget,
+                local_search_rate: 1.0,
+                ..Default::default()
+            }),
+        ),
+        _ => (
+            "csa-v1",
+            StrategyConfig::Csa(CsaConfig {
+                bank_size: STARTS,
+                rounds: budget,
+                ..Default::default()
+            }),
+        ),
+    }
+}
+
+struct RunSpec<'a> {
+    seed: u64,
+    budget: usize,
+    time_budget_ms: Option<f64>,
+    repeat: usize,
+    order: usize,
+    arm: usize,
+    cohort: &'a [Pose],
+    cohort_digest: &'a str,
+}
+
+fn run_one(
+    out: &mut dyn Write,
+    options: &Options,
+    f: &Fixture,
+    spec: RunSpec<'_>,
+) -> AnyResult<()> {
+    let (name, policy) = strategy(spec.arm, spec.budget);
+    let cfg = config(f, spec.cohort, spec.seed, spec.budget, options.local_evals);
+    let budget_label = spec
+        .time_budget_ms
+        .map(|ms| format!("time{ms}ms"))
+        .unwrap_or_else(|| spec.budget.to_string());
+    let run_id = format!(
+        "{}-{}-{}-{}-{}",
+        f.name, spec.seed, budget_label, spec.repeat, name
+    );
+    let cancel = AtomicBool::new(false);
+    let eval = MeasuredEvaluator::new(f, spec.budget, &cancel)?;
+    let start = Instant::now();
+    eval.begin_search(start, spec.time_budget_ms)?;
+    let result = run_strategy(&eval, &cfg, &policy, Some(&cancel));
+    let search_ms = elapsed_ms(start);
+    let selection_start = Instant::now();
+    let common = cluster_top_k(
+        &eval.pool.borrow(),
+        &ClusteringConfig {
+            rmsd_cutoff: CLUSTER_CUTOFF,
+            max_modes: MODES,
+            energy_window: None,
+            metric: RmsdMetric::SymmetryAware(f.graph.clone()),
+        },
+    )?;
+    let selection_ms = elapsed_ms(selection_start);
+    let metric_start = Instant::now();
+    let common_quality = quality(f, &common)?;
+    let native_quality = quality(
+        f,
+        result
+            .as_ref()
+            .map(|r| r.candidates.as_slice())
+            .unwrap_or(&[]),
+    )?;
+    let metric_ms = elapsed_ms(metric_start);
+    let observed = eval.initial_observed.borrow();
+    let starts_match = observed.as_slice() == spec.cohort;
+    let mut j = Json::new();
+    j.string("record", "run");
+    j.string("run_id", &run_id);
+    j.string("complex", &f.name);
+    j.string("strategy", name);
+    j.number("seed", spec.seed);
+    j.number("repeat", spec.repeat);
+    j.number("execution_order", spec.order);
+    j.string("budget_mode", options.budget_mode());
+    j.optional_float("time_budget_ms", spec.time_budget_ms);
+    j.number("evaluation_cap", spec.budget);
+    j.string("cohort_sha256", spec.cohort_digest);
+    j.string("observed_initial_sha256", &f.cohort_digest(&observed));
+    j.number("initial_starts_observed", observed.len());
+    j.boolean("initial_starts_match", starts_match);
+    j.number(
+        "initial_solves_with_backend_work",
+        eval.initial_with_work.get(),
+    );
+    j.number("initial_solves_completed", eval.initial_completed.get());
+    j.number("initial_local_errors", eval.initial_errors.get());
+    j.optional_float("initial_local_phase_ms", eval.initial_phase_ms.get());
+    j.boolean(
+        "initialization_interrupted_by_deadline",
+        eval.initial_deadline_interrupted.get(),
+    );
+    j.raw(
+        "initialization_completed_before_deadline",
+        spec.time_budget_ms
+            .map(|limit| {
+                (eval.initial_completed.get() == STARTS
+                    && eval.initial_phase_ms.get().is_some_and(|ms| ms <= limit))
+                .to_string()
+            })
+            .unwrap_or_else(|| "null".into()),
+    );
+    j.number("measured_joint_evaluations", eval.calls.get());
+    j.number(
+        "unused_evaluation_cap",
+        spec.budget.saturating_sub(eval.calls.get()),
+    );
+    j.number("measured_energy_only_evaluations", 0);
+    j.number("unknown_evaluation_work", 0);
+    j.number("backend_evaluation_errors", eval.backend_errors.get());
+    j.number("prevented_calls_at_cap", eval.prevented_calls.get());
+    j.number(
+        "prevented_calls_at_deadline",
+        eval.prevented_deadline_calls.get(),
+    );
+    j.boolean(
+        "deadline_guard_triggered",
+        eval.prevented_deadline_calls.get() > 0,
+    );
+    j.optional_float(
+        "first_deadline_guard_elapsed_ms",
+        eval.first_deadline_guard_ms.get(),
+    );
+    j.optional_float(
+        "deadline_overshoot_ms",
+        spec.time_budget_ms.map(|ms| (search_ms - ms).max(0.0)),
+    );
+    j.optional_float(
+        "deadline_guard_to_search_return_ms",
+        eval.first_deadline_guard_ms
+            .get()
+            .map(|ms| (search_ms - ms).max(0.0)),
+    );
+    j.number(
+        "deadline_interrupted_local_solves",
+        eval.deadline_interrupted_solves.get(),
+    );
+    j.string(
+        "budget_termination",
+        if eval.prevented_deadline_calls.get() > 0 {
+            "search_time_deadline"
+        } else if eval.calls.get() >= spec.budget {
+            if spec.time_budget_ms.is_some() {
+                "evaluation_safety_cap"
+            } else {
+                "evaluation_cap"
+            }
+        } else if spec.time_budget_ms.is_some_and(|ms| search_ms >= ms) {
+            "time_elapsed_during_native_finalization"
+        } else {
+            "native_termination"
+        },
+    );
+    j.number("local_solves", eval.local_calls.get());
+    j.number("local_errors", eval.local_errors.get());
+    j.number(
+        "measured_calls_in_failed_solves",
+        eval.failed_local_calls.get(),
+    );
+    j.number("common_pool_count", eval.pool.borrow().len());
+    let mut terms = Json::new();
+    for (key, &value) in eval.terminations.borrow().iter() {
+        terms.number(key, value);
+    }
+    j.raw("local_terminations", terms.finish());
+    j.float("search_ms", search_ms);
+    j.float("local_optimization_ms", eval.local_ms.get());
+    j.float("common_selection_ms", selection_ms);
+    j.float("search_plus_selection_ms", search_ms + selection_ms);
+    j.float("metric_and_candidate_serialization_ms", metric_ms);
+    j.float("shared_fixture_setup_ms", f.setup_ms);
+    let sharing_runs = options.seeds.len() * options.conditions().len() * options.repeats * 3;
+    j.float(
+        "amortized_prepared_task_ms",
+        f.setup_ms / sharing_runs as f64 + search_ms + selection_ms + metric_ms,
+    );
+    j.float(
+        "standalone_prepared_task_estimate_ms",
+        f.setup_ms + search_ms + selection_ms + metric_ms,
+    );
+    j.string("timing_scope", "CPU search includes initialization, native selection and capture; common selection separate; prepared totals are stage-sum estimates excluding raw preparation, process startup, cohort/config construction and output IO");
+    j.string("resolved_native_policy", &format!("{policy:?}"));
+    j.raw("common_output", common_quality.summary);
+    j.raw("native_output", native_quality.summary);
+    match &result {
+        Ok(r) => {
+            j.string(
+                "status",
+                if eval.initial_deadline_interrupted.get() {
+                    "initialization_deadline_exhausted"
+                } else if common.is_empty() {
+                    "no_common_candidate"
+                } else {
+                    "ok"
+                },
+            );
+            j.string("stop_reason", &format!("{:?}", r.stop_reason));
+            j.number(
+                "controller_joint_evaluations",
+                r.accounting.total_joint_evaluations,
+            );
+            j.number(
+                "controller_energy_only_evaluations",
+                r.accounting.total_energy_only_evaluations,
+            );
+            j.boolean(
+                "controller_matches_measured",
+                r.accounting.total_joint_evaluations == eval.calls.get()
+                    && r.accounting.total_energy_only_evaluations == 0,
+            );
+            j.string(
+                "counter_accounting_status",
+                if r.accounting.total_joint_evaluations == eval.calls.get()
+                    && r.accounting.total_energy_only_evaluations == 0
+                {
+                    "controller_and_independent_actual_counters_agree"
+                } else {
+                    "controller_differs_use_independent_actual_calls_and_inspect_failures"
+                },
+            );
+            j.string("controller_accounting", &format!("{:?}", r.accounting));
+            j.number("initial_slots_initialized", r.accounting.chains_initialized);
+            j.number(
+                "initial_slots_failed",
+                r.accounting.chains_failed_initialization,
+            );
+            j.number("initial_attempts", r.accounting.init_attempts);
+            j.number("proposals_attempted", r.accounting.proposals_attempted);
+            j.number(
+                "proposals_local_failure",
+                r.accounting.proposals_rejected_local_failure,
+            );
+            j.number("proposals_infeasible", r.accounting.proposals_infeasible);
+        }
+        Err(e) => {
+            j.string("status", "search_error");
+            j.string("error", &e.to_string());
+            j.string(
+                "counter_accounting_status",
+                "controller_unavailable_independent_actual_calls_known",
+            );
+            j.raw("controller_joint_evaluations", "null".into());
+            j.raw("controller_matches_measured", "null".into());
+        }
+    }
+    writeln!(out, "{}", j.finish())?;
+    for (selection, records) in [
+        ("common", common_quality.candidates),
+        ("native", native_quality.candidates),
+    ] {
+        for candidate in records {
+            let mut j = Json::new();
+            j.string("record", "candidate");
+            j.string("run_id", &run_id);
+            j.string("selection", selection);
+            j.string(
+                "identity_scope",
+                if selection == "common" {
+                    "observer_capture_ordinal_not_native_lineage"
+                } else {
+                    "native_strategy_candidate_lineage"
+                },
+            );
+            j.raw("candidate", candidate);
+            writeln!(out, "{}", j.finish())?;
+        }
+    }
+    out.flush()?;
+    eprintln!("{run_id}: calls={} common={} search={search_ms:.3} ms selection={selection_ms:.3} ms starts_match={starts_match}", eval.calls.get(), common.len());
+    Ok(())
+}
+
+fn run(options: Options) -> AnyResult<()> {
+    let writer: Box<dyn Write> = match &options.output {
+        Some(path) => Box::new(File::options().write(true).create_new(true).open(path)?),
+        None => Box::new(std::io::stdout()),
+    };
+    let mut out = BufWriter::new(writer);
+    let mut header = Json::new();
+    header.string("record", "protocol");
+    header.string("schema", "fd-search-policy-cpu-v1");
+    header.string("budget_mode", options.budget_mode());
+    header.string("source_revision", &options.source_revision);
+    header.string(
+        "harness_source_sha256",
+        &sha256_hex(include_bytes!("search_policy_bench.rs")),
+    );
+    header.string("backend", "single_thread_cpu_fp64_vina_grid");
+    header.string("optimizer", "opt00_bfgs_armijo_frozen_exploratory_baseline");
+    header.number("starts", STARTS);
+    header.number("local_evaluations", options.local_evals);
+    header.number("local_max_iterations", options.local_evals);
+    header.number("repeats", options.repeats);
+    header.number("grid_threads", options.grid_threads);
+    header.float("grid_spacing_angstrom", GRID_SPACING);
+    header.number("top_k", MODES);
+    header.float("cluster_cutoff_angstrom", CLUSTER_CUTOFF);
+    header.float("success_rmsd_angstrom", SUCCESS_RMSD);
+    header.number("max_init_retries", 0);
+    header.raw(
+        "complexes",
+        array(options.complexes.iter().map(|v| quote(v))),
+    );
+    header.raw(
+        "seeds",
+        array(options.seeds.iter().map(ToString::to_string)),
+    );
+    header.raw(
+        "evaluation_caps",
+        if options.time_budgets_ms.is_empty() {
+            array(options.budgets.iter().map(ToString::to_string))
+        } else {
+            array([options.time_evaluation_cap.to_string()])
+        },
+    );
+    header.raw(
+        "time_budgets_ms",
+        array(options.time_budgets_ms.iter().copied().map(number)),
+    );
+    header.raw(
+        "time_evaluation_cap",
+        if options.time_budgets_ms.is_empty() {
+            "null".into()
+        } else {
+            options.time_evaluation_cap.to_string()
+        },
+    );
+    header.number(
+        "expected_runs",
+        options.complexes.len()
+            * options.seeds.len()
+            * options.conditions().len()
+            * options.repeats
+            * 3,
+    );
+    header.string("quality_scope", "receptor-frame direct and retained-graph heavy-atom RMSD; no alignment; reference only used after search");
+    header.string(
+        "stereo_status",
+        "unknown: fdmol-v1 does not provide complete stereo metadata",
+    );
+    header.string("geometry_scope", "finite pose, unit quaternion, retained all-atom bond drift <=1e-4 A, nonbonded separation >=0.5 A and all-atom box tolerance 1e-3 A; not PoseBusters");
+    header.string("common_output_policy", "all eligible finite feasible local minima, including native-rejected proposals; objective-sorted greedy retained-graph 2A clustering, K=9, no energy window, no pool truncation; never feeds back");
+    header.string("native_policy_scope", "complete untuned policies; MC chain quotas, LGA population with local rate 1, CSA bank and default cutoff schedule differ; native retention remains different");
+    header.string("counter_scope", "independent attempted backend energy+gradient calls including failures; hard cap prevents excess calls; no unmeasured evaluator work");
+    header.string("initial_slot_accounting_scope", "controller-native initialized/failed slot counts; CSA duplicate minima can reduce accepted bank slots without local-solve errors; observed raw starts and local_errors are recorded independently");
+    header.string("timing_design", "rotate arm order across seed/budget/repeat; reused prepared grid; repeats are timing replicates, not independent quality seeds; timed repetitions can stop at different search states; no timed warmup omitted");
+    header.string("deadline_scope", "optional monotonic deadline begins immediately before run_strategy and is checked before backend calls; initialization is charged, no grace period; in-flight calls and native finalization may overshoot; common output selection is outside deadline; cancelled local solves are discarded with spent work recorded; no watchdog thread");
+    header.string("initial_deadline_scope", "observed raw inputs can include guard-denied solves; real-work, completed-solve and initial-local-error counts are separate; initialization_interrupted_by_deadline sets failure status even if partial candidates exist; native early-empty stop reason may remain AllChainsFailedInitialization");
+    header.string(
+        "local_config",
+        &format!(
+            "{:?}",
+            LocalOptConfig {
+                max_evaluations: options.local_evals,
+                max_iterations: options.local_evals,
+                ..Default::default()
+            }
+        ),
+    );
+    header.string("mc_config", "temperature=1.2 kcal/mol; translation_step=2A; rotation_step=1rad; torsion_step=pi; mutation probabilities=0.35/0.35/0.30; horizon=global cap per chain; native archive=64");
+    writeln!(out, "{}", header.finish())?;
+    out.flush()?;
+    for complex in &options.complexes {
+        eprintln!("preparing {complex}");
+        let f = Fixture::load(&options, complex)?;
+        let mut record = Json::new();
+        record.string("record", "fixture");
+        record.string("complex", complex);
+        record.raw("input_sha256", f.input_hashes.clone());
+        record.number("atom_count", f.ligand.atoms.len());
+        record.number("heavy_atom_count", f.heavy.len());
+        record.number("active_torsions", f.ligand.active_torsion_count);
+        record.float("vina_effective_torsions", f.ligand.vina_effective_torsions);
+        record.raw(
+            "atom_serials",
+            array(f.ligand.atoms.iter().map(|a| a.raw.serial.to_string())),
+        );
+        record.raw(
+            "heavy_atom_indices",
+            array(f.heavy.iter().map(ToString::to_string)),
+        );
+        record.raw("reference_heavy_coords_angstrom", coords_json(&f.crystal));
+        record.raw(
+            "prepared_atom_coords_angstrom",
+            coords_json(&f.all_reference),
+        );
+        record.raw("box_center_angstrom", vec3_json(f.bounds.center));
+        record.raw("box_size_angstrom", vec3_json(f.bounds.size));
+        record.number("graph_automorphism_count", f.graph.permutations.len());
+        record.boolean("retained_graph_automorphisms_exact", f.graph.exact);
+        record.raw(
+            "graph_automorphisms",
+            array(
+                f.graph
+                    .permutations
+                    .iter()
+                    .map(|p| array(p.iter().map(ToString::to_string))),
+            ),
+        );
+        record.string("graph_label_scope", "element, formal charge, isotope, aromatic bond context, XS type, retained attached H count; no complete stereo proof");
+        record.float("load_graph_and_reference_ms", f.load_ms);
+        record.float("grid_build_ms", f.grid_ms);
+        record.float("total_shared_setup_ms", f.setup_ms);
+        writeln!(out, "{}", record.finish())?;
+        out.flush()?;
+        for (seed_index, &seed) in options.seeds.iter().enumerate() {
+            let cohort = f.cohort(seed)?;
+            let digest = f.cohort_digest(&cohort);
+            let mut raw = Vec::new();
+            for (slot, pose) in cohort.iter().enumerate() {
+                let mut coords = vec![Vec3::ZERO; f.ligand.atoms.len()];
+                f.system
+                    .kinematics
+                    .apply_pose(&shifted_pose(pose, &f.system), &mut coords)?;
+                let mut j = Json::new();
+                j.number("slot", slot);
+                j.raw("pose", pose_json(pose));
+                j.raw("atom_coords_angstrom", coords_json(&coords));
+                raw.push(j.finish());
+            }
+            let mut record = Json::new();
+            record.string("record", "cohort");
+            record.string("complex", complex);
+            record.number("seed", seed);
+            record.string("cohort_sha256", &digest);
+            record.string("pose_translation_convention", "absolute root-anchor position in receptor frame; evaluator subtracts kinematics pivot_ref");
+            record.string("rng", "derive_stream_rng(seed, first64bits_ligand_input_sha256, slot, Initialization, 0, 0); uniform box/root, Haar rotation, uniform torsions");
+            record.raw("raw_starts", array(raw));
+            writeln!(out, "{}", record.finish())?;
+            for (budget_index, (budget, time_budget_ms)) in
+                options.conditions().into_iter().enumerate()
+            {
+                for repeat in 0..options.repeats {
+                    for order in 0..3 {
+                        run_one(
+                            &mut out,
+                            &options,
+                            &f,
+                            RunSpec {
+                                seed,
+                                budget,
+                                time_budget_ms,
+                                repeat,
+                                order,
+                                arm: (seed_index + budget_index + repeat + order) % 3,
+                                cohort: &cohort,
+                                cohort_digest: &digest,
+                            },
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    let mut end = Json::new();
+    end.string("record", "completion");
+    end.boolean("completed", true);
+    writeln!(out, "{}", end.finish())?;
+    out.flush()?;
+    Ok(())
+}
+
+fn elapsed_ms(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.0
+}
+fn number(value: f64) -> String {
+    if value.is_finite() {
+        value.to_string()
+    } else {
+        "null".into()
+    }
+}
+fn array(values: impl IntoIterator<Item = String>) -> String {
+    format!("[{}]", values.into_iter().collect::<Vec<_>>().join(","))
+}
+fn vec3_json(v: Vec3) -> String {
+    array([number(v.x), number(v.y), number(v.z)])
+}
+fn coords_json(coords: &[Vec3]) -> String {
+    array(coords.iter().copied().map(vec3_json))
+}
+fn pose_json(p: &Pose) -> String {
+    let mut j = Json::new();
+    j.raw("translation_angstrom", vec3_json(p.translation));
+    let q = p.orientation;
+    j.raw(
+        "quaternion_wxyz",
+        array([q.w(), q.x(), q.y(), q.z()].into_iter().map(number)),
+    );
+    j.raw(
+        "torsions_rad",
+        array(p.torsions.iter().copied().map(number)),
+    );
+    j.finish()
+}
+fn quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+struct Json(Vec<String>);
+impl Json {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+    fn raw(&mut self, key: &str, value: String) {
+        self.0.push(format!("{}:{value}", quote(key)));
+    }
+    fn string(&mut self, key: &str, value: &str) {
+        self.raw(key, quote(value));
+    }
+    fn number(&mut self, key: &str, value: impl std::fmt::Display) {
+        self.raw(key, value.to_string());
+    }
+    fn float(&mut self, key: &str, value: f64) {
+        self.raw(key, number(value));
+    }
+    fn optional_float(&mut self, key: &str, value: Option<f64>) {
+        self.raw(key, value.map(number).unwrap_or_else(|| "null".into()));
+    }
+    fn boolean(&mut self, key: &str, value: bool) {
+        self.raw(key, value.to_string());
+    }
+    fn finish(self) -> String {
+        format!("{{{}}}", self.0.join(","))
+    }
+}
+
+fn main() {
+    let result = Options::parse().and_then(|options| match options {
+        Some(options) => run(options),
+        None => Ok(()),
+    });
+    if let Err(error) = result {
+        eprintln!("search_policy_bench: {error}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tiny_fixture() -> Fixture {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        let receptor = load_prepared_molecule(&dir.join("mini_receptor.fdmol")).unwrap();
+        let ligand = load_prepared_molecule(&dir.join("rigid_ligand.fdmol")).unwrap();
+        let search_box = SearchBox::new(Vec3::ZERO, Vec3::new(24.0, 24.0, 24.0)).unwrap();
+        let bounds = SearchBoxBounds::new(search_box.center, search_box.size).unwrap();
+        let heavy: Vec<_> = ligand
+            .atoms
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| (a.element != Element::H).then_some(i))
+            .collect();
+        let all_reference: Vec<_> = ligand
+            .atoms
+            .iter()
+            .map(|a| a.raw.position_angstrom)
+            .collect();
+        let crystal = heavy.iter().map(|&i| all_reference[i]).collect();
+        let graph = heavy_graph(&ligand, &heavy).unwrap();
+        let system = build_molecular_system_with_profile(
+            &receptor,
+            &ligand,
+            search_box,
+            VinaPairScorer::for_profile(ScoringProfileId::Vina),
+            ScoringProfileId::Vina,
+        )
+        .unwrap();
+        let grid = ReceptorGrid::build_for_ligand_types(
+            &system,
+            &receptor.provenance.input_sha256,
+            &receptor.provenance.typing_policy,
+            2.0,
+            ScoringProfileId::Vina,
+            1,
+        )
+        .unwrap();
+        Fixture {
+            name: "synthetic-test".into(),
+            ligand,
+            heavy,
+            crystal,
+            all_reference,
+            graph,
+            system,
+            grid,
+            bounds,
+            identity: 7,
+            input_hashes: "test".into(),
+            load_ms: 0.0,
+            grid_ms: 0.0,
+            setup_ms: 0.0,
+        }
+    }
+
+    #[test]
+    fn independent_cap_counts_real_backend_failures_and_prevents_extra_work() {
+        let f = tiny_fixture();
+        let cancel = AtomicBool::new(false);
+        let eval = MeasuredEvaluator::new(&f, 2, &cancel).unwrap();
+        let mut malformed = f.cohort(42).unwrap().remove(0);
+        malformed.torsions.push(0.0);
+        assert!(eval.evaluate_pose(&malformed).is_err());
+        assert!(eval.evaluate_pose(&malformed).is_err());
+        assert_eq!(eval.calls.get(), 2);
+        assert_eq!(eval.backend_errors.get(), 2);
+        assert!(eval.evaluate_pose(&malformed).is_err());
+        assert_eq!(eval.calls.get(), 2);
+        assert_eq!(eval.backend_errors.get(), 2);
+        assert_eq!(eval.prevented_calls.get(), 1);
+        assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn expired_deadline_keeps_interrupted_initialization_explicit_for_all_policies() {
+        let f = tiny_fixture();
+        let cohort = f.cohort(42).unwrap();
+        for arm in 0..3 {
+            let cancel = AtomicBool::new(false);
+            let eval = MeasuredEvaluator::new(&f, 128, &cancel).unwrap();
+            let start = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+            eval.begin_search(start, Some(0.001)).unwrap();
+            let cfg = config(&f, &cohort, 42, 128, 8);
+            let (_, policy) = strategy(arm, 128);
+            let result = run_strategy(&eval, &cfg, &policy, Some(&cancel)).unwrap();
+            assert!(result.candidates.is_empty());
+            assert_eq!(eval.calls.get(), 0);
+            assert_eq!(eval.backend_errors.get(), 0);
+            assert_eq!(eval.prevented_calls.get(), 0);
+            assert_eq!(eval.prevented_deadline_calls.get(), STARTS);
+            assert_eq!(eval.initial_observed.borrow().as_slice(), cohort.as_slice());
+            assert_eq!(eval.initial_with_work.get(), 0);
+            assert_eq!(eval.initial_completed.get(), 0);
+            assert_eq!(eval.initial_errors.get(), STARTS);
+            assert!(eval.initial_deadline_interrupted.get());
+            assert!(eval.first_deadline_guard_ms.get().unwrap() >= 0.001);
+            assert!(cancel.load(Ordering::Relaxed));
+        }
+    }
+
+    #[test]
+    fn time_guard_preserves_prior_actual_work_without_counting_denials_as_errors() {
+        let f = tiny_fixture();
+        let cancel = AtomicBool::new(false);
+        let eval = MeasuredEvaluator::new(&f, 8, &cancel).unwrap();
+        let pose = Pose {
+            translation: f.system.kinematics.pivot_ref(),
+            orientation: fd_core::UnitQuaternion::IDENTITY,
+            torsions: Vec::new(),
+        };
+        eval.begin_search(Instant::now(), Some(60_000.0)).unwrap();
+        eval.evaluate_pose(&pose).unwrap();
+        // Deterministically expire the clock without a flaky sleep or timeout.
+        eval.deadline.set(Some(Instant::now()));
+        assert!(eval.evaluate_pose(&pose).is_err());
+        assert_eq!(eval.calls.get(), 1);
+        assert_eq!(eval.backend_errors.get(), 0);
+        assert_eq!(eval.prevented_calls.get(), 0);
+        assert_eq!(eval.prevented_deadline_calls.get(), 1);
+        assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn capture_preserves_raw_start_coordinates_and_returned_local_outcome() {
+        let f = tiny_fixture();
+        let cancel = AtomicBool::new(false);
+        let eval = MeasuredEvaluator::new(&f, 8, &cancel).unwrap();
+        let pose = Pose {
+            translation: f.system.kinematics.pivot_ref(),
+            orientation: fd_core::UnitQuaternion::IDENTITY,
+            torsions: Vec::new(),
+        };
+        let local = LocalOptConfig {
+            gradient_tolerance: 1e20,
+            max_evaluations: 8,
+            ..Default::default()
+        };
+        let results = eval.optimize_batch(&[pose.clone()], &local, &[8]).unwrap();
+        let outcome = results[0].as_ref().unwrap();
+        assert_eq!(eval.initial_observed.borrow().as_slice(), &[pose]);
+        assert_eq!(eval.calls.get(), outcome.evaluations);
+        assert_eq!(eval.local_errors.get(), 0);
+        assert_eq!(eval.pool.borrow().len(), 1);
+        assert_eq!(eval.pool.borrow()[0].pose, outcome.pose);
+        assert_eq!(eval.pool.borrow()[0].energy, outcome.energy);
+        assert_eq!(eval.pool.borrow()[0].atom_coords, outcome.atom_coords);
+        for (&actual, &reference) in outcome.atom_coords.iter().zip(&f.all_reference) {
+            assert!((actual - reference).norm() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn crystal_reference_mapping_is_complete_for_all_declared_fixtures() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes");
+        for name in ["3ptb", "1stp", "1hsg", "10gs"] {
+            let ligand = load_prepared_molecule(&dir.join(name).join("ligand.fdmol")).unwrap();
+            let heavy: Vec<_> = ligand
+                .atoms
+                .iter()
+                .enumerate()
+                .filter_map(|(i, a)| (a.element != Element::H).then_some(i))
+                .collect();
+            let reference = crystal_reference(
+                &dir.join(name).join("crystal_ligand_heavy.json"),
+                &ligand,
+                &heavy,
+            )
+            .unwrap();
+            let prepared: Vec<_> = heavy
+                .iter()
+                .map(|&i| ligand.atoms[i].raw.position_angstrom)
+                .collect();
+            assert_eq!(direct_rmsd(&reference, &prepared).unwrap(), 0.0, "{name}");
+        }
+    }
+}

@@ -533,6 +533,11 @@ pub struct SearchConfig {
     pub num_chains: usize,
     pub proposals_per_chain: usize,
     pub max_init_retries_per_chain: usize,
+    /// Optional ordered raw starts for controlled strategy comparisons.
+    /// Exactly one pose per initial chain/bank/population slot is required.
+    /// Explicit starts require zero initialization retries; there is no random
+    /// fallback. `None` preserves each strategy's existing initialization.
+    pub initial_poses: Option<Vec<Pose>>,
     /// Optional strict global joint-evaluation budget partitioned across chains before launch.
     pub max_total_evaluations: Option<usize>,
     /// Metropolis energy temperature `k_B * T` in kcal/mol (`0.0` = greedy downhill/equal).
@@ -558,6 +563,7 @@ impl SearchConfig {
             num_chains: 8,
             proposals_per_chain: 32,
             max_init_retries_per_chain: 4,
+            initial_poses: None,
             max_total_evaluations: None,
             temperature_energy: 1.2,
             translation_step_angstrom: 2.0,
@@ -580,6 +586,11 @@ impl SearchConfig {
         self.local_opt.validate()?;
         if self.num_chains == 0 {
             return Err(SearchError::InvalidConfig("num_chains must be positive"));
+        }
+        if self.initial_poses.is_some() && self.max_init_retries_per_chain != 0 {
+            return Err(SearchError::InvalidConfig(
+                "explicit initial poses require max_init_retries_per_chain == 0",
+            ));
         }
         if !self.temperature_energy.is_finite() || self.temperature_energy < 0.0 {
             return Err(SearchError::InvalidConfig(
@@ -616,6 +627,30 @@ impl SearchConfig {
                 return Err(SearchError::InvalidConfig(
                     "energy_window must be finite and non-negative",
                 ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate the complete cohort before any initialization work is executed.
+    pub(crate) fn validate_initial_poses(
+        &self,
+        expected_starts: usize,
+        active_torsions: usize,
+    ) -> Result<(), SearchError> {
+        if let Some(poses) = &self.initial_poses {
+            if poses.len() != expected_starts {
+                return Err(SearchError::InvalidConfig(
+                    "initial poses must match the strategy initialization size",
+                ));
+            }
+            for pose in poses {
+                pose.validate()?;
+                if pose.torsions.len() != active_torsions {
+                    return Err(SearchError::EvaluatorMismatch(
+                        "initial pose torsion count does not match the evaluator",
+                    ));
+                }
             }
         }
         Ok(())
@@ -1134,6 +1169,13 @@ pub fn run_mc_search_batch_with_evals<E: PoseSearchEvaluator + ?Sized>(
         }
     }
     let active_torsions = evaluator.active_torsions();
+    for cfg in configs {
+        cfg.validate_initial_poses(cfg.num_chains, active_torsions)
+            .map_err(|error| BatchSearchError {
+                error,
+                task_evaluations: zero_evals(),
+            })?;
+    }
     let heavy_indices = evaluator.heavy_atom_indices();
     if heavy_indices.is_empty() {
         return Err(BatchSearchError {
@@ -1219,11 +1261,14 @@ pub fn run_mc_search_batch_with_evals<E: PoseSearchEvaluator + ?Sized>(
                                 0,
                                 retry,
                             );
-                            let start = sample_initial_pose(
-                                &mut rng,
-                                &task.config.search_box,
-                                active_torsions,
-                            )?;
+                            let start = match &task.config.initial_poses {
+                                Some(poses) => poses[chain_id].clone(),
+                                None => sample_initial_pose(
+                                    &mut rng,
+                                    &task.config.search_box,
+                                    active_torsions,
+                                )?,
+                            };
                             batch_owners.push((task_idx, chain_id));
                             batch_starts.push(start);
                             batch_budgets.push(

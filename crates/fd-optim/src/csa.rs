@@ -392,6 +392,7 @@ pub fn run_csa_search<E: PoseSearchEvaluator + ?Sized>(
     search.validate()?;
     csa.validate()?;
     let torsions = evaluator.active_torsions();
+    search.validate_initial_poses(csa.bank_size, torsions)?;
     let heavy = evaluator.heavy_atom_indices();
     if heavy.is_empty() {
         return Err(SearchError::EvaluatorMismatch(
@@ -516,7 +517,10 @@ pub fn run_csa_search<E: PoseSearchEvaluator + ?Sized>(
                 retry,
                 bank.len(),
             );
-            starts.push(sample_initial_pose(&mut rng, &search.search_box, torsions)?);
+            starts.push(match &search.initial_poses {
+                Some(poses) => poses[slot].clone(),
+                None => sample_initial_pose(&mut rng, &search.search_box, torsions)?,
+            });
             slots.push(slot);
         }
         let (cands, ran) = run_batch(starts, &slots, 0, &mut remaining, &mut acct, &mut next_id)?;
