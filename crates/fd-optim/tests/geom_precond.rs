@@ -3,8 +3,10 @@ use fd_core::{
     validate_buffers, EvalError, LocalChart, MolecularKinematics, Objective, Pose, TorsionJoint,
     Vec3,
 };
-use fd_optim::geom_precond::{minimize_preconditioned_lbfgs, DiagonalMetric};
-use fd_optim::{minimize_lbfgs, LbfgsOptions};
+use fd_optim::geom_precond::{
+    minimize_preconditioned_bfgs, minimize_preconditioned_lbfgs, DiagonalMetric,
+};
+use fd_optim::{minimize, minimize_lbfgs, BfgsOptions, LbfgsOptions, OptimizeError};
 
 /// 0.5 * sum_i w_i |x_i(z) - x_i(z*)|^2 with a central-difference gradient.
 struct Kinematic {
@@ -139,4 +141,98 @@ fn geometry_metric_scaling_reaches_same_minimum_in_fewer_evaluations() {
         plain.evaluations,
         plain.converged()
     );
+}
+
+fn bits(v: &[f64]) -> Vec<u64> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+#[test]
+fn identity_metric_is_bit_for_bit_the_plain_solvers() {
+    let (obj, _, _) = fixture();
+    let start = [0.0; 8];
+    let identity = DiagonalMetric::identity(8).unwrap();
+    let l = LbfgsOptions {
+        gradient_tolerance: 1e-5,
+        ..LbfgsOptions::default()
+    };
+    let plain = minimize_lbfgs(&obj, &start, &l).unwrap();
+    let pre = minimize_preconditioned_lbfgs(&obj, &identity, &start, &l).unwrap();
+    assert_eq!(bits(&plain.point), bits(&pre.point));
+    assert_eq!(bits(&plain.gradient), bits(&pre.gradient));
+    assert_eq!(plain.energy.to_bits(), pre.energy.to_bits());
+    assert_eq!(plain.evaluations, pre.evaluations);
+    let b = BfgsOptions {
+        gradient_tolerance: 1e-5,
+        ..BfgsOptions::default()
+    };
+    let plain = minimize(&obj, &start, &b).unwrap();
+    let pre = minimize_preconditioned_bfgs(&obj, &identity, &start, &b).unwrap();
+    assert_eq!(bits(&plain.point), bits(&pre.point));
+    assert_eq!(bits(&plain.gradient), bits(&pre.gradient));
+    assert_eq!(plain.energy.to_bits(), pre.energy.to_bits());
+    assert_eq!(plain.gradient_norm.to_bits(), pre.gradient_norm.to_bits());
+    assert_eq!(
+        (plain.evaluations, plain.termination),
+        (pre.evaluations, pre.termination)
+    );
+}
+
+#[test]
+fn preconditioned_bfgs_converges_in_chart_coordinates() {
+    let (obj, diag, _) = fixture();
+    let metric = DiagonalMetric::new(&diag).unwrap();
+    let opts = BfgsOptions {
+        gradient_tolerance: 1e-5,
+        ..BfgsOptions::default()
+    };
+    let pre = minimize_preconditioned_bfgs(&obj, &metric, &[0.0; 8], &opts).unwrap();
+    assert!(pre.converged(), "{:?}", pre.termination);
+    assert!(pre.energy < 1e-8, "{}", pre.energy);
+    // Reported point and gradient are chart coordinates, not scaled ones.
+    let mut g = vec![0.0; 8];
+    let e = obj.evaluate(&pre.point, &mut g).unwrap();
+    assert_eq!(e, pre.energy);
+    assert!(g
+        .iter()
+        .zip(&pre.gradient)
+        .all(|(a, b)| (a - b).abs() < 1e-6));
+}
+
+#[test]
+fn preconditioned_bfgs_validates_like_lbfgs() {
+    let (obj, _, _) = fixture();
+    let short = DiagonalMetric::identity(3).unwrap();
+    assert!(
+        minimize_preconditioned_bfgs(&obj, &short, &[0.0; 8], &BfgsOptions::default()).is_err()
+    );
+    let metric = DiagonalMetric::identity(8).unwrap();
+    assert!(
+        minimize_preconditioned_bfgs(&obj, &metric, &[0.0; 7], &BfgsOptions::default()).is_err()
+    );
+    let bad = BfgsOptions {
+        gradient_tolerance: f64::NAN,
+        ..BfgsOptions::default()
+    };
+    assert!(minimize_preconditioned_bfgs(&obj, &metric, &[0.0; 8], &bad).is_err());
+}
+
+#[test]
+fn unscaling_overflow_is_reported_not_returned() {
+    let (obj, _, _) = fixture();
+    // scale = 1e-150, so a chart coordinate of 1e200 needs y = 1e350.
+    let mut diagonal = vec![1.0; 8];
+    diagonal[0] = 1e300;
+    let metric = DiagonalMetric::new(&diagonal).unwrap();
+    let mut start = [0.0; 8];
+    start[0] = 1e200;
+    for result in [
+        minimize_preconditioned_lbfgs(&obj, &metric, &start, &LbfgsOptions::default()),
+        minimize_preconditioned_bfgs(&obj, &metric, &start, &BfgsOptions::default()),
+    ] {
+        assert!(matches!(
+            result,
+            Err(OptimizeError::Evaluation(EvalError::NonFinite(_)))
+        ));
+    }
 }
