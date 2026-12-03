@@ -68,3 +68,112 @@ Files: fd-cli/src/research_api.rs consumers of WS03; fd-optim/src/{decoy_dataset
 ## Review rule
 
 Use existing FD/CR identifiers, recheck current main and active PRs before coding; no merge or default change is authorized by this design. Tests above are planned, not executed. This document-only PR changes only its own file. See [WS01 coordination #20](https://github.com/eightmm/FerrumDock/pull/20) and [WS03 common runtime #22](https://github.com/eightmm/FerrumDock/pull/22) for shared file ownership.
+
+<!-- ferrumdock-na-solvation-contract-v1 -->
+## Follow-up contract: nucleic acids, mixed receptors and solvent state — 2026-12-03
+
+This is a design extension of L04/L05/L07/L08/L10/L11 and M04, not an
+implementation or a supported-input announcement. The first prospective
+workload is a rigid protein/RNA/DNA/mixed receptor and a flexible small
+molecule. [WS09/#28](https://github.com/eightmm/FerrumDock/pull/28) owns the
+canonical solvation/energy contract; [WS03/#22](https://github.com/eightmm/FerrumDock/pull/22)
+owns capability/result integration, and [WS12/#31](https://github.com/eightmm/FerrumDock/pull/31)
+owns evidence. Keep the execution/search priority and #40 deferral in #20;
+N05/N06 training/bulk-decoy work is not activated by this extension.
+
+### What already exists, and what does not
+
+Main [e0e35952](https://github.com/eightmm/FerrumDock/commit/e0e359527fc83a95e00cde09428135e596ae837d)
+already has PreparedMolecule/PreparedAtom/Bond, Receptor/Ligand roles, and
+ChemicalState/source lineage. Reuse those representations. The
+[current helper](https://github.com/eightmm/FerrumDock/blob/e0e359527fc83a95e00cde09428135e596ae837d/tools/prepare_input.py)
+accepts only selected standard protein residues for raw receptors.
+Gateway PDB records and mmCIF atom-site inspection do not supply complete
+polymer bonds; the current mmCIF reader also rejects unsupported long IDs.
+Prepared import checks declared consistency, not independent chemical
+completeness, and still depends on its legacy AD/XS typing policy.
+
+The actual
+[fdmol-v1 importer](https://github.com/eightmm/FerrumDock/blob/e0e359527fc83a95e00cde09428135e596ae837d/crates/fd-chem/src/manifest.rs)
+is strict line-based text with unknown-key rejection. New fields below are
+logical requirements, not legal additions to v1 files. Implement an explicit
+versioned extension/migration and compatible reader policy when needed;
+preserve old fixtures/readers with their declared limits. Do not follow stale
+proposed-format text instead of the implemented schema.
+
+### One graph, explicit preparation and parameter context
+
+| Required information | Preparation contract |
+| --- | --- |
+| Runtime role and composition | Receptor/ligand remains independent of protein/RNA/DNA/other component identity. Mixed receptors use one graph and evaluator. Preserve chain/residue/component boundaries as metadata; do not introduce a protein-specific or RNA-specific docking engine. |
+| Source identity | Stable source/selected/prepared/scoring/output atom IDs, including explicit/generated/merged H. Preserve supported auth/label chain, residue, insertion and atom identifiers exactly; unsupported identifiers fail instead of truncating or conflating. |
+| Polymer topology | Authoritative intra-residue and inter-residue bonds, 3-prime/5-prime phosphodiester links, glycosidic attachment, termini/caps, breaks, gaps and template/modification provenance. Residue adjacency, coordinate proximity, or an ATOM record is not authority to invent a link. |
+| Nucleotide features | Validated A/C/G/U/T base and fused-ring membership, protonation-dependent donor/acceptor geometry, ribose/deoxyribose and RNA 2-prime OH, phosphate sites. Use graph-aware templates/rules with version and independent fixtures, not residue-name-only features. |
+| Chemical state | Formal charge, partial charges and model, tautomer/protonation, H policy and transfer ledger remain separate. Unknown is not neutral/false. Terminal phosphate chemistry is explicit rather than assigned one universal charge. |
+| Charge groups | Explicit membership, total formal charge and normalized center weights; resonance-equivalent phosphate atoms are not independent full-charge sites. Atom partial-charge parameters remain separate from these groups and preserve the declared total within model tolerance. |
+| Model parameters | LJ parameters, intrinsic solvent radii, descreening/neck factors and any nonpolar coefficients have separate named/versioned sources. Resolve the proper protein/NA/ligand context in preparation; atomic number alone cannot select all parameters. |
+| Special species | Retained water/ion/cofactor identity and selection/removal ledger; covalent topology, coordination/hydration annotation and bulk electrolyte are distinct. Require supported model-specific treatment or report Unsupported. |
+
+For the solvent-aware profile, require complete compatible parameter coverage
+over the selected system, including hydrogens required by that model. Do not
+reuse united-atom charges with all-atom radii, invent missing partial charges,
+reuse XS/LJ radii as solvent radii, or silently switch to formal-charge-only
+scoring. The heavy-atom #39 bridge is not an all-atom solvent exporter.
+Model-specific parameter assignment may use existing external preparation
+tools under a pinned adapter; do not build a new general chemical toolkit or
+add Python to native per-pose evaluation.
+
+The current
+[element registry](https://github.com/eightmm/FerrumDock/blob/e0e359527fc83a95e00cde09428135e596ae837d/crates/fd-chem/src/lib.rs)
+has P and selected metals but lacks Na/K; AD label NA denotes a nitrogen
+acceptor, not sodium. Recognition, preparation, score and backend support are
+separate gates. Add any necessary element/import coverage deliberately;
+do not reinterpret NA or generic MetD as physical ion support. A modification
+or atom lacking required parameters is unsupported even outside a contact
+cutoff. Missing residues/atoms need a named repair/template policy with a
+recorded transformation, never silent completion.
+
+### Solvent environment and fixed retained species
+
+The versioned prepared/effective request must carry the selected solvent model
+and parameter bundle, solute/solvent dielectrics, temperature in K, salt
+concentration/ionic-strength units and model, optional supplied preparation
+pH/method, full receptor or crop/boundary policy, and ligand reference-state
+identity. Validate consistency rather than accepting arbitrary environment
+fields that the scorer ignores. A profile that has no salt support must reject
+a salt-dependent request rather than imply that a constant dielectric covers it.
+
+Initial waters and site ions have fixed membership in the prepared receptor
+and its isolated reference. Record water orientation/H treatment, charges,
+radii, cavity participation, and any supported metal oxidation/hydration/
+coordination state and shell. Water oxygen alone does not define directional
+H bonds; Mg2+ is not a signed-unit charge group. Bulk salt is not an explicit
+counterion list. Do not silently delete waters/ions, neutralize phosphate
+groups, or change occupancy during continuous minimization. Water displacement,
+ion exchange, coupled protonation and flexible nucleic-acid motion require
+separate future state/geometry contracts.
+
+### Serialization, cache and acceptance
+
+The graph, polymer links/termini, H/protonation/tautomer state, charge/radius
+assignment, feature rules, source maps, selected coordinates, retained solvent/
+ion state, environment, boundary, ligand reference and scorer parameters all
+participate in scientific identity. Hash the authoritative prepared export
+and parent artifacts; do not cache typed solvent state under only a PDBQT hash.
+WS03 distinguishes immutable prepared data, isolated receptor constants and
+pose-dependent scratch; M04 reuses the existing cache/publication machinery.
+
+Add future small synthetic/existing fixtures for paired RNA/DNA fragments
+(including 2-prime OH), A/C/G/U/T feature assignments, internal phosphodiester
+and alternative terminal states, chain breaks, missing atoms and unsupported
+modifications. Include mixed protein–NA mapping/round trip, retained-water/
+ion state, NA versus Na, covalent halogen versus free halide, unknown charge/H,
+and exact supported mmCIF IDs. Compare graph/charge/H/feature assignments
+independently of acceptance by inspect-prepared. Old prepared protein/ligand
+and traditional scoring outputs must retain their existing semantics.
+
+Track inspection, authoritative preparation, feature/parameter export, energy,
+gradient, minimization, search and CPU/CUDA support separately. No format
+reader or symbol-recognition test alone promotes RNA/DNA support. This update
+adds requirements only; it runs no new preparation, numerical tests or data
+collection.
