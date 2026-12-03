@@ -565,6 +565,13 @@ struct DoubleBondCandidate {
     comp_b: Vec<usize>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BranchStereoEquiv {
+    Equivalent,
+    Distinct,
+    Bounded,
+}
+
 /// Check whether two disjoint branches rooted at `a` and `b` off `hi`
 /// (`comp[a] != comp[b]` and `heavy_colors[a] == heavy_colors[b]`) admit at least
 /// one stereo-preserving rooted isomorphism mapping `hi -> hi` and `a -> b`.
@@ -580,15 +587,16 @@ fn are_acyclic_branches_stereo_equiv(
     keep_tetra: &[bool],
     db_candidates: &[DoubleBondCandidate],
     keep_db: &[bool],
-) -> bool {
+    visit_limit: usize,
+) -> BranchStereoEquiv {
     if heavy_colors[a] != heavy_colors[b] || bond_tag_adj[hi].get(&a) != bond_tag_adj[hi].get(&b) {
-        return false;
+        return BranchStereoEquiv::Distinct;
     }
     let n = heavy_colors.len();
     let comp_a = comp[a];
     let comp_b = comp[b];
     if comp_a == comp_b {
-        return false;
+        return BranchStereoEquiv::Distinct;
     }
     let mut va = Vec::new();
     let mut vb = Vec::new();
@@ -604,7 +612,7 @@ fn are_acyclic_branches_stereo_equiv(
         }
     }
     if va.len() != vb.len() {
-        return false;
+        return BranchStereoEquiv::Distinct;
     }
 
     let mut chiral_by_center: Vec<Option<&ChiralCenterConstraint>> = vec![None; n];
@@ -663,10 +671,10 @@ fn are_acyclic_branches_stereo_equiv(
     }
 
     if chiral_a_count != chiral_b_count || db_a_count != db_b_count {
-        return false;
+        return BranchStereoEquiv::Distinct;
     }
     if chiral_a_count == 0 && db_a_count == 0 {
-        return true;
+        return BranchStereoEquiv::Equivalent;
     }
 
     let chiral_sig = |u: usize| {
@@ -679,13 +687,15 @@ fn are_acyclic_branches_stereo_equiv(
         })
     };
     if chiral_sig(a) != chiral_sig(b) || db_inc_count[a] != db_inc_count[b] {
-        return false;
+        return BranchStereoEquiv::Distinct;
     }
 
-    let mut order: Vec<usize> = va.into_iter().filter(|&u| u != a).collect();
     let vb_rem: Vec<usize> = vb.into_iter().filter(|&v| v != b).collect();
     let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for &u in &order {
+    for &u in &va {
+        if u == a {
+            continue;
+        }
         let sig_u = (heavy_colors[u], chiral_sig(u), db_inc_count[u]);
         for &v in &vb_rem {
             if sig_u == (heavy_colors[v], chiral_sig(v), db_inc_count[v]) {
@@ -693,21 +703,48 @@ fn are_acyclic_branches_stereo_equiv(
             }
         }
         if buckets[u].is_empty() {
-            return false;
+            return BranchStereoEquiv::Distinct;
         }
     }
 
-    order.sort_by_key(|&u| {
-        let is_stereo = chiral_by_center[u].is_some()
-            || !chiral_involved[u].is_empty()
-            || !db_involved[u].is_empty();
-        (
-            buckets[u].len(),
-            !is_stereo,
-            usize::MAX - bond_tag_adj[u].len(),
-            u,
-        )
-    });
+    // Connected DFS preorder from `a`: every vertex `u` after `a` has an already-mapped
+    // neighbor, so `adj_ok` immediately prunes candidate pools and each subtree closes its
+    // stereo constraints before sibling subtrees are branched.
+    let mut visited_ord = vec![false; n];
+    visited_ord[hi] = true;
+    visited_ord[a] = true;
+    let mut order = Vec::with_capacity(va.len().saturating_sub(1));
+    fn push_dfs_order(
+        u: usize,
+        in_va: &[bool],
+        bond_tag_adj: &[BTreeMap<usize, u8>],
+        buckets: &[Vec<usize>],
+        visited_ord: &mut [bool],
+        order: &mut Vec<usize>,
+    ) {
+        let mut children: Vec<usize> = bond_tag_adj[u]
+            .keys()
+            .copied()
+            .filter(|&nb| in_va[nb] && !visited_ord[nb])
+            .collect();
+        children.sort_by_key(|&nb| (buckets[nb].len(), usize::MAX - bond_tag_adj[nb].len(), nb));
+        for nb in children {
+            if visited_ord[nb] {
+                continue;
+            }
+            visited_ord[nb] = true;
+            order.push(nb);
+            push_dfs_order(nb, in_va, bond_tag_adj, buckets, visited_ord, order);
+        }
+    }
+    push_dfs_order(
+        a,
+        &in_va,
+        bond_tag_adj,
+        &buckets,
+        &mut visited_ord,
+        &mut order,
+    );
 
     let mut perm = vec![usize::MAX; n];
     let mut used = vec![false; n];
@@ -723,7 +760,7 @@ fn are_acyclic_branches_stereo_equiv(
             .iter()
             .all(|db| local_double_bond_ready(&perm, db, &db_by_pair));
     if !seed_ok {
-        return false;
+        return BranchStereoEquiv::Distinct;
     }
 
     struct IsoCtx<'a> {
@@ -736,6 +773,7 @@ fn are_acyclic_branches_stereo_equiv(
         db_involved: &'a [Vec<&'a DoubleBondConstraint>],
         perm: &'a mut [usize],
         used: &'a mut [bool],
+        visit_limit: usize,
         visits: usize,
         found: bool,
         aborted: bool,
@@ -746,7 +784,7 @@ fn are_acyclic_branches_stereo_equiv(
             return;
         }
         ctx.visits += 1;
-        if ctx.visits > MAX_BRANCH_ISO_VISITS {
+        if ctx.visits > ctx.visit_limit {
             ctx.aborted = true;
             return;
         }
@@ -797,12 +835,19 @@ fn are_acyclic_branches_stereo_equiv(
         db_involved: &db_involved,
         perm: &mut perm,
         used: &mut used,
+        visit_limit,
         visits: 0,
         found: false,
         aborted: false,
     };
     dfs_iso(0, &mut ctx);
-    ctx.found
+    if ctx.found {
+        BranchStereoEquiv::Equivalent
+    } else if ctx.aborted {
+        BranchStereoEquiv::Bounded
+    } else {
+        BranchStereoEquiv::Distinct
+    }
 }
 
 /// Derive tetrahedral and E/Z stereochemical constraints from the declared
@@ -810,7 +855,8 @@ fn are_acyclic_branches_stereo_equiv(
 /// cannot invert true chiral centers, pseudoasymmetric centers, or ring
 /// para-stereocenters (e.g. 1,4-dimethylcyclohexane) while leaving achiral
 /// symmetric branches (tert-butyl, isopropyl, gem-dimethyl, benzhydryl)
-/// unconstrained.
+/// unconstrained. Returns `(constraints, branch_search_bounded)`.
+#[allow(dead_code)]
 fn derive_stereo_constraints(
     ligand: &PreparedMolecule,
     heavy_indices: &[usize],
@@ -819,7 +865,30 @@ fn derive_stereo_constraints(
     heavy_arom: &[bool],
     attached_h: &[u16],
     heavy_adj: &[Vec<(usize, BondOrder, bool)>],
-) -> StereoConstraints {
+) -> (StereoConstraints, bool) {
+    derive_stereo_constraints_with_limit(
+        ligand,
+        heavy_indices,
+        heavy_labels,
+        heavy_bonds,
+        heavy_arom,
+        attached_h,
+        heavy_adj,
+        MAX_BRANCH_ISO_VISITS,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn derive_stereo_constraints_with_limit(
+    ligand: &PreparedMolecule,
+    heavy_indices: &[usize],
+    heavy_labels: &[GraphNodeLabel],
+    heavy_bonds: &[(usize, usize, u8)],
+    heavy_arom: &[bool],
+    attached_h: &[u16],
+    heavy_adj: &[Vec<(usize, BondOrder, bool)>],
+    visit_limit: usize,
+) -> (StereoConstraints, bool) {
     let n = heavy_indices.len();
     let heavy_colors = wl_heavy_colors(heavy_labels, heavy_bonds);
     let mut bond_tag_adj: Vec<BTreeMap<usize, u8>> = vec![BTreeMap::new(); n];
@@ -1011,8 +1080,10 @@ fn derive_stereo_constraints(
     // (r/s, E/Z) while dropping true achiral/ring-solitary centers.
     let mut keep_tetra = vec![true; tetra_candidates.len()];
     let mut keep_db = vec![true; db_candidates.len()];
+    let mut branch_search_bounded;
     loop {
         let mut changed = false;
+        branch_search_bounded = false;
         for i in 0..tetra_candidates.len() {
             if !keep_tetra[i] {
                 continue;
@@ -1032,21 +1103,31 @@ fn derive_stereo_constraints(
                         && cand.terminal_chalcogen[r] == cand.terminal_chalcogen[c];
                     let is_eq = if cand.comp[a] == cand.comp[b] {
                         res_equiv || heavy_colors[a] == heavy_colors[b]
+                    } else if res_equiv {
+                        true
+                    } else if heavy_colors[a] == heavy_colors[b] {
+                        match are_acyclic_branches_stereo_equiv(
+                            hi,
+                            a,
+                            b,
+                            &cand.comp,
+                            &heavy_colors,
+                            &bond_tag_adj,
+                            &tetra_candidates,
+                            &keep_tetra,
+                            &db_candidates,
+                            &keep_db,
+                            visit_limit,
+                        ) {
+                            BranchStereoEquiv::Equivalent => true,
+                            BranchStereoEquiv::Distinct => false,
+                            BranchStereoEquiv::Bounded => {
+                                branch_search_bounded = true;
+                                false
+                            }
+                        }
                     } else {
-                        res_equiv
-                            || (heavy_colors[a] == heavy_colors[b]
-                                && are_acyclic_branches_stereo_equiv(
-                                    hi,
-                                    a,
-                                    b,
-                                    &cand.comp,
-                                    &heavy_colors,
-                                    &bond_tag_adj,
-                                    &tetra_candidates,
-                                    &keep_tetra,
-                                    &db_candidates,
-                                    &keep_db,
-                                ))
+                        false
                     };
                     if is_eq {
                         equiv[r][c] = true;
@@ -1081,7 +1162,7 @@ fn derive_stereo_constraints(
                 continue;
             }
             let cand = &db_candidates[d];
-            let end_has_equiv = |end: usize, nx: &[usize], comp_end: &[usize]| -> bool {
+            let mut end_has_equiv = |end: usize, nx: &[usize], comp_end: &[usize]| -> bool {
                 if nx.len() != 2 {
                     return false;
                 }
@@ -1092,7 +1173,7 @@ fn derive_stereo_constraints(
                 if comp_end[x] == comp_end[y] {
                     true
                 } else {
-                    are_acyclic_branches_stereo_equiv(
+                    match are_acyclic_branches_stereo_equiv(
                         end,
                         x,
                         y,
@@ -1103,7 +1184,15 @@ fn derive_stereo_constraints(
                         &keep_tetra,
                         &db_candidates,
                         &keep_db,
-                    )
+                        visit_limit,
+                    ) {
+                        BranchStereoEquiv::Equivalent => true,
+                        BranchStereoEquiv::Distinct => false,
+                        BranchStereoEquiv::Bounded => {
+                            branch_search_bounded = true;
+                            false
+                        }
+                    }
                 }
             };
             if end_has_equiv(cand.constraint.atom_a, &cand.na, &cand.comp_a)
@@ -1132,17 +1221,29 @@ fn derive_stereo_constraints(
         .map(|(c, _)| c.constraint)
         .collect();
 
-    StereoConstraints {
-        tetrahedral_centers,
-        double_bonds,
-        ..StereoConstraints::default()
-    }
+    (
+        StereoConstraints {
+            tetrahedral_centers,
+            double_bonds,
+            ..StereoConstraints::default()
+        },
+        branch_search_bounded,
+    )
 }
 
 fn build_rmsd_metric(
     ligand: &PreparedMolecule,
     heavy_indices: &[usize],
     kind: RmsdMetricKind,
+) -> Result<RmsdMetricInfo, (u8, String)> {
+    build_rmsd_metric_with_visit_limit(ligand, heavy_indices, kind, MAX_BRANCH_ISO_VISITS)
+}
+
+fn build_rmsd_metric_with_visit_limit(
+    ligand: &PreparedMolecule,
+    heavy_indices: &[usize],
+    kind: RmsdMetricKind,
+    branch_visit_limit: usize,
 ) -> Result<RmsdMetricInfo, (u8, String)> {
     match kind {
         RmsdMetricKind::Direct => {
@@ -1269,7 +1370,7 @@ fn build_rmsd_metric(
                     }
                 })
                 .collect();
-            let stereo = derive_stereo_constraints(
+            let (stereo, branch_search_bounded) = derive_stereo_constraints_with_limit(
                 ligand,
                 &graph_indices,
                 &graph_labels,
@@ -1277,6 +1378,7 @@ fn build_rmsd_metric(
                 &graph_arom,
                 &attached_h,
                 &graph_adj,
+                branch_visit_limit,
             );
             let (mut group, status) = AutomorphismGroup::compute_stereo(
                 &graph_labels,
@@ -1307,7 +1409,7 @@ fn build_rmsd_metric(
                     exact: group.exact,
                 };
             }
-            let (group, symmetry_fallback) = match status {
+            let (mut group, symmetry_fallback) = match status {
                 RmsdSymmetryStatus::RawFallback => (
                     AutomorphismGroup::identity(heavy_indices.len())
                         .map_err(|e| exec_err(format!("symmetry RMSD fallback failed: {e}")))?,
@@ -1333,11 +1435,16 @@ fn build_rmsd_metric(
                             })?,
                             Some("raw-direct-fallback"),
                         )
+                    } else if branch_search_bounded {
+                        (group, Some("bounded-branch-stereo-equivalence"))
                     } else {
                         (group, None)
                     }
                 }
             };
+            if branch_search_bounded && symmetry_fallback != Some("raw-direct-fallback") {
+                group.exact = false;
+            }
             let automorphism_count = group.permutations.len();
             let metric = RmsdMetric::SymmetryAware(group);
             let (metric_name, exact) = if symmetry_fallback == Some("raw-direct-fallback") {
@@ -7427,7 +7534,7 @@ mod tests {
             vec![(0, fd_chem::BondOrder::Single, false)],
             vec![(1, fd_chem::BondOrder::Single, false)],
         ];
-        let ez_stereo = derive_stereo_constraints(
+        let (ez_stereo, ez_bounded) = derive_stereo_constraints(
             &ez_mol,
             &[0, 1, 2, 3],
             &ez_labels,
@@ -7436,6 +7543,7 @@ mod tests {
             &[0; 4],
             &ez_adj,
         );
+        assert!(!ez_bounded);
         assert_eq!(ez_stereo.double_bonds.len(), 1);
         assert_eq!(ez_stereo.double_bonds[0].stereo, DoubleBondParity::E);
 
@@ -8420,6 +8528,69 @@ mod tests {
             cap_info.symmetry_fallback,
             Some("bounded-automorphism-cap-1024")
         );
+
+        // (5) Symmetric neutral-amine dendritic branches with mixed (R)/(S) CH(Cl)Br leaves:
+        //     connected DFS ordering solves exact equivalence cleanly, while an exhausted
+        //     branch-search budget must honestly downgrade `exact` and record fallback provenance.
+        let mut dend_atoms = vec![
+            (Element::C, Vec3::ZERO),                // 0: central carbon
+            (Element::F, Vec3::new(0.0, -1.2, 0.5)), // 1: F
+            (Element::C, Vec3::new(0.0, 1.2, 0.5)),  // 2: Me
+        ];
+        let mut dend_bonds = vec![
+            (0, 1, fd_chem::BondOrder::Single),
+            (0, 2, fd_chem::BondOrder::Single),
+        ];
+        for side in 0..2usize {
+            let sx = if side == 0 { -1.0 } else { 1.0 };
+            let root_n = dend_atoms.len();
+            dend_atoms.push((Element::N, Vec3::new(sx * 1.4, 0.0, 0.0)));
+            dend_bonds.push((0, root_n, fd_chem::BondOrder::Single));
+            for sub in 0..2usize {
+                let sy = if sub == 0 { -1.2 } else { 1.2 };
+                let mid_n = dend_atoms.len();
+                dend_atoms.push((Element::N, Vec3::new(sx * 2.6, sy, 0.0)));
+                dend_bonds.push((root_n, mid_n, fd_chem::BondOrder::Single));
+                for leaf in 0..2usize {
+                    let sz = if leaf == 0 { -1.0 } else { 1.0 };
+                    // Make one leaf (S) and the remaining three (R) on each side so the two
+                    // top branches match under a unique pairing of subtrees while internal
+                    // sibling forks have nontrivial asymmetry.
+                    let parity_sign = if sub == 1 && leaf == 1 { -1.0 } else { 1.0 };
+                    let c_idx = dend_atoms.len();
+                    let cl_idx = c_idx + 1;
+                    let br_idx = c_idx + 2;
+                    let base = Vec3::new(sx * 3.8, sy * 1.4, sx * sz);
+                    dend_atoms.push((Element::C, base));
+                    dend_atoms.push((Element::Cl, base + Vec3::new(sx * 0.6, 0.9, sx * 0.2)));
+                    dend_atoms.push((
+                        Element::Br,
+                        base + Vec3::new(-sx * 0.5, 0.2, sx * parity_sign * 1.1),
+                    ));
+                    dend_bonds.push((mid_n, c_idx, fd_chem::BondOrder::Single));
+                    dend_bonds.push((c_idx, cl_idx, fd_chem::BondOrder::Single));
+                    dend_bonds.push((c_idx, br_idx, fd_chem::BondOrder::Single));
+                }
+            }
+        }
+        let dend_mol = make_synthetic_molecule_from_template(&template, &dend_atoms, &dend_bonds);
+        let dend_heavy: Vec<usize> = (0..dend_atoms.len()).collect();
+        let dend_exact = build_rmsd_metric(&dend_mol, &dend_heavy, RmsdMetricKind::Symmetry)
+            .expect("dendritic amine symmetry RMSD");
+        assert!(dend_exact.exact);
+        assert!(dend_exact.symmetry_fallback.is_none());
+        assert_eq!(dend_exact.automorphism_count, 8);
+
+        let dend_bounded =
+            build_rmsd_metric_with_visit_limit(&dend_mol, &dend_heavy, RmsdMetricKind::Symmetry, 4)
+                .expect("bounded branch-search fallback");
+        assert!(!dend_bounded.exact);
+        assert_eq!(dend_bounded.metric_name, "automorphism-capped-rmsd");
+        assert_eq!(
+            dend_bounded.symmetry_fallback,
+            Some("bounded-branch-stereo-equivalence")
+        );
+        assert_eq!(dend_bounded.automorphism_count, 4);
     }
 
     #[test]
