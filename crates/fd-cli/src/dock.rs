@@ -538,12 +538,23 @@ fn derive_stereo_constraints(
         let comp = component_ids_without(hi, heavy_adj);
         let mut has_acyclic_duplicate = false;
         let mut repeated_ring_comps = Vec::new();
+        let is_terminal_chalcogen = |nb: usize| -> Option<Element> {
+            let nb_elem = ligand.atoms[heavy_indices[nb]].element;
+            (heavy_adj[nb].len() == 1
+                && attached_h[nb] == 0
+                && matches!(nb_elem, Element::O | Element::S))
+            .then_some(nb_elem)
+        };
         for (i, &a) in neighbors.iter().enumerate() {
             for &b in &neighbors[i + 1..] {
-                if heavy_colors[a] == heavy_colors[b] {
+                let res_chalcogen_equiv = matches!(elem, Element::P | Element::S)
+                    && double_bond_count >= 1
+                    && is_terminal_chalcogen(a).is_some()
+                    && is_terminal_chalcogen(a) == is_terminal_chalcogen(b);
+                if heavy_colors[a] == heavy_colors[b] || res_chalcogen_equiv {
                     if comp[a] != comp[b] {
-                        // Two constitutionally equivalent neighbors in separate
-                        // components of G \ {hi} (e.g. tert-butyl, i-Pr, gem-Me2).
+                        // Two constitutionally or resonance-equivalent neighbors in separate
+                        // components of G \ {hi} (e.g. tert-butyl, i-Pr, gem-Me2, P(=O)(O-)).
                         has_acyclic_duplicate = true;
                         break;
                     } else if !repeated_ring_comps.contains(&comp[a]) {
@@ -716,14 +727,16 @@ fn build_rmsd_metric(
                 }
             }
             // If any heavy atom carries >=2 pairwise-distinct attached hydrogens
-            // (e.g. CH(D) or CH(D)(T)), retain those distinguishing H/D vertices during
-            // stereo enumeration and project onto heavy_indices. Groups with repeated
-            // identical H's (CH3, CH2D, CHD2) stay collapsed via h_sig_id to avoid
-            // combinatorial H-permutation blowup against the 1024-automorphism cap.
+            // (e.g. CH(D) or CH(D)(T)), or is a secondary phosphorus stereocenter with
+            // 1 attached H (e.g. R-PH-R'), retain those distinguishing H/D vertices
+            // during stereo enumeration and project onto heavy_indices. Groups with
+            // repeated identical H's (CH3, CH2D, CHD2) stay collapsed via h_sig_id.
             let mut graph_indices = heavy_indices.to_vec();
             let mut orig_to_graph = full_to_heavy;
-            for h_list in &attached_h_orig {
-                if h_list.len() >= 2 {
+            for (hi, h_list) in attached_h_orig.iter().enumerate() {
+                let retain_single_p_h =
+                    ligand.atoms[heavy_indices[hi]].element == Element::P && h_list.len() == 1;
+                let retain_all_distinct = if h_list.len() >= 2 {
                     let mut all_distinct = true;
                     'pair: for (i, &ha_idx) in h_list.iter().enumerate() {
                         let ta = (
@@ -741,13 +754,16 @@ fn build_rmsd_metric(
                             }
                         }
                     }
-                    if all_distinct {
-                        for &h in h_list {
-                            if orig_to_graph[h].is_none() {
-                                let gi = graph_indices.len();
-                                graph_indices.push(h);
-                                orig_to_graph[h] = Some(gi);
-                            }
+                    all_distinct
+                } else {
+                    false
+                };
+                if retain_single_p_h || retain_all_distinct {
+                    for &h in h_list {
+                        if orig_to_graph[h].is_none() {
+                            let gi = graph_indices.len();
+                            graph_indices.push(h);
+                            orig_to_graph[h] = Some(gi);
                         }
                     }
                 }
@@ -7264,8 +7280,62 @@ mod tests {
                 .automorphism_count,
             1
         );
+        // Secondary trivalent phosphine C[P@H]CC[P@@H]C (explicit single P-H retained): meso -> 1, C2 -> 2.
+        let mut sec_triv_p_meso_atoms = [
+            (Element::C, Vec3::new(-2.8, 0.8, 0.6)),  // 0: Me1
+            (Element::P, Vec3::new(-1.5, 0.0, 0.0)),  // 1: P1
+            (Element::C, Vec3::new(-0.6, 0.4, -0.5)), // 2: CH2_a
+            (Element::C, Vec3::new(0.6, 0.4, -0.5)),  // 3: CH2_b
+            (Element::P, Vec3::new(1.5, 0.0, 0.0)),   // 4: P2
+            (Element::C, Vec3::new(2.8, 0.8, 0.6)),   // 5: Me2 (mirror -> opposite parity)
+            (Element::H, Vec3::new(-1.5, -1.0, 0.8)), // 6: P1-H
+            (Element::H, Vec3::new(1.5, -1.0, 0.8)),  // 7: P2-H
+        ];
+        let sec_triv_p_bonds = [
+            (0, 1, fd_chem::BondOrder::Single),
+            (1, 2, fd_chem::BondOrder::Single),
+            (2, 3, fd_chem::BondOrder::Single),
+            (3, 4, fd_chem::BondOrder::Single),
+            (4, 5, fd_chem::BondOrder::Single),
+            (1, 6, fd_chem::BondOrder::Single),
+            (4, 7, fd_chem::BondOrder::Single),
+        ];
+        let sec_triv_p_meso = make_synthetic_molecule_from_template(
+            &template,
+            &sec_triv_p_meso_atoms,
+            &sec_triv_p_bonds,
+        );
+        assert_eq!(
+            build_rmsd_metric(
+                &sec_triv_p_meso,
+                &(0..6).collect::<Vec<_>>(),
+                RmsdMetricKind::Symmetry
+            )
+            .unwrap()
+            .automorphism_count,
+            1
+        );
+        for idx in [3usize, 5, 7] {
+            sec_triv_p_meso_atoms[idx].1.z = -sec_triv_p_meso_atoms[idx].1.z;
+        }
+        let sec_triv_p_c2 = make_synthetic_molecule_from_template(
+            &template,
+            &sec_triv_p_meso_atoms,
+            &sec_triv_p_bonds,
+        );
+        assert_eq!(
+            build_rmsd_metric(
+                &sec_triv_p_c2,
+                &(0..6).collect::<Vec<_>>(),
+                RmsdMetricKind::Symmetry
+            )
+            .unwrap()
+            .automorphism_count,
+            2
+        );
         // (3f) Pyramidal S=O sulfoxides and tetrahedral P=O phosphine oxides vs S(=O)2 sulfones
-        //      (sulfones are tetrahedral too, excluded by having two double bonds / two =O atoms):
+        //      (sulfones and Kekule phosphodiesters P(=O)(O-) are excluded as achiral via duplicate
+        //      or resonance-equivalent terminal oxygens):
         //      meso bis-sulfoxide C[S@](=O)CC[S@@](C)=O -> 1; C2 bis-sulfoxide -> 2; bis-sulfone -> 8.
         let s_base_atoms = [
             (Element::C, Vec3::new(-2.8, 0.8, 0.6)),  // 0: Me1
@@ -7461,6 +7531,28 @@ mod tests {
             .automorphism_count,
             2
         );
+        // Kekule bis-phosphodiester P(=O)(O-): resonance-equivalent terminal =O and -O-
+        // leave P unconstrained so C2 half-swap remains permitted even with mixed 3D parity.
+        let mut pdiester_atoms = p_ox_meso_atoms;
+        pdiester_atoms[3].0 = Element::O;
+        pdiester_atoms[9].0 = Element::O;
+        for idx in [6usize, 10, 11] {
+            pdiester_atoms[idx].1.z = -pdiester_atoms[idx].1.z;
+        }
+        let mut pdiester =
+            make_synthetic_molecule_from_template(&template, &pdiester_atoms, &p_ox_bonds);
+        pdiester.atoms[3].formal_charge = Some(-1);
+        pdiester.atoms[9].formal_charge = Some(-1);
+        assert_eq!(
+            build_rmsd_metric(
+                &pdiester,
+                &(0..12).collect::<Vec<_>>(),
+                RmsdMetricKind::Symmetry
+            )
+            .unwrap()
+            .automorphism_count,
+            2
+        );
         // (3g) Explicit hydrogen isotopes (CD3-CH3): deuterium tags prevent C0 <-> C1 swap (-> 1).
         let ethane_atoms = [
             (Element::C, Vec3::new(-0.77, 0.0, 0.0)),
@@ -7543,36 +7635,63 @@ mod tests {
                 .automorphism_count,
             2
         );
-        // Repeated-H mixed groups (10 symmetric CH2D groups along two arms) must stay
-        // collapsed (exact == true, count == 2) without triggering 2^10 = 1024 H-permutation blowup.
+        // Repeated-H mixed groups on a valence-valid C2-symmetric C20 scaffold bearing
+        // 10 terminal -CH2D groups (every carbon tetravalent) must stay collapsed
+        // (exact == true, count == 2) without triggering 2^10 = 1024 H-permutation blowup.
         let mut ch2d_atoms = Vec::new();
         let mut ch2d_bonds = Vec::new();
-        for side in 0..2usize {
+        let mut side_c0 = [0usize; 2];
+        let mut d_indices = Vec::new();
+        for (side, c0_slot) in side_c0.iter_mut().enumerate() {
             let sign = if side == 0 { -1.0 } else { 1.0 };
+            let mut prev_c: Option<usize> = None;
             for step in 0..5usize {
+                let x = sign * ((step + 1) as f64) * 1.4;
+                let y = if step % 2 == 0 { 0.0 } else { 0.5 };
+                let z = sign * 0.2;
                 let c_idx = ch2d_atoms.len();
-                ch2d_atoms.push((Element::C, Vec3::new(sign * ((step + 1) as f64), 0.0, 0.0)));
-                if step > 0 {
-                    ch2d_bonds.push((c_idx - 4, c_idx, fd_chem::BondOrder::Single));
+                ch2d_atoms.push((Element::C, Vec3::new(x, y, z)));
+                if step == 0 {
+                    *c0_slot = c_idx;
                 }
+                if let Some(p) = prev_c {
+                    ch2d_bonds.push((p, c_idx, fd_chem::BondOrder::Single));
+                }
+                prev_c = Some(c_idx);
+
+                // Attach one terminal -CH2D group (1 C + 2 H + 1 D = valence 4).
+                let m_idx = ch2d_atoms.len();
+                ch2d_atoms.push((Element::C, Vec3::new(x, y + 1.2, z + sign * 0.7)));
+                ch2d_bonds.push((c_idx, m_idx, fd_chem::BondOrder::Single));
                 for h_k in 0..3usize {
+                    let h_idx = ch2d_atoms.len();
                     ch2d_atoms.push((
                         Element::H,
-                        Vec3::new(sign * ((step + 1) as f64), (h_k as f64) * 0.5, 0.6),
+                        Vec3::new(x + (h_k as f64) * 0.3, y + 1.8, z + sign * 0.7),
                     ));
-                    ch2d_bonds.push((c_idx, c_idx + 1 + h_k, fd_chem::BondOrder::Single));
+                    ch2d_bonds.push((m_idx, h_idx, fd_chem::BondOrder::Single));
+                    if h_k == 0 {
+                        d_indices.push(h_idx);
+                    }
+                }
+                // Fill remaining backbone carbon valence to 4 (1 H for step < 4, 2 H for step == 4).
+                let backbone_h = if step < 4 { 1 } else { 2 };
+                for bh in 0..backbone_h {
+                    let h_idx = ch2d_atoms.len();
+                    ch2d_atoms.push((
+                        Element::H,
+                        Vec3::new(x, y - 0.8 - (bh as f64) * 0.3, z - sign * 0.5),
+                    ));
+                    ch2d_bonds.push((c_idx, h_idx, fd_chem::BondOrder::Single));
                 }
             }
         }
-        // Connect the two inner C0s (indices 0 and 20) to make a 10-carbon symmetric C10 chain.
-        ch2d_bonds.push((0, 20, fd_chem::BondOrder::Single));
+        // Connect the two C0 centers (forming a symmetric decane backbone with 10 -CH2D branches).
+        ch2d_bonds.push((side_c0[0], side_c0[1], fd_chem::BondOrder::Single));
         let mut ch2d_mol =
             make_synthetic_molecule_from_template(&template, &ch2d_atoms, &ch2d_bonds);
-        for side in 0..2usize {
-            for step in 0..5usize {
-                let d_idx = side * 20 + step * 4 + 1;
-                ch2d_mol.atoms[d_idx].isotope = Some(2);
-            }
+        for d_idx in d_indices {
+            ch2d_mol.atoms[d_idx].isotope = Some(2);
         }
         let ch2d_heavy: Vec<usize> = ch2d_atoms
             .iter()
