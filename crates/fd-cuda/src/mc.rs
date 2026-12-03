@@ -250,6 +250,12 @@ pub struct GpuMcWorkspace {
     workspace_id: u64,
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     grid_id: u64,
+    // The workspace owns the device grid allocations independently of the
+    // borrowed pending handle, which safe callers may drop or forget.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    grid_values: std::rc::Rc<crate::CudaBuffer<f32>>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    grid_header: std::rc::Rc<crate::CudaBuffer<crate::FdGridHeaderF32>>,
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     context: std::sync::Arc<crate::CudaContext>,
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -491,6 +497,8 @@ impl GpuMcWorkspace {
                 work_vecs: crate::CudaBuffer::alloc(Arc::clone(&context), vec_work)?,
                 work_hessian: crate::CudaBuffer::alloc(Arc::clone(&context), hess_work)?,
                 grid_id: grid.grid_id(),
+                grid_values: grid.retain_values(),
+                grid_header: grid.retain_header(),
                 context: Arc::clone(&context),
                 function,
                 profile: grid.profile(),
@@ -771,9 +779,21 @@ impl GpuMcWorkspace {
 
             let htod_start = Instant::now();
             self.pinned_mc_cfg.as_mut_slice()[0] = mc_cfg;
-            self.mc_config
-                .copy_from_pinned_async(&self.pinned_mc_cfg, 1, &self.stream)?;
+            // Once an async enqueue is attempted, use the same drain path as
+            // a later launch failure; a driver error may follow queued work.
             self.in_flight = true;
+            if let Err(err) = self.mc_config.copy_from_pinned_async(
+                &self.pinned_mc_cfg,
+                1,
+                &self.stream,
+            ) {
+                if self.stream.synchronize().is_err() {
+                    self.poisoned = true;
+                } else {
+                    self.in_flight = false;
+                }
+                return Err(err);
+            }
             let htod_ms = htod_start.elapsed().as_secs_f64() * 1000.0;
 
             let record_and_launch =
@@ -783,8 +803,8 @@ impl GpuMcWorkspace {
                     begin.record(&self.stream)?;
                     self.function.launch_mc_chunk(
                         &self.stream,
-                        grid.values(),
-                        grid.header(),
+                        &self.grid_values,
+                        &self.grid_header,
                         &self.atoms,
                         &self.joints,
                         &self.moving_atoms,

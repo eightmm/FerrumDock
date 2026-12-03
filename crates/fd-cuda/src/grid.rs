@@ -316,8 +316,8 @@ pub struct GpuReceptorGrid {
     context: std::sync::Arc<crate::CudaContext>,
     module: std::sync::Arc<crate::CudaModule>,
     ptx_source: &'static str,
-    values: crate::CudaBuffer<f32>,
-    header: crate::CudaBuffer<FdGridHeaderF32>,
+    values: std::rc::Rc<crate::CudaBuffer<f32>>,
+    header: std::rc::Rc<crate::CudaBuffer<FdGridHeaderF32>>,
     host_header: FdGridHeaderF32,
     profile: CudaScoringProfile,
     build_weights: Option<FdVinaWeightsF32>,
@@ -355,6 +355,13 @@ impl GpuReceptorGrid {
     }
     pub(crate) fn context(&self) -> &std::sync::Arc<crate::CudaContext> {
         &self.context
+    }
+    /// Retain the immutable device allocation independently of the grid wrapper.
+    pub(crate) fn retain_values(&self) -> std::rc::Rc<crate::CudaBuffer<f32>> {
+        std::rc::Rc::clone(&self.values)
+    }
+    pub(crate) fn retain_header(&self) -> std::rc::Rc<crate::CudaBuffer<FdGridHeaderF32>> {
+        std::rc::Rc::clone(&self.header)
     }
     pub(crate) fn values(&self) -> &crate::CudaBuffer<f32> {
         &self.values
@@ -435,8 +442,8 @@ impl crate::CudaSession {
             context: Arc::clone(&self.context),
             module: Arc::clone(&self.grid_module),
             ptx_source,
-            values: device_values,
-            header: device_header,
+            values: std::rc::Rc::new(device_values),
+            header: std::rc::Rc::new(device_header),
             host_header: header,
             profile,
             build_weights: None,
@@ -553,8 +560,8 @@ impl crate::CudaSession {
             context: Arc::clone(c),
             module: Arc::clone(module),
             ptx_source,
-            values,
-            header: device_header,
+            values: std::rc::Rc::new(values),
+            header: std::rc::Rc::new(device_header),
             host_header: header,
             profile,
             build_weights: Some(weights),

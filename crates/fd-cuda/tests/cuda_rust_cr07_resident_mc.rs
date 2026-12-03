@@ -745,3 +745,27 @@ fn live_resident_mc_concurrent_multistream_distinct_ligands_matches_solo_bit_for
         }
     }
 }
+
+#[test]
+#[ignore = "requires NVIDIA GPU / libcuda.so.1; run serialized with flock"]
+fn live_resident_mc_retains_grid_allocations_when_pending_handle_is_forgotten() {
+    let session = CudaSession::new(0).expect("open CUDA session");
+    let fx = load_complex(&session, "3ptb");
+    let weights = CudaScoringProfile::Vina.default_weights();
+    let poses = sample_initial_chain_poses(&fx.system, 2, fx.lig_desc.joints.len(), 42);
+    let mut ws =
+        GpuMcWorkspace::new_rust(&fx.gpu_grid, &fx.lig_desc, weights, 2).expect("workspace");
+    ws.init_chains(&poses, 42, 123, None).expect("initialize");
+    let options = McChunkOptions {
+        chunk_steps: 2,
+        ..McChunkOptions::default()
+    };
+    let pending = ws.launch_chunk(&fx.gpu_grid, options).expect("launch");
+    // A borrowed RAII handle alone cannot be the owner of GPU memory.
+    // Forgetting it is safe Rust; the workspace must still own the grid
+    // until its stream has drained.
+    std::mem::forget(pending);
+    drop(fx);
+    ws.abort_in_flight().expect("drain outstanding work");
+    drop(ws);
+}
