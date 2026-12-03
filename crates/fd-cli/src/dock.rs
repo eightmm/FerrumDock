@@ -538,12 +538,12 @@ fn derive_stereo_constraints(
         let comp = component_ids_without(hi, heavy_adj);
         let mut has_acyclic_duplicate = false;
         let mut repeated_ring_comps = Vec::new();
-        let is_terminal_chalcogen = |nb: usize| -> Option<Element> {
-            let nb_elem = ligand.atoms[heavy_indices[nb]].element;
+        let is_terminal_chalcogen = |nb: usize| -> Option<(Element, Option<u16>)> {
+            let nb_atom = &ligand.atoms[heavy_indices[nb]];
             (heavy_adj[nb].len() == 1
                 && attached_h[nb] == 0
-                && matches!(nb_elem, Element::O | Element::S))
-            .then_some(nb_elem)
+                && matches!(nb_atom.element, Element::O | Element::S))
+            .then_some((nb_atom.element, nb_atom.isotope))
         };
         for (i, &a) in neighbors.iter().enumerate() {
             for &b in &neighbors[i + 1..] {
@@ -7552,6 +7552,19 @@ mod tests {
             .unwrap()
             .automorphism_count,
             2
+        );
+        // Isotopically labelled P(=[18O])(O-) preserves true P stereochemistry -> meso (1).
+        pdiester.atoms[4].isotope = Some(18);
+        pdiester.atoms[8].isotope = Some(18);
+        assert_eq!(
+            build_rmsd_metric(
+                &pdiester,
+                &(0..12).collect::<Vec<_>>(),
+                RmsdMetricKind::Symmetry
+            )
+            .unwrap()
+            .automorphism_count,
+            1
         );
         // (3g) Explicit hydrogen isotopes (CD3-CH3): deuterium tags prevent C0 <-> C1 swap (-> 1).
         let ethane_atoms = [
