@@ -18,11 +18,9 @@
 //! against the molecules after loading. Distances are angstroms and the force
 //! constant is kcal/(mol angstrom^2).
 
-use std::fs;
-
 use crate::json_min::{
-    into_object, reject_unknown, remove, take, take_number, take_serial, take_string, to_serial,
-    Parser, Value,
+    into_object, read_bounded_bytes, reject_unknown, remove, take, take_number, take_serial,
+    take_string, to_serial, Parser, Value,
 };
 use fd_chem::{sha256_hex, PreparedMolecule};
 use fd_core::Vec3;
@@ -114,13 +112,7 @@ impl RestraintsFile {
 }
 
 pub(crate) fn load_restraints_file(path: &str) -> Result<RestraintsFile, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-    if meta.len() > MAX_FILE_BYTES {
-        return Err(format!(
-            "{path}: restraints file exceeds {MAX_FILE_BYTES} bytes"
-        ));
-    }
-    let bytes = fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let bytes = read_bounded_bytes(path, MAX_FILE_BYTES, "restraints")?;
     let text = std::str::from_utf8(&bytes).map_err(|_| format!("{path}: not valid UTF-8"))?;
     let raw = parse_restraints(text).map_err(|e| format!("{path}: {e}"))?;
     Ok(RestraintsFile {

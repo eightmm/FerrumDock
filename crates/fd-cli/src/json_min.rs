@@ -5,6 +5,26 @@
 
 pub(crate) const MAX_DEPTH: usize = 6;
 
+/// Read at most `max_bytes` from `path`. The size is enforced on the bytes
+/// actually read, never on metadata, so special files that report length 0
+/// (`/dev/zero`) cannot exhaust memory: reading stops at `max_bytes + 1`.
+pub(crate) fn read_bounded_bytes(
+    path: &str,
+    max_bytes: u64,
+    kind: &str,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read {path}: {e}"))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(format!("{path}: {kind} file exceeds {max_bytes} bytes"));
+    }
+    Ok(bytes)
+}
+
 // ------------------------------------------------------------------ values
 
 #[derive(Debug)]
@@ -266,6 +286,27 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_reads_reject_oversized_and_endless_files() {
+        let dir = std::env::temp_dir().join(format!("fd-json-min-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("big.json");
+        std::fs::write(&path, vec![b' '; 11]).unwrap();
+        let p = path.to_str().unwrap();
+        assert!(read_bounded_bytes(p, 10, "test")
+            .unwrap_err()
+            .contains("exceeds 10 bytes"));
+        assert_eq!(read_bounded_bytes(p, 11, "test").unwrap().len(), 11);
+        assert!(read_bounded_bytes("/nonexistent/x.json", 10, "test")
+            .unwrap_err()
+            .contains("cannot read"));
+        // Metadata reports length 0 for /dev/zero; only the bounded read stops it.
+        if std::path::Path::new("/dev/zero").exists() {
+            let err = read_bounded_bytes("/dev/zero", 4096, "test").unwrap_err();
+            assert!(err.contains("exceeds 4096 bytes"), "{err}");
+        }
+    }
 
     fn num(text: &str) -> Result<f64, String> {
         match Parser::new(text).parse_document()? {

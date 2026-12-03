@@ -18,14 +18,13 @@
 //!             "hbond_acceptors": []}}
 //! ```
 
-use std::fs;
-
 use fd_chem::ferrum::PreparedFerrum;
 use fd_chem::{sha256_hex, PreparedMolecule};
 use fd_scoring::ferrum_interactions::{ChargeGroup, HbondFeatures, HbondSite, InteractionFeatures};
 
 use crate::json_min::{
-    into_object, reject_unknown, take, take_number, take_serial, take_string, Fields, Parser, Value,
+    into_object, read_bounded_bytes, reject_unknown, take, take_number, take_serial, take_string,
+    Fields, Parser, Value,
 };
 
 pub(crate) const FEATURES_SCHEMA: &str = "fd-ferrum-features-v1";
@@ -62,13 +61,7 @@ pub(crate) struct ResolvedFeatures {
 }
 
 pub(crate) fn load_features_file(path: &str) -> Result<FeaturesFile, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("cannot read {path}: {e}"))?;
-    if meta.len() > MAX_FILE_BYTES {
-        return Err(format!(
-            "{path}: features file exceeds {MAX_FILE_BYTES} bytes"
-        ));
-    }
-    let bytes = fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let bytes = read_bounded_bytes(path, MAX_FILE_BYTES, "features")?;
     let text = std::str::from_utf8(&bytes).map_err(|_| format!("{path}: not valid UTF-8"))?;
     parse(text, sha256_hex(&bytes)).map_err(|e| format!("{path}: {e}"))
 }

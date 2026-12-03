@@ -523,3 +523,14 @@ fn diagonal_preconditioning_never_exceeds_the_local_evaluation_budget() {
         spent("diag", &["--precondition", "diagonal"])
     );
 }
+
+#[test]
+fn endless_special_files_are_rejected_without_exhausting_memory() {
+    if !Path::new("/dev/zero").exists() {
+        return;
+    }
+    let dir = scratch("devzero");
+    let output = dock(&dir.join("run"), &["--restraints-json", "/dev/zero"]);
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(stderr(&output).contains("exceeds"), "{}", stderr(&output));
+}

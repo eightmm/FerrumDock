@@ -224,3 +224,13 @@ fn s1_rejects_missing_misplaced_and_unresolvable_features_with_exit_2() {
         );
     }
 }
+
+#[test]
+fn s1_rejects_endless_special_feature_files() {
+    if !Path::new("/dev/zero").exists() {
+        return;
+    }
+    let out = s1_run(Some(Path::new("/dev/zero")), &[]);
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("exceeds"));
+}
