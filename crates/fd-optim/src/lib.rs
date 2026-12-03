@@ -230,6 +230,14 @@ pub fn minimize<O: Objective + ?Sized>(
     let mut inverse_hessian = vec![0.0; n * n];
     reset_identity(&mut inverse_hessian, n);
     let mut iterations = 0;
+    // Scratch buffers are reused across iterations; each is fully rewritten
+    // before use, so results are bit-identical to per-iteration allocation.
+    let mut direction = vec![0.0; n];
+    let mut trial = vec![0.0; n];
+    let mut trial_gradient = vec![0.0; n];
+    let mut s = vec![0.0; n];
+    let mut y = vec![0.0; n];
+    let mut hy = vec![0.0; n];
 
     let termination = 'optimization: loop {
         let gradient_norm = norm(&gradient);
@@ -246,7 +254,6 @@ pub fn minimize<O: Objective + ?Sized>(
             break Termination::MaximumEvaluations;
         }
 
-        let mut direction = vec![0.0; n];
         matrix_vector(&inverse_hessian, &gradient, &mut direction, n);
         for value in &mut direction {
             *value = -*value;
@@ -269,8 +276,6 @@ pub fn minimize<O: Objective + ?Sized>(
         }
 
         let mut step = options.initial_step;
-        let mut trial = vec![0.0; n];
-        let mut trial_gradient = vec![0.0; n];
         let mut accepted_energy = None;
         for _ in 0..options.max_line_search_steps {
             if step < options.min_step {
@@ -307,19 +312,15 @@ pub fn minimize<O: Objective + ?Sized>(
             };
         };
 
-        let s: Vec<f64> = trial
-            .iter()
-            .zip(&point)
-            .map(|(new, old)| new - old)
-            .collect();
-        let y: Vec<f64> = trial_gradient
-            .iter()
-            .zip(&gradient)
-            .map(|(new, old)| new - old)
-            .collect();
-        update_inverse_hessian(&mut inverse_hessian, &s, &y, n);
-        point = trial;
-        gradient = trial_gradient;
+        for ((d, new), old) in s.iter_mut().zip(&trial).zip(&point) {
+            *d = new - old;
+        }
+        for ((d, new), old) in y.iter_mut().zip(&trial_gradient).zip(&gradient) {
+            *d = new - old;
+        }
+        update_inverse_hessian(&mut inverse_hessian, &s, &y, &mut hy, n);
+        std::mem::swap(&mut point, &mut trial);
+        std::mem::swap(&mut gradient, &mut trial_gradient);
         energy = trial_energy;
         iterations += 1;
     };
@@ -370,16 +371,15 @@ fn matrix_vector(matrix: &[f64], vector: &[f64], output: &mut [f64], n: usize) {
     }
 }
 
-fn update_inverse_hessian(matrix: &mut [f64], s: &[f64], y: &[f64], n: usize) {
+fn update_inverse_hessian(matrix: &mut [f64], s: &[f64], y: &[f64], hy: &mut [f64], n: usize) {
     let ys = dot(y, s);
     let curvature_floor = 1e-12 * norm(s) * norm(y);
     if !ys.is_finite() || !curvature_floor.is_finite() || ys <= curvature_floor {
         reset_identity(matrix, n);
         return;
     }
-    let mut hy = vec![0.0; n];
-    matrix_vector(matrix, y, &mut hy, n);
-    let yhy = dot(y, &hy);
+    matrix_vector(matrix, y, hy, n);
+    let yhy = dot(y, hy);
     let coefficient = (1.0 + yhy / ys) / ys;
     for i in 0..n {
         for j in 0..n {
