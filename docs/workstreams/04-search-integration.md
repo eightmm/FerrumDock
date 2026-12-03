@@ -14,7 +14,7 @@ fd-optim/src/{mc_search,csa,lga,search_strategy,rmsd}.rs already implement MC, c
 | D04 | Common work ledger separates reserved cap, actual energy-only/joint/gradient-only evaluation, failed/unknown actual work, unused reservation, initialization, accepted/truncated solve, refinement, and total per-task cap. Allocate before launch; never count a fused call twice; return structured backend result carrying spent work even on failure when possible. Unknown work consumes reserved budget conservatively, is labeled unknown, and is excluded from claims of exact matched-work comparison. |
 | D05 | Version strategy-specific counters (MC Metropolis accepted/rejected; CSA nearest/worst/fill/duplicate bank decisions; LGA offspring evaluated/eligible/inherited/retained, elite/generation). Keep legacy MC manifest counters meaningful for MC only; migration clearly labels legacy overloaded fields. |
 | D06 | Reuse stereo-aware graph automorphism code with verified source graph and mapping; preserve receptor frame, explicit exact/approx/capped/fallback status. Same metric in candidate bank/archive/final clustering; identity fallback only when requested/declared, never silently imply exact symmetry. Stable candidate identity from task/attempt/logical chain or population slot/proposal, independent of physical launch order. Separate best objective (possibly infeasible diagnostic) from best eligible reported mode and preserve provenance. |
-| D07 | Execute bounded five-arm FD-007/009 protocol; identical prepared chemistry, scorer, local method, initial-pose policy, actual quota and final selection, then separate time/quality comparison. Use existing focused-search-optimizer-experiments.md, not another Cartesian product. Current LGA default local-search rate 0.25 differs from proposed all-offspring ablation: explicitly choose and record one rate, charge unrelaxed energy evaluations, do not claim AutoDock-GPU reproduction. |
+| D07 | Execute bounded five-arm FD-007/009 protocol; identical prepared chemistry, scorer, local method, initial-pose policy, actual quota and final selection, then separate time/quality comparison. Use existing focused-search-optimizer-experiments.md, not another Cartesian product. For the first S2 global comparison, explicitly set LGA local_search_rate=1.0 (all offspring), as specified in the focused plan; retain the existing library default 0.25. Rates 0/partial/1 remain capability/ledger tests, not extra first-wave benchmark arms. Charge any unrelaxed energy evaluations in other supported configurations; do not claim AutoDock-GPU reproduction. |
 | D08 | Adaptive MC only if a concrete limitation remains. Reuse existing mutation/temperature/chain logic; one bounded scalar adaptation, opt-in and disabled parity test. No new default or new first-wave arm. |
 
 CSA and LGA share prepared pose and batched evaluator, mutation/crossover utilities only where semantics match. Existing CSA D-cut/nearest/worst replacement remains a diversity policy distinct from LGA tournament/elitism and MC acceptance. Specify generation snapshot, RNG domain, trial IDs and deterministic commit ordering; do not silently change actual current crossover or cutoff schedule to match older RFC prose. Preserve feasible parent slots and exact failure/partial population handling. Do not fabricate success, pose coordinates, work or rank.
@@ -40,3 +40,84 @@ Use existing FD/CR identifiers, recheck current main and active PRs before codin
 At main 25590a9f, run_mc_search_batch_with_evals carries per-task accumulated joint counters and Wave O propagates failure timings. Reuse this batch implementation; do not reintroduce a serial per-task search or discard completed group outcomes. Audit the remaining distinction between actual completed evaluations and estimated/conservative charges: mc_search.rs still charges one on per-pose local failure (around 1302 and 1470), while lga.rs charges the reserved cap for a failing local solve. A batch error can occur after earlier budget buckets have executed; carry exact known outcomes, actual measured work and unknown current-bucket work separately rather than lose earlier completed work. Reserve caps before launch, debit actual known/unknown conservative values explicitly, keep total quota. A fatal device error must not fabricate individual success.
 
 A specific GPU LGA blocker: GpuGridEvaluator::evaluate_pose in fd-cli/src/dock.rs (around 416) rejects evaluation-only requests. The default PoseSearchEvaluator::evaluate_batch (mc_search.rs 742–744) iterates evaluate_pose; lga.rs Runner::score (around 315–343) uses evaluate_batch for offspring not selected for local minimization (existing default local_search_rate=0.25). Therefore do not advertise GPU LGA by dispatch wiring alone. With #22, define explicit energy-only / joint score result and capability (coordinates, named objective/status, exact work, optional gradient), add CPU and actual CUDA batched pose evaluation for supported profiles, preserve slot order/IDs and budget. CPU currently may calculate gradient even in the path counted as energy-only; label the physical computation as actually done. No fake successful evaluation or implicit local solve; unsupported configurations fail before execution. Test 0/partial/1 local-search rate, mixed valid/invalid offspring, injected failures between budget groups, Vina/Vinardo CPU-vs-device scoring and same-pose/atom maps. Reuse existing grid and geometry kernels, verify profile support; #27 owns compute-only evaluation optimization. #34 owns archive semantics; #38 conditional initialization policy follows this integration.
+
+<!-- ferrumdock-three-policy-comparison-v1 -->
+## MC/LGA/CSA comparison handoff — 2026-12-03
+
+Audit anchor: [main 386b117d](https://github.com/eightmm/FerrumDock/commit/386b117db859795c5b6fb03ec90fcf36c813a5fc).
+All three library strategies exist, but CLI/research execution still selects
+MC directly. `SearchConfig` / `run_strategy` do not accept a shared start
+list, and CSA/LGA use distinct initialization RNG domains. The same integer
+seed therefore does not establish the identical initial poses required by
+[the focused S0–S3 plan](../focused-search-optimizer-experiments.md).
+This section makes D01/D04/D07 executable acceptance explicit; it does not
+claim implementation or add another algorithm arm.
+
+### Shared initialization input (WS03/04)
+
+- Extend the existing search boundary with an optional immutable, ordered
+  initial-pose cohort, tied to the prepared graph, atom/DOF mapping, box and
+  receptor frame. Record stable input-pose IDs, generation policy/seed and a
+  canonical content digest. Validate identity, dimensions, finite coordinates,
+  rotations/angles and declared feasibility before execution.
+- Materialize the same 16 raw starts for the first global experiment and
+  pass them to MC chains, the LGA population and the CSA bank. Instrument
+  the first local-solve inputs and assert identical ordered IDs and pose
+  coordinates; comparing seeds alone is insufficient. Preserve legacy
+  initialization when the optional input is absent and retain separate
+  strategy RNG domains for subsequent search.
+- Use one explicit ordered retry/start supply and the same initialization
+  budget. Record every consumed, failed, duplicate or unconsumed entry and
+  partial population/bank; no strategy may silently generate extra starts.
+  Identical raw inputs do not promise identical filled banks after each
+  policy's validity/diversity handling; preserve the consumed input IDs.
+  Charge each arm's initialization local solves and failures to its ledger.
+  A cached, already-relaxed bank must not provide uncharged work. Disclose
+  cohort generation/loading in setup and end-to-end timing.
+
+### One resolved global-comparison preset
+
+Use MC + L*, LGA + the same L*, and CSA + the same L* after WS10 selection.
+Freeze Vina, history/scaling, local cap 128, prepared inputs, grid, backend/
+precision, domain rules, total budget and common archive/ranking; use no
+direct refinement in this first search-only comparison. Freeze the complete
+per-policy configuration, including LGA rate 1.0, selection/elitism and
+crossover/mutation, and CSA donor/replacement/D-cut schedule. Current library
+operators/schedules are not automatically identical to the older S2 prose:
+the implementation PR must enumerate that mapping and version any intended
+operator/schedule change before collecting results. Keep legacy defaults;
+do not silently relabel a changed algorithm as the existing version.
+When operators differ, report a comparison of the frozen full policy
+variants; attribute an effect to selection/replacement alone only when the
+other operators actually match. The all-offspring preset does not establish
+selective-LGA GPU support.
+
+### Runnable completion gate (WS04 with WS12)
+
+Extend existing FD-009/comparator infrastructure with one versioned comparison
+configuration that runs all three policies and emits the same per-run schema.
+WS04 owns common dispatch, cohort consumption and measured work; WS12/#31 owns
+the executable adapter, artifact validation and report. Publish the exact
+tested invocation in the implementation PR; there is no new advertised CLI
+command in this document.
+
+- CPU integration smoke uses existing prepared molecular fixtures and paired
+  seeds; synthetic policy tests alone do not satisfy this gate. Verify all
+  three actual strategy IDs, shared inputs, cohort digest, chosen local
+  method and output mapping, with no silent fallback to MC.
+- Test absent-cohort MC regression, mismatched cohort rejection, deterministic
+  batch splitting, partial initialization, failed local solve and cancellation.
+  Preserve completed outcomes and distinguish measured work from reserved or
+  conservatively charged unknown work.
+- Produce terminal records for every planned arm/task/seed/repeat, including
+  unsupported/failed/no-pose outcomes. Equal step/generation counts or equal
+  configured caps do not prove equal achieved work.
+- Validate host-controlled CUDA separately on authorized hardware for each
+  advertised combination; retain energy-only capability gates for selective
+  LGA. Dispatch, a stub result or an ignored test is not device evidence.
+
+All three policies enter the development comparison. Reuse its selected
+MC control and test only the best new global challenger on untouched
+confirmation data, as S3 specifies. Broad data acquisition remains separately
+scoped under #20/#31; this handoff uses existing fixtures and adds no training,
+fitting, Muon experiment, resident-policy port or default promotion.
