@@ -431,8 +431,11 @@ impl MolecularSystem {
 }
 
 /// Reusable output and work buffers for [`PreparedGridEvaluator`] and
-/// [`PreparedDirectEvaluator`]. After the first call for a given ligand no
-/// further heap allocation occurs inside the evaluators.
+/// [`PreparedDirectEvaluator`]. The coordinate and gradient buffers grow only to
+/// the largest ligand atom count and DOF count seen, so grid evaluation stops
+/// allocating after the first call. Direct evaluation also keeps a neighbor
+/// list that grows to the largest local receptor neighborhood encountered and
+/// allocates no more once that capacity stabilizes.
 #[derive(Clone, Debug, Default)]
 pub struct GridEvalScratch {
     atom_coords: Vec<Vec3>,
@@ -546,7 +549,11 @@ impl<'a> PreparedDirectEvaluator<'a> {
         let cutoff = profile_for(system.scoring_profile()).cutoff_angstrom();
         let cells = match ReceptorCellList::new(&positions, conservative_cutoff(cutoff)) {
             Ok(list) => Some(list),
-            Err(EvalError::NonFinite("binning extent/cutoff ratio too large")) => None,
+            // Same fallbacks as `ReceptorGrid::build`: degenerate extents use the
+            // linear scan, which is what `evaluate_direct` always does.
+            Err(EvalError::NonFinite(
+                "binning extent/cutoff ratio too large" | "binning cell index",
+            )) => None,
             Err(error) => return Err(error),
         };
         Ok(Self { system, cells })
@@ -600,17 +607,24 @@ impl<'a> PreparedDirectEvaluator<'a> {
                 };
                 // A non-finite probe falls back to the linear scan so the error
                 // is the one `evaluate_direct` reports.
-                match &self.cells {
+                let binned = match &self.cells {
                     Some(cells) if position.is_finite() => {
-                        cells.neighbors_into(position, neighbors)?;
-                        for &index in neighbors.iter() {
-                            add(index as usize)?;
+                        match cells.neighbors_into(position, neighbors) {
+                            Ok(()) => true,
+                            // Probe too far from the receptor to bin.
+                            Err(EvalError::NonFinite("binning cell index")) => false,
+                            Err(error) => return Err(error),
                         }
                     }
-                    _ => {
-                        for index in 0..system.receptor_sites.len() {
-                            add(index)?;
-                        }
+                    _ => false,
+                };
+                if binned {
+                    for &index in neighbors.iter() {
+                        add(index as usize)?;
+                    }
+                } else {
+                    for index in 0..system.receptor_sites.len() {
+                        add(index)?;
                     }
                 }
                 let (box_energy, box_gradient) = system.search_box.penalty(position);
@@ -700,7 +714,7 @@ pub struct FixedChartObjective<'a> {
 #[derive(Clone, Debug)]
 enum PreparedKind<'a> {
     Grid(PreparedGridEvaluator<'a>),
-    Direct(PreparedDirectEvaluator<'a>),
+    Direct(&'a PreparedDirectEvaluator<'a>),
 }
 
 impl<'a> FixedChartObjective<'a> {
@@ -752,7 +766,7 @@ impl<'a> FixedChartObjective<'a> {
     /// Same values and gradients as [`Self::direct`], bit for bit, with the
     /// system validated once and receptor sites binned into a cell list.
     pub fn prepared_direct(
-        evaluator: PreparedDirectEvaluator<'a>,
+        evaluator: &'a PreparedDirectEvaluator<'a>,
         base: Pose,
     ) -> Result<Self, EvalError> {
         let mut objective = Self::new(PoseObjective::direct(evaluator.system), base)?;
@@ -1079,12 +1093,10 @@ mod tests {
             base.clone(),
         )
         .unwrap();
+        let prepared_direct_evaluator = PreparedDirectEvaluator::new(&system).unwrap();
         let checked_direct = FixedChartObjective::direct(&system, base.clone()).unwrap();
-        let prepared_direct = FixedChartObjective::prepared_direct(
-            PreparedDirectEvaluator::new(&system).unwrap(),
-            base,
-        )
-        .unwrap();
+        let prepared_direct =
+            FixedChartObjective::prepared_direct(&prepared_direct_evaluator, base).unwrap();
         let mut g3 = vec![0.0; checked.dimension()];
         let mut g4 = g3.clone();
         let dim = checked.dimension();
@@ -1109,5 +1121,48 @@ mod tests {
         }
         let mut short = vec![0.0; dim - 1];
         assert!(prepared.evaluate(&vec![0.0; dim], &mut short).is_err());
+    }
+
+    #[test]
+    fn prepared_direct_falls_back_to_the_linear_scan_for_unbinnable_geometry() {
+        let system = lattice_system();
+        let evaluator = PreparedDirectEvaluator::new(&system).unwrap();
+        // Receptor is binnable; only the probe is not.
+        assert!(evaluator.cells.is_some());
+        let mut far = lattice_poses().remove(2);
+        far.translation.x = 1e13;
+        let expected = system.evaluate_direct(&far);
+        let actual = evaluator.evaluate_pose(&far);
+        assert_eq!(actual.is_ok(), expected.is_ok());
+        assert_eq!(actual.unwrap(), expected.unwrap());
+
+        let base = lattice_poses().remove(2);
+        let checked = FixedChartObjective::direct(&system, base.clone()).unwrap();
+        let prepared = FixedChartObjective::prepared_direct(&evaluator, base).unwrap();
+        let dim = checked.dimension();
+        let mut z = vec![0.0; dim];
+        z[0] = 1e13;
+        let (mut g1, mut g2) = (vec![0.0; dim], vec![0.0; dim]);
+        let a = checked.evaluate(&z, &mut g1);
+        let b = prepared.evaluate(&z, &mut g2);
+        assert_eq!(a.is_ok(), b.is_ok());
+        if let (Ok(a), Ok(b)) = (a, b) {
+            assert_eq!(a.to_bits(), b.to_bits());
+            assert!(g1.iter().zip(&g2).all(|(x, y)| x.to_bits() == y.to_bits()));
+        }
+    }
+
+    #[test]
+    fn prepared_direct_accepts_receptors_too_spread_out_to_bin() {
+        let mut system = lattice_system();
+        system.receptor_sites[7].0.x = 1e13;
+        let evaluator = PreparedDirectEvaluator::new(&system).unwrap();
+        assert!(evaluator.cells.is_none());
+        for pose in lattice_poses().iter().take(10) {
+            let expected = system.evaluate_direct(pose);
+            let actual = evaluator.evaluate_pose(pose);
+            assert_eq!(actual.is_ok(), expected.is_ok());
+            assert_eq!(actual.unwrap(), expected.unwrap());
+        }
     }
 }

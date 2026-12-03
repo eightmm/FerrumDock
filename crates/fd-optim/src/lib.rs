@@ -480,6 +480,27 @@ mod tests {
         assert_eq!(result.evaluations, 2);
     }
 
+    #[test]
+    fn huge_lbfgs_history_size_does_not_preallocate() {
+        let objective = Quadratic::new(vec![1.0, -2.0], vec![1.0, 3.0]).unwrap();
+        let lbfgs = LbfgsOptions {
+            history_size: usize::MAX,
+            ..LbfgsOptions::default()
+        };
+        let cautious = CautiousLbfgsOptions {
+            history_size: usize::MAX,
+            ..CautiousLbfgsOptions::default()
+        };
+        // Already at the minimum: must stop on the gradient, not on a capacity panic.
+        let a = minimize_lbfgs(&objective, &[1.0, -2.0], &lbfgs).unwrap();
+        let b = minimize_cautious_lbfgs(&objective, &[1.0, -2.0], &cautious).unwrap();
+        assert_eq!(a.termination, Termination::GradientConverged);
+        assert_eq!(b.termination, Termination::GradientConverged);
+        // And a real solve with the same history bound still converges.
+        let c = minimize_lbfgs(&objective, &[5.0, 4.0], &lbfgs).unwrap();
+        assert!(c.converged(), "{c:?}");
+    }
+
     struct PositiveDomainQuadratic;
     impl Objective for PositiveDomainQuadratic {
         fn dimension(&self) -> usize {

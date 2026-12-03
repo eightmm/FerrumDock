@@ -290,7 +290,8 @@ fn lbfgs<O: Objective + ?Sized>(
     let mut trial = vec![0.0; state.point.len()];
     let mut grad = vec![0.0; state.point.len()];
     let mut p: Vec<f64> = Vec::with_capacity(state.point.len());
-    let mut alphas: Vec<f64> = Vec::with_capacity(options.history_size);
+    // `history_size` is caller-controlled and may be huge; grow on demand.
+    let mut alphas: Vec<f64> = Vec::new();
     loop {
         if let Some(reason) = stopping(
             &state,
