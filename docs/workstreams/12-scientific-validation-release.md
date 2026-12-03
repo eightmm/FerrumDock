@@ -149,3 +149,52 @@ the initial claim.
 This change specifies future checks only. No new test run, parameter
 validation, preparation result, PB/GB calculation, dataset or GPU evidence is
 claimed.
+
+<!-- ferrumdock-three-policy-comparison-v1 -->
+## Internal MC/LGA/CSA comparison acceptance — 2026-12-03
+
+This is the internal FD-007/009 companion to O01–O08, to be implemented through
+the existing FD-009/comparator infrastructure. It depends on
+[WS04/#23](https://github.com/eightmm/FerrumDock/pull/23)'s common dispatch,
+immutable initial-pose cohort and exact work ledger, and
+[WS10/#29](https://github.com/eightmm/FerrumDock/pull/29)'s one selected L*.
+WS12 owns the executable adapter, artifact validator and paired report;
+WS04 owns algorithm execution. Do not create a second runner or reimplement
+search in the reporting tool.
+
+One versioned configuration must declare MC, LGA and CSA using that same L*
+and produce complete records in the existing manifest/report system.
+Include, at minimum:
+
+- Experiment/arm/task/seed/repeat identity, actual strategy ID/version and
+  full resolved policy configuration; exact source/build/kernel provenance.
+- Prepared-input/box/frame identity and common ordered start-cohort digest;
+  scorer, grid, precision/backend, local method/history/scaling/cap and
+  final archive/ranking/refinement identity.
+- Requested caps and measured energy-only/joint/gradient work by stage;
+  reservation, conservative charge, unknown work, unused budget and every
+  initialization/failed attempt separately.
+- Terminal status, actual candidate/pose artifacts and source mapping,
+  symmetry/validity/top-1/top-k/diversity measurements, and timing boundaries
+  including setup, bank/archive work, transfers and output.
+
+Validation must reject missing or duplicate planned rows, strategy fallback,
+mismatched invariant scientific settings/cohorts and fabricated results.
+Retain explicitly recorded unsupported/failed/no-pose rows in denominators;
+they do not count as a successfully executed policy. Unknown-work rows
+cannot support an exact matched-work claim, but remain visible in status
+and separately qualified timing/quality summaries. Equal requested caps
+must not be reported as equal actual consumption without checking counters.
+
+Completion requires a documented executable invocation, real molecular CPU
+smoke records for all three policies, validation tests for malformed/missing/
+mismatched artifacts, and the raw records plus a paired summary. CUDA claims
+require the corresponding actual device records. Smoke completion establishes
+runnability, not representative superiority or a default change.
+
+Preserve the five-arm limit and S3 selection order: compare all three global
+policies during development, then only MC and the selected new challenger
+on untouched confirmation data. The local L* selection, shared cohort and
+first LGA all-offspring rate are frozen before this comparison. Larger
+benchmark/data acquisition remains separately scoped; no new dataset, fitting
+or measurement is claimed by this documentation update.
