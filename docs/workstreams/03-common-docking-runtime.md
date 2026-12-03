@@ -44,3 +44,84 @@ Use existing FD/CR identifiers, recheck current main and active PRs before codin
 ## Wave O follow-up: concrete common boundary requirements
 
 At main 25590a9f, PreparedDock has homogeneous search CPU/CUDA functions and a HomogeneousBatchKey; multi-seed and screen use these paths. Extract/reuse them rather than create a second batch executor. #32 handles shared immutable input identity, per-seed requests and comparable ensemble selection. The GPU evaluator implements optimize_batch but evaluate_pose explicitly returns InvalidInput; LGA's unrelaxed offspring use evaluate_batch, whose default calls evaluate_pose. Add a validated batched evaluation capability before advertising GPU LGA (#23). Distinguish evaluation-only from minimization and never run an implicit optimizer as a substitute. Dock accepts explicit CUDA kernel selection; screen currently has resident-mc switch and does not expose the same --cuda-kernels choice. Centralize resolved capability/CLI handling rather than duplicate flags. Preserve current defaults and distinguish an unsupported request from an unavailable device. Audit requested vs effective optimizer options (history cap, FP32 step/tolerance/rotation clamps in GpuGridEvaluator); explicitly validate or record a documented numeric conversion and effective configuration, not silent semantic changes. Add plan/status and integration tests for incompatible profile/backend/strategy/metric/kernel/feature combinations, including grouped calls. #36 owns common finalization, #35 CPU fast path; all consume shared request/result identity and evaluator.
+
+<!-- ferrumdock-na-solvation-contract-v1 -->
+## Follow-up contract: composition and solvent-aware capabilities — 2026-12-03
+
+Reserve the following within C01/C02/C05/C06, using the existing prepared graph,
+evaluator and worker scratch. This is an interface/design extension for a
+rigid protein/RNA/DNA/mixed receptor with a flexible small molecule; no new
+runtime, current CLI option or supported capability is created.
+[WS09/#28](https://github.com/eightmm/FerrumDock/pull/28) is the canonical
+solvent/energy contract; [WS11/#30](https://github.com/eightmm/FerrumDock/pull/30)
+owns chemistry and schema changes.
+
+Main was re-inspected at
+[e0e35952](https://github.com/eightmm/FerrumDock/commit/e0e359527fc83a95e00cde09428135e596ae837d);
+reuse the current PreparedDirectEvaluator and its fallback/borrowing behavior
+when extracting the common boundary. Historical paragraphs above describe
+their original revision, not evidence that this evaluator is missing today.
+
+### Validated request and operation capabilities
+
+| Boundary | Required resolved information |
+| --- | --- |
+| System | Component composition independent of receptor/ligand role; graph/map and chemical-state digest; rigid-receptor geometry; selected water/ion membership; required parameter coverage. |
+| Profile | Distinct scoring and solvent model/version/hash, complete charge/LJ/solvent-radius/H conventions and active component list. The existing S0/S1 definitions and Vina/Vinardo/AD4 retain their identities. |
+| Environment | Actual supported dielectric, temperature, salt and boundary conventions, with units; preparation state/pH provenance where relevant. Reject requested conditions that the model cannot evaluate. |
+| Reference | Frozen isolated receptor and ligand-reference identities/energies, microstate, coordinate frame and comparison scope. A per-seed sampled minimum cannot become a shared unbound reference. |
+| Execution | Energy, Cartesian gradient, projected gradient, minimize, search, direct/grid, CPU/CUDA and precision capabilities independently. Evidence is specific to composition, chemistry and model. |
+| Result | Named component ledger, objective/final-score distinction, units/direction, supported/unsupported status, exact profile/reference/environment identity and actual work. |
+
+Preflight checks the entire selected system before expensive allocation/launch.
+A parsed nucleotide, P atom or metal symbol does not imply model coverage.
+Reject missing charges/radii/H state, unsupported Mg coordination, solvent
+states, derivatives or backend combinations explicitly. No silent downgrade
+to existing screened formal-charge scoring, removal of special species, zero
+unsupported term, implicit minimization or CPU fallback.
+
+The logical fields do not authorize adding unknown keys to strict fdmol-v1;
+WS11 supplies an explicit format migration or compatible extension before any
+new serialization. Keep the future contract small and typed, not a generic
+plugin ABI or a second chemistry notation.
+
+### Evaluation, scratch and ledger
+
+The selected solvent profile reports complex/receptor/current-ligand polar
+and nonpolar components, their bound-minus-unbound differences, direct
+electrostatics, fixed-reference aqueous ligand strain and any justified
+corrections. Exact formulas and cancellation rules live in #28. All compared
+starts/seeds/poses for one ligand identity and microstate share its frozen
+reference and signed relative conformational energy; cross-microstate or
+variable-water/
+ion results remain separate unless a supported population/reference model
+makes them comparable. #32/#36 consume this identity for pooling/finalization.
+
+Isolated rigid receptor energies and immutable topology/parameters can be
+cached. Complex-state receptor Born radii/exposure depend on the ligand even
+when receptor coordinates are fixed. Keep those values and their derivatives,
+current-ligand solvent terms and neighbor workspaces per pose/worker, with
+checked sizes and ownership. Do not represent general GB/SA as an additive
+scalar receptor grid or cache it under only receptor coordinates. Any
+approximation has its own identity, measured error and allowed operation set.
+
+Joint energy/gradient, energy-only trials, component/reference evaluations,
+external oracle calls and final rescoring retain explicit accounting under
+WS04. An energy-only path must use the same scalar/reference as minimization.
+The gradient includes pose-dependent radii/surface response and the existing
+Cartesian-to-SE(3)/torsion projection. Score-only references do not imply
+minimization/search support.
+
+Cache/task/checkpoint keys include chemistry and coordinates, charge/radii/H
+model, retained-water/ion state, solvent/environment/boundary, ligand reference,
+parameters, numerical mode and implementation/artifact identity. Shared
+multi-seed state is immutable; changing any scientific input invalidates
+dependent artifacts and comparisons.
+
+Future acceptance checks cover rejected capabilities before launch, exact
+component recombination, CLI/API agreement, reference reuse across seeds,
+cache invalidation on salt/radii/retained-water/reference changes, and legacy
+profile/default regression. Numerical and chemistry evidence is owned by
+[#31](https://github.com/eightmm/FerrumDock/pull/31). No implementation or tests
+are performed by this document update, and #20's kernel/search priority and
+#40 deferral are unchanged.
