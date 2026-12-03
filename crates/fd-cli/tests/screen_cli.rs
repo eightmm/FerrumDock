@@ -1337,3 +1337,73 @@ fn screen_auto_budget_scales_per_ligand_in_manifest() {
 
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+#[ignore = "requires live NVIDIA GPU ordinal 0"]
+fn live_gpu_screen_concurrent_distinct_ligands_resident_mc_matches_sequential() {
+    let dir = scratch("gpu-concurrent-distinct");
+    let manifest = write_manifest(
+        &dir,
+        &[
+            task("3ptb", "3ptb", r#", "seed": 42"#),
+            task("1stp", "1stp", r#", "seed": 43"#),
+            task("10gs", "10gs", r#", "seed": 44"#),
+            task("1hsg", "1hsg", r#", "seed": 45"#),
+        ],
+    );
+    let common = [
+        "--backend",
+        "cuda",
+        "--resident-mc",
+        "--exhaustiveness",
+        "8",
+        "--mc-steps",
+        "6",
+        "--local-evals",
+        "128",
+        "--num-modes",
+        "5",
+        "--spacing",
+        "0.5",
+        "--grid-cache-entries",
+        "4",
+    ];
+
+    let out_seq = dir.join("out-seq");
+    let mut seq_args = common.to_vec();
+    seq_args.extend_from_slice(&["--max-inflight", "1"]);
+    let seq_out = screen(&manifest, &out_seq, &seq_args);
+    assert!(
+        seq_out.status.success(),
+        "seq: {}",
+        String::from_utf8_lossy(&seq_out.stderr)
+    );
+    assert_eq!(stdout_count(&seq_out, "tasks_completed"), 4);
+    assert_eq!(stdout_count(&seq_out, "packed_tasks"), 0);
+
+    let out_conc = dir.join("out-conc");
+    let mut conc_args = common.to_vec();
+    conc_args.extend_from_slice(&["--max-inflight", "4"]);
+    let conc_out = screen(&manifest, &out_conc, &conc_args);
+    assert!(
+        conc_out.status.success(),
+        "conc: {}",
+        String::from_utf8_lossy(&conc_out.stderr)
+    );
+    assert_eq!(stdout_count(&conc_out, "tasks_completed"), 4);
+    assert_eq!(stdout_count(&conc_out, "packed_tasks"), 4);
+    assert!(stdout_count(&conc_out, "packed_launches") >= 1);
+
+    let seq_rows = summary_rows(&out_seq);
+    let conc_rows = summary_rows(&out_conc);
+    assert_eq!(seq_rows.len(), 4);
+    assert_eq!(conc_rows.len(), 4);
+    for (a, b) in seq_rows.iter().zip(&conc_rows) {
+        assert_eq!(a["task_id"], b["task_id"]);
+        assert_eq!(a["best_reported_score"], b["best_reported_score"]);
+        assert_eq!(a["total_evaluations"], b["total_evaluations"]);
+        assert_eq!(a["modes_written"], b["modes_written"]);
+    }
+
+    fs::remove_dir_all(dir).unwrap();
+}

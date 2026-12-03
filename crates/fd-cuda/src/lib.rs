@@ -15,7 +15,8 @@ mod driver;
 pub use driver::{probe_cuda_devices, CudaDeviceInfo, CudaError};
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub(crate) use driver::{
-    CudaBuffer, CudaContext, CudaDriver, CudaEvent, CudaFunction, CudaModule, CudaStream,
+    CudaBuffer, CudaContext, CudaDriver, CudaEvent, CudaFunction, CudaHostPinned, CudaModule,
+    CudaStream,
 };
 
 pub(crate) const RUST_BUNDLED_PTX: &str =
@@ -725,7 +726,7 @@ pub mod resident_mc;
 mod mc;
 pub use mc::{
     derive_chain_rng_seed, ChainInitSpec, FdMcChainStateF32, FdMcConfigF32, GpuMcWorkspace,
-    McChainSnapshot, McChunkOptions, McChunkResult,
+    McChainSnapshot, McChunkOptions, McChunkResult, PendingMcChunk,
 };
 
 mod ptx_digest {

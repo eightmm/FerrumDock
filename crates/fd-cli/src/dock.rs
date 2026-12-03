@@ -18,7 +18,7 @@ use fd_cuda::{
     ChainInitSpec, CudaLocalOptimizerVariant, CudaScoringProfile, CudaSession, FdAtomSiteF32,
     FdGridHeaderF32, FdIntraPairU32, FdLocalOptAtomF32, GpuLocalOptWorkspace, GpuMcWorkspace,
     GpuReceptorGrid, LocalOptLigandDesc, LocalOptOptions, LocalOptPoseF32, LocalOptTermination,
-    LocalOptVariantParams, McChunkOptions, TorsionJointDesc, FD_NO_XS_TYPE,
+    LocalOptVariantParams, McChunkOptions, PendingMcChunk, TorsionJointDesc, FD_NO_XS_TYPE,
 };
 use fd_optim::mc_search::{
     derive_stream_rng, optimize_pose_local, run_mc_search_batch_with_evals, CandidatePose,
@@ -1078,6 +1078,16 @@ impl SearchRun {
     }
 }
 
+/// One compatible homogeneous resident-MC ligand group paired with its GPU receptor grid.
+pub(crate) struct ResidentGroupInput<'a> {
+    pub(crate) tasks: Vec<&'a PreparedDock>,
+    pub(crate) gpu_grid: &'a GpuReceptorGrid,
+    pub(crate) first_charge: GridCharge,
+    pub(crate) group_budget_bytes: u64,
+}
+
+pub(crate) const MAX_CONCURRENT_RESIDENT_STREAMS: usize = 16;
+
 impl PreparedDock {
     pub(crate) fn prepare_ms(&self) -> f64 {
         self.prepare_ms
@@ -1454,12 +1464,15 @@ impl PreparedDock {
             return (Vec::new(), 0);
         }
         if tasks[0].cfg.resident_mc {
-            Self::search_homogeneous_batch_cuda_resident(
-                tasks,
+            let group = ResidentGroupInput {
+                tasks: tasks.to_vec(),
                 gpu_grid,
                 first_charge,
-                device_budget_bytes,
-            )
+                group_budget_bytes: device_budget_bytes,
+            };
+            let (mut groups_out, launches) =
+                Self::search_concurrent_resident_groups_cuda(&[group], device_budget_bytes);
+            (groups_out.pop().unwrap_or_default(), launches)
         } else {
             Self::search_homogeneous_batch_cuda_host(
                 tasks,
@@ -1626,515 +1639,566 @@ impl PreparedDock {
         (all_runs, packed_launches)
     }
 
-    fn search_homogeneous_batch_cuda_resident(
-        tasks: &[&PreparedDock],
-        grid: &GpuReceptorGrid,
-        first_charge: GridCharge,
-        device_budget_bytes: u64,
-    ) -> (Vec<Result<SearchRun, SearchFailure>>, usize) {
-        let lead = tasks[0];
-        let config = &lead.search_cfg;
-        let desc = match build_cuda_ligand_desc(&lead.ligand, &lead.system, lead.cfg.scoring) {
-            Ok(desc) => desc,
+    pub(crate) fn search_concurrent_resident_groups_cuda(
+        groups: &[ResidentGroupInput<'_>],
+        total_ws_budget_bytes: u64,
+    ) -> (Vec<Vec<Result<SearchRun, SearchFailure>>>, usize) {
+        if groups.is_empty() {
+            return (Vec::new(), 0);
+        }
+        let mut results: Vec<Vec<Option<Result<SearchRun, SearchFailure>>>> = groups
+            .iter()
+            .map(|g| (0..g.tasks.len()).map(|_| None).collect())
+            .collect();
+
+        let first_ordinal = groups
+            .iter()
+            .find_map(|g| g.tasks.first().map(|t| t.cfg.device_ordinal))
+            .unwrap_or(0);
+        let info = match fd_cuda::probe_cuda_devices()
+            .map_err(exec_err)
+            .and_then(|devs| {
+                devs.into_iter()
+                    .find(|d| d.ordinal == first_ordinal)
+                    .ok_or_else(|| exec_err("CUDA device disappeared"))
+            }) {
+            Ok(info) => info,
             Err((exit_code, msg)) => {
-                return (zero_eval_batch_failures(tasks.len(), exit_code, msg), 0)
+                let out = groups
+                    .iter()
+                    .map(|g| zero_eval_batch_failures(g.tasks.len(), exit_code, msg.clone()))
+                    .collect();
+                return (out, 0);
             }
         };
-        let total_moving: usize = desc.joints.iter().map(|j| j.moving_atoms.len()).sum();
-        let weights = lead.cfg.scoring.cuda().default_weights();
-        let num_chains = config.num_chains;
-        let max_tasks = match max_tasks_for_device_budget(
-            tasks.len(),
-            num_chains,
-            device_budget_bytes,
-            |chains| {
-                GpuMcWorkspace::estimate_workspace_device_bytes(
-                    chains,
+
+        struct ResidentSubchunk<'a> {
+            g_idx: usize,
+            task_offset: usize,
+            tasks: &'a [&'a PreparedDock],
+            is_first_subchunk: bool,
+            gpu_grid: &'a GpuReceptorGrid,
+            first_charge: GridCharge,
+            desc: LocalOptLigandDesc,
+            weights: fd_cuda::FdVinaWeightsF32,
+            options: McChunkOptions,
+            chunk_schedule: Vec<usize>,
+            budget: Option<u32>,
+            num_chains: usize,
+            pivot: Vec3,
+            est_ws_bytes: u64,
+        }
+
+        let mut subchunks: Vec<ResidentSubchunk<'_>> = Vec::new();
+        for (g_idx, group) in groups.iter().enumerate() {
+            if group.tasks.is_empty() {
+                continue;
+            }
+            let lead = group.tasks[0];
+            let config = &lead.search_cfg;
+            let desc = match build_cuda_ligand_desc(&lead.ligand, &lead.system, lead.cfg.scoring) {
+                Ok(desc) => desc,
+                Err((exit_code, msg)) => {
+                    for (t_idx, fail) in zero_eval_batch_failures(group.tasks.len(), exit_code, msg)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        results[g_idx][t_idx] = Some(fail);
+                    }
+                    continue;
+                }
+            };
+            let total_moving: usize = desc.joints.iter().map(|j| j.moving_atoms.len()).sum();
+            let weights = lead.cfg.scoring.cuda().default_weights();
+            let num_chains = config.num_chains;
+            let cap_budget = group.group_budget_bytes;
+            let max_tasks = match max_tasks_for_device_budget(
+                group.tasks.len(),
+                num_chains,
+                cap_budget,
+                |chains| {
+                    GpuMcWorkspace::estimate_workspace_device_bytes(
+                        chains,
+                        desc.atoms.len(),
+                        desc.joints.len(),
+                        total_moving,
+                        desc.intra_pairs.len(),
+                    )
+                },
+            ) {
+                Ok(cap) => cap,
+                Err((exit_code, msg)) => {
+                    for (t_idx, fail) in zero_eval_batch_failures(group.tasks.len(), exit_code, msg)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        results[g_idx][t_idx] = Some(fail);
+                    }
+                    continue;
+                }
+            };
+            let budget = match config
+                .max_total_evaluations
+                .map(u32::try_from)
+                .transpose()
+                .map_err(|_| exec_err("resident MC evaluation budget exceeds u32"))
+            {
+                Ok(b) => b,
+                Err((exit_code, msg)) => {
+                    for (t_idx, fail) in zero_eval_batch_failures(group.tasks.len(), exit_code, msg)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        results[g_idx][t_idx] = Some(fail);
+                    }
+                    continue;
+                }
+            };
+
+            let options = match build_resident_chunk_options(config) {
+                Ok(opts) => opts,
+                Err((exit_code, msg)) => {
+                    for (t_idx, fail) in zero_eval_batch_failures(group.tasks.len(), exit_code, msg)
+                        .into_iter()
+                        .enumerate()
+                    {
+                        results[g_idx][t_idx] = Some(fail);
+                    }
+                    continue;
+                }
+            };
+
+            let max_single_chunks = config.num_modes.saturating_sub(num_chains).clamp(2, 16);
+            let single_chunks = config.proposals_per_chain.min(max_single_chunks);
+            let suffix_steps = config.proposals_per_chain - single_chunks;
+            let mut chunk_schedule: Vec<usize> = Vec::with_capacity(single_chunks + 1);
+            if config.proposals_per_chain == 0 {
+                chunk_schedule.push(0);
+            } else {
+                chunk_schedule.extend(std::iter::repeat_n(1usize, single_chunks));
+                if suffix_steps > 0 {
+                    chunk_schedule.push(suffix_steps);
+                }
+            }
+            let pivot = lead.system.kinematics.pivot_ref();
+
+            let mut task_offset = 0usize;
+            for (batch_idx, chunk) in group.tasks.chunks(max_tasks).enumerate() {
+                let total_chains = chunk.len() * num_chains;
+                let est_ws_bytes = GpuMcWorkspace::estimate_workspace_device_bytes(
+                    total_chains,
                     desc.atoms.len(),
                     desc.joints.len(),
                     total_moving,
                     desc.intra_pairs.len(),
                 )
-            },
-        ) {
-            Ok(cap) => cap,
-            Err((exit_code, msg)) => {
-                return (zero_eval_batch_failures(tasks.len(), exit_code, msg), 0);
-            }
-        };
-        let budget = match config
-            .max_total_evaluations
-            .map(u32::try_from)
-            .transpose()
-            .map_err(|_| exec_err("resident MC evaluation budget exceeds u32"))
-        {
-            Ok(b) => b,
-            Err((exit_code, msg)) => {
-                return (zero_eval_batch_failures(tasks.len(), exit_code, msg), 0)
-            }
-        };
-
-        let lc = &config.local_opt;
-        let initial_step = (lc.initial_step as f32).max(1e-6);
-        let max_iterations = match u32::try_from(lc.max_iterations).map_err(exec_err) {
-            Ok(v) => v,
-            Err((exit_code, msg)) => {
-                return (zero_eval_batch_failures(tasks.len(), exit_code, msg), 0)
-            }
-        };
-        let max_evaluations = match u32::try_from(lc.max_evaluations).map_err(exec_err) {
-            Ok(v) => v,
-            Err((exit_code, msg)) => {
-                return (zero_eval_batch_failures(tasks.len(), exit_code, msg), 0)
-            }
-        };
-        let max_line_search_steps = match u32::try_from(lc.max_line_search_steps).map_err(exec_err)
-        {
-            Ok(v) => v,
-            Err((exit_code, msg)) => {
-                return (zero_eval_batch_failures(tasks.len(), exit_code, msg), 0)
-            }
-        };
-        let options = McChunkOptions {
-            optimizer: cuda_variant(lc.variant),
-            local_opt: LocalOptOptions {
-                max_iterations,
-                max_evaluations,
-                max_line_search_steps,
-                gradient_tolerance: (lc.gradient_tolerance as f32).max(1e-7),
-                initial_step,
-                min_step: (lc.min_step as f32).max(1e-10).min(initial_step),
-                armijo_c1: lc.armijo_c1 as f32,
-                backtrack_factor: lc.backtrack_factor as f32,
-                max_chart_rotation_rad: (lc.rotation_chart_radius as f32).min(3.13),
-            },
-            local_opt_params: LocalOptVariantParams {
-                lbfgs_history: (lc.lbfgs_history as u32).min(fd_cuda::FD_LBFGS_MAX_HISTORY),
-                cautious_eps: lc.cautious_eps as f32,
-                curvature_c2: lc.curvature_c2 as f32,
-                adadelta_rho: lc.adadelta_rho as f32,
-                adadelta_eps: lc.adadelta_eps as f32,
-                adadelta_max_step_norm: lc.adadelta_max_step_norm as f32,
-                ..LocalOptVariantParams::default()
-            },
-            chunk_steps: 0,
-            temperature_energy: config.temperature_energy as f32,
-            translation_step_angstrom: config.translation_step_angstrom as f32,
-            rotation_step_rad: config.rotation_step_rad as f32,
-            torsion_step_rad: config.torsion_step_rad as f32,
-            prob_translation: config.mutation_probs.translation as f32,
-            prob_rotation: config.mutation_probs.rotation as f32,
-            prob_torsion: config.mutation_probs.torsion as f32,
-            feasibility_tolerance: config.search_box.feasibility_tolerance_angstrom as f32,
-        };
-
-        let max_single_chunks = config.num_modes.saturating_sub(num_chains).clamp(2, 16);
-        let single_chunks = config.proposals_per_chain.min(max_single_chunks);
-        let suffix_steps = config.proposals_per_chain - single_chunks;
-        let mut chunk_schedule: Vec<usize> = Vec::with_capacity(single_chunks + 1);
-        if config.proposals_per_chain == 0 {
-            chunk_schedule.push(0);
-        } else {
-            chunk_schedule.extend(std::iter::repeat_n(1usize, single_chunks));
-            if suffix_steps > 0 {
-                chunk_schedule.push(suffix_steps);
+                .unwrap_or(u64::MAX);
+                subchunks.push(ResidentSubchunk {
+                    g_idx,
+                    task_offset,
+                    tasks: chunk,
+                    is_first_subchunk: batch_idx == 0,
+                    gpu_grid: group.gpu_grid,
+                    first_charge: if batch_idx == 0 {
+                        group.first_charge
+                    } else {
+                        GridCharge::default()
+                    },
+                    desc: desc.clone(),
+                    weights,
+                    options,
+                    chunk_schedule: chunk_schedule.clone(),
+                    budget,
+                    num_chains,
+                    pivot,
+                    est_ws_bytes,
+                });
+                task_offset += chunk.len();
             }
         }
-        let num_chunks = chunk_schedule.len();
-        let pivot = lead.system.kinematics.pivot_ref();
-        let info = match fd_cuda::probe_cuda_devices()
-            .map_err(exec_err)
-            .and_then(|devs| {
-                devs.into_iter()
-                    .find(|d| d.ordinal == lead.cfg.device_ordinal)
-                    .ok_or_else(|| exec_err("CUDA device disappeared"))
-            }) {
-            Ok(info) => info,
-            Err((exit_code, msg)) => {
-                return (zero_eval_batch_failures(tasks.len(), exit_code, msg), 0)
+
+        // Partition subchunks into concurrent stream waves within the device workspace budget.
+        let mut waves: Vec<Vec<ResidentSubchunk<'_>>> = Vec::new();
+        let mut cur_wave: Vec<ResidentSubchunk<'_>> = Vec::new();
+        let mut cur_bytes = 0u64;
+        for sc in subchunks {
+            let fits_budget = cur_bytes.saturating_add(sc.est_ws_bytes) <= total_ws_budget_bytes;
+            if !cur_wave.is_empty()
+                && (cur_wave.len() >= MAX_CONCURRENT_RESIDENT_STREAMS || !fits_budget)
+            {
+                waves.push(std::mem::take(&mut cur_wave));
+                cur_bytes = 0;
             }
-        };
+            cur_bytes = cur_bytes.saturating_add(sc.est_ws_bytes);
+            cur_wave.push(sc);
+        }
+        if !cur_wave.is_empty() {
+            waves.push(cur_wave);
+        }
 
-        let mut all_runs = Vec::with_capacity(tasks.len());
-        let mut packed_launches = 0usize;
+        struct ActiveSlot<'a> {
+            sc: ResidentSubchunk<'a>,
+            ws: GpuMcWorkspace,
+            pools: Vec<Vec<CandidatePose>>,
+            bests: Vec<Option<CandidatePose>>,
+            next_ids: Vec<u64>,
+            prev_accepts: Vec<Vec<u32>>,
+            total_htod_ms: f64,
+            total_kernel_ms: f64,
+            total_dtoh_ms: f64,
+            last_result: Option<fd_cuda::McChunkResult>,
+            exec_err: Option<(u8, String)>,
+        }
 
-        for (batch_idx, task_chunk) in tasks.chunks(max_tasks).enumerate() {
-            let chunk_start = Instant::now();
-            let c_tasks = task_chunk.len();
-            let total_chains = c_tasks * num_chains;
-            let mut last_result: Option<fd_cuda::McChunkResult> = None;
+        let mut packed_waves = 0usize;
+        for wave in waves {
+            let wave_start = Instant::now();
+            let mut active: Vec<ActiveSlot<'_>> = Vec::with_capacity(wave.len());
 
-            let mut ws = match GpuMcWorkspace::new_rust(grid, &desc, weights, total_chains) {
-                Ok(ws) => ws,
-                Err(e) => {
-                    let wall_ms = chunk_start.elapsed().as_secs_f64() * 1000.0;
-                    let inv = 1.0 / (c_tasks as f64);
-                    let (exit_code, msg) =
-                        exec_err(format!("CUDA resident MC workspace failed: {e}"));
-                    all_runs.extend(zero_eval_batch_failures_with_timing(
-                        c_tasks,
-                        exit_code,
-                        msg,
-                        wall_ms * inv,
-                        0.0,
-                        0.0,
-                        0.0,
-                    ));
-                    continue;
-                }
-            };
+            for sc in wave {
+                let c_tasks = sc.tasks.len();
+                let total_chains = c_tasks * sc.num_chains;
+                let slot_t0 = Instant::now();
+                let mut ws =
+                    match GpuMcWorkspace::new_rust(sc.gpu_grid, &sc.desc, sc.weights, total_chains)
+                    {
+                        Ok(ws) => ws,
+                        Err(e) => {
+                            let wall_ms = slot_t0.elapsed().as_secs_f64() * 1000.0;
+                            let inv = 1.0 / (c_tasks as f64);
+                            let (exit_code, msg) =
+                                exec_err(format!("CUDA resident MC workspace failed: {e}"));
+                            for (t_idx, fail) in zero_eval_batch_failures_with_timing(
+                                c_tasks,
+                                exit_code,
+                                msg,
+                                wall_ms * inv,
+                                0.0,
+                                0.0,
+                                0.0,
+                            )
+                            .into_iter()
+                            .enumerate()
+                            {
+                                results[sc.g_idx][sc.task_offset + t_idx] = Some(fail);
+                            }
+                            continue;
+                        }
+                    };
 
-            let mut poses = Vec::with_capacity(total_chains);
-            let mut specs = Vec::with_capacity(total_chains);
-            let mut prep_err: Option<(u8, String)> = None;
-            for task in task_chunk {
-                let tcfg = &task.search_cfg;
-                match resident_chain_starts(tcfg, pivot, desc.joints.len()) {
-                    Ok(starts) => poses.extend(starts),
-                    Err(e) => {
-                        prep_err = Some(e);
-                        break;
-                    }
-                }
-                for chain_id in 0..num_chains {
-                    let eval_budget = budget.map(|total| {
-                        let base = total / (num_chains as u32);
-                        let rem = total % (num_chains as u32);
-                        base + u32::from((chain_id as u32) < rem)
-                    });
-                    specs.push(ChainInitSpec {
-                        seed: tcfg.seed,
-                        ligand_identity_hash: tcfg.ligand_identity_hash,
-                        logical_chain_id: chain_id,
-                        eval_budget,
-                    });
-                }
-            }
-            if let Some((exit_code, msg)) = prep_err {
-                let wall_ms = chunk_start.elapsed().as_secs_f64() * 1000.0;
-                let inv = 1.0 / (c_tasks as f64);
-                all_runs.extend(zero_eval_batch_failures_with_timing(
-                    c_tasks,
-                    exit_code,
-                    msg,
-                    wall_ms * inv,
-                    0.0,
-                    0.0,
-                    0.0,
-                ));
-                continue;
-            }
-
-            let init_ms = match ws.init_chains_with_specs(&poses, &specs) {
-                Ok(ms) => ms,
-                Err(e) => {
-                    let wall_ms = chunk_start.elapsed().as_secs_f64() * 1000.0;
-                    let inv = 1.0 / (c_tasks as f64);
-                    let (exit_code, msg) =
-                        exec_err(format!("CUDA resident MC initialization failed: {e}"));
-                    all_runs.extend(zero_eval_batch_failures_with_timing(
-                        c_tasks,
-                        exit_code,
-                        msg,
-                        wall_ms * inv,
-                        0.0,
-                        0.0,
-                        0.0,
-                    ));
-                    continue;
-                }
-            };
-
-            let mut pools: Vec<Vec<CandidatePose>> = vec![Vec::new(); c_tasks];
-            let mut bests: Vec<Option<CandidatePose>> = vec![None; c_tasks];
-            let mut next_ids: Vec<u64> = vec![1; c_tasks];
-            let mut prev_accepts: Vec<Vec<u32>> = vec![vec![0u32; num_chains]; c_tasks];
-            let mut total_htod_ms = init_ms;
-            let mut total_kernel_ms = 0.0;
-            let mut total_dtoh_ms = 0.0;
-            let mut exec_err_opt: Option<(u8, String)> = None;
-
-            for chunk_steps in &chunk_schedule {
-                let mut chunk_opts = options;
-                chunk_opts.chunk_steps = match u32::try_from(*chunk_steps) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        exec_err_opt = Some(exec_err(e));
-                        break;
-                    }
-                };
-                let result = match ws.run_chunk(grid, chunk_opts) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        exec_err_opt =
-                            Some(exec_err(format!("CUDA resident MC execution failed: {e}")));
-                        break;
-                    }
-                };
-                total_htod_ms += result.htod_ms;
-                total_kernel_ms += result.kernel_ms;
-                total_dtoh_ms += result.dtoh_ms;
-
-                for t_idx in 0..c_tasks {
-                    let task = task_chunk[t_idx];
+                let mut poses = Vec::with_capacity(total_chains);
+                let mut specs = Vec::with_capacity(total_chains);
+                let mut prep_err: Option<(u8, String)> = None;
+                for task in sc.tasks {
                     let tcfg = &task.search_cfg;
-                    let slice = &result.chains[t_idx * num_chains..(t_idx + 1) * num_chains];
-                    for (chain_id, snapshot) in slice.iter().enumerate() {
-                        let st = &snapshot.state;
-                        let mut push_pose =
-                            |raw_pose: &LocalOptPoseF32,
-                             inter: f32,
-                             intra: f32,
-                             box_pen: f32,
-                             total: f32,
-                             proposal_index: usize,
-                             device_feasible: bool| {
-                                let offset = Vec3::new(
-                                    raw_pose.translation[0] as f64,
-                                    raw_pose.translation[1] as f64,
-                                    raw_pose.translation[2] as f64,
-                                );
-                                let Ok(orientation) = UnitQuaternion::new_normalized(
-                                    raw_pose.orientation[0] as f64,
-                                    raw_pose.orientation[1] as f64,
-                                    raw_pose.orientation[2] as f64,
-                                    raw_pose.orientation[3] as f64,
-                                ) else {
-                                    return;
-                                };
-                                let Ok(torsions) = raw_pose
-                                    .torsions
-                                    .iter()
-                                    .map(|&v| wrap_angle_pi(v as f64))
-                                    .collect::<Result<Vec<_>, _>>()
-                                else {
-                                    return;
-                                };
-                                let pose = Pose {
-                                    translation: offset,
-                                    orientation: orientation.canonicalize(),
-                                    torsions,
-                                };
-                                let mut coords =
-                                    vec![
-                                        Vec3::ZERO;
-                                        lead.system.kinematics.reference_coords().len()
-                                    ];
-                                if lead
-                                    .system
-                                    .kinematics
-                                    .apply_pose(&pose, &mut coords)
-                                    .is_err()
-                                {
-                                    return;
-                                }
-                                let heavy_coords: Vec<_> =
-                                    lead.heavy_indices.iter().map(|&i| coords[i]).collect();
-                                let violation = tcfg.search_box.max_violation(&heavy_coords);
-                                let energy = PoseEnergy {
-                                    intermolecular: inter as f64,
-                                    intramolecular: intra as f64,
-                                    box_penalty: box_pen as f64,
-                                    constraint_penalty: 0.0,
-                                    search_objective: total as f64,
-                                };
-                                if !energy.is_finite()
-                                    || !offset.is_finite()
-                                    || coords.iter().any(|p| !p.is_finite())
-                                {
-                                    return;
-                                }
-                                let candidate = CandidatePose {
-                                    candidate_id: next_ids[t_idx],
-                                    chain_id,
-                                    proposal_index,
-                                    pose: Pose {
-                                        translation: offset + pivot,
-                                        ..pose
-                                    },
-                                    energy,
-                                    heavy_coords,
-                                    atom_coords: coords,
-                                    local_termination: LocalTermination::BestStateNotConverged,
-                                    local_truncated: false,
-                                    local_evaluations: st.total_evaluations as usize,
-                                    local_iterations: st.total_iterations as usize,
-                                    max_box_violation_angstrom: violation,
-                                    feasible: device_feasible
-                                        && violation
-                                            <= tcfg.search_box.feasibility_tolerance_angstrom,
-                                };
-                                next_ids[t_idx] += 1;
-                                if bests[t_idx].as_ref().is_none_or(|b| {
-                                    candidate.energy.search_objective < b.energy.search_objective
-                                }) {
-                                    bests[t_idx] = Some(candidate.clone());
-                                }
-                                if candidate.feasible {
-                                    pools[t_idx].push(candidate);
-                                }
-                            };
-
-                        if st.has_best != 0 {
-                            push_pose(
-                                &snapshot.best_pose,
-                                st.best_inter_energy,
-                                st.best_intra_energy,
-                                st.best_box_penalty,
-                                st.best_total_energy,
-                                st.best_step as usize,
-                                st.best_feasible != 0,
-                            );
+                    match resident_chain_starts(tcfg, sc.pivot, sc.desc.joints.len()) {
+                        Ok(starts) => poses.extend(starts),
+                        Err(e) => {
+                            prep_err = Some(e);
+                            break;
                         }
-                        let exact_cur_accept = *chunk_steps == 1
-                            && st.initialized == 1
-                            && st.proposals_accepted_mc > prev_accepts[t_idx][chain_id];
-                        let exact_cur_init = *chunk_steps == 0 && st.initialized == 1;
-                        if exact_cur_accept || exact_cur_init {
-                            let cur_device_feasible =
-                                st.cur_max_box_violation <= options.feasibility_tolerance;
-                            push_pose(
-                                &snapshot.cur_pose,
-                                st.cur_inter_energy,
-                                st.cur_intra_energy,
-                                st.cur_box_penalty,
-                                st.cur_total_energy,
-                                st.proposal_index as usize,
-                                cur_device_feasible,
-                            );
-                        }
-                        prev_accepts[t_idx][chain_id] = st.proposals_accepted_mc;
+                    }
+                    for chain_id in 0..sc.num_chains {
+                        let eval_budget = sc.budget.map(|total| {
+                            let base = total / (sc.num_chains as u32);
+                            let rem = total % (sc.num_chains as u32);
+                            base + u32::from((chain_id as u32) < rem)
+                        });
+                        specs.push(ChainInitSpec {
+                            seed: tcfg.seed,
+                            ligand_identity_hash: tcfg.ligand_identity_hash,
+                            logical_chain_id: chain_id,
+                            eval_budget,
+                        });
                     }
                 }
-                last_result = Some(result);
-            }
-
-            if let Some((exit_code, message)) = exec_err_opt {
-                let wall_ms = chunk_start.elapsed().as_secs_f64() * 1000.0;
-                let inv = 1.0 / (c_tasks as f64);
-                if let Some(prev) = last_result.as_ref() {
-                    for t_idx in 0..c_tasks {
-                        let slice = &prev.chains[t_idx * num_chains..(t_idx + 1) * num_chains];
-                        let evals: usize = slice
-                            .iter()
-                            .map(|c| c.state.total_evaluations as usize)
-                            .sum();
-                        all_runs.push(Err(SearchFailure {
-                            exit_code,
-                            message: message.clone(),
-                            total_evaluations: evals,
-                            search_ms: wall_ms * inv,
-                            cuda_kernel_ms: total_kernel_ms * inv,
-                            cuda_htod_ms: total_htod_ms * inv,
-                            cuda_dtoh_ms: total_dtoh_ms * inv,
-                        }));
-                    }
-                } else {
-                    all_runs.extend(zero_eval_batch_failures_with_timing(
+                if let Some((exit_code, msg)) = prep_err {
+                    let wall_ms = slot_t0.elapsed().as_secs_f64() * 1000.0;
+                    let inv = 1.0 / (c_tasks as f64);
+                    for (t_idx, fail) in zero_eval_batch_failures_with_timing(
                         c_tasks,
                         exit_code,
-                        message,
+                        msg,
                         wall_ms * inv,
-                        total_kernel_ms * inv,
-                        total_htod_ms * inv,
-                        total_dtoh_ms * inv,
-                    ));
+                        0.0,
+                        0.0,
+                        0.0,
+                    )
+                    .into_iter()
+                    .enumerate()
+                    {
+                        results[sc.g_idx][sc.task_offset + t_idx] = Some(fail);
+                    }
+                    continue;
                 }
-                continue;
-            }
 
-            packed_launches += 1;
-            let wall_ms = chunk_start.elapsed().as_secs_f64() * 1000.0;
-            let inv = 1.0 / (c_tasks as f64);
-            let final_result = last_result.expect("at least one resident MC chunk executed");
-
-            for t_idx in 0..c_tasks {
-                let tcfg = &task_chunk[t_idx].search_cfg;
-                let slice = &final_result.chains[t_idx * num_chains..(t_idx + 1) * num_chains];
-                let mut accounting = SearchAccounting {
-                    chains_requested: num_chains,
-                    ..SearchAccounting::default()
-                };
-                for snapshot in slice {
-                    let st = &snapshot.state;
-                    let (init_attempts, prop_failures, _) = decompose_resident_chain_accounting(st);
-                    accounting.chains_initialized += usize::from(st.initialized == 1);
-                    accounting.init_attempts += init_attempts;
-                    accounting.proposals_attempted += st.proposals_attempted as usize;
-                    accounting.proposals_accepted_mc += st.proposals_accepted_mc as usize;
-                    accounting.proposals_rejected_mc += st.proposals_rejected_mc as usize;
-                    accounting.proposals_rejected_local_failure += prop_failures;
-                    accounting.proposals_truncated_local += st.proposals_truncated_local as usize;
-                    accounting.proposals_infeasible += st.proposals_infeasible as usize;
-                    accounting.total_joint_evaluations += st.total_evaluations as usize;
-                    accounting.total_local_iterations += st.total_iterations as usize;
-                }
-                accounting.chains_failed_initialization =
-                    accounting.chains_requested - accounting.chains_initialized;
-                let candidates = match cluster_top_k(
-                    &pools[t_idx],
-                    &ClusteringConfig {
-                        rmsd_cutoff: tcfg.archive_rmsd_cutoff,
-                        max_modes: tcfg.num_modes,
-                        energy_window: tcfg.energy_window,
-                        metric: tcfg.rmsd_metric.clone(),
-                    },
-                ) {
-                    Ok(candidates) => candidates,
+                let init_ms = match ws.init_chains_with_specs(&poses, &specs) {
+                    Ok(ms) => ms,
                     Err(e) => {
-                        let (exit_code, message) = exec_err(e);
-                        all_runs.push(Err(SearchFailure {
+                        let wall_ms = slot_t0.elapsed().as_secs_f64() * 1000.0;
+                        let inv = 1.0 / (c_tasks as f64);
+                        let (exit_code, msg) =
+                            exec_err(format!("CUDA resident MC initialization failed: {e}"));
+                        for (t_idx, fail) in zero_eval_batch_failures_with_timing(
+                            c_tasks,
                             exit_code,
-                            message,
-                            total_evaluations: accounting.total_joint_evaluations,
-                            search_ms: wall_ms * inv,
-                            cuda_kernel_ms: total_kernel_ms * inv,
-                            cuda_htod_ms: total_htod_ms * inv,
-                            cuda_dtoh_ms: total_dtoh_ms * inv,
-                        }));
+                            msg,
+                            wall_ms * inv,
+                            0.0,
+                            0.0,
+                            0.0,
+                        )
+                        .into_iter()
+                        .enumerate()
+                        {
+                            results[sc.g_idx][sc.task_offset + t_idx] = Some(fail);
+                        }
                         continue;
                     }
                 };
-                let stop_reason = if candidates.is_empty() {
-                    SearchStopReason::NoFeasiblePoses
-                } else if slice.iter().any(|c| c.state.budget_exhausted != 0) {
-                    SearchStopReason::EvaluationBudgetExhausted
-                } else {
-                    SearchStopReason::Completed
-                };
-                let task_charge = if batch_idx == 0 && t_idx == 0 {
-                    first_charge
-                } else {
-                    GridCharge::default()
-                };
-                let cuda = CudaExecutionSummary {
-                    device_ordinal: lead.cfg.device_ordinal,
-                    device_name: info.name.clone(),
-                    driver_version: info.driver_version,
-                    compute_capability: (info.compute_major, info.compute_minor),
-                    ptx_source: "rust-bundled".to_owned(),
-                    batches_executed: num_chunks,
-                    grid_upload_ms: task_charge.htod_ms,
-                    grid_kernel_ms: task_charge.kernel_ms,
-                    grid_validate_dtoh_ms: task_charge.dtoh_ms,
-                    htod_ms: total_htod_ms * inv,
-                    kernel_ms: total_kernel_ms * inv,
-                    dtoh_ms: total_dtoh_ms * inv,
-                };
-                all_runs.push(Ok(SearchRun {
-                    search: McSearchResult {
-                        candidates,
-                        best_search_pose: bests[t_idx].take(),
-                        stop_reason,
-                        accounting,
-                    },
-                    search_ms: wall_ms * inv,
-                    cuda: Some(cuda),
-                    charge: task_charge,
-                }));
+
+                let num_chains = sc.num_chains;
+                active.push(ActiveSlot {
+                    sc,
+                    ws,
+                    pools: vec![Vec::new(); c_tasks],
+                    bests: vec![None; c_tasks],
+                    next_ids: vec![1; c_tasks],
+                    prev_accepts: vec![vec![0u32; num_chains]; c_tasks],
+                    total_htod_ms: init_ms,
+                    total_kernel_ms: 0.0,
+                    total_dtoh_ms: 0.0,
+                    last_result: None,
+                    exec_err: None,
+                });
+            }
+
+            if active.is_empty() {
+                continue;
+            }
+
+            let max_rounds = active
+                .iter()
+                .map(|s| s.sc.chunk_schedule.len())
+                .max()
+                .unwrap_or(0);
+            for round in 0..max_rounds {
+                let mut launched: Vec<(usize, PendingMcChunk<'_>)> =
+                    Vec::with_capacity(active.len());
+                for (s_idx, slot) in active.iter_mut().enumerate() {
+                    if slot.exec_err.is_some() || round >= slot.sc.chunk_schedule.len() {
+                        continue;
+                    }
+                    let chunk_steps = slot.sc.chunk_schedule[round];
+                    let mut chunk_opts = slot.sc.options;
+                    chunk_opts.chunk_steps = match u32::try_from(chunk_steps) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            slot.exec_err = Some(exec_err(e));
+                            continue;
+                        }
+                    };
+                    match slot.ws.launch_chunk(slot.sc.gpu_grid, chunk_opts) {
+                        Ok(pending) => launched.push((s_idx, pending)),
+                        Err(e) => {
+                            slot.exec_err =
+                                Some(exec_err(format!("CUDA resident MC launch failed: {e}")));
+                        }
+                    }
+                }
+                if launched.is_empty() {
+                    break;
+                }
+                for (s_idx, pending) in launched {
+                    let slot = &mut active[s_idx];
+                    match slot.ws.finish_chunk(pending) {
+                        Ok(result) => {
+                            slot.total_htod_ms += result.htod_ms;
+                            slot.total_kernel_ms += result.kernel_ms;
+                            slot.total_dtoh_ms += result.dtoh_ms;
+                            let chunk_steps = slot.sc.chunk_schedule[round];
+                            extract_resident_chunk_candidates(
+                                slot.sc.tasks,
+                                slot.sc.num_chains,
+                                slot.sc.pivot,
+                                slot.sc.options.feasibility_tolerance,
+                                chunk_steps,
+                                &result,
+                                &mut slot.pools,
+                                &mut slot.bests,
+                                &mut slot.next_ids,
+                                &mut slot.prev_accepts,
+                            );
+                            slot.last_result = Some(result);
+                        }
+                        Err(e) => {
+                            slot.exec_err =
+                                Some(exec_err(format!("CUDA resident MC execution failed: {e}")));
+                        }
+                    }
+                }
+            }
+
+            let total_wave_tasks: usize = active.iter().map(|s| s.sc.tasks.len()).sum();
+            let wave_wall_ms = wave_start.elapsed().as_secs_f64() * 1000.0;
+            let wave_per_task_ms = wave_wall_ms / (total_wave_tasks.max(1) as f64);
+            let mut any_succeeded = false;
+
+            for mut slot in active {
+                let c_tasks = slot.sc.tasks.len();
+                let inv = 1.0 / (c_tasks as f64);
+                let num_chains = slot.sc.num_chains;
+                let g_idx = slot.sc.g_idx;
+                let offset = slot.sc.task_offset;
+
+                if let Some((exit_code, message)) = slot.exec_err {
+                    if let Some(prev) = slot.last_result.as_ref() {
+                        for t_idx in 0..c_tasks {
+                            let slice = &prev.chains[t_idx * num_chains..(t_idx + 1) * num_chains];
+                            let evals: usize = slice
+                                .iter()
+                                .map(|c| c.state.total_evaluations as usize)
+                                .sum();
+                            results[g_idx][offset + t_idx] = Some(Err(SearchFailure {
+                                exit_code,
+                                message: message.clone(),
+                                total_evaluations: evals,
+                                search_ms: wave_per_task_ms,
+                                cuda_kernel_ms: slot.total_kernel_ms * inv,
+                                cuda_htod_ms: slot.total_htod_ms * inv,
+                                cuda_dtoh_ms: slot.total_dtoh_ms * inv,
+                            }));
+                        }
+                    } else {
+                        for (t_idx, fail) in zero_eval_batch_failures_with_timing(
+                            c_tasks,
+                            exit_code,
+                            message,
+                            wave_per_task_ms,
+                            slot.total_kernel_ms * inv,
+                            slot.total_htod_ms * inv,
+                            slot.total_dtoh_ms * inv,
+                        )
+                        .into_iter()
+                        .enumerate()
+                        {
+                            results[g_idx][offset + t_idx] = Some(fail);
+                        }
+                    }
+                    continue;
+                }
+
+                any_succeeded = true;
+                let final_result = slot
+                    .last_result
+                    .expect("at least one resident MC chunk executed");
+                let num_chunks = slot.sc.chunk_schedule.len();
+                for t_idx in 0..c_tasks {
+                    let task = slot.sc.tasks[t_idx];
+                    let tcfg = &task.search_cfg;
+                    let slice = &final_result.chains[t_idx * num_chains..(t_idx + 1) * num_chains];
+                    let mut accounting = SearchAccounting {
+                        chains_requested: num_chains,
+                        ..SearchAccounting::default()
+                    };
+                    for snapshot in slice {
+                        let st = &snapshot.state;
+                        let (init_attempts, prop_failures, _) =
+                            decompose_resident_chain_accounting(st);
+                        accounting.chains_initialized += usize::from(st.initialized == 1);
+                        accounting.init_attempts += init_attempts;
+                        accounting.proposals_attempted += st.proposals_attempted as usize;
+                        accounting.proposals_accepted_mc += st.proposals_accepted_mc as usize;
+                        accounting.proposals_rejected_mc += st.proposals_rejected_mc as usize;
+                        accounting.proposals_rejected_local_failure += prop_failures;
+                        accounting.proposals_truncated_local +=
+                            st.proposals_truncated_local as usize;
+                        accounting.proposals_infeasible += st.proposals_infeasible as usize;
+                        accounting.total_joint_evaluations += st.total_evaluations as usize;
+                        accounting.total_local_iterations += st.total_iterations as usize;
+                    }
+                    accounting.chains_failed_initialization =
+                        accounting.chains_requested - accounting.chains_initialized;
+                    let candidates = match cluster_top_k(
+                        &slot.pools[t_idx],
+                        &ClusteringConfig {
+                            rmsd_cutoff: tcfg.archive_rmsd_cutoff,
+                            max_modes: tcfg.num_modes,
+                            energy_window: tcfg.energy_window,
+                            metric: tcfg.rmsd_metric.clone(),
+                        },
+                    ) {
+                        Ok(candidates) => candidates,
+                        Err(e) => {
+                            let (exit_code, message) = exec_err(e);
+                            results[g_idx][offset + t_idx] = Some(Err(SearchFailure {
+                                exit_code,
+                                message,
+                                total_evaluations: accounting.total_joint_evaluations,
+                                search_ms: wave_per_task_ms,
+                                cuda_kernel_ms: slot.total_kernel_ms * inv,
+                                cuda_htod_ms: slot.total_htod_ms * inv,
+                                cuda_dtoh_ms: slot.total_dtoh_ms * inv,
+                            }));
+                            continue;
+                        }
+                    };
+                    let stop_reason = if candidates.is_empty() {
+                        SearchStopReason::NoFeasiblePoses
+                    } else if slice.iter().any(|c| c.state.budget_exhausted != 0) {
+                        SearchStopReason::EvaluationBudgetExhausted
+                    } else {
+                        SearchStopReason::Completed
+                    };
+                    let task_charge = if slot.sc.is_first_subchunk && t_idx == 0 {
+                        slot.sc.first_charge
+                    } else {
+                        GridCharge::default()
+                    };
+                    let cuda = CudaExecutionSummary {
+                        device_ordinal: task.cfg.device_ordinal,
+                        device_name: info.name.clone(),
+                        driver_version: info.driver_version,
+                        compute_capability: (info.compute_major, info.compute_minor),
+                        ptx_source: "rust-bundled".to_owned(),
+                        batches_executed: num_chunks,
+                        grid_upload_ms: task_charge.htod_ms,
+                        grid_kernel_ms: task_charge.kernel_ms,
+                        grid_validate_dtoh_ms: task_charge.dtoh_ms,
+                        htod_ms: slot.total_htod_ms * inv,
+                        kernel_ms: slot.total_kernel_ms * inv,
+                        dtoh_ms: slot.total_dtoh_ms * inv,
+                    };
+                    results[g_idx][offset + t_idx] = Some(Ok(SearchRun {
+                        search: McSearchResult {
+                            candidates,
+                            best_search_pose: slot.bests[t_idx].take(),
+                            stop_reason,
+                            accounting,
+                        },
+                        search_ms: wave_per_task_ms,
+                        cuda: Some(cuda),
+                        charge: task_charge,
+                    }));
+                }
+            }
+
+            if any_succeeded {
+                packed_waves += 1;
             }
         }
-        (all_runs, packed_launches)
+
+        let finalized = results
+            .into_iter()
+            .map(|row| {
+                row.into_iter()
+                    .map(|item| {
+                        item.expect("every task in ResidentGroupInput must produce an outcome")
+                    })
+                    .collect()
+            })
+            .collect();
+        (finalized, packed_waves)
     }
 
     /// CPU-only output path; a writer never receives CUDA handles.
@@ -3903,6 +3967,182 @@ fn decompose_resident_chain_accounting(st: &fd_cuda::FdMcChainStateF32) -> (usiz
         proposal_local_failures as usize,
         init_local_failures as usize,
     )
+}
+
+fn build_resident_chunk_options(config: &SearchConfig) -> Result<McChunkOptions, (u8, String)> {
+    let lc = &config.local_opt;
+    let initial_step = (lc.initial_step as f32).max(1e-6);
+    Ok(McChunkOptions {
+        optimizer: cuda_variant(lc.variant),
+        local_opt: LocalOptOptions {
+            max_iterations: u32::try_from(lc.max_iterations).map_err(exec_err)?,
+            max_evaluations: u32::try_from(lc.max_evaluations).map_err(exec_err)?,
+            max_line_search_steps: u32::try_from(lc.max_line_search_steps).map_err(exec_err)?,
+            gradient_tolerance: (lc.gradient_tolerance as f32).max(1e-7),
+            initial_step,
+            min_step: (lc.min_step as f32).max(1e-10).min(initial_step),
+            armijo_c1: lc.armijo_c1 as f32,
+            backtrack_factor: lc.backtrack_factor as f32,
+            max_chart_rotation_rad: (lc.rotation_chart_radius as f32).min(3.13),
+        },
+        local_opt_params: LocalOptVariantParams {
+            lbfgs_history: (lc.lbfgs_history as u32).min(fd_cuda::FD_LBFGS_MAX_HISTORY),
+            cautious_eps: lc.cautious_eps as f32,
+            curvature_c2: lc.curvature_c2 as f32,
+            adadelta_rho: lc.adadelta_rho as f32,
+            adadelta_eps: lc.adadelta_eps as f32,
+            adadelta_max_step_norm: lc.adadelta_max_step_norm as f32,
+            ..LocalOptVariantParams::default()
+        },
+        chunk_steps: 0,
+        temperature_energy: config.temperature_energy as f32,
+        translation_step_angstrom: config.translation_step_angstrom as f32,
+        rotation_step_rad: config.rotation_step_rad as f32,
+        torsion_step_rad: config.torsion_step_rad as f32,
+        prob_translation: config.mutation_probs.translation as f32,
+        prob_rotation: config.mutation_probs.rotation as f32,
+        prob_torsion: config.mutation_probs.torsion as f32,
+        feasibility_tolerance: config.search_box.feasibility_tolerance_angstrom as f32,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extract_resident_chunk_candidates(
+    tasks: &[&PreparedDock],
+    num_chains: usize,
+    pivot: Vec3,
+    feasibility_tolerance: f32,
+    chunk_steps: usize,
+    result: &fd_cuda::McChunkResult,
+    pools: &mut [Vec<CandidatePose>],
+    bests: &mut [Option<CandidatePose>],
+    next_ids: &mut [u64],
+    prev_accepts: &mut [Vec<u32>],
+) {
+    let lead = tasks[0];
+    for (t_idx, task) in tasks.iter().enumerate() {
+        let tcfg = &task.search_cfg;
+        let slice = &result.chains[t_idx * num_chains..(t_idx + 1) * num_chains];
+        for (chain_id, snapshot) in slice.iter().enumerate() {
+            let st = &snapshot.state;
+            let mut push_pose = |raw_pose: &LocalOptPoseF32,
+                                 inter: f32,
+                                 intra: f32,
+                                 box_pen: f32,
+                                 total: f32,
+                                 proposal_index: usize,
+                                 device_feasible: bool| {
+                let offset = Vec3::new(
+                    raw_pose.translation[0] as f64,
+                    raw_pose.translation[1] as f64,
+                    raw_pose.translation[2] as f64,
+                );
+                let Ok(orientation) = UnitQuaternion::new_normalized(
+                    raw_pose.orientation[0] as f64,
+                    raw_pose.orientation[1] as f64,
+                    raw_pose.orientation[2] as f64,
+                    raw_pose.orientation[3] as f64,
+                ) else {
+                    return;
+                };
+                let Ok(torsions) = raw_pose
+                    .torsions
+                    .iter()
+                    .map(|&v| wrap_angle_pi(v as f64))
+                    .collect::<Result<Vec<_>, _>>()
+                else {
+                    return;
+                };
+                let pose = Pose {
+                    translation: offset,
+                    orientation: orientation.canonicalize(),
+                    torsions,
+                };
+                let mut coords = vec![Vec3::ZERO; lead.system.kinematics.reference_coords().len()];
+                if lead
+                    .system
+                    .kinematics
+                    .apply_pose(&pose, &mut coords)
+                    .is_err()
+                {
+                    return;
+                }
+                let heavy_coords: Vec<_> = lead.heavy_indices.iter().map(|&i| coords[i]).collect();
+                let violation = tcfg.search_box.max_violation(&heavy_coords);
+                let energy = PoseEnergy {
+                    intermolecular: inter as f64,
+                    intramolecular: intra as f64,
+                    box_penalty: box_pen as f64,
+                    constraint_penalty: 0.0,
+                    search_objective: total as f64,
+                };
+                if !energy.is_finite()
+                    || !offset.is_finite()
+                    || coords.iter().any(|p| !p.is_finite())
+                {
+                    return;
+                }
+                let candidate = CandidatePose {
+                    candidate_id: next_ids[t_idx],
+                    chain_id,
+                    proposal_index,
+                    pose: Pose {
+                        translation: offset + pivot,
+                        ..pose
+                    },
+                    energy,
+                    heavy_coords,
+                    atom_coords: coords,
+                    local_termination: LocalTermination::BestStateNotConverged,
+                    local_truncated: false,
+                    local_evaluations: st.total_evaluations as usize,
+                    local_iterations: st.total_iterations as usize,
+                    max_box_violation_angstrom: violation,
+                    feasible: device_feasible
+                        && violation <= tcfg.search_box.feasibility_tolerance_angstrom,
+                };
+                next_ids[t_idx] += 1;
+                if bests[t_idx]
+                    .as_ref()
+                    .is_none_or(|b| candidate.energy.search_objective < b.energy.search_objective)
+                {
+                    bests[t_idx] = Some(candidate.clone());
+                }
+                if candidate.feasible {
+                    pools[t_idx].push(candidate);
+                }
+            };
+
+            if st.has_best != 0 {
+                push_pose(
+                    &snapshot.best_pose,
+                    st.best_inter_energy,
+                    st.best_intra_energy,
+                    st.best_box_penalty,
+                    st.best_total_energy,
+                    st.best_step as usize,
+                    st.best_feasible != 0,
+                );
+            }
+            let exact_cur_accept = chunk_steps == 1
+                && st.initialized == 1
+                && st.proposals_accepted_mc > prev_accepts[t_idx][chain_id];
+            let exact_cur_init = chunk_steps == 0 && st.initialized == 1;
+            if exact_cur_accept || exact_cur_init {
+                let cur_device_feasible = st.cur_max_box_violation <= feasibility_tolerance;
+                push_pose(
+                    &snapshot.cur_pose,
+                    st.cur_inter_energy,
+                    st.cur_intra_energy,
+                    st.cur_box_penalty,
+                    st.cur_total_energy,
+                    st.proposal_index as usize,
+                    cur_device_feasible,
+                );
+            }
+            prev_accepts[t_idx][chain_id] = st.proposals_accepted_mc;
+        }
+    }
 }
 
 #[cfg(test)]

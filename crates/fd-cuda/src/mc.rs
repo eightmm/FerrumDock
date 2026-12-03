@@ -187,6 +187,41 @@ pub struct McChunkResult {
     pub total_ms: f64,
 }
 
+/// Linear handle for an asynchronous GPU-resident MC chunk launched via [`GpuMcWorkspace::launch_chunk`].
+pub struct PendingMcChunk<'grid> {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    workspace_id: u64,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    generation: u64,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    armed: bool,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    begin: crate::CudaEvent,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    end: crate::CudaEvent,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    htod_ms: f64,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    total_start: std::time::Instant,
+    _grid: std::marker::PhantomData<&'grid GpuReceptorGrid>,
+}
+
+impl Drop for PendingMcChunk<'_> {
+    fn drop(&mut self) {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        if self.armed {
+            let _ = self.end.synchronize();
+            self.armed = false;
+        }
+    }
+}
+
+impl std::fmt::Debug for PendingMcChunk<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingMcChunk").finish_non_exhaustive()
+    }
+}
+
 /// SplitMix64 mixer used to seed device-side PCG32 `(rng_state, rng_inc)` streams per chain
 /// (distinct from `fd-optim`'s 128-bit host `Pcg64` seed expansion).
 fn splitmix64(state: &mut u64) -> u64 {
@@ -206,8 +241,13 @@ pub fn derive_chain_rng_seed(seed: u64, ligand_identity_hash: u64, chain_id: usi
     (init, raw_inc)
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+static NEXT_WORKSPACE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// Persistent GPU workspace for bounded GPU-resident Metropolis MC chunks.
 pub struct GpuMcWorkspace {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    workspace_id: u64,
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     grid_id: u64,
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -269,6 +309,22 @@ pub struct GpuMcWorkspace {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     weights_host: FdVinaWeightsF32,
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    pinned_mc_cfg: crate::CudaHostPinned<FdMcConfigF32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    pinned_states: crate::CudaHostPinned<FdMcChainStateF32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    pinned_cur_t: crate::CudaHostPinned<FdVec3F32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    pinned_cur_q: crate::CudaHostPinned<FdVec4F32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    pinned_cur_tor: crate::CudaHostPinned<f32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    pinned_best_t: crate::CudaHostPinned<FdVec3F32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    pinned_best_q: crate::CudaHostPinned<FdVec4F32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    pinned_best_tor: crate::CudaHostPinned<f32>,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     pivot_ref: [f32; 3],
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     num_atoms: u32,
@@ -282,6 +338,22 @@ pub struct GpuMcWorkspace {
     max_chains: usize,
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     active_chains: usize,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    in_flight: bool,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    launch_generation: u64,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    poisoned: bool,
+}
+
+impl Drop for GpuMcWorkspace {
+    fn drop(&mut self) {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        if self.in_flight || self.poisoned {
+            let _ = self.stream.synchronize();
+            self.in_flight = false;
+        }
+    }
 }
 
 impl GpuMcWorkspace {
@@ -396,6 +468,7 @@ impl GpuMcWorkspace {
             weights_buf.copy_from_slice(&[weights])?;
 
             Ok(Self {
+                workspace_id: NEXT_WORKSPACE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 chain_states: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
                 cur_trans: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
                 cur_quat: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
@@ -418,7 +491,7 @@ impl GpuMcWorkspace {
                 work_vecs: crate::CudaBuffer::alloc(Arc::clone(&context), vec_work)?,
                 work_hessian: crate::CudaBuffer::alloc(Arc::clone(&context), hess_work)?,
                 grid_id: grid.grid_id(),
-                context,
+                context: Arc::clone(&context),
                 function,
                 profile: grid.profile(),
                 stream,
@@ -429,6 +502,35 @@ impl GpuMcWorkspace {
                 weights: weights_buf,
                 mc_config,
                 weights_host: weights,
+                pinned_mc_cfg: crate::CudaHostPinned::alloc_zeroed(Arc::clone(&context), 1)?,
+                pinned_states: crate::CudaHostPinned::alloc_zeroed(
+                    Arc::clone(&context),
+                    max_chains,
+                )?,
+                pinned_cur_t: crate::CudaHostPinned::alloc_zeroed(
+                    Arc::clone(&context),
+                    max_chains,
+                )?,
+                pinned_cur_q: crate::CudaHostPinned::alloc_zeroed(
+                    Arc::clone(&context),
+                    max_chains,
+                )?,
+                pinned_cur_tor: crate::CudaHostPinned::alloc_zeroed(
+                    Arc::clone(&context),
+                    tor_work.max(1),
+                )?,
+                pinned_best_t: crate::CudaHostPinned::alloc_zeroed(
+                    Arc::clone(&context),
+                    max_chains,
+                )?,
+                pinned_best_q: crate::CudaHostPinned::alloc_zeroed(
+                    Arc::clone(&context),
+                    max_chains,
+                )?,
+                pinned_best_tor: crate::CudaHostPinned::alloc_zeroed(
+                    Arc::clone(&context),
+                    tor_work.max(1),
+                )?,
                 pivot_ref: ligand.pivot_ref,
                 num_atoms: num_atoms as u32,
                 num_torsions: num_torsions as u32,
@@ -436,6 +538,9 @@ impl GpuMcWorkspace {
                 total_moving,
                 max_chains,
                 active_chains: 0,
+                in_flight: false,
+                launch_generation: 0,
+                poisoned: false,
             })
         }
         #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
@@ -496,6 +601,16 @@ impl GpuMcWorkspace {
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         {
             use std::time::Instant;
+            if self.poisoned {
+                return Err(CudaError::InvalidInput(
+                    "MC workspace is poisoned after a failed stream synchronization",
+                ));
+            }
+            if self.in_flight {
+                return Err(CudaError::InvalidInput(
+                    "cannot reinitialize MC workspace while a chunk is in flight",
+                ));
+            }
             if initial_poses.len() > self.max_chains {
                 return Err(CudaError::InvalidInput(
                     "initial_poses count must be in 1..=max_chains",
@@ -566,19 +681,28 @@ impl GpuMcWorkspace {
         }
     }
 
-    /// Execute one bounded GPU-resident MC chunk on the chains initialized via [`Self::init_chains`].
-    ///
-    /// Resident chain states (`cur_*`, `best_*`, `chain_states`) remain on device so consecutive
-    /// `run_chunk` calls continue seamlessly across chunk boundaries.
-    pub fn run_chunk(
+    /// Launch one bounded GPU-resident MC chunk asynchronously on this workspace's
+    /// dedicated CUDA stream. Call [`Self::finish_chunk`] to synchronize and collect
+    /// host snapshots.
+    pub fn launch_chunk<'grid>(
         &mut self,
-        grid: &GpuReceptorGrid,
+        grid: &'grid GpuReceptorGrid,
         options: McChunkOptions,
-    ) -> Result<McChunkResult, CudaError> {
+    ) -> Result<PendingMcChunk<'grid>, CudaError> {
         options.validate()?;
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         {
             use std::{sync::Arc, time::Instant};
+            if self.poisoned {
+                return Err(CudaError::InvalidInput(
+                    "MC workspace is poisoned after a failed stream synchronization",
+                ));
+            }
+            if self.in_flight {
+                return Err(CudaError::InvalidInput(
+                    "MC workspace already has a chunk in flight",
+                ));
+            }
             if self.active_chains == 0 {
                 return Err(CudaError::InvalidInput(
                     "call init_chains before launching run_chunk",
@@ -646,76 +770,180 @@ impl GpuMcWorkspace {
             };
 
             let htod_start = Instant::now();
-            self.mc_config.copy_from_slice(&[mc_cfg])?;
-            self.stream.synchronize()?;
+            self.pinned_mc_cfg.as_mut_slice()[0] = mc_cfg;
+            self.mc_config
+                .copy_from_pinned_async(&self.pinned_mc_cfg, 1, &self.stream)?;
+            self.in_flight = true;
             let htod_ms = htod_start.elapsed().as_secs_f64() * 1000.0;
 
-            let begin = crate::CudaEvent::create(Arc::clone(&self.context))?;
-            let end = crate::CudaEvent::create(Arc::clone(&self.context))?;
-            begin.record(&self.stream)?;
-            self.function.launch_mc_chunk(
-                &self.stream,
-                grid.values(),
-                grid.header(),
-                &self.atoms,
-                &self.joints,
-                &self.moving_atoms,
-                &self.pairs,
-                &self.weights,
-                &self.mc_config,
-                &self.chain_states,
-                &self.cur_trans,
-                &self.cur_quat,
-                &self.cur_torsions,
-                &self.best_trans,
-                &self.best_quat,
-                &self.best_torsions,
-                &self.trial_in_trans,
-                &self.trial_in_quat,
-                &self.trial_in_torsions,
-                &self.trial_out_trans,
-                &self.trial_out_quat,
-                &self.trial_out_torsions,
-                &self.trial_out_summary,
-                &self.work_coords,
-                &self.work_atom_grads,
-                &self.work_vecs,
-                &self.work_hessian,
-                self.num_atoms,
-                self.num_torsions,
-                self.num_pairs,
-                self.active_chains as u32,
-                self.total_moving,
-            )?;
-            if let Err(err) = end.record(&self.stream).and_then(|()| end.synchronize()) {
-                let _ = self.stream.synchronize();
-                return Err(err);
-            }
-            let kernel_ms = f64::from(begin.elapsed_ms(&end)?);
+            let record_and_launch =
+                || -> Result<(crate::CudaEvent, crate::CudaEvent), CudaError> {
+                    let begin = crate::CudaEvent::create(Arc::clone(&self.context))?;
+                    let end = crate::CudaEvent::create(Arc::clone(&self.context))?;
+                    begin.record(&self.stream)?;
+                    self.function.launch_mc_chunk(
+                        &self.stream,
+                        grid.values(),
+                        grid.header(),
+                        &self.atoms,
+                        &self.joints,
+                        &self.moving_atoms,
+                        &self.pairs,
+                        &self.weights,
+                        &self.mc_config,
+                        &self.chain_states,
+                        &self.cur_trans,
+                        &self.cur_quat,
+                        &self.cur_torsions,
+                        &self.best_trans,
+                        &self.best_quat,
+                        &self.best_torsions,
+                        &self.trial_in_trans,
+                        &self.trial_in_quat,
+                        &self.trial_in_torsions,
+                        &self.trial_out_trans,
+                        &self.trial_out_quat,
+                        &self.trial_out_torsions,
+                        &self.trial_out_summary,
+                        &self.work_coords,
+                        &self.work_atom_grads,
+                        &self.work_vecs,
+                        &self.work_hessian,
+                        self.num_atoms,
+                        self.num_torsions,
+                        self.num_pairs,
+                        self.active_chains as u32,
+                        self.total_moving,
+                    )?;
+                    end.record(&self.stream)?;
+                    Ok((begin, end))
+                };
 
-            let dtoh_start = Instant::now();
+            match record_and_launch() {
+                Ok((begin, end)) => {
+                    self.launch_generation = self.launch_generation.wrapping_add(1);
+                    Ok(PendingMcChunk {
+                        workspace_id: self.workspace_id,
+                        generation: self.launch_generation,
+                        armed: true,
+                        begin,
+                        end,
+                        htod_ms,
+                        total_start,
+                        _grid: std::marker::PhantomData,
+                    })
+                }
+                Err(err) => {
+                    if self.stream.synchronize().is_err() {
+                        self.poisoned = true;
+                    } else {
+                        self.in_flight = false;
+                    }
+                    Err(err)
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        {
+            let _ = grid;
+            Err(CudaError::DriverLibraryUnavailable)
+        }
+    }
+
+    /// Synchronize an in-flight chunk launched with [`Self::launch_chunk`] and collect host snapshots.
+    pub fn finish_chunk(
+        &mut self,
+        #[allow(unused_mut)] mut pending: PendingMcChunk<'_>,
+    ) -> Result<McChunkResult, CudaError> {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            use std::time::Instant;
+            if self.poisoned {
+                return Err(CudaError::InvalidInput(
+                    "MC workspace is poisoned after a failed stream synchronization",
+                ));
+            }
+            if pending.workspace_id != self.workspace_id {
+                return Err(CudaError::InvalidInput(
+                    "PendingMcChunk does not match this MC workspace",
+                ));
+            }
+            if pending.generation != self.launch_generation {
+                return Err(CudaError::InvalidInput(
+                    "PendingMcChunk belongs to a stale or aborted launch generation",
+                ));
+            }
+            if !self.in_flight {
+                return Err(CudaError::InvalidInput(
+                    "MC workspace has no chunk currently in flight",
+                ));
+            }
             let n = self.active_chains;
             let nt = self.num_torsions as usize;
-            let mut host_states = vec![FdMcChainStateF32::default(); n];
-            let mut host_cur_t = vec![FdVec3F32::default(); n];
-            let mut host_cur_q = vec![FdVec4F32::default(); n];
-            let mut host_cur_tor = vec![0.0f32; n * nt];
-            let mut host_best_t = vec![FdVec3F32::default(); n];
-            let mut host_best_q = vec![FdVec4F32::default(); n];
-            let mut host_best_tor = vec![0.0f32; n * nt];
+            let tor_len = n * nt;
+            let total_start = pending.total_start;
+            let htod_ms = pending.htod_ms;
 
-            self.chain_states.copy_to_slice(&mut host_states)?;
-            self.cur_trans.copy_to_slice(&mut host_cur_t)?;
-            self.cur_quat.copy_to_slice(&mut host_cur_q)?;
-            if !host_cur_tor.is_empty() {
-                self.cur_torsions.copy_to_slice(&mut host_cur_tor)?;
+            if let Err(err) = pending.end.synchronize() {
+                if self.stream.synchronize().is_err() {
+                    self.poisoned = true;
+                } else {
+                    self.in_flight = false;
+                    pending.armed = false;
+                }
+                return Err(err);
             }
-            self.best_trans.copy_to_slice(&mut host_best_t)?;
-            self.best_quat.copy_to_slice(&mut host_best_q)?;
-            if !host_best_tor.is_empty() {
-                self.best_torsions.copy_to_slice(&mut host_best_tor)?;
-            }
-            let dtoh_ms = dtoh_start.elapsed().as_secs_f64() * 1000.0;
+            pending.armed = false;
+
+            let mut finish_io = || -> Result<(f64, f64), CudaError> {
+                let kernel_ms = f64::from(pending.begin.elapsed_ms(&pending.end)?);
+                let dtoh_start = Instant::now();
+                self.chain_states
+                    .copy_to_pinned_async(&mut self.pinned_states, n, &self.stream)?;
+                self.cur_trans
+                    .copy_to_pinned_async(&mut self.pinned_cur_t, n, &self.stream)?;
+                self.cur_quat
+                    .copy_to_pinned_async(&mut self.pinned_cur_q, n, &self.stream)?;
+                self.cur_torsions.copy_to_pinned_async(
+                    &mut self.pinned_cur_tor,
+                    tor_len,
+                    &self.stream,
+                )?;
+                self.best_trans
+                    .copy_to_pinned_async(&mut self.pinned_best_t, n, &self.stream)?;
+                self.best_quat
+                    .copy_to_pinned_async(&mut self.pinned_best_q, n, &self.stream)?;
+                self.best_torsions.copy_to_pinned_async(
+                    &mut self.pinned_best_tor,
+                    tor_len,
+                    &self.stream,
+                )?;
+                self.stream.synchronize()?;
+                Ok((kernel_ms, dtoh_start.elapsed().as_secs_f64() * 1000.0))
+            };
+
+            let (kernel_ms, dtoh_ms) = match finish_io() {
+                Ok(times) => {
+                    self.in_flight = false;
+                    times
+                }
+                Err(err) => {
+                    if self.stream.synchronize().is_err() {
+                        self.poisoned = true;
+                    } else {
+                        self.in_flight = false;
+                    }
+                    return Err(err);
+                }
+            };
+
+            let host_states = &self.pinned_states.as_slice()[..n];
+            let host_cur_t = &self.pinned_cur_t.as_slice()[..n];
+            let host_cur_q = &self.pinned_cur_q.as_slice()[..n];
+            let host_cur_tor = &self.pinned_cur_tor.as_slice()[..tor_len];
+            let host_best_t = &self.pinned_best_t.as_slice()[..n];
+            let host_best_q = &self.pinned_best_q.as_slice()[..n];
+            let host_best_tor = &self.pinned_best_tor.as_slice()[..tor_len];
 
             let mut chains = Vec::with_capacity(n);
             let mut best_feasible_chain: Option<usize> = None;
@@ -752,7 +980,7 @@ impl GpuMcWorkspace {
                             host_cur_q[i].y,
                             host_cur_q[i].z,
                         ],
-                        torsions: tor_slice(&host_cur_tor),
+                        torsions: tor_slice(host_cur_tor),
                     },
                     best_pose: LocalOptPoseF32 {
                         translation: [host_best_t[i].x, host_best_t[i].y, host_best_t[i].z],
@@ -762,7 +990,7 @@ impl GpuMcWorkspace {
                             host_best_q[i].y,
                             host_best_q[i].z,
                         ],
-                        torsions: tor_slice(&host_best_tor),
+                        torsions: tor_slice(host_best_tor),
                     },
                 });
             }
@@ -780,9 +1008,51 @@ impl GpuMcWorkspace {
         }
         #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
         {
-            let _ = grid;
+            let _ = pending;
             Err(CudaError::DriverLibraryUnavailable)
         }
+    }
+
+    /// Synchronize the stream and reset in-flight state if a [`PendingMcChunk`] was dropped.
+    pub fn abort_in_flight(&mut self) -> Result<(), CudaError> {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            if self.poisoned {
+                return Err(CudaError::InvalidInput(
+                    "MC workspace is poisoned after a failed stream synchronization",
+                ));
+            }
+            self.launch_generation = self.launch_generation.wrapping_add(1);
+            if self.in_flight {
+                match self.stream.synchronize() {
+                    Ok(()) => {
+                        self.in_flight = false;
+                    }
+                    Err(err) => {
+                        self.poisoned = true;
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(())
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        {
+            Ok(())
+        }
+    }
+
+    /// Execute one bounded GPU-resident MC chunk on the chains initialized via [`Self::init_chains`].
+    ///
+    /// Resident chain states (`cur_*`, `best_*`, `chain_states`) remain on device so consecutive
+    /// `run_chunk` calls continue seamlessly across chunk boundaries.
+    pub fn run_chunk(
+        &mut self,
+        grid: &GpuReceptorGrid,
+        options: McChunkOptions,
+    ) -> Result<McChunkResult, CudaError> {
+        let pending = self.launch_chunk(grid, options)?;
+        self.finish_chunk(pending)
     }
 }
 

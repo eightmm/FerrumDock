@@ -65,8 +65,12 @@ mod linux {
     type CtxSync = unsafe extern "C" fn() -> c_int;
     type Alloc = unsafe extern "C" fn(*mut u64, usize) -> c_int;
     type Free = unsafe extern "C" fn(u64) -> c_int;
+    type AllocHost = unsafe extern "C" fn(*mut *mut c_void, usize) -> c_int;
+    type FreeHost = unsafe extern "C" fn(*mut c_void) -> c_int;
     type HtoD = unsafe extern "C" fn(u64, *const c_void, usize) -> c_int;
     type DtoH = unsafe extern "C" fn(*mut c_void, u64, usize) -> c_int;
+    type HtoDAsync = unsafe extern "C" fn(u64, *const c_void, usize, *mut c_void) -> c_int;
+    type DtoHAsync = unsafe extern "C" fn(*mut c_void, u64, usize, *mut c_void) -> c_int;
     type ModuleLoad = unsafe extern "C" fn(
         *mut *mut c_void,
         *const c_void,
@@ -117,8 +121,12 @@ mod linux {
         ctx_set: HandleCall,
         alloc: Alloc,
         free: Free,
+        alloc_host: AllocHost,
+        free_host: FreeHost,
         htod: HtoD,
         dtoh: DtoH,
+        htod_async: HtoDAsync,
+        dtoh_async: DtoHAsync,
         module_load: ModuleLoad,
         module_unload: HandleCall,
         module_get: ModuleGet,
@@ -182,8 +190,12 @@ mod linux {
                 ctx_set: load!("cuCtxSetCurrent", HandleCall),
                 alloc: load!("cuMemAlloc_v2", Alloc),
                 free: load!("cuMemFree_v2", Free),
+                alloc_host: load!("cuMemAllocHost_v2", AllocHost),
+                free_host: load!("cuMemFreeHost", FreeHost),
                 htod: load!("cuMemcpyHtoD_v2", HtoD),
                 dtoh: load!("cuMemcpyDtoH_v2", DtoH),
+                htod_async: load!("cuMemcpyHtoDAsync_v2", HtoDAsync),
+                dtoh_async: load!("cuMemcpyDtoHAsync_v2", DtoHAsync),
                 module_load: load!("cuModuleLoadDataEx", ModuleLoad),
                 module_unload: load!("cuModuleUnload", HandleCall),
                 module_get: load!("cuModuleGetFunction", ModuleGet),
@@ -528,6 +540,61 @@ mod linux {
         crate::FdMcConfigF32,
         crate::FdMcChainStateF32
     );
+    pub struct CudaHostPinned<T: CudaValue> {
+        context: Arc<CudaContext>,
+        ptr: *mut T,
+        len: usize,
+        _type: PhantomData<T>,
+    }
+    impl<T: CudaValue> CudaHostPinned<T> {
+        pub fn alloc_zeroed(context: Arc<CudaContext>, len: usize) -> Result<Self, CudaError> {
+            let bytes = len
+                .checked_mul(mem::size_of::<T>())
+                .filter(|&n| n > 0)
+                .ok_or(CudaError::InvalidInput("invalid pinned allocation size"))?;
+            context.set_current()?;
+            let mut raw = std::ptr::null_mut();
+            // SAFETY: output pointer is writable and allocation byte length was checked.
+            check("cuMemAllocHost_v2", unsafe {
+                (context.driver.alloc_host)(&mut raw, bytes)
+            })?;
+            if raw.is_null() {
+                return Err(CudaError::DriverCallFailed {
+                    fn_name: "cuMemAllocHost_v2",
+                    code: -1,
+                });
+            }
+            // SAFETY: cuMemAllocHost_v2 returns page-aligned writable host memory of `bytes`
+            // bytes and all bit patterns of sealed `CudaValue` types are valid.
+            unsafe {
+                std::ptr::write_bytes(raw.cast::<u8>(), 0, bytes);
+            }
+            Ok(Self {
+                context,
+                ptr: raw.cast(),
+                len,
+                _type: PhantomData,
+            })
+        }
+        pub fn as_slice(&self) -> &[T] {
+            // SAFETY: `self.ptr` points to `self.len` initialized elements for `self`'s lifetime.
+            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        }
+        pub fn as_mut_slice(&mut self) -> &mut [T] {
+            // SAFETY: `&mut self` grants exclusive mutable access to `self.len` elements.
+            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+        }
+    }
+    impl<T: CudaValue> Drop for CudaHostPinned<T> {
+        fn drop(&mut self) {
+            if self.context.set_current().is_ok() {
+                // SAFETY: `self.ptr` was allocated by `cuMemAllocHost_v2` and is freed once.
+                unsafe {
+                    let _ = (self.context.driver.free_host)(self.ptr.cast());
+                }
+            }
+        }
+    }
     pub struct CudaBuffer<T: CudaValue> {
         context: Arc<CudaContext>,
         ptr: u64,
@@ -586,6 +653,65 @@ mod linux {
                     self.ptr,
                     mem::size_of_val(values),
                 )
+            })
+        }
+        pub fn copy_from_pinned_async(
+            &self,
+            src: &CudaHostPinned<T>,
+            len: usize,
+            stream: &CudaStream,
+        ) -> Result<(), CudaError> {
+            if len == 0 {
+                return Ok(());
+            }
+            if len > self.len || len > src.len {
+                return Err(CudaError::InvalidInput("copy exceeds buffer"));
+            }
+            if !Arc::ptr_eq(&self.context, &stream.context)
+                || !Arc::ptr_eq(&self.context, &src.context)
+            {
+                return Err(CudaError::InvalidInput(
+                    "pinned buffer, device buffer, and stream must share one CUDA context",
+                ));
+            }
+            let bytes = len
+                .checked_mul(mem::size_of::<T>())
+                .ok_or(CudaError::InvalidInput("copy byte size overflow"))?;
+            self.context.set_current()?;
+            // SAFETY: `src` is page-locked CUDA host memory with at least `len` elements,
+            // device buffer holds at least `len` elements, and stream shares context.
+            check("cuMemcpyHtoDAsync_v2", unsafe {
+                (self.context.driver.htod_async)(self.ptr, src.ptr.cast(), bytes, stream.handle)
+            })
+        }
+        pub fn copy_to_pinned_async(
+            &self,
+            dst: &mut CudaHostPinned<T>,
+            len: usize,
+            stream: &CudaStream,
+        ) -> Result<(), CudaError> {
+            if len == 0 {
+                return Ok(());
+            }
+            if len > self.len || len > dst.len {
+                return Err(CudaError::InvalidInput("copy exceeds buffer"));
+            }
+            if !Arc::ptr_eq(&self.context, &stream.context)
+                || !Arc::ptr_eq(&self.context, &dst.context)
+            {
+                return Err(CudaError::InvalidInput(
+                    "pinned buffer, device buffer, and stream must share one CUDA context",
+                ));
+            }
+            let bytes = len
+                .checked_mul(mem::size_of::<T>())
+                .ok_or(CudaError::InvalidInput("copy byte size overflow"))?;
+            self.context.set_current()?;
+            // SAFETY: `dst` is page-locked CUDA host memory with at least `len` elements,
+            // all bit patterns of sealed `CudaValue` types are valid, and `dst` lives until
+            // the stream synchronizes.
+            check("cuMemcpyDtoHAsync_v2", unsafe {
+                (self.context.driver.dtoh_async)(dst.ptr.cast(), self.ptr, bytes, stream.handle)
             })
         }
     }
@@ -1263,7 +1389,8 @@ mod linux {
 }
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub(crate) use linux::{
-    CudaBuffer, CudaContext, CudaDriver, CudaEvent, CudaFunction, CudaModule, CudaStream,
+    CudaBuffer, CudaContext, CudaDriver, CudaEvent, CudaFunction, CudaHostPinned, CudaModule,
+    CudaStream,
 };
 
 /// Explicitly load the driver, initialize it and enumerate hardware.

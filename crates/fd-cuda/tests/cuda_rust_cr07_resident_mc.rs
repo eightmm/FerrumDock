@@ -661,3 +661,87 @@ fn live_resident_mc_packed_multiseed_matches_solo_bit_for_bit() {
         );
     }
 }
+
+#[test]
+#[ignore = "requires NVIDIA GPU / libcuda.so.1; run serialized with flock"]
+fn live_resident_mc_concurrent_multistream_distinct_ligands_matches_solo_bit_for_bit() {
+    let devs = probe_cuda_devices().expect("probe CUDA devices");
+    assert!(!devs.is_empty(), "expected at least one CUDA device");
+    let session = CudaSession::new(0).expect("open CUDA session");
+    let weights = CudaScoringProfile::Vina.default_weights();
+    let names = ["3ptb", "1stp", "10gs", "1hsg"];
+    let num_chains = 8usize;
+    let opts = McChunkOptions {
+        optimizer: CudaLocalOptimizerVariant::Opt00Bfgs,
+        chunk_steps: 6,
+        local_opt: LocalOptOptions {
+            max_iterations: 20,
+            max_evaluations: 64,
+            ..LocalOptOptions::default()
+        },
+        ..McChunkOptions::default()
+    };
+
+    let fixtures: Vec<_> = names.iter().map(|n| load_complex(&session, n)).collect();
+    let mut solo_results = Vec::with_capacity(fixtures.len());
+    let mut conc_workspaces = Vec::with_capacity(fixtures.len());
+    let mut pending = Vec::with_capacity(fixtures.len());
+
+    for (idx, fx) in fixtures.iter().enumerate() {
+        let seed = 42u64 + idx as u64;
+        let lig_hash = 0xCAFE_0000u64 + idx as u64;
+        let nt = fx.lig_desc.joints.len();
+        let poses = sample_initial_chain_poses(&fx.system, num_chains, nt, seed);
+
+        let mut solo_ws = GpuMcWorkspace::new_rust(&fx.gpu_grid, &fx.lig_desc, weights, num_chains)
+            .expect("solo ws");
+        solo_ws
+            .init_chains(&poses, seed, lig_hash, None)
+            .expect("solo init");
+        solo_results.push(solo_ws.run_chunk(&fx.gpu_grid, opts).expect("solo run"));
+
+        let mut conc_ws = GpuMcWorkspace::new_rust(&fx.gpu_grid, &fx.lig_desc, weights, num_chains)
+            .expect("conc ws");
+        conc_ws
+            .init_chains(&poses, seed, lig_hash, None)
+            .expect("conc init");
+        conc_workspaces.push(conc_ws);
+    }
+
+    for (ws, fx) in conc_workspaces.iter_mut().zip(&fixtures) {
+        pending.push(ws.launch_chunk(&fx.gpu_grid, opts).expect("launch chunk"));
+    }
+
+    for (idx, ((ws, handle), solo)) in conc_workspaces
+        .iter_mut()
+        .zip(pending)
+        .zip(&solo_results)
+        .enumerate()
+    {
+        let conc_res = ws.finish_chunk(handle).expect("finish chunk");
+        assert_eq!(
+            conc_res.total_evaluations, solo.total_evaluations,
+            "{}: total evaluations differ between concurrent streams and sequential",
+            fixtures[idx].name
+        );
+        assert_eq!(
+            conc_res.chains.len(),
+            solo.chains.len(),
+            "{}: chain count mismatch",
+            fixtures[idx].name
+        );
+        for (c_idx, (c, s)) in conc_res.chains.iter().zip(&solo.chains).enumerate() {
+            assert_eq!(
+                c.state.best_total_energy.to_bits(),
+                s.state.best_total_energy.to_bits(),
+                "{} chain {c_idx}: best energy bits differ",
+                fixtures[idx].name
+            );
+            assert_eq!(
+                c, s,
+                "{} chain {c_idx}: snapshot differs between multi-stream and sequential",
+                fixtures[idx].name
+            );
+        }
+    }
+}
