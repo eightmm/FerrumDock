@@ -108,6 +108,7 @@ fn rust_ptx_and_manifest_provenance() {
         "fd_vina_grid_pose_thread_f32",
         "fd_vina_grid_pose_warp_f32",
         "fd_vina_build_grid_f32",
+        "fd_vina_build_grid_checked_f32",
         "fd_vina_local_opt_bfgs_thread_f32",
         "fd_vina_local_opt_lbfgs_thread_f32",
         "fd_vina_local_opt_cautious_lbfgs_thread_f32",

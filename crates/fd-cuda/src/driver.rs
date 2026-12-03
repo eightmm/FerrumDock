@@ -517,6 +517,7 @@ mod linux {
             Ok(Arc::new(Self { context, handle }))
         }
         pub fn function(self: &Arc<Self>, name: &str) -> Result<CudaFunction, CudaError> {
+            let fn_name = name.to_string();
             let name = CString::new(name)
                 .map_err(|_| CudaError::InvalidInput("function name contains NUL"))?;
             self.context.set_current()?;
@@ -528,6 +529,7 @@ mod linux {
             Ok(CudaFunction {
                 module: Arc::clone(self),
                 handle,
+                name: fn_name,
             })
         }
     }
@@ -544,6 +546,7 @@ mod linux {
     pub struct CudaFunction {
         module: Arc<CudaModule>,
         handle: *mut c_void,
+        name: String,
     }
     // Only these plain C ABI records may be copied to and from device memory.
     pub trait CudaValue: Copy + private::Sealed {}
@@ -927,6 +930,16 @@ mod linux {
                 .ok_or(CudaError::InvalidInput("grid build size overflow"))?;
             let blocks = u32::try_from(nodes.div_ceil(128))
                 .map_err(|_| CudaError::InvalidInput("grid build size overflow"))?;
+            let expected_fn = if nonfinite_flag.is_some() {
+                "fd_vina_build_grid_checked_f32"
+            } else {
+                "fd_vina_build_grid_f32"
+            };
+            if self.name != expected_fn {
+                return Err(CudaError::InvalidInput(
+                    "grid build kernel signature mismatch",
+                ));
+            }
             if nodes == 0
                 || header.num_types == 0
                 || header.num_types > 19
