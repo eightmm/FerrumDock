@@ -116,6 +116,7 @@ fn rust_ptx_and_manifest_provenance() {
         "fd_vina_local_opt_bfgs_warp_f32",
         "fd_vina_local_opt_lbfgs_warp_f32",
         "fd_vina_mc_chunk_f32",
+        "fd_vina_mc_chunk_warp_f32",
     ] {
         assert!(
             ptx_text.contains(&format!(".visible .entry {entry}(")),

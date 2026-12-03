@@ -1,10 +1,11 @@
-//! Bounded GPU-resident Metropolis Monte Carlo chunk search (`fd_vina_mc_chunk_f32`).
+//! Bounded GPU-resident Metropolis Monte Carlo chunk search.
 //!
 //! Runs deterministic per-chain pose mutation + cooperative warp-per-pose local
 //! optimization (`OPT-00` BFGS or `OPT-01` L-BFGS) + best-pose tracking +
 //! Metropolis acceptance completely on the CUDA device across `chunk_steps`
 //! proposals without host-device ping-pong inside a chunk.
 
+use crate::driver::McChunkMode;
 use crate::local_opt::{validate_ligand_profile, validate_poses, validate_weights};
 use crate::{
     CudaError, CudaLocalOptimizerVariant, CudaScoringProfile, FdIntraPairU32, FdLocalOptAtomF32,
@@ -13,7 +14,7 @@ use crate::{
     LocalOptVariantParams,
 };
 
-/// C ABI configuration for `fd_vina_mc_chunk_f32`.
+/// Shared C ABI configuration for the resident MC chunk kernels.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FdMcConfigF32 {
@@ -243,6 +244,61 @@ pub fn derive_chain_rng_seed(seed: u64, ligand_identity_hash: u64, chain_id: usi
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 static NEXT_WORKSPACE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+const MC_WARPS_ENV: &str = "FD_CUDA_MC_WARPS_PER_BLOCK";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum McWarpPolicy {
+    Auto,
+    Fixed(McChunkMode),
+}
+
+impl McWarpPolicy {
+    fn parse(value: Option<&std::ffi::OsStr>) -> Result<Self, CudaError> {
+        let Some(value) = value else {
+            return Ok(Self::Auto);
+        };
+        let mode = match value.to_str() {
+            Some("legacy") => McChunkMode::Legacy,
+            Some("1") => McChunkMode::Warp1,
+            Some("2") => McChunkMode::Warp2,
+            Some("4") => McChunkMode::Warp4,
+            Some("8") => McChunkMode::Warp8,
+            _ => {
+                return Err(CudaError::InvalidInput(
+                    "FD_CUDA_MC_WARPS_PER_BLOCK must be one of legacy, 1, 2, 4, or 8",
+                ));
+            }
+        };
+        Ok(Self::Fixed(mode))
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn select(
+        self,
+        (compute_major, sm_count): (i32, i32),
+        num_atoms: u32,
+        num_torsions: u32,
+        active_chains: u32,
+    ) -> McChunkMode {
+        match self {
+            Self::Fixed(mode) => mode,
+            // Use the measured two-warp shared-memory path when legacy blocks
+            // would leave SMs idle.
+            Self::Auto
+                if compute_major == 12
+                    && (32..=64).contains(&num_atoms)
+                    && num_torsions >= 8
+                    && active_chains > 0
+                    && active_chains.div_ceil(McChunkMode::Legacy.warps_per_block())
+                        < u32::try_from(sm_count).unwrap_or_default() =>
+            {
+                McChunkMode::Warp2
+            }
+            Self::Auto => McChunkMode::Legacy,
+        }
+    }
+}
+
 /// Persistent GPU workspace for bounded GPU-resident Metropolis MC chunks.
 pub struct GpuMcWorkspace {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -281,7 +337,9 @@ pub struct GpuMcWorkspace {
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 struct McCudaResources {
-    function: crate::CudaFunction,
+    kernel: crate::driver::CudaMcKernel,
+    warp_policy: McWarpPolicy,
+    device_shape: (i32, i32),
     stream: crate::CudaStream,
     // The kernel's grid inputs must follow the rest of the bundle into quarantine
     // if teardown cannot establish completion, even if the pending handle was forgotten.
@@ -373,13 +431,26 @@ impl GpuMcWorkspace {
         }
         u64::try_from(total).ok()
     }
-    /// Allocate GPU-resident MC chain workspace from the bundled `cuda-oxide`
-    /// Rust PTX module containing `fd_vina_mc_chunk_f32`.
+    /// Allocate GPU-resident MC chain workspace from the bundled `cuda-oxide` Rust PTX.
+    /// `FD_CUDA_MC_WARPS_PER_BLOCK` is read once per workspace. Unset enables
+    /// automatic selection, `legacy` forces the original four-warp kernel, and
+    /// `1`, `2`, `4`, or `8` force that many warps on the alternate kernel.
     pub fn new_rust(
         grid: &GpuReceptorGrid,
         ligand: &LocalOptLigandDesc,
         weights: FdVinaWeightsF32,
         max_chains: usize,
+    ) -> Result<Self, CudaError> {
+        let warp_policy = McWarpPolicy::parse(std::env::var_os(MC_WARPS_ENV).as_deref())?;
+        Self::with_warp_policy(grid, ligand, weights, max_chains, warp_policy)
+    }
+
+    fn with_warp_policy(
+        grid: &GpuReceptorGrid,
+        ligand: &LocalOptLigandDesc,
+        weights: FdVinaWeightsF32,
+        max_chains: usize,
+        warp_policy: McWarpPolicy,
     ) -> Result<Self, CudaError> {
         ligand.validate()?;
         validate_weights(weights)?;
@@ -400,7 +471,13 @@ impl GpuMcWorkspace {
             use std::sync::Arc;
             let context = Arc::clone(grid.context());
             let module = grid.rust_module()?;
-            let function = module.function("fd_vina_mc_chunk_f32")?;
+            let info = grid.info();
+            let device_shape = (info.compute_major, info.multiprocessor_count);
+            let mode = match warp_policy {
+                McWarpPolicy::Auto => McChunkMode::Legacy,
+                McWarpPolicy::Fixed(mode) => mode,
+            };
+            let kernel = crate::driver::CudaMcKernel::load(&module, mode)?;
             let stream = crate::CudaStream::create(Arc::clone(&context))?;
 
             let num_atoms = ligand.atoms.len();
@@ -453,7 +530,9 @@ impl GpuMcWorkspace {
                 grid_id: grid.grid_id(),
                 context: Arc::clone(&context),
                 cuda: Some(McCudaResources {
-                    function,
+                    kernel,
+                    warp_policy,
+                    device_shape,
                     stream,
                     grid: grid.buffer_lease(),
                     atoms: atoms_buf,
@@ -532,7 +611,7 @@ impl GpuMcWorkspace {
         }
         #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
         {
-            let _ = grid;
+            let _ = warp_policy;
             Err(CudaError::DriverLibraryUnavailable)
         }
     }
@@ -763,6 +842,13 @@ impl GpuMcWorkspace {
             let cuda = self.cuda.as_mut().ok_or(CudaError::InvalidInput(
                 "MC workspace is poisoned after a failed stream synchronization",
             ))?;
+            let num_chains = self.active_chains as u32;
+            cuda.kernel.select(cuda.warp_policy.select(
+                cuda.device_shape,
+                self.num_atoms,
+                self.num_torsions,
+                num_chains,
+            ))?;
             // A driver error can surface after work has been enqueued.
             self.in_flight = true;
             let mut enqueue = || -> Result<(crate::CudaEvent, crate::CudaEvent, f64), CudaError> {
@@ -774,7 +860,7 @@ impl GpuMcWorkspace {
                 let begin = crate::CudaEvent::create(Arc::clone(&self.context))?;
                 let end = crate::CudaEvent::create(Arc::clone(&self.context))?;
                 begin.record(&cuda.stream)?;
-                cuda.function.launch_mc_chunk(
+                cuda.kernel.launch_mc_chunk(
                     &cuda.stream,
                     cuda.grid.values(),
                     cuda.grid.header(),
@@ -805,7 +891,7 @@ impl GpuMcWorkspace {
                     self.num_atoms,
                     self.num_torsions,
                     self.num_pairs,
-                    self.active_chains as u32,
+                    num_chains,
                     self.total_moving,
                 )?;
                 end.record(&cuda.stream)?;
@@ -1062,6 +1148,66 @@ mod tests {
     use std::mem::{align_of, offset_of, size_of};
 
     #[test]
+    fn mc_warp_override_accepts_only_documented_values() {
+        use std::ffi::OsStr;
+
+        assert_eq!(McWarpPolicy::parse(None), Ok(McWarpPolicy::Auto));
+        for (value, mode) in [
+            ("legacy", McChunkMode::Legacy),
+            ("1", McChunkMode::Warp1),
+            ("2", McChunkMode::Warp2),
+            ("4", McChunkMode::Warp4),
+            ("8", McChunkMode::Warp8),
+        ] {
+            assert_eq!(
+                McWarpPolicy::parse(Some(OsStr::new(value))),
+                Ok(McWarpPolicy::Fixed(mode))
+            );
+        }
+        for value in ["", "0", "3", "16", "auto", "Legacy", " 1"] {
+            assert!(matches!(
+                McWarpPolicy::parse(Some(OsStr::new(value))),
+                Err(CudaError::InvalidInput(_))
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(matches!(
+                McWarpPolicy::parse(Some(OsStr::from_bytes(&[0xff]))),
+                Err(CudaError::InvalidInput(_))
+            ));
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn mc_auto_warps_use_active_chains_and_blackwell_sm_count() {
+        let auto = McWarpPolicy::Auto;
+        let device = (12, 100);
+        assert_eq!(auto.select(device, 32, 8, 1), McChunkMode::Warp2);
+        assert_eq!(auto.select(device, 32, 8, 396), McChunkMode::Warp2);
+        assert_eq!(auto.select(device, 32, 8, 397), McChunkMode::Legacy);
+        assert_eq!(auto.select(device, 64, 8, 396), McChunkMode::Warp2);
+        assert_eq!(auto.select(device, 65, 8, 396), McChunkMode::Legacy);
+        assert_eq!(auto.select(device, 32, 8, 0), McChunkMode::Legacy);
+        assert_eq!(auto.select(device, 31, 8, 8), McChunkMode::Legacy);
+        assert_eq!(auto.select(device, 32, 7, 8), McChunkMode::Legacy);
+        assert_eq!(auto.select((12, 2), 32, 8, 8), McChunkMode::Legacy);
+        assert_eq!(auto.select((12, 0), 32, 8, 8), McChunkMode::Legacy);
+        assert_eq!(auto.select((9, 100), 32, 8, 8), McChunkMode::Legacy);
+        assert_eq!(auto.select((13, 100), 32, 8, 8), McChunkMode::Legacy);
+        assert_eq!(
+            McWarpPolicy::Fixed(McChunkMode::Legacy).select(device, 32, 8, 8),
+            McChunkMode::Legacy
+        );
+        assert_eq!(
+            McWarpPolicy::Fixed(McChunkMode::Warp8).select((9, 100), 1, 0, 8),
+            McChunkMode::Warp8
+        );
+    }
+
+    #[test]
     fn mc_abi_layouts_match_device_crate() {
         assert_eq!(
             (size_of::<FdMcConfigF32>(), align_of::<FdMcConfigF32>()),
@@ -1126,11 +1272,10 @@ mod tests {
     }
 
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    #[test]
-    #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
-    fn live_mc_workspace_drains_in_flight_on_drop_and_respects_stop_submissions() {
+    fn live_mc_fixture(
+        session: &crate::CudaSession,
+    ) -> (GpuReceptorGrid, LocalOptLigandDesc, LocalOptPoseF32) {
         use crate::FdGridHeaderF32;
-        let session = crate::CudaSession::new(0).unwrap();
         let profile = CudaScoringProfile::Vina;
         let weights = profile.default_weights();
         let header = FdGridHeaderF32 {
@@ -1178,7 +1323,18 @@ mod tests {
             orientation: [1.0, 0.0, 0.0, 0.0],
             torsions: vec![],
         };
-        let mut ws = GpuMcWorkspace::new_rust(&grid, &ligand, weights, 1).unwrap();
+        (grid, ligand, pose)
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+    fn live_mc_workspace_drains_in_flight_on_drop_and_respects_stop_submissions() {
+        let session = crate::CudaSession::new(0).unwrap();
+        let (grid, ligand, pose) = live_mc_fixture(&session);
+        let weights = grid.profile().default_weights();
+        let legacy = McWarpPolicy::Fixed(McChunkMode::Legacy);
+        let mut ws = GpuMcWorkspace::with_warp_policy(&grid, &ligand, weights, 1, legacy).unwrap();
         ws.init_chains(std::slice::from_ref(&pose), 42, 1, None)
             .unwrap();
 
@@ -1198,7 +1354,7 @@ mod tests {
         drop(pending);
         assert!(grid.context().ensure_submissions().is_ok());
 
-        let mut ws2 = GpuMcWorkspace::new_rust(&grid, &ligand, weights, 1).unwrap();
+        let mut ws2 = GpuMcWorkspace::with_warp_policy(&grid, &ligand, weights, 1, legacy).unwrap();
         ws2.init_chains(&[pose], 43, 1, None).unwrap();
         grid.context().stop_submissions();
         assert_eq!(
@@ -1216,5 +1372,147 @@ mod tests {
         ws2.poisoned = true;
         drop(ws2);
         assert!(grid.context().synchronize().is_ok());
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    #[ignore = "requires live NVIDIA GPU and PTX containing fd_vina_mc_chunk_warp_f32"]
+    fn live_mc_warp_modes_preserve_bitwise_chain_snapshots() {
+        fn state_bits(mut state: FdMcChainStateF32) -> (FdMcChainStateF32, [u32; 11]) {
+            let energies = [
+                &mut state.cur_total_energy,
+                &mut state.cur_inter_energy,
+                &mut state.cur_intra_energy,
+                &mut state.cur_box_penalty,
+                &mut state.cur_max_box_violation,
+                &mut state.cur_grad_norm,
+                &mut state.best_total_energy,
+                &mut state.best_inter_energy,
+                &mut state.best_intra_energy,
+                &mut state.best_box_penalty,
+                &mut state.best_max_box_violation,
+            ]
+            .map(|value| std::mem::take(value).to_bits());
+            (state, energies)
+        }
+
+        fn pose_bits(pose: &LocalOptPoseF32) -> Vec<u32> {
+            pose.translation
+                .iter()
+                .chain(&pose.orientation)
+                .chain(&pose.torsions)
+                .map(|x| x.to_bits())
+                .collect()
+        }
+
+        let session = crate::CudaSession::new(0).unwrap();
+        let (grid, mut ligand, pose) = live_mc_fixture(&session);
+        let weights = grid.profile().default_weights();
+        let atom = ligand.atoms[0];
+        // Nine active chains exercise a partial final block for the multi-warp modes.
+        let active_chains = 9;
+        for (num_atoms, num_torsions) in [(1, 0), (64, 8), (65, 8)] {
+            ligand.atoms = (0..num_atoms)
+                .map(|i| FdLocalOptAtomF32 {
+                    ref_x: (i % 5) as f32 * 0.16,
+                    ref_y: (i % 3) as f32 * 0.23,
+                    ref_z: (i % 4) as f32 * 0.18,
+                    ..atom
+                })
+                .collect();
+            ligand.joints = (0..num_torsions)
+                .map(|i| crate::TorsionJointDesc {
+                    parent_atom: i,
+                    child_atom: i + 1,
+                    moving_atoms: (i + 1..num_atoms).collect(),
+                })
+                .collect();
+            ligand.intra_pairs = if num_atoms == 64 {
+                // One nonzero pair reaches the shared gradient atomics without
+                // introducing ordering differences between competing updates.
+                vec![FdIntraPairU32 {
+                    atom_a: 0,
+                    atom_b: 9,
+                }]
+            } else {
+                Vec::new()
+            };
+            let poses: Vec<_> = (0..active_chains)
+                .map(|i| LocalOptPoseF32 {
+                    translation: [0.5 + i as f32 * 0.08, 0.8, 0.9],
+                    torsions: vec![0.04 * i as f32; num_torsions as usize],
+                    ..pose.clone()
+                })
+                .collect();
+            let run = |mode, optimizer| {
+                let mut ws = GpuMcWorkspace::with_warp_policy(
+                    &grid,
+                    &ligand,
+                    weights,
+                    active_chains + 3,
+                    McWarpPolicy::Fixed(mode),
+                )
+                .unwrap();
+                ws.init_chains(&poses, 42, 1234, Some(1024)).unwrap();
+                let options = McChunkOptions {
+                    optimizer,
+                    local_opt: LocalOptOptions {
+                        max_evaluations: 16,
+                        ..LocalOptOptions::default()
+                    },
+                    chunk_steps: 2,
+                    ..McChunkOptions::default()
+                };
+                [
+                    ws.run_chunk(&grid, options).unwrap(),
+                    ws.run_chunk(&grid, options).unwrap(),
+                ]
+            };
+            for optimizer in [
+                CudaLocalOptimizerVariant::Opt00Bfgs,
+                CudaLocalOptimizerVariant::Opt01Lbfgs,
+            ] {
+                let baseline = run(McChunkMode::Legacy, optimizer);
+                assert!(baseline[0]
+                    .chains
+                    .iter()
+                    .all(|chain| chain.state.proposals_attempted > 0));
+                if num_atoms == 64 {
+                    assert!(baseline[0]
+                        .chains
+                        .iter()
+                        .all(|chain| chain.state.cur_intra_energy != 0.0));
+                }
+                for mode in [
+                    McChunkMode::Warp1,
+                    McChunkMode::Warp2,
+                    McChunkMode::Warp4,
+                    McChunkMode::Warp8,
+                ] {
+                    let actual = run(mode, optimizer);
+                    for (chunk, (want, got)) in baseline.iter().zip(&actual).enumerate() {
+                        assert_eq!(got.chains.len(), active_chains);
+                        assert_eq!(got.best_feasible_chain, want.best_feasible_chain);
+                        assert_eq!(got.total_evaluations, want.total_evaluations);
+                        assert_eq!(got.total_iterations, want.total_iterations);
+                        for (chain, (want, got)) in want.chains.iter().zip(&got.chains).enumerate()
+                        {
+                            let context = format!("{mode:?} {optimizer:?}, {num_atoms} atoms, {num_torsions} torsions, chunk {chunk}, chain {chain}");
+                            assert_eq!(state_bits(got.state), state_bits(want.state), "{context}");
+                            assert_eq!(
+                                pose_bits(&got.cur_pose),
+                                pose_bits(&want.cur_pose),
+                                "{context}"
+                            );
+                            assert_eq!(
+                                pose_bits(&got.best_pose),
+                                pose_bits(&want.best_pose),
+                                "{context}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

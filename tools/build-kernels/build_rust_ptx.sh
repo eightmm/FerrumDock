@@ -87,7 +87,8 @@ for entry in \
     fd_vina_local_opt_adadelta_thread_f32 \
     fd_vina_local_opt_bfgs_warp_f32 \
     fd_vina_local_opt_lbfgs_warp_f32 \
-    fd_vina_mc_chunk_f32
+    fd_vina_mc_chunk_f32 \
+    fd_vina_mc_chunk_warp_f32
 do
     grep -q "\.entry ${entry}(" "${GENERATED_PTX}" || {
         echo "error: generated PTX missing .entry ${entry}" >&2
@@ -139,7 +140,8 @@ cat > "${MANIFEST_OUT}" <<EOF
     "fd_vina_local_opt_adadelta_thread_f32",
     "fd_vina_local_opt_bfgs_warp_f32",
     "fd_vina_local_opt_lbfgs_warp_f32",
-    "fd_vina_mc_chunk_f32"
+    "fd_vina_mc_chunk_f32",
+    "fd_vina_mc_chunk_warp_f32"
   ],
   "cuda_rust_commit": "${CUDA_RUST_COMMIT}",
   "rustc_version": "${RUSTC_VERSION}",

@@ -12,7 +12,7 @@ use abi::{
     FdPoseEnergyGradOutF32, FdTorsionJointU32, FdVec3F32, FdVec4F32, FdVinaWeightsF32,
 };
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicF32, DeviceAtomicU32};
-use cuda_device::shared::SharedArray;
+use cuda_device::shared::{DynamicSharedArray, SharedArray};
 use cuda_device::{float, kernel, thread, warp};
 
 #[inline(always)]
@@ -1125,89 +1125,168 @@ pub unsafe fn fd_vina_local_opt_lbfgs_warp_f32(
     }
 }
 
-/// Bounded GPU-resident Metropolis Monte Carlo chunk search (`warp-per-chain`,
-/// `blockDim.x == 128`, 4 chains/block): runs optional initial minimization and
-/// up to `mc_config.chunk_steps` proposals of `(mutate -> local_opt -> best archive
-/// -> Metropolis acceptance)` per chain with zero host-device ping-pong inside the chunk.
-///
-/// # Safety
-/// Must be launched with 128 threads per block. All buffers must satisfy
-/// `fd-cuda` MC workspace stride and length invariants.
-#[kernel]
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn fd_vina_mc_chunk_f32(
-    grid: *const f32,
-    header: *const FdGridHeaderF32,
-    atoms: *const FdLocalOptAtomF32,
-    joints: *const FdTorsionJointU32,
-    moving_atoms: *const u32,
-    pairs: *const FdIntraPairU32,
-    weights: *const FdVinaWeightsF32,
-    mc_config: *const FdMcConfigF32,
-    chain_states: *mut FdMcChainStateF32,
-    cur_trans: *mut FdVec3F32,
-    cur_quat: *mut FdVec4F32,
-    cur_torsions: *mut f32,
-    best_trans: *mut FdVec3F32,
-    best_quat: *mut FdVec4F32,
-    best_torsions: *mut f32,
-    trial_in_trans: *mut FdVec3F32,
-    trial_in_quat: *mut FdVec4F32,
-    trial_in_torsions: *mut f32,
-    trial_out_trans: *mut FdVec3F32,
-    trial_out_quat: *mut FdVec4F32,
-    trial_out_torsions: *mut f32,
-    trial_out_summary: *mut FdLocalOptSummaryF32,
-    work_coords: *mut FdVec3F32,
-    work_atom_grads: *mut FdVec3F32,
-    work_vecs: *mut f32,
-    work_hessian: *mut f32,
-    num_atoms: u32,
-    num_torsions: u32,
-    num_pairs: u32,
-    num_chains: u32,
-) {
-    let lane = warp::lane_id();
-    let chain = (thread::blockIdx_x() as usize) * 4 + (warp::warp_id() as usize);
-    if chain >= num_chains as usize {
-        return;
-    }
-    unsafe {
-        local_opt::run_mc_chunk(
-            chain,
-            lane,
-            grid,
-            header,
-            atoms,
-            joints,
-            moving_atoms,
-            pairs,
-            weights,
-            mc_config,
-            chain_states,
-            cur_trans,
-            cur_quat,
-            cur_torsions,
-            best_trans,
-            best_quat,
-            best_torsions,
-            trial_in_trans,
-            trial_in_quat,
-            trial_in_torsions,
-            trial_out_trans,
-            trial_out_quat,
-            trial_out_torsions,
-            trial_out_summary,
-            work_coords,
-            work_atom_grads,
-            work_vecs,
-            work_hessian,
-            num_atoms,
-            num_torsions,
-            num_pairs,
-        );
-    }
+macro_rules! mc_chunk_kernel {
+    (
+        $(#[$attr:meta])*
+        $name:ident,
+        warps_per_block = $warps_per_block:expr,
+        shared_storage = $shared_storage:literal,
+        sync_after_state_load = $sync_after_state_load:literal
+    ) => {
+        #[kernel]
+        $(#[$attr])*
+        #[allow(clippy::too_many_arguments)]
+        pub unsafe fn $name(
+            grid: *const f32,
+            header: *const FdGridHeaderF32,
+            atoms: *const FdLocalOptAtomF32,
+            joints: *const FdTorsionJointU32,
+            moving_atoms: *const u32,
+            pairs: *const FdIntraPairU32,
+            weights: *const FdVinaWeightsF32,
+            mc_config: *const FdMcConfigF32,
+            chain_states: *mut FdMcChainStateF32,
+            cur_trans: *mut FdVec3F32,
+            cur_quat: *mut FdVec4F32,
+            cur_torsions: *mut f32,
+            best_trans: *mut FdVec3F32,
+            best_quat: *mut FdVec4F32,
+            best_torsions: *mut f32,
+            trial_in_trans: *mut FdVec3F32,
+            trial_in_quat: *mut FdVec4F32,
+            trial_in_torsions: *mut f32,
+            trial_out_trans: *mut FdVec3F32,
+            trial_out_quat: *mut FdVec4F32,
+            trial_out_torsions: *mut f32,
+            trial_out_summary: *mut FdLocalOptSummaryF32,
+            work_coords: *mut FdVec3F32,
+            work_atom_grads: *mut FdVec3F32,
+            work_vecs: *mut f32,
+            work_hessian: *mut f32,
+            num_atoms: u32,
+            num_torsions: u32,
+            num_pairs: u32,
+            num_chains: u32,
+        ) {
+            let lane = warp::lane_id();
+            let warp_in_block = warp::warp_id() as usize;
+            let warps_per_block: usize = $warps_per_block;
+            let chain = (thread::blockIdx_x() as usize) * warps_per_block + warp_in_block;
+            let na = num_atoms as usize;
+            let shared_atoms = if $shared_storage && num_atoms > 0 && num_atoms <= 64 {
+                let base = DynamicSharedArray::<FdLocalOptAtomF32, 16>::get();
+                let mut atom = thread::threadIdx_x() as usize;
+                while atom < na {
+                    unsafe { *base.add(atom) = *atoms.add(atom) };
+                    atom += warps_per_block * 32;
+                }
+                // Tail warps must participate in the descriptor copy and publication.
+                thread::sync_threads();
+                Some(base)
+            } else {
+                None
+            };
+            // Each tail-chain exit is uniform across all 32 lanes.
+            if chain >= num_chains as usize {
+                return;
+            }
+            unsafe {
+                let (atoms, coords, atom_grads) = if let Some(base) = shared_atoms {
+                    let all_coords = base.add(na).cast::<FdVec3F32>();
+                    let all_grads = all_coords.add(warps_per_block * na);
+                    let warp_offset = warp_in_block * na;
+                    (
+                        base.cast_const(),
+                        all_coords.add(warp_offset),
+                        all_grads.add(warp_offset),
+                    )
+                } else {
+                    let chain_offset = chain * na;
+                    (
+                        atoms,
+                        work_coords.add(chain_offset),
+                        work_atom_grads.add(chain_offset),
+                    )
+                };
+                local_opt::run_mc_chunk::<$sync_after_state_load>(
+                    chain,
+                    lane,
+                    grid,
+                    header,
+                    atoms,
+                    joints,
+                    moving_atoms,
+                    pairs,
+                    weights,
+                    mc_config,
+                    chain_states,
+                    cur_trans,
+                    cur_quat,
+                    cur_torsions,
+                    best_trans,
+                    best_quat,
+                    best_torsions,
+                    trial_in_trans,
+                    trial_in_quat,
+                    trial_in_torsions,
+                    trial_out_trans,
+                    trial_out_quat,
+                    trial_out_torsions,
+                    trial_out_summary,
+                    coords,
+                    atom_grads,
+                    work_vecs,
+                    work_hessian,
+                    num_atoms,
+                    num_torsions,
+                    num_pairs,
+                );
+            }
+        }
+    };
 }
+
+mc_chunk_kernel!(
+    /// Bounded GPU-resident Metropolis Monte Carlo search, with four chains per
+    /// block. Each warp runs optional initial minimization and up to
+    /// `mc_config.chunk_steps` proposals for its chain.
+    ///
+    /// # Safety
+    /// Require `num_chains > 0` and launch a 1D grid with
+    /// `num_chains.div_ceil(4)` blocks of `(128, 1, 1)` threads and zero dynamic
+    /// shared memory. All buffers must satisfy `fd-cuda` MC workspace stride and
+    /// length invariants.
+    fd_vina_mc_chunk_f32,
+    warps_per_block = 4,
+    shared_storage = false,
+    sync_after_state_load = true
+);
+
+mc_chunk_kernel!(
+    /// Bounded GPU-resident Metropolis Monte Carlo search with one chain per
+    /// warp. Uses the parameter ABI of `fd_vina_mc_chunk_f32`.
+    ///
+    /// # Safety
+    /// Require `num_chains > 0`, `num_atoms > 0`, and a 1D grid of
+    /// `num_chains.div_ceil(block_x / 32)` blocks. Launch with
+    /// `(block_x, 1, 1)` threads, where `block_x` is 32, 64, 128, or 256.
+    /// For up to 64 atoms, provide exactly `num_atoms * (32 + 32 * (block_x / 32))`
+    /// dynamic shared bytes: one 32-byte descriptor per atom, followed by all
+    /// warps' 16-byte coordinates and then all warps' 16-byte gradients.
+    /// For larger ligands, provide zero dynamic shared bytes and use the usual
+    /// global coordinate and gradient buffers. Global storage used by either
+    /// path must satisfy the `fd-cuda` MC workspace stride and length invariants.
+    #[cuda_device::launch_contract(
+        domain = 1,
+        dynamic_shared_range = (0, 18432),
+        dynamic_shared_alignment = 16
+    )]
+    #[cuda_device::launch_bounds(256)]
+    fd_vina_mc_chunk_warp_f32,
+    warps_per_block = (thread::blockDim_x() / 32) as usize,
+    shared_storage = true,
+    sync_after_state_load = false
+);
 
 #[cfg(test)]
 mod tests {
@@ -3487,8 +3566,8 @@ mod local_opt {
         out_quat: *mut FdVec4F32,
         out_torsions: *mut f32,
         out_summary: *mut FdLocalOptSummaryF32,
-        work_coords: *mut FdVec3F32,
-        work_atom_grads: *mut FdVec3F32,
+        coords: *mut FdVec3F32,
+        atom_grads: *mut FdVec3F32,
         work_vecs: *mut f32,
         work_hessian: *mut f32,
         num_atoms: u32,
@@ -3515,8 +3594,8 @@ mod local_opt {
             num_torsions,
             num_pairs,
             dim,
-            coords: unsafe { work_coords.add(pose * (num_atoms as usize)) },
-            atom_grads: unsafe { work_atom_grads.add(pose * (num_atoms as usize)) },
+            coords,
+            atom_grads,
         };
         let vecs = unsafe { work_vecs.add(pose * 8 * dim_us) };
         let aux = unsafe { work_hessian.add(pose * local_opt_aux_stride(dim_us)) };
@@ -3634,6 +3713,7 @@ mod local_opt {
         num_torsions: u32,
         num_pairs: u32,
     ) {
+        let atom_offset = pose * num_atoms as usize;
         unsafe {
             run_bfgs_warp_cfg(
                 pose,
@@ -3653,8 +3733,8 @@ mod local_opt {
                 out_quat,
                 out_torsions,
                 out_summary,
-                work_coords,
-                work_atom_grads,
+                work_coords.add(atom_offset),
+                work_atom_grads.add(atom_offset),
                 work_vecs,
                 work_hessian,
                 num_atoms,
@@ -3684,8 +3764,8 @@ mod local_opt {
         out_quat: *mut FdVec4F32,
         out_torsions: *mut f32,
         out_summary: *mut FdLocalOptSummaryF32,
-        work_coords: *mut FdVec3F32,
-        work_atom_grads: *mut FdVec3F32,
+        coords: *mut FdVec3F32,
+        atom_grads: *mut FdVec3F32,
         work_vecs: *mut f32,
         work_hessian: *mut f32,
         num_atoms: u32,
@@ -3711,8 +3791,8 @@ mod local_opt {
                 out_quat,
                 out_torsions,
                 out_summary,
-                work_coords,
-                work_atom_grads,
+                coords,
+                atom_grads,
                 work_vecs,
                 work_hessian,
                 num_atoms,
@@ -4043,6 +4123,7 @@ mod local_opt {
         num_torsions: u32,
         num_pairs: u32,
     ) {
+        let atom_offset = pose * num_atoms as usize;
         unsafe {
             run_lbfgs_warp_cfg(
                 pose,
@@ -4062,8 +4143,8 @@ mod local_opt {
                 out_quat,
                 out_torsions,
                 out_summary,
-                work_coords,
-                work_atom_grads,
+                work_coords.add(atom_offset),
+                work_atom_grads.add(atom_offset),
                 work_vecs,
                 work_hessian,
                 num_atoms,
@@ -4093,8 +4174,8 @@ mod local_opt {
         out_quat: *mut FdVec4F32,
         out_torsions: *mut f32,
         out_summary: *mut FdLocalOptSummaryF32,
-        work_coords: *mut FdVec3F32,
-        work_atom_grads: *mut FdVec3F32,
+        coords: *mut FdVec3F32,
+        atom_grads: *mut FdVec3F32,
         work_vecs: *mut f32,
         work_hessian: *mut f32,
         num_atoms: u32,
@@ -4120,8 +4201,8 @@ mod local_opt {
                 out_quat,
                 out_torsions,
                 out_summary,
-                work_coords,
-                work_atom_grads,
+                coords,
+                atom_grads,
                 work_vecs,
                 work_hessian,
                 num_atoms,
@@ -4500,8 +4581,8 @@ mod local_opt {
         out_quat: *mut FdVec4F32,
         out_torsions: *mut f32,
         out_summary: *mut FdLocalOptSummaryF32,
-        work_coords: *mut FdVec3F32,
-        work_atom_grads: *mut FdVec3F32,
+        coords: *mut FdVec3F32,
+        atom_grads: *mut FdVec3F32,
         work_vecs: *mut f32,
         work_hessian: *mut f32,
         num_atoms: u32,
@@ -4528,8 +4609,8 @@ mod local_opt {
                     out_quat,
                     out_torsions,
                     out_summary,
-                    work_coords,
-                    work_atom_grads,
+                    coords,
+                    atom_grads,
                     work_vecs,
                     work_hessian,
                     num_atoms,
@@ -4558,8 +4639,8 @@ mod local_opt {
                     out_quat,
                     out_torsions,
                     out_summary,
-                    work_coords,
-                    work_atom_grads,
+                    coords,
+                    atom_grads,
                     work_vecs,
                     work_hessian,
                     num_atoms,
@@ -4615,7 +4696,7 @@ mod local_opt {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn run_mc_chunk(
+    pub unsafe fn run_mc_chunk<const SYNC_AFTER_STATE_LOAD: bool>(
         chain: usize,
         lane: u32,
         grid: *const f32,
@@ -4640,8 +4721,8 @@ mod local_opt {
         trial_out_quat: *mut FdVec4F32,
         trial_out_torsions: *mut f32,
         trial_out_summary: *mut FdLocalOptSummaryF32,
-        work_coords: *mut FdVec3F32,
-        work_atom_grads: *mut FdVec3F32,
+        coords: *mut FdVec3F32,
+        atom_grads: *mut FdVec3F32,
         work_vecs: *mut f32,
         work_hessian: *mut f32,
         num_atoms: u32,
@@ -4658,7 +4739,11 @@ mod local_opt {
             rng.state = st.rng_state;
             rng.inc = st.rng_inc | 1;
         }
-        warp::sync_mask(u32::MAX);
+        // The four-warp baseline retains this barrier. Lane zero alone uses
+        // the loaded state, and the init barrier below publishes trial poses.
+        if SYNC_AFTER_STATE_LOAD {
+            warp::sync_mask(u32::MAX);
+        }
 
         let mut init_retry = 0u32;
         while init_retry < 4 {
@@ -4734,8 +4819,8 @@ mod local_opt {
                     trial_out_quat,
                     trial_out_torsions,
                     trial_out_summary,
-                    work_coords,
-                    work_atom_grads,
+                    coords,
+                    atom_grads,
                     work_vecs,
                     work_hessian,
                     num_atoms,
@@ -4868,8 +4953,8 @@ mod local_opt {
                     trial_out_quat,
                     trial_out_torsions,
                     trial_out_summary,
-                    work_coords,
-                    work_atom_grads,
+                    coords,
+                    atom_grads,
                     work_vecs,
                     work_hessian,
                     num_atoms,

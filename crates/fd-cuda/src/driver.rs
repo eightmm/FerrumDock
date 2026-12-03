@@ -39,6 +39,27 @@ pub struct CudaDeviceInfo {
     pub driver_version: i32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum McChunkMode {
+    Legacy,
+    Warp1,
+    Warp2,
+    Warp4,
+    Warp8,
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+impl McChunkMode {
+    pub(crate) fn warps_per_block(self) -> u32 {
+        match self {
+            Self::Legacy | Self::Warp4 => 4,
+            Self::Warp1 => 1,
+            Self::Warp2 => 2,
+            Self::Warp8 => 8,
+        }
+    }
+}
+
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 #[allow(clippy::arc_with_non_send_sync)] // Arc is required for resource ownership; handles remain thread-affine.
 mod linux {
@@ -1258,6 +1279,79 @@ mod linux {
                 )
             })
         }
+    }
+
+    struct McLaunchGeometry {
+        blocks: u32,
+        threads: u32,
+        shared_bytes: u32,
+    }
+
+    impl McChunkMode {
+        fn symbol(self) -> &'static str {
+            match self {
+                Self::Legacy => "fd_vina_mc_chunk_f32",
+                Self::Warp1 | Self::Warp2 | Self::Warp4 | Self::Warp8 => {
+                    "fd_vina_mc_chunk_warp_f32"
+                }
+            }
+        }
+
+        fn geometry(self, num_atoms: u32, num_chains: u32) -> Result<McLaunchGeometry, CudaError> {
+            use std::mem::{align_of, size_of};
+            const ATOM_BYTES: u32 = size_of::<crate::FdLocalOptAtomF32>() as u32;
+            const VEC3_BYTES: u32 = size_of::<crate::FdVec3F32>() as u32;
+            const _: () = {
+                assert!(ATOM_BYTES == 32 && align_of::<crate::FdLocalOptAtomF32>() <= 16);
+                assert!(VEC3_BYTES == 16 && align_of::<crate::FdVec3F32>() <= 16);
+            };
+
+            // Only these full-warp block sizes are supported by the MC entry points.
+            let warps = self.warps_per_block();
+            let blocks = num_chains.div_ceil(warps);
+            if num_atoms == 0 || blocks == 0 || blocks > i32::MAX as u32 {
+                return Err(CudaError::InvalidInput(
+                    "invalid MC chunk launch dimensions",
+                ));
+            }
+            let shared_bytes = if self != Self::Legacy && num_atoms <= 64 {
+                // Contiguous atoms, then per-warp coordinates, then per-warp gradients.
+                num_atoms
+                    .checked_mul(warps * 2 * VEC3_BYTES + ATOM_BYTES)
+                    .ok_or(CudaError::InvalidInput(
+                        "MC chunk shared memory size overflow",
+                    ))?
+            } else {
+                0
+            };
+            Ok(McLaunchGeometry {
+                blocks,
+                threads: warps * crate::coop_dispatch::CUDA_WARP_SIZE,
+                shared_bytes,
+            })
+        }
+    }
+
+    pub(crate) struct CudaMcKernel {
+        function: CudaFunction,
+        mode: McChunkMode,
+    }
+
+    impl CudaMcKernel {
+        pub(crate) fn load(module: &Arc<CudaModule>, mode: McChunkMode) -> Result<Self, CudaError> {
+            Ok(Self {
+                function: module.function(mode.symbol())?,
+                mode,
+            })
+        }
+
+        pub(crate) fn select(&mut self, mode: McChunkMode) -> Result<(), CudaError> {
+            if self.mode != mode {
+                *self = Self::load(&self.function.module, mode)?;
+            }
+            Ok(())
+        }
+
         #[allow(clippy::too_many_arguments)]
         pub(crate) fn launch_mc_chunk(
             &self,
@@ -1294,7 +1388,7 @@ mod linux {
             num_chains: u32,
             total_moving: usize,
         ) -> Result<(), CudaError> {
-            let context = &self.module.context;
+            let context = &self.function.module.context;
             let dim = 6usize
                 .checked_add(num_torsions as usize)
                 .ok_or(CudaError::InvalidInput("mc dimension overflow"))?;
@@ -1375,6 +1469,7 @@ mod linux {
                     "invalid mc chunk launch buffers or contexts",
                 ));
             }
+            let geometry = self.mode.geometry(num_atoms, num_chains)?;
             context.set_current()?;
             let (
                 mut p_grid,
@@ -1465,21 +1560,20 @@ mod linux {
                 (&mut np as *mut u32).cast(),
                 (&mut nchains as *mut u32).cast(),
             ];
-            let block_size = 128u32;
-            let blocks = num_chains.div_ceil(4);
-            // SAFETY: Arguments match `fd_vina_mc_chunk_f32` in `device/fd-cuda-kernels/src/lib.rs`,
-            // every buffer shares the active context and satisfies checked stride bounds,
-            // and callers synchronize the stream before reading/releasing buffers.
+            // SAFETY: Both MC entry points share this ABI. The bound mode supplies the
+            // matching block geometry and shared memory, every buffer shares the active
+            // context and satisfies checked stride bounds, and callers synchronize the
+            // stream before reading/releasing buffers.
             check("cuLaunchKernel", unsafe {
                 (context.driver.launch)(
-                    self.handle,
-                    blocks,
+                    self.function.handle,
+                    geometry.blocks,
                     1,
                     1,
-                    block_size,
+                    geometry.threads,
                     1,
                     1,
-                    0,
+                    geometry.shared_bytes,
                     stream.handle,
                     args.as_mut_ptr(),
                     std::ptr::null_mut(),
@@ -1495,11 +1589,56 @@ mod linux {
             }
         }
     }
+
+    #[cfg(test)]
+    mod mc_launch_tests {
+        use super::*;
+
+        #[test]
+        fn mc_launch_geometry_matches_each_entry_and_shared_layout() {
+            let cases = [
+                (McChunkMode::Legacy, 3, 128, 0),
+                (McChunkMode::Warp1, 9, 32, 4096),
+                (McChunkMode::Warp2, 5, 64, 6144),
+                (McChunkMode::Warp4, 3, 128, 10240),
+                (McChunkMode::Warp8, 2, 256, 18432),
+            ];
+            for (mode, blocks, threads, bytes_at_64) in cases {
+                let expected_symbol = if mode == McChunkMode::Legacy {
+                    "fd_vina_mc_chunk_f32"
+                } else {
+                    "fd_vina_mc_chunk_warp_f32"
+                };
+                assert_eq!(mode.symbol(), expected_symbol);
+                for (atoms, bytes) in [(1, bytes_at_64 / 64), (64, bytes_at_64), (65, 0)] {
+                    let g = mode.geometry(atoms, 9).unwrap();
+                    assert_eq!(
+                        (g.blocks, g.threads, g.shared_bytes),
+                        (blocks, threads, bytes)
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn mc_launch_geometry_rejects_invalid_dimensions() {
+            let mode = McChunkMode::Warp1;
+            assert!(mode.geometry(1, 0).is_err());
+            assert!(mode.geometry(0, 1).is_err());
+            let max_blocks = i32::MAX as u32;
+            assert!(mode.geometry(1, max_blocks + 1).is_err());
+            assert_eq!(mode.geometry(1, max_blocks).unwrap().blocks, max_blocks);
+            assert_eq!(
+                McChunkMode::Legacy.geometry(1, u32::MAX).unwrap().blocks,
+                1 << 30
+            );
+        }
+    }
 }
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub(crate) use linux::{
-    CudaBuffer, CudaContext, CudaDriver, CudaEvent, CudaFunction, CudaHostPinned, CudaModule,
-    CudaStream,
+    CudaBuffer, CudaContext, CudaDriver, CudaEvent, CudaFunction, CudaHostPinned, CudaMcKernel,
+    CudaModule, CudaStream,
 };
 
 /// Explicitly load the driver, initialize it and enumerate hardware.

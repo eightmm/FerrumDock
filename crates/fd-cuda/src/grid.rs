@@ -1070,16 +1070,39 @@ mod tests {
         };
         let mc = GpuMcWorkspace::new_rust(&upload, &ligand, weights, 1).unwrap();
         let values = std::rc::Rc::downgrade(&upload.values);
-        let header = std::rc::Rc::downgrade(&upload.header);
+        let grid_header = std::rc::Rc::downgrade(&upload.header);
         drop(upload);
         assert_eq!(values.strong_count(), 1);
-        assert_eq!(header.strong_count(), 1);
+        assert_eq!(grid_header.strong_count(), 1);
         assert!(weak_module.upgrade().is_some());
         drop(mc);
         assert_eq!(values.strong_count(), 0);
-        assert_eq!(header.strong_count(), 0);
+        assert_eq!(grid_header.strong_count(), 0);
         assert!(weak_module.upgrade().is_none());
         assert!(context.upgrade().is_none());
+
+        let session = CudaSession::new(0).unwrap();
+        let grid = session.upload_grid(header(), &[0.0; 19 * 8]).unwrap();
+        let values = std::rc::Rc::downgrade(&grid.values);
+        let grid_header = std::rc::Rc::downgrade(&grid.header);
+        let mut mc = GpuMcWorkspace::new_rust(&grid, &ligand, weights, 1).unwrap();
+        let pose = crate::LocalOptPoseF32 {
+            translation: [0.5; 3],
+            orientation: [1.0, 0.0, 0.0, 0.0],
+            torsions: vec![],
+        };
+        mc.init_chains(&[pose], 42, 1, None).unwrap();
+        std::mem::forget(
+            mc.launch_chunk(&grid, crate::McChunkOptions::default())
+                .unwrap(),
+        );
+        drop(grid);
+        assert_eq!(values.strong_count(), 1);
+        assert_eq!(grid_header.strong_count(), 1);
+        mc.abort_in_flight().unwrap();
+        drop(mc);
+        assert_eq!(values.strong_count(), 0);
+        assert_eq!(grid_header.strong_count(), 0);
     }
 
     #[test]
