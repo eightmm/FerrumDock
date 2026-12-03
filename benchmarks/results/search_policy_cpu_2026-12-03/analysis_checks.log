@@ -1,0 +1,13 @@
+test_all_failures_remain_in_denominator (__main__.self_test.<locals>.AcceptanceTests.test_all_failures_remain_in_denominator) ... ok
+test_cohort_hash_is_verified (__main__.self_test.<locals>.AcceptanceTests.test_cohort_hash_is_verified) ... ok
+test_completion_does_not_hide_missing_run (__main__.self_test.<locals>.AcceptanceTests.test_completion_does_not_hide_missing_run) ... ok
+test_deadline_repeats_are_not_required_to_be_deterministic (__main__.self_test.<locals>.AcceptanceTests.test_deadline_repeats_are_not_required_to_be_deterministic) ... ok
+test_duplicate_run_is_rejected (__main__.self_test.<locals>.AcceptanceTests.test_duplicate_run_is_rejected) ... ok
+test_incomplete_file_is_rejected (__main__.self_test.<locals>.AcceptanceTests.test_incomplete_file_is_rejected) ... ok
+test_missing_candidate_is_rejected (__main__.self_test.<locals>.AcceptanceTests.test_missing_candidate_is_rejected) ... ok
+test_repeated_outcome_change_is_rejected (__main__.self_test.<locals>.AcceptanceTests.test_repeated_outcome_change_is_rejected) ... ok
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.005s
+
+OK

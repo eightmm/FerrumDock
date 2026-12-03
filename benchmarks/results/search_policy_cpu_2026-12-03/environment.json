@@ -1,0 +1,223 @@
+{
+  "schema": "fd-search-policy-session-v1",
+  "source_revision": "105f29b60f2b1e2b4d2db763772d15a426924f83",
+  "base_revision": "cf1dd773b2bc99697b5d0f639ee5154bcc87bc40",
+  "started_at_host_utc": "2026-12-03T11:52:41.252366+00:00",
+  "completed": true,
+  "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+  "logical_cpus_exposed": 9,
+  "parent_allowed_cpu_affinity": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8
+  ],
+  "benchmark_cpu_affinity": [
+    0
+  ],
+  "dedicated_physical_cpu_and_quota": "unknown; shared host; no cgroup quota files exposed",
+  "kernel": "6.18.64",
+  "machine": "x86_64",
+  "libc": [
+    "glibc",
+    "2.41"
+  ],
+  "host_memory": [
+    "MemTotal:       10206448 kB",
+    "SwapTotal:             0 kB"
+  ],
+  "gpu": "none exposed; no NVIDIA device or nvidia-smi available",
+  "toolchain": "rustc 1.85.1 (4eb161250 2025-03-15), LLVM 19.1.7",
+  "build": "cargo build --release --locked --offline -p fd-cli --bin ferrumdock --example search_policy_bench",
+  "binary_sha256": "26daa06329bf2c024ad12e7cbf1b0226a1a904fc560876ef7f79e97183ab6b1c",
+  "harness_source_sha256": "6a48df6c4250dfcd2e760d52f6036e82214b3b39299a39d69e516d6bd291cb09",
+  "protocol_sha256": "3f34daefb871f46787ff60b04c4dfa32d8124f4aba80e81aaaed40eb113aeeb5",
+  "timing_note": "Per-run timings in JSONL. Process wall time and ru_maxrss include all fixtures/runs/output I/O of an experiment and are not policy-specific latency/memory.",
+  "experiments": [
+    {
+      "name": "equal_evaluations",
+      "command": [
+        "/usr/bin/taskset",
+        "-c",
+        "0",
+        "/workspace/scratch/50c959fbd71a/FerrumDock/target/release/examples/search_policy_bench",
+        "--complexes",
+        "3ptb,1stp,1hsg,10gs",
+        "--seeds",
+        "42,43,44",
+        "--local-evals",
+        "128",
+        "--repeats",
+        "3",
+        "--grid-threads",
+        "1",
+        "--source-revision",
+        "105f29b60f2b1e2b4d2db763772d15a426924f83",
+        "--budgets",
+        "8192,32768",
+        "--output",
+        "/workspace/scratch/50c959fbd71a/ferrumdock-bench-work/final_equal_evaluations.jsonl"
+      ],
+      "started_at_host_utc": "2026-12-03T11:52:41.257900+00:00",
+      "raw_file": "final_equal_evaluations.jsonl",
+      "log_file": "final_equal_evaluations.log",
+      "completed": true,
+      "ended_at_host_utc": "2026-12-03T11:54:56.122278+00:00",
+      "process_wall_seconds": 134.86434611799996,
+      "user_cpu_seconds": 134.115261,
+      "system_cpu_seconds": 0.33385899999999996,
+      "peak_process_rss_kib": 29184,
+      "voluntary_context_switches": 8,
+      "involuntary_context_switches": 2487,
+      "exit_code": 0,
+      "raw_bytes": 12544892,
+      "raw_sha256": "8a2475d7f9e5934f669be50e052ee490ec81db8cae423f295c03ec6f0596a94c",
+      "log_sha256": "5b3aa328a524f434a7d21d231d8a09c55b7b87e5b12153c0389de38fe133179b"
+    },
+    {
+      "name": "equal_search_time",
+      "command": [
+        "/usr/bin/taskset",
+        "-c",
+        "0",
+        "/workspace/scratch/50c959fbd71a/FerrumDock/target/release/examples/search_policy_bench",
+        "--complexes",
+        "3ptb,1stp,1hsg,10gs",
+        "--seeds",
+        "42,43,44",
+        "--local-evals",
+        "128",
+        "--repeats",
+        "3",
+        "--grid-threads",
+        "1",
+        "--source-revision",
+        "105f29b60f2b1e2b4d2db763772d15a426924f83",
+        "--time-budgets-ms",
+        "500,2000",
+        "--time-eval-cap",
+        "4194304",
+        "--output",
+        "/workspace/scratch/50c959fbd71a/ferrumdock-bench-work/final_equal_search_time.jsonl"
+      ],
+      "started_at_host_utc": "2026-12-03T11:54:56.152322+00:00",
+      "raw_file": "final_equal_search_time.jsonl",
+      "log_file": "final_equal_search_time.log",
+      "completed": true,
+      "ended_at_host_utc": "2026-12-03T11:59:34.867831+00:00",
+      "process_wall_seconds": 278.7153913639995,
+      "user_cpu_seconds": 277.462347,
+      "system_cpu_seconds": 0.22991499999999998,
+      "peak_process_rss_kib": 33764,
+      "voluntary_context_switches": 31,
+      "involuntary_context_switches": 3651,
+      "exit_code": 0,
+      "raw_bytes": 12330224,
+      "raw_sha256": "f49a37bbac36a2e2106a4b1e6f8302be0ca6fed260b33b6e5b2f2b40827b7110",
+      "log_sha256": "06e789b9e076092145246257c38786d92980b1ae22f3fd693943d9a120eba224"
+    }
+  ],
+  "ended_at_host_utc": "2026-12-03T11:59:34.892878+00:00",
+  "artifacts": {
+    "equal_evaluations.log.gz": {
+      "bytes": 2259,
+      "sha256": "5fac064635a9629bd8718a402376c3573232c0318ca270ed4a728da5f9fee63c",
+      "decoded_bytes": 21850,
+      "decoded_sha256": "5b3aa328a524f434a7d21d231d8a09c55b7b87e5b12153c0389de38fe133179b"
+    },
+    "equal_search_time.log.gz": {
+      "bytes": 2957,
+      "sha256": "3401268a55a91a69ec11690f16a46244bc64fe15e62b2816df8feeb94eb503d7",
+      "decoded_bytes": 23239,
+      "decoded_sha256": "06e789b9e076092145246257c38786d92980b1ae22f3fd693943d9a120eba224"
+    },
+    "workspace_tests.log.gz": {
+      "bytes": 13235,
+      "sha256": "8d5649a90191266cd29f09c1f7ec7f87735d8bad4e33bc9dc7975afd8941911d",
+      "decoded_bytes": 51206,
+      "decoded_sha256": "e4e6135993dd68bedcd91479c20a4f7de901602ef35f637096f3350300c88301"
+    },
+    "source_checks.log.gz": {
+      "bytes": 5014,
+      "sha256": "6b5a9312dddb671212b58c79086cae9f916b479a8d84b63511d1caac12fac299",
+      "decoded_bytes": 13710,
+      "decoded_sha256": "45a02dc3cdb1124f56a8a9e6ac2e57417e47f1357cf89e6c0991e6184c0eb21c"
+    },
+    "equal_evaluations.jsonl.xz": {
+      "bytes": 828984,
+      "sha256": "2b13011eb5cba7f532218f5ad06e83b067774719dc8f4f91cc4587728cb259f8",
+      "decoded_bytes": 12544892,
+      "decoded_sha256": "8a2475d7f9e5934f669be50e052ee490ec81db8cae423f295c03ec6f0596a94c"
+    },
+    "equal_search_time.jsonl.xz": {
+      "bytes": 933456,
+      "sha256": "128e3cc5b925dbf4f968283fd8ba2f4d64299c1f16a0f160b088f1cbbe007906",
+      "decoded_bytes": 12330224,
+      "decoded_sha256": "f49a37bbac36a2e2106a4b1e6f8302be0ca6fed260b33b6e5b2f2b40827b7110"
+    },
+    "evaluations_rmsd_audit.log.gz": {
+      "bytes": 3913,
+      "sha256": "a24382d336ddbc2e82025c3cba79ab676a5f536a8fe8f51efe54111dc5de549c",
+      "decoded_bytes": 41162,
+      "decoded_sha256": "44544c997b57287edb729f71af2304e88ad33d80bb054b2aff00263e34492e4c"
+    },
+    "time_rmsd_audit.log.gz": {
+      "bytes": 4139,
+      "sha256": "ccb6567aeb62a931ae382e220a7c1548ccbf3589a42f8b3622aad3e33a876c20",
+      "decoded_bytes": 43305,
+      "decoded_sha256": "fde096048cff0f68dab45e3f3d1cc3971242e58c58acf91bfebc16e0f11538b1"
+    },
+    "existing_policy_checks.log.gz": {
+      "bytes": 679,
+      "sha256": "66544189e35a8b470a550d45a3d4b1d0aa2b2e49ab4b92c2580bc6218ae6770b",
+      "decoded_bytes": 2667,
+      "decoded_sha256": "57b8ddf2720f8e98f330085a67e51c94ad341ef1fbf78b31b46536841b3894ad"
+    }
+  },
+  "validation": {
+    "workspace_tests": {
+      "command": "cargo test --workspace --locked --offline",
+      "passed": 519,
+      "failed": 0,
+      "ignored": 43
+    },
+    "benchmark_example_tests": {
+      "passed": 5,
+      "failed": 0
+    },
+    "fd009_example_tests": {
+      "passed": 3,
+      "failed": 0
+    },
+    "format": "pass",
+    "strict_clippy_workspace_all_targets": "pass",
+    "release_build": "pass",
+    "cli_status_and_help": "pass",
+    "aggregator_acceptance_tests": {
+      "passed": 8,
+      "failed": 0
+    },
+    "existing_benchmark_policy_tests": {
+      "passed": 18,
+      "failed": 0
+    }
+  },
+  "analysis_source_sha256": "6433fba39a5df9c1fceb9bc5cede6f63485e262f39c6c9bd44b3cd0b3a7115e6",
+  "independent_audit_source_sha256": "5b07e844cc6ab11d40413398349d4f72ba087784f950b25dec1b9571ea957302",
+  "plotting": {
+    "matplotlib_version": "3.10.8",
+    "source_sha256": "99661d1fb22d08abd17492ab635f2f00fe9ed64cc79630135b26cbb90cc31688"
+  },
+  "publication": {
+    "measured_local_source_commit": "105f29b60f2b1e2b4d2db763772d15a426924f83",
+    "published_equivalent_source_commit": "b1ee7c6267730e6578c7566140cb0208c8df30b3",
+    "identical_source_tree": "3ca39b57cfe46820ff2f5a382417dadc78335af5",
+    "method": "Git Data publication preserves the exact source tree; commit metadata differs. Original measured commit is retained in measured_source.bundle.",
+    "measured_source_bundle_sha256": "2166539076d019beeca612e06140e81810f0a39dd38f36ba40860e36547a7bea"
+  }
+}

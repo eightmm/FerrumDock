@@ -36,6 +36,25 @@ The historical starting point is the [bootstrap](bootstrap-validation.md).
 | Geometry scaling (PR #13) | CPU reference | `fd-core::geometry_metric` and `ScaledObjective` have fixed-chart derivative tests. Molecular integration and matched-quality ablations remain open. [Geometry experiment](geometry-aware-optimizer.md) |
 | Standalone Python tools (PRs #8/#10) | Prototype bridge and prepared latency runner | `tools/prepare_input.py` uses pinned RDKit/Meeko for selected PDB and SDF/SMILES. `benchmarks/compare_engines.py` records prepared single-complex latency. Dependency-free CI covers policy and metrics. Live bridge and comparator tests remain open. [Raw bridge](raw-preparation-bridge.md), [Engine runner](external-benchmark-runner.md) |
 
+### Controlled search comparison (2026-12-03)
+
+Runtime source `105f29b` implements a bounded WS04 / WS12 CPU evidence increment:
+validated shared raw initialization for MC/LGA/CSA, an existing-runtime
+comparison example, independent actual-work guards/counters, optional elapsed
+search-time budgets, and common/native output artifacts. The four prepared
+fixtures and seeds 42–44 produced 216 equal-evaluation and 216 equal-search-time
+runs. Both complete run sets and all saved candidate metrics passed independent
+validation. [Measured report](../benchmarks/search_policy_cpu_report.md),
+[protocol](../benchmarks/search_policy_protocol.md).
+
+This does not complete production search integration or the ordered local-solver
+selection experiment. BFGS and MC defaults are unchanged. Native failed-local
+work accounting differs from actual work when the benchmark deadline interrupts
+a solve; the observer records exact actual calls, while the runtime error-result
+contract remains an open WS04 task. Next gates are native accounting, the frozen
+local-solver comparison, broader untuned quality validation, and GPU execution
+evidence. RNA/DNA and solvation capabilities are not inferred from this pilot.
+
 Wave H/I/J integrate additional library modules and a standalone Pareto
 protocol; see the [module inventory](../PROJECT.md#workspace-and-implementation-evidence).
 The Rust candidate PTX is [bundled separately](../kernels/rust-ptx/fd_cuda_kernels.ptx);
