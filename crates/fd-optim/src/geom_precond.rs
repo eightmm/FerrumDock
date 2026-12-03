@@ -145,7 +145,7 @@ fn solve_scaled<O: Objective + ?Sized>(
     for (g, s) in result.gradient.iter_mut().zip(&metric.scale) {
         *g /= s;
     }
-    result.gradient_norm = result.gradient.iter().map(|g| g * g).sum::<f64>().sqrt();
+    result.gradient_norm = crate::norm(&result.gradient);
     if !result.point.iter().all(|v| v.is_finite()) {
         return Err(nonfinite("unscaled point"));
     }

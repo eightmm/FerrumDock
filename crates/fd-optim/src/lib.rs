@@ -351,7 +351,8 @@ fn evaluate_checked<O: Objective + ?Sized>(
     Ok(energy)
 }
 
-fn norm(values: &[f64]) -> f64 {
+/// Overflow- and underflow-safe Euclidean norm shared by all optimizers.
+pub(crate) fn norm(values: &[f64]) -> f64 {
     values.iter().fold(0.0_f64, |acc, x| acc.hypot(*x))
 }
 

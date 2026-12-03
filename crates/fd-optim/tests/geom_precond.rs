@@ -236,3 +236,40 @@ fn unscaling_overflow_is_reported_not_returned() {
         ));
     }
 }
+
+/// `E(z) = scale * z[0]`: a constant gradient whose square overflows.
+struct Linear(f64);
+impl Objective for Linear {
+    fn dimension(&self) -> usize {
+        1
+    }
+    fn evaluate(&self, z: &[f64], g: &mut [f64]) -> Result<f64, EvalError> {
+        validate_buffers(z, g, 1)?;
+        g[0] = self.0;
+        Ok(self.0 * z[0])
+    }
+}
+
+#[test]
+fn gradient_norm_uses_the_overflow_safe_norm() {
+    let identity = DiagonalMetric::identity(1).unwrap();
+    for scale in [1e200, 1e-200] {
+        let obj = Linear(scale);
+        let b = BfgsOptions {
+            max_iterations: 0,
+            ..BfgsOptions::default()
+        };
+        let l = LbfgsOptions {
+            max_iterations: 0,
+            ..LbfgsOptions::default()
+        };
+        let plain = minimize(&obj, &[0.0], &b).unwrap();
+        let pre = minimize_preconditioned_bfgs(&obj, &identity, &[0.0], &b).unwrap();
+        assert_eq!(plain.gradient_norm.to_bits(), pre.gradient_norm.to_bits());
+        assert_eq!(pre.gradient_norm, scale);
+        let plain = minimize_lbfgs(&obj, &[0.0], &l).unwrap();
+        let pre = minimize_preconditioned_lbfgs(&obj, &identity, &[0.0], &l).unwrap();
+        assert_eq!(plain.gradient_norm.to_bits(), pre.gradient_norm.to_bits());
+        assert_eq!(pre.gradient_norm, scale);
+    }
+}
