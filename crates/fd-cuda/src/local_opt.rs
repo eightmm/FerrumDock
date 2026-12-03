@@ -604,7 +604,8 @@ impl LocalOptPoseResult {
     }
 }
 
-/// Batched GPU local optimization outputs and timing breakdown.
+/// Batched GPU local optimization outputs and timing breakdown. Upload, kernel,
+/// and download intervals use events on the workspace stream. Total time is wall time.
 #[derive(Debug, Clone)]
 pub struct LocalOptBatchResult {
     pub results: Vec<LocalOptPoseResult>,
@@ -712,8 +713,10 @@ struct LocalOptCudaResources {
     /// Cooperative warp kernels (`opt00`, `opt01`).
     warp_functions: [crate::CudaFunction; 2],
     stream: crate::CudaStream,
+    upload_begin: crate::CudaEvent,
     begin: crate::CudaEvent,
     end: crate::CudaEvent,
+    download_end: crate::CudaEvent,
     atoms: crate::CudaBuffer<FdLocalOptAtomF32>,
     joints: crate::CudaBuffer<FdTorsionJointU32>,
     moving_atoms: crate::CudaBuffer<u32>,
@@ -947,7 +950,9 @@ impl GpuLocalOptWorkspace {
             warp_functions,
             stream,
             begin: crate::CudaEvent::create(Arc::clone(&context))?,
+            upload_begin: crate::CudaEvent::create(Arc::clone(&context))?,
             end: crate::CudaEvent::create(Arc::clone(&context))?,
+            download_end: crate::CudaEvent::create(Arc::clone(&context))?,
             atoms: atoms_buf,
             joints: joints_buf,
             moving_atoms: moving_buf,
@@ -1161,7 +1166,7 @@ impl GpuLocalOptWorkspace {
                 stream: &cuda.stream,
                 pending: &mut cuda.grid_in_flight,
             };
-            let transfer = Instant::now();
+            cuda.upload_begin.record(&cuda.stream)?;
             cuda.config
                 .copy_from_pinned_async(&cuda.pinned_config, 1, &cuda.stream)?;
             cuda.in_trans
@@ -1173,8 +1178,6 @@ impl GpuLocalOptWorkspace {
                 tor_len,
                 &cuda.stream,
             )?;
-            cuda.stream.synchronize()?;
-            let htod_ms = transfer.elapsed().as_secs_f64() * 1000.0;
 
             cuda.begin.record(&cuda.stream)?;
             function.launch_local_opt(
@@ -1206,10 +1209,7 @@ impl GpuLocalOptWorkspace {
                 mapping,
             )?;
             cuda.end.record(&cuda.stream)?;
-            cuda.end.synchronize()?;
-            let kernel_ms = f64::from(cuda.begin.elapsed_ms(&cuda.end)?);
 
-            let transfer = Instant::now();
             cuda.out_trans
                 .copy_to_pinned_async(&mut cuda.pinned_out_trans, n, &cuda.stream)?;
             cuda.out_quat
@@ -1221,9 +1221,12 @@ impl GpuLocalOptWorkspace {
             )?;
             cuda.out_summary
                 .copy_to_pinned_async(&mut cuda.pinned_out_summary, n, &cuda.stream)?;
+            cuda.download_end.record(&cuda.stream)?;
             cuda.stream.synchronize()?;
-            let dtoh_ms = transfer.elapsed().as_secs_f64() * 1000.0;
             pending.complete();
+            let htod_ms = f64::from(cuda.upload_begin.elapsed_ms(&cuda.begin)?);
+            let kernel_ms = f64::from(cuda.begin.elapsed_ms(&cuda.end)?);
+            let dtoh_ms = f64::from(cuda.end.elapsed_ms(&cuda.download_end)?);
 
             let host_out_trans = &cuda.pinned_out_trans.as_slice()?[..n];
             let host_out_quat = &cuda.pinned_out_quat.as_slice()?[..n];

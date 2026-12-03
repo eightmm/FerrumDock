@@ -1328,6 +1328,59 @@ mod tests {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[test]
     #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+    fn live_mc_failed_initialization_respects_each_budget_and_retry_limit() {
+        let session = crate::CudaSession::new(0).unwrap();
+        let (grid, mut ligand, pose) = live_mc_fixture(&session);
+        // The coincident pair stays singular after every rigid mutation.
+        ligand.atoms.push(ligand.atoms[0]);
+        ligand.intra_pairs.push(FdIntraPairU32 {
+            atom_a: 0,
+            atom_b: 1,
+        });
+        let budgets = [0, 2, 7];
+        let specs = budgets.map(|budget| ChainInitSpec {
+            seed: 42,
+            ligand_identity_hash: 17,
+            logical_chain_id: budget as usize,
+            eval_budget: Some(budget),
+        });
+        let mut ws = GpuMcWorkspace::with_warp_policy(
+            &grid,
+            &ligand,
+            grid.profile().default_weights(),
+            specs.len(),
+            McWarpPolicy::Fixed(McChunkMode::Warp4),
+        )
+        .unwrap();
+        ws.init_chains_with_specs(&vec![pose; specs.len()], &specs)
+            .unwrap();
+        for steps in [0, 3] {
+            let out = ws
+                .run_chunk(
+                    &grid,
+                    McChunkOptions {
+                        chunk_steps: steps,
+                        ..McChunkOptions::default()
+                    },
+                )
+                .unwrap();
+            for (chain, budget) in out.chains.iter().zip(budgets) {
+                let st = chain.state;
+                let used = budget.min(4);
+                assert_eq!(st.initialized, 2);
+                assert_eq!(st.has_best, 0);
+                assert_eq!(st.total_evaluations, used);
+                assert_eq!(st.proposals_rejected_local, used);
+                assert_eq!(st.proposals_attempted, 0);
+                assert_eq!(st.remaining_evals, budget - used);
+                assert_eq!(st.budget_exhausted, u32::from(used == budget));
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
     fn live_mc_workspace_drains_in_flight_on_drop_and_respects_stop_submissions() {
         let session = crate::CudaSession::new(0).unwrap();
         let (grid, ligand, pose) = live_mc_fixture(&session);

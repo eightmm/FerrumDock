@@ -7,12 +7,13 @@ and own experimental scoring are separate workstreams.
 
 ## Current evidence
 
-- `device/fd-cuda-kernels/src/lib.rs::fd_vina_build_grid_f32` and
-  `kernels/vina_grid_eval.cu` tile receptor sites in shared memory
-  but scan all sites per grid node and probe class. The Rust kernel
-  uses FP64 distance/sum and exp_neg_f64; stored maps are FP32.
-- `fd-cuda/src/grid.rs::build_grid_with_module` copies the whole
-  map to host for finite-value validation.
+- `device/fd-cuda-kernels/src/lib.rs::fd_vina_build_grid_checked_f32` (plus
+  `fd_vina_build_grid_f32`) tiles receptor sites in shared memory
+  but scans all sites per grid node and probe class. The Rust kernel
+  uses FP64 distance/sum and `exp_neg_f64`; stored maps are FP32.
+- `fd-cuda/src/grid.rs::build_grid_on_device` validates grid outputs on device via a
+  4-byte `nonfinite_flag` inside `fd_vina_build_grid_checked_f32` instead of
+  copying the whole grid back to the host.
 - `pair_eval_profile` in the CUDA Rust device crate computes distance,
   radius sum, interaction flags and exponentials for each movable
   intraligand pair. The cooperative local optimizer includes warp
@@ -27,7 +28,7 @@ and own experimental scoring are separate workstreams.
 
 ## P0. Profile before modifying
 
-Pin artifact (bundled C++ versus Rust PTX), GPU/driver, fixed starts,
+Pin artifact (bundled Rust PTX SHA-256), GPU/driver, fixed starts,
 exact scorer and optimizer, same inputs/box and numerical conventions.
 Collect stage wall/device times for grid build, receptor lookup,
 intraligand pair evaluation, Cartesian/pose gradient, line-search

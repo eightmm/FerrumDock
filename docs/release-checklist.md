@@ -68,6 +68,27 @@ verification before rescoring.
   completed a single-seed `3ptb` Rust CUDA and CPU FP64 smoke run. Wider
   quality, throughput and physical multi-GPU validation remain open.
 
+- **Wave O16B pure-Rust CUDA host pipelining & Blackwell triage (2026-12-04):**
+  Lands CUDA stream event timing/pipelining in `fd-cuda/src/local_opt.rs`
+  (removing one intermediate `stream.synchronize()` and one
+  `cuda.end.synchronize()` per batch),
+  zero-copy singleton group slicing in `fd-cuda/src/cross_ligand.rs`,
+  `live_mc_failed_initialization_respects_each_budget_and_retry_limit` in
+  `fd-cuda/src/mc.rs`, and `scoring-hotpath-optimization.md` PTX cleanup,
+  keeping the `8170aae` bundled Rust PTX unchanged (`76b339b2...`). Paired
+  Blackwell comparison against `8170aae` (under concurrent background GPU load
+  from another workstation process) passed all 4 `cr07` cases (`3ptb/Opt00Bfgs`
+  `host_loop` `154.484 -> 122.752 ms`, `resident_total` `114.478 ms`;
+  `ws05_ragged_blackwell` ragged median `182.710 ms` vs sequential homogeneous
+  `224.174 ms`). Kernel experiments from the raw O16B proposal (`OptCtx<'a>`
+  pointer fields, `#[inline(always)]` on `eval_chart_pose_warp`, and merged MC
+  chunk loop) were rejected after live Blackwell tests showed `fd_o7_resident_mc_bench`
+  (`392.7 -> 402.1 ms` single, `405.3 -> 416.0 ms` packed), `cr08` (+9–20%), and
+  `cr07` (`3ptb/Opt00Bfgs` assertion failure `78.859 ms` vs `64.503 ms`) regressions.
+  Broadening `McWarpPolicy::Auto` to `Warp1`/`Warp2` on `1stp` was likewise
+  rejected after `FD_CUDA_MC_WARPS_PER_BLOCK=1,2` failed `cr07` chunk-split
+  determinism (`8 == 4 + 4`).
+
 - **Waves L–N single-GPU RTX PRO 6000 Blackwell updates (2026-12-03):**
   - Wave L (`7662325`): historical 48-run CR-08 Rust-vs-C++ PTX comparison recorded in
     [CR-08 report](../benchmarks/cr08_rust_vs_cpp_report.md) and

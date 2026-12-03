@@ -17,6 +17,7 @@ use crate::{
     LocalOptLigandDesc, LocalOptOptions, LocalOptPoseF32, LocalOptPoseResult,
     LocalOptVariantParams,
 };
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
@@ -358,29 +359,40 @@ pub fn run_plan<L: GroupLauncher>(
 
     for group in buckets.iter().flat_map(|b| &b.groups) {
         let t = Instant::now();
-        let mut packed = Vec::with_capacity(group.total_poses);
-        for &i in &group.requests {
-            packed.extend_from_slice(&requests[i].poses);
-        }
+        let first = &requests[group.requests[0]];
+        let packed = if group.requests.len() == 1 {
+            Cow::Borrowed(first.poses.as_slice())
+        } else {
+            let mut poses = Vec::with_capacity(group.total_poses);
+            for &i in &group.requests {
+                poses.extend_from_slice(&requests[i].poses);
+            }
+            Cow::Owned(poses)
+        };
         timing.pack_ms += ms(t);
 
         timing.launches += 1;
-        let launched = launcher.launch(&requests[group.requests[0]], &packed);
+        let launched = launcher.launch(first, &packed);
 
         let t = Instant::now();
-        let mut offset = 0usize;
-        for &i in &group.requests {
-            let r = &requests[i];
-            let n = r.poses.len();
-            let result = match &launched {
-                Err(e) => Err(e.clone()),
-                Ok(out) if out.results.len() != packed.len() => Err(format!(
+        let mut results = launched.and_then(|out| {
+            timing.kernel_ms += out.kernel_ms;
+            timing.setup_ms += out.setup_ms;
+            if out.results.len() != packed.len() {
+                return Err(format!(
                     "launch returned {} results for {} poses",
                     out.results.len(),
                     packed.len()
-                )),
-                Ok(out) => {
-                    let poses = out.results[offset..offset + n].to_vec();
+                ));
+            }
+            Ok(out.results.into_iter())
+        });
+        for &i in &group.requests {
+            let r = &requests[i];
+            let result = match &mut results {
+                Err(e) => Err(e.clone()),
+                Ok(remaining) => {
+                    let poses: Vec<_> = remaining.by_ref().take(r.poses.len()).collect();
                     if poses
                         .iter()
                         .any(|p| p.pose.torsions.len() != r.ligand.joints.len())
@@ -396,13 +408,8 @@ pub fn run_plan<L: GroupLauncher>(
                 num_atoms: r.ligand.atoms.len(),
                 result,
             });
-            offset += n;
         }
         timing.unpack_ms += ms(t);
-        if let Ok(out) = &launched {
-            timing.kernel_ms += out.kernel_ms;
-            timing.setup_ms += out.setup_ms;
-        }
     }
     timing.wall_ms = ms(wall);
     BatchReport {
