@@ -1,6 +1,10 @@
 use fd_core::Vec3;
-use fd_scoring::ferrum::{evaluate_s0, FerrumAtom, IntraPair, IntraScale};
-use fd_scoring::ferrum_interactions::{evaluate, ChargeGroup, InteractionFeatures};
+use fd_scoring::ferrum::{
+    evaluate_s0, evaluate_s1, FerrumAtom, IntraPair, IntraScale, S1_PROFILE_ID,
+};
+use fd_scoring::ferrum_interactions::{
+    evaluate, ChargeGroup, HbondFeatures, HbondSite, InteractionFeatures,
+};
 
 fn atom(z: u8, x: f64, y: f64, z_coord: f64) -> FerrumAtom {
     FerrumAtom {
@@ -103,6 +107,7 @@ fn hydrophobic_saturation_charge_sign_and_gradients() {
             members: vec![(0, 1.0)],
             charge: -1,
         }],
+        ..Default::default()
     };
     let lf = InteractionFeatures {
         hydrophobes: vec![0],
@@ -110,6 +115,7 @@ fn hydrophobic_saturation_charge_sign_and_gradients() {
             members: vec![(0, 0.25), (1, 0.75)],
             charge: 1,
         }],
+        ..Default::default()
     };
     let result = evaluate(&rec, &lig, &rf, &lf).unwrap();
     assert!(result.hydrophobic > -0.25 && result.hydrophobic < 0.0);
@@ -140,4 +146,238 @@ fn hydrophobic_saturation_charge_sign_and_gradients() {
     let mut invalid = lf.clone();
     invalid.charge_groups[0].members[0].1 = 0.1;
     assert!(evaluate(&rec, &lig, &rf, &invalid).is_err());
+}
+
+fn site(atom: usize, neighbors: &[usize], target_cosine: f64) -> HbondSite {
+    HbondSite {
+        atom,
+        neighbors: neighbors.to_vec(),
+        target_cosine,
+    }
+}
+
+/// Two idealized H-bonds, perturbed so the cone gates sit on their slopes:
+/// a ligand donor (N0, neighbors C1/C2) to a receptor acceptor (O1, neighbor
+/// C0), and a receptor donor (N3, neighbors C2/C4) to a ligand acceptor (O3,
+/// neighbor C4). Receptor C5 touches ligand C1 hydrophobically; O1 (-1) and
+/// N0 (+1) form a screened charge pair.
+fn hbond_fixture() -> (
+    Vec<FerrumAtom>,
+    Vec<FerrumAtom>,
+    InteractionFeatures,
+    InteractionFeatures,
+) {
+    let rec = vec![
+        atom(6, -1.21, -0.03, 0.05),
+        atom(8, 0.05, 0.0, -0.04),
+        atom(6, -1.182, 0.72, 8.0),
+        atom(7, 0.0, 0.0, 8.0),
+        atom(6, 1.172, 0.7, 8.03),
+        atom(6, 3.0, 6.4, 0.0),
+    ];
+    let lig = vec![
+        atom(7, 1.55, 2.431, 0.12),
+        atom(6, 2.9, 2.611, -0.1),
+        atom(6, 0.65, 3.774, 0.08),
+        atom(8, -0.1, -2.78, 8.1),
+        atom(6, 1.125, -3.565, 8.04),
+    ];
+    let rf = InteractionFeatures {
+        hydrophobes: vec![5],
+        charge_groups: vec![ChargeGroup {
+            members: vec![(1, 1.0)],
+            charge: -1,
+        }],
+        hbond: HbondFeatures {
+            donors: vec![site(3, &[2, 4], 1.0)],
+            acceptors: vec![site(1, &[0], 0.5)],
+        },
+    };
+    let lf = InteractionFeatures {
+        hydrophobes: vec![1],
+        charge_groups: vec![ChargeGroup {
+            members: vec![(0, 1.0)],
+            charge: 1,
+        }],
+        hbond: HbondFeatures {
+            donors: vec![site(0, &[1, 2], 1.0)],
+            acceptors: vec![site(3, &[4], 0.5)],
+        },
+    };
+    (rec, lig, rf, lf)
+}
+
+#[test]
+fn hydrogen_bond_terms_are_active_and_gradients_match_finite_differences() {
+    let (rec, lig, rf, lf) = hbond_fixture();
+    let e = evaluate(&rec, &lig, &rf, &lf).unwrap();
+    // Both donor->acceptor and acceptor<-donor rows contribute, and the term
+    // stays below the saturation bound of one epsilon per row.
+    assert!(
+        e.hydrogen_bond < -0.05,
+        "H-bond term is inactive: {}",
+        e.hydrogen_bond
+    );
+    assert!(e.hydrogen_bond > -2.0);
+    // Disable each side and require its own non-zero contribution.
+    let mut no_acceptors = lf.clone();
+    no_acceptors.hbond.acceptors.clear();
+    let donor_only = evaluate(&rec, &lig, &rf, &no_acceptors)
+        .unwrap()
+        .hydrogen_bond;
+    let mut no_donors = lf.clone();
+    no_donors.hbond.donors.clear();
+    let acceptor_only = evaluate(&rec, &lig, &rf, &no_donors).unwrap().hydrogen_bond;
+    assert!(
+        donor_only < -0.01,
+        "ligand donor row inactive: {donor_only}"
+    );
+    assert!(
+        acceptor_only < -0.01,
+        "receptor donor row inactive: {acceptor_only}"
+    );
+    close(donor_only + acceptor_only, e.hydrogen_bond, 1e-12);
+
+    // Every ligand coordinate, including the neighbor atoms that define the
+    // cone axes, against central differences of the total interaction energy.
+    let h = 1e-6;
+    let total = |ligand: &[FerrumAtom]| {
+        let e = evaluate(&rec, ligand, &rf, &lf).unwrap();
+        e.hydrophobic + e.hydrogen_bond + e.screened_formal_charge
+    };
+    let mut worst: f64 = 0.0;
+    for i in 0..lig.len() {
+        for axis in 0..3 {
+            let shifted = |delta: f64| {
+                let mut changed = lig.clone();
+                match axis {
+                    0 => changed[i].position.x += delta,
+                    1 => changed[i].position.y += delta,
+                    _ => changed[i].position.z += delta,
+                }
+                total(&changed)
+            };
+            let numeric = (shifted(h) - shifted(-h)) / (2.0 * h);
+            let g = e.ligand_gradients[i];
+            let analytic = [g.x, g.y, g.z][axis];
+            worst = worst.max((analytic - numeric).abs());
+            close(analytic, numeric, 1e-6);
+        }
+    }
+    println!("hbond+hydrophobic+charge worst FD error {worst:e}");
+    assert!(worst < 1e-6, "worst finite-difference error {worst:e}");
+    // The neighbor-defined axes carry real gradient (not only the site atom).
+    assert!(e.ligand_gradients[1].norm() > 1e-4 && e.ligand_gradients[4].norm() > 1e-4);
+}
+
+#[test]
+fn hydrogen_bond_terms_are_rigid_motion_invariant_and_fail_closed() {
+    let (rec, lig, rf, lf) = hbond_fixture();
+    let base = evaluate(&rec, &lig, &rf, &lf).unwrap();
+    // Rotating the ligand about its donor without moving the receptor changes
+    // geometry; translating everything together must not.
+    let shift = Vec3::new(5.0, -3.0, 2.0);
+    let move_all = |atoms: &[FerrumAtom]| -> Vec<FerrumAtom> {
+        atoms
+            .iter()
+            .map(|a| FerrumAtom {
+                position: a.position + shift,
+                ..*a
+            })
+            .collect()
+    };
+    let moved = evaluate(&move_all(&rec), &move_all(&lig), &rf, &lf).unwrap();
+    close(moved.hydrogen_bond, base.hydrogen_bond, 1e-10);
+    // Beyond the 4.1 A cutoff the pair vanishes with zero gradient.
+    let far: Vec<FerrumAtom> = lig
+        .iter()
+        .map(|a| FerrumAtom {
+            position: a.position + Vec3::new(30.0, 0.0, 0.0),
+            ..*a
+        })
+        .collect();
+    let gone = evaluate(&rec, &far, &rf, &lf).unwrap();
+    assert_eq!(gone.hydrogen_bond, 0.0);
+
+    let mut bad = lf.clone();
+    bad.hbond.donors[0].neighbors.clear();
+    assert!(evaluate(&rec, &lig, &rf, &bad).is_err());
+    let mut bad = lf.clone();
+    bad.hbond.donors[0].neighbors = vec![0, 1];
+    assert!(
+        evaluate(&rec, &lig, &rf, &bad).is_err(),
+        "site as its own neighbor"
+    );
+    let mut bad = lf.clone();
+    bad.hbond.acceptors[0].target_cosine = 1.5;
+    assert!(evaluate(&rec, &lig, &rf, &bad).is_err());
+    let mut bad = lf.clone();
+    bad.hbond.acceptors[0].atom = 99;
+    assert!(evaluate(&rec, &lig, &rf, &bad).is_err());
+    let mut bad = lf.clone();
+    bad.hbond.acceptors.push(site(3, &[4], 0.5));
+    assert!(
+        evaluate(&rec, &lig, &rf, &bad).is_err(),
+        "duplicate acceptor"
+    );
+}
+
+#[test]
+fn s1_is_s0_plus_interactions_with_matching_gradients() {
+    let (rec, lig, rf, lf) = hbond_fixture();
+    let pairs = [IntraPair {
+        a: 1,
+        b: 2,
+        scale: IntraScale::Nonbonded,
+    }];
+    let s1 = evaluate_s1(&rec, &lig, &pairs, &rf, &lf).unwrap();
+    let s0 = evaluate_s0(&rec, &lig, &pairs).unwrap();
+    let interactions = evaluate(&rec, &lig, &rf, &lf).unwrap();
+    assert_eq!(s1.terms.physical, s0.terms);
+    close(
+        s1.terms.total(),
+        s0.terms.total()
+            + interactions.hydrophobic
+            + interactions.hydrogen_bond
+            + interactions.screened_formal_charge,
+        1e-12,
+    );
+    assert!(S1_PROFILE_ID.starts_with("ferrum-s1-"));
+    for term in [
+        s1.terms.hydrophobic,
+        s1.terms.hydrogen_bond,
+        s1.terms.screened_formal_charge,
+        s1.terms.physical.inter_lj_attractive,
+    ] {
+        assert!(term != 0.0, "every S1 component is exercised");
+    }
+    // Total S1 gradient against central differences, every coordinate.
+    let h = 1e-6;
+    let mut worst: f64 = 0.0;
+    for i in 0..lig.len() {
+        for axis in 0..3 {
+            let at = |delta: f64| {
+                let mut changed = lig.clone();
+                match axis {
+                    0 => changed[i].position.x += delta,
+                    1 => changed[i].position.y += delta,
+                    _ => changed[i].position.z += delta,
+                }
+                evaluate_s1(&rec, &changed, &pairs, &rf, &lf)
+                    .unwrap()
+                    .terms
+                    .total()
+            };
+            let numeric = (at(h) - at(-h)) / (2.0 * h);
+            let g = s1.ligand_gradients[i];
+            worst = worst.max(([g.x, g.y, g.z][axis] - numeric).abs());
+        }
+    }
+    println!("S1 total worst FD error {worst:e}");
+    assert!(worst < 1e-6, "worst S1 finite-difference error {worst:e}");
+    // S1 without any features degenerates to S0.
+    let empty = InteractionFeatures::default();
+    let bare = evaluate_s1(&rec, &lig, &pairs, &empty, &empty).unwrap();
+    assert_eq!(bare.terms.total(), s0.terms.total());
+    assert_eq!(bare.ligand_gradients, s0.ligand_gradients);
 }

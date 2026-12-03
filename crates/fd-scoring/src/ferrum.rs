@@ -3,6 +3,7 @@
 //! (kcal/mol), but are NOT calibrated affinities or an external force field.
 //! See docs/ferrumscore-effdock.md for the pinned source and scope.
 use crate::custom::QuinticSwitch;
+use crate::ferrum_interactions::{self, InteractionFeatures};
 use fd_core::{EvalError, Vec3};
 use std::collections::BTreeSet;
 
@@ -210,5 +211,69 @@ pub fn evaluate_s0(
     Ok(PhysicalEvaluation {
         terms,
         ligand_gradients: gradients,
+    })
+}
+
+pub const S1_PROFILE_ID: &str = "ferrum-s1-eff-ff-2.2-int-1.6-partial-v1";
+
+/// Energy components of the fixed-parameter S1 reference, kcal/mol.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct S1Terms {
+    pub physical: PhysicalTerms,
+    pub hydrophobic: f64,
+    pub hydrogen_bond: f64,
+    pub screened_formal_charge: f64,
+}
+
+impl S1Terms {
+    pub fn interaction_total(self) -> f64 {
+        self.hydrophobic + self.hydrogen_bond + self.screened_formal_charge
+    }
+
+    pub fn total(self) -> f64 {
+        self.physical.total() + self.interaction_total()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct S1Evaluation {
+    pub terms: S1Terms,
+    /// Derivatives dE/dx (not forces) of [`S1Terms::total`], in heavy-atom order.
+    pub ligand_gradients: Vec<Vec3>,
+}
+
+/// Fixed-parameter FerrumScore S1 (partial): S0 physical terms plus the EFF
+/// hydrophobic, heavy-atom hydrogen-bond and screened formal-charge terms,
+/// all with analytic ligand gradients. Pi stacking, cation-pi, halogen, metal
+/// and torsion-strain terms are not part of this profile. Feature membership is
+/// supplied by the caller; nothing is inferred from elements or XS labels.
+pub fn evaluate_s1(
+    receptor: &[FerrumAtom],
+    ligand: &[FerrumAtom],
+    intra_pairs: &[IntraPair],
+    receptor_features: &InteractionFeatures,
+    ligand_features: &InteractionFeatures,
+) -> Result<S1Evaluation, EvalError> {
+    let physical = evaluate_s0(receptor, ligand, intra_pairs)?;
+    let interaction =
+        ferrum_interactions::evaluate(receptor, ligand, receptor_features, ligand_features)?;
+    let ligand_gradients: Vec<Vec3> = physical
+        .ligand_gradients
+        .iter()
+        .zip(&interaction.ligand_gradients)
+        .map(|(a, b)| *a + *b)
+        .collect();
+    let terms = S1Terms {
+        physical: physical.terms,
+        hydrophobic: interaction.hydrophobic,
+        hydrogen_bond: interaction.hydrogen_bond,
+        screened_formal_charge: interaction.screened_formal_charge,
+    };
+    if !terms.total().is_finite() || ligand_gradients.iter().any(|g| !g.is_finite()) {
+        return Err(EvalError::NonFinite("FerrumScore S1 evaluation"));
+    }
+    Ok(S1Evaluation {
+        terms,
+        ligand_gradients,
     })
 }
