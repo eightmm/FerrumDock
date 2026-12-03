@@ -870,6 +870,53 @@ mod linux {
             profile_id: u32,
             out: &CudaBuffer<f32>,
         ) -> Result<(), CudaError> {
+            self.launch_grid_build_inner(
+                stream,
+                receptor,
+                num_receptor_atoms,
+                header,
+                weights,
+                profile_id,
+                out,
+                None,
+            )
+        }
+        /// Launch `fd_vina_build_grid_checked_f32` with a 4-byte non-finite atomic flag.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn launch_grid_build_checked(
+            &self,
+            stream: &CudaStream,
+            receptor: &CudaBuffer<crate::FdAtomSiteF32>,
+            num_receptor_atoms: u32,
+            header: crate::FdGridHeaderF32,
+            weights: crate::FdVinaWeightsF32,
+            profile_id: u32,
+            out: &CudaBuffer<f32>,
+            nonfinite_flag: &CudaBuffer<u32>,
+        ) -> Result<(), CudaError> {
+            self.launch_grid_build_inner(
+                stream,
+                receptor,
+                num_receptor_atoms,
+                header,
+                weights,
+                profile_id,
+                out,
+                Some(nonfinite_flag),
+            )
+        }
+        #[allow(clippy::too_many_arguments)]
+        fn launch_grid_build_inner(
+            &self,
+            stream: &CudaStream,
+            receptor: &CudaBuffer<crate::FdAtomSiteF32>,
+            num_receptor_atoms: u32,
+            header: crate::FdGridHeaderF32,
+            weights: crate::FdVinaWeightsF32,
+            profile_id: u32,
+            out: &CudaBuffer<f32>,
+            nonfinite_flag: Option<&CudaBuffer<u32>>,
+        ) -> Result<(), CudaError> {
             let context = &self.module.context;
             let nodes = (header.nx as usize)
                 .checked_mul(header.ny as usize)
@@ -886,6 +933,7 @@ mod linux {
                 || profile_id > 1
                 || receptor.len < (num_receptor_atoms as usize).max(1)
                 || out.len < values
+                || nonfinite_flag.is_some_and(|f| f.len == 0 || !Arc::ptr_eq(context, &f.context))
                 || ![&stream.context, &receptor.context, &out.context]
                     .iter()
                     .all(|c| Arc::ptr_eq(context, c))
@@ -903,7 +951,8 @@ mod linux {
                 profile_id,
                 out.ptr,
             );
-            let mut args = [
+            let mut nf = nonfinite_flag.map_or(0, |f| f.ptr);
+            let mut args6 = [
                 (&mut n as *mut u32).cast(),
                 (&mut r as *mut u64).cast(),
                 (&mut h as *mut crate::FdGridHeaderF32).cast(),
@@ -911,14 +960,26 @@ mod linux {
                 (&mut p as *mut u32).cast(),
                 (&mut o as *mut u64).cast(),
             ];
-            // SAFETY: arguments match fd_vina_build_grid_f32: by-value header and weights
-            // are #[repr(C)] records whose size and alignment equal the C ABI (checked by
-            // tests and static_assert), so the driver copies them from these live locals.
-            // receptor holds >= num_receptor_atoms records (or a dummy), out holds
-            // num_types * nodes floats, and the kernel writes only out[type * nodes + node]
-            // for node < nodes and type < num_types. gridDim.y = num_types <= 19 and
-            // blockDim.x = 128 match the kernel's indexing. All buffers share this context
-            // and the caller synchronizes before reading or freeing them.
+            let mut args7 = [
+                args6[0],
+                args6[1],
+                args6[2],
+                args6[3],
+                args6[4],
+                args6[5],
+                (&mut nf as *mut u64).cast(),
+            ];
+            let args_ptr = if nonfinite_flag.is_some() {
+                args7.as_mut_ptr()
+            } else {
+                args6.as_mut_ptr()
+            };
+            // SAFETY: arguments match `fd_vina_build_grid_f32` (6 params) or
+            // `fd_vina_build_grid_checked_f32` (7 params, adding `nonfinite_flag`): by-value
+            // header and weights are #[repr(C)] records matching the C ABI, receptor holds >=
+            // num_receptor_atoms records (or a dummy), out holds num_types * nodes floats,
+            // nonfinite_flag holds >= 1 u32, and all buffers share this context and stay live
+            // until stream synchronization completes.
             check("cuLaunchKernel", unsafe {
                 (context.driver.launch)(
                     self.handle,
@@ -930,7 +991,7 @@ mod linux {
                     1,
                     0,
                     stream.handle,
-                    args.as_mut_ptr(),
+                    args_ptr,
                     std::ptr::null_mut(),
                 )
             })

@@ -255,77 +255,11 @@ pub struct GpuMcWorkspace {
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     context: std::sync::Arc<crate::CudaContext>,
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    function: crate::CudaFunction,
+    cuda: Option<McCudaResources>,
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     profile: CudaScoringProfile,
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    stream: crate::CudaStream,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    atoms: crate::CudaBuffer<FdLocalOptAtomF32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    joints: crate::CudaBuffer<FdTorsionJointU32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    moving_atoms: crate::CudaBuffer<u32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    pairs: crate::CudaBuffer<FdIntraPairU32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    weights: crate::CudaBuffer<FdVinaWeightsF32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    mc_config: crate::CudaBuffer<FdMcConfigF32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    chain_states: crate::CudaBuffer<FdMcChainStateF32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    cur_trans: crate::CudaBuffer<FdVec3F32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    cur_quat: crate::CudaBuffer<FdVec4F32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    cur_torsions: crate::CudaBuffer<f32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    best_trans: crate::CudaBuffer<FdVec3F32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    best_quat: crate::CudaBuffer<FdVec4F32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    best_torsions: crate::CudaBuffer<f32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    trial_in_trans: crate::CudaBuffer<FdVec3F32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    trial_in_quat: crate::CudaBuffer<FdVec4F32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    trial_in_torsions: crate::CudaBuffer<f32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    trial_out_trans: crate::CudaBuffer<FdVec3F32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    trial_out_quat: crate::CudaBuffer<FdVec4F32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    trial_out_torsions: crate::CudaBuffer<f32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    trial_out_summary: crate::CudaBuffer<FdLocalOptSummaryF32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    work_coords: crate::CudaBuffer<FdVec3F32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    work_atom_grads: crate::CudaBuffer<FdVec3F32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    work_vecs: crate::CudaBuffer<f32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    work_hessian: crate::CudaBuffer<f32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     weights_host: FdVinaWeightsF32,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    pinned_mc_cfg: crate::CudaHostPinned<FdMcConfigF32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    pinned_states: crate::CudaHostPinned<FdMcChainStateF32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    pinned_cur_t: crate::CudaHostPinned<FdVec3F32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    pinned_cur_q: crate::CudaHostPinned<FdVec4F32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    pinned_cur_tor: crate::CudaHostPinned<f32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    pinned_best_t: crate::CudaHostPinned<FdVec3F32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    pinned_best_q: crate::CudaHostPinned<FdVec4F32>,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    pinned_best_tor: crate::CudaHostPinned<f32>,
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     pivot_ref: [f32; 3],
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -348,11 +282,56 @@ pub struct GpuMcWorkspace {
     poisoned: bool,
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+struct McCudaResources {
+    function: crate::CudaFunction,
+    stream: crate::CudaStream,
+    atoms: crate::CudaBuffer<FdLocalOptAtomF32>,
+    joints: crate::CudaBuffer<FdTorsionJointU32>,
+    moving_atoms: crate::CudaBuffer<u32>,
+    pairs: crate::CudaBuffer<FdIntraPairU32>,
+    weights: crate::CudaBuffer<FdVinaWeightsF32>,
+    mc_config: crate::CudaBuffer<FdMcConfigF32>,
+    chain_states: crate::CudaBuffer<FdMcChainStateF32>,
+    cur_trans: crate::CudaBuffer<FdVec3F32>,
+    cur_quat: crate::CudaBuffer<FdVec4F32>,
+    cur_torsions: crate::CudaBuffer<f32>,
+    best_trans: crate::CudaBuffer<FdVec3F32>,
+    best_quat: crate::CudaBuffer<FdVec4F32>,
+    best_torsions: crate::CudaBuffer<f32>,
+    trial_in_trans: crate::CudaBuffer<FdVec3F32>,
+    trial_in_quat: crate::CudaBuffer<FdVec4F32>,
+    trial_in_torsions: crate::CudaBuffer<f32>,
+    trial_out_trans: crate::CudaBuffer<FdVec3F32>,
+    trial_out_quat: crate::CudaBuffer<FdVec4F32>,
+    trial_out_torsions: crate::CudaBuffer<f32>,
+    trial_out_summary: crate::CudaBuffer<FdLocalOptSummaryF32>,
+    work_coords: crate::CudaBuffer<FdVec3F32>,
+    work_atom_grads: crate::CudaBuffer<FdVec3F32>,
+    work_vecs: crate::CudaBuffer<f32>,
+    work_hessian: crate::CudaBuffer<f32>,
+    pinned_mc_cfg: crate::CudaHostPinned<FdMcConfigF32>,
+    pinned_states: crate::CudaHostPinned<FdMcChainStateF32>,
+    pinned_cur_t: crate::CudaHostPinned<FdVec3F32>,
+    pinned_cur_q: crate::CudaHostPinned<FdVec4F32>,
+    pinned_cur_tor: crate::CudaHostPinned<f32>,
+    pinned_best_t: crate::CudaHostPinned<FdVec3F32>,
+    pinned_best_q: crate::CudaHostPinned<FdVec4F32>,
+    pinned_best_tor: crate::CudaHostPinned<f32>,
+}
+
 impl Drop for GpuMcWorkspace {
     fn drop(&mut self) {
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-        if self.in_flight || self.poisoned {
-            let _ = self.stream.synchronize();
+        if let Some(cuda) = self.cuda.take() {
+            if (self.in_flight || self.poisoned)
+                && cuda.stream.synchronize().is_err()
+                && self.context.synchronize().is_err()
+            {
+                // CUDA may still access device and pinned buffers after a failed wait.
+                self.context.stop_submissions();
+                std::mem::forget(cuda);
+            }
             self.in_flight = false;
         }
     }
@@ -471,68 +450,73 @@ impl GpuMcWorkspace {
 
             Ok(Self {
                 workspace_id: NEXT_WORKSPACE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                chain_states: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
-                cur_trans: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
-                cur_quat: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
-                cur_torsions: crate::CudaBuffer::alloc(Arc::clone(&context), tor_work.max(1))?,
-                best_trans: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
-                best_quat: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
-                best_torsions: crate::CudaBuffer::alloc(Arc::clone(&context), tor_work.max(1))?,
-                trial_in_trans: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
-                trial_in_quat: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
-                trial_in_torsions: crate::CudaBuffer::alloc(Arc::clone(&context), tor_work.max(1))?,
-                trial_out_trans: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
-                trial_out_quat: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
-                trial_out_torsions: crate::CudaBuffer::alloc(
-                    Arc::clone(&context),
-                    tor_work.max(1),
-                )?,
-                trial_out_summary: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
-                work_coords: crate::CudaBuffer::alloc(Arc::clone(&context), atom_work)?,
-                work_atom_grads: crate::CudaBuffer::alloc(Arc::clone(&context), atom_work)?,
-                work_vecs: crate::CudaBuffer::alloc(Arc::clone(&context), vec_work)?,
-                work_hessian: crate::CudaBuffer::alloc(Arc::clone(&context), hess_work)?,
                 grid_id: grid.grid_id(),
                 context: Arc::clone(&context),
-                function,
+                cuda: Some(McCudaResources {
+                    function,
+                    stream,
+                    atoms: atoms_buf,
+                    joints: joints_buf,
+                    moving_atoms: moving_buf,
+                    pairs: pairs_buf,
+                    weights: weights_buf,
+                    mc_config,
+                    chain_states: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
+                    cur_trans: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
+                    cur_quat: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
+                    cur_torsions: crate::CudaBuffer::alloc(Arc::clone(&context), tor_work.max(1))?,
+                    best_trans: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
+                    best_quat: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
+                    best_torsions: crate::CudaBuffer::alloc(Arc::clone(&context), tor_work.max(1))?,
+                    trial_in_trans: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
+                    trial_in_quat: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
+                    trial_in_torsions: crate::CudaBuffer::alloc(
+                        Arc::clone(&context),
+                        tor_work.max(1),
+                    )?,
+                    trial_out_trans: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
+                    trial_out_quat: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
+                    trial_out_torsions: crate::CudaBuffer::alloc(
+                        Arc::clone(&context),
+                        tor_work.max(1),
+                    )?,
+                    trial_out_summary: crate::CudaBuffer::alloc(Arc::clone(&context), max_chains)?,
+                    work_coords: crate::CudaBuffer::alloc(Arc::clone(&context), atom_work)?,
+                    work_atom_grads: crate::CudaBuffer::alloc(Arc::clone(&context), atom_work)?,
+                    work_vecs: crate::CudaBuffer::alloc(Arc::clone(&context), vec_work)?,
+                    work_hessian: crate::CudaBuffer::alloc(Arc::clone(&context), hess_work)?,
+                    pinned_mc_cfg: crate::CudaHostPinned::alloc_zeroed(Arc::clone(&context), 1)?,
+                    pinned_states: crate::CudaHostPinned::alloc_zeroed(
+                        Arc::clone(&context),
+                        max_chains,
+                    )?,
+                    pinned_cur_t: crate::CudaHostPinned::alloc_zeroed(
+                        Arc::clone(&context),
+                        max_chains,
+                    )?,
+                    pinned_cur_q: crate::CudaHostPinned::alloc_zeroed(
+                        Arc::clone(&context),
+                        max_chains,
+                    )?,
+                    pinned_cur_tor: crate::CudaHostPinned::alloc_zeroed(
+                        Arc::clone(&context),
+                        tor_work.max(1),
+                    )?,
+                    pinned_best_t: crate::CudaHostPinned::alloc_zeroed(
+                        Arc::clone(&context),
+                        max_chains,
+                    )?,
+                    pinned_best_q: crate::CudaHostPinned::alloc_zeroed(
+                        Arc::clone(&context),
+                        max_chains,
+                    )?,
+                    pinned_best_tor: crate::CudaHostPinned::alloc_zeroed(
+                        Arc::clone(&context),
+                        tor_work.max(1),
+                    )?,
+                }),
                 profile: grid.profile(),
-                stream,
-                atoms: atoms_buf,
-                joints: joints_buf,
-                moving_atoms: moving_buf,
-                pairs: pairs_buf,
-                weights: weights_buf,
-                mc_config,
                 weights_host: weights,
-                pinned_mc_cfg: crate::CudaHostPinned::alloc_zeroed(Arc::clone(&context), 1)?,
-                pinned_states: crate::CudaHostPinned::alloc_zeroed(
-                    Arc::clone(&context),
-                    max_chains,
-                )?,
-                pinned_cur_t: crate::CudaHostPinned::alloc_zeroed(
-                    Arc::clone(&context),
-                    max_chains,
-                )?,
-                pinned_cur_q: crate::CudaHostPinned::alloc_zeroed(
-                    Arc::clone(&context),
-                    max_chains,
-                )?,
-                pinned_cur_tor: crate::CudaHostPinned::alloc_zeroed(
-                    Arc::clone(&context),
-                    tor_work.max(1),
-                )?,
-                pinned_best_t: crate::CudaHostPinned::alloc_zeroed(
-                    Arc::clone(&context),
-                    max_chains,
-                )?,
-                pinned_best_q: crate::CudaHostPinned::alloc_zeroed(
-                    Arc::clone(&context),
-                    max_chains,
-                )?,
-                pinned_best_tor: crate::CudaHostPinned::alloc_zeroed(
-                    Arc::clone(&context),
-                    tor_work.max(1),
-                )?,
                 pivot_ref: ligand.pivot_ref,
                 num_atoms: num_atoms as u32,
                 num_torsions: num_torsions as u32,
@@ -660,19 +644,22 @@ impl GpuMcWorkspace {
                 });
             }
 
+            let cuda = self.cuda.as_ref().ok_or(CudaError::InvalidInput(
+                "MC workspace is poisoned after a failed stream synchronization",
+            ))?;
             let t0 = Instant::now();
-            self.chain_states.copy_from_slice(&states)?;
-            self.cur_trans.copy_from_slice(&trans)?;
-            self.cur_quat.copy_from_slice(&quats)?;
+            cuda.chain_states.copy_from_slice(&states)?;
+            cuda.cur_trans.copy_from_slice(&trans)?;
+            cuda.cur_quat.copy_from_slice(&quats)?;
             if !torsions.is_empty() {
-                self.cur_torsions.copy_from_slice(&torsions)?;
+                cuda.cur_torsions.copy_from_slice(&torsions)?;
             }
-            self.best_trans.copy_from_slice(&trans)?;
-            self.best_quat.copy_from_slice(&quats)?;
+            cuda.best_trans.copy_from_slice(&trans)?;
+            cuda.best_quat.copy_from_slice(&quats)?;
             if !torsions.is_empty() {
-                self.best_torsions.copy_from_slice(&torsions)?;
+                cuda.best_torsions.copy_from_slice(&torsions)?;
             }
-            self.stream.synchronize()?;
+            cuda.stream.synchronize()?;
             self.active_chains = nchains;
             Ok(t0.elapsed().as_secs_f64() * 1000.0)
         }
@@ -771,10 +758,13 @@ impl GpuMcWorkspace {
                 chunk_steps: options.chunk_steps,
             };
 
+            let cuda = self.cuda.as_mut().ok_or(CudaError::InvalidInput(
+                "MC workspace is poisoned after a failed stream synchronization",
+            ))?;
             let htod_start = Instant::now();
-            self.pinned_mc_cfg.as_mut_slice()[0] = mc_cfg;
-            self.mc_config
-                .copy_from_pinned_async(&self.pinned_mc_cfg, 1, &self.stream)?;
+            cuda.pinned_mc_cfg.as_mut_slice()[0] = mc_cfg;
+            cuda.mc_config
+                .copy_from_pinned_async(&cuda.pinned_mc_cfg, 1, &cuda.stream)?;
             self.in_flight = true;
             let htod_ms = htod_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -783,42 +773,42 @@ impl GpuMcWorkspace {
                 || -> Result<(crate::CudaEvent, crate::CudaEvent), CudaError> {
                     let begin = crate::CudaEvent::create(Arc::clone(&self.context))?;
                     let end = crate::CudaEvent::create(Arc::clone(&self.context))?;
-                    begin.record(&self.stream)?;
-                    self.function.launch_mc_chunk(
-                        &self.stream,
+                    begin.record(&cuda.stream)?;
+                    cuda.function.launch_mc_chunk(
+                        &cuda.stream,
                         grid.values(),
                         grid.header(),
-                        &self.atoms,
-                        &self.joints,
-                        &self.moving_atoms,
-                        &self.pairs,
-                        &self.weights,
-                        &self.mc_config,
-                        &self.chain_states,
-                        &self.cur_trans,
-                        &self.cur_quat,
-                        &self.cur_torsions,
-                        &self.best_trans,
-                        &self.best_quat,
-                        &self.best_torsions,
-                        &self.trial_in_trans,
-                        &self.trial_in_quat,
-                        &self.trial_in_torsions,
-                        &self.trial_out_trans,
-                        &self.trial_out_quat,
-                        &self.trial_out_torsions,
-                        &self.trial_out_summary,
-                        &self.work_coords,
-                        &self.work_atom_grads,
-                        &self.work_vecs,
-                        &self.work_hessian,
+                        &cuda.atoms,
+                        &cuda.joints,
+                        &cuda.moving_atoms,
+                        &cuda.pairs,
+                        &cuda.weights,
+                        &cuda.mc_config,
+                        &cuda.chain_states,
+                        &cuda.cur_trans,
+                        &cuda.cur_quat,
+                        &cuda.cur_torsions,
+                        &cuda.best_trans,
+                        &cuda.best_quat,
+                        &cuda.best_torsions,
+                        &cuda.trial_in_trans,
+                        &cuda.trial_in_quat,
+                        &cuda.trial_in_torsions,
+                        &cuda.trial_out_trans,
+                        &cuda.trial_out_quat,
+                        &cuda.trial_out_torsions,
+                        &cuda.trial_out_summary,
+                        &cuda.work_coords,
+                        &cuda.work_atom_grads,
+                        &cuda.work_vecs,
+                        &cuda.work_hessian,
                         self.num_atoms,
                         self.num_torsions,
                         self.num_pairs,
                         self.active_chains as u32,
                         self.total_moving,
                     )?;
-                    end.record(&self.stream)?;
+                    end.record(&cuda.stream)?;
                     Ok((begin, end))
                 };
 
@@ -838,7 +828,7 @@ impl GpuMcWorkspace {
                     })
                 }
                 Err(err) => {
-                    if self.stream.synchronize().is_err() {
+                    if cuda.stream.synchronize().is_err() {
                         self.poisoned = true;
                         std::mem::forget(grid_lease);
                     } else {
@@ -889,8 +879,11 @@ impl GpuMcWorkspace {
             let total_start = pending.total_start;
             let htod_ms = pending.htod_ms;
 
+            let cuda = self.cuda.as_mut().ok_or(CudaError::InvalidInput(
+                "MC workspace is poisoned after a failed stream synchronization",
+            ))?;
             if let Err(err) = pending.end.synchronize() {
-                if self.stream.synchronize().is_err() {
+                if cuda.stream.synchronize().is_err() {
                     self.poisoned = true;
                 } else {
                     self.in_flight = false;
@@ -903,27 +896,27 @@ impl GpuMcWorkspace {
             let mut finish_io = || -> Result<(f64, f64), CudaError> {
                 let kernel_ms = f64::from(pending.begin.elapsed_ms(&pending.end)?);
                 let dtoh_start = Instant::now();
-                self.chain_states
-                    .copy_to_pinned_async(&mut self.pinned_states, n, &self.stream)?;
-                self.cur_trans
-                    .copy_to_pinned_async(&mut self.pinned_cur_t, n, &self.stream)?;
-                self.cur_quat
-                    .copy_to_pinned_async(&mut self.pinned_cur_q, n, &self.stream)?;
-                self.cur_torsions.copy_to_pinned_async(
-                    &mut self.pinned_cur_tor,
+                cuda.chain_states
+                    .copy_to_pinned_async(&mut cuda.pinned_states, n, &cuda.stream)?;
+                cuda.cur_trans
+                    .copy_to_pinned_async(&mut cuda.pinned_cur_t, n, &cuda.stream)?;
+                cuda.cur_quat
+                    .copy_to_pinned_async(&mut cuda.pinned_cur_q, n, &cuda.stream)?;
+                cuda.cur_torsions.copy_to_pinned_async(
+                    &mut cuda.pinned_cur_tor,
                     tor_len,
-                    &self.stream,
+                    &cuda.stream,
                 )?;
-                self.best_trans
-                    .copy_to_pinned_async(&mut self.pinned_best_t, n, &self.stream)?;
-                self.best_quat
-                    .copy_to_pinned_async(&mut self.pinned_best_q, n, &self.stream)?;
-                self.best_torsions.copy_to_pinned_async(
-                    &mut self.pinned_best_tor,
+                cuda.best_trans
+                    .copy_to_pinned_async(&mut cuda.pinned_best_t, n, &cuda.stream)?;
+                cuda.best_quat
+                    .copy_to_pinned_async(&mut cuda.pinned_best_q, n, &cuda.stream)?;
+                cuda.best_torsions.copy_to_pinned_async(
+                    &mut cuda.pinned_best_tor,
                     tor_len,
-                    &self.stream,
+                    &cuda.stream,
                 )?;
-                self.stream.synchronize()?;
+                cuda.stream.synchronize()?;
                 Ok((kernel_ms, dtoh_start.elapsed().as_secs_f64() * 1000.0))
             };
 
@@ -933,7 +926,7 @@ impl GpuMcWorkspace {
                     times
                 }
                 Err(err) => {
-                    if self.stream.synchronize().is_err() {
+                    if cuda.stream.synchronize().is_err() {
                         self.poisoned = true;
                     } else {
                         self.in_flight = false;
@@ -942,13 +935,13 @@ impl GpuMcWorkspace {
                 }
             };
 
-            let host_states = &self.pinned_states.as_slice()[..n];
-            let host_cur_t = &self.pinned_cur_t.as_slice()[..n];
-            let host_cur_q = &self.pinned_cur_q.as_slice()[..n];
-            let host_cur_tor = &self.pinned_cur_tor.as_slice()[..tor_len];
-            let host_best_t = &self.pinned_best_t.as_slice()[..n];
-            let host_best_q = &self.pinned_best_q.as_slice()[..n];
-            let host_best_tor = &self.pinned_best_tor.as_slice()[..tor_len];
+            let host_states = &cuda.pinned_states.as_slice()[..n];
+            let host_cur_t = &cuda.pinned_cur_t.as_slice()[..n];
+            let host_cur_q = &cuda.pinned_cur_q.as_slice()[..n];
+            let host_cur_tor = &cuda.pinned_cur_tor.as_slice()[..tor_len];
+            let host_best_t = &cuda.pinned_best_t.as_slice()[..n];
+            let host_best_q = &cuda.pinned_best_q.as_slice()[..n];
+            let host_best_tor = &cuda.pinned_best_tor.as_slice()[..tor_len];
 
             let mut chains = Vec::with_capacity(n);
             let mut best_feasible_chain: Option<usize> = None;
@@ -1029,7 +1022,10 @@ impl GpuMcWorkspace {
             }
             self.launch_generation = self.launch_generation.wrapping_add(1);
             if self.in_flight {
-                match self.stream.synchronize() {
+                let cuda = self.cuda.as_ref().ok_or(CudaError::InvalidInput(
+                    "MC workspace is poisoned after a failed stream synchronization",
+                ))?;
+                match cuda.stream.synchronize() {
                     Ok(()) => {
                         self.in_flight = false;
                     }
@@ -1128,5 +1124,73 @@ mod tests {
             derive_chain_rng_seed(a.seed, a.ligand_identity_hash, a.logical_chain_id),
             derive_chain_rng_seed(b.seed, b.ligand_identity_hash, b.logical_chain_id)
         );
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+    fn live_mc_workspace_drains_in_flight_on_drop_and_respects_stop_submissions() {
+        use crate::FdGridHeaderF32;
+        let session = crate::CudaSession::new(0).unwrap();
+        let profile = CudaScoringProfile::Vina;
+        let weights = profile.default_weights();
+        let header = FdGridHeaderF32 {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            origin_z: 0.0,
+            spacing: 1.0,
+            nx: 3,
+            ny: 3,
+            nz: 3,
+            num_types: 19,
+            box_min_x: 0.0,
+            box_min_y: 0.0,
+            box_min_z: 0.0,
+            box_max_x: 2.0,
+            box_max_y: 2.0,
+            box_max_z: 2.0,
+            penalty_stiffness: 1.0,
+        };
+        let (grid, _) = session
+            .build_grid_on_device_rust(
+                header,
+                &[profile.xs_site(0, [1.0, 1.0, 1.0]).unwrap()],
+                weights,
+                profile,
+            )
+            .unwrap();
+        let ligand = LocalOptLigandDesc {
+            atoms: vec![FdLocalOptAtomF32 {
+                ref_x: 0.0,
+                ref_y: 0.0,
+                ref_z: 0.0,
+                radius: profile.xs_radius(0).unwrap(),
+                type_id: 0,
+                flags: CudaScoringProfile::xs_flags(0).unwrap(),
+                _pad0: 0,
+                _pad1: 0,
+            }],
+            pivot_ref: [0.0, 0.0, 0.0],
+            joints: vec![],
+            intra_pairs: vec![],
+        };
+        let pose = LocalOptPoseF32 {
+            translation: [1.0, 1.0, 1.0],
+            orientation: [1.0, 0.0, 0.0, 0.0],
+            torsions: vec![],
+        };
+        let mut ws = GpuMcWorkspace::new_rust(&grid, &ligand, weights, 1).unwrap();
+        ws.init_chains(&[pose.clone()], 42, 1, None).unwrap();
+        let pending = ws.launch_chunk(&grid, McChunkOptions::default()).unwrap();
+        drop(pending);
+        drop(ws);
+        assert!(grid.context().ensure_submissions().is_ok());
+
+        // Dropping a poisoned/in-flight workspace with submissions stopped still cleans up safely.
+        let mut ws2 = GpuMcWorkspace::new_rust(&grid, &ligand, weights, 1).unwrap();
+        ws2.init_chains(&[pose], 43, 1, None).unwrap();
+        ws2.poisoned = true;
+        drop(ws2);
+        assert!(grid.context().ensure_submissions().is_ok());
     }
 }

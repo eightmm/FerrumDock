@@ -11,14 +11,32 @@ use abi::{
     FdLocalOptConfigF32, FdLocalOptSummaryF32, FdMcChainStateF32, FdMcConfigF32, FdPairEvalOutF32,
     FdPoseEnergyGradOutF32, FdTorsionJointU32, FdVec3F32, FdVec4F32, FdVinaWeightsF32,
 };
-use cuda_device::atomic::{AtomicOrdering, DeviceAtomicF32};
+use cuda_device::atomic::{AtomicOrdering, DeviceAtomicF32, DeviceAtomicU32};
 use cuda_device::shared::SharedArray;
 use cuda_device::{float, kernel, thread, warp};
 
 #[inline(always)]
 fn exp_f32_ptx(x: f32) -> f32 {
-    const LOG2_E: f32 = 1.4426950408889634_f32;
-    float::ex2_approx_f32(x * LOG2_E)
+    const LOG2_E_HI: f32 = f32::from_bits(0x3fb8_aa3b);
+    const LOG2_E_LO: f32 = f32::from_bits(0x32a5_7060);
+    const ROUND_BIAS: f32 = 12_582_912.0_f32;
+    let kf_raw = float::fma_rn_f32(x, LOG2_E_HI, ROUND_BIAS) - ROUND_BIAS;
+    let kf_lo = if kf_raw > -126.0_f32 {
+        kf_raw
+    } else {
+        -126.0_f32
+    };
+    let kf = if kf_lo < 127.0_f32 {
+        kf_lo
+    } else {
+        127.0_f32
+    };
+    let hi_rem = float::fma_rn_f32(x, LOG2_E_HI, -kf);
+    let frac = float::fma_rn_f32(x, LOG2_E_LO, hi_rem);
+    let m = float::ex2_approx_f32(frac);
+    let scale = f32::from_bits(((127 + kf as i32) as u32) << 23);
+    let res = m * scale;
+    if x.is_nan() { x } else { res }
 }
 
 #[inline(always)]
@@ -554,21 +572,15 @@ fn pair_energy_f64(profile: u32, d: f64, fa: u32, fb: u32, w: FdVinaWeightsF32) 
     e
 }
 
-/// Build `[num_types][nz][ny][nx]` FP32 receptor grid values in device memory
-/// for scoring profile `0` (Vina) or `1` (Vinardo), accumulating in FP64.
-///
-/// # Safety
-/// Must be launched with `blockDim.x == 128`, `gridDim.y == header.num_types <= 19`.
-/// `receptor_atoms` must hold at least `num_receptor_atoms.max(1)` elements, and
-/// `out_grid_values` must hold `num_types * nx * ny * nz` elements.
-#[kernel]
-pub unsafe fn fd_vina_build_grid_f32(
+#[inline(always)]
+unsafe fn build_grid_core(
     num_receptor_atoms: u32,
     receptor_atoms: *const FdAtomSiteF32,
     header: FdGridHeaderF32,
     weights: FdVinaWeightsF32,
     profile_id: u32,
     out_grid_values: *mut f32,
+    out_nonfinite_flag: *mut u32,
 ) {
     static mut TILE_X: SharedArray<f64, FD_GRID_BUILD_TILE> = SharedArray::UNINIT;
     static mut TILE_Y: SharedArray<f64, FD_GRID_BUILD_TILE> = SharedArray::UNINIT;
@@ -598,6 +610,7 @@ pub unsafe fn fd_vina_build_grid_f32(
     let py = f64::from(header.origin_y) + (iy as f64) * h;
     let pz = f64::from(header.origin_z) + (iz as f64) * h;
     let cutoff = f64::from(weights.cutoff);
+    let cutoff2_pad = cutoff * cutoff + 1e-9_f64;
     let probe_idx = if active { type_id as usize } else { 0 };
     let probe_radius = FD_XS_RADIUS[profile as usize][probe_idx];
     let probe_flags = FD_XS_FLAGS[probe_idx];
@@ -636,10 +649,13 @@ pub unsafe fn fd_vina_build_grid_f32(
                         TILE_F[i],
                     )
                 };
-                let r = float::sqrt_rn_f64(dx * dx + dy * dy + dz * dz);
-                if r < cutoff {
-                    let d = r - probe_radius - tr;
-                    sum += pair_energy_f64(profile, d, probe_flags, tf, weights);
+                let r2 = dx * dx + dy * dy + dz * dz;
+                if !cutoff2_pad.is_finite() || r2 < cutoff2_pad {
+                    let r = float::sqrt_rn_f64(r2);
+                    if r < cutoff {
+                        let d = r - probe_radius - tr;
+                        sum += pair_energy_f64(profile, d, probe_flags, tf, weights);
+                    }
                 }
                 i += 1;
             }
@@ -648,8 +664,72 @@ pub unsafe fn fd_vina_build_grid_f32(
     }
 
     if active {
+        let val = sum as f32;
+        if !val.is_finite() && !out_nonfinite_flag.is_null() {
+            unsafe {
+                DeviceAtomicU32::from_ptr(out_nonfinite_flag).store(1, AtomicOrdering::Relaxed);
+            }
+        }
         let out_idx = ((type_id as u64) * node_count + node) as usize;
-        unsafe { *out_grid_values.add(out_idx) = sum as f32 };
+        unsafe { *out_grid_values.add(out_idx) = val };
+    }
+}
+
+/// Build `[num_types][nz][ny][nx]` FP32 receptor grid values in device memory
+/// for scoring profile `0` (Vina) or `1` (Vinardo), accumulating in FP64.
+///
+/// # Safety
+/// Must be launched with `blockDim.x == 128`, `gridDim.y == header.num_types <= 19`.
+/// `receptor_atoms` must hold at least `num_receptor_atoms.max(1)` elements, and
+/// `out_grid_values` must hold `num_types * nx * ny * nz` elements.
+#[kernel]
+pub unsafe fn fd_vina_build_grid_f32(
+    num_receptor_atoms: u32,
+    receptor_atoms: *const FdAtomSiteF32,
+    header: FdGridHeaderF32,
+    weights: FdVinaWeightsF32,
+    profile_id: u32,
+    out_grid_values: *mut f32,
+) {
+    unsafe {
+        build_grid_core(
+            num_receptor_atoms,
+            receptor_atoms,
+            header,
+            weights,
+            profile_id,
+            out_grid_values,
+            core::ptr::null_mut(),
+        );
+    }
+}
+
+/// Build `[num_types][nz][ny][nx]` FP32 receptor grid values in device memory and
+/// record any non-finite output via a 4-byte device atomic flag (`0 -> 1`).
+///
+/// # Safety
+/// Same requirements as [`fd_vina_build_grid_f32`], plus `out_nonfinite_flag`
+/// must point to a valid 4-byte aligned `u32` initialized to `0` on the device.
+#[kernel]
+pub unsafe fn fd_vina_build_grid_checked_f32(
+    num_receptor_atoms: u32,
+    receptor_atoms: *const FdAtomSiteF32,
+    header: FdGridHeaderF32,
+    weights: FdVinaWeightsF32,
+    profile_id: u32,
+    out_grid_values: *mut f32,
+    out_nonfinite_flag: *mut u32,
+) {
+    unsafe {
+        build_grid_core(
+            num_receptor_atoms,
+            receptor_atoms,
+            header,
+            weights,
+            profile_id,
+            out_grid_values,
+            out_nonfinite_flag,
+        );
     }
 }
 
@@ -753,8 +833,7 @@ pub unsafe fn fd_vina_local_opt_lbfgs_thread_f32(
         return;
     }
     unsafe {
-        local_opt::run_lbfgs_thread(
-            false,
+        local_opt::run_lbfgs_thread::<false>(
             pose,
             grid,
             header,
@@ -818,8 +897,7 @@ pub unsafe fn fd_vina_local_opt_cautious_lbfgs_thread_f32(
         return;
     }
     unsafe {
-        local_opt::run_lbfgs_thread(
-            true,
+        local_opt::run_lbfgs_thread::<true>(
             pose,
             grid,
             header,
@@ -1177,9 +1255,11 @@ mod local_opt {
         if a < b { a } else { b }
     }
 
-    /// Range-reduced `sincos(x)` in `#![no_std]` returning `(sin(x), cos(x))` to ~0.5 ULP `f32`.
-    #[inline(always)]
-    fn sincos_f32(x: f32) -> (f32, f32) {
+    #[inline(never)]
+    fn sincos_f32_cold(x: f32) -> (f32, f32) {
+        if !x.is_finite() {
+            return (f32::NAN, f32::NAN);
+        }
         const FRAC_2_PI: f64 = 0.6366197723675814_f64;
         let pi_2_hi = f64::from_bits(0x3ff9_21fb_5440_0000);
         let pi_2_lo = f64::from_bits(0x3dd0_b461_1a62_6331);
@@ -1219,13 +1299,88 @@ mod local_opt {
         (so as f32, co as f32)
     }
 
+    /// Pure-FP32 Cody-Waite FMA range-reduced `sincos(x)` returning `(sin(x), cos(x))` to < 1 ULP `f32`.
     #[inline(always)]
-    fn wrap_angle_pi_f32(angle: f32) -> f32 {
+    fn sincos_f32(x: f32) -> (f32, f32) {
+        if !(abs_f32(x) <= 105_615.0_f32) {
+            return sincos_f32_cold(x);
+        }
+        const FRAC_2_PI: f32 = f32::from_bits(0x3f22_f983);
+        const ROUND_BIAS: f32 = 12_582_912.0_f32; // 1.5 * 2^23
+        const NEG_PIO2_1: f32 = f32::from_bits(0xbfc9_0fda);
+        const NEG_PIO2_2: f32 = f32::from_bits(0xb3a2_2168);
+        const NEG_PIO2_3: f32 = f32::from_bits(0xa7c2_34c5);
+
+        let qf = ((x * FRAC_2_PI) + ROUND_BIAS) - ROUND_BIAS;
+        let q = qf as i32;
+        let mut r = float::fma_rn_f32(qf, NEG_PIO2_1, x);
+        r = float::fma_rn_f32(qf, NEG_PIO2_2, r);
+        r = float::fma_rn_f32(qf, NEG_PIO2_3, r);
+        let r2 = r * r;
+
+        let sp = float::fma_rn_f32(
+            r2,
+            f32::from_bits(0xb94d_4153),
+            f32::from_bits(0x3c08_85e4),
+        );
+        let sp = float::fma_rn_f32(r2, sp, f32::from_bits(0xbe2a_aaa8));
+        let sin_r = float::fma_rn_f32(r * r2, sp, r);
+
+        let cp = float::fma_rn_f32(
+            r2,
+            f32::from_bits(0x37cb_ac00),
+            f32::from_bits(0xbab6_07ed),
+        );
+        let cp = float::fma_rn_f32(r2, cp, f32::from_bits(0x3d2a_aabb));
+        let cp = float::fma_rn_f32(r2, cp, f32::from_bits(0xbeff_ffff));
+        let cos_r = float::fma_rn_f32(r2, cp, 1.0_f32);
+
+        match q & 3 {
+            0 => (sin_r, cos_r),
+            1 => (cos_r, -sin_r),
+            2 => (-sin_r, -cos_r),
+            _ => (-cos_r, sin_r),
+        }
+    }
+
+    #[inline(never)]
+    fn wrap_angle_pi_f32_cold(angle: f32) -> f32 {
+        if !angle.is_finite() {
+            return f32::NAN;
+        }
         const PI: f32 = core::f32::consts::PI;
         const TAU: f32 = core::f32::consts::TAU;
         const TAU_F64: f64 = core::f64::consts::TAU;
         let q = (f64::from(angle) / TAU_F64) as i64 as f64;
         let mut a = (f64::from(angle) - q * TAU_F64) as f32;
+        if a <= -PI {
+            a += TAU;
+        } else if a > PI {
+            a -= TAU;
+        }
+        a + 0.0
+    }
+
+    #[inline(always)]
+    fn wrap_angle_pi_f32(angle: f32) -> f32 {
+        const PI: f32 = core::f32::consts::PI;
+        const TAU: f32 = core::f32::consts::TAU;
+        if angle > -PI && angle <= PI {
+            return angle + 0.0;
+        }
+        if !(abs_f32(angle) <= 12_800.0_f32) {
+            return wrap_angle_pi_f32_cold(angle);
+        }
+        const INV_TAU: f32 = 0.159_154_94_f32;
+        const ROUND_BIAS: f32 = 12_582_912.0_f32;
+        const TAU_1: f32 = 6.282_226_6_f32; // 0x40c90800
+        const TAU_2: f32 = 0.000_958_681_1_f32; // 0x3a7b5000
+        const TAU_3: f32 = 6.357_302e-8_f32; // 0x338885a3
+
+        let qf = float::fma_rn_f32(angle, INV_TAU, ROUND_BIAS) - ROUND_BIAS;
+        let mut a = float::fma_rn_f32(-qf, TAU_1, angle);
+        a = float::fma_rn_f32(-qf, TAU_2, a);
+        a = float::fma_rn_f32(-qf, TAU_3, a);
         if a <= -PI {
             a += TAU;
         } else if a > PI {
@@ -2454,8 +2609,7 @@ mod local_opt {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn run_lbfgs_thread(
-        cautious: bool,
+    pub unsafe fn run_lbfgs_thread<const CAUTIOUS: bool>(
         pose: usize,
         grid: *const f32,
         header: *const FdGridHeaderF32,
@@ -2609,7 +2763,7 @@ mod local_opt {
                         let bound = cur.total + cfg.armijo_c1 * step * slope;
                         armijo = bound.is_finite() && ev.total <= bound;
                         if armijo {
-                            if !cautious
+                            if !CAUTIOUS
                                 || unsafe { vec_dot(grad_trial, direction, dim) }
                                     >= cfg.curvature_c2 * slope
                             {
@@ -2632,7 +2786,7 @@ mod local_opt {
                         }
                     }
                 }
-                if !cautious {
+                if !CAUTIOUS {
                     step *= cfg.backtrack_factor;
                     ls += 1;
                     continue;
@@ -2688,7 +2842,7 @@ mod local_opt {
             }
             let sy = unsafe { vec_dot(s_vec, y_vec, dim) };
             let norm_s = unsafe { vec_norm(s_vec, dim) };
-            let floor = if cautious {
+            let floor = if CAUTIOUS {
                 cfg.cautious_eps * grad_norm * norm_s * norm_s
             } else {
                 1e-7_f32 * norm_s * unsafe { vec_norm(y_vec, dim) }
@@ -2975,44 +3129,22 @@ mod local_opt {
 
     #[inline(always)]
     unsafe fn vec_dot_warp(a: *const f32, b: *const f32, dim: u32, lane: u32) -> f32 {
-        let mut sum = 0.0_f32;
-        let mut k = lane as usize;
-        while k < dim as usize {
-            sum += unsafe { *a.add(k) * *b.add(k) };
-            k += 32;
-        }
-        warp_sum_f32(sum)
+        let sum = if lane == 0 {
+            unsafe { vec_dot(a, b, dim) }
+        } else {
+            0.0_f32
+        };
+        warp::shuffle_f32_sync(u32::MAX, sum, 0)
     }
 
     #[inline(always)]
     unsafe fn vec_norm_warp(v: *const f32, dim: u32, lane: u32) -> f32 {
-        let mut local_max = 0.0_f32;
-        let mut local_finite = true;
-        let mut k = lane as usize;
-        while k < dim as usize {
-            let a = abs_f32(unsafe { *v.add(k) });
-            if !a.is_finite() {
-                local_finite = false;
-            } else if a > local_max {
-                local_max = a;
-            }
-            k += 32;
-        }
-        if !warp::all_sync(u32::MAX, local_finite) {
-            return f32::NAN;
-        }
-        let max_abs = warp_max_f32(local_max);
-        if max_abs == 0.0 {
-            return 0.0;
-        }
-        let mut sum = 0.0_f32;
-        let mut k = lane as usize;
-        while k < dim as usize {
-            let s = unsafe { *v.add(k) } / max_abs;
-            sum += s * s;
-            k += 32;
-        }
-        max_abs * float::sqrt_rn_f32(warp_sum_f32(sum))
+        let norm = if lane == 0 {
+            unsafe { vec_norm(v, dim) }
+        } else {
+            0.0_f32
+        };
+        warp::shuffle_f32_sync(u32::MAX, norm, 0)
     }
 
     #[inline(always)]
