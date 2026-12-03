@@ -3284,11 +3284,18 @@ pub(crate) struct DockSummary {
 #[derive(Clone, Debug)]
 pub(crate) struct EnsemblePose {
     pub(crate) rank: usize,
+    /// The run's own reported score, relative to that run's best-pose
+    /// intramolecular energy (so it is not comparable across seeds).
     pub(crate) reported_score: f64,
+    /// Seed-independent ranking key: intermolecular + intramolecular energy.
+    pub(crate) interaction_energy: f64,
+    pub(crate) intramolecular: f64,
+    /// Conformational divisor shared by every pose of the ligand.
+    pub(crate) divisor: f64,
     pub(crate) heavy_coords: Vec<Vec3>,
 }
 
-/// A pooled-ensemble candidate, ordered by reported score, then seed, then rank.
+/// A pooled-ensemble candidate, ordered by interaction energy, then seed, then rank.
 #[derive(Clone, Debug)]
 struct PooledPose {
     seed_index: usize,
@@ -3297,7 +3304,7 @@ struct PooledPose {
 
 impl DiversePoseCandidate for PooledPose {
     fn sort_energy(&self) -> f64 {
-        self.pose.reported_score
+        self.pose.interaction_energy
     }
     fn heavy_coords(&self) -> &[Vec3] {
         &self.pose.heavy_coords
@@ -5104,6 +5111,9 @@ impl PreparedDock {
                 .map(|record| EnsemblePose {
                     rank: record.rank,
                     reported_score: record.score.reported_score,
+                    interaction_energy: record.score.intermolecular + record.score.intramolecular,
+                    intramolecular: record.score.intramolecular,
+                    divisor: record.score.conformational_divisor,
                     heavy_coords: self
                         .heavy_indices
                         .iter()
@@ -6070,7 +6080,11 @@ fn run_multiseed_dock(
     json.push_str(&format!("  \"total_evaluations\": {total_evals},\n"));
     json.push_str(&format!("  \"total_ms\": {total_wall_ms:.3},\n"));
     // WS13: pooled top-K across completed seeds, greedily diverse under the
-    // run's RMSD metric. Per-seed manifests and `runs` are unchanged.
+    // run's RMSD metric. Ranked on the seed-independent interaction energy
+    // (inter + intra); `pooled_reported_score` re-references it to the pooled
+    // best pose's intramolecular energy, because each seed's own
+    // `reported_score` is relative to that seed's best pose. Per-seed manifests
+    // and `runs` are unchanged.
     let pooled: Vec<PooledPose> = outcomes
         .iter()
         .enumerate()
@@ -6112,10 +6126,13 @@ fn run_multiseed_dock(
         };
         let seed = seeds[entry.seed_index];
         let comma = if i + 1 < ensemble.len() { "," } else { "" };
+        let pooled_score =
+            (entry.pose.interaction_energy - ensemble[0].pose.intramolecular) / entry.pose.divisor;
         json.push_str(&format!(
-            "    {{\"ensemble_rank\": {}, \"seed\": {seed}, \"seed_rank\": {}, \"reported_score\": {:.6}, \"rmsd_from_ensemble_best\": {:.6}, \"out_dir\": {}}}{comma}\n",
+            "    {{\"ensemble_rank\": {}, \"seed\": {seed}, \"seed_rank\": {}, \"pooled_reported_score\": {:.6}, \"seed_reported_score\": {:.6}, \"rmsd_from_ensemble_best\": {:.6}, \"out_dir\": {}}}{comma}\n",
             i + 1,
             entry.pose.rank,
+            pooled_score,
             entry.pose.reported_score,
             rmsd_from_best,
             json_escape(&format!("seeds/seed_{seed}")),

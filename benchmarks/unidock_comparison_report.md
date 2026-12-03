@@ -361,7 +361,9 @@ receptors/ligands where the per-evaluation validation dominated and smallest for
 `1hsg` where pair evaluation dominates. This is a CPU-path result only; it says
 nothing about the GPU numbers above, and the CPU path was not part of the
 Uni-Dock comparison. Whole-process wall times include grid build and process
-startup, so they are lower bounds on the search-only gain.
+startup. They come from the evaluator-wiring-only build, one seed and an explicit
+`--mc-steps 200`; byte parity was additionally re-checked on the final tree with
+`--rmsd-metric symmetry --refine-direct minimize --refine-top-k 3`.
 
 ### B. Wave O7 — Rust resident-MC warp kernels (quoted)
 

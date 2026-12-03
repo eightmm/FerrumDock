@@ -60,15 +60,15 @@ screening on prepared inputs. Run `ferrumdock --help` for command syntax and
   CPU `dock` and `screen` evaluate through prepared evaluators that validate
   the system, grid and receptor fingerprint once (byte-identical artifacts).
   Each written `manifest.json` adds a `pose_geometry` object (poses checked and
-  valid, finiteness, minimum non-bonded pair distance, maximum bond-length
+  valid, finiteness, minimum atom-pair distance (all pairs, bonded and hydrogens included), maximum bond-length
   deviation, violation count and the validator thresholds) from
   `fd_optim::rmsd::validate_pose_geometry`; box feasibility stays per pose in
   `max_box_violation`. `multi_seed_manifest.json` adds
   `ensemble_rmsd_cutoff_angstrom` and `ensemble_poses`: the pooled top
-  `--num-modes` poses of all completed seeds, ordered by reported score and kept
+  `--num-modes` poses of all completed seeds, ranked by the seed-independent interaction energy (inter + intra; `pooled_reported_score` re-references it to the pooled best pose, while `seed_reported_score` is each seed's own score, relative to that seed's best pose, and not comparable across seeds) and kept
   only if separated by that RMSD cutoff under the run's `--rmsd-metric`
-  (`ensemble_rank`, `seed`, `seed_rank`, `reported_score`,
-  `rmsd_from_ensemble_best`, `out_dir`). Existing fields and `runs` are unchanged.
+  (`ensemble_rank`, `seed`, `seed_rank`, `pooled_reported_score`,
+  `seed_reported_score`, `rmsd_from_ensemble_best`, `out_dir`). Existing fields and `runs` are unchanged.
 - `screen --manifest` accepts a JSON object with a `tasks` array and optional
   `schema_version` set to `fd-screen-manifest-v1`, or a bare task array. Relative
   task paths resolve from the manifest's directory. Task-level seeds and work
@@ -87,7 +87,9 @@ screening on prepared inputs. Run `ferrumdock --help` for command syntax and
   Observed RSS and free VRAM require separate measurement.
   `screen` also accepts `--refine-direct none|rescore|minimize` and
   `--refine-top-k N` (same semantics as `dock`; `--refine-top-k` requires
-  `rescore` or `minimize`), applied to every completed task.
+  `rescore` or `minimize`), applied to every completed task and recorded in
+  `batch_manifest.json`. A task's `write_ms` includes its direct refinement time
+  when refinement is enabled.
   [Prefetch](prepared-prefetch.md),
   [Output worker](output-worker.md), [Device runtime](multi-device-runtime.md)
 - `rescore` reads `manifest.json`, `scores.tsv` and `poses.pdbqt` from the

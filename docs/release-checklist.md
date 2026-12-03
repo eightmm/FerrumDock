@@ -161,14 +161,18 @@ single-device CLI, with no physical multi-GPU scaling evidence.
 
 Rust 1.85.1, `--locked --offline`, one RTX PRO 6000 Blackwell Max-Q. Formatting
 and Clippy with warnings denied passed. `cargo test --workspace --release`
-(`--no-fail-fast`) reported **566 passed, 0 failed, 47 ignored**; the ignored
+(`--no-fail-fast`) reported **567 passed, 0 failed, 47 ignored**; the ignored
 cases need live GPUs or are release-only. The GPU lane
 (`flock /tmp/fd-gpu-bench.lock`, `dock_real_pdb` + `screen_cli` with `--ignored
 --test-threads=1`, skipping `live_two_device_screen_preserves_task_identity`)
 passed **9 + 4** live tests. The two-device test was not run (one visible GPU).
 CPU `dock` artifacts (`scores.tsv`, `poses.pdbqt`, `poses.sdf`) are
-byte-identical before and after the prepared-evaluator wiring on all four pinned
-complexes at 1 and 4 threads; timings are in the
+byte-identical to the `e7e27bd` binary on all four pinned complexes at 1 and 4
+threads for the timed runs (WS16-only build, seed 7, `--mc-steps 200`), and for
+the final tree with `--rmsd-metric symmetry --refine-direct minimize
+--refine-top-k 3` (seed 11, `--mc-steps 60`) plus a three-seed `1stp` run (per-seed
+artifacts, `multi_seed_summary.tsv` and every existing `multi_seed_manifest.json`
+field unchanged apart from added `ensemble_*` keys); timings are in the
 [Uni-Dock report addendum](../benchmarks/unidock_comparison_report.md).
 Relative Markdown links and `#fragment` anchors across all tracked `.md` files
 were checked with a script: 0 broken.

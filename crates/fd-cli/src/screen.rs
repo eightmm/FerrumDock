@@ -2840,6 +2840,19 @@ fn format_batch_json(
     );
     let _ = writeln!(out, "    \"prep_prefetch\": {},", cfg.prep_prefetch);
     let _ = writeln!(out, "    \"output_worker\": {},", cfg.output_worker);
+    let _ = writeln!(
+        out,
+        "    \"refine_direct\": {},",
+        json_escape(cfg.refine_direct.as_str())
+    );
+    match cfg.refine_selection {
+        Some(selection) => {
+            let _ = writeln!(out, "    \"refine_top_k\": {},", selection.top_k);
+        }
+        None => {
+            let _ = writeln!(out, "    \"refine_top_k\": null,");
+        }
+    }
     let _ = writeln!(out, "    \"host_budget_bytes\": {},", cfg.host_budget_bytes);
     let _ = writeln!(
         out,

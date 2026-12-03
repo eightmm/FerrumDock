@@ -43,8 +43,9 @@ use fd_optim::mc_search::{
 use fd_optim::rmsd::{direct_rmsd, DEFAULT_RMSD_CUTOFF_ANGSTROM};
 use fd_optim::MAX_BFGS_DIMENSION;
 use fd_scoring::{
-    profile_for, report_score, EnergyBreakdown, EvaluationMode, MolecularSystem, ReceptorGrid,
-    ReportedScore, ReportingMode, ScoringProfileId, SearchBox, TorsionAccounting, VinaPairScorer,
+    profile_for, report_score, EnergyBreakdown, EvaluationMode, MolecularSystem,
+    PreparedGridEvaluator, ReceptorGrid, ReportedScore, ReportingMode, ScoringProfileId, SearchBox,
+    TorsionAccounting, VinaPairScorer,
 };
 
 const MC_TEMPERATURE_KCAL_MOL: f64 = 1.2;
@@ -266,6 +267,9 @@ impl std::error::Error for DockError {}
 struct CpuGridEvaluator<'a> {
     system: &'a MolecularSystem,
     grid: &'a ReceptorGrid,
+    /// Validation hoisted out of the per-evaluation path; `None` when the
+    /// system or grid is invalid, so evaluation reports the checked error.
+    prepared: Option<PreparedGridEvaluator<'a>>,
     heavy: &'a [usize],
     calls: Cell<usize>,
 }
@@ -286,7 +290,10 @@ impl PoseSearchEvaluator for CpuGridEvaluator<'_> {
             orientation: pose.orientation,
             torsions: pose.torsions.clone(),
         };
-        let eval = self.system.evaluate_grid(self.grid, &shifted)?;
+        let eval = match &self.prepared {
+            Some(prepared) => prepared.evaluate_pose(&shifted)?,
+            None => self.system.evaluate_grid(self.grid, &shifted)?,
+        };
         let b = eval.breakdown;
         Ok(PoseEvaluation {
             energy: PoseEnergy {
@@ -523,6 +530,7 @@ pub fn dock(req: &DockRequest, cancel: Option<&AtomicBool>) -> Result<DockResult
     let evaluator = CpuGridEvaluator {
         system: &system,
         grid: &grid,
+        prepared: PreparedGridEvaluator::new(&system, &grid).ok(),
         heavy: &heavy,
         calls: Cell::new(0),
     };

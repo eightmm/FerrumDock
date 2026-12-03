@@ -116,8 +116,8 @@ pub fn automorphism_rmsd(
 /// beat the best sum so far or the threshold. Partial sums of non-negative
 /// terms only grow, and the test evaluates the same `sqrt(sum / n)` expression,
 /// so pruning never changes the answer. Every permutation is still validated.
-/// Only squared deviations beyond `f64::MAX` can differ: those report `None`
-/// here instead of `NonFiniteCoordinates` when pruned.
+/// Coordinates large enough for a squared deviation to approach `f64::MAX`
+/// skip pruning and use [`automorphism_rmsd`], keeping its errors.
 pub fn automorphism_rmsd_below(
     a: &[Vec3],
     b: &[Vec3],
@@ -133,6 +133,18 @@ pub fn automorphism_rmsd_below(
     }
     let n = a.len();
     let count = n as f64;
+    // Squared deviations beyond `f64::MAX` make pruned and full evaluation
+    // disagree on errors, so such inputs take the unpruned path.
+    let magnitude = a
+        .iter()
+        .chain(b)
+        .flat_map(|v| [v.x.abs(), v.y.abs(), v.z.abs()])
+        .fold(0.0_f64, f64::max);
+    let bound = 12.0 * magnitude * magnitude * count;
+    if !bound.is_finite() || bound >= 1e300 {
+        let full = automorphism_rmsd(a, b, permutations)?;
+        return Ok((full < threshold).then_some(full));
+    }
     let mut best_sq = f64::INFINITY;
     let mut seen = vec![false; n];
     for perm in permutations {
@@ -1968,5 +1980,23 @@ mod tests {
                 "cutoff {cutoff}"
             );
         }
+    }
+
+    #[test]
+    fn extreme_coordinates_keep_the_unpruned_error_behavior() {
+        let a = vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)];
+        let b = vec![Vec3::new(1.5e154, 0.0, 0.0), Vec3::new(-1.5e154, 0.0, 0.0)];
+        let perms = vec![vec![0, 1], vec![1, 0]];
+        let full = automorphism_rmsd(&a, &b, &perms);
+        let pruned = automorphism_rmsd_below(&a, &b, &perms, 1.0);
+        assert_eq!(full.is_err(), pruned.is_err());
+        if let (Ok(f), Ok(p)) = (full, pruned) {
+            assert_eq!(p.is_some(), f < 1.0);
+        }
+        let huge = vec![Vec3::new(1e200, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.0)];
+        assert_eq!(
+            automorphism_rmsd(&a, &huge, &perms).is_err(),
+            automorphism_rmsd_below(&a, &huge, &perms, 1.0).is_err()
+        );
     }
 }
