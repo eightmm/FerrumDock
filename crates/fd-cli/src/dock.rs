@@ -485,7 +485,12 @@ fn derive_stereo_constraints(
         }
         let mut neighbors: Vec<usize> = adj.iter().map(|&(nb, _, _)| nb).collect();
         neighbors.sort_unstable();
-        let elem = ligand.atoms[heavy_indices[hi]].element;
+        let atom = &ligand.atoms[heavy_indices[hi]];
+        let elem = atom.element;
+        let non_inverting_three_coord =
+            matches!(elem, Element::C | Element::Si | Element::P | Element::S)
+                || (elem == Element::N
+                    && (attached_h[hi] == 1 || atom.formal_charge.is_some_and(|q| q > 0)));
         let (vol, implicit_hydrogen) = match (neighbors.len(), attached_h[hi]) {
             // 4-coordinate tetrahedral C/N+/P/S/Si (excludes unknown/metal coordination).
             (4, 0)
@@ -499,10 +504,10 @@ fn derive_stereo_constraints(
                     false,
                 )
             }
-            // Handles both explicit-H degree-3 centers (attached_h == 1) and
-            // united-atom CH chiral centers (attached_h == 0); excludes pyramidal
-            // trivalent amines (Element::N) which invert configuration freely.
-            (3, 0 | 1) if matches!(elem, Element::C | Element::Si) => (
+            // Handles explicit-H / united-atom tetrahedral centers plus non-inverting
+            // protonated ammonium ([NH+]), phosphines (P), and sulfonium/sulfoxide (S),
+            // while excluding neutral inverting tertiary amines (attached_h == 0, q <= 0).
+            (3, 0 | 1) if non_inverting_three_coord => (
                 heavy_signed_tetra_volume(&heavy_coords, hi, &neighbors, true),
                 true,
             ),
@@ -514,11 +519,9 @@ fn derive_stereo_constraints(
         let comp = component_ids_without(hi, heavy_adj);
         let mut has_acyclic_duplicate = false;
         let mut repeated_ring_comps = Vec::new();
-        let mut equal_pair_count = 0usize;
         for (i, &a) in neighbors.iter().enumerate() {
             for &b in &neighbors[i + 1..] {
                 if heavy_colors[a] == heavy_colors[b] {
-                    equal_pair_count += 1;
                     if comp[a] != comp[b] {
                         // Two constitutionally equivalent neighbors in separate
                         // components of G \ {hi} (e.g. tert-butyl, i-Pr, gem-Me2).
@@ -533,10 +536,17 @@ fn derive_stereo_constraints(
                 break;
             }
         }
-        // A center with 3+ mutually equivalent neighbors (equal_pair_count > 1, such as
-        // adamantane or bicyclo[2.2.2]octane bridgeheads) or two independent equivalent
-        // pairs cannot be stereogenic or para-stereogenic.
-        if has_acyclic_duplicate || equal_pair_count > 1 {
+        // Any color class of size >= 3 (e.g. adamantane or bicyclo[2.2.2]octane
+        // bridgeheads) cannot be stereogenic or para-stereogenic. Disjoint 2+2 ring
+        // pairs (spiro centers) stay eligible and are resolved by ring-partner pruning.
+        let has_triple_equal_neighbors = neighbors.iter().any(|&a| {
+            neighbors
+                .iter()
+                .filter(|&&b| heavy_colors[b] == heavy_colors[a])
+                .count()
+                >= 3
+        });
+        if has_acyclic_duplicate || has_triple_equal_neighbors {
             continue;
         }
         candidates.push(TetraCandidate {
@@ -7077,6 +7087,71 @@ mod tests {
             .unwrap()
             .automorphism_count,
             2
+        );
+        // (3e) Protonated tertiary ammonium ([NH+], attached_h == 1) and trivalent P/S
+        //      remain stereogenic, whereas neutral tertiary amines (attached_h == 0, q <= 0) invert.
+        let bis_n_fixed = [
+            (Element::C, Vec3::new(-3.0, 0.8, 0.5)),   // 0: Et1_b
+            (Element::C, Vec3::new(-2.0, 0.5, 0.3)),   // 1: Et1_a
+            (Element::N, Vec3::new(-0.75, 0.0, 0.0)),  // 2: N1
+            (Element::C, Vec3::new(-1.2, -1.2, 0.9)),  // 3: Me1
+            (Element::C, Vec3::new(0.0, 0.8, -0.5)),   // 4: CH2_link
+            (Element::N, Vec3::new(0.75, 0.0, 0.0)),   // 5: N2
+            (Element::C, Vec3::new(1.2, -1.2, 0.9)),   // 6: Me2 (mirror -> opposite parity)
+            (Element::C, Vec3::new(2.0, 0.5, 0.3)),    // 7: Et2_a
+            (Element::C, Vec3::new(3.0, 0.8, 0.5)),    // 8: Et2_b
+            (Element::H, Vec3::new(-0.75, 0.0, -1.0)), // 9: H on N1
+            (Element::H, Vec3::new(0.75, 0.0, -1.0)),  // 10: H on N2
+        ];
+        let bis_n_bonds = [
+            (0, 1, fd_chem::BondOrder::Single),
+            (1, 2, fd_chem::BondOrder::Single),
+            (2, 3, fd_chem::BondOrder::Single),
+            (2, 4, fd_chem::BondOrder::Single),
+            (4, 5, fd_chem::BondOrder::Single),
+            (5, 6, fd_chem::BondOrder::Single),
+            (5, 7, fd_chem::BondOrder::Single),
+            (7, 8, fd_chem::BondOrder::Single),
+        ];
+        let neutral_bis_n =
+            make_synthetic_molecule_from_template(&template, &bis_n_fixed[..9], &bis_n_bonds);
+        assert_eq!(
+            build_rmsd_metric(
+                &neutral_bis_n,
+                &(0..9).collect::<Vec<_>>(),
+                RmsdMetricKind::Symmetry
+            )
+            .unwrap()
+            .automorphism_count,
+            2
+        );
+        let mut nh_bonds = bis_n_bonds.to_vec();
+        nh_bonds.push((2, 9, fd_chem::BondOrder::Single));
+        nh_bonds.push((5, 10, fd_chem::BondOrder::Single));
+        let mut prot_bis_n =
+            make_synthetic_molecule_from_template(&template, &bis_n_fixed, &nh_bonds);
+        prot_bis_n.atoms[2].formal_charge = Some(1);
+        prot_bis_n.atoms[5].formal_charge = Some(1);
+        assert_eq!(
+            build_rmsd_metric(
+                &prot_bis_n,
+                &(0..9).collect::<Vec<_>>(),
+                RmsdMetricKind::Symmetry
+            )
+            .unwrap()
+            .automorphism_count,
+            1
+        );
+        // Meso diphosphine F-P(Cl)-P(Cl)-F preserves non-inverting P chirality (-> 1).
+        let mut p_atoms = meso_atoms;
+        p_atoms[0].0 = Element::P;
+        p_atoms[3].0 = Element::P;
+        let p_mol = make_synthetic_molecule_from_template(&template, &p_atoms, &meso_bonds);
+        assert_eq!(
+            build_rmsd_metric(&p_mol, &meso_heavy, RmsdMetricKind::Symmetry)
+                .unwrap()
+                .automorphism_count,
+            1
         );
 
         // (4) C(CF3)4 has 0 stereogenic centers (all 4 CF3 substituents are equivalent under
