@@ -373,6 +373,10 @@ struct WorldChartObjective<'a, E: PoseSearchEvaluator + ?Sized> {
     chart: LocalChart,
     pivot: Vec3,
     calls: Cell<usize>,
+    /// Lowest-objective finite evaluation so far with its chart point. Line
+    /// searches accept only non-increasing energies, so the accepted point is
+    /// this one and needs no re-evaluation.
+    best: RefCell<Option<(Vec<f64>, PoseEvaluation)>>,
 }
 
 impl<E: PoseSearchEvaluator + ?Sized> WorldChartObjective<'_, E> {
@@ -395,15 +399,26 @@ impl<E: PoseSearchEvaluator + ?Sized> Objective for WorldChartObjective<'_, E> {
         let evaluation = self.evaluator.evaluate_pose(&pose)?;
         self.chart
             .pullback_gradient(z, &evaluation.param_gradient, gradient)?;
-        Ok(evaluation.energy.search_objective)
+        let objective = evaluation.energy.search_objective;
+        let mut best = self.best.borrow_mut();
+        if objective.is_finite()
+            && best
+                .as_ref()
+                .is_none_or(|(_, b)| objective < b.energy.search_objective)
+        {
+            *best = Some((z.to_vec(), evaluation));
+        }
+        Ok(objective)
     }
 }
 
 /// Local optimization of one start pose in diagonal geometry-scaled
 /// coordinates (`fd_optim::geom_precond`), for `opt00` (BFGS) and `opt01`
 /// (L-BFGS). It reproduces [`optimize_pose_local`]'s contract (same chart,
-/// budgets and outcome) with one extra evaluation at the accepted point to
-/// recover its energy and coordinates; that evaluation is counted.
+/// budgets and outcome). `evaluations <= max_evaluations` always holds: the
+/// accepted point's energy and coordinates come from the evaluation cache, and
+/// only an uncached point costs one counted extra evaluation, never beyond the
+/// budget.
 pub fn optimize_pose_local_diagonal<E: PoseSearchEvaluator + ?Sized>(
     evaluator: &E,
     system: &MolecularSystem,
@@ -446,6 +461,7 @@ pub fn optimize_pose_local_diagonal<E: PoseSearchEvaluator + ?Sized>(
         chart,
         pivot,
         calls: Cell::new(0),
+        best: RefCell::new(None),
     };
     let result = match config.variant {
         OptimizerVariant::Opt00Bfgs => minimize_preconditioned_bfgs(
@@ -486,14 +502,36 @@ pub fn optimize_pose_local_diagonal<E: PoseSearchEvaluator + ?Sized>(
         }
     };
     let pose = objective.world_pose(&result.point)?;
-    let accepted = evaluator.evaluate_pose(&pose)?;
+    let cached = objective
+        .best
+        .borrow_mut()
+        .take()
+        .filter(|(z, _)| {
+            z.len() == result.point.len()
+                && z.iter()
+                    .zip(&result.point)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+        })
+        .map(|(_, evaluation)| evaluation);
+    let accepted = match cached {
+        Some(evaluation) => evaluation,
+        None if objective.calls.get() < max_evaluations => {
+            objective.calls.set(objective.calls.get() + 1);
+            evaluator.evaluate_pose(&pose)?
+        }
+        None => {
+            return Err(SearchError::EvaluatorMismatch(
+                "accepted local-opt point missing from evaluation cache",
+            ))
+        }
+    };
     Ok(LocalOptOutcome {
         pose,
         energy: accepted.energy,
         atom_coords: accepted.atom_coords,
         gradient_norm: result.gradient_norm,
         iterations: result.iterations,
-        evaluations: objective.calls.get().saturating_add(1),
+        evaluations: objective.calls.get(),
         termination: result.termination.into(),
     })
 }

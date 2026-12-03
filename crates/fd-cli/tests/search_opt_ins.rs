@@ -496,3 +496,30 @@ fn all_opt_ins_work_together_across_seeds() {
         fs::read(out.join("seeds/seed_4/scores.tsv")).unwrap()
     );
 }
+
+#[test]
+fn diagonal_preconditioning_never_exceeds_the_local_evaluation_budget() {
+    let dir = scratch("budget");
+    let spent = |label: &str, extra: &[&str]| {
+        let out = dir.join(label);
+        let mut args = vec!["--local-evals", "1"];
+        args.extend_from_slice(extra);
+        let output = dock(&out, &args);
+        assert!(output.status.success(), "{label}: {}", stderr(&output));
+        let text = manifest(&out);
+        let at = text.find("\"total_evaluations\": ").unwrap() + 21;
+        text[at..]
+            .split([',', '\n'])
+            .next()
+            .unwrap()
+            .trim()
+            .parse::<u64>()
+            .unwrap()
+    };
+    // One evaluation per local solve is the whole budget, with or without the
+    // metric: preconditioning adds no hidden re-evaluation.
+    assert_eq!(
+        spent("plain", &[]),
+        spent("diag", &["--precondition", "diagonal"])
+    );
+}

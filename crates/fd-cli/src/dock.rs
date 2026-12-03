@@ -7179,7 +7179,21 @@ mod tests {
                 outcome.evaluations,
                 "{variant:?}"
             );
-            assert!(outcome.evaluations <= 201);
+            assert!(outcome.evaluations <= 200);
+        }
+        // The budget is exact, down to a single evaluation.
+        for budget in [1usize, 2, 3] {
+            let evaluator = CpuGridEvaluator::new(&system, &grid, &heavy, 1);
+            let outcome = optimize_pose_local_diagonal(
+                &evaluator,
+                &system,
+                &start,
+                &LocalOptConfig::default(),
+                budget,
+            )
+            .unwrap();
+            assert!(outcome.evaluations <= budget, "budget {budget}");
+            assert_eq!(evaluator.evaluations(), outcome.evaluations);
         }
         // A fresh evaluator rejects optimizers the metric does not support.
         let config = LocalOptConfig {

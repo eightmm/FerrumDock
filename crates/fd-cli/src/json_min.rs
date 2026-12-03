@@ -194,13 +194,29 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
         let text = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap_or("");
-        // JSON forbids leading zeros and bare signs that `f64::from_str` accepts.
-        let digits = text.strip_prefix('-').unwrap_or(text);
-        if digits.starts_with('+')
-            || (digits.len() > 1 && digits.starts_with('0') && !digits.starts_with("0."))
-            || digits.starts_with('.')
-            || digits.ends_with('.')
-        {
+        // JSON grammar: -? int frac? exp?, with no leading zeros in `int`, a
+        // digit after `.` and after the exponent sign; `f64::from_str` is laxer.
+        let body = text.strip_prefix('-').unwrap_or(text);
+        let int_len = body.bytes().take_while(u8::is_ascii_digit).count();
+        let (int, rest) = body.split_at(int_len);
+        let rest = match rest.strip_prefix('.') {
+            Some(r) => {
+                let n = r.bytes().take_while(u8::is_ascii_digit).count();
+                if n == 0 {
+                    return Err(self.error("malformed number"));
+                }
+                &r[n..]
+            }
+            None => rest,
+        };
+        let exponent_ok = match rest.strip_prefix(['e', 'E']) {
+            None => rest.is_empty(),
+            Some(e) => {
+                let e = e.strip_prefix(['+', '-']).unwrap_or(e);
+                !e.is_empty() && e.bytes().all(|b| b.is_ascii_digit())
+            }
+        };
+        if int.is_empty() || (int.len() > 1 && int.starts_with('0')) || !exponent_ok {
             return Err(self.error("malformed number"));
         }
         match text.parse::<f64>() {
@@ -244,5 +260,44 @@ impl<'a> Parser<'a> {
             }
         }
         String::from_utf8(out).map_err(|_| self.error("string is not valid UTF-8"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn num(text: &str) -> Result<f64, String> {
+        match Parser::new(text).parse_document()? {
+            Value::Number(x) => Ok(x),
+            _ => Err("not a number".into()),
+        }
+    }
+
+    #[test]
+    fn accepts_valid_json_numbers_including_zero_exponents() {
+        for (text, want) in [
+            ("0", 0.0),
+            ("-0", 0.0),
+            ("0e0", 0.0),
+            ("-0E+0", 0.0),
+            ("0.0e+1", 0.0),
+            ("0.5", 0.5),
+            ("10", 10.0),
+            ("1e2", 100.0),
+            ("1.5E-1", 0.15),
+        ] {
+            assert_eq!(num(text), Ok(want), "{text}");
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_json_numbers() {
+        for text in [
+            "01", "-01", "1.", ".5", "1.e2", "-", "+1", "1e", "1e+", "1e1.5", "--1", "1-", "00",
+            "-.5",
+        ] {
+            assert!(num(text).is_err(), "{text} must be rejected");
+        }
     }
 }

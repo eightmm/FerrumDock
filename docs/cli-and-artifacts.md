@@ -80,8 +80,8 @@ screening on prepared inputs. Run `ferrumdock --help` for command syntax and
     as `init_sampler`.
   - `--precondition none|diagonal` (default `none`). `diagonal` solves each
     local optimization in diagonal geometry-scaled coordinates (`opt00` and
-    `opt01` only); each solve spends one extra evaluation to recover the
-    accepted point, and all evaluations are counted. Recorded as `precondition`.
+    `opt01` only); the accepted point comes from the evaluation cache, so a solve
+    never exceeds its evaluation budget and all evaluations are counted. Recorded as `precondition`.
   When any is active `config_sha256` includes `restraint_count`,
   `restraints_sha256`, `init_sampler` and `precondition` as applicable.
   `fd_cli::research_api` and the `dock`/`screen` commands share one CPU runtime
