@@ -192,3 +192,27 @@ validated native execution/search and representative quality/time evidence
 exist and the owner explicitly reprioritizes data. No CAL implementation,
 data download or fitting is part of this update. Main source is unchanged
 by this documentation increment.
+
+## Ordered implementation queue (2026-12-03)
+
+The following is the owner-directed execution order for fixed-parameter classical docking. Numbers are precedence groups, not a demand to finish every optional experiment before the next group. Independent read-only reference/measurement work can run in parallel; serialize edits to the same device kernel, driver or runtime module. Refresh main before each code PR and rebase accepted predecessors. This section supersedes earlier priority labels when they conflict.
+
+| Order | PR(s) | Acceptance / dependency |
+| --- | --- | --- |
+| 00 | [#41](https://github.com/eightmm/FerrumDock/pull/41), #20 | Recover actual pinned CPU CI and verify old/new sampled trajectories separately. #41 is an actual regression-test change; not a numerical equivalence claim. |
+| 01 | [#42](https://github.com/eightmm/FerrumDock/pull/42), #25 safety | #42 retains grid allocations and drains on enqueue error. Complete pinned-transfer/DMA lifetime proof, failed-sync quarantine and scheduler credit audit before wider async dispatch. |
+| 02 | #21 | CR-08 matched-start CPU/C++/Rust score, gradients, local step/acceptance, trajectory parity; no default migration before evidence. |
+| 03 | #22 | One typed prepared task, evaluator/workspace/result, capability and accounting boundary. Reuse actual screen/dock implementations. |
+| 04 | #27, #33, #35 | Exact scoring hot path, geometry/torque projection and CPU workspace/threading. Use validated profile oracle from #26; coordinate shared kernels. |
+| 05 | #29 | Matched-work BFGS/L-BFGS, geometry scaling and line search; use ledger contract from #23. |
+| 06 | #23, #32, #34, #36, #38 | Shared MC first, bounded CSA/LGA experiments, ensemble preparation, archive/cluster, finalization, initialization and staged effort. Distinct seeds, exact work and quality. |
+| 07 | #24 | Existing homogeneous and multi-stream distinct-ligand resident MC first; true ragged mixed-layout single launch only after #21/#22/#23/#25 safety and archive contract. |
+| 08 | #25 scaling | Measured memory admission, reusable workspace/pinned staging, bounded transfer overlap, cache affinity and authorized multi-device scaling. |
+| 09 | #26, #28, #39 | Independent traditional profile correctness and fixed EFF-derived FerrumScore integration/port, not parameter fitting. CPU reference and feature contract may proceed earlier. |
+| 10 | #30 | Ordinary native preparation, bounded streaming and cache/recovery/research API integration; reuse existing modules, no bulk training data work. |
+| 11 / continuous | #31 | Collect exact-version evidence throughout; paired fixed effort then quality/time, validity, all failures, supported release gates. Existing small prepared/synthetic fixtures only. |
+| Conditional | #37 | Explicit pocket/restraint extension after common runtime and score/pose contracts; not a critical-path optimization requirement. |
+| Deferred | #40, FD-012 neural inference | No dataset download/acquisition, bulk decoys, training feature export, fitting, mining, affinity training, neural inference or model dependencies until explicitly reactivated by owner. |
+
+All existing workstream PRs are implementation plans unless their actual diff contains code (notably #39, #41 and #42). Do not count a plan merge, a green CPU compile or an ignored GPU test as measured capability. Do not auto-merge or promote defaults. At audit time main 890fb4d6 still had a failing 3PTB refinement shortlist assertion. New #41/#42 checks were queued/in progress; live GPU validation was not performed by this audit. #42 is intentionally partial: it does not close all pinned-memory and failed-synchronization soundness questions. Preserve C++ reference and fixed scoring parameters; no scientific approximation without a separate documented experiment.
+
