@@ -7239,6 +7239,127 @@ mod tests {
             .is_err());
     }
 
+    /// 1-D energy along the x translation of the chart: `f(x) = x + a x^2 / 2`.
+    struct QuadraticAlongX {
+        origin: Vec3,
+        curvature: f64,
+        dof: usize,
+        calls: Cell<usize>,
+    }
+
+    impl PoseSearchEvaluator for QuadraticAlongX {
+        fn active_torsions(&self) -> usize {
+            self.dof - 6
+        }
+        fn heavy_atom_indices(&self) -> &[usize] {
+            &[0]
+        }
+        fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+            self.calls.set(self.calls.get() + 1);
+            let x = pose.translation.x - self.origin.x;
+            let energy = x + 0.5 * self.curvature * x * x;
+            let mut param_gradient = vec![0.0; self.dof];
+            param_gradient[0] = 1.0 + self.curvature * x;
+            Ok(PoseEvaluation {
+                energy: PoseEnergy {
+                    intermolecular: energy,
+                    intramolecular: 0.0,
+                    box_penalty: 0.0,
+                    constraint_penalty: 0.0,
+                    search_objective: energy,
+                },
+                atom_coords: vec![pose.translation],
+                param_gradient,
+            })
+        }
+    }
+
+    /// Energy `-angle`: the optimizer always wants to rotate further.
+    struct SpinReward {
+        max_angle: Cell<f64>,
+    }
+
+    impl PoseSearchEvaluator for SpinReward {
+        fn active_torsions(&self) -> usize {
+            1
+        }
+        fn heavy_atom_indices(&self) -> &[usize] {
+            &[0]
+        }
+        fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+            let angle = 2.0 * pose.orientation.w().abs().clamp(0.0, 1.0).acos();
+            self.max_angle.set(self.max_angle.get().max(angle));
+            let mut param_gradient = vec![0.0; 7];
+            param_gradient[3] = -1.0;
+            Ok(PoseEvaluation {
+                energy: PoseEnergy {
+                    intermolecular: -angle,
+                    intramolecular: 0.0,
+                    box_penalty: 0.0,
+                    constraint_penalty: 0.0,
+                    search_objective: -angle,
+                },
+                atom_coords: vec![pose.translation],
+                param_gradient,
+            })
+        }
+    }
+
+    #[test]
+    fn diagonal_solve_keeps_the_accepted_point_across_armijo_rejections_and_the_rotation_radius() {
+        use fd_cli::cpu_runtime::optimize_pose_local_diagonal;
+        let receptor =
+            load_prepared_molecule(&fixture("pdb_complexes/3ptb/receptor.fdmol")).unwrap();
+        let ligand = load_prepared_molecule(&fixture("pdb_complexes/3ptb/ligand.fdmol")).unwrap();
+        let box_path = fixture("pdb_complexes/3ptb/box.json");
+        let search_box = load_box_json(box_path.to_str().unwrap()).unwrap();
+        let system =
+            build_molecular_system(&receptor, &ligand, search_box, VinaPairScorer::default())
+                .unwrap();
+        let start = Pose {
+            translation: system.kinematics.pivot_ref(),
+            orientation: UnitQuaternion::IDENTITY,
+            torsions: vec![0.0],
+        };
+        let evaluator = QuadraticAlongX {
+            origin: start.translation,
+            // With the metric scale 1/sqrt(1.001), the first trial lowers the
+            // raw energy yet fails the Armijo bound, so the accepted point is
+            // the start (z = 0), which a lowest-energy-only cache would drop.
+            curvature: 2.0018999,
+            dof: 7,
+            calls: Cell::new(0),
+        };
+        let config = LocalOptConfig::default();
+        let outcome =
+            optimize_pose_local_diagonal(&evaluator, &system, &start, &config, 2).unwrap();
+        assert!(outcome.evaluations <= 2);
+        assert_eq!(evaluator.calls.get(), outcome.evaluations);
+        assert_eq!(outcome.pose.translation, start.translation);
+        assert_eq!(outcome.energy.search_objective, 0.0);
+
+        // The chart radius is enforced exactly like `FixedChartObjective`.
+        let tight = LocalOptConfig {
+            rotation_chart_radius: 0.1,
+            ..LocalOptConfig::default()
+        };
+        let spinning = SpinReward {
+            max_angle: Cell::new(0.0),
+        };
+        let _ = optimize_pose_local_diagonal(&spinning, &system, &start, &tight, 50);
+        let seen = spinning.max_angle.get();
+        assert!(seen > 0.0 && seen < 0.1 + 1e-9, "evaluated rotation {seen}");
+        let wide = LocalOptConfig::default();
+        let spinning = SpinReward {
+            max_angle: Cell::new(0.0),
+        };
+        let _ = optimize_pose_local_diagonal(&spinning, &system, &start, &wide, 50);
+        assert!(
+            spinning.max_angle.get() > 0.1,
+            "the default radius is wider"
+        );
+    }
+
     #[test]
     fn cpu_grid_evaluator_aligns_world_anchor_and_lowers_energy() {
         let receptor =

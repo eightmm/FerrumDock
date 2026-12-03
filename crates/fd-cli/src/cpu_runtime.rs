@@ -4,6 +4,7 @@
 //! cannot drift between the CLI and the typed API.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fd_chem::{Element, PreparedMolecule};
@@ -373,14 +374,24 @@ struct WorldChartObjective<'a, E: PoseSearchEvaluator + ?Sized> {
     chart: LocalChart,
     pivot: Vec3,
     calls: Cell<usize>,
-    /// Lowest-objective finite evaluation so far with its chart point. Line
-    /// searches accept only non-increasing energies, so the accepted point is
-    /// this one and needs no re-evaluation.
+    rotation_chart_radius: f64,
+    cache_limit: usize,
+    /// Most recent evaluations with their chart points, bounded like
+    /// `fd_optim`'s `FixedChartObjective`, so an accepted point survives
+    /// rejected line-search trials (even ones with a lower raw energy).
+    cache: RefCell<VecDeque<(Vec<f64>, PoseEvaluation)>>,
+    /// Lowest-objective finite evaluation, checked after the cache.
     best: RefCell<Option<(Vec<f64>, PoseEvaluation)>>,
 }
 
 impl<E: PoseSearchEvaluator + ?Sized> WorldChartObjective<'_, E> {
     fn world_pose(&self, z: &[f64]) -> Result<Pose, EvalError> {
+        if z.len() >= 6 {
+            let radius = Vec3::new(z[3], z[4], z[5]).norm();
+            if !radius.is_finite() || radius >= self.rotation_chart_radius {
+                return Err(EvalError::OutOfDomain("rotation chart radius exceeded"));
+            }
+        }
         let mut pose = self.chart.pose_at(z)?;
         pose.translation = pose.translation + self.pivot;
         Ok(pose)
@@ -406,8 +417,13 @@ impl<E: PoseSearchEvaluator + ?Sized> Objective for WorldChartObjective<'_, E> {
                 .as_ref()
                 .is_none_or(|(_, b)| objective < b.energy.search_objective)
         {
-            *best = Some((z.to_vec(), evaluation));
+            *best = Some((z.to_vec(), evaluation.clone()));
         }
+        let mut cache = self.cache.borrow_mut();
+        if cache.len() == self.cache_limit {
+            cache.pop_front();
+        }
+        cache.push_back((z.to_vec(), evaluation));
         Ok(objective)
     }
 }
@@ -461,6 +477,9 @@ pub fn optimize_pose_local_diagonal<E: PoseSearchEvaluator + ?Sized>(
         chart,
         pivot,
         calls: Cell::new(0),
+        rotation_chart_radius: config.rotation_chart_radius,
+        cache_limit: config.max_line_search_steps.saturating_add(4),
+        cache: RefCell::new(VecDeque::new()),
         best: RefCell::new(None),
     };
     let result = match config.variant {
@@ -502,17 +521,27 @@ pub fn optimize_pose_local_diagonal<E: PoseSearchEvaluator + ?Sized>(
         }
     };
     let pose = objective.world_pose(&result.point)?;
+    let same = |z: &[f64]| {
+        z.len() == result.point.len()
+            && z.iter()
+                .zip(&result.point)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+    };
     let cached = objective
-        .best
-        .borrow_mut()
-        .take()
-        .filter(|(z, _)| {
-            z.len() == result.point.len()
-                && z.iter()
-                    .zip(&result.point)
-                    .all(|(a, b)| a.to_bits() == b.to_bits())
-        })
-        .map(|(_, evaluation)| evaluation);
+        .cache
+        .borrow()
+        .iter()
+        .rev()
+        .find(|(z, _)| same(z))
+        .map(|(_, evaluation)| evaluation.clone())
+        .or_else(|| {
+            objective
+                .best
+                .borrow()
+                .as_ref()
+                .filter(|(z, _)| same(z))
+                .map(|(_, evaluation)| evaluation.clone())
+        });
     let accepted = match cached {
         Some(evaluation) => evaluation,
         None if objective.calls.get() < max_evaluations => {
