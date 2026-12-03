@@ -1,6 +1,7 @@
 {
   "schema": "cr08-rust-vs-cpp-suite-v1",
-  "base_revision": "386b117",
+  "base_revision": "95da7a6",
+  "branch_base_revision": "386b117",
   "dirty_worktree": false,
   "host_rustc": "rustc 1.85.1 (4eb161250 2025-03-15)",
   "device": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
@@ -14,7 +15,7 @@
   },
   "rust_bundled_ptx": {
     "sha256": "9d0ab81d5fdda2aa43992e095315b10545c52a813e215d2ffb03015257b29120",
-    "source_sha256": "d859ac1fb77babc64aa29f1e2e5006e4659f29ea6f801b0058554b59a8508fc2",
+    "source_sha256": "8487d5d1bea2b2c94624bf29c1327e8a2093caab78a81283c86ba00693472a8a",
     "ptx_version": "7.0",
     "target": "sm_75",
     "rustc_version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
@@ -39,15 +40,15 @@
           "case": "3ptb",
           "error": null,
           "grid_cpp": {
-            "htod_ms": 0.020863,
-            "kernel_ms": 137.3830108642578,
-            "dtoh_ms": 4.108630000000001,
+            "htod_ms": 0.023388,
+            "kernel_ms": 136.2975616455078,
+            "dtoh_ms": 4.015318000000001,
             "ptx_source": "bundled"
           },
           "grid_rust": {
-            "htod_ms": 0.012884000000000001,
-            "kernel_ms": 99.65033721923828,
-            "dtoh_ms": 0.007298000000000001,
+            "htod_ms": 0.016223,
+            "kernel_ms": 98.94412994384766,
+            "dtoh_ms": 0.01781,
             "ptx_source": "rust-bundled"
           },
           "runs": [
@@ -59,10 +60,10 @@
                 "grid_eval_max_energy_delta": 0
               },
               "cpp": {
-                "wall_ms": 117.497533,
-                "kernel_ms": 116.89795303344727,
+                "wall_ms": 117.039639,
+                "kernel_ms": 116.38915205001831,
                 "evaluations": 16612,
-                "evals_per_sec": 141381.69181815928,
+                "evals_per_sec": 141934.81919403392,
                 "top1_score": -6.324501991271973,
                 "top1_raw_rmsd_a": 1.9115953459994908,
                 "best_direct_rmsd_a": 1.9115953459994908,
@@ -71,10 +72,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 105.224924,
-                "kernel_ms": 104.70028829574585,
+                "wall_ms": 105.07888899999999,
+                "kernel_ms": 103.97391998767853,
                 "evaluations": 16935,
-                "evals_per_sec": 160940.9572963911,
+                "evals_per_sec": 161164.62746384766,
                 "top1_score": -6.324471473693848,
                 "top1_raw_rmsd_a": 1.9115851859814477,
                 "best_direct_rmsd_a": 1.9115851859814477,
@@ -83,8 +84,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 42.948046999999995,
-                "kernel_ms": 42.91030502319336,
+                "wall_ms": 42.23682899999999,
+                "kernel_ms": 42.176673889160156,
                 "evaluations": 16823,
                 "best_total_energy": -6.324330806732178
               },
@@ -98,10 +99,10 @@
                 "grid_eval_max_energy_delta": 0
               },
               "cpp": {
-                "wall_ms": 114.29053,
-                "kernel_ms": 113.7663037776947,
+                "wall_ms": 114.68298200000001,
+                "kernel_ms": 113.0909115076065,
                 "evaluations": 17302,
-                "evals_per_sec": 151386.12096732773,
+                "evals_per_sec": 150868.06863811752,
                 "top1_score": -6.19364595413208,
                 "top1_raw_rmsd_a": 1.5873625355224668,
                 "best_direct_rmsd_a": 1.5873625355224668,
@@ -110,10 +111,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 104.118033,
-                "kernel_ms": 103.61721611022949,
+                "wall_ms": 103.92594199999999,
+                "kernel_ms": 102.47551989555359,
                 "evaluations": 16896,
-                "evals_per_sec": 162277.36457526046,
+                "evals_per_sec": 162577.30913807836,
                 "top1_score": -6.166020393371582,
                 "top1_raw_rmsd_a": 0.27670265189137944,
                 "best_direct_rmsd_a": 0.27670265189137944,
@@ -122,8 +123,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 42.39705,
-                "kernel_ms": 42.35126495361328,
+                "wall_ms": 41.830682,
+                "kernel_ms": 41.74051284790039,
                 "evaluations": 16921,
                 "best_total_energy": -6.324495792388916
               },
@@ -137,10 +138,10 @@
                 "grid_eval_max_energy_delta": 0
               },
               "cpp": {
-                "wall_ms": 108.267326,
-                "kernel_ms": 107.78419208526611,
+                "wall_ms": 108.368229,
+                "kernel_ms": 107.1287031173706,
                 "evaluations": 17027,
-                "evals_per_sec": 157268.1309225278,
+                "evals_per_sec": 157121.69661829577,
                 "top1_score": -5.177055835723877,
                 "top1_raw_rmsd_a": 3.3500439860719733,
                 "best_direct_rmsd_a": 3.3500439860719733,
@@ -149,10 +150,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 94.07433599999999,
-                "kernel_ms": 93.62166357040405,
+                "wall_ms": 93.088577,
+                "kernel_ms": 92.45126438140869,
                 "evaluations": 17078,
-                "evals_per_sec": 181537.289830034,
+                "evals_per_sec": 183459.67411232422,
                 "top1_score": -6.322452545166016,
                 "top1_raw_rmsd_a": 1.1017607903869173,
                 "best_direct_rmsd_a": 1.1017607903869173,
@@ -161,8 +162,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 43.845113000000005,
-                "kernel_ms": 43.80694580078125,
+                "wall_ms": 43.100409000000006,
+                "kernel_ms": 43.04345703125,
                 "evaluations": 16916,
                 "best_total_energy": -6.322471618652344
               },
@@ -174,15 +175,15 @@
           "case": "1stp",
           "error": null,
           "grid_cpp": {
-            "htod_ms": 0.013954999999999999,
-            "kernel_ms": 143.65740966796875,
-            "dtoh_ms": 1.6795499999999999,
+            "htod_ms": 0.026366,
+            "kernel_ms": 142.90969848632812,
+            "dtoh_ms": 1.875603,
             "ptx_source": "bundled"
           },
           "grid_rust": {
-            "htod_ms": 0.011444,
-            "kernel_ms": 82.2919692993164,
-            "dtoh_ms": 0.005961,
+            "htod_ms": 0.020363000000000003,
+            "kernel_ms": 81.9068832397461,
+            "dtoh_ms": 0.025223,
             "ptx_source": "rust-bundled"
           },
           "runs": [
@@ -194,10 +195,10 @@
                 "grid_eval_max_energy_delta": 0
               },
               "cpp": {
-                "wall_ms": 453.63113,
-                "kernel_ms": 453.05001735687256,
+                "wall_ms": 452.45975100000004,
+                "kernel_ms": 451.0292148590088,
                 "evaluations": 17228,
-                "evals_per_sec": 37977.993265144745,
+                "evals_per_sec": 38076.31499138583,
                 "top1_score": -10.152090072631836,
                 "top1_raw_rmsd_a": 0.9174705941114019,
                 "best_direct_rmsd_a": 0.9174705941114019,
@@ -206,10 +207,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 367.592316,
-                "kernel_ms": 367.0268440246582,
+                "wall_ms": 367.683591,
+                "kernel_ms": 365.6427192687988,
                 "evaluations": 17209,
-                "evals_per_sec": 46815.45084310196,
+                "evals_per_sec": 46803.82921956395,
                 "top1_score": -10.185797691345215,
                 "top1_raw_rmsd_a": 0.961446258945026,
                 "best_direct_rmsd_a": 0.961446258945026,
@@ -218,8 +219,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 147.39679800000002,
-                "kernel_ms": 147.35321044921875,
+                "wall_ms": 146.842178,
+                "kernel_ms": 146.7573699951172,
                 "evaluations": 16809,
                 "best_total_energy": -10.10793399810791
               },
@@ -233,10 +234,10 @@
                 "grid_eval_max_energy_delta": 0
               },
               "cpp": {
-                "wall_ms": 469.387406,
-                "kernel_ms": 468.7762246131897,
+                "wall_ms": 468.561757,
+                "kernel_ms": 466.75689363479614,
                 "evaluations": 17522,
-                "evals_per_sec": 37329.50602428392,
+                "evals_per_sec": 37395.284054306634,
                 "top1_score": -8.228195190429688,
                 "top1_raw_rmsd_a": 7.943150236838024,
                 "best_direct_rmsd_a": 7.530455225765675,
@@ -245,10 +246,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 346.566227,
-                "kernel_ms": 345.99257946014404,
+                "wall_ms": 345.780066,
+                "kernel_ms": 344.601279258728,
                 "evaluations": 17033,
-                "evals_per_sec": 49147.893455873294,
+                "evals_per_sec": 49259.6354585692,
                 "top1_score": -9.971221923828125,
                 "top1_raw_rmsd_a": 0.6109305910296914,
                 "best_direct_rmsd_a": 0.6109305910296914,
@@ -257,8 +258,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 143.001382,
-                "kernel_ms": 142.92921447753906,
+                "wall_ms": 142.805873,
+                "kernel_ms": 142.7109832763672,
                 "evaluations": 17239,
                 "best_total_energy": -10.152219772338867
               },
@@ -272,10 +273,10 @@
                 "grid_eval_max_energy_delta": 0
               },
               "cpp": {
-                "wall_ms": 435.09599,
-                "kernel_ms": 434.55199909210205,
+                "wall_ms": 433.990608,
+                "kernel_ms": 432.64358282089233,
                 "evaluations": 16394,
-                "evals_per_sec": 37679.04181327895,
+                "evals_per_sec": 37775.01102051499,
                 "top1_score": -10.320420265197754,
                 "top1_raw_rmsd_a": 1.0128210519758192,
                 "best_direct_rmsd_a": 1.0128210519758192,
@@ -284,10 +285,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 357.120421,
-                "kernel_ms": 356.4437117576599,
+                "wall_ms": 356.40353000000005,
+                "kernel_ms": 355.23333978652954,
                 "evaluations": 16791,
-                "evals_per_sec": 47017.75371170947,
+                "evals_per_sec": 47112.327983956835,
                 "top1_score": -10.155391693115234,
                 "top1_raw_rmsd_a": 0.801582372041505,
                 "best_direct_rmsd_a": 0.801582372041505,
@@ -296,8 +297,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 152.499727,
-                "kernel_ms": 152.45913696289062,
+                "wall_ms": 152.111611,
+                "kernel_ms": 152.0308837890625,
                 "evaluations": 17418,
                 "best_total_energy": -9.958008766174316
               },
@@ -309,15 +310,15 @@
           "case": "1hsg",
           "error": null,
           "grid_cpp": {
-            "htod_ms": 0.011789,
-            "kernel_ms": 139.19027709960938,
-            "dtoh_ms": 2.1861189999999997,
+            "htod_ms": 0.021349,
+            "kernel_ms": 138.51644897460938,
+            "dtoh_ms": 2.591655,
             "ptx_source": "bundled"
           },
           "grid_rust": {
-            "htod_ms": 0.012524,
-            "kernel_ms": 100.07347106933594,
-            "dtoh_ms": 0.005563,
+            "htod_ms": 0.015875999999999998,
+            "kernel_ms": 99.67670440673828,
+            "dtoh_ms": 0.029767000000000002,
             "ptx_source": "rust-bundled"
           },
           "runs": [
@@ -329,10 +330,10 @@
                 "grid_eval_max_energy_delta": 0
               },
               "cpp": {
-                "wall_ms": 3215.111323,
-                "kernel_ms": 3214.219383239746,
+                "wall_ms": 3202.848002,
+                "kernel_ms": 3200.793899536133,
                 "evaluations": 17394,
-                "evals_per_sec": 5410.077055674007,
+                "evals_per_sec": 5430.791592088796,
                 "top1_score": -17.142620086669922,
                 "top1_raw_rmsd_a": 5.010490090442507,
                 "best_direct_rmsd_a": 3.996034425324957,
@@ -341,10 +342,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 2237.466773,
-                "kernel_ms": 2236.337730407715,
+                "wall_ms": 2226.0140979999996,
+                "kernel_ms": 2223.908546447754,
                 "evaluations": 17115,
-                "evals_per_sec": 7649.275603343228,
+                "evals_per_sec": 7688.6305506228655,
                 "top1_score": -19.63198471069336,
                 "top1_raw_rmsd_a": 11.046316047355726,
                 "best_direct_rmsd_a": 6.020644595921764,
@@ -353,8 +354,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 833.8394629999999,
-                "kernel_ms": 833.7599487304688,
+                "wall_ms": 829.504302,
+                "kernel_ms": 829.3993530273438,
                 "evaluations": 17039,
                 "best_total_energy": -19.48002052307129
               },
@@ -368,10 +369,10 @@
                 "grid_eval_max_energy_delta": 0.0001220703125
               },
               "cpp": {
-                "wall_ms": 3595.951394,
-                "kernel_ms": 3594.620071411133,
+                "wall_ms": 3581.059467,
+                "kernel_ms": 3579.5938415527344,
                 "evaluations": 17283,
-                "evals_per_sec": 4806.238490552856,
+                "evals_per_sec": 4826.2253557265485,
                 "top1_score": -15.756292343139648,
                 "top1_raw_rmsd_a": 6.129282174689007,
                 "best_direct_rmsd_a": 5.781220515830114,
@@ -380,10 +381,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 2199.124582,
-                "kernel_ms": 2197.9254837036133,
+                "wall_ms": 2188.472643,
+                "kernel_ms": 2186.6609420776367,
                 "evaluations": 17341,
-                "evals_per_sec": 7885.410468300608,
+                "evals_per_sec": 7923.791076606115,
                 "top1_score": -16.420625686645508,
                 "top1_raw_rmsd_a": 11.943679877124996,
                 "best_direct_rmsd_a": 6.159606597079057,
@@ -392,8 +393,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 838.622751,
-                "kernel_ms": 838.5277709960938,
+                "wall_ms": 835.634537,
+                "kernel_ms": 835.5216064453125,
                 "evaluations": 17407,
                 "best_total_energy": -17.886898040771484
               },
@@ -407,10 +408,10 @@
                 "grid_eval_max_energy_delta": 0
               },
               "cpp": {
-                "wall_ms": 3600.010256,
-                "kernel_ms": 3598.7106285095215,
+                "wall_ms": 3586.456984,
+                "kernel_ms": 3584.478202819824,
                 "evaluations": 17485,
-                "evals_per_sec": 4856.930607588803,
+                "evals_per_sec": 4875.285017499042,
                 "top1_score": -20.08470916748047,
                 "top1_raw_rmsd_a": 0.7176102545665995,
                 "best_direct_rmsd_a": 0.7176102545665995,
@@ -419,10 +420,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 2277.09526,
-                "kernel_ms": 2275.728042602539,
+                "wall_ms": 2272.5628659999998,
+                "kernel_ms": 2270.726188659668,
                 "evaluations": 16428,
-                "evals_per_sec": 7214.454436131056,
+                "evals_per_sec": 7228.842926979341,
                 "top1_score": -20.82822036743164,
                 "top1_raw_rmsd_a": 1.2115245036144238,
                 "best_direct_rmsd_a": 1.2115245036144238,
@@ -431,8 +432,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 816.487784,
-                "kernel_ms": 816.4063110351562,
+                "wall_ms": 814.961995,
+                "kernel_ms": 814.8692016601562,
                 "evaluations": 17027,
                 "best_total_energy": -17.807647705078125
               },
@@ -444,15 +445,15 @@
           "case": "10gs",
           "error": null,
           "grid_cpp": {
-            "htod_ms": 0.018638000000000002,
-            "kernel_ms": 235.01388549804688,
-            "dtoh_ms": 1.713152,
+            "htod_ms": 0.017183,
+            "kernel_ms": 234.95155334472656,
+            "dtoh_ms": 1.832178,
             "ptx_source": "bundled"
           },
           "grid_rust": {
-            "htod_ms": 0.011695,
-            "kernel_ms": 95.37551879882812,
-            "dtoh_ms": 0.008811,
+            "htod_ms": 0.015095,
+            "kernel_ms": 95.23379516601562,
+            "dtoh_ms": 0.02586,
             "ptx_source": "rust-bundled"
           },
           "runs": [
@@ -464,10 +465,10 @@
                 "grid_eval_max_energy_delta": 0
               },
               "cpp": {
-                "wall_ms": 1821.045729,
-                "kernel_ms": 1820.0077438354492,
+                "wall_ms": 1818.9016580000002,
+                "kernel_ms": 1817.9199447631836,
                 "evaluations": 17406,
-                "evals_per_sec": 9558.244322375278,
+                "evals_per_sec": 9569.511316592576,
                 "top1_score": -12.733209609985352,
                 "top1_raw_rmsd_a": 8.76524000001145,
                 "best_direct_rmsd_a": 5.212632746242388,
@@ -476,10 +477,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 1314.186267,
-                "kernel_ms": 1313.2307968139648,
+                "wall_ms": 1312.563576,
+                "kernel_ms": 1311.7080688476562,
                 "evaluations": 17048,
-                "evals_per_sec": 12972.285914170187,
+                "evals_per_sec": 12988.323241418364,
                 "top1_score": -14.601690292358398,
                 "top1_raw_rmsd_a": 7.115376851454066,
                 "best_direct_rmsd_a": 2.9385355917751363,
@@ -488,8 +489,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 594.183454,
-                "kernel_ms": 594.0994873046875,
+                "wall_ms": 598.320387,
+                "kernel_ms": 598.25537109375,
                 "evaluations": 17536,
                 "best_total_energy": -13.347674369812012
               },
@@ -503,10 +504,10 @@
                 "grid_eval_max_energy_delta": 0
               },
               "cpp": {
-                "wall_ms": 1778.2953269999998,
-                "kernel_ms": 1776.9615840911865,
+                "wall_ms": 1776.824729,
+                "kernel_ms": 1775.446533203125,
                 "evaluations": 17509,
-                "evals_per_sec": 9845.94613400792,
+                "evals_per_sec": 9854.095181269846,
                 "top1_score": -13.653599739074707,
                 "top1_raw_rmsd_a": 5.73192770631367,
                 "best_direct_rmsd_a": 4.562866149906991,
@@ -515,10 +516,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 1372.901429,
-                "kernel_ms": 1371.9197731018066,
+                "wall_ms": 1372.34011,
+                "kernel_ms": 1371.0257873535156,
                 "evaluations": 17339,
-                "evals_per_sec": 12629.457318453995,
+                "evals_per_sec": 12634.623060022634,
                 "top1_score": -13.285749435424805,
                 "top1_raw_rmsd_a": 7.994439020306156,
                 "best_direct_rmsd_a": 4.582719060449211,
@@ -527,8 +528,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 562.7119819999999,
-                "kernel_ms": 562.631591796875,
+                "wall_ms": 560.785032,
+                "kernel_ms": 560.701904296875,
                 "evaluations": 17470,
                 "best_total_energy": -13.302928924560547
               },
@@ -542,10 +543,10 @@
                 "grid_eval_max_energy_delta": 1.52587890625e-05
               },
               "cpp": {
-                "wall_ms": 1888.3977240000002,
-                "kernel_ms": 1887.3496265411377,
+                "wall_ms": 1889.150208,
+                "kernel_ms": 1886.7076168060303,
                 "evaluations": 17367,
-                "evals_per_sec": 9196.68551771671,
+                "evals_per_sec": 9193.022305190885,
                 "top1_score": -13.646339416503906,
                 "top1_raw_rmsd_a": 9.682129551444854,
                 "best_direct_rmsd_a": 7.020196448990316,
@@ -554,10 +555,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 1231.595787,
-                "kernel_ms": 1230.6443977355957,
+                "wall_ms": 1231.621818,
+                "kernel_ms": 1229.3568668365479,
                 "evaluations": 17239,
-                "evals_per_sec": 13997.287244698897,
+                "evals_per_sec": 13996.99140438579,
                 "top1_score": -12.801862716674805,
                 "top1_raw_rmsd_a": 6.301075614605475,
                 "best_direct_rmsd_a": 6.301075614605475,
@@ -566,8 +567,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 564.931169,
-                "kernel_ms": 564.8588256835938,
+                "wall_ms": 565.376833,
+                "kernel_ms": 565.2725830078125,
                 "evaluations": 17193,
                 "best_total_energy": -14.55273723602295
               },
@@ -579,10 +580,10 @@
       "aggregate": {
         "total_runs": 12,
         "paired_runs": 12,
-        "wall_ratio_geomean": 1.325320847355163,
-        "wall_ratio_median": 1.324838568578496,
-        "kernel_ratio_geomean": 1.325618680246459,
-        "kernel_ratio_median": 1.3250554399919858,
+        "wall_ratio_geomean": 1.3266047019628209,
+        "wall_ratio_median": 1.324913443026294,
+        "kernel_ratio_geomean": 1.3270906917153793,
+        "kernel_ratio_median": 1.3247303434445108,
         "max_top1_score_delta": 2.4893646240234375,
         "success_rmsd_a": 2,
         "cpp_success": 5,
@@ -603,15 +604,15 @@
           "case": "3ptb",
           "error": null,
           "grid_cpp": {
-            "htod_ms": 0.019334,
-            "kernel_ms": 136.33570861816406,
-            "dtoh_ms": 4.3767249999999995,
+            "htod_ms": 0.031559000000000004,
+            "kernel_ms": 136.61219787597656,
+            "dtoh_ms": 5.825877,
             "ptx_source": "bundled"
           },
           "grid_rust": {
-            "htod_ms": 0.020723000000000002,
-            "kernel_ms": 99.10514831542969,
-            "dtoh_ms": 0.02604,
+            "htod_ms": 0.023981,
+            "kernel_ms": 98.97347259521484,
+            "dtoh_ms": 0.037233,
             "ptx_source": "rust-bundled"
           },
           "runs": [
@@ -623,10 +624,10 @@
                 "grid_eval_max_energy_delta": 0
               },
               "cpp": {
-                "wall_ms": 117.065292,
-                "kernel_ms": 115.87302350997925,
+                "wall_ms": 119.025207,
+                "kernel_ms": 116.08812808990479,
                 "evaluations": 17601,
-                "evals_per_sec": 150351.99331327,
+                "evals_per_sec": 147876.23935827307,
                 "top1_score": -5.084955215454102,
                 "top1_raw_rmsd_a": 4.072689368364982,
                 "best_direct_rmsd_a": 2.592246971458707,
@@ -635,10 +636,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 113.391265,
-                "kernel_ms": 112.42521572113037,
+                "wall_ms": 115.026449,
+                "kernel_ms": 113.15267252922058,
                 "evaluations": 17338,
-                "evals_per_sec": 152904.19416345694,
+                "evals_per_sec": 150730.55067534946,
                 "top1_score": -4.362399578094482,
                 "top1_raw_rmsd_a": 3.2896124785141003,
                 "best_direct_rmsd_a": 3.2896124785141003,
@@ -647,8 +648,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 49.616873,
-                "kernel_ms": 49.53587341308594,
+                "wall_ms": 49.668597999999996,
+                "kernel_ms": 49.559967041015625,
                 "evaluations": 17321,
                 "best_total_energy": -6.324447154998779
               },
@@ -662,10 +663,10 @@
                 "grid_eval_max_energy_delta": 0
               },
               "cpp": {
-                "wall_ms": 107.675037,
-                "kernel_ms": 106.53977584838867,
+                "wall_ms": 108.200289,
+                "kernel_ms": 106.5733118057251,
                 "evaluations": 17191,
-                "evals_per_sec": 159656.31848354972,
+                "evals_per_sec": 158881.27618587046,
                 "top1_score": -6.323038578033447,
                 "top1_raw_rmsd_a": 1.9120697808634421,
                 "best_direct_rmsd_a": 1.9120697808634421,
@@ -674,10 +675,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 113.594617,
-                "kernel_ms": 112.34003257751465,
+                "wall_ms": 114.090475,
+                "kernel_ms": 112.30131244659424,
                 "evaluations": 17230,
-                "evals_per_sec": 151679.72264037828,
+                "evals_per_sec": 151020.49491861614,
                 "top1_score": -6.320202827453613,
                 "top1_raw_rmsd_a": 1.1024949570006222,
                 "best_direct_rmsd_a": 1.1024949570006222,
@@ -686,8 +687,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 49.823612000000004,
-                "kernel_ms": 49.73823928833008,
+                "wall_ms": 50.04272699999999,
+                "kernel_ms": 49.942142486572266,
                 "evaluations": 17408,
                 "best_total_energy": -6.318698883056641
               },
@@ -701,10 +702,10 @@
                 "grid_eval_max_energy_delta": 0
               },
               "cpp": {
-                "wall_ms": 110.714929,
-                "kernel_ms": 109.47344017028809,
+                "wall_ms": 111.190576,
+                "kernel_ms": 109.44684934616089,
                 "evaluations": 16984,
-                "evals_per_sec": 153402.97964694534,
+                "evals_per_sec": 152746.75796265324,
                 "top1_score": -6.320377826690674,
                 "top1_raw_rmsd_a": 1.1022016992702772,
                 "best_direct_rmsd_a": 1.1022016992702772,
@@ -713,10 +714,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 112.281019,
-                "kernel_ms": 111.12256002426147,
+                "wall_ms": 112.747528,
+                "kernel_ms": 111.09196710586548,
                 "evaluations": 17408,
-                "evals_per_sec": 155039.56194056274,
+                "evals_per_sec": 154398.06360987356,
                 "top1_score": -6.323459148406982,
                 "top1_raw_rmsd_a": 1.911698425299815,
                 "best_direct_rmsd_a": 1.911698425299815,
@@ -725,8 +726,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 49.913184,
-                "kernel_ms": 49.83033752441406,
+                "wall_ms": 50.043898000000006,
+                "kernel_ms": 49.94105529785156,
                 "evaluations": 17140,
                 "best_total_energy": -6.324341297149658
               },
@@ -738,15 +739,15 @@
           "case": "1stp",
           "error": null,
           "grid_cpp": {
-            "htod_ms": 0.025275000000000002,
-            "kernel_ms": 142.89430236816406,
-            "dtoh_ms": 1.9369560000000001,
+            "htod_ms": 0.032067000000000005,
+            "kernel_ms": 142.89926147460938,
+            "dtoh_ms": 2.36645,
             "ptx_source": "bundled"
           },
           "grid_rust": {
-            "htod_ms": 0.01874,
-            "kernel_ms": 81.93225860595703,
-            "dtoh_ms": 0.013115,
+            "htod_ms": 0.027999,
+            "kernel_ms": 81.9609603881836,
+            "dtoh_ms": 0.034674,
             "ptx_source": "rust-bundled"
           },
           "runs": [
@@ -758,10 +759,10 @@
                 "grid_eval_max_energy_delta": 0
               },
               "cpp": {
-                "wall_ms": 377.557362,
-                "kernel_ms": 376.7549409866333,
+                "wall_ms": 379.047815,
+                "kernel_ms": 377.0147166252136,
                 "evaluations": 17208,
-                "evals_per_sec": 45577.18040206034,
+                "evals_per_sec": 45397.96648082512,
                 "top1_score": -10.086511611938477,
                 "top1_raw_rmsd_a": 0.38677722136483406,
                 "best_direct_rmsd_a": 0.38677722136483406,
@@ -770,10 +771,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 373.797803,
-                "kernel_ms": 373.0586910247803,
+                "wall_ms": 379.934818,
+                "kernel_ms": 373.2528667449951,
                 "evaluations": 17206,
-                "evals_per_sec": 46030.233088341614,
+                "evals_per_sec": 45286.715470231,
                 "top1_score": -4.90424919128418,
                 "top1_raw_rmsd_a": 8.480509637254869,
                 "best_direct_rmsd_a": 8.480509637254869,
@@ -782,8 +783,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 160.35665999999998,
-                "kernel_ms": 160.3019256591797,
+                "wall_ms": 161.29413,
+                "kernel_ms": 161.19168090820312,
                 "evaluations": 17241,
                 "best_total_energy": -9.694252014160156
               },
@@ -797,10 +798,10 @@
                 "grid_eval_max_energy_delta": 0
               },
               "cpp": {
-                "wall_ms": 378.570703,
-                "kernel_ms": 377.88489532470703,
+                "wall_ms": 379.917256,
+                "kernel_ms": 377.99677085876465,
                 "evaluations": 17308,
-                "evals_per_sec": 45719.33290886485,
+                "evals_per_sec": 45557.28840071428,
                 "top1_score": -10.049419403076172,
                 "top1_raw_rmsd_a": 0.8566199641161675,
                 "best_direct_rmsd_a": 0.8566199641161675,
@@ -809,10 +810,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 367.785393,
-                "kernel_ms": 367.10668754577637,
+                "wall_ms": 369.266268,
+                "kernel_ms": 367.28345489501953,
                 "evaluations": 17220,
-                "evals_per_sec": 46820.78279275219,
+                "evals_per_sec": 46633.01658520295,
                 "top1_score": -7.713794231414795,
                 "top1_raw_rmsd_a": 8.132938429809395,
                 "best_direct_rmsd_a": 1.8996693111578502,
@@ -821,8 +822,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 146.11908799999998,
-                "kernel_ms": 146.05836486816406,
+                "wall_ms": 146.713161,
+                "kernel_ms": 146.60435485839844,
                 "evaluations": 17376,
                 "best_total_energy": -9.819177627563477
               },
@@ -836,10 +837,10 @@
                 "grid_eval_max_energy_delta": 0
               },
               "cpp": {
-                "wall_ms": 374.505945,
-                "kernel_ms": 373.75037002563477,
+                "wall_ms": 377.025749,
+                "kernel_ms": 373.97197341918945,
                 "evaluations": 17242,
-                "evals_per_sec": 46039.322553344246,
+                "evals_per_sec": 45731.62455278353,
                 "top1_score": -9.946657180786133,
                 "top1_raw_rmsd_a": 0.7677240679523758,
                 "best_direct_rmsd_a": 0.7677240679523758,
@@ -848,10 +849,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 376.671897,
-                "kernel_ms": 375.80592012405396,
+                "wall_ms": 378.091996,
+                "kernel_ms": 375.99450063705444,
                 "evaluations": 17392,
-                "evals_per_sec": 46172.81017914644,
+                "evals_per_sec": 45999.386879377365,
                 "top1_score": -9.50174331665039,
                 "top1_raw_rmsd_a": 0.9436220235522896,
                 "best_direct_rmsd_a": 0.9436220235522896,
@@ -860,8 +861,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 160.662937,
-                "kernel_ms": 160.58384704589844,
+                "wall_ms": 160.393392,
+                "kernel_ms": 160.28489685058594,
                 "evaluations": 17318,
                 "best_total_energy": -7.703332424163818
               },
@@ -873,15 +874,15 @@
           "case": "1hsg",
           "error": null,
           "grid_cpp": {
-            "htod_ms": 0.020901,
-            "kernel_ms": 138.5102081298828,
-            "dtoh_ms": 2.532889,
+            "htod_ms": 0.030487,
+            "kernel_ms": 138.50051879882812,
+            "dtoh_ms": 3.235284,
             "ptx_source": "bundled"
           },
           "grid_rust": {
-            "htod_ms": 0.014633,
-            "kernel_ms": 99.6737289428711,
-            "dtoh_ms": 0.016582000000000003,
+            "htod_ms": 0.025335,
+            "kernel_ms": 99.41088104248047,
+            "dtoh_ms": 0.033796,
             "ptx_source": "rust-bundled"
           },
           "runs": [
@@ -893,10 +894,10 @@
                 "grid_eval_max_energy_delta": 0
               },
               "cpp": {
-                "wall_ms": 2931.011569,
-                "kernel_ms": 2929.7333221435547,
+                "wall_ms": 2931.664785,
+                "kernel_ms": 2929.262222290039,
                 "evaluations": 17386,
-                "evals_per_sec": 5931.740489830868,
+                "evals_per_sec": 5930.418814919183,
                 "top1_score": -18.27880096435547,
                 "top1_raw_rmsd_a": 1.9981659965775278,
                 "best_direct_rmsd_a": 1.9981659965775278,
@@ -905,10 +906,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 2551.679919,
-                "kernel_ms": 2550.383232116699,
+                "wall_ms": 2552.30769,
+                "kernel_ms": 2549.7874450683594,
                 "evaluations": 17349,
-                "evals_per_sec": 6799.050253449911,
+                "evals_per_sec": 6797.37794466309,
                 "top1_score": -16.435317993164062,
                 "top1_raw_rmsd_a": 4.2877212499289925,
                 "best_direct_rmsd_a": 4.2877212499289925,
@@ -917,8 +918,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 864.036933,
-                "kernel_ms": 863.9244384765625,
+                "wall_ms": 862.755792,
+                "kernel_ms": 862.6505737304688,
                 "evaluations": 17325,
                 "best_total_energy": -15.0209321975708
               },
@@ -932,10 +933,10 @@
                 "grid_eval_max_energy_delta": 0.0001220703125
               },
               "cpp": {
-                "wall_ms": 3000.269488,
-                "kernel_ms": 2998.9577026367188,
+                "wall_ms": 3000.2601590000004,
+                "kernel_ms": 2998.123260498047,
                 "evaluations": 17343,
-                "evals_per_sec": 5780.480743268487,
+                "evals_per_sec": 5780.498717078088,
                 "top1_score": -16.877288818359375,
                 "top1_raw_rmsd_a": 4.299717033462905,
                 "best_direct_rmsd_a": 4.299717033462905,
@@ -944,10 +945,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 2565.934795,
-                "kernel_ms": 2564.3364791870117,
+                "wall_ms": 2565.4059270000002,
+                "kernel_ms": 2563.567939758301,
                 "evaluations": 17361,
-                "evals_per_sec": 6765.955251017982,
+                "evals_per_sec": 6767.350077927843,
                 "top1_score": -18.404817581176758,
                 "top1_raw_rmsd_a": 2.4110676827192954,
                 "best_direct_rmsd_a": 2.4110676827192954,
@@ -956,8 +957,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 926.980126,
-                "kernel_ms": 910.3903198242188,
+                "wall_ms": 910.757585,
+                "kernel_ms": 910.6954956054688,
                 "evaluations": 17460,
                 "best_total_energy": -16.909488677978516
               },
@@ -971,10 +972,10 @@
                 "grid_eval_max_energy_delta": 0
               },
               "cpp": {
-                "wall_ms": 2710.548368,
-                "kernel_ms": 2708.439800262451,
+                "wall_ms": 2698.2554880000002,
+                "kernel_ms": 2696.4065475463867,
                 "evaluations": 17503,
-                "evals_per_sec": 6457.36494011163,
+                "evals_per_sec": 6486.783804514215,
                 "top1_score": -15.566366195678711,
                 "top1_raw_rmsd_a": 4.450232634245039,
                 "best_direct_rmsd_a": 4.204307691614824,
@@ -983,10 +984,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 2541.6778190000005,
-                "kernel_ms": 2539.8435821533203,
+                "wall_ms": 2539.928725,
+                "kernel_ms": 2538.9710998535156,
                 "evaluations": 17293,
-                "evals_per_sec": 6803.773425069181,
+                "evals_per_sec": 6808.458768857775,
                 "top1_score": -13.490017890930176,
                 "top1_raw_rmsd_a": 8.118416073808959,
                 "best_direct_rmsd_a": 6.64674309718288,
@@ -995,8 +996,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 882.353254,
-                "kernel_ms": 882.2324829101562,
+                "wall_ms": 883.627044,
+                "kernel_ms": 883.5693969726562,
                 "evaluations": 17407,
                 "best_total_energy": -14.784856796264648
               },
@@ -1008,15 +1009,15 @@
           "case": "10gs",
           "error": null,
           "grid_cpp": {
-            "htod_ms": 0.033025000000000006,
-            "kernel_ms": 234.93040466308594,
-            "dtoh_ms": 3.075666,
+            "htod_ms": 0.018324,
+            "kernel_ms": 234.5741729736328,
+            "dtoh_ms": 1.768268,
             "ptx_source": "bundled"
           },
           "grid_rust": {
-            "htod_ms": 0.021189999999999997,
-            "kernel_ms": 95.09033966064453,
-            "dtoh_ms": 0.023902,
+            "htod_ms": 0.012915,
+            "kernel_ms": 95.18144226074219,
+            "dtoh_ms": 0.010112000000000001,
             "ptx_source": "rust-bundled"
           },
           "runs": [
@@ -1028,10 +1029,10 @@
                 "grid_eval_max_energy_delta": 0
               },
               "cpp": {
-                "wall_ms": 1838.768175,
-                "kernel_ms": 1837.3658332824707,
+                "wall_ms": 1837.2919539999998,
+                "kernel_ms": 1836.3268699645996,
                 "evaluations": 17369,
-                "evals_per_sec": 9445.997726167954,
+                "evals_per_sec": 9453.587363829494,
                 "top1_score": -12.580009460449219,
                 "top1_raw_rmsd_a": 7.889416849978223,
                 "best_direct_rmsd_a": 2.7663181256817024,
@@ -1040,10 +1041,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 1751.8523799999998,
-                "kernel_ms": 1750.930742263794,
+                "wall_ms": 1751.727177,
+                "kernel_ms": 1750.3941345214844,
                 "evaluations": 17466,
-                "evals_per_sec": 9970.018135888824,
+                "evals_per_sec": 9970.730733259612,
                 "top1_score": -12.84963321685791,
                 "top1_raw_rmsd_a": 5.458167476465616,
                 "best_direct_rmsd_a": 4.5513367170556,
@@ -1052,8 +1053,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 557.105208,
-                "kernel_ms": 557.0484008789062,
+                "wall_ms": 557.521322,
+                "kernel_ms": 557.4754028320312,
                 "evaluations": 17312,
                 "best_total_energy": -12.877473831176758
               },
@@ -1067,10 +1068,10 @@
                 "grid_eval_max_energy_delta": 0
               },
               "cpp": {
-                "wall_ms": 1752.607671,
-                "kernel_ms": 1751.6947116851807,
+                "wall_ms": 1752.5206719999999,
+                "kernel_ms": 1751.240779876709,
                 "evaluations": 17450,
-                "evals_per_sec": 9956.592276035975,
+                "evals_per_sec": 9957.086543285008,
                 "top1_score": -13.55732536315918,
                 "top1_raw_rmsd_a": 2.234842728009178,
                 "best_direct_rmsd_a": 2.234842728009178,
@@ -1079,10 +1080,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 1754.2210630000002,
-                "kernel_ms": 1753.3835773468018,
+                "wall_ms": 1754.3269019999998,
+                "kernel_ms": 1753.2240886688232,
                 "evaluations": 17350,
-                "evals_per_sec": 9890.429641933903,
+                "evals_per_sec": 9889.83294973151,
                 "top1_score": -13.050374984741211,
                 "top1_raw_rmsd_a": 8.982759387227102,
                 "best_direct_rmsd_a": 5.378849087970534,
@@ -1091,8 +1092,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 573.805594,
-                "kernel_ms": 573.7484130859375,
+                "wall_ms": 573.569662,
+                "kernel_ms": 573.4994506835938,
                 "evaluations": 17556,
                 "best_total_energy": -14.009066581726074
               },
@@ -1106,10 +1107,10 @@
                 "grid_eval_max_energy_delta": 1.52587890625e-05
               },
               "cpp": {
-                "wall_ms": 1736.4044870000002,
-                "kernel_ms": 1735.547161102295,
+                "wall_ms": 1736.856768,
+                "kernel_ms": 1735.5486660003662,
                 "evaluations": 17457,
-                "evals_per_sec": 10053.533108613765,
+                "evals_per_sec": 10050.915148346878,
                 "top1_score": -11.85258674621582,
                 "top1_raw_rmsd_a": 7.357588970211839,
                 "best_direct_rmsd_a": 4.940024556491379,
@@ -1118,10 +1119,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 1660.866349,
-                "kernel_ms": 1660.0359420776367,
+                "wall_ms": 1660.8236060000002,
+                "kernel_ms": 1659.411506652832,
                 "evaluations": 17408,
-                "evals_per_sec": 10481.276841138528,
+                "evals_per_sec": 10481.546587554945,
                 "top1_score": -12.326319694519043,
                 "top1_raw_rmsd_a": 4.021133593350646,
                 "best_direct_rmsd_a": 4.021133593350646,
@@ -1130,8 +1131,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 568.9803259999999,
-                "kernel_ms": 568.8842163085938,
+                "wall_ms": 570.164358,
+                "kernel_ms": 570.0791015625,
                 "evaluations": 17408,
                 "best_total_energy": -14.77431869506836
               },
@@ -1143,10 +1144,10 @@
       "aggregate": {
         "total_runs": 12,
         "paired_runs": 12,
-        "wall_ratio_geomean": 1.0381036489690394,
-        "wall_ratio_median": 1.0308631660430032,
-        "kernel_ratio_geomean": 1.0379319738796675,
-        "kernel_ratio_median": 1.0300137225911015,
+        "wall_ratio_geomean": 1.03713818655007,
+        "wall_ratio_median": 1.0318037330266665,
+        "kernel_ratio_geomean": 1.0372494343359902,
+        "kernel_ratio_median": 1.0275557500658419,
         "max_top1_score_delta": 5.182262420654297,
         "success_rmsd_a": 2,
         "cpp_success": 6,
@@ -1167,15 +1168,15 @@
           "case": "3ptb",
           "error": null,
           "grid_cpp": {
-            "htod_ms": 0.02403,
-            "kernel_ms": 127.70995330810547,
-            "dtoh_ms": 4.777349999999999,
+            "htod_ms": 0.022484,
+            "kernel_ms": 127.58767700195312,
+            "dtoh_ms": 3.7826489999999997,
             "ptx_source": "bundled"
           },
           "grid_rust": {
-            "htod_ms": 0.016953,
-            "kernel_ms": 80.37967681884766,
-            "dtoh_ms": 0.026882,
+            "htod_ms": 0.014763,
+            "kernel_ms": 80.33452606201172,
+            "dtoh_ms": 0.027933,
             "ptx_source": "rust-bundled"
           },
           "runs": [
@@ -1187,10 +1188,10 @@
                 "grid_eval_max_energy_delta": null
               },
               "cpp": {
-                "wall_ms": 107.73877399999999,
-                "kernel_ms": 106.94086408615112,
+                "wall_ms": 107.380025,
+                "kernel_ms": 106.7747517824173,
                 "evaluations": 17274,
-                "evals_per_sec": 160332.2495576198,
+                "evals_per_sec": 160867.90816075893,
                 "top1_score": -4.725955009460449,
                 "top1_raw_rmsd_a": 4.218945988470176,
                 "best_direct_rmsd_a": 4.218945988470176,
@@ -1199,10 +1200,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 98.849162,
-                "kernel_ms": 98.35228729248047,
+                "wall_ms": 99.207455,
+                "kernel_ms": 98.4177598953247,
                 "evaluations": 17312,
-                "evals_per_sec": 175135.5261868583,
+                "evals_per_sec": 174503.0149195945,
                 "top1_score": -5.248780727386475,
                 "top1_raw_rmsd_a": 3.5777384872792397,
                 "best_direct_rmsd_a": 3.37053580083656,
@@ -1211,8 +1212,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 42.705213,
-                "kernel_ms": 42.665855407714844,
+                "wall_ms": 42.706386,
+                "kernel_ms": 42.627647399902344,
                 "evaluations": 17111,
                 "best_total_energy": -5.872222423553467
               },
@@ -1226,10 +1227,10 @@
                 "grid_eval_max_energy_delta": null
               },
               "cpp": {
-                "wall_ms": 106.692865,
-                "kernel_ms": 106.1395206451416,
+                "wall_ms": 106.854936,
+                "kernel_ms": 106.16963243484497,
                 "evaluations": 17048,
-                "evals_per_sec": 159785.75512055095,
+                "evals_per_sec": 159543.401907049,
                 "top1_score": -3.8696510791778564,
                 "top1_raw_rmsd_a": 4.675931430341723,
                 "best_direct_rmsd_a": 4.675931430341723,
@@ -1238,10 +1239,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 101.570223,
-                "kernel_ms": 100.27564764022827,
+                "wall_ms": 100.672946,
+                "kernel_ms": 100.12563228607178,
                 "evaluations": 17120,
-                "evals_per_sec": 168553.3367392528,
+                "evals_per_sec": 170055.6175240963,
                 "top1_score": -4.6721649169921875,
                 "top1_raw_rmsd_a": 3.4212944593288173,
                 "best_direct_rmsd_a": 3.4212944593288173,
@@ -1250,8 +1251,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 41.335177,
-                "kernel_ms": 41.275230407714844,
+                "wall_ms": 41.309507999999994,
+                "kernel_ms": 41.237281799316406,
                 "evaluations": 17022,
                 "best_total_energy": -5.872195243835449
               },
@@ -1265,10 +1266,10 @@
                 "grid_eval_max_energy_delta": null
               },
               "cpp": {
-                "wall_ms": 106.22501700000001,
-                "kernel_ms": 105.65606617927551,
+                "wall_ms": 106.320082,
+                "kernel_ms": 105.45276832580566,
                 "evaluations": 17193,
-                "evals_per_sec": 161854.5281098896,
+                "evals_per_sec": 161709.80756015595,
                 "top1_score": -5.7599778175354,
                 "top1_raw_rmsd_a": 1.6178061769650873,
                 "best_direct_rmsd_a": 1.6178061769650873,
@@ -1277,10 +1278,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 98.961268,
-                "kernel_ms": 98.42143940925598,
+                "wall_ms": 99.395351,
+                "kernel_ms": 98.5047357082367,
                 "evaluations": 17205,
-                "evals_per_sec": 173855.8968343049,
+                "evals_per_sec": 173096.62702433637,
                 "top1_score": -3.927619695663452,
                 "top1_raw_rmsd_a": 3.3798910683508727,
                 "best_direct_rmsd_a": 3.3798910683508727,
@@ -1289,8 +1290,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 44.916193,
-                "kernel_ms": 44.874656677246094,
+                "wall_ms": 43.769141,
+                "kernel_ms": 43.68659210205078,
                 "evaluations": 17673,
                 "best_total_energy": -5.872231483459473
               },
@@ -1302,15 +1303,15 @@
           "case": "1stp",
           "error": null,
           "grid_cpp": {
-            "htod_ms": 0.012564,
-            "kernel_ms": 135.07717895507812,
-            "dtoh_ms": 1.6876250000000002,
+            "htod_ms": 0.025740000000000002,
+            "kernel_ms": 135.25596618652344,
+            "dtoh_ms": 2.260459,
             "ptx_source": "bundled"
           },
           "grid_rust": {
-            "htod_ms": 0.011653,
-            "kernel_ms": 65.27069091796875,
-            "dtoh_ms": 0.007119,
+            "htod_ms": 0.020017,
+            "kernel_ms": 65.34441375732422,
+            "dtoh_ms": 0.033769,
             "ptx_source": "rust-bundled"
           },
           "runs": [
@@ -1322,10 +1323,10 @@
                 "grid_eval_max_energy_delta": null
               },
               "cpp": {
-                "wall_ms": 407.503691,
-                "kernel_ms": 406.8019528388977,
+                "wall_ms": 408.785258,
+                "kernel_ms": 407.0373125076294,
                 "evaluations": 16905,
-                "evals_per_sec": 41484.28682576031,
+                "evals_per_sec": 41354.231027577815,
                 "top1_score": -8.220139503479004,
                 "top1_raw_rmsd_a": 0.31048115137941873,
                 "best_direct_rmsd_a": 0.31048115137941873,
@@ -1334,10 +1335,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 313.295878,
-                "kernel_ms": 312.70832347869873,
+                "wall_ms": 313.81879899999996,
+                "kernel_ms": 312.9010877609253,
                 "evaluations": 17121,
-                "evals_per_sec": 54648.02189322133,
+                "evals_per_sec": 54556.96106975414,
                 "top1_score": -8.0867338180542,
                 "top1_raw_rmsd_a": 0.8515954066684588,
                 "best_direct_rmsd_a": 0.8515954066684588,
@@ -1346,8 +1347,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 143.682069,
-                "kernel_ms": 143.63253784179688,
+                "wall_ms": 143.69680200000002,
+                "kernel_ms": 143.61424255371094,
                 "evaluations": 17445,
                 "best_total_energy": -7.569756031036377
               },
@@ -1361,10 +1362,10 @@
                 "grid_eval_max_energy_delta": null
               },
               "cpp": {
-                "wall_ms": 404.067327,
-                "kernel_ms": 403.1340799331665,
+                "wall_ms": 404.05767599999996,
+                "kernel_ms": 403.1291513442993,
                 "evaluations": 17585,
-                "evals_per_sec": 43519.97507583681,
+                "evals_per_sec": 43521.01455931752,
                 "top1_score": -8.176948547363281,
                 "top1_raw_rmsd_a": 0.8235214642423245,
                 "best_direct_rmsd_a": 0.8235214642423245,
@@ -1373,10 +1374,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 342.721039,
-                "kernel_ms": 341.9921956062317,
+                "wall_ms": 343.252004,
+                "kernel_ms": 342.3542094230652,
                 "evaluations": 17214,
-                "evals_per_sec": 50227.438765438616,
+                "evals_per_sec": 50149.74362684274,
                 "top1_score": -8.208966255187988,
                 "top1_raw_rmsd_a": 0.9720561678762689,
                 "best_direct_rmsd_a": 0.9720561678762689,
@@ -1385,8 +1386,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 139.385281,
-                "kernel_ms": 139.33590698242188,
+                "wall_ms": 139.321495,
+                "kernel_ms": 139.2584686279297,
                 "evaluations": 17461,
                 "best_total_energy": -8.240817070007324
               },
@@ -1400,10 +1401,10 @@
                 "grid_eval_max_energy_delta": null
               },
               "cpp": {
-                "wall_ms": 458.974469,
-                "kernel_ms": 458.285569190979,
+                "wall_ms": 459.795559,
+                "kernel_ms": 458.4634224176407,
                 "evaluations": 17203,
-                "evals_per_sec": 37481.38766298132,
+                "evals_per_sec": 37414.45445322363,
                 "top1_score": -8.208748817443848,
                 "top1_raw_rmsd_a": 0.9728063243698479,
                 "best_direct_rmsd_a": 0.9728063243698479,
@@ -1412,10 +1413,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 341.06003699999997,
-                "kernel_ms": 340.40377712249756,
+                "wall_ms": 342.539118,
+                "kernel_ms": 341.0647029876709,
                 "evaluations": 16942,
-                "evals_per_sec": 49674.5386795346,
+                "evals_per_sec": 49460.04444374146,
                 "top1_score": -8.241522789001465,
                 "top1_raw_rmsd_a": 0.3394750384143557,
                 "best_direct_rmsd_a": 0.3394750384143557,
@@ -1424,8 +1425,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 150.500226,
-                "kernel_ms": 150.41644287109375,
+                "wall_ms": 150.51048400000002,
+                "kernel_ms": 150.432861328125,
                 "evaluations": 15313,
                 "best_total_energy": -7.90173864364624
               },
@@ -1437,15 +1438,15 @@
           "case": "1hsg",
           "error": null,
           "grid_cpp": {
-            "htod_ms": 0.015684,
-            "kernel_ms": 130.28089904785156,
-            "dtoh_ms": 2.09877,
+            "htod_ms": 0.020696,
+            "kernel_ms": 130.2904052734375,
+            "dtoh_ms": 2.530448,
             "ptx_source": "bundled"
           },
           "grid_rust": {
-            "htod_ms": 0.012214000000000001,
-            "kernel_ms": 82.39926147460938,
-            "dtoh_ms": 0.0074410000000000006,
+            "htod_ms": 0.019447,
+            "kernel_ms": 82.2261734008789,
+            "dtoh_ms": 0.030446,
             "ptx_source": "rust-bundled"
           },
           "runs": [
@@ -1457,10 +1458,10 @@
                 "grid_eval_max_energy_delta": null
               },
               "cpp": {
-                "wall_ms": 3482.019068,
-                "kernel_ms": 3480.9577102661133,
+                "wall_ms": 3483.782573,
+                "kernel_ms": 3481.7404251098633,
                 "evaluations": 17587,
-                "evals_per_sec": 5050.805195648056,
+                "evals_per_sec": 5048.248457381556,
                 "top1_score": -11.35412311553955,
                 "top1_raw_rmsd_a": 9.415717692216967,
                 "best_direct_rmsd_a": 4.137503894669674,
@@ -1469,10 +1470,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 2219.2051610000003,
-                "kernel_ms": 2218.125705718994,
+                "wall_ms": 2368.5295069999997,
+                "kernel_ms": 2218.100387573242,
                 "evaluations": 17434,
-                "evals_per_sec": 7855.965868493217,
+                "evals_per_sec": 7360.68516287224,
                 "top1_score": -11.35810661315918,
                 "top1_raw_rmsd_a": 5.0202664125723455,
                 "best_direct_rmsd_a": 4.378207501981856,
@@ -1481,8 +1482,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 782.166638,
-                "kernel_ms": 782.0833740234375,
+                "wall_ms": 782.315947,
+                "kernel_ms": 782.2503662109375,
                 "evaluations": 16847,
                 "best_total_energy": -10.740930557250977
               },
@@ -1496,10 +1497,10 @@
                 "grid_eval_max_energy_delta": null
               },
               "cpp": {
-                "wall_ms": 3411.375852,
-                "kernel_ms": 3410.408676147461,
+                "wall_ms": 3412.010755,
+                "kernel_ms": 3410.816993713379,
                 "evaluations": 17220,
-                "evals_per_sec": 5047.816701259806,
+                "evals_per_sec": 5046.877409388471,
                 "top1_score": -11.644708633422852,
                 "top1_raw_rmsd_a": 11.041847499791713,
                 "best_direct_rmsd_a": 9.405803629141792,
@@ -1508,10 +1509,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 2319.673297,
-                "kernel_ms": 2318.6132316589355,
+                "wall_ms": 2318.624616,
+                "kernel_ms": 2317.3602027893066,
                 "evaluations": 17524,
-                "evals_per_sec": 7554.5121042103365,
+                "evals_per_sec": 7557.9289027957075,
                 "top1_score": -11.613090515136719,
                 "top1_raw_rmsd_a": 10.549524086375651,
                 "best_direct_rmsd_a": 7.86535024541714,
@@ -1520,8 +1521,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 848.1484139999999,
-                "kernel_ms": 848.0696411132812,
+                "wall_ms": 849.6883339999999,
+                "kernel_ms": 849.6144409179688,
                 "evaluations": 17609,
                 "best_total_energy": -12.407393455505371
               },
@@ -1535,10 +1536,10 @@
                 "grid_eval_max_energy_delta": null
               },
               "cpp": {
-                "wall_ms": 3456.272357,
-                "kernel_ms": 3455.2704467773438,
+                "wall_ms": 3456.752227,
+                "kernel_ms": 3455.4047622680664,
                 "evaluations": 16849,
-                "evals_per_sec": 4874.905175188426,
+                "evals_per_sec": 4874.2284356963255,
                 "top1_score": -11.467789649963379,
                 "top1_raw_rmsd_a": 10.559903614568203,
                 "best_direct_rmsd_a": 10.399864220544062,
@@ -1547,10 +1548,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 2093.5586009999997,
-                "kernel_ms": 2092.649101257324,
+                "wall_ms": 2093.970449,
+                "kernel_ms": 2092.922996520996,
                 "evaluations": 17144,
-                "evals_per_sec": 8188.927690780221,
+                "evals_per_sec": 8187.317069439694,
                 "top1_score": -10.274295806884766,
                 "top1_raw_rmsd_a": 11.442526957545121,
                 "best_direct_rmsd_a": 6.612839395096782,
@@ -1559,8 +1560,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 828.357791,
-                "kernel_ms": 828.282958984375,
+                "wall_ms": 829.001193,
+                "kernel_ms": 828.9544677734375,
                 "evaluations": 17288,
                 "best_total_energy": -12.059062004089355
               },
@@ -1572,15 +1573,15 @@
           "case": "10gs",
           "error": null,
           "grid_cpp": {
-            "htod_ms": 0.014976,
-            "kernel_ms": 227.2425994873047,
-            "dtoh_ms": 1.664348,
+            "htod_ms": 0.015881,
+            "kernel_ms": 227.44656372070312,
+            "dtoh_ms": 2.250413,
             "ptx_source": "bundled"
           },
           "grid_rust": {
-            "htod_ms": 0.014419,
-            "kernel_ms": 79.70518493652344,
-            "dtoh_ms": 0.024239999999999998,
+            "htod_ms": 0.014612,
+            "kernel_ms": 79.54124450683594,
+            "dtoh_ms": 0.011107,
             "ptx_source": "rust-bundled"
           },
           "runs": [
@@ -1592,10 +1593,10 @@
                 "grid_eval_max_energy_delta": null
               },
               "cpp": {
-                "wall_ms": 1714.664082,
-                "kernel_ms": 1713.7455978393555,
+                "wall_ms": 1716.0360369999999,
+                "kernel_ms": 1713.7452812194824,
                 "evaluations": 17257,
-                "evals_per_sec": 10064.3619827105,
+                "evals_per_sec": 10056.315618038505,
                 "top1_score": -11.180651664733887,
                 "top1_raw_rmsd_a": 6.926910298553769,
                 "best_direct_rmsd_a": 4.437918406828074,
@@ -1604,10 +1605,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 1240.489466,
-                "kernel_ms": 1239.6408576965332,
+                "wall_ms": 1241.663863,
+                "kernel_ms": 1239.460464477539,
                 "evaluations": 17536,
-                "evals_per_sec": 14136.35543117139,
+                "evals_per_sec": 14122.984909644583,
                 "top1_score": -10.771465301513672,
                 "top1_raw_rmsd_a": 6.478690947639518,
                 "best_direct_rmsd_a": 5.1996692837501595,
@@ -1616,8 +1617,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 545.61127,
-                "kernel_ms": 545.5466918945312,
+                "wall_ms": 546.165084,
+                "kernel_ms": 546.0675659179688,
                 "evaluations": 17129,
                 "best_total_energy": -11.330241203308105
               },
@@ -1631,10 +1632,10 @@
                 "grid_eval_max_energy_delta": null
               },
               "cpp": {
-                "wall_ms": 1798.164632,
-                "kernel_ms": 1797.2114562988281,
+                "wall_ms": 1799.896452,
+                "kernel_ms": 1797.6561584472656,
                 "evaluations": 17245,
-                "evals_per_sec": 9590.334329298497,
+                "evals_per_sec": 9581.106724688405,
                 "top1_score": -11.539993286132812,
                 "top1_raw_rmsd_a": 5.201727095476725,
                 "best_direct_rmsd_a": 4.304050675503218,
@@ -1643,10 +1644,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 1347.553143,
-                "kernel_ms": 1346.6268844604492,
+                "wall_ms": 1349.516645,
+                "kernel_ms": 1347.2384910583496,
                 "evaluations": 17774,
-                "evals_per_sec": 13189.832321143567,
+                "evals_per_sec": 13170.6415521833,
                 "top1_score": -12.455228805541992,
                 "top1_raw_rmsd_a": 5.409711633986088,
                 "best_direct_rmsd_a": 5.349456171230244,
@@ -1655,8 +1656,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 545.160486,
-                "kernel_ms": 545.0918579101562,
+                "wall_ms": 545.534904,
+                "kernel_ms": 545.4257202148438,
                 "evaluations": 15348,
                 "best_total_energy": -12.638806343078613
               },
@@ -1670,10 +1671,10 @@
                 "grid_eval_max_energy_delta": null
               },
               "cpp": {
-                "wall_ms": 1609.591194,
-                "kernel_ms": 1608.7620162963867,
+                "wall_ms": 1610.7324379999998,
+                "kernel_ms": 1608.647445678711,
                 "evaluations": 17177,
-                "evals_per_sec": 10671.65381124718,
+                "evals_per_sec": 10664.092679059837,
                 "top1_score": -10.820344924926758,
                 "top1_raw_rmsd_a": 5.050321620225485,
                 "best_direct_rmsd_a": 5.050321620225485,
@@ -1682,10 +1683,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 1162.6454660000002,
-                "kernel_ms": 1161.8681411743164,
+                "wall_ms": 1163.959675,
+                "kernel_ms": 1161.9430694580078,
                 "evaluations": 17164,
-                "evals_per_sec": 14762.883872975943,
+                "evals_per_sec": 14746.215327433916,
                 "top1_score": -10.61903190612793,
                 "top1_raw_rmsd_a": 8.763121397689812,
                 "best_direct_rmsd_a": 6.312765924738849,
@@ -1694,8 +1695,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 547.160991,
-                "kernel_ms": 547.09716796875,
+                "wall_ms": 547.1242969999998,
+                "kernel_ms": 547.0073852539062,
                 "evaluations": 17231,
                 "best_total_energy": -13.1528902053833
               },
@@ -1707,10 +1708,10 @@
       "aggregate": {
         "total_runs": 12,
         "paired_runs": 12,
-        "wall_ratio_geomean": 1.3062145424050586,
-        "wall_ratio_median": 1.3400608116936223,
-        "kernel_ratio_geomean": 1.3069425533792085,
-        "kernel_ratio_median": 1.3404511414017692,
+        "wall_ratio_geomean": 1.2988575762797272,
+        "wall_ratio_median": 1.3380248188082198,
+        "kernel_ratio_geomean": 1.3063694315641958,
+        "kernel_ratio_median": 1.339269529746161,
         "max_top1_score_delta": 1.8323581218719482,
         "success_rmsd_a": 2,
         "cpp_success": 4,
@@ -1731,15 +1732,15 @@
           "case": "3ptb",
           "error": null,
           "grid_cpp": {
-            "htod_ms": 0.017937,
-            "kernel_ms": 127.44454193115234,
-            "dtoh_ms": 3.884861,
+            "htod_ms": 0.019798,
+            "kernel_ms": 127.51718139648438,
+            "dtoh_ms": 4.209581,
             "ptx_source": "bundled"
           },
           "grid_rust": {
-            "htod_ms": 0.01245,
-            "kernel_ms": 80.2929916381836,
-            "dtoh_ms": 0.011133,
+            "htod_ms": 0.01748,
+            "kernel_ms": 80.3443832397461,
+            "dtoh_ms": 0.024797999999999997,
             "ptx_source": "rust-bundled"
           },
           "runs": [
@@ -1751,10 +1752,10 @@
                 "grid_eval_max_energy_delta": null
               },
               "cpp": {
-                "wall_ms": 116.657009,
-                "kernel_ms": 116.1972165107727,
+                "wall_ms": 116.953985,
+                "kernel_ms": 116.29727935791016,
                 "evaluations": 17114,
-                "evals_per_sec": 146703.5726931761,
+                "evals_per_sec": 146331.05490163504,
                 "top1_score": -5.327475070953369,
                 "top1_raw_rmsd_a": 3.6511842929040115,
                 "best_direct_rmsd_a": 3.6244420249347122,
@@ -1763,10 +1764,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 118.57580700000001,
-                "kernel_ms": 118.11577606201172,
+                "wall_ms": 119.01028099999999,
+                "kernel_ms": 118.2183690071106,
                 "evaluations": 17058,
-                "evals_per_sec": 143857.3384535346,
+                "evals_per_sec": 143332.15463964833,
                 "top1_score": -5.761332035064697,
                 "top1_raw_rmsd_a": 0.24376025137536442,
                 "best_direct_rmsd_a": 0.24376025137536442,
@@ -1775,8 +1776,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 51.549381999999994,
-                "kernel_ms": 51.5134391784668,
+                "wall_ms": 51.339786000000004,
+                "kernel_ms": 51.26319885253906,
                 "evaluations": 17417,
                 "best_total_energy": -5.858139514923096
               },
@@ -1790,10 +1791,10 @@
                 "grid_eval_max_energy_delta": null
               },
               "cpp": {
-                "wall_ms": 109.33688799999999,
-                "kernel_ms": 108.87699270248413,
+                "wall_ms": 109.612294,
+                "kernel_ms": 108.93475246429443,
                 "evaluations": 17132,
-                "evals_per_sec": 156690.02761446807,
+                "evals_per_sec": 156296.33661348242,
                 "top1_score": -5.802207946777344,
                 "top1_raw_rmsd_a": 1.9350291912931616,
                 "best_direct_rmsd_a": 1.9350291912931616,
@@ -1802,10 +1803,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 111.83687400000001,
-                "kernel_ms": 111.3368968963623,
+                "wall_ms": 111.585481,
+                "kernel_ms": 110.99110460281372,
                 "evaluations": 17291,
-                "evals_per_sec": 154609.11398507078,
+                "evals_per_sec": 154957.4357258898,
                 "top1_score": -5.798003673553467,
                 "top1_raw_rmsd_a": 1.0922913336990177,
                 "best_direct_rmsd_a": 1.0922913336990177,
@@ -1814,8 +1815,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 49.508382,
-                "kernel_ms": 49.455711364746094,
+                "wall_ms": 49.322919999999996,
+                "kernel_ms": 49.2479362487793,
                 "evaluations": 17395,
                 "best_total_energy": -5.800017833709717
               },
@@ -1829,10 +1830,10 @@
                 "grid_eval_max_energy_delta": null
               },
               "cpp": {
-                "wall_ms": 110.390121,
-                "kernel_ms": 109.93212747573853,
+                "wall_ms": 110.85838600000001,
+                "kernel_ms": 110.04038381576538,
                 "evaluations": 17391,
-                "evals_per_sec": 157541.27128821608,
+                "evals_per_sec": 156875.81812710135,
                 "top1_score": -4.815869331359863,
                 "top1_raw_rmsd_a": 3.374978461296936,
                 "best_direct_rmsd_a": 3.374978461296936,
@@ -1841,10 +1842,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 111.65064299999999,
-                "kernel_ms": 111.1947512626648,
+                "wall_ms": 111.260339,
+                "kernel_ms": 110.58988809585571,
                 "evaluations": 17125,
-                "evals_per_sec": 153380.21832977713,
+                "evals_per_sec": 153918.27990026167,
                 "top1_score": -5.8638916015625,
                 "top1_raw_rmsd_a": 1.078174047918852,
                 "best_direct_rmsd_a": 1.078174047918852,
@@ -1853,8 +1854,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 49.768425,
-                "kernel_ms": 49.7314567565918,
+                "wall_ms": 50.003443,
+                "kernel_ms": 49.924991607666016,
                 "evaluations": 17363,
                 "best_total_energy": -5.866815567016602
               },
@@ -1866,15 +1867,15 @@
           "case": "1stp",
           "error": null,
           "grid_cpp": {
-            "htod_ms": 0.011827,
-            "kernel_ms": 135.08396911621094,
-            "dtoh_ms": 1.6324130000000001,
+            "htod_ms": 0.024886,
+            "kernel_ms": 135.13430786132812,
+            "dtoh_ms": 1.7451940000000001,
             "ptx_source": "bundled"
           },
           "grid_rust": {
-            "htod_ms": 0.013033000000000001,
-            "kernel_ms": 65.28518676757812,
-            "dtoh_ms": 0.008348,
+            "htod_ms": 0.015653,
+            "kernel_ms": 65.53743743896484,
+            "dtoh_ms": 0.025981,
             "ptx_source": "rust-bundled"
           },
           "runs": [
@@ -1886,10 +1887,10 @@
                 "grid_eval_max_energy_delta": null
               },
               "cpp": {
-                "wall_ms": 382.53224600000004,
-                "kernel_ms": 381.98102617263794,
+                "wall_ms": 383.853572,
+                "kernel_ms": 382.334210395813,
                 "evaluations": 17274,
-                "evals_per_sec": 45156.97743295607,
+                "evals_per_sec": 45001.53511662515,
                 "top1_score": -7.391626834869385,
                 "top1_raw_rmsd_a": 0.9788790167994708,
                 "best_direct_rmsd_a": 0.9788790167994708,
@@ -1898,10 +1899,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 353.67330699999997,
-                "kernel_ms": 353.09727668762207,
+                "wall_ms": 355.126559,
+                "kernel_ms": 353.539457321167,
                 "evaluations": 17222,
-                "evals_per_sec": 48694.65594133741,
+                "evals_per_sec": 48495.38724587479,
                 "top1_score": -7.867534637451172,
                 "top1_raw_rmsd_a": 0.815254905548655,
                 "best_direct_rmsd_a": 0.815254905548655,
@@ -1910,8 +1911,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 150.967486,
-                "kernel_ms": 150.91180419921875,
+                "wall_ms": 151.33504399999998,
+                "kernel_ms": 151.24114990234375,
                 "evaluations": 17369,
                 "best_total_energy": -7.949418067932129
               },
@@ -1925,10 +1926,10 @@
                 "grid_eval_max_energy_delta": null
               },
               "cpp": {
-                "wall_ms": 385.845645,
-                "kernel_ms": 385.23865509033203,
+                "wall_ms": 387.233705,
+                "kernel_ms": 385.6688928604126,
                 "evaluations": 17379,
-                "evals_per_sec": 45041.327342181095,
+                "evals_per_sec": 44879.87428676954,
                 "top1_score": -7.946117877960205,
                 "top1_raw_rmsd_a": 0.8344920716212957,
                 "best_direct_rmsd_a": 0.8344920716212957,
@@ -1937,10 +1938,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 346.336922,
-                "kernel_ms": 345.70428943634033,
+                "wall_ms": 347.660165,
+                "kernel_ms": 346.03945684432983,
                 "evaluations": 17346,
-                "evals_per_sec": 50084.17785730625,
+                "evals_per_sec": 49893.550502111735,
                 "top1_score": -7.999358177185059,
                 "top1_raw_rmsd_a": 0.8509822996955406,
                 "best_direct_rmsd_a": 0.8509822996955406,
@@ -1949,8 +1950,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 148.28418000000002,
-                "kernel_ms": 148.2342071533203,
+                "wall_ms": 147.65969,
+                "kernel_ms": 147.5672607421875,
                 "evaluations": 17271,
                 "best_total_energy": -8.035274505615234
               },
@@ -1964,10 +1965,10 @@
                 "grid_eval_max_energy_delta": null
               },
               "cpp": {
-                "wall_ms": 377.711336,
-                "kernel_ms": 377.1305298805237,
+                "wall_ms": 379.310767,
+                "kernel_ms": 377.69052505493164,
                 "evaluations": 17217,
-                "evals_per_sec": 45582.428587740345,
+                "evals_per_sec": 45390.22220795541,
                 "top1_score": -8.169533729553223,
                 "top1_raw_rmsd_a": 0.3641593903266167,
                 "best_direct_rmsd_a": 0.3641593903266167,
@@ -1976,10 +1977,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 350.336975,
-                "kernel_ms": 349.74514865875244,
+                "wall_ms": 351.770008,
+                "kernel_ms": 350.13878440856934,
                 "evaluations": 17357,
-                "evals_per_sec": 49543.728577321875,
+                "evals_per_sec": 49341.89841448905,
                 "top1_score": -7.991512775421143,
                 "top1_raw_rmsd_a": 0.8442561596638466,
                 "best_direct_rmsd_a": 0.8442561596638466,
@@ -1988,8 +1989,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 157.177901,
-                "kernel_ms": 157.13027954101562,
+                "wall_ms": 157.050189,
+                "kernel_ms": 156.93898010253906,
                 "evaluations": 17386,
                 "best_total_energy": -7.295315742492676
               },
@@ -2001,15 +2002,15 @@
           "case": "1hsg",
           "error": null,
           "grid_cpp": {
-            "htod_ms": 0.012622999999999999,
-            "kernel_ms": 130.1782989501953,
-            "dtoh_ms": 2.14512,
+            "htod_ms": 0.027175,
+            "kernel_ms": 130.21148681640625,
+            "dtoh_ms": 11.037982,
             "ptx_source": "bundled"
           },
           "grid_rust": {
-            "htod_ms": 0.012407,
-            "kernel_ms": 82.00646209716797,
-            "dtoh_ms": 0.005217,
+            "htod_ms": 0.028940999999999998,
+            "kernel_ms": 82.24185943603516,
+            "dtoh_ms": 0.031671000000000005,
             "ptx_source": "rust-bundled"
           },
           "runs": [
@@ -2021,10 +2022,10 @@
                 "grid_eval_max_energy_delta": null
               },
               "cpp": {
-                "wall_ms": 2544.290841,
-                "kernel_ms": 2543.3550872802734,
+                "wall_ms": 2719.927718,
+                "kernel_ms": 2544.4249572753906,
                 "evaluations": 17400,
-                "evals_per_sec": 6838.840795874248,
+                "evals_per_sec": 6397.228825181596,
                 "top1_score": -11.101640701293945,
                 "top1_raw_rmsd_a": 5.479083800532146,
                 "best_direct_rmsd_a": 4.660935655878912,
@@ -2033,10 +2034,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 2248.681677,
-                "kernel_ms": 2247.743133544922,
+                "wall_ms": 2348.0130670000003,
+                "kernel_ms": 2249.285530090332,
                 "evaluations": 17296,
-                "evals_per_sec": 7691.6177940645,
+                "evals_per_sec": 7366.228170995098,
                 "top1_score": -13.582318305969238,
                 "top1_raw_rmsd_a": 10.995034030603009,
                 "best_direct_rmsd_a": 5.487900450138227,
@@ -2045,8 +2046,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 838.368196,
-                "kernel_ms": 838.2890625,
+                "wall_ms": 838.9920410000001,
+                "kernel_ms": 836.4880981445312,
                 "evaluations": 17270,
                 "best_total_energy": -11.051639556884766
               },
@@ -2060,10 +2061,10 @@
                 "grid_eval_max_energy_delta": null
               },
               "cpp": {
-                "wall_ms": 2519.290875,
-                "kernel_ms": 2518.368453979492,
+                "wall_ms": 2554.351558,
+                "kernel_ms": 2518.88134765625,
                 "evaluations": 17291,
-                "evals_per_sec": 6863.4393001562385,
+                "evals_per_sec": 6769.232663313763,
                 "top1_score": -11.101609230041504,
                 "top1_raw_rmsd_a": 8.749336629770081,
                 "best_direct_rmsd_a": 2.703112433591218,
@@ -2072,10 +2073,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 2317.8557180000003,
-                "kernel_ms": 2316.8407669067383,
+                "wall_ms": 2334.1735310000004,
+                "kernel_ms": 2317.4826126098633,
                 "evaluations": 17174,
-                "evals_per_sec": 7409.434446946019,
+                "evals_per_sec": 7357.636341905721,
                 "top1_score": -11.025413513183594,
                 "top1_raw_rmsd_a": 9.010434447775951,
                 "best_direct_rmsd_a": 6.531809222396079,
@@ -2084,8 +2085,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 850.586649,
-                "kernel_ms": 850.5013427734375,
+                "wall_ms": 849.85768,
+                "kernel_ms": 849.7586669921875,
                 "evaluations": 17456,
                 "best_total_energy": -13.41273307800293
               },
@@ -2099,10 +2100,10 @@
                 "grid_eval_max_energy_delta": null
               },
               "cpp": {
-                "wall_ms": 2522.239348,
-                "kernel_ms": 2521.2002563476562,
+                "wall_ms": 2526.181117,
+                "kernel_ms": 2522.0111808776855,
                 "evaluations": 17321,
-                "evals_per_sec": 6867.310199460102,
+                "evals_per_sec": 6856.594677015789,
                 "top1_score": -10.068098068237305,
                 "top1_raw_rmsd_a": 4.599351822226512,
                 "best_direct_rmsd_a": 4.599351822226512,
@@ -2111,10 +2112,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 2229.348736,
-                "kernel_ms": 2228.4324111938477,
+                "wall_ms": 2239.1360250000002,
+                "kernel_ms": 2229.943603515625,
                 "evaluations": 17381,
-                "evals_per_sec": 7796.44732980888,
+                "evals_per_sec": 7762.3689699691195,
                 "top1_score": -9.636425971984863,
                 "top1_raw_rmsd_a": 7.834803946664444,
                 "best_direct_rmsd_a": 6.507031981309688,
@@ -2123,8 +2124,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 804.6510010000001,
-                "kernel_ms": 804.5908203125,
+                "wall_ms": 803.2479969999999,
+                "kernel_ms": 803.1261596679688,
                 "evaluations": 17335,
                 "best_total_energy": -11.493415832519531
               },
@@ -2136,15 +2137,15 @@
           "case": "10gs",
           "error": null,
           "grid_cpp": {
-            "htod_ms": 0.01561,
-            "kernel_ms": 227.23184204101562,
-            "dtoh_ms": 1.650185,
+            "htod_ms": 0.045917,
+            "kernel_ms": 227.29043579101562,
+            "dtoh_ms": 5.1518299999999995,
             "ptx_source": "bundled"
           },
           "grid_rust": {
-            "htod_ms": 0.012934,
-            "kernel_ms": 79.43497467041016,
-            "dtoh_ms": 0.0074410000000000006,
+            "htod_ms": 0.023671,
+            "kernel_ms": 79.54176330566406,
+            "dtoh_ms": 0.029172,
             "ptx_source": "rust-bundled"
           },
           "runs": [
@@ -2156,10 +2157,10 @@
                 "grid_eval_max_energy_delta": null
               },
               "cpp": {
-                "wall_ms": 1708.7669399999997,
-                "kernel_ms": 1707.512580871582,
+                "wall_ms": 1710.679395,
+                "kernel_ms": 1708.482307434082,
                 "evaluations": 17578,
-                "evals_per_sec": 10286.949957025738,
+                "evals_per_sec": 10275.449655486145,
                 "top1_score": -11.469330787658691,
                 "top1_raw_rmsd_a": 7.157974644790416,
                 "best_direct_rmsd_a": 6.437201528875013,
@@ -2168,10 +2169,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 1541.3443710000001,
-                "kernel_ms": 1540.4032363891602,
+                "wall_ms": 1543.1243270000002,
+                "kernel_ms": 1541.1751174926758,
                 "evaluations": 17285,
-                "evals_per_sec": 11214.236302550456,
+                "evals_per_sec": 11201.300956484758,
                 "top1_score": -10.100179672241211,
                 "top1_raw_rmsd_a": 8.151475667009702,
                 "best_direct_rmsd_a": 5.1176421417357,
@@ -2180,8 +2181,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 583.5081710000001,
-                "kernel_ms": 583.4243774414062,
+                "wall_ms": 580.555897,
+                "kernel_ms": 580.4548950195312,
                 "evaluations": 17305,
                 "best_total_energy": -9.611811637878418
               },
@@ -2195,10 +2196,10 @@
                 "grid_eval_max_energy_delta": null
               },
               "cpp": {
-                "wall_ms": 1635.6115849999999,
-                "kernel_ms": 1634.6466541290283,
+                "wall_ms": 1637.911726,
+                "kernel_ms": 1635.93088722229,
                 "evaluations": 17441,
-                "evals_per_sec": 10663.289597572764,
+                "evals_per_sec": 10648.314999608227,
                 "top1_score": -10.295689582824707,
                 "top1_raw_rmsd_a": 8.293905071470858,
                 "best_direct_rmsd_a": 4.30032078833009,
@@ -2207,10 +2208,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 1451.3920979999998,
-                "kernel_ms": 1450.5117378234863,
+                "wall_ms": 1821.947827,
+                "kernel_ms": 1450.9933815002441,
                 "evaluations": 17517,
-                "evals_per_sec": 12069.102501066533,
+                "evals_per_sec": 9614.435572967699,
                 "top1_score": -13.12811279296875,
                 "top1_raw_rmsd_a": 5.18867653150651,
                 "best_direct_rmsd_a": 5.18867653150651,
@@ -2219,8 +2220,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 549.8857840000001,
-                "kernel_ms": 549.8034057617188,
+                "wall_ms": 549.9469939999999,
+                "kernel_ms": 549.8510131835938,
                 "evaluations": 17361,
                 "best_total_energy": -12.10074520111084
               },
@@ -2234,10 +2235,10 @@
                 "grid_eval_max_energy_delta": null
               },
               "cpp": {
-                "wall_ms": 1631.364751,
-                "kernel_ms": 1630.3582077026367,
+                "wall_ms": 1979.8761410000002,
+                "kernel_ms": 1630.7048568725586,
                 "evaluations": 17408,
-                "evals_per_sec": 10670.820237674732,
+                "evals_per_sec": 8792.469205274392,
                 "top1_score": -10.969603538513184,
                 "top1_raw_rmsd_a": 8.176321514367228,
                 "best_direct_rmsd_a": 5.215009094557831,
@@ -2246,10 +2247,10 @@
                 "ptx_source": "bundled"
               },
               "rust": {
-                "wall_ms": 1471.129438,
-                "kernel_ms": 1470.3007144927979,
+                "wall_ms": 1515.619455,
+                "kernel_ms": 1475.028917312622,
                 "evaluations": 17408,
-                "evals_per_sec": 11833.085213539178,
+                "evals_per_sec": 11485.732742853977,
                 "top1_score": -10.151413917541504,
                 "top1_raw_rmsd_a": 7.595571669712404,
                 "best_direct_rmsd_a": 6.448111653130487,
@@ -2258,8 +2259,8 @@
                 "ptx_source": "rust-bundled"
               },
               "rust_mc_chunk": {
-                "wall_ms": 559.7187270000001,
-                "kernel_ms": 559.6578369140625,
+                "wall_ms": 581.971309,
+                "kernel_ms": 558.1176147460938,
                 "evaluations": 17337,
                 "best_total_energy": -11.10887336730957
               },
@@ -2271,14 +2272,656 @@
       "aggregate": {
         "total_runs": 12,
         "paired_runs": 12,
-        "wall_ratio_geomean": 1.074986841254631,
-        "wall_ratio_median": 1.0977634766709912,
-        "kernel_ratio_geomean": 1.0750487593046718,
-        "kernel_ratio_median": 1.0977339936236055,
+        "wall_ratio_geomean": 1.0728371840439908,
+        "wall_ratio_median": 1.0876101852043845,
+        "kernel_ratio_geomean": 1.0756830563396989,
+        "kernel_ratio_median": 1.0962225191498267,
         "max_top1_score_delta": 2.832423210144043,
         "success_rmsd_a": 2,
         "cpp_success": 4,
         "rust_success": 6
+      }
+    }
+  ],
+  "local_evals_probe": [
+    {
+      "schema": "cr08-rust-vs-cpp-v1",
+      "device": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+      "scoring": "vina",
+      "optimizer": "opt00",
+      "chains": 8,
+      "steps": 16,
+      "local_evals": 1,
+      "spacing": 0.375,
+      "cases": [
+        {
+          "case": "3ptb",
+          "error": null,
+          "grid_cpp": {
+            "htod_ms": 0.03661,
+            "kernel_ms": 136.35350036621094,
+            "dtoh_ms": 156.699381,
+            "ptx_source": "bundled"
+          },
+          "grid_rust": {
+            "htod_ms": 0.021658,
+            "kernel_ms": 99.36761474609375,
+            "dtoh_ms": 0.034353999999999996,
+            "ptx_source": "rust-bundled"
+          },
+          "runs": [
+            {
+              "seed": 42,
+              "agreement": {
+                "local_opt_max_energy_delta": 0,
+                "local_opt_max_pose_delta": 0,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 1.0074649999999998,
+                "kernel_ms": 0.42425599694252014,
+                "evaluations": 136,
+                "evals_per_sec": 134992.28261031403,
+                "top1_score": 1.601405143737793,
+                "top1_raw_rmsd_a": 11.288979791525382,
+                "best_direct_rmsd_a": 2.439124678295156,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 16.115543,
+                "kernel_ms": 0.4473599996417761,
+                "evaluations": 136,
+                "evals_per_sec": 8439.057871025507,
+                "top1_score": 1.601405143737793,
+                "top1_raw_rmsd_a": 11.288979791525382,
+                "best_direct_rmsd_a": 2.439124678295156,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": null,
+              "errors": []
+            }
+          ]
+        },
+        {
+          "case": "1stp",
+          "error": null,
+          "grid_cpp": {
+            "htod_ms": 0.025204,
+            "kernel_ms": 142.8822784423828,
+            "dtoh_ms": 2.051799,
+            "ptx_source": "bundled"
+          },
+          "grid_rust": {
+            "htod_ms": 0.016132999999999998,
+            "kernel_ms": 82.03376007080078,
+            "dtoh_ms": 0.030295,
+            "ptx_source": "rust-bundled"
+          },
+          "runs": [
+            {
+              "seed": 42,
+              "agreement": {
+                "local_opt_max_energy_delta": 0,
+                "local_opt_max_pose_delta": 0,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 1.757036,
+                "kernel_ms": 1.1202880069613457,
+                "evaluations": 136,
+                "evals_per_sec": 77403.08109793994,
+                "top1_score": 10.049680709838867,
+                "top1_raw_rmsd_a": 10.204884532326593,
+                "best_direct_rmsd_a": 4.803895870546073,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 1.720717,
+                "kernel_ms": 1.100000023841858,
+                "evaluations": 136,
+                "evals_per_sec": 79036.82011626549,
+                "top1_score": 10.049680709838867,
+                "top1_raw_rmsd_a": 10.204884532326593,
+                "best_direct_rmsd_a": 4.803895870546073,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": null,
+              "errors": []
+            }
+          ]
+        }
+      ],
+      "aggregate": {
+        "total_runs": 2,
+        "paired_runs": 2,
+        "wall_ratio_geomean": 0.2526551279997048,
+        "wall_ratio_median": 0.5418110062788065,
+        "kernel_ratio_geomean": 0.9827745837061883,
+        "kernel_ratio_median": 0.9833992035518315,
+        "max_top1_score_delta": 0,
+        "success_rmsd_a": 2,
+        "cpp_success": 0,
+        "rust_success": 0
+      }
+    },
+    {
+      "schema": "cr08-rust-vs-cpp-v1",
+      "device": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+      "scoring": "vina",
+      "optimizer": "opt00",
+      "chains": 8,
+      "steps": 16,
+      "local_evals": 2,
+      "spacing": 0.375,
+      "cases": [
+        {
+          "case": "3ptb",
+          "error": null,
+          "grid_cpp": {
+            "htod_ms": 0.021494000000000003,
+            "kernel_ms": 136.36151123046875,
+            "dtoh_ms": 4.9068890000000005,
+            "ptx_source": "bundled"
+          },
+          "grid_rust": {
+            "htod_ms": 0.017360999999999998,
+            "kernel_ms": 104.01718139648438,
+            "dtoh_ms": 0.030291,
+            "ptx_source": "rust-bundled"
+          },
+          "runs": [
+            {
+              "seed": 42,
+              "agreement": {
+                "local_opt_max_energy_delta": 0,
+                "local_opt_max_pose_delta": 0,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 2.115958,
+                "kernel_ms": 1.5959679931402206,
+                "evaluations": 272,
+                "evals_per_sec": 128546.97493995629,
+                "top1_score": 1.52862548828125,
+                "top1_raw_rmsd_a": 8.911825010808407,
+                "best_direct_rmsd_a": 2.651135262836794,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 2.170141,
+                "kernel_ms": 1.723871998488903,
+                "evaluations": 272,
+                "evals_per_sec": 125337.47807170133,
+                "top1_score": 1.52862548828125,
+                "top1_raw_rmsd_a": 8.911825010808407,
+                "best_direct_rmsd_a": 2.651135262836794,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": null,
+              "errors": []
+            }
+          ]
+        },
+        {
+          "case": "1stp",
+          "error": null,
+          "grid_cpp": {
+            "htod_ms": 0.018689,
+            "kernel_ms": 150.49778747558594,
+            "dtoh_ms": 1.9604639999999998,
+            "ptx_source": "bundled"
+          },
+          "grid_rust": {
+            "htod_ms": 0.017497,
+            "kernel_ms": 82.04851531982422,
+            "dtoh_ms": 0.028752,
+            "ptx_source": "rust-bundled"
+          },
+          "runs": [
+            {
+              "seed": 42,
+              "agreement": {
+                "local_opt_max_energy_delta": 0,
+                "local_opt_max_pose_delta": 2.384185791015625e-07,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 6.943385,
+                "kernel_ms": 5.851392075419426,
+                "evaluations": 272,
+                "evals_per_sec": 39173.976381836816,
+                "top1_score": 5.318769454956055,
+                "top1_raw_rmsd_a": 12.538624556083974,
+                "best_direct_rmsd_a": 9.991143775769352,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 6.576198,
+                "kernel_ms": 5.9456959664821625,
+                "evaluations": 272,
+                "evals_per_sec": 41361.28504646606,
+                "top1_score": 5.318769454956055,
+                "top1_raw_rmsd_a": 12.538624556083974,
+                "best_direct_rmsd_a": 9.991143775769352,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": null,
+              "errors": []
+            }
+          ]
+        }
+      ],
+      "aggregate": {
+        "total_runs": 2,
+        "paired_runs": 2,
+        "wall_ratio_geomean": 1.0146300687785463,
+        "wall_ratio_median": 1.0154341279374959,
+        "kernel_ratio_geomean": 0.9545261522689023,
+        "kernel_ratio_median": 0.9549716830972478,
+        "max_top1_score_delta": 0,
+        "success_rmsd_a": 2,
+        "cpp_success": 0,
+        "rust_success": 0
+      }
+    },
+    {
+      "schema": "cr08-rust-vs-cpp-v1",
+      "device": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+      "scoring": "vina",
+      "optimizer": "opt00",
+      "chains": 8,
+      "steps": 16,
+      "local_evals": 4,
+      "spacing": 0.375,
+      "cases": [
+        {
+          "case": "3ptb",
+          "error": null,
+          "grid_cpp": {
+            "htod_ms": 0.014446,
+            "kernel_ms": 136.370849609375,
+            "dtoh_ms": 4.191870000000001,
+            "ptx_source": "bundled"
+          },
+          "grid_rust": {
+            "htod_ms": 0.013883000000000001,
+            "kernel_ms": 99.30335998535156,
+            "dtoh_ms": 0.012889,
+            "ptx_source": "rust-bundled"
+          },
+          "runs": [
+            {
+              "seed": 42,
+              "agreement": {
+                "local_opt_max_energy_delta": 0,
+                "local_opt_max_pose_delta": 4.76837158203125e-07,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 5.076656,
+                "kernel_ms": 4.613600045442581,
+                "evaluations": 544,
+                "evals_per_sec": 107157.1522671617,
+                "top1_score": -4.192286014556885,
+                "top1_raw_rmsd_a": 1.5570264578396644,
+                "best_direct_rmsd_a": 1.5570264578396644,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 4.313991,
+                "kernel_ms": 3.863296002149582,
+                "evaluations": 544,
+                "evals_per_sec": 126101.32937226805,
+                "top1_score": -4.192286014556885,
+                "top1_raw_rmsd_a": 1.5570264578396644,
+                "best_direct_rmsd_a": 1.5570264578396644,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": null,
+              "errors": []
+            }
+          ]
+        },
+        {
+          "case": "1stp",
+          "error": null,
+          "grid_cpp": {
+            "htod_ms": 0.012089,
+            "kernel_ms": 142.78944396972656,
+            "dtoh_ms": 1.6421160000000001,
+            "ptx_source": "bundled"
+          },
+          "grid_rust": {
+            "htod_ms": 0.011859,
+            "kernel_ms": 81.92607879638672,
+            "dtoh_ms": 0.0070940000000000005,
+            "ptx_source": "rust-bundled"
+          },
+          "runs": [
+            {
+              "seed": 42,
+              "agreement": {
+                "local_opt_max_energy_delta": 0,
+                "local_opt_max_pose_delta": 2.384185791015625e-07,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 15.96815,
+                "kernel_ms": 15.446975886821747,
+                "evaluations": 544,
+                "evals_per_sec": 34067.81624671612,
+                "top1_score": 0.7368408441543579,
+                "top1_raw_rmsd_a": 11.16326143087908,
+                "best_direct_rmsd_a": 9.552785738580045,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 13.214469,
+                "kernel_ms": 12.717120081186295,
+                "evaluations": 544,
+                "evals_per_sec": 41166.99657019893,
+                "top1_score": 0.7368408441543579,
+                "top1_raw_rmsd_a": 11.16326143087908,
+                "best_direct_rmsd_a": 9.552785410339213,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": null,
+              "errors": []
+            }
+          ]
+        }
+      ],
+      "aggregate": {
+        "total_runs": 2,
+        "paired_runs": 2,
+        "wall_ratio_geomean": 1.192481621034294,
+        "wall_ratio_median": 1.192586256110407,
+        "kernel_ratio_geomean": 1.2043932899245093,
+        "kernel_ratio_median": 1.2044366779593916,
+        "max_top1_score_delta": 0,
+        "success_rmsd_a": 2,
+        "cpp_success": 1,
+        "rust_success": 1
+      }
+    },
+    {
+      "schema": "cr08-rust-vs-cpp-v1",
+      "device": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+      "scoring": "vina",
+      "optimizer": "opt00",
+      "chains": 8,
+      "steps": 16,
+      "local_evals": 8,
+      "spacing": 0.375,
+      "cases": [
+        {
+          "case": "3ptb",
+          "error": null,
+          "grid_cpp": {
+            "htod_ms": 0.012936,
+            "kernel_ms": 136.34339904785156,
+            "dtoh_ms": 3.827221,
+            "ptx_source": "bundled"
+          },
+          "grid_rust": {
+            "htod_ms": 0.014268,
+            "kernel_ms": 98.9310073852539,
+            "dtoh_ms": 0.010828,
+            "ptx_source": "rust-bundled"
+          },
+          "runs": [
+            {
+              "seed": 42,
+              "agreement": {
+                "local_opt_max_energy_delta": 0,
+                "local_opt_max_pose_delta": 4.76837158203125e-07,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 9.718841000000001,
+                "kernel_ms": 9.248704075813293,
+                "evaluations": 1088,
+                "evals_per_sec": 111947.50485165874,
+                "top1_score": -4.638479709625244,
+                "top1_raw_rmsd_a": 4.2126200450001265,
+                "best_direct_rmsd_a": 4.2126200450001265,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 7.808893,
+                "kernel_ms": 7.368639975786209,
+                "evaluations": 1088,
+                "evals_per_sec": 139328.3273314156,
+                "top1_score": -4.638652324676514,
+                "top1_raw_rmsd_a": 4.21259726306946,
+                "best_direct_rmsd_a": 4.21259726306946,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": null,
+              "errors": []
+            }
+          ]
+        },
+        {
+          "case": "1stp",
+          "error": null,
+          "grid_cpp": {
+            "htod_ms": 0.020075,
+            "kernel_ms": 142.96754455566406,
+            "dtoh_ms": 1.690371,
+            "ptx_source": "bundled"
+          },
+          "grid_rust": {
+            "htod_ms": 0.016422,
+            "kernel_ms": 82.01983642578125,
+            "dtoh_ms": 0.023455,
+            "ptx_source": "rust-bundled"
+          },
+          "runs": [
+            {
+              "seed": 42,
+              "agreement": {
+                "local_opt_max_energy_delta": 0,
+                "local_opt_max_pose_delta": 2.384185791015625e-07,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 39.837584,
+                "kernel_ms": 39.325439453125,
+                "evaluations": 1088,
+                "evals_per_sec": 27310.893150548487,
+                "top1_score": -3.6106083393096924,
+                "top1_raw_rmsd_a": 12.04665819092146,
+                "best_direct_rmsd_a": 10.387067519360999,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 27.49372,
+                "kernel_ms": 26.984927892684937,
+                "evaluations": 1088,
+                "evals_per_sec": 39572.67332321709,
+                "top1_score": -3.2056212425231934,
+                "top1_raw_rmsd_a": 10.290387702155895,
+                "best_direct_rmsd_a": 10.290387702155895,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": null,
+              "errors": []
+            }
+          ]
+        }
+      ],
+      "aggregate": {
+        "total_runs": 2,
+        "paired_runs": 2,
+        "wall_ratio_geomean": 1.342895584801635,
+        "wall_ratio_median": 1.346778289406343,
+        "kernel_ratio_geomean": 1.3524553440035467,
+        "kernel_ratio_median": 1.356227621349484,
+        "max_top1_score_delta": 0.404987096786499,
+        "success_rmsd_a": 2,
+        "cpp_success": 0,
+        "rust_success": 0
+      }
+    },
+    {
+      "schema": "cr08-rust-vs-cpp-v1",
+      "device": "NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition",
+      "scoring": "vina",
+      "optimizer": "opt00",
+      "chains": 8,
+      "steps": 16,
+      "local_evals": 16,
+      "spacing": 0.375,
+      "cases": [
+        {
+          "case": "3ptb",
+          "error": null,
+          "grid_cpp": {
+            "htod_ms": 0.026279999999999998,
+            "kernel_ms": 136.2151336669922,
+            "dtoh_ms": 4.291749,
+            "ptx_source": "bundled"
+          },
+          "grid_rust": {
+            "htod_ms": 0.014379000000000001,
+            "kernel_ms": 99.00125122070312,
+            "dtoh_ms": 0.012879,
+            "ptx_source": "rust-bundled"
+          },
+          "runs": [
+            {
+              "seed": 42,
+              "agreement": {
+                "local_opt_max_energy_delta": 7.62939453125e-06,
+                "local_opt_max_pose_delta": 0.00034046173095703125,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 19.733242,
+                "kernel_ms": 19.26307201385498,
+                "evaluations": 2167,
+                "evals_per_sec": 109814.69745316051,
+                "top1_score": -3.8125228881835938,
+                "top1_raw_rmsd_a": 10.183049522886813,
+                "best_direct_rmsd_a": 5.835650199984037,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 15.990429,
+                "kernel_ms": 15.532320141792297,
+                "evaluations": 2176,
+                "evals_per_sec": 136081.4021937748,
+                "top1_score": -4.105116367340088,
+                "top1_raw_rmsd_a": 9.829653453860049,
+                "best_direct_rmsd_a": 5.771946323016197,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": null,
+              "errors": []
+            }
+          ]
+        },
+        {
+          "case": "1stp",
+          "error": null,
+          "grid_cpp": {
+            "htod_ms": 0.01849,
+            "kernel_ms": 142.87667846679688,
+            "dtoh_ms": 2.5092309999999998,
+            "ptx_source": "bundled"
+          },
+          "grid_rust": {
+            "htod_ms": 0.019544000000000002,
+            "kernel_ms": 82.01318359375,
+            "dtoh_ms": 0.025103999999999998,
+            "ptx_source": "rust-bundled"
+          },
+          "runs": [
+            {
+              "seed": 42,
+              "agreement": {
+                "local_opt_max_energy_delta": 8.392333984375e-05,
+                "local_opt_max_pose_delta": 8.344650268554688e-07,
+                "grid_eval_max_energy_delta": 0
+              },
+              "cpp": {
+                "wall_ms": 79.30412700000001,
+                "kernel_ms": 78.61273550987244,
+                "evaluations": 2176,
+                "evals_per_sec": 27438.67289529585,
+                "top1_score": -5.189821243286133,
+                "top1_raw_rmsd_a": 7.815740119784498,
+                "best_direct_rmsd_a": 7.815740119784498,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "bundled"
+              },
+              "rust": {
+                "wall_ms": 46.616609000000004,
+                "kernel_ms": 46.003103613853455,
+                "evaluations": 2176,
+                "evals_per_sec": 46678.641940686844,
+                "top1_score": -5.189821243286133,
+                "top1_raw_rmsd_a": 7.815740119784498,
+                "best_direct_rmsd_a": 7.815740119784498,
+                "best_sym_note": "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)",
+                "feasible": true,
+                "ptx_source": "rust-bundled"
+              },
+              "rust_mc_chunk": null,
+              "errors": []
+            }
+          ]
+        }
+      ],
+      "aggregate": {
+        "total_runs": 2,
+        "paired_runs": 2,
+        "wall_ratio_geomean": 1.4489277101962383,
+        "wall_ratio_median": 1.4676323965626943,
+        "kernel_ratio_geomean": 1.4557858560465065,
+        "kernel_ratio_median": 1.474525020450474,
+        "max_top1_score_delta": 0.29259347915649414,
+        "success_rmsd_a": 2,
+        "cpp_success": 0,
+        "rust_success": 0
       }
     }
   ]
