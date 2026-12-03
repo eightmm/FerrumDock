@@ -257,7 +257,9 @@ fn status(args: &[String]) -> Result<(), CliError> {
         }
     );
     println!("Vinardo scoring profile (--scoring vinardo): available");
-    println!("FerrumScore S0 (score-complex --scoring ferrum-s0): experimental CPU direct reference");
+    println!(
+        "FerrumScore S0 (score-complex --scoring ferrum-s0): experimental CPU direct reference"
+    );
     println!("Raw input gateway inspection (inspect-input): available");
     println!("Receptor-cached streaming screening CLI (screen): available");
     println!(

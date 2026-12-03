@@ -16,12 +16,19 @@ fn direct_reference_scores_metal_free_fixture_and_rejects_other_modes() {
             .unwrap()
     };
     let out = run(&[]);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let text = String::from_utf8(out.stdout).unwrap();
     assert!(text.contains("profile_id = ferrum-s0-eff-ff-2.2-v1"));
-    let score: f64 = text.lines()
+    let score: f64 = text
+        .lines()
         .find_map(|l| l.strip_prefix("ferrum_physical_score = "))
-        .unwrap().parse().unwrap();
+        .unwrap()
+        .parse()
+        .unwrap();
     assert!(score.is_finite());
     assert_eq!(run(&["--mode", "grid"]).status.code(), Some(2));
     assert_eq!(run(&["--spacing", "0.5"]).status.code(), Some(2));

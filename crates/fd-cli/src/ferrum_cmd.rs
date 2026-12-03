@@ -6,8 +6,8 @@ use fd_scoring::ferrum::PROFILE_ID;
 pub(crate) fn score(receptor: &str, ligand: &str) -> Result<(), CliError> {
     let receptor = load_molecule(receptor)?;
     let ligand = load_molecule(ligand)?;
-    let prepared = PreparedFerrum::new(&receptor, &ligand)
-        .map_err(|e| CliError::usage(e.to_string()))?;
+    let prepared =
+        PreparedFerrum::new(&receptor, &ligand).map_err(|e| CliError::usage(e.to_string()))?;
     let evaluated = prepared.evaluate().map_err(CliError::execution)?;
     let t = evaluated.terms;
     println!("FerrumScore S0 — experimental physical score, not binding affinity");

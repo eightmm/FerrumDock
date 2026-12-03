@@ -10,7 +10,10 @@ fn atom(z: u8, x: f64, y: f64, z_coord: f64) -> FerrumAtom {
 }
 
 fn close(a: f64, b: f64, tol: f64) {
-    assert!((a - b).abs() <= tol * (1.0 + a.abs().max(b.abs())), "{a} vs {b}");
+    assert!(
+        (a - b).abs() <= tol * (1.0 + a.abs().max(b.abs())),
+        "{a} vs {b}"
+    );
 }
 
 #[test]
@@ -43,7 +46,11 @@ fn physical_gradient_and_rotation() {
                 .terms
                 .total()
         };
-        close(e.ligand_gradients[0].x, (value(r + h) - value(r - h)) / (2.0 * h), 2e-6);
+        close(
+            e.ligand_gradients[0].x,
+            (value(r + h) - value(r - h)) / (2.0 * h),
+            2e-6,
+        );
         let rotated = evaluate_s0(
             &[atom(6, 1.0, 2.0, 3.0)],
             &[atom(8, 1.0, 2.0 + r, 3.0)],
@@ -51,7 +58,11 @@ fn physical_gradient_and_rotation() {
         )
         .unwrap();
         close(e.terms.total(), rotated.terms.total(), 1e-10);
-        close(e.ligand_gradients[0].x, rotated.ligand_gradients[0].y, 1e-10);
+        close(
+            e.ligand_gradients[0].x,
+            rotated.ligand_gradients[0].y,
+            1e-10,
+        );
     }
 }
 
@@ -59,12 +70,23 @@ fn physical_gradient_and_rotation() {
 fn intra_scale_and_rejections() {
     let rec = [atom(6, 100.0, 0.0, 0.0)];
     let lig = [atom(6, 0.0, 0.0, 0.0), atom(8, 3.0, 0.0, 0.0)];
-    let full_pair = IntraPair { a: 0, b: 1, scale: IntraScale::Nonbonded };
-    let half_pair = IntraPair { scale: IntraScale::OneFour, ..full_pair };
+    let full_pair = IntraPair {
+        a: 0,
+        b: 1,
+        scale: IntraScale::Nonbonded,
+    };
+    let half_pair = IntraPair {
+        scale: IntraScale::OneFour,
+        ..full_pair
+    };
     let full = evaluate_s0(&rec, &lig, &[full_pair]).unwrap();
     let half = evaluate_s0(&rec, &lig, &[half_pair]).unwrap();
     close(half.terms.total(), 0.5 * full.terms.total(), 1e-12);
-    close(half.ligand_gradients[1].x, 0.5 * full.ligand_gradients[1].x, 1e-12);
+    close(
+        half.ligand_gradients[1].x,
+        0.5 * full.ligand_gradients[1].x,
+        1e-12,
+    );
     assert_eq!(half.ligand_gradients[0], -half.ligand_gradients[1]);
     assert!(evaluate_s0(&rec, &lig, &[full_pair, half_pair]).is_err());
     assert!(evaluate_s0(&rec, &[atom(30, 0.0, 0.0, 0.0)], &[]).is_err());
@@ -77,7 +99,10 @@ fn hydrophobic_saturation_charge_sign_and_gradients() {
     let lig = [atom(6, 4.0, 0.0, 0.0), atom(7, 4.0, 1.0, 0.0)];
     let rf = InteractionFeatures {
         hydrophobes: vec![0, 1],
-        charge_groups: vec![ChargeGroup { members: vec![(0, 1.0)], charge: -1 }],
+        charge_groups: vec![ChargeGroup {
+            members: vec![(0, 1.0)],
+            charge: -1,
+        }],
     };
     let lf = InteractionFeatures {
         hydrophobes: vec![0],
@@ -92,7 +117,9 @@ fn hydrophobic_saturation_charge_sign_and_gradients() {
     let mut positive = rf.clone();
     positive.charge_groups[0].charge = 1;
     close(
-        evaluate(&rec, &lig, &positive, &lf).unwrap().screened_formal_charge,
+        evaluate(&rec, &lig, &positive, &lf)
+            .unwrap()
+            .screened_formal_charge,
         -result.screened_formal_charge,
         1e-12,
     );
@@ -104,7 +131,11 @@ fn hydrophobic_saturation_charge_sign_and_gradients() {
             let e = evaluate(&rec, &changed, &rf, &lf).unwrap();
             e.hydrophobic + e.screened_formal_charge
         };
-        close(result.ligand_gradients[i].x, (value(h) - value(-h)) / (2.0 * h), 2e-6);
+        close(
+            result.ligand_gradients[i].x,
+            (value(h) - value(-h)) / (2.0 * h),
+            2e-6,
+        );
     }
     let mut invalid = lf.clone();
     invalid.charge_groups[0].members[0].1 = 0.1;

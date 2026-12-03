@@ -65,9 +65,7 @@ impl PreparedFerrum {
                     Some(1 | 2) => continue,
                     Some(3) => IntraScale::OneFour,
                     None => IntraScale::Nonbonded,
-                    Some(_) => {
-                        return Err(EvalError::InvalidInput("invalid bonded path distance"))
-                    }
+                    Some(_) => return Err(EvalError::InvalidInput("invalid bonded path distance")),
                 };
                 intra_pairs.push(IntraPair { a, b, scale });
             }

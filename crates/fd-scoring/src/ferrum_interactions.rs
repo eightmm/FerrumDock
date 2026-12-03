@@ -59,7 +59,9 @@ fn validate_features(
             center = center + atoms[i].position * w;
         }
         if (sum - 1.0).abs() > 1e-12 || !center.is_finite() {
-            return Err(EvalError::InvalidInput("charge group weights must sum to one"));
+            return Err(EvalError::InvalidInput(
+                "charge group weights must sum to one",
+            ));
         }
         centers.push(center);
     }
@@ -119,8 +121,8 @@ pub fn evaluate(
             let raw = amplitude * (-0.127 * rho).exp() / rho;
             let (s, ds) = charge_switch.value_and_derivative(r2);
             screened_formal_charge += s * raw;
-            group_gradient = group_gradient
-                + delta * (2.0 * ds * raw - s * raw * (0.127 + 1.0 / rho) / rho);
+            group_gradient =
+                group_gradient + delta * (2.0 * ds * raw - s * raw * (0.127 + 1.0 / rho) / rho);
         }
         for &(atom, weight) in &group.members {
             gradients[atom] = gradients[atom] + group_gradient * weight;
