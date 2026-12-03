@@ -55,3 +55,97 @@ Use existing FD/CR identifiers, recheck current main and active PRs before codin
 ## Wave O follow-up and additional experimental controls
 
 Main 25590a9f adds multi-seed CLI and homogeneous batching; benchmark these existing capabilities before more optimization. Record per-seed single vs packed equivalence, actual launch count, shared grid/preparation, per-seed results and group wall/peak memory; separately report fixed per-seed work versus fixed total ensemble effort. A per-seed Vina-form reported score subtracts that run's best intra energy, so use common declared score/reference for pooled ranking (#32), not best reported score across independently referenced runs without qualification. Do not mistake attributed group timing share for individual latency. Include strict final pose validity and post-refinement clustering (#36), exact vs bounded archive coverage (#34), CPU fast-path/fragment-tree equivalence and profiling (#33/#35). Optional anchored/constraint and staged-search profiles (#37/#38) use a separate declared benchmark with no hidden crystal guidance and complete failed/filtered counts. Preserve same five-arm primary search experiment, add only measured isolated ablations and frozen confirmation; no new Cartesian-product sweep. Latest CI at 25590a9f was in progress when inspected; no updated pass count or GPU result is established by this document.
+
+<!-- ferrumdock-na-solvation-contract-v1 -->
+## Follow-up evidence gates: RNA/DNA and solvation — 2026-12-03
+
+These are prospective acceptance criteria for
+[WS09/#28](https://github.com/eightmm/FerrumDock/pull/28)'s solvent-aware profile
+and [WS11/#30](https://github.com/eightmm/FerrumDock/pull/30)'s preparation
+extension. They do not establish support from atom notation alone. Start with
+small existing/synthetic fixtures; do not activate dataset acquisition,
+bulk decoys, fitting, MD campaigns or #40. The wider benchmark designs above
+remain subject to #20's current priority and data-work deferral.
+
+Use main
+[e0e35952](https://github.com/eightmm/FerrumDock/commit/e0e359527fc83a95e00cde09428135e596ae837d)
+as this audit anchor and refresh it before implementation. Record raw inputs,
+authoritative topology/map, protonation/H state, partial charges, solvent radii/
+descreening parameters, LJ parameters, profile and implementation hashes,
+environment/boundary, retained waters/ions and common ligand reference.
+
+### Small independent correctness fixtures
+
+| Fixture | Required evidence |
+| --- | --- |
+| RNA/DNA nucleotide pair and A/C/G/U/T bases | Independently correct links, 2-prime OH distinction, H/charge state, donor/acceptor and fused-ring features; stable source/output atom map. |
+| Phosphodiester, alternative 3-prime/5-prime termini, chain break | Declared total charge and normalized groups, no resonance double counting or invented links; correct unknown/unsupported handling. |
+| Rigid protein, RNA, DNA and mixed receptor | One graph/evaluator with complete selected parameter coverage; same-role composition metadata and all retained components preserved. |
+| Charged sphere/Born limit | Correct single-ion self energy, q-squared scaling, dielectric sign and unit conversion for the declared model, independently computed. |
+| Equal dielectric, zero salt | Vanishing polar reaction-field energy under the selected reference convention. Do not extend that assertion to unsupported finite-salt variants. |
+| Increasing partner separation | Interaction and binding-solvation deltas approach zero; fixed-reference ligand conformational strain may remain. Component subtraction must be stable enough to resolve the small residual. |
+| Neutral cavity burying a charge | Polar desolvation response including changed receptor effective radii; compare with the specified independent model. |
+| Nonpolar surface burial | Declared surface/probe/radius convention and sign, no mistaken per-molecule constant, no duplicated hydrophobic reward. |
+| Flexible ligand/reference identity | Binding-solvation plus aqueous-strain algebra recombines exactly; one frozen reference per ligand identity/microstate across seeds, signed relative conformational energy without zero clamping, no extra isolated-ligand term. |
+| Retained water/site-ion state | Identical membership and boundary conventions in R and R+L; supplied orientation/shell provenance, explicit refusal of unsupported occupancy/coordination. |
+| Invalid chemistry/parameters | Unknown H/charge/radius, unsupported modifications, Na/NA confusion or generic Mg attraction fail before scoring; no silent atom dropping or zero contribution. |
+| Cartesian/SE(3)/torsion differences | Full derivative through Born radii, surface/burial and geometry, including receptor response to ligand motion; step-size sweep near contacts, cutoffs and supported regularization. |
+| Rigid transform/permutation | Scalar invariance and gradient equivariance, stable mapping and chemically equivalent charge-group representations. |
+| Environment/cache changes | Salt, temperature, dielectric, charge/radius family, H/water/ion state, boundary and reference changes invalidate dependent artifacts. |
+| Existing profiles | Unselected solvent extension leaves F0/F1/S0/S1 and traditional score/default behavior unchanged. |
+
+Separate **implementation parity** from **model adequacy**. A pinned independent
+GB implementation must use the same functional form, parameter values,
+exceptions, units, boundary and H treatment; compare component values and
+gradients with declared tolerances. GB versus PB differences are model error,
+not bitwise parity. PB reference calculations need documented surface/radii,
+dielectric/salt assumptions, domain/boundary and grid/focusing convergence;
+matched complex/partner/reference discretization must control cancellation
+of large self energies.
+
+Use selected salt scans only after the chosen model supports those conditions.
+Compare to the defined continuum reference and record signs/components;
+there is no blanket requirement that every total docking score vary
+monotonically with salt. A PB match does not validate Mg dehydration,
+specific ion coordination, counterion release or variable-water populations.
+
+### Promotion by operation and biological subset
+
+1. Validate preparation and parameter completeness independently of importer
+   acceptance. Modified bases, terminal states and ions are explicit subsets.
+2. Validate direct CPU energy/components and Cartesian gradients, then projected
+   derivatives and local minimization under the same scalar.
+3. Validate search/finalization and comparable multi-seed reference state
+   through #22/#23/#32/#36; distinguish sampling, pose ranking and validity.
+4. Validate exact acceleration and actual GPU components/gradients with artifact
+   provenance. Any surrogate needs separately reported component, gradient,
+   ranking and quality/time error against the direct reference.
+5. Before a biological support claim, add separately scoped representative
+   protein-, RNA-, DNA- and mixed-receptor evidence as applicable. Tiny
+   synthetic tests establish contracts, not general docking quality.
+
+Later scientific validation should cover charged/phosphate-rich versus
+less-charged pockets, exposed versus buried polar contacts, base stacking and
+groove/other binding modes as relevant, and the declared water/ion subset.
+Report unsupported/failed cases in the denominator, top-1/top-k and validity,
+reference/profile identity, strain/components, per-target uncertainty and
+fixed-effort then matched-quality/time comparisons. Do not infer new support
+from four existing protein smoke cases or a GB literature benchmark.
+Receptor flexibility, absolute affinity and water/ion exchange remain outside
+the initial claim.
+
+### Primary reference methods
+
+- [APBS solvation examples](https://apbs.readthedocs.io/en/stable/using/examples/solvation-energies.html)
+  provide Born-limit and electrostatic reference/convergence guidance.
+- [APBS binding cycle](https://apbs.readthedocs.io/en/latest/using/examples/binding-energies.html)
+  defines the solvent and Coulomb subtraction convention.
+- [APBS protein–RNA salt-linkage example](https://apbs.readthedocs.io/en/latest/using/examples/salt-linkage.html)
+  motivates scoped salt validation and mean-field limits.
+- [NA/protein GB-neck2 study](https://pmc.ncbi.nlm.nih.gov/articles/PMC4805114/)
+  motivates parameter coverage and model-specific validation, not a FerrumDock
+  accuracy claim.
+
+This change specifies future checks only. No new test run, parameter
+validation, preparation result, PB/GB calculation, dataset or GPU evidence is
+claimed.
