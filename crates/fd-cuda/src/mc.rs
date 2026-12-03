@@ -203,17 +203,14 @@ pub struct PendingMcChunk<'grid> {
     htod_ms: f64,
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     total_start: std::time::Instant,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    grid_lease: Option<crate::grid::GpuGridBufferLease>,
     _grid: std::marker::PhantomData<&'grid GpuReceptorGrid>,
 }
 
 impl Drop for PendingMcChunk<'_> {
     fn drop(&mut self) {
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-        if self.armed && self.end.synchronize().is_err() {
-            // A failed wait leaves the device grid's final consumer unconfirmed.
-            std::mem::forget(self.grid_lease.take());
+        if self.armed {
+            let _ = self.end.synchronize();
         }
     }
 }
@@ -286,6 +283,9 @@ pub struct GpuMcWorkspace {
 struct McCudaResources {
     function: crate::CudaFunction,
     stream: crate::CudaStream,
+    // The kernel's grid inputs must follow the rest of the bundle into quarantine
+    // if teardown cannot establish completion, even if the pending handle was forgotten.
+    grid: crate::grid::GpuGridBufferLease,
     atoms: crate::CudaBuffer<FdLocalOptAtomF32>,
     joints: crate::CudaBuffer<FdTorsionJointU32>,
     moving_atoms: crate::CudaBuffer<u32>,
@@ -455,6 +455,7 @@ impl GpuMcWorkspace {
                 cuda: Some(McCudaResources {
                     function,
                     stream,
+                    grid: grid.buffer_lease(),
                     atoms: atoms_buf,
                     joints: joints_buf,
                     moving_atoms: moving_buf,
@@ -717,6 +718,7 @@ impl GpuMcWorkspace {
                     "grid belongs to a different CUDA context than MC workspace",
                 ));
             }
+            self.context.ensure_submissions()?;
 
             let total_start = Instant::now();
             let opt_cfg = FdLocalOptConfigF32 {
@@ -761,59 +763,57 @@ impl GpuMcWorkspace {
             let cuda = self.cuda.as_mut().ok_or(CudaError::InvalidInput(
                 "MC workspace is poisoned after a failed stream synchronization",
             ))?;
-            let htod_start = Instant::now();
-            cuda.pinned_mc_cfg.as_mut_slice()[0] = mc_cfg;
-            cuda.mc_config
-                .copy_from_pinned_async(&cuda.pinned_mc_cfg, 1, &cuda.stream)?;
+            // A driver error can surface after work has been enqueued.
             self.in_flight = true;
-            let htod_ms = htod_start.elapsed().as_secs_f64() * 1000.0;
+            let mut enqueue = || -> Result<(crate::CudaEvent, crate::CudaEvent, f64), CudaError> {
+                let htod_start = Instant::now();
+                cuda.pinned_mc_cfg.as_mut_slice()[0] = mc_cfg;
+                cuda.mc_config
+                    .copy_from_pinned_async(&cuda.pinned_mc_cfg, 1, &cuda.stream)?;
+                let htod_ms = htod_start.elapsed().as_secs_f64() * 1000.0;
+                let begin = crate::CudaEvent::create(Arc::clone(&self.context))?;
+                let end = crate::CudaEvent::create(Arc::clone(&self.context))?;
+                begin.record(&cuda.stream)?;
+                cuda.function.launch_mc_chunk(
+                    &cuda.stream,
+                    cuda.grid.values(),
+                    cuda.grid.header(),
+                    &cuda.atoms,
+                    &cuda.joints,
+                    &cuda.moving_atoms,
+                    &cuda.pairs,
+                    &cuda.weights,
+                    &cuda.mc_config,
+                    &cuda.chain_states,
+                    &cuda.cur_trans,
+                    &cuda.cur_quat,
+                    &cuda.cur_torsions,
+                    &cuda.best_trans,
+                    &cuda.best_quat,
+                    &cuda.best_torsions,
+                    &cuda.trial_in_trans,
+                    &cuda.trial_in_quat,
+                    &cuda.trial_in_torsions,
+                    &cuda.trial_out_trans,
+                    &cuda.trial_out_quat,
+                    &cuda.trial_out_torsions,
+                    &cuda.trial_out_summary,
+                    &cuda.work_coords,
+                    &cuda.work_atom_grads,
+                    &cuda.work_vecs,
+                    &cuda.work_hessian,
+                    self.num_atoms,
+                    self.num_torsions,
+                    self.num_pairs,
+                    self.active_chains as u32,
+                    self.total_moving,
+                )?;
+                end.record(&cuda.stream)?;
+                Ok((begin, end, htod_ms))
+            };
 
-            let grid_lease = grid.buffer_lease();
-            let record_and_launch =
-                || -> Result<(crate::CudaEvent, crate::CudaEvent), CudaError> {
-                    let begin = crate::CudaEvent::create(Arc::clone(&self.context))?;
-                    let end = crate::CudaEvent::create(Arc::clone(&self.context))?;
-                    begin.record(&cuda.stream)?;
-                    cuda.function.launch_mc_chunk(
-                        &cuda.stream,
-                        grid.values(),
-                        grid.header(),
-                        &cuda.atoms,
-                        &cuda.joints,
-                        &cuda.moving_atoms,
-                        &cuda.pairs,
-                        &cuda.weights,
-                        &cuda.mc_config,
-                        &cuda.chain_states,
-                        &cuda.cur_trans,
-                        &cuda.cur_quat,
-                        &cuda.cur_torsions,
-                        &cuda.best_trans,
-                        &cuda.best_quat,
-                        &cuda.best_torsions,
-                        &cuda.trial_in_trans,
-                        &cuda.trial_in_quat,
-                        &cuda.trial_in_torsions,
-                        &cuda.trial_out_trans,
-                        &cuda.trial_out_quat,
-                        &cuda.trial_out_torsions,
-                        &cuda.trial_out_summary,
-                        &cuda.work_coords,
-                        &cuda.work_atom_grads,
-                        &cuda.work_vecs,
-                        &cuda.work_hessian,
-                        self.num_atoms,
-                        self.num_torsions,
-                        self.num_pairs,
-                        self.active_chains as u32,
-                        self.total_moving,
-                    )?;
-                    end.record(&cuda.stream)?;
-                    Ok((begin, end))
-                };
-
-            match record_and_launch() {
-                Ok((begin, end)) => {
+            match enqueue() {
+                Ok((begin, end, htod_ms)) => {
                     self.launch_generation = self.launch_generation.wrapping_add(1);
                     Ok(PendingMcChunk {
                         workspace_id: self.workspace_id,
@@ -823,14 +823,12 @@ impl GpuMcWorkspace {
                         end,
                         htod_ms,
                         total_start,
-                        grid_lease: Some(grid_lease),
                         _grid: std::marker::PhantomData,
                     })
                 }
                 Err(err) => {
                     if cuda.stream.synchronize().is_err() {
                         self.poisoned = true;
-                        std::mem::forget(grid_lease);
                     } else {
                         self.in_flight = false;
                     }
@@ -1011,7 +1009,8 @@ impl GpuMcWorkspace {
         }
     }
 
-    /// Synchronize the stream and reset in-flight state if a [`PendingMcChunk`] was dropped.
+    /// Synchronize the stream and invalidate the current [`PendingMcChunk`] generation.
+    /// This also works if the handle was dropped or forgotten.
     pub fn abort_in_flight(&mut self) -> Result<(), CudaError> {
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         {
@@ -1180,17 +1179,42 @@ mod tests {
             torsions: vec![],
         };
         let mut ws = GpuMcWorkspace::new_rust(&grid, &ligand, weights, 1).unwrap();
-        ws.init_chains(&[pose.clone()], 42, 1, None).unwrap();
+        ws.init_chains(std::slice::from_ref(&pose), 42, 1, None)
+            .unwrap();
+
+        // Force launch validation to fail after the upload and begin event have been queued.
+        ws.active_chains = 2;
+        assert_eq!(
+            ws.launch_chunk(&grid, McChunkOptions::default())
+                .unwrap_err(),
+            CudaError::InvalidInput("invalid mc chunk launch buffers or contexts"),
+        );
+        assert!(!ws.in_flight);
+        assert!(!ws.poisoned);
+        assert_eq!(ws.launch_generation, 0);
+        ws.active_chains = 1;
         let pending = ws.launch_chunk(&grid, McChunkOptions::default()).unwrap();
-        drop(pending);
         drop(ws);
+        drop(pending);
         assert!(grid.context().ensure_submissions().is_ok());
 
-        // Dropping a poisoned/in-flight workspace with submissions stopped still cleans up safely.
         let mut ws2 = GpuMcWorkspace::new_rust(&grid, &ligand, weights, 1).unwrap();
         ws2.init_chains(&[pose], 43, 1, None).unwrap();
+        grid.context().stop_submissions();
+        assert_eq!(
+            ws2.launch_chunk(&grid, McChunkOptions::default())
+                .unwrap_err(),
+            grid.context().ensure_submissions().unwrap_err(),
+        );
+        assert!(!ws2.in_flight);
+        assert!(!ws2.poisoned);
+        assert_eq!(ws2.launch_generation, 0);
+        let cuda = ws2.cuda.as_ref().unwrap();
+        assert_eq!(cuda.pinned_mc_cfg.as_slice()[0].chunk_steps, 0);
+
+        // Cleanup can still synchronize after the context stops accepting submissions.
         ws2.poisoned = true;
         drop(ws2);
-        assert!(grid.context().ensure_submissions().is_ok());
+        assert!(grid.context().synchronize().is_ok());
     }
 }

@@ -1,10 +1,10 @@
 use fd_chem::{build_molecular_system_with_profile, load_prepared_molecule, PreparedMolecule};
 use fd_core::{UnitQuaternion, Vec3};
 use fd_cuda::{
-    probe_cuda_devices, ChainInitSpec, CudaLocalOptimizerVariant, CudaScoringProfile, CudaSession,
-    FdGridHeaderF32, FdIntraPairU32, FdLocalOptAtomF32, GpuLocalOptWorkspace, GpuMcWorkspace,
-    GpuReceptorGrid, GridKernelMapping, LocalOptLigandDesc, LocalOptOptions, LocalOptPoseF32,
-    LocalOptTermination, McChunkOptions, TorsionJointDesc, FD_NO_XS_TYPE,
+    probe_cuda_devices, ChainInitSpec, CudaError, CudaLocalOptimizerVariant, CudaScoringProfile,
+    CudaSession, FdGridHeaderF32, FdIntraPairU32, FdLocalOptAtomF32, GpuLocalOptWorkspace,
+    GpuMcWorkspace, GpuReceptorGrid, GridKernelMapping, LocalOptLigandDesc, LocalOptOptions,
+    LocalOptPoseF32, LocalOptTermination, McChunkOptions, TorsionJointDesc, FD_NO_XS_TYPE,
 };
 use fd_optim::mc_search::Pcg64;
 use fd_scoring::{MolecularSystem, ScoringProfileId, SearchBox, VinaPairScorer, XsSiteTemplate};
@@ -744,4 +744,31 @@ fn live_resident_mc_concurrent_multistream_distinct_ligands_matches_solo_bit_for
             );
         }
     }
+}
+
+#[test]
+#[ignore = "requires NVIDIA GPU / libcuda.so.1; run serialized with flock"]
+fn live_resident_mc_retains_grid_allocations_when_pending_handle_is_forgotten() {
+    let session = CudaSession::new(0).expect("open CUDA session");
+    let fx = load_complex(&session, "3ptb");
+    let weights = CudaScoringProfile::Vina.default_weights();
+    let poses = sample_initial_chain_poses(&fx.system, 2, fx.lig_desc.joints.len(), 42);
+    let mut ws = GpuMcWorkspace::new_rust(&fx.gpu_grid, &fx.lig_desc, weights, poses.len())
+        .expect("workspace");
+    ws.init_chains(&poses, 42, 123, None).expect("initialize");
+    let options = McChunkOptions {
+        chunk_steps: 2,
+        ..McChunkOptions::default()
+    };
+    let pending = ws.launch_chunk(&fx.gpu_grid, options).expect("launch");
+    std::mem::forget(pending);
+    assert_eq!(
+        ws.launch_chunk(&fx.gpu_grid, options).unwrap_err(),
+        CudaError::InvalidInput("MC workspace already has a chunk in flight"),
+    );
+    drop(fx);
+    ws.abort_in_flight()
+        .expect("drain without the grid owner or pending handle");
+    ws.init_chains(&poses, 42, 123, None)
+        .expect("reuse workspace after draining");
 }

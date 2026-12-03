@@ -327,8 +327,18 @@ pub struct GpuReceptorGrid {
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub(crate) struct GpuGridBufferLease {
-    _values: std::rc::Rc<crate::CudaBuffer<f32>>,
-    _header: std::rc::Rc<crate::CudaBuffer<FdGridHeaderF32>>,
+    values: std::rc::Rc<crate::CudaBuffer<f32>>,
+    header: std::rc::Rc<crate::CudaBuffer<FdGridHeaderF32>>,
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+impl GpuGridBufferLease {
+    pub(crate) fn values(&self) -> &crate::CudaBuffer<f32> {
+        &self.values
+    }
+    pub(crate) fn header(&self) -> &crate::CudaBuffer<FdGridHeaderF32> {
+        &self.header
+    }
 }
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -369,8 +379,8 @@ impl GpuReceptorGrid {
     }
     pub(crate) fn buffer_lease(&self) -> GpuGridBufferLease {
         GpuGridBufferLease {
-            _values: std::rc::Rc::clone(&self.values),
-            _header: std::rc::Rc::clone(&self.header),
+            values: std::rc::Rc::clone(&self.values),
+            header: std::rc::Rc::clone(&self.header),
         }
     }
     pub(crate) fn values(&self) -> &crate::CudaBuffer<f32> {
@@ -1059,9 +1069,15 @@ mod tests {
             intra_pairs: vec![],
         };
         let mc = GpuMcWorkspace::new_rust(&upload, &ligand, weights, 1).unwrap();
+        let values = std::rc::Rc::downgrade(&upload.values);
+        let header = std::rc::Rc::downgrade(&upload.header);
         drop(upload);
+        assert_eq!(values.strong_count(), 1);
+        assert_eq!(header.strong_count(), 1);
         assert!(weak_module.upgrade().is_some());
         drop(mc);
+        assert_eq!(values.strong_count(), 0);
+        assert_eq!(header.strong_count(), 0);
         assert!(weak_module.upgrade().is_none());
         assert!(context.upgrade().is_none());
     }
