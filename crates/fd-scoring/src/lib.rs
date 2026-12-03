@@ -32,8 +32,9 @@ pub use grid::{
 };
 pub use molecular::{
     probe_parameters_for_profile, xs_probe_radius, EnergyBreakdown, EvaluationMode,
-    FixedChartObjective, MolecularEvaluation, MolecularSystem, PoseObjective, SearchBox,
-    XsSiteTemplate, XS_PROBE_PARAMETERS, XS_TYPE_COUNT,
+    FixedChartObjective, GridEvalScratch, MolecularEvaluation, MolecularSystem, PoseEvalView,
+    PoseObjective, PreparedDirectEvaluator, PreparedGridEvaluator, SearchBox, XsSiteTemplate,
+    XS_PROBE_PARAMETERS, XS_TYPE_COUNT,
 };
 pub use profiles::{
     profile_for, ProfileWeights, ScorerProfile, ScorerProfileId, ScorerSiteType, TermShapes,

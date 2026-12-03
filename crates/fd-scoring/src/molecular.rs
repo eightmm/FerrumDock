@@ -9,11 +9,13 @@
 //! outside the search box. A zero center distance in any evaluated pair is an
 //! [`EvalError::SingularGeometry`] error and is never regularized.
 
+use crate::grid_binning::{conservative_cutoff, ReceptorCellList};
 use crate::profiles::{profile_for, ScorerSiteType};
 use crate::{AtomSite, ReceptorGrid, ScoringProfileId, VinaPairScorer, VinaWeights};
 use fd_core::{
     validate_buffers, EvalError, LocalChart, MolecularKinematics, Objective, Pose, Vec3,
 };
+use std::cell::RefCell;
 use std::collections::BTreeSet;
 
 /// Number of ordinary Vina XS probe types.
@@ -309,7 +311,7 @@ impl MolecularSystem {
 
     /// Objective with analytic receptor-ligand pairs.
     pub fn evaluate_direct(&self, pose: &Pose) -> Result<MolecularEvaluation, EvalError> {
-        self.evaluate_with(pose, EvaluationMode::Direct, |ligand, position| {
+        self.evaluate_with(pose, EvaluationMode::Direct, |ligand, position, _| {
             let left = ligand.site_at(position);
             let mut energy = 0.0;
             let mut gradient = Vec3::ZERO;
@@ -339,7 +341,7 @@ impl MolecularSystem {
         pose: &Pose,
     ) -> Result<MolecularEvaluation, EvalError> {
         grid.check_matches(self)?;
-        self.evaluate_with(pose, EvaluationMode::Grid, |ligand, position| {
+        self.evaluate_with(pose, EvaluationMode::Grid, |ligand, position, _| {
             grid.sample(ligand.xs_type_id, position)
         })
     }
@@ -348,19 +350,43 @@ impl MolecularSystem {
         &self,
         pose: &Pose,
         evaluation_mode: EvaluationMode,
-        external: impl Fn(&XsSiteTemplate, Vec3) -> Result<SiteEnergy, EvalError>,
+        external: impl FnMut(&XsSiteTemplate, Vec3, &mut Vec<u32>) -> Result<SiteEnergy, EvalError>,
     ) -> Result<MolecularEvaluation, EvalError> {
         self.validate()?;
+        let mut scratch = GridEvalScratch::new();
+        let breakdown = self.evaluate_unchecked(pose, evaluation_mode, &mut scratch, external)?;
+        Ok(MolecularEvaluation {
+            breakdown,
+            atom_coords: scratch.atom_coords,
+            atom_gradients: scratch.atom_gradients,
+            param_gradient: scratch.param_gradient,
+        })
+    }
+
+    /// Evaluation core without [`Self::validate`]; the caller has validated
+    /// `self` and must not have mutated it since. Outputs land in `scratch`,
+    /// whose buffers are reused across calls.
+    fn evaluate_unchecked(
+        &self,
+        pose: &Pose,
+        evaluation_mode: EvaluationMode,
+        scratch: &mut GridEvalScratch,
+        mut external: impl FnMut(&XsSiteTemplate, Vec3, &mut Vec<u32>) -> Result<SiteEnergy, EvalError>,
+    ) -> Result<EnergyBreakdown, EvalError> {
         let atom_count = self.kinematics.reference_coords().len();
-        let mut atom_coords = vec![Vec3::ZERO; atom_count];
-        self.kinematics.apply_pose(pose, &mut atom_coords)?;
-        let mut atom_gradients = vec![Vec3::ZERO; atom_count];
+        scratch.atom_coords.clear();
+        scratch.atom_coords.resize(atom_count, Vec3::ZERO);
+        self.kinematics.apply_pose(pose, &mut scratch.atom_coords)?;
+        scratch.atom_gradients.clear();
+        scratch.atom_gradients.resize(atom_count, Vec3::ZERO);
+        let atom_coords = &scratch.atom_coords;
+        let atom_gradients = &mut scratch.atom_gradients;
 
         let mut intermolecular = 0.0;
         let mut box_penalty = 0.0;
         for ligand in &self.ligand_sites {
             let atom = ligand.atom_index;
-            let value = external(ligand, atom_coords[atom])?;
+            let value = external(ligand, atom_coords[atom], &mut scratch.neighbors)?;
             intermolecular += value.intermolecular;
             box_penalty += value.box_penalty;
             atom_gradients[atom] = atom_gradients[atom] + value.gradient;
@@ -385,26 +411,216 @@ impl MolecularSystem {
         if !search_objective.is_finite() {
             return Err(EvalError::NonFinite("molecular objective"));
         }
-        let mut param_gradient = vec![0.0; pose.dof()];
+        scratch.param_gradient.clear();
+        scratch.param_gradient.resize(pose.dof(), 0.0);
         self.kinematics.project_gradient(
             pose,
-            &atom_coords,
-            &atom_gradients,
-            &mut param_gradient,
-        )?;
-        Ok(MolecularEvaluation {
-            breakdown: EnergyBreakdown {
-                intermolecular,
-                intramolecular,
-                box_penalty,
-                constraint_penalty,
-                search_objective,
-                evaluation_mode,
-            },
             atom_coords,
             atom_gradients,
-            param_gradient,
+            &mut scratch.param_gradient,
+        )?;
+        Ok(EnergyBreakdown {
+            intermolecular,
+            intramolecular,
+            box_penalty,
+            constraint_penalty,
+            search_objective,
+            evaluation_mode,
         })
+    }
+}
+
+/// Reusable output and work buffers for [`PreparedGridEvaluator`] and
+/// [`PreparedDirectEvaluator`]. After the first call for a given ligand no
+/// further heap allocation occurs inside the evaluators.
+#[derive(Clone, Debug, Default)]
+pub struct GridEvalScratch {
+    atom_coords: Vec<Vec3>,
+    atom_gradients: Vec<Vec3>,
+    param_gradient: Vec<f64>,
+    neighbors: Vec<u32>,
+}
+
+impl GridEvalScratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Borrowed result of a scratch evaluation; valid until the next call that
+/// reuses the same [`GridEvalScratch`].
+#[derive(Clone, Copy, Debug)]
+pub struct PoseEvalView<'s> {
+    pub breakdown: EnergyBreakdown,
+    pub atom_coords: &'s [Vec3],
+    pub atom_gradients: &'s [Vec3],
+    /// Derivative with respect to the [`Pose::retract`] increment at zero.
+    pub param_gradient: &'s [f64],
+}
+
+impl GridEvalScratch {
+    fn view(&self, breakdown: EnergyBreakdown) -> PoseEvalView<'_> {
+        PoseEvalView {
+            breakdown,
+            atom_coords: &self.atom_coords,
+            atom_gradients: &self.atom_gradients,
+            param_gradient: &self.param_gradient,
+        }
+    }
+}
+
+/// [`MolecularSystem::evaluate_grid`] with the per-call validation hoisted.
+///
+/// [`MolecularSystem::validate`] and the grid/receptor fingerprint check run
+/// once in [`Self::new`]. The shared borrows keep both inputs immutable for the
+/// evaluator's lifetime, so results equal `evaluate_grid` bit for bit.
+#[derive(Clone, Copy, Debug)]
+pub struct PreparedGridEvaluator<'a> {
+    system: &'a MolecularSystem,
+    grid: &'a ReceptorGrid,
+}
+
+impl<'a> PreparedGridEvaluator<'a> {
+    pub fn new(system: &'a MolecularSystem, grid: &'a ReceptorGrid) -> Result<Self, EvalError> {
+        system.validate()?;
+        grid.check_matches(system)?;
+        Ok(Self { system, grid })
+    }
+
+    pub fn system(&self) -> &'a MolecularSystem {
+        self.system
+    }
+
+    /// Allocating form, equal to [`MolecularSystem::evaluate_grid`].
+    pub fn evaluate_pose(&self, pose: &Pose) -> Result<MolecularEvaluation, EvalError> {
+        let mut scratch = GridEvalScratch::new();
+        let breakdown = self.evaluate_into(pose, &mut scratch)?;
+        Ok(MolecularEvaluation {
+            breakdown,
+            atom_coords: scratch.atom_coords,
+            atom_gradients: scratch.atom_gradients,
+            param_gradient: scratch.param_gradient,
+        })
+    }
+
+    pub fn evaluate_pose_with_scratch<'s>(
+        &self,
+        pose: &Pose,
+        scratch: &'s mut GridEvalScratch,
+    ) -> Result<PoseEvalView<'s>, EvalError> {
+        let breakdown = self.evaluate_into(pose, scratch)?;
+        Ok(scratch.view(breakdown))
+    }
+
+    fn evaluate_into(
+        &self,
+        pose: &Pose,
+        scratch: &mut GridEvalScratch,
+    ) -> Result<EnergyBreakdown, EvalError> {
+        let grid = self.grid;
+        self.system.evaluate_unchecked(
+            pose,
+            EvaluationMode::Grid,
+            scratch,
+            |ligand, position, _| grid.sample(ligand.xs_type_id, position),
+        )
+    }
+}
+
+/// [`MolecularSystem::evaluate_direct`] with validation hoisted and receptor
+/// sites binned into a cell list.
+///
+/// Only sites inside the scorer cutoff are visited, in ascending receptor
+/// index order. Pairs beyond the cutoff contribute exactly `+0.0`, so the sums
+/// equal `evaluate_direct` bit for bit.
+#[derive(Clone, Debug)]
+pub struct PreparedDirectEvaluator<'a> {
+    system: &'a MolecularSystem,
+    cells: Option<ReceptorCellList>,
+}
+
+impl<'a> PreparedDirectEvaluator<'a> {
+    pub fn new(system: &'a MolecularSystem) -> Result<Self, EvalError> {
+        system.validate()?;
+        let positions: Vec<Vec3> = system.receptor_sites.iter().map(|(p, _)| *p).collect();
+        let cutoff = profile_for(system.scoring_profile()).cutoff_angstrom();
+        let cells = match ReceptorCellList::new(&positions, conservative_cutoff(cutoff)) {
+            Ok(list) => Some(list),
+            Err(EvalError::NonFinite("binning extent/cutoff ratio too large")) => None,
+            Err(error) => return Err(error),
+        };
+        Ok(Self { system, cells })
+    }
+
+    pub fn evaluate_pose(&self, pose: &Pose) -> Result<MolecularEvaluation, EvalError> {
+        let mut scratch = GridEvalScratch::new();
+        let breakdown = self.evaluate_into(pose, &mut scratch)?;
+        Ok(MolecularEvaluation {
+            breakdown,
+            atom_coords: scratch.atom_coords,
+            atom_gradients: scratch.atom_gradients,
+            param_gradient: scratch.param_gradient,
+        })
+    }
+
+    pub fn evaluate_pose_with_scratch<'s>(
+        &self,
+        pose: &Pose,
+        scratch: &'s mut GridEvalScratch,
+    ) -> Result<PoseEvalView<'s>, EvalError> {
+        let breakdown = self.evaluate_into(pose, scratch)?;
+        Ok(scratch.view(breakdown))
+    }
+
+    fn evaluate_into(
+        &self,
+        pose: &Pose,
+        scratch: &mut GridEvalScratch,
+    ) -> Result<EnergyBreakdown, EvalError> {
+        let system = self.system;
+        let profile = system.scoring_profile();
+        system.evaluate_unchecked(
+            pose,
+            EvaluationMode::Direct,
+            scratch,
+            |ligand, position, neighbors| {
+                let left = ligand.site_at(position);
+                let mut energy = 0.0;
+                let mut gradient = Vec3::ZERO;
+                let mut add = |index: usize| -> Result<(), EvalError> {
+                    let (receptor_position, receptor) = &system.receptor_sites[index];
+                    let pair = system.scorer.evaluate_profile_pair(
+                        profile,
+                        &left,
+                        &receptor.site_at(*receptor_position),
+                    )?;
+                    energy += pair.energy;
+                    gradient = gradient + pair.gradient_left;
+                    Ok(())
+                };
+                // A non-finite probe falls back to the linear scan so the error
+                // is the one `evaluate_direct` reports.
+                match &self.cells {
+                    Some(cells) if position.is_finite() => {
+                        cells.neighbors_into(position, neighbors)?;
+                        for &index in neighbors.iter() {
+                            add(index as usize)?;
+                        }
+                    }
+                    _ => {
+                        for index in 0..system.receptor_sites.len() {
+                            add(index)?;
+                        }
+                    }
+                }
+                let (box_energy, box_gradient) = system.search_box.penalty(position);
+                Ok(SiteEnergy {
+                    intermolecular: energy,
+                    box_penalty: box_energy,
+                    gradient: gradient + box_gradient,
+                })
+            },
+        )
     }
 }
 
@@ -477,6 +693,8 @@ impl<'a> PoseObjective<'a> {
 pub struct FixedChartObjective<'a> {
     objective: PoseObjective<'a>,
     chart: LocalChart,
+    /// Set by [`Self::prepared_grid`]: validation hoisted, buffers reused.
+    prepared: Option<(PreparedGridEvaluator<'a>, RefCell<GridEvalScratch>)>,
 }
 
 impl<'a> FixedChartObjective<'a> {
@@ -503,7 +721,24 @@ impl<'a> FixedChartObjective<'a> {
                 actual: chart.dimension(),
             });
         }
-        Ok(Self { objective, chart })
+        Ok(Self {
+            objective,
+            chart,
+            prepared: None,
+        })
+    }
+
+    /// Same values and gradients as [`Self::grid`], bit for bit, but the
+    /// system/grid validation runs once and evaluations reuse their buffers.
+    /// The objective is not `Sync`; give each thread its own.
+    pub fn prepared_grid(
+        evaluator: PreparedGridEvaluator<'a>,
+        grid: &'a ReceptorGrid,
+        base: Pose,
+    ) -> Result<Self, EvalError> {
+        let mut objective = Self::new(PoseObjective::grid(evaluator.system(), grid), base)?;
+        objective.prepared = Some((evaluator, RefCell::new(GridEvalScratch::new())));
+        Ok(objective)
     }
 
     pub fn chart(&self) -> &LocalChart {
@@ -519,6 +754,19 @@ impl Objective for FixedChartObjective<'_> {
     fn evaluate(&self, point: &[f64], gradient: &mut [f64]) -> Result<f64, EvalError> {
         validate_buffers(point, gradient, self.dimension())?;
         let pose = self.chart.pose_at(point)?;
+        if let Some((evaluator, scratch)) = &self.prepared {
+            let scratch = &mut *scratch.borrow_mut();
+            let view = evaluator.evaluate_pose_with_scratch(&pose, scratch)?;
+            if view.param_gradient.len() != self.dimension() {
+                return Err(EvalError::Dimension {
+                    expected: self.dimension(),
+                    actual: view.param_gradient.len(),
+                });
+            }
+            self.chart
+                .pullback_gradient(point, view.param_gradient, gradient)?;
+            return Ok(view.breakdown.search_objective);
+        }
         let mut tangent = vec![0.0; self.dimension()];
         let energy = self.objective.evaluate_pose(&pose, &mut tangent)?;
         self.chart.pullback_gradient(point, &tangent, gradient)?;
@@ -604,5 +852,221 @@ mod tests {
         let mut bad = system();
         bad.search_box.penalty_stiffness = -1.0;
         assert!(bad.evaluate_direct(&Pose::identity(0)).is_err());
+    }
+
+    /// 5x5x5 receptor lattice (5 A apart) and a four-atom, one-torsion ligand,
+    /// so cell-list neighbors, cutoff exclusions and torsion projection all occur.
+    fn lattice_system() -> MolecularSystem {
+        let site = |index, type_id| XsSiteTemplate::from_type_id(index, type_id).unwrap();
+        let mut receptor_sites = Vec::new();
+        for i in 0..125usize {
+            let p = Vec3::new(
+                (i % 5) as f64 * 5.0 - 10.0 + 0.13 * (i % 3) as f64,
+                ((i / 5) % 5) as f64 * 5.0 - 10.0 + 0.07 * (i % 7) as f64,
+                (i / 25) as f64 * 5.0 - 10.0 + 0.11 * (i % 4) as f64,
+            );
+            receptor_sites.push((p, site(i, [0, 4, 9, 7, 12][i % 5])));
+        }
+        MolecularSystem {
+            receptor_sites,
+            ligand_sites: vec![site(0, 0), site(1, 8), site(2, 0), site(3, 3)],
+            intra_pairs: vec![(0, 2), (0, 3), (1, 3)],
+            kinematics: MolecularKinematics::new(
+                vec![
+                    Vec3::new(0.0, 0.0, 0.0),
+                    Vec3::new(1.5, 0.0, 0.0),
+                    Vec3::new(2.2, 1.3, 0.0),
+                    Vec3::new(3.6, 1.4, 0.8),
+                ],
+                Vec3::new(1.5, 0.0, 0.0),
+                vec![fd_core::TorsionJoint {
+                    parent_atom: 1,
+                    child_atom: 2,
+                    moving_atoms: vec![3],
+                }],
+            )
+            .unwrap(),
+            scorer: VinaPairScorer::default(),
+            search_box: SearchBox::new(Vec3::ZERO, Vec3::new(18.0, 18.0, 18.0)).unwrap(),
+        }
+    }
+
+    fn lattice_poses() -> Vec<Pose> {
+        (0..40)
+            .map(|k| {
+                let t = k as f64;
+                Pose {
+                    translation: Vec3::new(
+                        -9.0 + 0.9 * t % 18.0,
+                        -7.0 + 1.3 * t % 16.0,
+                        -8.0 + 0.7 * t % 14.0,
+                    ),
+                    orientation: fd_core::UnitQuaternion::from_rotation_vector(Vec3::new(
+                        0.3 * t.sin(),
+                        0.2 * t.cos(),
+                        0.1 * t,
+                    ))
+                    .unwrap(),
+                    torsions: vec![0.37 * t - 3.0],
+                }
+            })
+            .collect()
+    }
+
+    fn assert_bit_equal(a: &MolecularEvaluation, b: PoseEvalView<'_>) {
+        let bits = |v: f64| v.to_bits();
+        assert_eq!(a.breakdown.evaluation_mode, b.breakdown.evaluation_mode);
+        for (x, y) in [
+            (a.breakdown.intermolecular, b.breakdown.intermolecular),
+            (a.breakdown.intramolecular, b.breakdown.intramolecular),
+            (a.breakdown.box_penalty, b.breakdown.box_penalty),
+            (a.breakdown.search_objective, b.breakdown.search_objective),
+        ] {
+            assert_eq!(bits(x), bits(y));
+        }
+        assert_eq!(a.atom_coords.as_slice(), b.atom_coords);
+        assert_eq!(a.atom_gradients.as_slice(), b.atom_gradients);
+        assert_eq!(a.param_gradient.len(), b.param_gradient.len());
+        for (x, y) in a.param_gradient.iter().zip(b.param_gradient) {
+            assert_eq!(bits(*x), bits(*y));
+        }
+    }
+
+    #[test]
+    fn prepared_evaluators_match_the_checked_paths_bit_for_bit() {
+        let system = lattice_system();
+        let grid = ReceptorGrid::build(&system, "hash", "policy", 0.75).unwrap();
+        let prepared_grid = PreparedGridEvaluator::new(&system, &grid).unwrap();
+        let prepared_direct = PreparedDirectEvaluator::new(&system).unwrap();
+        assert!(prepared_direct.cells.is_some());
+        let mut scratch = GridEvalScratch::new();
+        let mut excluded_receptor_sites = false;
+        for pose in lattice_poses() {
+            let reference = system.evaluate_grid(&grid, &pose).unwrap();
+            assert_bit_equal(
+                &reference,
+                prepared_grid
+                    .evaluate_pose_with_scratch(&pose, &mut scratch)
+                    .unwrap(),
+            );
+            assert_eq!(prepared_grid.evaluate_pose(&pose).unwrap(), reference);
+
+            // Direct mode includes poses outside the box and far from receptors.
+            let reference = system.evaluate_direct(&pose);
+            let fast = prepared_direct.evaluate_pose_with_scratch(&pose, &mut scratch);
+            match (reference, fast) {
+                (Ok(reference), Ok(view)) => {
+                    assert_bit_equal(&reference, view);
+                    excluded_receptor_sites |=
+                        scratch.neighbors.len() < system.receptor_sites.len();
+                }
+                (Err(a), Err(b)) => assert_eq!(a, b),
+                (a, b) => panic!("direct paths disagree: {a:?} / {b:?}"),
+            }
+        }
+        assert!(excluded_receptor_sites, "cutoff never excluded a site");
+    }
+
+    #[test]
+    fn prepared_evaluators_keep_the_checked_error_behavior() {
+        let system = lattice_system();
+        let grid = ReceptorGrid::build(&system, "hash", "policy", 0.75).unwrap();
+        let prepared_grid = PreparedGridEvaluator::new(&system, &grid).unwrap();
+        let prepared_direct = PreparedDirectEvaluator::new(&system).unwrap();
+        let mut scratch = GridEvalScratch::new();
+
+        let mut nan = lattice_poses().remove(3);
+        nan.translation.x = f64::NAN;
+        assert_eq!(
+            prepared_grid
+                .evaluate_pose_with_scratch(&nan, &mut scratch)
+                .err(),
+            system.evaluate_grid(&grid, &nan).err()
+        );
+        assert_eq!(
+            prepared_direct
+                .evaluate_pose_with_scratch(&nan, &mut scratch)
+                .err(),
+            system.evaluate_direct(&nan).err()
+        );
+        let wrong_dof = Pose::identity(2);
+        assert!(prepared_grid.evaluate_pose(&wrong_dof).is_err());
+        assert!(prepared_direct.evaluate_pose(&wrong_dof).is_err());
+
+        // A ligand atom placed exactly on a receptor site is a singular pair.
+        let mut on_site = Pose::identity(1);
+        on_site.translation = system.receptor_sites[62].0 - system.kinematics.pivot_ref();
+        let expected = system.evaluate_direct(&on_site);
+        assert!(expected.is_err());
+        assert_eq!(
+            prepared_direct.evaluate_pose(&on_site).err(),
+            expected.err()
+        );
+
+        // Invalid systems and mismatched grids are rejected at construction.
+        let mut broken = lattice_system();
+        broken.intra_pairs.push((3, 1));
+        assert!(PreparedDirectEvaluator::new(&broken).is_err());
+        assert!(PreparedGridEvaluator::new(&broken, &grid).is_err());
+        let mut moved = lattice_system();
+        moved.receptor_sites[1].0.x += 0.1;
+        assert!(PreparedGridEvaluator::new(&moved, &grid).is_err());
+    }
+
+    #[test]
+    fn scratch_evaluation_reuses_buffers() {
+        let system = lattice_system();
+        let grid = ReceptorGrid::build(&system, "hash", "policy", 0.75).unwrap();
+        let prepared = PreparedGridEvaluator::new(&system, &grid).unwrap();
+        let mut scratch = GridEvalScratch::new();
+        let poses = lattice_poses();
+        prepared
+            .evaluate_pose_with_scratch(&poses[0], &mut scratch)
+            .unwrap();
+        let pointers = (
+            scratch.atom_coords.as_ptr(),
+            scratch.atom_gradients.as_ptr(),
+            scratch.param_gradient.as_ptr(),
+        );
+        for pose in &poses {
+            prepared
+                .evaluate_pose_with_scratch(pose, &mut scratch)
+                .unwrap();
+        }
+        assert_eq!(
+            pointers,
+            (
+                scratch.atom_coords.as_ptr(),
+                scratch.atom_gradients.as_ptr(),
+                scratch.param_gradient.as_ptr(),
+            )
+        );
+    }
+
+    #[test]
+    fn prepared_fixed_chart_objective_matches_the_checked_one() {
+        let system = lattice_system();
+        let grid = ReceptorGrid::build(&system, "hash", "policy", 0.75).unwrap();
+        let base = lattice_poses().remove(5);
+        let checked = FixedChartObjective::grid(&system, &grid, base.clone()).unwrap();
+        let prepared = FixedChartObjective::prepared_grid(
+            PreparedGridEvaluator::new(&system, &grid).unwrap(),
+            &grid,
+            base,
+        )
+        .unwrap();
+        let dim = checked.dimension();
+        let (mut g1, mut g2) = (vec![0.0; dim], vec![0.0; dim]);
+        for k in 0..20 {
+            let z: Vec<f64> = (0..dim)
+                .map(|j| 0.05 * (((k * 7 + j) as f64) * 0.37).sin())
+                .collect();
+            let a = checked.evaluate(&z, &mut g1).unwrap();
+            let b = prepared.evaluate(&z, &mut g2).unwrap();
+            assert_eq!(a.to_bits(), b.to_bits());
+            assert!(g1.iter().zip(&g2).all(|(x, y)| x.to_bits() == y.to_bits()));
+        }
+        let mut short = vec![0.0; dim - 1];
+        assert!(prepared.evaluate(&vec![0.0; dim], &mut short).is_err());
     }
 }

@@ -285,6 +285,9 @@ fn lbfgs<O: Objective + ?Sized>(
 ) -> Result<OptimizationResult, OptimizeError> {
     let mut state = initialize(objective, initial)?;
     let mut history = VecDeque::new();
+    // Line-search scratch, fully rewritten before each use.
+    let mut trial = vec![0.0; state.point.len()];
+    let mut grad = vec![0.0; state.point.len()];
     loop {
         if let Some(reason) = stopping(
             &state,
@@ -316,13 +319,9 @@ fn lbfgs<O: Objective + ?Sized>(
             if step < options.min_step || state.evaluations >= options.max_evaluations {
                 break;
             }
-            let trial: Vec<_> = state
-                .point
-                .iter()
-                .zip(&p)
-                .map(|(x, d)| x + step * d)
-                .collect();
-            let mut grad = vec![0.0; p.len()];
+            for ((t, x), d) in trial.iter_mut().zip(&state.point).zip(&p) {
+                *t = x + step * d;
+            }
             let mut armijo = false;
             if trial.iter().all(|x| x.is_finite()) && trial != state.point {
                 state.evaluations += 1;
