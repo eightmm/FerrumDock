@@ -13,7 +13,7 @@ CLI contract and compatibility report define the current support boundaries.
 | --- | --- |
 | Prepared molecular input | Strict `fdmol-v1` + PDBQT with an authoritative graph and explicit hydrogen policy. Bare-PDBQT bond inference, missing-charge defaults, flexible receptors, macrocycle closure and covalent docking are outside the profile |
 | Vina/Vinardo empirical scoring (FD-003.04, FD-014.02) | CPU FP64 analytic pairs, direct scoring and trilinear grids. Four crystal-pose comparisons against Vina/Vinardo 1.2.7 include versioned `vinardo_reference.json` fixtures and release Vinardo grid convergence at 0.375, 0.25 and 0.1875 A. The CUDA grid proof traced the 8 A cutoff residual to FP32 input quantization. Upstream Vina spline tables are unimplemented, and full Vina/GNINA parity remains unclaimed. [Crystal poses and convergence](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison), [cutoff proof](compatibility-and-validation.md#93-gpu-grid-8-a-cutoff-residual-root-cause) |
-| Docking and final refinement (FD-008, Q-007) | Experimental single-complex and multi-seed (`--seeds`/`--num-seeds`) CPU/CUDA grid MC + local search with `opt00`–`opt03`, Vina/Vinardo, default `dof-scaled-v1` budgets (`--mc-steps auto`, `--local-evals auto`), parallel active-type CPU grids/search (`--cpu-threads`/`--cpu`), and PDBQT/SDF/TSV/JSON output. CUDA requires a real device and reports backend failure explicitly. `--refine-direct none\|rescore\|minimize` defaults to `none`. The optional CPU final stage reports grid and direct scores separately. `--refine-top-k N` selects a positive number of diverse candidates and requires `rescore` or `minimize`. FD-008.04 records 86 total CUDA and PyPI `vina 1.2.7` runs on four complexes with different search budgets. [Q-007](open-decisions.md#q-007-resolution), [report](../benchmarks/fd008_upstream_comparison.md) |
+| Docking and final refinement (FD-008, Q-007) | Wave O12: CPU `dock`/`screen` use prepared evaluators (outputs byte-identical to `e7e27bd`; whole-process CPU wall time 3.5–15.7× lower, [addendum](../benchmarks/unidock_comparison_report.md)); `screen --refine-direct`/`--refine-top-k`; manifest `pose_geometry`; multi-seed `ensemble_poses`; experimental `score-complex --scoring ferrum-s0` (CPU, not in `dock`/`screen`). Experimental single-complex and multi-seed (`--seeds`/`--num-seeds`) CPU/CUDA grid MC + local search with `opt00`–`opt03`, Vina/Vinardo, default `dof-scaled-v1` budgets (`--mc-steps auto`, `--local-evals auto`), parallel active-type CPU grids/search (`--cpu-threads`/`--cpu`), and PDBQT/SDF/TSV/JSON output. CUDA requires a real device and reports backend failure explicitly. `--refine-direct none\|rescore\|minimize` defaults to `none`. The optional CPU final stage reports grid and direct scores separately. `--refine-top-k N` selects a positive number of diverse candidates and requires `rescore` or `minimize`. FD-008.04 records 86 total CUDA and PyPI `vina 1.2.7` runs on four complexes with different search budgets. [Q-007](open-decisions.md#q-007-resolution), [report](../benchmarks/fd008_upstream_comparison.md) |
 | Optimizers (FD-009) | Blackwell comparison with four complexes, seeds 42–44, automorphism-corrected RMSD and `opt01` histories `m = 3, 5, 7`. CUDA rejects `m = 11` at `FD_LBFGS_MAX_HISTORY=7`. `opt00` remains the default. [Report](../benchmarks/fd009_optimizer_report.md), [manifest](../benchmarks/fd009_manifest.json) |
 | Screening (FD-010, PRs #7/#11, Wave N, `53b663e`) | `screen` caches receptor grids (keyed with grid kernel/PTX SHA-256 provenance), packs compatible identical-ligand CUDA tasks under `--max-inflight` with exact parity, supports `--mc-steps auto`/`--local-evals auto` (including `"auto"` in JSON manifests) and `--cpu-threads`/`--cpu`, and reports size/torsion buckets, stage timings and terminal outcomes. `--resident-mc` opts into device-resident MC on Rust bundled PTX (`opt00`/`opt01`); host-controlled MC + CUDA C++ PTX remain default. Opt-in `--prep-prefetch` and `--output-worker` overlap CPU work with search. `--host-budget-mib` and `--device-budget-mib` are nominal credits. [Report](../benchmarks/fd010_screening_report.md), [Prefetch](prepared-prefetch.md), [Output worker](output-worker.md) |
 | Device pool and CLI sharding (FD-011, PR #9) | The `multi_gpu` library has bounded device-local caches, one-live-ordinal tests and simulated 2/4-device fault coverage. `screen --devices`/`--device-ordinals` selects one device for one ordinal or static thread-owned shards for two or more visible ordinals. Manifest-order task records retain device assignment. Physical 2+ GPU execution and scaling remain unverified. [Runtime](multi-device-runtime.md), [CLI tests](../crates/fd-cli/tests/screen_cli.rs) |
@@ -156,6 +156,22 @@ single-device CLI, with no physical multi-GPU scaling evidence.
 [FD-008.04](../benchmarks/fd008_upstream_comparison.md),
 [FD-009](../benchmarks/fd009_optimizer_report.md),
 [FD-010.02](../benchmarks/fd010_screening_report.md)
+
+### Wave O12 verification (2026-12-03, branch `feat/o12-cli-p6-ferrum-docs` on `e7e27bd`)
+
+Rust 1.85.1, `--locked --offline`, one RTX PRO 6000 Blackwell Max-Q. Formatting
+and Clippy with warnings denied passed. `cargo test --workspace --release`
+(`--no-fail-fast`) reported **566 passed, 0 failed, 47 ignored**; the ignored
+cases need live GPUs or are release-only. The GPU lane
+(`flock /tmp/fd-gpu-bench.lock`, `dock_real_pdb` + `screen_cli` with `--ignored
+--test-threads=1`, skipping `live_two_device_screen_preserves_task_identity`)
+passed **9 + 4** live tests. The two-device test was not run (one visible GPU).
+CPU `dock` artifacts (`scores.tsv`, `poses.pdbqt`, `poses.sdf`) are
+byte-identical before and after the prepared-evaluator wiring on all four pinned
+complexes at 1 and 4 threads; timings are in the
+[Uni-Dock report addendum](../benchmarks/unidock_comparison_report.md).
+Relative Markdown links and `#fragment` anchors across all tracked `.md` files
+were checked with a script: 0 broken.
 
 ## 4. CPU vs GPU validation
 

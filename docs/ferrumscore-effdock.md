@@ -17,7 +17,7 @@ UFF reference: Rappe et al., JACS 1992, DOI 10.1021/ja00051a040.
 Radius provenance: Bondi/Mantina/RDKit as frozen by EFF-FF.
 FerrumDock's own license decision remains separate (D-015).
 
-## S0: CPU direct reference (CLI route pending)
+## S0: CPU direct score-complex route
 
 - Heavy-atom soft-core UFF-style LJ: rho=sqrt(r^2+0.75^2);
   x_ij=sqrt(x_i*x_j), D_ij=sqrt(D_i*D_j), q=(x_ij/rho)^6.
@@ -39,12 +39,13 @@ FerrumDock's own license decision remains separate (D-015).
   energy, and is not passed through Vina's score reporting/rotor correction.
 
 Status at this revision: the library and chemistry APIs (`fd_chem::ferrum`,
-`fd_scoring::ferrum`, `fd_scoring::ferrum_interactions`) are implemented and
-tested. The `score-complex --scoring ferrum-s0` CLI route below is the queued
-`fd-cli` follow-up (`ferrum_cmd.rs`); `crates/fd-cli/src/main.rs` currently
-accepts only `vina`, `vinardo` and `ad4`, so the command does not work yet.
+`fd_scoring::ferrum`, `fd_scoring::ferrum_interactions`) and the CPU direct
+CLI route `score-complex --scoring ferrum-s0` (`crates/fd-cli/src/ferrum_cmd.rs`,
+covered by `crates/fd-cli/tests/ferrum_score.rs`) are implemented. The route is
+direct-only and rejects `--mode grid`, `--spacing`, `--center` and `--size`
+with exit code 2. `dock`, `screen` and CUDA do not accept it.
 
-Intended usage once that route is wired:
+Usage:
 ```sh
 ferrumdock score-complex --receptor fixtures/pdb_complexes/1stp/receptor.fdmol \
   --ligand fixtures/pdb_complexes/1stp/ligand.fdmol --scoring ferrum-s0

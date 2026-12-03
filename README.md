@@ -94,6 +94,19 @@ JIT-compiles the bundled `sm_75` PTX at runtime. Ordinary execution requires no
   selects `none` (default), `rescore` (CPU direct scoring), or `minimize`
   (bounded CPU direct refinement). `--refine-top-k N` selects a positive number
   of diverse candidates for refinement and requires `rescore` or `minimize`.
+  `screen` accepts the same `--refine-direct` / `--refine-top-k` options for
+  every completed task. CPU `dock` and `screen` evaluate through the prepared
+  evaluators (system, grid and receptor fingerprint validated once, buffers
+  reused): outputs are byte-identical and whole-process wall time on the four
+  pinned complexes fell 3.5–15.7× (CPU only; see the
+  [Uni-Dock report addendum](benchmarks/unidock_comparison_report.md)).
+  Each task `manifest.json` also carries an additive `pose_geometry` summary
+  (`validate_pose_geometry` over every written pose), and
+  `multi_seed_manifest.json` carries a pooled, RMSD-diverse `ensemble_poses`
+  top-K across completed seeds. `score-complex --scoring ferrum-s0` runs the
+  experimental FerrumScore S0 CPU direct reference
+  ([FerrumScore](docs/ferrumscore-effdock.md)); it is not available in
+  `dock` or `screen`.
   Upstream Vina spline tables are unimplemented
   and full Vina/GNINA parity remains unclaimed. AD4.2 has CPU pair scoring
   (`score-pair --ad4`), a CPU FP64 trilinear receptor grid (`fd_scoring::Ad4ReceptorGrid`),

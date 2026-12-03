@@ -108,6 +108,68 @@ pub fn automorphism_rmsd(
     Ok((best_sq / n as f64).sqrt())
 }
 
+/// `Some(min RMSD)` over `permutations` exactly when that minimum is strictly
+/// below `threshold`, otherwise `None`.
+///
+/// Equivalent to `automorphism_rmsd(..)` followed by an `rmsd < threshold`
+/// test, but each permutation stops accumulating once its partial sum cannot
+/// beat the best sum so far or the threshold. Partial sums of non-negative
+/// terms only grow, and the test evaluates the same `sqrt(sum / n)` expression,
+/// so pruning never changes the answer. Every permutation is still validated.
+/// Only squared deviations beyond `f64::MAX` can differ: those report `None`
+/// here instead of `NonFiniteCoordinates` when pruned.
+pub fn automorphism_rmsd_below(
+    a: &[Vec3],
+    b: &[Vec3],
+    permutations: &[Vec<usize>],
+    threshold: f64,
+) -> Result<Option<f64>, RmsdError> {
+    validate_coord_pair(a, b)?;
+    if permutations.is_empty() {
+        return Err(RmsdError::EmptyAutomorphisms);
+    }
+    if threshold.is_nan() {
+        return Err(RmsdError::InvalidInput("RMSD threshold must not be NaN"));
+    }
+    let n = a.len();
+    let count = n as f64;
+    let mut best_sq = f64::INFINITY;
+    let mut seen = vec![false; n];
+    for perm in permutations {
+        if perm.len() != n {
+            return Err(RmsdError::InvalidAutomorphism(
+                "automorphism permutation length mismatch",
+            ));
+        }
+        seen.iter_mut().for_each(|s| *s = false);
+        for &mapped in perm {
+            if mapped >= n || seen[mapped] {
+                return Err(RmsdError::InvalidAutomorphism(
+                    "automorphism is not a valid bijection",
+                ));
+            }
+            seen[mapped] = true;
+        }
+        let mut sum_sq = 0.0;
+        let mut pruned = false;
+        for (i, &mapped) in perm.iter().enumerate() {
+            sum_sq += (a[i] - b[mapped]).norm_sq();
+            if sum_sq >= best_sq || (sum_sq / count).sqrt() >= threshold {
+                pruned = true;
+                break;
+            }
+        }
+        if pruned {
+            continue;
+        }
+        if !sum_sq.is_finite() {
+            return Err(RmsdError::NonFiniteCoordinates);
+        }
+        best_sq = sum_sq;
+    }
+    Ok(best_sq.is_finite().then(|| (best_sq / count).sqrt()))
+}
+
 /// Chemical-graph node attributes that an automorphism must preserve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GraphNodeLabel {
@@ -1136,6 +1198,28 @@ pub struct RmsdMeasurement {
     pub exact: bool,
 }
 
+/// `compute_rmsd(..).rmsd_angstrom < cutoff` without computing more than the
+/// comparison needs for symmetry-aware metrics.
+pub fn rmsd_is_below(
+    a: &[Vec3],
+    b: &[Vec3],
+    metric: &RmsdMetric,
+    cutoff: f64,
+) -> Result<bool, RmsdError> {
+    match metric {
+        RmsdMetric::DirectAtomOrder => Ok(direct_rmsd(a, b)? < cutoff),
+        RmsdMetric::SymmetryAware(group) => {
+            if a.len() != group.atom_count || b.len() != group.atom_count {
+                return Err(RmsdError::LengthMismatch {
+                    expected: group.atom_count,
+                    actual: a.len().min(b.len()),
+                });
+            }
+            Ok(automorphism_rmsd_below(a, b, &group.permutations, cutoff)?.is_some())
+        }
+    }
+}
+
 /// Compute heavy-atom RMSD in the fixed receptor frame using the chosen metric.
 pub fn compute_rmsd(
     a: &[Vec3],
@@ -1266,8 +1350,12 @@ pub fn cluster_top_k<T: Clone + DiversePoseCandidate>(
         let coords = candidate.heavy_coords();
         let mut distinct = true;
         for kept in &retained {
-            let dist = compute_rmsd(coords, kept.heavy_coords(), &config.metric)?;
-            if dist.rmsd_angstrom < config.rmsd_cutoff {
+            if rmsd_is_below(
+                coords,
+                kept.heavy_coords(),
+                &config.metric,
+                config.rmsd_cutoff,
+            )? {
                 distinct = false;
                 break;
             }
@@ -1725,5 +1813,160 @@ mod tests {
             .violations
             .iter()
             .any(|v| matches!(v, GeometryViolation::BondLengthDrift { .. })));
+    }
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn unit(&mut self) -> f64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+        fn coords(&mut self, n: usize, spread: f64) -> Vec<Vec3> {
+            (0..n)
+                .map(|_| {
+                    Vec3::new(
+                        self.unit() * spread,
+                        self.unit() * spread,
+                        self.unit() * spread,
+                    )
+                })
+                .collect()
+        }
+    }
+
+    /// Cyclic shifts plus the identity: a valid, non-trivial permutation set.
+    fn shifts(n: usize) -> Vec<Vec<usize>> {
+        (0..n)
+            .map(|k| (0..n).map(|i| (i + k) % n).collect())
+            .collect()
+    }
+
+    #[test]
+    fn pruned_automorphism_rmsd_matches_the_full_minimum_exactly() {
+        let mut rng = Lcg(21);
+        for case in 0..400 {
+            let n = 2 + case % 9;
+            let a = rng.coords(n, 6.0);
+            let perms = shifts(n);
+            // Half the cases are perturbed copies so the minimum is small.
+            let b: Vec<Vec3> = if case % 2 == 0 {
+                rng.coords(n, 6.0)
+            } else {
+                perms[case % n]
+                    .iter()
+                    .map(|&m| a[m] + Vec3::new(0.05, -0.04, 0.03) * rng.unit())
+                    .collect()
+            };
+            let full = automorphism_rmsd(&a, &b, &perms).unwrap();
+            for threshold in [
+                0.0,
+                full * 0.5,
+                full,
+                f64::from_bits(full.to_bits() + 1),
+                full * 2.0,
+                1e9,
+            ] {
+                let pruned = automorphism_rmsd_below(&a, &b, &perms, threshold).unwrap();
+                if full < threshold {
+                    assert_eq!(
+                        pruned.map(f64::to_bits),
+                        Some(full.to_bits()),
+                        "case {case}"
+                    );
+                } else {
+                    assert_eq!(pruned, None, "case {case} threshold {threshold}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pruned_rmsd_keeps_validation_and_boundary_semantics() {
+        let a = vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0)];
+        let b = a.clone();
+        let ok = vec![vec![0, 1]];
+        assert_eq!(
+            automorphism_rmsd_below(&a, &b, &ok, 1e-12).unwrap(),
+            Some(0.0)
+        );
+        // Strictly below: a zero threshold never matches.
+        assert_eq!(automorphism_rmsd_below(&a, &b, &ok, 0.0).unwrap(), None);
+        // An invalid permutation is rejected even after a perfect match.
+        let bad = vec![vec![0, 1], vec![0, 0]];
+        assert!(automorphism_rmsd_below(&a, &b, &bad, 1.0).is_err());
+        assert!(automorphism_rmsd(&a, &b, &bad).is_err());
+        assert!(automorphism_rmsd_below(&a, &b, &[], 1.0).is_err());
+        assert!(automorphism_rmsd_below(&a, &b, &ok, f64::NAN).is_err());
+        let short = vec![vec![0]];
+        assert!(automorphism_rmsd_below(&a, &b, &short, 1.0).is_err());
+    }
+
+    #[test]
+    fn symmetry_clustering_with_early_exit_matches_the_unpruned_greedy_result() {
+        let mut rng = Lcg(77);
+        let n = 8;
+        let group = AutomorphismGroup {
+            atom_count: n,
+            permutations: shifts(n),
+            exact: true,
+        };
+        let candidates: Vec<DummyCandidate> = (0..60)
+            .map(|id| {
+                let coords: Vec<Vec3> = if id % 3 == 0 {
+                    rng.coords(n, 5.0)
+                } else {
+                    // Rotated-order copies of earlier shapes create symmetry duplicates.
+                    let base = rng.coords(n, 5.0);
+                    let shift = id as usize % n;
+                    (0..n)
+                        .map(|i| base[(i + shift) % n] + Vec3::new(0.2, 0.1, 0.0) * rng.unit())
+                        .collect()
+                };
+                DummyCandidate {
+                    id,
+                    chain: 0,
+                    prop: id as usize,
+                    energy: -(id as f64) * 0.01 - rng.unit(),
+                    coords,
+                }
+            })
+            .collect();
+        for cutoff in [0.5, 2.0, 3.0, 5.0] {
+            let config = ClusteringConfig {
+                rmsd_cutoff: cutoff,
+                max_modes: 20,
+                energy_window: None,
+                metric: RmsdMetric::SymmetryAware(group.clone()),
+            };
+            let pruned = cluster_top_k(&candidates, &config).unwrap();
+            // Reference: the same greedy loop with the full minimum RMSD.
+            let mut ordered: Vec<&DummyCandidate> = candidates.iter().collect();
+            ordered.sort_by(|x, y| {
+                canonical_f64(x.energy)
+                    .total_cmp(&canonical_f64(y.energy))
+                    .then_with(|| x.tie_break_key().cmp(&y.tie_break_key()))
+            });
+            let mut reference: Vec<&DummyCandidate> = Vec::new();
+            for c in ordered {
+                let distinct = reference.iter().all(|k| {
+                    automorphism_rmsd(&c.coords, &k.coords, &group.permutations).unwrap() >= cutoff
+                });
+                if distinct {
+                    reference.push(c);
+                    if reference.len() == config.max_modes {
+                        break;
+                    }
+                }
+            }
+            let ids = |v: Vec<u64>| v;
+            assert_eq!(
+                ids(pruned.iter().map(|c| c.id).collect()),
+                ids(reference.iter().map(|c| c.id).collect()),
+                "cutoff {cutoff}"
+            );
+        }
     }
 }

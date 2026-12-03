@@ -39,9 +39,11 @@ use crate::dock::{
     CudaMappingKind, DockArgs, DockGrid, GridCharge, HomogeneousBatchKey, PreparedDock,
     RefineDirectMode, ResidentGroupInput, RmsdMetricKind, ScoringKind, SearchFailure, SearchRun,
     SearchStrategyKind, TotalClock, DEFAULT_EXHAUSTIVENESS, DEFAULT_NUM_MODES, DEFAULT_SEED,
-    DEFAULT_SPACING, MAX_CONCURRENT_RESIDENT_STREAMS,
+    DEFAULT_SPACING, MAX_CONCURRENT_RESIDENT_STREAMS, REFINE_RMSD_CUTOFF_ANGSTROM,
 };
-use crate::manifest::{check_output_dir_writable, json_escape, write_atomic_artifact};
+use crate::manifest::{
+    check_output_dir_writable, json_escape, write_atomic_artifact, RefinementSelection,
+};
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TASKS: usize = 1_000_000;
@@ -364,6 +366,8 @@ struct ScreenArgs {
     grid_cache_entries: usize,
     prep_prefetch: bool,
     output_worker: bool,
+    refine_direct: RefineDirectMode,
+    refine_selection: Option<RefinementSelection>,
     host_budget_bytes: u64,
     device_budget_bytes: u64,
     overwrite: bool,
@@ -418,6 +422,8 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         "--devices",
         "--max-inflight",
         "--grid-cache-entries",
+        "--refine-direct",
+        "--refine-top-k",
         "--host-budget-mib",
         "--device-budget-mib",
     ];
@@ -553,6 +559,27 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             .map(String::as_str)
             .unwrap_or("vina"),
     )?;
+    let refine_direct = RefineDirectMode::parse(
+        values
+            .get("--refine-direct")
+            .map(String::as_str)
+            .unwrap_or("none"),
+    )?;
+    let refine_selection = match values.get("--refine-top-k") {
+        None => None,
+        Some(raw) => {
+            let top_k = parse_pos_usize(Some(raw), "--refine-top-k", 1)?;
+            if refine_direct == RefineDirectMode::None {
+                return Err(usage_err(
+                    "--refine-top-k requires --refine-direct rescore or minimize",
+                ));
+            }
+            Some(RefinementSelection {
+                top_k,
+                rmsd_cutoff_angstrom: REFINE_RMSD_CUTOFF_ANGSTROM,
+            })
+        }
+    };
     let seed = match values.get("--seed") {
         Some(raw) => raw
             .parse::<u64>()
@@ -620,6 +647,8 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         )?,
         prep_prefetch,
         output_worker,
+        refine_direct,
+        refine_selection,
         host_budget_bytes: budget("--host-budget-mib", HOST_BUDGET_BYTES)?,
         device_budget_bytes: budget("--device-budget-mib", DEVICE_BUDGET_BYTES)?,
         overwrite,
@@ -1266,6 +1295,8 @@ struct WriteJob {
     ligand_atoms: usize,
     torsions: usize,
     ligand_bucket: String,
+    refine_direct: RefineDirectMode,
+    refine_selection: Option<RefinementSelection>,
 }
 
 struct WriteAck {
@@ -1286,6 +1317,8 @@ fn finish_job(job: WriteJob) -> WriteAck {
         ligand_atoms,
         torsions,
         ligand_bucket,
+        refine_direct,
+        refine_selection,
     } = job;
     let evals_spent = run.total_evaluations();
     let prepare_ms = prepared.prepare_ms();
@@ -1293,18 +1326,24 @@ fn finish_job(job: WriteJob) -> WriteAck {
     let search_ms = run.search_ms();
     let phase_ms = prepare_ms + grid_build_ms + search_ms;
     let finish_start = Instant::now();
-    let outcome = prepared.finish_nodes(
+    let outcome = prepared.finish_nodes_with_refinement(
         grid_nodes,
         run,
         cache.as_str(),
         TotalClock::Phases,
-        RefineDirectMode::None,
+        refine_direct,
+        refine_selection,
     );
     let (record, status) = match outcome {
         Ok(summary) => {
             let write_ms = (summary.total_ms - phase_ms).max(0.0);
             let cuda_timings = if backend == BackendKind::Cuda {
-                read_task_cuda_timings(&prepared.cfg.out_dir)
+                summary.cuda_summary().map(|c| CudaTaskTimings {
+                    kernel_ms: c.kernel_ms,
+                    htod_ms: c.htod_ms,
+                    dtoh_ms: c.dtoh_ms,
+                    grid_kernel_ms: c.grid_kernel_ms,
+                })
             } else {
                 None
             };
@@ -2109,6 +2148,8 @@ fn drive_loop(
                         ligand_atoms: entry.ligand_atoms,
                         torsions: entry.torsions,
                         ligand_bucket: entry.ligand_bucket,
+                        refine_direct: cfg.refine_direct,
+                        refine_selection: cfg.refine_selection,
                     })?;
                 }
                 progress |= writer.drain(&mut pipeline, &mut records, false)?;

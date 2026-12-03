@@ -14,7 +14,7 @@ screening on prepared inputs. Run `ferrumdock --help` for command syntax and
 | `inspect-prepared PATH` | Imports an `fdmol-v1` manifest and its PDBQT, validating the declared graph, torsion tree and provenance. | Molecule and atom-map diagnostics with assigned XS types on stdout. |
 | `inspect-input PATH` | Inspects PDB, PDBQT, SDF (V2000/V3000), mmCIF (`_atom_site`) or single-frame XYZ. Applies the selected inspection policy where applicable. | Text or `--json` diagnostics on stdout. |
 | `prepare-input` | Runs an explicitly selected external adapter and validates its prepared output for the requested receptor or ligand role. | `molecule.fdmol` (`fdmol-v1`) and its referenced PDBQT in `--out-dir`. Text or `--json` provenance and cache key on stdout. |
-| `score-complex` | Scores the input pose of a prepared complex on the CPU with analytic Vina or Vinardo terms in direct (default) or grid mode. | Score components and scoring metadata on stdout. |
+| `score-complex` | Scores the input pose of a prepared complex on the CPU with analytic Vina or Vinardo terms in direct (default) or grid mode; `--scoring ad4` and the experimental `--scoring ferrum-s0` ([FerrumScore S0](ferrumscore-effdock.md), direct only, no box options) are separate references. | Score components and scoring metadata on stdout. |
 | `plan` | Validates a design-only docking configuration as a dry run. | Plan on stdout. |
 | `score-pair` | Evaluates one CPU reference pair using manual radii/features, explicit XS types, or explicit AD4 types with `--ad4`. | Pair energy and derivatives on stdout. |
 | `demo` | Runs CPU BFGS on a synthetic quadratic. | Solution, evaluation counts and termination on stdout. |
@@ -57,6 +57,18 @@ screening on prepared inputs. Run `ferrumdock --help` for command syntax and
   bounded CPU local optimization. The default `none` uses grid scoring for the
   final results. The optional stage records grid and direct scores separately.
   [Direct refinement](open-decisions.md#q-007-resolution)
+  CPU `dock` and `screen` evaluate through prepared evaluators that validate
+  the system, grid and receptor fingerprint once (byte-identical artifacts).
+  Each written `manifest.json` adds a `pose_geometry` object (poses checked and
+  valid, finiteness, minimum non-bonded pair distance, maximum bond-length
+  deviation, violation count and the validator thresholds) from
+  `fd_optim::rmsd::validate_pose_geometry`; box feasibility stays per pose in
+  `max_box_violation`. `multi_seed_manifest.json` adds
+  `ensemble_rmsd_cutoff_angstrom` and `ensemble_poses`: the pooled top
+  `--num-modes` poses of all completed seeds, ordered by reported score and kept
+  only if separated by that RMSD cutoff under the run's `--rmsd-metric`
+  (`ensemble_rank`, `seed`, `seed_rank`, `reported_score`,
+  `rmsd_from_ensemble_best`, `out_dir`). Existing fields and `runs` are unchanged.
 - `screen --manifest` accepts a JSON object with a `tasks` array and optional
   `schema_version` set to `fd-screen-manifest-v1`, or a bare task array. Relative
   task paths resolve from the manifest's directory. Task-level seeds and work
@@ -73,6 +85,9 @@ screening on prepared inputs. Run `ferrumdock --help` for command syntax and
   devices. The `--device-budget-mib` (default 4096 MiB) and `--max-inflight`
   are per worker on the CUDA shard path. Credits estimate scheduler usage.
   Observed RSS and free VRAM require separate measurement.
+  `screen` also accepts `--refine-direct none|rescore|minimize` and
+  `--refine-top-k N` (same semantics as `dock`; `--refine-top-k` requires
+  `rescore` or `minimize`), applied to every completed task.
   [Prefetch](prepared-prefetch.md),
   [Output worker](output-worker.md), [Device runtime](multi-device-runtime.md)
 - `rescore` reads `manifest.json`, `scores.tsv` and `poses.pdbqt` from the

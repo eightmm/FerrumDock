@@ -2276,3 +2276,56 @@ fn live_gpu_dock_3ptb_lga_csa_and_symmetry_rmsd() {
         fs::remove_dir_all(&dir).unwrap();
     }
 }
+
+#[test]
+fn multi_seed_manifest_pools_a_diverse_ensemble_and_keeps_per_seed_runs() {
+    let dir = temp_dir("ensemble");
+    let out = dir.join("out");
+    let output = bin(&[
+        "dock",
+        "--receptor",
+        complex_file("1stp", "receptor.fdmol").to_str().unwrap(),
+        "--ligand",
+        complex_file("1stp", "ligand.fdmol").to_str().unwrap(),
+        "--box-json",
+        complex_file("1stp", "box.json").to_str().unwrap(),
+        "--out-dir",
+        out.to_str().unwrap(),
+        "--seeds",
+        "3,4,5",
+        "--exhaustiveness",
+        "4",
+        "--num-modes",
+        "4",
+        "--mc-steps",
+        "50",
+        "--backend",
+        "cpu",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let text = fs::read_to_string(out.join("multi_seed_manifest.json")).unwrap();
+    // Existing fields are untouched.
+    for key in ["\"runs\": [", "\"seeds_total\": 3", "\"best_seed\":"] {
+        assert!(text.contains(key), "{key}");
+    }
+    let ensemble = text
+        .split("\"ensemble_poses\": [")
+        .nth(1)
+        .and_then(|rest| rest.split("],").next())
+        .expect("ensemble_poses array");
+    let entries = ensemble.matches("\"ensemble_rank\"").count();
+    assert!((1..=4).contains(&entries), "{entries} ensemble poses");
+    assert!(ensemble.contains("\"ensemble_rank\": 1"));
+    assert!(ensemble.contains("\"rmsd_from_ensemble_best\": 0.000000"));
+    assert!(text.contains("\"ensemble_rmsd_cutoff_angstrom\": 2.000000"));
+    for seed in [3, 4, 5] {
+        assert!(out
+            .join(format!("seeds/seed_{seed}/manifest.json"))
+            .is_file());
+    }
+    let _ = fs::remove_dir_all(dir);
+}

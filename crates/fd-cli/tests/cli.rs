@@ -263,7 +263,10 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
         "Live 2+ GPU hardware scaling (unverified), upstream Vina spline tables, AD4 GPU grids/docking, trained ML rescoring weights, project license (D-015): not implemented / open",
         "External rescoring subprocess contract (rescore / fd-rescore-batch-v1): available (no bundled ML weights)",
         "Input gateway formats (inspect-input): PDB, PDBQT, SDF V2000/V3000, mmCIF atom_site, XYZ",
-        "Direct-sum pose refinement (dock --refine-direct none|rescore|minimize): available",
+        "Direct-sum pose refinement (dock/screen --refine-direct none|rescore|minimize [--refine-top-k N]): available",
+        "Search strategies (--search-strategy mc|lga|csa) and symmetry RMSD (--rmsd-metric symmetry): available",
+        "CPU dock/screen evaluators reuse validated systems and receptor grids (prepared evaluators): available",
+        "FerrumScore S0 (score-complex --scoring ferrum-s0): experimental CPU direct reference",
         "AutoDock 4.2 pair scoring (score-pair --ad4): available (CPU pair reference only)",
         "Device list validation and multi-device shard runtime (screen --device-ordinals/--devices): available (one thread-owned CUDA session per ordinal; live 2+ GPU execution unverified)",
         "Screen scheduler options (--prep-prefetch, --output-worker, --host-budget-mib, --device-budget-mib): available (CPU worker threads; nominal budgets, no measured speedup)",
@@ -1884,7 +1887,9 @@ fn dock_multiseed_validation_and_conflicts() {
 fn score_complex_ad4_direct_and_grid_on_3ptb() {
     let help = run(&["--help"]);
     assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stdout).contains("[--scoring vina|vinardo|ad4]"));
+    assert!(
+        String::from_utf8_lossy(&help.stdout).contains("[--scoring vina|vinardo|ad4|ferrum-s0]")
+    );
 
     let receptor = fixture("pdb_complexes/3ptb/receptor.fdmol");
     let ligand = fixture("pdb_complexes/3ptb/ligand.fdmol");

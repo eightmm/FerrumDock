@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod dock;
+mod ferrum_cmd;
 mod inspect_input;
 mod manifest;
 mod prepare_input;
@@ -40,7 +41,7 @@ USAGE:
   ferrumdock inspect-input PATH [--format pdb|pdbqt|sdf|mmcif|xyz] [--policy strict|auto]
                         [--model N] [--chains A,B] [--json]
   ferrumdock score-complex --receptor PATH --ligand PATH [--mode direct|grid]
-                        [--scoring vina|vinardo|ad4]
+                        [--scoring vina|vinardo|ad4|ferrum-s0]
                         [--spacing ANGSTROM] [--center X,Y,Z] [--size X,Y,Z]
   ferrumdock plan [--backend cpu|cuda] [--scoring vina|vinardo]
                   [--optimizer opt00|opt01|opt02|opt03|bfgs|lbfgs|adadelta]
@@ -72,7 +73,8 @@ USAGE:
                   [--optimizer opt00|opt01|opt02|opt03] [--scoring vina|vinardo]
                   [--seed N] [--exhaustiveness N] [--num-modes N]
                   [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N | --cpu N]
-                  [--spacing ANGSTROM]
+                  [--spacing ANGSTROM] [--refine-direct none|rescore|minimize]
+                  [--refine-top-k N]
                   [--device-ordinal N | --device-ordinals N[,N...]]
                   [--devices N[,N...]]
                   [--max-inflight N] [--grid-cache-entries N] [--prep-prefetch] [--output-worker]
@@ -84,14 +86,16 @@ inspect-pdbqt  Inspect atom records only; does not validate molecular topology.
 inspect-prepared  Import a .fdmol manifest with its PDBQT: validate the declared
             graph, torsion tree and provenance, and report assigned Vina XS types.
 score-complex  Score the identity pose (input coordinates) of a prepared receptor
-            and ligand (.fdmol paths) under vina, vinardo or ad4. Default mode is
+            and ligand (.fdmol paths) under vina, vinardo, ad4 or ferrum-s0. Default mode is
             direct. --spacing applies to grid mode only (default 0.375). Default
             box: centered on the ligand scoring-atom bounding box, with 4 angstrom
             margin on each side. Box penalty stiffness is 1000 kcal/(mol angstrom^2)
             (Vina/Vinardo; AD4 grid rejects out-of-grid queries). Direct mode
             rejects any evaluated pair of coincident atom centers. AD4 reports
             intermolecular + torsional entropy only and is not available in
-            dock/screen.
+            dock/screen. ferrum-s0 is an experimental CPU direct physical
+            reference (no grid or box options, not a Vina-style score) and is
+            likewise not available in dock/screen.
 plan        Validate and print a proposed docking configuration (design-only dry run;
             never executes docking — use dock or screen to run).
 score-pair  Evaluate five analytic Vina pair terms on two explicitly typed sites.
@@ -154,6 +158,9 @@ screen      Prepared-input batch docking from a JSON task manifest into
             --prep-prefetch overlaps one CPU prepared-input worker with docking;
             --output-worker overlaps CPU artifact writing with subsequent searches;
             resource budgets are nominal scheduler accounting, not RSS/VRAM guarantees.
+            --refine-direct none|rescore|minimize and --refine-top-k N apply the same CPU
+            direct-pair refinement as dock to every completed task (--refine-top-k requires
+            --refine-direct rescore or minimize).
             Exit 0 only if every task completed; exit 1 when any task failed (the batch
             files are still written); exit 2 for usage errors before any task runs.
 
@@ -267,6 +274,9 @@ fn status(args: &[String]) -> Result<(), CliError> {
         }
     );
     println!("Vinardo scoring profile (--scoring vinardo): available");
+    println!(
+        "FerrumScore S0 (score-complex --scoring ferrum-s0): experimental CPU direct reference"
+    );
     println!("Raw input gateway inspection (inspect-input): available");
     println!("Receptor-cached streaming screening CLI (screen): available");
     println!(
@@ -274,7 +284,9 @@ fn status(args: &[String]) -> Result<(), CliError> {
     );
     println!("External preparation adapter runner (prepare-input): available (no bundled adapter)");
     println!("External rescoring subprocess contract (rescore / fd-rescore-batch-v1): available (no bundled ML weights)");
-    println!("Direct-sum pose refinement (dock --refine-direct none|rescore|minimize): available");
+    println!("Direct-sum pose refinement (dock/screen --refine-direct none|rescore|minimize [--refine-top-k N]): available");
+    println!("Search strategies (--search-strategy mc|lga|csa) and symmetry RMSD (--rmsd-metric symmetry): available");
+    println!("CPU dock/screen evaluators reuse validated systems and receptor grids (prepared evaluators): available");
     println!("AutoDock 4.2 pair scoring (score-pair --ad4): available (CPU pair reference only)");
     println!(
         "Device list validation and multi-device shard runtime (screen --device-ordinals/--devices): available (one thread-owned CUDA session per ordinal; live 2+ GPU execution unverified)"
@@ -498,7 +510,25 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
     };
     let (receptor_path, ligand_path) = (path("--receptor")?, path("--ligand")?);
     let mode = options.choice("--mode", "direct", &["direct", "grid"])?;
-    let scoring = options.choice("--scoring", "vina", &["vina", "vinardo", "ad4"])?;
+    let scoring = options.choice(
+        "--scoring",
+        "vina",
+        &["vina", "vinardo", "ad4", "ferrum-s0"],
+    )?;
+    if scoring == "ferrum-s0" {
+        if mode != "direct"
+            || ["--spacing", "--center", "--size"]
+                .iter()
+                .any(|key| options.values.contains_key(*key))
+        {
+            return Err(CliError::usage(
+                "ferrum-s0 supports direct physical scoring only, without grid or box options",
+            ));
+        }
+        let receptor = load_molecule(receptor_path)?;
+        let ligand = load_molecule(ligand_path)?;
+        return ferrum_cmd::score(&receptor, &ligand);
+    }
     if mode == "direct" && options.values.contains_key("--spacing") {
         return Err(CliError::usage("--spacing applies only to --mode grid"));
     }

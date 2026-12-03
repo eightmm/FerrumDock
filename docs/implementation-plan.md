@@ -40,7 +40,7 @@ component specifications, including [chemistry-and-scoring.md](chemistry-and-sco
 for chemistry/scoring work. Inspect the current source and repository status
 before assuming a task is complete. Check `cargo run -p fd-cli -- status` and
 `cargo run -p fd-cli -- --help`. The `dock` parser and top-level help expose
-`--refine-direct none|rescore|minimize`, `--refine-top-k N`, `--seeds`/`--num-seeds`,
+`--refine-direct none|rescore|minimize`, `--refine-top-k N` (also on `screen`), `--seeds`/`--num-seeds`,
 `--mc-steps N|auto`, `--local-evals N|auto`, `--cpu-threads N | --cpu N`,
 `--cuda-kernels cpp|rust`, and `--resident-mc`.
 

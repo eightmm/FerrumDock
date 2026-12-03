@@ -33,24 +33,25 @@ use fd_optim::mc_search::{
     SearchConfig, SearchError, SearchStopReason,
 };
 use fd_optim::rmsd::{
-    cluster_top_k, compute_rmsd, direct_rmsd, AutomorphismGroup, ChiralCenterConstraint,
-    ClusteringConfig, DiversePoseCandidate, DoubleBondConstraint, DoubleBondParity, GraphNodeLabel,
-    RmsdError, RmsdMetric, StereoConstraints, StereoParity, DEFAULT_RMSD_CUTOFF_ANGSTROM,
+    cluster_top_k, compute_rmsd, direct_rmsd, validate_pose_geometry, AutomorphismGroup,
+    ChiralCenterConstraint, ClusteringConfig, DiversePoseCandidate, DoubleBondConstraint,
+    DoubleBondParity, GeometryCheckConfig, GraphNodeLabel, RmsdError, RmsdMetric,
+    StereoConstraints, StereoParity, DEFAULT_RMSD_CUTOFF_ANGSTROM,
 };
 use fd_optim::search_strategy::{run_strategy, StrategyConfig};
 use fd_optim::MAX_BFGS_DIMENSION;
 use fd_scoring::{
     default_cpu_threads, profile_for, report_score, EnergyBreakdown, EvaluationMode,
-    MolecularSystem, ReceptorGrid, ReportedScore, ReportingMode, ScoringProfileId, SearchBox,
-    TorsionAccounting, VinaPairScorer, XsSiteTemplate, ALL_XS_TYPES_MASK, MAX_CPU_THREADS,
-    XS_TYPE_COUNT,
+    GridEvalScratch, MolecularSystem, PoseEvalView, PreparedDirectEvaluator, PreparedGridEvaluator,
+    ReceptorGrid, ReportedScore, ReportingMode, ScoringProfileId, SearchBox, TorsionAccounting,
+    VinaPairScorer, XsSiteTemplate, ALL_XS_TYPES_MASK, MAX_CPU_THREADS, XS_TYPE_COUNT,
 };
 
 use crate::manifest::{
     check_output_dir_writable, format_manifest_json, format_scores_tsv_with_refinement,
     json_escape, write_atomic_artifact, CudaExecutionSummary, EffortSummary, MoleculeInputSummary,
-    PoseRefinementRecord, RefinementSelection, RunManifestInput, RunStatus, SearchStrategyBudget,
-    TimingSummaryMs,
+    PoseGeometrySummary, PoseRefinementRecord, RefinementSelection, RunManifestInput, RunStatus,
+    SearchStrategyBudget, TimingSummaryMs,
 };
 use crate::writer::{format_poses_pdbqt, format_poses_sdf, OutputMetadata, PoseOutputRecord};
 
@@ -128,7 +129,7 @@ pub(crate) fn budget_policy_label(mc: BudgetValue, local: BudgetValue) -> &'stat
 }
 const MAX_DIRECT_REFINE_EVALS_PER_POSE: usize = 256;
 // The opt-in shortlist uses a stricter cutoff than the 2 Å search archive.
-const REFINE_RMSD_CUTOFF_ANGSTROM: f64 = 3.0;
+pub(crate) const REFINE_RMSD_CUTOFF_ANGSTROM: f64 = 3.0;
 const DEFAULT_MC_TEMP_KCAL_MOL: f64 = 1.2;
 const FEASIBILITY_BOX_TOLERANCE_ANGSTROM: f64 = 1e-3;
 
@@ -2304,12 +2305,56 @@ fn to_pose_evaluation(eval: fd_scoring::MolecularEvaluation) -> PoseEvaluation {
 struct CpuGridEvaluator<'a> {
     system: &'a MolecularSystem,
     grid: &'a ReceptorGrid,
+    /// Validation hoisted out of the per-evaluation path. `None` when the
+    /// system or grid fails validation: evaluations then take the checked path
+    /// and report that error exactly as before.
+    prepared: Option<PreparedGridEvaluator<'a>>,
     heavy_indices: &'a [usize],
     /// Evaluations executed so far, kept so a failed search still reports spent work.
     observed_evaluations: AtomicUsize,
     /// Energy-only batch evaluations (`evaluate_batch`) that failed or returned non-finite energy.
     failed_energy_only_evaluations: AtomicUsize,
     num_threads: usize,
+}
+
+thread_local! {
+    /// Per-thread work buffers for the prepared CPU evaluators; search workers
+    /// share one evaluator across threads.
+    static CPU_EVAL_SCRATCH: RefCell<GridEvalScratch> = RefCell::new(GridEvalScratch::new());
+}
+
+fn pose_evaluation_from_view(view: PoseEvalView<'_>) -> PoseEvaluation {
+    let b = view.breakdown;
+    PoseEvaluation {
+        energy: PoseEnergy {
+            intermolecular: b.intermolecular,
+            intramolecular: b.intramolecular,
+            box_penalty: b.box_penalty,
+            constraint_penalty: b.constraint_penalty,
+            search_objective: b.search_objective,
+        },
+        atom_coords: view.atom_coords.to_vec(),
+        param_gradient: view.param_gradient.to_vec(),
+    }
+}
+
+impl<'a> CpuGridEvaluator<'a> {
+    fn new(
+        system: &'a MolecularSystem,
+        grid: &'a ReceptorGrid,
+        heavy_indices: &'a [usize],
+        num_threads: usize,
+    ) -> Self {
+        Self {
+            system,
+            grid,
+            prepared: PreparedGridEvaluator::new(system, grid).ok(),
+            heavy_indices,
+            observed_evaluations: AtomicUsize::new(0),
+            failed_energy_only_evaluations: AtomicUsize::new(0),
+            num_threads,
+        }
+    }
 }
 
 impl PoseSearchEvaluator for CpuGridEvaluator<'_> {
@@ -2324,9 +2369,16 @@ impl PoseSearchEvaluator for CpuGridEvaluator<'_> {
     fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
         self.observed_evaluations.fetch_add(1, Ordering::Relaxed);
         let shifted = shift_pose_to_kinematics(self.system, pose);
-        Ok(to_pose_evaluation(
-            self.system.evaluate_grid(self.grid, &shifted)?,
-        ))
+        match &self.prepared {
+            Some(prepared) => CPU_EVAL_SCRATCH.with(|scratch| {
+                let mut scratch = scratch.borrow_mut();
+                let view = prepared.evaluate_pose_with_scratch(&shifted, &mut scratch)?;
+                Ok(pose_evaluation_from_view(view))
+            }),
+            None => Ok(to_pose_evaluation(
+                self.system.evaluate_grid(self.grid, &shifted)?,
+            )),
+        }
     }
 
     fn evaluate_batch(&self, poses: &[Pose]) -> Vec<Result<PoseEvaluation, EvalError>> {
@@ -2414,8 +2466,21 @@ impl PoseSearchEvaluator for CpuGridEvaluator<'_> {
 /// CPU exact direct-mode [`MolecularSystem`] adapter for [`PoseSearchEvaluator`].
 struct CpuDirectEvaluator<'a> {
     system: &'a MolecularSystem,
+    /// See [`CpuGridEvaluator::prepared`]; also bins receptor sites once.
+    prepared: Option<PreparedDirectEvaluator<'a>>,
     heavy_indices: &'a [usize],
     observed_evaluations: Cell<usize>,
+}
+
+impl<'a> CpuDirectEvaluator<'a> {
+    fn new(system: &'a MolecularSystem, heavy_indices: &'a [usize]) -> Self {
+        Self {
+            system,
+            prepared: PreparedDirectEvaluator::new(system).ok(),
+            heavy_indices,
+            observed_evaluations: Cell::new(0),
+        }
+    }
 }
 
 impl PoseSearchEvaluator for CpuDirectEvaluator<'_> {
@@ -2431,7 +2496,14 @@ impl PoseSearchEvaluator for CpuDirectEvaluator<'_> {
         self.observed_evaluations
             .set(self.observed_evaluations.get().saturating_add(1));
         let shifted = shift_pose_to_kinematics(self.system, pose);
-        Ok(to_pose_evaluation(self.system.evaluate_direct(&shifted)?))
+        match &self.prepared {
+            Some(prepared) => CPU_EVAL_SCRATCH.with(|scratch| {
+                let mut scratch = scratch.borrow_mut();
+                let view = prepared.evaluate_pose_with_scratch(&shifted, &mut scratch)?;
+                Ok(pose_evaluation_from_view(view))
+            }),
+            None => Ok(to_pose_evaluation(self.system.evaluate_direct(&shifted)?)),
+        }
     }
 }
 
@@ -3202,7 +3274,45 @@ pub(crate) struct DockSummary {
     pub(crate) direct_refine_evaluations: usize,
     pub(crate) total_evaluations: usize,
     pub(crate) total_ms: f64,
+    /// Written poses in rank order, kept for pooled multi-seed summaries.
+    pub(crate) ensemble_poses: Vec<EnsemblePose>,
     cuda: Option<CudaExecutionSummary>,
+}
+
+/// One written pose of a completed run: its reported score and heavy-atom
+/// receptor-frame coordinates (for pooled diversity clustering across seeds).
+#[derive(Clone, Debug)]
+pub(crate) struct EnsemblePose {
+    pub(crate) rank: usize,
+    pub(crate) reported_score: f64,
+    pub(crate) heavy_coords: Vec<Vec3>,
+}
+
+/// A pooled-ensemble candidate, ordered by reported score, then seed, then rank.
+#[derive(Clone, Debug)]
+struct PooledPose {
+    seed_index: usize,
+    pose: EnsemblePose,
+}
+
+impl DiversePoseCandidate for PooledPose {
+    fn sort_energy(&self) -> f64 {
+        self.pose.reported_score
+    }
+    fn heavy_coords(&self) -> &[Vec3] {
+        &self.pose.heavy_coords
+    }
+    fn tie_break_key(&self) -> (usize, usize, u64) {
+        (self.seed_index, self.pose.rank, 0)
+    }
+}
+
+impl DockSummary {
+    /// CUDA execution timings of this run, taken from the in-memory summary so
+    /// callers need not re-read `manifest.json`.
+    pub(crate) fn cuda_summary(&self) -> Option<&CudaExecutionSummary> {
+        self.cuda.as_ref()
+    }
 }
 
 impl SearchRun {
@@ -3508,14 +3618,12 @@ impl PreparedDock {
             return (Vec::new(), 0);
         }
         let lead = tasks[0];
-        let evaluator = CpuGridEvaluator {
-            system: &lead.system,
-            grid: cpu_grid,
-            heavy_indices: &lead.heavy_indices,
-            observed_evaluations: AtomicUsize::new(0),
-            failed_energy_only_evaluations: AtomicUsize::new(0),
-            num_threads: lead.cfg.cpu_threads,
-        };
+        let evaluator = CpuGridEvaluator::new(
+            &lead.system,
+            cpu_grid,
+            &lead.heavy_indices,
+            lead.cfg.cpu_threads,
+        );
         if lead.cfg.search_strategy == SearchStrategyKind::Mc {
             let cfgs: Vec<SearchConfig> = tasks.iter().map(|t| t.search_cfg.clone()).collect();
             let start = Instant::now();
@@ -4636,6 +4744,7 @@ impl PreparedDock {
     }
 
     /// CPU-only output path; a writer never receives CUDA handles.
+    #[cfg(test)]
     pub(crate) fn finish_nodes(
         &self,
         grid_nodes: [usize; 3],
@@ -4650,7 +4759,7 @@ impl PreparedDock {
     /// Write `poses.*`, `scores.tsv` and `manifest.json` atomically. A search
     /// without a feasible pose writes `scores.tsv` and a `no_valid_pose`
     /// manifest and returns an execution error.
-    fn finish_nodes_with_refinement(
+    pub(crate) fn finish_nodes_with_refinement(
         &self,
         grid_nodes: [usize; 3],
         run: SearchRun,
@@ -4783,6 +4892,7 @@ impl PreparedDock {
                 },
                 refine_direct_ms,
                 cuda_execution: cuda_exec.clone(),
+                pose_geometry: pose_geometry_summary(&self.ligand, &poses),
                 poses,
                 pose_refinements,
                 artifacts,
@@ -4989,6 +5099,18 @@ impl PreparedDock {
             direct_refine_evaluations,
             total_evaluations: acc_total_evals,
             total_ms: total_ms(write_ms, refine_direct_ms),
+            ensemble_poses: pose_records
+                .iter()
+                .map(|record| EnsemblePose {
+                    rank: record.rank,
+                    reported_score: record.score.reported_score,
+                    heavy_coords: self
+                        .heavy_indices
+                        .iter()
+                        .map(|&index| record.coords[index])
+                        .collect(),
+                })
+                .collect(),
             cuda: cuda_exec,
         })
     }
@@ -5011,11 +5133,7 @@ impl PreparedDock {
         )
         .map_err(exec_err)?;
 
-        let direct_evaluator = CpuDirectEvaluator {
-            system: &self.system,
-            heavy_indices: &self.heavy_indices,
-            observed_evaluations: Cell::new(0),
-        };
+        let direct_evaluator = CpuDirectEvaluator::new(&self.system, &self.heavy_indices);
         let direct_eval_cap = self
             .resolved_local_evals
             .min(MAX_DIRECT_REFINE_EVALS_PER_POSE);
@@ -5328,6 +5446,61 @@ fn extract_checked_heavy_coords(
         heavy.push(pos);
     }
     Ok(heavy)
+}
+
+/// WS17: run `validate_pose_geometry` over every written pose. `None` without poses.
+fn pose_geometry_summary(
+    ligand: &PreparedMolecule,
+    poses: &[PoseOutputRecord],
+) -> Option<PoseGeometrySummary> {
+    if poses.is_empty() {
+        return None;
+    }
+    let reference: Vec<Vec3> = ligand
+        .atoms
+        .iter()
+        .map(|a| a.raw.position_angstrom)
+        .collect();
+    let bonds: Vec<(usize, usize)> = ligand.bonds.iter().map(|b| (b.atom_a, b.atom_b)).collect();
+    let config = GeometryCheckConfig::default();
+    let mut summary = PoseGeometrySummary {
+        poses_checked: poses.len(),
+        poses_valid: 0,
+        all_finite: true,
+        min_pair_distance_angstrom: None,
+        max_bond_deviation_angstrom: None,
+        violation_count: 0,
+        min_interatomic_distance_angstrom: config.min_interatomic_distance.unwrap_or(0.0),
+        bond_length_tolerance_angstrom: config.bond_length_tolerance,
+    };
+    let fold = |acc: Option<f64>, v: Option<f64>, pick: fn(f64, f64) -> f64| match (acc, v) {
+        (Some(a), Some(b)) => Some(pick(a, b)),
+        (a, b) => a.or(b),
+    };
+    for pose in poses {
+        match validate_pose_geometry(None, &pose.coords, Some(&reference), &bonds, None, &config) {
+            Ok(report) => {
+                summary.poses_valid += usize::from(report.valid);
+                summary.all_finite &= report.all_finite;
+                summary.violation_count += report.violations.len();
+                summary.min_pair_distance_angstrom = fold(
+                    summary.min_pair_distance_angstrom,
+                    report.min_heavy_distance_angstrom,
+                    f64::min,
+                );
+                summary.max_bond_deviation_angstrom = fold(
+                    summary.max_bond_deviation_angstrom,
+                    report.max_bond_deviation_angstrom,
+                    f64::max,
+                );
+            }
+            Err(_) => {
+                summary.all_finite = false;
+                summary.violation_count += 1;
+            }
+        }
+    }
+    Some(summary)
 }
 
 fn build_grid_pose_records(
@@ -5896,6 +6069,59 @@ fn run_multiseed_dock(
     json.push_str(&format!("  \"gpu_kernel_ms\": {gpu_kernel_ms:.3},\n"));
     json.push_str(&format!("  \"total_evaluations\": {total_evals},\n"));
     json.push_str(&format!("  \"total_ms\": {total_wall_ms:.3},\n"));
+    // WS13: pooled top-K across completed seeds, greedily diverse under the
+    // run's RMSD metric. Per-seed manifests and `runs` are unchanged.
+    let pooled: Vec<PooledPose> = outcomes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, o)| match o {
+            SeedRunOutcome::Completed(summary) => Some((i, summary)),
+            SeedRunOutcome::Failed { .. } => None,
+        })
+        .flat_map(|(seed_index, summary)| {
+            summary.ensemble_poses.iter().map(move |pose| PooledPose {
+                seed_index,
+                pose: pose.clone(),
+            })
+        })
+        .collect();
+    let ensemble = cluster_top_k(
+        &pooled,
+        &ClusteringConfig {
+            max_modes: cfg.num_modes,
+            rmsd_cutoff: DEFAULT_RMSD_CUTOFF_ANGSTROM,
+            metric: prepared_seeds[0].search_cfg.rmsd_metric.clone(),
+            ..ClusteringConfig::default()
+        },
+    )
+    .map_err(exec_err)?;
+    json.push_str(&format!(
+        "  \"ensemble_rmsd_cutoff_angstrom\": {DEFAULT_RMSD_CUTOFF_ANGSTROM:.6},\n  \"ensemble_poses\": [\n"
+    ));
+    for (i, entry) in ensemble.iter().enumerate() {
+        let rmsd_from_best = if i == 0 {
+            0.0
+        } else {
+            compute_rmsd(
+                &ensemble[0].pose.heavy_coords,
+                &entry.pose.heavy_coords,
+                &prepared_seeds[0].search_cfg.rmsd_metric,
+            )
+            .map_err(exec_err)?
+            .rmsd_angstrom
+        };
+        let seed = seeds[entry.seed_index];
+        let comma = if i + 1 < ensemble.len() { "," } else { "" };
+        json.push_str(&format!(
+            "    {{\"ensemble_rank\": {}, \"seed\": {seed}, \"seed_rank\": {}, \"reported_score\": {:.6}, \"rmsd_from_ensemble_best\": {:.6}, \"out_dir\": {}}}{comma}\n",
+            i + 1,
+            entry.pose.rank,
+            entry.pose.reported_score,
+            rmsd_from_best,
+            json_escape(&format!("seeds/seed_{seed}")),
+        ));
+    }
+    json.push_str("  ],\n");
     json.push_str("  \"runs\": [\n");
     for (i, (&seed, outcome)) in seeds.iter().zip(&outcomes).enumerate() {
         let seed_rel = format!("seeds/seed_{seed}");
@@ -6772,6 +6998,74 @@ mod tests {
     }
 
     #[test]
+    fn prepared_cpu_evaluators_match_the_checked_paths_bit_for_bit() {
+        let receptor =
+            load_prepared_molecule(&fixture("pdb_complexes/1stp/receptor.fdmol")).unwrap();
+        let ligand = load_prepared_molecule(&fixture("pdb_complexes/1stp/ligand.fdmol")).unwrap();
+        let box_path = fixture("pdb_complexes/1stp/box.json");
+        let search_box = load_box_json(box_path.to_str().unwrap()).unwrap();
+        let system =
+            build_molecular_system(&receptor, &ligand, search_box, VinaPairScorer::default())
+                .unwrap();
+        let grid = ReceptorGrid::build(
+            &system,
+            &receptor.provenance.input_sha256,
+            &receptor.provenance.typing_policy,
+            0.5,
+        )
+        .unwrap();
+        let heavy: Vec<usize> = (0..ligand.atoms.len()).collect();
+        let grid_eval = CpuGridEvaluator::new(&system, &grid, &heavy, 1);
+        let direct_eval = CpuDirectEvaluator::new(&system, &heavy);
+        assert!(grid_eval.prepared.is_some() && direct_eval.prepared.is_some());
+        let pivot = system.kinematics.pivot_ref();
+        for k in 0..12 {
+            let t = k as f64;
+            let pose = Pose {
+                translation: pivot + Vec3::new(0.3 * t.sin(), 0.4 * t.cos(), 0.2 * t - 1.0),
+                orientation: UnitQuaternion::from_rotation_vector(Vec3::new(
+                    0.2 * t,
+                    -0.1 * t,
+                    0.3,
+                ))
+                .unwrap(),
+                torsions: (0..ligand.active_torsion_count)
+                    .map(|i| 0.4 * t - 0.3 * i as f64)
+                    .collect(),
+            };
+            let shifted = shift_pose_to_kinematics(&system, &pose);
+            let checked_grid = to_pose_evaluation(system.evaluate_grid(&grid, &shifted).unwrap());
+            let checked_direct = to_pose_evaluation(system.evaluate_direct(&shifted).unwrap());
+            for (prepared, checked) in [
+                (grid_eval.evaluate_pose(&pose).unwrap(), checked_grid),
+                (direct_eval.evaluate_pose(&pose).unwrap(), checked_direct),
+            ] {
+                assert_eq!(prepared.energy, checked.energy);
+                assert_eq!(prepared.atom_coords, checked.atom_coords);
+                assert_eq!(
+                    prepared
+                        .param_gradient
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>(),
+                    checked
+                        .param_gradient
+                        .iter()
+                        .map(|v| v.to_bits())
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        // An invalid system is not prepared; evaluation reports the checked error.
+        let mut broken = system.clone();
+        broken.intra_pairs.push((1, 1));
+        let fallback = CpuDirectEvaluator::new(&broken, &heavy);
+        assert!(fallback.prepared.is_none());
+        let pose = Pose::identity(ligand.active_torsion_count);
+        assert!(fallback.evaluate_pose(&pose).is_err());
+    }
+
+    #[test]
     fn cpu_grid_evaluator_aligns_world_anchor_and_lowers_energy() {
         let receptor =
             load_prepared_molecule(&fixture("pdb_complexes/3ptb/receptor.fdmol")).unwrap();
@@ -6795,14 +7089,7 @@ mod tests {
             .filter(|(_, a)| a.element != Element::H)
             .map(|(i, _)| i)
             .collect();
-        let evaluator = CpuGridEvaluator {
-            system: &system,
-            grid: &grid,
-            heavy_indices: &heavy_indices,
-            observed_evaluations: AtomicUsize::new(0),
-            failed_energy_only_evaluations: AtomicUsize::new(0),
-            num_threads: 1,
-        };
+        let evaluator = CpuGridEvaluator::new(&system, &grid, &heavy_indices, 1);
         let crystal_world = Pose {
             translation: system.kinematics.pivot_ref(),
             orientation: UnitQuaternion::IDENTITY,
@@ -6994,11 +7281,7 @@ mod tests {
             overwrite: false,
         };
         let prepared = PreparedDock::prepare(&cfg).unwrap();
-        let evaluator = CpuDirectEvaluator {
-            system: &prepared.system,
-            heavy_indices: &prepared.heavy_indices,
-            observed_evaluations: Cell::new(0),
-        };
+        let evaluator = CpuDirectEvaluator::new(&prepared.system, &prepared.heavy_indices);
         let crystal_world = Pose {
             translation: prepared.system.kinematics.pivot_ref(),
             orientation: UnitQuaternion::IDENTITY,
@@ -7532,11 +7815,7 @@ mod tests {
 
         // Two poses starting from the same basin (perturbed slightly) converge under
         // RefineDirectMode::Minimize into the same direct minimum (< 2.0 A) and collapse to 1 mode.
-        let direct_eval = CpuDirectEvaluator {
-            system: &prepared.system,
-            heavy_indices: &prepared.heavy_indices,
-            observed_evaluations: Cell::new(0),
-        };
+        let direct_eval = CpuDirectEvaluator::new(&prepared.system, &prepared.heavy_indices);
         let p0 = Pose {
             translation: prepared.system.kinematics.pivot_ref(),
             orientation: UnitQuaternion::IDENTITY,
@@ -7693,14 +7972,7 @@ mod tests {
                 .filter(|(_, a)| a.element != Element::H)
                 .map(|(i, _)| i)
                 .collect();
-            let cpu_eval = CpuGridEvaluator {
-                system: &system,
-                grid: &cpu_grid,
-                heavy_indices: &heavy_indices,
-                observed_evaluations: AtomicUsize::new(0),
-                failed_energy_only_evaluations: AtomicUsize::new(0),
-                num_threads: 1,
-            };
+            let cpu_eval = CpuGridEvaluator::new(&system, &cpu_grid, &heavy_indices, 1);
             let gpu_eval = GpuGridEvaluator {
                 system: &system,
                 gpu_grid: &gpu_grid,

@@ -49,6 +49,8 @@ checklist records the measured hardware and software boundaries.
 | [External benchmark runner](external-benchmark-runner.md) | PR #10 `benchmarks/compare_engines.py` for prepared single-complex latency against local engines |
 | [Device-resident search](device-resident-search-next.md) | Historical device-search proposal; Wave H adds host-side heterogeneous dispatch planning and a library-side resident MC candidate |
 | [Geometry-aware optimizer](geometry-aware-optimizer.md) | PR #13 `fd-core::geometry_metric` CPU reference and controlled integration plan |
+| [FerrumScore](ferrumscore-effdock.md) | Experimental EFF-Dock-inspired S0 physical reference and S1 interaction blocks; CPU direct `score-complex --scoring ferrum-s0` only, not in `dock`/`screen` |
+| [Uni-Dock comparison](../benchmarks/unidock_comparison_report.md) | `890fb4d` head-to-head with Uni-Dock v1.2.0 plus the labeled Post-O5B..O12 addendum (CPU `dock` prepared-evaluator speedup, quoted O7/O3 results) |
 
 ## Planning and evidence
 
@@ -86,7 +88,7 @@ the CLI exposes multi-seed `dock` (`--seeds`/`--num-seeds`), exact-parity
 homogeneous GPU batch packing in `dock` and `screen`, parallel active-type FP64
 CPU grids and parallel CPU local search (`--cpu-threads`/`--cpu`), default
 `dof-scaled-v1` `--mc-steps auto`/`--local-evals auto` budgets, `dock --refine-direct`
-/ `--refine-top-k`, opt-in `--resident-mc` on `dock` and `screen`, raw
+/ `--refine-top-k`, `screen --refine-direct`/`--refine-top-k`, prepared CPU evaluators (outputs byte-identical, 3.5–15.7× CPU `dock` wall time; [addendum](../benchmarks/unidock_comparison_report.md)), manifest `pose_geometry` and multi-seed `ensemble_poses`, `score-complex --scoring ferrum-s0` ([FerrumScore](ferrumscore-effdock.md)), opt-in `--resident-mc` on `dock` and `screen`, raw
 inspection, `prepare-input`, `rescore` and AD4 pair scoring. Default execution
 retains host-controlled MC, CUDA C++ bundled PTX, and `opt00`; CR-08 (48-run
 Blackwell report recorded in Wave L) remains open while multi-complex Rust-PTX

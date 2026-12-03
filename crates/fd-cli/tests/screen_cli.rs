@@ -1444,3 +1444,47 @@ fn cpu_screen_records_search_strategy_and_symmetry_rmsd() {
     assert!(task_a.contains("\"rmsd_metric\": \"symmetry\""));
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn screen_refine_direct_applies_and_validates_flags() {
+    let dir = scratch("refine");
+    let manifest = write_manifest(&dir, &[task("a", "1stp", r#", "seed": 5"#)]);
+    let out = dir.join("out");
+    let refined = screen(
+        &manifest,
+        &out,
+        &[
+            &FAST[..],
+            &["--refine-direct", "rescore", "--refine-top-k", "2"],
+        ]
+        .concat(),
+    );
+    assert!(
+        refined.status.success(),
+        "{}",
+        String::from_utf8_lossy(&refined.stderr)
+    );
+    let task_manifest = fs::read_to_string(out.join("tasks/a/manifest.json")).unwrap();
+    assert!(task_manifest.contains("\"refine_direct\": \"rescore\""));
+    assert!(task_manifest.contains("\"refine_top_k\": 2"));
+    // WS17: additive geometry summary beside the per-pose records.
+    assert!(task_manifest.contains("\"pose_geometry\": {"));
+    assert!(task_manifest.contains("\"poses_valid\":"));
+    let scores = fs::read_to_string(out.join("tasks/a/scores.tsv")).unwrap();
+    assert!(scores.contains("direct_reported_score"), "{scores}");
+    assert!(scores.lines().count() <= 3, "top-k 2 plus header: {scores}");
+
+    let plain = dir.join("plain");
+    let baseline = screen(&manifest, &plain, &FAST);
+    assert!(baseline.status.success());
+    let plain_scores = fs::read_to_string(plain.join("tasks/a/scores.tsv")).unwrap();
+    assert!(!plain_scores.contains("direct_reported_score"));
+
+    let bad = dir.join("bad");
+    let no_mode = screen(&manifest, &bad, &["--refine-top-k", "2"]);
+    assert_eq!(no_mode.status.code(), Some(2));
+    let bad_mode = screen(&manifest, &bad, &["--refine-direct", "everything"]);
+    assert_eq!(bad_mode.status.code(), Some(2));
+    assert!(!bad.exists());
+    let _ = fs::remove_dir_all(dir);
+}

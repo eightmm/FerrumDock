@@ -123,6 +123,22 @@ pub struct CudaExecutionSummary {
     pub dtoh_ms: f64,
 }
 
+/// Aggregate `fd_optim::rmsd::validate_pose_geometry` result over the written
+/// poses (all ligand atoms, bonded pairs from the prepared graph, reference
+/// bond lengths from the input coordinates). Search-box feasibility is reported
+/// per pose elsewhere because the box penalizes XS sites only.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PoseGeometrySummary {
+    pub poses_checked: usize,
+    pub poses_valid: usize,
+    pub all_finite: bool,
+    pub min_pair_distance_angstrom: Option<f64>,
+    pub max_bond_deviation_angstrom: Option<f64>,
+    pub violation_count: usize,
+    pub min_interatomic_distance_angstrom: f64,
+    pub bond_length_tolerance_angstrom: f64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PoseRefinementRecord {
     pub direct_intermolecular: f64,
@@ -243,6 +259,8 @@ pub struct RunManifestInput {
     pub refine_direct_ms: f64,
     pub cuda_execution: Option<CudaExecutionSummary>,
     pub poses: Vec<PoseOutputRecord>,
+    /// Additive: omitted from the JSON when `None`.
+    pub pose_geometry: Option<PoseGeometrySummary>,
     pub pose_refinements: Vec<PoseRefinementRecord>,
     pub artifacts: Vec<ArtifactRecord>,
     pub diagnostics: Option<String>,
@@ -877,6 +895,55 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         }
     }
 
+    if let Some(g) = &input.pose_geometry {
+        let opt = |v: Option<f64>, label: &'static str| -> Result<String, ManifestWriteError> {
+            v.map_or(Ok("null".to_owned()), |x| {
+                check_finite(x, label).map(|x| format!("{x:.6}"))
+            })
+        };
+        let _ = writeln!(out, "  \"pose_geometry\": {{");
+        let _ = writeln!(
+            out,
+            "    \"validator\": \"fd_optim::rmsd::validate_pose_geometry\","
+        );
+        let _ = writeln!(out, "    \"poses_checked\": {},", g.poses_checked);
+        let _ = writeln!(out, "    \"poses_valid\": {},", g.poses_valid);
+        let _ = writeln!(out, "    \"all_finite\": {},", g.all_finite);
+        let _ = writeln!(out, "    \"violation_count\": {},", g.violation_count);
+        let _ = writeln!(
+            out,
+            "    \"min_pair_distance_angstrom\": {},",
+            opt(
+                g.min_pair_distance_angstrom,
+                "pose_geometry.min_pair_distance"
+            )?
+        );
+        let _ = writeln!(
+            out,
+            "    \"max_bond_deviation_angstrom\": {},",
+            opt(
+                g.max_bond_deviation_angstrom,
+                "pose_geometry.max_bond_deviation"
+            )?
+        );
+        let _ = writeln!(
+            out,
+            "    \"min_interatomic_distance_angstrom\": {:.6},",
+            check_finite(
+                g.min_interatomic_distance_angstrom,
+                "pose_geometry.min_interatomic"
+            )?
+        );
+        let _ = writeln!(
+            out,
+            "    \"bond_length_tolerance_angstrom\": {:e}",
+            check_finite(
+                g.bond_length_tolerance_angstrom,
+                "pose_geometry.bond_tolerance"
+            )?
+        );
+        let _ = writeln!(out, "  }},");
+    }
     let _ = writeln!(out, "  \"poses\": [");
     for (idx, pose) in input.poses.iter().enumerate() {
         let s = &pose.score;
@@ -1222,6 +1289,7 @@ mod tests {
             refine_direct_ms: 0.0,
             cuda_execution: None,
             poses: vec![sample_pose()],
+            pose_geometry: None,
             pose_refinements: Vec::new(),
             artifacts: Vec::new(),
             diagnostics: None,

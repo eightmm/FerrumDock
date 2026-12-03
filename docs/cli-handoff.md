@@ -43,10 +43,19 @@ cargo run --release -p fd-cli --locked --offline -- dock \
 [명령과 산출물](cli-and-artifacts.md#1-current-command-surface)
 [릴리스 검증 기록](release-checklist.md#3-recorded-verification-2026-12-02)
 
+Wave O12 변경: CPU `dock`/`screen`은 준비된 evaluator로 시스템·grid·수용체
+지문을 한 번만 검증한다. 산출물은 `e7e27bd`와 byte 단위로 같고, 고정된 네 복합체의
+전체 프로세스 CPU 시간은 3.5–15.7배 짧아졌다([부록](../benchmarks/unidock_comparison_report.md)).
+각 `manifest.json`에는 추가 필드 `pose_geometry`(기록된 모든 pose에 대한
+`validate_pose_geometry` 요약)가, `multi_seed_manifest.json`에는 완료된 seed를 합친
+RMSD 다양성 top-K인 `ensemble_poses`가 있다. `score-complex --scoring ferrum-s0`은 실험적
+CPU direct 레퍼런스이며 `dock`/`screen`에서는 쓸 수 없다([FerrumScore](ferrumscore-effdock.md)).
+`restraints`, `stratified_init`, `geom_precond`는 라이브러리만 있고 CLI에는 연결되지 않았다.
+
 | 명령과 작업 | 현재 동작 (`53b663e`) |
 | --- | --- |
 | `dock`, Q-007 | 준비된 `fdmol-v1`로 CPU/CUDA grid MC + local search를 수행한다. 기본 탐색 예산은 `--mc-steps auto`, `--local-evals auto` (`dof-scaled-v1`)이며, `--cpu-threads`/`--cpu`로 병렬 active-type FP64 그리드 및 병렬 체인 최적화를 제어한다. `--seeds S1,S2,...` 또는 `--num-seeds N`은 단일 그리드 + 동종 GPU 배치 패킹으로 멀티시드 실행을 수행하고 `<out-dir>/seeds/seed_<S>/` 및 `multi_seed_summary.tsv`/`multi_seed_manifest.json` (`fd-dock-multiseed-v1`)을 기록한다. CUDA에서는 `--cuda-kernels cpp\|rust`(`cpp` 기본)와 `--resident-mc`(`opt00`/`opt01`)를 선택할 수 있으며, `--refine-direct none\|rescore\|minimize` 및 `--refine-top-k N`을 지원한다. [Q-007](open-decisions.md#q-007-resolution) |
-| `screen`, FD-010/011 | `--manifest PATH --out-dir DIR`에 준비된 작업을 지정한다. `--mc-steps N\|auto`, `--local-evals N\|auto`(manifest 내 `"auto"` 포함), `--cpu-threads`/`--cpu`, opt-in `--resident-mc`를 지원하고, 호환되는 동일 리간드 CUDA 작업을 `--max-inflight` 하에서 동종 배치 패킹한다. PR #7/#11의 `--prep-prefetch`와 `--output-worker`는 CPU 작업을 도킹과 겹쳐 실행한다. `--host-budget-mib`, `--device-budget-mib`는 스케줄러 추정치다. PR #9의 `--devices` 또는 `--device-ordinals`에서 ordinal 하나는 단일 장치를 선택하고, 2개 이상이면 장치별 CUDA 소유 스레드가 정적 shard를 실행한다. 인자/manifest/출력 충돌 검증은 종료 코드 2, 장치 탐색 실패/비표시 ordinal은 코드 1이다. 물리 GPU 2대 이상 실행과 이종 리간드 단일 런치 패킹은 미구현·미검증이다. [다중 장치](multi-device-runtime.md), [Prefetch](prepared-prefetch.md), [Output worker](output-worker.md), [FD-010 보고서](../benchmarks/fd010_screening_report.md) |
+| `screen`, FD-010/011 | `--manifest PATH --out-dir DIR`에 준비된 작업을 지정한다. `--mc-steps N\|auto`, `--local-evals N\|auto`(manifest 내 `"auto"` 포함), `--cpu-threads`/`--cpu`, opt-in `--resident-mc`를 지원하고, 호환되는 동일 리간드 CUDA 작업을 `--max-inflight` 하에서 동종 배치 패킹한다. PR #7/#11의 `--prep-prefetch`와 `--output-worker`는 CPU 작업을 도킹과 겹쳐 실행한다. `--host-budget-mib`, `--device-budget-mib`는 스케줄러 추정치다. PR #9의 `--devices` 또는 `--device-ordinals`에서 ordinal 하나는 단일 장치를 선택하고, 2개 이상이면 장치별 CUDA 소유 스레드가 정적 shard를 실행한다. 인자/manifest/출력 충돌 검증은 종료 코드 2, 장치 탐색 실패/비표시 ordinal은 코드 1이다. `--refine-direct none\|rescore\|minimize`와 `--refine-top-k N`은 `dock`과 같은 의미로 완료된 모든 작업에 적용된다(`--refine-top-k`는 `rescore` 또는 `minimize`가 필요). 물리 GPU 2대 이상 실행과 이종 리간드 단일 런치 패킹은 미구현·미검증이다. [다중 장치](multi-device-runtime.md), [Prefetch](prepared-prefetch.md), [Output worker](output-worker.md), [FD-010 보고서](../benchmarks/fd010_screening_report.md) |
 | `inspect-input` | `--format`은 `pdb`, `pdbqt`, `sdf`(V2000/V3000), `mmcif`(`_atom_site`), `xyz`(단일 프레임)를 받는다. XYZ에는 chain, bond, model 정보가 없으므로 준비 정책을 적용하지 않고 `inspected-only`로 보고한다. [Gateway](../crates/fd-chem/src/gateway.rs) |
 | `prepare-input` | `fd_chem::prep_adapter`로 외부 프로그램을 실행하고 요청한 역할의 `fdmol-v1`과 PDBQT를 검증한다. protonation, 수소, bond order, charge 결정은 외부 도구의 책임이다. [준비 어댑터](../crates/fd-chem/src/prep_adapter.rs) |
 | `rescore`, FD-012.01/.02 | 완료된 `dock`의 최종 pose를 `fd_scoring::rescore`의 `fd-rescore-batch-v1` subprocess로 평가한다. pose ID, 외부 점수 방향과 단위를 확인하고 empirical 점수를 별도로 보존한다. 학습된 외부 모델 가중치는 구현되어 있지 않다. [Rescore 계약](../crates/fd-scoring/src/rescore.rs) |
