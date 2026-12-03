@@ -23,7 +23,7 @@ pub const MAX_DIMENSIONS: usize = PRIMES.len();
 /// Van der Corput radical inverse of `index` in `base`, in `[0, 1)`. When
 /// `digits` is given, digit `d >= 1` is replaced by `digits[d]` (digit 0 stays
 /// 0, so the expansion remains finite).
-pub fn radical_inverse(mut index: u64, base: u64, digits: Option<&[u8]>) -> f64 {
+pub fn radical_inverse(mut index: u64, base: u64, digits: Option<&[u16]>) -> f64 {
     let inv_base = 1.0 / base as f64;
     let mut scale = inv_base;
     let mut value = 0.0;
@@ -34,7 +34,8 @@ pub fn radical_inverse(mut index: u64, base: u64, digits: Option<&[u8]>) -> f64 
         index /= base;
         scale *= inv_base;
     }
-    value
+    // Rounding at extreme indices must not reach 1.0.
+    value.min(f64::from_bits(1.0_f64.to_bits() - 1))
 }
 
 /// Deterministic Halton pose generator. Pose `i` depends only on the box, the
@@ -44,7 +45,7 @@ pub struct HaltonPoseSampler {
     bounds: SearchBoxBounds,
     torsions: usize,
     /// Per-dimension digit permutations; `None` for the plain sequence.
-    permutations: Option<Vec<Vec<u8>>>,
+    permutations: Option<Vec<Vec<u16>>>,
 }
 
 impl HaltonPoseSampler {
@@ -52,7 +53,7 @@ impl HaltonPoseSampler {
     /// [`Self::scrambled`] for ligands with many torsions.
     pub fn new(bounds: SearchBoxBounds, torsions: usize) -> Result<Self, SearchError> {
         bounds.validate()?;
-        if 6 + torsions > MAX_DIMENSIONS {
+        if torsions > MAX_DIMENSIONS - 6 {
             return Err(SearchError::InvalidConfig(
                 "low-discrepancy sampler supports at most 58 active torsions",
             ));
@@ -76,7 +77,7 @@ impl HaltonPoseSampler {
         let permutations = PRIMES[..6 + torsions]
             .iter()
             .map(|&base| {
-                let mut digits: Vec<u8> = (0..base as u8).collect();
+                let mut digits: Vec<u16> = (0..base as u16).collect();
                 for i in (2..digits.len()).rev() {
                     // Fisher-Yates over digits 1..base; digit 0 stays fixed.
                     let j = 1 + (mixer.next_u64() % i as u64) as usize;
@@ -133,9 +134,13 @@ impl HaltonPoseSampler {
     /// Poses `first_index .. first_index + count` (`first_index >= 1`
     /// recommended); disjoint index ranges give disjoint start batches.
     pub fn poses(&self, first_index: u64, count: usize) -> Result<Vec<Pose>, SearchError> {
-        (0..count as u64)
-            .map(|k| self.pose(first_index + k))
-            .collect()
+        let Some(extra) = (count as u64).checked_sub(1) else {
+            return Ok(Vec::new());
+        };
+        let last = first_index
+            .checked_add(extra)
+            .ok_or(SearchError::InvalidConfig("pose index range overflows u64"))?;
+        (first_index..=last).map(|index| self.pose(index)).collect()
     }
 }
 
@@ -282,7 +287,41 @@ mod tests {
     }
 
     #[test]
+    fn scrambled_sampler_supports_every_prime_base() {
+        // Bases above 255 need digit permutations wider than u8.
+        let sampler = HaltonPoseSampler::scrambled(bounds(), 58, 1).unwrap();
+        let poses = sampler.poses(1, 8).unwrap();
+        assert_eq!(poses.len(), 8);
+        for pose in &poses {
+            pose.validate().unwrap();
+            assert_eq!(pose.torsions.len(), 58);
+        }
+        for torsions in [49, 50, 58] {
+            let sampler = HaltonPoseSampler::scrambled(bounds(), torsions, 9).unwrap();
+            assert!(sampler.unit_point(1).iter().all(|v| (0.0..1.0).contains(v)));
+        }
+    }
+
+    #[test]
+    fn extreme_indices_stay_inside_the_half_open_ranges() {
+        let sampler = HaltonPoseSampler::new(bounds(), 3).unwrap();
+        for index in [(1u64 << 54) - 1, (1 << 53) - 1, u64::MAX] {
+            assert!(sampler
+                .unit_point(index)
+                .iter()
+                .all(|v| (0.0..1.0).contains(v)));
+            let pose = sampler.pose(index).unwrap();
+            assert!(pose.torsions.iter().all(|&a| (-PI..PI).contains(&a)));
+        }
+        assert!(radical_inverse(u64::MAX, 2, None) < 1.0);
+        assert!(sampler.poses(u64::MAX, 2).is_err());
+        assert!(sampler.poses(u64::MAX - 1, 2).is_ok());
+    }
+
+    #[test]
     fn rejects_unsupported_sizes() {
+        assert!(HaltonPoseSampler::new(bounds(), usize::MAX).is_err());
+        assert!(HaltonPoseSampler::scrambled(bounds(), usize::MAX, 1).is_err());
         assert!(HaltonPoseSampler::new(bounds(), 58).is_ok());
         assert!(HaltonPoseSampler::new(bounds(), 59).is_err());
         assert!(HaltonPoseSampler::scrambled(bounds(), 59, 1).is_err());

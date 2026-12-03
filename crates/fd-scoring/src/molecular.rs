@@ -1438,6 +1438,20 @@ mod tests {
     }
 
     #[test]
+    fn zero_force_restraint_at_its_target_is_inert() {
+        let system = lattice_system();
+        let pose = Pose::identity(1);
+        let plain = system.evaluate_direct(&pose).unwrap();
+        let at_atom = RestraintTarget::Point(plain.atom_coords[0]);
+        let set = RestraintSet::new(vec![restraint(0, at_atom, 1.0, 2.0, 0.0)]);
+        let with = system
+            .evaluate_direct_restrained(Some(&set), &pose)
+            .unwrap();
+        assert_eq!(with, plain);
+        assert_eq!(with.breakdown.constraint_penalty, 0.0);
+    }
+
+    #[test]
     fn restraints_are_validated() {
         let system = lattice_system();
         let pose = Pose::identity(1);

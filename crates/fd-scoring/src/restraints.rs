@@ -121,6 +121,9 @@ impl RestraintSet {
             } else {
                 continue;
             };
+            if r.force_constant == 0.0 {
+                continue;
+            }
             if distance == 0.0 {
                 // Active lower bound with an undefined direction.
                 return Err(EvalError::SingularGeometry("restraint at its target"));
