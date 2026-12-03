@@ -1,12 +1,20 @@
-# CUDA Rust migration: feasibility, architecture and rollout
+# CUDA Rust migration: historical evidence and current backend
 
-Wave H at revision `79c24ac2ab4127416d8e06813523c9cbc1928ec4` implements
-CR-00..CR-07 candidate kernels and library-side contracts. CUDA C++ and its
-bundled PTX remain the validated default; production cutover and removal are
-subject to CR-08 approval. The CR identifiers track migration work within
+**Current decision (Wave O17):** the owner authorized Rust-authored bundled
+PTX as the sole CUDA kernel backend and removal of the seven-file CUDA C++
+implementation (three `.cu`, three bundled `.ptx`, and `fd_cuda_abi.h`). The
+CUDA records `rust-bundled` provenance. The cutover removes `--cuda-kernels`
+and retains `--cuda-mapping` and opt-in `--resident-mc`. Broader CR-08 quality,
+throughput and CUDA validation remain open. The historical reports preserve
+the former comparison evidence. Compute Sanitizer was unavailable on the
+O17 host.
+
+Wave H at revision `79c24ac2ab4127416d8e06813523c9cbc1928ec4` implemented
+CR-00..CR-07 kernels and library-side contracts. The CR identifiers track
+migration work within
 FD-004/006/007/009/010/011/013.
 
-## Decision requested
+## Historical decision proposal
 
 Make Rust the preferred source language for new device computation as well as
 the host runtime, with NVIDIA cuda-oxide (SIMT Rust-to-PTX) as the first
@@ -21,7 +29,7 @@ This is a language/backend migration, not an algorithm replacement. Maintain
 Vina/Vinardo semantics, pose charts, gradients, MC budgets, RNG streams, error
 accounting, and CPU references. AI rescoring remains deferred.
 
-## 1. Current baseline and sources
+## 1. Historical baseline and sources
 
 - The six workspace crates use the standard library and workspace dependencies
   only, with Rust pinned to 1.85.1. The host embeds checked-in PTX.
@@ -54,18 +62,18 @@ against the checked-in source, PTX exports and Rust launch path.
 
 | CUDA C++ source | Bundled PTX | Exported entry points |
 | --- | --- | --- |
-| [`vina_pair_batch.cu`](../kernels/vina_pair_batch.cu) | [`vina_pair_batch.ptx`](../kernels/vina_pair_batch.ptx) (ISA 7.8) | `fd_vina_pair_batch_f32` |
-| [`vina_grid_eval.cu`](../kernels/vina_grid_eval.cu) | [`vina_grid_eval.ptx`](../kernels/vina_grid_eval.ptx) (ISA 8.7) | `fd_vina_grid_pose_thread_f32`, `fd_vina_grid_pose_warp_f32`, `fd_vina_build_grid_f32` |
-| [`vina_local_opt.cu`](../kernels/vina_local_opt.cu) | [`vina_local_opt.ptx`](../kernels/vina_local_opt.ptx) (ISA 8.7) | `fd_vina_local_opt_bfgs_thread_f32`, `fd_vina_local_opt_lbfgs_thread_f32`, `fd_vina_local_opt_cautious_lbfgs_thread_f32`, `fd_vina_local_opt_adadelta_thread_f32` |
+| [`vina_pair_batch.cu` at base revision](https://github.com/eightmm/FerrumDock/blob/3881d7061179db6170c19ec9060e03627cf5fc97/kernels/vina_pair_batch.cu) | [`vina_pair_batch.ptx` at base revision](https://github.com/eightmm/FerrumDock/blob/3881d7061179db6170c19ec9060e03627cf5fc97/kernels/vina_pair_batch.ptx) (ISA 7.8) | `fd_vina_pair_batch_f32` |
+| [`vina_grid_eval.cu` at base revision](https://github.com/eightmm/FerrumDock/blob/3881d7061179db6170c19ec9060e03627cf5fc97/kernels/vina_grid_eval.cu) | [`vina_grid_eval.ptx` at base revision](https://github.com/eightmm/FerrumDock/blob/3881d7061179db6170c19ec9060e03627cf5fc97/kernels/vina_grid_eval.ptx) (ISA 8.7) | `fd_vina_grid_pose_thread_f32`, `fd_vina_grid_pose_warp_f32`, `fd_vina_build_grid_f32` |
+| [`vina_local_opt.cu` at base revision](https://github.com/eightmm/FerrumDock/blob/3881d7061179db6170c19ec9060e03627cf5fc97/kernels/vina_local_opt.cu) | [`vina_local_opt.ptx` at base revision](https://github.com/eightmm/FerrumDock/blob/3881d7061179db6170c19ec9060e03627cf5fc97/kernels/vina_local_opt.ptx) (ISA 8.7) | `fd_vina_local_opt_bfgs_thread_f32`, `fd_vina_local_opt_lbfgs_thread_f32`, `fd_vina_local_opt_cautious_lbfgs_thread_f32`, `fd_vina_local_opt_adadelta_thread_f32` |
 
-The C-layout records are defined in `kernels/fd_cuda_abi.h`. The Rust
+The historical C-layout records were defined in [`fd_cuda_abi.h` at base revision](https://github.com/eightmm/FerrumDock/blob/3881d7061179db6170c19ec9060e03627cf5fc97/kernels/fd_cuda_abi.h). The Rust
 driver assembles the matching kernel argument lists, including by-value
-header and weights records for grid construction. All three modules use
-`crates/fd-cuda/src/driver.rs` for loading (`cuModuleLoadDataEx`), symbol
+header and weights records for grid construction. The former three modules
+used `crates/fd-cuda/src/driver.rs` for loading (`cuModuleLoadDataEx`), symbol
 lookup (`cuModuleGetFunction`) and launch (`cuLaunchKernel`). It is the
 workspace's only source file with unsafe code, allowed locally under
 `fd-cuda`'s `#![deny(unsafe_code)]`. All five CPU crates retain
-`#![forbid(unsafe_code)]`. [ABI header](../kernels/fd_cuda_abi.h),
+`#![forbid(unsafe_code)]`. [Rust PTX manifest](../kernels/rust-ptx/manifest.json),
 [Driver](../crates/fd-cuda/src/driver.rs), [Kernel contracts](../kernels/README.md),
 [CUDA backend specification](cuda-backend-spec.md)
 
@@ -114,8 +122,7 @@ device/
 tools/
   build-kernels/       explicit reproducible Rust-device artifact builder
 kernels/
-  *.cu, *.h, *.ptx     existing C++ baseline, unchanged during migration
-  rust-ptx/            separately identified candidate PTX + manifest
+  rust-ptx/            current Rust-authored PTX + manifest
 ```
 
 Rust-device compilation must remain opt-in and isolated from the root
@@ -155,8 +162,8 @@ GPU framework or duplicate molecular IR.
 
 ## 3. ABI, artifact selection and ownership
 
-Keep the current `fd_cuda_abi.h` and host Rust layout as the transition
-oracle. Inventory every existing exported kernel symbol and its parameter
+Historical transition used `fd_cuda_abi.h` and host Rust layouts as its
+oracle; current Rust device layouts are defined in `device/fd-cuda-kernels/src/abi.rs`. Inventory every existing exported kernel symbol and its parameter
 sequence, including pointer widths, counts, alignment/padding, signedness,
 profile IDs, flags, status values and workspace sizes. Candidate Rust
 layouts use fixed-width types and repr(C) where appropriate. Rust references,
@@ -173,37 +180,27 @@ and status semantics. Device code cannot unwind; unsupported operations or
 nonfinite results must become explicit failures, not successful zero energies.
 Keep unsafe at audited launch/memory boundaries and explain invariants.
 
-Production integration still needs explicit whole-module selection, with C++
-default and Rust candidate opt-in (for example a
-`--cuda-kernels cpp|rust` CLI or development-only selector). It is orthogonal
-to `--backend cpu|cuda` and scoring/optimizer selection. A Rust-requested
-unsupported symbol/profile/ABI must fail before work starts; no silent
-CPU/C++ fallback, no mixed module provenance. Bind each workspace to its
-originating module identity. The current runtime and GPU worker continue to
-own context, stream and event lifetimes.
+Each thread-affine CUDA context lazily loads the sole Rust PTX module.
+Workspaces retain the context owner. Completion tracking holds kernel and
+buffer resources through their final consumer. Unsupported symbols,
+scoring profiles and ABI failures return CUDA errors.
 
-When a kernel implementation selector such as `--cuda-kernels cpp|rust`
-is added, extend `fd-cli`'s `screen` grid-cache key (including the
-scheduler's grid identity) and `fd_cuda::multi_gpu::GridKey` with the
-kernel implementation identity and a SHA-256 digest of the selected PTX
-for grid construction and consumption. Each cache must distinguish
-implementations and changes to the actual PTX bytes so C++ and Rust never
-reuse each other's device grids.
-Retain the existing receptor, box and profile identity and device-local
-ownership. Test cache misses when either new field changes and reuse
-when the full key matches. [Screen runtime](../crates/fd-cli/src/screen.rs),
+The `screen` grid cache and `fd_cuda::multi_gpu::GridKey` use the kernel
+implementation identity and the bundled PTX SHA-256 along with receptor,
+box, profile and device ownership. Cache reuse requires the entire key to
+match. [Screen runtime](../crates/fd-cli/src/screen.rs),
 [`GridKey`](../crates/fd-cuda/src/multi_gpu.rs)
 
-Candidate PTX gets separate names/paths; never overwrite validated C++ PTX.
+The current PTX artifact and manifest are under `kernels/rust-ptx/`.
 Record source commit, upstream/compiler commit, toolchain/LLVM, dependency
 lock/hash, math flags (including FMA, approximate math, FTZ), target SM,
 PTX ISA, ABI version, exported symbols and SHA256 of every module. Include
 kernel implementation and artifact hash in run manifests and benchmark
 reports. Preserve existing ptx_source provenance semantics or version them
-explicitly, including FD-009's bundled-provenance assertion; do not relabel a
-Rust artifact as C++ bundled. A missing/stale artifact or digest mismatch
-is an error on an explicit Rust request. Generation is explicit, not an
-implicit download or compiler invocation in build.rs.
+explicitly, including FD-009's `rust-bundled` provenance assertion. The provenance tests
+compare the bundled digest with the manifest. Missing PTX fails compilation,
+and the CUDA driver rejects unsupported or malformed PTX. Run the generator
+explicitly to refresh the bundle.
 
 ## 4. Incremental implementation / CLI-agent work items
 
@@ -222,7 +219,7 @@ from the root workspace and pins `cuda-device` in its separate lockfile.
 | CR-03..05 | Fixed-chart and torsion local optimization, thread variants `opt00` through `opt03`, exposed through explicit PTX library APIs. [Local optimizer test](../crates/fd-cuda/tests/cuda_rust_cr05_local_opt.rs) |
 | CR-06 | Cooperative warp BFGS and L-BFGS, plus checked host mapping and heterogeneous dispatch planning. Planning is not a mixed-ligand device kernel. [Warp test](../crates/fd-cuda/tests/cuda_rust_cr06_coop_opt.rs), [mapping](../crates/fd-cuda/src/coop_dispatch.rs), [heterogeneous dispatch](../crates/fd-cuda/src/hetero_dispatch.rs) |
 | CR-07 | Bounded GPU-resident MC chunk kernel and workspace, supporting BFGS and L-BFGS, plus separate host checkpoint, budget and cancellation contracts. [MC test](../crates/fd-cuda/tests/cuda_rust_cr07_resident_mc.rs), [GPU workspace](../crates/fd-cuda/src/mc.rs), [host contracts](../crates/fd-cuda/src/resident_mc.rs) |
-| CR-08 | Open: complete section 5 promotion gates (multi-complex FD-009 quality/throughput sweep with <=5% median regression rule, paired multi-seed parity, `--cuda-kernels cpp\|rust` CLI integration and explicit provenance without silent fallback, Compute Sanitizer and resource profiling, supported devices, repeatability, clear rollback artifacts, and D-015/Apache-2.0 licensing); no C++ source removal before owner approval. |
+| CR-08 | Historical gate not completed before owner-authorized O17 backend cutover. Multi-complex quality/throughput parity and broader CUDA safety/resource validation remain open; Compute Sanitizer was unavailable on the O17 host. O17 removes `--cuda-kernels` and leaves sole `rust-bundled` provenance. Licensing remains governed by D-015. |
 
 For `GpuMcWorkspace::new_rust`, `FD_CUDA_MC_WARPS_PER_BLOCK` is read once
 when each workspace is created. With the variable unset, compute capability
@@ -274,12 +271,13 @@ not claim a new measurement from the documentation update itself.
   mappings can change reduction and atomic update order. When multiple
   interaction pairs contribute nearly equal scores or forces, the changed
   order can shift rounding and potentially change line-search or MC
-  acceptance outcomes, or tie-break results. [Pair source](../kernels/vina_pair_batch.cu),
-  [Grid source](../kernels/vina_grid_eval.cu), [Local optimization source](../kernels/vina_local_opt.cu)
+  acceptance outcomes or tie-break results. [Historical pair implementation](https://github.com/eightmm/FerrumDock/blob/3881d7061179db6170c19ec9060e03627cf5fc97/kernels/vina_pair_batch.cu),
+  [grid](https://github.com/eightmm/FerrumDock/blob/3881d7061179db6170c19ec9060e03627cf5fc97/kernels/vina_grid_eval.cu), [local optimization](https://github.com/eightmm/FerrumDock/blob/3881d7061179db6170c19ec9060e03627cf5fc97/kernels/vina_local_opt.cu)
 
 ## 5. Scientific regression and performance promotion gates
 
-Run three-way CPU FP64 / existing CUDA C++ FP32 / CUDA Rust FP32 comparisons.
+The historical gate called for three-way CPU FP64 / CUDA C++ FP32 / CUDA Rust
+FP32 comparisons. Further parity measurements remain deferred after O17.
 Where the original implementation has a narrower support contract (such
 as a specific grid evaluation profile), keep that restriction; new coverage
 is an independent change. Reuse existing tests and the exact baseline
@@ -329,8 +327,8 @@ class; no more than 5% regression in representative steady-state median
 wall throughput/latency at matched work and quality. Report p95 and every
 representative workload; do not hide regressions behind an average. Account
 for uncertainty with repeated paired measurements; separately document
-cold-start and memory constraints. If a workload fails, retain the C++ default
-and profile/fix it or explicitly narrow supported scope. The 5% threshold is
+cold-start and memory constraints. If a workload fails, record it for owner review; backend selection remains the
+owner decision. The 5% threshold is
 a proposed guardrail, not evidence or a universal acceptance decision.
 
 ## 6. Interaction with current workstreams
@@ -377,11 +375,11 @@ remain separate work. [Device search plan](device-resident-search-next.md),
 
 ## 7. Next gate
 
-Complete the CR-08 validation above before proposing production cutover.
-Wave K adds `dock --cuda-kernels cpp|rust` (default `cpp`; opt-in `rust` emits
-`"rust-bundled"` provenance) and [`cr08_rust_vs_cpp_bench.rs`](../crates/fd-cuda/examples/cr08_rust_vs_cpp_bench.rs).
-Wave L measured all 48 paired host-MC runs (`3ptb`, `1stp`, `1hsg`, `10gs` × seeds `42..44` × `{vina, vinardo}` × `{opt00, opt01}`) on one live RTX PRO 6000 Blackwell GPU ([CR-08 report](../benchmarks/cr08_rust_vs_cpp_report.md), [manifest](../benchmarks/cr08_manifest.json)): Vina 24-run pose-grid evaluation agreed (`<= 1.221e-4`; Vinardo `grid_eval` not enabled in the harness), host-MC geomean wall ratio (`cpp/rust`) was `1.229x–1.265x` (`opt00`) and `0.962x–0.987x` (`opt01`), and supplementary unmatched `GpuMcWorkspace::new_rust` (`WarpPerPose`, no host archive/RMSD) recorded `2.410x–2.733x` median wall ratios over Rust host-MC (`ThreadPerPose`). Matched box-random `local_opt` endpoints differed by up to `197.13` kcal/mol (working hypothesis: FP32 lowering differences such as `ex2.approx.f32`, software `sincos_f32`, and FMA vs CUDA libdevice; intermediate steps/gradients are unlogged; `opt00` `success@2A` `3/12` vs `5/12` Vina, `1/12` vs `4/12` Vinardo; `opt01` `4/12` vs `6/12` Vina, `7/12` vs `4/12` Vinardo). Keep CUDA C++ and bundled PTX as the validated default
-until multi-complex CR-08 quality and throughput parity are established; retire
-sources only in a separate owner-approved reviewed change. Review
+The following records historical CR-08 evidence; O17 supersedes its proposed
+cutover timing. Wave K added `dock --cuda-kernels cpp|rust` and a
+paired CUDA harness. O17 keeps the [example path](../crates/fd-cuda/examples/cr08_rust_vs_cpp_bench.rs)
+for a Rust CUDA and CPU FP64 benchmark.
+Wave L measured all 48 paired host-MC runs (`3ptb`, `1stp`, `1hsg`, `10gs` × seeds `42..44` × `{vina, vinardo}` × `{opt00, opt01}`) on one live RTX PRO 6000 Blackwell GPU ([CR-08 report](../benchmarks/cr08_rust_vs_cpp_report.md), [manifest](../benchmarks/cr08_manifest.json)): Vina 24-run pose-grid evaluation agreed (`<= 1.221e-4`; Vinardo `grid_eval` not enabled in the harness), host-MC geomean wall ratio (`cpp/rust`) was `1.229x–1.265x` (`opt00`) and `0.962x–0.987x` (`opt01`), and supplementary unmatched `GpuMcWorkspace::new_rust` (`WarpPerPose`, no host archive/RMSD) recorded `2.410x–2.733x` median wall ratios over Rust host-MC (`ThreadPerPose`). Matched box-random `local_opt` endpoints differed by up to `197.13` kcal/mol (working hypothesis: FP32 lowering differences such as `ex2.approx.f32`, software `sincos_f32`, and FMA vs CUDA libdevice; intermediate steps/gradients are unlogged; `opt00` `success@2A` `3/12` vs `5/12` Vina, `1/12` vs `4/12` Vinardo; `opt01` `4/12` vs `6/12` Vina, `7/12` vs `4/12` Vinardo). These historical measurements do not establish multi-complex parity. O17 selects
+Rust PTX despite that gap and removes the former C++ sources and PTX. Review
 Apache-2.0 dependency notices and FerrumDock's unresolved distribution-license
 decision before distributing new artifacts.

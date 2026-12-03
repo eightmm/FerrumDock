@@ -42,7 +42,7 @@ before assuming a task is complete. Check `cargo run -p fd-cli -- status` and
 `cargo run -p fd-cli -- --help`. The `dock` parser and top-level help expose
 `--refine-direct none|rescore|minimize`, `--refine-top-k N` (also on `screen`), `--seeds`/`--num-seeds`,
 `--mc-steps N|auto`, `--local-evals N|auto`, `--cpu-threads N | --cpu N`,
-`--cuda-kernels cpp|rust`, and `--resident-mc`.
+`--cuda-mapping auto|thread|warp`, and `--resident-mc`.
 
 The synthetic optimizer demo and pair-scoring command check development plumbing. They are not docking benchmarks. Build and tests should work on a machine without CUDA. Device-dependent checks belong in the explicit GPU suite.
 
@@ -51,8 +51,8 @@ The synthetic optimizer demo and pair-scoring command check development plumbing
 > The highest-leverage next engineering increments are:
 > 1. Wire single-launch heterogeneous distinct-ligand GPU batching into `screen`
 >    (`fd-cuda::heterogeneous` / `hetero_dispatch`).
-> 2. Wire single-ligand warp-cooperative CUDA execution (`CR-06`) into `dock` and
->    close multi-complex `CR-08` quality/parity gaps before default cutover.
+> 2. Extend multi-complex `CR-08` quality and throughput validation of the
+>    Rust CUDA backend.
 > 3. Expand `FD-009` optimizer/search comparisons (`opt01` L-BFGS, `lga`/`csa`),
 >    close `FD-003.04` upstream per-term/gradient comparisons, and run `FD-011`
 >    live multi-GPU validation when a 2+ GPU host is assigned.
@@ -72,14 +72,14 @@ All paths marked *planned* are proposed destinations, not existing implementatio
 | FD-003 | CPU molecular objective and grid reference | FD-001, FD-002 | `fd-scoring`, `fd-chem`, `fd-cli` | CPU reference implemented. [FD-003.04 remains partial](#fd-003-completion-note), with stored Vina/Vinardo references, Vinardo release grid convergence, and the GPU cutoff proof. |
 | FD-004 | Small CUDA energy/gradient prototype | FD-002, FD-003 | `fd-cuda`; `kernels/` | Implemented & GPU-verified (`24f3888`, `a51b8d4`) |
 | FD-005 | CUDA prototype decision report | FD-004 | `benchmarks/`, `fd005_profile` | Complete (`caf4741`): PROCEED to device local opt on RTX PRO 6000 Blackwell |
-| FD-006 | Device local optimizer baseline | Proceed decision from FD-005 | `fd-cuda` (`local_opt`), `kernels/vina_local_opt.cu` | Implemented & GPU-verified: `opt00` BFGS (`921e476`, `70f8574`); `opt01`-`opt03` kernels (`91ba1e4`) |
+| FD-006 | Device local optimizer baseline | Proceed decision from FD-005 | `fd-cuda` (`local_opt`), `device/fd-cuda-kernels` | Implemented & GPU-verified: `opt00` BFGS (`921e476`, `70f8574`); `opt01`-`opt03` kernels (`91ba1e4`) |
 | FD-007 | Monte Carlo search and candidate output | FD-006 | `fd-optim` (`mc_search`, `rmsd`) | Implemented (`4f2cdda`, `988fa87`): CPU MC + generic `PoseSearchEvaluator` batched trait |
 | FD-008 | Real docking CLI and baseline validation | FD-007 | `fd-cli` (`dock`, `writer`, `manifest`), `dock_real_pdb` | Experimental CPU/CUDA `dock`, Vina/Vinardo, optional CPU final direct refinement (Q-007), and [FD-008.04 86-run PyPI Vina 1.2.7 comparison](../benchmarks/fd008_upstream_comparison.md) |
 | FD-009 | Controlled optimizer comparisons | FD-008 | `fd-cuda` (`fd009_optimizer_bench`), `benchmarks/` | Blackwell measurements include symmetry-corrected RMSD, three seeds and history ablation. `opt00` remains the default. [Report](../benchmarks/fd009_optimizer_report.md) |
 | FD-010 | Batched screening and scheduling | FD-008 | `fd-optim` (`scheduler`, `streaming`), `fd-cli` (`screen`), `fd-cuda::cross_ligand` | CLI bucketing and stage timings measured on one device. The shared-grid CUDA solver has separate library coverage. [Single-device report](../benchmarks/fd010_screening_report.md) |
 | FD-011 | Receptor heterogeneity and multi-GPU | FD-010 | `fd-cuda::multi_gpu`, `fd-cli` (`screen`) | Pool implemented with live single-GPU and simulated 2/4-device tests. `screen --devices` / `--device-ordinals` validates selected ordinals before dispatching static CUDA shards. Live validation on 2+ physical GPUs, dynamic scheduling and scaling measurements remain open. [Runtime](multi-device-runtime.md) |
 | FD-012 | External rescoring adapter | FD-008, separately prioritized | `fd_scoring::rescore`, `fd-cli` | FD-012.01/.02 and `ferrumdock rescore` implement the no-gradient subprocess boundary. Trained weights and search integration remain open |
-| CR-00..CR-08 | Gated CUDA Rust migration workstream cross-cutting FD-004/006/007/009/010/011/013 | FD-004, FD-006 | [`cuda-rust-migration.md`](cuda-rust-migration.md) | **CR-00..CR-07 candidate implemented.** CR-08 requires separately reviewed cutover and multi-complex FD-009 scale profiling. CUDA C++/bundled PTX remains the validated default. [Q-023](open-decisions.md) |
+| CR-00..CR-08 | Gated CUDA Rust migration workstream cross-cutting FD-004/006/007/009/010/011/013 | FD-004, FD-006 | [`cuda-rust-migration.md`](cuda-rust-migration.md) | **Wave O17 uses bundled Rust PTX as the sole CUDA backend.** Multi-complex FD-009 scale profiling and remaining CR-08 validation are open. [Q-023](open-decisions.md) |
 | FD-013 | Initial supported release, environment matrix and packaging | FD-008, toolchain work begins with FD-004 | `docs/release-checklist.md`, CI | Checklist current. License (`D-015`/`Q-019`) and packaging remain open |
 | FD-014 | Additional empirical scorer profiles and native extension mechanism | FD-008, separately prioritized | `fd-scoring`, profile typing and CUDA variants | Vinardo on CPU/CUDA and CLI. FD-014.03/.04 add `score-pair --ad4` for CPU AD4.2 pair scoring and seven composable CPU terms in the library. AD4 GPU grids and docking remain unimplemented |
 | Raw-input gateway and preparation | Raw structure inspection and external preparation | FD-001 | `fd_chem::gateway`, `fd_chem::prep_adapter`, `fd-cli` | `inspect-input` covers PDB, PDBQT, SDF V2000/V3000, mmCIF and XYZ. `prepare-input` validates external preparation output. [CLI handoff](cli-handoff.md#current-and-wave-g-cli) |

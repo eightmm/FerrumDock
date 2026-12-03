@@ -1958,31 +1958,8 @@ pub(crate) enum BackendKind {
     Cuda,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum CudaKernelsKind {
-    #[default]
-    Cpp,
-    Rust,
-}
-
-impl CudaKernelsKind {
-    pub(crate) fn parse(raw: &str) -> Result<Self, (u8, String)> {
-        match raw {
-            "cpp" => Ok(Self::Cpp),
-            "rust" => Ok(Self::Rust),
-            other => Err(usage_err(format!(
-                "unsupported --cuda-kernels '{other}'; choose cpp, rust"
-            ))),
-        }
-    }
-
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Cpp => "cpp",
-            Self::Rust => "rust",
-        }
-    }
-}
+pub(crate) const CUDA_KERNELS: &str = "rust";
+pub(crate) const CUDA_PTX_SOURCE: &str = "rust-bundled";
 
 /// Requested CUDA kernel execution mapping for host-MC local optimization.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2021,30 +1998,15 @@ pub(crate) fn grid_kernel_mapping_label(mapping: GridKernelMapping) -> &'static 
     }
 }
 
-/// Shared CLI validation for CUDA kernel implementation (`--cuda-kernels`),
-/// resident search (`--resident-mc`), and kernel mapping (`--cuda-mapping`).
+/// Shared CLI validation for resident search and CUDA kernel mapping.
 pub(crate) fn validate_cuda_execution_options(
     backend: BackendKind,
     resident_mc: bool,
-    raw_kernels: Option<&str>,
     raw_mapping: Option<&str>,
     optimizer: OptimizerVariant,
-) -> Result<(CudaKernelsKind, CudaMappingKind), (u8, String)> {
+) -> Result<CudaMappingKind, (u8, String)> {
     if resident_mc && backend != BackendKind::Cuda {
         return Err(usage_err("--resident-mc requires --backend cuda"));
-    }
-    let cuda_kernels = CudaKernelsKind::parse(raw_kernels.unwrap_or(if resident_mc {
-        CudaKernelsKind::Rust.as_str()
-    } else {
-        CudaKernelsKind::default().as_str()
-    }))?;
-    if resident_mc && cuda_kernels != CudaKernelsKind::Rust {
-        return Err(usage_err(
-            "--resident-mc requires Rust PTX kernels (--cuda-kernels rust)",
-        ));
-    }
-    if backend == BackendKind::Cpu && cuda_kernels == CudaKernelsKind::Rust {
-        return Err(usage_err("--cuda-kernels rust requires --backend cuda"));
     }
     if raw_mapping.is_some() && backend != BackendKind::Cuda {
         return Err(usage_err("--cuda-mapping applies only to --backend cuda"));
@@ -2053,11 +2015,6 @@ pub(crate) fn validate_cuda_execution_options(
     if resident_mc && cuda_mapping == CudaMappingKind::Thread {
         return Err(usage_err(
             "--resident-mc always executes warp-per-chain kernels; --cuda-mapping thread is unsupported with --resident-mc",
-        ));
-    }
-    if cuda_mapping == CudaMappingKind::Warp && cuda_kernels != CudaKernelsKind::Rust {
-        return Err(usage_err(
-            "--cuda-mapping warp requires --cuda-kernels rust",
         ));
     }
     if cuda_mapping == CudaMappingKind::Warp
@@ -2080,11 +2037,11 @@ pub(crate) fn validate_cuda_execution_options(
             "--resident-mc supports only --optimizer opt00 or opt01",
         ));
     }
-    Ok((cuda_kernels, cuda_mapping))
+    Ok(cuda_mapping)
 }
 
 /// Deterministically resolve the host-MC CUDA local-optimization mapping from
-/// the requested policy, PTX backend, optimizer variant, ligand size, per-task
+/// the requested policy, optimizer variant, ligand size, per-task
 /// chain count (`exhaustiveness`), and hardware SM count.
 ///
 /// Crucially, `per_task_chains` is the single-task `exhaustiveness`, NOT the
@@ -2095,10 +2052,8 @@ pub(crate) fn validate_cuda_execution_options(
 /// full chunk or a remainder chunk) selects the exact same kernel mapping and
 /// produces bit-identical outcomes and `config_sha256` as running that task
 /// solo in `dock`.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_cuda_local_opt_mapping(
     requested: CudaMappingKind,
-    cuda_kernels: CudaKernelsKind,
     optimizer: OptimizerVariant,
     atom_count: usize,
     active_torsions: usize,
@@ -2110,12 +2065,10 @@ pub(crate) fn resolve_cuda_local_opt_mapping(
         CudaMappingKind::Thread => GridKernelMapping::ThreadPerPose,
         CudaMappingKind::Warp => GridKernelMapping::WarpPerPose,
         CudaMappingKind::Auto => {
-            if cuda_kernels != CudaKernelsKind::Rust
-                || !matches!(
-                    optimizer,
-                    OptimizerVariant::Opt00Bfgs | OptimizerVariant::Opt01Lbfgs
-                )
-            {
+            if !matches!(
+                optimizer,
+                OptimizerVariant::Opt00Bfgs | OptimizerVariant::Opt01Lbfgs
+            ) {
                 return GridKernelMapping::ThreadPerPose;
             }
             let Ok(spec) = CoopWorkloadSpec::new(
@@ -2158,12 +2111,10 @@ fn fallback_cuda_mapping_label(cfg: &DockArgs) -> &'static str {
         CudaMappingKind::Thread => grid_kernel_mapping_label(GridKernelMapping::ThreadPerPose),
         CudaMappingKind::Warp => grid_kernel_mapping_label(GridKernelMapping::WarpPerPose),
         CudaMappingKind::Auto => {
-            if cfg.cuda_kernels != CudaKernelsKind::Rust
-                || !matches!(
-                    cfg.optimizer,
-                    OptimizerVariant::Opt00Bfgs | OptimizerVariant::Opt01Lbfgs
-                )
-            {
+            if !matches!(
+                cfg.optimizer,
+                OptimizerVariant::Opt00Bfgs | OptimizerVariant::Opt01Lbfgs
+            ) {
                 grid_kernel_mapping_label(GridKernelMapping::ThreadPerPose)
             } else {
                 "auto"
@@ -2228,7 +2179,6 @@ pub(crate) struct DockArgs {
     pub(crate) out_dir: String,
     pub(crate) box_spec: BoxSpec,
     pub(crate) backend: BackendKind,
-    pub(crate) cuda_kernels: CudaKernelsKind,
     pub(crate) cuda_mapping: CudaMappingKind,
     pub(crate) resident_mc: bool,
     pub(crate) search_strategy: SearchStrategyKind,
@@ -2885,7 +2835,6 @@ pub(crate) struct HomogeneousBatchKey {
     spacing_bits: u64,
     scoring: &'static str,
     optimizer: &'static str,
-    cuda_kernels: &'static str,
     cuda_mapping: &'static str,
     resident_mc: bool,
     search_strategy: &'static str,
@@ -3508,9 +3457,8 @@ impl PreparedDock {
         );
         if self.cfg.backend == BackendKind::Cuda {
             identity.push_str(&format!(
-                "|kernels={}|ptx_sha256={}",
-                self.cfg.cuda_kernels.as_str(),
-                fd_cuda::grid_ptx_sha256(self.cfg.cuda_kernels == CudaKernelsKind::Rust)
+                "|kernels={CUDA_KERNELS}|ptx_sha256={}",
+                fd_cuda::grid_ptx_sha256()
             ));
         }
         Ok(identity)
@@ -3729,7 +3677,6 @@ impl PreparedDock {
             spacing_bits: bits(self.cfg.spacing),
             scoring: self.cfg.scoring.as_str(),
             optimizer: self.cfg.optimizer.as_str(),
-            cuda_kernels: self.cfg.cuda_kernels.as_str(),
             cuda_mapping: self.cfg.cuda_mapping.as_str(),
             resident_mc: self.cfg.resident_mc,
             search_strategy: self.cfg.search_strategy.strategy_id_str(),
@@ -3816,7 +3763,6 @@ impl PreparedDock {
             let sm_count = u32::try_from(session.device_info().multiprocessor_count).ok();
             let mapping = resolve_cuda_local_opt_mapping(
                 lead.cfg.cuda_mapping,
-                lead.cfg.cuda_kernels,
                 lead.cfg.optimizer,
                 ligand_desc.atoms.len(),
                 ligand_desc.joints.len(),
@@ -3825,17 +3771,12 @@ impl PreparedDock {
                 sm_count,
             );
             let ws_start = Instant::now();
-            let workspace = match match lead.cfg.cuda_kernels {
-                CudaKernelsKind::Cpp => session.create_local_opt_workspace(
-                    gpu_grid,
-                    &ligand_desc,
-                    weights,
-                    poses_per_task,
-                ),
-                CudaKernelsKind::Rust => {
-                    GpuLocalOptWorkspace::new_rust(gpu_grid, &ligand_desc, weights, poses_per_task)
-                }
-            } {
+            let workspace = match session.create_local_opt_workspace(
+                gpu_grid,
+                &ligand_desc,
+                weights,
+                poses_per_task,
+            ) {
                 Ok(ws) => ws,
                 Err(e) => {
                     let wall_ms = ws_start.elapsed().as_secs_f64() * 1000.0;
@@ -3988,7 +3929,6 @@ impl PreparedDock {
         let sm_count = u32::try_from(session.device_info().multiprocessor_count).ok();
         let mapping = resolve_cuda_local_opt_mapping(
             lead.cfg.cuda_mapping,
-            lead.cfg.cuda_kernels,
             lead.cfg.optimizer,
             ligand_desc.atoms.len(),
             ligand_desc.joints.len(),
@@ -4002,14 +3942,12 @@ impl PreparedDock {
         for (chunk_idx, chunk) in tasks.chunks(max_tasks).enumerate() {
             let chunk_start = Instant::now();
             let total_poses = chunk.len() * num_chains;
-            let workspace = match match lead.cfg.cuda_kernels {
-                CudaKernelsKind::Cpp => {
-                    session.create_local_opt_workspace(gpu_grid, &ligand_desc, weights, total_poses)
-                }
-                CudaKernelsKind::Rust => {
-                    GpuLocalOptWorkspace::new_rust(gpu_grid, &ligand_desc, weights, total_poses)
-                }
-            } {
+            let workspace = match session.create_local_opt_workspace(
+                gpu_grid,
+                &ligand_desc,
+                weights,
+                total_poses,
+            ) {
                 Ok(ws) => ws,
                 Err(e) => {
                     let wall_ms = chunk_start.elapsed().as_secs_f64() * 1000.0;
@@ -4642,7 +4580,7 @@ impl PreparedDock {
                         device_name: info.name.clone(),
                         driver_version: info.driver_version,
                         compute_capability: (info.compute_major, info.compute_minor),
-                        ptx_source: "rust-bundled".to_owned(),
+                        ptx_source: CUDA_PTX_SOURCE.to_owned(),
                         kernel_mapping: "warp-per-chain".to_owned(),
                         batches_executed: num_chunks,
                         grid_upload_ms: task_charge.htod_ms,
@@ -4803,8 +4741,7 @@ impl PreparedDock {
                 status,
                 exit_code,
                 backend: cfg.backend.as_str().to_owned(),
-                cuda_kernels: (cfg.backend == BackendKind::Cuda)
-                    .then(|| cfg.cuda_kernels.as_str().to_owned()),
+                cuda_kernels: (cfg.backend == BackendKind::Cuda).then(|| CUDA_KERNELS.to_owned()),
                 cuda_mapping: cuda_exec
                     .as_ref()
                     .map(|c| c.kernel_mapping.clone())
@@ -5615,21 +5552,9 @@ impl DockGrid {
                             .ok_or_else(|| exec_err("receptor XS type outside the CUDA table"))
                     })
                     .collect::<Result<Vec<FdAtomSiteF32>, _>>()?;
-                let (gpu_grid, timing) = match cfg.cuda_kernels {
-                    CudaKernelsKind::Cpp => session.build_grid_on_device(
-                        header,
-                        &sites,
-                        profile.default_weights(),
-                        profile,
-                    ),
-                    CudaKernelsKind::Rust => session.build_grid_on_device_rust(
-                        header,
-                        &sites,
-                        profile.default_weights(),
-                        profile,
-                    ),
-                }
-                .map_err(|e| exec_err(format!("CUDA grid build failed: {e}")))?;
+                let (gpu_grid, timing) = session
+                    .build_grid_on_device(header, &sites, profile.default_weights(), profile)
+                    .map_err(|e| exec_err(format!("CUDA grid build failed: {e}")))?;
                 Ok(Self {
                     data: GridData::Gpu(gpu_grid),
                     nodes,
@@ -5969,7 +5894,7 @@ fn run_multiseed_dock(
         json_escape(cfg.backend.as_str())
     ));
     let cuda_kernels_str = if cfg.backend == BackendKind::Cuda {
-        cfg.cuda_kernels.as_str()
+        CUDA_KERNELS
     } else {
         "none"
     };
@@ -5977,6 +5902,12 @@ fn run_multiseed_dock(
         "  \"cuda_kernels\": {},\n",
         json_escape(cuda_kernels_str)
     ));
+    if cfg.backend == BackendKind::Cuda {
+        json.push_str(&format!(
+            "  \"ptx_source\": {},\n",
+            json_escape(CUDA_PTX_SOURCE)
+        ));
+    }
     let cuda_mapping_str = if cfg.backend == BackendKind::Cuda {
         if cfg.resident_mc {
             "warp-per-chain"
@@ -6491,7 +6422,6 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         "--init-sampler",
         "--precondition",
         "--backend",
-        "--cuda-kernels",
         "--cuda-mapping",
         "--device-ordinal",
         "--spacing",
@@ -6566,10 +6496,9 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
             )));
         }
     };
-    let (cuda_kernels, cuda_mapping) = validate_cuda_execution_options(
+    let cuda_mapping = validate_cuda_execution_options(
         backend,
         resident_mc,
-        values.get("--cuda-kernels").map(String::as_str),
         values.get("--cuda-mapping").map(String::as_str),
         optimizer,
     )?;
@@ -6737,7 +6666,6 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
             out_dir,
             box_spec,
             backend,
-            cuda_kernels,
             cuda_mapping,
             resident_mc,
             search_strategy,
@@ -7558,7 +7486,6 @@ mod tests {
             out_dir: "unused".to_owned(),
             box_spec: BoxSpec::JsonFile(box_path.to_str().unwrap().to_owned()),
             backend: BackendKind::Cpu,
-            cuda_kernels: CudaKernelsKind::Cpp,
             cuda_mapping: CudaMappingKind::Auto,
             resident_mc: false,
             search_strategy: SearchStrategyKind::Mc,
@@ -7698,7 +7625,6 @@ mod tests {
             out_dir: "unused".to_owned(),
             box_spec: BoxSpec::JsonFile(box_path.to_str().unwrap().to_owned()),
             backend: BackendKind::Cpu,
-            cuda_kernels: CudaKernelsKind::Cpp,
             cuda_mapping: CudaMappingKind::Auto,
             resident_mc: false,
             search_strategy: SearchStrategyKind::Mc,
@@ -7847,26 +7773,24 @@ mod tests {
         let def_cpu = parse_dock_args(&base_args(&[])).unwrap();
         assert_eq!(def_cpu.cuda_mapping, CudaMappingKind::Auto);
 
-        let warp = parse_dock_args(&base_args(&[
-            "--backend",
-            "cuda",
-            "--cuda-kernels",
-            "rust",
-            "--cuda-mapping",
-            "warp",
-        ]))
-        .unwrap();
-        assert_eq!(warp.cuda_kernels, CudaKernelsKind::Rust);
+        let warp =
+            parse_dock_args(&base_args(&["--backend", "cuda", "--cuda-mapping", "warp"])).unwrap();
         assert_eq!(warp.cuda_mapping, CudaMappingKind::Warp);
 
+        for mapping in ["auto", "thread", "warp"] {
+            let err = parse_dock_args(&base_args(&["--cuda-mapping", mapping]))
+                .err()
+                .unwrap();
+            assert_eq!(
+                err,
+                usage_err("--cuda-mapping applies only to --backend cuda")
+            );
+        }
+
         for bad in [
-            vec!["--cuda-mapping", "warp"],
-            vec!["--backend", "cuda", "--cuda-mapping", "warp"],
             vec![
                 "--backend",
                 "cuda",
-                "--cuda-kernels",
-                "rust",
                 "--optimizer",
                 "opt02",
                 "--cuda-mapping",
@@ -7879,24 +7803,16 @@ mod tests {
                 "--cuda-mapping",
                 "thread",
             ],
-            vec![
-                "--backend",
-                "cuda",
-                "--cuda-kernels",
-                "rust",
-                "--cuda-mapping",
-                "block",
-            ],
+            vec!["--backend", "cuda", "--cuda-mapping", "block"],
         ] {
             let err = parse_dock_args(&base_args(&bad)).err().unwrap();
             assert_eq!(err.0, 2, "{bad:?}");
         }
 
-        // cpp / opt02 / explicit thread always resolve to ThreadPerPose
+        // Explicit thread and opt02 auto both resolve to ThreadPerPose.
         assert_eq!(
             resolve_cuda_local_opt_mapping(
-                CudaMappingKind::Auto,
-                CudaKernelsKind::Cpp,
+                CudaMappingKind::Thread,
                 OptimizerVariant::Opt00Bfgs,
                 40,
                 14,
@@ -7909,7 +7825,6 @@ mod tests {
         assert_eq!(
             resolve_cuda_local_opt_mapping(
                 CudaMappingKind::Auto,
-                CudaKernelsKind::Rust,
                 OptimizerVariant::Opt02CautiousLbfgs,
                 40,
                 14,
@@ -7922,7 +7837,6 @@ mod tests {
         assert_eq!(
             resolve_cuda_local_opt_mapping(
                 CudaMappingKind::Warp,
-                CudaKernelsKind::Rust,
                 OptimizerVariant::Opt01Lbfgs,
                 12,
                 1,
@@ -7932,12 +7846,11 @@ mod tests {
             ),
             GridKernelMapping::WarpPerPose
         );
-        // Rust Auto: small batch on large GPU -> WarpPerPose; huge batch of tiny rigid ligand -> ThreadPerPose;
-        // moderate flexible ligand -> WarpPerPose.
+        // Auto chooses warp for low occupancy or flexible ligands and thread
+        // for large batches of small ligands.
         assert_eq!(
             resolve_cuda_local_opt_mapping(
                 CudaMappingKind::Auto,
-                CudaKernelsKind::Rust,
                 OptimizerVariant::Opt00Bfgs,
                 12,
                 1,
@@ -7950,7 +7863,6 @@ mod tests {
         assert_eq!(
             resolve_cuda_local_opt_mapping(
                 CudaMappingKind::Auto,
-                CudaKernelsKind::Rust,
                 OptimizerVariant::Opt00Bfgs,
                 14,
                 2,
@@ -7963,7 +7875,6 @@ mod tests {
         assert_eq!(
             resolve_cuda_local_opt_mapping(
                 CudaMappingKind::Auto,
-                CudaKernelsKind::Rust,
                 OptimizerVariant::Opt01Lbfgs,
                 45,
                 14,
@@ -7985,10 +7896,7 @@ mod tests {
         cfg.optimizer = OptimizerVariant::Opt02CautiousLbfgs;
         assert_eq!(fallback_cuda_mapping_label(&cfg), "thread-per-pose");
         cfg.optimizer = OptimizerVariant::Opt00Bfgs;
-        cfg.cuda_kernels = CudaKernelsKind::Cpp;
-        assert_eq!(fallback_cuda_mapping_label(&cfg), "thread-per-pose");
         cfg.resident_mc = true;
-        cfg.cuda_kernels = CudaKernelsKind::Rust;
         assert_eq!(fallback_cuda_mapping_label(&cfg), "warp-per-chain");
     }
 
@@ -8083,7 +7991,6 @@ mod tests {
             out_dir: "unused".to_owned(),
             box_spec: BoxSpec::JsonFile(box_path.to_str().unwrap().to_owned()),
             backend: BackendKind::Cpu,
-            cuda_kernels: CudaKernelsKind::Cpp,
             cuda_mapping: CudaMappingKind::Auto,
             resident_mc: false,
             search_strategy: SearchStrategyKind::Mc,
@@ -8183,22 +8090,10 @@ mod tests {
         let search_box = load_box_json(box_path.to_str().unwrap()).unwrap();
         let session = CudaSession::new(0).unwrap();
 
-        for (scoring, mapping, kernels) in [
-            (
-                ScoringKind::Vina,
-                GridKernelMapping::ThreadPerPose,
-                CudaKernelsKind::Cpp,
-            ),
-            (
-                ScoringKind::Vina,
-                GridKernelMapping::WarpPerPose,
-                CudaKernelsKind::Rust,
-            ),
-            (
-                ScoringKind::Vinardo,
-                GridKernelMapping::ThreadPerPose,
-                CudaKernelsKind::Cpp,
-            ),
+        for (scoring, mapping) in [
+            (ScoringKind::Vina, GridKernelMapping::ThreadPerPose),
+            (ScoringKind::Vina, GridKernelMapping::WarpPerPose),
+            (ScoringKind::Vinardo, GridKernelMapping::ThreadPerPose),
         ] {
             let profile = scoring.profile();
             let system = build_molecular_system_with_profile(
@@ -8233,37 +8128,13 @@ mod tests {
                         .unwrap()
                 })
                 .collect();
-            let (gpu_grid, _) = match kernels {
-                CudaKernelsKind::Cpp => session
-                    .build_grid_on_device(
-                        header,
-                        &sites,
-                        cuda_profile.default_weights(),
-                        cuda_profile,
-                    )
-                    .unwrap(),
-                CudaKernelsKind::Rust => session
-                    .build_grid_on_device_rust(
-                        header,
-                        &sites,
-                        cuda_profile.default_weights(),
-                        cuda_profile,
-                    )
-                    .unwrap(),
-            };
+            let (gpu_grid, _) = session
+                .build_grid_on_device(header, &sites, cuda_profile.default_weights(), cuda_profile)
+                .unwrap();
             let desc = build_cuda_ligand_desc(&ligand, &system, scoring).unwrap();
-            let ws = match kernels {
-                CudaKernelsKind::Cpp => session
-                    .create_local_opt_workspace(&gpu_grid, &desc, cuda_profile.default_weights(), 4)
-                    .unwrap(),
-                CudaKernelsKind::Rust => GpuLocalOptWorkspace::new_rust(
-                    &gpu_grid,
-                    &desc,
-                    cuda_profile.default_weights(),
-                    4,
-                )
-                .unwrap(),
-            };
+            let ws = session
+                .create_local_opt_workspace(&gpu_grid, &desc, cuda_profile.default_weights(), 4)
+                .unwrap();
             let heavy_indices: Vec<usize> = ligand
                 .atoms
                 .iter()

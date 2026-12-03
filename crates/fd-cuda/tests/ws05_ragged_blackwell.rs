@@ -199,7 +199,7 @@ fn fixture_batch() -> FixtureBatch {
 }
 
 fn workspace(grid: &GpuReceptorGrid, request: &LigandRequest) -> GpuLocalOptWorkspace {
-    GpuLocalOptWorkspace::new_rust(grid, &request.ligand, WEIGHTS, request.poses.len()).unwrap()
+    GpuLocalOptWorkspace::new(grid, &request.ligand, WEIGHTS, request.poses.len()).unwrap()
 }
 
 fn solve(
@@ -427,9 +427,11 @@ fn live_ws05_ragged_blackwell() {
             r.options.max_evaluations,
         );
     }
-    let (grid, _) = session
-        .build_grid_on_device_rust(fixture.header, &fixture.sites, WEIGHTS, PROFILE)
+    let (grid, build) = session
+        .build_grid_on_device(fixture.header, &fixture.sites, WEIGHTS, PROFILE)
         .unwrap();
+    assert_eq!(build.ptx_source, "rust-bundled");
+    assert_eq!(grid.ptx_source(), "rust-bundled");
     let values = grid.read_values().unwrap();
     let mut workspaces: Vec<_> = requests.iter().map(|r| workspace(&grid, r)).collect();
     let one_shot =

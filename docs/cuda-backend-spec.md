@@ -1,16 +1,19 @@
 # CUDA backend specification
 
-Status as of 2026-12-02. CUDA C++ with bundled `sm_75` PTX is the current
-validated baseline. `fd-cuda` implements driver loading, device discovery,
+Status after owner-authorized Wave O17. Rust-authored bundled PTX is the sole
+CUDA kernel implementation and provenance (`rust-bundled`). `fd-cuda` implements driver loading, device discovery,
 pair and grid evaluation, device grid construction and batched local
 optimization. `ferrumdock status` reports build support. Explicit CUDA
 execution probes the driver and device at runtime.
 
-Rust is the preferred future kernel source language under evaluation with
-`cuda-oxide`, gated by CR-00 through CR-08. Rust-authored CUDA kernels remain
-proposed. `fd-cuda::heterogeneous` host packing is kernel-language-neutral.
-CR-01 and CR-02 gate the language choice for new heterogeneous cross-ligand
-and GPU-resident MC kernels. [CUDA Rust migration RFC](cuda-rust-migration.md),
+O17 removed the former seven-file CUDA C++ source/PTX implementation and the
+`--cuda-kernels` selector. The historical CR-08 comparison retains the measured
+Rust-vs-C++ evidence and unresolved parity gap; the owner decision selected the
+backend without claiming the broader promotion gates passed. Compute Sanitizer
+was unavailable on the O17 host, and wider CUDA validation remains open.
+`--cuda-mapping` and opt-in `--resident-mc` remain separate controls.
+`fd-cuda::heterogeneous` host packing is kernel-language-neutral.
+[CUDA Rust migration](cuda-rust-migration.md),
 [Device search increment](device-resident-search-next.md),
 [Recorded validation](release-checklist.md)
 
@@ -21,7 +24,7 @@ See [architecture.md](architecture.md) for scope, [chemistry-and-scoring.md](che
 The CUDA baseline includes batched energy and gradient evaluation for
 validated, prepared molecular inputs, with one receptor and one GPU per
 evaluation batch. Host Rust owns validation, scheduling, resource lifetime
-and diagnostics. CUDA C++ implements the numerical kernels.
+and diagnostics. Rust-authored bundled PTX implements the numerical kernels.
 
 The backend must meet these requirements.
 
@@ -35,10 +38,10 @@ The backend must meet these requirements.
 
 ## 2. Optional build and version record
 
-Ordinary builds embed the bundled PTX. The Rust driver loads the CUDA Driver
-API dynamically for explicit CUDA execution. `FD_CUDA_COMPILE_NVCC=1`
-uses `nvcc` to generate PTX in the Cargo build output directory. A default
-build must avoid invoking `nvcc`, probing a GPU, downloading a toolkit or
+Ordinary builds embed the Rust-authored bundled PTX. The Rust driver loads the CUDA Driver
+API dynamically for explicit CUDA execution. The isolated Rust PTX generator
+produces artifacts separately; the default build must avoid invoking that
+generator, probing a GPU, downloading a toolkit or
 linking CUDA libraries. [Kernel build and provenance](../kernels/README.md)
 
 The CUDA build must pin and record:
@@ -47,7 +50,7 @@ The CUDA build must pin and record:
 | --- | --- |
 | FerrumDock source | Commit, dirty-state flag, enabled features, kernel/source hashes |
 | Rust side | Rust compiler, target, build profile, FFI dependency versions if introduced |
-| Native side | CUDA toolkit/`nvcc`, host C++ compiler, C++ standard, linker configuration |
+| Native side | Rust device compiler/toolchain used to produce the checked-in PTX artifact |
 | Device code | Target architecture list, native binary versus PTX/JIT path, compilation flags |
 | Numerical policy | Scalar/accumulator precision, fused-operation and relaxed-math flags |
 | Runtime | Driver/runtime versions, device identifiers, actual capability/properties used |
@@ -73,16 +76,16 @@ Check all size additions, products, and integer conversions before allocating. V
 
 Preserve host identifiers even when sorting/bucketing changes device order. Keep an explicit permutation and inverse map. Conversion should not retype atoms, remove hydrogens, change charges, or rebuild pair exclusions.
 
-## 4. Proposed Rust/C boundary
+## 4. Rust PTX launch boundary
 
-The existing kernel ABI uses fixed C layouts from `fd_cuda_abi.h` and
-Rust launch wrappers in `fd-cuda`'s driver. The following design rules apply
-when extending the boundary with new descriptors and execution modes.
-[ABI header](../kernels/fd_cuda_abi.h), [Driver](../crates/fd-cuda/src/driver.rs)
+The current Rust PTX entrypoints are loaded through Rust launch wrappers in
+`fd-cuda`'s driver. The following design rules apply when extending that
+boundary with new descriptors and execution modes.
+[Rust PTX manifest](../kernels/rust-ptx/manifest.json), [Driver](../crates/fd-cuda/src/driver.rs)
 
 | Boundary field | Proposed representation | Required rule |
 | --- | --- | --- |
-| ABI header | Fixed-width version and structure-size fields | Reject incompatible versions/sizes; reserve fields explicitly |
+| ABI layout | Fixed-width version and structure-size fields | Reject incompatible versions/sizes; reserve fields explicitly |
 | Runtime/context | Opaque handle owned by the Rust wrapper | Created/destroyed through the same implementation |
 | Buffer view | Pointer/handle, element count, dtype, layout/stride | State host/device location, mutability, alignment, and byte extent |
 | Batch descriptor | Counts and pointers to fixed-layout arrays | Checked offsets; no hidden per-object heap ownership |
@@ -92,7 +95,7 @@ when extending the boundary with new descriptors and execution modes.
 
 Do not pass a Rust `Vec`, `String`, reference-counted object, trait object, or compiler-layout enum directly across this ABI. Use fixed-layout representations and explicit lengths, with ownership documented on every call. Native exceptions and Rust panics must not unwind across the boundary. Keep unsafe code in the smallest wrapper whose invariants can be reviewed; existing CPU numerical crates remain safe Rust.
 
-Mirror native structures with `repr(C)` wrappers and test size, alignment, and field offsets against native static assertions. Do not use packed layout to conceal an alignment mismatch. Define enum discriminants and reserved-field values explicitly. A Rust handle is not automatically safe to share across threads; document context/thread ownership and establish the conditions for any `Send`/`Sync` implementation.
+Use fixed layouts and test size, alignment, and field offsets against the device entrypoint contract. Do not use packed layout to conceal an alignment mismatch. Define enum discriminants and reserved-field values explicitly. A Rust handle is not automatically safe to share across threads; document context/thread ownership and establish the conditions for any `Send`/`Sync` implementation.
 
 A submission borrowing input buffers must keep them alive and immutable until the returned completion condition is reached. A caller cannot mutate or free those buffers simply because the enqueue call returned. An output allocation cannot be read by the host before completion. The API must specify whether it owns a stream or borrows one and whether a call synchronizes.
 

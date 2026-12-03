@@ -1,9 +1,9 @@
-//! FD-009 Blackwell optimizer and GPU receptor-grid benchmark.
+//! FD-009 Blackwell Rust CUDA optimizer and receptor-grid benchmark.
 //!
 //! Zero-dependency `--release` harness over the four prepared real-PDB
 //! complexes in `fixtures/pdb_complexes/` (`3ptb`, `1stp`, `1hsg`, `10gs`):
 //!
-//! * Part A: device receptor-grid build (`CudaSession::build_grid_on_device`,
+//! * Part A: device receptor-grid build (`CudaSession::build_grid_on_device_rust`,
 //!   0.375 A, Vina and Vinardo) vs a single-thread FP64 CPU reference build.
 //! * Part B: matched-start batched local optimization (OPT-00..OPT-03) from the
 //!   same seeded 64 poses, `max_evaluations = 128`.
@@ -14,7 +14,7 @@
 //! Usage:
 //!   cargo build --release -p fd-cli --bin ferrumdock -p fd-cuda --example fd009_optimizer_bench
 //!   target/release/examples/fd009_optimizer_bench \
-//!     --ferrumdock-bin target/release/ferrumdock --json benchmarks/fd009_manifest.json
+//!     --ferrumdock-bin target/release/ferrumdock --json /tmp/fd009-rust-optimizer.json
 //!
 //! Other options: `--fixtures DIR`, `--max-seconds N` (Part C stops launching
 //! runs after this wall time, default 600), `--grid-repeats N` (default 5),
@@ -24,9 +24,9 @@
 
 use fd_cuda::{
     CudaLocalOptimizerVariant, CudaScoringProfile, CudaSession, FdAtomSiteF32, FdGridHeaderF32,
-    FdIntraPairU32, FdLigandAtomTemplateF32, FdLocalOptAtomF32, LocalOptLigandDesc,
-    LocalOptOptions, LocalOptPoseF32, LocalOptTermination, LocalOptVariantParams, TorsionJointDesc,
-    FD_LBFGS_MAX_HISTORY, FD_NO_XS_TYPE,
+    FdIntraPairU32, FdLigandAtomTemplateF32, FdLocalOptAtomF32, GpuLocalOptWorkspace,
+    LocalOptLigandDesc, LocalOptOptions, LocalOptPoseF32, LocalOptTermination,
+    LocalOptVariantParams, TorsionJointDesc, FD_LBFGS_MAX_HISTORY, FD_NO_XS_TYPE,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::env;
@@ -37,6 +37,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
+const RUST_PTX_SOURCE: &str = "rust-bundled";
+const RUST_PTX: &str = include_str!("../../../kernels/rust-ptx/fd_cuda_kernels.ptx");
 const COMPLEX_IDS: [&str; 4] = ["3ptb", "1stp", "1hsg", "10gs"];
 const GRID_SPACING: f64 = 0.375;
 const BOX_PENALTY_STIFFNESS: f64 = 1000.0;
@@ -1285,16 +1287,17 @@ fn run_grid_part(
     let weights = profile.default_weights();
     // One untimed warm-up build (module JIT, allocator, clocks).
     let _ = session
-        .build_grid_on_device(header, &sites, weights, profile)
+        .build_grid_on_device_rust(header, &sites, weights, profile)
         .expect("warm-up grid build");
     let (mut kernel, mut wall, mut htod, mut dtoh) = (vec![], vec![], vec![], vec![]);
     let mut last = None;
     for _ in 0..repeats {
         let t = Instant::now();
         let (grid, timing) = session
-            .build_grid_on_device(header, &sites, weights, profile)
+            .build_grid_on_device_rust(header, &sites, weights, profile)
             .expect("grid build");
         wall.push(t.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(timing.ptx_source, RUST_PTX_SOURCE);
         kernel.push(timing.kernel_ms);
         htod.push(timing.htod_ms);
         dtoh.push(timing.dtoh_ms);
@@ -1375,16 +1378,15 @@ fn variant_label(v: CudaLocalOptimizerVariant) -> &'static str {
 }
 
 fn run_opt_part(
-    session: &CudaSession,
     fx: &Fixture,
     profile: CudaScoringProfile,
     grid: &fd_cuda::GpuReceptorGrid,
     poses: &[LocalOptPoseF32],
 ) -> J {
     let desc = build_ligand_desc(fx, profile);
-    let mut ws = session
-        .create_local_opt_workspace(grid, &desc, profile.default_weights(), poses.len())
-        .expect("workspace");
+    let mut ws =
+        GpuLocalOptWorkspace::new_rust(grid, &desc, profile.default_weights(), poses.len())
+            .expect("workspace");
     let params = LocalOptVariantParams::default();
     let base = LocalOptOptions {
         max_evaluations: LOCAL_EVALS,
@@ -1437,6 +1439,7 @@ fn run_opt_part(
             }
         }
         let res = first.expect("one repeat");
+        assert_eq!(res.timing.ptx_source, RUST_PTX_SOURCE);
         device.get_or_insert_with(|| res.timing.clone());
         let energies: Vec<f64> = res
             .results
@@ -1535,7 +1538,6 @@ fn run_opt_part(
 }
 
 fn run_opt01_history_ablation(
-    session: &CudaSession,
     fx: &Fixture,
     profile: CudaScoringProfile,
     grid: &fd_cuda::GpuReceptorGrid,
@@ -1543,9 +1545,9 @@ fn run_opt01_history_ablation(
     histories: &[u32],
 ) -> J {
     let desc = build_ligand_desc(fx, profile);
-    let mut ws = session
-        .create_local_opt_workspace(grid, &desc, profile.default_weights(), poses.len())
-        .expect("workspace");
+    let mut ws =
+        GpuLocalOptWorkspace::new_rust(grid, &desc, profile.default_weights(), poses.len())
+            .expect("workspace");
     let base = LocalOptOptions {
         max_evaluations: LOCAL_EVALS,
         ..LocalOptOptions::default()
@@ -1603,6 +1605,7 @@ fn run_opt01_history_ablation(
                 ]));
             }
             Ok(warm_res) => {
+                assert_eq!(warm_res.timing.ptx_source, RUST_PTX_SOURCE);
                 drop(warm_res);
                 let (mut kernel, mut wall) = (vec![], vec![]);
                 let mut first = None;
@@ -1756,7 +1759,7 @@ struct DockOut {
     automorphism_count: usize,
     automorphism_exact: bool,
     cuda_device: String,
-    /// `ptx=` token of the `cuda_device` line; only `bundled` is accepted.
+    /// `ptx=` token of the `cuda_device` line; only `rust-bundled` is accepted.
     ptx_source: Option<String>,
 }
 
@@ -1775,7 +1778,7 @@ impl DockOut {
             && fin(self.rmsd_min)
             && fin(self.sym_rmsd_top1)
             && fin(self.sym_rmsd_min)
-            && self.ptx_source.as_deref() == Some("bundled")
+            && self.ptx_source.as_deref() == Some(RUST_PTX_SOURCE)
     }
 
     fn missing_metrics(&self) -> String {
@@ -1790,7 +1793,10 @@ impl DockOut {
             ("rmsd_min", fin(self.rmsd_min)),
             ("sym_rmsd_top1", fin(self.sym_rmsd_top1)),
             ("sym_rmsd_min", fin(self.sym_rmsd_min)),
-            ("ptx_source", self.ptx_source.as_deref() == Some("bundled")),
+            (
+                "ptx_source",
+                self.ptx_source.as_deref() == Some(RUST_PTX_SOURCE),
+            ),
         ]
         .iter()
         .filter(|(_, ok)| !ok)
@@ -1838,12 +1844,13 @@ fn opt_s(x: Option<&str>) -> J {
     x.map_or(J::Null, s)
 }
 
-/// Extracts the `ptx=<value>` token from a `cuda_device` value such as
-/// `NAME (sm, CC 12.0, driver 13000, ptx=bundled)`.
+/// Reads the PTX provenance field from the CLI device tuple, independently of
+/// the positions of the other fields.
 fn parse_cuda_ptx_source(device: &str) -> Option<String> {
-    let inner = device.trim().strip_suffix(')')?;
-    let tail = inner.rsplit([',', '(']).next()?.trim();
-    tail.strip_prefix("ptx=")
+    let (_, inner) = device.trim().strip_suffix(')')?.rsplit_once('(')?;
+    inner
+        .split(',')
+        .find_map(|field| field.trim().strip_prefix("ptx="))
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(str::to_string)
@@ -2029,9 +2036,9 @@ fn run_dock(
         }
     }
     let _ = fs::remove_dir_all(&out_dir);
-    if out.ran && out.error.is_empty() && out.ptx_source.as_deref() != Some("bundled") {
+    if out.ran && out.error.is_empty() && out.ptx_source.as_deref() != Some(RUST_PTX_SOURCE) {
         out.error = format!(
-            "ferrumdock binary must report ptx=bundled (got {}); rebuild without FD_CUDA_COMPILE_NVCC so manifest PTX headers match executed kernels",
+            "ferrumdock binary must report ptx={RUST_PTX_SOURCE} (got {}); use the Rust CUDA build of ferrumdock from this checkout",
             out.ptx_source.as_deref().unwrap_or("none")
         );
     }
@@ -2144,11 +2151,8 @@ fn ptx_header(ptx: &str) -> String {
     let mut parts = Vec::new();
     for line in ptx.lines() {
         let l = line.trim();
-        if l.starts_with("// Cuda compilation tools")
-            || l.starts_with(".version")
-            || l.starts_with(".target")
-        {
-            parts.push(l.trim_start_matches("// ").to_string());
+        if l.starts_with(".version") || l.starts_with(".target") || l.starts_with(".address_size") {
+            parts.push(l);
         }
     }
     parts.join("; ")
@@ -2464,13 +2468,6 @@ fn main() {
         }
     }
     let device = device_timing.expect("device timing");
-    if device.ptx_source != "bundled" {
-        eprintln!(
-            "fd009_optimizer_bench requires bundled PTX (got ptx_source={}); unset FD_CUDA_COMPILE_NVCC so manifest headers match the executed kernels",
-            device.ptx_source
-        );
-        std::process::exit(2);
-    }
 
     println!("== Part B: matched-start local optimization ({NUM_POSES} poses, max_evaluations={LOCAL_EVALS}) ==");
     let mut opt_rows = Vec::new();
@@ -2481,7 +2478,7 @@ fn main() {
         let profile = PROFILES[pi];
         let seed = POSE_SEED ^ (fi as u64).wrapping_mul(0x9e37_79b9);
         let poses = generate_start_poses(fx, NUM_POSES, seed);
-        let row = run_opt_part(&session, fx, profile, &grids[&(fi, pi)], &poses);
+        let row = run_opt_part(fx, profile, &grids[&(fi, pi)], &poses);
         if let J::Obj(items) = &row {
             if let Some((_, J::Arr(vs))) = items.iter().find(|(k, _)| k == "variants") {
                 for v in vs {
@@ -2513,14 +2510,8 @@ fn main() {
         }
         opt_rows.push(row);
 
-        let h_row = run_opt01_history_ablation(
-            &session,
-            fx,
-            profile,
-            &grids[&(fi, pi)],
-            &poses,
-            &lbfgs_histories,
-        );
+        let h_row =
+            run_opt01_history_ablation(fx, profile, &grids[&(fi, pi)], &poses, &lbfgs_histories);
         if let J::Obj(items) = &h_row {
             if let Some((_, J::Arr(hs))) = items.iter().find(|(k, _)| k == "histories") {
                 for h in hs {
@@ -2710,11 +2701,10 @@ fn main() {
         ),
     ]);
 
-    let gpu_ptx = ptx_header(include_str!("../../../kernels/vina_local_opt.ptx"));
-    let grid_ptx = ptx_header(include_str!("../../../kernels/vina_grid_eval.ptx"));
+    let rust_ptx_header = ptx_header(RUST_PTX);
     let total_s = started.elapsed().as_secs_f64();
     let manifest = obj(vec![
-        ("schema", s("fd009-optimizer-bench-v1")),
+        ("schema", s("fd009-optimizer-bench-v2")),
         ("task", s("FD-009")),
         (
             "environment",
@@ -2727,9 +2717,9 @@ fn main() {
                 ),
                 ("nvidia_smi_driver", s(&tool_output("nvidia-smi", &["--query-gpu=driver_version", "--format=csv,noheader"]))),
                 ("ptx_source", s(device.ptx_source)),
-                ("local_opt_ptx", s(&gpu_ptx)),
-                ("grid_ptx", s(&grid_ptx)),
-                ("math", s("Default NVVM/nvcc math recorded per-kernel in local_opt_ptx and grid_ptx (FMA contraction on, IEEE div/sqrt, no flush-to-zero); PTX JIT-compiled by the CUDA driver for the target device")),
+                ("rust_ptx_header", s(&rust_ptx_header)),
+                ("rust_ptx_sha256", s(&fd_chem::sha256_hex(RUST_PTX.as_bytes()))),
+                ("math", s("cuda-oxide LLVM NVPTX bundle, JIT-compiled by the CUDA driver for the target device. Build provenance in kernels/rust-ptx/manifest.json")),
                 ("precision", s("FP32 pose/local-opt; FP64 accumulation in grid build (stored FP32)")),
                 ("rustc", s(&tool_output("rustc", &["--version"]))),
                 ("git_head", s(&tool_output("git", &["rev-parse", "--short=12", "HEAD"]))),
@@ -2812,18 +2802,18 @@ mod ptx_source_tests {
     }
 
     #[test]
-    fn only_bundled_ptx_completes() {
-        let dev = |p: &str| format!("GPU (sm_120, CC 12.0, driver 13000{p})");
+    fn only_rust_bundled_ptx_completes() {
+        let dev =
+            |p: &str| format!("GPU (sm_120, CC 12.0, driver 13000{p}, mapping=thread-per-pose)");
+        let rust = dev(", ptx=rust-bundled");
         assert_eq!(
-            parse_cuda_ptx_source(&dev(", ptx=bundled")).as_deref(),
-            Some("bundled")
+            parse_cuda_ptx_source(&rust).as_deref(),
+            Some("rust-bundled")
         );
-        assert!(complete(&dev(", ptx=bundled")).completed());
-        assert_eq!(
-            parse_cuda_ptx_source(&dev(", ptx=nvcc")).as_deref(),
-            Some("nvcc")
-        );
-        assert!(!complete(&dev(", ptx=nvcc")).completed());
+        assert!(complete(&rust).completed());
+        for old_source in [", ptx=bundled", ", ptx=nvcc"] {
+            assert!(!complete(&dev(old_source)).completed());
+        }
         assert_eq!(parse_cuda_ptx_source(&dev("")), None);
         let missing = complete(&dev(""));
         assert!(!missing.completed());

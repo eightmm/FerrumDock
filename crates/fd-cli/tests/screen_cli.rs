@@ -1068,6 +1068,11 @@ fn cpu_manifest_reports_no_cuda_devices() {
     assert!(batch.contains("\"devices\": 0,"), "{batch}");
     assert!(batch.contains("\"device_ordinals\": [],"), "{batch}");
     assert!(batch.contains("\"routing\": \"cpu\""), "{batch}");
+    assert!(batch.contains("\"cuda_kernels\": \"none\""), "{batch}");
+    assert!(!batch.contains("\"ptx_source\""), "{batch}");
+    let task = fs::read_to_string(out.join("tasks/a/manifest.json")).unwrap();
+    assert!(!task.contains("\"cuda_kernels\""), "{task}");
+    assert!(task.contains("\"cuda_execution\": null"), "{task}");
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -1126,15 +1131,21 @@ fn resident_mc_screen_options_validate_before_io() {
         assert_eq!(output.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
     }
-    let cpp = fd_cuda::multi_gpu::GridKey::new("same", fd_cuda::CudaScoringProfile::Vina);
-    let rust = fd_cuda::multi_gpu::GridKey::with_kernel(
-        "same",
-        fd_cuda::CudaScoringProfile::Vina,
-        "rust",
-        fd_cuda::grid_ptx_sha256(true),
-    );
-    assert_ne!(cpp, rust);
-    assert_ne!(cpp.ptx_sha256, rust.ptx_sha256);
+}
+
+#[test]
+fn cuda_grid_key_uses_bundled_rust_ptx_digest() {
+    let grid = fd_cuda::multi_gpu::GridKey::new("same", fd_cuda::CudaScoringProfile::Vina);
+    assert_eq!(grid.kernel_impl, "rust");
+    assert_eq!(grid.ptx_sha256, fd_cuda::grid_ptx_sha256());
+    let mut changed_ptx = grid.clone();
+    let first_hex = if grid.ptx_sha256.starts_with('0') {
+        "1"
+    } else {
+        "0"
+    };
+    changed_ptx.ptx_sha256.replace_range(..1, first_hex);
+    assert_ne!(changed_ptx, grid);
 }
 
 #[test]
@@ -1201,10 +1212,12 @@ fn live_gpu_screen_four_complexes_resident_mc_with_cached_device_grids() {
         assert_task_artifacts(&out, id);
         let text = fs::read_to_string(out.join("tasks").join(id).join("manifest.json")).unwrap();
         assert!(text.contains("\"ptx_source\": \"rust-bundled\""), "{id}");
+        assert!(text.contains("\"cuda_kernels\": \"rust\""), "{id}");
     }
     let batch_manifest = fs::read_to_string(out.join("batch_manifest.json")).unwrap();
     assert!(batch_manifest.contains("\"resident_mc\": true"));
     assert!(batch_manifest.contains("\"cuda_kernels\": \"rust\""));
+    assert!(batch_manifest.contains("\"ptx_source\": \"rust-bundled\""));
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1270,6 +1283,15 @@ fn live_gpu_screen_homogeneous_batch_packed_matches_sequential() {
             assert_eq!(a["total_evaluations"], b["total_evaluations"]);
             assert_eq!(a["modes_written"], b["modes_written"]);
         }
+        let batch = fs::read_to_string(out_packed.join("batch_manifest.json")).unwrap();
+        assert!(batch.contains("\"cuda_kernels\": \"rust\""), "{label}");
+        assert!(
+            batch.contains("\"ptx_source\": \"rust-bundled\""),
+            "{label}"
+        );
+        let task = fs::read_to_string(out_packed.join("tasks/3ptb-100/manifest.json")).unwrap();
+        assert!(task.contains("\"cuda_kernels\": \"rust\""), "{label}");
+        assert!(task.contains("\"ptx_source\": \"rust-bundled\""), "{label}");
 
         fs::remove_dir_all(dir).unwrap();
     }

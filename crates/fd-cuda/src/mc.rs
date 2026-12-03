@@ -461,14 +461,13 @@ impl GpuMcWorkspace {
         {
             use std::sync::Arc;
             let context = Arc::clone(grid.context());
-            let module = grid.rust_module()?;
             let info = grid.info();
             let device_shape = (info.compute_major, info.multiprocessor_count);
             let mode = match warp_policy {
                 McWarpPolicy::Auto => McChunkMode::Legacy,
                 McWarpPolicy::Fixed(mode) => mode,
             };
-            let kernel = crate::driver::CudaMcKernel::load(&module, mode)?;
+            let kernel = crate::driver::CudaMcKernel::load(&context, mode)?;
             let stream = crate::CudaStream::create(Arc::clone(&context))?;
 
             let num_atoms = ligand.atoms.len();

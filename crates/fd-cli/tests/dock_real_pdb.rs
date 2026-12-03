@@ -550,8 +550,6 @@ fn live_gpu_dock_3ptb_rust_kernels_reports_rust_bundled_provenance() {
         "64",
         "--backend",
         "cuda",
-        "--cuda-kernels",
-        "rust",
     ]);
     assert!(
         output.status.success(),
@@ -1938,8 +1936,6 @@ fn live_gpu_dock_rust_warp_mapping_3ptb_and_1hsg() {
             "0.5",
             "--backend",
             "cuda",
-            "--cuda-kernels",
-            "rust",
             "--cuda-mapping",
             mapping,
         ]);
@@ -1976,7 +1972,7 @@ fn live_gpu_dock_rust_warp_mapping_3ptb_and_1hsg() {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    // Verify that packed multi-seed execution with `--cuda-kernels rust --cuda-mapping auto`
+    // Verify that packed multi-seed execution with `--cuda-mapping auto`
     // resolves the exact same mapping as solo execution and preserves bit-identical outcomes
     // and config_sha256.
     let dir_solo = temp_dir("gpu-rust-auto-solo");
@@ -2010,8 +2006,6 @@ fn live_gpu_dock_rust_warp_mapping_3ptb_and_1hsg() {
         "0.5",
         "--backend",
         "cuda",
-        "--cuda-kernels",
-        "rust",
         "--cuda-mapping",
         "auto",
     ]);
@@ -2046,8 +2040,6 @@ fn live_gpu_dock_rust_warp_mapping_3ptb_and_1hsg() {
         "0.5",
         "--backend",
         "cuda",
-        "--cuda-kernels",
-        "rust",
         "--cuda-mapping",
         "auto",
     ]);
@@ -2066,6 +2058,9 @@ fn live_gpu_dock_rust_warp_mapping_3ptb_and_1hsg() {
     let packed_manifest = fs::read_to_string(packed_seed_dir.join("manifest.json")).unwrap();
     assert!(solo_manifest.contains("\"cuda_mapping\": \"warp-per-pose\""));
     assert!(packed_manifest.contains("\"cuda_mapping\": \"warp-per-pose\""));
+    let summary = fs::read_to_string(dir_packed.join("multi_seed_manifest.json")).unwrap();
+    assert!(summary.contains("\"cuda_kernels\": \"rust\""));
+    assert!(summary.contains("\"ptx_source\": \"rust-bundled\""));
     let extract_line = |text: &str, key: &str| {
         text.lines()
             .find(|l| l.contains(key))
@@ -2192,6 +2187,8 @@ fn cpu_dock_3ptb_lga_csa_and_symmetry_rmsd_end_to_end() {
     let ms_manifest = fs::read_to_string(ms_dir.join("multi_seed_manifest.json")).unwrap();
     assert!(ms_manifest.contains("\"search_strategy\": \"csa@1\""));
     assert!(ms_manifest.contains("\"rmsd_metric\": \"symmetry\""));
+    assert!(ms_manifest.contains("\"cuda_kernels\": \"none\""));
+    assert!(!ms_manifest.contains("\"ptx_source\""));
     assert!(ms_manifest.contains("\"seeds_completed\": 2"));
     fs::remove_dir_all(&ms_dir).unwrap();
 }
@@ -2203,12 +2200,12 @@ fn live_gpu_dock_3ptb_lga_csa_and_symmetry_rmsd() {
     let lig = complex_file("3ptb", "ligand.fdmol").display().to_string();
     let box_json = complex_file("3ptb", "box.json").display().to_string();
 
-    for (strategy, expected_id, kernels) in [
-        ("lga", "lga@1", "cpp"),
-        ("lga", "lga@1", "rust"),
-        ("csa", "csa@1", "rust"),
+    for (strategy, expected_id, mapping) in [
+        ("lga", "lga@1", "thread"),
+        ("lga", "lga@1", "auto"),
+        ("csa", "csa@1", "auto"),
     ] {
-        let dir = temp_dir(&format!("gpu-3ptb-{strategy}-{kernels}"));
+        let dir = temp_dir(&format!("gpu-3ptb-{strategy}-{mapping}"));
         let out = bin(&[
             "dock",
             "--receptor",
@@ -2233,10 +2230,8 @@ fn live_gpu_dock_3ptb_lga_csa_and_symmetry_rmsd() {
             "0.5",
             "--backend",
             "cuda",
-            "--cuda-kernels",
-            kernels,
             "--cuda-mapping",
-            "auto",
+            mapping,
             "--search-strategy",
             strategy,
             "--rmsd-metric",
@@ -2244,21 +2239,17 @@ fn live_gpu_dock_3ptb_lga_csa_and_symmetry_rmsd() {
         ]);
         assert!(
             out.status.success(),
-            "gpu {strategy}/{kernels} failed: {}",
+            "gpu {strategy}/{mapping} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
         let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
         assert!(manifest.contains(&format!("\"search_strategy\": \"{expected_id}\"")));
         assert!(manifest.contains("\"rmsd_metric\": \"symmetry\""));
         assert!(!manifest.contains("\"cuda_execution\": null"));
-        assert!(manifest.contains(&format!("\"cuda_kernels\": \"{kernels}\"")));
-        if kernels == "rust" {
-            assert!(manifest.contains("\"ptx_source\": \"rust-bundled\""));
-        } else {
-            assert!(
-                manifest.contains("\"ptx_source\": \"bundled\"")
-                    || manifest.contains("\"ptx_source\": \"nvcc\"")
-            );
+        assert!(manifest.contains("\"cuda_kernels\": \"rust\""));
+        assert!(manifest.contains("\"ptx_source\": \"rust-bundled\""));
+        if mapping == "thread" {
+            assert!(manifest.contains("\"cuda_mapping\": \"thread-per-pose\""));
         }
         let (reported, _) = verify_complex_outputs(
             &dir,
@@ -2271,7 +2262,7 @@ fn live_gpu_dock_3ptb_lga_csa_and_symmetry_rmsd() {
         );
         assert!(
             reported < 0.0,
-            "gpu {strategy}/{kernels} reported={reported}"
+            "gpu {strategy}/{mapping} reported={reported}"
         );
         fs::remove_dir_all(&dir).unwrap();
     }

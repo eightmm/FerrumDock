@@ -1,229 +1,29 @@
-use fd_chem::{build_molecular_system_with_profile, load_prepared_molecule, PreparedMolecule};
-use fd_core::{Pose, UnitQuaternion, Vec3};
+mod cr_support;
+
+use cr_support::{assert_pose_energy, cpu_grid_for, load_complex, to_core_pose};
+use fd_core::{UnitQuaternion, Vec3};
 use fd_cuda::{
     probe_cuda_devices, CudaLocalOptimizerVariant, CudaScoringProfile, CudaSession,
-    FdGridHeaderF32, FdIntraPairU32, FdLocalOptAtomF32, GpuLocalOptWorkspace, GpuReceptorGrid,
-    GridKernelMapping, LocalOptLigandDesc, LocalOptOptions, LocalOptPoseF32, LocalOptVariantParams,
-    TorsionJointDesc, FD_NO_XS_TYPE,
+    GpuLocalOptWorkspace, GridKernelMapping, LocalOptOptions, LocalOptPoseF32, LocalOptTermination,
+    LocalOptVariantParams,
 };
-use fd_scoring::{MolecularSystem, ScoringProfileId, SearchBox, VinaPairScorer, XsSiteTemplate};
-use std::fs;
-use std::path::{Path, PathBuf};
+use fd_optim::rmsd::direct_rmsd;
+use fd_scoring::{GridEvalScratch, MolecularSystem, PreparedGridEvaluator};
 
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root")
-        .to_path_buf()
-}
-
-fn parse_box_json(json: &str) -> ([f64; 3], [f64; 3]) {
-    let parse_triple = |key: &str| {
-        let after = json
-            .split_once(&format!("\"{key}\":"))
-            .unwrap_or_else(|| panic!("missing {key}"))
-            .1;
-        let inner = after
-            .split_once('[')
-            .expect(key)
-            .1
-            .split_once(']')
-            .expect(key)
-            .0;
-        let v: Vec<f64> = inner
-            .split(',')
-            .map(|s| s.trim().parse().expect("box float"))
-            .collect();
-        [v[0], v[1], v[2]]
+fn heavy_atom_rmsd(system: &MolecularSystem, a: &LocalOptPoseF32, b: &LocalOptPoseF32) -> f64 {
+    let heavy_coords = |pose| {
+        let mut coords = vec![Vec3::ZERO; system.kinematics.reference_coords().len()];
+        system
+            .kinematics
+            .apply_pose(&to_core_pose(pose), &mut coords)
+            .unwrap();
+        system
+            .ligand_sites
+            .iter()
+            .map(|site| coords[site.atom_index])
+            .collect::<Vec<_>>()
     };
-    (parse_triple("center"), parse_triple("size"))
-}
-
-fn build_ligand_desc(ligand: &PreparedMolecule, system: &MolecularSystem) -> LocalOptLigandDesc {
-    let mut atoms = Vec::with_capacity(ligand.atoms.len());
-    for (idx, atom) in ligand.atoms.iter().enumerate() {
-        let pos = atom.raw.position_angstrom;
-        let entry = match atom.xs_type {
-            Some(xs) => {
-                let type_id = xs as u8;
-                let tmpl =
-                    XsSiteTemplate::from_type_id_with_profile(idx, type_id, ScoringProfileId::Vina)
-                        .expect("valid XS type");
-                let flags = u32::from(tmpl.hydrophobic)
-                    | (u32::from(tmpl.donor) << 1)
-                    | (u32::from(tmpl.acceptor) << 2);
-                FdLocalOptAtomF32 {
-                    ref_x: pos.x as f32,
-                    ref_y: pos.y as f32,
-                    ref_z: pos.z as f32,
-                    radius: tmpl.radius_angstrom as f32,
-                    type_id: u32::from(type_id),
-                    flags,
-                    _pad0: 0,
-                    _pad1: 0,
-                }
-            }
-            None => FdLocalOptAtomF32 {
-                ref_x: pos.x as f32,
-                ref_y: pos.y as f32,
-                ref_z: pos.z as f32,
-                radius: 0.0,
-                type_id: FD_NO_XS_TYPE,
-                flags: 0,
-                _pad0: 0,
-                _pad1: 0,
-            },
-        };
-        atoms.push(entry);
-    }
-    let p = system.kinematics.pivot_ref();
-    let joints = system
-        .kinematics
-        .joints()
-        .iter()
-        .map(|j| TorsionJointDesc {
-            parent_atom: j.parent_atom as u32,
-            child_atom: j.child_atom as u32,
-            moving_atoms: j.moving_atoms.iter().map(|&m| m as u32).collect(),
-        })
-        .collect();
-    let intra_pairs = system
-        .intra_pairs
-        .iter()
-        .map(|&(a, b)| FdIntraPairU32 {
-            atom_a: system.ligand_sites[a].atom_index as u32,
-            atom_b: system.ligand_sites[b].atom_index as u32,
-        })
-        .collect();
-    let desc = LocalOptLigandDesc {
-        atoms,
-        pivot_ref: [p.x as f32, p.y as f32, p.z as f32],
-        joints,
-        intra_pairs,
-    };
-    desc.validate().expect("valid ligand desc");
-    desc
-}
-
-fn to_core_pose(p: &LocalOptPoseF32) -> Pose {
-    Pose {
-        translation: Vec3::new(
-            f64::from(p.translation[0]),
-            f64::from(p.translation[1]),
-            f64::from(p.translation[2]),
-        ),
-        orientation: UnitQuaternion::new_normalized(
-            f64::from(p.orientation[0]),
-            f64::from(p.orientation[1]),
-            f64::from(p.orientation[2]),
-            f64::from(p.orientation[3]),
-        )
-        .expect("unit quaternion"),
-        torsions: p.torsions.iter().map(|&v| f64::from(v)).collect(),
-    }
-}
-
-fn heavy_atom_rmsd(
-    ligand: &PreparedMolecule,
-    system: &MolecularSystem,
-    a: &LocalOptPoseF32,
-    b: &LocalOptPoseF32,
-) -> f64 {
-    let n = ligand.atoms.len();
-    let mut ca = vec![Vec3::ZERO; n];
-    let mut cb = vec![Vec3::ZERO; n];
-    system
-        .kinematics
-        .apply_pose(&to_core_pose(a), &mut ca)
-        .expect("apply pose a");
-    system
-        .kinematics
-        .apply_pose(&to_core_pose(b), &mut cb)
-        .expect("apply pose b");
-    let mut sq = 0.0_f64;
-    let mut count = 0usize;
-    for (idx, atom) in ligand.atoms.iter().enumerate() {
-        if atom.xs_type.is_some() {
-            let d = ca[idx] - cb[idx];
-            sq += d.dot(d);
-            count += 1;
-        }
-    }
-    (sq / count as f64).sqrt()
-}
-
-struct ComplexFixture {
-    name: &'static str,
-    ligand: PreparedMolecule,
-    system: MolecularSystem,
-    lig_desc: LocalOptLigandDesc,
-    gpu_grid: GpuReceptorGrid,
-}
-
-fn load_complex(session: &CudaSession, name: &'static str) -> ComplexFixture {
-    let dir = repo_root().join("fixtures/pdb_complexes").join(name);
-    let receptor = load_prepared_molecule(&dir.join("receptor.fdmol")).expect("receptor");
-    let ligand = load_prepared_molecule(&dir.join("ligand.fdmol")).expect("ligand");
-    let (center, size) = parse_box_json(&fs::read_to_string(dir.join("box.json")).expect("box"));
-    let search_box = SearchBox {
-        center: Vec3::new(center[0], center[1], center[2]),
-        size: Vec3::new(size[0], size[1], size[2]),
-        penalty_stiffness: 1000.0,
-    };
-    let system = build_molecular_system_with_profile(
-        &receptor,
-        &ligand,
-        search_box,
-        VinaPairScorer::for_profile(ScoringProfileId::Vina),
-        ScoringProfileId::Vina,
-    )
-    .expect("system");
-
-    let spacing = 0.5_f64;
-    let min_corner = search_box.min_corner();
-    let max_corner = search_box.max_corner();
-    let header = FdGridHeaderF32 {
-        origin_x: min_corner.x as f32,
-        origin_y: min_corner.y as f32,
-        origin_z: min_corner.z as f32,
-        spacing: spacing as f32,
-        nx: ((size[0] / spacing).round() as u32) + 1,
-        ny: ((size[1] / spacing).round() as u32) + 1,
-        nz: ((size[2] / spacing).round() as u32) + 1,
-        num_types: 19,
-        box_min_x: min_corner.x as f32,
-        box_min_y: min_corner.y as f32,
-        box_min_z: min_corner.z as f32,
-        box_max_x: max_corner.x as f32,
-        box_max_y: max_corner.y as f32,
-        box_max_z: max_corner.z as f32,
-        penalty_stiffness: search_box.penalty_stiffness as f32,
-    };
-    let weights = CudaScoringProfile::Vina.default_weights();
-    let gpu_sites: Vec<_> = system
-        .receptor_sites
-        .iter()
-        .map(|(pos, site)| {
-            CudaScoringProfile::Vina
-                .xs_site(
-                    u32::from(site.xs_type_id),
-                    [pos.x as f32, pos.y as f32, pos.z as f32],
-                )
-                .unwrap()
-        })
-        .collect();
-    let (gpu_grid, _) = session
-        .build_grid_on_device(header, &gpu_sites, weights, CudaScoringProfile::Vina)
-        .expect("build grid");
-    let lig_desc = build_ligand_desc(&ligand, &system);
-    ComplexFixture {
-        name,
-        ligand,
-        system,
-        lig_desc,
-        gpu_grid,
-    }
+    direct_rmsd(&heavy_coords(a), &heavy_coords(b)).expect("receptor-frame RMSD")
 }
 
 fn generate_poses(num_poses: usize, num_torsions: usize) -> Vec<LocalOptPoseF32> {
@@ -262,7 +62,7 @@ fn median(mut xs: Vec<f64>) -> f64 {
 
 #[test]
 #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
-fn live_blackwell_coop_warp_vs_thread_parity_and_bench() {
+fn live_cuda_cooperative_local_opt_matches_cpu_and_thread() {
     let devices = probe_cuda_devices().expect("probe CUDA devices");
     let dev = &devices[0];
     println!(
@@ -277,8 +77,8 @@ fn live_blackwell_coop_warp_vs_thread_parity_and_bench() {
     let session = CudaSession::new(0).expect("create session");
 
     let fixtures = [
-        load_complex(&session, "3ptb"),
-        load_complex(&session, "1hsg"),
+        load_complex(&session, "3ptb", CudaScoringProfile::Vina),
+        load_complex(&session, "1hsg", CudaScoringProfile::Vina),
     ];
 
     for fx in &fixtures {
@@ -295,12 +95,41 @@ fn live_blackwell_coop_warp_vs_thread_parity_and_bench() {
         );
 
         let all_poses = generate_poses(256, nt);
-        let mut ws_cpp =
-            GpuLocalOptWorkspace::new(&fx.gpu_grid, &fx.lig_desc, weights, 256).expect("ws cpp");
-        let mut ws_rust = GpuLocalOptWorkspace::new_rust(&fx.gpu_grid, &fx.lig_desc, weights, 256)
-            .expect("ws rust");
+        let mut workspace = GpuLocalOptWorkspace::new(&fx.gpu_grid, &fx.lig_desc, weights, 256)
+            .expect("local optimizer workspace");
 
         let params = LocalOptVariantParams::default();
+        let (system, cpu_grid) = cpu_grid_for(fx);
+        let cpu = PreparedGridEvaluator::new(&system, &cpu_grid).unwrap();
+        let mut scratch = GridEvalScratch::default();
+        let mut check_endpoints =
+            |batch: &fd_cuda::LocalOptBatchResult, len, options: LocalOptOptions, label: &str| {
+                assert_eq!(batch.timing.ptx_source, "rust-bundled");
+                assert_eq!(batch.results.len(), len);
+                for (idx, result) in batch.results.iter().enumerate() {
+                    assert_ne!(
+                        result.termination,
+                        LocalOptTermination::NumericalFailure,
+                        "{label} pose {idx}"
+                    );
+                    assert!((1..=options.max_evaluations).contains(&result.evaluations));
+                    assert!(result.iterations <= options.max_iterations);
+                    let expected = cpu
+                        .evaluate_pose_with_scratch(&to_core_pose(&result.pose), &mut scratch)
+                        .unwrap()
+                        .breakdown;
+                    assert_pose_energy(
+                        [
+                            result.inter_energy,
+                            result.intra_energy,
+                            result.box_penalty,
+                            result.total_energy,
+                        ],
+                        expected,
+                        &format!("{label} pose {idx}"),
+                    );
+                }
+            };
 
         // 1. Short 3-iteration strict parity between Rust ThreadPerPose and Rust WarpPerPose
         let short_opts = LocalOptOptions {
@@ -313,7 +142,7 @@ fn live_blackwell_coop_warp_vs_thread_parity_and_bench() {
             CudaLocalOptimizerVariant::Opt00Bfgs,
             CudaLocalOptimizerVariant::Opt01Lbfgs,
         ] {
-            let r_thread = ws_rust
+            let r_thread = workspace
                 .minimize_batch_with_variant_and_mapping(
                     &fx.gpu_grid,
                     variant,
@@ -323,7 +152,7 @@ fn live_blackwell_coop_warp_vs_thread_parity_and_bench() {
                     params,
                 )
                 .expect("rust thread 3-step");
-            let r_warp = ws_rust
+            let r_warp = workspace
                 .minimize_batch_with_variant_and_mapping(
                     &fx.gpu_grid,
                     variant,
@@ -333,12 +162,24 @@ fn live_blackwell_coop_warp_vs_thread_parity_and_bench() {
                     params,
                 )
                 .expect("rust warp 3-step");
+            check_endpoints(
+                &r_thread,
+                16,
+                short_opts,
+                &format!("{}/{variant:?} short thread", fx.name),
+            );
+            check_endpoints(
+                &r_warp,
+                16,
+                short_opts,
+                &format!("{}/{variant:?} short warp", fx.name),
+            );
             let mut max_e_diff = 0.0_f64;
             let mut max_rmsd = 0.0_f64;
             let mut max_eval_diff = 0u32;
             for (t, w) in r_thread.results.iter().zip(&r_warp.results) {
                 max_e_diff = max_e_diff.max(f64::from((t.total_energy - w.total_energy).abs()));
-                max_rmsd = max_rmsd.max(heavy_atom_rmsd(&fx.ligand, &fx.system, &t.pose, &w.pose));
+                max_rmsd = max_rmsd.max(heavy_atom_rmsd(&system, &t.pose, &w.pose));
                 max_eval_diff = max_eval_diff.max(t.evaluations.abs_diff(w.evaluations));
             }
             assert!(
@@ -365,11 +206,8 @@ fn live_blackwell_coop_warp_vs_thread_parity_and_bench() {
                 CudaLocalOptimizerVariant::Opt00Bfgs,
                 CudaLocalOptimizerVariant::Opt01Lbfgs,
             ] {
-                // Warmup all 3 paths
-                let _ = ws_cpp
-                    .minimize_batch_with_variant(&fx.gpu_grid, variant, poses, full_opts, params)
-                    .expect("cpp warmup");
-                let _ = ws_rust
+                // Warm up both device mappings before measuring the kernels.
+                let _ = workspace
                     .minimize_batch_with_variant_and_mapping(
                         &fx.gpu_grid,
                         variant,
@@ -379,7 +217,7 @@ fn live_blackwell_coop_warp_vs_thread_parity_and_bench() {
                         params,
                     )
                     .expect("rust thread warmup");
-                let _ = ws_rust
+                let _ = workspace
                     .minimize_batch_with_variant_and_mapping(
                         &fx.gpu_grid,
                         variant,
@@ -390,22 +228,12 @@ fn live_blackwell_coop_warp_vs_thread_parity_and_bench() {
                     )
                     .expect("rust warp warmup");
 
-                let mut cpp_ms = Vec::with_capacity(5);
                 let mut rt_ms = Vec::with_capacity(5);
                 let mut rw_ms = Vec::with_capacity(5);
                 let mut last_rt = None;
                 let mut last_rw = None;
                 for _ in 0..5 {
-                    let c = ws_cpp
-                        .minimize_batch_with_variant(
-                            &fx.gpu_grid,
-                            variant,
-                            poses,
-                            full_opts,
-                            params,
-                        )
-                        .expect("cpp run");
-                    let rt = ws_rust
+                    let rt = workspace
                         .minimize_batch_with_variant_and_mapping(
                             &fx.gpu_grid,
                             variant,
@@ -415,7 +243,7 @@ fn live_blackwell_coop_warp_vs_thread_parity_and_bench() {
                             params,
                         )
                         .expect("rust thread run");
-                    let rw = ws_rust
+                    let rw = workspace
                         .minimize_batch_with_variant_and_mapping(
                             &fx.gpu_grid,
                             variant,
@@ -425,7 +253,6 @@ fn live_blackwell_coop_warp_vs_thread_parity_and_bench() {
                             params,
                         )
                         .expect("rust warp run");
-                    cpp_ms.push(c.timing.kernel_ms);
                     rt_ms.push(rt.timing.kernel_ms);
                     rw_ms.push(rw.timing.kernel_ms);
                     last_rt = Some(rt);
@@ -434,6 +261,18 @@ fn live_blackwell_coop_warp_vs_thread_parity_and_bench() {
 
                 let rt = last_rt.unwrap();
                 let rw = last_rw.unwrap();
+                check_endpoints(
+                    &rt,
+                    batch,
+                    full_opts,
+                    &format!("{}/{variant:?} batch {batch} thread", fx.name),
+                );
+                check_endpoints(
+                    &rw,
+                    batch,
+                    full_opts,
+                    &format!("{}/{variant:?} batch {batch} warp", fx.name),
+                );
                 let mut mean_rt = 0.0_f64;
                 let mut mean_rw = 0.0_f64;
                 let mut max_e_diff = 0.0_f64;
@@ -442,8 +281,7 @@ fn live_blackwell_coop_warp_vs_thread_parity_and_bench() {
                     mean_rt += f64::from(a.total_energy);
                     mean_rw += f64::from(b.total_energy);
                     max_e_diff = max_e_diff.max(f64::from((a.total_energy - b.total_energy).abs()));
-                    max_rmsd =
-                        max_rmsd.max(heavy_atom_rmsd(&fx.ligand, &fx.system, &a.pose, &b.pose));
+                    max_rmsd = max_rmsd.max(heavy_atom_rmsd(&system, &a.pose, &b.pose));
                 }
                 mean_rt /= batch as f64;
                 mean_rw /= batch as f64;
@@ -453,21 +291,18 @@ fn live_blackwell_coop_warp_vs_thread_parity_and_bench() {
                     fx.name
                 );
 
-                let med_cpp = median(cpp_ms);
                 let med_rt = median(rt_ms);
                 let med_rw = median(rw_ms);
                 println!(
-                    "BENCH {} batch={:<3} {:<10}: cpp_thread={:.3}ms, rust_thread={:.3}ms, rust_warp={:.3}ms, \
-                     warp_speedup_vs_rust_thread={:.2}x, warp_speedup_vs_cpp={:.2}x | \
+                    "BENCH {} batch={:<3} {:<10}: thread={:.3}ms, warp={:.3}ms, \
+                     warp_speedup_vs_thread={:.2}x | \
                      mean_thread={:.4}, mean_warp={:.4}, max|dE|={:.3e}, max_rmsd={:.3e} A",
                     fx.name,
                     batch,
                     format!("{variant:?}"),
-                    med_cpp,
                     med_rt,
                     med_rw,
                     med_rt / med_rw,
-                    med_cpp / med_rw,
                     mean_rt,
                     mean_rw,
                     max_e_diff,

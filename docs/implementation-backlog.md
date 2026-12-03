@@ -26,7 +26,7 @@ The historical starting point is the [bootstrap](bootstrap-validation.md).
 | FD-009 | **Measured, no promotion** | Automorphism-corrected RMSD, seeds 42–44, and matched-start `opt01` history ablation (`m = 3, 5, 7` measured, `m = 11` rejected at `FD_LBFGS_MAX_HISTORY=7`). `opt00` stays the default. [Report](../benchmarks/fd009_optimizer_report.md), [manifest](../benchmarks/fd009_manifest.json) |
 | FD-010 | Single-device CLI measured; homogeneous GPU packing, `--resident-mc`, prefetch/output workers implemented | `screen` caches receptor grids (`grid_ptx_sha256` provenance), packs compatible identical-ligand CUDA tasks under `--max-inflight` with exact parity, supports `auto` budgets and `--cpu-threads`/`--cpu`, and exposes opt-in `--resident-mc`. Single-launch heterogeneous distinct-ligand GPU dispatch (`fd-cuda::heterogeneous` / `hetero_dispatch`), overlap measurement, and actual memory accounting remain open. [Report](../benchmarks/fd010_screening_report.md), [prefetch](prepared-prefetch.md), [output worker](output-worker.md), [solver](../crates/fd-cuda/src/cross_ligand.rs) |
 | FD-011 | Device pool and CLI sharding implemented, hardware validation partial | `fd-cuda::multi_gpu` has one-live-GPU and simulated 2/4-device evidence. PR #9 adds static `screen --devices`/`--device-ordinals` sharding, device-thread sessions and manifest-order aggregation. Physical 2+ GPU execution/scaling remain open. [Pool tests](../crates/fd-cuda/tests/multi_gpu_and_batch.rs), [CLI runtime](multi-device-runtime.md) |
-| CR-00..CR-08 | CR-00..CR-07 integrated (`dock`/`screen --resident-mc` opt-in); CR-08 open | Rust-authored candidate PTX and library contracts are integrated and exposed via opt-in `--resident-mc` (`opt00`/`opt01`). Multi-complex `CR-08` quality/parity cutover and single-ligand `CR-06` warp-cooperative CLI wiring remain open; CUDA C++ remains the validated default. [RFC](cuda-rust-migration.md), [Q-023](open-decisions.md) |
+| CR-00..CR-08 | Rust PTX selected as sole CUDA backend by owner-authorized O17 cutover; historical CR-08 parity gates remain open | `rust-bundled` is the sole provenance; `--cuda-kernels` selection is removed. `--resident-mc` stays opt-in (`opt00`/`opt01`), and `--cuda-mapping` remains available. The cutover does not claim multi-complex parity, Compute Sanitizer, or wider CUDA validation. [Historical RFC/evidence](cuda-rust-migration.md), [Q-023](open-decisions.md) |
 | FD-012.01/.02 | Library and CLI implemented | `rescore` uses the no-gradient `fd-rescore-batch-v1` subprocess contract, joins by pose ID and carries external score direction/scale separately from empirical scores. Stub adapters cover the CLI path. [Rescorer](../crates/fd-scoring/src/rescore.rs), [CLI tests](../crates/fd-cli/tests/cli.rs) |
 | FD-013 | Checklist current | Rust and Python policy CI are implemented. Packaging, broader hardware evidence and license `D-015` remain open. [Release checklist](release-checklist.md) |
 | FD-014.01/.02 | Vina/Vinardo CPU and CUDA profiles | CPU reference and profile oracle, CPU/CUDA grids, `score-complex`, `dock`, and `screen` with `--scoring vinardo`. [Crystal-pose comparison](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison) |
@@ -58,7 +58,8 @@ evidence. RNA/DNA and solvation capabilities are not inferred from this pilot.
 Wave H/I/J integrate additional library modules and a standalone Pareto
 protocol; see the [module inventory](../PROJECT.md#workspace-and-implementation-evidence).
 The Rust candidate PTX is [bundled separately](../kernels/rust-ptx/fd_cuda_kernels.ptx);
-its default cutover is still gated by CR-08.
+its owner-authorized default cutover has occurred; CR-08 parity/validation gates
+remain deferred.
 
 Wave E1 synchronized `status`, `plan` and CPU CI (`8e33d29`). Wave G1
 (`285db4f`) integrated the current 13-command CLI. Wave G3–G5 harden
@@ -74,7 +75,7 @@ probe. Unavailable CUDA or invisible ordinals exit 1.
 
 Open work includes project licensing (`D-015`/`Q-019`), physical 2+ GPU
 validation and scaling, FD-003.04 upstream term/gradient comparisons and
-Vina spline tables, default CR-08 cutover, single-launch heterogeneous
+Vina spline tables, broader CR-08 parity validation, single-launch heterogeneous
 distinct-ligand GPU batches, single-ligand warp-cooperative (`CR-06`) CLI
 wiring, AD4 GPU grids/docking and trained external model weights.
 
@@ -297,8 +298,9 @@ The profile and adapter contracts are in
 
 Confirm the current source, then choose an eligible increment in the
 assigned workstream. Opt-in `dock --resident-mc` and `screen --resident-mc` are
-wired on Rust bundled PTX; FD-007/010 can validate single-launch heterogeneous
-batches across distinct ligands and close multi-complex `CR-08` quality/parity.
+wired on Rust bundled PTX; the backend cutover is complete by owner decision,
+while broader CR-08 parity/validation remains open. FD-007/010 can validate single-launch heterogeneous
+batches across distinct ligands.
 FD-003.04 can close upstream per-term and
 gradient comparisons. FD-009 can extend the evaluation-budget and
 time-to-target study before reconsidering `opt01`. FD-011 can run the

@@ -62,6 +62,8 @@ fn valid_plans_never_claim_execution() {
     let default_text = String::from_utf8(default_plan.stdout).unwrap();
     assert!(default_text.contains("executable = false"));
     assert!(default_text.contains("optimizer = opt00\n"));
+    assert!(default_text.contains("cuda_kernels = rust\n"));
+    assert!(default_text.contains("ptx_source = rust-bundled\n"));
     assert!(!default_text.contains("remain unimplemented"));
     assert!(default_text.contains("ferrumdock dock"));
     assert!(default_text.contains("ferrumdock screen"));
@@ -254,11 +256,11 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
         "SE(3)-torsion kinematics and LocalChart: available",
         "Molecular scoring / grids: available",
         "CPU grid MC + local molecular docking (opt00..opt03): available",
-        "CUDA grid build + batched opt00..opt03 (--backend cuda --optimizer opt00|opt01|opt02|opt03): available (requires CUDA driver/GPU; never falls back to CPU)",
+        "CUDA grid build + batched opt00..opt03 (--backend cuda --optimizer opt00|opt01|opt02|opt03): available (uses bundled Rust PTX and requires a CUDA driver and GPU)",
+        "CUDA local mapping (--cuda-mapping auto|thread|warp): warp supports opt00 and opt01",
         "Vinardo scoring profile (--scoring vinardo): available",
         "Raw input gateway inspection (inspect-input): available",
         "Receptor-cached streaming screening CLI (screen): available",
-        "CUDA backend build status: implemented=true, reason=\"experimental CUDA grid build and batched opt00..opt03 local optimization compiled (requires CUDA driver/GPU at runtime; never falls back to CPU)\"",
         "CUDA hardware probed by status: false",
         "Live 2+ GPU hardware scaling (unverified), upstream Vina spline tables, AD4 GPU grids/docking, trained ML rescoring weights, project license (D-015): not implemented / open",
         "External rescoring subprocess contract (rescore / fd-rescore-batch-v1): available (no bundled ML weights)",
@@ -273,6 +275,11 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
     ] {
         assert!(text.lines().any(|found| found == line), "{line}");
     }
+    let cuda_status = format!(
+        "CUDA backend build status: implemented=true, reason=\"{}\"",
+        fd_cuda::status().reason
+    );
+    assert!(text.lines().any(|line| line == cuda_status));
 }
 
 fn fixture(name: &str) -> String {
@@ -554,7 +561,7 @@ fn help_lists_wave2_commands_and_options() {
         "ferrumdock score-pair --ad4 --ad4-a TYPE --ad4-b TYPE --distance ANGSTROM",
         "[--refine-direct none|rescore|minimize]",
         "[--refine-top-k N]",
-        "[--cuda-kernels cpp|rust]",
+        "[--cuda-mapping auto|thread|warp]",
         "[--device-ordinal N | --device-ordinals N[,N...]]",
         "[--devices N[,N...]]",
         "[--prep-prefetch] [--output-worker]",
@@ -566,6 +573,7 @@ fn help_lists_wave2_commands_and_options() {
     ] {
         assert!(text.contains(needle), "{needle}");
     }
+    assert!(!text.contains("--cuda-kernels"));
 }
 
 #[test]
@@ -575,6 +583,8 @@ fn plan_accepts_vinardo_and_rejects_other_profiles() {
     let text = String::from_utf8(output.stdout).unwrap();
     assert!(text.contains("scoring = vinardo\n"));
     assert!(text.contains("executable = false"));
+    assert!(!text.contains("cuda_kernels = "));
+    assert!(!text.contains("ptx_source = "));
     assert_eq!(run(&["plan", "--scoring", "gnina"]).status.code(), Some(2));
 }
 
@@ -1756,28 +1766,46 @@ printf '{"schema_version":"fd-rescore-batch-v1","score_direction":"HigherIsBette
 }
 
 #[test]
-fn dock_rejects_invalid_cuda_kernel_selection_before_input_access() {
-    for (backend, kernels, expected) in [
-        ("cpu", "rust", "--cuda-kernels rust requires --backend cuda"),
-        ("cuda", "bad", "unsupported --cuda-kernels 'bad'"),
-    ] {
-        let output = run(&[
+fn removed_cuda_kernel_option_is_rejected_before_input_access() {
+    for (command, input_args) in [
+        (
             "dock",
-            "--backend",
-            backend,
-            "--cuda-kernels",
-            kernels,
-            "--receptor",
-            "missing",
-            "--ligand",
-            "missing",
-            "--box-json",
-            "missing",
-            "--out-dir",
-            "missing",
-        ]);
-        assert_eq!(output.status.code(), Some(2));
-        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
+            &[
+                "--receptor",
+                "missing",
+                "--ligand",
+                "missing",
+                "--box-json",
+                "missing",
+            ][..],
+        ),
+        ("screen", &["--manifest", "missing"][..]),
+    ] {
+        for (backend, kernels) in [
+            ("cpu", "rust"),
+            ("cuda", "rust"),
+            ("cuda", "cpp"),
+            ("cuda", "bad"),
+        ] {
+            let mut args = vec![
+                command,
+                "--backend",
+                backend,
+                "--cuda-kernels",
+                kernels,
+                "--out-dir",
+                "missing",
+            ];
+            args.extend_from_slice(input_args);
+            let output = run(&args);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(2), "{args:?}: {stderr}");
+            assert!(
+                stderr.contains("unknown option '--cuda-kernels'"),
+                "{stderr}"
+            );
+            assert!(output.stdout.is_empty());
+        }
     }
 }
 
@@ -1796,11 +1824,11 @@ fn resident_mc_help_and_incompatible_options() {
                 "dock",
                 "--backend",
                 "cuda",
-                "--cuda-kernels",
-                "cpp",
+                "--cuda-mapping",
+                "thread",
                 "--resident-mc",
             ],
-            "--resident-mc requires Rust PTX kernels",
+            "--cuda-mapping thread is unsupported with --resident-mc",
         ),
         (
             vec![

@@ -140,17 +140,6 @@ pub struct PoseGridBatchResult {
     pub timing: PairBatchTiming,
 }
 
-#[cfg(all(
-    any(all(target_os = "linux", target_pointer_width = "64"), test),
-    fd_cuda_nvcc_ptx
-))]
-pub(crate) const GRID_PTX: &str = include_str!(concat!(env!("OUT_DIR"), "/vina_grid_eval.ptx"));
-#[cfg(all(
-    any(all(target_os = "linux", target_pointer_width = "64"), test),
-    not(fd_cuda_nvcc_ptx)
-))]
-pub(crate) const GRID_PTX: &str = include_str!("../../../kernels/vina_grid_eval.ptx");
-
 fn validate_grid(ordinal: i32, h: FdGridHeaderF32, values: &[f32]) -> Result<(), CudaError> {
     let len = validate_header(ordinal, h)?;
     if len != values.len() || values.iter().any(|v| !v.is_finite()) {
@@ -314,9 +303,6 @@ fn next_grid_id() -> u64 {
 pub struct GpuReceptorGrid {
     grid_id: u64,
     context: std::sync::Arc<crate::CudaContext>,
-    module: std::sync::Arc<crate::CudaModule>,
-    rust_module: std::rc::Rc<std::cell::OnceCell<std::sync::Arc<crate::CudaModule>>>,
-    ptx_source: &'static str,
     values: std::rc::Rc<crate::CudaBuffer<f32>>,
     header: std::rc::Rc<crate::CudaBuffer<FdGridHeaderF32>>,
     host_header: FdGridHeaderF32,
@@ -347,10 +333,9 @@ impl GpuReceptorGrid {
     pub fn grid_id(&self) -> u64 {
         self.grid_id
     }
-    /// Provenance tag of the module that owns/built this grid (`"bundled"`,
-    /// `"nvcc"`, or `"rust-bundled"`).
+    /// Provenance tag of the bundled PTX used to build or evaluate this grid.
     pub fn ptx_source(&self) -> &'static str {
-        self.ptx_source
+        crate::RUST_PTX_SOURCE
     }
     /// Scoring profile of the grid values. Uploaded grids declare it; device
     /// builds compute with it.
@@ -374,9 +359,6 @@ impl GpuReceptorGrid {
     }
     pub(crate) fn context(&self) -> &std::sync::Arc<crate::CudaContext> {
         &self.context
-    }
-    pub(crate) fn rust_module(&self) -> Result<std::sync::Arc<crate::CudaModule>, CudaError> {
-        self.context.retain_rust_module(&self.rust_module)
     }
     pub(crate) fn buffer_lease(&self) -> GpuGridBufferLease {
         GpuGridBufferLease {
@@ -430,13 +412,6 @@ impl GpuReceptorGrid {
     }
 }
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-#[derive(Clone, Copy)]
-enum GridBuildSource {
-    Cpp(&'static str),
-    RustBundled,
-}
-
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 impl crate::CudaSession {
     /// Upload a persistent Vina grid sharing this session's context and module.
     pub fn upload_grid(
@@ -460,17 +435,9 @@ impl crate::CudaSession {
         let device_header = crate::CudaBuffer::alloc(Arc::clone(&self.context), 1)?;
         device_values.copy_from_slice(values)?;
         device_header.copy_from_slice(&[header])?;
-        let ptx_source = if cfg!(fd_cuda_nvcc_ptx) {
-            "nvcc"
-        } else {
-            "bundled"
-        };
         Ok(GpuReceptorGrid {
             grid_id: next_grid_id(),
             context: Arc::clone(&self.context),
-            module: Arc::clone(&self.grid_module),
-            rust_module: std::rc::Rc::clone(&self.rust_module),
-            ptx_source,
             values: std::rc::Rc::new(device_values),
             header: std::rc::Rc::new(device_header),
             host_header: header,
@@ -480,7 +447,7 @@ impl crate::CudaSession {
         })
     }
 
-    /// Build all 19 probe-type grids in device memory with `fd_vina_build_grid_f32`.
+    /// Build all 19 probe-type grids with the checked Rust kernel.
     ///
     /// Node `(i, j, k)` lies at `origin + (i, j, k) * spacing`. Each node sums
     /// the profile pair energy over receptor sites with center distance
@@ -488,8 +455,8 @@ impl crate::CudaSession {
     /// a node contributes its finite `r = 0` energy. Receptor radii and flags
     /// must come from `profile` (see [`CudaScoringProfile::xs_site`]); they are
     /// validated for range, not chemistry. Zero sites give an all-zero grid.
-    /// The values are read back once to reject nonfinite output; `dtoh_ms`
-    /// reports that check.
+    /// Receptor sites outside the expanded lattice extent are culled on the host.
+    /// A 4-byte device flag detects nonfinite output, and `dtoh_ms` reports its readback.
     pub fn build_grid_on_device(
         &self,
         header: FdGridHeaderF32,
@@ -497,143 +464,53 @@ impl crate::CudaSession {
         weights: FdVinaWeightsF32,
         profile: CudaScoringProfile,
     ) -> Result<(GpuReceptorGrid, PairBatchTiming), CudaError> {
-        let ptx_source = if cfg!(fd_cuda_nvcc_ptx) {
-            "nvcc"
-        } else {
-            "bundled"
-        };
-        self.build_grid_with_module(
-            &self.grid_module,
-            GridBuildSource::Cpp(ptx_source),
-            header,
-            receptor_sites,
-            weights,
-            profile,
-        )
-    }
-
-    /// Build all 19 probe-type grids in device memory using the bundled
-    /// `cuda-oxide` Rust PTX kernel `fd_vina_build_grid_checked_f32` with
-    /// host-side lattice-extent receptor culling and 4-byte non-finite flag check.
-    pub fn build_grid_on_device_rust(
-        &self,
-        header: FdGridHeaderF32,
-        receptor_sites: &[FdAtomSiteF32],
-        weights: FdVinaWeightsF32,
-        profile: CudaScoringProfile,
-    ) -> Result<(GpuReceptorGrid, PairBatchTiming), CudaError> {
-        let module = self.context.retain_rust_module(&self.rust_module)?;
-        self.build_grid_with_module(
-            &module,
-            GridBuildSource::RustBundled,
-            header,
-            receptor_sites,
-            weights,
-            profile,
-        )
-    }
-
-    fn build_grid_with_module(
-        &self,
-        module: &std::sync::Arc<crate::CudaModule>,
-        source: GridBuildSource,
-        header: FdGridHeaderF32,
-        receptor_sites: &[FdAtomSiteF32],
-        weights: FdVinaWeightsF32,
-        profile: CudaScoringProfile,
-    ) -> Result<(GpuReceptorGrid, PairBatchTiming), CudaError> {
         use std::{sync::Arc, time::Instant};
-        let (ptx_source, use_checked_rust_path) = match source {
-            GridBuildSource::Cpp(tag) => (tag, false),
-            GridBuildSource::RustBundled => ("rust-bundled", true),
-        };
         let len = validate_grid_build(self.info.ordinal, header, receptor_sites, weights)?;
         let start = Instant::now();
-        let culled_sites = if use_checked_rust_path {
-            cull_receptor_sites_for_lattice(header, receptor_sites, weights.cutoff)
-        } else {
-            std::borrow::Cow::Borrowed(receptor_sites)
-        };
-        let active_sites: &[FdAtomSiteF32] = &culled_sites;
+        let active_sites = cull_receptor_sites_for_lattice(header, receptor_sites, weights.cutoff);
         let c = &self.context;
+        let function = c.function("fd_vina_build_grid_checked_f32")?;
         let stream = crate::CudaStream::create(Arc::clone(c))?;
-        let function = module.function(if use_checked_rust_path {
-            "fd_vina_build_grid_checked_f32"
-        } else {
-            "fd_vina_build_grid_f32"
-        })?;
         let sites = crate::CudaBuffer::alloc(Arc::clone(c), active_sites.len().max(1))?;
         let values = crate::CudaBuffer::alloc(Arc::clone(c), len)?;
         let device_header = crate::CudaBuffer::alloc(Arc::clone(c), 1)?;
-        let nonfinite_flag = if use_checked_rust_path {
-            Some(crate::CudaBuffer::<u32>::alloc(Arc::clone(c), 1)?)
-        } else {
-            None
-        };
+        let nonfinite_flag = crate::CudaBuffer::<u32>::alloc(Arc::clone(c), 1)?;
         let transfer = Instant::now();
         if !active_sites.is_empty() {
-            sites.copy_from_slice(active_sites)?;
+            sites.copy_from_slice(&active_sites)?;
         }
         device_header.copy_from_slice(&[header])?;
-        if let Some(flag_buf) = &nonfinite_flag {
-            flag_buf.copy_from_slice(&[0u32])?;
-        }
+        nonfinite_flag.copy_from_slice(&[0])?;
         stream.synchronize()?;
         let htod_ms = transfer.elapsed().as_secs_f64() * 1000.0;
         let begin = crate::CudaEvent::create(Arc::clone(c))?;
         let end = crate::CudaEvent::create(Arc::clone(c))?;
         begin.record(&stream)?;
-        if let Some(flag_buf) = &nonfinite_flag {
-            function.launch_grid_build_checked(
-                &stream,
-                &sites,
-                active_sites.len() as u32,
-                header,
-                weights,
-                profile as u32,
-                &values,
-                flag_buf,
-            )?;
-        } else {
-            function.launch_grid_build(
-                &stream,
-                &sites,
-                active_sites.len() as u32,
-                header,
-                weights,
-                profile as u32,
-                &values,
-            )?;
-        }
+        function.launch_grid_build_checked(
+            &stream,
+            &sites,
+            active_sites.len() as u32,
+            header,
+            weights,
+            profile as u32,
+            &values,
+            &nonfinite_flag,
+        )?;
         if let Err(e) = end.record(&stream).and_then(|()| end.synchronize()) {
             stream.drain();
             return Err(e);
         }
         let kernel_ms = f64::from(begin.elapsed_ms(&end)?);
         let transfer = Instant::now();
-        let dtoh_ms = if let Some(flag_buf) = &nonfinite_flag {
-            let mut flag = [0u32; 1];
-            flag_buf.copy_to_slice(&mut flag)?;
-            let elapsed = transfer.elapsed().as_secs_f64() * 1000.0;
-            if flag[0] != 0 {
-                return Err(CudaError::InvalidInput("nonfinite device grid value"));
-            }
-            elapsed
-        } else {
-            let mut host = vec![0.0f32; len];
-            values.copy_to_slice(&mut host)?;
-            let elapsed = transfer.elapsed().as_secs_f64() * 1000.0;
-            if host.iter().any(|v| !v.is_finite()) {
-                return Err(CudaError::InvalidInput("nonfinite device grid value"));
-            }
-            elapsed
-        };
+        let mut flag = [0];
+        nonfinite_flag.copy_to_slice(&mut flag)?;
+        let dtoh_ms = transfer.elapsed().as_secs_f64() * 1000.0;
+        if flag[0] != 0 {
+            return Err(CudaError::InvalidInput("nonfinite device grid value"));
+        }
         let grid = GpuReceptorGrid {
             grid_id: next_grid_id(),
             context: Arc::clone(c),
-            module: Arc::clone(module),
-            rust_module: std::rc::Rc::clone(&self.rust_module),
-            ptx_source,
             values: std::rc::Rc::new(values),
             header: std::rc::Rc::new(device_header),
             host_header: header,
@@ -649,9 +526,20 @@ impl crate::CudaSession {
             device_name: self.info.name.clone(),
             driver_version: self.info.driver_version,
             compute_capability: (self.info.compute_major, self.info.compute_minor),
-            ptx_source,
+            ptx_source: crate::RUST_PTX_SOURCE,
         };
         Ok((grid, timing))
+    }
+
+    /// Alias for [`Self::build_grid_on_device`].
+    pub fn build_grid_on_device_rust(
+        &self,
+        header: FdGridHeaderF32,
+        receptor_sites: &[FdAtomSiteF32],
+        weights: FdVinaWeightsF32,
+        profile: CudaScoringProfile,
+    ) -> Result<(GpuReceptorGrid, PairBatchTiming), CudaError> {
+        self.build_grid_on_device(header, receptor_sites, weights, profile)
     }
 }
 
@@ -724,15 +612,8 @@ pub fn evaluate_poses_grid_gpu(
     }
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     {
-        if grid.ptx_source == "rust-bundled" {
-            return Err(CudaError::InvalidInput(
-                "cannot evaluate rust-built grid via C++ bundled path; use evaluate_poses_grid_rust",
-            ));
-        }
-        evaluate_with_module(
+        evaluate_on_device(
             grid,
-            &grid.module,
-            grid.ptx_source,
             atoms,
             intra_pairs,
             weights,
@@ -748,7 +629,7 @@ pub fn evaluate_poses_grid_gpu(
     }
 }
 
-/// Evaluate pose-major coordinates using the bundled `cuda-oxide` Rust PTX module.
+/// Alias for [`evaluate_poses_grid_gpu`].
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_poses_grid_rust(
     grid: &GpuReceptorGrid,
@@ -759,40 +640,21 @@ pub fn evaluate_poses_grid_rust(
     num_poses: usize,
     mapping: GridKernelMapping,
 ) -> Result<PoseGridBatchResult, CudaError> {
-    validate_batch(atoms, intra_pairs, weights, pose_coords, num_poses)?;
-    if grid.profile() != CudaScoringProfile::Vina {
-        return Err(CudaError::InvalidInput(
-            "pose grid evaluation supports only Vina intramolecular terms",
-        ));
-    }
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    {
-        let module = grid.rust_module()?;
-        evaluate_with_module(
-            grid,
-            &module,
-            "rust-bundled",
-            atoms,
-            intra_pairs,
-            weights,
-            pose_coords,
-            num_poses,
-            mapping,
-        )
-    }
-    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
-    {
-        let _ = (grid, mapping);
-        Err(CudaError::DriverLibraryUnavailable)
-    }
+    evaluate_poses_grid_gpu(
+        grid,
+        atoms,
+        intra_pairs,
+        weights,
+        pose_coords,
+        num_poses,
+        mapping,
+    )
 }
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 #[allow(clippy::too_many_arguments)]
-fn evaluate_with_module(
+fn evaluate_on_device(
     grid: &GpuReceptorGrid,
-    module: &std::sync::Arc<crate::CudaModule>,
-    ptx_source: &'static str,
     atoms: &[FdLigandAtomTemplateF32],
     pairs: &[FdIntraPairU32],
     weights: FdVinaWeightsF32,
@@ -804,7 +666,7 @@ fn evaluate_with_module(
     let start = Instant::now();
     let c = &grid.context;
     let stream = crate::CudaStream::create(Arc::clone(c))?;
-    let function = module.function(match mapping {
+    let function = c.function(match mapping {
         GridKernelMapping::ThreadPerPose => "fd_vina_grid_pose_thread_f32",
         GridKernelMapping::WarpPerPose => "fd_vina_grid_pose_warp_f32",
     })?;
@@ -879,7 +741,7 @@ fn evaluate_with_module(
             device_name: grid.info.name.clone(),
             driver_version: grid.info.driver_version,
             compute_capability: (grid.info.compute_major, grid.info.compute_minor),
-            ptx_source,
+            ptx_source: crate::RUST_PTX_SOURCE,
         },
     })
 }
@@ -1028,7 +890,7 @@ mod tests {
         let weights = profile.default_weights();
         let site = profile.xs_site(0, [0.0; 3]).unwrap();
         let upload = session.upload_grid(header(), &[0.0; 19 * 8]).unwrap();
-        assert!(session.rust_module.get().is_none());
+        assert!(!session.context.module_is_loaded());
 
         let atom = FdLigandAtomTemplateF32 {
             type_id: 0,
@@ -1047,17 +909,16 @@ mod tests {
         )
         .unwrap();
         assert_eq!(scored.outputs[0].total_energy, 0.0);
-        let module = session.rust_module.get().unwrap();
-        let weak_module = Arc::downgrade(module);
+        assert!(session.context.module_is_loaded());
 
-        for _ in 0..2 {
-            let (grid, _) = session
-                .build_grid_on_device_rust(header(), &[], weights, profile)
-                .unwrap();
-            assert!(Arc::ptr_eq(module, &grid.module));
-        }
+        let (built, _) = session
+            .build_grid_on_device(header(), &[], weights, profile)
+            .unwrap();
+        assert!(Arc::ptr_eq(upload.context(), built.context()));
+        assert_eq!(built.ptx_source(), "rust-bundled");
+        drop(built);
         drop(session);
-        assert!(weak_module.upgrade().is_some());
+        assert!(context.upgrade().unwrap().module_is_loaded());
 
         let ligand = LocalOptLigandDesc {
             atoms: vec![FdLocalOptAtomF32 {
@@ -1075,11 +936,10 @@ mod tests {
         drop(upload);
         assert_eq!(values.strong_count(), 1);
         assert_eq!(grid_header.strong_count(), 1);
-        assert!(weak_module.upgrade().is_some());
+        assert!(context.upgrade().unwrap().module_is_loaded());
         drop(mc);
         assert_eq!(values.strong_count(), 0);
         assert_eq!(grid_header.strong_count(), 0);
-        assert!(weak_module.upgrade().is_none());
         assert!(context.upgrade().is_none());
 
         let session = CudaSession::new(0).unwrap();
@@ -1301,10 +1161,10 @@ mod tests {
     }
     #[test]
     fn ptx_has_both_entries() {
-        assert!(GRID_PTX.contains(".entry fd_vina_grid_pose_thread_f32"));
-        assert!(GRID_PTX.contains(".entry fd_vina_grid_pose_warp_f32"));
-        assert!(GRID_PTX.contains(".entry fd_vina_build_grid_f32("));
-        assert!(GRID_PTX.contains(".target sm_75"));
+        assert!(crate::RUST_BUNDLED_PTX.contains(".entry fd_vina_grid_pose_thread_f32"));
+        assert!(crate::RUST_BUNDLED_PTX.contains(".entry fd_vina_grid_pose_warp_f32"));
+        assert!(crate::RUST_BUNDLED_PTX.contains(".entry fd_vina_build_grid_checked_f32("));
+        assert!(crate::RUST_BUNDLED_PTX.contains(".target sm_75"));
     }
 
     #[test]
@@ -2259,7 +2119,7 @@ mod tests {
         // Site sits directly on node (0,0,0) with r=0, d=-3.8 -> d^2*f32::MAX overflows f32.
         let site = profile.xs_site(0, [0.0, 0.0, 0.0]).unwrap();
         let err = session
-            .build_grid_on_device_rust(header(), &[site], overflow_weights, profile)
+            .build_grid_on_device(header(), &[site], overflow_weights, profile)
             .err()
             .expect("expected non-finite error");
         assert_eq!(err, CudaError::InvalidInput("nonfinite device grid value"));

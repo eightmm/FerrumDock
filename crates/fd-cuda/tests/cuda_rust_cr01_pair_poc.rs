@@ -1,9 +1,10 @@
-use fd_core::Vec3;
+use fd_chem::sha256_hex;
+use fd_core::{EvalError, Vec3};
 use fd_cuda::{
     evaluate_pair_batch_gpu, evaluate_pair_batch_rust_gpu, probe_cuda_devices, CudaError,
     CudaScoringProfile, FdAtomSiteF32, FdVinaWeightsF32,
 };
-use fd_scoring::{AtomSite, VinaPairScorer, VinaWeights};
+use fd_scoring::{AtomSite, ScoringProfileId, VinaPairScorer, VinaWeights};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,78 +18,6 @@ fn repo_root() -> PathBuf {
         .and_then(Path::parent)
         .expect("workspace root")
         .to_path_buf()
-}
-
-fn sha256_hex(data: &[u8]) -> String {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-        0xc67178f2,
-    ];
-    let mut h: [u32; 8] = [
-        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
-        0x5be0cd19,
-    ];
-    let bit_len = (data.len() as u64) * 8;
-    let mut padded = data.to_vec();
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in padded.chunks_exact(64) {
-        let mut w = [0u32; 64];
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        for (slot, delta) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
-            *slot = slot.wrapping_add(delta);
-        }
-    }
-
-    let mut out = String::with_capacity(64);
-    for word in h {
-        let _ = write!(out, "{word:08x}");
-    }
-    out
 }
 
 #[test]
@@ -185,9 +114,13 @@ fn rust_ptx_and_manifest_provenance() {
     }
 
     let abi_rs = fs::read_to_string(kernel_dir.join("src/abi.rs")).expect("read abi.rs");
-    let abi_h = fs::read_to_string(root.join("kernels/fd_cuda_abi.h")).expect("read fd_cuda_abi.h");
-    assert!(abi_rs.contains("pub const FD_PAIR_NONFINITE: u32 = 2;"));
-    assert!(abi_h.contains("#define FD_PAIR_NONFINITE 2u"));
+    for (name, value) in [
+        ("FD_PAIR_OK", FD_PAIR_OK),
+        ("FD_PAIR_SINGULAR", FD_PAIR_SINGULAR),
+        ("FD_PAIR_NONFINITE", 2),
+    ] {
+        assert!(abi_rs.contains(&format!("pub const {name}: u32 = {value};")));
+    }
 }
 
 #[test]
@@ -244,18 +177,17 @@ fn to_scoring_site(a: FdAtomSiteF32) -> AtomSite {
     }
 }
 
-fn verify_three_way_batch(
+fn verify_batch_against_cpu(
     label: &str,
     left: &[FdAtomSiteF32],
     right: &[FdAtomSiteF32],
     weights: FdVinaWeightsF32,
 ) {
-    let rust_res = evaluate_pair_batch_rust_gpu(0, left, right, weights).expect("rust ptx");
-    assert_eq!(rust_res.timing.ptx_source, "rust-bundled");
-    let rust_out = &rust_res.outputs;
-    let cpp_res = evaluate_pair_batch_gpu(0, left, right, weights).expect("cpp ptx");
-    let cpp_out = &cpp_res.outputs;
+    let gpu = evaluate_pair_batch_gpu(0, left, right, weights).expect("evaluate CUDA pairs");
+    assert_eq!(gpu.timing.ptx_source, "rust-bundled");
+    assert_eq!(gpu.outputs.len(), left.len());
 
+    // The standalone pair kernel uses Vina shapes with caller-supplied weights.
     let mut scorer = VinaPairScorer::vina();
     scorer.weights = VinaWeights {
         gauss1: f64::from(weights.gauss1),
@@ -264,60 +196,52 @@ fn verify_three_way_batch(
         hydrophobic: f64::from(weights.hydrophobic),
         hydrogen_bond: f64::from(weights.hydrogen_bond),
     };
+    assert_eq!(f64::from(weights.cutoff), VinaPairScorer::CUTOFF_ANGSTROM);
 
-    let mut max_err_vs_cpu = 0.0_f64;
-    let mut max_diff_vs_cpp = 0.0_f64;
-
-    for (idx, ((&a, &b), (&r_o, &c_o))) in left
-        .iter()
-        .zip(right)
-        .zip(rust_out.iter().zip(cpp_out))
-        .enumerate()
-    {
-        assert_eq!(r_o.status, c_o.status, "{label} status mismatch at {idx}");
-        assert_eq!(r_o._pad, 0, "{label} non-zero _pad at {idx}");
-        max_diff_vs_cpp = max_diff_vs_cpp
-            .max(f64::from((r_o.energy - c_o.energy).abs()))
-            .max(f64::from((r_o.grad_x - c_o.grad_x).abs()))
-            .max(f64::from((r_o.grad_y - c_o.grad_y).abs()))
-            .max(f64::from((r_o.grad_z - c_o.grad_z).abs()));
-
+    for (idx, ((&a, &b), out)) in left.iter().zip(right).zip(&gpu.outputs).enumerate() {
+        assert_eq!(out._pad, 0, "{label} non-zero padding at {idx}");
+        let actual = [out.energy, out.grad_x, out.grad_y, out.grad_z];
         match scorer.evaluate(&to_scoring_site(a), &to_scoring_site(b)) {
             Ok(ev) => {
-                assert_eq!(r_o.status, FD_PAIR_OK, "{label} expected OK at {idx}");
-                let err = (f64::from(r_o.energy) - ev.energy)
-                    .abs()
-                    .max((f64::from(r_o.grad_x) - ev.gradient_left.x).abs())
-                    .max((f64::from(r_o.grad_y) - ev.gradient_left.y).abs())
-                    .max((f64::from(r_o.grad_z) - ev.gradient_left.z).abs());
-                max_err_vs_cpu = max_err_vs_cpu.max(err);
-                assert!(err < 1e-4, "{label} pair {idx} CPU vs Rust err {err}");
+                assert_eq!(out.status, FD_PAIR_OK, "{label} pair {idx}");
+                let g = ev.gradient_left;
+                for (actual, expected) in actual.into_iter().zip([ev.energy, g.x, g.y, g.z]) {
+                    assert!(
+                        (f64::from(actual) - expected).abs() < 1e-4,
+                        "{label} pair {idx}: CUDA {actual} vs CPU {expected}"
+                    );
+                }
+                if ev.terms == Default::default() {
+                    assert_eq!(actual, [0.0; 4], "{label} cutoff pair {idx}");
+                }
             }
-            Err(_) => {
-                assert_eq!(
-                    r_o.status, FD_PAIR_SINGULAR,
-                    "{label} expected SINGULAR at {idx}"
-                );
-                assert_eq!(r_o.energy, 0.0);
-                assert_eq!([r_o.grad_x, r_o.grad_y, r_o.grad_z], [0.0; 3]);
+            Err(EvalError::SingularGeometry(_)) => {
+                assert_eq!(out.status, FD_PAIR_SINGULAR, "{label} pair {idx}");
+                assert_eq!(actual, [0.0; 4], "{label} singular pair {idx}");
             }
+            Err(error) => panic!("{label} pair {idx}: unexpected CPU error {error}"),
         }
     }
+}
 
-    assert!(
-        max_diff_vs_cpp < 1e-4,
-        "{label} Rust vs C++ PTX diff {max_diff_vs_cpp}"
-    );
-    println!(
-        "PASS {label} (n={}): max_err_vs_fd_scoring={max_err_vs_cpu:.3e}, max_diff_vs_cpp_ptx={max_diff_vs_cpp:.3e}, cpp_ptx_source={}",
-        left.len(),
-        cpp_res.timing.ptx_source
-    );
+#[test]
+fn pair_api_aliases_reject_nonfinite_inputs_before_device_access() {
+    let weights = CudaScoringProfile::Vina.default_weights();
+    let invalid = [atom(f32::INFINITY, 0.0, 0.0, 1.5, 0)];
+    let valid = [atom(0.0, 0.0, 0.0, 1.5, 0)];
+    for evaluate in [evaluate_pair_batch_gpu, evaluate_pair_batch_rust_gpu] {
+        assert!(matches!(
+            evaluate(0, &invalid, &valid, weights),
+            Err(CudaError::InvalidInput(
+                "coordinates must be finite and radii finite and positive"
+            ))
+        ));
+    }
 }
 
 #[test]
 #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
-fn live_blackwell_3way_pair_parity() {
+fn live_cuda_pair_matches_cpu_fp64() {
     let devices = probe_cuda_devices().expect("probe CUDA devices");
     let dev = &devices[0];
     println!(
@@ -326,21 +250,42 @@ fn live_blackwell_3way_pair_parity() {
     );
 
     let vina_w = CudaScoringProfile::Vina.default_weights();
-
-    // 1. Both wrappers reject nonfinite-overflow input before device launch
+    // Both inputs are finite, but their difference overflows in device arithmetic.
     let overflow_left = [atom(f32::MAX, 0.0, 0.0, 1.5, 0)];
     let overflow_right = [atom(-f32::MAX, 0.0, 0.0, 1.5, 0)];
-    assert!(matches!(
-        evaluate_pair_batch_gpu(0, &overflow_left, &overflow_right, vina_w),
-        Err(CudaError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        evaluate_pair_batch_rust_gpu(0, &overflow_left, &overflow_right, vina_w),
-        Err(CudaError::InvalidInput(_))
-    ));
-    println!("PASS overflow rejected before launch in both C++ and Rust wrappers");
+    for evaluate in [evaluate_pair_batch_gpu, evaluate_pair_batch_rust_gpu] {
+        assert!(matches!(
+            evaluate(0, &overflow_left, &overflow_right, vina_w),
+            Err(CudaError::InvalidInput("nonfinite pair output"))
+        ));
+    }
 
-    // 2. 259-pair Vina batch (singular r=0, cutoff r=8.0, ramps, overlaps, tails)
+    let vinardo_w = CudaScoringProfile::Vinardo.default_weights();
+    for (gpu, profile) in [
+        (vina_w, ScoringProfileId::Vina),
+        (vinardo_w, ScoringProfileId::Vinardo),
+    ] {
+        let cpu = VinaPairScorer::for_profile(profile).weights;
+        assert_eq!(
+            [
+                gpu.gauss1,
+                gpu.gauss2,
+                gpu.repulsion,
+                gpu.hydrophobic,
+                gpu.hydrogen_bond
+            ],
+            [
+                cpu.gauss1,
+                cpu.gauss2,
+                cpu.repulsion,
+                cpu.hydrophobic,
+                cpu.hydrogen_bond
+            ]
+            .map(|value| value as f32),
+        );
+    }
+
+    // 259 pairs include coincidence, exact cutoff, ramps, overlaps and a partial block.
     let mut left = Vec::with_capacity(259);
     let mut right = Vec::with_capacity(259);
     for i in 0..259 {
@@ -368,9 +313,7 @@ fn live_blackwell_3way_pair_parity() {
         left.push(atom(x, y, z, 1.5, flags.0));
         right.push(atom(0.0, 0.0, 0.0, 1.5, flags.1));
     }
-    // Warm up Rust PTX once before parity checks.
-    let _ = evaluate_pair_batch_rust_gpu(0, &left, &right, vina_w).expect("warmup");
-    verify_three_way_batch("vina_259_batch", &left, &right, vina_w);
+    verify_batch_against_cpu("vina_259_batch", &left, &right, vina_w);
 
     // 3. Full 19x19 XS-type multi-radii matrix under Vina, Vinardo-weights, and custom weights
     let mut xs_left = Vec::with_capacity(19 * 19);
@@ -401,12 +344,9 @@ fn live_blackwell_3way_pair_parity() {
     };
     for (label, w) in [
         ("xs_361_vina_weights", vina_w),
-        (
-            "xs_361_vinardo_weights_via_vina_kernel",
-            CudaScoringProfile::Vinardo.default_weights(),
-        ),
+        ("xs_361_vinardo_weights_via_vina_kernel", vinardo_w),
         ("xs_361_custom_scaled_weights", custom_w),
     ] {
-        verify_three_way_batch(label, &xs_left, &xs_right, w);
+        verify_batch_against_cpu(label, &xs_left, &xs_right, w);
     }
 }

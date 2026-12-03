@@ -1,10 +1,10 @@
 use fd_core::Vec3;
 use fd_cuda::{
-    evaluate_poses_grid_gpu, evaluate_poses_grid_rust, probe_cuda_devices, CudaScoringProfile,
-    CudaSession, FdGridHeaderF32, FdIntraPairU32, FdLigandAtomTemplateF32, FdVec3F32,
-    FdVinaWeightsF32, GpuReceptorGrid, GridKernelMapping,
+    evaluate_poses_grid_gpu, probe_cuda_devices, CudaScoringProfile, CudaSession, FdGridHeaderF32,
+    FdIntraPairU32, FdLigandAtomTemplateF32, FdVec3F32, FdVinaWeightsF32, GpuReceptorGrid,
+    GridKernelMapping,
 };
-use fd_scoring::{AtomSite, VinaPairScorer, VinaWeights};
+use fd_scoring::{AtomSite, SearchBox, VinaPairScorer, VinaWeights};
 
 struct CpuPoseEval {
     inter: f64,
@@ -44,52 +44,44 @@ fn cpu_eval_pose_fp64(
         f64::from(header.origin_z),
     ];
     let dims = [header.nx as usize, header.ny as usize, header.nz as usize];
-    let box_min = [
+    let box_min = Vec3::new(
         f64::from(header.box_min_x),
         f64::from(header.box_min_y),
         f64::from(header.box_min_z),
-    ];
-    let box_max = [
+    );
+    let box_max = Vec3::new(
         f64::from(header.box_max_x),
         f64::from(header.box_max_y),
         f64::from(header.box_max_z),
-    ];
+    );
+    let search_box = SearchBox {
+        center: (box_min + box_max) * 0.5,
+        size: box_max - box_min,
+        penalty_stiffness: f64::from(header.penalty_stiffness),
+    };
     let spacing = f64::from(header.spacing);
-    let stiffness = f64::from(header.penalty_stiffness);
+    // The CUDA sampler uses an FP32 FMA for the upper endpoint.
+    let upper = [
+        (header.nx, header.origin_x),
+        (header.ny, header.origin_y),
+        (header.nz, header.origin_z),
+    ]
+    .map(|(n, origin)| f64::from(header.spacing.mul_add((n - 1) as f32, origin)));
 
     for (atom_idx, (atom, coord)) in atoms.iter().zip(pose_coords).enumerate() {
         let xyz = [f64::from(coord.x), f64::from(coord.y), f64::from(coord.z)];
-        // Match the kernel's FP32 upper endpoint `fmaf(spacing, n - 1, origin)` for boundary tests.
-        let upper_f32 = [
-            f64::from(
-                header
-                    .spacing
-                    .mul_add((header.nx - 1) as f32, header.origin_x),
-            ),
-            f64::from(
-                header
-                    .spacing
-                    .mul_add((header.ny - 1) as f32, header.origin_y),
-            ),
-            f64::from(
-                header
-                    .spacing
-                    .mul_add((header.nz - 1) as f32, header.origin_z),
-            ),
-        ];
-
         let mut cell = [0usize; 3];
         let mut t = [0.0_f64; 3];
         let mut scale = [0.0_f64; 3];
         for axis in 0..3 {
-            scale[axis] = if xyz[axis] < origins[axis] || xyz[axis] > upper_f32[axis] {
+            scale[axis] = if xyz[axis] < origins[axis] || xyz[axis] > upper[axis] {
                 0.0
             } else {
                 1.0 / spacing
             };
             let u = ((xyz[axis] - origins[axis]) / spacing).max(0.0);
             let top = (dims[axis] - 1) as f64;
-            if xyz[axis] >= upper_f32[axis] || u >= top {
+            if xyz[axis] >= upper[axis] || u >= top {
                 cell[axis] = dims[axis] - 2;
                 t[axis] = 1.0;
             } else {
@@ -121,17 +113,9 @@ fn cpu_eval_pose_fp64(
         }
         inter += e;
 
-        for axis in 0..3 {
-            let clamped = xyz[axis].clamp(box_min[axis], box_max[axis]);
-            let excess = xyz[axis] - clamped;
-            if stiffness > 0.0 {
-                let pen_g = stiffness * excess;
-                penalty += 0.5 * pen_g * excess;
-                grads[atom_idx][axis] += dg[axis] + pen_g;
-            } else {
-                grads[atom_idx][axis] += dg[axis];
-            }
-        }
+        let (box_energy, g) = search_box.penalty(Vec3::new(xyz[0], xyz[1], xyz[2]));
+        penalty += box_energy;
+        grads[atom_idx] = [dg[0] + g.x, dg[1] + g.y, dg[2] + g.z];
     }
 
     for pair in pairs {
@@ -174,7 +158,7 @@ fn cpu_eval_pose_fp64(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn verify_three_way_grid(
+fn verify_grid_against_cpu(
     label: &str,
     grid: &GpuReceptorGrid,
     grid_values: &[f32],
@@ -187,110 +171,54 @@ fn verify_three_way_grid(
     let header = grid.grid_header();
     let num_atoms = atoms.len();
 
+    let cpu_poses: Vec<_> = coords
+        .chunks_exact(num_atoms)
+        .map(|pose| cpu_eval_pose_fp64(header, grid_values, atoms, pairs, weights, pose))
+        .collect();
+    assert_eq!(cpu_poses.len(), num_poses);
     for mapping in [
         GridKernelMapping::ThreadPerPose,
         GridKernelMapping::WarpPerPose,
     ] {
-        // Warm up both C++ and Rust kernels before timed comparison.
-        let _ = evaluate_poses_grid_gpu(grid, atoms, pairs, weights, coords, num_poses, mapping)
-            .expect("cpp warmup");
-        let _ = evaluate_poses_grid_rust(grid, atoms, pairs, weights, coords, num_poses, mapping)
-            .expect("rust warmup");
+        let gpu = evaluate_poses_grid_gpu(grid, atoms, pairs, weights, coords, num_poses, mapping)
+            .expect("evaluate CUDA grid");
+        assert_eq!(gpu.timing.ptx_source, "rust-bundled");
+        assert_eq!(gpu.outputs.len(), num_poses);
+        assert_eq!(gpu.atom_grads.len(), coords.len());
 
-        let cpp = evaluate_poses_grid_gpu(grid, atoms, pairs, weights, coords, num_poses, mapping)
-            .expect("cpp grid eval");
-        let rust =
-            evaluate_poses_grid_rust(grid, atoms, pairs, weights, coords, num_poses, mapping)
-                .expect("rust grid eval");
-
-        let mut max_e_err_cpu = 0.0_f64;
-        let mut max_e_rel_cpu = 0.0_f64;
-        let mut max_g_err_cpu = 0.0_f64;
-        let mut max_g_rel_cpu = 0.0_f64;
-        let mut max_e_diff_cpp = 0.0_f64;
-        let mut max_e_rel_cpp = 0.0_f64;
-        let mut max_g_diff_cpp = 0.0_f64;
-        let mut max_g_rel_cpp = 0.0_f64;
-
-        for pose in 0..num_poses {
-            let cpu = cpu_eval_pose_fp64(
-                header,
-                grid_values,
-                atoms,
-                pairs,
-                weights,
-                &coords[pose * num_atoms..(pose + 1) * num_atoms],
-            );
-            let r_out = rust.outputs[pose];
-            let c_out = cpp.outputs[pose];
-            assert_eq!(
-                r_out.status, c_out.status,
-                "{label}/{mapping:?} pose {pose} Rust vs C++ status"
-            );
-            assert_eq!(
-                r_out.status, cpu.status,
-                "{label}/{mapping:?} pose {pose} Rust vs CPU status"
-            );
-
-            for (r_val, c_val, cpu_val) in [
-                (r_out.inter_energy, c_out.inter_energy, cpu.inter),
-                (r_out.intra_energy, c_out.intra_energy, cpu.intra),
-                (r_out.box_penalty, c_out.box_penalty, cpu.penalty),
-                (r_out.total_energy, c_out.total_energy, cpu.total),
+        for (pose, (cpu, out)) in cpu_poses.iter().zip(&gpu.outputs).enumerate() {
+            assert_eq!(out.status, cpu.status, "{label}/{mapping:?} pose {pose}");
+            let close = |actual: f32, expected: f64, component: &str| {
+                let error = (f64::from(actual) - expected).abs();
+                assert!(
+                    error < 1e-4 * expected.abs().max(1.0),
+                    "{label}/{mapping:?} pose {pose} {component}: CUDA {actual}, CPU {expected}"
+                );
+            };
+            for (component, actual, expected) in [
+                ("intermolecular", out.inter_energy, cpu.inter),
+                ("intramolecular", out.intra_energy, cpu.intra),
+                ("box penalty", out.box_penalty, cpu.penalty),
+                ("total", out.total_energy, cpu.total),
             ] {
-                let err_cpu = (f64::from(r_val) - cpu_val).abs();
-                let diff_cpp = f64::from((r_val - c_val).abs());
-                let scale = cpu_val.abs().max(1.0);
-                max_e_err_cpu = max_e_err_cpu.max(err_cpu);
-                max_e_rel_cpu = max_e_rel_cpu.max(err_cpu / scale);
-                max_e_diff_cpp = max_e_diff_cpp.max(diff_cpp);
-                max_e_rel_cpp = max_e_rel_cpp.max(diff_cpp / scale);
+                close(actual, expected, component);
             }
-
-            for atom in 0..num_atoms {
-                let idx = pose * num_atoms + atom;
-                let rg = rust.atom_grads[idx];
-                let cg = cpp.atom_grads[idx];
-                assert_eq!(rg._pad, 0.0);
-                for ((&rv, &cv), &cpuv) in [rg.x, rg.y, rg.z]
-                    .iter()
-                    .zip(&[cg.x, cg.y, cg.z])
-                    .zip(&cpu.grads[atom])
-                {
-                    let err_cpu = (f64::from(rv) - cpuv).abs();
-                    let diff_cpp = f64::from((rv - cv).abs());
-                    let scale = cpuv.abs().max(1.0);
-                    max_g_err_cpu = max_g_err_cpu.max(err_cpu);
-                    max_g_rel_cpu = max_g_rel_cpu.max(err_cpu / scale);
-                    max_g_diff_cpp = max_g_diff_cpp.max(diff_cpp);
-                    max_g_rel_cpp = max_g_rel_cpp.max(diff_cpp / scale);
+            for (g, expected) in gpu.atom_grads[pose * num_atoms..(pose + 1) * num_atoms]
+                .iter()
+                .zip(&cpu.grads)
+            {
+                assert_eq!(g._pad, 0.0);
+                for (actual, expected) in [g.x, g.y, g.z].into_iter().zip(expected) {
+                    close(actual, *expected, "Cartesian gradient");
                 }
             }
         }
-
-        assert!(
-            max_e_rel_cpu < 1e-4 && max_g_rel_cpu < 1e-4,
-            "{label}/{mapping:?} CPU vs Rust rel exceeded 1e-4: e_rel={max_e_rel_cpu:.3e} (abs={max_e_err_cpu:.3e}), g_rel={max_g_rel_cpu:.3e} (abs={max_g_err_cpu:.3e})"
-        );
-        assert!(
-            max_e_rel_cpp < 1e-4 && max_g_rel_cpp < 1e-4,
-            "{label}/{mapping:?} Rust vs C++ rel exceeded 1e-4: e_rel={max_e_rel_cpp:.3e} (abs={max_e_diff_cpp:.3e}), g_rel={max_g_rel_cpp:.3e} (abs={max_g_diff_cpp:.3e})"
-        );
-        println!(
-            "PASS {label}/{mapping:?} (poses={num_poses}, atoms={num_atoms}): \
-             max_e_cpu={max_e_err_cpu:.3e} (rel={max_e_rel_cpu:.3e}), \
-             max_g_cpu={max_g_err_cpu:.3e} (rel={max_g_rel_cpu:.3e}), \
-             max_e_diff_cpp={max_e_diff_cpp:.3e} (rel={max_e_rel_cpp:.3e}), \
-             max_g_diff_cpp={max_g_diff_cpp:.3e} (rel={max_g_rel_cpp:.3e}), \
-             cpp_kernel_ms={:.3}, rust_kernel_ms={:.3}",
-            cpp.timing.kernel_ms, rust.timing.kernel_ms
-        );
     }
 }
 
 #[test]
 #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
-fn live_blackwell_3way_grid_parity() {
+fn live_cuda_grid_mappings_match_cpu_fp64() {
     let devices = probe_cuda_devices().expect("probe CUDA devices");
     let dev = &devices[0];
     println!(
@@ -421,7 +349,7 @@ fn live_blackwell_3way_grid_parity() {
             syn_coords.push(coord);
         }
     }
-    verify_three_way_grid(
+    verify_grid_against_cpu(
         "synthetic_clamping_box_xs19",
         &syn_grid,
         &values,
@@ -514,7 +442,7 @@ fn live_blackwell_3way_grid_parity() {
             });
         }
     }
-    verify_three_way_grid(
+    verify_grid_against_cpu(
         "3ptb_subset_0.375A_36atoms",
         &ptb_grid,
         &ptb_values,

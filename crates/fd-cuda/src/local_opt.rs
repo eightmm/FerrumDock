@@ -28,18 +28,6 @@ use std::fmt;
 /// Sentinel `type_id` indicating an atom without an XS pair site (e.g. H/HD).
 pub const FD_NO_XS_TYPE: u32 = u32::MAX;
 
-#[cfg(all(
-    any(all(target_os = "linux", target_pointer_width = "64"), test),
-    fd_cuda_nvcc_ptx
-))]
-pub(crate) const LOCAL_OPT_PTX: &str =
-    include_str!(concat!(env!("OUT_DIR"), "/vina_local_opt.ptx"));
-#[cfg(all(
-    any(all(target_os = "linux", target_pointer_width = "64"), test),
-    not(fd_cuda_nvcc_ptx)
-))]
-pub(crate) const LOCAL_OPT_PTX: &str = include_str!("../../../kernels/vina_local_opt.ptx");
-
 /// Prepared ligand atom in reference frame for device local optimization.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -715,16 +703,14 @@ pub struct GpuLocalOptWorkspace {
     num_pairs: u32,
     total_moving: usize,
     max_batch_size: usize,
-    ptx_source: &'static str,
 }
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 struct LocalOptCudaResources {
-    module: std::sync::Arc<crate::CudaModule>,
     /// Indexed like [`CudaLocalOptimizerVariant::ALL`].
     functions: [crate::CudaFunction; 4],
-    /// Optional cooperative warp kernels (`opt00`, `opt01`), present in Rust PTX.
-    warp_functions: [Option<crate::CudaFunction>; 2],
+    /// Cooperative warp kernels (`opt00`, `opt01`).
+    warp_functions: [crate::CudaFunction; 2],
     stream: crate::CudaStream,
     begin: crate::CudaEvent,
     end: crate::CudaEvent,
@@ -855,14 +841,7 @@ impl GpuLocalOptWorkspace {
         }
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         {
-            let context = std::sync::Arc::clone(grid.context());
-            let module = crate::CudaModule::load(context, LOCAL_OPT_PTX)?;
-            let ptx_source = if cfg!(fd_cuda_nvcc_ptx) {
-                "nvcc"
-            } else {
-                "bundled"
-            };
-            Self::with_module_and_source(grid, module, ptx_source, ligand, weights, max_batch_size)
+            Self::allocate_on_device(grid, ligand, weights, max_batch_size)
         }
         #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
         {
@@ -871,78 +850,28 @@ impl GpuLocalOptWorkspace {
         }
     }
 
-    /// Allocate reusable device workspace using the bundled `cuda-oxide` Rust PTX module.
+    /// Alias for [`Self::new`].
     pub fn new_rust(
         grid: &GpuReceptorGrid,
         ligand: &LocalOptLigandDesc,
         weights: FdVinaWeightsF32,
         max_batch_size: usize,
     ) -> Result<Self, CudaError> {
-        ligand.validate()?;
-        validate_weights(weights)?;
-        validate_ligand_profile(ligand, grid.profile())?;
-        if max_batch_size == 0 || u32::try_from(max_batch_size).is_err() {
-            return Err(CudaError::InvalidInput(
-                "max_batch_size must be in 1..=u32::MAX",
-            ));
-        }
-        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-        {
-            let module = grid.rust_module()?;
-            Self::with_module_and_source(
-                grid,
-                module,
-                "rust-bundled",
-                ligand,
-                weights,
-                max_batch_size,
-            )
-        }
-        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
-        {
-            let _ = grid;
-            Err(CudaError::DriverLibraryUnavailable)
-        }
+        Self::new(grid, ligand, weights, max_batch_size)
     }
 
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    pub(crate) fn with_module(
+    fn allocate_on_device(
         grid: &GpuReceptorGrid,
-        module: std::sync::Arc<crate::CudaModule>,
-        ligand: &LocalOptLigandDesc,
-        weights: FdVinaWeightsF32,
-        max_batch_size: usize,
-    ) -> Result<Self, CudaError> {
-        let ptx_source = if cfg!(fd_cuda_nvcc_ptx) {
-            "nvcc"
-        } else {
-            "bundled"
-        };
-        Self::with_module_and_source(grid, module, ptx_source, ligand, weights, max_batch_size)
-    }
-
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    fn with_module_and_source(
-        grid: &GpuReceptorGrid,
-        module: std::sync::Arc<crate::CudaModule>,
-        ptx_source: &'static str,
         ligand: &LocalOptLigandDesc,
         weights: FdVinaWeightsF32,
         max_batch_size: usize,
     ) -> Result<Self, CudaError> {
         use std::sync::Arc;
-        ligand.validate()?;
-        validate_weights(weights)?;
         let profile = grid.profile();
-        validate_ligand_profile(ligand, profile)?;
         if grid.build_weights().is_some_and(|w| w != weights) {
             return Err(CudaError::InvalidInput(
                 "local opt weights differ from the weights the grid was built with",
-            ));
-        }
-        if max_batch_size == 0 || u32::try_from(max_batch_size).is_err() {
-            return Err(CudaError::InvalidInput(
-                "max_batch_size must be in 1..=u32::MAX",
             ));
         }
         let num_atoms = ligand.atoms.len();
@@ -969,14 +898,14 @@ impl GpuLocalOptWorkspace {
         let context = Arc::clone(grid.context());
         let stream = crate::CudaStream::create(Arc::clone(&context))?;
         let functions = [
-            module.function(CudaLocalOptimizerVariant::ALL[0].kernel_name())?,
-            module.function(CudaLocalOptimizerVariant::ALL[1].kernel_name())?,
-            module.function(CudaLocalOptimizerVariant::ALL[2].kernel_name())?,
-            module.function(CudaLocalOptimizerVariant::ALL[3].kernel_name())?,
+            context.function(CudaLocalOptimizerVariant::ALL[0].kernel_name())?,
+            context.function(CudaLocalOptimizerVariant::ALL[1].kernel_name())?,
+            context.function(CudaLocalOptimizerVariant::ALL[2].kernel_name())?,
+            context.function(CudaLocalOptimizerVariant::ALL[3].kernel_name())?,
         ];
         let warp_functions = [
-            module.function("fd_vina_local_opt_bfgs_warp_f32").ok(),
-            module.function("fd_vina_local_opt_lbfgs_warp_f32").ok(),
+            context.function("fd_vina_local_opt_bfgs_warp_f32")?,
+            context.function("fd_vina_local_opt_lbfgs_warp_f32")?,
         ];
         let (flat_joints, flat_moving) = ligand.flatten_joints();
         let total_moving = flat_moving.len();
@@ -1014,7 +943,6 @@ impl GpuLocalOptWorkspace {
         let work_hessian = crate::CudaBuffer::alloc(Arc::clone(&context), hess_work)?;
 
         let cuda = LocalOptCudaResources {
-            module,
             functions,
             warp_functions,
             stream,
@@ -1079,7 +1007,6 @@ impl GpuLocalOptWorkspace {
             num_pairs: ligand.intra_pairs.len() as u32,
             total_moving,
             max_batch_size,
-            ptx_source,
         })
     }
 
@@ -1178,28 +1105,11 @@ impl GpuLocalOptWorkspace {
                 ));
             }
             let start = Instant::now();
-            let fallback_warp_fn;
             let function = match mapping {
                 crate::GridKernelMapping::ThreadPerPose => &cuda.functions[variant as usize],
                 crate::GridKernelMapping::WarpPerPose => match variant {
-                    CudaLocalOptimizerVariant::Opt00Bfgs => {
-                        if let Some(function) = cuda.warp_functions[0].as_ref() {
-                            function
-                        } else {
-                            fallback_warp_fn =
-                                cuda.module.function("fd_vina_local_opt_bfgs_warp_f32")?;
-                            &fallback_warp_fn
-                        }
-                    }
-                    CudaLocalOptimizerVariant::Opt01Lbfgs => {
-                        if let Some(function) = cuda.warp_functions[1].as_ref() {
-                            function
-                        } else {
-                            fallback_warp_fn =
-                                cuda.module.function("fd_vina_local_opt_lbfgs_warp_f32")?;
-                            &fallback_warp_fn
-                        }
-                    }
+                    CudaLocalOptimizerVariant::Opt00Bfgs => &cuda.warp_functions[0],
+                    CudaLocalOptimizerVariant::Opt01Lbfgs => &cuda.warp_functions[1],
                     _ => {
                         return Err(CudaError::InvalidInput(
                             "warp-per-pose mapping is only supported for OPT-00 BFGS and OPT-01 L-BFGS",
@@ -1378,7 +1288,7 @@ impl GpuLocalOptWorkspace {
                     device_name: info.name.clone(),
                     driver_version: info.driver_version,
                     compute_capability: (info.compute_major, info.compute_minor),
-                    ptx_source: self.ptx_source,
+                    ptx_source: crate::RUST_PTX_SOURCE,
                 },
             })
         }
@@ -1522,9 +1432,9 @@ pub(crate) mod tests {
     fn ptx_has_expected_entry() {
         for variant in CudaLocalOptimizerVariant::ALL {
             let entry = format!(".entry {}(", variant.kernel_name());
-            assert!(LOCAL_OPT_PTX.contains(&entry), "missing {entry}");
+            assert!(crate::RUST_BUNDLED_PTX.contains(&entry), "missing {entry}");
         }
-        assert!(LOCAL_OPT_PTX.contains(".target sm_75"));
+        assert!(crate::RUST_BUNDLED_PTX.contains(".target sm_75"));
     }
 
     #[test]
@@ -3197,57 +3107,52 @@ pub(crate) mod tests {
 
         for ligand in [&flexible, &rigid] {
             let poses = wave_poses(capacity + 1, ligand.joints.len(), 0.8, 0.3, 0.5);
-            let cpp = GpuLocalOptWorkspace::new(&grid, ligand, weights, capacity).unwrap();
-            let rust = GpuLocalOptWorkspace::new_rust(&grid, ligand, weights, capacity).unwrap();
-            for (mut workspace, mappings) in [
-                (cpp, &[ThreadPerPose][..]),
-                (rust, &[ThreadPerPose, WarpPerPose][..]),
-            ] {
-                assert!(matches!(
-                    workspace.minimize_batch(&grid, &poses, options),
-                    Err(CudaError::InvalidInput(
-                        "pose batch exceeds workspace max_batch_size"
-                    ))
-                ));
-                for &mapping in mappings {
-                    for variant in V::ALL {
-                        let mut run = |batch: &[LocalOptPoseF32]| {
-                            workspace.minimize_batch_with_variant_and_mapping(
-                                &grid, variant, mapping, batch, options, params,
-                            )
-                        };
-                        if mapping == WarpPerPose
-                            && matches!(variant, V::Opt02CautiousLbfgs | V::Opt03Adadelta)
-                        {
-                            assert!(matches!(run(&poses[..capacity]), Err(CudaError::InvalidInput(
-                                "warp-per-pose mapping is only supported for OPT-00 BFGS and OPT-01 L-BFGS"
-                            ))));
-                            continue;
-                        }
-                        let expected = run(&poses[..capacity]).unwrap();
-                        assert_eq!(expected.results.len(), capacity);
-                        for span in [8..9, 2..7, 0..1, 0..capacity] {
-                            let mut invalid = poses[span.start].clone();
-                            invalid.torsions.push(0.0);
-                            assert!(matches!(
-                                run(&[invalid]),
-                                Err(CudaError::InvalidInput(
-                                    "pose torsions must match joint count and be finite"
-                                ))
-                            ));
-                            let actual = run(&poses[span.clone()]).unwrap();
-                            assert_eq!(
-                                actual.results, expected.results[span],
-                                "{variant:?} {mapping:?}"
-                            );
-                            for ms in [
-                                actual.timing.htod_ms,
-                                actual.timing.kernel_ms,
-                                actual.timing.dtoh_ms,
-                                actual.timing.total_ms,
-                            ] {
-                                assert!(ms.is_finite() && ms >= 0.0);
-                            }
+            let mut workspace =
+                GpuLocalOptWorkspace::new(&grid, ligand, weights, capacity).unwrap();
+            assert!(matches!(
+                workspace.minimize_batch(&grid, &poses, options),
+                Err(CudaError::InvalidInput(
+                    "pose batch exceeds workspace max_batch_size"
+                ))
+            ));
+            for mapping in [ThreadPerPose, WarpPerPose] {
+                for variant in V::ALL {
+                    let mut run = |batch: &[LocalOptPoseF32]| {
+                        workspace.minimize_batch_with_variant_and_mapping(
+                            &grid, variant, mapping, batch, options, params,
+                        )
+                    };
+                    if mapping == WarpPerPose
+                        && matches!(variant, V::Opt02CautiousLbfgs | V::Opt03Adadelta)
+                    {
+                        assert!(matches!(run(&poses[..capacity]), Err(CudaError::InvalidInput(
+                            "warp-per-pose mapping is only supported for OPT-00 BFGS and OPT-01 L-BFGS"
+                        ))));
+                        continue;
+                    }
+                    let expected = run(&poses[..capacity]).unwrap();
+                    assert_eq!(expected.results.len(), capacity);
+                    for span in [8..9, 2..7, 0..1, 0..capacity] {
+                        let mut invalid = poses[span.start].clone();
+                        invalid.torsions.push(0.0);
+                        assert!(matches!(
+                            run(&[invalid]),
+                            Err(CudaError::InvalidInput(
+                                "pose torsions must match joint count and be finite"
+                            ))
+                        ));
+                        let actual = run(&poses[span.clone()]).unwrap();
+                        assert_eq!(
+                            actual.results, expected.results[span],
+                            "{variant:?} {mapping:?}"
+                        );
+                        for ms in [
+                            actual.timing.htod_ms,
+                            actual.timing.kernel_ms,
+                            actual.timing.dtoh_ms,
+                            actual.timing.total_ms,
+                        ] {
+                            assert!(ms.is_finite() && ms >= 0.0);
                         }
                     }
                 }

@@ -1,4 +1,4 @@
-//! FD-005 Blackwell profile benchmark for `fd-cuda` grid pose evaluation.
+//! FD-005 Blackwell profile benchmark for Rust CUDA grid pose evaluation.
 //!
 //! Zero-dependency example evaluating `GridKernelMapping::ThreadPerPose` vs
 //! `GridKernelMapping::WarpPerPose` via `CudaSession` across batch sizes
@@ -7,10 +7,10 @@
 //!
 //! Usage:
 //!   cargo run --release -p fd-cuda --example fd005_profile --locked --offline
-//!   cargo run --release -p fd-cuda --example fd005_profile --locked --offline -- --json benchmarks/fd005_manifest.json
+//!   cargo run --release -p fd-cuda --example fd005_profile --locked --offline -- --json /tmp/fd005-rust-profile.json
 
 use fd_cuda::{
-    evaluate_poses_grid_gpu, probe_cuda_devices, CudaSession, FdAtomSiteF32, FdGridHeaderF32,
+    evaluate_poses_grid_rust, probe_cuda_devices, CudaSession, FdAtomSiteF32, FdGridHeaderF32,
     FdIntraPairU32, FdLigandAtomTemplateF32, FdVec3F32, FdVinaWeightsF32, GridKernelMapping,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -20,6 +20,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+const RUST_PTX_SOURCE: &str = "rust-bundled";
+const RUST_PTX: &[u8] = include_bytes!("../../../kernels/rust-ptx/fd_cuda_kernels.ptx");
 const COMPLEX_IDS: [&str; 4] = ["3ptb", "1stp", "10gs", "1hsg"];
 const BATCH_SIZES: [usize; 7] = [1, 16, 64, 256, 1024, 4096, 16384];
 const GRID_SPACING: f64 = 0.375;
@@ -1149,12 +1151,16 @@ fn write_manifest_json(path: &Path, m: &ProfileManifest<'_>) {
     s.push_str("    \"api\": \"CUDA Driver API (dlopen libcuda.so.1 via fd-cuda CudaSession)\",\n");
     s.push_str(&format!("    \"ptx_source\": \"{ptx_source}\",\n"));
     s.push_str("    \"ptx_target\": \"sm_75\",\n");
-    s.push_str("    \"ptx_version\": \"8.7\",\n");
-    s.push_str("    \"ptx_compiler\": \"nvcc 12.8.93 (NVVM 7.0.1)\",\n");
+    s.push_str("    \"ptx_version\": \"7.0\",\n");
+    s.push_str("    \"ptx_compiler\": \"cuda-oxide (LLVM NVPTX)\",\n");
+    s.push_str(&format!(
+        "    \"ptx_sha256\": \"{}\",\n",
+        fd_chem::sha256_hex(RUST_PTX)
+    ));
     s.push_str(
         "    \"precision\": \"FP32 grid/coords/accumulators/grads vs FP64 CPU reference\",\n",
     );
-    s.push_str("    \"math_flags\": \"nvcc default FP32 (FMA contraction enabled, no --use_fast_math on grid kernel)\",\n");
+    s.push_str("    \"math_flags\": \"FP32 CUDA evaluation with approximate exponentials in Vina intra-pair terms\",\n");
     s.push_str(&format!("    \"grid_spacing_angstrom\": {GRID_SPACING},\n"));
     s.push_str(&format!(
         "    \"box_penalty_stiffness\": {BOX_PENALTY_STIFFNESS},\n"
@@ -1413,7 +1419,7 @@ fn main() {
             GridKernelMapping::ThreadPerPose,
             GridKernelMapping::WarpPerPose,
         ] {
-            let res = evaluate_poses_grid_gpu(
+            let res = evaluate_poses_grid_rust(
                 grid,
                 &f.ligand_templates,
                 &f.intra_pairs,
@@ -1424,6 +1430,7 @@ fn main() {
             )
             .expect("identity pose gpu eval");
             ptx_source = res.timing.ptx_source;
+            assert_eq!(ptx_source, RUST_PTX_SOURCE);
             let acc = check_accuracy_against_fp64(f, &id_coords, 1, &res);
             assert_eq!(
                 acc.status_mismatches, 0,
@@ -1494,7 +1501,7 @@ fn main() {
                 let mut probe_ms = 0.0;
                 for w in 0..WARMUP_ITERS {
                     let t0 = Instant::now();
-                    let res = evaluate_poses_grid_gpu(
+                    let res = evaluate_poses_grid_rust(
                         grid,
                         &f.ligand_templates,
                         &f.intra_pairs,
@@ -1535,7 +1542,7 @@ fn main() {
 
                 for _ in 0..timed_iters {
                     let t0 = Instant::now();
-                    let res = evaluate_poses_grid_gpu(
+                    let res = evaluate_poses_grid_rust(
                         grid,
                         &f.ligand_templates,
                         &f.intra_pairs,

@@ -1,26 +1,18 @@
-//! CR-08 gate: matched head-to-head benchmark of the bundled CUDA C++ kernels
-//! and the bundled `cuda-oxide` Rust PTX kernels (`RUST_BUNDLED_PTX`).
+//! CR-08 Rust CUDA Blackwell benchmark. The filename preserves historical links.
 //!
-//! For every `(case, seed)` of the pinned `fixtures/pdb_complexes/<id>/` set the
-//! harness runs BOTH backends with identical `SearchConfig`, seed and effort:
+//! Runs host Monte Carlo with bundled Rust CUDA local solves and a single-threaded
+//! CPU FP64 grid reference. Each pair shares the fixture, scoring profile, raw
+//! starts, seed and effort limits. Local convergence and MC trajectories can
+//! differ. Grid/session/workspace setup and FP64 rescoring are outside search wall
+//! time. GPU event timing covers only local solve kernels during the search.
+//! CPU builds ligand-active grid types and CUDA builds all probe types. Rust CUDA
+//! grid values and local solves use FP32, with FP64 accumulation at grid build.
 //!
-//! * `cpp`:  `build_grid_on_device` + `GpuLocalOptWorkspace::new`
-//! * `rust`: `build_grid_on_device_rust` + `GpuLocalOptWorkspace::new_rust`
-//!
-//! Each backend only ever sees its own grid. Per `(case, seed)` it reports grid
-//! build timing, a matched-start local-optimization agreement check (and, for
-//! Vina, `evaluate_poses_grid_gpu` vs `evaluate_poses_grid_rust`), and a full
-//! `run_mc_search` end-to-end run (after one warm-up launch). `--include-mc-chunk`
-//! additionally times the resident `GpuMcWorkspace::new_rust` chunk on the Rust
-//! side only; it is supplementary and not part of the matched comparison.
-//!
-//! Usage:
-//!   cargo run --release -p fd-cuda --example cr08_rust_vs_cpp_bench -- \
-//!     --cases 3ptb,1stp --seeds 42,43 --json /tmp/cr08.json
-//!
-//! This is a measurement tool: a run is not a CR-08 pass until its output has
-//! been reviewed against the gate criteria in `docs/cuda-rust-migration.md`.
-#![allow(clippy::too_many_arguments)]
+//! From the repository root:
+//!   export CARGO_TARGET_DIR=/tmp/fd-target-o17 PYTHONDONTWRITEBYTECODE=1
+//!   flock /tmp/fd-gpu-bench.lock cargo run --release --locked --offline -p fd-cuda \
+//!     --target-dir "$CARGO_TARGET_DIR/cuda-examples" --example cr08_rust_vs_cpp_bench -- \
+//!     --cases 3ptb --seeds 42 --chains 2 --steps 2 --local-evals 32 --spacing 1
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -35,21 +27,21 @@ use fd_chem::{
 };
 use fd_core::{wrap_angle_pi, EvalError, Pose, UnitQuaternion, Vec3};
 use fd_cuda::{
-    evaluate_poses_grid_gpu, evaluate_poses_grid_rust, CudaLocalOptimizerVariant,
-    CudaScoringProfile, CudaSession, FdAtomSiteF32, FdGridHeaderF32, FdIntraPairU32,
-    FdLigandAtomTemplateF32, FdLocalOptAtomF32, FdVec3F32, GpuLocalOptWorkspace, GpuMcWorkspace,
-    GpuReceptorGrid, GridKernelMapping, LocalOptLigandDesc, LocalOptOptions, LocalOptPoseF32,
-    LocalOptTermination, LocalOptVariantParams, McChunkOptions, TorsionJointDesc,
-    FD_LBFGS_MAX_HISTORY, FD_NO_XS_TYPE, MAX_GRID_VALUES,
+    CudaDeviceInfo, CudaLocalOptimizerVariant, CudaScoringProfile, CudaSession, FdAtomSiteF32,
+    FdGridHeaderF32, FdIntraPairU32, FdLocalOptAtomF32, GpuLocalOptWorkspace, GpuReceptorGrid,
+    LocalOptLigandDesc, LocalOptOptions, LocalOptPoseF32, LocalOptTermination,
+    LocalOptVariantParams, TorsionJointDesc, FD_LBFGS_MAX_HISTORY, FD_NO_XS_TYPE, MAX_GRID_VALUES,
 };
 use fd_optim::mc_search::{
-    run_mc_search, LocalOptConfig, LocalOptOutcome, LocalTermination, OptimizerVariant, Pcg64,
-    PoseEnergy, PoseEvaluation, PoseSearchEvaluator, SearchBoxBounds, SearchConfig, SearchError,
+    run_mc_search, LocalOptConfig, LocalOptOutcome, LocalTermination, McSearchResult,
+    OptimizerVariant, Pcg64, PoseEnergy, PoseEvaluation, PoseSearchEvaluator, SearchAccounting,
+    SearchBoxBounds, SearchConfig, SearchError, SearchStopReason,
 };
 use fd_optim::rmsd::{direct_rmsd, DEFAULT_RMSD_CUTOFF_ANGSTROM};
 use fd_optim::MAX_BFGS_DIMENSION;
 use fd_scoring::{
-    MolecularSystem, ScoringProfileId, SearchBox, VinaPairScorer, XsSiteTemplate, XS_TYPE_COUNT,
+    GridEvalScratch, MolecularSystem, PreparedGridEvaluator, ReceptorGrid, ScoringProfileId,
+    SearchBox, VinaPairScorer, XsSiteTemplate, XS_TYPE_COUNT,
 };
 
 const DEFAULT_CASES: &str = "3ptb,1stp,1hsg,10gs";
@@ -57,8 +49,9 @@ const DEFAULT_SEEDS: &str = "42,43,44";
 const MC_TEMP_KCAL_MOL: f64 = 1.2;
 const FEASIBILITY_BOX_TOLERANCE_ANGSTROM: f64 = 1e-3;
 const SUCCESS_RMSD_ANGSTROM: f64 = 2.0;
-const BEST_SYM_NOTE: &str =
-    "min direct heavy-atom RMSD over all archived candidates (no symmetry correction)";
+const RUST_PTX_SOURCE: &str = "rust-bundled";
+const RUST_PTX: &[u8] = include_bytes!("../../../kernels/rust-ptx/fd_cuda_kernels.ptx");
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 // ---------------------------------------------------------------------------
 // CLI
@@ -103,7 +96,6 @@ struct Cli {
     local_evals: usize,
     spacing: f64,
     device: i32,
-    include_mc_chunk: bool,
     json: Option<PathBuf>,
 }
 
@@ -115,7 +107,7 @@ enum Parsed {
 
 fn usage() -> String {
     format!(
-        "cr08_rust_vs_cpp_bench: matched CUDA C++ vs cuda-oxide Rust PTX benchmark (CR-08)\n\n\
+        "CR-08 Blackwell benchmark: Rust CUDA host MC vs single-thread CPU FP64 host MC\n\n\
          Options:\n\
          \x20 --fixtures DIR        fixture root (default fixtures/pdb_complexes)\n\
          \x20 --cases A,B           complex ids (default {DEFAULT_CASES})\n\
@@ -127,7 +119,6 @@ fn usage() -> String {
          \x20 --local-evals N       local optimizer evaluation budget (default 128)\n\
          \x20 --spacing F           grid spacing in angstrom (default 0.375)\n\
          \x20 --device N            CUDA device ordinal (default 0)\n\
-         \x20 --include-mc-chunk    also time GpuMcWorkspace::new_rust (Rust only, opt00/opt01)\n\
          \x20 --json PATH           write atomic JSON report\n\
          \x20 --help                print this text\n"
     )
@@ -177,7 +168,6 @@ fn parse_positive(flag: &str, raw: &str) -> Result<usize, String> {
 
 fn parse_args(args: &[String]) -> Result<Parsed, String> {
     let mut values: BTreeMap<&str, String> = BTreeMap::new();
-    let mut include_mc_chunk = false;
     let valued = [
         "--fixtures",
         "--cases",
@@ -195,11 +185,6 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
     while let Some(key) = iter.next() {
         match key.as_str() {
             "--help" | "-h" => return Ok(Parsed::Help),
-            "--include-mc-chunk" => {
-                if std::mem::replace(&mut include_mc_chunk, true) {
-                    return Err("duplicate option '--include-mc-chunk'".into());
-                }
-            }
             k if valued.contains(&k) => {
                 let value = iter
                     .next()
@@ -254,14 +239,6 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
         device_raw.parse().ok().filter(|d| *d >= 0).ok_or_else(|| {
             format!("--device requires a non-negative integer, got '{device_raw}'")
         })?;
-    if include_mc_chunk
-        && !matches!(
-            optimizer,
-            OptimizerVariant::Opt00Bfgs | OptimizerVariant::Opt01Lbfgs
-        )
-    {
-        return Err("--include-mc-chunk supports only --optimizer opt00|opt01".into());
-    }
     Ok(Parsed::Run(Box::new(Cli {
         fixtures: PathBuf::from(get("--fixtures", "fixtures/pdb_complexes")),
         cases,
@@ -273,107 +250,9 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
         local_evals,
         spacing,
         device,
-        include_mc_chunk,
         json: values.get("--json").map(PathBuf::from),
     })))
 }
-
-// ---------------------------------------------------------------------------
-// Aggregation
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug)]
-struct McMetrics {
-    wall_ms: f64,
-    kernel_ms: f64,
-    evaluations: usize,
-    evals_per_sec: f64,
-    top1_score: Option<f64>,
-    top1_raw_rmsd_a: Option<f64>,
-    best_direct_rmsd_a: Option<f64>,
-    feasible: bool,
-    ptx_source: String,
-}
-
-#[derive(Clone, Debug, Default)]
-struct Aggregate {
-    total_runs: usize,
-    paired_runs: usize,
-    wall_ratio_geomean: Option<f64>,
-    wall_ratio_median: Option<f64>,
-    kernel_ratio_geomean: Option<f64>,
-    kernel_ratio_median: Option<f64>,
-    max_top1_score_delta: Option<f64>,
-    cpp_success: usize,
-    rust_success: usize,
-}
-
-/// `cpp / rust`; defined only for finite positive operands.
-fn ratio(cpp: f64, rust: f64) -> Option<f64> {
-    (cpp.is_finite() && rust.is_finite() && cpp > 0.0 && rust > 0.0).then(|| cpp / rust)
-}
-
-fn geomean(values: &[f64]) -> Option<f64> {
-    if values.is_empty() || values.iter().any(|v| !v.is_finite() || *v <= 0.0) {
-        return None;
-    }
-    Some((values.iter().map(|v| v.ln()).sum::<f64>() / values.len() as f64).exp())
-}
-
-fn median(values: &[f64]) -> Option<f64> {
-    if values.is_empty() || values.iter().any(|v| !v.is_finite()) {
-        return None;
-    }
-    let mut sorted = values.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    let mid = sorted.len() / 2;
-    Some(if sorted.len() % 2 == 1 {
-        sorted[mid]
-    } else {
-        0.5 * (sorted[mid - 1] + sorted[mid])
-    })
-}
-
-fn is_success(m: &McMetrics) -> bool {
-    m.feasible
-        && m.top1_raw_rmsd_a
-            .is_some_and(|r| r.is_finite() && r <= SUCCESS_RMSD_ANGSTROM)
-}
-
-/// Failed runs stay in `total_runs` and never count as successes; ratios use
-/// only runs where both backends completed.
-fn aggregate(pairs: &[(Option<McMetrics>, Option<McMetrics>)]) -> Aggregate {
-    let mut wall = Vec::new();
-    let mut kernel = Vec::new();
-    let mut max_delta: Option<f64> = None;
-    let mut agg = Aggregate {
-        total_runs: pairs.len(),
-        ..Aggregate::default()
-    };
-    for (cpp, rust) in pairs {
-        agg.cpp_success += usize::from(cpp.as_ref().is_some_and(is_success));
-        agg.rust_success += usize::from(rust.as_ref().is_some_and(is_success));
-        if let (Some(c), Some(r)) = (cpp, rust) {
-            agg.paired_runs += 1;
-            wall.extend(ratio(c.wall_ms, r.wall_ms));
-            kernel.extend(ratio(c.kernel_ms, r.kernel_ms));
-            if let (Some(a), Some(b)) = (c.top1_score, r.top1_score) {
-                let d = (a - b).abs();
-                max_delta = Some(max_delta.map_or(d, |m| m.max(d)));
-            }
-        }
-    }
-    agg.wall_ratio_geomean = geomean(&wall);
-    agg.wall_ratio_median = median(&wall);
-    agg.kernel_ratio_geomean = geomean(&kernel);
-    agg.kernel_ratio_median = median(&kernel);
-    agg.max_top1_score_delta = max_delta;
-    agg
-}
-
-// ---------------------------------------------------------------------------
-// Fixture loading and CUDA input construction
-// ---------------------------------------------------------------------------
 
 struct Fixture {
     system: MolecularSystem,
@@ -382,6 +261,8 @@ struct Fixture {
     crystal_heavy: Vec<Vec3>,
     search_box: SearchBox,
     ligand_hash: u64,
+    receptor_sha256: String,
+    receptor_typing_policy: String,
 }
 
 fn extract_vec3(text: &str, key: &str) -> Option<Vec3> {
@@ -458,6 +339,11 @@ fn load_fixture(cli: &Cli, id: &str) -> Result<Fixture, String> {
         return Err(format!("{id}: ligand has no heavy atoms"));
     }
     let crystal_heavy = load_crystal_heavy(&dir.join("crystal_ligand_heavy.json"))?;
+    if crystal_heavy.len() != heavy_indices.len() {
+        return Err(format!(
+            "{id}: crystal and prepared ligand heavy-atom counts differ"
+        ));
+    }
     let ligand_hash = u64::from_str_radix(
         ligand
             .provenance
@@ -466,7 +352,7 @@ fn load_fixture(cli: &Cli, id: &str) -> Result<Fixture, String> {
             .ok_or("short ligand hash")?,
         16,
     )
-    .unwrap_or(0);
+    .map_err(|e| format!("{id}: invalid ligand hash: {e}"))?;
     Ok(Fixture {
         system,
         ligand,
@@ -474,6 +360,8 @@ fn load_fixture(cli: &Cli, id: &str) -> Result<Fixture, String> {
         crystal_heavy,
         search_box,
         ligand_hash,
+        receptor_sha256: receptor.provenance.input_sha256,
+        receptor_typing_policy: receptor.provenance.typing_policy,
     })
 }
 
@@ -610,10 +498,6 @@ fn ligand_desc(fx: &Fixture, scoring: Scoring) -> Result<LocalOptLigandDesc, Str
     Ok(desc)
 }
 
-// ---------------------------------------------------------------------------
-// Search configuration and GPU evaluator (matched across backends)
-// ---------------------------------------------------------------------------
-
 fn search_config(cli: &Cli, fx: &Fixture, seed: u64) -> Result<SearchConfig, String> {
     let mut bounds = SearchBoxBounds::new(fx.search_box.center, fx.search_box.size)
         .map_err(|e| e.to_string())?;
@@ -622,6 +506,32 @@ fn search_config(cli: &Cli, fx: &Fixture, seed: u64) -> Result<SearchConfig, Str
     cfg.seed = seed;
     cfg.ligand_identity_hash = fx.ligand_hash;
     cfg.num_chains = cli.chains;
+    cfg.max_init_retries_per_chain = 0;
+    cfg.initial_poses = Some(
+        (0..cli.chains)
+            .map(|chain| {
+                let mut rng = Pcg64::from_splitmix(seed ^ fx.ligand_hash, chain as u64);
+                let half = fx.search_box.size * 0.25;
+                let translation = fx.search_box.center
+                    + Vec3::new(
+                        rng.uniform_range(-half.x, half.x),
+                        rng.uniform_range(-half.y, half.y),
+                        rng.uniform_range(-half.z, half.z),
+                    );
+                Ok(Pose {
+                    translation,
+                    orientation: rng.uniform_rotation().map_err(|e| e.to_string())?,
+                    torsions: fx
+                        .system
+                        .kinematics
+                        .joints()
+                        .iter()
+                        .map(|_| rng.uniform_range(-std::f64::consts::PI, std::f64::consts::PI))
+                        .collect(),
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?,
+    );
     cfg.proposals_per_chain = cli.steps;
     cfg.temperature_energy = MC_TEMP_KCAL_MOL;
     cfg.archive_capacity = 64;
@@ -631,6 +541,8 @@ fn search_config(cli: &Cli, fx: &Fixture, seed: u64) -> Result<SearchConfig, Str
     cfg.local_opt.variant = cli.optimizer;
     cfg.local_opt.max_evaluations = cli.local_evals;
     cfg.local_opt.max_iterations = cli.local_evals;
+    cfg.local_opt.lbfgs_history = FD_LBFGS_MAX_HISTORY as usize;
+    cfg.local_opt.rotation_chart_radius = f64::from(3.13_f32);
     if cli.optimizer == OptimizerVariant::Opt03Adadelta {
         cfg.local_opt.adadelta_eps = 1e-3;
         cfg.local_opt.adadelta_max_step_norm = 0.5;
@@ -650,9 +562,7 @@ fn cuda_variant(v: OptimizerVariant) -> CudaLocalOptimizerVariant {
 
 fn variant_params(c: &LocalOptConfig) -> LocalOptVariantParams {
     LocalOptVariantParams {
-        lbfgs_history: u32::try_from(c.lbfgs_history)
-            .unwrap_or(u32::MAX)
-            .min(FD_LBFGS_MAX_HISTORY),
+        lbfgs_history: c.lbfgs_history as u32,
         cautious_eps: c.cautious_eps as f32,
         curvature_c2: c.curvature_c2 as f32,
         max_step: LocalOptVariantParams::default().max_step,
@@ -663,7 +573,6 @@ fn variant_params(c: &LocalOptConfig) -> LocalOptVariantParams {
 }
 
 fn local_opts(c: &LocalOptConfig, budget: usize) -> Result<LocalOptOptions, SearchError> {
-    let initial_step = (c.initial_step as f32).max(1e-6);
     let opts = LocalOptOptions {
         max_iterations: u32::try_from(c.max_iterations)
             .map_err(|_| SearchError::InvalidConfig("max_iterations exceeds u32"))?,
@@ -671,27 +580,25 @@ fn local_opts(c: &LocalOptConfig, budget: usize) -> Result<LocalOptOptions, Sear
             .map_err(|_| SearchError::InvalidConfig("max_evaluations exceeds u32"))?,
         max_line_search_steps: u32::try_from(c.max_line_search_steps)
             .map_err(|_| SearchError::InvalidConfig("max_line_search_steps exceeds u32"))?,
-        gradient_tolerance: (c.gradient_tolerance as f32).max(1e-7),
-        initial_step,
-        min_step: (c.min_step as f32).max(1e-10).min(initial_step),
+        gradient_tolerance: c.gradient_tolerance as f32,
+        initial_step: c.initial_step as f32,
+        min_step: c.min_step as f32,
         armijo_c1: c.armijo_c1 as f32,
         backtrack_factor: c.backtrack_factor as f32,
-        max_chart_rotation_rad: (c.rotation_chart_radius as f32).min(3.13),
+        max_chart_rotation_rad: c.rotation_chart_radius as f32,
     };
     opts.validate()
         .map_err(|_| SearchError::InvalidConfig("CUDA local optimizer options invalid"))?;
     Ok(opts)
 }
 
-/// Batched local-solve evaluator over one backend's workspace and grid.
+/// Batched Rust CUDA local solves for the shared host MC controller.
 struct GpuEvaluator<'a> {
     system: &'a MolecularSystem,
     grid: &'a GpuReceptorGrid,
     workspace: RefCell<GpuLocalOptWorkspace>,
     heavy_indices: &'a [usize],
     kernel_ms: Cell<f64>,
-    evaluations: Cell<usize>,
-    ptx_source: RefCell<String>,
     last_error: RefCell<Option<String>>,
 }
 
@@ -762,15 +669,17 @@ impl PoseSearchEvaluator for GpuEvaluator<'_> {
                 })?;
             self.kernel_ms
                 .set(self.kernel_ms.get() + res.timing.kernel_ms);
-            *self.ptx_source.borrow_mut() = res.timing.ptx_source.to_owned();
+            if res.timing.ptx_source != RUST_PTX_SOURCE {
+                return Err(SearchError::EvaluatorMismatch(
+                    "expected bundled Rust CUDA local optimizer",
+                ));
+            }
             if res.results.len() != indices.len() {
                 return Err(SearchError::EvaluatorMismatch(
                     "CUDA minimize_batch returned mismatched result count",
                 ));
             }
             for (orig, out) in indices.into_iter().zip(res.results) {
-                self.evaluations
-                    .set(self.evaluations.get() + out.evaluations as usize);
                 outcomes[orig] = Some((|| -> Result<LocalOptOutcome, SearchError> {
                     let offset = Vec3::new(
                         f64::from(out.pose.translation[0]),
@@ -846,541 +755,453 @@ impl PoseSearchEvaluator for GpuEvaluator<'_> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Per-backend measurements
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Backend {
-    Cpp,
-    Rust,
+struct CpuEvaluator<'a> {
+    prepared: PreparedGridEvaluator<'a>,
+    heavy_indices: &'a [usize],
+    scratch: RefCell<GridEvalScratch>,
 }
 
-impl Backend {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Cpp => "cpp",
-            Self::Rust => "rust",
-        }
+impl PoseSearchEvaluator for CpuEvaluator<'_> {
+    fn active_torsions(&self) -> usize {
+        self.prepared.system().kinematics.joints().len()
     }
-}
 
-#[derive(Clone, Debug)]
-struct GridMetrics {
-    htod_ms: f64,
-    kernel_ms: f64,
-    dtoh_ms: f64,
-    ptx_source: String,
-}
-
-fn build_grid(
-    session: &CudaSession,
-    backend: Backend,
-    header: FdGridHeaderF32,
-    sites: &[FdAtomSiteF32],
-    profile: CudaScoringProfile,
-) -> Result<(GpuReceptorGrid, GridMetrics), String> {
-    let weights = profile.default_weights();
-    // One untimed warm-up build absorbs JIT/context first-use cost.
-    let build = |s: &CudaSession| match backend {
-        Backend::Cpp => s.build_grid_on_device(header, sites, weights, profile),
-        Backend::Rust => s.build_grid_on_device_rust(header, sites, weights, profile),
-    };
-    build(session).map_err(|e| format!("{} grid warm-up failed: {e}", backend.as_str()))?;
-    let (grid, t) =
-        build(session).map_err(|e| format!("{} grid build failed: {e}", backend.as_str()))?;
-    Ok((
-        grid,
-        GridMetrics {
-            htod_ms: t.htod_ms,
-            kernel_ms: t.kernel_ms,
-            dtoh_ms: t.dtoh_ms,
-            ptx_source: t.ptx_source.to_owned(),
-        },
-    ))
-}
-
-fn new_workspace(
-    backend: Backend,
-    grid: &GpuReceptorGrid,
-    desc: &LocalOptLigandDesc,
-    profile: CudaScoringProfile,
-    chains: usize,
-) -> Result<GpuLocalOptWorkspace, String> {
-    let w = profile.default_weights();
-    match backend {
-        Backend::Cpp => GpuLocalOptWorkspace::new(grid, desc, w, chains),
-        Backend::Rust => GpuLocalOptWorkspace::new_rust(grid, desc, w, chains),
+    fn heavy_atom_indices(&self) -> &[usize] {
+        self.heavy_indices
     }
-    .map_err(|e| format!("{} workspace failed: {e}", backend.as_str()))
-}
 
-fn start_poses(
-    system: &MolecularSystem,
-    n: usize,
-    seed: u64,
-) -> Result<Vec<LocalOptPoseF32>, String> {
-    let nt = system.kinematics.joints().len();
-    let center_delta = system.search_box.center - system.kinematics.pivot_ref();
-    let half = system.search_box.size * 0.25;
-    (0..n)
-        .map(|chain| {
-            let mut rng = Pcg64::from_splitmix(seed, chain as u64);
-            let t = [
-                (center_delta.x + rng.uniform_range(-half.x, half.x)) as f32,
-                (center_delta.y + rng.uniform_range(-half.y, half.y)) as f32,
-                (center_delta.z + rng.uniform_range(-half.z, half.z)) as f32,
-            ];
-            let q = rng.uniform_rotation().map_err(|e| e.to_string())?;
-            Ok(LocalOptPoseF32 {
-                translation: t,
-                orientation: [q.w() as f32, q.x() as f32, q.y() as f32, q.z() as f32],
-                torsions: (0..nt)
-                    .map(|_| rng.uniform_range(-std::f64::consts::PI, std::f64::consts::PI) as f32)
-                    .collect(),
-            })
+    fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+        // Search stores the absolute pivot position; kinematics takes an offset.
+        let mut shifted = pose.clone();
+        shifted.translation = pose.translation - self.prepared.system().kinematics.pivot_ref();
+        let mut scratch = self.scratch.borrow_mut();
+        let view = self
+            .prepared
+            .evaluate_pose_with_scratch(&shifted, &mut scratch)?;
+        let b = view.breakdown;
+        Ok(PoseEvaluation {
+            energy: PoseEnergy {
+                intermolecular: b.intermolecular,
+                intramolecular: b.intramolecular,
+                box_penalty: b.box_penalty,
+                constraint_penalty: b.constraint_penalty,
+                search_objective: b.search_objective,
+            },
+            atom_coords: view.atom_coords.to_vec(),
+            param_gradient: view.param_gradient.to_vec(),
         })
-        .collect()
-}
-
-/// Maximum absolute pose-parameter difference (quaternion sign-invariant,
-/// torsions wrapped to `(-pi, pi]`).
-fn pose_delta(a: &LocalOptPoseF32, b: &LocalOptPoseF32) -> f64 {
-    let mut d = 0.0f64;
-    for k in 0..3 {
-        d = d.max(f64::from((a.translation[k] - b.translation[k]).abs()));
     }
-    let direct: f64 = (0..4)
-        .map(|k| f64::from((a.orientation[k] - b.orientation[k]).abs()))
-        .fold(0.0, f64::max);
-    let flipped: f64 = (0..4)
-        .map(|k| f64::from((a.orientation[k] + b.orientation[k]).abs()))
-        .fold(0.0, f64::max);
-    d = d.max(direct.min(flipped));
-    for (x, y) in a.torsions.iter().zip(&b.torsions) {
-        let raw = f64::from(x - y);
-        let w =
-            (raw + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI;
-        d = d.max(w.abs());
-    }
-    d
 }
 
-#[derive(Clone, Debug, Default)]
-struct Agreement {
-    local_opt_max_energy_delta: f64,
-    local_opt_max_pose_delta: f64,
-    grid_eval_max_energy_delta: Option<f64>,
+fn build_cpu_grid(fx: &Fixture, spacing: f64) -> Result<ReceptorGrid, String> {
+    ReceptorGrid::build_for_ligand_types(
+        &fx.system,
+        &fx.receptor_sha256,
+        &fx.receptor_typing_policy,
+        spacing,
+        fx.system.scoring_profile(),
+        1,
+    )
+    .map_err(|e| format!("CPU FP64 grid build: {e}"))
 }
 
-fn agreement_check(
-    cli: &Cli,
-    fx: &Fixture,
-    seed: u64,
-    cfg: &SearchConfig,
-    grids: (&GpuReceptorGrid, &GpuReceptorGrid),
-    desc: &LocalOptLigandDesc,
-) -> Result<Agreement, String> {
-    let profile = cli.scoring.cuda();
-    let poses = start_poses(&fx.system, cli.chains, seed)?;
-    let variant = cuda_variant(cli.optimizer);
-    let params = variant_params(&cfg.local_opt);
-    let opts = local_opts(&cfg.local_opt, cli.local_evals).map_err(|e| e.to_string())?;
-    let mut ws_cpp = new_workspace(Backend::Cpp, grids.0, desc, profile, cli.chains)?;
-    let mut ws_rust = new_workspace(Backend::Rust, grids.1, desc, profile, cli.chains)?;
-    // Warm-up launch on each backend before the compared launch.
-    ws_cpp
-        .minimize_batch_with_variant(grids.0, variant, &poses, opts, params)
-        .map_err(|e| format!("cpp warm-up failed: {e}"))?;
-    ws_rust
-        .minimize_batch_with_variant(grids.1, variant, &poses, opts, params)
-        .map_err(|e| format!("rust warm-up failed: {e}"))?;
-    let cpp = ws_cpp
-        .minimize_batch_with_variant(grids.0, variant, &poses, opts, params)
-        .map_err(|e| format!("cpp minimize failed: {e}"))?;
-    let rust = ws_rust
-        .minimize_batch_with_variant(grids.1, variant, &poses, opts, params)
-        .map_err(|e| format!("rust minimize failed: {e}"))?;
-    let mut ag = Agreement::default();
-    for (c, r) in cpp.results.iter().zip(&rust.results) {
-        ag.local_opt_max_energy_delta = ag
-            .local_opt_max_energy_delta
-            .max(f64::from((c.total_energy - r.total_energy).abs()));
-        ag.local_opt_max_pose_delta = ag
-            .local_opt_max_pose_delta
-            .max(pose_delta(&c.pose, &r.pose));
-    }
-
-    if cli.scoring == Scoring::Vina {
-        let atoms: Vec<FdLigandAtomTemplateF32> = fx
-            .system
-            .ligand_sites
-            .iter()
-            .map(|s| FdLigandAtomTemplateF32 {
-                type_id: u32::from(s.xs_type_id),
-                radius: s.radius_angstrom as f32,
-                flags: u32::from(s.hydrophobic)
-                    | (u32::from(s.donor) << 1)
-                    | (u32::from(s.acceptor) << 2),
-                _pad: 0,
-            })
-            .collect();
-        let pairs: Vec<FdIntraPairU32> = fx
-            .system
-            .intra_pairs
-            .iter()
-            .map(|&(a, b)| FdIntraPairU32 {
-                atom_a: a as u32,
-                atom_b: b as u32,
-            })
-            .collect();
-        let num_atoms = fx.system.kinematics.reference_coords().len();
-        let mut coords = Vec::with_capacity(poses.len() * atoms.len());
-        for p in &poses {
-            let pose = Pose {
-                translation: Vec3::new(
-                    f64::from(p.translation[0]),
-                    f64::from(p.translation[1]),
-                    f64::from(p.translation[2]),
-                ),
-                orientation: UnitQuaternion::new_normalized(
-                    f64::from(p.orientation[0]),
-                    f64::from(p.orientation[1]),
-                    f64::from(p.orientation[2]),
-                    f64::from(p.orientation[3]),
-                )
-                .map_err(|e| e.to_string())?,
-                torsions: p.torsions.iter().map(|&t| f64::from(t)).collect(),
-            };
-            let mut all = vec![Vec3::ZERO; num_atoms];
-            fx.system
-                .kinematics
-                .apply_pose(&pose, &mut all)
-                .map_err(|e| e.to_string())?;
-            for s in &fx.system.ligand_sites {
-                let v = all[s.atom_index];
-                coords.push(FdVec3F32 {
-                    x: v.x as f32,
-                    y: v.y as f32,
-                    z: v.z as f32,
-                    _pad: 0.0,
-                });
-            }
-        }
-        let w = profile.default_weights();
-        let m = GridKernelMapping::WarpPerPose;
-        let c = evaluate_poses_grid_gpu(grids.0, &atoms, &pairs, w, &coords, poses.len(), m)
-            .map_err(|e| format!("cpp grid eval failed: {e}"))?;
-        let r = evaluate_poses_grid_rust(grids.1, &atoms, &pairs, w, &coords, poses.len(), m)
-            .map_err(|e| format!("rust grid eval failed: {e}"))?;
-        ag.grid_eval_max_energy_delta = Some(
-            c.outputs
-                .iter()
-                .zip(&r.outputs)
-                .map(|(a, b)| f64::from((a.total_energy - b.total_energy).abs()))
-                .fold(0.0, f64::max),
-        );
-    }
-    Ok(ag)
+fn ms(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.0
 }
 
-fn run_mc(
-    cli: &Cli,
-    fx: &Fixture,
-    cfg: &SearchConfig,
-    backend: Backend,
-    grid: &GpuReceptorGrid,
-    desc: &LocalOptLigandDesc,
-) -> Result<McMetrics, String> {
-    let ws = new_workspace(backend, grid, desc, cli.scoring.cuda(), cli.chains)?;
-    let ev = GpuEvaluator {
-        system: &fx.system,
-        grid,
-        workspace: RefCell::new(ws),
-        heavy_indices: &fx.heavy_indices,
-        kernel_ms: Cell::new(0.0),
-        evaluations: Cell::new(0),
-        ptx_source: RefCell::new(String::new()),
-        last_error: RefCell::new(None),
-    };
-    let start = Instant::now();
-    let result = run_mc_search(&ev, cfg).map_err(|e| {
-        let detail = ev.last_error.borrow().clone().unwrap_or_default();
-        format!("{} MC search failed: {e} {detail}", backend.as_str())
-    })?;
-    let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
-    let ptx_source = ev.ptx_source.borrow().clone();
-    let evaluations = result.accounting.total_joint_evaluations;
-    let top = result.candidates.first();
-    let rmsd = |c: &fd_optim::mc_search::CandidatePose| {
-        direct_rmsd(&c.heavy_coords, &fx.crystal_heavy).ok()
-    };
-    Ok(McMetrics {
-        wall_ms,
-        kernel_ms: ev.kernel_ms.get(),
-        evaluations,
-        evals_per_sec: if wall_ms > 0.0 {
-            evaluations as f64 / (wall_ms / 1000.0)
-        } else {
-            0.0
-        },
-        top1_score: top.map(|c| c.energy.search_objective),
-        top1_raw_rmsd_a: top.and_then(rmsd),
-        best_direct_rmsd_a: result
-            .candidates
-            .iter()
-            .filter_map(rmsd)
-            .min_by(|a, b| a.total_cmp(b)),
-        feasible: top.is_some_and(|c| c.feasible),
-        ptx_source,
-    })
-}
-
-#[derive(Clone, Debug)]
-struct McChunkMetrics {
+struct SearchMetrics {
     wall_ms: f64,
-    kernel_ms: f64,
-    evaluations: u64,
-    best_total_energy: Option<f64>,
+    cuda_local_kernel_ms: Option<f64>,
+    accounting: SearchAccounting,
+    stop_reason: SearchStopReason,
+    returned_modes: usize,
+    top1_objective: Option<f64>,
+    top1_fp64_grid_objective: Option<f64>,
+    top1_direct_rmsd_a: Option<f64>,
+    best_returned_direct_rmsd_a: Option<f64>,
 }
 
-fn run_mc_chunk_rust(
-    cli: &Cli,
-    fx: &Fixture,
-    cfg: &SearchConfig,
-    seed: u64,
-    grid: &GpuReceptorGrid,
-    desc: &LocalOptLigandDesc,
-) -> Result<McChunkMetrics, String> {
-    let profile = cli.scoring.cuda();
-    let mut ws = GpuMcWorkspace::new_rust(grid, desc, profile.default_weights(), cli.chains)
-        .map_err(|e| format!("rust MC workspace failed: {e}"))?;
-    let poses = start_poses(&fx.system, cli.chains, seed)?;
-    let opts = McChunkOptions {
-        optimizer: cuda_variant(cli.optimizer),
-        local_opt: local_opts(&cfg.local_opt, cli.local_evals).map_err(|e| e.to_string())?,
-        local_opt_params: variant_params(&cfg.local_opt),
-        chunk_steps: u32::try_from(cli.steps).map_err(|_| "--steps exceeds u32")?,
-        temperature_energy: MC_TEMP_KCAL_MOL as f32,
-        ..McChunkOptions::default()
-    };
-    ws.init_chains(&poses, seed, fx.ligand_hash, None)
-        .map_err(|e| format!("rust MC warm-up init failed: {e}"))?;
-    ws.run_chunk(grid, opts)
-        .map_err(|e| format!("rust MC warm-up chunk failed: {e}"))?;
-    let init_ms = ws
-        .init_chains(&poses, seed, fx.ligand_hash, None)
-        .map_err(|e| format!("rust MC init failed: {e}"))?;
-    let out = ws
-        .run_chunk(grid, opts)
-        .map_err(|e| format!("rust MC chunk failed: {e}"))?;
-    Ok(McChunkMetrics {
-        wall_ms: init_ms + out.total_ms,
-        kernel_ms: out.kernel_ms,
-        evaluations: out.total_evaluations,
-        best_total_energy: out
-            .best_feasible_chain
-            .map(|i| f64::from(out.chains[i].state.best_total_energy)),
+impl SearchMetrics {
+    fn success(&self) -> bool {
+        self.top1_direct_rmsd_a
+            .is_some_and(|rmsd| rmsd <= SUCCESS_RMSD_ANGSTROM)
+    }
+}
+
+/// Evaluate each backend's top-ranked pose on the same CPU FP64 grid after timing.
+fn search_metrics(
+    result: McSearchResult,
+    wall_ms: f64,
+    cuda_local_kernel_ms: Option<f64>,
+    cpu: &CpuEvaluator<'_>,
+    crystal: &[Vec3],
+) -> Result<SearchMetrics, String> {
+    let top = result.candidates.first();
+    let rmsds = result
+        .candidates
+        .iter()
+        .map(|candidate| direct_rmsd(&candidate.heavy_coords, crystal))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("direct heavy-atom RMSD: {e}"))?;
+    let fp64 = top
+        .map(|candidate| {
+            cpu.evaluate_pose(&candidate.pose)
+                .map(|ev| ev.energy.search_objective)
+        })
+        .transpose()
+        .map_err(|e| format!("FP64 grid reevaluation: {e}"))?;
+    Ok(SearchMetrics {
+        wall_ms,
+        cuda_local_kernel_ms,
+        accounting: result.accounting,
+        stop_reason: result.stop_reason,
+        returned_modes: result.candidates.len(),
+        top1_objective: top.map(|candidate| candidate.energy.search_objective),
+        top1_fp64_grid_objective: fp64,
+        top1_direct_rmsd_a: rmsds.first().copied(),
+        best_returned_direct_rmsd_a: rmsds.into_iter().min_by(f64::total_cmp),
     })
-}
-
-// ---------------------------------------------------------------------------
-// Orchestration and reporting
-// ---------------------------------------------------------------------------
-
-struct CaseGrids {
-    cpp: GridMetrics,
-    rust: GridMetrics,
 }
 
 struct RunRecord {
-    case: String,
     seed: u64,
-    agreement: Option<Agreement>,
-    cpp: Option<McMetrics>,
-    rust: Option<McMetrics>,
-    mc_chunk: Option<McChunkMetrics>,
-    errors: Vec<String>,
+    cpu: Result<SearchMetrics, String>,
+    cuda: Result<SearchMetrics, String>,
 }
 
-struct CaseRecord {
-    case: String,
-    grids: Option<CaseGrids>,
-    error: Option<String>,
+struct CaseReport {
+    nodes: [usize; 3],
+    receptor_input_sha256: String,
+    ligand_input_sha256: String,
+    cpu_grid_build_wall_ms: f64,
+    cuda_grid_build_wall_ms: f64,
+    cuda_grid_build_kernel_ms: f64,
+    cuda_grid_validation_dtoh_ms: f64,
+    cuda_workspace_setup_wall_ms: f64,
     runs: Vec<RunRecord>,
 }
 
-fn run_case(cli: &Cli, session: &CudaSession, id: &str) -> CaseRecord {
-    let mut rec = CaseRecord {
-        case: id.to_owned(),
-        grids: None,
-        error: None,
-        runs: Vec::new(),
-    };
-    let setup = (|| -> Result<_, String> {
-        let fx = load_fixture(cli, id)?;
-        let header = grid_header(&fx.system, cli.spacing)?;
-        let sites = receptor_sites(&fx.system, cli.scoring.cuda())?;
-        let desc = ligand_desc(&fx, cli.scoring)?;
-        let (g_cpp, m_cpp) = build_grid(session, Backend::Cpp, header, &sites, cli.scoring.cuda())?;
-        let (g_rust, m_rust) =
-            build_grid(session, Backend::Rust, header, &sites, cli.scoring.cuda())?;
-        Ok((fx, desc, g_cpp, g_rust, m_cpp, m_rust))
-    })();
-    let (fx, desc, g_cpp, g_rust, m_cpp, m_rust) = match setup {
-        Ok(v) => v,
-        Err(e) => {
-            rec.error = Some(e);
-            return rec;
-        }
-    };
-    rec.grids = Some(CaseGrids {
-        cpp: m_cpp,
-        rust: m_rust,
-    });
-    for &seed in &cli.seeds {
-        let mut run = RunRecord {
-            case: id.to_owned(),
-            seed,
-            agreement: None,
-            cpp: None,
-            rust: None,
-            mc_chunk: None,
-            errors: Vec::new(),
-        };
-        match search_config(cli, &fx, seed) {
-            Err(e) => run.errors.push(e),
-            Ok(cfg) => {
-                match agreement_check(cli, &fx, seed, &cfg, (&g_cpp, &g_rust), &desc) {
-                    Ok(a) => run.agreement = Some(a),
-                    Err(e) => run.errors.push(format!("agreement: {e}")),
-                }
-                // Warm-up MC launch per backend so JIT/first-use cost is excluded.
-                for (backend, grid) in [(Backend::Cpp, &g_cpp), (Backend::Rust, &g_rust)] {
-                    if let Err(e) = run_mc(cli, &fx, &cfg, backend, grid, &desc) {
-                        run.errors.push(format!("warm-up: {e}"));
-                        continue;
-                    }
-                    match run_mc(cli, &fx, &cfg, backend, grid, &desc) {
-                        Ok(m) => match backend {
-                            Backend::Cpp => run.cpp = Some(m),
-                            Backend::Rust => run.rust = Some(m),
-                        },
-                        Err(e) => run.errors.push(e),
-                    }
-                }
-                if cli.include_mc_chunk {
-                    match run_mc_chunk_rust(cli, &fx, &cfg, seed, &g_rust, &desc) {
-                        Ok(m) => run.mc_chunk = Some(m),
-                        Err(e) => run.errors.push(e),
-                    }
-                }
-            }
-        }
-        rec.runs.push(run);
+fn run_case(cli: &Cli, session: &CudaSession, id: &str) -> Result<CaseReport, String> {
+    let fx = load_fixture(cli, id)?;
+    let configs = cli
+        .seeds
+        .iter()
+        .map(|&seed| search_config(cli, &fx, seed))
+        .collect::<Result<Vec<_>, _>>()?;
+    let header = grid_header(&fx.system, cli.spacing)?;
+    let profile = cli.scoring.cuda();
+    let sites = receptor_sites(&fx.system, profile)?;
+    let desc = ligand_desc(&fx, cli.scoring)?;
+
+    let started = Instant::now();
+    let cpu_grid = build_cpu_grid(&fx, cli.spacing)?;
+    let cpu_grid_build_wall_ms = ms(started);
+    let nodes = cpu_grid.node_counts();
+    if nodes != [header.nx as usize, header.ny as usize, header.nz as usize] {
+        return Err("CPU and CUDA grids have different node counts".into());
     }
-    rec
+    let cpu = CpuEvaluator {
+        prepared: PreparedGridEvaluator::new(&fx.system, &cpu_grid).map_err(|e| e.to_string())?,
+        heavy_indices: &fx.heavy_indices,
+        scratch: RefCell::new(GridEvalScratch::new()),
+    };
+
+    let started = Instant::now();
+    let (gpu_grid, timing) = session
+        .build_grid_on_device_rust(header, &sites, profile.default_weights(), profile)
+        .map_err(|e| format!("Rust CUDA grid build: {e}"))?;
+    let cuda_grid_build_wall_ms = ms(started);
+    if timing.ptx_source != RUST_PTX_SOURCE {
+        return Err(format!(
+            "expected {RUST_PTX_SOURCE} grid, got {}",
+            timing.ptx_source
+        ));
+    }
+    let started = Instant::now();
+    let workspace =
+        GpuLocalOptWorkspace::new_rust(&gpu_grid, &desc, profile.default_weights(), cli.chains)
+            .map_err(|e| format!("Rust CUDA workspace: {e}"))?;
+    let cuda_workspace_setup_wall_ms = ms(started);
+    let cuda = GpuEvaluator {
+        system: &fx.system,
+        grid: &gpu_grid,
+        workspace: RefCell::new(workspace),
+        heavy_indices: &fx.heavy_indices,
+        kernel_ms: Cell::new(0.0),
+        last_error: RefCell::new(None),
+    };
+
+    // One untimed, single-evaluation pose warms each search backend.
+    let first = &configs[0];
+    let first_pose = &first.initial_poses.as_ref().expect("explicit starts")[0];
+    let cuda_error = |e: SearchError| {
+        let detail = cuda.last_error.borrow();
+        detail
+            .as_ref()
+            .map_or_else(|| e.to_string(), |detail| format!("{e}: {detail}"))
+    };
+    for evaluator in [&cpu as &dyn PoseSearchEvaluator, &cuda] {
+        evaluator
+            .optimize_batch(std::slice::from_ref(first_pose), &first.local_opt, &[1])
+            .map_err(cuda_error)?
+            .into_iter()
+            .next()
+            .ok_or("empty warm-up outcome")?
+            .map_err(cuda_error)?;
+    }
+
+    let runs = configs
+        .iter()
+        .map(|cfg| {
+            let started = Instant::now();
+            let result = run_mc_search(&cpu, cfg);
+            let cpu_wall = ms(started);
+
+            cuda.kernel_ms.set(0.0);
+            cuda.last_error.borrow_mut().take();
+            let started = Instant::now();
+            let gpu_result = run_mc_search(&cuda, cfg);
+            let cuda_wall = ms(started);
+
+            RunRecord {
+                seed: cfg.seed,
+                cpu: result.map_err(|e| e.to_string()).and_then(|result| {
+                    search_metrics(result, cpu_wall, None, &cpu, &fx.crystal_heavy)
+                }),
+                cuda: gpu_result.map_err(cuda_error).and_then(|result| {
+                    search_metrics(
+                        result,
+                        cuda_wall,
+                        Some(cuda.kernel_ms.get()),
+                        &cpu,
+                        &fx.crystal_heavy,
+                    )
+                }),
+            }
+        })
+        .collect();
+
+    Ok(CaseReport {
+        nodes,
+        receptor_input_sha256: fx.receptor_sha256,
+        ligand_input_sha256: fx.ligand.provenance.input_sha256,
+        cpu_grid_build_wall_ms,
+        cuda_grid_build_wall_ms,
+        cuda_grid_build_kernel_ms: timing.kernel_ms,
+        cuda_grid_validation_dtoh_ms: timing.dtoh_ms,
+        cuda_workspace_setup_wall_ms,
+        runs,
+    })
 }
 
-fn fmt_opt(v: Option<f64>, prec: usize) -> String {
-    v.map_or_else(|| "n/a".to_owned(), |x| format!("{x:.prec$}"))
+fn json_search(outcome: &Result<SearchMetrics, String>) -> String {
+    let m = match outcome {
+        Ok(metrics) => metrics,
+        Err(error) => return format!("{{\"error\":{}}}", json_str(error)),
+    };
+    let a = &m.accounting;
+    format!(
+        concat!(
+            "{{\"stop_reason\":\"{:?}\",\"search_wall_ms\":{},\"cuda_local_kernel_ms\":{},",
+            "\"chains_initialized\":{},\"init_attempts\":{},\"proposals_attempted\":{},",
+            "\"proposals_rejected_local_failure\":{},\"proposals_infeasible\":{},",
+            "\"proposals_accepted_mc\":{},\"local_truncations\":{},",
+            "\"joint_evaluations\":{},\"energy_only_evaluations\":{},\"local_iterations\":{},",
+            "\"returned_modes\":{},\"top1_search_objective_kcal_mol\":{},",
+            "\"top1_fp64_grid_objective_kcal_mol\":{},\"top1_direct_rmsd_a\":{},",
+            "\"best_returned_direct_rmsd_a\":{},\"top1_success\":{}}}"
+        ),
+        m.stop_reason,
+        m.wall_ms,
+        json_num(m.cuda_local_kernel_ms),
+        a.chains_initialized,
+        a.init_attempts,
+        a.proposals_attempted,
+        a.proposals_rejected_local_failure,
+        a.proposals_infeasible,
+        a.proposals_accepted_mc,
+        a.proposals_truncated_local,
+        a.total_joint_evaluations,
+        a.total_energy_only_evaluations,
+        a.total_local_iterations,
+        m.returned_modes,
+        json_num(m.top1_objective),
+        json_num(m.top1_fp64_grid_objective),
+        json_num(m.top1_direct_rmsd_a),
+        json_num(m.best_returned_direct_rmsd_a),
+        m.success(),
+    )
 }
 
-fn print_report(cli: &Cli, device: &str, cases: &[CaseRecord], agg: &Aggregate) {
+fn json_case(id: &str, case: &Result<CaseReport, String>) -> String {
+    let report = match case {
+        Ok(report) => report,
+        Err(error) => return format!("{{\"id\":{},\"error\":{}}}", json_str(id), json_str(error)),
+    };
+    let mut json = format!(
+        concat!(
+            "{{\"id\":{},\"receptor_input_sha256\":{},\"ligand_input_sha256\":{},\"nodes\":{:?},",
+            "\"cpu_grid_build_wall_ms\":{},\"cuda_grid_build_wall_ms\":{},",
+            "\"cuda_grid_build_kernel_ms\":{},\"cuda_grid_validation_dtoh_ms\":{},",
+            "\"cuda_workspace_setup_wall_ms\":{},\"runs\":["
+        ),
+        json_str(id),
+        json_str(&report.receptor_input_sha256),
+        json_str(&report.ligand_input_sha256),
+        report.nodes,
+        report.cpu_grid_build_wall_ms,
+        report.cuda_grid_build_wall_ms,
+        report.cuda_grid_build_kernel_ms,
+        report.cuda_grid_validation_dtoh_ms,
+        report.cuda_workspace_setup_wall_ms,
+    );
+    for (i, run) in report.runs.iter().enumerate() {
+        if i > 0 {
+            json.push(',');
+        }
+        write!(
+            json,
+            "{{\"seed\":{},\"cpu_fp64\":{},\"rust_cuda\":{}}}",
+            run.seed,
+            json_search(&run.cpu),
+            json_search(&run.cuda),
+        )
+        .expect("write JSON string");
+    }
+    json.push_str("]}");
+    json
+}
+
+fn execute(cli: &Cli) -> Result<(), String> {
+    let build_profile = if cfg!(debug_assertions) {
+        eprintln!("warning: debug build; use --release for timing measurements");
+        "debug"
+    } else {
+        "release"
+    };
+    let started = Instant::now();
+    let session = CudaSession::new(cli.device)
+        .map_err(|e| format!("cannot open CUDA device {}: {e}", cli.device))?;
+    let session_setup_ms = ms(started);
+    let CudaDeviceInfo {
+        name,
+        compute_major,
+        compute_minor,
+        driver_version,
+        ..
+    } = session.device_info();
+    let digest = fd_chem::sha256_hex(RUST_PTX);
     println!(
-        "CR-08 cpp vs rust | device={device} scoring={} optimizer={} chains={} steps={} local_evals={} spacing={}",
+        "CR-08 Rust CUDA | device={} {name} | CC {compute_major}.{compute_minor} | driver API {driver_version} | PTX SHA-256 {digest}",
+        cli.device,
+    );
+    println!(
+        "scoring={} optimizer={} chains={} proposals/chain={} evals/solve={} spacing={} Å",
         cli.scoring.as_str(),
-        cli.optimizer.as_str(),
+        cli.optimizer,
         cli.chains,
         cli.steps,
         cli.local_evals,
-        cli.spacing
+        cli.spacing,
     );
-    for c in cases {
-        if let Some(e) = &c.error {
-            println!("[{}] FAILED setup: {e}", c.case);
-            continue;
-        }
-        if let Some(g) = &c.grids {
-            for (name, m) in [("cpp", &g.cpp), ("rust", &g.rust)] {
+    println!(
+        "Search wall includes host MC and archive; CUDA event time covers local solve kernels."
+    );
+    println!("Setup and FP64 top-pose reevaluation are outside search wall.");
+    println!("CPU builds ligand-active grid types and CUDA builds all probe types.");
+
+    let mut json_cases = Vec::new();
+    let mut successes = [0, 0];
+    let mut errors = 0;
+    for id in &cli.cases {
+        let case = run_case(cli, &session, id);
+        match &case {
+            Ok(report) => {
                 println!(
-                    "[{}] grid {name:<4} htod={:.3}ms kernel={:.3}ms dtoh={:.3}ms ptx={}",
-                    c.case, m.htod_ms, m.kernel_ms, m.dtoh_ms, m.ptx_source
+                    "{id} grid {:?} | CPU {:.3} ms | CUDA {:.3} ms (kernel {:.3} ms) | workspace {:.3} ms",
+                    report.nodes, report.cpu_grid_build_wall_ms, report.cuda_grid_build_wall_ms,
+                    report.cuda_grid_build_kernel_ms, report.cuda_workspace_setup_wall_ms,
                 );
-            }
-        }
-        for r in &c.runs {
-            if let Some(a) = &r.agreement {
-                println!(
-                    "[{} s{}] agreement: local_opt dE={:.3e} dpose={:.3e} grid_eval dE={}",
-                    r.case,
-                    r.seed,
-                    a.local_opt_max_energy_delta,
-                    a.local_opt_max_pose_delta,
-                    a.grid_eval_max_energy_delta
-                        .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.3e}"))
-                );
-            }
-            for (name, m) in [("cpp", &r.cpp), ("rust", &r.rust)] {
-                match m {
-                    Some(m) => println!(
-                        "[{} s{}] mc {name:<4} wall={:.2}ms kernel={:.2}ms evals={} ({:.0}/s) top1={} rmsd={} best_rmsd={} feasible={} ptx={}",
-                        r.case,
-                        r.seed,
-                        m.wall_ms,
-                        m.kernel_ms,
-                        m.evaluations,
-                        m.evals_per_sec,
-                        fmt_opt(m.top1_score, 4),
-                        fmt_opt(m.top1_raw_rmsd_a, 3),
-                        fmt_opt(m.best_direct_rmsd_a, 3),
-                        m.feasible,
-                        m.ptx_source
-                    ),
-                    None => println!("[{} s{}] mc {name}: FAILED", r.case, r.seed),
+                for run in &report.runs {
+                    for ((backend, outcome), success_count) in
+                        [("CPU FP64", &run.cpu), ("Rust CUDA", &run.cuda)]
+                            .into_iter()
+                            .zip(&mut successes)
+                    {
+                        match outcome {
+                            Ok(m) => {
+                                *success_count += usize::from(m.success());
+                                println!(
+                                    "  seed={} {backend:>9} | {:?} | wall={:.3} ms kernel={} ms | joint_evals={} proposals={} | modes={} top1_rmsd={} Å top1_fp64_grid_obj={}",
+                                    run.seed, m.stop_reason, m.wall_ms, json_num(m.cuda_local_kernel_ms),
+                                    m.accounting.total_joint_evaluations, m.accounting.proposals_attempted,
+                                    m.returned_modes, json_num(m.top1_direct_rmsd_a), json_num(m.top1_fp64_grid_objective),
+                                );
+                            }
+                            Err(e) => {
+                                errors += 1;
+                                eprintln!("{id} seed={} {backend}: {e}", run.seed);
+                            }
+                        }
+                    }
                 }
             }
-            if let Some(m) = &r.mc_chunk {
-                println!(
-                    "[{} s{}] mc-chunk rust-only: wall={:.2}ms kernel={:.2}ms evals={} best_E={}",
-                    r.case,
-                    r.seed,
-                    m.wall_ms,
-                    m.kernel_ms,
-                    m.evaluations,
-                    fmt_opt(m.best_total_energy, 4)
-                );
-            }
-            for e in &r.errors {
-                println!("[{} s{}] ERROR: {e}", r.case, r.seed);
+            Err(e) => {
+                errors += 2 * cli.seeds.len();
+                eprintln!("{id}: {e}");
             }
         }
+        if cli.json.is_some() {
+            json_cases.push(json_case(id, &case));
+        }
     }
+
+    let attempts = cli.cases.len() * cli.seeds.len();
+    let [cpu_success, cuda_success] = successes;
     println!(
-        "--- aggregate ({} runs, {} paired) ---",
-        agg.total_runs, agg.paired_runs
+        "Top-1 direct heavy-atom RMSD <= {SUCCESS_RMSD_ANGSTROM} Å | CPU {cpu_success}/{attempts} | Rust CUDA {cuda_success}/{attempts} | execution errors {errors}"
     );
-    println!(
-        "wall ratio cpp/rust: geomean={} median={}",
-        fmt_opt(agg.wall_ratio_geomean, 3),
-        fmt_opt(agg.wall_ratio_median, 3)
-    );
-    println!(
-        "kernel ratio cpp/rust: geomean={} median={}",
-        fmt_opt(agg.kernel_ratio_geomean, 3),
-        fmt_opt(agg.kernel_ratio_median, 3)
-    );
-    println!(
-        "max |top1 score delta|={}  success@{SUCCESS_RMSD_ANGSTROM}A: cpp={}/{} rust={}/{}",
-        fmt_opt(agg.max_top1_score_delta, 4),
-        agg.cpp_success,
-        agg.total_runs,
-        agg.rust_success,
-        agg.total_runs
-    );
-    println!(
-        "note: ratio > 1 means rust is faster; a run alone does not establish the CR-08 gate."
-    );
+    if let Some(path) = &cli.json {
+        let json = format!(
+            concat!(
+                "{{\"schema\":\"cr08-rust-cuda-v1\",\"device\":{{\"ordinal\":{},\"name\":{},",
+                "\"compute_capability\":\"{}.{}\",\"driver_version_cuda_int\":{}}},",
+                "\"ptx_source\":\"{rust_ptx}\",\"rust_ptx_sha256\":{},\"build_profile\":\"{}\",",
+                "\"session_setup_wall_ms\":{},",
+                "\"scoring\":\"{}\",\"optimizer\":\"{}\",\"chains\":{},\"steps_per_chain\":{},",
+                "\"local_evals_per_solve\":{},\"grid_spacing_angstrom\":{},\"requested_seeds\":{:?},",
+                "\"top1_success_rmsd_a\":{},\"runs_per_backend\":{},\"cpu_top1_successes\":{},",
+                "\"cuda_top1_successes\":{},\"execution_errors\":{},\"cases\":[{}]}}\n"
+            ),
+            cli.device, json_str(name), compute_major, compute_minor, driver_version,
+            json_str(&digest), build_profile, session_setup_ms, cli.scoring.as_str(), cli.optimizer, cli.chains,
+            cli.steps, cli.local_evals, cli.spacing, cli.seeds, SUCCESS_RMSD_ANGSTROM,
+            attempts, cpu_success, cuda_success, errors, json_cases.join(",\n"),
+            rust_ptx = RUST_PTX_SOURCE,
+        );
+        write_atomic(path, &json)?;
+    }
+    if errors > 0 {
+        return Err(format!("{errors} backend runs could not be measured"));
+    }
+    Ok(())
+}
+
+fn main() {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    match parse_args(&args) {
+        Ok(Parsed::Help) => print!("{}", usage()),
+        Ok(Parsed::Run(cli)) => {
+            if let Err(e) = execute(&cli) {
+                eprintln!("error: {e}");
+                std::process::exit(1);
+            }
+        }
+        Err(e) => {
+            eprintln!("error: {e}\n\n{}", usage());
+            std::process::exit(2);
+        }
+    }
 }
 
 fn json_str(s: &str) -> String {
@@ -1410,127 +1231,6 @@ fn json_num(v: Option<f64>) -> String {
     }
 }
 
-fn json_mc(m: &Option<McMetrics>) -> String {
-    match m {
-        None => "null".to_owned(),
-        Some(m) => format!(
-            "{{\"wall_ms\":{},\"kernel_ms\":{},\"evaluations\":{},\"evals_per_sec\":{},\"top1_score\":{},\"top1_raw_rmsd_a\":{},\"best_direct_rmsd_a\":{},\"best_sym_note\":{},\"feasible\":{},\"ptx_source\":{}}}",
-            json_num(Some(m.wall_ms)),
-            json_num(Some(m.kernel_ms)),
-            m.evaluations,
-            json_num(Some(m.evals_per_sec)),
-            json_num(m.top1_score),
-            json_num(m.top1_raw_rmsd_a),
-            json_num(m.best_direct_rmsd_a),
-            json_str(BEST_SYM_NOTE),
-            m.feasible,
-            json_str(&m.ptx_source)
-        ),
-    }
-}
-
-fn json_grid(m: &GridMetrics) -> String {
-    format!(
-        "{{\"htod_ms\":{},\"kernel_ms\":{},\"dtoh_ms\":{},\"ptx_source\":{}}}",
-        json_num(Some(m.htod_ms)),
-        json_num(Some(m.kernel_ms)),
-        json_num(Some(m.dtoh_ms)),
-        json_str(&m.ptx_source)
-    )
-}
-
-fn format_json(cli: &Cli, device: &str, cases: &[CaseRecord], agg: &Aggregate) -> String {
-    let mut o = String::new();
-    let _ = write!(
-        o,
-        "{{\"schema\":\"cr08-rust-vs-cpp-v1\",\"device\":{},\"scoring\":{},\"optimizer\":{},\"chains\":{},\"steps\":{},\"local_evals\":{},\"spacing\":{},\"cases\":[",
-        json_str(device),
-        json_str(cli.scoring.as_str()),
-        json_str(cli.optimizer.as_str()),
-        cli.chains,
-        cli.steps,
-        cli.local_evals,
-        cli.spacing
-    );
-    for (ci, c) in cases.iter().enumerate() {
-        if ci > 0 {
-            o.push(',');
-        }
-        let _ = write!(
-            o,
-            "{{\"case\":{},\"error\":{}",
-            json_str(&c.case),
-            c.error
-                .as_deref()
-                .map_or_else(|| "null".to_owned(), json_str)
-        );
-        if let Some(g) = &c.grids {
-            let _ = write!(
-                o,
-                ",\"grid_cpp\":{},\"grid_rust\":{}",
-                json_grid(&g.cpp),
-                json_grid(&g.rust)
-            );
-        }
-        o.push_str(",\"runs\":[");
-        for (ri, r) in c.runs.iter().enumerate() {
-            if ri > 0 {
-                o.push(',');
-            }
-            let ag = r.agreement.as_ref().map_or_else(
-                || "null".to_owned(),
-                |a| {
-                    format!(
-                        "{{\"local_opt_max_energy_delta\":{},\"local_opt_max_pose_delta\":{},\"grid_eval_max_energy_delta\":{}}}",
-                        json_num(Some(a.local_opt_max_energy_delta)),
-                        json_num(Some(a.local_opt_max_pose_delta)),
-                        json_num(a.grid_eval_max_energy_delta)
-                    )
-                },
-            );
-            let chunk = r.mc_chunk.as_ref().map_or_else(
-                || "null".to_owned(),
-                |m| {
-                    format!(
-                        "{{\"wall_ms\":{},\"kernel_ms\":{},\"evaluations\":{},\"best_total_energy\":{}}}",
-                        json_num(Some(m.wall_ms)),
-                        json_num(Some(m.kernel_ms)),
-                        m.evaluations,
-                        json_num(m.best_total_energy)
-                    )
-                },
-            );
-            let errors: Vec<String> = r.errors.iter().map(|e| json_str(e)).collect();
-            let _ = write!(
-                o,
-                "{{\"seed\":{},\"agreement\":{ag},\"cpp\":{},\"rust\":{},\"rust_mc_chunk\":{chunk},\"errors\":[{}]}}",
-                r.seed,
-                json_mc(&r.cpp),
-                json_mc(&r.rust),
-                errors.join(",")
-            );
-        }
-        o.push_str("]}");
-    }
-    let _ = writeln!(
-        o,
-        "],\"aggregate\":{{\"total_runs\":{},\"paired_runs\":{},\"wall_ratio_geomean\":{},\"wall_ratio_median\":{},\"kernel_ratio_geomean\":{},\"kernel_ratio_median\":{},\"max_top1_score_delta\":{},\"success_rmsd_a\":{},\"cpp_success\":{},\"rust_success\":{}}}}}",
-        agg.total_runs,
-        agg.paired_runs,
-        json_num(agg.wall_ratio_geomean),
-        json_num(agg.wall_ratio_median),
-        json_num(agg.kernel_ratio_geomean),
-        json_num(agg.kernel_ratio_median),
-        json_num(agg.max_top1_score_delta),
-        SUCCESS_RMSD_ANGSTROM,
-        agg.cpp_success,
-        agg.rust_success
-    );
-    o
-}
-
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
 fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     let name = path
         .file_name()
@@ -1548,63 +1248,6 @@ fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
     })
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let cli = match parse_args(&args) {
-        Ok(Parsed::Help) => {
-            print!("{}", usage());
-            return;
-        }
-        Ok(Parsed::Run(c)) => *c,
-        Err(e) => {
-            eprintln!("error: {e}\n\n{}", usage());
-            std::process::exit(2);
-        }
-    };
-    let session = match CudaSession::new(cli.device) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!(
-                "error: CUDA session on device {} failed: {e} (no CPU fallback)",
-                cli.device
-            );
-            std::process::exit(1);
-        }
-    };
-    let device = fd_cuda::probe_cuda_devices()
-        .ok()
-        .and_then(|d| d.into_iter().find(|d| d.ordinal == cli.device))
-        .map_or_else(|| format!("ordinal {}", cli.device), |d| d.name);
-    let cases: Vec<CaseRecord> = cli
-        .cases
-        .iter()
-        .map(|id| run_case(&cli, &session, id))
-        .collect();
-    let mut pairs = Vec::new();
-    for c in &cases {
-        if c.error.is_some() {
-            pairs.extend(cli.seeds.iter().map(|_| (None, None)));
-        }
-        for r in &c.runs {
-            pairs.push((r.cpp.clone(), r.rust.clone()));
-        }
-    }
-    let agg = aggregate(&pairs);
-    print_report(&cli, &device, &cases, &agg);
-    if let Some(path) = &cli.json {
-        if let Err(e) = write_atomic(path, &format_json(&cli, &device, &cases, &agg)) {
-            eprintln!("error: cannot write JSON: {e}");
-            std::process::exit(1);
-        }
-    }
-    let failed = cases
-        .iter()
-        .any(|c| c.error.is_some() || c.runs.iter().any(|r| !r.errors.is_empty()));
-    if failed {
-        std::process::exit(1);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1617,20 +1260,6 @@ mod tests {
         match parse_args(&args(list))? {
             Parsed::Run(c) => Ok(*c),
             Parsed::Help => Err("help".into()),
-        }
-    }
-
-    fn metrics(wall: f64, kernel: f64, score: f64, rmsd: f64) -> McMetrics {
-        McMetrics {
-            wall_ms: wall,
-            kernel_ms: kernel,
-            evaluations: 1,
-            evals_per_sec: 1.0,
-            top1_score: Some(score),
-            top1_raw_rmsd_a: Some(rmsd),
-            best_direct_rmsd_a: Some(rmsd),
-            feasible: true,
-            ptx_source: "x".into(),
         }
     }
 
@@ -1647,7 +1276,7 @@ mod tests {
         );
         assert_eq!(c.spacing, 0.375);
         assert_eq!(c.fixtures, PathBuf::from("fixtures/pdb_complexes"));
-        assert!(!c.include_mc_chunk && c.json.is_none());
+        assert!(c.json.is_none());
     }
 
     #[test]
@@ -1671,7 +1300,6 @@ mod tests {
             "0.5",
             "--device",
             "1",
-            "--include-mc-chunk",
             "--json",
             "/tmp/x.json",
             "--fixtures",
@@ -1683,7 +1311,6 @@ mod tests {
         assert_eq!(c.scoring, Scoring::Vinardo);
         assert_eq!(c.optimizer, OptimizerVariant::Opt01Lbfgs);
         assert_eq!((c.chains, c.steps, c.local_evals, c.device), (4, 2, 10, 1));
-        assert!(c.include_mc_chunk);
         assert_eq!(c.json, Some(PathBuf::from("/tmp/x.json")));
     }
 
@@ -1704,7 +1331,6 @@ mod tests {
             vec!["--device", "-1"],
             vec!["--local-evals"],
             vec!["--chains", "4", "--chains", "5"],
-            vec!["--optimizer", "opt02", "--include-mc-chunk"],
             vec!["--local-evals", "4294967296"],
         ] {
             assert!(run(&bad).is_err(), "{bad:?} should be rejected");
@@ -1712,58 +1338,52 @@ mod tests {
     }
 
     #[test]
-    fn ratio_and_stats() {
-        assert_eq!(ratio(2.0, 1.0), Some(2.0));
-        assert_eq!(ratio(1.0, 0.0), None);
-        assert_eq!(ratio(f64::NAN, 1.0), None);
-        assert!((geomean(&[1.0, 4.0]).unwrap() - 2.0).abs() < 1e-12);
-        assert_eq!(geomean(&[]), None);
-        assert_eq!(median(&[3.0, 1.0, 2.0]), Some(2.0));
-        assert_eq!(median(&[1.0, 2.0, 3.0, 4.0]), Some(2.5));
-    }
-
-    #[test]
-    fn aggregate_counts_failures_in_denominator() {
-        let pairs = vec![
-            (
-                Some(metrics(20.0, 10.0, -7.0, 1.0)),
-                Some(metrics(10.0, 5.0, -7.5, 1.5)),
-            ),
-            (
-                Some(metrics(10.0, 4.0, -6.0, 3.0)),
-                Some(metrics(20.0, 4.0, -6.0, 2.5)),
-            ),
-            (Some(metrics(5.0, 1.0, -5.0, 1.0)), None),
-            (None, None),
-        ];
-        let a = aggregate(&pairs);
-        assert_eq!((a.total_runs, a.paired_runs), (4, 2));
-        assert!((a.wall_ratio_geomean.unwrap() - 1.0).abs() < 1e-12);
-        assert!((a.wall_ratio_median.unwrap() - 1.25).abs() < 1e-12);
-        assert!((a.kernel_ratio_geomean.unwrap() - 2.0_f64.sqrt()).abs() < 1e-12);
-        assert!((a.max_top1_score_delta.unwrap() - 0.5).abs() < 1e-12);
-        assert_eq!((a.cpp_success, a.rust_success), (2, 1));
-    }
-
-    #[test]
-    fn pose_delta_wraps_and_ignores_quaternion_sign() {
-        let a = LocalOptPoseF32 {
-            translation: [0.0; 3],
-            orientation: [1.0, 0.0, 0.0, 0.0],
-            torsions: vec![3.1],
-        };
-        let b = LocalOptPoseF32 {
-            translation: [0.1, 0.0, 0.0],
-            orientation: [-1.0, 0.0, 0.0, 0.0],
-            torsions: vec![-3.1],
-        };
-        let d = pose_delta(&a, &b);
-        assert!((d - 0.1).abs() < 1e-6, "{d}");
-    }
-
-    #[test]
-    fn json_escaping() {
-        assert_eq!(json_str("a\"b\\\n"), "\"a\\\"b\\\\\\n\"");
-        assert_eq!(json_num(Some(f64::NAN)), "null");
+    fn fp64_reference_runs_seeded_fixture_for_both_profiles() {
+        let mut cli = run(&[
+            "--cases",
+            "3ptb",
+            "--chains",
+            "2",
+            "--steps",
+            "2",
+            "--local-evals",
+            "32",
+            "--spacing",
+            "1",
+        ])
+        .unwrap();
+        cli.fixtures =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes");
+        for scoring in [Scoring::Vina, Scoring::Vinardo] {
+            cli.scoring = scoring;
+            let fx = load_fixture(&cli, "3ptb").unwrap();
+            let cfg = search_config(&cli, &fx, 42).unwrap();
+            assert_eq!(cfg, search_config(&cli, &fx, 42).unwrap());
+            assert_ne!(
+                cfg.initial_poses,
+                search_config(&cli, &fx, 43).unwrap().initial_poses
+            );
+            let header = grid_header(&fx.system, cli.spacing).unwrap();
+            ligand_desc(&fx, scoring).unwrap();
+            let grid = build_cpu_grid(&fx, cli.spacing).unwrap();
+            assert_eq!(
+                grid.node_counts(),
+                [header.nx as usize, header.ny as usize, header.nz as usize]
+            );
+            let cpu = CpuEvaluator {
+                prepared: PreparedGridEvaluator::new(&fx.system, &grid).unwrap(),
+                heavy_indices: &fx.heavy_indices,
+                scratch: RefCell::new(GridEvalScratch::new()),
+            };
+            let result = run_mc_search(&cpu, &cfg).unwrap();
+            let metrics = search_metrics(result, 1.0, None, &cpu, &fx.crystal_heavy).unwrap();
+            assert_eq!(metrics.accounting.init_attempts, cli.chains);
+            assert!(metrics.accounting.total_joint_evaluations > 0);
+            assert_eq!(metrics.cuda_local_kernel_ms, None);
+            let top1 = metrics.top1_objective.unwrap();
+            let fp64 = metrics.top1_fp64_grid_objective.unwrap();
+            assert!((top1 - fp64).abs() < 1e-9);
+            assert!(metrics.top1_direct_rmsd_a.unwrap().is_finite());
+        }
     }
 }

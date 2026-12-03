@@ -1,184 +1,16 @@
-use fd_chem::{build_molecular_system_with_profile, load_prepared_molecule, PreparedMolecule};
-use fd_core::{UnitQuaternion, Vec3};
+mod cr_support;
+
+use cr_support::{assert_pose_energy, cpu_grid_for, load_complex, to_core_pose};
+use fd_core::UnitQuaternion;
 use fd_cuda::{
     probe_cuda_devices, ChainInitSpec, CudaError, CudaLocalOptimizerVariant, CudaScoringProfile,
-    CudaSession, FdGridHeaderF32, FdIntraPairU32, FdLocalOptAtomF32, GpuLocalOptWorkspace,
-    GpuMcWorkspace, GpuReceptorGrid, GridKernelMapping, LocalOptLigandDesc, LocalOptOptions,
-    LocalOptPoseF32, LocalOptTermination, McChunkOptions, TorsionJointDesc, FD_NO_XS_TYPE,
+    CudaSession, GpuLocalOptWorkspace, GpuMcWorkspace, GpuReceptorGrid, GridKernelMapping,
+    LocalOptOptions, LocalOptPoseF32, LocalOptTermination, McChunkOptions, McChunkResult,
 };
 use fd_optim::mc_search::Pcg64;
-use fd_scoring::{MolecularSystem, ScoringProfileId, SearchBox, VinaPairScorer, XsSiteTemplate};
+use fd_scoring::{GridEvalScratch, MolecularSystem, PreparedGridEvaluator};
 use std::f64::consts::PI;
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::time::Instant;
-
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root")
-        .to_path_buf()
-}
-
-fn parse_box_json(json: &str) -> ([f64; 3], [f64; 3]) {
-    let parse_triple = |key: &str| {
-        let after = json
-            .split_once(&format!("\"{key}\":"))
-            .unwrap_or_else(|| panic!("missing {key}"))
-            .1;
-        let inner = after
-            .split_once('[')
-            .expect(key)
-            .1
-            .split_once(']')
-            .expect(key)
-            .0;
-        let v: Vec<f64> = inner
-            .split(',')
-            .map(|s| s.trim().parse().expect("box float"))
-            .collect();
-        [v[0], v[1], v[2]]
-    };
-    (parse_triple("center"), parse_triple("size"))
-}
-
-fn build_ligand_desc(ligand: &PreparedMolecule, system: &MolecularSystem) -> LocalOptLigandDesc {
-    let mut atoms = Vec::with_capacity(ligand.atoms.len());
-    for (idx, atom) in ligand.atoms.iter().enumerate() {
-        let pos = atom.raw.position_angstrom;
-        let entry = match atom.xs_type {
-            Some(xs) => {
-                let type_id = xs as u8;
-                let tmpl =
-                    XsSiteTemplate::from_type_id_with_profile(idx, type_id, ScoringProfileId::Vina)
-                        .expect("valid XS type");
-                let flags = u32::from(tmpl.hydrophobic)
-                    | (u32::from(tmpl.donor) << 1)
-                    | (u32::from(tmpl.acceptor) << 2);
-                FdLocalOptAtomF32 {
-                    ref_x: pos.x as f32,
-                    ref_y: pos.y as f32,
-                    ref_z: pos.z as f32,
-                    radius: tmpl.radius_angstrom as f32,
-                    type_id: u32::from(type_id),
-                    flags,
-                    _pad0: 0,
-                    _pad1: 0,
-                }
-            }
-            None => FdLocalOptAtomF32 {
-                ref_x: pos.x as f32,
-                ref_y: pos.y as f32,
-                ref_z: pos.z as f32,
-                radius: 0.0,
-                type_id: FD_NO_XS_TYPE,
-                flags: 0,
-                _pad0: 0,
-                _pad1: 0,
-            },
-        };
-        atoms.push(entry);
-    }
-    let p = system.kinematics.pivot_ref();
-    let joints = system
-        .kinematics
-        .joints()
-        .iter()
-        .map(|j| TorsionJointDesc {
-            parent_atom: j.parent_atom as u32,
-            child_atom: j.child_atom as u32,
-            moving_atoms: j.moving_atoms.iter().map(|&m| m as u32).collect(),
-        })
-        .collect();
-    let intra_pairs = system
-        .intra_pairs
-        .iter()
-        .map(|&(a, b)| FdIntraPairU32 {
-            atom_a: system.ligand_sites[a].atom_index as u32,
-            atom_b: system.ligand_sites[b].atom_index as u32,
-        })
-        .collect();
-    let desc = LocalOptLigandDesc {
-        atoms,
-        pivot_ref: [p.x as f32, p.y as f32, p.z as f32],
-        joints,
-        intra_pairs,
-    };
-    desc.validate().expect("valid ligand desc");
-    desc
-}
-
-struct ComplexFixture {
-    name: &'static str,
-    system: MolecularSystem,
-    lig_desc: LocalOptLigandDesc,
-    gpu_grid: GpuReceptorGrid,
-}
-
-fn load_complex(session: &CudaSession, name: &'static str) -> ComplexFixture {
-    let dir = repo_root().join("fixtures/pdb_complexes").join(name);
-    let receptor = load_prepared_molecule(&dir.join("receptor.fdmol")).expect("receptor");
-    let ligand = load_prepared_molecule(&dir.join("ligand.fdmol")).expect("ligand");
-    let (center, size) = parse_box_json(&fs::read_to_string(dir.join("box.json")).expect("box"));
-    let search_box = SearchBox {
-        center: Vec3::new(center[0], center[1], center[2]),
-        size: Vec3::new(size[0], size[1], size[2]),
-        penalty_stiffness: 1000.0,
-    };
-    let system = build_molecular_system_with_profile(
-        &receptor,
-        &ligand,
-        search_box,
-        VinaPairScorer::for_profile(ScoringProfileId::Vina),
-        ScoringProfileId::Vina,
-    )
-    .expect("system");
-
-    let spacing = 0.5_f64;
-    let min_corner = search_box.min_corner();
-    let max_corner = search_box.max_corner();
-    let header = FdGridHeaderF32 {
-        origin_x: min_corner.x as f32,
-        origin_y: min_corner.y as f32,
-        origin_z: min_corner.z as f32,
-        spacing: spacing as f32,
-        nx: ((size[0] / spacing).round() as u32) + 1,
-        ny: ((size[1] / spacing).round() as u32) + 1,
-        nz: ((size[2] / spacing).round() as u32) + 1,
-        num_types: 19,
-        box_min_x: min_corner.x as f32,
-        box_min_y: min_corner.y as f32,
-        box_min_z: min_corner.z as f32,
-        box_max_x: max_corner.x as f32,
-        box_max_y: max_corner.y as f32,
-        box_max_z: max_corner.z as f32,
-        penalty_stiffness: search_box.penalty_stiffness as f32,
-    };
-    let weights = CudaScoringProfile::Vina.default_weights();
-    let gpu_sites: Vec<_> = system
-        .receptor_sites
-        .iter()
-        .map(|(pos, site)| {
-            CudaScoringProfile::Vina
-                .xs_site(
-                    u32::from(site.xs_type_id),
-                    [pos.x as f32, pos.y as f32, pos.z as f32],
-                )
-                .unwrap()
-        })
-        .collect();
-    let (gpu_grid, _) = session
-        .build_grid_on_device(header, &gpu_sites, weights, CudaScoringProfile::Vina)
-        .expect("build grid");
-    let lig_desc = build_ligand_desc(&ligand, &system);
-    ComplexFixture {
-        name,
-        system,
-        lig_desc,
-        gpu_grid,
-    }
-}
 
 fn sample_initial_chain_poses(
     system: &MolecularSystem,
@@ -357,6 +189,84 @@ fn run_per_step_host_mc_loop(
     )
 }
 
+fn assert_resident_scores(
+    cpu: PreparedGridEvaluator<'_>,
+    result: &McChunkResult,
+    opts: McChunkOptions,
+    label: &str,
+) {
+    let mut scratch = GridEvalScratch::default();
+    let mut total_evaluations = 0;
+    let mut total_iterations = 0;
+    let mut feasible = Vec::new();
+    for (chain, snapshot) in result.chains.iter().enumerate() {
+        let st = snapshot.state;
+        total_evaluations += u64::from(st.total_evaluations);
+        total_iterations += u64::from(st.total_iterations);
+        if st.initialized == 1 {
+            let expected = cpu
+                .evaluate_pose_with_scratch(&to_core_pose(&snapshot.cur_pose), &mut scratch)
+                .unwrap()
+                .breakdown;
+            assert_pose_energy(
+                [
+                    st.cur_inter_energy,
+                    st.cur_intra_energy,
+                    st.cur_box_penalty,
+                    st.cur_total_energy,
+                ],
+                expected,
+                &format!("{label} chain {chain} current"),
+            );
+        }
+        if st.has_best != 0 {
+            let view = cpu
+                .evaluate_pose_with_scratch(&to_core_pose(&snapshot.best_pose), &mut scratch)
+                .expect("rescore resident best pose");
+            assert_pose_energy(
+                [
+                    st.best_inter_energy,
+                    st.best_intra_energy,
+                    st.best_box_penalty,
+                    st.best_total_energy,
+                ],
+                view.breakdown,
+                &format!("{label} chain {chain} best"),
+            );
+            let search_box = cpu.system().search_box;
+            let max_excess = cpu
+                .system()
+                .ligand_sites
+                .iter()
+                .map(|site| {
+                    let p = view.atom_coords[site.atom_index];
+                    let delta = p - search_box.clamp(p);
+                    delta.x.abs().max(delta.y.abs()).max(delta.z.abs())
+                })
+                .fold(0.0, f64::max);
+            assert!(
+                (f64::from(st.best_max_box_violation) - max_excess).abs() < 1e-4,
+                "{label} chain {chain}: CPU box excess {max_excess}, CUDA {}",
+                st.best_max_box_violation,
+            );
+            assert_eq!(
+                st.best_feasible != 0,
+                st.best_max_box_violation <= opts.feasibility_tolerance
+            );
+            if st.best_feasible != 0 {
+                feasible.push((chain, st.best_total_energy));
+            }
+        }
+    }
+    assert_eq!(result.total_evaluations, total_evaluations, "{label}");
+    assert_eq!(result.total_iterations, total_iterations, "{label}");
+    let best = feasible
+        .into_iter()
+        .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+        .map(|(index, _)| index);
+    assert_eq!(result.best_feasible_chain, best, "{label}");
+}
+
 #[test]
 #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
 fn live_blackwell_cr07_resident_mc_and_bench() {
@@ -372,7 +282,9 @@ fn live_blackwell_cr07_resident_mc_and_bench() {
     let num_chains = 32usize;
 
     for complex_name in ["3ptb", "1stp"] {
-        let fx = load_complex(&session, complex_name);
+        let fx = load_complex(&session, complex_name, CudaScoringProfile::Vina);
+        let (system, cpu_grid) = cpu_grid_for(&fx);
+        let cpu = PreparedGridEvaluator::new(&system, &cpu_grid).unwrap();
         let nt = fx.lig_desc.joints.len();
         let initial_poses = sample_initial_chain_poses(&fx.system, num_chains, nt, 42);
         println!(
@@ -430,7 +342,7 @@ fn live_blackwell_cr07_resident_mc_and_bench() {
 
         // Grid binding check: running initialized chains against another grid object must fail.
         if complex_name == "3ptb" {
-            let other_fx = load_complex(&session, "3ptb");
+            let other_fx = load_complex(&session, "3ptb", CudaScoringProfile::Vina);
             assert!(matches!(
                 ws_a.run_chunk(&other_fx.gpu_grid, opts_8),
                 Err(fd_cuda::CudaError::InvalidInput(_))
@@ -493,6 +405,8 @@ fn live_blackwell_cr07_resident_mc_and_bench() {
                 assert!(st.best_total_energy.is_finite());
             }
         }
+        assert_resident_scores(cpu, &res_a, opts_8, fx.name);
+        assert_resident_scores(cpu, &res_budget, opts_budget, fx.name);
         let best_idx = res_budget
             .best_feasible_chain
             .expect("expected at least one feasible chain under tight budget");
@@ -511,7 +425,7 @@ fn live_blackwell_cr07_resident_mc_and_bench() {
             GpuMcWorkspace::new_rust(&fx.gpu_grid, &fx.lig_desc, weights, bench_chains)
                 .expect("mc ws bench");
         let mut host_ws =
-            GpuLocalOptWorkspace::new_rust(&fx.gpu_grid, &fx.lig_desc, weights, bench_chains)
+            GpuLocalOptWorkspace::new(&fx.gpu_grid, &fx.lig_desc, weights, bench_chains)
                 .expect("host ws");
 
         for variant in [
@@ -551,6 +465,7 @@ fn live_blackwell_cr07_resident_mc_and_bench() {
                 .run_chunk(&fx.gpu_grid, bench_opts)
                 .expect("bench chunk");
             let resident_total_ms = res_init_ms + res_out.total_ms;
+            assert_resident_scores(cpu, &res_out, bench_opts, fx.name);
             let best_chain = res_out
                 .best_feasible_chain
                 .expect("expected feasible best chain in resident MC");
@@ -594,7 +509,7 @@ fn live_resident_mc_packed_multiseed_matches_solo_bit_for_bit() {
     let devs = probe_cuda_devices().expect("probe CUDA devices");
     assert!(!devs.is_empty(), "expected at least one CUDA device");
     let session = CudaSession::new(0).expect("open CUDA session");
-    let fx = load_complex(&session, "3ptb");
+    let fx = load_complex(&session, "3ptb", CudaScoringProfile::Vina);
     let weights = CudaScoringProfile::Vina.default_weights();
     let nt = fx.lig_desc.joints.len();
     let chains_per_seed = 8usize;
@@ -682,7 +597,10 @@ fn live_resident_mc_concurrent_multistream_distinct_ligands_matches_solo_bit_for
         ..McChunkOptions::default()
     };
 
-    let fixtures: Vec<_> = names.iter().map(|n| load_complex(&session, n)).collect();
+    let fixtures: Vec<_> = names
+        .iter()
+        .map(|n| load_complex(&session, n, CudaScoringProfile::Vina))
+        .collect();
     let mut solo_results = Vec::with_capacity(fixtures.len());
     let mut conc_workspaces = Vec::with_capacity(fixtures.len());
     let mut pending = Vec::with_capacity(fixtures.len());
@@ -750,7 +668,7 @@ fn live_resident_mc_concurrent_multistream_distinct_ligands_matches_solo_bit_for
 #[ignore = "requires NVIDIA GPU / libcuda.so.1; run serialized with flock"]
 fn live_resident_mc_retains_grid_allocations_when_pending_handle_is_forgotten() {
     let session = CudaSession::new(0).expect("open CUDA session");
-    let fx = load_complex(&session, "3ptb");
+    let fx = load_complex(&session, "3ptb", CudaScoringProfile::Vina);
     let weights = CudaScoringProfile::Vina.default_weights();
     let poses = sample_initial_chain_poses(&fx.system, 2, fx.lig_desc.joints.len(), 42);
     let mut ws = GpuMcWorkspace::new_rust(&fx.gpu_grid, &fx.lig_desc, weights, poses.len())

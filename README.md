@@ -9,9 +9,9 @@ and flexible small molecules using prepared `fdmol-v1` manifests and PDBQT
 files. Rust validates inputs, schedules tasks, builds multi-threaded active-type
 FP64 CPU grids, and runs parallel CPU or host-controlled Monte Carlo search with
 DOF-scaled default budgets (`--mc-steps auto`, `--local-evals auto`). On the CUDA
-backend, CUDA C++ bundled PTX kernels (`--cuda-kernels cpp`, default) or opt-in
-Rust `cuda-oxide` bundled PTX kernels (`--cuda-kernels rust`, `--resident-mc`)
-build receptor grids and optimize batches of poses.
+backend, Rust-authored bundled PTX is the sole CUDA kernel implementation and
+records `rust-bundled` provenance. `--cuda-mapping` selects host-MC mapping;
+`--resident-mc` remains opt-in for device-resident Monte Carlo search.
 
 ## Quick start
 
@@ -84,10 +84,9 @@ JIT-compiles the bundled `sm_75` PTX at runtime. Ordinary execution requires no
   `--local-evals auto`), configurable CPU threads (`--cpu-threads` / `--cpu`),
   plus multi-seed `--seeds S1,S2,...` or `--num-seeds N`
   (writing `<out-dir>/seeds/seed_<S>/` plus `multi_seed_summary.tsv` and
-  `multi_seed_manifest.json`). For CUDA runs, `--cuda-kernels cpp|rust` selects the
-  CUDA C++ bundled default (`cpp`) or opt-in experimental `cuda-oxide` PTX
-  (`rust`, requires `--backend cuda`), `--resident-mc` opts into
-  device-resident Monte Carlo execution on Rust bundled PTX (`opt00`/`opt01`),
+  `multi_seed_manifest.json`). CUDA uses Rust bundled PTX with `rust-bundled`
+  provenance. `--cuda-mapping auto|thread|warp` selects host-MC mapping;
+  `--resident-mc` opts into device-resident Monte Carlo execution (`opt00`/`opt01`),
   and multi-seed CUDA runs pack chains across seeds into bounded GPU launches
   with exact per-seed parity.
   After either search backend, `--refine-direct`
@@ -133,15 +132,15 @@ JIT-compiles the bundled `sm_75` PTX at runtime. Ordinary execution requires no
   ships no ML weights. The optional Python tools are standalone.
   [Preparation bridge](tools/prepare_input.py), [Engine comparator](benchmarks/compare_engines.py),
   [Adapter contracts](docs/cli-and-artifacts.md)
-- **GPU and optimizer development.** Wave H integrates CR-00..CR-07
-  `cuda-oxide` candidate kernels and library-side cooperative dispatch,
+- **GPU and optimizer development.** Rust PTX is the owner-authorized CUDA
+  backend. Historical CR-08 evidence records unresolved parity; cutover does not
+  claim broader validation. The runtime retains library-side cooperative dispatch,
   resident MC and host-side heterogeneous dispatch planning; Waves L–N record
   the 48-run CR-08 Blackwell comparison, wire opt-in `--resident-mc` into
   `dock` and `screen`, and add library `fd-optim::lga`, `grid_binning`
   cell-list neighbor acceleration, and F0/F1 custom profiles (`fd-scoring::custom`).
-  Default CLI execution still uses host-controlled MC, CUDA C++ bundled PTX,
-  and `opt00`. Full CR-08 cutover requires resolving multi-complex Rust-PTX
-  quality/parity differences first.
+  Default CLI execution still uses host-controlled MC and `opt00`; all CUDA
+  kernels use Rust bundled PTX. `--resident-mc` remains opt-in.
   `fd-core::geometry_metric` provides a fixed-chart CPU scaling reference.
   [Device search](docs/device-resident-search-next.md),
   [Geometry scaling](docs/geometry-aware-optimizer.md),
@@ -190,8 +189,9 @@ NVIDIA RTX PRO 6000 Blackwell Max-Q (compute capability 12.0), driver
   **107.552 tasks/s** (`N = 256`, `total_ms = 2380.246`, kernel `196.096 ms`),
   and `3ptb` to **160.312 tasks/s** (`N = 256` Host-MC, `total_ms = 1596.881`,
   `1.457M evals/s`) with `0.0e+00` score diff vs sequential runs. Multi-complex
-  Rust-PTX quality parity (`CR-08`) and single-launch heterogeneous
-  distinct-ligand batches remain open, so host-MC and CUDA C++ PTX stay defaults.
+  Historical CR-08 reports record unresolved quality differences. Single-launch
+  heterogeneous distinct-ligand batches and broader Rust parity validation remain
+  open; the cutover does not close those gates.
   [FD-010 screening report](benchmarks/fd010_screening_report.md),
   [FD-008 docking comparison](benchmarks/fd008_upstream_comparison.md),
   [CR-08 report](benchmarks/cr08_rust_vs_cpp_report.md)
@@ -231,7 +231,7 @@ NVIDIA RTX PRO 6000 Blackwell Max-Q (compute capability 12.0), driver
 | [`crates/fd-optim`](crates/fd-optim) | CPU optimizers, Monte Carlo search, candidate selection, and scheduling. |
 | [`crates/fd-cuda`](crates/fd-cuda) | Driver and device ownership, kernel ABI, and checked host packing. |
 | [`crates/fd-cli`](crates/fd-cli) | Commands, screening workers, manifests, and result artifacts. |
-| [`kernels/`](kernels) | CUDA C++ device kernels and bundled PTX. |
+| [`kernels/`](kernels) | Rust-authored CUDA device kernels and bundled PTX. |
 | [`tools/`](tools) | Optional standalone Python preparation with pinned RDKit and Meeko. |
 | [`benchmarks/`](benchmarks) | Recorded runs and optional prepared single-complex latency comparisons with local FerrumDock, GNINA, and Uni-Dock binaries. |
 

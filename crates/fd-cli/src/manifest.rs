@@ -1374,6 +1374,7 @@ mod tests {
             diagnostics: None,
         };
         let host_json = format_manifest_json(&base).unwrap();
+        assert!(host_json.contains("\"cuda_kernels\": \"rust\""));
         assert!(host_json.contains("\"search_execution\": \"host-mc\""));
         assert!(host_json.contains("\"rng_policy\": \"pcg64-host-v1\""));
 
@@ -1397,6 +1398,16 @@ mod tests {
         assert_ne!(
             extract(&host_json, "\"run_id\""),
             extract(&res_json, "\"run_id\"")
+        );
+
+        let without_kernels_json = {
+            let mut without_kernels = base.clone();
+            without_kernels.cuda_kernels = None;
+            format_manifest_json(&without_kernels).unwrap()
+        };
+        assert_ne!(
+            extract(&res_json, "\"config_sha256\""),
+            extract(&without_kernels_json, "\"config_sha256\"")
         );
 
         let warp_json = {

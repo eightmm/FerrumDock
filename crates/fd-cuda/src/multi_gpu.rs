@@ -156,7 +156,7 @@ pub struct GridKey {
 
 impl GridKey {
     pub fn new(receptor_id: impl Into<String>, profile: crate::CudaScoringProfile) -> Self {
-        Self::with_kernel(receptor_id, profile, "cpp", crate::grid_ptx_sha256(false))
+        Self::with_kernel(receptor_id, profile, "rust", crate::grid_ptx_sha256())
     }
 
     pub fn with_kernel(
@@ -1245,6 +1245,19 @@ mod tests {
         let mut cfg = MultiGpuConfig::new(devices.to_vec(), 100);
         cfg.partition = mode;
         MultiGpuPool::with_available_ordinals(cfg, &[0, 1, 2, 3, 4, 5]).unwrap()
+    }
+
+    #[test]
+    fn default_grid_key_uses_bundled_rust_provenance() {
+        let profile = crate::CudaScoringProfile::Vina;
+        let hash = crate::grid_ptx_sha256();
+        let key = GridKey::new("receptor", profile);
+        assert_eq!(
+            key,
+            GridKey::with_kernel("receptor", profile, "rust", &hash)
+        );
+        let historical = GridKey::with_kernel("receptor", profile, "cpp", &hash);
+        assert_ne!(key, historical);
     }
 
     #[test]

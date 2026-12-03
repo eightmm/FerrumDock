@@ -15,7 +15,7 @@ CLI contract and compatibility report define the current support boundaries.
 | Vina/Vinardo empirical scoring (FD-003.04, FD-014.02) | CPU FP64 analytic pairs, direct scoring and trilinear grids. Four crystal-pose comparisons against Vina/Vinardo 1.2.7 include versioned `vinardo_reference.json` fixtures and release Vinardo grid convergence at 0.375, 0.25 and 0.1875 A. The CUDA grid proof traced the 8 A cutoff residual to FP32 input quantization. Upstream Vina spline tables are unimplemented, and full Vina/GNINA parity remains unclaimed. [Crystal poses and convergence](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison), [cutoff proof](compatibility-and-validation.md#93-gpu-grid-8-a-cutoff-residual-root-cause) |
 | Docking and final refinement (FD-008, Q-007) | Wave O12: CPU `dock`/`screen` use prepared evaluators (outputs byte-identical to `e7e27bd`; whole-process CPU wall time 3.5–15.7× lower, [addendum](../benchmarks/unidock_comparison_report.md)); `screen --refine-direct`/`--refine-top-k`; manifest `pose_geometry`; multi-seed `ensemble_poses`; experimental `score-complex --scoring ferrum-s0` (CPU, not in `dock`/`screen`). Experimental single-complex and multi-seed (`--seeds`/`--num-seeds`) CPU/CUDA grid MC + local search with `opt00`–`opt03`, Vina/Vinardo, default `dof-scaled-v1` budgets (`--mc-steps auto`, `--local-evals auto`), parallel active-type CPU grids/search (`--cpu-threads`/`--cpu`), and PDBQT/SDF/TSV/JSON output. CUDA requires a real device and reports backend failure explicitly. `--refine-direct none\|rescore\|minimize` defaults to `none`. The optional CPU final stage reports grid and direct scores separately. `--refine-top-k N` selects a positive number of diverse candidates and requires `rescore` or `minimize`. FD-008.04 records 86 total CUDA and PyPI `vina 1.2.7` runs on four complexes with different search budgets. [Q-007](open-decisions.md#q-007-resolution), [report](../benchmarks/fd008_upstream_comparison.md) |
 | Optimizers (FD-009) | Blackwell comparison with four complexes, seeds 42–44, automorphism-corrected RMSD and `opt01` histories `m = 3, 5, 7`. CUDA rejects `m = 11` at `FD_LBFGS_MAX_HISTORY=7`. `opt00` remains the default. [Report](../benchmarks/fd009_optimizer_report.md), [manifest](../benchmarks/fd009_manifest.json) |
-| Screening (FD-010, PRs #7/#11, Wave N, `53b663e`) | `screen` caches receptor grids (keyed with grid kernel/PTX SHA-256 provenance), packs compatible identical-ligand CUDA tasks under `--max-inflight` with exact parity, supports `--mc-steps auto`/`--local-evals auto` (including `"auto"` in JSON manifests) and `--cpu-threads`/`--cpu`, and reports size/torsion buckets, stage timings and terminal outcomes. `--resident-mc` opts into device-resident MC on Rust bundled PTX (`opt00`/`opt01`); host-controlled MC + CUDA C++ PTX remain default. Opt-in `--prep-prefetch` and `--output-worker` overlap CPU work with search. `--host-budget-mib` and `--device-budget-mib` are nominal credits. [Report](../benchmarks/fd010_screening_report.md), [Prefetch](prepared-prefetch.md), [Output worker](output-worker.md) |
+| Screening (FD-010, PRs #7/#11, Wave N, `53b663e`) | `screen` caches receptor grids (keyed with grid kernel/PTX SHA-256 provenance), packs compatible identical-ligand CUDA tasks under `--max-inflight` with exact parity, supports `--mc-steps auto`/`--local-evals auto` (including `"auto"` in JSON manifests) and `--cpu-threads`/`--cpu`, and reports size/torsion buckets, stage timings and terminal outcomes. `--resident-mc` opts into device-resident MC on Rust bundled PTX (`opt00`/`opt01`); host-controlled MC remains default; CUDA uses Rust bundled PTX. Opt-in `--prep-prefetch` and `--output-worker` overlap CPU work with search. `--host-budget-mib` and `--device-budget-mib` are nominal credits. [Report](../benchmarks/fd010_screening_report.md), [Prefetch](prepared-prefetch.md), [Output worker](output-worker.md) |
 | Device pool and CLI sharding (FD-011, PR #9) | The `multi_gpu` library has bounded device-local caches, one-live-ordinal tests and simulated 2/4-device fault coverage. `screen --devices`/`--device-ordinals` selects one device for one ordinal or static thread-owned shards for two or more visible ordinals. Manifest-order task records retain device assignment. Physical 2+ GPU execution and scaling remain unverified. [Runtime](multi-device-runtime.md), [CLI tests](../crates/fd-cli/tests/screen_cli.rs) |
 | Heterogeneous layout and geometry scaling (PRs #12/#13) | `fd-cuda::heterogeneous` validates host packing for distinct ligands. `fd-core::geometry_metric` supplies a fixed-chart CPU scaling reference. Wave H adds host-side heterogeneous dispatch planning, and Waves M–N wire opt-in `--resident-mc` into `dock` and `screen`. A single launch spanning distinct ligand layouts and molecular scaling remain open. [Device search](device-resident-search-next.md), [Geometry experiment](geometry-aware-optimizer.md) |
 | External rescoring (FD-012.01/.02) | `rescore` uses the no-gradient `fd_scoring::rescore` subprocess runner with the `fd-rescore-batch-v1` contract. It joins predictions by pose ID and preserves direction-aware external predictions separately from empirical scores. The CLI verifies the SHA-256 and byte counts of the scores and poses against the completed dock manifest. Trained model weights remain unimplemented. [Contract](../crates/fd-scoring/src/rescore.rs) |
@@ -27,9 +27,10 @@ CLI contract and compatibility report define the current support boundaries.
 Wave H CR-00..CR-07 candidate kernels are bundled in
 [`fd_cuda_kernels.ptx`](../kernels/rust-ptx/fd_cuda_kernels.ptx), and
 Waves M–N wire opt-in `--resident-mc` (using `rust-bundled` PTX,
-`opt00`/`opt01`) into `dock` and `screen`. CR-08 requires separately reviewed
-default cutover after closing multi-complex Rust-PTX quality/parity gaps;
-CUDA C++ bundled PTX and host-controlled MC remain the defaults. The
+`opt00`/`opt01`) into `dock` and `screen`. Owner-authorized O17 selects Rust PTX as the sole CUDA backend
+despite unresolved historical CR-08 multi-complex quality/parity gaps;
+host-controlled MC remains the default. O17 does not claim wider CUDA validation;
+Compute Sanitizer was unavailable on that host. The
 [module inventory](../PROJECT.md#workspace-and-implementation-evidence)
 distinguishes Wave H–N library and tool work from CLI capabilities. Recorded
 GPU evidence is for one RTX PRO 6000 Blackwell Max-Q; physical 2+ GPU scaling
@@ -49,19 +50,28 @@ verification before rescoring.
 | Axis | Baseline / Target | Required Evidence Before Advertising Support | Current Verification Status |
 | --- | --- | --- | --- |
 | Linux x86_64 CPU | Rust `1.85.1`, zero external Cargo deps (`--locked --offline`) | `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test --workspace`, real PDB smoke tests (`3ptb`, `10gs`) | Required gate on every PR/commit |
-| NVIDIA GPU hardware | NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition (CC 12.0, 188 SMs, 94.97 GiB) | Live GPU numerical agreement within declared tolerances vs FP64 CPU, OOM/capacity/error tests, warm-up & synchronized kernel/HtoD/DtoH timing, E2E docking smoke | Verified on RTX PRO 6000 Blackwell via `fd-cuda` live tests, `fd005_profile`, `dock_real_pdb` GPU E2E (`3ptb` RMSD 1.102 A, `10gs` RMSD 6.335 A) and the four-complex `fd009_optimizer_bench` (2026-12-02, one GPU) |
-| CUDA toolkit & driver | CUDA Driver API 13000 (driver 580.178.04 / CUDA 13.0), bundled PTX (`sm_75`) | Compilation + runtime ABI layout checks + non-mocked device execution on that exact toolkit/driver pair | Verified on Driver 580.178.04 / CUDA 13.0 (live GPU lane: see section 3). The PTX is NVRTC 12.8.93 `compute_75` output JIT-compiled by the driver; no `nvcc` is installed on the verified host, so the `nvcc` PTX path (`FD_CUDA_COMPILE_NVCC=1`) is unverified |
-| Host C++ compiler/linker | System C/C++ toolchain on Linux x86_64 | Reproducible build and `#[repr(C)]` layout/alignment tests in `fd-cuda` | Checked in `fd-cuda` ABI tests |
+| NVIDIA GPU hardware | NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition (CC 12.0, 188 SMs, 94.97 GiB) | Live GPU numerical agreement within declared tolerances vs FP64 CPU, OOM/capacity/error tests, warm-up & synchronized kernel/HtoD/DtoH timing, E2E docking smoke | Historical one-GPU evidence includes `fd-cuda` live tests, `fd005_profile`, `dock_real_pdb` GPU E2E and the four-complex `fd009_optimizer_bench`; it does not establish broader post-O17 CUDA validation |
+| CUDA toolkit & driver | Historical C++ PTX evidence: CUDA Driver API 13000 (driver 580.178.04 / CUDA 13.0), `sm_75` | Revalidate the Rust PTX manifest target, module load and non-mocked device execution for the declared matrix | Historical verification on Driver 580.178.04 / CUDA 13.0 is recorded in section 3; it does not establish O17 post-cutover coverage |
+| Rust device compiler | Isolated CUDA Rust toolchain for artifact generation; checked-in PTX used at runtime | Reproducible artifact generation and PTX manifest/hash checks | See CUDA Rust migration; not established by CPU CI |
 | Multi-GPU | 1..N visible CUDA device ordinals | Per-device context/stream isolation, deterministic work partitioning, failure isolation without fabricated success | CLI static sharding is implemented. FD-011 pool tested on one live ordinal and simulated 2/4-device configurations. Physical 2+ GPU validation and scaling remain open |
 | Windows / macOS / non-NVIDIA | Out of initial release scope | Full platform-specific build, runtime, and numerical verification | Not supported; not implied by Rust portability |
 | Binary / container / crate publish | Clean-room artifact | Selected distribution license, preserved notices, reproducible build hashes, `publish = false` removed intentionally | Blocked on project license selection (`D-015`/`Q-019`) |
 
 ## 3. Recorded verification (2026-12-02)
 
+- **Wave O17 Rust CUDA cutover (2026-12-04):** Format, strict workspace Clippy,
+  the release CLI build, and `status`, `--help` and CUDA `plan` passed. The
+  release workspace suite passed 591 tests with 50 ignored. The FD-009 and
+  search-policy examples passed 3 and 5 tests. On the RTX PRO 6000 Blackwell
+  Max-Q (driver 580.178.04), the locked CUDA and CLI lanes passed 117 and
+  13 tests. All recorded lanes had zero failures. The updated CR-08 example
+  completed a single-seed `3ptb` Rust CUDA and CPU FP64 smoke run. Wider
+  quality, throughput and physical multi-GPU validation remain open.
+
 - **Waves L–N single-GPU RTX PRO 6000 Blackwell updates (2026-12-03):**
-  - Wave L (`7662325`): 48-run CR-08 Rust-vs-C++ PTX comparison recorded in
+  - Wave L (`7662325`): historical 48-run CR-08 Rust-vs-C++ PTX comparison recorded in
     [CR-08 report](../benchmarks/cr08_rust_vs_cpp_report.md) and
-    [CR-08 manifest](../benchmarks/cr08_manifest.json).
+    [CR-08 manifest](../benchmarks/cr08_manifest.json). O17 made a separate owner cutover decision; these measurements remain historical evidence.
   - Wave M (`52da337`): opt-in `dock --resident-mc`, `grid_binning` receptor
     cell lists, `custom` F0/F1 element profiles, and `ad4_map` reader; live
     Blackwell `dock` check (`8x16x128`, seed 42, `opt00`, `vina`) measured

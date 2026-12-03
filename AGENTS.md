@@ -11,9 +11,9 @@ that code is missing or complete.
 
 Build a scientifically correct, measurable, high-throughput empirical docking
 engine with a Rust host/runtime, CUDA compute kernels and optional chemistry
-preparation. The validated kernels are currently CUDA C++ with bundled PTX. A
-gated migration to Rust-authored CUDA kernels (`cuda-oxide`) is only proposed in
-[CUDA Rust migration](docs/cuda-rust-migration.md). Preserve independent scoring, local optimization, global search,
+preparation. CUDA uses bundled PTX built from Rust-authored kernels with
+`cuda-oxide`. [CUDA Rust migration](docs/cuda-rust-migration.md) records the
+cutover and remaining validation. Preserve independent scoring, local optimization, global search,
 and final rescoring boundaries. First finish GPU-resident search, heterogeneous
 ligand batching, bounded end-to-end streaming and real multi-GPU validation,
 alongside chemistry and comparator validation. Trained AI rescoring remains
@@ -67,7 +67,7 @@ rewrite.
 | `fd-chem` | Source identity, prepared graph, parsing, contextual typing, provenance |
 | `fd-scoring` | Profile parameters, direct/grid objective, analytic derivatives, reporting |
 | `fd-optim` | Optimizers, Monte Carlo reference/controller, candidate diversity, scheduler |
-| `fd-cuda`, `kernels/` | CUDA driver/context, checked ABI, packed arrays and the native CUDA kernels that own device inner loops (currently CUDA C++ / bundled PTX). Retain the C++ baseline and ABI until the CR-00..CR-08 gates in [CUDA Rust migration](docs/cuda-rust-migration.md) pass. Keep any CUDA-Rust toolchain isolated outside the root Rust 1.85.1 offline workspace |
+| `fd-cuda`, `kernels/` | CUDA driver/context, checked ABI, packed arrays and the native CUDA kernels that own device inner loops (Rust-authored, bundled PTX). Use the checked Rust ABI and preserve CUDA validation gates in [CUDA Rust migration](docs/cuda-rust-migration.md). Keep the CUDA Rust toolchain isolated outside the root Rust 1.85.1 offline workspace |
 | `fd-cli` | Command validation, runtime integration, manifests, output, user diagnostics |
 | `fixtures/`, `benchmarks/` | Pinned scientific fixtures, reproducible comparisons and evidence |
 | Optional preparation tools | Local chemistry preparation and comparator runs. Prepared-only core builds independently |

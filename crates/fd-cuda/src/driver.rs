@@ -304,6 +304,7 @@ mod linux {
         submissions_stopped: Cell<bool>,
         drain_epoch: Cell<u64>,
         retired: RefCell<Vec<(ResourceUses, Allocation)>>,
+        module: OnceCell<CudaModule>,
         _thread: PhantomData<Rc<()>>,
     }
     impl CudaContext {
@@ -332,19 +333,36 @@ mod linux {
                 submissions_stopped: Cell::new(false),
                 drain_epoch: Cell::new(0),
                 retired: RefCell::default(),
+                module: OnceCell::new(),
                 _thread: PhantomData,
             }))
         }
-        /// Load into the holder shared by this context's session and grids.
-        pub(crate) fn retain_rust_module(
-            self: &Arc<Self>,
-            holder: &OnceCell<Arc<CudaModule>>,
-        ) -> Result<Arc<CudaModule>, CudaError> {
-            if let Some(module) = holder.get() {
-                return Ok(Arc::clone(module));
-            }
-            let module = CudaModule::load(Arc::clone(self), crate::RUST_BUNDLED_PTX)?;
-            Ok(Arc::clone(holder.get_or_init(|| module)))
+        /// Resolve a kernel in this owner's lazily loaded bundled module.
+        pub(crate) fn function(self: &Arc<Self>, name: &str) -> Result<CudaFunction, CudaError> {
+            let c_name = CString::new(name)
+                .map_err(|_| CudaError::InvalidInput("function name contains NUL"))?;
+            self.set_current()?;
+            let module = match self.module.get() {
+                Some(module) => module,
+                None => {
+                    let loaded = CudaModule::load(&self.driver)?;
+                    self.module.get_or_init(|| loaded)
+                }
+            };
+            let mut handle = std::ptr::null_mut();
+            // SAFETY: module is live, name is NUL-terminated, and output is writable.
+            check("cuModuleGetFunction", unsafe {
+                (self.driver.module_get)(&mut handle, module.handle, c_name.as_ptr())
+            })?;
+            Ok(CudaFunction {
+                context: Arc::clone(self),
+                handle,
+                name: name.to_owned(),
+            })
+        }
+        #[cfg(test)]
+        pub(crate) fn module_is_loaded(&self) -> bool {
+            self.module.get().is_some()
         }
         pub(crate) fn ensure_submissions(&self) -> Result<(), CudaError> {
             if self.submissions_stopped.get() {
@@ -425,6 +443,9 @@ mod linux {
     }
     impl Drop for CudaContext {
         fn drop(&mut self) {
+            if let Some(mut module) = self.module.take() {
+                self.retire(&mut module.uses, Allocation::Module(module.handle));
+            }
             if !self.retired.get_mut().is_empty() && self.synchronize().is_err() {
                 // The driver may still access retired allocations. Preserve the primary
                 // context retain and library as well as the underlying allocations.
@@ -679,7 +700,10 @@ mod linux {
 
         thread_local! {
             static TEST_DRAIN_CODE: Cell<i32> = const { Cell::new(700) };
+            static TEST_CONTEXT_DRAINS: Cell<usize> = const { Cell::new(0) };
             static TEST_FREES: Cell<usize> = const { Cell::new(0) };
+            static TEST_MODULE_LOADS: Cell<usize> = const { Cell::new(0) };
+            static TEST_MODULE_UNLOADS: Cell<usize> = const { Cell::new(0) };
         }
 
         fn failing_dma_driver() -> Arc<CudaDriver> {
@@ -693,6 +717,7 @@ mod linux {
                 0
             }
             unsafe extern "C" fn sync_context() -> c_int {
+                TEST_CONTEXT_DRAINS.set(TEST_CONTEXT_DRAINS.get() + 1);
                 TEST_DRAIN_CODE.get()
             }
             unsafe extern "C" fn sync_stream(_: *mut c_void) -> c_int {
@@ -783,19 +808,103 @@ mod linux {
             })
         }
 
-        #[test]
-        fn failed_dma_wait_quarantines_the_owner_and_retires_allocations() {
-            TEST_DRAIN_CODE.set(700);
-            TEST_FREES.set(0);
-            let context = Arc::new(CudaContext {
-                driver: failing_dma_driver(),
+        fn mock_context(driver: Arc<CudaDriver>) -> Arc<CudaContext> {
+            Arc::new(CudaContext {
+                driver,
                 handle: std::ptr::null_mut(),
                 device: 0,
                 submissions_stopped: Cell::new(false),
                 drain_epoch: Cell::new(0),
                 retired: RefCell::default(),
+                module: OnceCell::new(),
                 _thread: PhantomData,
+            })
+        }
+
+        #[test]
+        fn bundled_module_loads_once_per_owner_and_retires_after_completion() {
+            unsafe extern "C" fn load_module(
+                out: *mut *mut c_void,
+                _: *const c_void,
+                _: u32,
+                _: *mut c_int,
+                _: *mut *mut c_void,
+            ) -> c_int {
+                let previous = TEST_MODULE_LOADS.get();
+                TEST_MODULE_LOADS.set(previous + 1);
+                if previous == 0 {
+                    return 218;
+                }
+                // SAFETY: The mock call receives a writable output pointer.
+                unsafe { *out = std::ptr::dangling_mut::<u8>().cast() };
+                0
+            }
+            unsafe extern "C" fn get_function(
+                out: *mut *mut c_void,
+                _: *mut c_void,
+                _: *const c_char,
+            ) -> c_int {
+                // SAFETY: The mock call receives a writable output pointer.
+                unsafe { *out = std::ptr::dangling_mut::<u8>().cast() };
+                0
+            }
+            unsafe extern "C" fn unload_module(_: *mut c_void) -> c_int {
+                TEST_MODULE_UNLOADS.set(TEST_MODULE_UNLOADS.get() + 1);
+                0
+            }
+            TEST_MODULE_LOADS.set(0);
+            TEST_MODULE_UNLOADS.set(0);
+            TEST_CONTEXT_DRAINS.set(0);
+            TEST_DRAIN_CODE.set(0);
+            let mut driver = failing_dma_driver();
+            let mock = Arc::get_mut(&mut driver).unwrap();
+            mock.module_load = load_module;
+            mock.module_get = get_function;
+            mock.module_unload = unload_module;
+            let first = mock_context(Arc::clone(&driver));
+            let second = mock_context(driver);
+            let owner = Arc::downgrade(&first);
+            assert_eq!(TEST_MODULE_LOADS.get(), 0);
+
+            let pair_entry = "fd_vina_pair_batch_f32";
+            assert!(matches!(
+                first.function(pair_entry),
+                Err(CudaError::DriverCallFailed {
+                    fn_name: "cuModuleLoadDataEx",
+                    code: 218
+                })
+            ));
+            assert!(!first.module_is_loaded());
+            let pair = first.function(pair_entry).unwrap();
+            let grid = first.function("fd_vina_build_grid_checked_f32").unwrap();
+            assert_eq!(TEST_MODULE_LOADS.get(), 2);
+            let other = second.function(pair_entry).unwrap();
+            assert_eq!(TEST_MODULE_LOADS.get(), 3);
+
+            drop(first);
+            drop(pair);
+            assert_eq!(TEST_MODULE_UNLOADS.get(), 0);
+            grid.module_uses().track(&CompletionLease {
+                progress: Rc::default(),
+                sequence: 1,
+                epoch: 0,
             });
+            drop(grid);
+            assert!(owner.upgrade().is_none());
+            assert_eq!(TEST_CONTEXT_DRAINS.get(), 1);
+            assert_eq!(TEST_MODULE_UNLOADS.get(), 1);
+
+            drop(other);
+            assert_eq!(TEST_MODULE_UNLOADS.get(), 1);
+            drop(second);
+            assert_eq!(TEST_MODULE_UNLOADS.get(), 2);
+        }
+
+        #[test]
+        fn failed_dma_wait_quarantines_the_owner_and_retires_allocations() {
+            TEST_DRAIN_CODE.set(700);
+            TEST_FREES.set(0);
+            let context = mock_context(failing_dma_driver());
             assert_eq!(
                 context.memory_info(),
                 Err(CudaError::DriverCallFailed {
@@ -953,20 +1062,20 @@ mod linux {
             assert!(validate_ptx(".version 7.8\n.target sm_75").is_ok());
         }
     }
-    pub struct CudaModule {
-        context: Arc<CudaContext>,
+    struct CudaModule {
         handle: *mut c_void,
         uses: ResourceUses,
     }
     impl CudaModule {
-        pub fn load(context: Arc<CudaContext>, ptx: &str) -> Result<Arc<Self>, CudaError> {
+        /// Load the module with its owning context already current.
+        fn load(driver: &CudaDriver) -> Result<Self, CudaError> {
+            let ptx = crate::RUST_BUNDLED_PTX;
             validate_ptx(ptx)?;
             let ptx = CString::new(ptx).map_err(|_| CudaError::InvalidInput("PTX contains NUL"))?;
-            context.set_current()?;
             let mut handle = std::ptr::null_mut();
             // SAFETY: PTX is NUL-terminated, options count is zero and output is writable.
             check("cuModuleLoadDataEx", unsafe {
-                (context.driver.module_load)(
+                (driver.module_load)(
                     &mut handle,
                     ptx.as_ptr().cast(),
                     0,
@@ -974,39 +1083,27 @@ mod linux {
                     std::ptr::null_mut(),
                 )
             })?;
-            Ok(Arc::new(Self {
-                context,
+            Ok(Self {
                 handle,
                 uses: ResourceUses::default(),
-            }))
-        }
-        pub fn function(self: &Arc<Self>, name: &str) -> Result<CudaFunction, CudaError> {
-            let fn_name = name.to_string();
-            let name = CString::new(name)
-                .map_err(|_| CudaError::InvalidInput("function name contains NUL"))?;
-            self.context.set_current()?;
-            let mut handle = std::ptr::null_mut();
-            // SAFETY: module is live, name is NUL-terminated, and output is writable.
-            check("cuModuleGetFunction", unsafe {
-                (self.context.driver.module_get)(&mut handle, self.handle, name.as_ptr())
-            })?;
-            Ok(CudaFunction {
-                module: Arc::clone(self),
-                handle,
-                name: fn_name,
             })
         }
     }
-    impl Drop for CudaModule {
-        fn drop(&mut self) {
-            self.context
-                .retire(&mut self.uses, Allocation::Module(self.handle));
-        }
-    }
     pub struct CudaFunction {
-        module: Arc<CudaModule>,
+        context: Arc<CudaContext>,
         handle: *mut c_void,
         name: String,
+    }
+    impl CudaFunction {
+        fn module_uses(&self) -> &ResourceUses {
+            // Function creation requires the module, and retains its owner until drop.
+            &self
+                .context
+                .module
+                .get()
+                .expect("function owns context")
+                .uses
+        }
     }
     // Only these plain C ABI records may be copied to and from device memory.
     pub trait CudaValue: Copy + private::Sealed {}
@@ -1254,7 +1351,7 @@ mod linux {
             num_poses: u32,
             mapping: crate::GridKernelMapping,
         ) -> Result<(), CudaError> {
-            let context = &self.module.context;
+            let context = &self.context;
             let count = (num_atoms as usize)
                 .checked_mul(num_poses as usize)
                 .ok_or(CudaError::InvalidInput("launch size overflow"))?;
@@ -1315,7 +1412,7 @@ mod linux {
                 crate::GridKernelMapping::WarpPerPose => 4,
             };
             stream.track_submission(&[
-                &self.module.uses,
+                self.module_uses(),
                 &grid.uses,
                 &header.uses,
                 &atoms.uses,
@@ -1345,29 +1442,6 @@ mod linux {
                 )
             })
         }
-        /// Launch `fd_vina_build_grid_f32` over `num_types * nx * ny * nz` outputs.
-        #[allow(clippy::too_many_arguments)]
-        pub(crate) fn launch_grid_build(
-            &self,
-            stream: &CudaStream,
-            receptor: &CudaBuffer<crate::FdAtomSiteF32>,
-            num_receptor_atoms: u32,
-            header: crate::FdGridHeaderF32,
-            weights: crate::FdVinaWeightsF32,
-            profile_id: u32,
-            out: &CudaBuffer<f32>,
-        ) -> Result<(), CudaError> {
-            self.launch_grid_build_inner(
-                stream,
-                receptor,
-                num_receptor_atoms,
-                header,
-                weights,
-                profile_id,
-                out,
-                None,
-            )
-        }
         /// Launch `fd_vina_build_grid_checked_f32` with a 4-byte non-finite atomic flag.
         #[allow(clippy::too_many_arguments)]
         pub(crate) fn launch_grid_build_checked(
@@ -1381,30 +1455,7 @@ mod linux {
             out: &CudaBuffer<f32>,
             nonfinite_flag: &CudaBuffer<u32>,
         ) -> Result<(), CudaError> {
-            self.launch_grid_build_inner(
-                stream,
-                receptor,
-                num_receptor_atoms,
-                header,
-                weights,
-                profile_id,
-                out,
-                Some(nonfinite_flag),
-            )
-        }
-        #[allow(clippy::too_many_arguments)]
-        fn launch_grid_build_inner(
-            &self,
-            stream: &CudaStream,
-            receptor: &CudaBuffer<crate::FdAtomSiteF32>,
-            num_receptor_atoms: u32,
-            header: crate::FdGridHeaderF32,
-            weights: crate::FdVinaWeightsF32,
-            profile_id: u32,
-            out: &CudaBuffer<f32>,
-            nonfinite_flag: Option<&CudaBuffer<u32>>,
-        ) -> Result<(), CudaError> {
-            let context = &self.module.context;
+            let context = &self.context;
             let nodes = (header.nx as usize)
                 .checked_mul(header.ny as usize)
                 .and_then(|n| n.checked_mul(header.nz as usize))
@@ -1414,12 +1465,7 @@ mod linux {
                 .ok_or(CudaError::InvalidInput("grid build size overflow"))?;
             let blocks = u32::try_from(nodes.div_ceil(128))
                 .map_err(|_| CudaError::InvalidInput("grid build size overflow"))?;
-            let expected_fn = if nonfinite_flag.is_some() {
-                "fd_vina_build_grid_checked_f32"
-            } else {
-                "fd_vina_build_grid_f32"
-            };
-            if self.name != expected_fn {
+            if self.name != "fd_vina_build_grid_checked_f32" {
                 return Err(CudaError::InvalidInput(
                     "grid build kernel signature mismatch",
                 ));
@@ -1430,10 +1476,15 @@ mod linux {
                 || profile_id > 1
                 || receptor.len < (num_receptor_atoms as usize).max(1)
                 || out.len < values
-                || nonfinite_flag.is_some_and(|f| f.len == 0 || !Arc::ptr_eq(context, &f.context))
-                || ![&stream.context, &receptor.context, &out.context]
-                    .iter()
-                    .all(|c| Arc::ptr_eq(context, c))
+                || nonfinite_flag.len == 0
+                || ![
+                    &stream.context,
+                    &receptor.context,
+                    &out.context,
+                    &nonfinite_flag.context,
+                ]
+                .iter()
+                .all(|c| Arc::ptr_eq(context, c))
             {
                 return Err(CudaError::InvalidInput(
                     "invalid grid build buffers or contexts",
@@ -1448,42 +1499,26 @@ mod linux {
                 profile_id,
                 out.ptr,
             );
-            let mut nf = nonfinite_flag.map_or(0, |f| f.ptr);
-            let mut args6 = [
+            let mut nf = nonfinite_flag.ptr;
+            let mut args = [
                 (&mut n as *mut u32).cast(),
                 (&mut r as *mut u64).cast(),
                 (&mut h as *mut crate::FdGridHeaderF32).cast(),
                 (&mut w as *mut crate::FdVinaWeightsF32).cast(),
                 (&mut p as *mut u32).cast(),
                 (&mut o as *mut u64).cast(),
-            ];
-            let mut args7 = [
-                args6[0],
-                args6[1],
-                args6[2],
-                args6[3],
-                args6[4],
-                args6[5],
                 (&mut nf as *mut u64).cast(),
             ];
-            let args_ptr = if nonfinite_flag.is_some() {
-                args7.as_mut_ptr()
-            } else {
-                args6.as_mut_ptr()
-            };
-            stream
-                .track_submission(&[&self.module.uses, &receptor.uses, &out.uses])
-                .map(|lease| {
-                    if let Some(flag) = nonfinite_flag {
-                        flag.uses.track(&lease);
-                    }
-                })?;
-            // SAFETY: arguments match `fd_vina_build_grid_f32` (6 params) or
-            // `fd_vina_build_grid_checked_f32` (7 params, adding `nonfinite_flag`): by-value
-            // header and weights are #[repr(C)] records matching the C ABI, receptor holds >=
-            // num_receptor_atoms records (or a dummy), out holds num_types * nodes floats,
-            // nonfinite_flag holds >= 1 u32, and all buffers share this context and stay live
-            // until stream synchronization completes.
+            stream.track_submission(&[
+                self.module_uses(),
+                &receptor.uses,
+                &out.uses,
+                &nonfinite_flag.uses,
+            ])?;
+            // SAFETY: Arguments match the checked Rust grid kernel ABI. The receptor
+            // holds the declared sites (or a dummy), the output holds num_types * nodes
+            // floats, and the flag holds at least one u32. All buffers share the stream's
+            // context and are leased through completion.
             check("cuLaunchKernel", unsafe {
                 (context.driver.launch)(
                     self.handle,
@@ -1495,7 +1530,7 @@ mod linux {
                     1,
                     0,
                     stream.handle,
-                    args_ptr,
+                    args.as_mut_ptr(),
                     std::ptr::null_mut(),
                 )
             })
@@ -1509,7 +1544,7 @@ mod linux {
             out: &CudaBuffer<crate::FdPairEvalOutF32>,
             count: u32,
         ) -> Result<(), CudaError> {
-            let context = &self.module.context;
+            let context = &self.context;
             if count == 0
                 || count as usize > left.len
                 || count as usize > right.len
@@ -1541,7 +1576,7 @@ mod linux {
             ];
             let blocks = count.div_ceil(256);
             stream.track_submission(&[
-                &self.module.uses,
+                self.module_uses(),
                 &left.uses,
                 &right.uses,
                 &weights.uses,
@@ -1594,7 +1629,7 @@ mod linux {
             total_moving: usize,
             mapping: crate::GridKernelMapping,
         ) -> Result<(), CudaError> {
-            let context = &self.module.context;
+            let context = &self.context;
             let dim = 6usize
                 .checked_add(num_torsions as usize)
                 .ok_or(CudaError::InvalidInput("local opt dimension overflow"))?;
@@ -1736,7 +1771,7 @@ mod linux {
             };
             let blocks = num_poses.div_ceil(per_block);
             stream.track_submission(&[
-                &self.module.uses,
+                self.module_uses(),
                 &grid.uses,
                 &header.uses,
                 &atoms.uses,
@@ -1787,7 +1822,7 @@ mod linux {
             grid: &crate::grid::GpuGridBufferLease,
             buffers: &crate::cross_ligand::RaggedDeviceBuffers,
         ) -> Result<(), CudaError> {
-            let context = &self.module.context;
+            let context = &self.context;
             let mut num_poses = u32::try_from(buffers.poses.len)
                 .map_err(|_| CudaError::InvalidInput("ragged local opt pose count exceeds u32"))?;
             let n = num_poses as usize;
@@ -1848,7 +1883,7 @@ mod linux {
             const THREADS: u32 = 128;
             let blocks = num_poses.div_ceil(THREADS);
             context.set_current()?;
-            let mut uses = [&self.module.uses; 21];
+            let mut uses = [self.module_uses(); 21];
             for (slot, (_, _, resource)) in uses[1..].iter_mut().zip(device_args) {
                 *slot = resource;
             }
@@ -1932,16 +1967,19 @@ mod linux {
     }
 
     impl CudaMcKernel {
-        pub(crate) fn load(module: &Arc<CudaModule>, mode: McChunkMode) -> Result<Self, CudaError> {
+        pub(crate) fn load(
+            context: &Arc<CudaContext>,
+            mode: McChunkMode,
+        ) -> Result<Self, CudaError> {
             Ok(Self {
-                function: module.function(mode.symbol())?,
+                function: context.function(mode.symbol())?,
                 mode,
             })
         }
 
         pub(crate) fn select(&mut self, mode: McChunkMode) -> Result<(), CudaError> {
             if self.mode != mode {
-                *self = Self::load(&self.function.module, mode)?;
+                *self = Self::load(&self.function.context, mode)?;
             }
             Ok(())
         }
@@ -1982,7 +2020,7 @@ mod linux {
             num_chains: u32,
             total_moving: usize,
         ) -> Result<(), CudaError> {
-            let context = &self.function.module.context;
+            let context = &self.function.context;
             let dim = 6usize
                 .checked_add(num_torsions as usize)
                 .ok_or(CudaError::InvalidInput("mc dimension overflow"))?;
@@ -2155,7 +2193,7 @@ mod linux {
                 (&mut nchains as *mut u32).cast(),
             ];
             stream.track_submission(&[
-                &self.function.module.uses,
+                self.function.module_uses(),
                 &grid.uses,
                 &header.uses,
                 &atoms.uses,
@@ -2262,8 +2300,7 @@ mod linux {
 pub use linux::CudaContext;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub(crate) use linux::{
-    CudaBuffer, CudaDriver, CudaEvent, CudaFunction, CudaHostPinned, CudaMcKernel, CudaModule,
-    CudaStream,
+    CudaBuffer, CudaDriver, CudaEvent, CudaFunction, CudaHostPinned, CudaMcKernel, CudaStream,
 };
 
 /// Explicitly load the driver, initialize it and enumerate hardware.

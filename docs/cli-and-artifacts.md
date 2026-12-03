@@ -1,7 +1,11 @@
 # CLI, result artifacts, and run accounting
 
 Updated 2026-12-03 (baseline `53b663e`). FerrumDock provides experimental empirical docking and
-screening on prepared inputs. Run `ferrumdock --help` for command syntax and
+screening on prepared inputs. Wave O17 removed `--cuda-kernels`. CUDA uses
+bundled Rust PTX and records `cuda_kernels: "rust"` and
+`ptx_source: "rust-bundled"`. Select a mapping with `--cuda-mapping` or
+enable device-resident search with `--resident-mc` on supported workloads.
+Run `ferrumdock --help` for command syntax and
 `ferrumdock status` for the capabilities of the current build.
 
 ## 1. Current command surface

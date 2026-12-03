@@ -788,7 +788,7 @@ impl<'a> RaggedLocalOptWorkspace<'a> {
         let cuda = RaggedCuda {
             context: Arc::clone(context),
             grid: grid.buffer_lease(),
-            function: grid.rust_module()?.function(RAGGED_LOCAL_OPT_ENTRY)?,
+            function: grid.context().function(RAGGED_LOCAL_OPT_ENTRY)?,
             stream: CudaStream::create(Arc::clone(context))?,
             begin: CudaEvent::create(Arc::clone(context))?,
             end: CudaEvent::create(Arc::clone(context))?,

@@ -26,7 +26,7 @@ checklist records the measured hardware and software boundaries.
 | [Prepared input](prepared-input-spec.md) | Proposed complete-molecule schema, authoritative topology, source maps, PDBQT tree state machine, unsupported inputs and fixtures | FD-001 |
 | [Pose and search](search-and-pose-spec.md) | Coordinate frame, rotations/torsions and derivatives, MC state, budgets, RNG identity and candidate diversity | FD-002, FD-006, FD-007 |
 | [CUDA backend](cuda-backend-spec.md) | Host/device layout, checked sizes, C ABI, ownership, streams, kernel stages, failures and measurements | FD-004, FD-006, FD-010, FD-011 |
-| [CUDA Rust migration](cuda-rust-migration.md) | Implemented `CR-00..CR-07` candidate and gated `CR-08` cutover from the validated CUDA C++/bundled-PTX baseline to Rust-authored kernels | FD-004, FD-006, FD-007, FD-009, FD-010, FD-011, FD-013 |
+| [CUDA Rust migration](cuda-rust-migration.md) | Owner-authorized O17 cutover to sole Rust bundled PTX backend; historical CR-08 parity evidence and deferred validation gates | FD-004, FD-006, FD-007, FD-009, FD-010, FD-011, FD-013 |
 | [Scoring extensions](scoring-extension-spec.md) | Empirical profile boundaries, native dispatch, score/gradient metadata and external adapter design | FD-003, FD-012, FD-014 |
 | [Element/feature custom score](element-feature-custom-score.md) | Proposed element-plus-feature custom empirical scorer lane within `fd-scoring` | FD-014 |
 | [AD4 scoring parity](ad4-scoring-parity.md) | AutoDock4 grid/map/scoring parity plan for `fd-scoring` and preparation | FD-014 |
@@ -91,9 +91,9 @@ CPU grids and parallel CPU local search (`--cpu-threads`/`--cpu`), default
 `dof-scaled-v1` `--mc-steps auto`/`--local-evals auto` budgets, `dock --refine-direct`
 / `--refine-top-k`, `screen --refine-direct`/`--refine-top-k`, prepared CPU evaluators (outputs byte-identical, 3.5–15.7× CPU `dock` wall time; [addendum](../benchmarks/unidock_comparison_report.md)), manifest `pose_geometry` and multi-seed `ensemble_poses`, `score-complex --scoring ferrum-s0` ([FerrumScore](ferrumscore-effdock.md)), opt-in `--resident-mc` on `dock` and `screen`, raw
 inspection, `prepare-input`, `rescore` and AD4 pair scoring. Default execution
-retains host-controlled MC, CUDA C++ bundled PTX, and `opt00`; CR-08 (48-run
+retains host-controlled MC, Rust bundled PTX, and `opt00`; historical CR-08 (48-run
 Blackwell report recorded in Wave L) remains open while multi-complex Rust-PTX
-quality/parity differences are resolved.
+quality/parity differences remain an open validation gate.
 G3–G5 harden the adapter file and subprocess boundaries and verify dock artifacts
 before rescoring. Single-launch heterogeneous distinct-ligand GPU batches,
 single-ligand warp-cooperative (`CR-06`) CLI wiring, physical 2+ GPU tests,

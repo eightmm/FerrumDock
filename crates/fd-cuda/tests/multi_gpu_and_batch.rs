@@ -1772,25 +1772,25 @@ fn live_cross_ligand_packed_matches_per_ligand_3ptb_1stp_10gs() {
 #[test]
 fn grid_cache_separates_kernel_and_ptx_provenance() {
     use fd_cuda::multi_gpu::{GridCache, GridCachePolicy};
-    let cpp = GridKey::new("receptor", CudaScoringProfile::Vina);
+    let canonical = GridKey::new("receptor", CudaScoringProfile::Vina);
+    let bundled_digest = fd_chem::sha256_hex(include_bytes!(
+        "../../../kernels/rust-ptx/fd_cuda_kernels.ptx"
+    ));
+    assert_eq!(canonical.kernel_impl, "rust");
+    assert_eq!(canonical.ptx_sha256, bundled_digest);
+    assert_eq!(fd_cuda::grid_ptx_sha256(), bundled_digest);
     let other_kernel = GridKey::with_kernel(
         "receptor",
         CudaScoringProfile::Vina,
-        "rust",
-        &cpp.ptx_sha256,
+        "alternate",
+        &bundled_digest,
     );
     let other_digest =
-        GridKey::with_kernel("receptor", CudaScoringProfile::Vina, "cpp", "different");
-    assert_eq!(
-        fd_cuda::grid_ptx_sha256(true),
-        fd_chem::sha256_hex(include_bytes!(
-            "../../../kernels/rust-ptx/fd_cuda_kernels.ptx"
-        ))
-    );
+        GridKey::with_kernel("receptor", CudaScoringProfile::Vina, "rust", "different");
     let mut cache = GridCache::new(GridCachePolicy {
         max_grid_cache_bytes: 100,
     });
-    for key in [&cpp, &other_kernel, &other_digest, &cpp] {
+    for key in [&canonical, &other_kernel, &other_digest, &canonical] {
         cache
             .get_or_build::<MultiGpuError>(key, 1, || Ok(()))
             .unwrap();

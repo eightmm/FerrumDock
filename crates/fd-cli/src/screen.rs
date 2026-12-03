@@ -35,10 +35,10 @@ use fd_scoring::default_cpu_threads;
 use crate::dock::{
     checked_effort_for_backend, exec_err, failed_search_total_ms, parse_bounded_threads,
     parse_pos_usize, remove_stale_artifacts, usage_err, validate_cuda_execution_options,
-    validate_search_strategy_options, BackendKind, BoxSpec, BudgetValue, CudaKernelsKind,
-    CudaMappingKind, DockArgs, DockGrid, GridCharge, HomogeneousBatchKey, PreparedDock,
-    RefineDirectMode, RefinementSpend, ResidentGroupInput, RmsdMetricKind, ScoringKind,
-    SearchFailure, SearchOptIns, SearchRun, SearchStrategyKind, TotalClock, DEFAULT_EXHAUSTIVENESS,
+    validate_search_strategy_options, BackendKind, BoxSpec, BudgetValue, CudaMappingKind, DockArgs,
+    DockGrid, GridCharge, HomogeneousBatchKey, PreparedDock, RefineDirectMode, RefinementSpend,
+    ResidentGroupInput, RmsdMetricKind, ScoringKind, SearchFailure, SearchOptIns, SearchRun,
+    SearchStrategyKind, TotalClock, CUDA_KERNELS, CUDA_PTX_SOURCE, DEFAULT_EXHAUSTIVENESS,
     DEFAULT_NUM_MODES, DEFAULT_SEED, DEFAULT_SPACING, MAX_CONCURRENT_RESIDENT_STREAMS,
     REFINE_RMSD_CUTOFF_ANGSTROM,
 };
@@ -347,7 +347,6 @@ struct ScreenArgs {
     manifest: String,
     out_dir: String,
     backend: BackendKind,
-    cuda_kernels: CudaKernelsKind,
     cuda_mapping: CudaMappingKind,
     resident_mc: bool,
     search_strategy: SearchStrategyKind,
@@ -404,7 +403,6 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         "--manifest",
         "--out-dir",
         "--backend",
-        "--cuda-kernels",
         "--cuda-mapping",
         "--search-strategy",
         "--rmsd-metric",
@@ -516,10 +514,9 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             )))
         }
     };
-    let (cuda_kernels, cuda_mapping) = validate_cuda_execution_options(
+    let cuda_mapping = validate_cuda_execution_options(
         backend,
         resident_mc,
-        values.get("--cuda-kernels").map(String::as_str),
         values.get("--cuda-mapping").map(String::as_str),
         optimizer,
     )?;
@@ -616,7 +613,6 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             .cloned()
             .ok_or_else(|| usage_err("screen requires --out-dir DIR"))?,
         backend,
-        cuda_kernels,
         cuda_mapping,
         resident_mc,
         search_strategy,
@@ -837,7 +833,6 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
             out_dir: String::new(),
             box_spec: BoxSpec::JsonFile(String::new()),
             backend: cfg.backend,
-            cuda_kernels: cfg.cuda_kernels,
             cuda_mapping: cfg.cuda_mapping,
             resident_mc: cfg.resident_mc,
             search_strategy: cfg.search_strategy,
@@ -2843,12 +2838,15 @@ fn format_batch_json(
         "    \"rmsd_metric\": {},",
         json_escape(cfg.rmsd_metric.as_str())
     );
-    let cuda_kernels = if cfg.backend != BackendKind::Cuda {
-        "none"
+    let cuda_kernels = if cfg.backend == BackendKind::Cuda {
+        CUDA_KERNELS
     } else {
-        cfg.cuda_kernels.as_str()
+        "none"
     };
     let _ = writeln!(out, "    \"cuda_kernels\": {},", json_escape(cuda_kernels));
+    if cfg.backend == BackendKind::Cuda {
+        let _ = writeln!(out, "    \"ptx_source\": {},", json_escape(CUDA_PTX_SOURCE));
+    }
     let cuda_mapping = if cfg.backend != BackendKind::Cuda {
         "none"
     } else if cfg.resident_mc {
@@ -3333,7 +3331,7 @@ mod tests {
     use crate::dock::checked_effort;
 
     #[test]
-    fn grid_identity_separates_cuda_kernel_implementations() {
+    fn grid_identity_includes_cuda_ptx_digest_only_for_cuda() {
         let fixture = format!(
             "{}/../../fixtures/pdb_complexes/3ptb",
             env!("CARGO_MANIFEST_DIR")
@@ -3355,18 +3353,22 @@ mod tests {
             .unwrap()
             .remove(0)
             .dock;
-        let cpp = PreparedDock::prepare(&dock)
+        let cuda = PreparedDock::prepare(&dock)
             .unwrap()
             .grid_identity()
             .unwrap();
-        dock.cuda_kernels = CudaKernelsKind::Rust;
-        let rust = PreparedDock::prepare(&dock)
+        let digest = fd_cuda::grid_ptx_sha256();
+        assert_eq!(digest.len(), 64);
+        assert!(cuda.ends_with(&format!(
+            "|backend=cuda-f32|kernels=rust|ptx_sha256={digest}"
+        )));
+
+        dock.backend = BackendKind::Cpu;
+        let cpu = PreparedDock::prepare(&dock)
             .unwrap()
             .grid_identity()
             .unwrap();
-        assert_ne!(cpp, rust);
-        assert!(cpp.contains("|kernels=cpp|ptx_sha256="));
-        assert!(rust.contains("|kernels=rust|ptx_sha256="));
+        assert!(cpu.ends_with("|backend=cpu-f64"));
     }
 
     #[test]
@@ -3626,7 +3628,6 @@ mod tests {
         assert_eq!(tasks[0].dock.seed, 7);
         assert_eq!(tasks[0].dock.mc_steps, BudgetValue::Auto);
         assert_eq!(tasks[0].dock.local_evals, BudgetValue::Auto);
-        assert_eq!(tasks[0].dock.cuda_kernels, CudaKernelsKind::Cpp);
         assert!(tasks[0].dock.out_dir.ends_with("tasks/t"));
         let dup = format!(r#"{{"tasks": [{}, {}]}}"#, task(""), task(""));
         assert!(parse_manifest(&dup, base, &args)
@@ -3787,7 +3788,7 @@ mod tests {
     }
 
     #[test]
-    fn screen_parses_and_propagates_cuda_kernels_and_mapping() {
+    fn screen_parses_and_propagates_cuda_mapping() {
         let args = parse_args(&[
             "--manifest".into(),
             "m.json".into(),
@@ -3795,22 +3796,35 @@ mod tests {
             "out".into(),
             "--backend".into(),
             "cuda".into(),
-            "--cuda-kernels".into(),
-            "rust".into(),
             "--cuda-mapping".into(),
             "warp".into(),
         ])
         .unwrap();
-        assert_eq!(args.cuda_kernels, CudaKernelsKind::Rust);
         assert_eq!(args.cuda_mapping, CudaMappingKind::Warp);
         let text = r#"{"tasks":[{"task_id":"a","receptor":"r","ligand":"l","box":{"center":[0,0,0],"size":[9,9,9]}}]}"#;
         let tasks = parse_manifest(text, Path::new("."), &args).unwrap();
-        assert_eq!(tasks[0].dock.cuda_kernels, CudaKernelsKind::Rust);
         assert_eq!(tasks[0].dock.cuda_mapping, CudaMappingKind::Warp);
 
+        let base = ["--manifest", "m.json", "--out-dir", "out"];
+        for mapping in ["auto", "thread", "warp"] {
+            let cpu = [base.as_slice(), &["--cuda-mapping", mapping]].concat();
+            let args = cpu.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            assert_eq!(
+                parse_args(&args).err().unwrap(),
+                usage_err("--cuda-mapping applies only to --backend cuda")
+            );
+        }
+
         for bad in [
-            vec!["--cuda-kernels", "rust"],
-            vec!["--backend", "cuda", "--cuda-mapping", "warp"],
+            vec![
+                "--backend",
+                "cuda",
+                "--optimizer",
+                "opt03",
+                "--cuda-mapping",
+                "warp",
+            ],
+            vec!["--backend", "cuda", "--cuda-mapping", "block"],
             vec![
                 "--backend",
                 "cuda",
@@ -3835,12 +3849,7 @@ mod tests {
             vec!["--search-strategy", "bad"],
             vec!["--rmsd-metric", "bad"],
         ] {
-            let mut full = vec![
-                "--manifest".into(),
-                "m.json".into(),
-                "--out-dir".into(),
-                "out".into(),
-            ];
+            let mut full = base.map(str::to_owned).to_vec();
             full.extend(bad.into_iter().map(str::to_owned));
             assert_eq!(parse_args(&full).err().map(|e| e.0), Some(2));
         }
@@ -3864,7 +3873,7 @@ mod tests {
     /// the refinement work in its own columns and `write_ms` excludes it.
     #[test]
     fn publication_failure_after_refinement_keeps_refinement_accounting() {
-        use crate::dock::{BudgetValue, CudaKernelsKind, CudaMappingKind, RmsdMetricKind};
+        use crate::dock::{BudgetValue, CudaMappingKind, RmsdMetricKind};
         use crate::dock::{ScoringKind, SearchStrategyKind};
         use fd_optim::streaming::{AttemptId, ScientificBudget, TaskAttempt};
 
@@ -3886,7 +3895,6 @@ mod tests {
             out_dir: blocker.join("task").to_string_lossy().into_owned(),
             box_spec: BoxSpec::JsonFile(format!("{root}/box.json")),
             backend: BackendKind::Cpu,
-            cuda_kernels: CudaKernelsKind::Cpp,
             cuda_mapping: CudaMappingKind::Auto,
             resident_mc: false,
             search_strategy: SearchStrategyKind::Mc,

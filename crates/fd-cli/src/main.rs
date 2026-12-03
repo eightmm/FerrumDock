@@ -68,13 +68,13 @@ USAGE:
                   [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N | --cpu N]
                   [--search-strategy mc|lga|csa] [--rmsd-metric direct|symmetry]
                   [--optimizer opt00|opt01|opt02|opt03] [--backend cpu|cuda]
-                  [--cuda-kernels cpp|rust] [--cuda-mapping auto|thread|warp] [--resident-mc]
+                  [--cuda-mapping auto|thread|warp] [--resident-mc]
                   [--scoring vina|vinardo] [--device-ordinal N] [--spacing ANGSTROM]
                   [--refine-direct none|rescore|minimize] [--refine-top-k N]
                   [--restraints-json PATH] [--init-sampler random|halton]
                   [--precondition none|diagonal] [--overwrite]
   ferrumdock screen --manifest PATH --out-dir DIR [--backend cpu|cuda] [--resident-mc]
-                  [--cuda-kernels cpp|rust] [--cuda-mapping auto|thread|warp]
+                  [--cuda-mapping auto|thread|warp]
                   [--search-strategy mc|lga|csa] [--rmsd-metric direct|symmetry]
                   [--optimizer opt00|opt01|opt02|opt03] [--scoring vina|vinardo]
                   [--seed N] [--exhaustiveness N] [--num-modes N]
@@ -144,14 +144,15 @@ rescore     Run an external fd-rescore-batch-v1 adapter on the retained poses of
             process, so adapters must not spawn detached grandchildren that hold
             inherited stdio handles. No trained model is bundled.
 dock        Run single-complex global + local docking on prepared .fdmol inputs into --out-dir
-            (CPU or CUDA, opt00..opt03, --scoring vina|vinardo; CUDA builds the receptor
-            grid on the device and never falls back to CPU). --search-strategy mc|lga|csa
-            selects global search (default mc). --rmsd-metric direct|symmetry selects
-            heavy-atom RMSD for clustering and rmsd_from_best (default direct). --cuda-kernels cpp|rust selects
-            CUDA kernels (default cpp; rust requires --backend cuda). --cuda-mapping
-            auto|thread|warp selects host-MC CUDA local-optimization mapping (default auto;
-            warp requires --cuda-kernels rust and opt00|opt01). --resident-mc uses
-            Rust PTX and requires CUDA, --search-strategy mc, and optimizer opt00 or opt01. --refine-direct
+            (CPU or CUDA, opt00..opt03, --scoring vina|vinardo). CUDA uses bundled Rust PTX
+            to build the receptor grid on the device and requires a CUDA driver and GPU.
+            --search-strategy mc|lga|csa selects global search (default mc).
+            --rmsd-metric direct|symmetry selects
+            heavy-atom RMSD for clustering and rmsd_from_best (default direct).
+            --cuda-mapping auto|thread|warp requires CUDA and selects the host-controlled
+            local-optimization mapping (default auto). Warp mapping requires opt00 or opt01.
+            --resident-mc uses warp-per-chain mapping and requires CUDA, --search-strategy mc,
+            optimizer opt00 or opt01, and --cuda-mapping auto or warp. --refine-direct
             none|rescore|minimize (default none) optionally re-evaluates or minimizes
             the retained poses with the direct pair sum and reports it beside the grid score.
             --refine-top-k N selects up to N diverse poses for rescore or minimize;
@@ -164,7 +165,8 @@ dock        Run single-complex global + local docking on prepared .fdmol inputs 
             Defaults are unchanged: no restraints, random starts, no preconditioning.
 screen      Prepared-input batch docking from a JSON task manifest into
             --out-dir/tasks/<task_id>/ plus batch_summary.tsv and batch_manifest.json.
-            Receptor grids are cached by (receptor, box, spacing, scoring, backend).
+            Receptor grids are cached by receptor, box, spacing, scoring, backend, and CUDA grid PTX.
+            CUDA kernel mapping and --resident-mc use the same options as dock.
             Supports --search-strategy mc|lga|csa and --rmsd-metric direct|symmetry.
             --device-ordinals (alias --devices) validates a device list with the multi-GPU
             pool rules (non-empty, non-negative, unique, mutually exclusive with
@@ -284,11 +286,12 @@ fn status(args: &[String]) -> Result<(), CliError> {
             "unavailable"
         },
         if cuda.implemented {
-            "requires CUDA driver/GPU; never falls back to CPU"
+            "uses bundled Rust PTX and requires a CUDA driver and GPU"
         } else {
             cuda.reason
         }
     );
+    println!("CUDA local mapping (--cuda-mapping auto|thread|warp): warp supports opt00 and opt01");
     println!("Vinardo scoring profile (--scoring vinardo): available");
     println!(
         "FerrumScore S0 (score-complex --scoring ferrum-s0): experimental CPU direct reference"
@@ -919,6 +922,10 @@ fn plan(args: &[String]) -> Result<(), CliError> {
     println!("mode = design-only (no docking, allocation, or file I/O)");
     println!("executable = false");
     println!("backend = {backend}");
+    if backend == "cuda" {
+        println!("cuda_kernels = {}", dock::CUDA_KERNELS);
+        println!("ptx_source = {}", dock::CUDA_PTX_SOURCE);
+    }
     println!("scoring = {scoring}");
     if canonical_optimizer == optimizer {
         println!("optimizer = {optimizer}");
