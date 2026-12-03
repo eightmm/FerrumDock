@@ -315,14 +315,22 @@ pub struct GpuReceptorGrid {
     grid_id: u64,
     context: std::sync::Arc<crate::CudaContext>,
     module: std::sync::Arc<crate::CudaModule>,
+    rust_module: std::rc::Rc<std::cell::OnceCell<std::sync::Arc<crate::CudaModule>>>,
     ptx_source: &'static str,
-    values: crate::CudaBuffer<f32>,
-    header: crate::CudaBuffer<FdGridHeaderF32>,
+    values: std::rc::Rc<crate::CudaBuffer<f32>>,
+    header: std::rc::Rc<crate::CudaBuffer<FdGridHeaderF32>>,
     host_header: FdGridHeaderF32,
     profile: CudaScoringProfile,
     build_weights: Option<FdVinaWeightsF32>,
     info: crate::CudaDeviceInfo,
 }
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub(crate) struct GpuGridBufferLease {
+    _values: std::rc::Rc<crate::CudaBuffer<f32>>,
+    _header: std::rc::Rc<crate::CudaBuffer<FdGridHeaderF32>>,
+}
+
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 impl GpuReceptorGrid {
     /// Monotonic process-local identifier distinguishing distinct uploaded or built grids.
@@ -355,6 +363,15 @@ impl GpuReceptorGrid {
     }
     pub(crate) fn context(&self) -> &std::sync::Arc<crate::CudaContext> {
         &self.context
+    }
+    pub(crate) fn rust_module(&self) -> Result<std::sync::Arc<crate::CudaModule>, CudaError> {
+        self.context.retain_rust_module(&self.rust_module)
+    }
+    pub(crate) fn buffer_lease(&self) -> GpuGridBufferLease {
+        GpuGridBufferLease {
+            _values: std::rc::Rc::clone(&self.values),
+            _header: std::rc::Rc::clone(&self.header),
+        }
     }
     pub(crate) fn values(&self) -> &crate::CudaBuffer<f32> {
         &self.values
@@ -434,9 +451,10 @@ impl crate::CudaSession {
             grid_id: next_grid_id(),
             context: Arc::clone(&self.context),
             module: Arc::clone(&self.grid_module),
+            rust_module: std::rc::Rc::clone(&self.rust_module),
             ptx_source,
-            values: device_values,
-            header: device_header,
+            values: std::rc::Rc::new(device_values),
+            header: std::rc::Rc::new(device_header),
             host_header: header,
             profile,
             build_weights: None,
@@ -485,10 +503,7 @@ impl crate::CudaSession {
         weights: FdVinaWeightsF32,
         profile: CudaScoringProfile,
     ) -> Result<(GpuReceptorGrid, PairBatchTiming), CudaError> {
-        let module = crate::CudaModule::load(
-            std::sync::Arc::clone(&self.context),
-            crate::RUST_BUNDLED_PTX,
-        )?;
+        let module = self.context.retain_rust_module(&self.rust_module)?;
         self.build_grid_with_module(
             &module,
             "rust-bundled",
@@ -552,9 +567,10 @@ impl crate::CudaSession {
             grid_id: next_grid_id(),
             context: Arc::clone(c),
             module: Arc::clone(module),
+            rust_module: std::rc::Rc::clone(&self.rust_module),
             ptx_source,
-            values,
-            header: device_header,
+            values: std::rc::Rc::new(values),
+            header: std::rc::Rc::new(device_header),
             host_header: header,
             profile,
             build_weights: Some(weights),
@@ -639,10 +655,7 @@ pub fn evaluate_poses_grid_rust(
     }
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     {
-        let module = crate::CudaModule::load(
-            std::sync::Arc::clone(&grid.context),
-            crate::RUST_BUNDLED_PTX,
-        )?;
+        let module = grid.rust_module()?;
         evaluate_with_module(
             grid,
             &module,
@@ -889,6 +902,69 @@ mod tests {
             penalty_stiffness: 1.0,
         }
     }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+    fn live_rust_module_is_shared_by_grids_and_mc() {
+        use crate::{CudaSession, FdLocalOptAtomF32, GpuMcWorkspace, LocalOptLigandDesc};
+        use std::sync::Arc;
+
+        let session = CudaSession::new(0).unwrap();
+        let context = Arc::downgrade(&session.context);
+        let profile = CudaScoringProfile::Vina;
+        let weights = profile.default_weights();
+        let site = profile.xs_site(0, [0.0; 3]).unwrap();
+        let upload = session.upload_grid(header(), &[0.0; 19 * 8]).unwrap();
+        assert!(session.rust_module.get().is_none());
+
+        let atom = FdLigandAtomTemplateF32 {
+            type_id: 0,
+            radius: site.radius,
+            flags: site.flags,
+            _pad: 0,
+        };
+        let scored = evaluate_poses_grid_rust(
+            &upload,
+            &[atom],
+            &[],
+            weights,
+            &[FdVec3F32::default()],
+            1,
+            GridKernelMapping::ThreadPerPose,
+        )
+        .unwrap();
+        assert_eq!(scored.outputs[0].total_energy, 0.0);
+        let module = session.rust_module.get().unwrap();
+        let weak_module = Arc::downgrade(module);
+
+        for _ in 0..2 {
+            let (grid, _) = session
+                .build_grid_on_device_rust(header(), &[], weights, profile)
+                .unwrap();
+            assert!(Arc::ptr_eq(module, &grid.module));
+        }
+        drop(session);
+        assert!(weak_module.upgrade().is_some());
+
+        let ligand = LocalOptLigandDesc {
+            atoms: vec![FdLocalOptAtomF32 {
+                radius: site.radius,
+                flags: site.flags,
+                ..FdLocalOptAtomF32::default()
+            }],
+            pivot_ref: [0.0; 3],
+            joints: vec![],
+            intra_pairs: vec![],
+        };
+        let mc = GpuMcWorkspace::new_rust(&upload, &ligand, weights, 1).unwrap();
+        drop(upload);
+        assert!(weak_module.upgrade().is_some());
+        drop(mc);
+        assert!(weak_module.upgrade().is_none());
+        assert!(context.upgrade().is_none());
+    }
+
     #[test]
     fn abi_layouts() {
         assert_eq!(

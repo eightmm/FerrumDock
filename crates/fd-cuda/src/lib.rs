@@ -215,6 +215,8 @@ pub struct CudaSession {
     pair_module: std::sync::Arc<CudaModule>,
     grid_module: std::sync::Arc<CudaModule>,
     local_opt_module: std::sync::Arc<CudaModule>,
+    // Grids share this holder so they can use Rust kernels after the session is dropped.
+    rust_module: std::rc::Rc<std::cell::OnceCell<std::sync::Arc<CudaModule>>>,
     info: CudaDeviceInfo,
 }
 
@@ -277,6 +279,7 @@ impl CudaSession {
             pair_module,
             grid_module,
             local_opt_module,
+            rust_module: Default::default(),
             info,
         })
     }
@@ -615,6 +618,28 @@ mod batch_tests {
             Err(CudaError::InvalidInput(_))
         ));
     }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+    fn live_rust_module_cache_is_per_context_owner() {
+        use std::sync::Arc;
+
+        // Separate sessions on the same device retain their own modules.
+        let a = CudaSession::new(0).unwrap();
+        let b = CudaSession::new(0).unwrap();
+        let a_module = a.context.retain_rust_module(&a.rust_module).unwrap();
+        let b_module = b.context.retain_rust_module(&b.rust_module).unwrap();
+        assert!(!Arc::ptr_eq(&a_module, &b_module));
+
+        let weak_module = Arc::downgrade(&a_module);
+        drop(a_module);
+        drop(a);
+        assert!(weak_module.upgrade().is_none());
+        let reused = b.context.retain_rust_module(&b.rust_module).unwrap();
+        assert!(Arc::ptr_eq(&reused, &b_module));
+    }
+
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     #[test]
     #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]

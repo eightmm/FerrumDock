@@ -43,7 +43,13 @@ pub struct CudaDeviceInfo {
 #[allow(clippy::arc_with_non_send_sync)] // Arc is required for resource ownership; handles remain thread-affine.
 mod linux {
     use super::*;
-    use std::{marker::PhantomData, mem, rc::Rc, sync::Arc};
+    use std::{
+        cell::{Cell, OnceCell},
+        marker::PhantomData,
+        mem,
+        rc::Rc,
+        sync::Arc,
+    };
 
     #[link(name = "dl")]
     extern "C" {
@@ -265,6 +271,7 @@ mod linux {
         driver: Arc<CudaDriver>,
         handle: *mut c_void,
         device: c_int,
+        submissions_stopped: Cell<bool>,
         _thread: PhantomData<Rc<()>>,
     }
     impl CudaContext {
@@ -287,10 +294,38 @@ mod linux {
                 driver,
                 handle,
                 device,
+                submissions_stopped: Cell::new(false),
                 _thread: PhantomData,
             }))
         }
+        /// Load into the holder shared by this context's session and grids.
+        pub(crate) fn retain_rust_module(
+            self: &Arc<Self>,
+            holder: &OnceCell<Arc<CudaModule>>,
+        ) -> Result<Arc<CudaModule>, CudaError> {
+            if let Some(module) = holder.get() {
+                return Ok(Arc::clone(module));
+            }
+            let module = CudaModule::load(Arc::clone(self), crate::RUST_BUNDLED_PTX)?;
+            Ok(Arc::clone(holder.get_or_init(|| module)))
+        }
+        pub(crate) fn ensure_submissions(&self) -> Result<(), CudaError> {
+            if self.submissions_stopped.get() {
+                return Err(CudaError::InvalidInput(
+                    "CUDA session is unusable after a failed synchronization",
+                ));
+            }
+            Ok(())
+        }
         pub fn set_current(&self) -> Result<(), CudaError> {
+            self.ensure_submissions()?;
+            self.set_current_for_cleanup()
+        }
+        pub(crate) fn stop_submissions(&self) {
+            self.submissions_stopped.set(true);
+        }
+        // Cleanup may still establish completion after the owner stops accepting work.
+        fn set_current_for_cleanup(&self) -> Result<(), CudaError> {
             // SAFETY: context and driver remain alive.
             check("cuCtxSetCurrent", unsafe {
                 (self.driver.ctx_set)(self.handle)
@@ -298,7 +333,7 @@ mod linux {
         }
         #[allow(dead_code)]
         pub fn synchronize(&self) -> Result<(), CudaError> {
-            self.set_current()?;
+            self.set_current_for_cleanup()?;
             // SAFETY: the context is current and driver remains alive.
             check("cuCtxSynchronize", unsafe { (self.driver.ctx_sync)() })
         }
@@ -327,7 +362,7 @@ mod linux {
         }
         #[allow(dead_code)]
         pub fn synchronize(&self) -> Result<(), CudaError> {
-            self.context.set_current()?;
+            self.context.set_current_for_cleanup()?;
             // SAFETY: stream belongs to the current live context.
             check("cuStreamSynchronize", unsafe {
                 (self.context.driver.stream_sync)(self.handle)
@@ -336,7 +371,7 @@ mod linux {
     }
     impl Drop for CudaStream {
         fn drop(&mut self) {
-            if self.context.set_current().is_ok() {
+            if self.context.set_current_for_cleanup().is_ok() {
                 // SAFETY: stream and context remain live until this call returns.
                 unsafe {
                     (self.context.driver.stream_destroy)(self.handle);
@@ -370,7 +405,7 @@ mod linux {
         }
         #[allow(dead_code)]
         pub fn synchronize(&self) -> Result<(), CudaError> {
-            self.context.set_current()?;
+            self.context.set_current_for_cleanup()?;
             // SAFETY: event belongs to the current live context.
             check("cuEventSynchronize", unsafe {
                 (self.context.driver.event_sync)(self.handle)
@@ -391,7 +426,7 @@ mod linux {
     }
     impl Drop for CudaEvent {
         fn drop(&mut self) {
-            if self.context.set_current().is_ok() {
+            if self.context.set_current_for_cleanup().is_ok() {
                 // SAFETY: event and context remain live until this call returns.
                 unsafe {
                     (self.context.driver.event_destroy)(self.handle);
@@ -498,7 +533,7 @@ mod linux {
     }
     impl Drop for CudaModule {
         fn drop(&mut self) {
-            if self.context.set_current().is_ok() {
+            if self.context.set_current_for_cleanup().is_ok() {
                 // SAFETY: module and context remain live until this call returns.
                 unsafe {
                     (self.context.driver.module_unload)(self.handle);
@@ -587,7 +622,7 @@ mod linux {
     }
     impl<T: CudaValue> Drop for CudaHostPinned<T> {
         fn drop(&mut self) {
-            if self.context.set_current().is_ok() {
+            if self.context.set_current_for_cleanup().is_ok() {
                 // SAFETY: `self.ptr` was allocated by `cuMemAllocHost_v2` and is freed once.
                 unsafe {
                     let _ = (self.context.driver.free_host)(self.ptr.cast());
@@ -717,7 +752,7 @@ mod linux {
     }
     impl<T: CudaValue> Drop for CudaBuffer<T> {
         fn drop(&mut self) {
-            if self.context.set_current().is_ok() {
+            if self.context.set_current_for_cleanup().is_ok() {
                 // SAFETY: allocation is owned by this buffer and freed once in its live context.
                 unsafe {
                     (self.context.driver.free)(self.ptr);

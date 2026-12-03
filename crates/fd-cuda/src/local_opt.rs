@@ -706,13 +706,28 @@ pub(crate) fn validate_poses(
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub struct GpuLocalOptWorkspace {
     context: std::sync::Arc<crate::CudaContext>,
+    cuda: Option<LocalOptCudaResources>,
+    profile: CudaScoringProfile,
+    weights_host: FdVinaWeightsF32,
+    pivot_ref: [f32; 3],
+    num_atoms: u32,
+    num_torsions: u32,
+    num_pairs: u32,
+    total_moving: usize,
+    max_batch_size: usize,
+    ptx_source: &'static str,
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+struct LocalOptCudaResources {
     module: std::sync::Arc<crate::CudaModule>,
     /// Indexed like [`CudaLocalOptimizerVariant::ALL`].
     functions: [crate::CudaFunction; 4],
     /// Optional cooperative warp kernels (`opt00`, `opt01`), present in Rust PTX.
     warp_functions: [Option<crate::CudaFunction>; 2],
-    profile: CudaScoringProfile,
     stream: crate::CudaStream,
+    begin: crate::CudaEvent,
+    end: crate::CudaEvent,
     atoms: crate::CudaBuffer<FdLocalOptAtomF32>,
     joints: crate::CudaBuffer<FdTorsionJointU32>,
     moving_atoms: crate::CudaBuffer<u32>,
@@ -730,14 +745,60 @@ pub struct GpuLocalOptWorkspace {
     work_atom_grads: crate::CudaBuffer<FdVec3F32>,
     work_vecs: crate::CudaBuffer<f32>,
     work_hessian: crate::CudaBuffer<f32>,
-    weights_host: FdVinaWeightsF32,
-    pivot_ref: [f32; 3],
-    num_atoms: u32,
-    num_torsions: u32,
-    num_pairs: u32,
-    total_moving: usize,
-    max_batch_size: usize,
-    ptx_source: &'static str,
+    pinned_config: crate::CudaHostPinned<FdLocalOptConfigF32>,
+    pinned_in_trans: crate::CudaHostPinned<FdVec3F32>,
+    pinned_in_quat: crate::CudaHostPinned<FdVec4F32>,
+    pinned_in_torsions: crate::CudaHostPinned<f32>,
+    pinned_out_trans: crate::CudaHostPinned<FdVec3F32>,
+    pinned_out_quat: crate::CudaHostPinned<FdVec4F32>,
+    pinned_out_torsions: crate::CudaHostPinned<f32>,
+    pinned_out_summary: crate::CudaHostPinned<FdLocalOptSummaryF32>,
+    grid_in_flight: Option<crate::grid::GpuGridBufferLease>,
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn drain_local_opt_stream(stream: &crate::CudaStream, context: &crate::CudaContext) -> bool {
+    if stream.synchronize().is_ok() || context.synchronize().is_ok() {
+        return true;
+    }
+    context.stop_submissions();
+    false
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+struct LocalOptInFlight<'a> {
+    stream: &'a crate::CudaStream,
+    context: &'a crate::CudaContext,
+    pending: &'a mut Option<crate::grid::GpuGridBufferLease>,
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+impl LocalOptInFlight<'_> {
+    fn complete(self) {
+        *self.pending = None;
+    }
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+impl Drop for LocalOptInFlight<'_> {
+    fn drop(&mut self) {
+        if self.pending.is_some() && drain_local_opt_stream(self.stream, self.context) {
+            *self.pending = None;
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+impl Drop for GpuLocalOptWorkspace {
+    fn drop(&mut self) {
+        if let Some(cuda) = self.cuda.take() {
+            if cuda.grid_in_flight.is_some() && !drain_local_opt_stream(&cuda.stream, &self.context)
+            {
+                // CUDA may still access these allocations after a failed wait.
+                std::mem::forget(cuda);
+            }
+        }
+    }
 }
 
 #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
@@ -787,7 +848,8 @@ impl GpuLocalOptWorkspace {
         parts.iter().try_fold(0u64, |a, &b| a.checked_add(b))
     }
 
-    /// Allocate reusable device workspace and upload static ligand buffers.
+    /// Allocate reusable device workspace and pinned staging, and upload static
+    /// ligand buffers.
     /// The scoring profile is taken from `grid`; ligand XS radii and flags must
     /// match it, and `weights` must equal the grid's build weights when known.
     pub fn new(
@@ -839,8 +901,7 @@ impl GpuLocalOptWorkspace {
         }
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         {
-            let context = std::sync::Arc::clone(grid.context());
-            let module = crate::CudaModule::load(context, crate::RUST_BUNDLED_PTX)?;
+            let module = grid.rust_module()?;
             Self::with_module_and_source(
                 grid,
                 module,
@@ -965,13 +1026,13 @@ impl GpuLocalOptWorkspace {
         let work_vecs = crate::CudaBuffer::alloc(Arc::clone(&context), vec_work)?;
         let work_hessian = crate::CudaBuffer::alloc(Arc::clone(&context), hess_work)?;
 
-        Ok(Self {
-            context,
+        let cuda = LocalOptCudaResources {
             module,
             functions,
             warp_functions,
-            profile,
             stream,
+            begin: crate::CudaEvent::create(Arc::clone(&context))?,
+            end: crate::CudaEvent::create(Arc::clone(&context))?,
             atoms: atoms_buf,
             joints: joints_buf,
             moving_atoms: moving_buf,
@@ -989,6 +1050,41 @@ impl GpuLocalOptWorkspace {
             work_atom_grads,
             work_vecs,
             work_hessian,
+            pinned_config: crate::CudaHostPinned::alloc_zeroed(Arc::clone(&context), 1)?,
+            pinned_in_trans: crate::CudaHostPinned::alloc_zeroed(
+                Arc::clone(&context),
+                max_batch_size,
+            )?,
+            pinned_in_quat: crate::CudaHostPinned::alloc_zeroed(
+                Arc::clone(&context),
+                max_batch_size,
+            )?,
+            pinned_in_torsions: crate::CudaHostPinned::alloc_zeroed(
+                Arc::clone(&context),
+                tor_work.max(1),
+            )?,
+            pinned_out_trans: crate::CudaHostPinned::alloc_zeroed(
+                Arc::clone(&context),
+                max_batch_size,
+            )?,
+            pinned_out_quat: crate::CudaHostPinned::alloc_zeroed(
+                Arc::clone(&context),
+                max_batch_size,
+            )?,
+            pinned_out_torsions: crate::CudaHostPinned::alloc_zeroed(
+                Arc::clone(&context),
+                tor_work.max(1),
+            )?,
+            pinned_out_summary: crate::CudaHostPinned::alloc_zeroed(
+                Arc::clone(&context),
+                max_batch_size,
+            )?,
+            grid_in_flight: None,
+        };
+        Ok(Self {
+            context,
+            cuda: Some(cuda),
+            profile,
             weights_host: weights,
             pivot_ref: ligand.pivot_ref,
             num_atoms: num_atoms as u32,
@@ -1013,7 +1109,7 @@ impl GpuLocalOptWorkspace {
     }
 
     /// Minimize a batch of starting poses against `grid` with OPT-00 BFGS,
-    /// reusing device buffers.
+    /// reusing device buffers, pinned staging and timing events.
     pub fn minimize_batch(
         &mut self,
         grid: &GpuReceptorGrid,
@@ -1087,31 +1183,57 @@ impl GpuLocalOptWorkspace {
             }
             let nt = self.num_torsions as usize;
             validate_poses(poses, nt, self.num_atoms as usize)?;
-            let start = Instant::now();
-
-            let host_in_trans: Vec<FdVec3F32> = poses
-                .iter()
-                .map(|p| FdVec3F32 {
-                    x: p.translation[0],
-                    y: p.translation[1],
-                    z: p.translation[2],
-                    _pad: 0.0,
-                })
-                .collect();
-            let host_in_quat: Vec<FdVec4F32> = poses
-                .iter()
-                .map(|p| FdVec4F32 {
-                    w: p.orientation[0],
-                    x: p.orientation[1],
-                    y: p.orientation[2],
-                    z: p.orientation[3],
-                })
-                .collect();
-            let mut host_in_torsions = Vec::with_capacity(poses.len() * nt);
-            for pose in poses {
-                host_in_torsions.extend_from_slice(&pose.torsions);
+            self.context.ensure_submissions()?;
+            let cuda = self.cuda.as_mut().expect("workspace owns CUDA resources");
+            if cuda.grid_in_flight.is_some() {
+                return Err(CudaError::InvalidInput(
+                    "local opt workspace is poisoned after a failed stream synchronization",
+                ));
             }
-            let cfg = FdLocalOptConfigF32 {
+            let start = Instant::now();
+            let fallback_warp_fn;
+            let function = match mapping {
+                crate::GridKernelMapping::ThreadPerPose => &cuda.functions[variant as usize],
+                crate::GridKernelMapping::WarpPerPose => match variant {
+                    CudaLocalOptimizerVariant::Opt00Bfgs => {
+                        if let Some(function) = cuda.warp_functions[0].as_ref() {
+                            function
+                        } else {
+                            fallback_warp_fn =
+                                cuda.module.function("fd_vina_local_opt_bfgs_warp_f32")?;
+                            &fallback_warp_fn
+                        }
+                    }
+                    CudaLocalOptimizerVariant::Opt01Lbfgs => {
+                        if let Some(function) = cuda.warp_functions[1].as_ref() {
+                            function
+                        } else {
+                            fallback_warp_fn =
+                                cuda.module.function("fd_vina_local_opt_lbfgs_warp_f32")?;
+                            &fallback_warp_fn
+                        }
+                    }
+                    _ => {
+                        return Err(CudaError::InvalidInput(
+                            "warp-per-pose mapping is only supported for OPT-00 BFGS and OPT-01 L-BFGS",
+                        ));
+                    }
+                },
+            };
+
+            let n = poses.len();
+            let tor_len = n * nt;
+            let host_in_trans = &mut cuda.pinned_in_trans.as_mut_slice()[..n];
+            let host_in_quat = &mut cuda.pinned_in_quat.as_mut_slice()[..n];
+            let host_in_torsions = &mut cuda.pinned_in_torsions.as_mut_slice()[..tor_len];
+            for (i, pose) in poses.iter().enumerate() {
+                let [x, y, z] = pose.translation;
+                host_in_trans[i] = FdVec3F32 { x, y, z, _pad: 0.0 };
+                let [w, x, y, z] = pose.orientation;
+                host_in_quat[i] = FdVec4F32 { w, x, y, z };
+                host_in_torsions[i * nt..(i + 1) * nt].copy_from_slice(&pose.torsions);
+            }
+            cuda.pinned_config.as_mut_slice()[0] = FdLocalOptConfigF32 {
                 pivot_x: self.pivot_ref[0],
                 pivot_y: self.pivot_ref[1],
                 pivot_z: self.pivot_ref[2],
@@ -1134,98 +1256,86 @@ impl GpuLocalOptWorkspace {
                 adadelta_max_step_norm: params.adadelta_max_step_norm,
             };
 
+            // Arm before the first enqueue. A driver error can follow earlier
+            // successful enqueues. The grid must remain alive even if the caller
+            // drops it after an unsuccessful wait.
+            cuda.grid_in_flight = Some(grid.buffer_lease());
+            let pending = LocalOptInFlight {
+                stream: &cuda.stream,
+                context: &self.context,
+                pending: &mut cuda.grid_in_flight,
+            };
             let transfer = Instant::now();
-            self.config.copy_from_slice(&[cfg])?;
-            self.in_trans.copy_from_slice(&host_in_trans)?;
-            self.in_quat.copy_from_slice(&host_in_quat)?;
-            if !host_in_torsions.is_empty() {
-                self.in_torsions.copy_from_slice(&host_in_torsions)?;
-            }
-            self.stream.synchronize()?;
+            cuda.config
+                .copy_from_pinned_async(&cuda.pinned_config, 1, &cuda.stream)?;
+            cuda.in_trans
+                .copy_from_pinned_async(&cuda.pinned_in_trans, n, &cuda.stream)?;
+            cuda.in_quat
+                .copy_from_pinned_async(&cuda.pinned_in_quat, n, &cuda.stream)?;
+            cuda.in_torsions.copy_from_pinned_async(
+                &cuda.pinned_in_torsions,
+                tor_len,
+                &cuda.stream,
+            )?;
+            cuda.stream.synchronize()?;
             let htod_ms = transfer.elapsed().as_secs_f64() * 1000.0;
 
-            let begin = crate::CudaEvent::create(Arc::clone(&self.context))?;
-            let end = crate::CudaEvent::create(Arc::clone(&self.context))?;
-            begin.record(&self.stream)?;
-            let fallback_warp_fn;
-            let function = match mapping {
-                crate::GridKernelMapping::ThreadPerPose => &self.functions[variant as usize],
-                crate::GridKernelMapping::WarpPerPose => match variant {
-                    CudaLocalOptimizerVariant::Opt00Bfgs => {
-                        if let Some(f) = self.warp_functions[0].as_ref() {
-                            f
-                        } else {
-                            fallback_warp_fn =
-                                self.module.function("fd_vina_local_opt_bfgs_warp_f32")?;
-                            &fallback_warp_fn
-                        }
-                    }
-                    CudaLocalOptimizerVariant::Opt01Lbfgs => {
-                        if let Some(f) = self.warp_functions[1].as_ref() {
-                            f
-                        } else {
-                            fallback_warp_fn =
-                                self.module.function("fd_vina_local_opt_lbfgs_warp_f32")?;
-                            &fallback_warp_fn
-                        }
-                    }
-                    _ => {
-                        return Err(CudaError::InvalidInput(
-                            "warp-per-pose mapping is only supported for OPT-00 BFGS and OPT-01 L-BFGS",
-                        ));
-                    }
-                },
-            };
+            cuda.begin.record(&cuda.stream)?;
             function.launch_local_opt(
-                &self.stream,
+                &cuda.stream,
                 grid.values(),
                 grid.header(),
-                &self.atoms,
-                &self.joints,
-                &self.moving_atoms,
-                &self.pairs,
-                &self.weights,
-                &self.config,
-                &self.in_trans,
-                &self.in_quat,
-                &self.in_torsions,
-                &self.out_trans,
-                &self.out_quat,
-                &self.out_torsions,
-                &self.out_summary,
-                &self.work_coords,
-                &self.work_atom_grads,
-                &self.work_vecs,
-                &self.work_hessian,
+                &cuda.atoms,
+                &cuda.joints,
+                &cuda.moving_atoms,
+                &cuda.pairs,
+                &cuda.weights,
+                &cuda.config,
+                &cuda.in_trans,
+                &cuda.in_quat,
+                &cuda.in_torsions,
+                &cuda.out_trans,
+                &cuda.out_quat,
+                &cuda.out_torsions,
+                &cuda.out_summary,
+                &cuda.work_coords,
+                &cuda.work_atom_grads,
+                &cuda.work_vecs,
+                &cuda.work_hessian,
                 self.num_atoms,
                 self.num_torsions,
                 self.num_pairs,
-                poses.len() as u32,
+                n as u32,
                 self.total_moving,
                 mapping,
             )?;
-            if let Err(err) = end.record(&self.stream).and_then(|()| end.synchronize()) {
-                let _ = self.stream.synchronize();
-                return Err(err);
-            }
-            let kernel_ms = f64::from(begin.elapsed_ms(&end)?);
-
-            let mut host_out_trans = vec![FdVec3F32::default(); poses.len()];
-            let mut host_out_quat = vec![FdVec4F32::default(); poses.len()];
-            let mut host_out_torsions = vec![0.0f32; poses.len() * nt];
-            let mut host_out_summary = vec![FdLocalOptSummaryF32::default(); poses.len()];
+            cuda.end.record(&cuda.stream)?;
+            cuda.end.synchronize()?;
+            let kernel_ms = f64::from(cuda.begin.elapsed_ms(&cuda.end)?);
 
             let transfer = Instant::now();
-            self.out_trans.copy_to_slice(&mut host_out_trans)?;
-            self.out_quat.copy_to_slice(&mut host_out_quat)?;
-            if !host_out_torsions.is_empty() {
-                self.out_torsions.copy_to_slice(&mut host_out_torsions)?;
-            }
-            self.out_summary.copy_to_slice(&mut host_out_summary)?;
+            cuda.out_trans
+                .copy_to_pinned_async(&mut cuda.pinned_out_trans, n, &cuda.stream)?;
+            cuda.out_quat
+                .copy_to_pinned_async(&mut cuda.pinned_out_quat, n, &cuda.stream)?;
+            cuda.out_torsions.copy_to_pinned_async(
+                &mut cuda.pinned_out_torsions,
+                tor_len,
+                &cuda.stream,
+            )?;
+            cuda.out_summary
+                .copy_to_pinned_async(&mut cuda.pinned_out_summary, n, &cuda.stream)?;
+            cuda.stream.synchronize()?;
             let dtoh_ms = transfer.elapsed().as_secs_f64() * 1000.0;
+            pending.complete();
 
-            let mut results = Vec::with_capacity(poses.len());
-            for i in 0..poses.len() {
+            let host_out_trans = &cuda.pinned_out_trans.as_slice()[..n];
+            let host_out_quat = &cuda.pinned_out_quat.as_slice()[..n];
+            let host_out_torsions = &cuda.pinned_out_torsions.as_slice()[..tor_len];
+            let host_out_summary = &cuda.pinned_out_summary.as_slice()[..n];
+
+            let mut results = Vec::with_capacity(n);
+            for i in 0..n {
                 let s = host_out_summary[i];
                 let t = host_out_trans[i];
                 let q = host_out_quat[i];
@@ -1288,7 +1398,7 @@ impl GpuLocalOptWorkspace {
         }
         #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
         {
-            let _ = (grid, poses, variant);
+            let _ = (grid, mapping, poses, variant);
             Err(CudaError::DriverLibraryUnavailable)
         }
     }
@@ -3075,6 +3185,170 @@ pub(crate) mod tests {
             }
         }
         (sq / count as f64).sqrt()
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+    fn live_gpu_local_opt_reuses_staging_across_batch_sizes_and_errors() {
+        use crate::GridKernelMapping::{ThreadPerPose, WarpPerPose};
+        use CudaLocalOptimizerVariant as V;
+
+        let (header, values) = build_synthetic_grid();
+        let grid = GpuReceptorGrid::upload(0, header, &values).unwrap();
+        let weights = default_weights();
+        let params = LocalOptVariantParams::default();
+        let options = LocalOptOptions {
+            max_iterations: 3,
+            ..LocalOptOptions::default()
+        };
+        let capacity = 9;
+        let flexible = sample_ligand();
+        let rigid = LocalOptLigandDesc {
+            joints: Vec::new(),
+            ..flexible.clone()
+        };
+
+        for ligand in [&flexible, &rigid] {
+            let poses = wave_poses(capacity + 1, ligand.joints.len(), 0.8, 0.3, 0.5);
+            let cpp = GpuLocalOptWorkspace::new(&grid, ligand, weights, capacity).unwrap();
+            let rust = GpuLocalOptWorkspace::new_rust(&grid, ligand, weights, capacity).unwrap();
+            for (mut workspace, mappings) in [
+                (cpp, &[ThreadPerPose][..]),
+                (rust, &[ThreadPerPose, WarpPerPose][..]),
+            ] {
+                assert!(matches!(
+                    workspace.minimize_batch(&grid, &poses, options),
+                    Err(CudaError::InvalidInput(
+                        "pose batch exceeds workspace max_batch_size"
+                    ))
+                ));
+                for &mapping in mappings {
+                    for variant in V::ALL {
+                        let mut run = |batch: &[LocalOptPoseF32]| {
+                            workspace.minimize_batch_with_variant_and_mapping(
+                                &grid, variant, mapping, batch, options, params,
+                            )
+                        };
+                        if mapping == WarpPerPose
+                            && matches!(variant, V::Opt02CautiousLbfgs | V::Opt03Adadelta)
+                        {
+                            assert!(matches!(run(&poses[..capacity]), Err(CudaError::InvalidInput(
+                                "warp-per-pose mapping is only supported for OPT-00 BFGS and OPT-01 L-BFGS"
+                            ))));
+                            continue;
+                        }
+                        let expected = run(&poses[..capacity]).unwrap();
+                        assert_eq!(expected.results.len(), capacity);
+                        for span in [8..9, 2..7, 0..1, 0..capacity] {
+                            let mut invalid = poses[span.start].clone();
+                            invalid.torsions.push(0.0);
+                            assert!(matches!(
+                                run(&[invalid]),
+                                Err(CudaError::InvalidInput(
+                                    "pose torsions must match joint count and be finite"
+                                ))
+                            ));
+                            let actual = run(&poses[span.clone()]).unwrap();
+                            assert_eq!(
+                                actual.results, expected.results[span],
+                                "{variant:?} {mapping:?}"
+                            );
+                            for ms in [
+                                actual.timing.htod_ms,
+                                actual.timing.kernel_ms,
+                                actual.timing.dtoh_ms,
+                                actual.timing.total_ms,
+                            ] {
+                                assert!(ms.is_finite() && ms >= 0.0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+    fn live_gpu_local_opt_drains_partial_transfer_and_pending_drop() {
+        let (header, values) = build_synthetic_grid();
+        let grid = GpuReceptorGrid::upload(0, header, &values).unwrap();
+        let ligand = sample_ligand();
+        let mut workspace =
+            GpuLocalOptWorkspace::new(&grid, &ligand, default_weights(), 1).unwrap();
+        let cuda = workspace.cuda.as_mut().unwrap();
+        let expected = FdVec3F32 {
+            x: 1.25,
+            y: -0.5,
+            z: 0.125,
+            _pad: 0.0,
+        };
+        cuda.pinned_in_trans.as_mut_slice()[0] = expected;
+        let partial_transfer = (|| {
+            cuda.grid_in_flight = Some(grid.buffer_lease());
+            let _pending = LocalOptInFlight {
+                stream: &cuda.stream,
+                context: &workspace.context,
+                pending: &mut cuda.grid_in_flight,
+            };
+            cuda.in_trans
+                .copy_from_pinned_async(&cuda.pinned_in_trans, 1, &cuda.stream)?;
+            cuda.in_trans
+                .copy_to_pinned_async(&mut cuda.pinned_out_trans, 1, &cuda.stream)?;
+            cuda.in_trans
+                .copy_to_pinned_async(&mut cuda.pinned_out_trans, 2, &cuda.stream)
+        })();
+        assert!(matches!(
+            partial_transfer,
+            Err(CudaError::InvalidInput("copy exceeds buffer"))
+        ));
+        assert!(cuda.grid_in_flight.is_none());
+        assert_eq!(cuda.pinned_out_trans.as_slice()[0], expected);
+
+        let poses = wave_poses(1, ligand.joints.len(), 0.8, 0.3, 0.5);
+        workspace
+            .minimize_batch(&grid, &poses, LocalOptOptions::default())
+            .unwrap();
+        let cuda = workspace.cuda.as_mut().unwrap();
+        cuda.grid_in_flight = Some(grid.buffer_lease());
+        cuda.in_trans
+            .copy_to_pinned_async(&mut cuda.pinned_out_trans, 1, &cuda.stream)
+            .unwrap();
+        drop(grid);
+        drop(workspace);
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+    fn live_gpu_local_opt_terminal_session_refuses_new_work_and_can_drain() {
+        let (header, values) = build_synthetic_grid();
+        let grid = GpuReceptorGrid::upload(0, header, &values).unwrap();
+        let ligand = sample_ligand();
+        let weights = default_weights();
+        let mut workspace = GpuLocalOptWorkspace::new(&grid, &ligand, weights, 1).unwrap();
+        let poses = wave_poses(1, ligand.joints.len(), 0.8, 0.3, 0.5);
+        let completion = crate::CudaEvent::create(std::sync::Arc::clone(grid.context())).unwrap();
+        completion
+            .record(&workspace.cuda.as_ref().unwrap().stream)
+            .unwrap();
+        grid.context().stop_submissions();
+        let invalid = "CUDA session is unusable after a failed synchronization";
+        assert!(matches!(
+            GpuLocalOptWorkspace::new(&grid, &ligand, weights, 1),
+            Err(CudaError::InvalidInput(message)) if message == invalid
+        ));
+        assert!(matches!(
+            workspace.minimize_batch(&grid, &poses, LocalOptOptions::default()),
+            Err(CudaError::InvalidInput(message)) if message == invalid
+        ));
+        let cuda = workspace.cuda.as_ref().unwrap();
+        assert!(cuda.grid_in_flight.is_none());
+        assert!(completion.synchronize().is_ok());
+        assert!(cuda.stream.synchronize().is_ok());
+        assert!(grid.context().synchronize().is_ok());
     }
 
     #[test]

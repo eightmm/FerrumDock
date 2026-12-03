@@ -203,15 +203,17 @@ pub struct PendingMcChunk<'grid> {
     htod_ms: f64,
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     total_start: std::time::Instant,
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    grid_lease: Option<crate::grid::GpuGridBufferLease>,
     _grid: std::marker::PhantomData<&'grid GpuReceptorGrid>,
 }
 
 impl Drop for PendingMcChunk<'_> {
     fn drop(&mut self) {
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-        if self.armed {
-            let _ = self.end.synchronize();
-            self.armed = false;
+        if self.armed && self.end.synchronize().is_err() {
+            // A failed wait leaves the device grid's final consumer unconfirmed.
+            std::mem::forget(self.grid_lease.take());
         }
     }
 }
@@ -418,7 +420,7 @@ impl GpuMcWorkspace {
         {
             use std::sync::Arc;
             let context = Arc::clone(grid.context());
-            let module = crate::CudaModule::load(Arc::clone(&context), crate::RUST_BUNDLED_PTX)?;
+            let module = grid.rust_module()?;
             let function = module.function("fd_vina_mc_chunk_f32")?;
             let stream = crate::CudaStream::create(Arc::clone(&context))?;
 
@@ -776,6 +778,7 @@ impl GpuMcWorkspace {
             self.in_flight = true;
             let htod_ms = htod_start.elapsed().as_secs_f64() * 1000.0;
 
+            let grid_lease = grid.buffer_lease();
             let record_and_launch =
                 || -> Result<(crate::CudaEvent, crate::CudaEvent), CudaError> {
                     let begin = crate::CudaEvent::create(Arc::clone(&self.context))?;
@@ -830,12 +833,14 @@ impl GpuMcWorkspace {
                         end,
                         htod_ms,
                         total_start,
+                        grid_lease: Some(grid_lease),
                         _grid: std::marker::PhantomData,
                     })
                 }
                 Err(err) => {
                     if self.stream.synchronize().is_err() {
                         self.poisoned = true;
+                        std::mem::forget(grid_lease);
                     } else {
                         self.in_flight = false;
                     }
