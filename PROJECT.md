@@ -1,9 +1,11 @@
 # FerrumDock project charter and execution roadmap
 
-Updated 2026-12-03 (Waves L `7662325`, M `52da337`, and Wave N on base `52da337`).
+Updated 2026-12-03 (baseline `53b663e`: Waves E–N, multi-seed `dock`,
+homogeneous GPU batch packing, parallel active-type CPU grids/search, and
+`dof-scaled-v1` `auto` search budgets).
 This revision integrates Waves E–N, preserving CUDA C++ bundled PTX, host-controlled
 MC, and `opt00` (BFGS+Armijo) as defaults while exposing opt-in `--resident-mc`
-in `dock` and `screen`.
+in `dock` and `screen` and default `--mc-steps auto` / `--local-evals auto`.
 Read the repository rules and check the current revision before using this
 snapshot. [AGENTS.md](AGENTS.md), [Implementation plan](docs/implementation-plan.md),
 [Detailed backlog](docs/implementation-backlog.md), [Decision register](docs/open-decisions.md)
@@ -173,10 +175,14 @@ select the static shard runtime, with batch rows in manifest order. Physical
 | [Benchmark policy](.github/workflows/benchmark-policy.yml) | Path-filtered Python syntax and metric unit checks. Live pinned GNINA/Uni-Dock execution has a separate gate |
 | [Explicit live GPU lane](docs/release-checklist.md#4-cpu-vs-gpu-validation) | Recorded one RTX PRO 6000 Blackwell Max-Q (CC 12.0), driver 580.178.04, CUDA Driver API 13000 (13.0). Runs ignored device tests on assigned hardware outside CPU CI. Current counts and revision-specific results are in the [release checklist](docs/release-checklist.md#3-recorded-verification-2026-12-02) |
 
-On the earlier `e684a00` baseline the ordinary workspace run had **330 passed, 0 failed,
-19 ignored**. The separate FD-009 example passed 3 tests. The preparation
-and benchmark policy suites passed 3 and 2 tests, respectively. Live device,
-pinned chemistry and external-engine checks are tracked separately.
+On clean `main` baseline `53b663e` with Rust 1.85.1, the release workspace run
+passed **499 passed, 0 failed, 33 ignored**, the separate `fd009_optimizer_bench`
+example passed **3/3**, Python policy suites passed **19** (`tools/tests`) and
+**18** (`benchmarks/tests`), and the single-GPU RTX PRO 6000 Blackwell suite
+passed **83/83** (`fd-cuda`), **7/7** (`dock_real_pdb`), and **3/3**
+(`screen_cli`, skipping `live_two_device_screen_preserves_task_identity` on the
+one-GPU host). Live pinned chemistry and external-engine runs are tracked
+separately.
 [Recorded verification](docs/release-checklist.md#3-recorded-verification-2026-12-02)
 
 License and distribution remain open (`D-015`/`Q-019`). The workspace
@@ -195,7 +201,7 @@ detailed backlog and preserve revision-specific benchmark reports.
 
 | Lane | Next increment | Completion gate |
 | --- | --- | --- |
-| FD-007/010 GPU throughput | Single-launch heterogeneous dispatch across distinct ligands and matched-quality parity for opt-in `dock`/`screen --resident-mc` | Matching CUDA source and PTX, mixed-size per-ligand parity, stable RNG and effort accounting, live device tests |
+| FD-007/010 GPU throughput | Single-launch heterogeneous dispatch across distinct ligands, single-ligand high-DOF occupancy (`CR-06` warp-cooperative CLI wiring), and matched-quality parity for opt-in `dock`/`screen --resident-mc` | Matching CUDA source and PTX, mixed-size per-ligand parity, stable RNG and effort accounting, live device tests |
 | FD-010/011 runtime | Validate the integrated prefetch, sharding and output stack. Measure capacity/latency and evaluate dynamic routing | Slow producer/writer and drain tests, bounded actual memory, per-task ledgers, 1/2/4-GPU workload evidence |
 | FD-001/003 and preparation proposals | Validate the standalone bridge with pinned backends and widen the typing oracle | Exact graph, charge/H and atom-map checks, explicit rejection of ambiguous inputs, independent per-term comparison |
 | FD-008/009/010 comparison | Run pinned external comparators, then add real screening and paired-batch workloads | All seeds and failures, validated RMSD, matched quality/time curves and end-to-end stage timing |

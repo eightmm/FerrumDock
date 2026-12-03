@@ -1,6 +1,6 @@
 # CLI, result artifacts, and run accounting
 
-Updated 2026-12-02. FerrumDock provides experimental empirical docking and
+Updated 2026-12-03 (baseline `53b663e`). FerrumDock provides experimental empirical docking and
 screening on prepared inputs. Run `ferrumdock --help` for command syntax and
 `ferrumdock status` for the capabilities of the current build.
 
@@ -18,7 +18,7 @@ screening on prepared inputs. Run `ferrumdock --help` for command syntax and
 | `plan` | Validates a design-only docking configuration as a dry run. | Plan on stdout. |
 | `score-pair` | Evaluates one CPU reference pair using manual radii/features, explicit XS types, or explicit AD4 types with `--ad4`. | Pair energy and derivatives on stdout. |
 | `demo` | Runs CPU BFGS on a synthetic quadratic. | Solution, evaluation counts and termination on stdout. |
-| `dock` | Runs single-complex Monte Carlo search with local optimization on prepared inputs using the CPU or CUDA backend. | `poses.pdbqt`, `poses.sdf`, `scores.tsv` and `manifest.json` (`fd-dock-run-v1`) in `--out-dir` on completion. |
+| `dock` | Runs single- or multi-seed Monte Carlo search (`--seeds`/`--num-seeds`) with local optimization on prepared inputs using the CPU or CUDA backend. | `poses.pdbqt`, `poses.sdf`, `scores.tsv` and `manifest.json` (`fd-dock-run-v1`) in `--out-dir` (or per-seed under `<out-dir>/seeds/seed_<S>/` plus `multi_seed_summary.tsv` and `multi_seed_manifest.json` `fd-dock-multiseed-v1`) on completion. |
 | `screen` | Streams a JSON task manifest (`fd-screen-manifest-v1`) through CPU or CUDA docking with receptor-grid caching and optional CUDA sharding. | Docking artifacts under `--out-dir/tasks/<task_id>/` as available, plus `batch_summary.tsv` and `batch_manifest.json` (`fd-screen-batch-v1`) in `--out-dir`. |
 | `rescore` | Sends retained poses from a completed docking run to an external `fd-rescore-batch-v1` adapter. | `--out-json` (`fd-rescore-result-v1`) and a ranking on stdout. The result records the external score direction and unit alongside the separate empirical score. |
 

@@ -6,9 +6,12 @@
 
 FerrumDock runs experimental docking and screening for rigid protein receptors
 and flexible small molecules using prepared `fdmol-v1` manifests and PDBQT
-files. Rust validates inputs, schedules tasks, and runs Monte Carlo search.
-On the CUDA backend, CUDA C++ kernels build receptor grids and optimize batches
-of poses for each ligand.
+files. Rust validates inputs, schedules tasks, builds multi-threaded active-type
+FP64 CPU grids, and runs parallel CPU or host-controlled Monte Carlo search with
+DOF-scaled default budgets (`--mc-steps auto`, `--local-evals auto`). On the CUDA
+backend, CUDA C++ bundled PTX kernels (`--cuda-kernels cpp`, default) or opt-in
+Rust `cuda-oxide` bundled PTX kernels (`--cuda-kernels rust`, `--resident-mc`)
+build receptor grids and optimize batches of poses.
 
 ## Quick start
 
@@ -33,6 +36,21 @@ out=$(mktemp -d)
   --backend cpu --scoring vina --optimizer opt00 --seed 42 \
   --exhaustiveness 2 --mc-steps 4 --local-evals 64 --num-modes 3 \
   --out-dir "$out/3ptb"
+```
+
+Default-budget CPU (`--cpu-threads 8` / `--cpu 8`), multi-seed GPU (`--resident-mc`),
+and optional direct refinement work directly on prepared `.fdmol` inputs:
+
+```bash
+# Default DOF-scaled search budgets (auto) on 8 CPU threads with direct refinement
+"$fd" dock --receptor "$fixture/receptor.fdmol" \
+  --ligand "$fixture/ligand.fdmol" --box-json "$fixture/box.json" \
+  --backend cpu --cpu-threads 8 --refine-direct minimize --out-dir "$out/3ptb-cpu"
+
+# Multi-seed GPU resident-MC batch packing on CUDA (opt00/opt01)
+"$fd" dock --receptor "$fixture/receptor.fdmol" \
+  --ligand "$fixture/ligand.fdmol" --box-json "$fixture/box.json" \
+  --backend cuda --resident-mc --num-seeds 8 --out-dir "$out/3ptb-cuda"
 ```
 
 `dock` writes `poses.pdbqt`, `poses.sdf`, `scores.tsv`, and `manifest.json`.
@@ -164,6 +182,31 @@ NVIDIA RTX PRO 6000 Blackwell Max-Q (compute capability 12.0), driver
   [FD-010 screening report](benchmarks/fd010_screening_report.md),
   [FD-008 docking comparison](benchmarks/fd008_upstream_comparison.md),
   [CR-08 report](benchmarks/cr08_rust_vs_cpp_report.md)
+- **CPU optimization and DOF-scaled `auto` budgets (`53b663e`).**
+  Parallel active-ligand-type FP64 grid builds (`build_for_ligand_types`) and
+  parallel CPU chain optimization (`--cpu-threads` / `--cpu`) preserve
+  bit-for-bit FP64 parity while speeding up fixed `8×16×128` CPU release docking
+  (`seed=42`, `spacing=0.375`, `vina`/`opt00`) by **8.6–12.7×** (from
+  `5,651.5–6,914.4 ms` down to `546.8–901.1 ms` at `--cpu-threads 8` and
+  `449.7–805.4 ms` at default 20 threads, with grid build dropping from
+  `3,979.7–4,647.3 ms` to `108.5–154.4 ms`). With default `dof-scaled-v1`
+  budgets (`--mc-steps auto --local-evals auto`, `seed=42`), single-complex
+  timings and top-1 Sym-RMSD versus AutoDock Vina 1.2.7 (`cpu=8`) compare as:
+
+  | Complex (`auto` budget) | Vina 1.2.7 (`cpu=8`) | FerrumDock CPU (`8T`) | FerrumDock GPU (`--resident-mc`) | GPU + Direct-Min |
+  | --- | --- | --- | --- | --- |
+  | `3ptb` (`8×45×128`) | `546.2 ms` (`-6.188`, `1.13 Å`) | `1,099.3 ms` (`-5.934`, `1.10 Å`) | **`421.4 ms`** (`-5.934`, `1.10 Å`) | `776.8 ms` (`-6.201`, `1.13 Å`) |
+  | `1stp` (`8×112×192`) | `1,827.1 ms` (`-8.058`, `0.54 Å`) | `3,666.2 ms` (`-7.710`, `0.98 Å`) | **`1,786.8 ms`** (`-7.711`, `0.98 Å`) | `2,839.2 ms` (`-8.149`, `1.01 Å`) |
+  | `10gs` (`8×249×352`) | `10,580.5 ms` (`-7.408`, `3.66 Å`) | `28,749.9 ms` (`-6.917`, `3.95 Å`) | **`21,980.4 ms`** (`-6.446`, `5.48 Å`) | `26,929.3 ms` (`-6.737`, `5.45 Å`) |
+  | `1hsg` (`8×237×320`) | `23,896.5 ms` (`-11.555`, `0.49 Å`) | **`17,347.2 ms`** (`-11.044`, **`0.43 Å`**) | `29,002.8 ms` (`-11.056`, `0.44 Å`) | `32,459.6 ms` (`-11.610`, `0.47 Å`) |
+
+  On batched/multi-seed workloads (`dock --num-seeds 64 --resident-mc`: `3ptb`
+  `488.1 ms`, `1stp` `643.6 ms`; `screen` homogeneous packing: `49.7–160.3 tasks/s`),
+  GPU throughput leads by an order of magnitude. On a single 8-chain high-DOF
+  ligand (`1hsg`), thread-per-chain GPU `--resident-mc` (`29.00 s`) remains
+  occupancy-bound compared to 8-thread CPU (`17.35 s`) until single-ligand
+  warp-cooperative kernels (`CR-06`) and CLI heterogeneous distinct-ligand
+  batching are wired. [Release checklist](docs/release-checklist.md)
 
 ## Architecture
 

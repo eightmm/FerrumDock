@@ -1,6 +1,6 @@
 # CLI 구현 인계
 
-기준일 2026-12-02, 통합 기준 `e684a00`. 먼저 프로젝트 범위와 작업 규칙을
+기준일 2026-12-03, 통합 기준 `53b663e`. 먼저 프로젝트 범위와 작업 규칙을
 읽고 실제 HEAD, working tree, 관련 PR의 base/head 및 CI를 확인한다.
 백로그에서 완료 근거와 선행조건을 확인해 다음 작업을 선택한다.
 [프로젝트 개요](../PROJECT.md), [에이전트 규칙](../AGENTS.md), [문서 목차](README.md),
@@ -43,10 +43,10 @@ cargo run --release -p fd-cli --locked --offline -- dock \
 [명령과 산출물](cli-and-artifacts.md#1-current-command-surface)
 [릴리스 검증 기록](release-checklist.md#3-recorded-verification-2026-12-02)
 
-| 명령과 작업 | 현재 동작 |
+| 명령과 작업 | 현재 동작 (`53b663e`) |
 | --- | --- |
-| `dock`, Q-007 | 준비된 `fdmol-v1`로 CPU/CUDA grid search를 수행한다. CLI와 최상위 도움말에 `--refine-direct none\|rescore\|minimize`가 있으며 기본값은 `none`이다. `rescore`는 최종 후보의 CPU direct 점수를 계산하고, `minimize`는 제한된 CPU local refinement를 추가한다. 두 모드 모두 grid/direct 점수를 각각 기록한다. [Q-007](open-decisions.md#q-007-resolution) |
-| `screen`, FD-010/011 | `--manifest PATH --out-dir DIR`에 준비된 작업을 지정한다. PR #7/#11의 `--prep-prefetch`와 `--output-worker`는 CPU 작업을 도킹과 겹쳐 실행한다. `--host-budget-mib`, `--device-budget-mib`는 스케줄러 추정치다. PR #9의 `--devices` 또는 `--device-ordinals`에서 ordinal 하나는 단일 장치를 선택한다. 표시되는 ordinal이 둘 이상이면 장치별 CUDA 소유 스레드가 정적 shard를 실행하고 원래 manifest 순서로 결과를 모은다. 인자, manifest 내용, 출력 충돌 검증은 종료 코드 2, 그 다음의 장치 탐색 실패나 보이지 않는 ordinal은 코드 1이다. 물리 GPU 2대 이상 실행과 scaling은 미검증이다. [다중 장치](multi-device-runtime.md), [Prefetch](prepared-prefetch.md), [Output worker](output-worker.md), [FD-010 보고서](../benchmarks/fd010_screening_report.md) |
+| `dock`, Q-007 | 준비된 `fdmol-v1`로 CPU/CUDA grid MC + local search를 수행한다. 기본 탐색 예산은 `--mc-steps auto`, `--local-evals auto` (`dof-scaled-v1`)이며, `--cpu-threads`/`--cpu`로 병렬 active-type FP64 그리드 및 병렬 체인 최적화를 제어한다. `--seeds S1,S2,...` 또는 `--num-seeds N`은 단일 그리드 + 동종 GPU 배치 패킹으로 멀티시드 실행을 수행하고 `<out-dir>/seeds/seed_<S>/` 및 `multi_seed_summary.tsv`/`multi_seed_manifest.json` (`fd-dock-multiseed-v1`)을 기록한다. CUDA에서는 `--cuda-kernels cpp\|rust`(`cpp` 기본)와 `--resident-mc`(`opt00`/`opt01`)를 선택할 수 있으며, `--refine-direct none\|rescore\|minimize` 및 `--refine-top-k N`을 지원한다. [Q-007](open-decisions.md#q-007-resolution) |
+| `screen`, FD-010/011 | `--manifest PATH --out-dir DIR`에 준비된 작업을 지정한다. `--mc-steps N\|auto`, `--local-evals N\|auto`(manifest 내 `"auto"` 포함), `--cpu-threads`/`--cpu`, opt-in `--resident-mc`를 지원하고, 호환되는 동일 리간드 CUDA 작업을 `--max-inflight` 하에서 동종 배치 패킹한다. PR #7/#11의 `--prep-prefetch`와 `--output-worker`는 CPU 작업을 도킹과 겹쳐 실행한다. `--host-budget-mib`, `--device-budget-mib`는 스케줄러 추정치다. PR #9의 `--devices` 또는 `--device-ordinals`에서 ordinal 하나는 단일 장치를 선택하고, 2개 이상이면 장치별 CUDA 소유 스레드가 정적 shard를 실행한다. 인자/manifest/출력 충돌 검증은 종료 코드 2, 장치 탐색 실패/비표시 ordinal은 코드 1이다. 물리 GPU 2대 이상 실행과 이종 리간드 단일 런치 패킹은 미구현·미검증이다. [다중 장치](multi-device-runtime.md), [Prefetch](prepared-prefetch.md), [Output worker](output-worker.md), [FD-010 보고서](../benchmarks/fd010_screening_report.md) |
 | `inspect-input` | `--format`은 `pdb`, `pdbqt`, `sdf`(V2000/V3000), `mmcif`(`_atom_site`), `xyz`(단일 프레임)를 받는다. XYZ에는 chain, bond, model 정보가 없으므로 준비 정책을 적용하지 않고 `inspected-only`로 보고한다. [Gateway](../crates/fd-chem/src/gateway.rs) |
 | `prepare-input` | `fd_chem::prep_adapter`로 외부 프로그램을 실행하고 요청한 역할의 `fdmol-v1`과 PDBQT를 검증한다. protonation, 수소, bond order, charge 결정은 외부 도구의 책임이다. [준비 어댑터](../crates/fd-chem/src/prep_adapter.rs) |
 | `rescore`, FD-012.01/.02 | 완료된 `dock`의 최종 pose를 `fd_scoring::rescore`의 `fd-rescore-batch-v1` subprocess로 평가한다. pose ID, 외부 점수 방향과 단위를 확인하고 empirical 점수를 별도로 보존한다. 학습된 외부 모델 가중치는 구현되어 있지 않다. [Rescore 계약](../crates/fd-scoring/src/rescore.rs) |
@@ -74,13 +74,19 @@ Wave G3–G5에서는 Linux에서 `O_NOFOLLOW | O_NONBLOCK`과
   기록한다. `m = 11`은 `FD_LBFGS_MAX_HISTORY=7`에서 거절되며 기본값은
   `opt00`이다. [보고서](../benchmarks/fd009_optimizer_report.md),
   [manifest](../benchmarks/fd009_manifest.json)
-- FD-010의 `cross_ligand`는 같은 grid에서 호환되는 동일 ligand 요청을
-  묶으며, `multi_gpu` 라이브러리는 GPU 1대와 모의 2/4대 테스트 기록이
-  있다. PR #12의 `fd-cuda::heterogeneous`는 서로 다른 ligand의 host
-  packing까지 구현했다. 다음은 heterogeneous CUDA local solve와
-  device-resident MC, 그리고 FD-011 물리 2+ GPU 검증이다.
+- FD-010의 `cross_ligand`와 CLI 동종 배치 패킹(`dock --seeds`/`--num-seeds`,
+  `screen --max-inflight`), opt-in `--resident-mc`가 통합되었으며, `fd-cuda::multi_gpu`
+  라이브러리는 GPU 1대와 모의 2/4대 테스트 기록이 있다. PR #12의 `fd-cuda::heterogeneous`와
+  Wave H의 `hetero_dispatch`는 서로 다른 리간드의 host packing·계획을 구현했다.
+  다음 핵심 과제는 `screen`의 **이종 리간드(heterogeneous) GPU 단일 런치 패킹 연결**,
+  단일 고DOF 리간드용 **warp-cooperative 커널(`CR-06`) `dock` 연결**, `CR-08` 다중 복합체
+  품질 격차 해소, 그리고 FD-011 물리 2+ GPU 검증이다.
   [다음 CUDA 작업](device-resident-search-next.md),
   [Pool 검증](../crates/fd-cuda/tests/multi_gpu_and_batch.rs)
+- Wave M/N에서 `fd-scoring::ad4_grid`/`ad4_map`, `fd-scoring::custom` F0/F1 프로파일,
+  `fd-optim::lga`, CPU active-type 병렬 그리드/탐색 및 `auto` 자유도 예산(`53b663e`)이
+  추가되었다. 단일 복합체 CPU vs GPU 실측 및 53b663e 검증 수치는
+  [릴리스 검증 기록](release-checklist.md#3-recorded-verification-2026-12-02)을 참조한다.
 - PR #13의 `fd-core::geometry_metric`은 CPU fixed-chart scaling
   레퍼런스다. FD-009는 더 넓은 quality/time 비교와 별도 scaling 실험이
   남아 있다. [기하 실험](geometry-aware-optimizer.md)

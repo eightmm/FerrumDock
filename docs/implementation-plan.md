@@ -1,11 +1,15 @@
 # Implementation plan and CLI handoff
 
-Experimental CPU/CUDA single-complex docking and screening run on prepared
-inputs. CUDA screening supports static sharding across selected devices. The
-implementation also includes shared-grid CUDA batch solving, a CUDA device
-pool, CPU AD4/custom pair scoring, expanded raw-input inspection, and external
-preparation and rescoring commands. Wave G1 CLI integration and its verification
-are recorded below. Updated 2026-12-03 for `4efcd4f`.
+Experimental CPU/CUDA single-complex and multi-seed docking and screening run
+on prepared inputs. CUDA screening supports static sharding across selected
+devices and exact-parity compatible identical-ligand GPU batch packing; CPU
+docking builds active-type FP64 grids in parallel and optimizes chains across
+`--cpu-threads`, with default `dof-scaled-v1` budgets (`--mc-steps auto`,
+`--local-evals auto`). The implementation also includes shared-grid CUDA batch
+solving, opt-in `--resident-mc`, a CUDA device pool, CPU AD4/custom pair and
+grid/map scoring (`ad4_grid`, `ad4_map`, `custom` F0/F1), `fd-optim::lga`,
+expanded raw-input inspection, and external preparation and rescoring commands.
+Updated 2026-12-03 for `53b663e`.
 
 Wave H/I/J add candidate device kernels and tested library/tool modules;
 see the [integrated module inventory](../PROJECT.md#workspace-and-implementation-evidence).
@@ -35,19 +39,24 @@ next detailed [backlog item](implementation-backlog.md). Read its linked
 component specifications, including [chemistry-and-scoring.md](chemistry-and-scoring.md)
 for chemistry/scoring work. Inspect the current source and repository status
 before assuming a task is complete. Check `cargo run -p fd-cli -- status` and
-`cargo run -p fd-cli -- --help`. The `dock` parser accepts `--refine-direct none|rescore|minimize` and
-`--refine-top-k N` (positive, requires rescore or minimize); top-level help
-currently omits `--refine-top-k`.
+`cargo run -p fd-cli -- --help`. The `dock` parser and top-level help expose
+`--refine-direct none|rescore|minimize`, `--refine-top-k N`, `--seeds`/`--num-seeds`,
+`--mc-steps N|auto`, `--local-evals N|auto`, `--cpu-threads N | --cpu N`,
+`--cuda-kernels cpp|rust`, and `--resident-mc`.
 
 The synthetic optimizer demo and pair-scoring command check development plumbing. They are not docking benchmarks. Build and tests should work on a machine without CUDA. Device-dependent checks belong in the explicit GPU suite.
 
 ### Suggested next instruction for a CLI coding agent
 
-> The next validation work includes the FD-003.04 upstream per-term/gradient
-> comparison, a broader FD-009 budget and time-to-target study, and FD-011
-> live validation of static CLI sharding when a 2+ GPU host is available.
-> Dynamic scheduling and scaling measurements remain open for FD-011.
-> Record the actual device, driver and toolchain for each GPU measurement.
+> The highest-leverage next engineering increments are:
+> 1. Wire single-launch heterogeneous distinct-ligand GPU batching into `screen`
+>    (`fd-cuda::heterogeneous` / `hetero_dispatch`).
+> 2. Wire single-ligand warp-cooperative CUDA execution (`CR-06`) into `dock` and
+>    close multi-complex `CR-08` quality/parity gaps before default cutover.
+> 3. Expand `FD-009` optimizer/search comparisons (`opt01` L-BFGS, `lga`/`csa`),
+>    close `FD-003.04` upstream per-term/gradient comparisons, and run `FD-011`
+>    live multi-GPU validation when a 2+ GPU host is assigned.
+> Record the actual device, driver, revision, and toolchain for each GPU measurement.
 
 Task completion requires source, tests, and evidence recorded together. A task is not complete because its future interface is declared. A later session should update this document with a commit or report link, rather than silently changing a checkbox.
 
