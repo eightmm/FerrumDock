@@ -1,30 +1,394 @@
-# CR-08 Blackwell CUDA C++ vs Rust (`cuda-oxide`) Benchmark Report
+# CR-08 Wave O7 CUDA benchmark report
 
-Status: measured on clean commit `95da7a6` (branched from `main` @ `386b117`) on one live NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition GPU (CC 12.0, driver `580.178.04`, CUDA Driver API `13000`) across 48 paired runs (`4 complexes x 3 seeds x 2 scoring profiles x 2 optimizers`), plus supplementary `GpuMcWorkspace::new_rust` device-resident MC timings and a `--local-evals 1,2,4,8,16` agreement probe. Raw data and provenance: [`cr08_manifest.json`](cr08_manifest.json). Harness: [`crates/fd-cuda/examples/cr08_rust_vs_cpp_bench.rs`](../crates/fd-cuda/examples/cr08_rust_vs_cpp_bench.rs).
+On one RTX PRO 6000 Blackwell Max-Q, Wave O7 (`f19c3cd`) accelerated measured
+high-DOF Rust resident-MC chunks by **1.93–2.13×** across the four CR-08
+sweeps. In the separate `1hsg` auto-budget CLI test, CUDA resident MC took
+**13.269 s** for seed 42 and **13.745 s** for 16 packed seeds, a **2.067×**
+and **2.141×** speedup over `95da7a64` with matching effort and pose
+artifacts. Host-controlled MC produced 19/48 direct top-1 successes for each
+backend at both revisions. CR-08 promotion remains open. [Raw suites, provenance and verification](cr08_manifest.json) · [Promotion gates](../docs/cuda-rust-migration.md#5-scientific-regression-and-performance-promotion-gates)
 
-## Provenance & Build
+## Build and device
 
-| Artifact / Tool | Value |
-|---|---|
-| Measured git revision | `95da7a6` (`dirty_worktree: false`, base `main` @ `386b117`) |
-| Host Rust toolchain | `rustc 1.85.1 (4eb161250 2025-03-15)` |
-| Device PTX builder | `cargo-oxide 0.5.0` (`cuda-rust` commit `32b93c104dc6e6445a9884f8e16f4862f2da951f`, device `rustc 1.99.1 (58cf8f9c3 2026-10-13)`) |
-| PTX target | `.version 7.0`, `.target sm_75` (12 exported `.entry` points in [`kernels/rust-ptx/manifest.json`](../kernels/rust-ptx/manifest.json)) |
-| `kernels/rust-ptx/fd_cuda_kernels.ptx` SHA-256 | `9d0ab81d5fdda2aa43992e095315b10545c52a813e215d2ffb03015257b29120` (reproducible across consecutive builds) |
-| `device/fd-cuda-kernels` `source_sha256` | `8487d5d1bea2b2c94624bf29c1327e8a2093caab78a81283c86ba00693472a8a` |
+| Item | Matched baseline | Wave O7 candidate |
+|---|---|---|
+| Production source revision | `95da7a641f00904a0b3696e6843003c4d6a0fc3d` | `f19c3cdca0ac9c1bab2ec28c38f17d136a35d820` |
+| Rust PTX SHA-256 | `9d0ab81d5fdda2aa43992e095315b10545c52a813e215d2ffb03015257b29120` | `e28df409c7a62beae2cb45ad46fb70a0e9556712e2ef34e3bb8b27cac9a9d1c9` |
+| Device source SHA-256 | `8487d5d1bea2b2c94624bf29c1327e8a2093caab78a81283c86ba00693472a8a` | `46d976b8aa75c3aeba3c3c7fa8294c398a42b437066c8d6f61bbf2ca2b09ceb6` |
+| Rust PTX ISA, target and exports | 7.0, `sm_75`, 12 entries | 7.0, `sm_75`, 13 entries |
 
-## Matched Host-MC Comparison (8 chains x 16 MC steps x 128 local evaluations, 0.375 A grid)
+Device CC 12.0, 188 SMs, NVIDIA driver `580.178.04`, CUDA Driver API
+`13000`. Clock snapshots differed between runs and describe only the
+sampling instant. Release host builds use Rust 1.85.1. Two candidate
+PTX builds used `cargo-oxide 0.5.0`, cuda-rust
+`32b93c104dc6e6445a9884f8e16f4862f2da951f`, and Rust
+`1.99.1 (58cf8f9c3 2026-10-13)`, and each printed the same PTX and source
+hashes. The measured candidate binaries were built before the local commit
+from production source equivalent to `f19c3cd`. Test assertion and
+reporting-label corrections leave measured arithmetic unchanged. [PTX build manifest](../kernels/rust-ptx/manifest.json)
 
-### Baseline (`main` @ `386b117`) vs Wave O6 (`95da7a6`, PTX `9d0ab81d`)
+The bundled C++ grid and local-opt PTX stayed byte-identical (NVRTC
+12.8.93, PTX 8.7, FMA contraction enabled, IEEE divide and square root,
+FTZ disabled). The separate bundled pair module uses PTX 7.8. Rust keeps
+FP64 grid accumulation with FP32 storage, FP32 search math with
+`LOG2_E_HI+LO` and `ex2.approx.f32` for exponential, FP32
+Cody–Waite/minimax sine and cosine, angle wrapping with cold FP64 guards,
+and the existing warp dot/norm order. The manifest records fixture,
+binary, PTX, source-file and measurement file hashes. [C++ kernel build contract](../kernels/README.md) · [Measured manifest](cr08_manifest.json)
 
-| Scoring | Optimizer | Baseline Geomean (`cpp/rust`) | Wave O6 Geomean (`cpp/rust`) | Wave O6 Median (`cpp/rust`) | Max abs `top1` dE | Max paired `local_opt dE` | `success@2A` (`cpp` / `rust`) |
-|---|---|---:|---:|---:|---:|---:|---|
-| `vina` | `opt00` | 1.265x | **1.327x** | **1.325x** | 2.4894 | 68.88 | 5/12 vs 7/12 |
-| `vina` | `opt01` | 0.962x | **1.037x** | **1.032x** | 5.1823 | 45.79 | 6/12 vs 3/12 |
-| `vinardo` | `opt00` | 1.229x | **1.299x** | **1.338x** | 1.8324 | 76.69 | 4/12 vs 3/12 |
-| `vinardo` | `opt01` | 0.987x | **1.073x** | **1.088x** | 2.8324 | 148.29 | 4/12 vs 6/12 |
+## CR-08 host-controlled MC
 
-> Note: `cpp/rust > 1.0x` means the Rust host-MC path finished in less wall time than C++ bundled PTX. `success@2A` counts direct receptor-frame heavy-atom RMSD `<= 2.0 A` against `crystal_ligand_heavy.json`. Across all 48 runs recorded in [`cr08_manifest.json`](cr08_manifest.json), total `success@2A` is `19/48` (Rust) vs `19/48` (C++).
+Each revision ran `3ptb`, `1stp`, `1hsg` and `10gs` with seeds 42–44
+for each profile and optimizer. Both PTX backends use thread-per-pose
+local search under the same host controller, 8 chains × 16 MC steps,
+128 local evaluations per solve, and a 0.375 Å grid. The wall timer covers
+`run_mc_search` after warm-up, with ready grids and workspaces. It excludes
+post-search reference RMSD. `opt00` is BFGS and `opt01` is L-BFGS.
+[CR-08 harness](../crates/fd-cuda/examples/cr08_rust_vs_cpp_bench.rs)
+
+| Profile | Optimizer | Before sum wall C++ / Rust (s) | O7 sum wall C++ / Rust (s) | Before C++ / Rust geomean / median | O7 C++ / Rust geomean / median | Before direct top-1 ≤2 Å C++ / Rust | O7 direct top-1 ≤2 Å C++ / Rust |
+|---|---|---:|---:|---:|---:|---:|---:|
+| vina | opt00 | 17.647 / 11.974 | 17.535 / 11.971 | 1.375× / 1.384× | 1.326× / 1.324× | 5/12 / 7/12 | 5/12 / 7/12 |
+| vina | opt01 | 15.508 / 14.285 | 15.502 / 14.362 | 1.041× / 1.030× | 1.029× / 1.038× | 6/12 / 3/12 | 6/12 / 3/12 |
+| vinardo | opt00 | 17.075 / 11.690 | 17.088 / 11.703 | 1.305× / 1.339× | 1.305× / 1.339× | 4/12 / 3/12 | 4/12 / 3/12 |
+| vinardo | opt01 | 14.052 / 12.661 | 14.059 / 12.669 | 1.076× / 1.097× | 1.075× / 1.098× | 4/12 / 6/12 | 4/12 / 6/12 |
+
+Each sweep has 12/12 completed pairs with zero case or run errors. Success
+requires a feasible top-ranked pose at raw heavy-atom RMSD ≤2.0 Å in the
+receptor frame. Denominators include all requested pairs. For each completed
+pair with positive wall times, `r = C++ wall / Rust wall`. The geomean is
+`exp(sum(ln(r)) / n)`. The median uses the middle sorted value, or the mean of
+the middle two for even `n`. Summed columns add the 12 search walls per
+backend. All four host sweeps favor Rust by the candidate geomean, while
+before/after movement is small and varies by sweep. Individual quality
+differences persist. For example, O7 Vina `opt01` has 3/12 Rust successes
+and 6/12 C++ successes.
+
+Candidate Vina standalone grid checks agree within `1.221e-4` kcal/mol
+across 24 pairs. The harness skips that check for Vinardo. The largest
+paired top-1 search-objective delta is 5.1823 kcal/mol, and the largest
+random-start local-opt endpoint delta is 148.2851 kcal/mol. Endpoint
+measurements leave the cause of the trajectory divergence unresolved.
+[Pair results and energy diagnostics](cr08_manifest.json)
+
+## CR-08 high-DOF Rust resident MC
+
+The supplementary `rust_mc_chunk` field measures the warm
+`GpuMcWorkspace` reinitialization plus one completed chunk. Workspace
+creation happens before timing. This workload runs warp-per-chain local
+optimization and device RNG, uses different starts from the host search,
+and omits the host candidate archive and RMSD. The comparison below is
+Rust resident MC before versus after O7 within the same workload.
+
+| Complex | Profile | Optimizer | Before median wall (ms) | O7 median wall (ms) | Before/O7 medians | Median of paired speedups |
+|---|---|---|---:|---:|---:|---:|
+| 1hsg | vina | opt00 | 830.678 | 398.500 | 2.085× | 2.067× |
+| 10gs | vina | opt00 | 564.207 | 290.570 | 1.942× | 1.950× |
+| 1hsg | vina | opt01 | 883.389 | 422.330 | 2.092× | 2.096× |
+| 10gs | vina | opt01 | 569.471 | 292.944 | 1.944× | 1.944× |
+| 1hsg | vinardo | opt00 | 829.495 | 389.953 | 2.127× | 2.127× |
+| 10gs | vinardo | opt00 | 544.466 | 276.256 | 1.971× | 1.971× |
+| 1hsg | vinardo | opt01 | 836.946 | 402.224 | 2.081× | 2.064× |
+| 10gs | vinardo | opt01 | 557.812 | 289.659 | 1.926× | 1.927× |
+
+Each row has 3/3 matched seeds. Completed evaluation counts and best
+feasible total energies match per seed across the two revisions for all
+24 high-DOF rows. The median-of-pairs column takes the median of the
+three per-seed before/O7 wall ratios. Evaluation counts, energies and all
+48 CR-08 chunk timings per revision are in the manifest. [Raw CR-08 sweeps](cr08_manifest.json)
+
+## Fixed-effort `1hsg` resident-MC scaling
+
+The `95da7a64` resident baseline already uses **four 32-lane warps per
+128-thread block**, one chain per warp, with global coordinate and gradient
+scratch. The new entry supports 1, 2, 4 or 8 warps. For up to 64 atoms it
+copies atom descriptors once per block, followed in shared memory by each
+warp's coordinate and gradient scratch. A block barrier publishes the atom
+copy before any tail warp exits. The tuned entry also drops a redundant
+warp barrier after loading chain state. The allocation is
+`atom_count × (32 + 32 × warps_per_block)` bytes and larger ligands use
+global scratch. The baseline entry remains available as `legacy`.
+With the environment variable unset, compute major 12, 32–64 atoms, at
+least 8 active torsions and a positive chain count select two warps when
+`ceil(active_chains / 4) < SM_count`. Other shapes use legacy. An explicit
+`FD_CUDA_MC_WARPS_PER_BLOCK=legacy|1|2|4|8` overrides selection.
+[Selection policy](../crates/fd-cuda/src/mc.rs) · [Shared layout and entry contracts](../device/fd-cuda-kernels/src/lib.rs)
+
+Fixed Vina/BFGS workload, 49 ligand atoms, 14 torsions, eight chains per
+seed, 16 proposals per chain and 128 evaluations per local solve. The
+matched cap is `(16 + 1) × 128 = 2,176` per chain, including the initial
+solve. An early 128-per-chain baseline exhausted the cap in initialization
+and attempted zero proposals. The table uses the corrected matched run.
+[Fixed-effort harness](../crates/fd-cuda/examples/fd_o7_resident_mc_bench.rs)
+
+| Seeds | Completed evaluations | Before / O7 wall median (ms) | Before / O7 kernel event median (ms) | Before / O7 seeds/s | Wall speedup |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 17,205 | 813.280 / 390.896 | 812.001 / 390.216 | 1.230 / 2.558 | 2.081× |
+| 16 | 268,204 | 886.704 / 404.742 | 885.730 / 404.042 | 18.044 / 39.531 | 2.191× |
+
+Each median uses three repeats after an untimed single-seed warm-up.
+Wall begins at workspace creation and includes initialization, launch,
+synchronization and chunk readback. Ready grids and generated start poses
+are outside that interval. The original log labels the host upload-enqueue,
+readback and chunk intervals as events. Kernel time uses CUDA events.
+Measured chain rows and output digests match between revisions and across
+explicit modes. The digest covers best-pose bits, score and effort counters.
+The seed-42 chain summaries also match between single and packed layouts.
+Packing throughput, `(16 / packed median) / (1 / solo median)`, changes from
+14.675× to 15.453×.
+
+The earlier explicit-mode calibration used the same fixed workload and the
+same outputs. At the same four-warp width the shared entry reduced wall from
+813.687 to 397.704 ms (solo) and from 883.290 to 408.474 ms (packed).
+That comparison includes the scratch and synchronization changes. Two warps
+gave the lowest measured wall medians for both widths. The final default replay is the O7 row above.
+
+| Requested mode | 1 seed wall median (ms) | 16 seeds wall median (ms) |
+|---|---:|---:|
+| `legacy` | 813.687 | 883.290 |
+| `1` | 413.094 | 426.603 |
+| `2` | 390.657 | 405.078 |
+| `4` | 397.704 | 408.474 |
+| `8` | 400.831 | 414.174 |
+
+## Auto-budget `1hsg` CLI
+
+The CLI ran Vina `opt00` with eight chains per seed, 237 requested MC
+steps per chain and at most 320 evaluations per solve
+(`dof-scaled-v1`). Both builds completed 16/16 packed seeds in one
+packed launch and wrote nine modes per seed. Command-internal wall covers
+input handling, grid, search and per-seed artifact output. Packed internal
+time is sampled before the enclosing summary files are written. Candidate
+outer process wall includes command startup and exit. The baseline evidence
+has command-internal wall only. Speedup divides the two internal wall times.
+
+| Workload | Before command wall (s) | O7 command wall (s) | O7 process wall (s) | Before / O7 search kernel (s) | Wall speedup |
+|---|---:|---:|---:|---:|---:|
+| 42 solo | 27.432 | 13.269 | 13.40 | 27.128 / 12.992 | 2.067× |
+| 42–57 packed | 29.435 | 13.745 | 13.99 | 28.988 / 13.292 | 2.141× |
+
+Seed 42 uses 584,084 joint evaluations and the 16-seed run uses 9,092,358
+in each build. Effort counters and PDBQT, SDF and score TSV hashes match
+before/after for seed 42 solo and all 16 packed seeds. Candidate solo seeds
+42–44 also match their packed outputs and effort. Using the seed-42 solo
+wall as reference, packed seeds/s rises by 14.911× at baseline and 15.445×
+at O7. The per-seed table applies to both packed builds, including the
+three seeds that initialized seven chains. The raw legacy manifest field
+`mc_steps_per_chain` shows the aggregate request of 1,896 proposals. The
+CLI resolves 237 per chain. Its `chains_completed` and
+`mc_proposals_completed` counters record initialized chains and attempted
+proposals respectively. [CLI output accounting](../crates/fd-cli/src/dock.rs)
+
+| Seed | Top-1 direct Å | Best direct Å | Poses ≤2 Å | Chains initialized / requested | Proposals attempted / requested | Evaluations | Failed local solves |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 42 | 1.411 | 1.411 | 1/9 | 8/8 | 1,896/1,896 | 584,084 | 214 |
+| 43 | 11.020 | 1.324 | 1/9 | 7/8 | 1,659/1,896 | 509,215 | 201 |
+| 44 | 0.398 | 0.398 | 1/9 | 8/8 | 1,896/1,896 | 581,081 | 217 |
+| 45 | 0.433 | 0.433 | 1/9 | 8/8 | 1,896/1,896 | 586,374 | 202 |
+| 46 | 10.387 | 3.738 | 0/9 | 8/8 | 1,896/1,896 | 583,862 | 228 |
+| 47 | 11.049 | 4.394 | 0/9 | 8/8 | 1,896/1,896 | 579,344 | 233 |
+| 48 | 10.371 | 1.463 | 1/9 | 8/8 | 1,896/1,896 | 580,883 | 249 |
+| 49 | 0.379 | 0.379 | 1/9 | 8/8 | 1,896/1,896 | 587,226 | 189 |
+| 50 | 11.045 | 4.130 | 0/9 | 8/8 | 1,896/1,896 | 581,385 | 224 |
+| 51 | 0.426 | 0.426 | 1/9 | 8/8 | 1,896/1,896 | 582,348 | 225 |
+| 52 | 0.797 | 0.797 | 1/9 | 7/8 | 1,659/1,896 | 506,981 | 212 |
+| 53 | 0.365 | 0.365 | 1/9 | 8/8 | 1,896/1,896 | 578,308 | 238 |
+| 54 | 11.049 | 3.567 | 0/9 | 7/8 | 1,659/1,896 | 511,454 | 188 |
+| 55 | 0.346 | 0.346 | 1/9 | 8/8 | 1,896/1,896 | 585,219 | 201 |
+| 56 | 0.400 | 0.400 | 1/9 | 8/8 | 1,896/1,896 | 578,848 | 229 |
+| 57 | 0.420 | 0.420 | 1/9 | 8/8 | 1,896/1,896 | 575,746 | 253 |
+
+Packed quality is 10/16 seed top-1 successes and 12/16 seeds with at least
+one successful pose (12/144 poses). The comparator loads the fixture
+reference and checks PDBQT heavy-atom serial and label identity before
+taking RMSD without alignment. Graph symmetry values in the JSON are
+diagnostic. [Pose evaluation](compare_engines.py)
+
+## Exploratory Uni-Dock 1.2.0 comparison
+
+Three independent solo processes per engine on prepared `1hsg`, Vina
+scoring, matching box, seeds 42–44 and nine output poses per seed.
+Uni-Dock used its actual `--gpu_batch` interface with one ligand and
+`--search_mode balance` (printed exhaustiveness 384). FerrumDock used the
+auto-budget solo configuration above with 5,451 attempted proposals and
+1,674,380 evaluations across the three seeds. Native search budgets, trajectories and ranking differ.
+
+| Seed | O7 process s | O7 top-1 / best direct Å | O7 poses ≤2 Å | Uni-Dock process s | Uni-Dock top-1 / best direct Å | Uni-Dock poses ≤2 Å |
+|---:|---:|---:|---:|---:|---:|---:|
+| 42 | 13.400 | 1.411 / 1.411 | 1/9 | 3.326 | 10.667 / 1.537 | 1/9 |
+| 43 | 13.440 | 11.020 / 1.324 | 1/9 | 2.970 | 4.246 / 1.314 | 3/9 |
+| 44 | 13.440 | 0.398 / 0.398 | 1/9 | 2.970 | 1.632 / 1.632 | 1/9 |
+
+| Engine | Completed seeds | Top-1 successes | Seeds with any success | Successful poses | Total process s | Successful poses/s |
+|---|---:|---:|---:|---:|---:|---:|
+| FerrumDock O7 auto | 3/3 | 2/3 | 3/3 | 3/27 | 40.280 | 0.07448 |
+| Uni-Dock 1.2.0 balance | 3/3 | 1/3 | 3/3 | 5/27 | 9.266 | 0.53963 |
+
+Uni-Dock produced 7.245× as many successful poses per process-second in
+this sample. The rate divides all written poses at direct RMSD ≤2 Å by summed outer
+process seconds across all requested runs, including startup and output
+and excluding subsequent RMSD validation. This measures one prepared
+ligand across three seeds at the engines' native settings. Broader
+screening throughput and matched-effort or matched-quality superiority
+require separate evidence.
+
+## Static resources and direct-grid control
+
+Offline `ptxas -v -arch=sm_120` reported the following for the resident
+entries. Runtime measurements used the bundled PTX through the CUDA driver.
+Spill bytes here are assembler reports. Nsight, L1 behavior and achieved
+occupancy were unmeasured.
+
+| Revision / entry | Registers/thread | Stack frame B | Spill stores B | Spill loads B | Barriers |
+|---|---:|---:|---:|---:|---:|
+| Baseline `fd_vina_mc_chunk_f32` | 255 | 1,288 | 340 | 428 | 0 |
+| O7 `fd_vina_mc_chunk_f32` | 255 | 1,304 | 356 | 460 | 0 |
+| O7 `fd_vina_mc_chunk_warp_f32` | 255 | 1,304 | 372 | 468 | 1 |
+
+The candidate driver resource query reports theoretical limits of 2
+resident blocks/SM for legacy and 8, 4, 2 and 1 for the tuned 1-, 2-, 4-
+and 8-warp modes at 49 atoms. All five calculate a 16.7% maximum
+resident-thread fraction per SM. Two warps distribute 8 or 128 chains over
+4 or 64 blocks. Legacy uses 2 or 32 blocks for those chain counts. These are
+launch geometry and resource limits. The timing data leave the relative
+contributions of SM distribution, shared scratch and synchronization unresolved.
+[Assembler and driver resource records](cr08_manifest.json)
+
+Static PTX audit found 147 FP64 instructions in each of the two grid-build
+entries in both builds. The cold angle-wrap and sine/cosine helpers have
+11 and 37 respectively. Every other exported entry has zero, including
+the new resident-MC entry. The audit counts instructions in the emitted
+entry/helper bodies. It gives no runtime invocation count for the cold guards.
+
+Selected FD-005 `1hsg` direct pose-grid rows used the same **bundled C++**
+PTX in both runs, with 10 warm-ups and 100 timed iterations per row.
+Kernel medians are nearly unchanged. Host-wall variation in this control
+illustrates measurement noise.
+
+| Pose count | Mapping | Before / O7 wall median (ms) | Before / O7 kernel median (ms) |
+|---:|---|---:|---:|
+| 1 | ThreadPerPose | 0.320329 / 0.319688 | 0.277760 / 0.277776 |
+| 1 | WarpPerPose | 0.061890 / 0.061365 | 0.020032 / 0.019680 |
+| 256 | ThreadPerPose | 1.122265 / 1.094682 | 0.990368 / 0.990368 |
+| 256 | WarpPerPose | 0.152682 / 0.125685 | 0.023712 / 0.023712 |
+| 16,384 | ThreadPerPose | 6.053757 / 5.657911 | 1.081872 / 1.072288 |
+| 16,384 | WarpPerPose | 5.443497 / 4.915908 | 0.570528 / 0.570528 |
+
+## Verification and scope
+
+The recorded release lanes had 518 workspace passes and 45 ignored tests,
+98 `fd-cuda` live-lane passes and 12 `fd-cli` live passes, with zero failures.
+The final warp-mode bitwise check, including nonzero intramolecular pair
+forces, passed individually. The shared-grid-module test verified that
+allocations survive a forgotten pending handle and that abort releases them.
+The dedicated forgotten-handle integration test also passed. The full CUDA
+lane passed the grid-builder atomic nonfinite-overflow check. Strict rustfmt and Clippy passed.
+[Verification evidence](cr08_manifest.json)
+
+The experiment covers one physical Blackwell GPU and a small set of
+prepared complexes. No new Compute Sanitizer, multi-GPU or cross-generation
+profiling is recorded. The resource queries, clock snapshots and
+wall timings leave attribution to individual changes unresolved. O7's evidence supports the
+measured high-DOF Rust resident-MC path, while host-MC trajectory parity,
+broader device coverage and D-015 licensing remain open. CUDA C++ remains
+the validated default. [CR-08 migration contract](../docs/cuda-rust-migration.md)
+
+## Reproduction
+
+Use separate checkouts for the two production revisions and expose only the
+assigned CUDA device for these single-device runs. Set `out` to a fresh artifact directory for each revision and
+`device` to its visible ordinal. In the baseline checkout, supply the
+same fixed-effort example source from `f19c3cd` as a benchmark-only
+overlay. Leave default warp selection active except when calibrating.
+
+```bash
+export CARGO_TARGET_DIR=/tmp/fd-target-codex-o7 PYTHONDONTWRITEBYTECODE=1
+set -o pipefail
+unset FD_CUDA_MC_WARPS_PER_BLOCK FD_CUDA_COMPILE_NVCC
+device=0
+out=$(mktemp -d)
+for profile in vina vinardo; do
+  for optimizer in opt00 opt01; do
+    flock /tmp/fd-gpu-bench.lock cargo run --release --locked --offline \
+      -p fd-cuda --example cr08_rust_vs_cpp_bench -- \
+      --device "$device" --cases 3ptb,1stp,1hsg,10gs --seeds 42,43,44 \
+      --scoring "$profile" --optimizer "$optimizer" --chains 8 --steps 16 \
+      --local-evals 128 --spacing 0.375 --include-mc-chunk \
+      --json "$out/${profile}_${optimizer}.json"
+  done
+done
+flock /tmp/fd-gpu-bench.lock cargo run --release --locked --offline \
+  -p fd-cuda --example fd_o7_resident_mc_bench -- \
+  --device "$device" --reps 3 | tee "$out/resident_mc_matched.log"
+for warps in legacy 1 2 4 8; do
+  flock /tmp/fd-gpu-bench.lock env FD_CUDA_MC_WARPS_PER_BLOCK="$warps" \
+    cargo run --release --locked --offline \
+    -p fd-cuda --example fd_o7_resident_mc_bench -- --device "$device" --reps 3
+done
+flock /tmp/fd-gpu-bench.lock cargo run --release --locked --offline \
+  -p fd-cuda --example fd005_profile -- --json "$out/fd005.json"
+```
+
+Build FerrumDock with `cargo build --release --locked --offline -p fd-cli`.
+Set `fd` and `uni` to the prebuilt FerrumDock and Uni-Dock executables.
+Use `time` around the binaries so wall excludes Cargo and subsequent
+pose evaluation. Use the baseline checkout for the seed-42 and packed
+FerrumDock legs and the candidate checkout for all legs.
+
+```bash
+fixture=fixtures/pdb_complexes/1hsg
+dock_args=(dock --receptor "$fixture/receptor.fdmol" --ligand "$fixture/ligand.fdmol"
+  --box-json "$fixture/box.json" --backend cuda --device-ordinal "$device"
+  --cuda-kernels rust --resident-mc --scoring vina --optimizer opt00
+  --spacing 0.375 --exhaustiveness 8 --num-modes 9 --mc-steps auto --local-evals auto)
+for seed in 42 43 44; do
+  flock /tmp/fd-gpu-bench.lock /usr/bin/time -f %e -o "$out/fd-$seed.seconds" \
+    "$fd" "${dock_args[@]}" --seed "$seed" --out-dir "$out/fd-$seed"
+  mkdir -p "$out/uni-$seed"
+  flock /tmp/fd-gpu-bench.lock /usr/bin/time -f %e -o "$out/uni-$seed.seconds" "$uni" \
+    --receptor "$fixture/receptor.pdbqt" --scoring vina --seed "$seed" --num_modes 9 \
+    --center_x 11.634 --center_y 22.47 --center_z 5.8585 \
+    --size_x 22.854 --size_y 20.0 --size_z 20.0 \
+    --gpu_batch "$fixture/ligand.pdbqt" --search_mode balance --dir "$out/uni-$seed"
+done
+flock /tmp/fd-gpu-bench.lock /usr/bin/time -f %e -o "$out/fd-packed.seconds" "$fd" "${dock_args[@]}" \
+  --seeds 42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57 --out-dir "$out/fd-packed"
+```
+
+Use `load_case`, `graph_permutations` and `evaluate_poses` on the
+resulting PDBQT files against the checked-in `1hsg` fixture. Use the
+direct RMSD fields for the threshold and rate calculations.
+[Comparator source](compare_engines.py)
+
+Set and export `CARGO_OXIDE` to the pinned builder executable. Run it
+twice from the candidate checkout. Compare the two PTX and provenance
+files and assemble the same PTX for the static Blackwell resource report.
+
+```bash
+for run in 1 2; do
+  flock /tmp/fd-gpu-bench.lock env CARGO_NET_OFFLINE=true bash tools/build-kernels/build_rust_ptx.sh
+  cp kernels/rust-ptx/fd_cuda_kernels.ptx "$out/rust-ptx-$run.ptx"
+  cp kernels/rust-ptx/manifest.json "$out/rust-ptx-$run.json"
+done
+cmp "$out/rust-ptx-1.ptx" "$out/rust-ptx-2.ptx"
+cmp "$out/rust-ptx-1.json" "$out/rust-ptx-2.json"
+sha256sum "$out/rust-ptx-1.ptx" "$out/rust-ptx-2.ptx"
+ptxas -v -arch=sm_120 kernels/rust-ptx/fd_cuda_kernels.ptx -o "$out/fd_cuda_kernels.sm120.cubin"
+```
+
+The release verification commands use the candidate checkout and the pinned
+host toolchain. Run the CUDA lanes serially on the assigned device.
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+flock /tmp/fd-gpu-bench.lock cargo test --release --workspace --locked --offline
+flock /tmp/fd-gpu-bench.lock cargo test --release -p fd-cuda --locked --offline -- --include-ignored --test-threads=1
+flock /tmp/fd-gpu-bench.lock cargo test --release -p fd-cli --test dock_real_pdb --test screen_cli --locked --offline -- \
+  --ignored --test-threads=1 --skip live_two_device_screen_preserves_task_identity
+```
+
+## Wave O6 Archive (95da7a6 / PTX 9d0ab81d)
 
 ### Grid Build & Atomic Readback (P3: Lattice-Extent Receptor Culling + 4-byte `nonfinite_flag`)
 
@@ -71,16 +435,3 @@ These runs use the same receptor grid and `17k`-scale evaluation budget but are 
   - `cr06` (`3ptb` & `1hsg`, `batch=16, 256`): all 3-step and full convergence checks pass (`1hsg batch=256 Opt00Bfgs` `6.81x` faster than C++ thread at `mean_thread=-19.3447` vs `mean_warp=-19.3436`; `Opt01Lbfgs` `3.29x` faster at `-20.4456` vs `-20.4604`; `3ptb batch=16/256 Opt01Lbfgs` `2.95x` / `2.75x`).
 - **Colliding random-start trajectory divergence (observed evaluation-cap behavior & hypothesis):** Recorded in `local_evals_probe` of [`cr08_manifest.json`](cr08_manifest.json) (`3ptb,1stp s42`, `vina opt00`, `--local-evals 1,2,4,8,16`), `local_evals=1,2,4,8` showed `local_opt dE = 0.000` on both complexes (`grid_eval dE = 0.000`), while `mc` top-1 scores matched at `le=1,2,4` and diverged at `le=8` on `1stp` (`-3.6106` vs `-3.2056`) and at `le=16` on `3ptb` (`local_opt dE = 7.629e-6`, `top1` `-3.8125` vs `-4.1051`, growing up to `148.29 kcal/mol` on unconstrained 128-eval runs). Because `agreement_check` logs only final energy/pose deltas without intermediate gradients, Armijo decisions, or curvature resets, it remains a **hypothesis** that small FP32 rounding differences on colliding starts cross an Armijo or curvature-reset boundary between `8` and `16` evaluations.
 - **Honest CR-08 verdict:** Wave O6 closes both the FP64 stall and grid-readback regressions: Rust PTX (`--cuda-kernels rust`) now finishes in less wall time than CUDA C++ bundled PTX across all four host-MC sweeps (`1.037x–1.327x` geomean, `1.032x–1.338x` median), ties `19/48` `success@2A`, speeds grid build up `1.38x–2.86x` (`0.011–0.034 ms` atomic readback), and passes `cr01`, `cr02`, `cr05`, `cr06`, `cr07`, and `dock_real_pdb`. Retain CUDA C++ (`cpp`) as the validated default until broader target diversity, Compute Sanitizer checks, and `D-015` licensing are resolved before full CR-08 cutover.
-
-## Reproduce
-
-```bash
-export CARGO_TARGET_DIR=/tmp/fd-target-o6
-export PYTHONDONTWRITEBYTECODE=1
-for pair in "vina opt00" "vina opt01" "vinardo opt00" "vinardo opt01"; do
-  set -- $pair
-  flock /tmp/fd-gpu-bench.lock cargo run --release --locked --offline -p fd-cuda --example cr08_rust_vs_cpp_bench -- \
-    --cases 3ptb,1stp,1hsg,10gs --seeds 42,43,44 --scoring "$1" --optimizer "$2" --include-mc-chunk \
-    --json "/tmp/cr08_${1}_${2}.json"
-done
-```
