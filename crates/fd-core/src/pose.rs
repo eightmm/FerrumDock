@@ -428,6 +428,139 @@ pub struct MolecularKinematics {
     reference_coords: Vec<Vec3>,
     pivot_ref: Vec3,
     joints: Vec<TorsionJoint>,
+    /// Derived rigid-fragment ownership; `None` selects the reference path.
+    tree: Option<FragmentTree>,
+}
+
+/// Largest torsion count handled by the allocation-free fragment-tree passes.
+const TREE_MAX_JOINTS: usize = 64;
+const NO_JOINT: u32 = u32::MAX;
+
+/// Immutable ownership derived from the validated laminar joints. Fragment
+/// `k < T` is the rigid body moved by joint `k` and everything nested in it;
+/// fragment `T` is the root body.
+#[derive(Clone, Debug, PartialEq)]
+struct FragmentTree {
+    /// Nearest enclosing joint of each joint (`NO_JOINT` for the root body).
+    enclosing: Vec<u32>,
+    /// Deepest joint whose moving set contains each atom (`NO_JOINT` = root).
+    owner: Vec<u32>,
+}
+
+impl FragmentTree {
+    /// Build the tree, or return `None` when the moving sets are not strictly
+    /// nested the way a bond tree is (the reference path stays exact).
+    fn build(atoms: usize, joints: &[TorsionJoint]) -> Option<Self> {
+        if joints.len() > TREE_MAX_JOINTS {
+            return None;
+        }
+        let moving: Vec<BTreeSet<usize>> = joints
+            .iter()
+            .map(|j| j.moving_atoms.iter().copied().collect())
+            .collect();
+        let mut enclosing = vec![NO_JOINT; joints.len()];
+        for (k, j) in joints.iter().enumerate() {
+            for i in (0..k).rev() {
+                let ji = &joints[i];
+                let in_i = |a: usize| a == ji.child_atom || moving[i].contains(&a);
+                if in_i(j.parent_atom) && in_i(j.child_atom) {
+                    if !moving[k].is_subset(&moving[i]) {
+                        return None;
+                    }
+                    enclosing[k] = i as u32;
+                    break;
+                }
+            }
+        }
+        let mut owner = vec![NO_JOINT; atoms];
+        for (k, set) in moving.iter().enumerate() {
+            for &a in set {
+                owner[a] = k as u32;
+            }
+        }
+        // Every atom must be moved by exactly the chain of its owner's ancestors.
+        for (k, set) in moving.iter().enumerate() {
+            for &a in set {
+                let mut o = owner[a];
+                while o != NO_JOINT && o as usize != k {
+                    o = enclosing[o as usize];
+                }
+                if o == NO_JOINT {
+                    return None;
+                }
+            }
+        }
+        Some(Self { enclosing, owner })
+    }
+}
+
+/// `x -> m x + t`; `identity` marks the exact identity so untouched fragments
+/// are copied bit-for-bit.
+#[derive(Clone, Copy)]
+struct Affine {
+    m: [[f64; 3]; 3],
+    t: Vec3,
+    identity: bool,
+}
+
+impl Affine {
+    const IDENTITY: Self = Self {
+        m: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        t: Vec3::ZERO,
+        identity: true,
+    };
+
+    fn apply(&self, x: Vec3) -> Vec3 {
+        if self.identity {
+            return x;
+        }
+        mat_vec(&self.m, x) + self.t
+    }
+
+    /// `p -> o + r (self(p) - o)`: rotate the image about the point `o`.
+    fn rotated_about(&self, r: &[[f64; 3]; 3], o: Vec3) -> Self {
+        let mut m = [[0.0; 3]; 3];
+        for (i, row) in m.iter_mut().enumerate() {
+            for (j, v) in row.iter_mut().enumerate() {
+                *v = r[i][0] * self.m[0][j] + r[i][1] * self.m[1][j] + r[i][2] * self.m[2][j];
+            }
+        }
+        Self {
+            m,
+            t: o + mat_vec(r, self.t - o),
+            identity: false,
+        }
+    }
+}
+
+fn mat_vec(m: &[[f64; 3]; 3], v: Vec3) -> Vec3 {
+    Vec3::new(
+        m[0][0] * v.x + m[0][1] * v.y + m[0][2] * v.z,
+        m[1][0] * v.x + m[1][1] * v.y + m[1][2] * v.z,
+        m[2][0] * v.x + m[2][1] * v.y + m[2][2] * v.z,
+    )
+}
+
+/// Rodrigues rotation matrix about the unit axis `u`.
+fn axis_angle_matrix(u: Vec3, sin: f64, cos: f64) -> [[f64; 3]; 3] {
+    let k = 1.0 - cos;
+    [
+        [
+            cos + u.x * u.x * k,
+            u.x * u.y * k - u.z * sin,
+            u.x * u.z * k + u.y * sin,
+        ],
+        [
+            u.y * u.x * k + u.z * sin,
+            cos + u.y * u.y * k,
+            u.y * u.z * k - u.x * sin,
+        ],
+        [
+            u.z * u.x * k - u.y * sin,
+            u.z * u.y * k + u.x * sin,
+            cos + u.z * u.z * k,
+        ],
+    ]
 }
 fn dimension(expected: usize, actual: usize) -> Result<(), EvalError> {
     if expected != actual {
@@ -491,10 +624,12 @@ impl MolecularKinematics {
                 }
             }
         }
+        let tree = FragmentTree::build(reference_coords.len(), &joints);
         Ok(Self {
             reference_coords,
             pivot_ref,
             joints,
+            tree,
         })
     }
     /// Reference positions in prepared atom order.
@@ -509,7 +644,13 @@ impl MolecularKinematics {
     pub fn joints(&self) -> &[TorsionJoint] {
         &self.joints
     }
-    pub fn apply_pose(&self, pose: &Pose, out_coords: &mut [Vec3]) -> Result<(), EvalError> {
+    /// Sequential per-joint reference implementation: every joint rotates its
+    /// whole moving list. Kept as the independent oracle for [`Self::apply_pose`].
+    pub fn apply_pose_reference(
+        &self,
+        pose: &Pose,
+        out_coords: &mut [Vec3],
+    ) -> Result<(), EvalError> {
         pose.validate()?;
         dimension(self.joints.len(), pose.torsions.len())?;
         dimension(self.reference_coords.len(), out_coords.len())?;
@@ -538,15 +679,9 @@ impl MolecularKinematics {
         }
         Ok(())
     }
-    /// Convert Cartesian derivatives (not forces) into the derivative with
-    /// respect to a [`Pose::retract`] increment at zero, laid out as
-    /// `[translation (per angstrom), world rotation (per radian), torsions
-    /// (per radian)]`.
-    ///
-    /// Precondition: `current_coords == apply_pose(pose)`. Only lengths and
-    /// finiteness are checked; coordinates from another pose give a wrong
-    /// gradient without an error.
-    pub fn project_gradient(
+    /// Per-joint reference implementation of [`Self::project_gradient`]: the
+    /// torque of every joint is summed over its whole moving list.
+    pub fn project_gradient_reference(
         &self,
         pose: &Pose,
         current_coords: &[Vec3],
@@ -584,6 +719,169 @@ impl MolecularKinematics {
         }
         if !out_param_grad.iter().all(|v| v.is_finite()) {
             return Err(EvalError::NonFinite("projected gradient"));
+        }
+        Ok(())
+    }
+    /// Convert Cartesian derivatives (not forces) into the derivative with
+    /// respect to a [`Pose::retract`] increment at zero, laid out as
+    /// `[translation (per angstrom), world rotation (per radian), torsions
+    /// (per radian)]`.
+    ///
+    /// Precondition: `current_coords == apply_pose(pose)`. Only lengths and
+    /// finiteness are checked; coordinates from another pose give a wrong
+    /// gradient without an error.
+    pub fn project_gradient(
+        &self,
+        pose: &Pose,
+        current_coords: &[Vec3],
+        atom_gradients: &[Vec3],
+        out_param_grad: &mut [f64],
+    ) -> Result<(), EvalError> {
+        let args = (pose, current_coords, atom_gradients, out_param_grad);
+        match &self.tree {
+            None => self.project_gradient_reference(args.0, args.1, args.2, args.3),
+            Some(t) if self.joints.len() < 8 => self.project_gradient_tree::<9>(t, args),
+            Some(t) if self.joints.len() < 24 => self.project_gradient_tree::<25>(t, args),
+            Some(t) => self.project_gradient_tree::<{ TREE_MAX_JOINTS + 1 }>(t, args),
+        }
+    }
+
+    /// Tree pass with stack slots for `SLOTS - 1` joints plus the root body,
+    /// sized to the molecule so small ligands do not pay for the maximum.
+    fn project_gradient_tree<const SLOTS: usize>(
+        &self,
+        tree: &FragmentTree,
+        (pose, current_coords, atom_gradients, out_param_grad): (
+            &Pose,
+            &[Vec3],
+            &[Vec3],
+            &mut [f64],
+        ),
+    ) -> Result<(), EvalError> {
+        pose.validate()?;
+        dimension(self.joints.len(), pose.torsions.len())?;
+        dimension(self.reference_coords.len(), current_coords.len())?;
+        dimension(self.reference_coords.len(), atom_gradients.len())?;
+        dimension(pose.dof(), out_param_grad.len())?;
+        if !current_coords
+            .iter()
+            .chain(atom_gradients)
+            .all(|v| v.is_finite())
+        {
+            return Err(EvalError::NonFinite("coordinates or gradients"));
+        }
+        let n = self.joints.len();
+        // Fragment sums of g and (x - c) x g; slot `n` is the root body.
+        let c = self.pivot_ref + pose.translation;
+        let mut force = [Vec3::ZERO; SLOTS];
+        let mut moment = [Vec3::ZERO; SLOTS];
+        for ((&owner, &x), &g) in tree.owner.iter().zip(current_coords).zip(atom_gradients) {
+            let slot = if owner == NO_JOINT { n } else { owner as usize };
+            force[slot] = force[slot] + g;
+            moment[slot] = moment[slot] + (x - c).cross(g);
+        }
+        // Children have larger indices than their enclosing joint, so a
+        // reverse sweep completes each subtree before it is read or merged.
+        for (k, j) in self.joints.iter().enumerate().rev() {
+            let o = current_coords[j.child_atom];
+            let u = (o - current_coords[j.parent_atom]).try_normalize(1e-6)?;
+            out_param_grad[6 + k] = u.dot(moment[k] - (o - c).cross(force[k]));
+            let slot = match tree.enclosing[k] {
+                NO_JOINT => n,
+                e => e as usize,
+            };
+            force[slot] = force[slot] + force[k];
+            moment[slot] = moment[slot] + moment[k];
+        }
+        let (t, r) = (force[n], moment[n]);
+        out_param_grad[..6].copy_from_slice(&[t.x, t.y, t.z, r.x, r.y, r.z]);
+        if !out_param_grad.iter().all(|v| v.is_finite()) {
+            return Err(EvalError::NonFinite("projected gradient"));
+        }
+        Ok(())
+    }
+
+    /// Reference coordinates moved by `pose`. Each rigid fragment's rotation
+    /// is composed once with its enclosing fragment and every atom is
+    /// transformed once, so the cost is `O(atoms + joints)` instead of the sum
+    /// of all moving-subtree sizes. Agrees with [`Self::apply_pose_reference`]
+    /// to roundoff and copies the reference exactly for the identity pose.
+    pub fn apply_pose(&self, pose: &Pose, out_coords: &mut [Vec3]) -> Result<(), EvalError> {
+        match &self.tree {
+            None => self.apply_pose_reference(pose, out_coords),
+            Some(t) if self.joints.len() < 8 => self.apply_pose_tree::<9>(t, pose, out_coords),
+            Some(t) if self.joints.len() < 24 => self.apply_pose_tree::<25>(t, pose, out_coords),
+            Some(t) => self.apply_pose_tree::<{ TREE_MAX_JOINTS + 1 }>(t, pose, out_coords),
+        }
+    }
+
+    fn apply_pose_tree<const SLOTS: usize>(
+        &self,
+        tree: &FragmentTree,
+        pose: &Pose,
+        out_coords: &mut [Vec3],
+    ) -> Result<(), EvalError> {
+        pose.validate()?;
+        dimension(self.joints.len(), pose.torsions.len())?;
+        dimension(self.reference_coords.len(), out_coords.len())?;
+        let n = self.joints.len();
+        // Position of an axis atom just before joint `k` acts: an atom owned
+        // by `k` itself still sits in the enclosing fragment's frame.
+        let before = |cum: &[Affine], k: usize, a: usize| {
+            let owner = match tree.owner[a] {
+                o if o as usize == k => tree.enclosing[k],
+                o => o,
+            };
+            match owner {
+                NO_JOINT => self.reference_coords[a],
+                o => cum[o as usize].apply(self.reference_coords[a]),
+            }
+        };
+        // `cum[k]` is the torsion-only transform of fragment `k`; `cum[n]` is
+        // the root body and stays the identity.
+        let mut cum = [Affine::IDENTITY; SLOTS];
+        for (k, (j, &angle)) in self.joints.iter().zip(&pose.torsions).enumerate() {
+            let base = match tree.enclosing[k] {
+                NO_JOINT => Affine::IDENTITY,
+                e => cum[e as usize],
+            };
+            cum[k] = if angle == 0.0 {
+                base
+            } else {
+                let o = before(&cum, k, j.child_atom);
+                let u = (o - before(&cum, k, j.parent_atom)).try_normalize(1e-6)?;
+                let (s, c) = angle.sin_cos();
+                base.rotated_about(&axis_angle_matrix(u, s, c), o)
+            };
+        }
+        if pose.orientation != UnitQuaternion::IDENTITY || pose.translation != Vec3::ZERO {
+            let cols = [
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+            ]
+            .map(|e| pose.orientation.rotate_vec(e));
+            let g = [
+                [cols[0].x, cols[1].x, cols[2].x],
+                [cols[0].y, cols[1].y, cols[2].y],
+                [cols[0].z, cols[1].z, cols[2].z],
+            ];
+            for f in cum.iter_mut().take(n + 1) {
+                let mut q = f.rotated_about(&g, self.pivot_ref);
+                q.t = q.t + pose.translation;
+                *f = q;
+            }
+        }
+        for ((out, &x), &owner) in out_coords
+            .iter_mut()
+            .zip(&self.reference_coords)
+            .zip(&tree.owner)
+        {
+            let f = if owner == NO_JOINT { n } else { owner as usize };
+            *out = cum[f].apply(x);
+        }
+        if !out_coords.iter().all(|v| v.is_finite()) {
+            return Err(EvalError::NonFinite("transformed coordinates"));
         }
         Ok(())
     }
@@ -936,5 +1234,227 @@ mod tests {
         let mut invalid = Pose::identity(0);
         invalid.translation.x = f64::NAN;
         assert!(LocalChart::new(invalid).is_err());
+    }
+}
+
+#[cfg(test)]
+mod fragment_tree_tests {
+    use super::*;
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn unit(&mut self) -> f64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+        fn range(&mut self, lo: f64, hi: f64) -> f64 {
+            lo + (hi - lo) * self.unit()
+        }
+        fn index(&mut self, n: usize) -> usize {
+            ((self.unit() * n as f64) as usize).min(n - 1)
+        }
+        fn vec(&mut self, s: f64) -> Vec3 {
+            Vec3::new(self.range(-s, s), self.range(-s, s), self.range(-s, s))
+        }
+    }
+
+    /// Random bond tree; every `torsion_stride`-th bond is rotatable. `deep`
+    /// chains each atom to its predecessor so that torsions nest maximally.
+    fn random_molecule(
+        rng: &mut Lcg,
+        atoms: usize,
+        torsion_chance: f64,
+        deep: bool,
+    ) -> MolecularKinematics {
+        let mut parent = vec![0usize; atoms];
+        let mut coords = vec![Vec3::ZERO; atoms];
+        for i in 1..atoms {
+            parent[i] = if deep { i - 1 } else { rng.index(i) };
+            let d = rng.vec(1.0);
+            coords[i] = coords[parent[i]] + d * (1.5 / d.norm().max(0.3));
+        }
+        let mut joints = Vec::new();
+        for i in 1..atoms {
+            if rng.unit() >= torsion_chance {
+                continue;
+            }
+            let mut moving = vec![i];
+            let mut set = vec![false; atoms];
+            set[i] = true;
+            for a in i + 1..atoms {
+                if set[parent[a]] {
+                    set[a] = true;
+                    moving.push(a);
+                }
+            }
+            // Omit the axis atom now and then: both conventions are valid.
+            if rng.unit() < 0.3 {
+                moving.remove(0);
+            }
+            joints.push(TorsionJoint {
+                parent_atom: parent[i],
+                child_atom: i,
+                moving_atoms: moving,
+            });
+        }
+        let pivot = rng.vec(1.0);
+        MolecularKinematics::new(coords, pivot, joints).unwrap()
+    }
+
+    fn random_pose(rng: &mut Lcg, k: &MolecularKinematics, zero_every: usize) -> Pose {
+        let torsions = (0..k.joints.len())
+            .map(|i| {
+                if zero_every != 0 && i % zero_every == 0 {
+                    0.0
+                } else {
+                    rng.range(-PI, PI)
+                }
+            })
+            .collect();
+        Pose {
+            translation: rng.vec(40.0),
+            orientation: UnitQuaternion::from_rotation_vector(rng.vec(3.0)).unwrap(),
+            torsions,
+        }
+    }
+
+    fn close(a: Vec3, b: Vec3, tol: f64) -> bool {
+        (a - b).norm() <= tol
+    }
+
+    fn compare(k: &MolecularKinematics, pose: &Pose, rng: &mut Lcg) {
+        let n = k.reference_coords.len();
+        let mut fast = vec![Vec3::ZERO; n];
+        let mut slow = vec![Vec3::ZERO; n];
+        k.apply_pose(pose, &mut fast).unwrap();
+        k.apply_pose_reference(pose, &mut slow).unwrap();
+        for (a, b) in fast.iter().zip(&slow) {
+            assert!(close(*a, *b, 1e-12), "{a:?} vs {b:?}");
+        }
+        let grads: Vec<_> = (0..n).map(|_| rng.vec(2.0)).collect();
+        let mut g_fast = vec![0.0; pose.dof()];
+        let mut g_slow = vec![0.0; pose.dof()];
+        k.project_gradient(pose, &slow, &grads, &mut g_fast)
+            .unwrap();
+        k.project_gradient_reference(pose, &slow, &grads, &mut g_slow)
+            .unwrap();
+        for (i, (a, b)) in g_fast.iter().zip(&g_slow).enumerate() {
+            assert!(
+                (a - b).abs() <= 1e-11 * (1.0 + b.abs()),
+                "dof {i}: {a} vs {b}"
+            );
+        }
+    }
+
+    #[test]
+    fn fragment_tree_matches_reference_on_random_trees() {
+        let mut rng = Lcg(0x5eed);
+        for case in 0..300 {
+            let atoms = 2 + rng.index(40);
+            let chance = rng.range(0.0, 1.0);
+            let k = random_molecule(&mut rng, atoms, chance, case % 3 == 0);
+            assert!(k.joints.len() > 64 || k.tree.is_some());
+            for zero_every in [0, 2] {
+                let pose = random_pose(&mut rng, &k, zero_every);
+                compare(&k, &pose, &mut rng);
+            }
+        }
+    }
+
+    #[test]
+    fn deep_chain_with_extreme_poses_matches_reference() {
+        let mut rng = Lcg(7);
+        let k = random_molecule(&mut rng, 60, 1.0, true);
+        assert_eq!(k.joints.len(), 59);
+        for angle in [PI, -PI + 1e-12, 1e-12, 3.0] {
+            let mut pose = random_pose(&mut rng, &k, 0);
+            pose.torsions.iter_mut().for_each(|t| *t = angle);
+            pose.translation = Vec3::new(500.0, -300.0, 900.0);
+            compare(&k, &pose, &mut rng);
+        }
+    }
+
+    #[test]
+    fn identity_pose_copies_reference_exactly() {
+        let mut rng = Lcg(11);
+        let k = random_molecule(&mut rng, 25, 0.8, false);
+        let mut out = vec![Vec3::ZERO; 25];
+        k.apply_pose(&Pose::identity(k.joints.len()), &mut out)
+            .unwrap();
+        assert_eq!(out, k.reference_coords);
+    }
+
+    #[test]
+    fn rigid_single_fragment_and_zero_joint_molecules_work() {
+        let mut rng = Lcg(3);
+        for atoms in [1, 2, 5] {
+            let k = random_molecule(&mut rng, atoms, 0.0, false);
+            assert!(k.joints.is_empty() && k.tree.is_some());
+            let pose = random_pose(&mut rng, &k, 0);
+            compare(&k, &pose, &mut rng);
+        }
+    }
+
+    #[test]
+    fn more_than_sixty_four_joints_use_the_reference_path() {
+        let mut rng = Lcg(5);
+        let k = random_molecule(&mut rng, 90, 1.0, true);
+        assert!(k.joints.len() > TREE_MAX_JOINTS && k.tree.is_none());
+        let pose = random_pose(&mut rng, &k, 0);
+        compare(&k, &pose, &mut rng);
+    }
+
+    #[test]
+    fn moving_set_outside_its_enclosing_joint_is_rejected_by_validation() {
+        // Joint 1 would move atom 1, the axis atom of joint 0. Validation
+        // already rejects this, so a built tree always has strictly nested
+        // moving sets and `tree == None` only happens above the joint cap.
+        let coords = vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(2.0, 1.0, 0.0),
+            Vec3::new(3.0, 1.0, 1.0),
+        ];
+        let joints = vec![
+            TorsionJoint {
+                parent_atom: 0,
+                child_atom: 1,
+                moving_atoms: vec![2, 3],
+            },
+            TorsionJoint {
+                parent_atom: 2,
+                child_atom: 3,
+                moving_atoms: vec![1],
+            },
+        ];
+        assert!(MolecularKinematics::new(coords, Vec3::ZERO, joints).is_err());
+    }
+
+    #[test]
+    fn singular_axis_errors_match_the_reference_path() {
+        let mut rng = Lcg(9);
+        let k = random_molecule(&mut rng, 12, 1.0, true);
+        let pose = random_pose(&mut rng, &k, 0);
+        let n = k.reference_coords.len();
+        let mut out = vec![Vec3::ZERO; n];
+        // Collapse the axis of the last joint after its ancestors act.
+        let mut bad = pose.clone();
+        bad.torsions[0] = f64::NAN;
+        assert!(k.apply_pose(&bad, &mut out).is_err());
+        assert!(k.apply_pose_reference(&bad, &mut out).is_err());
+        let zero_grad = vec![Vec3::ZERO; n];
+        let mut slow = vec![Vec3::ZERO; n];
+        k.apply_pose_reference(&pose, &mut slow).unwrap();
+        slow[k.joints[3].child_atom] = slow[k.joints[3].parent_atom];
+        let mut grad = vec![0.0; pose.dof()];
+        assert!(k
+            .project_gradient(&pose, &slow, &zero_grad, &mut grad)
+            .is_err());
+        assert!(k
+            .project_gradient_reference(&pose, &slow, &zero_grad, &mut grad)
+            .is_err());
     }
 }
