@@ -23,13 +23,13 @@
   "cuda_rust_commit": "32b93c104dc6e6445a9884f8e16f4862f2da951f",
   "rustc_version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
   "rustup_toolchain": "1.99.1",
-  "source_sha256": "d859ac1fb77babc64aa29f1e2e5006e4659f29ea6f801b0058554b59a8508fc2",
+  "source_sha256": "8487d5d1bea2b2c94624bf29c1327e8a2093caab78a81283c86ba00693472a8a",
   "source_files": {
     ".cargo/config.toml": "1ee7a970b1a9e83f60a065527089d5465394017ba01e405b659991c05475253b",
     "Cargo.lock": "9c644bd6bd49acb574bdcf958fe245ae3c6f68833be5c9190cfd1d444c6ec045",
     "Cargo.toml": "e840f5ead198c5d79bc5e3bc9e8d191577a41a2bd301bbfc11890a6eed7f8f13",
     "rust-toolchain.toml": "2dbd2bff5dc50353b867bdf4ef4d747ae2243ea14d4ba89ed8e4fa347c9fe23b",
     "src/abi.rs": "8bb2146bb600e566fbbfac87652d80ac2ae420834b43066663a38287b5e6abf9",
-    "src/lib.rs": "dfc72473085a566c3bab8766e1e16b3a7c2fda265a47efd9ec4a83fe9ee2ceab"
+    "src/lib.rs": "26d9efb075264acf034561be12ddce7ac51ac3cafa0b9300c54c5b93b9305ecf"
   }
 }

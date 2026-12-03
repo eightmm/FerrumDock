@@ -1299,7 +1299,7 @@ mod local_opt {
         (so as f32, co as f32)
     }
 
-    /// Pure-FP32 Cody-Waite FMA range-reduced `sincos(x)` returning `(sin(x), cos(x))` (~1.43 ULP max measured error over `f32` hot range `|x| <= 105_615`).
+    /// Pure-FP32 Cody-Waite FMA range-reduced `sincos(x)` for the `|x| <= 105_615` hot path (falls back to `f64` outside).
     #[inline(always)]
     fn sincos_f32(x: f32) -> (f32, f32) {
         if !(abs_f32(x) <= 105_615.0_f32) {
