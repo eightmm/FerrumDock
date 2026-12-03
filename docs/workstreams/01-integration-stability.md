@@ -216,3 +216,44 @@ The following is the owner-directed execution order for fixed-parameter classica
 
 All existing workstream PRs are implementation plans unless their actual diff contains code (notably #39, #41 and #42). Do not count a plan merge, a green CPU compile or an ignored GPU test as measured capability. Do not auto-merge or promote defaults. At audit time main 890fb4d6 still had a failing 3PTB refinement shortlist assertion. New #41/#42 checks were queued/in progress; live GPU validation was not performed by this audit. #42 is intentionally partial: it does not close all pinned-memory and failed-synchronization soundness questions. Preserve C++ reference and fixed scoring parameters; no scientific approximation without a separate documented experiment.
 
+<!-- ferrumdock-na-solvation-contract-v1 -->
+## Owner-requested readiness: RNA/DNA receptors and solvation — 2026-12-03
+
+Prepare the existing PR contracts now for a rigid protein/RNA/DNA/mixed
+receptor and a flexible small molecule, including explicit solvation.
+**This is design readiness; the execution/search/kernel priority above is
+unchanged.** No new competing workstream, second atom representation,
+implementation/default change or activation of #40 is implied.
+
+Main was rechecked at
+[e0e35952](https://github.com/eightmm/FerrumDock/commit/e0e359527fc83a95e00cde09428135e596ae837d),
+which already includes PreparedDirectEvaluator hardening. The 890fb4d6
+failure/CI statements above are historical observations, not a claim about
+this newer SHA's CI status. Refresh current main and PR heads before each
+code increment rather than reproducing work already merged.
+
+| Existing PR | Contract added and implementation boundary |
+| --- | --- |
+| [#28 WS09](https://github.com/eightmm/FerrumDock/pull/28) | Canonical solvent-aware profile: consistent direct electrostatics, bound-minus-unbound polar/nonpolar solvation, fixed-reference aqueous ligand strain, correction/double-counting rules, fixed water/ion states, full derivatives and CPU-before-device gates. |
+| [#30 WS11](https://github.com/eightmm/FerrumDock/pull/30) | Same graph with explicit polymer links/termini, base/phosphate/H/charge features, compatible solvent parameter coverage, source maps and versioned schema/cache identity. Current raw protein helper is not NA preparation. |
+| [#22 WS03](https://github.com/eightmm/FerrumDock/pull/22) | Composition/profile/environment/reference capability and component ledger, isolated receptor constants versus pose-dependent solvent scratch, preflight and per-operation/backend support. |
+| [#31 WS12](https://github.com/eightmm/FerrumDock/pull/31) | Small chemistry/Born/thermodynamic/gradient/reference fixtures; independent numerical parity separate from biological/model evidence. |
+| [#39 reference implementation](https://github.com/eightmm/FerrumDock/pull/39) | Preserve the current S0/partial S1 increment. Its screened formal-charge term is not solvation; a later solvent implementation needs its own version and the #28/#30 gates. |
+
+Use existing/synthetic fixtures and fixed documented parameters when these
+increments become eligible. First agree preparation/parameter and reference
+contracts; then a narrow CPU solvent oracle, explicit score-only integration,
+validated minimization/search and finally exact or separately declared
+accelerated/device paths. This sequence fits the existing #28/#39 reference
+lane and shared #22/#30/#31 ownership; it does not require completing the
+extension before current kernel/search improvements or a narrower release.
+
+Retained waters/site ions have fixed membership in the first prospective
+profile. Variable water occupancy, Mg dehydration/inner-sphere coordination
+without a validated model, ion exchange, protonation populations and flexible
+nucleic-acid motion remain explicitly unsupported/deferred. No full binding
+free-energy or universal RNA/DNA docking claim arises from atomic notation.
+
+This update changes only workstream plan documents and PR descriptions.
+No source code, tests, benchmark runs, data acquisition, parameter fitting,
+main-branch update, merge or release promotion is performed.
