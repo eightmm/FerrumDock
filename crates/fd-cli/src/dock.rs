@@ -35,7 +35,7 @@ use fd_optim::mc_search::{
 use fd_optim::rmsd::{
     cluster_top_k, compute_rmsd, direct_rmsd, AutomorphismGroup, ChiralCenterConstraint,
     ClusteringConfig, DiversePoseCandidate, DoubleBondConstraint, DoubleBondParity, GraphNodeLabel,
-    RmsdMetric, RmsdSymmetryStatus, StereoConstraints, StereoParity, DEFAULT_RMSD_CUTOFF_ANGSTROM,
+    RmsdError, RmsdMetric, StereoConstraints, StereoParity, DEFAULT_RMSD_CUTOFF_ANGSTROM,
 };
 use fd_optim::search_strategy::{run_strategy, StrategyConfig};
 use fd_optim::MAX_BFGS_DIMENSION;
@@ -856,7 +856,7 @@ fn are_acyclic_branches_stereo_equiv(
 /// para-stereocenters (e.g. 1,4-dimethylcyclohexane) while leaving achiral
 /// symmetric branches (tert-butyl, isopropyl, gem-dimethyl, benzhydryl)
 /// unconstrained. Returns `(constraints, branch_search_bounded)`.
-#[allow(dead_code)]
+#[cfg(test)]
 fn derive_stereo_constraints(
     ligand: &PreparedMolecule,
     heavy_indices: &[usize],
@@ -1231,19 +1231,336 @@ fn derive_stereo_constraints_with_limit(
     )
 }
 
+const MAX_ENUM_VISITS: usize = 250_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EnumFallback {
+    Exact,
+    AutomorphismCap,
+    VisitCap,
+    RawFallback,
+}
+
+/// Enumerate stereo-constrained graph automorphisms using global WL colors,
+/// connected DFS vertex ordering per component, and a hard partial-assignment
+/// visit budget so reordered paths (e.g. C30 alkanes) never stall and bounded
+/// searches surface explicit approximate provenance.
+fn enumerate_stereo_automorphisms(
+    labels: &[GraphNodeLabel],
+    bonds: &[(usize, usize, u8)],
+    stereo: &StereoConstraints,
+    max_automorphisms: usize,
+    visit_limit: usize,
+) -> Result<(AutomorphismGroup, EnumFallback), RmsdError> {
+    let n = labels.len();
+    if n == 0 {
+        return Err(RmsdError::EmptyCoordinates);
+    }
+    let mut adj: Vec<BTreeMap<usize, u8>> = vec![BTreeMap::new(); n];
+    for &(a, b, tag) in bonds {
+        if a >= n || b >= n || a == b {
+            return Err(RmsdError::InvalidInput("invalid bond endpoint in graph"));
+        }
+        if adj[a].insert(b, tag).is_some() {
+            return Err(RmsdError::InvalidInput("duplicate bond in graph"));
+        }
+        adj[b].insert(a, tag);
+    }
+    stereo.validate(n)?;
+    if max_automorphisms == 0 || visit_limit == 0 {
+        return Ok((AutomorphismGroup::identity(n)?, EnumFallback::RawFallback));
+    }
+
+    let wl_colors = wl_heavy_colors(labels, bonds);
+
+    let mut atom_eq_class: Vec<Option<u32>> = vec![None; n];
+    for eq in &stereo.equivalence_classes {
+        for &atom in &eq.atom_indices {
+            atom_eq_class[atom] = Some(eq.class_id);
+        }
+    }
+
+    let mut chiral_by_center: Vec<Option<&ChiralCenterConstraint>> = vec![None; n];
+    let mut chiral_involved: Vec<Vec<&ChiralCenterConstraint>> = vec![Vec::new(); n];
+    for center in &stereo.tetrahedral_centers {
+        chiral_by_center[center.center_atom] = Some(center);
+        chiral_involved[center.center_atom].push(center);
+        for &nb in &center.neighbors {
+            chiral_involved[nb].push(center);
+        }
+    }
+
+    let mut double_bonds_by_pair: BTreeMap<(usize, usize), &DoubleBondConstraint> = BTreeMap::new();
+    let mut double_bonds_incident: Vec<Vec<&DoubleBondConstraint>> = vec![Vec::new(); n];
+    let mut double_bonds_involved: Vec<Vec<&DoubleBondConstraint>> = vec![Vec::new(); n];
+    for db in &stereo.double_bonds {
+        let pair = (db.atom_a.min(db.atom_b), db.atom_a.max(db.atom_b));
+        double_bonds_by_pair.insert(pair, db);
+        double_bonds_incident[db.atom_a].push(db);
+        double_bonds_incident[db.atom_b].push(db);
+        double_bonds_involved[db.atom_a].push(db);
+        double_bonds_involved[db.atom_b].push(db);
+        if let Some(ra) = db.ref_a {
+            double_bonds_involved[ra].push(db);
+        }
+        if let Some(rb) = db.ref_b {
+            double_bonds_involved[rb].push(db);
+        }
+    }
+
+    #[derive(Clone, PartialEq, Eq)]
+    struct EnumAtomSig {
+        wl_color: usize,
+        eq_class: Option<u32>,
+        chiral_sig: Option<(bool, usize, bool)>,
+        db_sig: Vec<(u8, bool)>,
+    }
+
+    let signatures: Vec<EnumAtomSig> = (0..n)
+        .map(|i| {
+            let chiral_sig = chiral_by_center[i].map(|c| {
+                (
+                    c.implicit_hydrogen,
+                    c.neighbors.len(),
+                    c.parity != StereoParity::Unspecified,
+                )
+            });
+            let mut db_sig: Vec<(u8, bool)> = double_bonds_incident[i]
+                .iter()
+                .map(|db| {
+                    let family = match db.stereo {
+                        DoubleBondParity::E | DoubleBondParity::Z => 1,
+                        DoubleBondParity::Cis | DoubleBondParity::Trans => 2,
+                        DoubleBondParity::None => 3,
+                        DoubleBondParity::Unspecified => 4,
+                    };
+                    (family, db.ref_a.is_some() && db.ref_b.is_some())
+                })
+                .collect();
+            db_sig.sort();
+            EnumAtomSig {
+                wl_color: wl_colors[i],
+                eq_class: atom_eq_class[i],
+                chiral_sig,
+                db_sig,
+            }
+        })
+        .collect();
+
+    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..n {
+        for j in 0..n {
+            if signatures[i] == signatures[j] {
+                buckets[i].push(j);
+            }
+        }
+        if let Some(pos) = buckets[i].iter().position(|&x| x == i) {
+            buckets[i].swap(0, pos);
+        }
+    }
+
+    let mut anchors: Vec<usize> = (0..n).collect();
+    anchors.sort_by_key(|&i| {
+        let is_stereo = chiral_by_center[i].is_some()
+            || !chiral_involved[i].is_empty()
+            || !double_bonds_involved[i].is_empty();
+        (buckets[i].len(), !is_stereo, usize::MAX - adj[i].len(), i)
+    });
+
+    let mut visited_ord = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    fn push_enum_dfs_order(
+        u: usize,
+        adj: &[BTreeMap<usize, u8>],
+        buckets: &[Vec<usize>],
+        visited_ord: &mut [bool],
+        order: &mut Vec<usize>,
+    ) {
+        let mut children: Vec<usize> = adj[u]
+            .keys()
+            .copied()
+            .filter(|&nb| !visited_ord[nb])
+            .collect();
+        children.sort_by_key(|&nb| (buckets[nb].len(), usize::MAX - adj[nb].len(), nb));
+        for nb in children {
+            if visited_ord[nb] {
+                continue;
+            }
+            visited_ord[nb] = true;
+            order.push(nb);
+            push_enum_dfs_order(nb, adj, buckets, visited_ord, order);
+        }
+    }
+    for &anchor in &anchors {
+        if !visited_ord[anchor] {
+            visited_ord[anchor] = true;
+            order.push(anchor);
+            push_enum_dfs_order(anchor, &adj, &buckets, &mut visited_ord, &mut order);
+        }
+    }
+
+    let mut perm = vec![usize::MAX; n];
+    let mut used = vec![false; n];
+    let mut permutations = Vec::new();
+    let mut automorphism_capped = false;
+    let mut visit_bounded = false;
+
+    struct EnumCtx<'a> {
+        order: &'a [usize],
+        adj: &'a [BTreeMap<usize, u8>],
+        buckets: &'a [Vec<usize>],
+        chiral_by_center: &'a [Option<&'a ChiralCenterConstraint>],
+        chiral_involved: &'a [Vec<&'a ChiralCenterConstraint>],
+        double_bonds_by_pair: &'a BTreeMap<(usize, usize), &'a DoubleBondConstraint>,
+        double_bonds_involved: &'a [Vec<&'a DoubleBondConstraint>],
+        max_automorphisms: usize,
+        visit_limit: usize,
+        visits: usize,
+        perm: &'a mut [usize],
+        used: &'a mut [bool],
+        permutations: &'a mut Vec<Vec<usize>>,
+        automorphism_capped: &'a mut bool,
+        visit_bounded: &'a mut bool,
+    }
+
+    fn dfs_enum(depth: usize, ctx: &mut EnumCtx<'_>) {
+        if *ctx.automorphism_capped || *ctx.visit_bounded {
+            return;
+        }
+        ctx.visits += 1;
+        if ctx.visits > ctx.visit_limit {
+            *ctx.visit_bounded = true;
+            return;
+        }
+        if depth == ctx.order.len() {
+            if ctx.permutations.len() >= ctx.max_automorphisms {
+                *ctx.automorphism_capped = true;
+                return;
+            }
+            ctx.permutations.push(ctx.perm.to_vec());
+            return;
+        }
+        let u = ctx.order[depth];
+        for &v in &ctx.buckets[u] {
+            if ctx.used[v] {
+                continue;
+            }
+            let adj_ok = ctx.adj[u].iter().all(|(&u_nb, &tag)| {
+                let v_nb = ctx.perm[u_nb];
+                v_nb == usize::MAX || ctx.adj[v].get(&v_nb) == Some(&tag)
+            });
+            if !adj_ok {
+                continue;
+            }
+            ctx.perm[u] = v;
+            ctx.used[v] = true;
+
+            let chiral_ok = ctx.chiral_involved[u]
+                .iter()
+                .all(|center| local_chiral_ready(ctx.perm, center, ctx.chiral_by_center));
+            let db_ok = chiral_ok
+                && ctx.double_bonds_involved[u]
+                    .iter()
+                    .all(|db| local_double_bond_ready(ctx.perm, db, ctx.double_bonds_by_pair));
+            if db_ok {
+                dfs_enum(depth + 1, ctx);
+            }
+
+            ctx.used[v] = false;
+            ctx.perm[u] = usize::MAX;
+            if *ctx.automorphism_capped || *ctx.visit_bounded {
+                return;
+            }
+        }
+    }
+
+    let mut ctx = EnumCtx {
+        order: &order,
+        adj: &adj,
+        buckets: &buckets,
+        chiral_by_center: &chiral_by_center,
+        chiral_involved: &chiral_involved,
+        double_bonds_by_pair: &double_bonds_by_pair,
+        double_bonds_involved: &double_bonds_involved,
+        max_automorphisms,
+        visit_limit,
+        visits: 0,
+        perm: &mut perm,
+        used: &mut used,
+        permutations: &mut permutations,
+        automorphism_capped: &mut automorphism_capped,
+        visit_bounded: &mut visit_bounded,
+    };
+    dfs_enum(0, &mut ctx);
+
+    if permutations.is_empty() {
+        Ok((AutomorphismGroup::identity(n)?, EnumFallback::RawFallback))
+    } else if automorphism_capped {
+        Ok((
+            AutomorphismGroup {
+                atom_count: n,
+                permutations,
+                exact: false,
+            },
+            EnumFallback::AutomorphismCap,
+        ))
+    } else if visit_bounded {
+        Ok((
+            AutomorphismGroup {
+                atom_count: n,
+                permutations,
+                exact: false,
+            },
+            EnumFallback::VisitCap,
+        ))
+    } else {
+        Ok((
+            AutomorphismGroup {
+                atom_count: n,
+                permutations,
+                exact: true,
+            },
+            EnumFallback::Exact,
+        ))
+    }
+}
+
 fn build_rmsd_metric(
     ligand: &PreparedMolecule,
     heavy_indices: &[usize],
     kind: RmsdMetricKind,
 ) -> Result<RmsdMetricInfo, (u8, String)> {
-    build_rmsd_metric_with_visit_limit(ligand, heavy_indices, kind, MAX_BRANCH_ISO_VISITS)
+    build_rmsd_metric_with_limits(
+        ligand,
+        heavy_indices,
+        kind,
+        MAX_BRANCH_ISO_VISITS,
+        MAX_ENUM_VISITS,
+    )
 }
 
+#[cfg(test)]
 fn build_rmsd_metric_with_visit_limit(
     ligand: &PreparedMolecule,
     heavy_indices: &[usize],
     kind: RmsdMetricKind,
     branch_visit_limit: usize,
+) -> Result<RmsdMetricInfo, (u8, String)> {
+    build_rmsd_metric_with_limits(
+        ligand,
+        heavy_indices,
+        kind,
+        branch_visit_limit,
+        MAX_ENUM_VISITS,
+    )
+}
+
+fn build_rmsd_metric_with_limits(
+    ligand: &PreparedMolecule,
+    heavy_indices: &[usize],
+    kind: RmsdMetricKind,
+    branch_visit_limit: usize,
+    enum_visit_limit: usize,
 ) -> Result<RmsdMetricInfo, (u8, String)> {
     match kind {
         RmsdMetricKind::Direct => {
@@ -1380,11 +1697,12 @@ fn build_rmsd_metric_with_visit_limit(
                 &graph_adj,
                 branch_visit_limit,
             );
-            let (mut group, status) = AutomorphismGroup::compute_stereo(
+            let (mut group, enum_fallback) = enumerate_stereo_automorphisms(
                 &graph_labels,
                 &graph_bonds,
                 &stereo,
                 MAX_RMSD_AUTOMORPHISMS,
+                enum_visit_limit,
             )
             .map_err(|e| {
                 exec_err(format!(
@@ -1409,13 +1727,13 @@ fn build_rmsd_metric_with_visit_limit(
                     exact: group.exact,
                 };
             }
-            let (mut group, symmetry_fallback) = match status {
-                RmsdSymmetryStatus::RawFallback => (
+            let (mut group, symmetry_fallback) = match enum_fallback {
+                EnumFallback::RawFallback => (
                     AutomorphismGroup::identity(heavy_indices.len())
                         .map_err(|e| exec_err(format!("symmetry RMSD fallback failed: {e}")))?,
                     Some("raw-direct-fallback"),
                 ),
-                RmsdSymmetryStatus::Bounded { .. } => {
+                EnumFallback::AutomorphismCap => {
                     if group.permutations.is_empty() {
                         (
                             AutomorphismGroup::identity(heavy_indices.len()).map_err(|e| {
@@ -1427,7 +1745,19 @@ fn build_rmsd_metric_with_visit_limit(
                         (group, Some("bounded-automorphism-cap-1024"))
                     }
                 }
-                RmsdSymmetryStatus::Exact { .. } => {
+                EnumFallback::VisitCap => {
+                    if group.permutations.is_empty() {
+                        (
+                            AutomorphismGroup::identity(heavy_indices.len()).map_err(|e| {
+                                exec_err(format!("symmetry RMSD fallback failed: {e}"))
+                            })?,
+                            Some("raw-direct-fallback"),
+                        )
+                    } else {
+                        (group, Some("bounded-automorphism-visit-cap"))
+                    }
+                }
+                EnumFallback::Exact => {
                     if group.permutations.is_empty() {
                         (
                             AutomorphismGroup::identity(heavy_indices.len()).map_err(|e| {
@@ -8591,6 +8921,52 @@ mod tests {
             Some("bounded-branch-stereo-equivalence")
         );
         assert_eq!(dend_bounded.automorphism_count, 4);
+
+        // (6) Reordered linear 30-carbon alkane [0, 29, 1, 28, 2, 4, ..., 26, 3, 5, ..., 27]:
+        //     WL colors + connected DFS enumeration resolves exact 2-fold symmetry without
+        //     factorial backtracking; an exhausted enumeration visit budget also marks exact=false.
+        let mut perm_order = vec![0usize, 29, 1, 28];
+        for i in (2..=26).step_by(2) {
+            perm_order.push(i);
+        }
+        for i in (3..=27).step_by(2) {
+            perm_order.push(i);
+        }
+        let mut c30_pos = vec![0usize; 30];
+        for (new_idx, &path_pos) in perm_order.iter().enumerate() {
+            c30_pos[path_pos] = new_idx;
+        }
+        let mut c30_atoms = vec![(Element::C, Vec3::ZERO); 30];
+        for (path_pos, &atom_idx) in c30_pos.iter().enumerate() {
+            c30_atoms[atom_idx] = (Element::C, Vec3::new((path_pos as f64) * 1.4, 0.0, 0.0));
+        }
+        let c30_bonds: Vec<(usize, usize, fd_chem::BondOrder)> = (0..29)
+            .map(|p| (c30_pos[p], c30_pos[p + 1], fd_chem::BondOrder::Single))
+            .collect();
+        let c30_mol = make_synthetic_molecule_from_template(&template, &c30_atoms, &c30_bonds);
+        let c30_heavy: Vec<usize> = (0..30).collect();
+        let c30_info = build_rmsd_metric(&c30_mol, &c30_heavy, RmsdMetricKind::Symmetry)
+            .expect("reordered C30 symmetry RMSD");
+        assert!(c30_info.exact);
+        assert!(c30_info.symmetry_fallback.is_none());
+        assert_eq!(c30_info.automorphism_count, 2);
+
+        let enum_bounded = build_rmsd_metric_with_limits(
+            &cap_mol,
+            &cap_heavy,
+            RmsdMetricKind::Symmetry,
+            MAX_BRANCH_ISO_VISITS,
+            64,
+        )
+        .expect("bounded enumeration visit cap");
+        assert!(!enum_bounded.exact);
+        assert_eq!(enum_bounded.metric_name, "automorphism-capped-rmsd");
+        assert_eq!(
+            enum_bounded.symmetry_fallback,
+            Some("bounded-automorphism-visit-cap")
+        );
+        assert!(enum_bounded.automorphism_count >= 1);
+        assert!(enum_bounded.automorphism_count < MAX_RMSD_AUTOMORPHISMS);
     }
 
     #[test]
