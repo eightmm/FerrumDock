@@ -3264,6 +3264,14 @@ pub(crate) struct SearchRun {
     charge: GridCharge,
 }
 
+/// Direct-refinement work spent by a finish call, kept even when a later
+/// formatting or publication step fails so callers can still account for it.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct RefinementSpend {
+    pub(crate) direct_evaluations: usize,
+    pub(crate) ms: f64,
+}
+
 /// Outcome of a completed run that wrote its artifacts.
 pub(crate) struct DockSummary {
     pub(crate) modes_written: usize,
@@ -4775,6 +4783,32 @@ impl PreparedDock {
         refine_direct: RefineDirectMode,
         refine_selection: Option<RefinementSelection>,
     ) -> Result<DockSummary, (u8, String)> {
+        self.finish_nodes_with_refinement_spend(
+            grid_nodes,
+            run,
+            grid_cache,
+            clock,
+            refine_direct,
+            refine_selection,
+            &mut RefinementSpend::default(),
+        )
+    }
+
+    /// [`Self::finish_nodes_with_refinement`] that also reports the direct
+    /// refinement work performed in `spend`, on success and on every later
+    /// failure (formatting, artifact or manifest writing). A refinement that
+    /// itself fails part-way still reports the evaluations it made.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_nodes_with_refinement_spend(
+        &self,
+        grid_nodes: [usize; 3],
+        run: SearchRun,
+        grid_cache: &str,
+        clock: TotalClock,
+        refine_direct: RefineDirectMode,
+        refine_selection: Option<RefinementSelection>,
+        spend: &mut RefinementSpend,
+    ) -> Result<DockSummary, (u8, String)> {
         let cfg = &self.cfg;
         let out_dir = Path::new(&cfg.out_dir);
         let SearchRun {
@@ -4991,29 +5025,34 @@ impl PreparedDock {
             }
             RefineDirectMode::Rescore | RefineDirectMode::Minimize => {
                 let refine_start = Instant::now();
-                let selected;
-                let candidates = if let Some(selection) = refine_selection {
-                    selected = cluster_top_k(
-                        &search.candidates,
-                        &ClusteringConfig {
-                            max_modes: selection.top_k,
-                            rmsd_cutoff: selection.rmsd_cutoff_angstrom,
-                            metric: self.search_cfg.rmsd_metric.clone(),
-                            ..ClusteringConfig::default()
-                        },
+                let refined = (|| {
+                    let selected;
+                    let candidates = if let Some(selection) = refine_selection {
+                        selected = cluster_top_k(
+                            &search.candidates,
+                            &ClusteringConfig {
+                                max_modes: selection.top_k,
+                                rmsd_cutoff: selection.rmsd_cutoff_angstrom,
+                                metric: self.search_cfg.rmsd_metric.clone(),
+                                ..ClusteringConfig::default()
+                            },
+                        )
+                        .map_err(exec_err)?;
+                        selected.as_slice()
+                    } else {
+                        &search.candidates
+                    };
+                    self.refine_candidates_direct(
+                        candidates,
+                        refine_direct,
+                        torsion_acc,
+                        rotor_weight,
+                        spend,
                     )
-                    .map_err(exec_err)?;
-                    selected.as_slice()
-                } else {
-                    &search.candidates
-                };
-                let outcome = self.refine_candidates_direct(
-                    candidates,
-                    refine_direct,
-                    torsion_acc,
-                    rotor_weight,
-                )?;
+                })();
                 let refine_direct_ms = refine_start.elapsed().as_secs_f64() * 1000.0;
+                spend.ms = refine_direct_ms;
+                let outcome = refined?;
                 (
                     outcome.pose_records,
                     outcome.pose_refinements,
@@ -5131,6 +5170,27 @@ impl PreparedDock {
         mode: RefineDirectMode,
         torsion_acc: TorsionAccounting,
         rotor_weight: f64,
+        spend: &mut RefinementSpend,
+    ) -> Result<DirectRefineOutcome, (u8, String)> {
+        let direct_evaluator = CpuDirectEvaluator::new(&self.system, &self.heavy_indices);
+        let result = self.refine_candidates_direct_with(
+            &direct_evaluator,
+            candidates,
+            mode,
+            torsion_acc,
+            rotor_weight,
+        );
+        spend.direct_evaluations = direct_evaluator.observed_evaluations.get();
+        result
+    }
+
+    fn refine_candidates_direct_with(
+        &self,
+        direct_evaluator: &CpuDirectEvaluator<'_>,
+        candidates: &[CandidatePose],
+        mode: RefineDirectMode,
+        torsion_acc: TorsionAccounting,
+        rotor_weight: f64,
     ) -> Result<DirectRefineOutcome, (u8, String)> {
         let best_grid_intra = candidates[0].energy.intramolecular;
         let best_grid_score = report_score(
@@ -5143,7 +5203,6 @@ impl PreparedDock {
         )
         .map_err(exec_err)?;
 
-        let direct_evaluator = CpuDirectEvaluator::new(&self.system, &self.heavy_indices);
         let direct_eval_cap = self
             .resolved_local_evals
             .min(MAX_DIRECT_REFINE_EVALS_PER_POSE);
@@ -5178,7 +5237,7 @@ impl PreparedDock {
             let direct_pre_score = base_eval.energy.search_objective;
             let minimized = if mode == RefineDirectMode::Minimize {
                 self.try_minimize_candidate_direct(
-                    &direct_evaluator,
+                    direct_evaluator,
                     &cand.pose,
                     direct_pre_score,
                     base_violation,
@@ -7881,6 +7940,7 @@ mod tests {
                 RefineDirectMode::Minimize,
                 torsion_acc,
                 rotor_weight,
+                &mut RefinementSpend::default(),
             )
             .unwrap();
         assert_eq!(

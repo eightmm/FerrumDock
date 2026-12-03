@@ -37,9 +37,10 @@ use crate::dock::{
     parse_pos_usize, remove_stale_artifacts, usage_err, validate_cuda_execution_options,
     validate_search_strategy_options, BackendKind, BoxSpec, BudgetValue, CudaKernelsKind,
     CudaMappingKind, DockArgs, DockGrid, GridCharge, HomogeneousBatchKey, PreparedDock,
-    RefineDirectMode, ResidentGroupInput, RmsdMetricKind, ScoringKind, SearchFailure, SearchRun,
-    SearchStrategyKind, TotalClock, DEFAULT_EXHAUSTIVENESS, DEFAULT_NUM_MODES, DEFAULT_SEED,
-    DEFAULT_SPACING, MAX_CONCURRENT_RESIDENT_STREAMS, REFINE_RMSD_CUTOFF_ANGSTROM,
+    RefineDirectMode, RefinementSpend, ResidentGroupInput, RmsdMetricKind, ScoringKind,
+    SearchFailure, SearchRun, SearchStrategyKind, TotalClock, DEFAULT_EXHAUSTIVENESS,
+    DEFAULT_NUM_MODES, DEFAULT_SEED, DEFAULT_SPACING, MAX_CONCURRENT_RESIDENT_STREAMS,
+    REFINE_RMSD_CUTOFF_ANGSTROM,
 };
 use crate::manifest::{
     check_output_dir_writable, json_escape, write_atomic_artifact, RefinementSelection,
@@ -1334,13 +1335,15 @@ fn finish_job(job: WriteJob) -> WriteAck {
     let search_ms = run.search_ms();
     let phase_ms = prepare_ms + grid_build_ms + search_ms;
     let finish_start = Instant::now();
-    let outcome = prepared.finish_nodes_with_refinement(
+    let mut spend = RefinementSpend::default();
+    let outcome = prepared.finish_nodes_with_refinement_spend(
         grid_nodes,
         run,
         cache.as_str(),
         TotalClock::Phases,
         refine_direct,
         refine_selection,
+        &mut spend,
     );
     let (record, status) = match outcome {
         Ok(summary) => {
@@ -1383,7 +1386,11 @@ fn finish_job(job: WriteJob) -> WriteAck {
             )
         }
         Err((_, message)) => {
-            let write_ms = finish_start.elapsed().as_secs_f64() * 1000.0;
+            // Refinement that ran before the failure stays in its own columns;
+            // `write_ms` is only the remaining finish time.
+            let refine_direct_ms = spend.ms;
+            let write_ms =
+                (finish_start.elapsed().as_secs_f64() * 1000.0 - refine_direct_ms).max(0.0);
             let no_pose = message.starts_with("no_valid_pose");
             let cuda_timings = if no_pose && backend == BackendKind::Cuda {
                 read_task_cuda_timings(&prepared.cfg.out_dir)
@@ -1405,8 +1412,10 @@ fn finish_job(job: WriteJob) -> WriteAck {
             record.grid_build_ms = grid_build_ms;
             record.search_ms = search_ms;
             record.write_ms = write_ms;
+            record.direct_refine_evaluations = spend.direct_evaluations;
+            record.refine_direct_ms = refine_direct_ms;
             record.cuda_timings = cuda_timings;
-            record.total_ms = phase_ms + write_ms;
+            record.total_ms = phase_ms + refine_direct_ms + write_ms;
             (
                 record,
                 Err(if no_pose {
@@ -3848,5 +3857,88 @@ mod tests {
         .unwrap();
         assert_eq!(strat_args.search_strategy, SearchStrategyKind::Lga);
         assert_eq!(strat_args.rmsd_metric, RmsdMetricKind::Symmetry);
+    }
+
+    /// Direct refinement runs, then publication fails: the task record keeps
+    /// the refinement work in its own columns and `write_ms` excludes it.
+    #[test]
+    fn publication_failure_after_refinement_keeps_refinement_accounting() {
+        use crate::dock::{BudgetValue, CudaKernelsKind, CudaMappingKind, RmsdMetricKind};
+        use crate::dock::{ScoringKind, SearchStrategyKind};
+        use fd_optim::streaming::{AttemptId, ScientificBudget, TaskAttempt};
+
+        let root = format!(
+            "{}/../../fixtures/pdb_complexes/1stp",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let scratch =
+            std::env::temp_dir().join(format!("fd-screen-refine-fail-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        fs::create_dir_all(&scratch).unwrap();
+        // A file where the task directory's parent should be makes every
+        // artifact write fail, after the refinement stage has already run.
+        let blocker = scratch.join("blocker");
+        fs::write(&blocker, b"not a directory").unwrap();
+        let cfg = DockArgs {
+            receptor_path: format!("{root}/receptor.fdmol"),
+            ligand_path: format!("{root}/ligand.fdmol"),
+            out_dir: blocker.join("task").to_string_lossy().into_owned(),
+            box_spec: BoxSpec::JsonFile(format!("{root}/box.json")),
+            backend: BackendKind::Cpu,
+            cuda_kernels: CudaKernelsKind::Cpp,
+            cuda_mapping: CudaMappingKind::Auto,
+            resident_mc: false,
+            search_strategy: SearchStrategyKind::Mc,
+            rmsd_metric: RmsdMetricKind::Direct,
+            device_ordinal: 0,
+            seed: 5,
+            exhaustiveness: 2,
+            num_modes: 3,
+            mc_steps: BudgetValue::Explicit(3),
+            local_evals: BudgetValue::Explicit(32),
+            cpu_threads: 1,
+            optimizer: OptimizerVariant::Opt00Bfgs,
+            scoring: ScoringKind::Vina,
+            spacing: 1.0,
+            overwrite: true,
+        };
+        let prepared = PreparedDock::prepare(&cfg).unwrap();
+        let grid = DockGrid::build_for_dock(&prepared, None).unwrap();
+        let run = prepared.search(&grid, None, grid.charge).unwrap();
+        let job = WriteJob {
+            attempt: TaskAttempt {
+                id: TaskId(0),
+                attempt: AttemptId(0),
+                rng_key: 0,
+                budget: ScientificBudget {
+                    chains: 2,
+                    search_steps: 3,
+                    max_evaluations: 32,
+                    retained_candidates: 3,
+                },
+            },
+            id: "a".to_owned(),
+            prepared,
+            run,
+            cache: Cache::None,
+            grid_nodes: grid.nodes(),
+            backend: BackendKind::Cpu,
+            ligand_atoms: 19,
+            torsions: 6,
+            ligand_bucket: ligand_bucket_name(19, 6),
+            refine_direct: RefineDirectMode::Rescore,
+            refine_selection: None,
+        };
+        let ack = finish_job(job);
+        assert_eq!(ack.record.status, "failed");
+        assert_eq!(ack.record.failure_kind, "write");
+        assert!(ack.record.direct_refine_evaluations > 0);
+        assert!(ack.record.refine_direct_ms > 0.0);
+        let phases = ack.record.prepare_ms + ack.record.grid_build_ms + ack.record.search_ms;
+        let expected_total = phases + ack.record.refine_direct_ms + ack.record.write_ms;
+        assert!((ack.record.total_ms - expected_total).abs() < 1e-6);
+        // `write_ms` is the finish time left after refinement, never negative.
+        assert!(ack.record.write_ms >= 0.0);
+        let _ = fs::remove_dir_all(scratch);
     }
 }
