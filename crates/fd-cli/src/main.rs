@@ -20,10 +20,10 @@ use fd_chem::{
 };
 use fd_core::{Pose, Vec3};
 use fd_optim::{minimize, BfgsOptions};
-use fd_scoring::ad4::{Ad4AtomType, Ad4Profile, Ad4Site};
+use fd_scoring::ad4::{Ad4AtomType, Ad4Profile, Ad4Site, Ad4Terms};
 use fd_scoring::{
-    profile_for, report_score, AtomSite, Quadratic, ReceptorGrid, ReportingMode, ScoringProfileId,
-    SearchBox, TorsionAccounting, VinaPairScorer,
+    default_cpu_threads, profile_for, report_score, Ad4ReceptorGrid, AtomSite, Quadratic,
+    ReceptorGrid, ReportingMode, ScoringProfileId, SearchBox, TorsionAccounting, VinaPairScorer,
 };
 
 const DEFAULT_GRID_SPACING: f64 = 0.375;
@@ -40,7 +40,7 @@ USAGE:
   ferrumdock inspect-input PATH [--format pdb|pdbqt|sdf|mmcif|xyz] [--policy strict|auto]
                         [--model N] [--chains A,B] [--json]
   ferrumdock score-complex --receptor PATH --ligand PATH [--mode direct|grid]
-                        [--scoring vina|vinardo]
+                        [--scoring vina|vinardo|ad4]
                         [--spacing ANGSTROM] [--center X,Y,Z] [--size X,Y,Z]
   ferrumdock plan [--backend cpu|cuda] [--scoring vina|vinardo]
                   [--optimizer opt00|opt01|opt02|opt03|bfgs|lbfgs|adadelta]
@@ -82,11 +82,14 @@ inspect-pdbqt  Inspect atom records only; does not validate molecular topology.
 inspect-prepared  Import a .fdmol manifest with its PDBQT: validate the declared
             graph, torsion tree and provenance, and report assigned Vina XS types.
 score-complex  Score the identity pose (input coordinates) of a prepared receptor
-            and ligand (.fdmol paths). Default mode is direct. --spacing applies
-            to grid mode only (default 0.375). Default box: centered on the
-            ligand XS-atom bounding box, with 4 angstrom margin on each side.
-            Box penalty stiffness is 1000 kcal/(mol angstrom^2). Direct mode
-            rejects any evaluated pair of coincident atom centers.
+            and ligand (.fdmol paths) under vina, vinardo or ad4. Default mode is
+            direct. --spacing applies to grid mode only (default 0.375). Default
+            box: centered on the ligand scoring-atom bounding box, with 4 angstrom
+            margin on each side. Box penalty stiffness is 1000 kcal/(mol angstrom^2)
+            (Vina/Vinardo; AD4 grid rejects out-of-grid queries). Direct mode
+            rejects any evaluated pair of coincident atom centers. AD4 reports
+            intermolecular + torsional entropy only and is not available in
+            dock/screen.
 plan        Validate and print a proposed docking configuration (design-only dry run;
             never executes docking — use dock or screen to run).
 score-pair  Evaluate five analytic Vina pair terms on two explicitly typed sites.
@@ -490,12 +493,7 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
     };
     let (receptor_path, ligand_path) = (path("--receptor")?, path("--ligand")?);
     let mode = options.choice("--mode", "direct", &["direct", "grid"])?;
-    let scoring = options.choice("--scoring", "vina", &["vina", "vinardo"])?;
-    let profile = if scoring == "vinardo" {
-        ScoringProfileId::Vinardo
-    } else {
-        ScoringProfileId::Vina
-    };
+    let scoring = options.choice("--scoring", "vina", &["vina", "vinardo", "ad4"])?;
     if mode == "direct" && options.values.contains_key("--spacing") {
         return Err(CliError::usage("--spacing applies only to --mode grid"));
     }
@@ -505,6 +503,14 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
 
     let receptor = load_molecule(receptor_path)?;
     let ligand = load_molecule(ligand_path)?;
+    if scoring == "ad4" {
+        return score_complex_ad4(&receptor, &ligand, mode, spacing, center, size);
+    }
+    let profile = if scoring == "vinardo" {
+        ScoringProfileId::Vinardo
+    } else {
+        ScoringProfileId::Vina
+    };
     let (low, high) = ligand
         .to_scoring_sites()
         .iter()
@@ -609,6 +615,191 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
     println!("score_direction = lower-is-better");
     println!("Analytic pairs, not upstream spline tables; upstream parity has not been checked.");
     println!("No pose was searched or optimized. CUDA is not used.");
+    Ok(())
+}
+
+fn extract_ad4_sites(molecule: &PreparedMolecule, role: &str) -> Result<Vec<Ad4Site>, CliError> {
+    let mut sites = Vec::with_capacity(molecule.atoms.len());
+    for atom in &molecule.atoms {
+        let atom_type = atom
+            .raw
+            .raw_ad_type
+            .parse::<Ad4AtomType>()
+            .map_err(|error| {
+                CliError::usage(format!(
+                    "{role} atom serial {} has unsupported AD4 type '{}': {error}",
+                    atom.raw.serial, atom.raw.raw_ad_type
+                ))
+            })?;
+        if !atom.raw.partial_charge.is_finite() {
+            return Err(CliError::usage(format!(
+                "{role} atom serial {} has non-finite partial charge",
+                atom.raw.serial
+            )));
+        }
+        if !atom.raw.position_angstrom.is_finite() {
+            return Err(CliError::usage(format!(
+                "{role} atom serial {} has non-finite coordinates",
+                atom.raw.serial
+            )));
+        }
+        sites.push(Ad4Site {
+            position: atom.raw.position_angstrom,
+            atom_type,
+            charge: atom.raw.partial_charge,
+        });
+    }
+    if sites.is_empty() {
+        return Err(CliError::usage(format!("{role} has no AD4 atom sites")));
+    }
+    Ok(sites)
+}
+
+fn score_complex_ad4(
+    receptor: &PreparedMolecule,
+    ligand: &PreparedMolecule,
+    mode: &str,
+    spacing: f64,
+    center: Option<Vec3>,
+    size: Option<Vec3>,
+) -> Result<(), CliError> {
+    if receptor.provenance.role != MoleculeRole::Receptor {
+        return Err(CliError::usage("expected a receptor .fdmol for --receptor"));
+    }
+    if ligand.provenance.role != MoleculeRole::Ligand {
+        return Err(CliError::usage("expected a ligand .fdmol for --ligand"));
+    }
+    let receptor_sites = extract_ad4_sites(receptor, "receptor")?;
+    let ligand_sites = extract_ad4_sites(ligand, "ligand")?;
+    let (low, high) = ligand_sites.iter().map(|site| site.position).fold(
+        (
+            Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
+            Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+        ),
+        |(low, high), p| {
+            (
+                Vec3::new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z)),
+                Vec3::new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z)),
+            )
+        },
+    );
+    let margin = 2.0 * DEFAULT_BOX_MARGIN;
+    let search_box = SearchBox::new(
+        center.unwrap_or_else(|| (low + high) * 0.5),
+        size.unwrap_or_else(|| high - low + Vec3::new(margin, margin, margin)),
+    )
+    .map_err(|error| CliError::usage(format!("invalid search box: {error}")))?;
+
+    let profile = Ad4Profile::default();
+    let weights = profile.weights();
+    let mut grid_nodes = None;
+    let mut direct_terms: Option<(Ad4Terms, Ad4Terms)> = None;
+    let intermolecular = if mode == "grid" {
+        let mut probe_types = Vec::new();
+        for site in &ligand_sites {
+            if !probe_types.contains(&site.atom_type) {
+                probe_types.push(site.atom_type);
+            }
+        }
+        let grid = Ad4ReceptorGrid::new_parallel(
+            &receptor_sites,
+            &search_box,
+            spacing,
+            &profile,
+            &probe_types,
+            default_cpu_threads(),
+        )
+        .map_err(CliError::execution)?;
+        grid_nodes = Some(grid.nodes());
+        let (total, _gradients) = grid
+            .evaluate_sites(&ligand_sites)
+            .map_err(CliError::execution)?;
+        total
+    } else {
+        let mut unweighted = Ad4Terms::default();
+        let mut weighted = Ad4Terms::default();
+        let mut total = 0.0_f64;
+        for lig in &ligand_sites {
+            for rec in &receptor_sites {
+                let eval = profile.evaluate(lig, rec).map_err(CliError::execution)?;
+                unweighted.vdw += eval.terms.vdw;
+                unweighted.hbond += eval.terms.hbond;
+                unweighted.elec += eval.terms.elec;
+                unweighted.desolv += eval.terms.desolv;
+                weighted.vdw += eval.terms.vdw * weights.vdw;
+                weighted.hbond += eval.terms.hbond * weights.hbond;
+                weighted.elec += eval.terms.elec * weights.elec;
+                weighted.desolv += eval.terms.desolv * weights.desolv;
+                total += eval.energy;
+            }
+        }
+        let all_finite = [
+            unweighted.vdw,
+            unweighted.hbond,
+            unweighted.elec,
+            unweighted.desolv,
+            weighted.vdw,
+            weighted.hbond,
+            weighted.elec,
+            weighted.desolv,
+            total,
+        ]
+        .into_iter()
+        .all(f64::is_finite);
+        if !all_finite {
+            return Err(CliError::execution("non-finite AD4 intermolecular energy"));
+        }
+        direct_terms = Some((unweighted, weighted));
+        total
+    };
+
+    let torsdof_used = ligand
+        .reported_torsdof
+        .unwrap_or(ligand.active_torsion_count);
+    let reported = profile
+        .report_score(intermolecular, torsdof_used)
+        .map_err(CliError::execution)?;
+
+    println!(
+        "CPU AutoDock 4.2 molecular scoring reference — not docking or full AutoDock 4.2 parity"
+    );
+    println!("scoring = ad4");
+    println!("evaluation_mode = {mode}");
+    println!("pose = identity");
+    println!("energy_unit = kcal/mol");
+    let c = search_box.center;
+    let s = search_box.size;
+    println!("box_center_angstrom = {},{},{}", c.x, c.y, c.z);
+    println!("box_size_angstrom = {},{},{}", s.x, s.y, s.z);
+    if let Some([x, y, z]) = grid_nodes {
+        println!("grid_spacing_angstrom = {spacing}");
+        println!("grid_nodes = {x},{y},{z}");
+    }
+    println!("receptor_ad4_sites = {}", receptor_sites.len());
+    println!("ligand_ad4_sites = {}", ligand_sites.len());
+    if let Some((unweighted, weighted)) = direct_terms {
+        println!("unweighted_vdw = {:.12}", unweighted.vdw);
+        println!("unweighted_hbond = {:.12}", unweighted.hbond);
+        println!("unweighted_elec = {:.12}", unweighted.elec);
+        println!("unweighted_desolv = {:.12}", unweighted.desolv);
+        println!("vdw = {:.12}", weighted.vdw);
+        println!("hbond = {:.12}", weighted.hbond);
+        println!("elec = {:.12}", weighted.elec);
+        println!("desolv = {:.12}", weighted.desolv);
+    }
+    println!("intermolecular_ad4_kcal_mol = {:.12}", intermolecular);
+    println!("torsdof_used = {torsdof_used}");
+    println!(
+        "torsional_entropy_kcal_mol = {:.12}",
+        reported.torsional_penalty
+    );
+    println!(
+        "ad4_inter_plus_tors_kcal_mol = {:.12}",
+        reported.reported_score
+    );
+    println!("score_direction = lower-is-better");
+    println!("Caveat: intermolecular pair sum plus torsional entropy only; intramolecular/unbound corrections and AutoGrid smoothing are not applied.");
+    println!("No pose was searched or optimized. AD4 is not available in dock/screen and CUDA is not used.");
     Ok(())
 }
 

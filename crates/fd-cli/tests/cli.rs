@@ -1879,3 +1879,225 @@ fn dock_multiseed_validation_and_conflicts() {
         assert!(String::from_utf8_lossy(&result.stderr).contains(expected));
     }
 }
+
+#[test]
+fn score_complex_ad4_direct_and_grid_on_3ptb() {
+    let help = run(&["--help"]);
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("[--scoring vina|vinardo|ad4]"));
+
+    let receptor = fixture("pdb_complexes/3ptb/receptor.fdmol");
+    let ligand = fixture("pdb_complexes/3ptb/ligand.fdmol");
+
+    let direct_out = run(&[
+        "score-complex",
+        "--receptor",
+        &receptor,
+        "--ligand",
+        &ligand,
+        "--scoring",
+        "ad4",
+        "--mode",
+        "direct",
+    ]);
+    assert!(
+        direct_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&direct_out.stderr)
+    );
+    let direct_text = String::from_utf8(direct_out.stdout).unwrap();
+    assert!(direct_text.contains("scoring = ad4\n"));
+    assert!(direct_text.contains("evaluation_mode = direct\n"));
+    assert!(direct_text.contains("receptor_ad4_sites = 2010\n"));
+    assert!(direct_text.contains("ligand_ad4_sites = 12\n"));
+    assert!(direct_text.contains("torsdof_used = 1\n"));
+    assert!(direct_text.contains("intramolecular/unbound corrections"));
+    assert!(direct_text.contains("AutoGrid smoothing"));
+    assert!(direct_text.contains("AD4 is not available in dock/screen"));
+
+    let vdw = field(&direct_text, "vdw");
+    let hbond = field(&direct_text, "hbond");
+    let elec = field(&direct_text, "elec");
+    let desolv = field(&direct_text, "desolv");
+    let direct_inter = field(&direct_text, "intermolecular_ad4_kcal_mol");
+    let direct_tors = field(&direct_text, "torsional_entropy_kcal_mol");
+    let direct_total = field(&direct_text, "ad4_inter_plus_tors_kcal_mol");
+    for v in [
+        vdw,
+        hbond,
+        elec,
+        desolv,
+        direct_inter,
+        direct_tors,
+        direct_total,
+    ] {
+        assert!(v.is_finite(), "non-finite AD4 direct value");
+    }
+    assert!(((vdw + hbond + elec + desolv) - direct_inter).abs() < 1e-9);
+    assert!((direct_tors - 0.2983).abs() < 1e-12);
+    assert!((direct_total - (direct_inter + direct_tors)).abs() < 1e-9);
+
+    let run_grid = |spacing: &str| -> f64 {
+        let out = run(&[
+            "score-complex",
+            "--receptor",
+            &receptor,
+            "--ligand",
+            &ligand,
+            "--scoring",
+            "ad4",
+            "--mode",
+            "grid",
+            "--spacing",
+            spacing,
+        ]);
+        assert!(
+            out.status.success(),
+            "spacing={spacing}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(text.contains("scoring = ad4\n"));
+        assert!(text.contains("evaluation_mode = grid\n"));
+        assert!(text.contains("receptor_ad4_sites = 2010\n"));
+        assert!(text.contains("ligand_ad4_sites = 12\n"));
+        assert!(text.contains("torsdof_used = 1\n"));
+        assert!(text.contains("AD4 is not available in dock/screen"));
+        let inter = field(&text, "intermolecular_ad4_kcal_mol");
+        let tors = field(&text, "torsional_entropy_kcal_mol");
+        let total = field(&text, "ad4_inter_plus_tors_kcal_mol");
+        assert!(inter.is_finite() && tors.is_finite() && total.is_finite());
+        assert!((tors - 0.2983).abs() < 1e-12);
+        assert!((total - (inter + tors)).abs() < 1e-9);
+        inter
+    };
+
+    let grid_0375 = run_grid("0.375");
+    let grid_025 = run_grid("0.25");
+    let err_0375 = (grid_0375 - direct_inter).abs();
+    let err_025 = (grid_025 - direct_inter).abs();
+    assert!(
+        err_0375 < 1.5,
+        "0.375 A AD4 grid error too large: {grid_0375} vs {direct_inter}"
+    );
+    assert!(
+        err_025 < 0.25,
+        "0.25 A AD4 grid error too large: {grid_025} vs {direct_inter}"
+    );
+    assert!(
+        err_025 < err_0375,
+        "finer AD4 grid should be closer to direct: err_025={err_025}, err_0375={err_0375}"
+    );
+}
+
+#[test]
+fn score_complex_ad4_rejects_unknown_type_and_dock_still_rejects_ad4() {
+    let dir = scratch("ad4-unknown-type");
+    let manifest_path = dir.join("si_ligand.fdmol");
+    let pdbqt_path = dir.join("one_torsion_ligand.pdbqt");
+    let manifest: String = std::fs::read_to_string(fixture("one_torsion_ligand.fdmol"))
+        .unwrap()
+        .lines()
+        .filter(|line| !line.starts_with("input_sha256 "))
+        .flat_map(|line| [line, "\n"])
+        .collect();
+    // Replace the first atom's raw AD type with `Si`, which fd-chem parses as a
+    // valid AdAtomType but fd-scoring's Ad4AtomType rejects explicitly.
+    let mut replaced = false;
+    let pdbqt: String = std::fs::read_to_string(fixture("one_torsion_ligand.pdbqt"))
+        .unwrap()
+        .lines()
+        .map(|line| {
+            if !replaced && line.starts_with("ATOM") && line.len() >= 78 {
+                replaced = true;
+                format!("{}Si\n", &line[..77])
+            } else {
+                format!("{line}\n")
+            }
+        })
+        .collect();
+    assert!(replaced);
+    std::fs::write(&manifest_path, manifest).unwrap();
+    std::fs::write(&pdbqt_path, pdbqt).unwrap();
+
+    let receptor = fixture("mini_receptor.fdmol");
+    let bad_type = run(&[
+        "score-complex",
+        "--receptor",
+        &receptor,
+        "--ligand",
+        manifest_path.to_str().unwrap(),
+        "--scoring",
+        "ad4",
+    ]);
+    assert_eq!(bad_type.status.code(), Some(2));
+    assert!(bad_type.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&bad_type.stderr);
+    assert!(
+        stderr.contains("unsupported AD4 type"),
+        "unexpected stderr: {stderr}"
+    );
+
+    // Swapped roles must still exit 2 under --scoring ad4.
+    let ligand = fixture("one_torsion_ligand.fdmol");
+    let swapped = run(&[
+        "score-complex",
+        "--receptor",
+        &ligand,
+        "--ligand",
+        &receptor,
+        "--scoring",
+        "ad4",
+    ]);
+    assert_eq!(swapped.status.code(), Some(2));
+    assert!(swapped.stdout.is_empty());
+
+    // Coincident centers in direct mode propagate SingularGeometry (exit 1, no stdout).
+    let overlap = run(&[
+        "score-complex",
+        "--receptor",
+        &receptor,
+        "--ligand",
+        &ligand,
+        "--scoring",
+        "ad4",
+        "--mode",
+        "direct",
+    ]);
+    assert_eq!(overlap.status.code(), Some(1));
+    assert!(overlap.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&overlap.stderr).contains("coincident atom centers"));
+
+    // dock and screen must continue rejecting --scoring ad4 with exit 2.
+    let dock_ad4 = run(&[
+        "dock",
+        "--receptor",
+        &receptor,
+        "--ligand",
+        &ligand,
+        "--center",
+        "0,0,0",
+        "--size",
+        "10,10,10",
+        "--out-dir",
+        dir.join("out").to_str().unwrap(),
+        "--scoring",
+        "ad4",
+    ]);
+    assert_eq!(dock_ad4.status.code(), Some(2));
+    assert!(dock_ad4.stdout.is_empty());
+
+    let screen_ad4 = run(&[
+        "screen",
+        "--manifest",
+        "missing.json",
+        "--out-dir",
+        dir.join("screen-out").to_str().unwrap(),
+        "--scoring",
+        "ad4",
+    ]);
+    assert_eq!(screen_ad4.status.code(), Some(2));
+    assert!(screen_ad4.stdout.is_empty());
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
