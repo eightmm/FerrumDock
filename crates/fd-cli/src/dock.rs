@@ -485,18 +485,16 @@ fn derive_stereo_constraints(
         }
         let atom = &ligand.atoms[heavy_indices[hi]];
         let elem = atom.element;
-        let double_bond_neighbors: Vec<usize> = adj
+        let double_bond_count = adj
             .iter()
             .filter(|&&(_, order, arom)| !arom && order == BondOrder::Double)
-            .map(|&(nb, _, _)| nb)
-            .collect();
-        // Skip doubly bonded centers except pyramidal sulfoxides (S=O with 2 single-bonded ligands).
-        let is_sulfoxide_s = elem == Element::S
-            && adj.len() == 3
+            .count();
+        // Skip doubly bonded centers except pyramidal S=O/S=N (3-coord S) and tetrahedral
+        // P=O/P=S/P=N (4-coord P), e.g. sulfoxides, sulfinimines, and phosphine oxides.
+        let is_pyramidal_s_or_tetra_p = double_bond_count == 1
             && attached_h[hi] == 0
-            && double_bond_neighbors.len() == 1
-            && ligand.atoms[heavy_indices[double_bond_neighbors[0]]].element == Element::O;
-        if !double_bond_neighbors.is_empty() && !is_sulfoxide_s {
+            && ((elem == Element::S && adj.len() == 3) || (elem == Element::P && adj.len() == 4));
+        if double_bond_count > 0 && !is_pyramidal_s_or_tetra_p {
             continue;
         }
         let mut neighbors: Vec<usize> = adj.iter().map(|&(nb, _, _)| nb).collect();
@@ -702,20 +700,54 @@ fn build_rmsd_metric(
             for (hi, &full_idx) in heavy_indices.iter().enumerate() {
                 full_to_heavy[full_idx] = Some(hi);
             }
-            type AttachedHTagSig = Vec<(Option<u16>, Option<i8>)>;
-            let mut heavy_arom = vec![false; heavy_indices.len()];
-            let mut attached_h = vec![0u16; heavy_indices.len()];
-            let mut attached_h_tags: Vec<AttachedHTagSig> = vec![Vec::new(); heavy_indices.len()];
-            let mut heavy_adj: Vec<Vec<(usize, BondOrder, bool)>> =
-                vec![Vec::new(); heavy_indices.len()];
-            let mut heavy_bonds = Vec::new();
+            let mut attached_h_orig: Vec<Vec<usize>> = vec![Vec::new(); heavy_indices.len()];
             for b in &ligand.bonds {
                 match (full_to_heavy[b.atom_a], full_to_heavy[b.atom_b]) {
-                    (Some(ha), Some(hb)) => {
-                        heavy_arom[ha] |= b.aromatic;
-                        heavy_arom[hb] |= b.aromatic;
-                        heavy_adj[ha].push((hb, b.order, b.aromatic));
-                        heavy_adj[hb].push((ha, b.order, b.aromatic));
+                    (Some(ha), None) => attached_h_orig[ha].push(b.atom_b),
+                    (None, Some(hb)) => attached_h_orig[hb].push(b.atom_a),
+                    _ => {}
+                }
+            }
+            // If any heavy atom carries mixed hydrogen isotopes/charges (e.g. CH(D)),
+            // retain those distinguishing H/D vertices in the graph during stereo
+            // automorphism enumeration, then project mappings onto heavy_indices.
+            let mut graph_indices = heavy_indices.to_vec();
+            let mut orig_to_graph = full_to_heavy;
+            for h_list in &attached_h_orig {
+                if let Some(&first_h) = h_list.first() {
+                    let first_tag = (
+                        ligand.atoms[first_h].isotope,
+                        ligand.atoms[first_h].formal_charge,
+                    );
+                    let mixed = h_list[1..].iter().any(|&h| {
+                        (ligand.atoms[h].isotope, ligand.atoms[h].formal_charge) != first_tag
+                    });
+                    if mixed {
+                        for &h in h_list {
+                            if orig_to_graph[h].is_none() {
+                                let gi = graph_indices.len();
+                                graph_indices.push(h);
+                                orig_to_graph[h] = Some(gi);
+                            }
+                        }
+                    }
+                }
+            }
+
+            type AttachedHTagSig = Vec<(Option<u16>, Option<i8>)>;
+            let graph_len = graph_indices.len();
+            let mut graph_arom = vec![false; graph_len];
+            let mut attached_h = vec![0u16; graph_len];
+            let mut attached_h_tags: Vec<AttachedHTagSig> = vec![Vec::new(); graph_len];
+            let mut graph_adj: Vec<Vec<(usize, BondOrder, bool)>> = vec![Vec::new(); graph_len];
+            let mut graph_bonds = Vec::new();
+            for b in &ligand.bonds {
+                match (orig_to_graph[b.atom_a], orig_to_graph[b.atom_b]) {
+                    (Some(ga), Some(gb)) => {
+                        graph_arom[ga] |= b.aromatic;
+                        graph_arom[gb] |= b.aromatic;
+                        graph_adj[ga].push((gb, b.order, b.aromatic));
+                        graph_adj[gb].push((ga, b.order, b.aromatic));
                         let order_tag = match b.order {
                             BondOrder::Single => 1u8,
                             BondOrder::Double => 2u8,
@@ -723,30 +755,30 @@ fn build_rmsd_metric(
                             BondOrder::Aromatic => 4u8,
                         };
                         let tag = (order_tag << 1) | u8::from(b.aromatic);
-                        heavy_bonds.push((ha, hb, tag));
+                        graph_bonds.push((ga, gb, tag));
                     }
-                    (Some(ha), None) => {
-                        attached_h[ha] = attached_h[ha].saturating_add(1);
+                    (Some(ga), None) => {
+                        attached_h[ga] = attached_h[ga].saturating_add(1);
                         let h = &ligand.atoms[b.atom_b];
-                        attached_h_tags[ha].push((h.isotope, h.formal_charge));
+                        attached_h_tags[ga].push((h.isotope, h.formal_charge));
                     }
-                    (None, Some(hb)) => {
-                        attached_h[hb] = attached_h[hb].saturating_add(1);
+                    (None, Some(gb)) => {
+                        attached_h[gb] = attached_h[gb].saturating_add(1);
                         let h = &ligand.atoms[b.atom_a];
-                        attached_h_tags[hb].push((h.isotope, h.formal_charge));
+                        attached_h_tags[gb].push((h.isotope, h.formal_charge));
                     }
                     (None, None) => {}
                 }
             }
             let mut h_tag_ids: BTreeMap<AttachedHTagSig, u64> = BTreeMap::new();
-            let heavy_labels: Vec<GraphNodeLabel> = heavy_indices
+            let graph_labels: Vec<GraphNodeLabel> = graph_indices
                 .iter()
                 .enumerate()
-                .map(|(hi, &full_idx)| {
+                .map(|(gi, &full_idx)| {
                     let atom = &ligand.atoms[full_idx];
                     // Encode element number alongside attached hydrogen multiset
                     // (count + H isotope/charge signatures) so CH3 vs CD3 vs CH2 stay distinct.
-                    let mut tags = std::mem::take(&mut attached_h_tags[hi]);
+                    let mut tags = std::mem::take(&mut attached_h_tags[gi]);
                     tags.sort_unstable();
                     let next_id = h_tag_ids.len() as u64;
                     let h_sig_id = *h_tag_ids.entry(tags).or_insert(next_id);
@@ -755,23 +787,23 @@ fn build_rmsd_metric(
                         element_key,
                         formal_charge: atom.formal_charge,
                         isotope: atom.isotope,
-                        aromatic: heavy_arom[hi],
+                        aromatic: graph_arom[gi],
                         xs_type_id: atom.xs_type.map(|xs| xs as u8),
                     }
                 })
                 .collect();
             let stereo = derive_stereo_constraints(
                 ligand,
-                heavy_indices,
-                &heavy_labels,
-                &heavy_bonds,
-                &heavy_arom,
+                &graph_indices,
+                &graph_labels,
+                &graph_bonds,
+                &graph_arom,
                 &attached_h,
-                &heavy_adj,
+                &graph_adj,
             );
-            let (group, status) = AutomorphismGroup::compute_stereo(
-                &heavy_labels,
-                &heavy_bonds,
+            let (mut group, status) = AutomorphismGroup::compute_stereo(
+                &graph_labels,
+                &graph_bonds,
                 &stereo,
                 MAX_RMSD_AUTOMORPHISMS,
             )
@@ -780,6 +812,24 @@ fn build_rmsd_metric(
                     "symmetry RMSD automorphism computation failed: {e}"
                 ))
             })?;
+            if graph_indices.len() > heavy_indices.len() {
+                let n_heavy = heavy_indices.len();
+                let mut seen: BTreeSet<Vec<usize>> = BTreeSet::new();
+                let mut projected = Vec::with_capacity(group.permutations.len());
+                for perm in &group.permutations {
+                    if perm.len() >= n_heavy && perm[..n_heavy].iter().all(|&dst| dst < n_heavy) {
+                        let hp = perm[..n_heavy].to_vec();
+                        if seen.insert(hp.clone()) {
+                            projected.push(hp);
+                        }
+                    }
+                }
+                group = AutomorphismGroup {
+                    atom_count: n_heavy,
+                    permutations: projected,
+                    exact: group.exact,
+                };
+            }
             let (group, symmetry_fallback) = match status {
                 RmsdSymmetryStatus::RawFallback => (
                     AutomorphismGroup::identity(heavy_indices.len())
@@ -7195,7 +7245,8 @@ mod tests {
                 .automorphism_count,
             1
         );
-        // (3f) Pyramidal S=O sulfoxides vs planar/tetrahedral S(=O)2 sulfones:
+        // (3f) Pyramidal S=O sulfoxides and tetrahedral P=O phosphine oxides vs S(=O)2 sulfones
+        //      (sulfones are tetrahedral too, excluded by having two double bonds / two =O atoms):
         //      meso bis-sulfoxide C[S@](=O)CC[S@@](C)=O -> 1; C2 bis-sulfoxide -> 2; bis-sulfone -> 8.
         let s_base_atoms = [
             (Element::C, Vec3::new(-2.8, 0.8, 0.6)),  // 0: Me1
@@ -7262,6 +7313,62 @@ mod tests {
             .automorphism_count,
             8
         );
+        // Tetrahedral bis-phosphine oxide CC[P@](C)(=O)CC[P@](C)(=O)CC: meso -> 1, C2 -> 2.
+        let p_ox_meso_atoms = [
+            (Element::C, Vec3::new(-3.8, 1.1, 0.8)),  // 0: Et1_b
+            (Element::C, Vec3::new(-2.8, 0.8, 0.6)),  // 1: Et1_a
+            (Element::P, Vec3::new(-1.5, 0.0, 0.0)),  // 2: P1
+            (Element::C, Vec3::new(-1.6, 0.9, -1.2)), // 3: Me1
+            (Element::O, Vec3::new(-1.5, -1.2, 0.9)), // 4: =O1
+            (Element::C, Vec3::new(-0.6, 0.4, -0.5)), // 5: CH2_a
+            (Element::C, Vec3::new(0.6, 0.4, -0.5)),  // 6: CH2_b
+            (Element::P, Vec3::new(1.5, 0.0, 0.0)),   // 7: P2
+            (Element::O, Vec3::new(1.5, -1.2, 0.9)),  // 8: =O2 (mirror -> opposite parity)
+            (Element::C, Vec3::new(1.6, 0.9, -1.2)),  // 9: Me2
+            (Element::C, Vec3::new(2.8, 0.8, 0.6)),   // 10: Et2_a
+            (Element::C, Vec3::new(3.8, 1.1, 0.8)),   // 11: Et2_b
+        ];
+        let p_ox_bonds = [
+            (0, 1, fd_chem::BondOrder::Single),
+            (1, 2, fd_chem::BondOrder::Single),
+            (2, 3, fd_chem::BondOrder::Single),
+            (2, 4, fd_chem::BondOrder::Double),
+            (2, 5, fd_chem::BondOrder::Single),
+            (5, 6, fd_chem::BondOrder::Single),
+            (6, 7, fd_chem::BondOrder::Single),
+            (7, 8, fd_chem::BondOrder::Double),
+            (7, 9, fd_chem::BondOrder::Single),
+            (7, 10, fd_chem::BondOrder::Single),
+            (10, 11, fd_chem::BondOrder::Single),
+        ];
+        let p_ox_meso =
+            make_synthetic_molecule_from_template(&template, &p_ox_meso_atoms, &p_ox_bonds);
+        assert_eq!(
+            build_rmsd_metric(
+                &p_ox_meso,
+                &(0..12).collect::<Vec<_>>(),
+                RmsdMetricKind::Symmetry
+            )
+            .unwrap()
+            .automorphism_count,
+            1
+        );
+        let mut p_ox_c2_atoms = p_ox_meso_atoms;
+        // Rotate right half 180 deg around Y-axis: (x, y, z) -> (-x, y, -z).
+        for idx in [6usize, 8, 9, 10, 11] {
+            p_ox_c2_atoms[idx].1.z = -p_ox_c2_atoms[idx].1.z;
+        }
+        let p_ox_c2 = make_synthetic_molecule_from_template(&template, &p_ox_c2_atoms, &p_ox_bonds);
+        assert_eq!(
+            build_rmsd_metric(
+                &p_ox_c2,
+                &(0..12).collect::<Vec<_>>(),
+                RmsdMetricKind::Symmetry
+            )
+            .unwrap()
+            .automorphism_count,
+            2
+        );
         // (3g) Explicit hydrogen isotopes (CD3-CH3): deuterium tags prevent C0 <-> C1 swap (-> 1).
         let ethane_atoms = [
             (Element::C, Vec3::new(-0.77, 0.0, 0.0)),
@@ -7299,6 +7406,50 @@ mod tests {
                 .unwrap()
                 .automorphism_count,
             1
+        );
+        // Isotope-induced chirality (C[C@H]([2H])[C@H]([2H])C): meso (2R,3S) -> 1, chiral (2R,3R) -> 2.
+        let mut dbut_meso_atoms = [
+            (Element::C, Vec3::new(-2.0, 0.5, 0.3)),  // 0: Me1
+            (Element::C, Vec3::new(-0.75, 0.0, 0.0)), // 1: C2
+            (Element::C, Vec3::new(0.75, 0.0, 0.0)),  // 2: C3
+            (Element::C, Vec3::new(2.0, 0.5, 0.3)),   // 3: Me2
+            (Element::H, Vec3::new(-0.9, -1.0, 0.6)), // 4: H on C2
+            (Element::H, Vec3::new(-0.9, 0.6, -1.0)), // 5: D on C2
+            (Element::H, Vec3::new(0.9, -1.0, 0.6)),  // 6: H on C3 (mirror -> opposite parity)
+            (Element::H, Vec3::new(0.9, 0.6, -1.0)),  // 7: D on C3
+        ];
+        let dbut_bonds = [
+            (0, 1, fd_chem::BondOrder::Single),
+            (1, 2, fd_chem::BondOrder::Single),
+            (2, 3, fd_chem::BondOrder::Single),
+            (1, 4, fd_chem::BondOrder::Single),
+            (1, 5, fd_chem::BondOrder::Single),
+            (2, 6, fd_chem::BondOrder::Single),
+            (2, 7, fd_chem::BondOrder::Single),
+        ];
+        let mut dbut_meso =
+            make_synthetic_molecule_from_template(&template, &dbut_meso_atoms, &dbut_bonds);
+        dbut_meso.atoms[5].isotope = Some(2);
+        dbut_meso.atoms[7].isotope = Some(2);
+        assert_eq!(
+            build_rmsd_metric(&dbut_meso, &[0, 1, 2, 3], RmsdMetricKind::Symmetry)
+                .unwrap()
+                .automorphism_count,
+            1
+        );
+        // Rotate right half 180 deg around Y-axis: (x, y, z) -> (-x, y, -z) -> (2R,3R) gives 2.
+        for idx in [3usize, 6, 7] {
+            dbut_meso_atoms[idx].1.z = -dbut_meso_atoms[idx].1.z;
+        }
+        let mut dbut_c2 =
+            make_synthetic_molecule_from_template(&template, &dbut_meso_atoms, &dbut_bonds);
+        dbut_c2.atoms[5].isotope = Some(2);
+        dbut_c2.atoms[7].isotope = Some(2);
+        assert_eq!(
+            build_rmsd_metric(&dbut_c2, &[0, 1, 2, 3], RmsdMetricKind::Symmetry)
+                .unwrap()
+                .automorphism_count,
+            2
         );
         // (3h) Spiro[3.3]heptane: plain symmetric spiro center is pruned (8 automorphisms).
         let spiro_atoms = [
