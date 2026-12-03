@@ -419,21 +419,35 @@ fn wl_heavy_colors(
     colors
 }
 
-fn has_pairwise_distinct_colors(neighbors: &[usize], colors: &[usize]) -> bool {
-    for (i, &a) in neighbors.iter().enumerate() {
-        for &b in &neighbors[i + 1..] {
-            if colors[a] == colors[b] {
-                return false;
+fn component_ids_without(skip: usize, heavy_adj: &[Vec<(usize, BondOrder, bool)>]) -> Vec<usize> {
+    let n = heavy_adj.len();
+    let mut comp = vec![usize::MAX; n];
+    let mut queue = std::collections::VecDeque::new();
+    let mut next_comp = 0usize;
+    for start in 0..n {
+        if start == skip || comp[start] != usize::MAX {
+            continue;
+        }
+        comp[start] = next_comp;
+        queue.push_back(start);
+        while let Some(u) = queue.pop_front() {
+            for &(nb, _, _) in &heavy_adj[u] {
+                if nb != skip && comp[nb] == usize::MAX {
+                    comp[nb] = next_comp;
+                    queue.push_back(nb);
+                }
             }
         }
+        next_comp += 1;
     }
-    true
+    comp
 }
 
 /// Derive tetrahedral and E/Z stereochemical constraints from the declared
 /// covalent graph and 3D reference coordinates so constitutional automorphisms
-/// cannot invert true chiral centers or double bonds without locking achiral
-/// symmetric groups (such as tert-butyl or geminal dimethyl).
+/// cannot invert true chiral centers or ring para-stereocenters (e.g.
+/// 1,4-dimethylcyclohexane) while leaving achiral symmetric branches
+/// (tert-butyl, isopropyl, gem-dimethyl, benzhydryl) unconstrained.
 fn derive_stereo_constraints(
     ligand: &PreparedMolecule,
     heavy_indices: &[usize],
@@ -448,7 +462,17 @@ fn derive_stereo_constraints(
         .iter()
         .map(|&idx| ligand.atoms[idx].raw.position_angstrom)
         .collect();
-    let mut tetrahedral_centers = Vec::new();
+
+    struct TetraCandidate {
+        center_atom: usize,
+        neighbors: Vec<usize>,
+        parity: StereoParity,
+        implicit_hydrogen: bool,
+        comp: Vec<usize>,
+        repeated_ring_comps: Vec<usize>,
+    }
+
+    let mut candidates: Vec<TetraCandidate> = Vec::new();
     for (hi, adj) in heavy_adj.iter().enumerate() {
         if heavy_arom[hi] {
             continue;
@@ -461,45 +485,95 @@ fn derive_stereo_constraints(
         }
         let mut neighbors: Vec<usize> = adj.iter().map(|&(nb, _, _)| nb).collect();
         neighbors.sort_unstable();
-        if !has_pairwise_distinct_colors(&neighbors, &heavy_colors) {
-            continue;
-        }
-        match (neighbors.len(), attached_h[hi]) {
-            (4, 0) => {
-                let vol = heavy_signed_tetra_volume(&heavy_coords, hi, &neighbors, false);
-                if vol.abs() > TETRA_STEREO_MIN_VOLUME_A3 {
-                    tetrahedral_centers.push(ChiralCenterConstraint {
-                        center_atom: hi,
-                        neighbors,
-                        parity: if vol > 0.0 {
-                            StereoParity::Cw
-                        } else {
-                            StereoParity::Ccw
-                        },
-                        implicit_hydrogen: false,
-                    });
-                }
-            }
+        let (vol, implicit_hydrogen) = match (neighbors.len(), attached_h[hi]) {
+            (4, 0) => (
+                heavy_signed_tetra_volume(&heavy_coords, hi, &neighbors, false),
+                false,
+            ),
             // Handles both explicit-H degree-3 centers (attached_h == 1) and
             // united-atom CH chiral centers (attached_h == 0).
-            (3, 0 | 1) => {
-                let vol = heavy_signed_tetra_volume(&heavy_coords, hi, &neighbors, true);
-                if vol.abs() > TETRA_STEREO_MIN_VOLUME_A3 {
-                    tetrahedral_centers.push(ChiralCenterConstraint {
-                        center_atom: hi,
-                        neighbors,
-                        parity: if vol > 0.0 {
-                            StereoParity::Cw
-                        } else {
-                            StereoParity::Ccw
-                        },
-                        implicit_hydrogen: true,
-                    });
+            (3, 0 | 1) => (
+                heavy_signed_tetra_volume(&heavy_coords, hi, &neighbors, true),
+                true,
+            ),
+            _ => continue,
+        };
+        if vol.abs() <= TETRA_STEREO_MIN_VOLUME_A3 {
+            continue;
+        }
+        let comp = component_ids_without(hi, heavy_adj);
+        let mut has_acyclic_duplicate = false;
+        let mut repeated_ring_comps = Vec::new();
+        for (i, &a) in neighbors.iter().enumerate() {
+            for &b in &neighbors[i + 1..] {
+                if heavy_colors[a] == heavy_colors[b] {
+                    if comp[a] != comp[b] {
+                        // Two constitutionally equivalent neighbors in separate
+                        // components of G \ {hi} (e.g. tert-butyl, i-Pr, gem-Me2).
+                        has_acyclic_duplicate = true;
+                        break;
+                    } else if !repeated_ring_comps.contains(&comp[a]) {
+                        repeated_ring_comps.push(comp[a]);
+                    }
                 }
             }
-            _ => {}
+            if has_acyclic_duplicate {
+                break;
+            }
+        }
+        if has_acyclic_duplicate {
+            continue;
+        }
+        candidates.push(TetraCandidate {
+            center_atom: hi,
+            neighbors,
+            parity: if vol > 0.0 {
+                StereoParity::Cw
+            } else {
+                StereoParity::Ccw
+            },
+            implicit_hydrogen,
+            comp,
+            repeated_ring_comps,
+        });
+    }
+
+    // Ring para-stereocenters (like 1,4- or 1,3-dimethylcyclohexane) require at
+    // least one other surviving stereogenic/para-stereogenic atom inside the
+    // shared ring component; solitary ring centers (e.g. methylcyclohexane) are pruned.
+    let mut keep = vec![true; candidates.len()];
+    loop {
+        let mut changed = false;
+        for i in 0..candidates.len() {
+            if !keep[i] || candidates[i].repeated_ring_comps.is_empty() {
+                continue;
+            }
+            let valid = candidates[i].repeated_ring_comps.iter().all(|&rc| {
+                (0..candidates.len()).any(|j| {
+                    j != i && keep[j] && candidates[i].comp[candidates[j].center_atom] == rc
+                })
+            });
+            if !valid {
+                keep[i] = false;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
         }
     }
+
+    let tetrahedral_centers: Vec<ChiralCenterConstraint> = candidates
+        .into_iter()
+        .zip(keep)
+        .filter(|(_, k)| *k)
+        .map(|(c, _)| ChiralCenterConstraint {
+            center_atom: c.center_atom,
+            neighbors: c.neighbors,
+            parity: c.parity,
+            implicit_hydrogen: c.implicit_hydrogen,
+        })
+        .collect();
 
     let mut double_bonds = Vec::new();
     let mut seen_db = BTreeSet::new();
@@ -686,7 +760,7 @@ fn build_rmsd_metric(
             let automorphism_count = group.permutations.len();
             let metric = RmsdMetric::SymmetryAware(group);
             let (metric_name, exact) = if symmetry_fallback == Some("raw-direct-fallback") {
-                ("raw-direct-fallback-rmsd", false)
+                ("direct-atom-order-raw-fallback", false)
             } else {
                 (metric.metric_name(), metric.is_exact())
             };
@@ -1170,6 +1244,8 @@ struct CpuGridEvaluator<'a> {
     heavy_indices: &'a [usize],
     /// Evaluations executed so far, kept so a failed search still reports spent work.
     observed_evaluations: AtomicUsize,
+    /// Energy-only batch evaluations (`evaluate_batch`) that failed or returned non-finite energy.
+    failed_energy_only_evaluations: AtomicUsize,
     num_threads: usize,
 }
 
@@ -1188,6 +1264,23 @@ impl PoseSearchEvaluator for CpuGridEvaluator<'_> {
         Ok(to_pose_evaluation(
             self.system.evaluate_grid(self.grid, &shifted)?,
         ))
+    }
+
+    fn evaluate_batch(&self, poses: &[Pose]) -> Vec<Result<PoseEvaluation, EvalError>> {
+        poses
+            .iter()
+            .map(|pose| {
+                let res = self.evaluate_pose(pose);
+                match &res {
+                    Ok(ev) if ev.energy.is_finite() => {}
+                    _ => {
+                        self.failed_energy_only_evaluations
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                res
+            })
+            .collect()
     }
 
     fn optimize_batch(
@@ -1312,6 +1405,7 @@ struct GpuGridEvaluator<'a> {
     last_error: RefCell<Option<String>>,
     fatal_cuda_error: RefCell<Option<String>>,
     observed_evaluations: Cell<usize>,
+    failed_energy_only_evaluations: Cell<usize>,
 }
 
 impl GpuGridEvaluator<'_> {
@@ -1528,9 +1622,17 @@ impl PoseSearchEvaluator for GpuGridEvaluator<'_> {
         outcomes
             .into_iter()
             .map(|entry| {
-                entry.unwrap_or(Err(EvalError::InvalidInput(
+                let res = entry.unwrap_or(Err(EvalError::InvalidInput(
                     "CUDA evaluate_batch aborted after earlier device error",
-                )))
+                )));
+                match &res {
+                    Ok(ev) if ev.energy.is_finite() => {}
+                    _ => {
+                        self.failed_energy_only_evaluations
+                            .set(self.failed_energy_only_evaluations.get().saturating_add(1));
+                    }
+                }
+                res
             })
             .collect()
     }
@@ -2022,6 +2124,7 @@ impl DockGrid {
 /// Results of one MC + local-optimization search.
 pub(crate) struct SearchRun {
     search: McSearchResult,
+    failed_energy_only_evaluations: usize,
     search_ms: f64,
     cuda: Option<CudaExecutionSummary>,
     /// Grid cost attributed to this task (zero on a shared-grid cache hit).
@@ -2349,6 +2452,7 @@ impl PreparedDock {
             grid: cpu_grid,
             heavy_indices: &lead.heavy_indices,
             observed_evaluations: AtomicUsize::new(0),
+            failed_energy_only_evaluations: AtomicUsize::new(0),
             num_threads: lead.cfg.cpu_threads,
         };
         if lead.cfg.search_strategy == SearchStrategyKind::Mc {
@@ -2382,6 +2486,7 @@ impl PreparedDock {
                 .map(|(i, search)| {
                     Ok(SearchRun {
                         search,
+                        failed_energy_only_evaluations: 0,
                         search_ms: wall_ms * inv,
                         cuda: None,
                         charge: if i == 0 {
@@ -2398,6 +2503,9 @@ impl PreparedDock {
         let mut runs = Vec::with_capacity(tasks.len());
         for (i, task) in tasks.iter().enumerate() {
             let eval_before = evaluator.observed_evaluations.load(Ordering::Relaxed);
+            let failed_en_before = evaluator
+                .failed_energy_only_evaluations
+                .load(Ordering::Relaxed);
             let task_start = Instant::now();
             let strategy_cfg = strategy_config_for(
                 task.cfg.search_strategy,
@@ -2411,8 +2519,13 @@ impl PreparedDock {
             };
             match run_strategy(&evaluator, &task.search_cfg, &strategy_cfg, None) {
                 Ok(search) => {
+                    let failed_en_after = evaluator
+                        .failed_energy_only_evaluations
+                        .load(Ordering::Relaxed);
                     runs.push(Ok(SearchRun {
                         search,
+                        failed_energy_only_evaluations: failed_en_after
+                            .saturating_sub(failed_en_before),
                         search_ms: task_start.elapsed().as_secs_f64() * 1000.0,
                         cuda: None,
                         charge,
@@ -2644,6 +2757,7 @@ impl PreparedDock {
                 last_error: RefCell::new(None),
                 fatal_cuda_error: RefCell::new(None),
                 observed_evaluations: Cell::new(0),
+                failed_energy_only_evaluations: Cell::new(0),
             };
             let mut all_runs = Vec::with_capacity(tasks.len());
             for (idx, task) in tasks.iter().enumerate() {
@@ -2652,6 +2766,7 @@ impl PreparedDock {
                 *evaluator.last_error.borrow_mut() = None;
                 *evaluator.fatal_cuda_error.borrow_mut() = None;
                 evaluator.observed_evaluations.set(0);
+                evaluator.failed_energy_only_evaluations.set(0);
                 let task_charge = if idx == 0 {
                     first_charge
                 } else {
@@ -2695,6 +2810,9 @@ impl PreparedDock {
                         });
                         all_runs.push(Ok(SearchRun {
                             search,
+                            failed_energy_only_evaluations: evaluator
+                                .failed_energy_only_evaluations
+                                .get(),
                             search_ms: wall_ms,
                             cuda,
                             charge: task_charge,
@@ -2816,6 +2934,7 @@ impl PreparedDock {
                 last_error: RefCell::new(None),
                 fatal_cuda_error: RefCell::new(None),
                 observed_evaluations: Cell::new(0),
+                failed_energy_only_evaluations: Cell::new(0),
             };
             let cfgs: Vec<SearchConfig> = chunk.iter().map(|t| t.search_cfg.clone()).collect();
             let results = match run_mc_search_batch_with_evals(&evaluator, &cfgs, None) {
@@ -2876,6 +2995,7 @@ impl PreparedDock {
                 });
                 all_runs.push(Ok(SearchRun {
                     search,
+                    failed_energy_only_evaluations: 0,
                     search_ms: wall_ms * inv,
                     cuda,
                     charge: task_charge,
@@ -3428,6 +3548,7 @@ impl PreparedDock {
                             stop_reason,
                             accounting,
                         },
+                        failed_energy_only_evaluations: 0,
                         search_ms: wave_per_task_ms,
                         cuda: Some(cuda),
                         charge: task_charge,
@@ -3481,6 +3602,7 @@ impl PreparedDock {
         let out_dir = Path::new(&cfg.out_dir);
         let SearchRun {
             search,
+            failed_energy_only_evaluations,
             search_ms,
             cuda: cuda_exec,
             charge,
@@ -3514,16 +3636,16 @@ impl PreparedDock {
         let total_local_solves = total_attempts.saturating_sub(acc.total_energy_only_evaluations);
         // MC tracks failed init solves only via `init_attempts - chains_initialized`,
         // whereas LGA/CSA already record init & proposal evaluation failures directly
-        // in `proposals_rejected_local_failure` (and `chains_initialized` is post-
-        // feasibility / post-diversity bank occupancy).
+        // in `proposals_rejected_local_failure` (with LGA energy-only batch failures
+        // subtracted out using the evaluator's exact `failed_energy_only_evaluations` counter).
         let failed_local_solves = match cfg.search_strategy {
             SearchStrategyKind::Mc => {
                 acc.proposals_rejected_local_failure
                     + acc.init_attempts.saturating_sub(acc.chains_initialized)
             }
-            SearchStrategyKind::Lga | SearchStrategyKind::Csa => {
-                acc.proposals_rejected_local_failure.min(total_local_solves)
-            }
+            SearchStrategyKind::Lga | SearchStrategyKind::Csa => acc
+                .proposals_rejected_local_failure
+                .saturating_sub(failed_energy_only_evaluations),
         };
         let truncated_local_solves = acc.proposals_truncated_local;
         let converged_local_solves =
@@ -5603,6 +5725,7 @@ mod tests {
             grid: &grid,
             heavy_indices: &heavy_indices,
             observed_evaluations: AtomicUsize::new(0),
+            failed_energy_only_evaluations: AtomicUsize::new(0),
             num_threads: 1,
         };
         let crystal_world = Pose {
@@ -6500,6 +6623,7 @@ mod tests {
                 grid: &cpu_grid,
                 heavy_indices: &heavy_indices,
                 observed_evaluations: AtomicUsize::new(0),
+                failed_energy_only_evaluations: AtomicUsize::new(0),
                 num_threads: 1,
             };
             let gpu_eval = GpuGridEvaluator {
@@ -6514,6 +6638,7 @@ mod tests {
                 last_error: RefCell::new(None),
                 fatal_cuda_error: RefCell::new(None),
                 observed_evaluations: Cell::new(0),
+                failed_energy_only_evaluations: Cell::new(0),
             };
             let poses = vec![
                 Pose {
@@ -6742,6 +6867,74 @@ mod tests {
         let gem_info =
             build_rmsd_metric(&gem_mol, &[0, 1, 2, 3, 4], RmsdMetricKind::Symmetry).unwrap();
         assert_eq!(gem_info.automorphism_count, 2);
+
+        // (3b) Ring para-stereocenters (1,4- & 1,3-dimethylcyclohexane) vs solitary ring
+        //      substitution (methylcyclohexane) match RDKit UseChirality counts exactly.
+        let ring_atoms_base = [
+            (Element::C, Vec3::new(1.4, 0.0, 0.25)),    // 0
+            (Element::C, Vec3::new(0.7, 1.21, -0.25)),  // 1
+            (Element::C, Vec3::new(-0.7, 1.21, 0.25)),  // 2
+            (Element::C, Vec3::new(-1.4, 0.0, -0.25)),  // 3
+            (Element::C, Vec3::new(-0.7, -1.21, 0.25)), // 4
+            (Element::C, Vec3::new(0.7, -1.21, -0.25)), // 5
+        ];
+        let ring_bonds_base = [
+            (0, 1, fd_chem::BondOrder::Single),
+            (1, 2, fd_chem::BondOrder::Single),
+            (2, 3, fd_chem::BondOrder::Single),
+            (3, 4, fd_chem::BondOrder::Single),
+            (4, 5, fd_chem::BondOrder::Single),
+            (5, 0, fd_chem::BondOrder::Single),
+        ];
+        // Methylcyclohexane: 2 (solitary ring center C0 pruned -> mirror flip allowed)
+        let mut mch_atoms = ring_atoms_base.to_vec();
+        mch_atoms.push((Element::C, Vec3::new(1.4, 0.0, 1.75)));
+        let mut mch_bonds = ring_bonds_base.to_vec();
+        mch_bonds.push((0, 6, fd_chem::BondOrder::Single));
+        let mch_mol = make_synthetic_molecule_from_template(&template, &mch_atoms, &mch_bonds);
+        assert_eq!(
+            build_rmsd_metric(
+                &mch_mol,
+                &(0..7).collect::<Vec<_>>(),
+                RmsdMetricKind::Symmetry
+            )
+            .unwrap()
+            .automorphism_count,
+            2
+        );
+        // Trans- and cis-1,4-dimethylcyclohexane: 2 each (para-stereocenters C0 & C3 reject mirror planes)
+        for z3 in [-1.75_f64, 1.25_f64] {
+            let mut dmch_atoms = mch_atoms.clone();
+            dmch_atoms.push((Element::C, Vec3::new(-1.4, 0.0, z3)));
+            let mut dmch_bonds = mch_bonds.clone();
+            dmch_bonds.push((3, 7, fd_chem::BondOrder::Single));
+            let dmch_mol =
+                make_synthetic_molecule_from_template(&template, &dmch_atoms, &dmch_bonds);
+            let dmch_info = build_rmsd_metric(
+                &dmch_mol,
+                &(0..8).collect::<Vec<_>>(),
+                RmsdMetricKind::Symmetry,
+            )
+            .unwrap();
+            assert_eq!(dmch_info.automorphism_count, 2, "1,4-dmch z3={z3}");
+            assert!(dmch_info.exact);
+        }
+        // Cis-(meso)-1,3-dimethylcyclohexane -> 1; trans-1,3-dimethylcyclohexane -> 2
+        for (z2, expected) in [(1.75_f64, 1usize), (-1.25_f64, 2usize)] {
+            let mut dm13_atoms = mch_atoms.clone();
+            dm13_atoms.push((Element::C, Vec3::new(-0.7, 1.21, z2)));
+            let mut dm13_bonds = mch_bonds.clone();
+            dm13_bonds.push((2, 7, fd_chem::BondOrder::Single));
+            let dm13_mol =
+                make_synthetic_molecule_from_template(&template, &dm13_atoms, &dm13_bonds);
+            let dm13_info = build_rmsd_metric(
+                &dm13_mol,
+                &(0..8).collect::<Vec<_>>(),
+                RmsdMetricKind::Symmetry,
+            )
+            .unwrap();
+            assert_eq!(dm13_info.automorphism_count, expected, "1,3-dmch z2={z2}");
+        }
 
         // (4) C(CF3)4 has 0 stereogenic centers (all 4 CF3 substituents are equivalent under
         //     1-WL refinement), giving 4! * (3!)^4 = 31,104 automorphisms (> 1024 cap), so
@@ -6975,6 +7168,9 @@ mod tests {
         let run = prepared.search(&grid, None, grid.charge).unwrap();
         let acc = run.search.accounting.clone();
         assert!(acc.total_energy_only_evaluations > 0);
+        assert_eq!(run.failed_energy_only_evaluations, 0);
+        let synth_candidates = run.search.candidates.clone();
+        let synth_best = run.search.best_search_pose.clone();
         let _summary = prepared
             .finish_nodes(
                 grid.nodes(),
@@ -6993,16 +7189,69 @@ mod tests {
         )));
         let expected_local_solves =
             (acc.init_attempts + acc.proposals_attempted) - acc.total_energy_only_evaluations;
+        let expected_converged = expected_local_solves
+            - acc.proposals_truncated_local
+            - acc.proposals_rejected_local_failure;
         assert!(manifest.contains(&format!("\"total_local_solves\": {expected_local_solves}")));
+        assert!(manifest.contains(&format!("\"converged_local_solves\": {expected_converged}")));
+        assert!(manifest.contains(&format!(
+            "\"truncated_local_solves\": {}",
+            acc.proposals_truncated_local
+        )));
         assert!(manifest.contains(&format!(
             "\"failed_local_solves\": {}",
             acc.proposals_rejected_local_failure
-                .min(expected_local_solves)
         )));
         assert!(manifest.contains("\"rmsd_metric_name\": \"direct-atom-order-rmsd\""));
         assert!(manifest.contains("\"rmsd_metric_exact\": true"));
         assert!(manifest.contains("\"rmsd_automorphism_count\": 1"));
         assert!(!manifest.contains("\"rmsd_symmetry_fallback\""));
+
+        // Verify that a failed energy-only evaluation (LGA evaluate_batch) does NOT
+        // pollute failed_local_solves (4 truncated local solves + 1 failed energy-only =
+        // total_local_solves 4, truncated 4, failed 0, converged 0).
+        let synth_out_dir = out_dir.join("synth_failed_energy_only");
+        fs::create_dir_all(&synth_out_dir).unwrap();
+        let synth_prepared =
+            prepared.clone_for_seed(43, synth_out_dir.to_string_lossy().into_owned());
+        let synth_run = SearchRun {
+            search: McSearchResult {
+                candidates: synth_candidates,
+                best_search_pose: synth_best,
+                stop_reason: SearchStopReason::Completed,
+                accounting: SearchAccounting {
+                    chains_requested: 2,
+                    chains_initialized: 2,
+                    init_attempts: 2,
+                    proposals_attempted: 3,
+                    proposals_rejected_local_failure: 1,
+                    proposals_truncated_local: 4,
+                    total_joint_evaluations: 32,
+                    total_energy_only_evaluations: 1,
+                    ..SearchAccounting::default()
+                },
+            },
+            failed_energy_only_evaluations: 1,
+            search_ms: 1.0,
+            cuda: None,
+            charge: GridCharge::default(),
+        };
+        synth_prepared
+            .finish_nodes(
+                grid.nodes(),
+                synth_run,
+                "not-applicable",
+                TotalClock::Phases,
+                RefineDirectMode::None,
+            )
+            .unwrap();
+        let synth_manifest = fs::read_to_string(synth_out_dir.join("manifest.json")).unwrap();
+        assert!(synth_manifest.contains("\"energy_only_evaluations\": 1"));
+        assert!(synth_manifest.contains("\"total_local_solves\": 4"));
+        assert!(synth_manifest.contains("\"truncated_local_solves\": 4"));
+        assert!(synth_manifest.contains("\"failed_local_solves\": 0"));
+        assert!(synth_manifest.contains("\"converged_local_solves\": 0"));
+        assert!(synth_manifest.contains("\"feasible_candidates_observed\": 4"));
 
         let _ = fs::remove_dir_all(&out_dir);
     }
