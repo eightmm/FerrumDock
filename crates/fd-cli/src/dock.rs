@@ -7167,8 +7167,10 @@ mod tests {
         for variant in [OptimizerVariant::Opt00Bfgs, OptimizerVariant::Opt01Lbfgs] {
             let evaluator = CpuGridEvaluator::new(&system, &grid, &heavy, 1);
             let before = evaluator.evaluate_pose(&start).unwrap();
-            let mut config = LocalOptConfig::default();
-            config.variant = variant;
+            let config = LocalOptConfig {
+                variant,
+                ..LocalOptConfig::default()
+            };
             let spent_before = evaluator.evaluations();
             let outcome =
                 optimize_pose_local_diagonal(&evaluator, &system, &start, &config, 200).unwrap();
@@ -7184,8 +7186,10 @@ mod tests {
             assert!(outcome.evaluations <= 201);
         }
         // A fresh evaluator rejects optimizers the metric does not support.
-        let mut config = LocalOptConfig::default();
-        config.variant = OptimizerVariant::Opt02CautiousLbfgs;
+        let config = LocalOptConfig {
+            variant: OptimizerVariant::Opt02CautiousLbfgs,
+            ..LocalOptConfig::default()
+        };
         let evaluator = CpuGridEvaluator::new(&system, &grid, &heavy, 1);
         assert!(optimize_pose_local_diagonal(&evaluator, &system, &start, &config, 50).is_err());
 

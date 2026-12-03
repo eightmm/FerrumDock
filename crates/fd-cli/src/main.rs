@@ -67,7 +67,9 @@ USAGE:
                   [--optimizer opt00|opt01|opt02|opt03] [--backend cpu|cuda]
                   [--cuda-kernels cpp|rust] [--cuda-mapping auto|thread|warp] [--resident-mc]
                   [--scoring vina|vinardo] [--device-ordinal N] [--spacing ANGSTROM]
-                  [--refine-direct none|rescore|minimize] [--refine-top-k N] [--overwrite]
+                  [--refine-direct none|rescore|minimize] [--refine-top-k N]
+                  [--restraints-json PATH] [--init-sampler random|halton]
+                  [--precondition none|diagonal] [--overwrite]
   ferrumdock screen --manifest PATH --out-dir DIR [--backend cpu|cuda] [--resident-mc]
                   [--cuda-kernels cpp|rust] [--cuda-mapping auto|thread|warp]
                   [--search-strategy mc|lga|csa] [--rmsd-metric direct|symmetry]
@@ -146,7 +148,13 @@ dock        Run single-complex global + local docking on prepared .fdmol inputs 
             none|rescore|minimize (default none) optionally re-evaluates or minimizes
             the retained poses with the direct pair sum and reports it beside the grid score.
             --refine-top-k N selects up to N diverse poses for rescore or minimize;
-            it requires --refine-direct rescore or minimize.
+            it requires --refine-direct rescore or minimize. CPU-only opt-ins (exit 2 with
+            --backend cuda): --restraints-json PATH adds fd-restraints-v1 flat-bottom
+            distance restraints to the search objective only (never to reported scores or
+            refinement); --init-sampler halton replaces random starts with a deterministic
+            scrambled Halton cohort (no initialization retries); --precondition diagonal
+            solves local optimizations in geometry-scaled coordinates (opt00|opt01 only).
+            Defaults are unchanged: no restraints, random starts, no preconditioning.
 screen      Prepared-input batch docking from a JSON task manifest into
             --out-dir/tasks/<task_id>/ plus batch_summary.tsv and batch_manifest.json.
             Receptor grids are cached by (receptor, box, spacing, scoring, backend).
@@ -286,6 +294,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("External preparation adapter runner (prepare-input): available (no bundled adapter)");
     println!("External rescoring subprocess contract (rescore / fd-rescore-batch-v1): available (no bundled ML weights)");
     println!("Direct-sum pose refinement (dock/screen --refine-direct none|rescore|minimize [--refine-top-k N]): available");
+    println!("Opt-in CPU dock search features (--restraints-json, --init-sampler halton, --precondition diagonal): available (CPU only; defaults unchanged)");
     println!("Search strategies (--search-strategy mc|lga|csa) and symmetry RMSD (--rmsd-metric symmetry): available");
     println!("CPU dock/screen evaluators reuse validated systems and receptor grids (prepared evaluators): available");
     println!("AutoDock 4.2 pair scoring (score-pair --ad4): available (CPU pair reference only)");
