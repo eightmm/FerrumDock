@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod dock;
+mod ferrum_cmd;
 mod inspect_input;
 mod manifest;
 mod prepare_input;
@@ -40,7 +41,7 @@ USAGE:
   ferrumdock inspect-input PATH [--format pdb|pdbqt|sdf|mmcif|xyz] [--policy strict|auto]
                         [--model N] [--chains A,B] [--json]
   ferrumdock score-complex --receptor PATH --ligand PATH [--mode direct|grid]
-                        [--scoring vina|vinardo]
+                        [--scoring vina|vinardo|ferrum-s0]
                         [--spacing ANGSTROM] [--center X,Y,Z] [--size X,Y,Z]
   ferrumdock plan [--backend cpu|cuda] [--scoring vina|vinardo]
                   [--optimizer opt00|opt01|opt02|opt03|bfgs|lbfgs|adadelta]
@@ -256,6 +257,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
         }
     );
     println!("Vinardo scoring profile (--scoring vinardo): available");
+    println!("FerrumScore S0 (score-complex --scoring ferrum-s0): experimental CPU direct reference");
     println!("Raw input gateway inspection (inspect-input): available");
     println!("Receptor-cached streaming screening CLI (screen): available");
     println!(
@@ -487,7 +489,19 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
     };
     let (receptor_path, ligand_path) = (path("--receptor")?, path("--ligand")?);
     let mode = options.choice("--mode", "direct", &["direct", "grid"])?;
-    let scoring = options.choice("--scoring", "vina", &["vina", "vinardo"])?;
+    let scoring = options.choice("--scoring", "vina", &["vina", "vinardo", "ferrum-s0"])?;
+    if scoring == "ferrum-s0" {
+        if mode != "direct"
+            || ["--spacing", "--center", "--size"]
+                .iter()
+                .any(|key| options.values.contains_key(*key))
+        {
+            return Err(CliError::usage(
+                "ferrum-s0 supports direct physical scoring only, without grid or box options",
+            ));
+        }
+        return ferrum_cmd::score(receptor_path, ligand_path);
+    }
     let profile = if scoring == "vinardo" {
         ScoringProfileId::Vinardo
     } else {
