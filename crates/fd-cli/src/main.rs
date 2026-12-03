@@ -2,7 +2,9 @@
 
 mod dock;
 mod ferrum_cmd;
+mod ferrum_features;
 mod inspect_input;
+mod json_min;
 mod manifest;
 mod prepare_input;
 mod rescore_cmd;
@@ -42,7 +44,8 @@ USAGE:
   ferrumdock inspect-input PATH [--format pdb|pdbqt|sdf|mmcif|xyz] [--policy strict|auto]
                         [--model N] [--chains A,B] [--json]
   ferrumdock score-complex --receptor PATH --ligand PATH [--mode direct|grid]
-                        [--scoring vina|vinardo|ad4|ferrum-s0]
+                        [--scoring vina|vinardo|ad4|ferrum-s0|ferrum-s1]
+                        [--ferrum-features PATH]
                         [--spacing ANGSTROM] [--center X,Y,Z] [--size X,Y,Z]
   ferrumdock plan [--backend cpu|cuda] [--scoring vina|vinardo]
                   [--optimizer opt00|opt01|opt02|opt03|bfgs|lbfgs|adadelta]
@@ -89,7 +92,7 @@ inspect-pdbqt  Inspect atom records only; does not validate molecular topology.
 inspect-prepared  Import a .fdmol manifest with its PDBQT: validate the declared
             graph, torsion tree and provenance, and report assigned Vina XS types.
 score-complex  Score the identity pose (input coordinates) of a prepared receptor
-            and ligand (.fdmol paths) under vina, vinardo, ad4 or ferrum-s0. Default mode is
+            and ligand (.fdmol paths) under vina, vinardo, ad4, ferrum-s0 or ferrum-s1. Default mode is
             direct. --spacing applies to grid mode only (default 0.375). Default
             box: centered on the ligand scoring-atom bounding box, with 4 angstrom
             margin on each side. Box penalty stiffness is 1000 kcal/(mol angstrom^2)
@@ -98,7 +101,11 @@ score-complex  Score the identity pose (input coordinates) of a prepared recepto
             intermolecular + torsional entropy only and is not available in
             dock/screen. ferrum-s0 is an experimental CPU direct physical
             reference (no grid or box options, not a Vina-style score) and is
-            likewise not available in dock/screen.
+            likewise not available in dock/screen. ferrum-s1 adds hydrophobic,
+            heavy-atom H-bond cone and screened formal-charge terms and requires
+            --ferrum-features PATH (fd-ferrum-features-v1): every feature is declared by
+            PDBQT serial, none is perceived, and pi stacking, cation-pi, halogen, metal
+            and torsion-strain terms are not included.
 plan        Validate and print a proposed docking configuration (design-only dry run;
             never executes docking — use dock or screen to run).
 score-pair  Evaluate five analytic Vina pair terms on two explicitly typed sites.
@@ -285,6 +292,9 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("Vinardo scoring profile (--scoring vinardo): available");
     println!(
         "FerrumScore S0 (score-complex --scoring ferrum-s0): experimental CPU direct reference"
+    );
+    println!(
+        "FerrumScore S1 partial (score-complex --scoring ferrum-s1 --ferrum-features PATH): experimental CPU direct reference; declared features only, no pi/halogen/metal/torsion terms"
     );
     println!("Raw input gateway inspection (inspect-input): available");
     println!("Receptor-cached streaming screening CLI (screen): available");
@@ -509,6 +519,7 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
             "--spacing",
             "--center",
             "--size",
+            "--ferrum-features",
         ],
         &[],
     )?;
@@ -523,8 +534,33 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
     let scoring = options.choice(
         "--scoring",
         "vina",
-        &["vina", "vinardo", "ad4", "ferrum-s0"],
+        &["vina", "vinardo", "ad4", "ferrum-s0", "ferrum-s1"],
     )?;
+    let features = options.values.get("--ferrum-features");
+    if features.is_some() && scoring != "ferrum-s1" {
+        return Err(CliError::usage(
+            "--ferrum-features applies only to --scoring ferrum-s1",
+        ));
+    }
+    if scoring == "ferrum-s1" {
+        if mode != "direct"
+            || ["--spacing", "--center", "--size"]
+                .iter()
+                .any(|key| options.values.contains_key(*key))
+        {
+            return Err(CliError::usage(
+                "ferrum-s1 supports direct physical scoring only, without grid or box options",
+            ));
+        }
+        let features = features.ok_or_else(|| {
+            CliError::usage(
+                "ferrum-s1 requires --ferrum-features PATH (declared fd-ferrum-features-v1; no features are perceived)",
+            )
+        })?;
+        let receptor = load_molecule(receptor_path)?;
+        let ligand = load_molecule(ligand_path)?;
+        return ferrum_cmd::score_s1(&receptor, &ligand, features);
+    }
     if scoring == "ferrum-s0" {
         if mode != "direct"
             || ["--spacing", "--center", "--size"]

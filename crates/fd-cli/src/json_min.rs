@@ -1,0 +1,248 @@
+//! Minimal strict JSON reader shared by the file-input flags
+//! (`--restraints-json`, `--ferrum-features`): no dependencies; duplicate keys,
+//! unknown keys (via [`reject_unknown`]), non-finite numbers and deep nesting
+//! are errors.
+
+pub(crate) const MAX_DEPTH: usize = 6;
+
+// ------------------------------------------------------------------ values
+
+#[derive(Debug)]
+pub(crate) enum Value {
+    Null,
+    Bool,
+    Number(f64),
+    String(String),
+    Array(Vec<Value>),
+    Object(Vec<(String, Value)>),
+}
+
+pub(crate) type Fields = Vec<(String, Value)>;
+
+pub(crate) fn into_object(value: Value, what: &str) -> Result<Fields, String> {
+    match value {
+        Value::Object(fields) => Ok(fields),
+        _ => Err(format!("{what} must be a JSON object")),
+    }
+}
+
+pub(crate) fn remove(fields: &mut Fields, key: &str) -> Option<Value> {
+    let at = fields.iter().position(|(k, _)| k == key)?;
+    Some(fields.remove(at).1)
+}
+
+pub(crate) fn take(fields: &mut Fields, key: &str) -> Result<Value, String> {
+    remove(fields, key).ok_or_else(|| format!("missing '{key}'"))
+}
+
+pub(crate) fn take_string(fields: &mut Fields, key: &str) -> Result<String, String> {
+    match take(fields, key)? {
+        Value::String(s) => Ok(s),
+        _ => Err(format!("'{key}' must be a string")),
+    }
+}
+
+pub(crate) fn take_number(fields: &mut Fields, key: &str) -> Result<f64, String> {
+    match take(fields, key)? {
+        Value::Number(x) if x.is_finite() => Ok(x),
+        _ => Err(format!("'{key}' must be a finite number")),
+    }
+}
+
+pub(crate) fn to_serial(x: f64, key: &str) -> Result<u32, String> {
+    if x.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&x) {
+        Ok(x as u32)
+    } else {
+        Err(format!("'{key}' must be a non-negative integer"))
+    }
+}
+
+pub(crate) fn take_serial(fields: &mut Fields, key: &str) -> Result<u32, String> {
+    match take(fields, key)? {
+        Value::Number(x) => to_serial(x, key),
+        _ => Err(format!("'{key}' must be a non-negative integer")),
+    }
+}
+
+pub(crate) fn reject_unknown(fields: &Fields, what: &str) -> Result<(), String> {
+    match fields.first() {
+        Some((key, _)) => Err(format!("unknown key '{key}' in {what}")),
+        None => Ok(()),
+    }
+}
+
+// ------------------------------------------------------------------ parser
+
+pub(crate) struct Parser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Parser<'a> {
+    pub(crate) fn new(text: &'a str) -> Self {
+        Self {
+            bytes: text.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    pub(crate) fn parse_document(mut self) -> Result<Value, String> {
+        let value = self.value(0)?;
+        self.skip_ws();
+        if self.pos != self.bytes.len() {
+            return Err(self.error("trailing characters after the JSON document"));
+        }
+        Ok(value)
+    }
+
+    fn error(&self, message: &str) -> String {
+        let line = 1 + self.bytes[..self.pos.min(self.bytes.len())]
+            .iter()
+            .filter(|&&b| b == b'\n')
+            .count();
+        format!("invalid JSON at line {line}: {message}")
+    }
+
+    fn skip_ws(&mut self) {
+        while matches!(self.bytes.get(self.pos), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.pos += 1;
+        }
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        self.skip_ws();
+        if self.bytes.get(self.pos) == Some(&byte) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn literal(&mut self, word: &str, value: Value) -> Result<Value, String> {
+        if self.bytes[self.pos..].starts_with(word.as_bytes()) {
+            self.pos += word.len();
+            Ok(value)
+        } else {
+            Err(self.error("unexpected token"))
+        }
+    }
+
+    fn value(&mut self, depth: usize) -> Result<Value, String> {
+        if depth > MAX_DEPTH {
+            return Err(self.error("nesting too deep"));
+        }
+        self.skip_ws();
+        match self.bytes.get(self.pos) {
+            Some(b'{') => {
+                self.pos += 1;
+                let mut fields: Fields = Vec::new();
+                if self.eat(b'}') {
+                    return Ok(Value::Object(fields));
+                }
+                loop {
+                    self.skip_ws();
+                    let key = self.string()?;
+                    if fields.iter().any(|(k, _)| *k == key) {
+                        return Err(self.error(&format!("duplicate key '{key}'")));
+                    }
+                    if !self.eat(b':') {
+                        return Err(self.error("expected ':'"));
+                    }
+                    fields.push((key, self.value(depth + 1)?));
+                    if self.eat(b',') {
+                        continue;
+                    }
+                    if self.eat(b'}') {
+                        return Ok(Value::Object(fields));
+                    }
+                    return Err(self.error("expected ',' or '}'"));
+                }
+            }
+            Some(b'[') => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                if self.eat(b']') {
+                    return Ok(Value::Array(items));
+                }
+                loop {
+                    items.push(self.value(depth + 1)?);
+                    if self.eat(b',') {
+                        continue;
+                    }
+                    if self.eat(b']') {
+                        return Ok(Value::Array(items));
+                    }
+                    return Err(self.error("expected ',' or ']'"));
+                }
+            }
+            Some(b'"') => Ok(Value::String(self.string()?)),
+            Some(b't') => self.literal("true", Value::Bool),
+            Some(b'f') => self.literal("false", Value::Bool),
+            Some(b'n') => self.literal("null", Value::Null),
+            Some(b'-' | b'0'..=b'9') => self.number(),
+            _ => Err(self.error("expected a JSON value")),
+        }
+    }
+
+    fn number(&mut self) -> Result<Value, String> {
+        let start = self.pos;
+        while matches!(
+            self.bytes.get(self.pos),
+            Some(b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+        ) {
+            self.pos += 1;
+        }
+        let text = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap_or("");
+        // JSON forbids leading zeros and bare signs that `f64::from_str` accepts.
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        if digits.starts_with('+')
+            || (digits.len() > 1 && digits.starts_with('0') && !digits.starts_with("0."))
+            || digits.starts_with('.')
+            || digits.ends_with('.')
+        {
+            return Err(self.error("malformed number"));
+        }
+        match text.parse::<f64>() {
+            Ok(x) if x.is_finite() => Ok(Value::Number(x)),
+            _ => Err(self.error("malformed or non-finite number")),
+        }
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return Err(self.error("expected a string"));
+        }
+        self.pos += 1;
+        let mut out = Vec::new();
+        loop {
+            let byte = *self
+                .bytes
+                .get(self.pos)
+                .ok_or_else(|| self.error("unterminated string"))?;
+            self.pos += 1;
+            match byte {
+                b'"' => break,
+                b'\\' => {
+                    let escape = *self
+                        .bytes
+                        .get(self.pos)
+                        .ok_or_else(|| self.error("unterminated escape"))?;
+                    self.pos += 1;
+                    match escape {
+                        b'"' | b'\\' | b'/' => out.push(escape),
+                        b'n' => out.push(b'\n'),
+                        b't' => out.push(b'\t'),
+                        b'r' => out.push(b'\r'),
+                        b'b' => out.push(0x08),
+                        b'f' => out.push(0x0c),
+                        _ => return Err(self.error("unsupported string escape")),
+                    }
+                }
+                0x00..=0x1f => return Err(self.error("control character in string")),
+                _ => out.push(byte),
+            }
+        }
+        String::from_utf8(out).map_err(|_| self.error("string is not valid UTF-8"))
+    }
+}

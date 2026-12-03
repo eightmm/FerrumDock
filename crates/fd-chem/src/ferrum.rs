@@ -1,12 +1,15 @@
 //! Bridge validated prepared chemistry to the independent FerrumScore reference.
 use crate::{BondSource, Element, MoleculeRole, PreparedMolecule};
 use fd_core::EvalError;
-use fd_scoring::ferrum::{FerrumAtom, IntraPair, IntraScale, PhysicalEvaluation};
+use fd_scoring::ferrum::{FerrumAtom, IntraPair, IntraScale, PhysicalEvaluation, S1Evaluation};
+use fd_scoring::ferrum_interactions::InteractionFeatures;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreparedFerrum {
     pub receptor: Vec<FerrumAtom>,
     pub ligand: Vec<FerrumAtom>,
+    /// Map from the receptor heavy-atom array back to prepared atom indices.
+    pub receptor_atom_indices: Vec<usize>,
     /// Map from heavy-atom arrays back to prepared atom indices.
     pub ligand_atom_indices: Vec<usize>,
     pub intra_pairs: Vec<IntraPair>,
@@ -53,7 +56,7 @@ impl PreparedFerrum {
                 "FerrumScore requires receptor/ligand roles and authoritative ligand graph",
             ));
         }
-        let (receptor, _) = heavy(receptor)?;
+        let (receptor, receptor_indices) = heavy(receptor)?;
         let (ligand_atoms, indices) = heavy(ligand)?;
         let mut intra_pairs = Vec::new();
         for (a, &i) in indices.iter().enumerate() {
@@ -72,10 +75,27 @@ impl PreparedFerrum {
         }
         Ok(Self {
             receptor,
+            receptor_atom_indices: receptor_indices,
             ligand: ligand_atoms,
             ligand_atom_indices: indices,
             intra_pairs,
         })
+    }
+
+    /// Fixed-parameter S1 with caller-declared interaction features in
+    /// heavy-atom indices. Nothing is perceived from the prepared molecules.
+    pub fn evaluate_s1(
+        &self,
+        receptor_features: &InteractionFeatures,
+        ligand_features: &InteractionFeatures,
+    ) -> Result<S1Evaluation, EvalError> {
+        fd_scoring::ferrum::evaluate_s1(
+            &self.receptor,
+            &self.ligand,
+            &self.intra_pairs,
+            receptor_features,
+            ligand_features,
+        )
     }
 
     pub fn evaluate(&self) -> Result<PhysicalEvaluation, EvalError> {
