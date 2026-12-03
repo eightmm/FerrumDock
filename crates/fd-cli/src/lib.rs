@@ -3,5 +3,6 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cpu_runtime;
 pub mod research_api;
 pub mod screen_intake;

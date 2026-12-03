@@ -14,8 +14,9 @@
 //! * Direct-mode refinement, run-directory artifacts and manifests belong to
 //!   the CLI and are not part of this API.
 //! * The scoring, search and grid code is the same library code the CLI uses
-//!   (`fd-chem`, `fd-scoring`, `fd-optim`); the small CPU evaluator adapter is
-//!   duplicated here because `dock.rs` keeps its own private. Reported scores
+//!   (`fd-chem`, `fd-scoring`, `fd-optim`) and the CPU evaluator, heavy-atom
+//!   selection and local-optimizer defaults live in [`crate::cpu_runtime`],
+//!   shared with the `dock`/`screen` commands. Reported scores
 //!   follow the CLI's docking-mode rule (`best_pose_intra_energy` from the
 //!   top-ranked pose).
 //! * With a fixed request on one machine the result is deterministic. Timings
@@ -24,28 +25,29 @@
 //!   versions is not promised.
 //! * Pairwise analytic agreement with a profile is not full Vina parity.
 
-use std::cell::Cell;
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
+use crate::cpu_runtime::{
+    configure_local_opt, heavy_atom_indices, opt00_dof_exceeds_limit, CpuGridEvaluator,
+};
 use fd_chem::{
-    build_molecular_system_with_profile, load_prepared_molecule, sha256_hex, BondSource, Element,
+    build_molecular_system_with_profile, load_prepared_molecule, sha256_hex, BondSource,
     HydrogenPolicy, PrepareError, PreparedMolecule,
 };
-use fd_core::{EvalError, Pose, Vec3};
+use fd_core::Vec3;
 use fd_cuda::CudaSession;
 use fd_optim::mc_search::{
-    run_mc_search_with_cancel, OptimizerVariant, PoseEnergy, PoseEvaluation, PoseSearchEvaluator,
-    SearchAccounting, SearchBoxBounds, SearchConfig, SearchStopReason,
+    run_mc_search_with_cancel, OptimizerVariant, SearchAccounting, SearchBoxBounds, SearchConfig,
+    SearchStopReason,
 };
 use fd_optim::rmsd::{direct_rmsd, DEFAULT_RMSD_CUTOFF_ANGSTROM};
 use fd_optim::MAX_BFGS_DIMENSION;
 use fd_scoring::{
-    profile_for, report_score, EnergyBreakdown, EvaluationMode, MolecularSystem,
-    PreparedGridEvaluator, ReceptorGrid, ReportedScore, ReportingMode, ScoringProfileId, SearchBox,
-    TorsionAccounting, VinaPairScorer,
+    profile_for, report_score, EnergyBreakdown, EvaluationMode, ReceptorGrid, ReportedScore,
+    ReportingMode, ScoringProfileId, SearchBox, TorsionAccounting, VinaPairScorer,
 };
 
 const MC_TEMPERATURE_KCAL_MOL: f64 = 1.2;
@@ -262,53 +264,6 @@ impl fmt::Display for DockError {
 
 impl std::error::Error for DockError {}
 
-// -------------------------------------------------------------- evaluator
-
-struct CpuGridEvaluator<'a> {
-    system: &'a MolecularSystem,
-    grid: &'a ReceptorGrid,
-    /// Validation hoisted out of the per-evaluation path; `None` when the
-    /// system or grid is invalid, so evaluation reports the checked error.
-    prepared: Option<PreparedGridEvaluator<'a>>,
-    heavy: &'a [usize],
-    calls: Cell<usize>,
-}
-
-impl PoseSearchEvaluator for CpuGridEvaluator<'_> {
-    fn active_torsions(&self) -> usize {
-        self.system.kinematics.joints().len()
-    }
-    fn heavy_atom_indices(&self) -> &[usize] {
-        self.heavy
-    }
-    fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
-        self.calls.set(self.calls.get().saturating_add(1));
-        // The search places `translation` as the root anchor in the receptor
-        // frame; kinematics measure it from the pivot.
-        let shifted = Pose {
-            translation: pose.translation - self.system.kinematics.pivot_ref(),
-            orientation: pose.orientation,
-            torsions: pose.torsions.clone(),
-        };
-        let eval = match &self.prepared {
-            Some(prepared) => prepared.evaluate_pose(&shifted)?,
-            None => self.system.evaluate_grid(self.grid, &shifted)?,
-        };
-        let b = eval.breakdown;
-        Ok(PoseEvaluation {
-            energy: PoseEnergy {
-                intermolecular: b.intermolecular,
-                intramolecular: b.intramolecular,
-                box_penalty: b.box_penalty,
-                constraint_penalty: b.constraint_penalty,
-                search_objective: b.search_objective,
-            },
-            atom_coords: eval.atom_coords,
-            param_gradient: eval.param_gradient,
-        })
-    }
-}
-
 // ------------------------------------------------------------------ dock
 
 fn load(source: &MoleculeSource, what: &'static str) -> Result<PreparedMolecule, DockError> {
@@ -468,21 +423,13 @@ pub fn dock(req: &DockRequest, cancel: Option<&AtomicBool>) -> Result<DockResult
         what: "molecular system",
         message: e.to_string(),
     })?;
-    if req.optimizer == OptimizerVariant::Opt00Bfgs
-        && 6 + ligand.active_torsion_count > MAX_BFGS_DIMENSION
-    {
+    if opt00_dof_exceeds_limit(req.optimizer, ligand.active_torsion_count) {
         return Err(DockError::InvalidRequest(format!(
             "ligand DOF {} exceeds the opt00 full-BFGS limit {MAX_BFGS_DIMENSION}",
             6 + ligand.active_torsion_count
         )));
     }
-    let heavy: Vec<usize> = ligand
-        .atoms
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| a.element != Element::H)
-        .map(|(i, _)| i)
-        .collect();
+    let heavy = heavy_atom_indices(&ligand);
     if heavy.is_empty() {
         return Err(DockError::Input {
             what: "ligand",
@@ -503,13 +450,7 @@ pub fn dock(req: &DockRequest, cancel: Option<&AtomicBool>) -> Result<DockResult
     cfg.energy_window = None;
     cfg.num_modes = req.num_modes;
     cfg.max_total_evaluations = req.evaluation_budget;
-    cfg.local_opt.variant = req.optimizer;
-    cfg.local_opt.max_evaluations = req.local_evals;
-    cfg.local_opt.max_iterations = req.local_evals;
-    if req.optimizer == OptimizerVariant::Opt03Adadelta {
-        cfg.local_opt.adadelta_eps = 1e-3;
-        cfg.local_opt.adadelta_max_step_norm = 0.5;
-    }
+    configure_local_opt(&mut cfg, req.optimizer, req.local_evals);
     let prepare_ms = prepare_start.elapsed().as_secs_f64() * 1000.0;
 
     let grid_start = Instant::now();
@@ -527,18 +468,12 @@ pub fn dock(req: &DockRequest, cancel: Option<&AtomicBool>) -> Result<DockResult
     })?;
     let grid_ms = grid_start.elapsed().as_secs_f64() * 1000.0;
 
-    let evaluator = CpuGridEvaluator {
-        system: &system,
-        grid: &grid,
-        prepared: PreparedGridEvaluator::new(&system, &grid).ok(),
-        heavy: &heavy,
-        calls: Cell::new(0),
-    };
+    let evaluator = CpuGridEvaluator::new(&system, &grid, &heavy, 1);
     let search_start = Instant::now();
     let search = run_mc_search_with_cancel(&evaluator, &cfg, cancel).map_err(|e| {
         DockError::SearchFailed {
             message: e.to_string(),
-            total_evaluations: evaluator.calls.get(),
+            total_evaluations: evaluator.evaluations(),
         }
     })?;
     let search_ms = search_start.elapsed().as_secs_f64() * 1000.0;

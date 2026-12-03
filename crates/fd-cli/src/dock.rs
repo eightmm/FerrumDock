@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use fd_chem::{
@@ -42,9 +42,9 @@ use fd_optim::search_strategy::{run_strategy, StrategyConfig};
 use fd_optim::MAX_BFGS_DIMENSION;
 use fd_scoring::{
     default_cpu_threads, profile_for, report_score, EnergyBreakdown, EvaluationMode,
-    GridEvalScratch, MolecularSystem, PoseEvalView, PreparedDirectEvaluator, PreparedGridEvaluator,
-    ReceptorGrid, ReportedScore, ReportingMode, ScoringProfileId, SearchBox, TorsionAccounting,
-    VinaPairScorer, XsSiteTemplate, ALL_XS_TYPES_MASK, MAX_CPU_THREADS, XS_TYPE_COUNT,
+    MolecularSystem, ReceptorGrid, ReportedScore, ReportingMode, ScoringProfileId, SearchBox,
+    TorsionAccounting, VinaPairScorer, XsSiteTemplate, ALL_XS_TYPES_MASK, MAX_CPU_THREADS,
+    XS_TYPE_COUNT,
 };
 
 use crate::manifest::{
@@ -54,6 +54,10 @@ use crate::manifest::{
     SearchStrategyBudget, TimingSummaryMs,
 };
 use crate::writer::{format_poses_pdbqt, format_poses_sdf, OutputMetadata, PoseOutputRecord};
+use fd_cli::cpu_runtime::{
+    configure_local_opt, heavy_atom_indices, opt00_dof_exceeds_limit, CpuDirectEvaluator,
+    CpuGridEvaluator,
+};
 
 pub(crate) const DEFAULT_SPACING: f64 = 0.375;
 pub(crate) const DEFAULT_SEED: u64 = 0;
@@ -2272,241 +2276,6 @@ pub(crate) fn exec_err(msg: impl std::fmt::Display) -> (u8, String) {
     (1, msg.to_string())
 }
 
-fn shift_pose_to_kinematics(system: &MolecularSystem, pose: &Pose) -> Pose {
-    Pose {
-        translation: pose.translation - system.kinematics.pivot_ref(),
-        orientation: pose.orientation,
-        torsions: pose.torsions.clone(),
-    }
-}
-
-fn to_pose_evaluation(eval: fd_scoring::MolecularEvaluation) -> PoseEvaluation {
-    let b = eval.breakdown;
-    PoseEvaluation {
-        energy: PoseEnergy {
-            intermolecular: b.intermolecular,
-            intramolecular: b.intramolecular,
-            box_penalty: b.box_penalty,
-            constraint_penalty: b.constraint_penalty,
-            search_objective: b.search_objective,
-        },
-        atom_coords: eval.atom_coords,
-        param_gradient: eval.param_gradient,
-    }
-}
-
-/// CPU [`ReceptorGrid`] adapter for [`fd_optim::mc_search::PoseSearchEvaluator`].
-///
-/// `mc_search` represents `pose.translation` directly as the world-frame root
-/// anchor position inside the search box, whereas [`fd_core::MolecularKinematics`]
-/// defines `pose.translation` as an offset from `pivot_ref()`. Subtracting
-/// `pivot_ref()` preserves gradients (`d(t - c0)/dt = I`) and outputs true
-/// receptor-frame coordinates.
-struct CpuGridEvaluator<'a> {
-    system: &'a MolecularSystem,
-    grid: &'a ReceptorGrid,
-    /// Validation hoisted out of the per-evaluation path. `None` when the
-    /// system or grid fails validation: evaluations then take the checked path
-    /// and report that error exactly as before.
-    prepared: Option<PreparedGridEvaluator<'a>>,
-    heavy_indices: &'a [usize],
-    /// Evaluations executed so far, kept so a failed search still reports spent work.
-    observed_evaluations: AtomicUsize,
-    /// Energy-only batch evaluations (`evaluate_batch`) that failed or returned non-finite energy.
-    failed_energy_only_evaluations: AtomicUsize,
-    num_threads: usize,
-}
-
-thread_local! {
-    /// Per-thread work buffers for the prepared CPU evaluators; search workers
-    /// share one evaluator across threads.
-    static CPU_EVAL_SCRATCH: RefCell<GridEvalScratch> = RefCell::new(GridEvalScratch::new());
-}
-
-fn pose_evaluation_from_view(view: PoseEvalView<'_>) -> PoseEvaluation {
-    let b = view.breakdown;
-    PoseEvaluation {
-        energy: PoseEnergy {
-            intermolecular: b.intermolecular,
-            intramolecular: b.intramolecular,
-            box_penalty: b.box_penalty,
-            constraint_penalty: b.constraint_penalty,
-            search_objective: b.search_objective,
-        },
-        atom_coords: view.atom_coords.to_vec(),
-        param_gradient: view.param_gradient.to_vec(),
-    }
-}
-
-impl<'a> CpuGridEvaluator<'a> {
-    fn new(
-        system: &'a MolecularSystem,
-        grid: &'a ReceptorGrid,
-        heavy_indices: &'a [usize],
-        num_threads: usize,
-    ) -> Self {
-        Self {
-            system,
-            grid,
-            prepared: PreparedGridEvaluator::new(system, grid).ok(),
-            heavy_indices,
-            observed_evaluations: AtomicUsize::new(0),
-            failed_energy_only_evaluations: AtomicUsize::new(0),
-            num_threads,
-        }
-    }
-}
-
-impl PoseSearchEvaluator for CpuGridEvaluator<'_> {
-    fn active_torsions(&self) -> usize {
-        self.system.kinematics.joints().len()
-    }
-
-    fn heavy_atom_indices(&self) -> &[usize] {
-        self.heavy_indices
-    }
-
-    fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
-        self.observed_evaluations.fetch_add(1, Ordering::Relaxed);
-        let shifted = shift_pose_to_kinematics(self.system, pose);
-        match &self.prepared {
-            Some(prepared) => CPU_EVAL_SCRATCH.with(|scratch| {
-                let mut scratch = scratch.borrow_mut();
-                let view = prepared.evaluate_pose_with_scratch(&shifted, &mut scratch)?;
-                Ok(pose_evaluation_from_view(view))
-            }),
-            None => Ok(to_pose_evaluation(
-                self.system.evaluate_grid(self.grid, &shifted)?,
-            )),
-        }
-    }
-
-    fn evaluate_batch(&self, poses: &[Pose]) -> Vec<Result<PoseEvaluation, EvalError>> {
-        poses
-            .iter()
-            .map(|pose| {
-                let res = self.evaluate_pose(pose);
-                match &res {
-                    Ok(ev) if ev.energy.is_finite() => {}
-                    _ => {
-                        self.failed_energy_only_evaluations
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                res
-            })
-            .collect()
-    }
-
-    fn optimize_batch(
-        &self,
-        starts: &[Pose],
-        config: &LocalOptConfig,
-        max_evaluations_per_pose: &[usize],
-    ) -> Result<Vec<Result<LocalOptOutcome, SearchError>>, SearchError> {
-        if starts.len() != max_evaluations_per_pose.len() {
-            return Err(SearchError::InvalidConfig(
-                "starts and max_evaluations_per_pose lengths must match",
-            ));
-        }
-        let threads = self
-            .num_threads
-            .clamp(1, MAX_CPU_THREADS)
-            .min(starts.len().max(1));
-        if threads <= 1 || starts.len() <= 1 {
-            return Ok(starts
-                .iter()
-                .zip(max_evaluations_per_pose)
-                .map(|(start, &budget)| optimize_pose_local(self, start, config, budget))
-                .collect());
-        }
-        type ChunkOutcomes = Vec<Result<LocalOptOutcome, SearchError>>;
-        let eval_chunk = |pose_chunk: &[Pose], budget_chunk: &[usize]| -> ChunkOutcomes {
-            pose_chunk
-                .iter()
-                .zip(budget_chunk)
-                .map(|(start, &budget)| optimize_pose_local(self, start, config, budget))
-                .collect()
-        };
-        let chunk_len = starts.len().div_ceil(threads);
-        let num_chunks = starts.len().div_ceil(chunk_len);
-        let chunks: Vec<Result<ChunkOutcomes, SearchError>> = std::thread::scope(|scope| {
-            let mut slots: Vec<Option<Result<ChunkOutcomes, SearchError>>> =
-                (0..num_chunks).map(|_| None).collect();
-            let mut handles = Vec::with_capacity(num_chunks);
-            for (idx, (pose_chunk, budget_chunk)) in starts
-                .chunks(chunk_len)
-                .zip(max_evaluations_per_pose.chunks(chunk_len))
-                .enumerate()
-            {
-                match std::thread::Builder::new()
-                    .spawn_scoped(scope, move || eval_chunk(pose_chunk, budget_chunk))
-                {
-                    Ok(handle) => handles.push((idx, handle)),
-                    // Fall back serially on caller thread if OS refuses additional threads.
-                    Err(_) => slots[idx] = Some(Ok(eval_chunk(pose_chunk, budget_chunk))),
-                }
-            }
-            for (idx, handle) in handles {
-                slots[idx] =
-                    Some(handle.join().map_err(|_| {
-                        SearchError::InvalidConfig("CPU search worker thread panicked")
-                    }));
-            }
-            slots.into_iter().map(|slot| slot.unwrap()).collect()
-        });
-        let mut out = Vec::with_capacity(starts.len());
-        for chunk in chunks {
-            out.extend(chunk?);
-        }
-        Ok(out)
-    }
-}
-
-/// CPU exact direct-mode [`MolecularSystem`] adapter for [`PoseSearchEvaluator`].
-struct CpuDirectEvaluator<'a> {
-    system: &'a MolecularSystem,
-    /// See [`CpuGridEvaluator::prepared`]; also bins receptor sites once.
-    prepared: Option<PreparedDirectEvaluator<'a>>,
-    heavy_indices: &'a [usize],
-    observed_evaluations: Cell<usize>,
-}
-
-impl<'a> CpuDirectEvaluator<'a> {
-    fn new(system: &'a MolecularSystem, heavy_indices: &'a [usize]) -> Self {
-        Self {
-            system,
-            prepared: PreparedDirectEvaluator::new(system).ok(),
-            heavy_indices,
-            observed_evaluations: Cell::new(0),
-        }
-    }
-}
-
-impl PoseSearchEvaluator for CpuDirectEvaluator<'_> {
-    fn active_torsions(&self) -> usize {
-        self.system.kinematics.joints().len()
-    }
-
-    fn heavy_atom_indices(&self) -> &[usize] {
-        self.heavy_indices
-    }
-
-    fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
-        self.observed_evaluations
-            .set(self.observed_evaluations.get().saturating_add(1));
-        let shifted = shift_pose_to_kinematics(self.system, pose);
-        match &self.prepared {
-            Some(prepared) => CPU_EVAL_SCRATCH.with(|scratch| {
-                let mut scratch = scratch.borrow_mut();
-                let view = prepared.evaluate_pose_with_scratch(&shifted, &mut scratch)?;
-                Ok(pose_evaluation_from_view(view))
-            }),
-            None => Ok(to_pose_evaluation(self.system.evaluate_direct(&shifted)?)),
-        }
-    }
-}
-
 /// Grid construction cost attributed to one run. A cache hit carries zeros so
 /// shared grid time is never counted twice.
 #[derive(Clone, Copy, Debug, Default)]
@@ -3396,22 +3165,14 @@ impl PreparedDock {
             profile,
         )
         .map_err(|e| usage_err(format!("cannot construct molecular system: {e}")))?;
-        if cfg.optimizer == OptimizerVariant::Opt00Bfgs
-            && (6 + ligand.active_torsion_count) > MAX_BFGS_DIMENSION
-        {
+        if opt00_dof_exceeds_limit(cfg.optimizer, ligand.active_torsion_count) {
             return Err(usage_err(format!(
                 "ligand DOF {} exceeds opt00 full-BFGS limit {MAX_BFGS_DIMENSION}; use --optimizer opt01|opt02|opt03",
                 6 + ligand.active_torsion_count
             )));
         }
 
-        let heavy_indices: Vec<usize> = ligand
-            .atoms
-            .iter()
-            .enumerate()
-            .filter(|(_, a)| a.element != Element::H)
-            .map(|(idx, _)| idx)
-            .collect();
+        let heavy_indices = heavy_atom_indices(&ligand);
         if heavy_indices.is_empty() {
             return Err(usage_err("ligand contains no heavy atoms"));
         }
@@ -3457,13 +3218,7 @@ impl PreparedDock {
         search_cfg.energy_window = None;
         search_cfg.num_modes = cfg.num_modes;
         search_cfg.rmsd_metric = rmsd_info.metric.clone();
-        search_cfg.local_opt.variant = cfg.optimizer;
-        search_cfg.local_opt.max_evaluations = resolved_local_evals;
-        search_cfg.local_opt.max_iterations = resolved_local_evals;
-        if cfg.optimizer == OptimizerVariant::Opt03Adadelta {
-            search_cfg.local_opt.adadelta_eps = 1e-3;
-            search_cfg.local_opt.adadelta_max_step_norm = 0.5;
-        }
+        configure_local_opt(&mut search_cfg, cfg.optimizer, resolved_local_evals);
 
         Ok(Self {
             cfg: cfg.clone(),
@@ -7064,6 +6819,7 @@ fn extract_resident_chunk_candidates(
 mod tests {
     use super::*;
     use fd_chem::build_molecular_system;
+    use fd_cli::cpu_runtime::{shift_pose_to_kinematics, to_pose_evaluation};
     use fd_core::UnitQuaternion;
     use std::path::PathBuf;
 
