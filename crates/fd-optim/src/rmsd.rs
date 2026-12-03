@@ -1635,6 +1635,52 @@ mod tests {
     }
 
     #[test]
+    fn three_angstrom_refinement_shortlist_skips_nearby_rank_and_fills_top_k() {
+        // Independent deterministic pose pool: sorted rank 3 is close to
+        // rank 2 but distinct at the 2 A search cutoff. Rank 4 is exactly 3 A
+        // from rank 2 and must fill the third refinement slot.
+        let make = |id, x, y, energy| DummyCandidate {
+            id,
+            chain: 0,
+            prop: id as usize,
+            energy,
+            coords: vec![Vec3::new(x, y, 0.0)],
+        };
+        let candidates = vec![
+            make(4, 4.0, -3.0, -5.0),
+            make(2, 4.0, 0.0, -7.0),
+            make(3, 4.0, 2.5, -6.0),
+            make(1, 0.0, 0.0, -8.0),
+        ];
+        let search = cluster_top_k(
+            &candidates,
+            &ClusteringConfig {
+                rmsd_cutoff: 2.0,
+                max_modes: 8,
+                ..ClusteringConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            search.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
+        let shortlist = cluster_top_k(
+            &search,
+            &ClusteringConfig {
+                rmsd_cutoff: 3.0,
+                max_modes: 3,
+                ..ClusteringConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            shortlist.iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![1, 2, 4]
+        );
+    }
+
+    #[test]
     fn geometry_validation_checks_bonds_clashes_and_box() {
         let ref_coords = vec![
             Vec3::new(0.0, 0.0, 0.0),
