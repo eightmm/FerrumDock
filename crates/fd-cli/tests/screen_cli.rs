@@ -1470,6 +1470,37 @@ fn screen_refine_direct_applies_and_validates_flags() {
     // WS17: additive geometry summary beside the per-pose records.
     assert!(task_manifest.contains("\"pose_geometry\": {"));
     assert!(task_manifest.contains("\"poses_valid\":"));
+    // Refinement accounting is separate from search and write time.
+    let batch = fs::read_to_string(out.join("batch_manifest.json")).unwrap();
+    let task_field = |key: &str| -> f64 {
+        batch
+            .split("\"task_id\": \"a\"")
+            .nth(1)
+            .and_then(|rest| rest.split(&format!("\"{key}\": ")).nth(1))
+            .and_then(|rest| rest.split([',', ' ']).next())
+            .unwrap_or_else(|| panic!("missing task field {key}"))
+            .parse()
+            .unwrap()
+    };
+    let direct_evals = task_field("direct_refine_evaluations");
+    let refine_ms = task_field("refine_direct_ms");
+    let (search_ms, write_ms, total_ms) = (
+        task_field("search_ms"),
+        task_field("write_ms"),
+        task_field("total_ms"),
+    );
+    assert!(direct_evals >= 1.0, "rescore evaluates at least one pose");
+    assert!(refine_ms > 0.0);
+    // `total_evaluations` keeps meaning search evaluations only.
+    assert!(task_field("total_evaluations") >= 1.0);
+    let phases =
+        task_field("prepare_ms") + task_field("grid_build_ms") + search_ms + refine_ms + write_ms;
+    assert!(
+        (phases - total_ms).abs() < 0.01 * total_ms.max(1.0) + 0.01,
+        "phases {phases} vs total {total_ms}"
+    );
+    assert!(batch.contains("\"refine_direct_ms_total\":"));
+    assert!(batch.contains("\"direct_refine_evaluations\": "));
     let scores = fs::read_to_string(out.join("tasks/a/scores.tsv")).unwrap();
     assert!(scores.contains("direct_reported_score"), "{scores}");
     assert!(scores.lines().count() <= 3, "top-k 2 plus header: {scores}");
@@ -1478,6 +1509,9 @@ fn screen_refine_direct_applies_and_validates_flags() {
     let baseline = screen(&manifest, &plain, &FAST);
     assert!(baseline.status.success());
     let plain_scores = fs::read_to_string(plain.join("tasks/a/scores.tsv")).unwrap();
+    let plain_batch = fs::read_to_string(plain.join("batch_manifest.json")).unwrap();
+    assert!(plain_batch.contains("\"refine_direct_ms\": 0.000"));
+    assert!(plain_batch.contains("\"direct_refine_evaluations\": 0"));
     assert!(!plain_scores.contains("direct_reported_score"));
 
     let bad = dir.join("bad");

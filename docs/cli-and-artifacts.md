@@ -88,8 +88,12 @@ screening on prepared inputs. Run `ferrumdock --help` for command syntax and
   `screen` also accepts `--refine-direct none|rescore|minimize` and
   `--refine-top-k N` (same semantics as `dock`; `--refine-top-k` requires
   `rescore` or `minimize`), applied to every completed task and recorded in
-  `batch_manifest.json`. A task's `write_ms` includes its direct refinement time
-  when refinement is enabled.
+  `batch_manifest.json`. Each task and every bucket and batch total report
+  `direct_refine_evaluations` and `refine_direct_ms` (`refine_direct_ms_total`)
+  separately; both are 0 when refinement is off or the task did not complete.
+  `total_evaluations` counts search evaluations only, and `write_ms` covers
+  serialization and file writing only. A completed task's `total_ms` is the sum
+  of `prepare_ms`, `grid_build_ms`, `search_ms`, `refine_direct_ms` and `write_ms`.
   [Prefetch](prepared-prefetch.md),
   [Output worker](output-worker.md), [Device runtime](multi-device-runtime.md)
 - `rescore` reads `manifest.json`, `scores.tsv` and `poses.pdbqt` from the

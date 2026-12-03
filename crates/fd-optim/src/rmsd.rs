@@ -1993,6 +1993,19 @@ mod tests {
         if let (Ok(f), Ok(p)) = (full, pruned) {
             assert_eq!(p.is_some(), f < 1.0);
         }
+        // A single huge atom against its mirror image: the squared deviation
+        // overflows, so the pruned API must report what the full one reports.
+        let (p, q) = (
+            vec![Vec3::new(1e200, 0.0, 0.0)],
+            vec![Vec3::new(-1e200, 0.0, 0.0)],
+        );
+        let identity = vec![vec![0]];
+        assert_eq!(
+            automorphism_rmsd(&p, &q, &identity).is_err(),
+            automorphism_rmsd_below(&p, &q, &identity, 2.0).is_err()
+        );
+        let same = automorphism_rmsd_below(&p, &p, &identity, 2.0).unwrap();
+        assert_eq!(same, Some(0.0));
         let huge = vec![Vec3::new(1e200, 0.0, 0.0), Vec3::new(0.0, 0.0, 0.0)];
         assert_eq!(
             automorphism_rmsd(&a, &huge, &perms).is_err(),

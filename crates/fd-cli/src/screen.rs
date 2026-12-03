@@ -1038,7 +1038,10 @@ struct TaskRecord {
     message: String,
     best_score: Option<f64>,
     modes_written: usize,
+    /// Search evaluations only; direct-refinement evaluations are separate.
     total_evaluations: usize,
+    /// CPU direct-pair evaluations spent by `--refine-direct` (0 when off).
+    direct_refine_evaluations: usize,
     cache: Cache,
     ligand_atoms: Option<usize>,
     torsions: Option<usize>,
@@ -1046,7 +1049,10 @@ struct TaskRecord {
     prepare_ms: f64,
     grid_build_ms: f64,
     search_ms: f64,
+    /// Serialization and file writing only; excludes `refine_direct_ms`.
     write_ms: f64,
+    /// Wall time of the `--refine-direct` stage (0.0 when off).
+    refine_direct_ms: f64,
     cuda_timings: Option<CudaTaskTimings>,
     total_ms: f64,
     attempts: usize,
@@ -1068,6 +1074,7 @@ impl TaskRecord {
             best_score: None,
             modes_written: 0,
             total_evaluations: 0,
+            direct_refine_evaluations: 0,
             cache,
             ligand_atoms: None,
             torsions: None,
@@ -1076,6 +1083,7 @@ impl TaskRecord {
             grid_build_ms: 0.0,
             search_ms: 0.0,
             write_ms: 0.0,
+            refine_direct_ms: 0.0,
             cuda_timings: None,
             total_ms: 0.0,
             attempts: 0,
@@ -1336,7 +1344,8 @@ fn finish_job(job: WriteJob) -> WriteAck {
     );
     let (record, status) = match outcome {
         Ok(summary) => {
-            let write_ms = (summary.total_ms - phase_ms).max(0.0);
+            let refine_direct_ms = summary.refine_direct_ms;
+            let write_ms = (summary.total_ms - phase_ms - refine_direct_ms).max(0.0);
             let cuda_timings = if backend == BackendKind::Cuda {
                 summary.cuda_summary().map(|c| CudaTaskTimings {
                     kernel_ms: c.kernel_ms,
@@ -1356,6 +1365,7 @@ fn finish_job(job: WriteJob) -> WriteAck {
                     best_score: Some(summary.best_reported_score),
                     modes_written: summary.modes_written,
                     total_evaluations: summary.total_evaluations,
+                    direct_refine_evaluations: summary.direct_refine_evaluations,
                     cache,
                     ligand_atoms: Some(ligand_atoms),
                     torsions: Some(torsions),
@@ -1364,6 +1374,7 @@ fn finish_job(job: WriteJob) -> WriteAck {
                     grid_build_ms,
                     search_ms,
                     write_ms,
+                    refine_direct_ms,
                     cuda_timings,
                     total_ms: summary.total_ms,
                     attempts: 1,
@@ -2555,9 +2566,11 @@ struct BucketSummary {
     torsions_min: Option<usize>,
     torsions_max: Option<usize>,
     total_evaluations: usize,
+    direct_refine_evaluations: usize,
     prepare_ms_total: f64,
     grid_build_ms_total: f64,
     search_ms_total: f64,
+    refine_direct_ms_total: f64,
     write_ms_total: f64,
     total_ms_total: f64,
     cuda_kernel_ms_total: f64,
@@ -2572,6 +2585,7 @@ struct BatchTelemetry {
     prepare_ms_total: f64,
     grid_build_ms_total: f64,
     search_ms_total: f64,
+    refine_direct_ms_total: f64,
     write_ms_total: f64,
     task_phases_ms_total: f64,
     pipeline_overhead_ms: f64,
@@ -2580,6 +2594,7 @@ struct BatchTelemetry {
     cuda_dtoh_ms_total: f64,
     cuda_grid_kernel_ms_total: f64,
     total_evaluations: usize,
+    direct_refine_evaluations: usize,
     throughput_tasks_per_sec: f64,
     throughput_evaluations_per_sec: f64,
     buckets: Vec<BucketSummary>,
@@ -2589,6 +2604,7 @@ fn summarize_telemetry(outcome: &Outcome, total_ms: f64) -> BatchTelemetry {
     let mut prepare_ms_total = 0.0;
     let mut grid_build_ms_total = 0.0;
     let mut search_ms_total = 0.0;
+    let mut refine_direct_ms_total = 0.0;
     let mut write_ms_total = 0.0;
     let mut task_phases_ms_total = 0.0;
     let mut cuda_kernel_ms_total = 0.0;
@@ -2596,6 +2612,7 @@ fn summarize_telemetry(outcome: &Outcome, total_ms: f64) -> BatchTelemetry {
     let mut cuda_dtoh_ms_total = 0.0;
     let mut cuda_grid_kernel_ms_total = 0.0;
     let mut total_evaluations = 0usize;
+    let mut direct_refine_evaluations = 0usize;
     let mut completed_total = 0usize;
 
     let mut by_bucket: BTreeMap<&str, Vec<&TaskRecord>> = BTreeMap::new();
@@ -2603,9 +2620,11 @@ fn summarize_telemetry(outcome: &Outcome, total_ms: f64) -> BatchTelemetry {
         prepare_ms_total += finite(r.prepare_ms);
         grid_build_ms_total += finite(r.grid_build_ms);
         search_ms_total += finite(r.search_ms);
+        refine_direct_ms_total += finite(r.refine_direct_ms);
         write_ms_total += finite(r.write_ms);
         task_phases_ms_total += finite(r.total_ms);
         total_evaluations += r.total_evaluations;
+        direct_refine_evaluations += r.direct_refine_evaluations;
         if r.status == "completed" {
             completed_total += 1;
         }
@@ -2630,6 +2649,8 @@ fn summarize_telemetry(outcome: &Outcome, total_ms: f64) -> BatchTelemetry {
         let mut torsions_min: Option<usize> = None;
         let mut torsions_max: Option<usize> = None;
         let mut evals = 0usize;
+        let mut b_direct_evals = 0usize;
+        let mut b_refine = 0.0;
         let mut b_prep = 0.0;
         let mut b_grid = 0.0;
         let mut b_search = 0.0;
@@ -2658,6 +2679,8 @@ fn summarize_telemetry(outcome: &Outcome, total_ms: f64) -> BatchTelemetry {
                 torsions_max = Some(torsions_max.map_or(t, |prev| prev.max(t)));
             }
             evals += r.total_evaluations;
+            b_direct_evals += r.direct_refine_evaluations;
+            b_refine += finite(r.refine_direct_ms);
             b_prep += finite(r.prepare_ms);
             b_grid += finite(r.grid_build_ms);
             b_search += finite(r.search_ms);
@@ -2702,9 +2725,11 @@ fn summarize_telemetry(outcome: &Outcome, total_ms: f64) -> BatchTelemetry {
             torsions_min,
             torsions_max,
             total_evaluations: evals,
+            direct_refine_evaluations: b_direct_evals,
             prepare_ms_total: b_prep,
             grid_build_ms_total: b_grid,
             search_ms_total: b_search,
+            refine_direct_ms_total: b_refine,
             write_ms_total: b_write,
             total_ms_total: b_total,
             cuda_kernel_ms_total: b_cuda_kernel,
@@ -2734,6 +2759,7 @@ fn summarize_telemetry(outcome: &Outcome, total_ms: f64) -> BatchTelemetry {
         prepare_ms_total,
         grid_build_ms_total,
         search_ms_total,
+        refine_direct_ms_total,
         write_ms_total,
         task_phases_ms_total,
         pipeline_overhead_ms,
@@ -2742,6 +2768,7 @@ fn summarize_telemetry(outcome: &Outcome, total_ms: f64) -> BatchTelemetry {
         cuda_dtoh_ms_total,
         cuda_grid_kernel_ms_total,
         total_evaluations,
+        direct_refine_evaluations,
         throughput_tasks_per_sec,
         throughput_evaluations_per_sec,
         buckets,
@@ -2935,6 +2962,11 @@ fn format_batch_json(
     );
     let _ = writeln!(
         out,
+        "    \"refine_direct_ms_total\": {:.3},",
+        finite(telemetry.refine_direct_ms_total)
+    );
+    let _ = writeln!(
+        out,
         "    \"write_ms_total\": {:.3},",
         finite(telemetry.write_ms_total)
     );
@@ -2975,6 +3007,11 @@ fn format_batch_json(
     );
     let _ = writeln!(
         out,
+        "    \"direct_refine_evaluations\": {},",
+        telemetry.direct_refine_evaluations
+    );
+    let _ = writeln!(
+        out,
         "    \"throughput_tasks_per_sec\": {:.3},",
         finite(telemetry.throughput_tasks_per_sec)
     );
@@ -2996,8 +3033,8 @@ fn format_batch_json(
             "    {{ \"bucket\": {}, \"tasks_total\": {}, \"completed\": {}, \"failed\": {}, \
              \"cancelled\": {}, \"grid_cache_hits\": {}, \"grid_cache_misses\": {}, \
              \"atoms_min\": {}, \"atoms_max\": {}, \"torsions_min\": {}, \"torsions_max\": {}, \
-             \"total_evaluations\": {}, \"prepare_ms_total\": {:.3}, \"grid_build_ms_total\": {:.3}, \
-             \"search_ms_total\": {:.3}, \"write_ms_total\": {:.3}, \"total_ms_total\": {:.3}, \
+             \"total_evaluations\": {}, \"direct_refine_evaluations\": {}, \"prepare_ms_total\": {:.3}, \"grid_build_ms_total\": {:.3}, \
+             \"search_ms_total\": {:.3}, \"refine_direct_ms_total\": {:.3}, \"write_ms_total\": {:.3}, \"total_ms_total\": {:.3}, \
              \"cuda_kernel_ms_total\": {:.3}, \"mean_task_ms\": {:.3}, \"p95_task_ms\": {:.3}, \
              \"max_task_ms\": {:.3}, \"tasks_per_sec\": {:.3}, \"evaluations_per_sec\": {:.3} }}{trailing}",
             json_escape(&b.bucket),
@@ -3012,9 +3049,11 @@ fn format_batch_json(
             opt_json_usize(b.torsions_min),
             opt_json_usize(b.torsions_max),
             b.total_evaluations,
+            b.direct_refine_evaluations,
             finite(b.prepare_ms_total),
             finite(b.grid_build_ms_total),
             finite(b.search_ms_total),
+            finite(b.refine_direct_ms_total),
             finite(b.write_ms_total),
             finite(b.total_ms_total),
             finite(b.cuda_kernel_ms_total),
@@ -3035,10 +3074,10 @@ fn format_batch_json(
         let _ = writeln!(
             out,
             "    {{ \"task_id\": {}, \"status\": {}, \"failure_kind\": {}, \"message\": {}, \
-             \"best_reported_score\": {}, \"modes_written\": {}, \"total_evaluations\": {}, \
+             \"best_reported_score\": {}, \"modes_written\": {}, \"total_evaluations\": {}, \"direct_refine_evaluations\": {}, \
              \"grid_cache\": {}, \"attempts\": {}, \"ligand_atoms\": {}, \"torsions\": {}, \
              \"ligand_bucket\": {}, \"prepare_ms\": {:.3}, \"grid_build_ms\": {:.3}, \
-             \"search_ms\": {:.3}, \"write_ms\": {:.3}, \"cuda_kernel_ms\": {}, \
+             \"search_ms\": {:.3}, \"refine_direct_ms\": {:.3}, \"write_ms\": {:.3}, \"cuda_kernel_ms\": {}, \
              \"cuda_htod_ms\": {}, \"cuda_dtoh_ms\": {}, \"cuda_grid_kernel_ms\": {}, \
              \"total_ms\": {:.3}, \"seed\": {}, \"receptor\": {}, \"ligand\": {}, \"device_ordinal\": {}, \
              \"artifact_dir\": {} }}{trailing}",
@@ -3049,6 +3088,7 @@ fn format_batch_json(
             score,
             record.modes_written,
             record.total_evaluations,
+            record.direct_refine_evaluations,
             json_escape(record.cache.as_str()),
             record.attempts,
             opt_json_usize(record.ligand_atoms),
@@ -3057,6 +3097,7 @@ fn format_batch_json(
             finite(record.prepare_ms),
             finite(record.grid_build_ms),
             finite(record.search_ms),
+            finite(record.refine_direct_ms),
             finite(record.write_ms),
             opt_json_ms(record.cuda_timings.map(|c| c.kernel_ms)),
             opt_json_ms(record.cuda_timings.map(|c| c.htod_ms)),
@@ -3221,6 +3262,14 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         finite(telemetry.grid_build_ms_total)
     );
     println!("search_ms_total = {:.3}", finite(telemetry.search_ms_total));
+    println!(
+        "refine_direct_ms_total = {:.3}",
+        finite(telemetry.refine_direct_ms_total)
+    );
+    println!(
+        "direct_refine_evaluations = {}",
+        telemetry.direct_refine_evaluations
+    );
     println!("write_ms_total = {:.3}", finite(telemetry.write_ms_total));
     if cfg.backend == BackendKind::Cuda {
         println!(
@@ -3610,6 +3659,7 @@ mod tests {
                 best_score: Some(-6.0),
                 modes_written: 3,
                 total_evaluations: 1000,
+                direct_refine_evaluations: 30,
                 cache: Cache::Miss,
                 ligand_atoms: Some(12),
                 torsions: Some(1),
@@ -3618,6 +3668,7 @@ mod tests {
                 grid_build_ms: 50.0,
                 search_ms: 40.0,
                 write_ms: 8.0,
+                refine_direct_ms: 6.0,
                 cuda_timings: Some(CudaTaskTimings {
                     kernel_ms: 35.0,
                     htod_ms: 0.5,
@@ -3635,6 +3686,7 @@ mod tests {
                 best_score: Some(-6.1),
                 modes_written: 3,
                 total_evaluations: 1000,
+                direct_refine_evaluations: 0,
                 cache: Cache::Hit,
                 ligand_atoms: Some(12),
                 torsions: Some(1),
@@ -3643,6 +3695,7 @@ mod tests {
                 grid_build_ms: 0.0,
                 search_ms: 40.0,
                 write_ms: 8.0,
+                refine_direct_ms: 0.0,
                 cuda_timings: Some(CudaTaskTimings {
                     kernel_ms: 35.0,
                     htod_ms: 0.5,
@@ -3678,7 +3731,11 @@ mod tests {
         assert!((t.cuda_kernel_ms_total - 70.0).abs() < 1e-9);
         assert!((t.cuda_grid_kernel_ms_total - 48.0).abs() < 1e-9);
         assert_eq!(t.total_evaluations, 2000);
+        assert_eq!(t.direct_refine_evaluations, 30);
+        assert!((t.refine_direct_ms_total - 6.0).abs() < 1e-9);
         assert_eq!(t.buckets.len(), 1);
+        assert_eq!(t.buckets[0].direct_refine_evaluations, 30);
+        assert!((t.buckets[0].refine_direct_ms_total - 6.0).abs() < 1e-9);
         let b = &t.buckets[0];
         assert_eq!(b.bucket, "le16_t0-2");
         assert_eq!(b.grid_cache_hits, 1);
