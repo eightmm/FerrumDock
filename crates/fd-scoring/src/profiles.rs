@@ -392,6 +392,54 @@ pub struct ProfilePairEvaluation {
     pub gradient_right: Vec3,
 }
 
+impl TermShapes {
+    #[inline]
+    pub(crate) fn surface_terms(
+        &self,
+        d: f64,
+        hydrophobic: bool,
+        hbond: bool,
+    ) -> (PairTerms, PairTerms) {
+        let gaussian = |shape: GaussianShape| {
+            let x = d - shape.offset;
+            let value = (-(x / shape.width).powi(2)).exp();
+            (value, -2.0 * x / (shape.width * shape.width) * value)
+        };
+        let (gauss1, gauss1_grad) = gaussian(self.gauss1);
+        let (gauss2, gauss2_grad) = self.gauss2.map_or((0.0, 0.0), gaussian);
+        let x = d - self.repulsion_offset;
+        let (repulsion, repulsion_grad) = if x < 0.0 {
+            (x * x, 2.0 * x)
+        } else {
+            (0.0, 0.0)
+        };
+        let ramp = |active: bool, shape: RampShape| {
+            if active {
+                descending_ramp(d, shape.full, shape.zero)
+            } else {
+                (0.0, 0.0)
+            }
+        };
+        let (hydrophobic, hydrophobic_grad) = ramp(hydrophobic, self.hydrophobic);
+        let (hydrogen_bond, hydrogen_bond_grad) = ramp(hbond, self.hydrogen_bond);
+        let terms = PairTerms {
+            gauss1,
+            gauss2,
+            repulsion,
+            hydrophobic,
+            hydrogen_bond,
+        };
+        let derivatives = PairTerms {
+            gauss1: gauss1_grad,
+            gauss2: gauss2_grad,
+            repulsion: repulsion_grad,
+            hydrophobic: hydrophobic_grad,
+            hydrogen_bond: hydrogen_bond_grad,
+        };
+        (terms, derivatives)
+    }
+}
+
 impl ScorerProfile {
     pub fn id(&self) -> ScorerProfileId {
         self.id
@@ -467,37 +515,11 @@ impl ScorerProfile {
         if !d.is_finite() {
             return Err(EvalError::NonFinite("surface distance"));
         }
-        let gaussian = |shape: GaussianShape| {
-            let x = d - shape.offset;
-            let value = (-(x / shape.width).powi(2)).exp();
-            (value, -2.0 * x / (shape.width * shape.width) * value)
-        };
-        let (gauss1, gauss1_grad) = gaussian(self.shapes.gauss1);
-        let (gauss2, gauss2_grad) = self.shapes.gauss2.map_or((0.0, 0.0), gaussian);
-        let x = d - self.shapes.repulsion_offset;
-        let (repulsion, repulsion_grad) = if x < 0.0 {
-            (x * x, 2.0 * x)
-        } else {
-            (0.0, 0.0)
-        };
-        let ramp = |active: bool, shape: RampShape| {
-            if active {
-                descending_ramp(d, shape.full, shape.zero)
-            } else {
-                (0.0, 0.0)
-            }
-        };
-        let (hydrophobic, hydrophobic_grad) =
-            ramp(hydrophobic_pair(left, right), self.shapes.hydrophobic);
-        let (hydrogen_bond, hydrogen_bond_grad) =
-            ramp(hydrogen_bond_pair(left, right), self.shapes.hydrogen_bond);
-        let terms = PairTerms {
-            gauss1,
-            gauss2,
-            repulsion,
-            hydrophobic,
-            hydrogen_bond,
-        };
+        let (terms, derivatives) = self.shapes.surface_terms(
+            d,
+            hydrophobic_pair(left, right),
+            hydrogen_bond_pair(left, right),
+        );
         let weights = self.weights;
         let weigh = |t: PairTerms| PairTerms {
             gauss1: t.gauss1 * weights.gauss1,
@@ -508,13 +530,7 @@ impl ScorerProfile {
         };
         let weighted_terms = weigh(terms);
         let energy = term_sum(weighted_terms);
-        let d_energy_dd = term_sum(weigh(PairTerms {
-            gauss1: gauss1_grad,
-            gauss2: gauss2_grad,
-            repulsion: repulsion_grad,
-            hydrophobic: hydrophobic_grad,
-            hydrogen_bond: hydrogen_bond_grad,
-        }));
+        let d_energy_dd = term_sum(weigh(derivatives));
         if !energy.is_finite() || !d_energy_dd.is_finite() {
             return Err(EvalError::NonFinite("pair energy or derivative"));
         }
@@ -565,8 +581,7 @@ impl ScorerProfile {
             });
         }
         let surface = self.evaluate_surface_distance(d, left.site_type, right.site_type)?;
-        let unit = Vec3::new(displacement.x / r, displacement.y / r, displacement.z / r);
-        let gradient_left = unit * surface.d_energy_dd;
+        let gradient_left = radial_gradient(displacement, r, surface.d_energy_dd);
         if !gradient_left.is_finite() {
             return Err(EvalError::NonFinite("pair gradient"));
         }
@@ -582,6 +597,13 @@ impl ScorerProfile {
             gradient_right: -gradient_left,
         })
     }
+}
+
+/// Divide the displacement first so subnormal distances still have a
+/// representable unit vector when the radial derivative is large.
+#[inline]
+pub(crate) fn radial_gradient(delta: Vec3, r: f64, derivative: f64) -> Vec3 {
+    Vec3::new(delta.x / r, delta.y / r, delta.z / r) * derivative
 }
 
 fn hydrophobic_pair(left: ScorerSiteType, right: ScorerSiteType) -> bool {

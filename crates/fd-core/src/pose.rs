@@ -434,16 +434,15 @@ pub struct MolecularKinematics {
 
 /// Largest torsion count handled by the allocation-free fragment-tree passes.
 const TREE_MAX_JOINTS: usize = 64;
-const NO_JOINT: u32 = u32::MAX;
 
 /// Immutable ownership derived from the validated laminar joints. Fragment
 /// `k < T` is the rigid body moved by joint `k` and everything nested in it;
 /// fragment `T` is the root body.
 #[derive(Clone, Debug, PartialEq)]
 struct FragmentTree {
-    /// Nearest enclosing joint of each joint (`NO_JOINT` for the root body).
+    /// Nearest enclosing joint of each joint (`joints.len()` for the root body).
     enclosing: Vec<u32>,
-    /// Deepest joint whose moving set contains each atom (`NO_JOINT` = root).
+    /// Deepest joint whose moving set contains each atom (`joints.len()` = root).
     owner: Vec<u32>,
 }
 
@@ -458,7 +457,8 @@ impl FragmentTree {
             .iter()
             .map(|j| j.moving_atoms.iter().copied().collect())
             .collect();
-        let mut enclosing = vec![NO_JOINT; joints.len()];
+        let root = joints.len() as u32;
+        let mut enclosing = vec![root; joints.len()];
         for (k, j) in joints.iter().enumerate() {
             for i in (0..k).rev() {
                 let ji = &joints[i];
@@ -472,7 +472,7 @@ impl FragmentTree {
                 }
             }
         }
-        let mut owner = vec![NO_JOINT; atoms];
+        let mut owner = vec![root; atoms];
         for (k, set) in moving.iter().enumerate() {
             for &a in set {
                 owner[a] = k as u32;
@@ -482,10 +482,10 @@ impl FragmentTree {
         for (k, set) in moving.iter().enumerate() {
             for &a in set {
                 let mut o = owner[a];
-                while o != NO_JOINT && o as usize != k {
+                while o != root && o as usize != k {
                     o = enclosing[o as usize];
                 }
-                if o == NO_JOINT {
+                if o == root {
                     return None;
                 }
             }
@@ -794,7 +794,7 @@ impl MolecularKinematics {
         let mut force = [Vec3::ZERO; SLOTS];
         let mut moment = [Vec3::ZERO; SLOTS];
         for ((&owner, &x), &g) in tree.owner.iter().zip(current_coords).zip(atom_gradients) {
-            let slot = if owner == NO_JOINT { n } else { owner as usize };
+            let slot = owner as usize;
             force[slot] = force[slot] + g;
             moment[slot] = moment[slot] + (x - c).cross(g);
         }
@@ -804,10 +804,7 @@ impl MolecularKinematics {
             let o = current_coords[j.child_atom];
             let u = (o - current_coords[j.parent_atom]).try_normalize(1e-6)?;
             out_param_grad[6 + k] = u.dot(moment[k] - (o - c).cross(force[k]));
-            let slot = match tree.enclosing[k] {
-                NO_JOINT => n,
-                e => e as usize,
-            };
+            let slot = tree.enclosing[k] as usize;
             force[slot] = force[slot] + force[k];
             moment[slot] = moment[slot] + moment[k];
         }
@@ -857,19 +854,13 @@ impl MolecularKinematics {
                 o if o as usize == k => tree.enclosing[k],
                 o => o,
             };
-            match owner {
-                NO_JOINT => self.reference_coords[a],
-                o => cum[o as usize].apply(self.reference_coords[a]),
-            }
+            cum[owner as usize].apply(self.reference_coords[a])
         };
         // `cum[k]` is the torsion-only transform of fragment `k`; `cum[n]` is
         // the root body and stays the identity.
         let mut cum = [Affine::IDENTITY; SLOTS];
         for (k, (j, &angle)) in self.joints.iter().zip(&pose.torsions).enumerate() {
-            let base = match tree.enclosing[k] {
-                NO_JOINT => Affine::IDENTITY,
-                e => cum[e as usize],
-            };
+            let base = cum[tree.enclosing[k] as usize];
             cum[k] = if angle == 0.0 {
                 base
             } else {
@@ -902,8 +893,7 @@ impl MolecularKinematics {
             .zip(&self.reference_coords)
             .zip(&tree.owner)
         {
-            let f = if owner == NO_JOINT { n } else { owner as usize };
-            *out = cum[f].apply(x);
+            *out = cum[owner as usize].apply(x);
         }
         if !out_coords.iter().all(|v| v.is_finite()) {
             return Err(EvalError::NonFinite("transformed coordinates"));

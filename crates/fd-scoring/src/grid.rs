@@ -259,44 +259,43 @@ impl ReceptorGrid {
         let mut active_probes = Vec::with_capacity(XS_TYPE_COUNT);
         for type_id in 0..XS_TYPE_COUNT as u8 {
             if (active_type_mask & (1u32 << type_id)) != 0 {
-                let probe = XsSiteTemplate::from_type_id_with_profile(0, type_id, scoring_profile)?
-                    .site_at(Vec3::ZERO);
-                if !probe.radius_angstrom.is_finite() || probe.radius_angstrom <= 0.0 {
-                    return Err(EvalError::InvalidInput(
-                        "atom radius must be finite and positive",
-                    ));
-                }
+                let probe = XsSiteTemplate::from_type_id_with_profile(0, type_id, scoring_profile)?;
+                probe.site_at(Vec3::ZERO).validate_radius()?;
                 active_type_ids.push(type_id as usize);
                 active_probes.push(probe);
             }
         }
         let n_active = active_type_ids.len();
+        for (_, receptor) in &system.receptor_sites {
+            receptor.site_at(Vec3::ZERO).validate_radius()?;
+        }
 
-        #[derive(Clone, Copy)]
-        struct PrecomputedReceptorSite {
-            pos: Vec3,
+        // Probe types with the same radius and pair features against a given
+        // receptor type have identical node contributions, including rounding.
+        struct ProbeGroup {
             radius: f64,
-            hydrophobic: bool,
-            donor: bool,
-            acceptor: bool,
+            features: (bool, bool),
+            active_indices: u32,
         }
-
-        let mut receptor_sites = Vec::with_capacity(system.receptor_sites.len());
-        for (pos, template) in &system.receptor_sites {
-            let site = template.site_at(*pos);
-            if !site.radius_angstrom.is_finite() || site.radius_angstrom <= 0.0 {
-                return Err(EvalError::InvalidInput(
-                    "atom radius must be finite and positive",
-                ));
+        let groups: [Vec<ProbeGroup>; XS_TYPE_COUNT] = std::array::from_fn(|right_type| {
+            let mut groups: Vec<ProbeGroup> = Vec::new();
+            for (i, probe) in active_probes.iter().enumerate() {
+                let features = probe.pair_features(right_type);
+                if let Some(group) = groups
+                    .iter_mut()
+                    .find(|g| g.radius == probe.radius_angstrom && g.features == features)
+                {
+                    group.active_indices |= 1 << i;
+                } else {
+                    groups.push(ProbeGroup {
+                        radius: probe.radius_angstrom,
+                        features,
+                        active_indices: 1 << i,
+                    });
+                }
             }
-            receptor_sites.push(PrecomputedReceptorSite {
-                pos: *pos,
-                radius: site.radius_angstrom,
-                hydrophobic: site.hydrophobic,
-                donor: site.donor,
-                acceptor: site.acceptor,
-            });
-        }
+            groups
+        });
 
         let mut values = vec![0.0; XS_TYPE_COUNT * node_count];
         let positions: Vec<Vec3> = system.receptor_sites.iter().map(|(p, _)| *p).collect();
@@ -310,8 +309,8 @@ impl ReceptorGrid {
             scorer: &'a VinaPairScorer,
             shapes: &'a crate::TermShapes,
             cells: &'a Option<ReceptorCellList>,
-            receptor_sites: &'a [PrecomputedReceptorSite],
-            active_probes: &'a [crate::AtomSite],
+            receptor_sites: &'a [(Vec3, XsSiteTemplate)],
+            groups: &'a [Vec<ProbeGroup>; XS_TYPE_COUNT],
             origin: Vec3,
             nodes: [usize; 3],
             spacing_angstrom: f64,
@@ -327,6 +326,7 @@ impl ReceptorGrid {
         ) -> Result<(), EvalError> {
             let [nx, ny, _] = ctx.nodes;
             let mut near = Vec::new();
+            let mut previous_cell = None;
             for (local_node, node) in (start..end).enumerate() {
                 let i = node % nx;
                 let tmp = node / nx;
@@ -335,13 +335,20 @@ impl ReceptorGrid {
                 let point =
                     ctx.origin + Vec3::new(i as f64, j as f64, k as f64) * ctx.spacing_angstrom;
                 if let Some(cells_ref) = ctx.cells {
-                    cells_ref.neighbors_into(point, &mut near)?;
+                    if !point.is_finite() {
+                        return Err(EvalError::NonFinite("probe coordinates"));
+                    }
+                    let cell = cells_ref.cell_of(point)?;
+                    if i == 0 || previous_cell != Some(cell) {
+                        cells_ref.grid_row_candidates(cell, point, &mut near);
+                        previous_cell = Some(cell);
+                    }
                 } else if local_node == 0 {
                     near.extend(0..ctx.receptor_sites.len() as u32);
                 }
                 for &index in &near {
-                    let rec = &ctx.receptor_sites[index as usize];
-                    let diff = point - rec.pos;
+                    let (position, rec) = &ctx.receptor_sites[index as usize];
+                    let diff = point - *position;
                     if diff.norm_sq() > ctx.cutoff2_pad {
                         continue;
                     }
@@ -349,19 +356,21 @@ impl ReceptorGrid {
                     if r >= ctx.cutoff {
                         continue;
                     }
-                    let right_radius = rec.radius;
-                    for (a_idx, probe) in ctx.active_probes.iter().enumerate() {
-                        let hydrophobic = probe.hydrophobic && rec.hydrophobic;
-                        let hbond = (probe.donor && rec.acceptor) || (rec.donor && probe.acceptor);
+                    for group in &ctx.groups[rec.xs_type_id as usize] {
+                        let (hydrophobic, hbond) = group.features;
                         let e = ctx.scorer.evaluate_profile_energy_unchecked(
                             ctx.shapes,
                             r,
-                            probe.radius_angstrom,
-                            right_radius,
+                            group.radius,
+                            rec.radius_angstrom,
                             hydrophobic,
                             hbond,
                         );
-                        add(a_idx, local_node, e);
+                        let mut indices = group.active_indices;
+                        while indices != 0 {
+                            add(indices.trailing_zeros() as usize, local_node, e);
+                            indices &= indices - 1;
+                        }
                     }
                 }
             }
@@ -372,8 +381,8 @@ impl ReceptorGrid {
             scorer: &system.scorer,
             shapes: &shapes,
             cells: &cells,
-            receptor_sites: &receptor_sites,
-            active_probes: &active_probes,
+            receptor_sites: &system.receptor_sites,
+            groups: &groups,
             origin,
             nodes,
             spacing_angstrom,
@@ -590,23 +599,23 @@ impl ReceptorGrid {
         let mut cell = [0_usize; 3];
         let mut basis = [[0.0; 2]; 3];
         for axis in 0..3 {
-            let last_cell = (self.nodes[axis] - 2) as f64;
-            let index = local[axis].floor().clamp(0.0, last_cell);
-            let fraction = (local[axis] - index).clamp(0.0, 1.0);
-            cell[axis] = index as usize;
+            let index = (local[axis] as usize).min(self.nodes[axis] - 2);
+            let fraction = (local[axis] - index as f64).clamp(0.0, 1.0);
+            cell[axis] = index;
             basis[axis] = [1.0 - fraction, fraction];
         }
         let [nx, ny, nz] = self.nodes;
-        let base = usize::from(xs_type_id) * nx * ny * nz;
+        let plane = nx * ny;
+        let base = (usize::from(xs_type_id) * nz + cell[2]) * plane + cell[1] * nx + cell[0];
         // d b_0 / dt = -1 and d b_1 / dt = 1.
         let slope = [-1.0, 1.0];
         let mut energy = 0.0;
         let mut derivative = [0.0; 3];
         for c in 0..2 {
             for b in 0..2 {
-                for a in 0..2 {
-                    let corner =
-                        self.values[base + cell[0] + a + nx * (cell[1] + b + ny * (cell[2] + c))];
+                let row = base + c * plane + b * nx;
+                let corners = &self.values[row..row + 2];
+                for (a, &corner) in corners.iter().enumerate() {
                     let (u, v, w) = (basis[0][a], basis[1][b], basis[2][c]);
                     energy += u * v * w * corner;
                     derivative[0] += slope[a] * v * w * corner;

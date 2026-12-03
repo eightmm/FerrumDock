@@ -64,7 +64,7 @@ impl ReceptorCellList {
         Ok(list)
     }
 
-    fn cell_of(&self, p: Vec3) -> Result<[i64; 3], EvalError> {
+    pub(crate) fn cell_of(&self, p: Vec3) -> Result<[i64; 3], EvalError> {
         let f = |v: f64, o: f64| {
             let c = ((v - o) / self.cutoff).floor();
             if c.is_finite() && c.abs() < (1u64 << 40) as f64 {
@@ -95,20 +95,42 @@ impl ReceptorCellList {
         }
         let c = self.cell_of(probe)?;
         let cutoff_sq = self.cutoff * self.cutoff;
+        self.visit_candidates(c, |i| {
+            if dist_sq(self.positions[i as usize], probe) < cutoff_sq {
+                out.push(i);
+            }
+        });
+        out.sort_unstable();
+        Ok(())
+    }
+
+    /// Sorted superset for consecutive x nodes in one cell on a grid row.
+    /// The two fixed coordinates can exclude sites for the entire run.
+    pub(crate) fn grid_row_candidates(&self, cell: [i64; 3], point: Vec3, out: &mut Vec<u32>) {
+        out.clear();
+        let cutoff_sq = self.cutoff * self.cutoff;
+        self.visit_candidates(cell, |i| {
+            let p = self.positions[i as usize];
+            let dy = p.y - point.y;
+            let dz = p.z - point.z;
+            if dy * dy + dz * dz <= cutoff_sq {
+                out.push(i);
+            }
+        });
+        out.sort_unstable();
+    }
+
+    fn visit_candidates(&self, c: [i64; 3], mut visit: impl FnMut(u32)) {
         for dx in -1..=1 {
             for dy in -1..=1 {
                 for dz in -1..=1 {
                     let key = [c[0] + dx, c[1] + dy, c[2] + dz];
-                    for &i in self.cells.get(&key).into_iter().flatten() {
-                        if dist_sq(self.positions[i as usize], probe) < cutoff_sq {
-                            out.push(i);
-                        }
+                    if let Some(indices) = self.cells.get(&key) {
+                        indices.iter().copied().for_each(&mut visit);
                     }
                 }
             }
         }
-        out.sort_unstable();
-        Ok(())
     }
 }
 

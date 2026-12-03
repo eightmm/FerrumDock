@@ -383,9 +383,10 @@ fn update_inverse_hessian(matrix: &mut [f64], s: &[f64], y: &[f64], hy: &mut [f6
     matrix_vector(matrix, y, hy, n);
     let yhy = dot(y, hy);
     let coefficient = (1.0 + yhy / ys) / ys;
-    for i in 0..n {
-        for j in 0..n {
-            matrix[i * n + j] += coefficient * s[i] * s[j] - (hy[i] * s[j] + s[i] * hy[j]) / ys;
+    for ((row, &si), &hi) in matrix.chunks_exact_mut(n).zip(s).zip(hy.iter()) {
+        let scale = coefficient * si;
+        for ((entry, &sj), &hj) in row.iter_mut().zip(s).zip(hy.iter()) {
+            *entry += scale * sj - (hi * sj + si * hj) / ys;
         }
     }
     if !matrix.iter().all(|x| x.is_finite()) {

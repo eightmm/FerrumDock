@@ -10,7 +10,7 @@
 //! [`EvalError::SingularGeometry`] error and is never regularized.
 
 use crate::grid_binning::{conservative_cutoff, ReceptorCellList};
-use crate::profiles::{profile_for, ScorerSiteType};
+use crate::profiles::{profile_for, radial_gradient, ScorerSiteType};
 use crate::restraints::RestraintSet;
 use crate::{AtomSite, ReceptorGrid, ScoringProfileId, VinaPairScorer, VinaWeights};
 use fd_core::{
@@ -47,6 +47,27 @@ pub const XS_PROBE_PARAMETERS: [(f64, bool, bool, bool); XS_TYPE_COUNT] = [
     (2.3, false, false, false), // At
     (1.2, false, true, false),  // Met_D
 ];
+
+// Feature compatibility is fixed by XS type for both profiles. Radii stay
+// separate because the two ordered subtractions determine surface distance.
+const PAIR_FEATURES: [[(bool, bool); XS_TYPE_COUNT]; XS_TYPE_COUNT] = {
+    let types = ScorerSiteType::ALL;
+    let mut table = [[(false, false); XS_TYPE_COUNT]; XS_TYPE_COUNT];
+    let mut i = 0;
+    while i < types.len() {
+        let mut j = 0;
+        while j < types.len() {
+            let (a, b) = (types[i], types[j]);
+            table[i][j] = (
+                a.hydrophobic() && b.hydrophobic(),
+                (a.donor() && b.acceptor()) || (b.donor() && a.acceptor()),
+            );
+            j += 1;
+        }
+        i += 1;
+    }
+    table
+};
 
 /// The XS probe table of `profile`: `(radius_angstrom, hydrophobic, donor,
 /// acceptor)` by XS type ID. Radii come from the profile; flags are
@@ -87,6 +108,10 @@ pub struct XsSiteTemplate {
 }
 
 impl XsSiteTemplate {
+    pub(crate) fn pair_features(&self, right_type: usize) -> (bool, bool) {
+        PAIR_FEATURES[self.xs_type_id as usize][right_type]
+    }
+
     /// The registered template of one XS type under the Vina profile.
     pub fn from_type_id(atom_index: usize, xs_type_id: u8) -> Result<Self, EvalError> {
         Self::from_type_id_with_profile(atom_index, xs_type_id, ScoringProfileId::Vina)
@@ -409,7 +434,6 @@ impl MolecularSystem {
         mut external: impl FnMut(&XsSiteTemplate, Vec3, &mut Vec<u32>) -> Result<SiteEnergy, EvalError>,
     ) -> Result<EnergyBreakdown, EvalError> {
         let atom_count = self.kinematics.reference_coords().len();
-        scratch.atom_coords.clear();
         scratch.atom_coords.resize(atom_count, Vec3::ZERO);
         self.kinematics.apply_pose(pose, &mut scratch.atom_coords)?;
         scratch.atom_gradients.clear();
@@ -427,18 +451,18 @@ impl MolecularSystem {
             atom_gradients[atom] = atom_gradients[atom] + value.gradient;
         }
 
+        let profile = self.scoring_profile();
         let mut intramolecular = 0.0;
         for &(a, b) in &self.intra_pairs {
             let (left, right) = (&self.ligand_sites[a], &self.ligand_sites[b]);
-            let pair = self.scorer.evaluate_profile_pair(
-                self.scoring_profile(),
-                &left.site_at(atom_coords[left.atom_index]),
-                &right.site_at(atom_coords[right.atom_index]),
-            )?;
-            intramolecular += pair.energy;
-            atom_gradients[left.atom_index] = atom_gradients[left.atom_index] + pair.gradient_left;
-            atom_gradients[right.atom_index] =
-                atom_gradients[right.atom_index] + pair.gradient_right;
+            let delta = atom_coords[left.atom_index] - atom_coords[right.atom_index];
+            if let Some((energy, gradient)) =
+                molecular_pair(&self.scorer, profile, delta, left, right)?
+            {
+                intramolecular += energy;
+                atom_gradients[left.atom_index] = atom_gradients[left.atom_index] + gradient;
+                atom_gradients[right.atom_index] = atom_gradients[right.atom_index] - gradient;
+            }
         }
 
         let constraint_penalty = match restraints {
@@ -449,7 +473,6 @@ impl MolecularSystem {
         if !search_objective.is_finite() {
             return Err(EvalError::NonFinite("molecular objective"));
         }
-        scratch.param_gradient.clear();
         scratch.param_gradient.resize(pose.dof(), 0.0);
         self.kinematics.project_gradient(
             pose,
@@ -466,6 +489,63 @@ impl MolecularSystem {
             evaluation_mode,
         })
     }
+}
+
+/// Both sites and the weights have been validated, and pose coordinates are
+/// finite. Keep the oracle's hypot, radius subtraction and component division
+/// order for every contributing pair.
+#[inline]
+fn molecular_pair(
+    scorer: &VinaPairScorer,
+    profile: ScoringProfileId,
+    delta: Vec3,
+    left: &XsSiteTemplate,
+    right: &XsSiteTemplate,
+) -> Result<Option<(f64, Vec3)>, EvalError> {
+    let cutoff = profile_for(profile).cutoff_angstrom();
+    let r2 = delta.norm_sq();
+    // The widened test only prunes unambiguous misses. Overflow must take
+    // the hypot path: a large finite distance and an infinite one differ.
+    let padded = conservative_cutoff(cutoff);
+    if r2 > padded * padded && r2.is_finite() {
+        return Ok(None);
+    }
+    let r = delta.norm();
+    if !r.is_finite() {
+        return Err(EvalError::NonFinite("pair distance"));
+    }
+    if r >= cutoff {
+        return Ok(None);
+    }
+    if r == 0.0 {
+        return Err(EvalError::SingularGeometry(
+            "coincident atom centers have no defined radial Cartesian gradient",
+        ));
+    }
+    let d = r - left.radius_angstrom - right.radius_angstrom;
+    if !d.is_finite() {
+        return Err(EvalError::NonFinite("surface distance"));
+    }
+    let (hydrophobic, hbond) = left.pair_features(right.xs_type_id as usize);
+    // The separate calls expose the fixed Gaussian widths and ramp endpoints
+    // to the compiler, including the absent second Gaussian in Vinardo.
+    let (terms, derivatives) = match profile {
+        ScoringProfileId::Vina => {
+            profile_for(ScoringProfileId::Vina)
+                .shapes()
+                .surface_terms(d, hydrophobic, hbond)
+        }
+        ScoringProfileId::Vinardo => profile_for(ScoringProfileId::Vinardo)
+            .shapes()
+            .surface_terms(d, hydrophobic, hbond),
+    };
+    let energy = terms.weighted_sum(scorer.weights);
+    let radial = derivatives.weighted_sum(scorer.weights);
+    let gradient = radial_gradient(delta, r, radial);
+    if !energy.is_finite() || !radial.is_finite() || !gradient.is_finite() {
+        return Err(EvalError::NonFinite("pair energy or gradient"));
+    }
+    Ok(Some((energy, gradient)))
 }
 
 /// Reusable output and work buffers for [`PreparedGridEvaluator`] and
@@ -655,18 +735,20 @@ impl<'a> PreparedDirectEvaluator<'a> {
             self.restraints,
             scratch,
             |ligand, position, neighbors| {
-                let left = ligand.site_at(position);
                 let mut energy = 0.0;
                 let mut gradient = Vec3::ZERO;
                 let mut add = |index: usize| -> Result<(), EvalError> {
                     let (receptor_position, receptor) = &system.receptor_sites[index];
-                    let pair = system.scorer.evaluate_profile_pair(
+                    if let Some((e, g)) = molecular_pair(
+                        &system.scorer,
                         profile,
-                        &left,
-                        &receptor.site_at(*receptor_position),
-                    )?;
-                    energy += pair.energy;
-                    gradient = gradient + pair.gradient_left;
+                        position - *receptor_position,
+                        ligand,
+                        receptor,
+                    )? {
+                        energy += e;
+                        gradient = gradient + g;
+                    }
                     Ok(())
                 };
                 // A non-finite probe falls back to the linear scan so the error
@@ -1062,6 +1144,61 @@ mod tests {
         assert_eq!(a.param_gradient.len(), b.param_gradient.len());
         for (x, y) in a.param_gradient.iter().zip(b.param_gradient) {
             assert_eq!(bits(*x), bits(*y));
+        }
+    }
+
+    #[test]
+    fn molecular_pairs_match_checked_pairs_across_types_and_distance_limits() {
+        let mut custom = VinaPairScorer::vina();
+        custom.weights.gauss2 = 0.175;
+        for scorer in [
+            VinaPairScorer::vina(),
+            custom,
+            VinaPairScorer::for_profile(ScoringProfileId::Vinardo),
+        ] {
+            let profile = scorer.profile();
+            let cutoff = profile_for(profile).cutoff_angstrom();
+            for a in 0..XS_TYPE_COUNT as u8 {
+                for b in 0..XS_TYPE_COUNT as u8 {
+                    let left = XsSiteTemplate::from_type_id_with_profile(0, a, profile).unwrap();
+                    let right = XsSiteTemplate::from_type_id_with_profile(1, b, profile).unwrap();
+                    let radii = left.radius_angstrom + right.radius_angstrom;
+                    let shapes = profile_for(profile).shapes();
+                    let distances = [
+                        0.0,
+                        f64::from_bits(1),
+                        radii + shapes.repulsion_offset,
+                        radii + shapes.hydrophobic.full,
+                        radii + shapes.hydrophobic.zero,
+                        radii + shapes.hydrogen_bond.full,
+                        radii + shapes.hydrogen_bond.zero,
+                        f64::from_bits(cutoff.to_bits() - 1),
+                        cutoff,
+                        f64::from_bits(cutoff.to_bits() + 1),
+                        1e200,
+                    ];
+                    for delta in distances
+                        .map(|x| Vec3::new(x, 0.0, 0.0))
+                        .into_iter()
+                        .chain([
+                            Vec3::new(1.1, -2.3, 3.7),
+                            Vec3::new(f64::MAX, f64::MAX, 0.0),
+                        ])
+                    {
+                        let expected = scorer
+                            .evaluate(&left.site_at(delta), &right.site_at(Vec3::ZERO))
+                            .map(|p| (p.energy, p.gradient_left));
+                        let actual = molecular_pair(&scorer, profile, delta, &left, &right)
+                            .map(|pair| pair.unwrap_or((0.0, Vec3::ZERO)));
+                        let bits = |(e, g): (f64, Vec3)| [e, g.x, g.y, g.z].map(f64::to_bits);
+                        assert_eq!(
+                            actual.map(bits),
+                            expected.map(bits),
+                            "{profile:?} {a} {b} {delta:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 

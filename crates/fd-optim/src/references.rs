@@ -292,6 +292,10 @@ fn lbfgs<O: Objective + ?Sized>(
     let mut p: Vec<f64> = Vec::with_capacity(state.point.len());
     // `history_size` is caller-controlled and may be huge; grow on demand.
     let mut alphas: Vec<f64> = Vec::new();
+    let mut best_point = Vec::new();
+    let mut best_gradient = Vec::new();
+    let mut s = Vec::new();
+    let mut y = Vec::new();
     loop {
         if let Some(reason) = stopping(
             &state,
@@ -319,7 +323,7 @@ fn lbfgs<O: Objective + ?Sized>(
         let mut lo = 0.0;
         let mut hi: Option<f64> = None;
         let mut accepted = None;
-        let mut best_armijo: Option<(f64, Vec<f64>, Vec<f64>, f64)> = None;
+        let mut best_armijo = None;
         for _ in 0..options.max_line_search_steps {
             if step < options.min_step || state.evaluations >= options.max_evaluations {
                 break;
@@ -335,11 +339,13 @@ fn lbfgs<O: Objective + ?Sized>(
                         armijo = energy <= state.energy + options.armijo_c1 * step * slope;
                         if armijo {
                             if cautious.is_none_or(|c| dot(&grad, &p) >= c.curvature_c2 * slope) {
-                                accepted = Some((trial.clone(), grad.clone(), energy));
+                                accepted = Some(energy);
                                 break;
                             }
-                            if best_armijo.as_ref().is_none_or(|best| energy < best.3) {
-                                best_armijo = Some((step, trial.clone(), grad.clone(), energy));
+                            if best_armijo.is_none_or(|best| energy < best) {
+                                best_armijo = Some(energy);
+                                best_point.clone_from(&trial);
+                                best_gradient.clone_from(&grad);
                             }
                         }
                     }
@@ -366,9 +372,12 @@ fn lbfgs<O: Objective + ?Sized>(
                 step *= options.backtrack_factor;
             }
         }
-        let accepted =
-            accepted.or_else(|| best_armijo.map(|(_, trial, grad, energy)| (trial, grad, energy)));
-        let Some((trial, grad, energy)) = accepted else {
+        if accepted.is_none() && best_armijo.is_some() {
+            std::mem::swap(&mut trial, &mut best_point);
+            std::mem::swap(&mut grad, &mut best_gradient);
+            accepted = best_armijo;
+        }
+        let Some(energy) = accepted else {
             state.termination = if state.evaluations >= options.max_evaluations {
                 Termination::MaximumEvaluations
             } else {
@@ -376,12 +385,10 @@ fn lbfgs<O: Objective + ?Sized>(
             };
             return Ok(state);
         };
-        let s: Vec<_> = trial.iter().zip(&state.point).map(|(a, b)| a - b).collect();
-        let y: Vec<_> = grad
-            .iter()
-            .zip(&state.gradient)
-            .map(|(a, b)| a - b)
-            .collect();
+        s.clear();
+        y.clear();
+        s.extend(trial.iter().zip(&state.point).map(|(a, b)| a - b));
+        y.extend(grad.iter().zip(&state.gradient).map(|(a, b)| a - b));
         let sy = dot(&s, &y);
         let floor = if let Some(c) = cautious {
             c.cautious_eps * state.gradient_norm * norm(&s).powi(2)
@@ -390,13 +397,18 @@ fn lbfgs<O: Objective + ?Sized>(
         };
         let rho = 1.0 / sy;
         if sy.is_finite() && floor.is_finite() && sy > floor && rho.is_finite() {
-            if history.len() == options.history_size {
-                history.pop_front();
-            }
+            let oldest = if history.len() == options.history_size {
+                history.pop_front()
+            } else {
+                None
+            };
             history.push_back(Pair { s, y, rho });
+            // Refill the evicted pair on the next iteration. Skipped
+            // curvature updates leave every live history entry intact.
+            (s, y) = oldest.map_or_else(Default::default, |pair| (pair.s, pair.y));
         }
-        state.point = trial;
-        state.gradient = grad;
+        std::mem::swap(&mut state.point, &mut trial);
+        std::mem::swap(&mut state.gradient, &mut grad);
         state.energy = energy;
         state.gradient_norm = norm(&state.gradient);
         state.iterations += 1;
