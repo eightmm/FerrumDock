@@ -49,7 +49,8 @@ use fd_scoring::{
 use crate::manifest::{
     check_output_dir_writable, format_manifest_json, format_scores_tsv_with_refinement,
     json_escape, write_atomic_artifact, CudaExecutionSummary, EffortSummary, MoleculeInputSummary,
-    PoseRefinementRecord, RefinementSelection, RunManifestInput, RunStatus, TimingSummaryMs,
+    PoseRefinementRecord, RefinementSelection, RunManifestInput, RunStatus, SearchStrategyBudget,
+    TimingSummaryMs,
 };
 use crate::writer::{format_poses_pdbqt, format_poses_sdf, OutputMetadata, PoseOutputRecord};
 
@@ -253,6 +254,50 @@ pub(crate) fn strategy_workspace_poses(
         StrategyConfig::Csa(cfg) => cfg
             .bank_size
             .max(cfg.seeds_per_round.saturating_mul(cfg.children_per_seed)),
+    }
+}
+
+pub(crate) fn strategy_budget_for(
+    strategy: SearchStrategyKind,
+    exhaustiveness: usize,
+    resolved_mc_steps: usize,
+) -> Option<SearchStrategyBudget> {
+    match strategy_config_for(strategy, exhaustiveness, resolved_mc_steps) {
+        StrategyConfig::McChains => None,
+        StrategyConfig::Lga(cfg) => Some(SearchStrategyBudget::Lga {
+            exhaustiveness,
+            mc_steps: resolved_mc_steps,
+            population_size: cfg.population_size,
+            generations: cfg.generations,
+            elite_count: cfg.elite_count,
+            offspring_per_generation: cfg.population_size.saturating_sub(cfg.elite_count),
+        }),
+        StrategyConfig::Csa(cfg) => Some(SearchStrategyBudget::Csa {
+            exhaustiveness,
+            mc_steps: resolved_mc_steps,
+            bank_size: cfg.bank_size,
+            rounds: cfg.rounds,
+            seeds_per_round: cfg.seeds_per_round,
+            children_per_seed: cfg.children_per_seed,
+            cutoff_decay_rounds: cfg.cutoff_decay_rounds,
+        }),
+    }
+}
+
+fn requested_proposals_for(
+    strategy: SearchStrategyKind,
+    exhaustiveness: usize,
+    resolved_mc_steps: usize,
+) -> usize {
+    match strategy_config_for(strategy, exhaustiveness, resolved_mc_steps) {
+        StrategyConfig::McChains => exhaustiveness.saturating_mul(resolved_mc_steps),
+        StrategyConfig::Lga(cfg) => cfg
+            .generations
+            .saturating_mul(cfg.population_size.saturating_sub(cfg.elite_count)),
+        StrategyConfig::Csa(cfg) => cfg
+            .rounds
+            .saturating_mul(cfg.seeds_per_round)
+            .saturating_mul(cfg.children_per_seed),
     }
 }
 
@@ -4697,6 +4742,11 @@ impl PreparedDock {
                 }
                 .to_owned(),
                 search_strategy: cfg.search_strategy.strategy_id_str().to_owned(),
+                search_strategy_budget: strategy_budget_for(
+                    cfg.search_strategy,
+                    cfg.exhaustiveness,
+                    self.resolved_mc_steps,
+                ),
                 rmsd_metric: cfg.rmsd_metric.as_str().to_owned(),
                 rmsd_metric_name: self.rmsd_info.metric_name.to_owned(),
                 rmsd_metric_exact: self.rmsd_info.exact,
@@ -4760,7 +4810,11 @@ impl PreparedDock {
             let effort = EffortSummary {
                 chains_requested: acc.chains_requested,
                 chains_completed: acc.chains_initialized,
-                mc_proposals_requested: cfg.exhaustiveness * self.resolved_mc_steps,
+                mc_proposals_requested: requested_proposals_for(
+                    cfg.search_strategy,
+                    cfg.exhaustiveness,
+                    self.resolved_mc_steps,
+                ),
                 mc_proposals_completed: acc.proposals_attempted,
                 total_evaluations: acc_total_evals,
                 energy_only_evaluations: acc.total_energy_only_evaluations,
@@ -4894,7 +4948,11 @@ impl PreparedDock {
         let effort = EffortSummary {
             chains_requested: acc.chains_requested,
             chains_completed: acc.chains_initialized,
-            mc_proposals_requested: cfg.exhaustiveness * self.resolved_mc_steps,
+            mc_proposals_requested: requested_proposals_for(
+                cfg.search_strategy,
+                cfg.exhaustiveness,
+                self.resolved_mc_steps,
+            ),
             mc_proposals_completed: acc.proposals_attempted,
             total_evaluations: acc_total_evals,
             energy_only_evaluations: acc.total_energy_only_evaluations,
@@ -5806,6 +5864,7 @@ fn run_multiseed_dock(
         "  \"budget_policy\": {},\n",
         json_escape(budget_policy_label(cfg.mc_steps, cfg.local_evals))
     ));
+    json.push_str(&format!("  \"exhaustiveness\": {},\n", cfg.exhaustiveness));
     json.push_str(&format!(
         "  \"mc_steps\": {},\n",
         prepared_seeds[0].resolved_mc_steps()
@@ -9201,6 +9260,47 @@ mod tests {
         assert!(manifest.contains("\"rmsd_metric_exact\": true"));
         assert!(manifest.contains("\"rmsd_automorphism_count\": 1"));
         assert!(!manifest.contains("\"rmsd_symmetry_fallback\""));
+        assert!(manifest.contains("\"mc_proposals_requested\": 8"));
+        assert!(manifest.contains("\"exhaustiveness\": 2"));
+        assert!(manifest.contains("\"requested_mc_steps\": 4"));
+        assert!(manifest.contains("\"generations\": 4"));
+
+        // Verify --exhaustiveness 1 --mc-steps 8 (16 offspring, 8 generations) stays
+        // strictly distinct from --exhaustiveness 2 --mc-steps 4 (8 offspring, 4 generations)
+        // in effort, configuration, and config_sha256.
+        let mut cfg_1_8 = cfg.clone();
+        cfg_1_8.exhaustiveness = 1;
+        cfg_1_8.mc_steps = BudgetValue::Explicit(8);
+        let out_1_8 = out_dir.join("lga_1_8");
+        fs::create_dir_all(&out_1_8).unwrap();
+        cfg_1_8.out_dir = out_1_8.to_string_lossy().into_owned();
+        let prep_1_8 = PreparedDock::prepare(&cfg_1_8).unwrap();
+        let run_1_8 = prep_1_8.search(&grid, None, grid.charge).unwrap();
+        prep_1_8
+            .finish_nodes(
+                grid.nodes(),
+                run_1_8,
+                "not-applicable",
+                TotalClock::Phases,
+                RefineDirectMode::None,
+            )
+            .unwrap();
+        let manifest_1_8 = fs::read_to_string(out_1_8.join("manifest.json")).unwrap();
+        assert!(manifest_1_8.contains("\"mc_proposals_requested\": 16"));
+        assert!(manifest_1_8.contains("\"exhaustiveness\": 1"));
+        assert!(manifest_1_8.contains("\"requested_mc_steps\": 8"));
+        assert!(manifest_1_8.contains("\"generations\": 8"));
+        let sha_2_4 = manifest
+            .lines()
+            .find(|l| l.contains("\"config_sha256\""))
+            .unwrap()
+            .trim();
+        let sha_1_8 = manifest_1_8
+            .lines()
+            .find(|l| l.contains("\"config_sha256\""))
+            .unwrap()
+            .trim();
+        assert_ne!(sha_2_4, sha_1_8);
 
         // Verify that a failed energy-only evaluation (LGA evaluate_batch) does NOT
         // pollute failed_local_solves (4 truncated local solves + 1 failed energy-only =

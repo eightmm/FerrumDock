@@ -175,6 +175,27 @@ impl PoseRefinementRecord {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchStrategyBudget {
+    Lga {
+        exhaustiveness: usize,
+        mc_steps: usize,
+        population_size: usize,
+        generations: usize,
+        elite_count: usize,
+        offspring_per_generation: usize,
+    },
+    Csa {
+        exhaustiveness: usize,
+        mc_steps: usize,
+        bank_size: usize,
+        rounds: usize,
+        seeds_per_round: usize,
+        children_per_seed: usize,
+        cutoff_decay_rounds: usize,
+    },
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct RefinementSelection {
     pub top_k: usize,
@@ -190,6 +211,7 @@ pub struct RunManifestInput {
     pub cuda_mapping: Option<String>,
     pub search_execution: String,
     pub search_strategy: String,
+    pub search_strategy_budget: Option<SearchStrategyBudget>,
     pub rmsd_metric: String,
     pub rmsd_metric_name: String,
     pub rmsd_metric_exact: bool,
@@ -436,6 +458,37 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         input.effort.num_modes_requested,
         rmsd_cutoff,
     );
+    if let Some(budget) = input.search_strategy_budget {
+        match budget {
+            SearchStrategyBudget::Lga {
+                exhaustiveness,
+                mc_steps,
+                population_size,
+                generations,
+                elite_count,
+                offspring_per_generation,
+            } => {
+                let _ = write!(
+                    config_canonical,
+                    "|exh={exhaustiveness}|mc_steps={mc_steps}|lga_pop={population_size}|lga_gen={generations}|lga_elites={elite_count}|lga_offspring={offspring_per_generation}"
+                );
+            }
+            SearchStrategyBudget::Csa {
+                exhaustiveness,
+                mc_steps,
+                bank_size,
+                rounds,
+                seeds_per_round,
+                children_per_seed,
+                cutoff_decay_rounds,
+            } => {
+                let _ = write!(
+                    config_canonical,
+                    "|exh={exhaustiveness}|mc_steps={mc_steps}|csa_bank={bank_size}|csa_rounds={rounds}|csa_seeds={seeds_per_round}|csa_children={children_per_seed}|csa_decay={cutoff_decay_rounds}"
+                );
+            }
+        }
+    }
     if let Some(mapping) = &input.cuda_mapping {
         let _ = write!(config_canonical, "|cuda_mapping={mapping}");
     }
@@ -578,6 +631,37 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
     if let Some(kernels) = &input.cuda_kernels {
         let _ = writeln!(out, "    \"cuda_kernels\": {},", json_escape(kernels));
     }
+    if let Some(budget) = input.search_strategy_budget {
+        match budget {
+            SearchStrategyBudget::Lga {
+                exhaustiveness,
+                mc_steps,
+                population_size,
+                generations,
+                elite_count,
+                offspring_per_generation,
+            } => {
+                let _ = write!(
+                    config_canonical,
+                    "|exh={exhaustiveness}|mc_steps={mc_steps}|lga_pop={population_size}|lga_gen={generations}|lga_elites={elite_count}|lga_offspring={offspring_per_generation}"
+                );
+            }
+            SearchStrategyBudget::Csa {
+                exhaustiveness,
+                mc_steps,
+                bank_size,
+                rounds,
+                seeds_per_round,
+                children_per_seed,
+                cutoff_decay_rounds,
+            } => {
+                let _ = write!(
+                    config_canonical,
+                    "|exh={exhaustiveness}|mc_steps={mc_steps}|csa_bank={bank_size}|csa_rounds={rounds}|csa_seeds={seeds_per_round}|csa_children={children_per_seed}|csa_decay={cutoff_decay_rounds}"
+                );
+            }
+        }
+    }
     if let Some(mapping) = &input.cuda_mapping {
         let _ = writeln!(out, "    \"cuda_mapping\": {},", json_escape(mapping));
     }
@@ -624,16 +708,60 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         json_escape(&input.rng_policy)
     );
     let _ = writeln!(out, "    \"optimizer\": {},", json_escape(&input.optimizer));
-    let _ = writeln!(
-        out,
-        "    \"exhaustiveness\": {},",
-        input.effort.chains_requested
-    );
+    let config_exhaustiveness = match input.search_strategy_budget {
+        Some(
+            SearchStrategyBudget::Lga { exhaustiveness, .. }
+            | SearchStrategyBudget::Csa { exhaustiveness, .. },
+        ) => exhaustiveness,
+        None => input.effort.chains_requested,
+    };
+    let _ = writeln!(out, "    \"exhaustiveness\": {},", config_exhaustiveness);
     let _ = writeln!(
         out,
         "    \"mc_steps_per_chain\": {},",
         input.effort.mc_proposals_requested
     );
+    if let Some(budget) = input.search_strategy_budget {
+        match budget {
+            SearchStrategyBudget::Lga {
+                mc_steps,
+                population_size,
+                generations,
+                elite_count,
+                offspring_per_generation,
+                ..
+            } => {
+                let _ = writeln!(out, "    \"requested_mc_steps\": {mc_steps},");
+                let _ = writeln!(out, "    \"search_strategy_params\": {{");
+                let _ = writeln!(out, "      \"population_size\": {population_size},");
+                let _ = writeln!(out, "      \"generations\": {generations},");
+                let _ = writeln!(out, "      \"elite_count\": {elite_count},");
+                let _ = writeln!(
+                    out,
+                    "      \"offspring_per_generation\": {offspring_per_generation}"
+                );
+                let _ = writeln!(out, "    }},");
+            }
+            SearchStrategyBudget::Csa {
+                mc_steps,
+                bank_size,
+                rounds,
+                seeds_per_round,
+                children_per_seed,
+                cutoff_decay_rounds,
+                ..
+            } => {
+                let _ = writeln!(out, "    \"requested_mc_steps\": {mc_steps},");
+                let _ = writeln!(out, "    \"search_strategy_params\": {{");
+                let _ = writeln!(out, "      \"bank_size\": {bank_size},");
+                let _ = writeln!(out, "      \"rounds\": {rounds},");
+                let _ = writeln!(out, "      \"seeds_per_round\": {seeds_per_round},");
+                let _ = writeln!(out, "      \"children_per_seed\": {children_per_seed},");
+                let _ = writeln!(out, "      \"cutoff_decay_rounds\": {cutoff_decay_rounds}");
+                let _ = writeln!(out, "    }},");
+            }
+        }
+    }
     let _ = writeln!(
         out,
         "    \"local_max_evaluations\": {},",
@@ -1078,6 +1206,7 @@ mod tests {
             cuda_mapping: Some("thread-per-pose".to_owned()),
             search_execution: "host-mc".to_owned(),
             search_strategy: "mc-chains@1".to_owned(),
+            search_strategy_budget: None,
             rmsd_metric: "direct".to_owned(),
             rmsd_metric_name: "direct-atom-order-rmsd".to_owned(),
             rmsd_metric_exact: true,
@@ -1163,6 +1292,37 @@ mod tests {
         assert_ne!(
             extract(&res_json, "\"config_sha256\""),
             extract(&warp_json, "\"config_sha256\"")
+        );
+
+        let mut lga_1_8 = base.clone();
+        lga_1_8.search_strategy = "lga@1".to_owned();
+        lga_1_8.effort.chains_requested = 4;
+        lga_1_8.effort.mc_proposals_requested = 16;
+        lga_1_8.search_strategy_budget = Some(SearchStrategyBudget::Lga {
+            exhaustiveness: 1,
+            mc_steps: 8,
+            population_size: 4,
+            generations: 8,
+            elite_count: 2,
+            offspring_per_generation: 2,
+        });
+        let mut lga_2_4 = lga_1_8.clone();
+        lga_2_4.effort.mc_proposals_requested = 8;
+        lga_2_4.search_strategy_budget = Some(SearchStrategyBudget::Lga {
+            exhaustiveness: 2,
+            mc_steps: 4,
+            population_size: 4,
+            generations: 4,
+            elite_count: 2,
+            offspring_per_generation: 2,
+        });
+        let lga_1_8_json = format_manifest_json(&lga_1_8).unwrap();
+        let lga_2_4_json = format_manifest_json(&lga_2_4).unwrap();
+        assert!(lga_1_8_json.contains("\"generations\": 8"));
+        assert!(lga_2_4_json.contains("\"generations\": 4"));
+        assert_ne!(
+            extract(&lga_1_8_json, "\"config_sha256\""),
+            extract(&lga_2_4_json, "\"config_sha256\"")
         );
     }
 }
