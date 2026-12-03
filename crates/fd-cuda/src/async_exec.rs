@@ -2,12 +2,12 @@
 //!
 //! The plan is pure data: each stage names its stream and the stages whose
 //! completion events it must wait on. [`execute_plan`] issues stages in order
-//! through a [`StageExecutor`] (the driver-backed implementation records one
-//! event per stage and waits on dependency events). A failed stage is never
+//! through a [`StageExecutor`], which records dependency completion on its streams.
+//! A failed stage is never
 //! retried or replaced by a CPU path: its transitive dependents are skipped
 //! and the first error is returned with the full per-stage report.
 
-use crate::CudaError;
+use crate::{resource_mgr::ResourceLease, CudaError};
 use std::error::Error;
 use std::fmt;
 
@@ -127,8 +127,10 @@ pub trait StageExecutor {
     /// Returning `Ok(())` indicates stream submission only, never completion.
     fn issue(&mut self, stage: &Stage) -> Result<(), CudaError>;
 
-    /// Block until `stage` (and its stream dependencies) has completed on the
-    /// device and surface any deferred asynchronous error.
+    /// Prove completion of the stage and its stream dependencies. Called even
+    /// when `issue` fails, since submission can fail after work is enqueued.
+    /// Use a stream drain if no completion event was recorded. Return an error
+    /// while completion is unverified and reject new work on suspect resources.
     fn synchronize(&mut self, stage: &Stage) -> Result<(), CudaError>;
 }
 
@@ -138,11 +140,15 @@ pub enum StageOutcome {
     Issued,
     /// Device completion verified via [`StageExecutor::synchronize`].
     Completed,
+    /// The operation failed, and its work has been drained.
     Failed(CudaError),
-    /// Not issued because a dependency failed or was skipped.
-    Skipped {
-        caused_by: StageId,
+    /// The operation failed and its resources may still be in use.
+    Undrained {
+        error: CudaError,
+        drain_error: CudaError,
     },
+    /// Not issued because a dependency failed or was skipped.
+    Skipped { caused_by: StageId },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,7 +159,9 @@ pub struct ExecutionReport {
 impl ExecutionReport {
     pub fn first_error(&self) -> Option<(StageId, &CudaError)> {
         self.outcomes.iter().enumerate().find_map(|(i, o)| match o {
-            StageOutcome::Failed(e) => Some((StageId(i), e)),
+            StageOutcome::Failed(e) | StageOutcome::Undrained { error: e, .. } => {
+                Some((StageId(i), e))
+            }
             _ => None,
         })
     }
@@ -166,39 +174,51 @@ impl ExecutionReport {
         })
     }
 
-    /// True when no stage remains in the unverified [`StageOutcome::Issued`] state.
+    /// True when every attempted stage has a completion proof, including failures.
     pub fn all_synchronized(&self) -> bool {
         !self
             .outcomes
             .iter()
-            .any(|o| matches!(o, StageOutcome::Issued))
+            .any(|o| matches!(o, StageOutcome::Issued | StageOutcome::Undrained { .. }))
     }
 }
 
-/// Run the plan; failures never abort unrelated batches and never fall back.
+/// Run the plan, continuing independent stages on usable streams.
 ///
 /// Async stream submission yields [`StageOutcome::Issued`]. Only after
 /// [`StageExecutor::synchronize`] verifies device completion of a
 /// [`StageKind::D2hReadout`] stage are that readout and its issued
-/// dependencies marked [`StageOutcome::Completed`]. Any remaining issued stage
-/// whose readout failed to issue or failed to synchronize is still drained via
-/// [`StageExecutor::synchronize`] before returning so no device work or buffer
-/// lease stays unsynchronized.
+/// dependencies marked [`StageOutcome::Completed`]. Failed submissions are
+/// drained before further work is issued on their stream. An unsuccessful wait
+/// leaves the stage undrained. The caller must retain its executor, buffers and
+/// credits until a later successful drain, or use [`execute_plan_with_lease`].
 pub fn execute_plan<E: StageExecutor>(
     plan: &ExecutionPlan,
     executor: &mut E,
 ) -> Result<ExecutionReport, PlanError> {
     plan.validate()?;
     let mut outcomes: Vec<StageOutcome> = Vec::with_capacity(plan.stages.len());
+    let mut undrained_streams = Vec::new();
     for stage in &plan.stages {
-        let blocked = stage.waits_on.iter().find(|d| {
-            matches!(
-                outcomes[d.0],
-                StageOutcome::Failed(_) | StageOutcome::Skipped { .. }
-            )
-        });
+        let blocked = stage
+            .waits_on
+            .iter()
+            .copied()
+            .find(|d| {
+                matches!(
+                    outcomes[d.0],
+                    StageOutcome::Failed(_)
+                        | StageOutcome::Undrained { .. }
+                        | StageOutcome::Skipped { .. }
+                )
+            })
+            .or_else(|| {
+                undrained_streams
+                    .iter()
+                    .find_map(|&(stream, id)| (stream == stage.stream).then_some(id))
+            });
         let outcome = match blocked {
-            Some(&dep) => {
+            Some(dep) => {
                 let root = match outcomes[dep.0] {
                     StageOutcome::Skipped { caused_by } => caused_by,
                     _ => dep,
@@ -207,7 +227,14 @@ pub fn execute_plan<E: StageExecutor>(
             }
             None => match executor.issue(stage) {
                 Ok(()) => StageOutcome::Issued,
-                Err(e) => StageOutcome::Failed(e),
+                // Issue can fail after an upload or kernel was submitted.
+                Err(error) => match executor.synchronize(stage) {
+                    Ok(()) => StageOutcome::Failed(error),
+                    Err(drain_error) => {
+                        undrained_streams.push((stage.stream, stage.id));
+                        StageOutcome::Undrained { error, drain_error }
+                    }
+                },
             },
         };
         outcomes.push(outcome);
@@ -238,22 +265,112 @@ pub fn execute_plan<E: StageExecutor>(
                     outcomes[id] = StageOutcome::Completed;
                 }
             }
-            Err(e) => {
-                outcomes[stage.id.0] = StageOutcome::Failed(e);
+            Err(error) => {
+                outcomes[stage.id.0] = StageOutcome::Undrained {
+                    drain_error: error.clone(),
+                    error,
+                };
             }
         }
     }
 
-    // Drain any still-Issued stages (for example when readout submission failed)
-    // so execute_plan never returns with unverified in-flight device work.
+    // If a readout failed, its earlier stages may still need their own waits.
     for stage in &plan.stages {
-        if outcomes[stage.id.0] == StageOutcome::Issued {
-            outcomes[stage.id.0] = match executor.synchronize(stage) {
+        let outcome = &mut outcomes[stage.id.0];
+        if *outcome == StageOutcome::Issued {
+            *outcome = match executor.synchronize(stage) {
                 Ok(()) => StageOutcome::Completed,
-                Err(e) => StageOutcome::Failed(e),
+                Err(error) => StageOutcome::Undrained {
+                    drain_error: error.clone(),
+                    error,
+                },
             };
         }
     }
 
     Ok(ExecutionReport { outcomes })
+}
+
+/// An execution that owns its executor (and thus its buffers) and its
+/// reservation. Dropping an undrained execution retains both permanently.
+#[must_use = "inspect the report and drain any outstanding stages"]
+pub struct ExecutionLease<E> {
+    owned: Option<(E, ResourceLease)>,
+    report: Option<ExecutionReport>,
+    pending: Vec<Stage>,
+}
+
+/// Execute a plan while retaining its resources and reservation until drained.
+/// The executor must own any resources whose lifetime is tied to the lease.
+pub fn execute_plan_with_lease<E: StageExecutor + 'static>(
+    plan: &ExecutionPlan,
+    executor: E,
+    reservation: ResourceLease,
+) -> Result<ExecutionLease<E>, PlanError> {
+    plan.validate()?;
+    let mut lease = ExecutionLease {
+        owned: Some((executor, reservation)),
+        report: None,
+        pending: Vec::new(),
+    };
+    let report = execute_plan(plan, &mut lease.owned.as_mut().unwrap().0)?;
+    lease.pending.extend(
+        plan.stages()
+            .iter()
+            .filter(|stage| matches!(report.outcomes[stage.id.0], StageOutcome::Undrained { .. }))
+            .cloned(),
+    );
+    lease.report = Some(report);
+    Ok(lease)
+}
+
+impl<E: StageExecutor> ExecutionLease<E> {
+    pub fn report(&self) -> &ExecutionReport {
+        self.report.as_ref().expect("execution returned its report")
+    }
+
+    /// Retry only the outstanding waits. A drained failure stays unreadable.
+    pub fn drain(&mut self) -> Result<(), CudaError> {
+        let report = self.report.as_mut().expect("execution returned its report");
+        let (executor, _) = self.owned.as_mut().expect("execution owns its lease");
+        let mut first_error = None;
+        self.pending.retain(|stage| {
+            let outcome = &mut report.outcomes[stage.id.0];
+            match executor.synchronize(stage) {
+                Ok(()) => {
+                    if let StageOutcome::Undrained { error, .. } = outcome {
+                        *outcome = StageOutcome::Failed(error.clone());
+                    }
+                    false
+                }
+                Err(err) => {
+                    if let StageOutcome::Undrained { drain_error, .. } = outcome {
+                        *drain_error = err.clone();
+                    }
+                    first_error.get_or_insert(err);
+                    true
+                }
+            }
+        });
+        first_error.map_or(Ok(()), Err)
+    }
+
+    /// Recover the executor and reservation after completion is established.
+    /// The reservation can remain held through result publication.
+    pub fn into_drained_parts(mut self) -> Result<(E, ResourceLease), Self> {
+        if self.pending.is_empty() {
+            Ok(self.owned.take().expect("execution owns its lease"))
+        } else {
+            Err(self)
+        }
+    }
+}
+
+impl<E> Drop for ExecutionLease<E> {
+    fn drop(&mut self) {
+        if self.report.is_none() || !self.pending.is_empty() {
+            // This also covers an executor that panics after partial submission.
+            std::mem::forget(self.owned.take());
+        }
+    }
 }

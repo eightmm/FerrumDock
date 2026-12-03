@@ -9,7 +9,8 @@ use abi::{
     FD_PAIR_SINGULAR, FD_PROFILE_VINARDO, FD_XS_FLAGS, FD_XS_RADIUS, FdAtomSiteF32,
     FdGridHeaderF32, FdIntraPairU32, FdLigandAtomTemplateF32, FdLocalOptAtomF32,
     FdLocalOptConfigF32, FdLocalOptSummaryF32, FdMcChainStateF32, FdMcConfigF32, FdPairEvalOutF32,
-    FdPoseEnergyGradOutF32, FdTorsionJointU32, FdVec3F32, FdVec4F32, FdVinaWeightsF32,
+    FdPoseEnergyGradOutF32, FdRaggedLocalOptPoseU32, FdTorsionJointU32, FdVec3F32, FdVec4F32,
+    FdVinaWeightsF32,
 };
 use cuda_device::atomic::{AtomicOrdering, DeviceAtomicF32, DeviceAtomicU32};
 use cuda_device::shared::{DynamicSharedArray, SharedArray};
@@ -793,6 +794,73 @@ pub unsafe fn fd_vina_local_opt_bfgs_thread_f32(
             num_atoms,
             num_torsions,
             num_pairs,
+        );
+    }
+}
+
+/// OPT-00 BFGS for packed ligands with one thread per explicit input pose.
+///
+/// # Safety
+/// The caller must validate OPT-00 compatibility, the shared grid and weights,
+/// and all counts, element spans, and config indices before launch. Mutable
+/// spans must be disjoint across poses, with workspace sizes satisfying the
+/// thread BFGS contract in `kernels/fd_cuda_abi.h`.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn fd_vina_local_opt_ragged_f32(
+    grid: *const f32,
+    header: *const FdGridHeaderF32,
+    atoms: *const FdLocalOptAtomF32,
+    joints: *const FdTorsionJointU32,
+    moving_atoms: *const u32,
+    pairs: *const FdIntraPairU32,
+    weights: *const FdVinaWeightsF32,
+    configs: *const FdLocalOptConfigF32,
+    in_trans: *const FdVec3F32,
+    in_quat: *const FdVec4F32,
+    in_torsions: *const f32,
+    out_trans: *mut FdVec3F32,
+    out_quat: *mut FdVec4F32,
+    out_torsions: *mut f32,
+    out_summary: *mut FdLocalOptSummaryF32,
+    work_coords: *mut FdVec3F32,
+    work_atom_grads: *mut FdVec3F32,
+    work_vecs: *mut f32,
+    work_hessian: *mut f32,
+    poses: *const FdRaggedLocalOptPoseU32,
+    num_poses: u32,
+) {
+    let pose_index = thread::index_1d().get();
+    if pose_index >= num_poses as usize {
+        return;
+    }
+    unsafe {
+        let pose = *poses.add(pose_index);
+        // Joint moving offsets index the shared array. Its atom values are ligand-local.
+        local_opt::run_bfgs_thread(
+            0,
+            grid,
+            header,
+            atoms.add(pose.atom_offset as usize),
+            joints.add(pose.joint_offset as usize),
+            moving_atoms,
+            pairs.add(pose.pair_offset as usize),
+            weights,
+            configs.add(pose.config_index as usize),
+            in_trans.add(pose_index),
+            in_quat.add(pose_index),
+            in_torsions.add(pose.torsion_offset as usize),
+            out_trans.add(pose_index),
+            out_quat.add(pose_index),
+            out_torsions.add(pose.torsion_offset as usize),
+            out_summary.add(pose_index),
+            work_coords.add(pose.coord_offset as usize),
+            work_atom_grads.add(pose.coord_offset as usize),
+            work_vecs.add(pose.vec_offset as usize),
+            work_hessian.add(pose.aux_offset as usize),
+            pose.num_atoms,
+            pose.num_torsions,
+            pose.num_pairs,
         );
     }
 }

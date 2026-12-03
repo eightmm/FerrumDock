@@ -201,6 +201,23 @@ pub struct FdLocalOptSummaryF32 {
     pub status: u32,
 }
 
+/// Element offsets and counts for one pose in a packed OPT-00 launch.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FdRaggedLocalOptPoseU32 {
+    pub atom_offset: u32,
+    pub num_atoms: u32,
+    pub joint_offset: u32,
+    pub num_torsions: u32,
+    pub pair_offset: u32,
+    pub num_pairs: u32,
+    pub torsion_offset: u32,
+    pub coord_offset: u32,
+    pub vec_offset: u32,
+    pub aux_offset: u32,
+    pub config_index: u32,
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct FdMcConfigF32 {
@@ -312,6 +329,21 @@ const _: () = {
         offset_of!(FdLocalOptSummaryF32, iterations) == 24
             && offset_of!(FdLocalOptSummaryF32, status) == 36
     );
+
+    assert!(
+        size_of::<FdRaggedLocalOptPoseU32>() == 44 && align_of::<FdRaggedLocalOptPoseU32>() == 4
+    );
+    assert!(offset_of!(FdRaggedLocalOptPoseU32, atom_offset) == 0);
+    assert!(offset_of!(FdRaggedLocalOptPoseU32, num_atoms) == 4);
+    assert!(offset_of!(FdRaggedLocalOptPoseU32, joint_offset) == 8);
+    assert!(offset_of!(FdRaggedLocalOptPoseU32, num_torsions) == 12);
+    assert!(offset_of!(FdRaggedLocalOptPoseU32, pair_offset) == 16);
+    assert!(offset_of!(FdRaggedLocalOptPoseU32, num_pairs) == 20);
+    assert!(offset_of!(FdRaggedLocalOptPoseU32, torsion_offset) == 24);
+    assert!(offset_of!(FdRaggedLocalOptPoseU32, coord_offset) == 28);
+    assert!(offset_of!(FdRaggedLocalOptPoseU32, vec_offset) == 32);
+    assert!(offset_of!(FdRaggedLocalOptPoseU32, aux_offset) == 36);
+    assert!(offset_of!(FdRaggedLocalOptPoseU32, config_index) == 40);
 
     assert!(size_of::<FdMcConfigF32>() == 120 && align_of::<FdMcConfigF32>() == 4);
     assert!(

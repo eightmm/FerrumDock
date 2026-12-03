@@ -194,12 +194,9 @@ pub struct PendingMcChunk<'grid> {
     workspace_id: u64,
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     generation: u64,
+    // The workspace keeps the event alive and can drain without this handle.
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    armed: bool,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    begin: crate::CudaEvent,
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-    end: crate::CudaEvent,
+    end: std::rc::Weak<crate::CudaEvent>,
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     htod_ms: f64,
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -210,8 +207,8 @@ pub struct PendingMcChunk<'grid> {
 impl Drop for PendingMcChunk<'_> {
     fn drop(&mut self) {
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-        if self.armed {
-            let _ = self.end.synchronize();
+        if let Some(end) = self.end.upgrade() {
+            let _ = end.synchronize();
         }
     }
 }
@@ -341,8 +338,8 @@ struct McCudaResources {
     warp_policy: McWarpPolicy,
     device_shape: (i32, i32),
     stream: crate::CudaStream,
-    // The kernel's grid inputs must follow the rest of the bundle into quarantine
-    // if teardown cannot establish completion, even if the pending handle was forgotten.
+    timing_events: Option<(crate::CudaEvent, std::rc::Rc<crate::CudaEvent>)>,
+    // The workspace retains its immutable grid inputs across chunk launches.
     grid: crate::grid::GpuGridBufferLease,
     atoms: crate::CudaBuffer<FdLocalOptAtomF32>,
     joints: crate::CudaBuffer<FdTorsionJointU32>,
@@ -381,16 +378,10 @@ struct McCudaResources {
 impl Drop for GpuMcWorkspace {
     fn drop(&mut self) {
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-        if let Some(cuda) = self.cuda.take() {
-            if (self.in_flight || self.poisoned)
-                && cuda.stream.synchronize().is_err()
-                && self.context.synchronize().is_err()
-            {
-                // CUDA may still access device and pinned buffers after a failed wait.
-                self.context.stop_submissions();
-                std::mem::forget(cuda);
-            }
-            self.in_flight = false;
+        if let Some(cuda) = self.cuda.as_ref() {
+            // The workspace owns the stream even if PendingMcChunk was forgotten.
+            // Failed waits leave the backing allocations in driver quarantine.
+            cuda.stream.drain();
         }
     }
 }
@@ -534,6 +525,7 @@ impl GpuMcWorkspace {
                     warp_policy,
                     device_shape,
                     stream,
+                    timing_events: None,
                     grid: grid.buffer_lease(),
                     atoms: atoms_buf,
                     joints: joints_buf,
@@ -727,6 +719,10 @@ impl GpuMcWorkspace {
             let cuda = self.cuda.as_ref().ok_or(CudaError::InvalidInput(
                 "MC workspace is poisoned after a failed stream synchronization",
             ))?;
+            self.context.ensure_submissions()?;
+            // If initialization fails after the first upload, no prior chain set
+            // can be reused because its state may have been partially overwritten.
+            self.active_chains = 0;
             let t0 = Instant::now();
             cuda.chain_states.copy_from_slice(&states)?;
             cuda.cur_trans.copy_from_slice(&trans)?;
@@ -851,16 +847,17 @@ impl GpuMcWorkspace {
             ))?;
             // A driver error can surface after work has been enqueued.
             self.in_flight = true;
+            let mut kernel_may_have_run = false;
             let mut enqueue = || -> Result<(crate::CudaEvent, crate::CudaEvent, f64), CudaError> {
                 let htod_start = Instant::now();
-                cuda.pinned_mc_cfg.as_mut_slice()[0] = mc_cfg;
+                cuda.pinned_mc_cfg.as_mut_slice()?[0] = mc_cfg;
                 cuda.mc_config
                     .copy_from_pinned_async(&cuda.pinned_mc_cfg, 1, &cuda.stream)?;
                 let htod_ms = htod_start.elapsed().as_secs_f64() * 1000.0;
                 let begin = crate::CudaEvent::create(Arc::clone(&self.context))?;
                 let end = crate::CudaEvent::create(Arc::clone(&self.context))?;
                 begin.record(&cuda.stream)?;
-                cuda.kernel.launch_mc_chunk(
+                let launch = cuda.kernel.launch_mc_chunk(
                     &cuda.stream,
                     cuda.grid.values(),
                     cuda.grid.header(),
@@ -893,31 +890,38 @@ impl GpuMcWorkspace {
                     self.num_pairs,
                     num_chains,
                     self.total_moving,
-                )?;
+                );
+                kernel_may_have_run = launch.is_ok()
+                    || matches!(
+                        launch,
+                        Err(CudaError::DriverCallFailed {
+                            fn_name: "cuLaunchKernel",
+                            ..
+                        })
+                    );
+                launch?;
                 end.record(&cuda.stream)?;
                 Ok((begin, end, htod_ms))
             };
 
             match enqueue() {
                 Ok((begin, end, htod_ms)) => {
+                    let end = std::rc::Rc::new(end);
+                    let pending_end = std::rc::Rc::downgrade(&end);
+                    cuda.timing_events = Some((begin, end));
                     self.launch_generation = self.launch_generation.wrapping_add(1);
                     Ok(PendingMcChunk {
                         workspace_id: self.workspace_id,
                         generation: self.launch_generation,
-                        armed: true,
-                        begin,
-                        end,
+                        end: pending_end,
                         htod_ms,
                         total_start,
                         _grid: std::marker::PhantomData,
                     })
                 }
                 Err(err) => {
-                    if cuda.stream.synchronize().is_err() {
-                        self.poisoned = true;
-                    } else {
-                        self.in_flight = false;
-                    }
+                    self.in_flight = !cuda.stream.drain();
+                    self.poisoned = self.in_flight || kernel_may_have_run;
                     Err(err)
                 }
             }
@@ -932,7 +936,7 @@ impl GpuMcWorkspace {
     /// Synchronize an in-flight chunk launched with [`Self::launch_chunk`] and collect host snapshots.
     pub fn finish_chunk(
         &mut self,
-        #[allow(unused_mut)] mut pending: PendingMcChunk<'_>,
+        pending: PendingMcChunk<'_>,
     ) -> Result<McChunkResult, CudaError> {
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         {
@@ -957,6 +961,7 @@ impl GpuMcWorkspace {
                     "MC workspace has no chunk currently in flight",
                 ));
             }
+            self.context.ensure_submissions()?;
             let n = self.active_chains;
             let nt = self.num_torsions as usize;
             let tor_len = n * nt;
@@ -966,19 +971,14 @@ impl GpuMcWorkspace {
             let cuda = self.cuda.as_mut().ok_or(CudaError::InvalidInput(
                 "MC workspace is poisoned after a failed stream synchronization",
             ))?;
-            if let Err(err) = pending.end.synchronize() {
-                if cuda.stream.synchronize().is_err() {
-                    self.poisoned = true;
-                } else {
-                    self.in_flight = false;
-                    pending.armed = false;
-                }
+            let (begin, end) = cuda.timing_events.take().expect("active chunk owns events");
+            if let Err(err) = end.synchronize() {
+                self.in_flight = !cuda.stream.drain();
+                self.poisoned = true;
                 return Err(err);
             }
-            pending.armed = false;
-
             let mut finish_io = || -> Result<(f64, f64), CudaError> {
-                let kernel_ms = f64::from(pending.begin.elapsed_ms(&pending.end)?);
+                let kernel_ms = f64::from(begin.elapsed_ms(&end)?);
                 let dtoh_start = Instant::now();
                 cuda.chain_states
                     .copy_to_pinned_async(&mut cuda.pinned_states, n, &cuda.stream)?;
@@ -1010,22 +1010,19 @@ impl GpuMcWorkspace {
                     times
                 }
                 Err(err) => {
-                    if cuda.stream.synchronize().is_err() {
-                        self.poisoned = true;
-                    } else {
-                        self.in_flight = false;
-                    }
+                    self.in_flight = !cuda.stream.drain();
+                    self.poisoned = true;
                     return Err(err);
                 }
             };
 
-            let host_states = &cuda.pinned_states.as_slice()[..n];
-            let host_cur_t = &cuda.pinned_cur_t.as_slice()[..n];
-            let host_cur_q = &cuda.pinned_cur_q.as_slice()[..n];
-            let host_cur_tor = &cuda.pinned_cur_tor.as_slice()[..tor_len];
-            let host_best_t = &cuda.pinned_best_t.as_slice()[..n];
-            let host_best_q = &cuda.pinned_best_q.as_slice()[..n];
-            let host_best_tor = &cuda.pinned_best_tor.as_slice()[..tor_len];
+            let host_states = &cuda.pinned_states.as_slice()?[..n];
+            let host_cur_t = &cuda.pinned_cur_t.as_slice()?[..n];
+            let host_cur_q = &cuda.pinned_cur_q.as_slice()?[..n];
+            let host_cur_tor = &cuda.pinned_cur_tor.as_slice()?[..tor_len];
+            let host_best_t = &cuda.pinned_best_t.as_slice()?[..n];
+            let host_best_q = &cuda.pinned_best_q.as_slice()?[..n];
+            let host_best_tor = &cuda.pinned_best_tor.as_slice()?[..tor_len];
 
             let mut chains = Vec::with_capacity(n);
             let mut best_feasible_chain: Option<usize> = None;
@@ -1107,14 +1104,17 @@ impl GpuMcWorkspace {
             }
             self.launch_generation = self.launch_generation.wrapping_add(1);
             if self.in_flight {
-                let cuda = self.cuda.as_ref().ok_or(CudaError::InvalidInput(
+                let cuda = self.cuda.as_mut().ok_or(CudaError::InvalidInput(
                     "MC workspace is poisoned after a failed stream synchronization",
                 ))?;
-                match cuda.stream.synchronize() {
+                let wait = cuda.stream.synchronize();
+                cuda.timing_events = None;
+                match wait {
                     Ok(()) => {
                         self.in_flight = false;
                     }
                     Err(err) => {
+                        self.in_flight = !cuda.stream.drain();
                         self.poisoned = true;
                         return Err(err);
                     }
@@ -1366,7 +1366,7 @@ mod tests {
         assert!(!ws2.poisoned);
         assert_eq!(ws2.launch_generation, 0);
         let cuda = ws2.cuda.as_ref().unwrap();
-        assert_eq!(cuda.pinned_mc_cfg.as_slice()[0].chunk_steps, 0);
+        assert!(cuda.pinned_mc_cfg.as_slice().is_err());
 
         // Cleanup can still synchronize after the context stops accepting submissions.
         ws2.poisoned = true;

@@ -1,8 +1,7 @@
-//! Checked host packing for the future multi-ligand CUDA launch.
+//! Checked host packing for multi-ligand CUDA launches.
 //!
-//! This is an experimental host contract, not an active CUDA kernel ABI.
-//! Atom/joint/pair indexes remain ligand-local; flat array spans and chain
-//! owners are explicit. The current single-ligand backend is unchanged.
+//! Atom indexes remain ligand-local. Array spans, joint moving-atom offsets
+//! and pose ownership are explicit.
 
 use std::collections::BTreeSet;
 use std::mem::size_of;
@@ -69,6 +68,24 @@ pub struct ChainOwner {
     pub local_chain: u32,
 }
 
+/// Device ABI for one explicit start in a ragged thread-per-pose BFGS launch.
+/// Offsets are element counts in their respective arrays.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FdRaggedLocalOptPoseU32 {
+    pub atom_offset: u32,
+    pub num_atoms: u32,
+    pub joint_offset: u32,
+    pub num_torsions: u32,
+    pub pair_offset: u32,
+    pub num_pairs: u32,
+    pub torsion_offset: u32,
+    pub coord_offset: u32,
+    pub vec_offset: u32,
+    pub aux_offset: u32,
+    pub config_index: u32,
+}
+
 #[derive(Debug)]
 pub struct PackedLigands {
     pub profile: CudaScoringProfile,
@@ -79,9 +96,9 @@ pub struct PackedLigands {
     pub moving_atoms: Vec<u32>,
     pub pairs: Vec<FdIntraPairU32>,
     pub chain_owners: Vec<ChainOwner>,
-    /// Sum of existing per-ligand workspace reservations plus metadata.
-    /// Excludes receptor grid, module, allocator overhead and future kernel
-    /// scratch. This is a planning estimate, not an exact future allocation.
+    /// Device reservation for the packing path. Excludes the receptor grid,
+    /// module and allocator overhead. The public planner sums existing
+    /// per-ligand workspace estimates and metadata.
     pub estimated_device_bytes: u64,
 }
 
@@ -102,6 +119,12 @@ fn extend_count(total: &mut usize, count: usize) -> Result<Span, CudaError> {
     Ok(range)
 }
 
+struct PackingPlan {
+    ranges: Vec<LigandRange>,
+    counts: Counts,
+    estimated: u64,
+}
+
 /// Pack only validated compatible ligands for one selected receptor grid and
 /// profile. Grid identity, optimizer configuration, device capacity and
 /// execution ownership are caller responsibilities; they cannot be inferred
@@ -111,7 +134,16 @@ pub fn pack(
     profile: CudaScoringProfile,
     estimated_budget_bytes: u64,
 ) -> Result<PackedLigands, CudaError> {
-    if tasks.is_empty() || estimated_budget_bytes == 0 {
+    let plan = plan_packing(tasks, profile, Some(estimated_budget_bytes))?;
+    pack_planned(tasks, profile, plan)
+}
+
+fn plan_packing(
+    tasks: &[LigandTask<'_>],
+    profile: CudaScoringProfile,
+    estimated_budget_bytes: Option<u64>,
+) -> Result<PackingPlan, CudaError> {
+    if tasks.is_empty() || estimated_budget_bytes == Some(0) {
         return Err(invalid("nonempty tasks and positive budget required"));
     }
     span(0, tasks.len())?;
@@ -154,23 +186,41 @@ pub fn pack(
             dof: u32::try_from(6 + ligand.joints.len())
                 .map_err(|_| invalid("ligand DOF exceeds u32"))?,
         };
-        let workspace = GpuLocalOptWorkspace::estimate_workspace_device_bytes(
-            task.chains as usize,
-            ligand.atoms.len(),
-            ligand.joints.len(),
-            moving,
-            ligand.intra_pairs.len(),
-        )
-        .ok_or_else(|| invalid("ligand workspace size overflow"))?;
-        estimated = add(estimated, workspace)?;
-        estimated = add(estimated, bytes::<LigandRange>(1)?)?;
-        estimated = add(estimated, bytes::<ChainOwner>(task.chains as usize)?)?;
-        if estimated > estimated_budget_bytes {
-            return Err(invalid("batch exceeds estimated device budget"));
+        if let Some(budget) = estimated_budget_bytes {
+            let workspace = GpuLocalOptWorkspace::estimate_workspace_device_bytes(
+                task.chains as usize,
+                ligand.atoms.len(),
+                ligand.joints.len(),
+                moving,
+                ligand.intra_pairs.len(),
+            )
+            .ok_or_else(|| invalid("ligand workspace size overflow"))?;
+            estimated = add(estimated, workspace)?;
+            estimated = add(estimated, bytes::<LigandRange>(1)?)?;
+            estimated = add(estimated, bytes::<ChainOwner>(task.chains as usize)?)?;
+            if estimated > budget {
+                return Err(invalid("batch exceeds estimated device budget"));
+            }
         }
         ranges.push(range);
     }
+    Ok(PackingPlan {
+        ranges,
+        counts,
+        estimated,
+    })
+}
 
+fn pack_planned(
+    tasks: &[LigandTask<'_>],
+    profile: CudaScoringProfile,
+    plan: PackingPlan,
+) -> Result<PackedLigands, CudaError> {
+    let PackingPlan {
+        ranges,
+        counts,
+        estimated,
+    } = plan;
     let mut packed = PackedLigands {
         profile,
         task_ids: tasks.iter().map(|task| task.task_id).collect(),
@@ -209,7 +259,7 @@ pub fn pack(
         packed.pairs.extend_from_slice(&ligand.intra_pairs);
         for joint in &ligand.joints {
             // moving_offset is global; values and axis indexes are local
-            // to the owning ligand. Never rebase twice in a future kernel.
+            // to the owning ligand.
             let moving = span(packed.moving_atoms.len(), joint.moving_atoms.len())?;
             packed.joints.push(FdTorsionJointU32 {
                 parent_atom: joint.parent_atom,
@@ -227,6 +277,133 @@ pub fn pack(
             }));
     }
     Ok(packed)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
+pub(crate) struct RaggedPacking {
+    pub ligands: PackedLigands,
+    pub poses: Vec<FdRaggedLocalOptPoseU32>,
+    pub scratch: RaggedScratch,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
+#[derive(Default)]
+pub(crate) struct RaggedScratch {
+    pub torsions: usize,
+    pub coords: usize,
+    pub vecs: usize,
+    pub aux: usize,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
+impl RaggedScratch {
+    fn extend(
+        &mut self,
+        range: &LigandRange,
+        config_index: u32,
+    ) -> Result<impl Iterator<Item = FdRaggedLocalOptPoseU32>, CudaError> {
+        let dim = range.dof as usize;
+        let overflow = || invalid("ragged local opt workspace size overflow");
+        let vec_stride = dim.checked_mul(8).ok_or_else(overflow)?;
+        // BFGS uses a dense Hessian. The kernel's homogeneous aux stride also
+        // allows an L-BFGS ring, but the ragged entry always passes pose zero.
+        let aux_stride = dim.checked_mul(dim).ok_or_else(overflow)?;
+        let count = range.chains.count;
+        let reserve = |total: &mut usize, stride| {
+            extend_count(
+                total,
+                (count as usize).checked_mul(stride).ok_or_else(overflow)?,
+            )
+        };
+        let torsions = reserve(&mut self.torsions, range.joints.count as usize)?;
+        let coords = reserve(&mut self.coords, range.atoms.count as usize)?;
+        let vecs = reserve(&mut self.vecs, vec_stride)?;
+        let aux = reserve(&mut self.aux, aux_stride)?;
+        let LigandRange {
+            atoms,
+            joints,
+            pairs,
+            ..
+        } = *range;
+        // Each full range end was checked above before computing narrower
+        // per-pose spans. The nonzero pose count also bounds each stride.
+        Ok((0..count).map(move |local| FdRaggedLocalOptPoseU32 {
+            atom_offset: atoms.offset,
+            num_atoms: atoms.count,
+            joint_offset: joints.offset,
+            num_torsions: joints.count,
+            pair_offset: pairs.offset,
+            num_pairs: pairs.count,
+            torsion_offset: torsions.offset + local * joints.count,
+            coord_offset: coords.offset + local * atoms.count,
+            vec_offset: vecs.offset + local * vec_stride as u32,
+            aux_offset: aux.offset + local * aux_stride as u32,
+            config_index,
+        }))
+    }
+
+    fn device_bytes(&self, plan: &PackingPlan) -> Result<u64, CudaError> {
+        use crate::{
+            FdLocalOptConfigF32, FdLocalOptSummaryF32, FdVec3F32, FdVec4F32, FdVinaWeightsF32,
+        };
+
+        let counts = plan.counts;
+        let trans_bytes = bytes::<FdVec3F32>(counts.chains)?;
+        let quat_bytes = bytes::<FdVec4F32>(counts.chains)?;
+        let torsion_bytes = bytes::<f32>(self.torsions.max(1))?;
+        let coord_bytes = bytes::<FdVec3F32>(self.coords)?;
+        [
+            bytes::<FdLocalOptAtomF32>(counts.atoms)?,
+            bytes::<FdTorsionJointU32>(counts.joints.max(1))?,
+            bytes::<u32>(counts.moving.max(1))?,
+            bytes::<FdIntraPairU32>(counts.pairs.max(1))?,
+            bytes::<FdVinaWeightsF32>(1)?,
+            bytes::<FdLocalOptConfigF32>(plan.ranges.len())?,
+            add(trans_bytes, trans_bytes)?,
+            add(quat_bytes, quat_bytes)?,
+            add(torsion_bytes, torsion_bytes)?,
+            bytes::<FdLocalOptSummaryF32>(counts.chains)?,
+            add(coord_bytes, coord_bytes)?,
+            bytes::<f32>(self.vecs)?,
+            bytes::<f32>(self.aux)?,
+            bytes::<FdRaggedLocalOptPoseU32>(counts.chains)?,
+        ]
+        .into_iter()
+        .try_fold(0, add)
+    }
+}
+
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
+pub(crate) fn pack_ragged(
+    tasks: &[LigandTask<'_>],
+    profile: CudaScoringProfile,
+    budget: u64,
+) -> Result<RaggedPacking, CudaError> {
+    let mut plan = plan_packing(tasks, profile, None)?;
+    let mut scratch = RaggedScratch::default();
+    let groups = plan
+        .ranges
+        .iter()
+        .enumerate()
+        .map(|(index, range)| scratch.extend(range, index as u32))
+        .collect::<Result<Vec<_>, _>>()?;
+    let device_bytes = scratch.device_bytes(&plan)?;
+    if device_bytes > budget {
+        return Err(invalid(
+            "ragged local opt batch exceeds device workspace budget",
+        ));
+    }
+    let mut poses = Vec::new();
+    poses
+        .try_reserve_exact(plan.counts.chains)
+        .map_err(|_| invalid("cannot reserve ragged pose descriptors"))?;
+    poses.extend(groups.into_iter().flatten());
+    plan.estimated = device_bytes;
+    Ok(RaggedPacking {
+        ligands: pack_planned(tasks, profile, plan)?,
+        poses,
+        scratch,
+    })
 }
 
 #[cfg(test)]
@@ -313,5 +490,137 @@ mod tests {
         )
         .is_err());
         assert!(span(u32::MAX as usize, 1).is_err());
+    }
+
+    #[test]
+    fn ragged_descriptor_matches_the_device_abi() {
+        use std::mem::{align_of, offset_of};
+
+        type Pose = FdRaggedLocalOptPoseU32;
+        assert_eq!(size_of::<Pose>(), 44);
+        assert_eq!(align_of::<Pose>(), 4);
+        assert_eq!(
+            [
+                offset_of!(Pose, atom_offset),
+                offset_of!(Pose, num_atoms),
+                offset_of!(Pose, joint_offset),
+                offset_of!(Pose, num_torsions),
+                offset_of!(Pose, pair_offset),
+                offset_of!(Pose, num_pairs),
+                offset_of!(Pose, torsion_offset),
+                offset_of!(Pose, coord_offset),
+                offset_of!(Pose, vec_offset),
+                offset_of!(Pose, aux_offset),
+                offset_of!(Pose, config_index),
+            ],
+            std::array::from_fn(|index| index * size_of::<u32>())
+        );
+    }
+
+    #[test]
+    fn ragged_layout_packs_mixed_sizes_at_the_exact_byte_cap() {
+        use crate::TorsionJointDesc;
+
+        let joint = |parent_atom, child_atom, moving_atoms| TorsionJointDesc {
+            parent_atom,
+            child_atom,
+            moving_atoms,
+        };
+        let mut a = ligand(3);
+        a.joints.push(joint(0, 1, vec![2]));
+        a.intra_pairs.push(FdIntraPairU32 {
+            atom_a: 0,
+            atom_b: 2,
+        });
+        let b = ligand(2);
+        let mut c = ligand(4);
+        c.joints = vec![joint(0, 1, vec![2, 3]), joint(1, 2, vec![3])];
+        c.intra_pairs.push(FdIntraPairU32 {
+            atom_a: 0,
+            atom_b: 3,
+        });
+        let tasks = [
+            LigandTask {
+                task_id: 42,
+                ligand: &a,
+                chains: 2,
+            },
+            LigandTask {
+                task_id: 17,
+                ligand: &b,
+                chains: 1,
+            },
+            LigandTask {
+                task_id: 99,
+                ligand: &c,
+                chains: 2,
+            },
+        ];
+        let packed = pack_ragged(&tasks, CudaScoringProfile::Vina, 4132).unwrap();
+        assert!(pack_ragged(&tasks, CudaScoringProfile::Vina, 4131).is_err());
+        assert_eq!(packed.ligands.estimated_device_bytes, 4132);
+        assert_eq!(packed.ligands.task_ids, [42, 17, 99]);
+        assert_eq!(packed.ligands.moving_atoms, [2, 2, 3, 3]);
+        assert_eq!(packed.ligands.joints[2].moving_offset, 3);
+        assert_eq!(packed.ligands.joints[2].parent_atom, 1);
+        assert_eq!(packed.ligands.pairs[1].atom_b, 3);
+        let records: Vec<_> = packed
+            .poses
+            .iter()
+            .map(|p| {
+                [
+                    p.atom_offset,
+                    p.num_atoms,
+                    p.joint_offset,
+                    p.num_torsions,
+                    p.pair_offset,
+                    p.num_pairs,
+                    p.torsion_offset,
+                    p.coord_offset,
+                    p.vec_offset,
+                    p.aux_offset,
+                    p.config_index,
+                ]
+            })
+            .collect();
+        assert_eq!(
+            records,
+            [
+                [0, 3, 0, 1, 0, 1, 0, 0, 0, 0, 0],
+                [0, 3, 0, 1, 0, 1, 1, 3, 56, 49, 0],
+                [3, 2, 1, 0, 1, 0, 2, 6, 112, 98, 1],
+                [5, 4, 1, 2, 1, 1, 2, 8, 160, 134, 2],
+                [5, 4, 1, 2, 1, 1, 4, 12, 224, 198, 2],
+            ]
+        );
+        let scratch = packed.scratch;
+        assert_eq!(
+            [scratch.torsions, scratch.coords, scratch.vecs, scratch.aux],
+            [6, 16, 288, 262]
+        );
+    }
+
+    #[test]
+    fn ragged_layout_rejects_aggregate_span_overflow_before_reserving_poses() {
+        let rigid = ligand(1);
+        // Each ligand fits u32 vector indexes independently. Together they
+        // exceed the end of that index space by at most one pose per ligand.
+        let chains = u32::MAX / (2 * 8 * 6) + 1;
+        let tasks = [
+            LigandTask {
+                task_id: 1,
+                ligand: &rigid,
+                chains,
+            },
+            LigandTask {
+                task_id: 2,
+                ligand: &rigid,
+                chains,
+            },
+        ];
+        assert!(matches!(
+            pack_ragged(&tasks, CudaScoringProfile::Vina, u64::MAX),
+            Err(CudaError::InvalidInput("batch span exceeds u32"))
+        ));
     }
 }

@@ -12,11 +12,12 @@
 
 #[allow(unsafe_code)]
 mod driver;
-pub use driver::{probe_cuda_devices, CudaDeviceInfo, CudaError};
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub use driver::CudaContext;
+pub use driver::{probe_cuda_devices, CudaDeviceInfo, CudaError, CudaMemoryInfo};
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub(crate) use driver::{
-    CudaBuffer, CudaContext, CudaDriver, CudaEvent, CudaFunction, CudaHostPinned, CudaModule,
-    CudaStream,
+    CudaBuffer, CudaDriver, CudaEvent, CudaFunction, CudaHostPinned, CudaModule, CudaStream,
 };
 
 pub(crate) const RUST_BUNDLED_PTX: &str =
@@ -283,6 +284,10 @@ impl CudaSession {
             info,
         })
     }
+    /// Borrow the thread-owned CUDA context to query its live memory.
+    pub fn context(&self) -> &CudaContext {
+        &self.context
+    }
     /// Hardware properties of the CUDA device bound to this session.
     pub fn device_info(&self) -> &CudaDeviceInfo {
         &self.info
@@ -375,7 +380,7 @@ impl CudaSession {
         begin.record(&stream)?;
         function.launch_pair_batch(&stream, &a, &b, &w, &out, left.len() as u32)?;
         if let Err(error) = end.record(&stream).and_then(|()| end.synchronize()) {
-            let _ = stream.synchronize();
+            stream.drain();
             return Err(error);
         }
         let kernel_ms = f64::from(begin.elapsed_ms(&end)?);

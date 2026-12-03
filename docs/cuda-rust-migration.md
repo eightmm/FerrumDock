@@ -33,8 +33,11 @@ accounting, and CPU references. AI rescoring remains deferred.
   The default CLI still uses host-controlled MC. The candidate library also
   has bounded device-resident MC chunks. The shared-grid
   `fd_cuda::cross_ligand` library packs compatible requests for an identical
-  ligand into a single launch. A launch spanning distinct ligand layouts
-  remains open. [Cross-ligand solver](../crates/fd-cuda/src/cross_ligand.rs),
+  ligand into a single launch. Wave O14 adds a separate fixed-start,
+  thread-per-pose `opt00` BFGS launch for mixed ligand layouts. A Blackwell
+  test verified exact parity across three prepared ligands on one Vina
+  grid. [WS05 report](../benchmarks/ws05_ragged_gpu_report.md),
+  [Cross-ligand solver](../crates/fd-cuda/src/cross_ligand.rs),
   [FD-005](../benchmarks/fd005_blackwell_report.md),
   [Release checklist](release-checklist.md)
 - The integrated screening runtime includes `fd_cuda::multi_gpu` and
@@ -334,8 +337,10 @@ a proposed guardrail, not evidence or a universal acceptance decision.
 
 PRs #7–#14 are integrated in this baseline. The checked host packing in
 `fd_cuda::heterogeneous` stays kernel-language-neutral. Wave H adds a Rust
-MC chunk kernel and host dispatch contracts; mixed-ligand device launches
-and production integration remain open. [Device search plan](device-resident-search-next.md)
+MC chunk kernel and host dispatch contracts. Wave O14 adds checked ragged
+local optimization. Mixed-layout resident MC and ragged screening dispatch
+remain separate work. [Device search plan](device-resident-search-next.md),
+[WS05 report](../benchmarks/ws05_ragged_gpu_report.md)
 
 - PRs #7, #9 and #11 add prepared-input prefetch, static per-device
   screening shards and bounded output workers. The `fd_cuda::multi_gpu`
@@ -349,11 +354,11 @@ and production integration remain open. [Device search plan](device-resident-sea
   capture kernel provenance in the integration step and retain the separate
   live preparation and external engine validation gates.
   [Preparation bridge](raw-preparation-bridge.md), [Comparison runner](external-benchmark-runner.md)
-- PR #12 adds checked heterogeneous host ranges. The existing
-  `fd_cuda::cross_ligand` solver shares an immutable receptor grid and
-  packs identical-ligand requests. Mixed-ligand device launches and
-  integration of device-resident MC into the CLI remain open. PR #13 adds a fixed-chart geometry-scaling CPU reference
-  with its own optimizer experiment. [Cross-ligand solver](../crates/fd-cuda/src/cross_ligand.rs),
+- PR #12 adds checked heterogeneous host ranges. Wave O14 activates
+  mixed-ligand local optimization through `RaggedLocalOptWorkspace` and
+  `solve_ragged_on_device`. PR #13 adds a fixed-chart geometry-scaling CPU
+  reference with its own optimizer experiment.
+  [Cross-ligand solver](../crates/fd-cuda/src/cross_ligand.rs),
   [Geometry experiment](geometry-aware-optimizer.md)
 - `dock --refine-direct` optionally rescores or minimizes retained poses
   on the CPU using direct pair scoring. FD-008.04 records 86 total CUDA

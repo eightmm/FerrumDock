@@ -39,6 +39,13 @@ pub struct CudaDeviceInfo {
     pub driver_version: i32,
 }
 
+/// Point-in-time memory figures reported by the active CUDA context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CudaMemoryInfo {
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum McChunkMode {
     Legacy,
@@ -65,7 +72,7 @@ impl McChunkMode {
 mod linux {
     use super::*;
     use std::{
-        cell::{Cell, OnceCell},
+        cell::{Cell, OnceCell, RefCell},
         marker::PhantomData,
         mem,
         rc::Rc,
@@ -90,6 +97,7 @@ mod linux {
     type PrimaryRelease = unsafe extern "C" fn(c_int) -> c_int;
     type HandleCall = unsafe extern "C" fn(*mut c_void) -> c_int;
     type CtxSync = unsafe extern "C" fn() -> c_int;
+    type MemGetInfo = unsafe extern "C" fn(*mut usize, *mut usize) -> c_int;
     type Alloc = unsafe extern "C" fn(*mut u64, usize) -> c_int;
     type Free = unsafe extern "C" fn(u64) -> c_int;
     type AllocHost = unsafe extern "C" fn(*mut *mut c_void, usize) -> c_int;
@@ -143,8 +151,8 @@ mod linux {
         attribute: Attribute,
         primary_retain: PrimaryRetain,
         primary_release: PrimaryRelease,
-        #[allow(dead_code)]
         ctx_sync: CtxSync,
+        mem_get_info: MemGetInfo,
         ctx_set: HandleCall,
         alloc: Alloc,
         free: Free,
@@ -214,6 +222,7 @@ mod linux {
                 primary_retain: load!("cuDevicePrimaryCtxRetain", PrimaryRetain),
                 primary_release: load!("cuDevicePrimaryCtxRelease_v2", PrimaryRelease),
                 ctx_sync: load!("cuCtxSynchronize", CtxSync),
+                mem_get_info: load!("cuMemGetInfo_v2", MemGetInfo),
                 ctx_set: load!("cuCtxSetCurrent", HandleCall),
                 alloc: load!("cuMemAlloc_v2", Alloc),
                 free: load!("cuMemFree_v2", Free),
@@ -293,10 +302,15 @@ mod linux {
         handle: *mut c_void,
         device: c_int,
         submissions_stopped: Cell<bool>,
+        drain_epoch: Cell<u64>,
+        retired: RefCell<Vec<(ResourceUses, Allocation)>>,
         _thread: PhantomData<Rc<()>>,
     }
     impl CudaContext {
-        pub fn create(driver: Arc<CudaDriver>, ordinal: i32) -> Result<Arc<Self>, CudaError> {
+        pub(crate) fn create(
+            driver: Arc<CudaDriver>,
+            ordinal: i32,
+        ) -> Result<Arc<Self>, CudaError> {
             if ordinal < 0 {
                 return Err(CudaError::InvalidInput("negative device ordinal"));
             }
@@ -316,6 +330,8 @@ mod linux {
                 handle,
                 device,
                 submissions_stopped: Cell::new(false),
+                drain_epoch: Cell::new(0),
+                retired: RefCell::default(),
                 _thread: PhantomData,
             }))
         }
@@ -338,7 +354,7 @@ mod linux {
             }
             Ok(())
         }
-        pub fn set_current(&self) -> Result<(), CudaError> {
+        pub(crate) fn set_current(&self) -> Result<(), CudaError> {
             self.ensure_submissions()?;
             self.set_current_for_cleanup()
         }
@@ -352,24 +368,143 @@ mod linux {
                 (self.driver.ctx_set)(self.handle)
             })
         }
-        #[allow(dead_code)]
-        pub fn synchronize(&self) -> Result<(), CudaError> {
-            self.set_current_for_cleanup()?;
-            // SAFETY: the context is current and driver remains alive.
-            check("cuCtxSynchronize", unsafe { (self.driver.ctx_sync)() })
+        /// Sample free and total device memory with this context current.
+        pub fn memory_info(&self) -> Result<CudaMemoryInfo, CudaError> {
+            self.set_current()?;
+            let (mut free, mut total) = (0, 0);
+            // SAFETY: Both output pointers refer to writable size_t storage.
+            check("cuMemGetInfo_v2", unsafe {
+                (self.driver.mem_get_info)(&mut free, &mut total)
+            })?;
+            Ok(CudaMemoryInfo {
+                free_bytes: free as u64,
+                total_bytes: total as u64,
+            })
+        }
+
+        pub(crate) fn synchronize(&self) -> Result<(), CudaError> {
+            let epoch = self
+                .drain_epoch
+                .get()
+                .checked_add(1)
+                .ok_or(CudaError::InvalidInput("CUDA drain epoch exhausted"))?;
+            let result = self.set_current_for_cleanup().and_then(|()| {
+                // SAFETY: The context is current and its driver remains alive.
+                check("cuCtxSynchronize", unsafe { (self.driver.ctx_sync)() })
+            });
+            if result.is_ok() {
+                self.drain_epoch.set(epoch);
+                self.reclaim_retired();
+            } else {
+                self.stop_submissions();
+            }
+            result
+        }
+
+        fn retire(&self, uses: &mut ResourceUses, allocation: Allocation) {
+            if uses.is_complete(self.drain_epoch.get()) && self.set_current_for_cleanup().is_ok() {
+                allocation.release(&self.driver);
+            } else {
+                self.retired
+                    .borrow_mut()
+                    .push((mem::take(uses), allocation));
+            }
+        }
+
+        // Called only after a successful wait, with the context current.
+        fn reclaim_retired(&self) {
+            self.retired.borrow_mut().retain(|(uses, allocation)| {
+                if uses.is_complete(self.drain_epoch.get()) {
+                    allocation.release(&self.driver);
+                    false
+                } else {
+                    true
+                }
+            });
         }
     }
     impl Drop for CudaContext {
         fn drop(&mut self) {
+            if !self.retired.get_mut().is_empty() && self.synchronize().is_err() {
+                // The driver may still access retired allocations. Preserve the primary
+                // context retain and library as well as the underlying allocations.
+                mem::forget(Arc::clone(&self.driver));
+                return;
+            }
             // SAFETY: this balances the retain; child resources retain this owner.
             unsafe {
                 (self.driver.primary_release)(self.device);
             }
         }
     }
+
+    #[derive(Clone)]
+    struct CompletionLease {
+        progress: Rc<StreamProgress>,
+        sequence: u64,
+        epoch: u64,
+    }
+
+    impl CompletionLease {
+        fn is_complete(&self, epoch: u64) -> bool {
+            self.epoch != epoch || self.progress.completed.get() >= self.sequence
+        }
+
+        fn complete(&self) {
+            let completed = &self.progress.completed;
+            completed.set(completed.get().max(self.sequence));
+        }
+    }
+
+    #[derive(Default)]
+    struct StreamProgress {
+        submitted: Cell<u64>,
+        completed: Cell<u64>,
+        epoch: Cell<u64>,
+    }
+
+    #[derive(Default)]
+    struct ResourceUses(RefCell<Vec<CompletionLease>>);
+
+    impl ResourceUses {
+        fn is_complete(&self, epoch: u64) -> bool {
+            self.0.borrow().iter().all(|lease| lease.is_complete(epoch))
+        }
+
+        fn track(&self, lease: &CompletionLease) {
+            let mut uses = self.0.borrow_mut();
+            uses.retain(|previous| {
+                !Rc::ptr_eq(&previous.progress, &lease.progress)
+                    && !previous.is_complete(lease.epoch)
+            });
+            uses.push(lease.clone());
+        }
+    }
+
+    enum Allocation {
+        Device(u64),
+        Pinned(*mut c_void),
+        Module(*mut c_void),
+    }
+
+    impl Allocation {
+        fn release(&self, driver: &CudaDriver) {
+            // SAFETY: The context is current, all uses have completed, and this is
+            // the only owner authorized to release the original allocation.
+            unsafe {
+                match *self {
+                    Self::Device(ptr) => (driver.free)(ptr),
+                    Self::Pinned(ptr) => (driver.free_host)(ptr),
+                    Self::Module(handle) => (driver.module_unload)(handle),
+                }
+            };
+        }
+    }
+
     pub struct CudaStream {
         context: Arc<CudaContext>,
         handle: *mut c_void,
+        progress: Rc<StreamProgress>,
     }
     impl CudaStream {
         pub fn create(context: Arc<CudaContext>) -> Result<Self, CudaError> {
@@ -379,21 +514,74 @@ mod linux {
             check("cuStreamCreate", unsafe {
                 (context.driver.stream_create)(&mut handle, 0)
             })?;
-            Ok(Self { context, handle })
-        }
-        #[allow(dead_code)]
-        pub fn synchronize(&self) -> Result<(), CudaError> {
-            self.context.set_current_for_cleanup()?;
-            // SAFETY: stream belongs to the current live context.
-            check("cuStreamSynchronize", unsafe {
-                (self.context.driver.stream_sync)(self.handle)
+            Ok(Self {
+                context,
+                handle,
+                progress: Rc::default(),
             })
+        }
+
+        fn track_submission(
+            &self,
+            resources: &[&ResourceUses],
+        ) -> Result<CompletionLease, CudaError> {
+            let sequence = self
+                .progress
+                .submitted
+                .get()
+                .checked_add(1)
+                .ok_or(CudaError::InvalidInput("CUDA stream sequence exhausted"))?;
+            let epoch = self.context.drain_epoch.get();
+            let lease = CompletionLease {
+                progress: Rc::clone(&self.progress),
+                sequence,
+                epoch,
+            };
+            self.progress.submitted.set(sequence);
+            self.progress.epoch.set(epoch);
+            // A CUDA call can report an earlier async error. Register uses before
+            // the call, including the operation whose submission returned an error.
+            for resource in resources {
+                resource.track(&lease);
+            }
+            Ok(lease)
+        }
+
+        fn has_pending_work(&self) -> bool {
+            self.progress.epoch.get() == self.context.drain_epoch.get()
+                && self.progress.completed.get() < self.progress.submitted.get()
+        }
+
+        /// Cleanup may establish completion even after the owner has been quarantined.
+        pub fn synchronize(&self) -> Result<(), CudaError> {
+            let result = self.context.set_current_for_cleanup().and_then(|()| {
+                // SAFETY: The stream belongs to this live, current context.
+                check("cuStreamSynchronize", unsafe {
+                    (self.context.driver.stream_sync)(self.handle)
+                })
+            });
+            if result.is_ok() {
+                self.progress.completed.set(self.progress.submitted.get());
+                self.context.reclaim_retired();
+            } else {
+                let _ = self.context.synchronize();
+            }
+            result
+        }
+
+        pub(crate) fn drain(&self) -> bool {
+            if self.has_pending_work() {
+                let _ = self.synchronize();
+            }
+            !self.has_pending_work()
         }
     }
     impl Drop for CudaStream {
         fn drop(&mut self) {
+            self.drain();
             if self.context.set_current_for_cleanup().is_ok() {
-                // SAFETY: stream and context remain live until this call returns.
+                // SAFETY: CUDA destroys an unfinished stream asynchronously after its
+                // work completes. Its allocations stay in the context's retirement queue.
                 unsafe {
                     (self.context.driver.stream_destroy)(self.handle);
                 }
@@ -403,6 +591,7 @@ mod linux {
     pub struct CudaEvent {
         context: Arc<CudaContext>,
         handle: *mut c_void,
+        recorded: RefCell<Option<CompletionLease>>,
     }
     impl CudaEvent {
         pub fn create(context: Arc<CudaContext>) -> Result<Self, CudaError> {
@@ -412,25 +601,42 @@ mod linux {
             check("cuEventCreate", unsafe {
                 (context.driver.event_create)(&mut handle, 0)
             })?;
-            Ok(Self { context, handle })
+            Ok(Self {
+                context,
+                handle,
+                recorded: RefCell::default(),
+            })
         }
         pub fn record(&self, stream: &CudaStream) -> Result<(), CudaError> {
             if !Arc::ptr_eq(&self.context, &stream.context) {
                 return Err(CudaError::InvalidInput("different CUDA contexts"));
             }
             self.context.set_current()?;
+            let lease = stream.track_submission(&[])?;
+            self.recorded.replace(None);
             // SAFETY: both handles belong to the current live context.
             check("cuEventRecord", unsafe {
                 (self.context.driver.event_record)(self.handle, stream.handle)
-            })
+            })?;
+            self.recorded.replace(Some(lease));
+            Ok(())
         }
-        #[allow(dead_code)]
         pub fn synchronize(&self) -> Result<(), CudaError> {
-            self.context.set_current_for_cleanup()?;
-            // SAFETY: event belongs to the current live context.
-            check("cuEventSynchronize", unsafe {
-                (self.context.driver.event_sync)(self.handle)
-            })
+            let result = self.context.set_current_for_cleanup().and_then(|()| {
+                // SAFETY: the event belongs to the current live context.
+                check("cuEventSynchronize", unsafe {
+                    (self.context.driver.event_sync)(self.handle)
+                })
+            });
+            if result.is_ok() {
+                if let Some(lease) = self.recorded.borrow().as_ref() {
+                    lease.complete();
+                }
+                self.context.reclaim_retired();
+            } else {
+                let _ = self.context.synchronize();
+            }
+            result
         }
         pub fn elapsed_ms(&self, end: &Self) -> Result<f32, CudaError> {
             if !Arc::ptr_eq(&self.context, &end.context) {
@@ -469,7 +675,239 @@ mod linux {
     }
     #[cfg(test)]
     mod tests {
-        use super::validate_ptx;
+        use super::*;
+
+        thread_local! {
+            static TEST_DRAIN_CODE: Cell<i32> = const { Cell::new(700) };
+            static TEST_FREES: Cell<usize> = const { Cell::new(0) };
+        }
+
+        fn failing_dma_driver() -> Arc<CudaDriver> {
+            macro_rules! unused {
+                ($($ty:ty),*) => {{
+                    unsafe extern "C" fn unused($(_: $ty),*) -> c_int { -1 }
+                    unused
+                }};
+            }
+            unsafe extern "C" fn ok_handle(_: *mut c_void) -> c_int {
+                0
+            }
+            unsafe extern "C" fn sync_context() -> c_int {
+                TEST_DRAIN_CODE.get()
+            }
+            unsafe extern "C" fn sync_stream(_: *mut c_void) -> c_int {
+                TEST_DRAIN_CODE.get()
+            }
+            unsafe extern "C" fn free_device(_: u64) -> c_int {
+                TEST_FREES.set(TEST_FREES.get() + 1);
+                0
+            }
+            unsafe extern "C" fn free_host(ptr: *mut c_void) -> c_int {
+                // SAFETY: Mock pinned allocations come from Box::into_raw below.
+                unsafe { drop(Box::from_raw(ptr.cast::<u32>())) };
+                TEST_FREES.set(TEST_FREES.get() + 1);
+                0
+            }
+            unsafe extern "C" fn upload(
+                _: u64,
+                _: *const c_void,
+                _: usize,
+                _: *mut c_void,
+            ) -> c_int {
+                0
+            }
+            unsafe extern "C" fn readback(
+                _: *mut c_void,
+                _: u64,
+                _: usize,
+                _: *mut c_void,
+            ) -> c_int {
+                // Model a call that reports an async error after possible submission.
+                700
+            }
+            // SAFETY: A null filename opens the main program as a closable handle.
+            let handle = unsafe { dlopen(std::ptr::null(), 1) };
+            assert!(!handle.is_null());
+            Arc::new(CudaDriver {
+                handle,
+                init: unused!(u32),
+                version: unused!(*mut c_int),
+                count: unused!(*mut c_int),
+                device: unused!(*mut c_int, c_int),
+                name: unused!(*mut c_char, c_int, c_int),
+                memory: unused!(*mut usize, c_int),
+                attribute: unused!(*mut c_int, c_int, c_int),
+                primary_retain: unused!(*mut *mut c_void, c_int),
+                primary_release: unused!(c_int),
+                ctx_sync: sync_context,
+                mem_get_info: unused!(*mut usize, *mut usize),
+                ctx_set: ok_handle,
+                alloc: unused!(*mut u64, usize),
+                free: free_device,
+                alloc_host: unused!(*mut *mut c_void, usize),
+                free_host,
+                htod: unused!(u64, *const c_void, usize),
+                dtoh: unused!(*mut c_void, u64, usize),
+                htod_async: upload,
+                dtoh_async: readback,
+                module_load: unused!(
+                    *mut *mut c_void,
+                    *const c_void,
+                    u32,
+                    *mut c_int,
+                    *mut *mut c_void
+                ),
+                module_unload: unused!(*mut c_void),
+                module_get: unused!(*mut *mut c_void, *mut c_void, *const c_char),
+                launch: unused!(
+                    *mut c_void,
+                    u32,
+                    u32,
+                    u32,
+                    u32,
+                    u32,
+                    u32,
+                    u32,
+                    *mut c_void,
+                    *mut *mut c_void,
+                    *mut *mut c_void
+                ),
+                stream_create: unused!(*mut *mut c_void, u32),
+                stream_sync: sync_stream,
+                stream_destroy: ok_handle,
+                event_create: unused!(*mut *mut c_void, u32),
+                event_record: unused!(*mut c_void, *mut c_void),
+                event_sync: unused!(*mut c_void),
+                event_elapsed: unused!(*mut f32, *mut c_void, *mut c_void),
+                event_destroy: unused!(*mut c_void),
+            })
+        }
+
+        #[test]
+        fn failed_dma_wait_quarantines_the_owner_and_retires_allocations() {
+            TEST_DRAIN_CODE.set(700);
+            TEST_FREES.set(0);
+            let context = Arc::new(CudaContext {
+                driver: failing_dma_driver(),
+                handle: std::ptr::null_mut(),
+                device: 0,
+                submissions_stopped: Cell::new(false),
+                drain_epoch: Cell::new(0),
+                retired: RefCell::default(),
+                _thread: PhantomData,
+            });
+            assert_eq!(
+                context.memory_info(),
+                Err(CudaError::DriverCallFailed {
+                    fn_name: "cuMemGetInfo_v2",
+                    code: -1,
+                })
+            );
+            let stream = CudaStream {
+                context: Arc::clone(&context),
+                handle: std::ptr::null_mut(),
+                progress: Rc::default(),
+            };
+            let pinned = || CudaHostPinned {
+                context: Arc::clone(&context),
+                ptr: Box::into_raw(Box::new(0u32)),
+                len: 1,
+                uses: ResourceUses::default(),
+                _type: PhantomData,
+            };
+            let source = pinned();
+            let mut dest = pinned();
+            let device = CudaBuffer {
+                context: Arc::clone(&context),
+                ptr: 1,
+                len: 1,
+                uses: ResourceUses::default(),
+                _type: PhantomData,
+            };
+            device.copy_from_pinned_async(&source, 1, &stream).unwrap();
+            assert!(device.copy_to_pinned_async(&mut dest, 1, &stream).is_err());
+            drop(source);
+            assert!(stream.synchronize().is_err());
+            let stopped = context.ensure_submissions().unwrap_err();
+            assert_eq!(dest.as_slice(), Err(stopped.clone()));
+            assert_eq!(device.copy_to_slice(&mut [0]), Err(stopped.clone()));
+            assert_eq!(
+                device.copy_to_pinned_async(&mut dest, 1, &stream),
+                Err(stopped)
+            );
+            drop(dest);
+            drop(device);
+            drop(stream);
+            assert_eq!(TEST_FREES.get(), 0);
+            assert_eq!(context.retired.borrow().len(), 3);
+
+            TEST_DRAIN_CODE.set(0);
+            context.synchronize().unwrap();
+            assert_eq!(TEST_FREES.get(), 3);
+            assert!(context.retired.borrow().is_empty());
+            assert!(context.ensure_submissions().is_err());
+        }
+
+        #[test]
+        fn completion_leases_require_the_right_stream_prefix_or_context_drain() {
+            let first = Rc::<StreamProgress>::default();
+            let second = Rc::<StreamProgress>::default();
+            let lease = |progress: &Rc<StreamProgress>, sequence| CompletionLease {
+                progress: Rc::clone(progress),
+                sequence,
+                epoch: 0,
+            };
+            let upload = lease(&first, 1);
+            let readback = lease(&first, 2);
+            let other_stream = lease(&second, 1);
+            let staging = ResourceUses::default();
+            let device = ResourceUses::default();
+            staging.track(&upload);
+            device.track(&upload);
+            device.track(&readback);
+            device.track(&other_stream);
+            upload.complete();
+            assert!(staging.is_complete(0));
+            assert!(!device.is_complete(0));
+            readback.complete();
+            assert!(!device.is_complete(0));
+            // Losing the completion handle cannot turn a failed wait into a proof.
+            drop(other_stream);
+            assert!(!device.is_complete(0));
+            // A successful context drain also proves completion across streams.
+            assert!(device.is_complete(1));
+        }
+
+        #[test]
+        #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+        fn live_ws06_pinned_dma_leases_both_sides_until_their_waits() {
+            let session = crate::CudaSession::new(0).unwrap();
+            let context = &session.context;
+            let stream = CudaStream::create(Arc::clone(context)).unwrap();
+            let upload_done = CudaEvent::create(Arc::clone(context)).unwrap();
+            let device = CudaBuffer::<u32>::alloc(Arc::clone(context), 2).unwrap();
+            let mut source = CudaHostPinned::alloc_zeroed(Arc::clone(context), 2).unwrap();
+            let mut dest = CudaHostPinned::alloc_zeroed(Arc::clone(context), 2).unwrap();
+            source.as_mut_slice().unwrap().copy_from_slice(&[1, 7]);
+            device.copy_from_pinned_async(&source, 2, &stream).unwrap();
+            upload_done.record(&stream).unwrap();
+            device.copy_to_pinned_async(&mut dest, 2, &stream).unwrap();
+            assert!(source.as_mut_slice().is_err());
+            assert!(dest.as_slice().is_err());
+
+            drop(source);
+            drop(device);
+            assert_eq!(context.retired.borrow().len(), 2);
+            upload_done.synchronize().unwrap();
+            assert_eq!(context.retired.borrow().len(), 1);
+            assert!(dest.as_slice().is_err());
+            drop(upload_done);
+            // The stream owner can drain and release both sides without an event handle.
+            drop(stream);
+            assert!(context.retired.borrow().is_empty());
+            assert_eq!(dest.as_slice().unwrap(), &[1, 7]);
+        }
+
         #[test]
         #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
         #[allow(clippy::arc_with_non_send_sync)]
@@ -518,6 +956,7 @@ mod linux {
     pub struct CudaModule {
         context: Arc<CudaContext>,
         handle: *mut c_void,
+        uses: ResourceUses,
     }
     impl CudaModule {
         pub fn load(context: Arc<CudaContext>, ptx: &str) -> Result<Arc<Self>, CudaError> {
@@ -535,7 +974,11 @@ mod linux {
                     std::ptr::null_mut(),
                 )
             })?;
-            Ok(Arc::new(Self { context, handle }))
+            Ok(Arc::new(Self {
+                context,
+                handle,
+                uses: ResourceUses::default(),
+            }))
         }
         pub fn function(self: &Arc<Self>, name: &str) -> Result<CudaFunction, CudaError> {
             let fn_name = name.to_string();
@@ -556,12 +999,8 @@ mod linux {
     }
     impl Drop for CudaModule {
         fn drop(&mut self) {
-            if self.context.set_current_for_cleanup().is_ok() {
-                // SAFETY: module and context remain live until this call returns.
-                unsafe {
-                    (self.context.driver.module_unload)(self.handle);
-                }
-            }
+            self.context
+                .retire(&mut self.uses, Allocation::Module(self.handle));
         }
     }
     pub struct CudaFunction {
@@ -596,6 +1035,7 @@ mod linux {
         crate::FdTorsionJointU32,
         crate::FdLocalOptConfigF32,
         crate::FdLocalOptSummaryF32,
+        crate::heterogeneous::FdRaggedLocalOptPoseU32,
         crate::FdMcConfigF32,
         crate::FdMcChainStateF32
     );
@@ -603,13 +1043,14 @@ mod linux {
         context: Arc<CudaContext>,
         ptr: *mut T,
         len: usize,
+        uses: ResourceUses,
         _type: PhantomData<T>,
     }
     impl<T: CudaValue> CudaHostPinned<T> {
         pub fn alloc_zeroed(context: Arc<CudaContext>, len: usize) -> Result<Self, CudaError> {
             let bytes = len
                 .checked_mul(mem::size_of::<T>())
-                .filter(|&n| n > 0)
+                .filter(|&n| n > 0 && n <= isize::MAX as usize)
                 .ok_or(CudaError::InvalidInput("invalid pinned allocation size"))?;
             context.set_current()?;
             let mut raw = std::ptr::null_mut();
@@ -632,32 +1073,42 @@ mod linux {
                 context,
                 ptr: raw.cast(),
                 len,
+                uses: ResourceUses::default(),
                 _type: PhantomData,
             })
         }
-        pub fn as_slice(&self) -> &[T] {
-            // SAFETY: `self.ptr` points to `self.len` initialized elements for `self`'s lifetime.
-            unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+        fn ensure_idle(&self) -> Result<(), CudaError> {
+            self.context.ensure_submissions()?;
+            if !self.uses.is_complete(self.context.drain_epoch.get()) {
+                return Err(CudaError::InvalidInput("pinned buffer has pending DMA"));
+            }
+            Ok(())
         }
-        pub fn as_mut_slice(&mut self) -> &mut [T] {
-            // SAFETY: `&mut self` grants exclusive mutable access to `self.len` elements.
-            unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+
+        pub fn as_slice(&self) -> Result<&[T], CudaError> {
+            self.ensure_idle()?;
+            // SAFETY: The allocation is initialized and no pending DMA can write
+            // it. A new D2H copy requires an exclusive borrow of this buffer.
+            Ok(unsafe { std::slice::from_raw_parts(self.ptr, self.len) })
+        }
+
+        pub fn as_mut_slice(&mut self) -> Result<&mut [T], CudaError> {
+            self.ensure_idle()?;
+            // SAFETY: No DMA is pending and the exclusive borrow prevents new copies.
+            Ok(unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) })
         }
     }
     impl<T: CudaValue> Drop for CudaHostPinned<T> {
         fn drop(&mut self) {
-            if self.context.set_current_for_cleanup().is_ok() {
-                // SAFETY: `self.ptr` was allocated by `cuMemAllocHost_v2` and is freed once.
-                unsafe {
-                    let _ = (self.context.driver.free_host)(self.ptr.cast());
-                }
-            }
+            self.context
+                .retire(&mut self.uses, Allocation::Pinned(self.ptr.cast()));
         }
     }
     pub struct CudaBuffer<T: CudaValue> {
         context: Arc<CudaContext>,
         ptr: u64,
         len: usize,
+        uses: ResourceUses,
         _type: PhantomData<T>,
     }
     impl<T: CudaValue> CudaBuffer<T> {
@@ -676,6 +1127,7 @@ mod linux {
                 context,
                 ptr,
                 len,
+                uses: ResourceUses::default(),
                 _type: PhantomData,
             })
         }
@@ -736,7 +1188,9 @@ mod linux {
             let bytes = len
                 .checked_mul(mem::size_of::<T>())
                 .ok_or(CudaError::InvalidInput("copy byte size overflow"))?;
+            src.ensure_idle()?;
             self.context.set_current()?;
+            stream.track_submission(&[&self.uses, &src.uses])?;
             // SAFETY: `src` is page-locked CUDA host memory with at least `len` elements,
             // device buffer holds at least `len` elements, and stream shares context.
             check("cuMemcpyHtoDAsync_v2", unsafe {
@@ -765,10 +1219,12 @@ mod linux {
             let bytes = len
                 .checked_mul(mem::size_of::<T>())
                 .ok_or(CudaError::InvalidInput("copy byte size overflow"))?;
+            dst.ensure_idle()?;
             self.context.set_current()?;
+            stream.track_submission(&[&self.uses, &dst.uses])?;
             // SAFETY: `dst` is page-locked CUDA host memory with at least `len` elements,
-            // all bit patterns of sealed `CudaValue` types are valid, and `dst` lives until
-            // the stream synchronizes.
+            // all bit patterns of sealed `CudaValue` types are valid, and both allocations
+            // remain leased until completion is confirmed.
             check("cuMemcpyDtoHAsync_v2", unsafe {
                 (self.context.driver.dtoh_async)(dst.ptr.cast(), self.ptr, bytes, stream.handle)
             })
@@ -776,12 +1232,8 @@ mod linux {
     }
     impl<T: CudaValue> Drop for CudaBuffer<T> {
         fn drop(&mut self) {
-            if self.context.set_current_for_cleanup().is_ok() {
-                // SAFETY: allocation is owned by this buffer and freed once in its live context.
-                unsafe {
-                    (self.context.driver.free)(self.ptr);
-                }
-            }
+            self.context
+                .retire(&mut self.uses, Allocation::Device(self.ptr));
         }
     }
     impl CudaFunction {
@@ -862,6 +1314,17 @@ mod linux {
                 crate::GridKernelMapping::ThreadPerPose => 128,
                 crate::GridKernelMapping::WarpPerPose => 4,
             };
+            stream.track_submission(&[
+                &self.module.uses,
+                &grid.uses,
+                &header.uses,
+                &atoms.uses,
+                &pairs.uses,
+                &weights.uses,
+                &coords.uses,
+                &out.uses,
+                &grads.uses,
+            ])?;
             // SAFETY: Parameters match the grid kernel ABI and the buffers share the
             // current context. The caller supplies the validated grid and its matching
             // header from GpuReceptorGrid and keeps every buffer alive until completion.
@@ -1008,6 +1471,13 @@ mod linux {
             } else {
                 args6.as_mut_ptr()
             };
+            stream
+                .track_submission(&[&self.module.uses, &receptor.uses, &out.uses])
+                .map(|lease| {
+                    if let Some(flag) = nonfinite_flag {
+                        flag.uses.track(&lease);
+                    }
+                })?;
             // SAFETY: arguments match `fd_vina_build_grid_f32` (6 params) or
             // `fd_vina_build_grid_checked_f32` (7 params, adding `nonfinite_flag`): by-value
             // header and weights are #[repr(C)] records matching the C ABI, receptor holds >=
@@ -1070,6 +1540,13 @@ mod linux {
                 (&mut n as *mut u32).cast(),
             ];
             let blocks = count.div_ceil(256);
+            stream.track_submission(&[
+                &self.module.uses,
+                &left.uses,
+                &right.uses,
+                &weights.uses,
+                &out.uses,
+            ])?;
             // SAFETY: arguments match the kernel ABI; resources are live and sized for count.
             check("cuLaunchKernel", unsafe {
                 (context.driver.launch)(
@@ -1258,6 +1735,28 @@ mod linux {
                 crate::GridKernelMapping::WarpPerPose => 4u32,
             };
             let blocks = num_poses.div_ceil(per_block);
+            stream.track_submission(&[
+                &self.module.uses,
+                &grid.uses,
+                &header.uses,
+                &atoms.uses,
+                &joints.uses,
+                &moving_atoms.uses,
+                &pairs.uses,
+                &weights.uses,
+                &config.uses,
+                &in_trans.uses,
+                &in_quat.uses,
+                &in_torsions.uses,
+                &out_trans.uses,
+                &out_quat.uses,
+                &out_torsions.uses,
+                &out_summary.uses,
+                &work_coords.uses,
+                &work_atom_grads.uses,
+                &work_vecs.uses,
+                &work_hessian.uses,
+            ])?;
             // SAFETY: Parameters match the shared ABI of every fd_vina_local_opt_*_thread_f32
             // entry point (this function handle is one of them). Every buffer belongs to the
             // active context and has the checked length, including work_hessian sized with the
@@ -1270,6 +1769,101 @@ mod linux {
                     1,
                     1,
                     block_size,
+                    1,
+                    1,
+                    0,
+                    stream.handle,
+                    args.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            })
+        }
+    }
+
+    impl CudaFunction {
+        pub(crate) fn launch_ragged_local_opt(
+            &self,
+            stream: &CudaStream,
+            grid: &crate::grid::GpuGridBufferLease,
+            buffers: &crate::cross_ligand::RaggedDeviceBuffers,
+        ) -> Result<(), CudaError> {
+            let context = &self.module.context;
+            let mut num_poses = u32::try_from(buffers.poses.len)
+                .map_err(|_| CudaError::InvalidInput("ragged local opt pose count exceeds u32"))?;
+            let n = num_poses as usize;
+            if self.name != crate::cross_ligand::RAGGED_LOCAL_OPT_ENTRY
+                || n == 0
+                || grid.header().len != 1
+                || buffers.weights.len != 1
+                || buffers.in_trans.len != n
+                || buffers.in_quat.len != n
+                || buffers.out_trans.len != n
+                || buffers.out_quat.len != n
+                || buffers.out_summary.len != n
+                || !Arc::ptr_eq(context, &stream.context)
+            {
+                return Err(CudaError::InvalidInput("invalid ragged local opt launch"));
+            }
+            macro_rules! argument {
+                ($buffer:expr) => {
+                    ($buffer.ptr, &$buffer.context, &$buffer.uses)
+                };
+            }
+            let device_args = [
+                argument!(grid.values()),
+                argument!(grid.header()),
+                argument!(buffers.atoms),
+                argument!(buffers.joints),
+                argument!(buffers.moving_atoms),
+                argument!(buffers.pairs),
+                argument!(buffers.weights),
+                argument!(buffers.configs),
+                argument!(buffers.in_trans),
+                argument!(buffers.in_quat),
+                argument!(buffers.in_torsions),
+                argument!(buffers.out_trans),
+                argument!(buffers.out_quat),
+                argument!(buffers.out_torsions),
+                argument!(buffers.out_summary),
+                argument!(buffers.work_coords),
+                argument!(buffers.work_atom_grads),
+                argument!(buffers.work_vecs),
+                argument!(buffers.work_hessian),
+                argument!(buffers.poses),
+            ];
+            if !device_args
+                .iter()
+                .all(|(_, owner, _)| Arc::ptr_eq(context, owner))
+            {
+                return Err(CudaError::InvalidInput(
+                    "different ragged local opt CUDA contexts",
+                ));
+            }
+            let mut pointers = device_args.map(|(ptr, _, _)| ptr);
+            let mut args = [std::ptr::null_mut::<c_void>(); 21];
+            for (arg, ptr) in args.iter_mut().zip(&mut pointers) {
+                *arg = (ptr as *mut u64).cast();
+            }
+            args[20] = (&mut num_poses as *mut u32).cast();
+            const THREADS: u32 = 128;
+            let blocks = num_poses.div_ceil(THREADS);
+            context.set_current()?;
+            let mut uses = [&self.module.uses; 21];
+            for (slot, (_, _, resource)) in uses[1..].iter_mut().zip(device_args) {
+                *slot = resource;
+            }
+            stream.track_submission(&uses)?;
+            // SAFETY: the named kernel takes the device pointers above followed
+            // by a u32 pose count. Ragged packing checks each span and the
+            // workspace allocates/uploads those exact arrays. All buffers are
+            // in this context and the caller retains them until completion.
+            check("cuLaunchKernel", unsafe {
+                (context.driver.launch)(
+                    self.handle,
+                    blocks,
+                    1,
+                    1,
+                    THREADS,
                     1,
                     1,
                     0,
@@ -1560,6 +2154,35 @@ mod linux {
                 (&mut np as *mut u32).cast(),
                 (&mut nchains as *mut u32).cast(),
             ];
+            stream.track_submission(&[
+                &self.function.module.uses,
+                &grid.uses,
+                &header.uses,
+                &atoms.uses,
+                &joints.uses,
+                &moving_atoms.uses,
+                &pairs.uses,
+                &weights.uses,
+                &mc_config.uses,
+                &chain_states.uses,
+                &cur_trans.uses,
+                &cur_quat.uses,
+                &cur_torsions.uses,
+                &best_trans.uses,
+                &best_quat.uses,
+                &best_torsions.uses,
+                &trial_in_trans.uses,
+                &trial_in_quat.uses,
+                &trial_in_torsions.uses,
+                &trial_out_trans.uses,
+                &trial_out_quat.uses,
+                &trial_out_torsions.uses,
+                &trial_out_summary.uses,
+                &work_coords.uses,
+                &work_atom_grads.uses,
+                &work_vecs.uses,
+                &work_hessian.uses,
+            ])?;
             // SAFETY: Both MC entry points share this ABI. The bound mode supplies the
             // matching block geometry and shared memory, every buffer shares the active
             // context and satisfies checked stride bounds, and callers synchronize the
@@ -1636,9 +2259,11 @@ mod linux {
     }
 }
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub use linux::CudaContext;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub(crate) use linux::{
-    CudaBuffer, CudaContext, CudaDriver, CudaEvent, CudaFunction, CudaHostPinned, CudaMcKernel,
-    CudaModule, CudaStream,
+    CudaBuffer, CudaDriver, CudaEvent, CudaFunction, CudaHostPinned, CudaMcKernel, CudaModule,
+    CudaStream,
 };
 
 /// Explicitly load the driver, initialize it and enumerate hardware.

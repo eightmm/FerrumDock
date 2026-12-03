@@ -367,6 +367,7 @@ impl GpuReceptorGrid {
     }
     /// Copy the type-major grid values back to the host (synchronous).
     pub fn read_values(&self) -> Result<Vec<f32>, CudaError> {
+        self.context.ensure_submissions()?;
         let mut values = vec![0.0; self.values.len()];
         self.values.copy_to_slice(&mut values)?;
         Ok(values)
@@ -605,7 +606,7 @@ impl crate::CudaSession {
             )?;
         }
         if let Err(e) = end.record(&stream).and_then(|()| end.synchronize()) {
-            let _ = stream.synchronize();
+            stream.drain();
             return Err(e);
         }
         let kernel_ms = f64::from(begin.elapsed_ms(&end)?);
@@ -841,7 +842,7 @@ fn evaluate_with_module(
         mapping,
     )?;
     if let Err(e) = end.record(&stream).and_then(|()| end.synchronize()) {
-        let _ = stream.synchronize();
+        stream.drain();
         return Err(e);
     }
     let kernel_ms = f64::from(begin.elapsed_ms(&end)?);
@@ -1082,6 +1083,7 @@ mod tests {
         assert!(context.upgrade().is_none());
 
         let session = CudaSession::new(0).unwrap();
+        let context = Arc::downgrade(&session.context);
         let grid = session.upload_grid(header(), &[0.0; 19 * 8]).unwrap();
         let values = std::rc::Rc::downgrade(&grid.values);
         let grid_header = std::rc::Rc::downgrade(&grid.header);
@@ -1103,6 +1105,8 @@ mod tests {
         drop(mc);
         assert_eq!(values.strong_count(), 0);
         assert_eq!(grid_header.strong_count(), 0);
+        drop(session);
+        assert!(context.upgrade().is_none());
     }
 
     #[test]

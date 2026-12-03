@@ -24,6 +24,54 @@ impl ResourceBudget {
             pinned_bytes,
         }
     }
+
+    /// Sample the live device budget and retain a reserve for other allocations.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    pub fn from_live_context(
+        context: &crate::CudaContext,
+        reserve_bytes: u64,
+        pinned_bytes: u64,
+    ) -> Result<Self, crate::CudaError> {
+        let info = context.memory_info()?;
+        Ok(Self::from_device_free(
+            info.free_bytes,
+            reserve_bytes,
+            pinned_bytes,
+        ))
+    }
+}
+
+/// Read the current process's Linux `VmRSS` in bytes.
+/// Returns `None` when procfs, the field, or its value is unavailable.
+pub fn read_process_rss_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read("/proc/self/status").ok()?;
+        parse_process_rss_bytes(&status)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_process_rss_bytes(status: &[u8]) -> Option<u64> {
+    let mut matches = status
+        .split(|&byte| byte == b'\n')
+        .filter_map(|line| line.strip_prefix(b"VmRSS:"));
+    let mut fields = std::str::from_utf8(matches.next()?)
+        .ok()?
+        .split_ascii_whitespace();
+    let kib = fields.next()?;
+    if !kib.bytes().all(|byte| byte.is_ascii_digit())
+        || fields.next() != Some("kB")
+        || fields.next().is_some()
+        || matches.next().is_some()
+    {
+        return None;
+    }
+    kib.parse::<u64>().ok()?.checked_mul(1024)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,5 +231,32 @@ impl Drop for ResourceLease {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.used_vram -= self.request.vram_bytes;
         s.used_pinned -= self.request.pinned_bytes;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_process_rss_bytes;
+
+    #[test]
+    fn rss_parser_checks_field_units_duplicates_and_overflow() {
+        assert_eq!(
+            parse_process_rss_bytes(b"Name:\t\xff\nVmHWM: 42 kB\nVmRSS:\t2048 kB\n"),
+            Some(2_097_152)
+        );
+        assert_eq!(parse_process_rss_bytes(b"VmRSS: 0 kB"), Some(0));
+        for status in [
+            b"VmHWM: 100 kB".as_slice(),
+            b" VmRSS: 10 kB",
+            b"VmRSS: 1 MB",
+            b"VmRSS: 10 kB extra",
+            b"VmRSS: -1 kB",
+            b"VmRSS: +1 kB",
+            b"VmRSS: 10 kB\nVmRSS: 20 kB",
+            b"VmRSS: 18014398509481984 kB",
+            b"VmRSS: 18446744073709551616 kB",
+        ] {
+            assert_eq!(parse_process_rss_bytes(status), None, "{status:?}");
+        }
     }
 }

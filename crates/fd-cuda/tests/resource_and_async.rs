@@ -1,7 +1,7 @@
 use fd_cuda::async_exec::*;
 use fd_cuda::resource_mgr::*;
 use fd_cuda::CudaError;
-use std::collections::HashSet;
+use std::{cell::Cell, collections::HashSet, rc::Rc};
 
 fn req(v: u64, p: u64) -> ResourceRequest {
     ResourceRequest {
@@ -60,11 +60,11 @@ impl StageExecutor for Recorder {
             s.waits_on.iter().all(|d| self.issued.contains(d)),
             "stage issued before its dependency events were recorded"
         );
+        self.order.push(s.id);
+        self.issued.insert(s.id);
         if Some(s.kind) == self.fail_on {
             return Err(CudaError::InvalidInput("injected"));
         }
-        self.order.push(s.id);
-        self.issued.insert(s.id);
         Ok(())
     }
 
@@ -135,6 +135,7 @@ fn failure_propagates_to_dependents_only_without_fallback() {
     let rep_sync = execute_plan(&plan, &mut r_sync).unwrap();
     assert!(!rep_sync.batch_readable(&plan, 0));
     assert!(rep_sync.batch_readable(&plan, 1));
+    assert!(!rep_sync.all_synchronized());
     assert!(matches!(
         rep_sync.first_error(),
         Some((sid, CudaError::DriverCallFailed { code: 700, .. }))
@@ -153,7 +154,7 @@ fn failure_propagates_to_dependents_only_without_fallback() {
     let rep_d2h_fail = execute_plan(&plan1, &mut r_d2h_fail).unwrap();
     assert!(!rep_d2h_fail.batch_readable(&plan1, 0));
     assert!(rep_d2h_fail.all_synchronized());
-    assert_eq!(r_d2h_fail.synced.len(), 3);
+    assert_eq!(r_d2h_fail.synced.len(), 4);
 
     // A failed grid upload skips every kernel and readout.
     let mut r = Recorder {
@@ -165,4 +166,125 @@ fn failure_propagates_to_dependents_only_without_fallback() {
     };
     let rep = execute_plan(&plan, &mut r).unwrap();
     assert!(!rep.batch_readable(&plan, 0) && !rep.batch_readable(&plan, 1));
+}
+
+struct PartialUpload {
+    pending: bool,
+    can_drain: Rc<Cell<bool>>,
+    dropped: Rc<Cell<bool>>,
+}
+
+impl StageExecutor for PartialUpload {
+    fn issue(&mut self, stage: &Stage) -> Result<(), CudaError> {
+        assert_eq!(stage.kind, StageKind::H2dGrid);
+        self.pending = true;
+        Err(CudaError::InvalidInput("event record failed after upload"))
+    }
+
+    fn synchronize(&mut self, stage: &Stage) -> Result<(), CudaError> {
+        assert_eq!(stage.kind, StageKind::H2dGrid);
+        assert!(self.pending);
+        if !self.can_drain.get() {
+            return Err(CudaError::InvalidInput("upload drain failed"));
+        }
+        self.pending = false;
+        Ok(())
+    }
+}
+
+impl Drop for PartialUpload {
+    fn drop(&mut self) {
+        assert!(!self.pending, "in-flight upload resources were released");
+        self.dropped.set(true);
+    }
+}
+
+#[test]
+fn partial_upload_preserves_resources_and_credits_until_drain() {
+    let budget = ResourceBudget::from_device_free(128, 64, 32);
+    let plan = ExecutionPlan::pipeline(1).unwrap();
+    for keep_handle in [true, false] {
+        let manager = ResourceManager::new(budget);
+        let can_drain = Rc::new(Cell::new(false));
+        let dropped = Rc::new(Cell::new(false));
+        let executor = PartialUpload {
+            pending: false,
+            can_drain: Rc::clone(&can_drain),
+            dropped: Rc::clone(&dropped),
+        };
+        let reservation = manager.try_reserve(req(64, 32)).unwrap();
+        let mut execution = execute_plan_with_lease(&plan, executor, reservation).unwrap();
+        assert!(matches!(
+            execution.report().outcomes[0],
+            StageOutcome::Undrained {
+                error: CudaError::InvalidInput("event record failed after upload"),
+                drain_error: CudaError::InvalidInput("upload drain failed"),
+            }
+        ));
+        assert!(!execution.report().batch_readable(&plan, 0));
+        assert!(matches!(
+            execution.report().outcomes[1],
+            StageOutcome::Skipped {
+                caused_by: StageId(0)
+            }
+        ));
+        assert_eq!(manager.in_use(), (64, 32));
+        assert!(execution.drain().is_err());
+
+        if keep_handle {
+            let Err(mut execution) = execution.into_drained_parts() else {
+                panic!("undrained executor and credits were released");
+            };
+            can_drain.set(true);
+            execution.drain().unwrap();
+            assert!(execution.report().all_synchronized());
+            assert!(!execution.report().batch_readable(&plan, 0));
+            let Ok((executor, reservation)) = execution.into_drained_parts() else {
+                panic!("drained executor and credits could not be recovered");
+            };
+            drop(executor);
+            assert!(dropped.get());
+            assert_eq!(manager.in_use(), (64, 32));
+            drop(reservation);
+            assert_eq!(manager.in_use(), (0, 0));
+        } else {
+            drop(execution);
+            assert_eq!(manager.in_use(), (64, 32));
+            assert!(!dropped.get());
+            assert!(manager.try_reserve(req(1, 1)).is_err());
+        }
+    }
+}
+
+#[test]
+fn device_budget_saturates_and_process_rss_is_optional() {
+    assert_eq!(ResourceBudget::from_device_free(8, 9, 7).vram_bytes, 0);
+    let rss = read_process_rss_bytes();
+    #[cfg(target_os = "linux")]
+    if std::fs::read("/proc/self/status")
+        .is_ok_and(|status| status.windows(7).any(|field| field == b"\nVmRSS:"))
+    {
+        assert!(rss.is_some_and(|bytes| bytes % 1024 == 0));
+    }
+    #[cfg(not(target_os = "linux"))]
+    assert!(rss.is_none());
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[test]
+#[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+fn live_ws06_context_memory_info_and_budget() {
+    let session = fd_cuda::CudaSession::new(0).unwrap();
+    let info = session.context().memory_info().unwrap();
+    assert!(info.total_bytes > 0 && info.free_bytes <= info.total_bytes);
+    assert!(info.total_bytes <= session.device_info().total_memory_bytes as u64);
+    let budget = ResourceBudget::from_live_context(session.context(), 0, 4096).unwrap();
+    assert!(budget.vram_bytes <= info.total_bytes);
+    assert_eq!(budget.pinned_bytes, 4096);
+    assert_eq!(
+        ResourceBudget::from_live_context(session.context(), u64::MAX, 0)
+            .unwrap()
+            .vram_bytes,
+        0
+    );
 }

@@ -82,6 +82,7 @@ for entry in \
     fd_vina_build_grid_f32 \
     fd_vina_build_grid_checked_f32 \
     fd_vina_local_opt_bfgs_thread_f32 \
+    fd_vina_local_opt_ragged_f32 \
     fd_vina_local_opt_lbfgs_thread_f32 \
     fd_vina_local_opt_cautious_lbfgs_thread_f32 \
     fd_vina_local_opt_adadelta_thread_f32 \
@@ -135,6 +136,7 @@ cat > "${MANIFEST_OUT}" <<EOF
     "fd_vina_build_grid_f32",
     "fd_vina_build_grid_checked_f32",
     "fd_vina_local_opt_bfgs_thread_f32",
+    "fd_vina_local_opt_ragged_f32",
     "fd_vina_local_opt_lbfgs_thread_f32",
     "fd_vina_local_opt_cautious_lbfgs_thread_f32",
     "fd_vina_local_opt_adadelta_thread_f32",

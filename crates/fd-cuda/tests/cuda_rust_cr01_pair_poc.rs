@@ -103,6 +103,7 @@ fn rust_ptx_and_manifest_provenance() {
     assert!(!ptx_text.contains('\0'), "PTX must not contain NUL bytes");
     assert!(ptx_text.lines().any(|l| l.trim() == ".version 7.0"));
     assert!(ptx_text.lines().any(|l| l.trim() == ".target sm_75"));
+    let manifest = fs::read_to_string(&manifest_path).expect("read manifest.json");
     for entry in [
         "fd_vina_pair_batch_f32",
         "fd_vina_grid_pose_thread_f32",
@@ -110,6 +111,7 @@ fn rust_ptx_and_manifest_provenance() {
         "fd_vina_build_grid_f32",
         "fd_vina_build_grid_checked_f32",
         "fd_vina_local_opt_bfgs_thread_f32",
+        "fd_vina_local_opt_ragged_f32",
         "fd_vina_local_opt_lbfgs_thread_f32",
         "fd_vina_local_opt_cautious_lbfgs_thread_f32",
         "fd_vina_local_opt_adadelta_thread_f32",
@@ -122,7 +124,31 @@ fn rust_ptx_and_manifest_provenance() {
             ptx_text.contains(&format!(".visible .entry {entry}(")),
             "PTX missing .entry {entry}"
         );
+        assert!(
+            manifest.contains(&format!("\"{entry}\"")),
+            "manifest missing entry {entry}"
+        );
     }
+    let ragged_params = ptx_text
+        .split_once(".visible .entry fd_vina_local_opt_ragged_f32(")
+        .and_then(|(_, body)| body.split_once(')'))
+        .expect("ragged PTX parameter list")
+        .0;
+    let mut parameters = ragged_params
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty());
+    for _ in 0..20 {
+        assert!(parameters
+            .next()
+            .unwrap_or_default()
+            .starts_with(".param .u64 .ptr "));
+    }
+    assert!(parameters
+        .next()
+        .unwrap_or_default()
+        .starts_with(".param .u32 "));
+    assert!(parameters.next().is_none());
     assert!(ptx_text.contains("sqrt.rn.f32"));
     assert!(ptx_text.contains("ex2.approx.f32"));
 
@@ -145,7 +171,6 @@ fn rust_ptx_and_manifest_provenance() {
     }
     let source_sha = sha256_hex(sha256sum_lines.as_bytes());
 
-    let manifest = fs::read_to_string(&manifest_path).expect("read manifest.json");
     assert!(manifest.contains("\"target\": \"sm_75\""));
     assert!(manifest.contains("\"ptx_version\": \"7.0\""));
     assert!(manifest.contains("\"cuda_rust_commit\": \"32b93c104dc6e6445a9884f8e16f4862f2da951f\""));
@@ -163,6 +188,39 @@ fn rust_ptx_and_manifest_provenance() {
     let abi_h = fs::read_to_string(root.join("kernels/fd_cuda_abi.h")).expect("read fd_cuda_abi.h");
     assert!(abi_rs.contains("pub const FD_PAIR_NONFINITE: u32 = 2;"));
     assert!(abi_h.contains("#define FD_PAIR_NONFINITE 2u"));
+}
+
+#[test]
+fn rust_ptx_hot_bodies_use_fp64_only_for_grid_build() {
+    let ptx = fs::read_to_string(repo_root().join("kernels/rust-ptx/fd_cuda_kernels.ptx"))
+        .expect("read Rust PTX");
+    let mut allow_fp64 = false;
+    for (line_index, line) in ptx.lines().enumerate() {
+        let line = line.trim_start();
+        if let Some(entry) = line.strip_prefix(".visible .entry ") {
+            allow_fp64 = entry.starts_with("fd_vina_build_grid_f32(")
+                || entry.starts_with("fd_vina_build_grid_checked_f32(");
+        } else if line.starts_with(".func ") {
+            // Preserve the two existing out-of-range, cold angle fallbacks.
+            allow_fp64 = line.contains(" fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold(")
+                || line.contains(" fd_cuda_kernels__local_opt__sincos_f32_cold(");
+        } else if line == "}" {
+            allow_fp64 = false;
+        }
+
+        let mut tokens = line.split_ascii_whitespace();
+        let Some(mut opcode) = tokens.next() else {
+            continue;
+        };
+        if opcode.starts_with('@') {
+            opcode = tokens.next().expect("opcode after PTX predicate");
+        }
+        assert!(
+            allow_fp64 || !opcode.split('.').skip(1).any(|suffix| suffix == "f64"),
+            "unexpected FP64 opcode at PTX line {}: {line}",
+            line_index + 1
+        );
+    }
 }
 
 fn atom(x: f32, y: f32, z: f32, radius: f32, flags: u32) -> FdAtomSiteF32 {

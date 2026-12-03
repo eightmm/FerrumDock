@@ -757,18 +757,8 @@ struct LocalOptCudaResources {
 }
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-fn drain_local_opt_stream(stream: &crate::CudaStream, context: &crate::CudaContext) -> bool {
-    if stream.synchronize().is_ok() || context.synchronize().is_ok() {
-        return true;
-    }
-    context.stop_submissions();
-    false
-}
-
-#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 struct LocalOptInFlight<'a> {
     stream: &'a crate::CudaStream,
-    context: &'a crate::CudaContext,
     pending: &'a mut Option<crate::grid::GpuGridBufferLease>,
 }
 
@@ -782,7 +772,7 @@ impl LocalOptInFlight<'_> {
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 impl Drop for LocalOptInFlight<'_> {
     fn drop(&mut self) {
-        if self.pending.is_some() && drain_local_opt_stream(self.stream, self.context) {
+        if self.pending.is_some() && self.stream.drain() {
             *self.pending = None;
         }
     }
@@ -791,12 +781,9 @@ impl Drop for LocalOptInFlight<'_> {
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 impl Drop for GpuLocalOptWorkspace {
     fn drop(&mut self) {
-        if let Some(cuda) = self.cuda.take() {
-            if cuda.grid_in_flight.is_some() && !drain_local_opt_stream(&cuda.stream, &self.context)
-            {
-                // CUDA may still access these allocations after a failed wait.
-                std::mem::forget(cuda);
-            }
+        if let Some(cuda) = self.cuda.as_ref() {
+            // The driver retires allocations that are still busy if this wait fails.
+            cuda.stream.drain();
         }
     }
 }
@@ -1223,9 +1210,9 @@ impl GpuLocalOptWorkspace {
 
             let n = poses.len();
             let tor_len = n * nt;
-            let host_in_trans = &mut cuda.pinned_in_trans.as_mut_slice()[..n];
-            let host_in_quat = &mut cuda.pinned_in_quat.as_mut_slice()[..n];
-            let host_in_torsions = &mut cuda.pinned_in_torsions.as_mut_slice()[..tor_len];
+            let host_in_trans = &mut cuda.pinned_in_trans.as_mut_slice()?[..n];
+            let host_in_quat = &mut cuda.pinned_in_quat.as_mut_slice()?[..n];
+            let host_in_torsions = &mut cuda.pinned_in_torsions.as_mut_slice()?[..tor_len];
             for (i, pose) in poses.iter().enumerate() {
                 let [x, y, z] = pose.translation;
                 host_in_trans[i] = FdVec3F32 { x, y, z, _pad: 0.0 };
@@ -1233,7 +1220,7 @@ impl GpuLocalOptWorkspace {
                 host_in_quat[i] = FdVec4F32 { w, x, y, z };
                 host_in_torsions[i * nt..(i + 1) * nt].copy_from_slice(&pose.torsions);
             }
-            cuda.pinned_config.as_mut_slice()[0] = FdLocalOptConfigF32 {
+            cuda.pinned_config.as_mut_slice()?[0] = FdLocalOptConfigF32 {
                 pivot_x: self.pivot_ref[0],
                 pivot_y: self.pivot_ref[1],
                 pivot_z: self.pivot_ref[2],
@@ -1262,7 +1249,6 @@ impl GpuLocalOptWorkspace {
             cuda.grid_in_flight = Some(grid.buffer_lease());
             let pending = LocalOptInFlight {
                 stream: &cuda.stream,
-                context: &self.context,
                 pending: &mut cuda.grid_in_flight,
             };
             let transfer = Instant::now();
@@ -1329,10 +1315,10 @@ impl GpuLocalOptWorkspace {
             let dtoh_ms = transfer.elapsed().as_secs_f64() * 1000.0;
             pending.complete();
 
-            let host_out_trans = &cuda.pinned_out_trans.as_slice()[..n];
-            let host_out_quat = &cuda.pinned_out_quat.as_slice()[..n];
-            let host_out_torsions = &cuda.pinned_out_torsions.as_slice()[..tor_len];
-            let host_out_summary = &cuda.pinned_out_summary.as_slice()[..n];
+            let host_out_trans = &cuda.pinned_out_trans.as_slice()?[..n];
+            let host_out_quat = &cuda.pinned_out_quat.as_slice()?[..n];
+            let host_out_torsions = &cuda.pinned_out_torsions.as_slice()?[..tor_len];
+            let host_out_summary = &cuda.pinned_out_summary.as_slice()?[..n];
 
             let mut results = Vec::with_capacity(n);
             for i in 0..n {
@@ -3285,12 +3271,11 @@ pub(crate) mod tests {
             z: 0.125,
             _pad: 0.0,
         };
-        cuda.pinned_in_trans.as_mut_slice()[0] = expected;
+        cuda.pinned_in_trans.as_mut_slice().unwrap()[0] = expected;
         let partial_transfer = (|| {
             cuda.grid_in_flight = Some(grid.buffer_lease());
             let _pending = LocalOptInFlight {
                 stream: &cuda.stream,
-                context: &workspace.context,
                 pending: &mut cuda.grid_in_flight,
             };
             cuda.in_trans
@@ -3305,7 +3290,7 @@ pub(crate) mod tests {
             Err(CudaError::InvalidInput("copy exceeds buffer"))
         ));
         assert!(cuda.grid_in_flight.is_none());
-        assert_eq!(cuda.pinned_out_trans.as_slice()[0], expected);
+        assert_eq!(cuda.pinned_out_trans.as_slice().unwrap()[0], expected);
 
         let poses = wave_poses(1, ligand.joints.len(), 0.8, 0.3, 0.5);
         workspace
