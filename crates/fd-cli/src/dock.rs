@@ -485,14 +485,24 @@ fn derive_stereo_constraints(
         }
         let mut neighbors: Vec<usize> = adj.iter().map(|&(nb, _, _)| nb).collect();
         neighbors.sort_unstable();
+        let elem = ligand.atoms[heavy_indices[hi]].element;
         let (vol, implicit_hydrogen) = match (neighbors.len(), attached_h[hi]) {
-            (4, 0) => (
-                heavy_signed_tetra_volume(&heavy_coords, hi, &neighbors, false),
-                false,
-            ),
+            // 4-coordinate tetrahedral C/N+/P/S/Si (excludes unknown/metal coordination).
+            (4, 0)
+                if matches!(
+                    elem,
+                    Element::C | Element::N | Element::P | Element::S | Element::Si
+                ) =>
+            {
+                (
+                    heavy_signed_tetra_volume(&heavy_coords, hi, &neighbors, false),
+                    false,
+                )
+            }
             // Handles both explicit-H degree-3 centers (attached_h == 1) and
-            // united-atom CH chiral centers (attached_h == 0).
-            (3, 0 | 1) => (
+            // united-atom CH chiral centers (attached_h == 0); excludes pyramidal
+            // trivalent amines (Element::N) which invert configuration freely.
+            (3, 0 | 1) if matches!(elem, Element::C | Element::Si) => (
                 heavy_signed_tetra_volume(&heavy_coords, hi, &neighbors, true),
                 true,
             ),
@@ -504,9 +514,11 @@ fn derive_stereo_constraints(
         let comp = component_ids_without(hi, heavy_adj);
         let mut has_acyclic_duplicate = false;
         let mut repeated_ring_comps = Vec::new();
+        let mut equal_pair_count = 0usize;
         for (i, &a) in neighbors.iter().enumerate() {
             for &b in &neighbors[i + 1..] {
                 if heavy_colors[a] == heavy_colors[b] {
+                    equal_pair_count += 1;
                     if comp[a] != comp[b] {
                         // Two constitutionally equivalent neighbors in separate
                         // components of G \ {hi} (e.g. tert-butyl, i-Pr, gem-Me2).
@@ -521,7 +533,10 @@ fn derive_stereo_constraints(
                 break;
             }
         }
-        if has_acyclic_duplicate {
+        // A center with 3+ mutually equivalent neighbors (equal_pair_count > 1, such as
+        // adamantane or bicyclo[2.2.2]octane bridgeheads) or two independent equivalent
+        // pairs cannot be stereogenic or para-stereogenic.
+        if has_acyclic_duplicate || equal_pair_count > 1 {
             continue;
         }
         candidates.push(TetraCandidate {
@@ -1459,6 +1474,11 @@ impl PoseSearchEvaluator for GpuGridEvaluator<'_> {
             return Vec::new();
         }
         if self.fatal_cuda_error.borrow().is_some() {
+            self.failed_energy_only_evaluations.set(
+                self.failed_energy_only_evaluations
+                    .get()
+                    .saturating_add(poses.len()),
+            );
             return (0..poses.len())
                 .map(|_| Err(EvalError::InvalidInput("CUDA execution previously failed")))
                 .collect();
@@ -1502,13 +1522,6 @@ impl PoseSearchEvaluator for GpuGridEvaluator<'_> {
                 orientation: quat,
                 torsions,
             });
-        }
-
-        if valid_starts.is_empty() {
-            return outcomes
-                .into_iter()
-                .map(|entry| entry.expect("all batch entries populated"))
-                .collect();
         }
 
         // Evaluate the exact start pose on device (0 optimizer steps: max_evaluations = 1).
@@ -6679,11 +6692,23 @@ mod tests {
                     "pose must not be mutated (max_coord_diff={max_coord_diff})"
                 );
             }
+            // Host-side invalid poses increment failed_energy_only_evaluations without launching CUDA.
+            let invalid_only = vec![Pose {
+                translation: poses[0].translation,
+                orientation: poses[0].orientation,
+                torsions: vec![0.0; poses[0].torsions.len() + 3],
+            }];
+            assert!(gpu_eval.evaluate_batch(&invalid_only)[0].is_err());
+            assert_eq!(gpu_eval.failed_energy_only_evaluations.get(), 1);
             // Once fatal_cuda_error is latched, subsequent batches must fail explicitly.
             *gpu_eval.fatal_cuda_error.borrow_mut() =
                 Some("injected fatal device error".to_owned());
             let aborted_evals = gpu_eval.evaluate_batch(&poses);
             assert!(aborted_evals.iter().all(Result::is_err));
+            assert_eq!(
+                gpu_eval.failed_energy_only_evaluations.get(),
+                1 + poses.len()
+            );
             assert!(gpu_eval
                 .optimize_batch(&poses, &LocalOptConfig::default(), &[4, 4])
                 .is_err());
@@ -6935,6 +6960,124 @@ mod tests {
             .unwrap();
             assert_eq!(dm13_info.automorphism_count, expected, "1,3-dmch z2={z2}");
         }
+        // (3c) Pyramidal trivalent amines invert freely: 1,4-dimethylpiperidine -> 2, 1,4-dimethylpiperazine -> 4
+        let mut pip_atoms = mch_atoms.clone();
+        pip_atoms.push((Element::C, Vec3::new(-1.4, 0.0, -1.75)));
+        pip_atoms[0].0 = Element::N;
+        let mut pip_bonds = mch_bonds.clone();
+        pip_bonds.push((3, 7, fd_chem::BondOrder::Single));
+        let pip_mol = make_synthetic_molecule_from_template(&template, &pip_atoms, &pip_bonds);
+        assert_eq!(
+            build_rmsd_metric(
+                &pip_mol,
+                &(0..8).collect::<Vec<_>>(),
+                RmsdMetricKind::Symmetry
+            )
+            .unwrap()
+            .automorphism_count,
+            2
+        );
+        let mut pipz_atoms = pip_atoms;
+        pipz_atoms[3].0 = Element::N;
+        let pipz_mol = make_synthetic_molecule_from_template(&template, &pipz_atoms, &pip_bonds);
+        assert_eq!(
+            build_rmsd_metric(
+                &pipz_mol,
+                &(0..8).collect::<Vec<_>>(),
+                RmsdMetricKind::Symmetry
+            )
+            .unwrap()
+            .automorphism_count,
+            4
+        );
+        // (3d) Bridged motifs: adamantane -> 24, bicyclo[2.2.2]octane -> 12, norbornane -> 2
+        let bh = [
+            Vec3::new(1.4, 1.4, 1.4),
+            Vec3::new(1.4, -1.4, -1.4),
+            Vec3::new(-1.4, 1.4, -1.4),
+            Vec3::new(-1.4, -1.4, 1.4),
+        ];
+        let mut adam_atoms: Vec<(Element, Vec3)> = bh.iter().map(|&p| (Element::C, p)).collect();
+        let mut adam_bonds = Vec::new();
+        for i in 0..4 {
+            for j in (i + 1)..4 {
+                let m = adam_atoms.len();
+                adam_atoms.push((
+                    Element::C,
+                    (bh[i] + bh[j]).try_normalize(1e-6).unwrap() * 1.6,
+                ));
+                adam_bonds.push((i, m, fd_chem::BondOrder::Single));
+                adam_bonds.push((j, m, fd_chem::BondOrder::Single));
+            }
+        }
+        let adam_mol = make_synthetic_molecule_from_template(&template, &adam_atoms, &adam_bonds);
+        assert_eq!(
+            build_rmsd_metric(
+                &adam_mol,
+                &(0..10).collect::<Vec<_>>(),
+                RmsdMetricKind::Symmetry
+            )
+            .unwrap()
+            .automorphism_count,
+            24
+        );
+        let mut b222_atoms = vec![
+            (Element::C, Vec3::new(0.0, 0.0, 1.3)),
+            (Element::C, Vec3::new(0.0, 0.0, -1.3)),
+        ];
+        let mut b222_bonds = Vec::new();
+        for k in 0..3 {
+            let ang = (k as f64) * 2.0 * std::f64::consts::PI / 3.0;
+            let x = 1.2 * ang.cos();
+            let y = 1.2 * ang.sin();
+            let a = b222_atoms.len();
+            b222_atoms.push((Element::C, Vec3::new(x, y, 0.5)));
+            b222_atoms.push((Element::C, Vec3::new(x, y, -0.5)));
+            b222_bonds.push((0, a, fd_chem::BondOrder::Single));
+            b222_bonds.push((a, a + 1, fd_chem::BondOrder::Single));
+            b222_bonds.push((a + 1, 1, fd_chem::BondOrder::Single));
+        }
+        let b222_mol = make_synthetic_molecule_from_template(&template, &b222_atoms, &b222_bonds);
+        assert_eq!(
+            build_rmsd_metric(
+                &b222_mol,
+                &(0..8).collect::<Vec<_>>(),
+                RmsdMetricKind::Symmetry
+            )
+            .unwrap()
+            .automorphism_count,
+            12
+        );
+        let norb_atoms = [
+            (Element::C, Vec3::new(0.0, 1.1, 0.0)),
+            (Element::C, Vec3::new(0.0, -1.1, 0.0)),
+            (Element::C, Vec3::new(0.0, 0.0, 1.2)),
+            (Element::C, Vec3::new(1.1, 0.7, -0.3)),
+            (Element::C, Vec3::new(1.1, -0.7, -0.3)),
+            (Element::C, Vec3::new(-1.1, 0.7, -0.3)),
+            (Element::C, Vec3::new(-1.1, -0.7, -0.3)),
+        ];
+        let norb_bonds = [
+            (0, 2, fd_chem::BondOrder::Single),
+            (1, 2, fd_chem::BondOrder::Single),
+            (0, 3, fd_chem::BondOrder::Single),
+            (3, 4, fd_chem::BondOrder::Single),
+            (4, 1, fd_chem::BondOrder::Single),
+            (0, 5, fd_chem::BondOrder::Single),
+            (5, 6, fd_chem::BondOrder::Single),
+            (6, 1, fd_chem::BondOrder::Single),
+        ];
+        let norb_mol = make_synthetic_molecule_from_template(&template, &norb_atoms, &norb_bonds);
+        assert_eq!(
+            build_rmsd_metric(
+                &norb_mol,
+                &(0..7).collect::<Vec<_>>(),
+                RmsdMetricKind::Symmetry
+            )
+            .unwrap()
+            .automorphism_count,
+            2
+        );
 
         // (4) C(CF3)4 has 0 stereogenic centers (all 4 CF3 substituents are equivalent under
         //     1-WL refinement), giving 4! * (3!)^4 = 31,104 automorphisms (> 1024 cap), so
