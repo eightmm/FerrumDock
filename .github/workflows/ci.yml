@@ -26,7 +26,9 @@ jobs:
       - name: CPU numerical and CLI tests
         run: cargo test --workspace --locked --offline
       - name: Benchmark harness unit tests
-        run: cargo test -p fd-cuda --example fd009_optimizer_bench --locked --offline
+        run: |
+          cargo test -p fd-cuda --example fd009_optimizer_bench --locked --offline
+          cargo test -p fd-cli --example search_policy_bench --locked --offline
       - name: Build CLI
         run: cargo build --release --locked --offline -p fd-cli
       - name: Reference smoke checks

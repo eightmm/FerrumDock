@@ -3,11 +3,15 @@ on:
   push:
     paths:
       - 'benchmarks/compare_engines.py'
+      - 'benchmarks/search_policy_comparison.py'
+      - 'benchmarks/results/search_policy_cpu_2026-12-03/**'
       - 'benchmarks/tests/**'
       - '.github/workflows/benchmark-policy.yml'
   pull_request:
     paths:
       - 'benchmarks/compare_engines.py'
+      - 'benchmarks/search_policy_comparison.py'
+      - 'benchmarks/results/search_policy_cpu_2026-12-03/**'
       - 'benchmarks/tests/**'
       - '.github/workflows/benchmark-policy.yml'
 permissions:
@@ -20,5 +24,10 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
       - name: Dependency-free policy and metric tests
         run: |
-          python3 -m py_compile benchmarks/compare_engines.py
+          python3 -m py_compile benchmarks/compare_engines.py benchmarks/search_policy_comparison.py
           python3 -m unittest discover -s benchmarks/tests -v
+          python3 benchmarks/search_policy_comparison.py --self-test
+      - name: Validate committed search-policy evidence
+        run: |
+          python3 benchmarks/search_policy_comparison.py benchmarks/results/search_policy_cpu_2026-12-03/equal_evaluations.jsonl.xz > /dev/null
+          python3 benchmarks/search_policy_comparison.py benchmarks/results/search_policy_cpu_2026-12-03/equal_search_time.jsonl.xz > /dev/null

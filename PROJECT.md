@@ -107,6 +107,17 @@ their presence does not add CLI subcommands or imply end-to-end validation:
   tool. These modules have unit or integration coverage, not evidence of a
   supported CLI workflow or a benchmarked speedup.
 
+A separate controlled CPU search pilot (2026-12-03, runtime source `105f29b`)
+adds shared explicit initial poses and an instrumented example comparing MC,
+LGA and CSA on four prepared fixtures. All 432 fixed-evaluation/fixed-search-time
+runs were completed and audited. LGA led Top-1 recovery in this small pilot;
+CSA showed different per-complex and Top-9 behavior. Native interrupted-local
+evaluation accounting remains approximate, and no search/local-optimizer
+default or GPU capability is promoted. The production integration and broader
+validation gates remain open.
+[CPU comparison report](benchmarks/search_policy_cpu_report.md),
+[frozen protocol](benchmarks/search_policy_protocol.md).
+
 `screen` resolves argument, manifest-content and output-conflict checks
 (exit 2) before probing a multi-device list. Missing/unreadable manifest
 files and CUDA discovery or invisible ordinals are execution errors (exit 1).

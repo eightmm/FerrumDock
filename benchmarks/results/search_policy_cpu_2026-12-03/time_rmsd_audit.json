@@ -1,0 +1,60 @@
+{
+  "schema": "fd-search-policy-rmsd-audit-v1",
+  "status": "pass",
+  "audited_at_utc": "2026-12-03T12:17:00.549952+00:00",
+  "input_path": "/workspace/scratch/50c959fbd71a/ferrumdock-bench-work/final_equal_search_time.jsonl",
+  "input_sha256": "f49a37bbac36a2e2106a4b1e6f8302be0ca6fed260b33b6e5b2f2b40827b7110",
+  "script_sha256": "5b07e844cc6ab11d40413398349d4f72ba087784f950b25dec1b9571ea957302",
+  "source_revision": "105f29b60f2b1e2b4d2db763772d15a426924f83",
+  "harness_source_sha256": "6a48df6c4250dfcd2e760d52f6036e82214b3b39299a39d69e516d6bd291cb09",
+  "python_version": "3.12.16",
+  "numpy_version": "2.3.5",
+  "runs": 216,
+  "candidates": 3644,
+  "invalid_geometry": 83,
+  "summary_field_checks": 5616,
+  "cluster_pair_checks": 14116,
+  "max_direct_rmsd_error_A": 3.552713678800501e-15,
+  "max_graph_rmsd_error_A": 3.552713678800501e-15,
+  "max_geometry_numeric_error_A": 4.440892098500626e-16,
+  "comparison_tolerance_A": 1e-10,
+  "completion": true,
+  "fixtures": {
+    "3ptb": {
+      "atom_count": 12,
+      "heavy_atom_count": 9,
+      "exact_retained_graph_automorphism_count": 2,
+      "input_hashes_verified": true,
+      "raw_prepared_crystal_serial_mappings_verified": true
+    },
+    "1stp": {
+      "atom_count": 19,
+      "heavy_atom_count": 16,
+      "exact_retained_graph_automorphism_count": 1,
+      "input_hashes_verified": true,
+      "raw_prepared_crystal_serial_mappings_verified": true
+    },
+    "1hsg": {
+      "atom_count": 49,
+      "heavy_atom_count": 45,
+      "exact_retained_graph_automorphism_count": 12,
+      "input_hashes_verified": true,
+      "raw_prepared_crystal_serial_mappings_verified": true
+    },
+    "10gs": {
+      "atom_count": 39,
+      "heavy_atom_count": 33,
+      "exact_retained_graph_automorphism_count": 4,
+      "input_hashes_verified": true,
+      "raw_prepared_crystal_serial_mappings_verified": true
+    }
+  },
+  "rmsd_scope": "Independent scalar/numpy receptor-frame RMSD against checked-in crystal atom serials, no centering or alignment; exact retained-heavy graph automorphisms independently enumerated from sidecar topology and PDBQT labels.",
+  "summary_scope": "Top1 and topK recomputed from each separately labeled common/native returned candidate list; output objective order, unique candidate IDs, consecutive ranks and pairwise clustering separation verified.",
+  "geometry_scope": "Finite coordinates/pose, unit quaternion, retained all-atom bond drift <=1e-4 A, nonbonded separation >=0.5 A and box violation <=1e-3 A independently checked.",
+  "limitations": [
+    "Retained graph symmetry is not a complete stereochemical equivalence guarantee.",
+    "Full observer pool is not serialized: greedy selection against every discarded pool candidate is source-reviewed, not independently reconstructed from output.",
+    "Reported Vina energies are not recomputed; summary energy fields are checked against selected candidate fields."
+  ]
+}

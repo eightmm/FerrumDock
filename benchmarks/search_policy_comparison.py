@@ -1,0 +1,814 @@
+#!/usr/bin/env python3
+"""Fail-closed audit and descriptive aggregation of search_policy_bench JSONL.
+
+No third-party packages are required. This program never runs docking. Example:
+    python3 benchmarks/search_policy_comparison.py runs.jsonl.xz \
+        --summary-json summary.json --markdown summary.md
+
+Outputs are created exclusively: existing evidence is never overwritten. The
+embedded acceptance tests run with --self-test. Equal-evaluation repetitions
+must have identical outcomes before they are collapsed for quality. Deadline
+repetitions can differ and remain explicitly labelled repeated observations.
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import copy
+import gzip
+import hashlib
+import itertools
+import json
+import lzma
+import math
+from pathlib import Path
+import statistics
+import struct
+import sys
+import unittest
+
+
+ARMS = ("mc-chains-v1", "lga-v1", "csa-v1")
+ARM_NAMES = dict(zip(ARMS, ("MC", "LGA", "CSA")))
+SELECTIONS = ("common", "native")
+SCHEMA = "fd-search-policy-cpu-v1"
+COMPLETE_STATUSES = {"ok", "no_common_candidate"}
+STATUSES = COMPLETE_STATUSES | {"search_error", "initialization_deadline_exhausted"}
+TIME_FIELDS = (
+    "search_ms", "local_optimization_ms", "common_selection_ms",
+    "search_plus_selection_ms", "metric_and_candidate_serialization_ms",
+    "amortized_prepared_task_ms", "standalone_prepared_task_estimate_ms",
+)
+COUNT_FIELDS = (
+    "measured_joint_evaluations", "unused_evaluation_cap",
+    "measured_energy_only_evaluations", "unknown_evaluation_work",
+    "backend_evaluation_errors", "prevented_calls_at_cap", "local_solves",
+    "local_errors", "measured_calls_in_failed_solves", "common_pool_count",
+)
+REQUIRED_INPUTS = {
+    "receptor.fdmol", "ligand.fdmol", "receptor.pdbqt", "ligand.pdbqt",
+    "box.json", "crystal_ligand_heavy.json",
+}
+
+
+class ValidationError(ValueError):
+    """The artifact cannot support the advertised paired comparison."""
+
+
+def require(condition, message):
+    if not condition:
+        raise ValidationError(message)
+
+
+def integer(value, label, minimum=0):
+    require(type(value) is int and value >= minimum, f"{label}: expected integer >= {minimum}")
+    return value
+
+
+def number(value, label, minimum=None):
+    require(type(value) in (int, float) and math.isfinite(value), f"{label}: expected finite number")
+    require(minimum is None or value >= minimum, f"{label}: below {minimum}")
+    return value
+
+
+def boolean(value, label):
+    require(type(value) is bool, f"{label}: expected boolean")
+    return value
+
+
+def digest(value, label):
+    require(isinstance(value, str) and len(value) == 64
+            and all(c in "0123456789abcdef" for c in value), f"{label}: invalid SHA-256")
+    return value
+
+
+def close(actual, expected, label):
+    if expected is None:
+        require(actual is None, f"{label}: expected null")
+    else:
+        number(actual, label)
+        require(math.isclose(actual, expected, rel_tol=1e-9, abs_tol=1e-9),
+                f"{label}: {actual!r} disagrees with recomputed {expected!r}")
+
+
+def unique(values, label):
+    require(isinstance(values, list) and values, f"{label}: expected nonempty list")
+    require(len(set(values)) == len(values), f"{label}: duplicate values")
+    return values
+
+
+def coords(value, length, label):
+    require(isinstance(value, list) and len(value) == length, f"{label}: wrong coordinate count")
+    for point in value:
+        require(isinstance(point, list) and len(point) == 3, f"{label}: expected xyz coordinates")
+        for component in point:
+            number(component, label)
+
+
+def pose(value, torsions, label):
+    require(isinstance(value, dict), f"{label}: expected pose object")
+    for key, size in (("translation_angstrom", 3), ("quaternion_wxyz", 4), ("torsions_rad", torsions)):
+        require(isinstance(value.get(key), list) and len(value[key]) == size, f"{label}.{key}: wrong size")
+        for component in value[key]:
+            number(component, f"{label}.{key}")
+
+
+def cohort_digest(input_hashes, raw_starts):
+    """Reproduce the Rust typed, length-delimited cohort digest, including +0."""
+    h = hashlib.sha256(b"fd-search-cohort-v1\0")
+    h.update(json.dumps(input_hashes, ensure_ascii=False, separators=(",", ":")).encode())
+    h.update(struct.pack("<Q", len(raw_starts)))
+    for start in raw_starts:
+        p = start["pose"]
+        h.update(struct.pack("<Q", len(p["torsions_rad"])))
+        for value in p["translation_angstrom"] + p["quaternion_wxyz"] + p["torsions_rad"]:
+            h.update(struct.pack("<d", value + 0.0))
+    return h.hexdigest()
+
+
+def no_duplicate_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, f"duplicate JSON object key: {key}")
+        result[key] = value
+    return result
+
+
+def reject_constant(value):
+    raise ValidationError(f"nonfinite JSON value: {value}")
+
+
+def load_records(path):
+    opener = {".gz": gzip.open, ".xz": lzma.open}.get(path.suffix, open)
+    records = []
+    decoded_hash = hashlib.sha256()
+    with opener(path, "rb") as stream:
+        for line_number, raw in enumerate(stream, 1):
+            decoded_hash.update(raw)
+            try:
+                row = json.loads(raw, object_pairs_hook=no_duplicate_keys, parse_constant=reject_constant)
+                require(isinstance(row, dict), "record must be an object")
+            except (ValueError, UnicodeError) as error:
+                raise ValidationError(f"line {line_number}: {error}") from error
+            records.append(row)
+    return records, decoded_hash.hexdigest()
+
+
+def rmsd(a, b, permutation=None):
+    if permutation is None:
+        permutation = range(len(a))
+    return math.sqrt(sum(sum((x - y) ** 2 for x, y in zip(point, b[j]))
+                         for point, j in zip(a, permutation)) / len(a))
+
+
+def validate_fixture(f):
+    label = f"fixture {f['complex']}"
+    n = integer(f.get("atom_count"), label + ".atom_count", 1)
+    heavy_count = integer(f.get("heavy_atom_count"), label + ".heavy_atom_count", 1)
+    integer(f.get("active_torsions"), label + ".active_torsions")
+    hashes = f.get("input_sha256")
+    require(isinstance(hashes, dict) and set(hashes) == REQUIRED_INPUTS, label + ": incomplete input hashes")
+    for key, value in hashes.items():
+        digest(value, label + "." + key)
+    heavy = unique(f.get("heavy_atom_indices"), label + ".heavy_atom_indices")
+    require(len(heavy) == heavy_count and all(type(i) is int and 0 <= i < n for i in heavy),
+            label + ": invalid heavy-atom index map")
+    serials = unique(f.get("atom_serials"), label + ".atom_serials")
+    require(len(serials) == n, label + ": atom serial count mismatch")
+    coords(f.get("reference_heavy_coords_angstrom"), heavy_count, label + ".reference")
+    coords(f.get("prepared_atom_coords_angstrom"), n, label + ".prepared")
+    permutations = f.get("graph_automorphisms")
+    require(isinstance(permutations, list) and permutations, label + ": missing graph permutations")
+    require(len(permutations) == f.get("graph_automorphism_count"), label + ": permutation count mismatch")
+    for permutation in permutations:
+        require(isinstance(permutation, list) and all(type(i) is int for i in permutation)
+                and sorted(permutation) == list(range(heavy_count)), label + ": invalid permutation")
+    require(list(range(heavy_count)) in permutations, label + ": identity permutation missing")
+    boolean(f.get("retained_graph_automorphisms_exact"), label + ".automorphisms_exact")
+    for key in ("load_graph_and_reference_ms", "grid_build_ms", "total_shared_setup_ms"):
+        number(f.get(key), label + "." + key, 0)
+
+
+def validate_candidates(run, selection, candidates, fixture, protocol):
+    label = run["run_id"] + "." + selection
+    quality = run.get(selection + "_output")
+    require(isinstance(quality, dict), label + ": missing quality object")
+    count = integer(quality.get("returned_count"), label + ".returned_count")
+    require(count <= protocol["top_k"] and len(candidates) == count, label + ": candidate count mismatch")
+    require([c.get("rank") for c in candidates] == list(range(1, count + 1)), label + ": ranks are not 1..K")
+    direct, graph, valid = [], [], []
+    prior_objective = -math.inf
+    for candidate in candidates:
+        tag = label + f".rank{candidate['rank']}"
+        for key in ("rank", "candidate_id", "chain_id", "proposal_index", "local_joint_evaluations", "geometry_violations"):
+            integer(candidate.get(key), tag + "." + key)
+        pose(candidate.get("pose"), fixture["active_torsions"], tag)
+        coords(candidate.get("atom_coords_angstrom"), fixture["atom_count"], tag)
+        points = [candidate["atom_coords_angstrom"][i] for i in fixture["heavy_atom_indices"]]
+        reference = fixture["reference_heavy_coords_angstrom"]
+        d = rmsd(points, reference)
+        g = min(rmsd(points, reference, p) for p in fixture["graph_automorphisms"])
+        close(candidate.get("direct_rmsd_angstrom"), d, tag + ".direct_rmsd")
+        close(candidate.get("retained_graph_rmsd_angstrom"), g, tag + ".graph_rmsd")
+        objective = number(candidate.get("search_objective_kcal_mol"), tag + ".objective")
+        require(objective >= prior_objective, label + ": candidates are not objective sorted")
+        prior_objective = objective
+        components = [number(candidate.get(k), tag + "." + k) for k in (
+            "intermolecular_kcal_mol", "intramolecular_kcal_mol", "box_penalty_kcal_mol", "constraint_penalty_kcal_mol")]
+        close(objective, sum(components), tag + ".objective_components")
+        number(candidate.get("reported_vina_score_kcal_mol"), tag + ".reported_score")
+        number(candidate.get("intramolecular_reference_kcal_mol"), tag + ".intra_reference")
+        is_valid = boolean(candidate.get("geometry_valid"), tag + ".geometry_valid")
+        require(is_valid == (candidate["geometry_violations"] == 0), tag + ": inconsistent geometry validity")
+        for key, bound in (("max_bond_deviation_angstrom", 1e-4), ("max_all_atom_box_violation_angstrom", 1e-3)):
+            value = number(candidate.get(key), tag + "." + key, 0)
+            require(not is_valid or value <= bound + 1e-12, tag + ": valid geometry exceeds tolerance")
+        require(candidate.get("local_termination") != "LineSearchFailed", tag + ": ineligible local result retained")
+        direct.append(d)
+        graph.append(g)
+        valid.append(is_valid)
+    threshold = protocol["success_rmsd_angstrom"]
+    for key, expected in (
+        ("top1_objective_kcal_mol", candidates[0]["search_objective_kcal_mol"] if count else None),
+        ("top1_reported_vina_score_kcal_mol", candidates[0]["reported_vina_score_kcal_mol"] if count else None),
+        ("top1_direct_rmsd_angstrom", direct[0] if count else None),
+        ("top1_retained_graph_rmsd_angstrom", graph[0] if count else None),
+        ("topk_best_direct_rmsd_angstrom", min(direct) if count else None),
+        ("topk_best_retained_graph_rmsd_angstrom", min(graph) if count else None),
+    ):
+        close(quality.get(key), expected, label + "." + key)
+    expected_flags = {
+        "top1_success_2a": bool(count and graph[0] <= threshold),
+        "topk_success_2a": any(v <= threshold for v in graph),
+        "top1_geometry_valid": bool(count and valid[0]),
+        "top1_valid_success_2a": bool(count and valid[0] and graph[0] <= threshold),
+        "topk_valid_success_2a": any(v and g <= threshold for v, g in zip(valid, graph)),
+    }
+    for key, expected in expected_flags.items():
+        require(boolean(quality.get(key), label + "." + key) == expected, label + "." + key + ": inconsistent flag")
+    require(integer(quality.get("geometry_valid_count"), label + ".geometry_valid_count") == sum(valid),
+            label + ": geometry count mismatch")
+
+
+def budget_value(run, mode):
+    return run["evaluation_cap"] if mode == "evaluations" else run["time_budget_ms"]
+
+
+def outcome_signature(run, selections):
+    # Times and execution order can differ; accounting, poses and quality cannot
+    # differ when only an equal-evaluation timing repetition changes.
+    fields = COUNT_FIELDS + (
+        "status", "error", "stop_reason", "local_terminations", "initial_starts_observed",
+        "initial_starts_match", "observed_initial_sha256", "controller_joint_evaluations",
+        "controller_energy_only_evaluations", "controller_matches_measured", "initial_slots_initialized",
+        "initial_slots_failed", "initial_attempts", "proposals_attempted", "proposals_local_failure",
+        "proposals_infeasible", "common_output", "native_output", "resolved_native_policy",
+    )
+    return {"run": {k: run.get(k) for k in fields}, "candidates": selections}
+
+
+def validate_records(records):
+    require(len(records) >= 2, "empty or truncated artifact")
+    require(records[0].get("record") == "protocol", "protocol must be first")
+    require(records[-1].get("record") == "completion" and records[-1].get("completed") is True,
+            "artifact has no successful final completion record")
+    counts = collections.Counter(r.get("record") for r in records)
+    require(set(counts) <= {"protocol", "fixture", "cohort", "run", "candidate", "completion"}, "unknown record type")
+    require(counts["protocol"] == counts["completion"] == 1, "duplicate protocol or completion")
+    p = records[0]
+    require(p.get("schema") == SCHEMA, "unsupported schema")
+    require(isinstance(p.get("source_revision"), str) and p["source_revision"], "missing source revision")
+    digest(p.get("harness_source_sha256"), "protocol.harness_source_sha256")
+    complexes = unique(p.get("complexes"), "protocol.complexes")
+    require(all(isinstance(c, str) and c for c in complexes), "invalid complex identifier")
+    seeds = unique(p.get("seeds"), "protocol.seeds")
+    for seed in seeds:
+        integer(seed, "seed")
+    for key in ("starts", "local_evaluations", "local_max_iterations", "repeats", "top_k", "grid_threads"):
+        integer(p.get(key), "protocol." + key, 1)
+    close(p.get("success_rmsd_angstrom"), 2.0, "protocol.success_rmsd_angstrom")
+    require(p.get("max_init_retries") == 0, "initial retries would invalidate shared-start comparison")
+    mode = p.get("budget_mode", "evaluations")
+    require(mode in ("evaluations", "search_time"), "unsupported budget mode")
+    caps = unique(p.get("evaluation_caps"), "protocol.evaluation_caps")
+    for cap in caps:
+        integer(cap, "evaluation cap", 1)
+    budgets = caps if mode == "evaluations" else unique(p.get("time_budgets_ms"), "protocol.time_budgets_ms")
+    if mode == "search_time":
+        for deadline in budgets:
+            require(number(deadline, "time budget", 0) > 0, "time budget must be positive")
+        require(caps == [p.get("time_evaluation_cap")], "time mode must have one declared safety evaluation cap")
+    expected = set(itertools.product(complexes, seeds, budgets, range(p["repeats"]), ARMS))
+    require(integer(p.get("expected_runs"), "protocol.expected_runs") == len(expected), "declared expected_runs is inconsistent")
+    fixtures, cohorts, runs = {}, {}, {}
+    candidates = collections.defaultdict(lambda: {s: [] for s in SELECTIONS})
+    for record in records[1:-1]:
+        kind = record["record"]
+        if kind == "fixture":
+            name = record.get("complex")
+            require(name in complexes and name not in fixtures, "unexpected or duplicate fixture")
+            validate_fixture(record)
+            fixtures[name] = record
+        elif kind == "cohort":
+            key = (record.get("complex"), record.get("seed"))
+            require(key in set(itertools.product(complexes, seeds)) and key not in cohorts, "unexpected or duplicate cohort")
+            cohorts[key] = record
+        elif kind == "run":
+            run_id = record.get("run_id")
+            require(isinstance(run_id, str) and run_id not in runs, "missing or duplicate run_id")
+            runs[run_id] = record
+        elif kind == "candidate":
+            run_id, selection = record.get("run_id"), record.get("selection")
+            require(run_id in runs and selection in SELECTIONS, "candidate has no preceding run or invalid selection")
+            scope = ("observer_capture_ordinal_not_native_lineage" if selection == "common" else "native_strategy_candidate_lineage")
+            require(record.get("identity_scope") == scope, "candidate identity scope mismatch")
+            require(isinstance(record.get("candidate"), dict), "missing candidate object")
+            candidates[run_id][selection].append(record["candidate"])
+    require(set(fixtures) == set(complexes), "missing fixture records")
+    require(set(cohorts) == set(itertools.product(complexes, seeds)), "missing cohort records")
+    for (name, seed), cohort in cohorts.items():
+        raw = cohort.get("raw_starts")
+        require(isinstance(raw, list) and len(raw) == p["starts"], f"{name}/{seed}: wrong raw start count")
+        for slot, start in enumerate(raw):
+            require(integer(start.get("slot"), "cohort slot") == slot, "cohort start slot order mismatch")
+            pose(start.get("pose"), fixtures[name]["active_torsions"], "cohort pose")
+            coords(start.get("atom_coords_angstrom"), fixtures[name]["atom_count"], "cohort coordinates")
+        require(digest(cohort.get("cohort_sha256"), "cohort digest") == cohort_digest(fixtures[name]["input_sha256"], raw),
+                f"{name}/{seed}: raw starts do not reproduce cohort hash")
+    actual, units = set(), collections.defaultdict(list)
+    for run_id, run in runs.items():
+        require(run.get("budget_mode", "evaluations") == mode, run_id + ": budget mode mismatch")
+        cap = integer(run.get("evaluation_cap"), run_id + ".evaluation_cap", 1)
+        value = budget_value(run, mode)
+        key = (run.get("complex"), run.get("seed"), value, run.get("repeat"), run.get("strategy"))
+        require(key in expected and key not in actual, run_id + ": duplicate or unexpected planned run")
+        actual.add(key)
+        name, seed, _, repeat, arm = key
+        integer(seed, run_id + ".seed")
+        integer(repeat, run_id + ".repeat")
+        prefix, suffix = f"{name}-{seed}-", f"-{repeat}-{arm}"
+        require(run_id.startswith(prefix) and run_id.endswith(suffix), run_id + ": inconsistent run identity")
+        middle = run_id[len(prefix):-len(suffix)]
+        if mode == "evaluations":
+            require(middle == str(cap) and run.get("time_budget_ms") is None, run_id + ": invalid evaluation-budget identity")
+        else:
+            require(cap == p["time_evaluation_cap"] and middle.startswith("time") and middle.endswith("ms"),
+                    run_id + ": invalid deadline identity or cap")
+            try:
+                close(float(middle[4:-2]), value, run_id + ".identity_deadline")
+            except ValueError as error:
+                raise ValidationError(run_id + ": invalid deadline in run_id") from error
+        order = integer(run.get("execution_order"), run_id + ".execution_order")
+        expected_arm = ARMS[(seeds.index(seed) + budgets.index(value) + repeat + order) % 3]
+        require(order < 3 and expected_arm == arm, run_id + ": arm rotation does not match protocol")
+        require(run.get("status") in STATUSES, run_id + ": missing terminal status")
+        cohort = cohorts[name, seed]
+        require(run.get("cohort_sha256") == cohort["cohort_sha256"], run_id + ": cohort mismatch")
+        observed = integer(run.get("initial_starts_observed"), run_id + ".initial_starts_observed")
+        require(observed <= p["starts"], run_id + ": too many initial starts")
+        observed_hash = cohort_digest(fixtures[name]["input_sha256"], cohort["raw_starts"][:observed])
+        require(run.get("observed_initial_sha256") == observed_hash, run_id + ": observed starts are not the shared cohort prefix")
+        require(boolean(run.get("initial_starts_match"), run_id + ".initial_starts_match") == (observed == p["starts"]),
+                run_id + ": incorrect full-cohort match flag")
+        require(observed == p["starts"] or run["status"] not in COMPLETE_STATUSES,
+                run_id + ": successful search did not observe the common initial cohort")
+        for field in COUNT_FIELDS:
+            integer(run.get(field), run_id + "." + field)
+        calls = run["measured_joint_evaluations"]
+        require(calls <= cap and run["unused_evaluation_cap"] == cap - calls, run_id + ": hard evaluation cap violated")
+        require(run["measured_energy_only_evaluations"] == run["unknown_evaluation_work"] == 0,
+                run_id + ": unaccounted or incompatible evaluation work")
+        require(run["backend_evaluation_errors"] <= calls and run["measured_calls_in_failed_solves"] <= calls,
+                run_id + ": failure accounting exceeds actual calls")
+        require(run["local_errors"] <= run["local_solves"], run_id + ": too many local errors")
+        require(observed <= run["local_solves"], run_id + ": observed initial starts exceed local solves")
+        require(isinstance(run.get("local_terminations"), dict), run_id + ": missing local terminations")
+        for term_count in run["local_terminations"].values():
+            integer(term_count, run_id + ".termination_count")
+        require(sum(run["local_terminations"].values()) + run["local_errors"] == run["local_solves"],
+                run_id + ": local solve outcomes are missing")
+        for field in TIME_FIELDS + ("shared_fixture_setup_ms",):
+            number(run.get(field), run_id + "." + field, 0)
+        close(run["search_plus_selection_ms"], run["search_ms"] + run["common_selection_ms"], run_id + ".total_search_time")
+        close(run["shared_fixture_setup_ms"], fixtures[name]["total_shared_setup_ms"], run_id + ".shared_setup")
+        if mode == "search_time":
+            prevented = integer(run.get("prevented_calls_at_deadline"), run_id + ".prevented_calls_at_deadline")
+            guarded = boolean(run.get("deadline_guard_triggered"), run_id + ".deadline_guard_triggered")
+            require(guarded == (prevented > 0), run_id + ": inconsistent deadline guard flag")
+            initial_interrupted = boolean(run.get("initialization_interrupted_by_deadline"), run_id + ".initialization_interrupted_by_deadline")
+            require(not initial_interrupted or (guarded and run["status"] not in COMPLETE_STATUSES),
+                    run_id + ": interrupted initialization reported as complete")
+            require(run["status"] != "initialization_deadline_exhausted" or initial_interrupted,
+                    run_id + ": initialization deadline status lacks an interruption")
+            close(run.get("deadline_overshoot_ms"), max(0.0, run["search_ms"] - value), run_id + ".overshoot")
+            if guarded:
+                number(run.get("first_deadline_guard_elapsed_ms"), run_id + ".first_deadline_guard_elapsed_ms", value)
+                close(run.get("deadline_guard_to_search_return_ms"),
+                      max(0.0, run["search_ms"] - run["first_deadline_guard_elapsed_ms"]),
+                      run_id + ".guard_to_return")
+            else:
+                require(run.get("first_deadline_guard_elapsed_ms") is None
+                        and run.get("deadline_guard_to_search_return_ms") is None,
+                        run_id + ": guard time exists without a deadline guard")
+            for field in ("initial_solves_with_backend_work", "initial_solves_completed", "initial_local_errors"):
+                require(integer(run.get(field), run_id + "." + field) <= p["starts"], run_id + ": initial outcome count exceeds starts")
+            require(run["initial_solves_completed"] + run["initial_local_errors"] == observed,
+                    run_id + ": initial local outcomes are missing")
+            require(run["initial_local_errors"] <= run["local_errors"], run_id + ": initial errors exceed all local errors")
+            require(run["initial_solves_with_backend_work"] <= min(observed, calls), run_id + ": impossible initial work count")
+            phase_ms = run.get("initial_local_phase_ms")
+            if phase_ms is not None:
+                number(phase_ms, run_id + ".initial_local_phase_ms", 0)
+            require(observed < p["starts"] or phase_ms is not None, run_id + ": missing completed initial phase time")
+            phase_complete = run["initial_solves_completed"] == p["starts"] and phase_ms is not None and phase_ms <= value
+            require(boolean(run.get("initialization_completed_before_deadline"), run_id + ".initialization_completed_before_deadline") == phase_complete,
+                    run_id + ": incorrect initial phase completion flag")
+            interrupted_solves = integer(run.get("deadline_interrupted_local_solves"), run_id + ".deadline_interrupted_local_solves")
+            require(interrupted_solves <= run["local_solves"], run_id + ": too many interrupted solves")
+            expected_termination = ("search_time_deadline" if guarded else "evaluation_safety_cap" if calls >= cap
+                                    else "time_elapsed_during_native_finalization" if run["search_ms"] >= value else "native_termination")
+            require(run.get("budget_termination") == expected_termination, run_id + ": inconsistent budget termination")
+        controller = run.get("controller_joint_evaluations")
+        if controller is not None:
+            integer(controller, run_id + ".controller_joint_evaluations")
+            matches = controller == calls and run.get("controller_energy_only_evaluations") == 0
+            require(boolean(run.get("controller_matches_measured"), run_id + ".controller_matches_measured") == matches,
+                    run_id + ": controller agreement flag is wrong")
+        else:
+            require(run["status"] in {"search_error", "initialization_deadline_exhausted"}
+                    and run.get("controller_matches_measured") is None,
+                    run_id + ": controller accounting missing without an explicit error")
+        for selection in SELECTIONS:
+            validate_candidates(run, selection, candidates[run_id][selection], fixtures[name], p)
+        require(run["common_output"]["returned_count"] <= run["common_pool_count"], run_id + ": output exceeds captured pool")
+        if run["status"] in COMPLETE_STATUSES:
+            require((run["status"] == "ok") == (run["common_output"]["returned_count"] > 0), run_id + ": incorrect output status")
+        units[name, seed, value, arm].append(run)
+    require(actual == expected, f"missing planned runs: {len(expected - actual)} (present {len(actual)}/{len(expected)})")
+    for key, repeats in units.items():
+        repeats.sort(key=lambda r: r["repeat"])
+        require(len(repeats) == p["repeats"], f"{key}: missing timing repetitions")
+        if mode == "evaluations":
+            signature = outcome_signature(repeats[0], candidates[repeats[0]["run_id"]])
+            for repeated in repeats[1:]:
+                require(outcome_signature(repeated, candidates[repeated["run_id"]]) == signature,
+                        f"{key}: equal-evaluation repeat changed quality, coordinates or accounting")
+    return {"protocol": p, "mode": mode, "budgets": budgets, "fixtures": fixtures,
+            "cohorts": cohorts, "runs": runs, "candidates": candidates, "units": units,
+            "record_counts": dict(counts)}
+
+
+def stats(values):
+    values = list(values)
+    return {"n": len(values), "mean": statistics.mean(values) if values else None,
+            "median": statistics.median(values) if values else None,
+            "min": min(values) if values else None, "max": max(values) if values else None}
+
+
+def rate(values):
+    values = list(values)
+    return {"count": sum(values), "denominator": len(values),
+            "rate": sum(values) / len(values) if values else None}
+
+
+def quality_summary(observations, selection, audit):
+    p, candidates = audit["protocol"], audit["candidates"]
+    threshold = p["success_rmsd_angstrom"]
+    flags = collections.defaultdict(list)
+    returned = []
+    metrics = {f"observed_{scope}_{rank}_rmsd_angstrom": []
+               for scope in ("direct", "graph") for rank in ("top1", "topk")}
+    metrics["observed_top1_objective_kcal_mol"] = []
+    partial = 0
+    for run in observations:
+        cs = candidates[run["run_id"]][selection]
+        completed = run["status"] in COMPLETE_STATUSES
+        returned.append(len(cs))
+        partial += bool(cs) and not completed
+        flags["returned_any"].append(bool(cs))
+        flags["top1_limited_geometry_valid"].append(bool(completed and cs and cs[0]["geometry_valid"]))
+        for scope, field in (("direct", "direct_rmsd_angstrom"), ("graph", "retained_graph_rmsd_angstrom")):
+            for rank, pool in (("top1", cs[:1]), ("topk", cs)):
+                found = any(c[field] <= threshold for c in pool)
+                valid_found = any(c[field] <= threshold and c["geometry_valid"] for c in pool)
+                flags[f"{scope}_{rank}_success"].append(completed and found)
+                flags[f"{scope}_{rank}_limited_valid_success"].append(completed and valid_found)
+                flags[f"observed_{scope}_{rank}_success_including_partial"].append(found)
+                if pool:
+                    metrics[f"observed_{scope}_{rank}_rmsd_angstrom"].append(min(c[field] for c in pool))
+        if cs:
+            metrics["observed_top1_objective_kcal_mol"].append(cs[0]["search_objective_kcal_mol"])
+    return {"quality_observations": len(observations), "partial_output_observations": partial,
+            "returned_count": stats(returned), "success": {k: rate(v) for k, v in flags.items()},
+            "metrics": {k: stats(v) for k, v in metrics.items()}}
+
+
+LIMITATIONS = [
+    "Equal-evaluation mode matches configured hard caps, not necessarily actual calls, wall time or achieved quality; actual usage is reported.",
+    "Search-time mode matches search deadlines with a separate hard evaluation safety cap; boundary checks and native finalization can overshoot. Common output selection, metrics, setup and output I/O are outside that deadline.",
+    "Timing repetitions in equal-evaluation mode are collapsed only after identical outcomes, poses and accounting are verified. Deadline repetitions may change outcomes and are repeated observations of the same complex/seed, not independent structures.",
+    "All planned runs remain in success denominators. Search errors and initialization-deadline failures count as unsuccessful; observed partial candidates and their metrics are reported separately without hiding failures.",
+    "RMSD is recomputed from serialized retained heavy-atom coordinates in the receptor frame without alignment. Input hashes and cohort hashes bind the declared prepared fixtures; this audit does not independently establish chemical correctness or external dataset provenance.",
+    "Retained-graph permutations are audited as bijections and used as emitted; the artifact lacks a complete stereochemical graph proof. Direct RMSD is reported alongside graph RMSD, and truncated automorphism sets are disclosed.",
+    "Limited geometry checks are the harness's retained-atom bond/overlap/box checks, not PoseBusters or complete chemical/stereochemical validation. This script checks their consistency, not all chemistry from first principles.",
+    "Common selection uses every captured eligible local outcome; native selection preserves each policy's retention. These are untuned complete MC/LGA/CSA policies, not isolated proposal operators.",
+    "Reported Vina scores have output-specific intramolecular references; cross-arm energy summaries use the search objective rather than treating reported-score offsets as identical.",
+    "Prepared CPU grid/search measurements exclude raw preparation, process startup and output I/O. Shared-setup amortization is experiment-specific; standalone prepared time is an estimate, not end-to-end measured latency. No GPU conclusion follows.",
+    "Small fixture and seed counts support descriptive pilot comparisons only; no optimizer promotion, general docking winner or independent timing-repeat confidence interval is inferred.",
+]
+
+
+def aggregate(audit):
+    p, mode = audit["protocol"], audit["mode"]
+    unit_records, groups = [], []
+    for (name, seed, budget, arm), repeats in sorted(audit["units"].items()):
+        observations = repeats[:1] if mode == "evaluations" else repeats
+        unit_records.append({
+            "complex": name, "seed": seed, "budget_value": budget, "strategy": arm,
+            "run_ids": [r["run_id"] for r in repeats],
+            "quality_observation_run_ids": [r["run_id"] for r in observations],
+            "quality": {s: quality_summary(observations, s, audit) for s in SELECTIONS},
+            "status_counts": dict(collections.Counter(r["status"] for r in observations)),
+            "time_ms": {key: stats(r[key] for r in repeats) for key in TIME_FIELDS},
+            "actual_joint_evaluations": stats(r["measured_joint_evaluations"] for r in repeats),
+        })
+    for budget in audit["budgets"]:
+        for arm in ARMS:
+            units = [u for u in unit_records if u["budget_value"] == budget and u["strategy"] == arm]
+            all_runs = [audit["runs"][rid] for u in units for rid in u["run_ids"]]
+            observations = [audit["runs"][rid] for u in units for rid in u["quality_observation_run_ids"]]
+            group = {
+                "budget_mode": mode, "budget_value": budget, "strategy": arm,
+                "evaluation_cap": all_runs[0]["evaluation_cap"],
+                "time_budget_ms": budget if mode == "search_time" else None,
+                "paired_seed_units": len(units), "structure_count": len(p["complexes"]),
+                "measured_runs": len(all_runs), "quality_observations": len(observations),
+                "quality": {s: quality_summary(observations, s, audit) for s in SELECTIONS},
+                "time_ms_of_unit_medians": {key: stats(u["time_ms"][key]["median"] for u in units) for key in TIME_FIELDS},
+                "actual_joint_evaluations": stats(r["measured_joint_evaluations"] for r in observations),
+                "cap_utilization": stats(r["measured_joint_evaluations"] / r["evaluation_cap"] for r in observations),
+                "status_counts_all_runs": dict(collections.Counter(r["status"] for r in all_runs)),
+                "status_counts_quality_observations": dict(collections.Counter(r["status"] for r in observations)),
+                "stop_reason_counts_all_runs": dict(collections.Counter(r.get("stop_reason", "search_error") for r in all_runs)),
+                "counter_totals_quality_observations": {k: sum(r[k] for r in observations) for k in COUNT_FIELDS},
+                "controller_counter_mismatches_all_runs": sum(r.get("controller_matches_measured") is False for r in all_runs),
+                "controller_accounting_unavailable_all_runs": sum(r.get("controller_matches_measured") is None for r in all_runs),
+                "incomplete_observed_initial_cohorts_all_runs": sum(not r["initial_starts_match"] for r in all_runs),
+            }
+            if mode == "search_time":
+                group["deadline"] = {
+                    "overshoot_ms": stats(r["deadline_overshoot_ms"] for r in all_runs),
+                    "guard_triggered_runs": sum(r["deadline_guard_triggered"] for r in all_runs),
+                    "initialization_interrupted_runs": sum(r["initialization_interrupted_by_deadline"] for r in all_runs),
+                    "evaluation_safety_cap_reached_runs": sum(r["measured_joint_evaluations"] == r["evaluation_cap"] for r in all_runs),
+                    "initial_solves_with_backend_work": stats(r["initial_solves_with_backend_work"] for r in all_runs),
+                    "initial_solves_completed": stats(r["initial_solves_completed"] for r in all_runs),
+                    "interrupted_local_solves": sum(r["deadline_interrupted_local_solves"] for r in all_runs),
+                    "budget_termination_counts": dict(collections.Counter(r["budget_termination"] for r in all_runs)),
+                }
+            groups.append(group)
+    paired = []
+    index = {(u["complex"], u["seed"], u["budget_value"], u["strategy"]): u for u in unit_records}
+    for budget in audit["budgets"]:
+        for arm in ARMS[1:]:
+            pairs = [(index[c, s, budget, ARMS[0]], index[c, s, budget, arm]) for c in p["complexes"] for s in p["seeds"]]
+            ratios = [b["time_ms"]["search_plus_selection_ms"]["median"] / a["time_ms"]["search_plus_selection_ms"]["median"]
+                      for a, b in pairs if a["time_ms"]["search_plus_selection_ms"]["median"] > 0]
+            paired.append({
+                "budget_value": budget, "strategy": arm, "reference_strategy": ARMS[0],
+                "paired_seed_units": len(pairs), "search_plus_selection_time_ratio_to_mc": stats(ratios),
+                "common_graph_top1_success_rate_difference": statistics.mean(
+                    b["quality"]["common"]["success"]["graph_top1_success"]["rate"]
+                    - a["quality"]["common"]["success"]["graph_top1_success"]["rate"] for a, b in pairs),
+                "pairs_with_any_noncomplete_quality_observation": sum(
+                    any(status not in COMPLETE_STATUSES for u in (a, b) for status in u["status_counts"]) for a, b in pairs),
+            })
+    return {
+        "summary_schema": "fd-search-policy-comparison-v1", "protocol": p,
+        "validation": {"complete": True, "record_counts": audit["record_counts"],
+                       "expected_runs": p["expected_runs"], "validated_runs": len(audit["runs"]),
+                       "paired_seed_arm_units": len(unit_records), "candidate_rmsd_recomputed": True,
+                       "equal_evaluation_repeat_outcomes_verified": mode == "evaluations",
+                       "retained_graph_automorphisms_exact_by_complex": {
+                           c: f["retained_graph_automorphisms_exact"] for c, f in audit["fixtures"].items()}},
+        "quality_repeat_policy": "one verified deterministic outcome per complex/seed/budget/arm" if mode == "evaluations"
+        else "all deadline repetitions retained; same complex/seed repetitions are dependent observations",
+        "success_denominator_policy": "all planned quality observations; noncomplete terminal statuses count as failures",
+        "groups": groups, "paired_comparisons": paired, "units": unit_records, "limitations": LIMITATIONS,
+    }
+
+
+def format_rate(value):
+    return f"{value['count']}/{value['denominator']} ({100 * value['rate']:.1f}%)"
+
+
+def markdown(summary):
+    p = summary["protocol"]
+    mode = p.get("budget_mode", "evaluations")
+    lines = ["# MC / LGA / CSA CPU search comparison", "",
+             f"Validated **{p['expected_runs']} / {p['expected_runs']} planned runs**, "
+             f"{len(p['complexes'])} structures, {len(p['seeds'])} seeds, {p['repeats']} repetitions.", "",
+             f"Source revision: {p['source_revision']}. Harness SHA-256: {p['harness_source_sha256']}.", "",
+             f"Quality repetition policy: {summary['quality_repeat_policy']}.", "",
+             "Time entries are medians across complex/seed units after taking each unit's median over repetitions. "
+             "Success denominators include every planned quality observation; errors and incomplete initialization count as failures.", ""]
+    budgets = list(dict.fromkeys(g["budget_value"] for g in summary["groups"]))
+    for budget in budgets:
+        label = f"{budget:g} joint-evaluation cap" if mode == "evaluations" else f"{budget:g} ms search deadline"
+        lines += [f"## {label}", "", "### Common output policy", "",
+                  "| Arm | Seed units | Direct top-1 / top-K ≤2 Å | Graph top-1 / top-K ≤2 Å | Graph + limited validity top-1 / top-K | Search / search + selection ms | Mean actual calls / cap |",
+                  "| --- | ---: | --- | --- | --- | ---: | ---: |"]
+        selected = [g for g in summary["groups"] if g["budget_value"] == budget]
+        for group in selected:
+            q = group["quality"]["common"]["success"]
+            times = group["time_ms_of_unit_medians"]
+            lines.append(f"| {ARM_NAMES[group['strategy']]} | {group['paired_seed_units']} | "
+                         f"{format_rate(q['direct_top1_success'])} / {format_rate(q['direct_topk_success'])} | "
+                         f"{format_rate(q['graph_top1_success'])} / {format_rate(q['graph_topk_success'])} | "
+                         f"{format_rate(q['graph_top1_limited_valid_success'])} / {format_rate(q['graph_topk_limited_valid_success'])} | "
+                         f"{times['search_ms']['median']:.3f} / {times['search_plus_selection_ms']['median']:.3f} | "
+                         f"{group['actual_joint_evaluations']['mean']:.1f} / {group['evaluation_cap']} |")
+        lines += ["", "### Native output and failures", "",
+                  "| Arm | Native graph top-1 / top-K ≤2 Å | Native graph + limited validity top-1 / top-K | Terminal status counts (all repetitions) | Local errors (incl. deadline) / backend errors |",
+                  "| --- | --- | --- | --- | ---: |"]
+        for group in selected:
+            q = group["quality"]["native"]["success"]
+            counters = group["counter_totals_quality_observations"]
+            statuses = ", ".join(f"{key}: {value}" for key, value in sorted(group["status_counts_all_runs"].items()))
+            lines.append(f"| {ARM_NAMES[group['strategy']]} | {format_rate(q['graph_top1_success'])} / {format_rate(q['graph_topk_success'])} | "
+                         f"{format_rate(q['graph_top1_limited_valid_success'])} / {format_rate(q['graph_topk_limited_valid_success'])} | "
+                         f"{statuses} | {counters['local_errors']} / {counters['backend_evaluation_errors']} |")
+        if mode == "search_time":
+            lines += ["", "| Arm | Deadline overshoot median / max ms | Interrupted initialization | Safety cap reached |",
+                      "| --- | ---: | ---: | ---: |"]
+            for group in selected:
+                d = group["deadline"]
+                lines.append(f"| {ARM_NAMES[group['strategy']]} | {d['overshoot_ms']['median']:.3f} / {d['overshoot_ms']['max']:.3f} | "
+                             f"{d['initialization_interrupted_runs']} | {d['evaluation_safety_cap_reached_runs']} |")
+        lines.append("")
+    lines += ["## Interpretation limits", ""] + [f"- {note}" for note in summary["limitations"]]
+    return "\n".join(lines) + "\n"
+
+
+def write_new_outputs(outputs):
+    require(len({path.resolve() for path, _ in outputs}) == len(outputs), "output paths must be different")
+    opened = []
+    try:
+        for path, text in outputs:
+            stream = path.open("x", encoding="utf-8", newline="\n")
+            opened.append((path, stream, text))
+        for _, stream, text in opened:
+            stream.write(text)
+            stream.flush()
+    except BaseException:
+        for path, stream, _ in opened:
+            stream.close()
+            path.unlink()
+        raise
+    finally:
+        for _, stream, _ in opened:
+            stream.close()
+
+
+def self_test():
+    """Exercise missing/duplicate/failure denominators using a small synthetic log."""
+    class AcceptanceTests(unittest.TestCase):
+        def setUp(self):
+            # A zero-candidate search error is a valid observation, never dropped.
+            p = {"record": "protocol", "schema": SCHEMA, "source_revision": "synthetic-test",
+                 "harness_source_sha256": "0" * 64, "complexes": ["tiny"], "seeds": [42],
+                 "evaluation_caps": [64], "starts": 1, "local_evaluations": 1,
+                 "local_max_iterations": 1, "repeats": 2, "top_k": 9, "grid_threads": 1,
+                 "max_init_retries": 0, "success_rmsd_angstrom": 2, "expected_runs": 6}
+            point = [[0.0, 0.0, 0.0]]
+            f = {"record": "fixture", "complex": "tiny", "atom_count": 1, "heavy_atom_count": 1,
+                 "active_torsions": 0, "input_sha256": {k: "0" * 64 for k in sorted(REQUIRED_INPUTS)},
+                 "heavy_atom_indices": [0], "atom_serials": [1], "reference_heavy_coords_angstrom": point,
+                 "prepared_atom_coords_angstrom": point, "graph_automorphisms": [[0]], "graph_automorphism_count": 1,
+                 "retained_graph_automorphisms_exact": True, "load_graph_and_reference_ms": 1,
+                 "grid_build_ms": 1, "total_shared_setup_ms": 2}
+            starts = [{"slot": 0, "pose": {"translation_angstrom": [0, 0, 0], "quaternion_wxyz": [1, 0, 0, 0],
+                                          "torsions_rad": []}, "atom_coords_angstrom": point}]
+            c = {"record": "cohort", "complex": "tiny", "seed": 42, "raw_starts": starts,
+                 "cohort_sha256": cohort_digest(f["input_sha256"], starts)}
+            q = {"returned_count": 0, "geometry_valid_count": 0}
+            q.update({k: None for k in ("top1_objective_kcal_mol", "top1_reported_vina_score_kcal_mol",
+                                       "top1_direct_rmsd_angstrom", "top1_retained_graph_rmsd_angstrom",
+                                       "topk_best_direct_rmsd_angstrom", "topk_best_retained_graph_rmsd_angstrom")})
+            q.update({k: False for k in ("top1_success_2a", "topk_success_2a", "top1_geometry_valid",
+                                        "top1_valid_success_2a", "topk_valid_success_2a")})
+            self.rows = [p, f, c]
+            for repeat in range(2):
+                for order in range(3):
+                    arm = ARMS[(repeat + order) % 3]
+                    r = {"record": "run", "run_id": f"tiny-42-64-{repeat}-{arm}", "complex": "tiny", "seed": 42,
+                         "repeat": repeat, "execution_order": order, "strategy": arm, "evaluation_cap": 64,
+                         "cohort_sha256": c["cohort_sha256"], "observed_initial_sha256": c["cohort_sha256"],
+                         "initial_starts_observed": 1, "initial_starts_match": True, "status": "search_error",
+                         "error": "synthetic backend failure", "controller_joint_evaluations": None,
+                         "controller_matches_measured": None, "local_terminations": {}, "shared_fixture_setup_ms": 2,
+                         "common_output": copy.deepcopy(q), "native_output": copy.deepcopy(q)}
+                    r.update({k: 0 for k in COUNT_FIELDS})
+                    r.update(measured_joint_evaluations=1, unused_evaluation_cap=63, backend_evaluation_errors=1,
+                             local_solves=1, local_errors=1, measured_calls_in_failed_solves=1)
+                    r.update({k: 1.0 for k in TIME_FIELDS})
+                    r["search_plus_selection_ms"] = 2.0
+                    self.rows.append(r)
+            self.rows.append({"record": "completion", "completed": True})
+
+        def test_all_failures_remain_in_denominator(self):
+            summary = aggregate(validate_records(self.rows))
+            self.assertEqual(len(summary["groups"]), 3)
+            for group in summary["groups"]:
+                self.assertEqual(group["measured_runs"], 2)
+                self.assertEqual(group["quality_observations"], 1)
+                self.assertEqual(group["quality"]["common"]["success"]["graph_top1_success"],
+                                 {"count": 0, "denominator": 1, "rate": 0.0})
+
+        def test_completion_does_not_hide_missing_run(self):
+            del self.rows[3]
+            with self.assertRaisesRegex(ValidationError, "missing planned runs"):
+                validate_records(self.rows)
+
+        def test_duplicate_run_is_rejected(self):
+            self.rows.insert(-1, copy.deepcopy(self.rows[3]))
+            with self.assertRaisesRegex(ValidationError, "duplicate run_id"):
+                validate_records(self.rows)
+
+        def test_incomplete_file_is_rejected(self):
+            with self.assertRaisesRegex(ValidationError, "completion"):
+                validate_records(self.rows[:-1])
+
+        def test_cohort_hash_is_verified(self):
+            self.rows[2]["raw_starts"][0]["pose"]["translation_angstrom"][0] = 1.0
+            with self.assertRaisesRegex(ValidationError, "cohort hash"):
+                validate_records(self.rows)
+
+        def test_repeated_outcome_change_is_rejected(self):
+            self.rows[6]["error"] = "different failure"
+            with self.assertRaisesRegex(ValidationError, "repeat changed"):
+                validate_records(self.rows)
+
+        def test_missing_candidate_is_rejected(self):
+            self.rows[3]["common_output"]["returned_count"] = 1
+            with self.assertRaisesRegex(ValidationError, "candidate count mismatch"):
+                validate_records(self.rows)
+
+        def test_deadline_repeats_are_not_required_to_be_deterministic(self):
+            self.rows[0].update(budget_mode="search_time", time_budgets_ms=[2], time_evaluation_cap=64)
+            for r in self.rows[3:-1]:
+                r.update(budget_mode="search_time", time_budget_ms=2, prevented_calls_at_deadline=0,
+                         deadline_guard_triggered=False, first_deadline_guard_elapsed_ms=None,
+                         deadline_overshoot_ms=0, initialization_interrupted_by_deadline=False,
+                         initial_solves_with_backend_work=1, initial_solves_completed=0, initial_local_errors=1,
+                         initial_local_phase_ms=0.5, initialization_completed_before_deadline=False,
+                         deadline_guard_to_search_return_ms=None, deadline_interrupted_local_solves=0,
+                         budget_termination="native_termination")
+                r["run_id"] = r["run_id"].replace("-64-", "-time2ms-")
+            self.rows[6]["error"] = "different deadline observation"
+            summary = aggregate(validate_records(self.rows))
+            for group in summary["groups"]:
+                self.assertEqual(group["quality_observations"], 2)
+                self.assertEqual(group["quality"]["common"]["success"]["graph_top1_success"]["denominator"], 2)
+
+    return unittest.TextTestRunner(verbosity=2).run(
+        unittest.defaultTestLoader.loadTestsFromTestCase(AcceptanceTests)).wasSuccessful()
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("input", type=Path, nargs="?", help="complete JSONL, JSONL.gz or JSONL.xz artifact")
+    parser.add_argument("--summary-json", type=Path, help="create a machine-readable summary; never overwrite")
+    parser.add_argument("--markdown", type=Path, help="create concise Markdown tables; never overwrite")
+    parser.add_argument("--self-test", action="store_true", help="run small embedded acceptance tests without docking")
+    args = parser.parse_args(argv)
+    if args.self_test:
+        return 0 if self_test() else 1
+    if args.input is None:
+        parser.error("input is required unless --self-test is used")
+    try:
+        records, decoded_hash = load_records(args.input)
+        summary = aggregate(validate_records(records))
+        summary["artifact"] = {"input_name": args.input.name, "decoded_jsonl_sha256": decoded_hash,
+                               "validator_source_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
+        rendered_json = json.dumps(summary, indent=2, allow_nan=False, sort_keys=True) + "\n"
+        outputs = []
+        for path, content in ((args.summary_json, rendered_json), (args.markdown, markdown(summary))):
+            if path is not None:
+                require(path.resolve() != args.input.resolve(), "output cannot replace input")
+                outputs.append((path, content))
+        write_new_outputs(outputs)
+        if not outputs:
+            sys.stdout.write(rendered_json)
+        else:
+            print(f"Validated {summary['validation']['validated_runs']} planned runs; "
+                  f"created {len(outputs)} summary file(s).")
+        return 0
+    except (ValidationError, OSError, EOFError, lzma.LZMAError, KeyError, TypeError, OverflowError) as error:
+        print(f"search_policy_comparison: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
