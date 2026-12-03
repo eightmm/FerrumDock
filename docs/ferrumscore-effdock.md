@@ -54,24 +54,62 @@ Grid/box options are rejected for this profile; dock, screen and CUDA do not
 yet accept it. The 3ptb prepared receptor retains calcium and is outside
 this initial subset.
 
-## Partial S1 CPU interaction building blocks
+## S1 (partial): fixed-parameter evaluator and CPU direct route
 
-The independent feature-input library reference implements EFF hydrophobic
-ligand-site soft-OR saturation (0.25, 3.5–4.5 A, delta=1e-7) and screened
-formal-charge group centers (332.06371/78.5, kappa=0.127, softcore=0.75,
-squared-distance switch 8–10 A). Member weights are normalized, positive,
-and disjoint; signs are explicitly supplied +/-1. Analytic gradients are
-distributed to the ligand group atoms. This is not partial-charge electrostatics.
-Hydrophobic and charge lists must be supplied by a validated chemical
-feature producer; an empty list explicitly declares absence. No automatic
-XS feature substitution. Do not advertise S1 as a supported molecular CLI
-profile until feature provenance and complete term coverage are ready.
+`fd_scoring::ferrum::evaluate_s1` (profile `ferrum-s1-eff-ff-2.2-int-1.6-partial-v1`)
+is S0 plus three EFF-Interaction terms with analytic ligand gradients; S0 and
+the Vina/Vinardo/AD4 paths are unchanged. Constants are the 1.6.0 defaults.
+Feature membership is always supplied by the caller; nothing is inferred from
+elements or XS labels.
+
+- Hydrophobic: ligand-site soft-OR saturation (0.25, 3.5–4.5 A, delta=1e-7).
+- Screened formal charge: group centers (332.06371/78.5, kappa=0.127,
+  softcore 0.75, squared-distance switch 8–10 A), signs supplied as +/-1; not
+  partial-charge electrostatics.
+- Hydrogen bond (heavy-atom cones, no hydrogens): per donor/acceptor pair
+  `w = exp(-0.5((r-2.9)/0.35)^2) * Q5((4.1-r)/0.6) * gate_D * gate_A * q_D * q_A`
+  with the C2 cone gate around the idealized target cosine (donor half-width
+  60 deg, acceptor 45 deg) and axis quality `Q5((|sum q_k u_k| - 0.1)/0.3) *
+  prod q_k` (bond quality `Q5((len-0.1)/0.4)`). Energy is
+  `-1.0 * sum_rows softOR(w)`: ligand donors saturate over receptor acceptors
+  and receptor donors over ligand acceptors, as in the pinned reference. The
+  gradient flows through the site atom and every neighbor that defines its axis.
+  Sites need at least one distinct heavy neighbor; a site without a canonical
+  direction must be omitted by the feature producer.
+
+Verification at this revision: central finite differences of the hydrophobic +
+H-bond + charge energy over every ligand coordinate, including cone-defining
+neighbors, with every component non-zero and the gates on their slopes, give a
+worst error of 1.6e-9 (S1 total including S0: 1.2e-8; test bound 1e-6). This is
+internal analytic-versus-numeric consistency. **Numerical parity with the EFF
+Python reference is not verified**: no EFF fixture values were available, so
+claims are limited to "FD-verified gradients".
+
+CLI: `score-complex --scoring ferrum-s1 --ferrum-features PATH` (direct only; grid
+or box options and a missing features file are exit 2; the flag is rejected for
+other scorings). It prints the S0 physical terms, the three interaction terms,
+`ferrum_interaction_score`, `ferrum_s1_score`, the file SHA-256 and the list of
+terms that are not included. The `fd-ferrum-features-v1` file declares, per
+side, `hydrophobes` (serials), `charge_groups` (`charge` -1/1 and weighted
+`members`), `hbond_donors` and `hbond_acceptors` (`serial`, `neighbors`,
+`target_cosine`), by PDBQT serial of heavy atoms. Every list must be present;
+an empty list asserts absence, a missing key is an error. Hydrogens, unknown
+serials, unknown keys and invalid sites are exit 2.
+
+Why the features are declared, not perceived: the pinned EFF typing uses RDKit
+SMARTS (ligand donors, acceptors, hydrophobes, delocalized charge groups,
+aromatic rings) and canonical residue/atom-name tables (receptor). FerrumDock
+does not perceive bonds orders, aromaticity or protonation, so a faithful
+producer is a separate, validated increment. `dock`, `screen` and CUDA do not
+accept S1.
+
+Not in S1: aromatic pi stacking, cation-pi, halogen bonds, metal coordination,
+torsion strain, and the data-driven fitting (#40).
 
 ## Remaining implementation sequence
 
-1. EFF heavy-neighbor donor/acceptor cones, geometry quality and donor-site
-   saturation, including chain-rule gradient through ligand neighbors.
-   Use the pinned interaction parameters, not radial H-bonds alone.
+1. A validated feature producer for the pinned EFF typing (donor/acceptor
+   cone targets, charge groups, rings), replacing the declared feature file.
 2. Ring centers/normals, fused-site pi stacking and cation-pi saturation,
    then halogen sigma-hole directionality. Metal/water and special receptor
    obstacles require explicit supported chemistry; do not infer attraction.

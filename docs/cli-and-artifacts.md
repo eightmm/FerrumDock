@@ -14,7 +14,7 @@ screening on prepared inputs. Run `ferrumdock --help` for command syntax and
 | `inspect-prepared PATH` | Imports an `fdmol-v1` manifest and its PDBQT, validating the declared graph, torsion tree and provenance. | Molecule and atom-map diagnostics with assigned XS types on stdout. |
 | `inspect-input PATH` | Inspects PDB, PDBQT, SDF (V2000/V3000), mmCIF (`_atom_site`) or single-frame XYZ. Applies the selected inspection policy where applicable. | Text or `--json` diagnostics on stdout. |
 | `prepare-input` | Runs an explicitly selected external adapter and validates its prepared output for the requested receptor or ligand role. | `molecule.fdmol` (`fdmol-v1`) and its referenced PDBQT in `--out-dir`. Text or `--json` provenance and cache key on stdout. |
-| `score-complex` | Scores the input pose of a prepared complex on the CPU with analytic Vina or Vinardo terms in direct (default) or grid mode; `--scoring ad4` and the experimental `--scoring ferrum-s0` ([FerrumScore S0](ferrumscore-effdock.md), direct only, no box options) are separate references. | Score components and scoring metadata on stdout. |
+| `score-complex` | Scores the input pose of a prepared complex on the CPU with analytic Vina or Vinardo terms in direct (default) or grid mode; `--scoring ad4` and the experimental `--scoring ferrum-s0` and partial `--scoring ferrum-s1 --ferrum-features PATH` ([FerrumScore](ferrumscore-effdock.md), direct only, no box options) are separate references. | Score components and scoring metadata on stdout. |
 | `plan` | Validates a design-only docking configuration as a dry run. | Plan on stdout. |
 | `score-pair` | Evaluates one CPU reference pair using manual radii/features, explicit XS types, or explicit AD4 types with `--ad4`. | Pair energy and derivatives on stdout. |
 | `demo` | Runs CPU BFGS on a synthetic quadratic. | Solution, evaluation counts and termination on stdout. |
@@ -59,6 +59,34 @@ screening on prepared inputs. Run `ferrumdock --help` for command syntax and
   [Direct refinement](open-decisions.md#q-007-resolution)
   CPU `dock` and `screen` evaluate through prepared evaluators that validate
   the system, grid and receptor fingerprint once (byte-identical artifacts).
+  Opt-in CPU search features (Wave O15). All default off, are rejected with
+  exit 2 under `--backend cuda` (including `--resident-mc`, which draws its own
+  starts) before any CUDA work, and leave `manifest.json`, `config_sha256` and
+  results of runs that do not use them unchanged. They apply to `dock` only,
+  not `screen`:
+  - `--restraints-json PATH` reads an `fd-restraints-v1` file of flat-bottom
+    distance restraints `{"ligand_serial", "point":[x,y,z] | "receptor_serial",
+    "lower_angstrom", "upper_angstrom", "force_constant"}` (PDBQT serials,
+    angstrom, kcal/(mol angstrom^2); unknown or duplicate keys, non-finite
+    numbers, unresolved serials and more than 4096 entries are exit 2). The
+    penalty enters the search objective only (`constraint_penalty`), never the
+    reported score or `--refine-direct`. The manifest `configuration` records
+    `restraint_count` and `restraints_sha256` (SHA-256 of the file bytes).
+  - `--init-sampler random|halton` (default `random`). `halton` replaces random
+    starts with a deterministic scrambled Halton cohort seeded by `--seed`,
+    sized to the strategy (`mc` chains, `lga` population, `csa` bank), inside
+    the search box. Explicit starts allow no initialization retries, so a start
+    whose first local solve fails fails its chain. At most 58 torsions. Recorded
+    as `init_sampler`.
+  - `--precondition none|diagonal` (default `none`). `diagonal` solves each
+    local optimization in diagonal geometry-scaled coordinates (`opt00` and
+    `opt01` only); each solve spends one extra evaluation to recover the
+    accepted point, and all evaluations are counted. Recorded as `precondition`.
+  When any is active `config_sha256` includes `restraint_count`,
+  `restraints_sha256`, `init_sampler` and `precondition` as applicable.
+  `fd_cli::research_api` and the `dock`/`screen` commands share one CPU runtime
+  (`fd_cli::cpu_runtime`: prepared grid evaluator, heavy-atom selection and
+  local-optimizer defaults).
   Each written `manifest.json` adds a `pose_geometry` object (poses checked and
   valid, finiteness, minimum atom-pair distance (all pairs, bonded and hydrogens included), maximum bond-length
   deviation, violation count and the validator thresholds) from
