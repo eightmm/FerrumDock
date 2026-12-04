@@ -304,29 +304,6 @@ impl JsonParser<'_> {
     }
 }
 
-impl Json {
-    pub(crate) fn get(&self, key: &str) -> Option<&Json> {
-        match self {
-            Json::Obj(fields) => fields.iter().find(|(k, _)| k == key).map(|(_, v)| v),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn as_str(&self) -> Option<&str> {
-        match self {
-            Json::Str(text) => Some(text),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn as_u64(&self) -> Option<u64> {
-        match self {
-            Json::Uint(value) => Some(*value),
-            _ => None,
-        }
-    }
-}
-
 pub(crate) fn parse_json(text: &str) -> Result<Json, String> {
     let mut parser = JsonParser {
         bytes: text.as_bytes(),
