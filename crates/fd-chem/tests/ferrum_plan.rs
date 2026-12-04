@@ -484,3 +484,31 @@ fn every_charge_group_pair_must_be_within_the_bond_radius() {
     }]);
     s.plan(rec, ligand_side()).unwrap();
 }
+
+#[test]
+fn mutating_prepared_derived_arrays_fails_closed() {
+    let s = setup();
+    let plan = s.plan(receptor_side(), ligand_side()).unwrap();
+
+    let mut mutated_lig = s.prepared.clone();
+    mutated_lig.ligand[0].atomic_number = 8;
+    assert!(mutated_lig.pose_evaluator_s0(&s.ligand).is_err());
+    assert!(mutated_lig.pose_evaluator_s1(&s.ligand, &plan).is_err());
+    assert!(mutated_lig.evaluate().is_err());
+    assert!(FerrumFeaturePlan::new(
+        &mutated_lig,
+        &s.receptor,
+        &s.ligand,
+        receptor_side(),
+        ligand_side(),
+    )
+    .is_err());
+
+    let mut mutated_rec = s.prepared.clone();
+    mutated_rec.receptor[0].atomic_number = 8;
+    assert!(mutated_rec.pose_evaluator_s0(&s.ligand).is_err());
+
+    let mut mutated_pairs = s.prepared.clone();
+    mutated_pairs.intra_pairs.clear();
+    assert!(mutated_pairs.pose_evaluator_s0(&s.ligand).is_err());
+}

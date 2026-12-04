@@ -23,6 +23,54 @@ pub struct PreparedFerrum {
     /// were derived from; see [`molecule_identity`].
     receptor_digest: String,
     ligand_digest: String,
+    /// Digest over the derived public arrays so any post-construction mutation
+    /// fails closed alongside the molecule digests.
+    derived_digest: String,
+}
+
+fn derived_identity(
+    receptor: &[FerrumAtom],
+    receptor_atom_indices: &[usize],
+    ligand: &[FerrumAtom],
+    ligand_atom_indices: &[usize],
+    intra_pairs: &[IntraPair],
+) -> String {
+    let mut text = format!(
+        "ferrum-derived-v1\nrec {} {} lig {} {} intra {}\n",
+        receptor.len(),
+        receptor_atom_indices.len(),
+        ligand.len(),
+        ligand_atom_indices.len(),
+        intra_pairs.len(),
+    );
+    for &idx in receptor_atom_indices {
+        text.push_str(&format!("ri {idx}\n"));
+    }
+    for atom in receptor {
+        text.push_str(&format!(
+            "ra {} {} {} {}\n",
+            atom.atomic_number,
+            atom.position.x.to_bits(),
+            atom.position.y.to_bits(),
+            atom.position.z.to_bits()
+        ));
+    }
+    for &idx in ligand_atom_indices {
+        text.push_str(&format!("li {idx}\n"));
+    }
+    for atom in ligand {
+        text.push_str(&format!(
+            "la {} {} {} {}\n",
+            atom.atomic_number,
+            atom.position.x.to_bits(),
+            atom.position.y.to_bits(),
+            atom.position.z.to_bits()
+        ));
+    }
+    for pair in intra_pairs {
+        text.push_str(&format!("{} {} {:?}\n", pair.a, pair.b, pair.scale));
+    }
+    sha256_hex(text.as_bytes())
 }
 
 /// SHA-256 over the whole prepared molecule: provenance and input digest,
@@ -94,6 +142,13 @@ impl PreparedFerrum {
                 intra_pairs.push(IntraPair { a, b, scale });
             }
         }
+        let derived_digest = derived_identity(
+            &receptor,
+            &receptor_indices,
+            &ligand_atoms,
+            &indices,
+            &intra_pairs,
+        );
         Ok(Self {
             receptor,
             receptor_atom_indices: receptor_indices,
@@ -102,7 +157,24 @@ impl PreparedFerrum {
             intra_pairs,
             receptor_digest: molecule_identity(receptor_molecule),
             ligand_digest: molecule_identity(ligand),
+            derived_digest,
         })
+    }
+
+    fn verify_derived_state(&self) -> Result<(), EvalError> {
+        let current = derived_identity(
+            &self.receptor,
+            &self.receptor_atom_indices,
+            &self.ligand,
+            &self.ligand_atom_indices,
+            &self.intra_pairs,
+        );
+        if current != self.derived_digest {
+            return Err(EvalError::InvalidInput(
+                "PreparedFerrum derived arrays were modified after construction",
+            ));
+        }
+        Ok(())
     }
 
     /// Fixed-parameter S1 with caller-declared interaction features in
@@ -112,6 +184,7 @@ impl PreparedFerrum {
         receptor_features: &InteractionFeatures,
         ligand_features: &InteractionFeatures,
     ) -> Result<S1Evaluation, EvalError> {
+        self.verify_derived_state()?;
         fd_scoring::ferrum::evaluate_s1(
             &self.receptor,
             &self.ligand,
@@ -122,18 +195,19 @@ impl PreparedFerrum {
     }
 
     pub fn evaluate(&self) -> Result<PhysicalEvaluation, EvalError> {
+        self.verify_derived_state()?;
         fd_scoring::ferrum::evaluate_s0(&self.receptor, &self.ligand, &self.intra_pairs)
     }
 
     /// The very ligand this plan was built from must be passed again for its
-    /// kinematics. The whole prepared state is compared, so a ligand that
-    /// differs in torsion topology, mobility, bonds, charges or coordinates
-    /// (for example rigid versus flexible preparations of the same atoms) is
-    /// rejected rather than silently evaluated with a different intra-pair set.
+    /// kinematics. Both the complete prepared molecule identity and the derived
+    /// heavy/intra arrays are checked so topology or post-construction mutations
+    /// reject rather than evaluate mismatched parameters and kinematics.
     fn kinematics_for(
         &self,
         ligand: &PreparedMolecule,
     ) -> Result<fd_core::MolecularKinematics, EvalError> {
+        self.verify_derived_state()?;
         if molecule_identity(ligand) != self.ligand_digest {
             return Err(EvalError::InvalidInput(
                 "FerrumScore ligand differs from the prepared ligand state",
@@ -491,7 +565,8 @@ impl FerrumFeaturePlan {
         receptor_features: SideFeatures,
         ligand_features: SideFeatures,
     ) -> Result<Self, FeaturePlanError> {
-        if molecule_identity(receptor) != prepared.receptor_digest
+        if prepared.verify_derived_state().is_err()
+            || molecule_identity(receptor) != prepared.receptor_digest
             || molecule_identity(ligand) != prepared.ligand_digest
         {
             return Err(FeaturePlanError::Invalid(
