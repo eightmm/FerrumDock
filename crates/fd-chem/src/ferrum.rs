@@ -19,6 +19,20 @@ pub struct PreparedFerrum {
     /// Map from heavy-atom arrays back to prepared atom indices.
     pub ligand_atom_indices: Vec<usize>,
     pub intra_pairs: Vec<IntraPair>,
+    /// Digest of the complete prepared receptor/ligand state these arrays
+    /// were derived from; see [`molecule_identity`].
+    receptor_digest: String,
+    ligand_digest: String,
+}
+
+/// SHA-256 over the whole prepared molecule: provenance and input digest,
+/// every atom (identity, element, charges, isotope, types, coordinates,
+/// rigid fragment), the covalent graph with orders and rotatability, torsion
+/// branches, root, bonded exclusions and torsion accounting. It is the derived
+/// `Debug` rendering, so a new field is covered automatically; the digest is
+/// for equality within a build, not a cross-version file format.
+pub fn molecule_identity(molecule: &PreparedMolecule) -> String {
+    sha256_hex(format!("ferrum-molecule-identity-v1\n{molecule:#?}").as_bytes())
 }
 
 fn heavy(m: &PreparedMolecule) -> Result<(Vec<FerrumAtom>, Vec<usize>), EvalError> {
@@ -62,6 +76,7 @@ impl PreparedFerrum {
                 "FerrumScore requires receptor/ligand roles and authoritative ligand graph",
             ));
         }
+        let receptor_molecule = receptor;
         let (receptor, receptor_indices) = heavy(receptor)?;
         let (ligand_atoms, indices) = heavy(ligand)?;
         let mut intra_pairs = Vec::new();
@@ -85,6 +100,8 @@ impl PreparedFerrum {
             ligand: ligand_atoms,
             ligand_atom_indices: indices,
             intra_pairs,
+            receptor_digest: molecule_identity(receptor_molecule),
+            ligand_digest: molecule_identity(ligand),
         })
     }
 
@@ -108,16 +125,18 @@ impl PreparedFerrum {
         fd_scoring::ferrum::evaluate_s0(&self.receptor, &self.ligand, &self.intra_pairs)
     }
 
-    /// The ligand this plan was built from must be passed again for its
-    /// kinematics; reject a different molecule or a changed reference conformer.
+    /// The very ligand this plan was built from must be passed again for its
+    /// kinematics. The whole prepared state is compared, so a ligand that
+    /// differs in torsion topology, mobility, bonds, charges or coordinates
+    /// (for example rigid versus flexible preparations of the same atoms) is
+    /// rejected rather than silently evaluated with a different intra-pair set.
     fn kinematics_for(
         &self,
         ligand: &PreparedMolecule,
     ) -> Result<fd_core::MolecularKinematics, EvalError> {
-        let (atoms, indices) = heavy(ligand)?;
-        if atoms != self.ligand || indices != self.ligand_atom_indices {
+        if molecule_identity(ligand) != self.ligand_digest {
             return Err(EvalError::InvalidInput(
-                "FerrumScore ligand differs from the prepared heavy-atom plan",
+                "FerrumScore ligand differs from the prepared ligand state",
             ));
         }
         ligand
@@ -166,10 +185,13 @@ impl PreparedFerrum {
         )
     }
 
-    /// Hash of the two heavy-atom index maps and element identities: what a
-    /// feature plan is bound to.
+    /// Hash of the complete prepared receptor and ligand state plus the two
+    /// heavy-atom maps: what a feature plan is bound to.
     fn binding(&self) -> String {
-        let mut text = String::from("ferrum-heavy-map-v1\n");
+        let mut text = format!(
+            "ferrum-binding-v2\nreceptor {}\nligand {}\n",
+            self.receptor_digest, self.ligand_digest
+        );
         for (side, atoms, indices) in [
             ("receptor", &self.receptor, &self.receptor_atom_indices),
             ("ligand", &self.ligand, &self.ligand_atom_indices),
@@ -469,6 +491,13 @@ impl FerrumFeaturePlan {
         receptor_features: SideFeatures,
         ligand_features: SideFeatures,
     ) -> Result<Self, FeaturePlanError> {
+        if molecule_identity(receptor) != prepared.receptor_digest
+            || molecule_identity(ligand) != prepared.ligand_digest
+        {
+            return Err(FeaturePlanError::Invalid(
+                "receptor/ligand are not the prepared molecules of this PreparedFerrum".into(),
+            ));
+        }
         let receptor_features = canonical_side(&receptor_features);
         let ligand_features = canonical_side(&ligand_features);
         let receptor_graph_verified =
@@ -541,12 +570,18 @@ impl FerrumFeaturePlan {
                     return Err(invalid("charge group row out of range"));
                 }
                 if graph_verified {
-                    let first = indices[group.members[0].0];
-                    for &(row, _) in &group.members[1..] {
-                        if !within_bonds(&adjacency, first, indices[row], MAX_GROUP_PATH_BONDS) {
-                            return Err(invalid(
-                                "charge group members are not bonded within the group radius",
-                            ));
+                    for (k, &(a, _)) in group.members.iter().enumerate() {
+                        for &(b, _) in &group.members[k + 1..] {
+                            if !within_bonds(
+                                &adjacency,
+                                indices[a],
+                                indices[b],
+                                MAX_GROUP_PATH_BONDS,
+                            ) {
+                                return Err(invalid(
+                                    "charge group members are not all bonded within the group radius",
+                                ));
+                            }
                         }
                     }
                 }

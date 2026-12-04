@@ -150,13 +150,17 @@ absence, and S1 refuses an `Unknown` category instead of reading it as empty.
 Construction canonicalizes (sorted rows, members and neighbors), bounds counts
 (65 536 per category, 16 group members, 4 cone neighbors), checks row ranges,
 requires each cone neighbor to be covalently bonded to its site and charge-group
-members to lie within 3 bonds of one another on the authoritative graph, and runs
+every pair of charge-group members to lie within 3 bonds on the authoritative graph, and runs
 the scorer's own membership/weight/target validation once. A receptor without an
 authoritative graph is range-checked only and reports
 `receptor_graph_verified() == false`. `id()` is a SHA-256 over the canonical
 declaration, the heavy-atom binding, the interaction parameter id and that flag.
-`PreparedFerrum::{pose_evaluator_s0, pose_evaluator_s1}` build the evaluators and
-reject a ligand or plan that does not match the prepared map. This is a
+`PreparedFerrum` keeps a digest of the complete prepared receptor and ligand
+(provenance, atoms with charges/types/coordinates, bonds with order and
+rotatability, torsion branches, exclusions); the plan constructor and
+`pose_evaluator_s0`/`pose_evaluator_s1` reject any molecule or plan that does not
+match it, so a frozen-torsion or altered-charge preparation of the same atoms
+is not accepted, and the plan `id()` binds to that digest. This is a
 contract and validator, **not** a feature producer: the SMARTS/residue-template
 perception of the pinned reference remains item 1 below. The CLI's
 `fd-ferrum-features-v1` file is unchanged and maps onto an all-`Confirmed`

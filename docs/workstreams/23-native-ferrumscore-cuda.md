@@ -194,6 +194,8 @@ CPU FP64 scoring remains a reference.
   Broader held-out confirmation via #31 only when explicitly available.
 - Use #28 for formulas, #30 chemistry, #22/WS21 runtime, #27/#33
   kernel/geometry, #24/#25 dispatch and leases, #29 solver, #31
-  verification. This PR is an executable implementation specification
-  with no new compiled code, parameter fitting or numerical results.
+  verification. F01-F03 now have a CPU FP64 reference implementation with
+  finite-difference verification (see implementation status); it has no
+  parameter fitting and no independent EFF reference values. CUDA F02b/F03b,
+  F04, F05 and the S2 terms remain specification only.
   No external AI adapter; #40 remains deferred.

@@ -305,3 +305,182 @@ fn pose_evaluator_matches_the_one_shot_s1_and_its_chart_gradient() {
     assert_eq!(e0.terms.physical, twisted.terms.physical);
     assert_eq!(e0.terms.interaction_total(), 0.0);
 }
+
+/// The two-torsion ligand with its rotatable bonds frozen: same atom records,
+/// serials, coordinates and heavy rows, but no branches.
+fn rigid_two_torsion_ligand() -> PreparedMolecule {
+    let mut lines: Vec<&str> = LIGAND
+        .1
+        .lines()
+        .filter(|l| {
+            !l.starts_with("BRANCH") && !l.starts_with("ENDBRANCH") && !l.starts_with("ENDROOT")
+        })
+        .collect();
+    let last = lines.len() - 1;
+    lines[last] = "ENDROOT\nTORSDOF 0";
+    let pdbqt = lines.join("\n") + "\n";
+    let manifest = unhashed(LIGAND.0).replace("rotatable=true", "rotatable=false");
+    prepare_molecule(&manifest, &pdbqt).unwrap()
+}
+
+fn altered_ligand(from: &str, to: &str) -> PreparedMolecule {
+    let (manifest, pdbqt) = (unhashed(LIGAND.0), LIGAND.1);
+    let (manifest, pdbqt) = if manifest.contains(from) {
+        (manifest.replacen(from, to, 1), pdbqt.to_string())
+    } else {
+        (manifest, pdbqt.replacen(from, to, 1))
+    };
+    prepare_molecule(&manifest, &pdbqt).unwrap()
+}
+
+#[test]
+fn rigid_and_flexible_preparations_of_one_ligand_are_not_interchangeable() {
+    let flexible = setup();
+    let rigid = rigid_two_torsion_ligand();
+    assert_eq!(rigid.atoms.len(), flexible.ligand.atoms.len());
+    let rigid_prepared = PreparedFerrum::new(&flexible.receptor, &rigid).unwrap();
+    // Same heavy rows, but the flexible ligand has variable intra pairs.
+    assert_eq!(
+        rigid_prepared.ligand_atom_indices,
+        flexible.prepared.ligand_atom_indices
+    );
+    assert_ne!(rigid_prepared.intra_pairs, flexible.prepared.intra_pairs);
+    // Mixing the two, in either direction, is rejected for S0 and S1.
+    assert!(rigid_prepared.pose_evaluator_s0(&flexible.ligand).is_err());
+    assert!(flexible.prepared.pose_evaluator_s0(&rigid).is_err());
+    let plan = flexible.plan(receptor_side(), ligand_side()).unwrap();
+    assert!(flexible.prepared.pose_evaluator_s1(&rigid, &plan).is_err());
+    assert!(rigid_prepared
+        .pose_evaluator_s1(&flexible.ligand, &plan)
+        .is_err());
+    // The matching pairs still work.
+    flexible
+        .prepared
+        .pose_evaluator_s0(&flexible.ligand)
+        .unwrap();
+    rigid_prepared.pose_evaluator_s0(&rigid).unwrap();
+}
+
+#[test]
+fn plan_requires_the_exact_prepared_molecules_and_their_chemical_state() {
+    let s = setup();
+    let build = |receptor: &PreparedMolecule, ligand: &PreparedMolecule| {
+        FerrumFeaturePlan::new(
+            &s.prepared,
+            receptor,
+            ligand,
+            receptor_side(),
+            ligand_side(),
+        )
+    };
+    build(&s.receptor, &s.ligand).unwrap();
+    // prepared(A) + graph(B): other molecules, including a frozen torsion tree.
+    let rigid = prepare_molecule(RIGID.0, RIGID.1).unwrap();
+    assert!(matches!(
+        build(&s.receptor, &rigid),
+        Err(FeaturePlanError::Invalid(_))
+    ));
+    assert!(matches!(
+        build(&s.receptor, &rigid_two_torsion_ligand()),
+        Err(FeaturePlanError::Invalid(_))
+    ));
+    assert!(matches!(
+        build(&s.ligand, &s.ligand),
+        Err(FeaturePlanError::Invalid(_))
+    ));
+    // Same heavy elements and rows, different chemical state.
+    for (what, from, to) in [
+        ("bond order", "bond 40 7 single", "bond 40 7 double"),
+        ("partial charge", "-0.390", "-0.290"),
+        (
+            "formal charge",
+            "bond 40 7 single",
+            "atom 40 formal_charge=1\nbond 40 7 single",
+        ),
+    ] {
+        assert!(
+            unhashed(LIGAND.0).contains(from) || LIGAND.1.contains(from),
+            "{what}"
+        );
+        let altered = altered_ligand(from, to);
+        assert_eq!(altered.atoms.len(), s.ligand.atoms.len(), "{what}");
+        assert!(
+            matches!(
+                build(&s.receptor, &altered),
+                Err(FeaturePlanError::Invalid(_))
+            ),
+            "{what} accepted by the plan"
+        );
+        assert!(
+            s.prepared.pose_evaluator_s0(&altered).is_err(),
+            "{what} accepted by S0"
+        );
+    }
+    // Hydrogen state: dropping the hydroxyl hydrogen keeps every heavy row.
+    let pdbqt: String = LIGAND
+        .1
+        .lines()
+        .filter(|l| !l.contains(" HO1 "))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let manifest: String = unhashed(LIGAND.0)
+        .lines()
+        .filter(|l| !l.starts_with("bond 3 25"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let without_h = prepare_molecule(&manifest, &pdbqt).unwrap();
+    assert_eq!(
+        PreparedFerrum::new(&s.receptor, &without_h)
+            .unwrap()
+            .ligand_atom_indices,
+        s.prepared.ligand_atom_indices
+    );
+    assert!(matches!(
+        build(&s.receptor, &without_h),
+        Err(FeaturePlanError::Invalid(_))
+    ));
+    // The binding id follows the molecule state: a plan for another state of
+    // the same heavy atoms has a different id.
+    let other = PreparedFerrum::new(&s.receptor, &without_h).unwrap();
+    let other_plan = FerrumFeaturePlan::new(
+        &other,
+        &s.receptor,
+        &without_h,
+        receptor_side(),
+        ligand_side(),
+    )
+    .unwrap();
+    assert_ne!(
+        other_plan.id(),
+        s.plan(receptor_side(), ligand_side()).unwrap().id()
+    );
+    assert!(s
+        .prepared
+        .pose_evaluator_s1(&s.ligand, &other_plan)
+        .is_err());
+}
+
+#[test]
+fn every_charge_group_pair_must_be_within_the_bond_radius() {
+    let s = setup();
+    let third = 1.0 / 3.0;
+    // CA(1)-O(3) and CA(1)-OG(5) are two bonds apart, but O(3)-OG(5) is four.
+    let mut rec = receptor_side();
+    rec.charge_groups = FeatureSet::Confirmed(vec![ChargeGroup {
+        members: vec![(1, third), (3, third), (5, third)],
+        charge: 1,
+    }]);
+    assert!(matches!(
+        s.plan(rec, ligand_side()),
+        Err(FeaturePlanError::Invalid(m)) if m.contains("not all bonded")
+    ));
+    // A group whose every pair is close is accepted (C2 O3 and CA1: 1, 1, 2 bonds).
+    let mut rec = receptor_side();
+    rec.charge_groups = FeatureSet::Confirmed(vec![ChargeGroup {
+        members: vec![(1, third), (2, third), (3, third)],
+        charge: 1,
+    }]);
+    s.plan(rec, ligand_side()).unwrap();
+}
