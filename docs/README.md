@@ -54,6 +54,8 @@ checklist records the measured hardware and software boundaries.
 
 ## Planning and evidence
 
+[Workstream design contracts](workstreams/README.md) index the draft specifications.
+
 | Document | Source of truth |
 | --- | --- |
 | [Implementation plan](implementation-plan.md) | Milestone order and coarse implementation status |
