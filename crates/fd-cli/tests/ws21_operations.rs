@@ -236,6 +236,34 @@ fn unsupported_cuda_requests_fail_before_opening_inputs_or_creating_output() {
         let err = String::from_utf8(output.stderr).unwrap();
         assert!(err.contains("unsupported --backend cuda"), "{err}");
         assert!(!out.exists());
+
+        // With a supported CUDA grid profile, `--refine-direct rescore` is allowed as
+        // a declared CPU direct stage and reaches input opening rather than exiting 2.
+        let mut hybrid = if name == "dock" {
+            prepared(name, "missing-receptor", "missing-ligand")
+        } else {
+            let mut cmd = command(name);
+            cmd.args(["--manifest", "missing.json"]);
+            cmd
+        };
+        let hybrid_out = hybrid
+            .args([
+                "--backend",
+                "cuda",
+                "--refine-direct",
+                "rescore",
+                "--out-dir",
+            ])
+            .arg(&out)
+            .output()
+            .unwrap();
+        let hybrid_err = String::from_utf8(hybrid_out.stderr).unwrap();
+        assert!(
+            !hybrid_err.contains("unsupported --backend cuda")
+                && !hybrid_err.contains("--refine-direct:"),
+            "{hybrid_err}"
+        );
+        assert!(!out.exists());
     }
     let flexible = prepared("score-complex", RECEPTOR, LIGAND)
         .args([

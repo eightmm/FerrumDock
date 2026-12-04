@@ -58,11 +58,12 @@ for replaying older command lines and running controlled benchmarks.
   grid construction run in parallel across `--cpu-threads N` (`--cpu N`,
   default `available_parallelism()`), and single/multi-seed CPU `dock` builds
   only the XS probe types present in the ligand (`build_for_ligand_types`).
-  On CPU, `dock --refine-direct rescore` evaluates retained poses with the
-  direct objective. The `minimize` refinement option also attempts bounded
-  local optimization. The default `none` uses grid scoring for the final
-  results. The optional stage records grid and direct scores separately.
-  An explicit CUDA request with direct refinement exits 2 before execution.
+  `dock --refine-direct rescore` evaluates retained poses with the declared CPU
+  direct objective after either CPU or CUDA grid search. The `minimize`
+  refinement option also attempts bounded CPU direct local optimization. The
+  default `none` uses grid scoring for the final results. The optional stage
+  records grid and direct scores (`direct_refine_evaluations`, `refine_direct_ms`)
+  separately in `manifest.json`.
   [Direct refinement](open-decisions.md#q-007-resolution)
   CPU `dock` and `screen` evaluate through prepared evaluators that validate
   the system, grid and receptor fingerprint once (byte-identical artifacts).
@@ -128,8 +129,9 @@ for replaying older command lines and running controlled benchmarks.
   devices. The `--device-budget-mib` (default 4096 MiB) and `--max-inflight`
   are per worker on the CUDA shard path. Credits estimate scheduler usage.
   Observed RSS and free VRAM require separate measurement.
-  On CPU, `screen` also accepts `--refine-direct none|rescore|minimize` and
-  `--refine-top-k N` (same semantics as `dock`; `--refine-top-k` requires
+  `screen` also accepts `--refine-direct none|rescore|minimize` and
+  `--refine-top-k N` (same semantics as `dock`, running the declared CPU
+  direct post-refinement stage after CPU or CUDA grid search; `--refine-top-k` requires
   `rescore` or `minimize`), applied to every task that reaches the output stage
   and recorded in `batch_manifest.json`. Each task and every bucket and batch
   total report `direct_refine_evaluations` and `refine_direct_ms`
