@@ -121,8 +121,11 @@ for replaying older command lines and running controlled benchmarks.
   CUDA screen with multiple tasks and at least two in-flight slots overlaps
   output with search when the CPU budget and available cores can accommodate
   the writer. The writer holds admission credits until acknowledgement.
-  Prepared-input prefetch remains an explicit benchmark override because its
-  producer can hold an additional payload before admission. The
+  With another available core and thread in the CPU budget, input preparation
+  can also overlap docking. Before dispatching a read, the scheduler reserves
+  one host slot and a byte allowance that leaves room to stage queued work.
+  When an input exceeds that allowance, it is prepared inline after draining
+  earlier work. See [prepared-input prefetch](prepared-prefetch.md). The
   nominal `--host-budget-mib` (default 65536 MiB) is divided by selected
   devices. The `--device-budget-mib` (default 4096 MiB) and `--max-inflight`
   are per worker on the CUDA shard path. Credits estimate scheduler usage.
@@ -408,12 +411,15 @@ with each score.
 
 A single-device `screen --backend cuda` can pack different ligand layouts on
 the same receptor grid in one host-controlled BFGS dispatch. The scheduler
-chooses this path when the group's local solves would each use one CUDA thread
-per pose and the packed descriptors and workspaces fit the existing device
-reservation. Other groups use their compatible homogeneous batches or individual
-solves. The host controller supplies the same per-task seeds and effort limits.
-The batch manifest counts ragged launches. Each task's `cuda_execution`
-identifies the kernel actually used.
+packs eligible subsets whose local solves would each use one CUDA thread
+per pose and whose descriptors and workspaces fit the device reservation.
+Compatible identical tasks stay together. A warp-mapped ligand can therefore
+run separately while two other ligands in the same window share a launch. The host controller supplies the same per-task seeds and effort limits.
+The batch manifest records `batches.ragged_packed_launches` and
+`batches.ragged_packed_tasks`. Each task's `cuda_execution.kernel_mapping`
+identifies the kernel it used. The [single-GPU qualification
+procedure](../benchmarks/fd010_screening_report.md#qualifying-the-current-automatic-scheduler)
+compares scientific outputs, packing coverage and whole-process throughput.
 
 For benchmarking and replay, `--cuda-mapping` pins the mapping policy and
 `--ragged-mc` forces the mixed-layout dispatch. Combining `--ragged-mc` with

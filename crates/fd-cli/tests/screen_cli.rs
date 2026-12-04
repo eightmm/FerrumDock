@@ -1304,9 +1304,12 @@ fn live_gpu_screen_homogeneous_batch_packed_matches_sequential() {
             .collect();
         let manifest = write_manifest(&dir, &tasks);
 
+        // Use inline input and output so the asserted launch groups are deterministic.
         let common = [
             "--backend",
             "cuda",
+            "--cpu",
+            "1",
             "--exhaustiveness",
             "4",
             "--mc-steps",
@@ -1446,9 +1449,12 @@ fn live_gpu_screen_concurrent_distinct_ligands_resident_mc_matches_sequential() 
             task("1hsg", "1hsg", r#", "seed": 45"#),
         ],
     );
+    // Use inline input and output so the asserted launch groups are deterministic.
     let common = [
         "--backend",
         "cuda",
+        "--cpu",
+        "1",
         "--resident-mc",
         "--exhaustiveness",
         "8",
@@ -1685,7 +1691,12 @@ fn live_gpu_screen_ragged_mc_matches_solo_thread_bfgs() {
             &["--resident-mc", "--optimizer", "opt01"][..],
         ),
     ] {
-        let common = [&["--backend", "cuda", "--spacing", "0.5"][..], flags].concat();
+        // Hold the two-task dispatch fixed while comparing the CUDA kernels.
+        let common = [
+            &["--backend", "cuda", "--cpu", "1", "--spacing", "0.5"][..],
+            flags,
+        ]
+        .concat();
         let solo = dir.join(format!("solo-{label}"));
         let batch = dir.join(format!("mixed-{label}"));
         let baseline = screen(
@@ -1738,20 +1749,23 @@ fn live_gpu_screen_ragged_mc_matches_solo_thread_bfgs() {
 fn live_auto_mixed_screen_preserves_solo_identity_and_outputs() {
     let dir = scratch("gpu-auto-mixed");
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
-    // Small fixtures select the solo thread kernel at these per-task chain
-    // counts. Only scientific input and ordinary screen capacity differ.
+    // Two small fixtures select thread-per-pose at the larger chain count.
+    // The middle fixture selects warp at eight chains with the same grid.
     let sms = fd_cuda::probe_cuda_devices().unwrap()[0].multiprocessor_count;
     let chains = if sms >= 32 { sms + 1 } else { 16384 };
-    let manifest = write_manifest(&dir, &["rigid", "one_torsion"].map(|name| format!(
-        r#"{{"task_id":"{name}","ligand":"{}/{name}_ligand.fdmol","receptor":"{}/mini_receptor.fdmol","box":{{"center":[0,0,0],"size":[24,24,24]}}}}"#,
-        fixture.display(), fixture.display()
-    )));
-    let chains = chains.to_string();
+    let manifest = write_manifest(
+        &dir,
+        &["rigid", "two_torsion", "one_torsion"].map(|name| {
+            let effort = if name == "two_torsion" { 8 } else { chains };
+            format!(
+                r#"{{"task_id":"{name}","ligand":"{}/{name}_ligand.fdmol","receptor":"{}/mini_receptor.fdmol","box":{{"center":[0,0,0],"size":[24,24,24]}},"exhaustiveness":{effort}}}"#,
+                fixture.display(), fixture.display()
+            )
+        }),
+    );
     let opts = [
         "--backend",
         "cuda",
-        "--exhaustiveness",
-        &chains,
         "--mc-steps",
         "1",
         "--local-evals",
@@ -1759,47 +1773,77 @@ fn live_auto_mixed_screen_preserves_solo_identity_and_outputs() {
         "--spacing",
         "1.0",
     ];
-    for width in ["1", "2"] {
+    for (label, worker_opts) in [
+        ("solo", &["--max-inflight", "1", "--cpu", "1"][..]),
+        ("fixed", &["--max-inflight", "3", "--cpu", "1"][..]),
+        ("auto", &[][..]),
+    ] {
         let result = screen(
             &manifest,
-            &dir.join(width),
-            &[&opts[..], &["--max-inflight", width]].concat(),
+            &dir.join(label),
+            &[&opts[..], worker_opts].concat(),
         );
         assert!(
             result.status.success(),
-            "{}",
+            "{label}: {}",
             String::from_utf8_lossy(&result.stderr)
         );
+        assert_eq!(stdout_count(&result, "tasks_completed"), 3);
     }
-    for id in ["rigid", "one_torsion"] {
-        let relative = Path::new("tasks").join(id);
-        let solo = dir.join("1").join(&relative);
-        let mixed = dir.join("2").join(&relative);
-        let solo_task = fs::read_to_string(solo.join("manifest.json")).unwrap();
-        let mixed_task = fs::read_to_string(mixed.join("manifest.json")).unwrap();
-        assert!(mixed_task.contains(r#""kernel_mapping": "ragged-thread-per-pose""#));
-        assert!(solo_task.contains(r#""kernel_mapping": "thread-per-pose""#));
-        for field in ["config_sha256", "total_evaluations"] {
-            let prefix = format!(r#""{field}":"#);
-            let field_line = |text: &str| {
-                text.lines()
-                    .find(|l| l.trim().starts_with(&prefix))
-                    .unwrap()
-                    .trim()
-                    .to_owned()
-            };
-            assert_eq!(
-                field_line(&mixed_task),
-                field_line(&solo_task),
-                "{id}: {field}"
-            );
+    let has_ragged = |text: &str| text.contains(r#""kernel_mapping": "ragged-thread-per-pose""#);
+    for label in ["fixed", "auto"] {
+        let batch = fs::read_to_string(dir.join(label).join("batch_manifest.json")).unwrap();
+        assert!(batch.contains(r#""credits_released": true"#));
+        if label == "auto" {
+            let prefetch = std::thread::available_parallelism().map_or(1, usize::from) >= 3;
+            assert!(batch.contains(&format!(r#""prep_prefetch": {prefetch}"#)));
         }
-        for artifact in ["scores.tsv", "poses.sdf", "poses.pdbqt"] {
-            assert_eq!(
-                fs::read(solo.join(artifact)).unwrap(),
-                fs::read(mixed.join(artifact)).unwrap()
-            );
+        let mut packed = 0;
+        for id in ["rigid", "two_torsion", "one_torsion"] {
+            let relative = Path::new("tasks").join(id);
+            let solo = dir.join("solo").join(&relative);
+            let mixed = dir.join(label).join(&relative);
+            let solo_task = fs::read_to_string(solo.join("manifest.json")).unwrap();
+            let mixed_task = fs::read_to_string(mixed.join("manifest.json")).unwrap();
+            if id == "two_torsion" {
+                for task in [&solo_task, &mixed_task] {
+                    assert!(task.contains(r#""kernel_mapping": "warp-per-pose""#));
+                }
+            } else {
+                assert!(solo_task.contains(r#""kernel_mapping": "thread-per-pose""#));
+                if has_ragged(&mixed_task) {
+                    packed += 1;
+                } else {
+                    // The default worker races the coalescing deadline; the
+                    // same task may legitimately run solo or in a mixed batch.
+                    assert_eq!(label, "auto");
+                    assert!(mixed_task.contains(r#""kernel_mapping": "thread-per-pose""#));
+                }
+            }
+            for field in ["config_sha256", "total_evaluations"] {
+                let prefix = format!(r#""{field}":"#);
+                let field_line = |text: &str| {
+                    text.lines()
+                        .find(|l| l.trim().starts_with(&prefix))
+                        .unwrap()
+                        .trim()
+                        .to_owned()
+                };
+                assert_eq!(
+                    field_line(&mixed_task),
+                    field_line(&solo_task),
+                    "{id}: {field}"
+                );
+            }
+            for artifact in ["scores.tsv", "poses.sdf", "poses.pdbqt"] {
+                assert_eq!(
+                    fs::read(solo.join(artifact)).unwrap(),
+                    fs::read(mixed.join(artifact)).unwrap()
+                );
+            }
         }
+        assert!(matches!(packed, 0 | 2));
+        assert!(batch.contains(&format!(r#""ragged_packed_tasks": {packed} }}"#)));
     }
     fs::remove_dir_all(dir).unwrap();
 }

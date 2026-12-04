@@ -4,7 +4,7 @@
 //! immutable receptor-grid cache lifecycle and exact terminal accounting; this
 //! module is its worker. Each CUDA device has an independent owner thread and
 //! scheduler shard. Compatible tasks share bounded CUDA launches. Mixed host-MC
-//! batches use ragged BFGS when every task keeps its solo kernel mapping.
+//! batches group compatible subsets that keep their solo kernel mapping.
 //! Resident MC can also run distinct-ligand groups
 //! concurrently across multiple CUDA streams. With dynamic device scheduling,
 //! idle workers claim the next bounded window and retain their grid caches.
@@ -20,7 +20,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender, TryRecvError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use fd_core::Vec3;
 use fd_cuda::multi_gpu::{
@@ -391,15 +391,16 @@ impl ScreenArgs {
         }
     }
 
-    fn configure_output_worker(&mut self, tasks: usize, cores: usize) {
-        // The bounded writer holds existing output credits through acknowledgement.
-        // A prefetch producer may hold uncredited preparation memory, so only
-        // explicit requests enable it.
-        self.output_worker |= self.backend == BackendKind::Cuda
+    fn configure_workers(&mut self, tasks: usize, cores: usize) {
+        if self.backend == BackendKind::Cuda
             && self.devices.len() == 1
             && tasks > 1
             && self.max_inflight > 1
-            && cores.min(self.cpu_threads) > 1 + usize::from(self.prep_prefetch);
+        {
+            let cores = cores.min(self.cpu_threads);
+            self.output_worker |= cores > 1 + usize::from(self.prep_prefetch);
+            self.prep_prefetch |= cores > 1 + usize::from(self.output_worker);
+        }
     }
 }
 
@@ -1184,7 +1185,11 @@ struct Stats {
     packed_launches: usize,
     packed_tasks: usize,
     ragged_launches: usize,
+    ragged_tasks: usize,
     prep_backpressure_deferrals: usize,
+    prefetched_inputs: usize,
+    inline_prep_fallbacks: usize,
+    discarded_prefetch_ms: f64,
 }
 
 struct Outcome {
@@ -1226,6 +1231,9 @@ fn placeholder_spec(index: usize) -> TaskSpec {
 
 /// Device bytes reserved for one task's CUDA local-optimizer workspace plus
 /// fixed ligand/scratch overhead (grid bytes are accounted separately).
+const PREP_HOST_OVERHEAD: u64 = 65_536;
+const TASK_STAGING_BYTES: u64 = 65_536;
+
 const DEVICE_TASK_OVERHEAD_BYTES: u64 = 1 << 20;
 
 fn ragged_descriptor_bytes(chains: usize) -> Option<u64> {
@@ -1234,29 +1242,20 @@ fn ragged_descriptor_bytes(chains: usize) -> Option<u64> {
         .checked_add(std::mem::size_of::<fd_cuda::FdLocalOptConfigF32>() as u64)
 }
 
-/// The existing reservation must already cover the extra packed descriptors.
-/// A task that fits solo remains admissible even at a tight device budget.
-fn can_pack_ragged<'a>(
-    tasks: impl Iterator<Item = &'a PreparedDock>,
+/// Keep each homogeneous group intact. A group can join another ligand's
+/// bundle only when every member retains its solo host-MC mapping.
+fn ragged_group_bytes<'a>(
+    mut tasks: impl Iterator<Item = &'a PreparedDock>,
     sm_count: Option<u32>,
-    reserved_bytes: u64,
-) -> bool {
-    let mut bytes = 0_u64;
-    for task in tasks {
+) -> Option<u64> {
+    tasks.try_fold(0_u64, |bytes, task| {
         if !task.supports_ragged_host_mc(sm_count) {
-            return false;
+            return None;
         }
-        let Some(required) = task
-            .cuda_workspace_device_bytes()
-            .and_then(|ws| ws.checked_add(ragged_descriptor_bytes(task.cfg.exhaustiveness)?))
-            .and_then(|ws| ws.checked_add(bytes))
-        else {
-            return false;
-        };
-        bytes = required;
-    }
-    // All packed offsets address arrays of elements at least four bytes wide.
-    bytes <= reserved_bytes && bytes <= u64::from(u32::MAX) * 4
+        bytes
+            .checked_add(task.cuda_workspace_device_bytes()?)?
+            .checked_add(ragged_descriptor_bytes(task.cfg.exhaustiveness)?)
+    })
 }
 
 fn cuda_batch_groups<'a>(
@@ -1269,30 +1268,63 @@ fn cuda_batch_groups<'a>(
     if cfg.ragged_mc {
         return vec![(true, attempts.iter().collect())];
     }
-    // Preserve the order of the first occurrence of each homogeneous key.
     let mut indices = BTreeMap::new();
-    let mut groups: Vec<(bool, Vec<_>)> = Vec::new();
-    for attempt in attempts {
+    let mut homogeneous: Vec<Vec<usize>> = Vec::new();
+    for (position, attempt) in attempts.iter().enumerate() {
         let key = live[&(attempt.id.0 as usize)]
             .prepared
             .homogeneous_batch_key();
         let &mut index = indices.entry(key).or_insert_with(|| {
-            groups.push((false, Vec::new()));
-            groups.len() - 1
+            homogeneous.push(Vec::new());
+            homogeneous.len() - 1
         });
-        groups[index].1.push(attempt);
+        homogeneous[index].push(position);
     }
-    if cfg.auto_ragged
-        && groups.len() > 1
-        && can_pack_ragged(
-            attempts.iter().map(|a| &live[&(a.id.0 as usize)].prepared),
-            sm_count,
-            reserved_bytes,
-        )
-    {
-        return vec![(true, attempts.iter().collect())];
+
+    // Subgroups execute sequentially and may each use the ticket's reservation.
+    // All packed offsets address elements at least four bytes wide.
+    let limit = reserved_bytes.min(u64::from(u32::MAX) * 4);
+    let auto = cfg.auto_ragged && homogeneous.len() > 1;
+    let mut available = BTreeSet::<(u64, usize)>::new();
+    let mut batches = Vec::<(bool, Vec<&TaskAttempt>)>::new();
+    let mut destinations = vec![0; attempts.len()];
+    for group in homogeneous {
+        let required = if auto {
+            let tasks = group
+                .iter()
+                .map(|&i| &live[&(attempts[i].id.0 as usize)].prepared);
+            ragged_group_bytes(tasks, sm_count).filter(|&n| n <= limit)
+        } else {
+            None
+        };
+        // Place the group in the tightest eligible bundle. Creation order
+        // breaks ties. A large or warp-mapped group leaves other bundles open.
+        let fit = required.and_then(|n| available.range((n, 0)..).next().copied());
+        let (free, batch) = match fit {
+            Some(slot) => {
+                available.remove(&slot);
+                batches[slot.1].0 = true;
+                slot
+            }
+            None => {
+                let index = batches.len();
+                batches.push((false, Vec::new()));
+                (limit, index)
+            }
+        };
+        if let Some(n) = required {
+            available.insert((free - n, batch));
+        }
+        for position in group {
+            destinations[position] = batch;
+        }
     }
-    groups
+    // Preserve ticket order within each launch, including interleaved seeds
+    // belonging to the same homogeneous group.
+    for (attempt, batch) in attempts.iter().zip(destinations) {
+        batches[batch].1.push(attempt);
+    }
+    batches
 }
 
 fn task_spec(
@@ -1356,8 +1388,8 @@ fn task_spec(
         },
         work: WorkEstimate {
             host_bytes: (prepared.receptor_input_bytes() + prepared.ligand_input_bytes()) as u64
-                + 65_536,
-            staging_bytes: 65_536,
+                + PREP_HOST_OVERHEAD,
+            staging_bytes: TASK_STAGING_BYTES,
             device_bytes,
             output_bytes,
         },
@@ -1383,15 +1415,122 @@ type PreparedParts = (PreparedDock, String, u64, TaskSpec);
 /// reports `prepare_ms` whether it ran inline or on the prefetch producer.
 type PreparedInput = (Result<PreparedParts, (u8, String)>, f64);
 
-fn prepare_one(index: usize, def: &TaskDef, ragged: bool) -> PreparedInput {
+fn prepared_input(
+    index: usize,
+    ragged: bool,
+    prepare: impl FnOnce() -> Result<PreparedDock, (u8, String)>,
+) -> PreparedInput {
     let start = Instant::now();
-    let result = PreparedDock::prepare(&def.dock).and_then(|p| {
+    let result = prepare().and_then(|p| {
         let key = p.grid_identity()?;
         let grid_bytes = p.grid_bytes()?;
         let spec = task_spec(index, &p, &key, ragged)?;
         Ok((p, key, grid_bytes, spec))
     });
     (result, start.elapsed().as_secs_f64() * 1000.0)
+}
+
+fn prepare_one(index: usize, def: &TaskDef, ragged: bool) -> PreparedInput {
+    prepared_input(index, ragged, || PreparedDock::prepare(&def.dock))
+}
+
+/// Read regular file snapshots within the pre-admitted total, including the
+/// referenced PDBQTs and box. Graph construction uses the scheduler's nominal
+/// host estimate; this credit does not measure peak parser RSS.
+fn prefetch_one(
+    index: usize,
+    def: &TaskDef,
+    ragged: bool,
+    reserved: u64,
+) -> Result<PreparedInput, f64> {
+    use std::io::{self, Read};
+    let mut remaining = reserved.checked_sub(PREP_HOST_OVERHEAD).ok_or(0.0)?;
+    let mut retry_inline = false;
+    let mut prepared = prepared_input(index, ragged, || {
+        PreparedDock::prepare_with_reader(&def.dock, |path| {
+            // Check file type before open so ordinary named pipes are never
+            // opened speculatively. Recheck on the opened handle as well.
+            if !fs::metadata(path)?.is_file() {
+                retry_inline = true;
+                return Err(io::Error::other("not a regular input file"));
+            }
+            let mut options = fs::OpenOptions::new();
+            options.read(true);
+            #[cfg(target_os = "linux")]
+            {
+                // A file may change type between metadata() and open().
+                use std::os::unix::fs::OpenOptionsExt;
+                const O_NONBLOCK: i32 = 0x800;
+                options.custom_flags(O_NONBLOCK);
+            }
+            let mut file = options.open(path)?;
+            let meta = file.metadata()?;
+            if !meta.is_file() || meta.len() > remaining {
+                retry_inline = true;
+                return Err(io::Error::other("input exceeds prefetch credit"));
+            }
+            let mut bytes = Vec::new();
+            (&mut file).take(meta.len()).read_to_end(&mut bytes)?;
+            if bytes.len() as u64 != meta.len() || file.read(&mut [0; 1])? != 0 {
+                retry_inline = true;
+                return Err(io::Error::other("input size changed during prefetch"));
+            }
+            remaining -= bytes.len() as u64;
+            Ok(bytes)
+        })
+    });
+    if retry_inline {
+        return Err(prepared.1);
+    }
+    if let Ok((_, _, _, spec)) = &mut prepared.0 {
+        // Retain the measured source charge while the parsed molecule moves
+        // through search and writing. Parsed graph allocations remain nominal.
+        spec.work.host_bytes = reserved - remaining;
+    }
+    Ok(prepared)
+}
+
+fn prepare_exclusively(index: usize, tasks: &[TaskDef], cfg: &ScreenArgs) -> PreparedInput {
+    let mut input = prepare_one(index, &tasks[index], cfg.ragged_mc);
+    if let Ok((_, _, _, spec)) = &mut input.0 {
+        // A large source may be supported by the original inline loader. Keep
+        // its host slot exclusive while preserving normal staging and rejection
+        // of any job whose original estimate already exceeds total capacity.
+        spec.work.host_bytes = spec
+            .work
+            .host_bytes
+            .max(cfg.host_budget_bytes.saturating_sub(TASK_STAGING_BYTES));
+    }
+    input
+}
+
+#[derive(Clone, Copy)]
+enum PrepareWait {
+    Block,
+    Poll,
+    Until(Instant),
+}
+
+const CUDA_COALESCE_TIME: Duration = Duration::from_millis(1);
+
+fn prepare_wait(
+    live_empty: bool,
+    cuda: bool,
+    deadline: &mut Option<Instant>,
+    now: Instant,
+) -> PrepareWait {
+    if live_empty {
+        return PrepareWait::Block;
+    }
+    if !cuda {
+        return PrepareWait::Poll;
+    }
+    let until = *deadline.get_or_insert_with(|| now + CUDA_COALESCE_TIME);
+    if now < until {
+        PrepareWait::Until(until)
+    } else {
+        PrepareWait::Poll
+    }
 }
 
 fn drive(
@@ -1419,37 +1558,70 @@ fn drive_cached(
     cache: &mut WorkerGrids,
 ) -> Result<Outcome, (u8, String)> {
     if !cfg.prep_prefetch {
-        return drive_with_preparer(cfg, tasks, session, cache, |index, _| {
+        return drive_with_preparer(cfg, tasks, session, cache, |index, _, _| {
             Ok(Some(prepare_one(index, &tasks[index], cfg.ragged_mc)))
         });
     }
 
-    // A rendezvous channel bounds the extra producer payload to one task.
-    // The producer never owns a CUDA context or a device buffer. Drop the
-    // receiver before joining so an early runtime error cannot strand send().
     std::thread::scope(|scope| {
-        let (sender, receiver) = sync_channel::<(usize, PreparedInput)>(0);
+        // The worker may hold only the input explicitly granted by the owner.
+        let (request_tx, request_rx) = sync_channel::<(usize, u64)>(1);
+        let (result_tx, result_rx) = sync_channel(0);
         let worker = scope.spawn(move || {
-            for (index, task) in tasks.iter().enumerate() {
-                if sender
-                    .send((index, prepare_one(index, task, cfg.ragged_mc)))
-                    .is_err()
-                {
-                    return;
+            while let Ok((index, bytes)) = request_rx.recv() {
+                let input = prefetch_one(index, &tasks[index], cfg.ragged_mc, bytes);
+                if result_tx.send((index, input)).is_err() {
+                    break;
                 }
             }
         });
-        let result = drive_with_preparer(cfg, tasks, session, cache, |index, block| {
-            let next = if block {
-                receiver
-                    .recv()
-                    .map_err(|_| exec_err("preparation worker disconnected"))?
-            } else {
-                match receiver.try_recv() {
+        let mut prefetched = 0;
+        let mut fallbacks = 0;
+        let mut discarded_ms = 0.0;
+        let mut outstanding = false;
+        let mut inline_after_drain = false;
+        let result = drive_with_preparer(cfg, tasks, session, cache, |index, wait, pipeline| {
+            let id = TaskId(index as u64);
+            if inline_after_drain {
+                if pipeline.resources().host_items != 0 {
+                    return Ok(None);
+                }
+                inline_after_drain = false;
+                return Ok(Some(prepare_exclusively(index, tasks, cfg)));
+            }
+            if !outstanding {
+                match pipeline.reserve_input(id, PREP_HOST_OVERHEAD, TASK_STAGING_BYTES) {
+                    Ok(bytes) => {
+                        request_tx
+                            .send((index, bytes))
+                            .map_err(|_| exec_err("preparation worker disconnected"))?;
+                        outstanding = true;
+                    }
+                    Err(fd_optim::streaming::PipelineError::Backpressure) => {
+                        if pipeline.resources().host_items == 0 {
+                            fallbacks += 1;
+                            return Ok(Some(prepare_exclusively(index, tasks, cfg)));
+                        }
+                        return Ok(None);
+                    }
+                    Err(e) => return Err(exec_err(format!("reserving input: {e}"))),
+                }
+            }
+            let disconnected = || exec_err("preparation worker disconnected");
+            let next = match wait {
+                PrepareWait::Block => result_rx.recv().map_err(|_| disconnected())?,
+                PrepareWait::Poll => match result_rx.try_recv() {
                     Ok(next) => next,
                     Err(TryRecvError::Empty) => return Ok(None),
-                    Err(TryRecvError::Disconnected) => {
-                        return Err(exec_err("preparation worker disconnected"));
+                    Err(TryRecvError::Disconnected) => return Err(disconnected()),
+                },
+                PrepareWait::Until(end) => {
+                    match result_rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                        Ok(next) => next,
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Ok(None),
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            return Err(disconnected())
+                        }
                     }
                 }
             };
@@ -1458,13 +1630,38 @@ fn drive_cached(
                     "preparation worker returned an unexpected task ID",
                 ));
             }
-            Ok(Some(next.1))
+            outstanding = false;
+            match next.1 {
+                Ok(input) => {
+                    prefetched += 1;
+                    return Ok(Some(input));
+                }
+                Err(ms) => {
+                    fallbacks += 1;
+                    discarded_ms += ms;
+                }
+            }
+            pipeline
+                .release_input(id)
+                .map_err(|e| exec_err(format!("releasing input: {e}")))?;
+            if pipeline.resources().host_items == 0 {
+                return Ok(Some(prepare_exclusively(index, tasks, cfg)));
+            }
+            // The worker dropped its partial snapshot. Use the ordinary loader
+            // once earlier work drains, preserving supported large inputs.
+            inline_after_drain = true;
+            Ok(None)
         });
-        drop(receiver);
+        drop(request_tx);
+        drop(result_rx);
         worker
             .join()
             .map_err(|_| exec_err("preparation worker panicked"))?;
-        result
+        let mut outcome = result?;
+        outcome.stats.prefetched_inputs = prefetched;
+        outcome.stats.inline_prep_fallbacks = fallbacks;
+        outcome.stats.discarded_prefetch_ms = discarded_ms;
+        Ok(outcome)
     })
 }
 
@@ -1697,7 +1894,11 @@ fn drive_with_preparer(
     tasks: &[TaskDef],
     session: Option<&CudaSession>,
     cache: &mut WorkerGrids,
-    prepare_next: impl FnMut(usize, bool) -> Result<Option<PreparedInput>, (u8, String)>,
+    prepare_next: impl FnMut(
+        usize,
+        PrepareWait,
+        &mut StreamingPipeline,
+    ) -> Result<Option<PreparedInput>, (u8, String)>,
 ) -> Result<Outcome, (u8, String)> {
     if !cfg.output_worker {
         return drive_loop(
@@ -1736,7 +1937,11 @@ fn drive_loop(
     tasks: &[TaskDef],
     session: Option<&CudaSession>,
     cache: &mut WorkerGrids,
-    mut prepare_next: impl FnMut(usize, bool) -> Result<Option<PreparedInput>, (u8, String)>,
+    mut prepare_next: impl FnMut(
+        usize,
+        PrepareWait,
+        &mut StreamingPipeline,
+    ) -> Result<Option<PreparedInput>, (u8, String)>,
     writer: &mut OutputQueue,
 ) -> Result<Outcome, (u8, String)> {
     let count = tasks.len();
@@ -1803,6 +2008,7 @@ fn drive_loop(
 
         // A. Admit and prepare tasks while credits remain. At most
         // `max_inflight` prepared payloads are ever held.
+        let mut fill_deadline = None;
         while live.len() + writer.len() < cfg.max_inflight {
             let Some(&index) = pending.front() else {
                 break;
@@ -1811,7 +2017,16 @@ fn drive_loop(
             // already make progress. Keep the same manifest/task order.
             let prepared = match deferred.take() {
                 Some(prepared) => prepared,
-                None => match prepare_next(index, live.is_empty())? {
+                None => match prepare_next(
+                    index,
+                    prepare_wait(
+                        live.is_empty(),
+                        cfg.backend == BackendKind::Cuda,
+                        &mut fill_deadline,
+                        Instant::now(),
+                    ),
+                    &mut pipeline,
+                )? {
                     Some(prepared) => prepared,
                     None => break,
                 },
@@ -2271,6 +2486,7 @@ fn drive_loop(
                                         }
                                         if launches > 0 {
                                             stats.packed_tasks += 1;
+                                            stats.ragged_tasks += usize::from(ragged);
                                         }
                                         per_ticket_runs[ticket_pos].insert(index, (run, cache));
                                         per_ticket_acks[ticket_pos].push((
@@ -2621,7 +2837,11 @@ fn add_stats(total: &mut Stats, source: &Stats) {
     total.packed_launches += source.packed_launches;
     total.packed_tasks += source.packed_tasks;
     total.ragged_launches += source.ragged_launches;
+    total.ragged_tasks += source.ragged_tasks;
     total.prep_backpressure_deferrals += source.prep_backpressure_deferrals;
+    total.prefetched_inputs += source.prefetched_inputs;
+    total.inline_prep_fallbacks += source.inline_prep_fallbacks;
+    total.discarded_prefetch_ms += source.discarded_prefetch_ms;
 }
 
 fn config_for_device(cfg: &ScreenArgs, ordinal: i32) -> ScreenArgs {
@@ -3271,6 +3491,11 @@ fn format_batch_json(
         })
     );
     let _ = writeln!(out, "  }},");
+    let _ = writeln!(
+        out,
+        "  \"input_preparation\": {{ \"prefetched_tasks\": {}, \"inline_fallback_tasks\": {}, \"discarded_prefetch_ms\": {:.3} }},",
+        s.prefetched_inputs, s.inline_prep_fallbacks, finite(s.discarded_prefetch_ms)
+    );
     let _ = writeln!(out, "  \"accounting\": {{");
     let _ = writeln!(out, "    \"tasks_total\": {},", outcome.records.len());
     let _ = writeln!(out, "    \"completed\": {completed},");
@@ -3296,8 +3521,8 @@ fn format_batch_json(
     let _ = writeln!(out, "  }},");
     let _ = writeln!(
         out,
-        "  \"batches\": {{ \"dispatched\": {}, \"max_tasks\": {}, \"packed_launches\": {}, \"packed_tasks\": {}, \"ragged_packed_launches\": {} }},",
-        s.batches, s.max_batch_tasks, s.packed_launches, s.packed_tasks, s.ragged_launches
+        "  \"batches\": {{ \"dispatched\": {}, \"max_tasks\": {}, \"packed_launches\": {}, \"packed_tasks\": {}, \"ragged_packed_launches\": {}, \"ragged_packed_tasks\": {} }},",
+        s.batches, s.max_batch_tasks, s.packed_launches, s.packed_tasks, s.ragged_launches, s.ragged_tasks
     );
     let _ = writeln!(out, "  \"total_ms\": {:.3},", finite(total_ms));
     let _ = writeln!(out, "  \"stage_timing_ms\": {{");
@@ -3531,7 +3756,7 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         .filter(|p| !p.as_os_str().is_empty())
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let tasks = parse_manifest(&text, &base, &cfg)?;
-    cfg.configure_output_worker(
+    cfg.configure_workers(
         tasks.len(),
         std::thread::available_parallelism().map_or(1, usize::from),
     );
@@ -3906,7 +4131,7 @@ mod tests {
                 &tasks,
                 None,
                 &mut WorkerGrids::default(),
-                |index, may_block| {
+                |index, may_block, _| {
                     if index == 0 {
                         let (result, ms) = prepare_one(0, &tasks[0], false);
                         // The in-flight write owns the whole output byte budget.
@@ -3916,7 +4141,7 @@ mod tests {
                         });
                         return Ok(Some((result, ms)));
                     }
-                    if !may_block && !started.load(SeqCst) {
+                    if !matches!(may_block, PrepareWait::Block) && !started.load(SeqCst) {
                         return Ok(None);
                     }
                     wait_for(&started);
@@ -4254,23 +4479,34 @@ mod tests {
     }
 
     #[test]
-    fn auto_output_worker_respects_available_cores_and_admission() {
+    fn automatic_workers_respect_spare_cores_and_admission() {
         let base = ["--manifest", "m", "--out-dir", "o"];
         for (options, tasks, cores, expected) in [
-            (&["--backend", "cuda", "--cpu", "2"][..], 2, 2, true),
-            (&["--backend", "cuda", "--cpu", "1"], 2, 8, false),
-            (&["--backend", "cuda", "--cpu", "2"], 2, 1, false),
-            (&["--backend", "cuda"], 1, 8, false),
-            (&["--backend", "cuda", "--max-inflight", "1"], 2, 8, false),
-            (&["--backend", "cuda", "--devices", "0,1"], 2, 8, false),
+            (&["--backend", "cuda", "--cpu", "3"][..], 2, 3, (true, true)),
+            (&["--backend", "cuda", "--cpu", "2"], 2, 8, (true, false)),
+            (&["--backend", "cuda", "--cpu", "1"], 2, 8, (false, false)),
+            (&["--backend", "cuda", "--cpu", "8"], 2, 1, (false, false)),
+            (&["--backend", "cuda"], 1, 8, (false, false)),
+            (
+                &["--backend", "cuda", "--max-inflight", "1"],
+                2,
+                8,
+                (false, false),
+            ),
+            (
+                &["--backend", "cuda", "--devices", "0,1"],
+                2,
+                8,
+                (false, false),
+            ),
             (
                 &["--backend", "cuda", "--cpu", "2", "--prep-prefetch"],
                 2,
                 8,
-                false,
+                (false, true),
             ),
-            (&["--backend", "cpu", "--cpu", "1"], 2, 8, false),
-            (&["--output-worker"], 1, 1, true),
+            (&["--backend", "cpu", "--cpu", "1"], 2, 8, (false, false)),
+            (&["--output-worker"], 1, 1, (true, false)),
         ] {
             let args = base
                 .iter()
@@ -4278,9 +4514,137 @@ mod tests {
                 .map(|s| s.to_string())
                 .collect::<Vec<_>>();
             let mut cfg = parse_args(&args).unwrap();
-            cfg.configure_output_worker(tasks, cores);
-            assert_eq!(cfg.output_worker, expected, "{options:?}");
+            cfg.configure_workers(tasks, cores);
+            assert_eq!(
+                (cfg.output_worker, cfg.prep_prefetch),
+                expected,
+                "{options:?}"
+            );
         }
+    }
+
+    #[test]
+    fn cuda_coalescing_spends_one_bounded_window_across_all_arrivals() {
+        let now = Instant::now();
+        let mut limit = None;
+        assert!(matches!(
+            prepare_wait(true, true, &mut limit, now),
+            PrepareWait::Block
+        ));
+        assert!(limit.is_none());
+        let deadline = now + CUDA_COALESCE_TIME;
+        for tick in [0, 100, 500, 999] {
+            assert!(
+                matches!(prepare_wait(false, true, &mut limit, now + Duration::from_micros(tick)),
+                PrepareWait::Until(end) if end == deadline)
+            );
+        }
+        assert!(matches!(
+            prepare_wait(false, true, &mut limit, deadline),
+            PrepareWait::Poll
+        ));
+        assert!(matches!(
+            prepare_wait(false, true, &mut limit, deadline + CUDA_COALESCE_TIME),
+            PrepareWait::Poll
+        ));
+        assert!(matches!(
+            prepare_wait(false, false, &mut None, now),
+            PrepareWait::Poll
+        ));
+    }
+
+    #[test]
+    fn bounded_producer_counts_linked_pdbqt_and_box_before_handoff() {
+        let cfg = parse_args(&["--manifest", "m", "--out-dir", "o"].map(str::to_owned)).unwrap();
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes/3ptb");
+        let tasks = parse_manifest(
+            r#"[{"task_id":"t","ligand":"ligand.fdmol","receptor":"receptor.fdmol","box_json":"box.json"}]"#,
+            &fixtures, &cfg,
+        ).unwrap();
+        let bytes = [
+            "ligand.fdmol",
+            "receptor.fdmol",
+            "ligand.pdbqt",
+            "receptor.pdbqt",
+            "box.json",
+        ]
+        .into_iter()
+        .map(|name| fs::metadata(fixtures.join(name)).unwrap().len())
+        .sum::<u64>();
+        assert!(prefetch_one(0, &tasks[0], false, PREP_HOST_OVERHEAD + bytes - 1).is_err());
+        let (_, _, _, spec) = prefetch_one(0, &tasks[0], false, PREP_HOST_OVERHEAD + bytes)
+            .expect("read fits")
+            .0
+            .unwrap();
+        let (_, _, _, inline) = prepare_one(0, &tasks[0], false).0.unwrap();
+        assert_eq!(spec.work.host_bytes, PREP_HOST_OVERHEAD + bytes);
+        assert_eq!(spec.shape, inline.shape);
+        assert_eq!(spec.budget, inline.budget);
+        assert_eq!(spec.key, inline.key);
+    }
+
+    #[test]
+    fn oversized_prefetch_falls_back_inline_and_drains_mixed_successes_at_eof() {
+        let dir = std::env::temp_dir().join(format!("fd-prefetch-tight-{}", std::process::id()));
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes/3ptb");
+        let mut cfg = parse_args(
+            &[
+                "--manifest",
+                "unused",
+                "--out-dir",
+                dir.to_str().unwrap(),
+                "--prep-prefetch",
+                "--output-worker",
+                "--max-inflight",
+                "2",
+                "--cpu",
+                "1",
+                "--seed",
+                "42",
+                "--mc-steps",
+                "4",
+                "--exhaustiveness",
+                "2",
+                "--local-evals",
+                "64",
+                "--spacing",
+                "1",
+            ]
+            .map(str::to_owned),
+        )
+        .unwrap();
+        cfg.host_budget_bytes = 320 * 1024;
+        let rows = ["ligand.fdmol", "missing.fdmol", "ligand.fdmol"].iter().enumerate()
+            .map(|(i,name)| format!(r#"{{"task_id":"t{i}","ligand":"{name}","receptor":"receptor.fdmol","box_json":"box.json"}}"#))
+            .collect::<Vec<_>>().join(",");
+        let tasks = parse_manifest(&format!("[{rows}]"), &fixtures, &cfg).unwrap();
+        assert!(prefetch_one(
+            0,
+            &tasks[0],
+            false,
+            cfg.host_budget_bytes - TASK_STAGING_BYTES
+        )
+        .is_err());
+        let (_, _, _, large) = prepare_exclusively(0, &tasks, &cfg).0.unwrap();
+        assert_eq!(
+            large.work.host_bytes + TASK_STAGING_BYTES,
+            cfg.host_budget_bytes
+        );
+        let outcome = drive(&cfg, &tasks, None).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert!(outcome.drained && outcome.credits_released);
+        assert_eq!(
+            outcome.stats.prefetched_inputs + outcome.stats.inline_prep_fallbacks,
+            3
+        );
+        assert!(outcome.stats.inline_prep_fallbacks >= 2);
+        assert!(outcome.stats.discarded_prefetch_ms > 0.0);
+        assert_eq!(outcome.records.len(), 3);
+        assert_eq!(outcome.records[0].status, "completed");
+        assert_eq!(outcome.records[1].failure_kind, "preparation");
+        assert_eq!(outcome.records[2].status, "completed");
     }
 
     #[test]
@@ -4357,7 +4721,39 @@ mod tests {
                 [(false, 2), (false, 1)]
             );
         }
-        // One member resolves to warp under its own small per-task chain count.
+        let members = |live: &BTreeMap<usize, Live>, rows: &[TaskAttempt], budget| {
+            cuda_batch_groups(&cfg, rows, live, Some(64), budget)
+                .into_iter()
+                .map(|(ragged, rows)| (ragged, rows.iter().map(|a| a.id.0).collect::<Vec<_>>()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(members(&live, &attempts, reserved), [(true, vec![0, 1, 2])]);
+
+        // Two eligible shapes share a launch across an intervening task that
+        // resolves to warp. Every attempt remains identifiable exactly once.
+        live.get_mut(&2).unwrap().prepared.cfg.exhaustiveness = 1;
+        assert_eq!(
+            members(&live, &[attempts[0], attempts[2], attempts[1]], reserved),
+            [(true, vec![0, 1]), (false, vec![2])]
+        );
+
+        // All three distinct groups are eligible, but only two workspaces
+        // fit at a time. At this limit the third runs separately.
+        live.get_mut(&2).unwrap().prepared.cfg.exhaustiveness = 72;
+        live.get_mut(&2).unwrap().prepared.cfg.num_modes += 1;
+        let pair_limit = ragged_group_bytes(
+            [&live[&0].prepared, &live[&1].prepared].into_iter(),
+            Some(64),
+        )
+        .unwrap();
+        assert_eq!(
+            members(&live, &attempts, pair_limit),
+            [(true, vec![0, 1]), (false, vec![2])]
+        );
+
+        // Homogeneous repeats remain packed when they are the only eligible
+        // group. A homogeneous group may not mix with itself.
+        live.get_mut(&2).unwrap().prepared.cfg.num_modes -= 1;
         live.get_mut(&1).unwrap().prepared.cfg.exhaustiveness = 1;
         assert!(
             cuda_batch_groups(&cfg, &attempts, &live, Some(64), reserved)

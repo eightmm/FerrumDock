@@ -4,7 +4,7 @@ Single-device CUDA screening can move completed search results and their
 prepared molecules to a bounded CPU writer while the next search runs.
 Automatic overlap requires multiple tasks and at least two in-flight slots.
 The available CPU cores and the configured thread budget must cover the
-CUDA owner, the writer, and any explicit prefetch producer. Other runs use
+CUDA owner, the writer, and any active prefetch producer. Other runs use
 inline output by default. Older benchmark commands can request the writer
 explicitly with `--output-worker`. The shard owner's CUDA context, grid
 and device workspaces stay on its thread. The writer receives a copy of the

@@ -16,6 +16,8 @@
 //!   target/release/examples/fd009_optimizer_bench \
 //!     --ferrumdock-bin target/release/ferrumdock --json /tmp/fd009-rust-optimizer.json
 //!
+//! `--compare-local-mappings --json FILE` runs only the paired warp/block
+//! redocking experiment at equal requested work on the four native complexes.
 //! Other options: `--fixtures DIR`, `--max-seconds N` (Part C stops launching
 //! runs after this wall time, default 600), `--grid-repeats N` (default 5),
 //! `--dock-seed N`, `--dock-seeds 42,43,44` (default 42,43,44),
@@ -1729,6 +1731,7 @@ struct DockSpec {
     complex: &'static str,
     optimizer: &'static str,
     scoring: &'static str,
+    forced_mapping: Option<&'static str>,
     exhaustiveness: u32,
     mc_steps: u32,
     local_evals: u32,
@@ -1759,6 +1762,7 @@ struct DockOut {
     automorphism_count: usize,
     automorphism_exact: bool,
     cuda_device: String,
+    observed_mapping: Option<String>,
     /// `ptx=` token of the `cuda_device` line; only `rust-bundled` is accepted.
     ptx_source: Option<String>,
 }
@@ -1934,8 +1938,8 @@ fn run_dock(
     let out_dir = env::temp_dir().join(format!("fd009-bench-{}-{seq}", std::process::id()));
     let _ = fs::remove_dir_all(&out_dir);
     let started = Instant::now();
-    let result = Command::new(bin)
-        .arg("dock")
+    let mut cmd = Command::new(bin);
+    cmd.arg("dock")
         .args(["--receptor"])
         .arg(fx.dir.join("receptor.fdmol"))
         .arg("--ligand")
@@ -1949,8 +1953,11 @@ fn run_dock(
         .args(["--seed", &spec.seed.to_string()])
         .args(["--exhaustiveness", &spec.exhaustiveness.to_string()])
         .args(["--mc-steps", &spec.mc_steps.to_string()])
-        .args(["--local-evals", &spec.local_evals.to_string()])
-        .output();
+        .args(["--local-evals", &spec.local_evals.to_string()]);
+    if let Some(mapping) = spec.forced_mapping {
+        cmd.args(["--cuda-mapping", mapping]);
+    }
+    let result = cmd.output();
     let wall_ms = started.elapsed().as_secs_f64() * 1000.0;
     let mut out = DockOut {
         wall_ms: result.is_ok().then_some(wall_ms),
@@ -1989,6 +1996,7 @@ fn run_dock(
                     "grid_build_ms" => out.grid_build_ms = num().filter(|v| v.is_finite()),
                     "total_ms" => out.total_ms = num().filter(|v| v.is_finite()),
                     "modes_written" => out.modes = num().filter(|v| *v >= 0.0).map(|v| v as usize),
+                    "cuda_mapping" => out.observed_mapping = Some(v.to_owned()),
                     "cuda_device" => {
                         out.cuda_device = v.to_string();
                         out.ptx_source = parse_cuda_ptx_source(v);
@@ -2041,6 +2049,12 @@ fn run_dock(
             "ferrumdock binary must report ptx={RUST_PTX_SOURCE} (got {}); use the Rust CUDA build of ferrumdock from this checkout",
             out.ptx_source.as_deref().unwrap_or("none")
         );
+    }
+    if let Some(mapping) = spec.forced_mapping {
+        let expected = format!("{mapping}-per-pose");
+        if out.ran && out.error.is_empty() && out.observed_mapping.as_ref() != Some(&expected) {
+            out.error = format!("expected {expected}, observed {:?}", out.observed_mapping);
+        }
     }
     if out.ran && out.error.is_empty() && !out.completed() {
         out.error = format!("missing or non-finite metrics: {}", out.missing_metrics());
@@ -2379,6 +2393,76 @@ fn summarize_dock_group(records: &[DockRunRecord], seeds: &[u64], group_by_scori
     ])
 }
 
+/// Record matched-budget redocks for a manual kernel-policy decision. Each
+/// row carries the measured RMSD, effort and process time, including failures.
+fn compare_local_mappings(
+    bin: &Path,
+    fixtures: &[Fixture],
+    seeds: &[u64],
+    max_seconds: f64,
+    json_path: &str,
+) -> bool {
+    let mut runner = DockRunner {
+        bin,
+        start: Instant::now(),
+        max_seconds,
+        seq: 0,
+    };
+    let mut trials = Vec::new();
+    let mut complete = true;
+    for (si, &seed) in seeds.iter().enumerate() {
+        for (fi, fx) in fixtures.iter().enumerate() {
+            let crystal = load_crystal_heavy(&fx.dir);
+            for (oi, optimizer) in ["opt00", "opt01"].into_iter().enumerate() {
+                let mut mappings = ["warp", "block"];
+                if (si + fi + oi) % 2 == 1 {
+                    mappings.reverse();
+                }
+                for mapping in mappings {
+                    let spec = DockSpec {
+                        complex: fx.id,
+                        optimizer,
+                        scoring: "vina",
+                        forced_mapping: Some(mapping),
+                        exhaustiveness: 8,
+                        mc_steps: 16,
+                        local_evals: LOCAL_EVALS,
+                        seed,
+                    };
+                    let out = runner.run(fx, &crystal, &spec);
+                    complete &= out.completed();
+                    trials.push(obj(vec![
+                        ("requested_mapping", s(mapping)),
+                        (
+                            "observed_mapping",
+                            out.observed_mapping.as_deref().map_or(J::Null, s),
+                        ),
+                        ("run", dock_json(&spec, &out)),
+                    ]));
+                }
+            }
+        }
+    }
+    let mut text = String::new();
+    write_json(
+        &obj(vec![
+            ("schema", s("fd-local-mapping-comparison-v1")),
+            ("complete", J::Bool(complete)),
+            (
+                "binary_sha256",
+                s(&fd_chem::sha256_hex(
+                    &fs::read(bin).expect("read CLI binary"),
+                )),
+            ),
+            ("trials", J::Arr(trials)),
+        ]),
+        0,
+        &mut text,
+    );
+    fs::write(json_path, text + "\n").expect("write mapping comparison");
+    complete
+}
+
 fn main() {
     let started = Instant::now();
     let args: Vec<String> = env::args().skip(1).collect();
@@ -2423,11 +2507,20 @@ fn main() {
         eprintln!("warning: debug build; timings are not meaningful, use --release");
     }
 
-    let session = CudaSession::new(0).expect("CUDA session on device 0 (live GPU required)");
     let fixtures_loaded: Vec<Fixture> = COMPLEX_IDS
         .iter()
         .map(|id| load_fixture(&fixtures, id))
         .collect();
+    if args.iter().any(|arg| arg == "--compare-local-mappings") {
+        let path = json_path
+            .as_deref()
+            .expect("--compare-local-mappings requires --json FILE");
+        if !compare_local_mappings(&bin, &fixtures_loaded, &dock_seeds, max_seconds, path) {
+            std::process::exit(1);
+        }
+        return;
+    }
+    let session = CudaSession::new(0).expect("CUDA session on device 0 (live GPU required)");
     let ligand_automorphisms: Vec<J> = fixtures_loaded
         .iter()
         .map(|fx| {
@@ -2604,6 +2697,7 @@ fn main() {
                     complex: fx.id,
                     optimizer,
                     scoring,
+                    forced_mapping: None,
                     exhaustiveness: 8,
                     mc_steps,
                     local_evals: LOCAL_EVALS,

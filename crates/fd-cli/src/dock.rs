@@ -14,9 +14,11 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use fd_chem::ensemble::EnsembleMember;
+#[cfg(test)]
+use fd_chem::load_prepared_molecule;
 use fd_chem::{
-    build_molecular_system_with_profile, load_prepared_molecule, sha256_hex, BondOrder, Element,
-    PreparedMolecule,
+    build_molecular_system_with_profile, prepare_molecule_with_reader, sha256_hex, BondOrder,
+    Element, PreparedMolecule,
 };
 use fd_core::{wrap_angle_pi, EvalError, Pose, UnitQuaternion, Vec3};
 use fd_cuda::coop_dispatch::{
@@ -3398,32 +3400,40 @@ impl PreparedDock {
 
     /// Read and validate inputs, the search box and the molecular system.
     pub(crate) fn prepare(cfg: &DockArgs) -> Result<Self, (u8, String)> {
-        let prepare_start = Instant::now();
-        let receptor_bytes = fs::read(&cfg.receptor_path)
-            .map_err(|e| exec_err(format!("cannot read {}: {e}", cfg.receptor_path)))?;
-        let ligand_bytes = fs::read(&cfg.ligand_path)
-            .map_err(|e| exec_err(format!("cannot read {}: {e}", cfg.ligand_path)))?;
-        let receptor = load_prepared_molecule(Path::new(&cfg.receptor_path))
-            .map_err(|e| usage_err(format!("{}: {e}", cfg.receptor_path)))?;
-        let ligand = load_prepared_molecule(Path::new(&cfg.ligand_path))
-            .map_err(|e| usage_err(format!("{}: {e}", cfg.ligand_path)))?;
+        Self::prepare_with_reader(cfg, |path| fs::read(path))
+    }
 
+    pub(crate) fn prepare_with_reader(
+        cfg: &DockArgs,
+        mut read: impl FnMut(&Path) -> std::io::Result<Vec<u8>>,
+    ) -> Result<Self, (u8, String)> {
+        let prepare_start = Instant::now();
+        let mut molecule = |path: &str| {
+            let bytes =
+                read(Path::new(path)).map_err(|e| exec_err(format!("cannot read {path}: {e}")))?;
+            let text =
+                std::str::from_utf8(&bytes).map_err(|e| usage_err(format!("{path}: {e}")))?;
+            let mol = prepare_molecule_with_reader(Path::new(path), text, &mut read)
+                .map_err(|e| usage_err(format!("{path}: {e}")))?;
+            Ok::<_, (u8, String)>((mol, bytes))
+        };
+        let receptor = molecule(&cfg.receptor_path)?;
+        let ligand = molecule(&cfg.ligand_path)?;
         let (search_box, box_source) = match &cfg.box_spec {
-            BoxSpec::JsonFile(path) => (load_box_json(path)?, PreparedBoxSource::Json),
+            BoxSpec::JsonFile(path) => {
+                let bytes = read(Path::new(path))
+                    .map_err(|e| exec_err(format!("cannot read {path}: {e}")))?;
+                let text = std::str::from_utf8(&bytes)
+                    .map_err(|e| exec_err(format!("cannot read {path}: {e}")))?;
+                (parse_box_json(path, text)?, PreparedBoxSource::Json)
+            }
             BoxSpec::Explicit { center, size } => (
                 SearchBox::new(*center, *size)
                     .map_err(|e| usage_err(format!("invalid box: {e}")))?,
                 PreparedBoxSource::Flags,
             ),
         };
-        Self::prepare_loaded(
-            cfg,
-            (receptor, receptor_bytes),
-            (ligand, ligand_bytes),
-            search_box,
-            box_source,
-            prepare_start,
-        )
+        Self::prepare_loaded(cfg, receptor, ligand, search_box, box_source, prepare_start)
     }
 
     pub(crate) fn prepare_ensemble_pair(
@@ -7340,12 +7350,17 @@ pub(crate) fn parse_triple(raw: &str, key: &str) -> Result<Vec3, (u8, String)> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn load_box_json(path: &str) -> Result<SearchBox, (u8, String)> {
     let text =
         fs::read_to_string(path).map_err(|e| exec_err(format!("cannot read {path}: {e}")))?;
-    let center = extract_json_vec3(&text, "center")
+    parse_box_json(path, &text)
+}
+
+fn parse_box_json(path: &str, text: &str) -> Result<SearchBox, (u8, String)> {
+    let center = extract_json_vec3(text, "center")
         .ok_or_else(|| usage_err(format!("{path}: missing or invalid 'center' [x,y,z] array")))?;
-    let size = extract_json_vec3(&text, "size").ok_or_else(|| {
+    let size = extract_json_vec3(text, "size").ok_or_else(|| {
         usage_err(format!(
             "{path}: missing or invalid 'size' [sx,sy,sz] array"
         ))

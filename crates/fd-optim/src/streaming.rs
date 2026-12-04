@@ -651,6 +651,7 @@ pub struct StreamingPipeline {
     credits: CreditBudget,
     router: DevicePoolRouter,
     tasks: BTreeMap<TaskId, LiveTask>,
+    input_reservation: Option<(TaskId, HostLease)>,
     batches: BTreeMap<BatchId, RunningBatch>,
     closed: bool,
     cancelled: bool,
@@ -705,6 +706,7 @@ impl StreamingPipeline {
             },
             router: DevicePoolRouter { devices: selected },
             tasks: BTreeMap::new(),
+            input_reservation: None,
             batches: BTreeMap::new(),
             closed: false,
             cancelled: false,
@@ -717,10 +719,110 @@ impl StreamingPipeline {
         })
     }
 
+    /// Reserve a scheduler item and the spare nominal host bytes before the
+    /// single producer reads an input. Keep staging capacity for all queued
+    /// work, so a pending read never narrows a ready device batch.
+    pub fn reserve_input(
+        &mut self,
+        id: TaskId,
+        min_bytes: u64,
+        staging_bytes: u64,
+    ) -> Result<u64, PipelineError> {
+        let row = self
+            .ledger
+            .rows
+            .get(&id)
+            .ok_or(PipelineError::UnknownTask(id))?;
+        if self.closed || self.input_reservation.is_some() {
+            return Err(PipelineError::InvalidState);
+        }
+        if row.terminal.is_some() || self.tasks.contains_key(&id) {
+            return Err(PipelineError::DuplicateTask(id));
+        }
+        let incoming_staging = align_up(staging_bytes, self.config.alignment)?;
+        let queued_staging = self
+            .tasks
+            .values()
+            .filter(|t| t.state.queued() || matches!(t.state, TaskState::Preparing))
+            .fold(0u64, |total, t| {
+                total.saturating_add(t.spec.work.staging_bytes)
+            });
+        let staging_headroom = queued_staging
+            .max(incoming_staging)
+            .min(self.config.staging_bytes);
+        let available = self
+            .config
+            .host_bytes
+            .saturating_sub(self.credits.usage.host_bytes)
+            .saturating_sub(staging_headroom);
+        if available < min_bytes {
+            return Err(PipelineError::Backpressure);
+        }
+        let lease = self
+            .credits
+            .try_reserve(available, staging_headroom, self.config)?;
+        self.input_reservation = Some((id, lease));
+        Ok(available)
+    }
+
+    /// Acknowledge a producer that dropped its input (for instance when a
+    /// growing file cannot fit the speculative envelope). No work is charged.
+    pub fn release_input(&mut self, id: TaskId) -> Result<(), PipelineError> {
+        if !matches!(&self.input_reservation, Some((owner, _)) if *owner == id) {
+            return Err(PipelineError::Stale);
+        }
+        let (_, lease) = self
+            .input_reservation
+            .take()
+            .expect("matched producer lease");
+        self.credits.release(lease);
+        if self.closed && !self.cancelled {
+            self.ledger
+                .settle(id, TerminalStatus::Failed(Failure::Unadmitted));
+        }
+        Ok(())
+    }
+
+    /// Atomically transfer the producer reservation to the task's exact
+    /// nominal host estimate. Keep the lease while output admission is blocked.
+    pub fn admit(&mut self, spec: TaskSpec) -> Result<(), PipelineError> {
+        let id = spec.id;
+        if !matches!(&self.input_reservation, Some((owner, _)) if *owner == id) {
+            return self.admit_inner(spec, false);
+        }
+        let (_, lease) = self
+            .input_reservation
+            .take()
+            .expect("matched input reservation");
+        let reserved = lease.0;
+        self.credits.release(lease);
+        if self.cancelled {
+            return Err(PipelineError::InvalidState);
+        }
+        if spec.work.host_bytes > reserved {
+            self.ledger
+                .settle(id, TerminalStatus::Failed(Failure::Capacity));
+            return Err(PipelineError::Oversize);
+        }
+        let result = self.admit_inner(spec, true);
+        if result == Err(PipelineError::Backpressure) {
+            let lease = self
+                .credits
+                .try_reserve(reserved, 0, self.config)
+                .expect("unchanged credits after backpressure");
+            self.input_reservation = Some((id, lease));
+        }
+        result
+    }
+
     /// On success the preparation worker owns a host lease until it acknowledges
     /// failure or transfers the prepared payload to the pipeline.
-    pub fn admit(&mut self, mut spec: TaskSpec) -> Result<(), PipelineError> {
-        if self.closed {
+    fn admit_inner(
+        &mut self,
+        mut spec: TaskSpec,
+        already_reserved: bool,
+    ) -> Result<(), PipelineError> {
+        if self.closed && !already_reserved {
             return Err(PipelineError::InvalidState);
         }
         let id = spec.id;
@@ -1225,10 +1327,8 @@ impl StreamingPipeline {
             return;
         }
         self.cancelled = true;
-        if !self.closed {
-            self.closed = true;
-            self.settle_indexed(TerminalStatus::Cancelled);
-        }
+        self.closed = true;
+        self.settle_indexed(TerminalStatus::Cancelled);
         let queued: Vec<_> = self
             .tasks
             .iter()
@@ -1241,6 +1341,7 @@ impl StreamingPipeline {
 
     pub fn is_drained(&self) -> bool {
         self.closed
+            && self.input_reservation.is_none()
             && self.ledger.unfinished == 0
             && self
                 .router
@@ -1301,7 +1402,14 @@ impl StreamingPipeline {
 
     fn settle_indexed(&mut self, status: TerminalStatus) {
         for (id, row) in &mut self.ledger.rows {
-            if row.terminal.is_none() && !self.tasks.contains_key(id) {
+            let producer_owns_input = self
+                .input_reservation
+                .as_ref()
+                .is_some_and(|(owner, _)| owner == id);
+            if row.terminal.is_none()
+                && !self.tasks.contains_key(id)
+                && (self.cancelled || !producer_owns_input)
+            {
                 row.terminal = Some(status);
                 self.ledger.unfinished -= 1;
             }

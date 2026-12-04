@@ -480,7 +480,17 @@ pub fn load_prepared_molecule(manifest_path: &Path) -> Result<PreparedMolecule, 
         move |error| PrepareError::Io { path, error }
     };
     let text = fs::read_to_string(manifest_path).map_err(io(manifest_path))?;
-    let manifest = parse_manifest(&text)?;
+    prepare_molecule_with_reader(manifest_path, &text, |path| fs::read(path))
+}
+
+/// Prepare from a captured manifest and let the caller budget reads of the
+/// referenced PDBQT. Path validation and chemical typing match the file loader.
+pub fn prepare_molecule_with_reader(
+    manifest_path: &Path,
+    text: &str,
+    read_pdbqt: impl FnOnce(&Path) -> io::Result<Vec<u8>>,
+) -> Result<PreparedMolecule, PrepareError> {
+    let manifest = parse_manifest(text)?;
     let relative = manifest
         .pdbqt_path
         .as_deref()
@@ -495,7 +505,10 @@ pub fn load_prepared_molecule(manifest_path: &Path) -> Result<PreparedMolecule, 
         .parent()
         .unwrap_or_else(|| Path::new(""))
         .join(relative);
-    let bytes = fs::read(&pdbqt_path).map_err(io(&pdbqt_path))?;
+    let bytes = read_pdbqt(&pdbqt_path).map_err(|error| PrepareError::Io {
+        path: pdbqt_path.display().to_string(),
+        error,
+    })?;
     prepare_from_bytes(manifest, &bytes, None)
 }
 

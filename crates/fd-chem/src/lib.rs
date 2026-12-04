@@ -43,8 +43,8 @@ pub use manifest::{
 };
 pub use molecule::{
     build_molecular_system, build_molecular_system_with_profile, load_prepared_molecule,
-    prepare_molecule, Bond, BondOrder, BondSource, HydrogenPolicy, MoleculeRole, PrepareError,
-    PreparedAtom, PreparedMolecule,
+    prepare_molecule, prepare_molecule_with_reader, Bond, BondOrder, BondSource, HydrogenPolicy,
+    MoleculeRole, PrepareError, PreparedAtom, PreparedMolecule,
 };
 pub use sha256::sha256_hex;
 pub use typing::{assign_xs_types, TypingError, TYPING_POLICY};

@@ -1096,3 +1096,81 @@ fn mixed_shape_dispatch_preserves_grid_key_work_and_individual_budgets() {
     succeed(&mut p, &last);
     drained(&p);
 }
+
+#[test]
+fn prefetch_reserves_before_read_and_transfers_after_output_backpressure() {
+    let mut cfg = config(2);
+    cfg.host_items = 3;
+    cfg.output_items = 2;
+    let mut p = pipeline(cfg, vec![device(0, 1, 512)], 0..3);
+    load(&mut p, 0, "g", 0);
+    prepare(&mut p, task(0, "g"), 0);
+    prepare(&mut p, task(1, "g"), 0);
+    let envelope = p.reserve_input(TaskId(2), 20, 9).unwrap();
+    assert_eq!(envelope, 512 - 40 - 32); // 2 aligned staging leases
+    assert_eq!(usage(&p), (3, 480, 0, 0, 0));
+    let batch = dispatch(&mut p, 0);
+    assert_eq!(batch.tasks.len(), 2);
+    assert_eq!(usage(&p), (3, 512, 32, 2, 24));
+    let acks = finish(&mut p, &batch);
+    p.close(); // EOF may arrive after the producer starts and before handoff.
+    assert_eq!(p.ledger().terminal(TaskId(2)), None);
+    assert!(!p.is_drained());
+    let before = usage(&p);
+    assert_eq!(p.admit(task(2, "g")), Err(PipelineError::Backpressure));
+    assert_eq!(usage(&p), before);
+    write(&mut p, acks);
+    assert_eq!(usage(&p), (1, envelope, 0, 0, 0));
+    prepare(&mut p, task(2, "g"), 1);
+    assert_eq!(usage(&p), (1, 20, 0, 0, 0));
+    p.close();
+    let last = dispatch(&mut p, 1);
+    succeed(&mut p, &last);
+    assert!(p.is_drained());
+    assert_eq!(usage(&p), (0, 0, 0, 0, 0));
+}
+
+#[test]
+fn cancelled_input_retains_its_reservation_until_producer_acknowledgement() {
+    let mut p = pipeline(config(1), vec![device(0, 1, 512)], 0..1);
+    assert_eq!(
+        p.reserve_input(TaskId(0), 512, 1),
+        Err(PipelineError::Backpressure)
+    );
+    let envelope = p.reserve_input(TaskId(0), 20, 1).unwrap();
+    p.close();
+    assert_eq!(p.release_input(TaskId(100)), Err(PipelineError::Stale));
+    p.cancel();
+    assert_eq!(
+        p.ledger().terminal(TaskId(0)),
+        Some(TerminalStatus::Cancelled)
+    );
+    assert!(!p.is_drained());
+    assert_eq!(usage(&p), (1, envelope, 0, 0, 0));
+    p.release_input(TaskId(0)).unwrap();
+    assert_eq!(p.release_input(TaskId(0)), Err(PipelineError::Stale));
+    assert!(p.is_drained());
+    assert_eq!(usage(&p), (0, 0, 0, 0, 0));
+}
+
+#[test]
+fn input_acknowledgements_settle_oversize_and_dropped_eof_payloads() {
+    let mut p = pipeline(config(1), vec![device(0, 1, 512)], 0..2);
+    let cap = p.reserve_input(TaskId(0), 1, 16).unwrap();
+    let mut oversized = task(0, "g");
+    oversized.work.host_bytes = cap + 1;
+    assert_eq!(p.admit(oversized), Err(PipelineError::Oversize));
+    assert_eq!(
+        p.ledger().terminal(TaskId(0)),
+        Some(TerminalStatus::Failed(Failure::Capacity))
+    );
+    p.reserve_input(TaskId(1), 1, 16).unwrap();
+    p.close();
+    p.release_input(TaskId(1)).unwrap();
+    assert_eq!(
+        p.ledger().terminal(TaskId(1)),
+        Some(TerminalStatus::Failed(Failure::Unadmitted))
+    );
+    assert!(p.is_drained());
+    assert_eq!(usage(&p), (0, 0, 0, 0, 0));
+}

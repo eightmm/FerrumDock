@@ -84,3 +84,61 @@ Every configuration completed `12/12` tasks with `pipeline_drained = true` and `
 
 - Single GPU (`RTX PRO 6000 Blackwell Max-Q`), single-process `ferrumdock screen`, no cross-ligand GPU kernel batching or multi-GPU scaling.
 - `Workload 1` uses 4 complexes repeated across 3 seeds (12 tasks total); larger chemical libraries with hundreds of distinct ligands sharing one receptor would show much higher cache hit rates (>99%) and expose host PDBQT/SDF writing or cross-ligand kernel packing as the next optimization targets.
+
+
+## Qualifying the current automatic scheduler
+
+Run the following on one visible GPU with a supported driver. The output
+directory must be new. The default workload screens four prepared ligand
+layouts against the same 3PTB receptor and box at three seeds. It uses the
+ordinary eight-chain, ligand-scaled search effort. This is a scheduling
+comparison. Only 3PTB is a native receptor–ligand pairing in this workload.
+
+```sh
+cargo build --release -p fd-cli --locked --offline
+python3 benchmarks/screen_single_gpu.py --out results/single-auto
+```
+
+The runner alternates the default screen and a reference with one in-flight
+task, three times each. It checks per-task identities, scientific configuration,
+scores, poses and evaluation counts and records measured GPU identity, timings,
+actual mixed-task fractions and median tasks per second. The rate includes
+preparation, grids, docking and output. Exit 0 with status `passed` requires
+observed mixed execution and matching outputs. Exit 2 with `not_exercised`
+retains a valid zero-coverage measurement. Exit 1 records a failed run or
+audit. Use `--manifest PATH` for a prepared library or `--plan-only` to
+validate the input plan without hardware. Plan generation has no timings.
+
+The current dispatch policy can predict zero eligible mixed tasks on this
+workload. We evaluated its selection function on the host with the four
+[FD-005 ligand shapes](fd005_blackwell_report.md), eight chains per task,
+BFGS and a 188-SM launch profile. It selected warp for 3PTB and 1STP and
+requested block for 1HSG and 10GS. The ordinary CLI maps the latter requests
+to warp. All four therefore use a solo warp mapping, while automatic mixed
+packing currently requires a solo thread mapping. The expected mixed fraction
+for these 12 tasks under this profile is 0/12. This calculation has no GPU
+timings. A lab manifest can reveal coverage for a different workload.
+
+### Warp and block policy evidence
+
+The existing FD-009 harness also supports a paired end-to-end run to inform
+any future promotion of the block-per-pose solver. Both mappings are forced
+only in this benchmark. It redocks each ligand into its native receptor at
+8 chains, 16 MC steps and a cap of 128 evaluations per local solve, using
+BFGS and L-BFGS and three seeds. Each pair uses the same inputs, search
+settings and seed. The report retains successful runs, failures and skipped
+trials, checks the observed mapping, and records actual evaluations, wall and
+kernel time, score, and receptor-frame raw and symmetry-corrected RMSD.
+
+```sh
+cargo build --release -p fd-cli --bin ferrumdock --locked --offline
+cargo build --release -p fd-cuda --example fd009_optimizer_bench --locked --offline
+target/release/examples/fd009_optimizer_bench --compare-local-mappings \
+  --ferrumdock-bin target/release/ferrumdock --max-seconds 3600 \
+  --json results/single-auto/mappings.json
+```
+
+A complete report requires observations for every planned trial. Check paired
+quality and wall times within ligand and optimizer before changing automatic
+mapping. This revision supplies the experiment. The timing tables earlier in
+this report describe the historical FD-010 binary.

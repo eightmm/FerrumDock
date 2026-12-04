@@ -3,6 +3,7 @@ on:
   push:
     paths:
       - 'benchmarks/screen_scaling.py'
+      - 'benchmarks/screen_single_gpu.py'
       - 'benchmarks/compare_engines.py'
       - 'benchmarks/search_policy_comparison.py'
       - 'benchmarks/results/search_policy_cpu_2026-12-03/**'
@@ -11,6 +12,7 @@ on:
   pull_request:
     paths:
       - 'benchmarks/screen_scaling.py'
+      - 'benchmarks/screen_single_gpu.py'
       - 'benchmarks/compare_engines.py'
       - 'benchmarks/search_policy_comparison.py'
       - 'benchmarks/results/search_policy_cpu_2026-12-03/**'
@@ -29,6 +31,7 @@ jobs:
           python3 -m py_compile benchmarks/compare_engines.py benchmarks/search_policy_comparison.py
           python3 -m unittest discover -s benchmarks/tests -v
           python3 benchmarks/search_policy_comparison.py --self-test
+          python3 benchmarks/screen_single_gpu.py --plan-only --out "$RUNNER_TEMP/screen-plan"
       - name: Validate committed search-policy evidence
         run: |
           python3 benchmarks/search_policy_comparison.py benchmarks/results/search_policy_cpu_2026-12-03/equal_evaluations.jsonl.xz > /dev/null

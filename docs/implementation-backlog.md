@@ -241,7 +241,7 @@ canonical task IDs or implemented capabilities.
 | --- | --- | --- | --- |
 | FD-010.01 | FD-008 | Bounded batch/queue scheduler and immutable receptor-grid reuse | Cache keys include scientific inputs; shared state cannot be mutated by another task |
 | FD-010.02 | .01 | Ligand-size/torsion bucketing and batch-width experiments | **Measured scope:** size/torsion buckets, stage timings, cache reuse and throughput/tail latency at fixed per-task effort in the single-device CLI. Shared-grid solver packing has separate library tests. Wider workload and device memory/occupancy characterization remain open. [Report](../benchmarks/fd010_screening_report.md) |
-| FD-010.03 | .01 | Overlap preparation/transfer/compute/output where useful | **Partial:** prepared-input prefetch and bounded CPU writing use scoped workers and completion acknowledgements. Actual memory and transfer/compute overlap still need evidence. [Prefetch](prepared-prefetch.md), [output worker](output-worker.md) |
+| FD-010.03 | .01 | Overlap preparation/transfer/compute/output where useful | Single-device CUDA screens can overlap bounded prepared-input reads and acknowledged output writes under the CPU and host admission budgets. The [default single-GPU qualification](../benchmarks/fd010_screening_report.md#qualifying-the-current-automatic-scheduler) measures end-to-end throughput and mixed-task coverage. Physical results, measured RSS and transfer/compute overlap remain open. [Prefetch](prepared-prefetch.md), [output worker](output-worker.md) |
 | FD-010.04 | .01–.03 | Explicit continuation/retry policy and full batch accounting | Duplicate IDs, mixed failures, OOM and cancellation preserve task identity and requested budgets |
 
 ### FD-011 — Paired receptors and multiple GPUs

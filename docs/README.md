@@ -42,7 +42,7 @@ checklist records the measured hardware and software boundaries.
 
 | Document | Current scope |
 | --- | --- |
-| [Prepared prefetch](prepared-prefetch.md) | PR #7 prepared-input worker, `--prep-prefetch`, `--host-budget-mib` and `--device-budget-mib` nominal credits |
+| [Prepared prefetch](prepared-prefetch.md) | Automatic single-GPU input overlap, pre-read host credits, inline fallback and scheduler budgets |
 | [Multi-device runtime](multi-device-runtime.md) | PR #9 `--devices`/`--device-ordinals`, thread-owned CUDA sessions, deterministic static shards and manifest-order ledger. Physical 2+ GPU tests remain pending |
 | [Output worker](output-worker.md) | PR #11 `--output-worker`, bounded handoff and write acknowledgements |
 | [Raw preparation bridge](raw-preparation-bridge.md) | PR #8 standalone `tools/prepare_input.py` for selected PDB and SDF/SMILES with pinned RDKit/Meeko |
