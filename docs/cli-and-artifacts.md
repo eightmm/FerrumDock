@@ -24,7 +24,6 @@ Run `ferrumdock --help` for command syntax and
 | `demo` | Runs CPU BFGS on a synthetic quadratic. | Solution, evaluation counts and termination on stdout. |
 | `dock` | Runs single- or multi-seed Monte Carlo search (`--seeds`/`--num-seeds`) with local optimization on prepared inputs using the CPU or CUDA backend; experimental external double-ensemble mode accepts receptor and ligand `fdensemble-v1` manifests. | Singleton and multi-seed artifacts as described above, or `manifest.json` (`fd-dock-ensemble-v1`) plus selected ligand poses and matched receptor snapshots for double-ensemble runs. |
 | `screen` | Streams a JSON task manifest (`fd-screen-manifest-v1`) through CPU or CUDA docking with receptor-grid caching and optional CUDA sharding. | Docking artifacts under `--out-dir/tasks/<task_id>/` as available, plus `batch_summary.tsv` and `batch_manifest.json` (`fd-screen-batch-v1`) in `--out-dir`. |
-| `rescore` | Sends retained poses from a completed docking run to an external `fd-rescore-batch-v1` adapter. | `--out-json` (`fd-rescore-result-v1`) and a ranking on stdout. The result records the external score direction and unit alongside the separate empirical score. |
 
 ### Inputs, execution and exit codes
 
@@ -132,12 +131,7 @@ Run `ferrumdock --help` for command syntax and
   `refine_direct_ms` and `write_ms`; stages that did not run are 0.
   [Prefetch](prepared-prefetch.md),
   [Output worker](output-worker.md), [Device runtime](multi-device-runtime.md)
-- `rescore` reads `manifest.json`, `scores.tsv` and `poses.pdbqt` from the
-  completed run and checks artifact digests and byte counts before sending
-  poses to the no-gradient `fd-rescore-batch-v1` adapter. External rank follows
-  the adapter's declared score direction and retains each pose's original dock
-  rank. `prepare-input` and `rescore` publish only to new paths.
-  [Integrity contract](#5-failure-cancellation-and-output-integrity)
+- `prepare-input` publishes only to new paths.
 
 #### External double-ensemble `dock` (experimental, Wave O18)
 
@@ -450,30 +444,12 @@ transactional. Protect existing output by default and require an explicit
 overwrite policy. Validate output paths derived from task IDs rather than using
 raw molecule names as paths.
 
-On Linux, Rust preparation output and rescoring input files are opened with
+On Linux, preparation output files are opened with
 `O_NOFOLLOW | O_NONBLOCK` and checked as regular files. The preparation runner
-checks the opened descriptor via `/proc/self/fd` against its pre-child output
-root and device. CLI staging and publication also check descriptor containment
-under the destination root. Preparation and rescoring subprocesses use
-`0o700` scratch and `0o600` private temporary files. Stdio is file-backed for
-adapter output in both runners and for the rescoring request. The CLI
-rescoring limit is 300 s, 16 MiB of stdout and a 4 MiB stderr file cap
-(`MAX_STDERR_FILE_BYTES`). For rescoring, the host polls the direct child: if the first poll
-returns an exit status, it proceeds directly to output/status checks. When the
-first poll sees the child still running (`Ok(None)`), stdout/stderr size caps
-take precedence over `Timeout` (killing and reaping if still alive). Otherwise,
-`elapsed_before_poll >= timeout` selects `Timeout` and kills/reaps if still
-alive (preserving `Timeout` even if a second poll sees the child exit right
-before `kill()`). An overflow seen while the
-child runs reports `adapter killed: <stream> exceeded <limit> bytes` and sets
-`killed` only when the host issued `kill()` and then observed `SIGKILL`
-termination; a child that exited on its own, including in the race window
-before the kill, flows into the post-exit checks and is reported as
-`adapter output rejected: <stream> exceeded <limit> bytes`. When both streams
-exceed their limits, the host reports `stdout` before `stderr`
-deterministically. `wait()` I/O errors are propagated, never reported as
-`killed`.
-Executables run with the caller's permissions.
+checks descriptor containment and bounded private file-backed I/O. External AI
+scoring subprocesses are not supported. Executables run with the caller's
+permissions. See the [preparation runner](../crates/fd-chem/src/prep_adapter.rs)
+for the current timeout and output-limit behavior.
 
 `prepare-input` checks destination directories by `(dev, ino)`.
 It stages each file as a `create_new` (`0o600`) temp file next to its
@@ -498,12 +474,9 @@ and a crash between publishing the PDBQT link and `molecule.fdmol` can leave an
 orphaned PDBQT that makes retries reject `AlreadyExists` rather than overwrite.
 Protection against a concurrent same-UID process
 mutating `--out-dir` or staged temp paths is best-effort, and rollback leaves
-a narrow `(dev, ino)` check-then-unlink race. `rescore` requires a completed `fd-dock-run-v1` and verifies
-the SHA-256 and byte counts of `poses.pdbqt` and `scores.tsv` using
-`manifest.json` as the trust anchor. The command then publishes the result
-JSON via a no-clobber hard link. [Preparation CLI](../crates/fd-cli/src/prepare_input.rs),
-[Preparation runner](../crates/fd-chem/src/prep_adapter.rs),
-[Rescoring CLI](../crates/fd-cli/src/rescore_cmd.rs)
+a narrow `(dev, ino)` check-then-unlink race.
+[Preparation CLI](../crates/fd-cli/src/prepare_input.rs),
+[Preparation runner](../crates/fd-chem/src/prep_adapter.rs)
 
 On cancellation or asynchronous GPU failure, do not free buffers still in use.
 The runtime must reach a defined completion/cleanup boundary before publishing

@@ -16,8 +16,11 @@ preparation. CUDA uses bundled PTX built from Rust-authored kernels with
 cutover and remaining validation. Preserve independent scoring, local optimization, global search,
 and final rescoring boundaries. First finish GPU-resident search, heterogeneous
 ligand batching, bounded end-to-end streaming and real multi-GPU validation,
-alongside chemistry and comparator validation. Trained AI rescoring remains
-deferred. Do not introduce a UI, service framework, cluster
+alongside chemistry and comparator validation. External AI rescoring is out of
+scope: do not restore the removed subprocess/CLI/ML path. Native AI inference
+and data fitting (#40) remain deferred. Complete fixed-parameter FerrumScore,
+AD4 and native CUDA score/minimize/dock/refinement capabilities; retain CPU
+FP64 references and optional chemistry preparation. Do not introduce a UI, service framework, cluster
 manager, broad plugin ABI, or a new chemistry toolkit without an assigned need.
 
 FerrumDock runs experimental CPU/CUDA docking and screening on prepared inputs.
