@@ -104,7 +104,10 @@ Optional specialized artifacts must share the reviewed source/ABI, be
 versioned and bundled, and pass independent numerical and real-hardware
 qualification. Operational choices stay internal; record actual backend,
 kernel/hash, precision and resolved policy. Do not promise universal GPU or
-OS support from successful compilation or a single device test.
+OS support from successful compilation or a single device test. Current
+owner scope is Linux x86_64 CPU and NVIDIA CUDA only. Do not implement or
+plan AMD/HIP, Apple Metal, Intel/OpenCL/Vulkan, other GPU backends or
+other OS release targets in this workstream.
 
 Minimize external build/runtime dependencies; justify and pin new crates,
 audit transitive licenses and parameter-data rights, and preserve
