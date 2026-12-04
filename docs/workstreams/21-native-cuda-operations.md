@@ -39,11 +39,13 @@ with an explicit zero iteration cap and checks the observed work. For the
 other CUDA cases it uses the same fixed-pose score path as `score-complex`.
 
 The existing double-ensemble operation selects its grid-search backend and
-retains its defined CPU direct ranking stage. Help, status and the manifest
-rank policy identify that stage. Explicit CUDA plus `dock` or `screen
---refine-direct rescore|minimize` exits 2 while CUDA direct scoring is
-unavailable. CPU refinement and both CPU numerical objectives remain
-available.
+retains its defined CPU direct ranking stage, and `dock`/`screen --refine-direct rescore|minimize`
+similarly preserves its explicitly declared CPU direct-sum post-refinement stage
+after CPU or CUDA grid search (recording `direct_refine_evaluations` and
+`refine_direct_ms` separately in `manifest.json`). Help, status and the
+manifest rank policy identify that stage. Standalone `score-complex --backend cuda
+--mode direct` and `minimize --backend cuda --mode direct` exit 2 while CUDA
+direct scoring is unavailable. CPU direct scoring/minimization remain available.
 
 [CLI flags and artifacts](../cli-and-artifacts.md#standalone-scoring-and-minimization)
 [Capability table](../../crates/fd-cli/src/capability.rs)

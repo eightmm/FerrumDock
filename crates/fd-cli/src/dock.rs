@@ -2231,10 +2231,13 @@ pub(crate) fn resolve_search_capability(
         RefineDirectMode::Rescore => Operation::Score,
         RefineDirectMode::Minimize => Operation::Minimize,
     };
+    // `--refine-direct` is an explicit post-search CPU direct-sum stage
+    // whose evaluations and timing are reported separately in the manifest.
     capability::resolve(Request {
         operation,
         mode: ObjectiveMode::Direct,
-        ..request
+        backend: Backend::Cpu,
+        profile,
     })
     .map_err(|error| usage_err(format!("--refine-direct: {error}")))?;
     Ok(())

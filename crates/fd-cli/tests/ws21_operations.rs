@@ -223,6 +223,8 @@ fn unsupported_cuda_requests_fail_before_opening_inputs_or_creating_output() {
             .args([
                 "--backend",
                 "cuda",
+                "--scoring",
+                "ad4",
                 "--refine-direct",
                 "rescore",
                 "--out-dir",
@@ -231,9 +233,8 @@ fn unsupported_cuda_requests_fail_before_opening_inputs_or_creating_output() {
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(2));
-        assert!(String::from_utf8(output.stderr)
-            .unwrap()
-            .contains("--refine-direct"));
+        let err = String::from_utf8(output.stderr).unwrap();
+        assert!(err.contains("unsupported --backend cuda"), "{err}");
         assert!(!out.exists());
     }
     let flexible = prepared("score-complex", RECEPTOR, LIGAND)

@@ -107,8 +107,8 @@ const DOCK_DESCRIPTION: &str =
 Search defaults to Monte Carlo with random starts and DOF-scaled effort. The
 runtime chooses the local solver and CUDA kernel mapping. Each run records its
 optimizer and execution path in manifest.json. CUDA requires a driver and GPU.
-On CPU, --refine-direct optionally scores or minimizes retained poses with the
-direct pair sum. --refine-top-k limits refinement to that many diverse poses.
+--refine-direct optionally scores or minimizes retained poses with the declared
+CPU direct pair sum after search. --refine-top-k limits refinement to that many diverse poses.
 --restraints-json adds CPU search restraints. --init-sampler halton uses a
 seeded Halton cohort with one initialization attempt per start.
 Double-ensemble docking uses the shared manifest box, Vina scoring, and one
