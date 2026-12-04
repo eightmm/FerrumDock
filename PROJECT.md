@@ -66,8 +66,11 @@ GPU execution from the same packaged binary with driver only; reproducible
 build identity and checksums, measured OS/CPU/driver/compute-capability
 support matrix, clear install and diagnostic guidance (planned doctor),
 license and dependency notices. Current historical hardware evidence does
-not qualify every GPU generation. Non-NVIDIA GPU backends, other platforms
-and older-than-target devices require separate justification and live tests.
+not qualify every GPU generation. Current release scope is Linux x86_64 CPU and NVIDIA CUDA only. AMD/HIP,
+Apple Metal, Intel/OpenCL/Vulkan and other GPU backends, as well as other
+OS release targets, are explicitly out of scope; do not create parallel
+implementation workstreams for them. Older-than-target NVIDIA devices
+require separate justification and live tests.
 No universal GPU/driver compatibility or fully static binary claim.
 
 Implementation contract: [WS30 — portable single-binary deployment](docs/workstreams/30-portable-deployment.md).
