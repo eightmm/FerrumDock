@@ -153,6 +153,7 @@ impl EnsembleArgs {
             Some(raw) => crate::screen::parse_device_ordinals(raw, backend == BackendKind::Cuda)?,
         };
         let search_workers = match options.values.get("--ensemble-workers") {
+            None if backend == BackendKind::Cpu => cpu_threads,
             None => 1,
             Some(_) if backend != BackendKind::Cpu => {
                 return Err(usage_err(
@@ -255,6 +256,7 @@ impl EnsembleArgs {
             local_evals: BudgetValue::Explicit(self.local_evals),
             cpu_threads: self.cpu_threads,
             optimizer: OptimizerVariant::Opt00Bfgs,
+            auto_optimizer: false,
             scoring: ScoringKind::Vina,
             spacing: self.spacing,
             overwrite: false,
@@ -633,9 +635,13 @@ impl EnsembleSearch<'_> {
                 }
             };
             let lead = (ligand_index, &lead);
+            // Grid construction has finished. Each independent CPU start has
+            // one MC chain, so local optimization runs on its partition's thread.
             let workers = self.args.search_workers.min(tail.len());
             if workers > 1 {
-                let cpu = grid.cpu_grid().expect("CPU-only worker option");
+                let cpu = grid
+                    .cpu_grid()
+                    .expect("CPU ensemble workers require a host grid");
                 let len = tail.len().div_ceil(workers);
                 std::thread::scope(|scope| -> CliResult<()> {
                     let prepare = &prepare;
@@ -916,6 +922,23 @@ mod tests {
             args.extend(extra.into_iter().map(str::to_owned));
             assert!(matches!(EnsembleArgs::parse(&args), Err((2, _))));
         }
+    }
+
+    #[test]
+    fn cpu_search_uses_the_thread_budget_by_default() {
+        let mut flags = cli();
+        flags.extend(["--cpu", "4"].map(str::to_owned));
+        assert_eq!(EnsembleArgs::parse(&flags).unwrap().search_workers, 4);
+        flags.extend(["--ensemble-workers", "2"].map(str::to_owned));
+        assert_eq!(EnsembleArgs::parse(&flags).unwrap().search_workers, 2);
+        *flags.last_mut().unwrap() = "5".into();
+        assert!(matches!(EnsembleArgs::parse(&flags), Err((2, _))));
+
+        let mut cuda = cli();
+        cuda.extend(["--backend", "cuda"].map(str::to_owned));
+        let args = EnsembleArgs::parse(&cuda).unwrap();
+        assert_eq!(args.search_workers, 1);
+        assert!(!args.resident_mc);
     }
 
     #[test]

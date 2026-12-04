@@ -1,12 +1,12 @@
 # CLI, result artifacts, and run accounting
 
-Updated 2026-12-03 (baseline `53b663e`). FerrumDock provides experimental empirical docking and
-screening on prepared inputs. Wave O17 removed `--cuda-kernels`. CUDA uses
-bundled Rust PTX and records `cuda_kernels: "rust"` and
-`ptx_source: "rust-bundled"`. Select a mapping with `--cuda-mapping` or
-enable device-resident search with `--resident-mc` on supported workloads.
-Run `ferrumdock --help` for command syntax and
-`ferrumdock status` for the capabilities of the current build.
+Use `ferrumdock dock --help` for a complex or conformer ensemble and
+`ferrumdock screen --help` for a task manifest. Select the backend, scoring,
+search effort and resource limits. FerrumDock chooses the local solver, CUDA
+mapping and compatible batch layout internally. Per-run manifests record the
+resolved choices, including `cuda_kernels: "rust"` and
+`ptx_source: "rust-bundled"` on CUDA. Explicit tuning flags remain available
+for replaying older command lines and running controlled benchmarks.
 
 ## 1. Current command surface
 
@@ -48,8 +48,10 @@ Run `ferrumdock --help` for command syntax and
   `multi_seed_manifest.json` (`fd-dock-multiseed-v1`, reporting `status`,
   `seeds_completed`, `seeds_failed`, and per-seed `error` details when any seed
   yields `no_valid_pose` or fails before returning non-zero).
-  `dock` and `screen` support Vina and Vinardo with optimizers `opt00` through
-  `opt03`. Search effort defaults to `--mc-steps auto` (`dof-scaled-v1`:
+  For ordinary `dock` and `screen` tasks the default local solver is BFGS
+  (`opt00`) through 256 degrees of freedom (six rigid-body coordinates plus
+  active torsions). Larger ligands use L-BFGS (`opt01`). A supplied
+  `--optimizer` pins that solver and its existing size limits. Search effort defaults to `--mc-steps auto` (`dof-scaled-v1`:
   `(24 + heavy_atoms + 12 * active_torsions).clamp(32, 512)`) and
   `--local-evals auto` (`(96 + 16 * active_torsions).clamp(128, 384)`), or
   accepts positive integers to override either budget. CPU docking and CPU
@@ -65,7 +67,10 @@ Run `ferrumdock --help` for command syntax and
   the system, grid and receptor fingerprint once (byte-identical artifacts).
   The following `dock` options record their parameters in the run manifest.
   Restraints and diagonal preconditioning require the CPU backend. Halton
-  initialization supports CPU search and CUDA resident MC.
+  initialization supports CPU search. On CUDA, selecting Halton with Monte
+  Carlo automatically selects the resident controller with its device PCG32
+  stream. Random-start Monte Carlo uses the host PCG64 stream by default.
+  The run manifest records the selected controller and RNG policy.
   - `--restraints-json PATH` reads an `fd-restraints-v1` file of flat-bottom
     distance restraints `{"ligand_serial", "point":[x,y,z] | "receptor_serial",
     "lower_angstrom", "upper_angstrom", "force_constant"}` (PDBQT serials,
@@ -111,11 +116,13 @@ Run `ferrumdock --help` for command syntax and
   corresponding batch CLI defaults, and `--cpu-threads N` (`--cpu N`) configures
   CPU grid/search parallelism. Ready CUDA tasks on the
   same resident grid with matching ligand, box, spacing, scoring, optimizer,
-  kernel, and budget parameters pack into bounded homogeneous GPU launches
-  (`packed_launches`, `packed_tasks`) with exact sequential parity. `--prep-prefetch`
-  overlaps one prepared-input producer per active shard with docking.
-  `--output-worker` overlaps bounded CPU writing with subsequent work and
-  holds admission credits until the matching write acknowledgement. The
+  kernel, and budget parameters pack into bounded homogeneous GPU launches.
+  Eligible mixed ligands can also share a launch (see below). A single-device
+  CUDA screen with multiple tasks and at least two in-flight slots overlaps
+  output with search when the CPU budget and available cores can accommodate
+  the writer. The writer holds admission credits until acknowledgement.
+  Prepared-input prefetch remains an explicit benchmark override because its
+  producer can hold an additional payload before admission. The
   nominal `--host-budget-mib` (default 65536 MiB) is divided by selected
   devices. The `--device-budget-mib` (default 4096 MiB) and `--max-inflight`
   are per worker on the CUDA shard path. Credits estimate scheduler usage.
@@ -155,7 +162,7 @@ ferrumdock dock --receptor-ensemble PATH --ligand-ensemble PATH \
   --ensemble-max-proposals N --ensemble-max-evaluations N \
   [--ensemble-starts N] [--seed N] [--spacing A] [--num-modes N] \
   [--backend cpu|cuda] [--device-ordinal N | --devices LIST] \
-  [--cpu-threads N | --cpu N] [--ensemble-workers N] [--resident-mc]
+  [--cpu-threads N | --cpu N]
 ```
 
 All four work limits and `--ensemble-starts` are positive integers.
@@ -167,8 +174,10 @@ from the same pair and evolves each chain with device RNG. The manifest records
 per-start initialization and work caps. Each logical pair/start gets one explicit ligand
 conformer start, initialized with seeded rigid translation and rotation and
 zero torsion offsets. Initialization retries are disabled. Start ordinals and output ordering follow lexicographic member order regardless of scheduling.
-CPU `--ensemble-workers N` runs up to N ligand/start work partitions in parallel
-against one immutable receptor grid (default 1, maximum `--cpu-threads`).
+On CPU, independent ligand/start jobs for the current receptor share its
+immutable grid. The runtime uses up to the CPU thread budget and caps
+concurrency at the number of available jobs. The compatibility override
+`--ensemble-workers N` requests a lower cap.
 CUDA `--devices 0,1,...` assigns whole receptor groups to the listed devices in
 round-robin order. Each device owns its CUDA session and builds each assigned
 receptor grid once. The work ledger and manifest record each start's assigned
@@ -245,7 +254,8 @@ usage and validation errors.
 
 ### Population diversity on CUDA
 
-For `dock` and `screen`, `--device-diversity` enables direct receptor-frame FP64
+For benchmark and replay runs, `dock` and `screen` accept
+`--device-diversity` to enable direct receptor-frame FP64
 RMSD decisions for `--backend cuda --search-strategy csa|lga --rmsd-metric direct`.
 A CUDA block processes each batch of feasible CSA offers in order, updating its
 bank after each decision. For LGA, it greedily prunes the energy-ordered candidate
@@ -396,16 +406,22 @@ with each score.
 
 ### Mixed-ligand CUDA screening
 
-`screen --backend cuda --ragged-mc` packs independent ligand shapes sharing
-the same receptor grid into one CUDA BFGS launch per host MC stage.
-`--ragged-mc --resident-mc` keeps each chain's RNG, current and best poses,
-and effort counters on-device. One warp handles each chain and the resident
-path supports opt00 and opt01. Per-task budgets and sampling seeds come from
-the manifest in both modes. The batch manifest reports the requested flags
-and each task records its actual kernel mapping. A cap on `--max-inflight`
-limits simultaneous tasks and `--device-budget-mib` bounds device
-workspaces including cached grids. The GPU parity check compares scores, poses and evaluation counts using the ignored `live_gpu_screen_ragged_mc_matches_solo_thread_bfgs`
-test in `crates/fd-cli/tests/screen_cli.rs`.
+A single-device `screen --backend cuda` can pack different ligand layouts on
+the same receptor grid in one host-controlled BFGS dispatch. The scheduler
+chooses this path when the group's local solves would each use one CUDA thread
+per pose and the packed descriptors and workspaces fit the existing device
+reservation. Other groups use their compatible homogeneous batches or individual
+solves. The host controller supplies the same per-task seeds and effort limits.
+The batch manifest counts ragged launches. Each task's `cuda_execution`
+identifies the kernel actually used.
+
+For benchmarking and replay, `--cuda-mapping` pins the mapping policy and
+`--ragged-mc` forces the mixed-layout dispatch. Combining `--ragged-mc` with
+`--resident-mc` keeps the RNG, current and best poses, and effort counters on
+the GPU. That controller uses a different RNG stream. It supports BFGS and
+L-BFGS with one warp per chain. The device comparison tests exercise the
+automatic and explicit paths against independent runs on CUDA hardware.
+[Screening tests](../crates/fd-cli/tests/screen_cli.rs)
 
 ### Docking and screening output layout
 

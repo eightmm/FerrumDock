@@ -3,8 +3,9 @@
 //! A [`StreamingPipeline`] owns admission credits, microbatching, the
 //! immutable receptor-grid cache lifecycle and exact terminal accounting; this
 //! module is its worker. Each CUDA device has an independent owner thread and
-//! scheduler shard. Within each shard, compatible identical-ligand tasks pack
-//! into bounded CUDA launches, and `--resident-mc` runs distinct-ligand groups
+//! scheduler shard. Compatible tasks share bounded CUDA launches. Mixed host-MC
+//! batches use ragged BFGS when every task keeps its solo kernel mapping.
+//! Resident MC can also run distinct-ligand groups
 //! concurrently across multiple CUDA streams. With dynamic device scheduling,
 //! idle workers claim the next bounded window and retain their grid caches.
 //!
@@ -353,6 +354,8 @@ struct ScreenArgs {
     cuda_mapping: CudaMappingKind,
     resident_mc: bool,
     ragged_mc: bool,
+    auto_ragged: bool,
+    auto_optimizer: bool,
     search_strategy: SearchStrategyKind,
     rmsd_metric: RmsdMetricKind,
     device_ordinal: i32,
@@ -377,6 +380,27 @@ struct ScreenArgs {
     host_budget_bytes: u64,
     device_budget_bytes: u64,
     overwrite: bool,
+}
+
+impl ScreenArgs {
+    fn requested_optimizer(&self) -> &'static str {
+        if self.auto_optimizer {
+            "auto"
+        } else {
+            self.optimizer.as_str()
+        }
+    }
+
+    fn configure_output_worker(&mut self, tasks: usize, cores: usize) {
+        // The bounded writer holds existing output credits through acknowledgement.
+        // A prefetch producer may hold uncredited preparation memory, so only
+        // explicit requests enable it.
+        self.output_worker |= self.backend == BackendKind::Cuda
+            && self.devices.len() == 1
+            && tasks > 1
+            && self.max_inflight > 1
+            && cores.min(self.cpu_threads) > 1 + usize::from(self.prep_prefetch);
+    }
 }
 
 /// Parse and structurally validate `--device-ordinals` with the multi-GPU
@@ -655,6 +679,15 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         cuda_mapping,
         resident_mc,
         ragged_mc,
+        auto_ragged: backend == BackendKind::Cuda
+            && devices.len() == 1
+            && search_strategy == SearchStrategyKind::Mc
+            && optimizer == OptimizerVariant::Opt00Bfgs
+            && !resident_mc
+            && !ragged_mc
+            && !values.contains_key("--cuda-mapping"),
+        // The explicit host-ragged kernel requires full BFGS.
+        auto_optimizer: !values.contains_key("--optimizer") && (!ragged_mc || resident_mc),
         search_strategy,
         rmsd_metric,
         device_ordinal,
@@ -788,15 +821,8 @@ fn validate_resident_budget_value(
         BudgetValue::Explicit(n) => n,
         BudgetValue::Auto => 128,
     };
-    if enabled
-        && check_steps
-            .checked_add(4)
-            .and_then(|n| n.checked_mul(check_evals))
-            .is_none_or(|n| n > u32::MAX as usize)
-    {
-        return Err(usage_err(
-            "--resident-mc per-chain evaluation budget exceeds the u32 device limit",
-        ));
+    if enabled {
+        crate::dock::validate_resident_budget(check_steps, check_evals, false)?;
     }
     Ok(())
 }
@@ -887,6 +913,7 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
             local_evals: cfg.local_evals,
             cpu_threads: cfg.cpu_threads,
             optimizer: cfg.optimizer,
+            auto_optimizer: cfg.auto_optimizer,
             scoring: cfg.scoring,
             spacing: cfg.spacing,
             overwrite: cfg.overwrite,
@@ -1156,6 +1183,7 @@ struct Stats {
     max_batch_tasks: usize,
     packed_launches: usize,
     packed_tasks: usize,
+    ragged_launches: usize,
     prep_backpressure_deferrals: usize,
 }
 
@@ -1200,6 +1228,73 @@ fn placeholder_spec(index: usize) -> TaskSpec {
 /// fixed ligand/scratch overhead (grid bytes are accounted separately).
 const DEVICE_TASK_OVERHEAD_BYTES: u64 = 1 << 20;
 
+fn ragged_descriptor_bytes(chains: usize) -> Option<u64> {
+    (chains as u64)
+        .checked_mul(std::mem::size_of::<fd_cuda::heterogeneous::FdRaggedLocalOptPoseU32>() as u64)?
+        .checked_add(std::mem::size_of::<fd_cuda::FdLocalOptConfigF32>() as u64)
+}
+
+/// The existing reservation must already cover the extra packed descriptors.
+/// A task that fits solo remains admissible even at a tight device budget.
+fn can_pack_ragged<'a>(
+    tasks: impl Iterator<Item = &'a PreparedDock>,
+    sm_count: Option<u32>,
+    reserved_bytes: u64,
+) -> bool {
+    let mut bytes = 0_u64;
+    for task in tasks {
+        if !task.supports_ragged_host_mc(sm_count) {
+            return false;
+        }
+        let Some(required) = task
+            .cuda_workspace_device_bytes()
+            .and_then(|ws| ws.checked_add(ragged_descriptor_bytes(task.cfg.exhaustiveness)?))
+            .and_then(|ws| ws.checked_add(bytes))
+        else {
+            return false;
+        };
+        bytes = required;
+    }
+    // All packed offsets address arrays of elements at least four bytes wide.
+    bytes <= reserved_bytes && bytes <= u64::from(u32::MAX) * 4
+}
+
+fn cuda_batch_groups<'a>(
+    cfg: &ScreenArgs,
+    attempts: &'a [TaskAttempt],
+    live: &BTreeMap<usize, Live>,
+    sm_count: Option<u32>,
+    reserved_bytes: u64,
+) -> Vec<(bool, Vec<&'a TaskAttempt>)> {
+    if cfg.ragged_mc {
+        return vec![(true, attempts.iter().collect())];
+    }
+    // Preserve the order of the first occurrence of each homogeneous key.
+    let mut indices = BTreeMap::new();
+    let mut groups: Vec<(bool, Vec<_>)> = Vec::new();
+    for attempt in attempts {
+        let key = live[&(attempt.id.0 as usize)]
+            .prepared
+            .homogeneous_batch_key();
+        let &mut index = indices.entry(key).or_insert_with(|| {
+            groups.push((false, Vec::new()));
+            groups.len() - 1
+        });
+        groups[index].1.push(attempt);
+    }
+    if cfg.auto_ragged
+        && groups.len() > 1
+        && can_pack_ragged(
+            attempts.iter().map(|a| &live[&(a.id.0 as usize)].prepared),
+            sm_count,
+            reserved_bytes,
+        )
+    {
+        return vec![(true, attempts.iter().collect())];
+    }
+    groups
+}
+
 fn task_spec(
     index: usize,
     prepared: &PreparedDock,
@@ -1223,11 +1318,7 @@ fn task_spec(
                 // A packed shape adds one descriptor per chain and resident MC
                 // also keeps the BFGS config used when preparing the shared layout.
                 let metadata = if ragged {
-                    (cfg.exhaustiveness as u64)
-                        .checked_mul(std::mem::size_of::<
-                            fd_cuda::heterogeneous::FdRaggedLocalOptPoseU32,
-                        >() as u64)?
-                        .checked_add(std::mem::size_of::<fd_cuda::FdLocalOptConfigF32>() as u64)?
+                    ragged_descriptor_bytes(cfg.exhaustiveness)?
                 } else {
                     0
                 };
@@ -1839,7 +1930,7 @@ fn drive_loop(
         // remaining ready batches on a resident grid before Step D).
         loop {
             let mut ready_tickets = Vec::new();
-            while let Some(ticket) = (if cfg.ragged_mc {
+            while let Some(ticket) = (if cfg.ragged_mc || cfg.auto_ragged {
                 pipeline.dispatch_mixed_shapes(now)
             } else {
                 pipeline.dispatch(now)
@@ -2107,21 +2198,17 @@ fn drive_loop(
                     if cfg.backend == BackendKind::Cuda
                         && (ticket.tasks.len() >= 2 || cfg.ragged_mc)
                     {
-                        let mut grouped_order: Vec<Option<HomogeneousBatchKey>> = Vec::new();
-                        let mut groups: BTreeMap<Option<HomogeneousBatchKey>, Vec<&TaskAttempt>> =
-                            BTreeMap::new();
-                        for attempt in &ticket.tasks {
-                            let index = attempt.id.0 as usize;
-                            let key = (!cfg.ragged_mc)
-                                .then(|| live[&index].prepared.homogeneous_batch_key());
-                            if !groups.contains_key(&key) {
-                                grouped_order.push(key.clone());
-                            }
-                            groups.entry(key).or_default().push(attempt);
-                        }
-                        for key in grouped_order {
-                            let attempts = groups.remove(&key).expect("group key present");
-                            if attempts.len() == 1 && !cfg.ragged_mc {
+                        let sm_count = session.and_then(|cuda| {
+                            u32::try_from(cuda.device_info().multiprocessor_count).ok()
+                        });
+                        for (ragged, attempts) in cuda_batch_groups(
+                            cfg,
+                            &ticket.tasks,
+                            &live,
+                            sm_count,
+                            ticket.reserved_device_bytes,
+                        ) {
+                            if attempts.len() == 1 && !ragged {
                                 single_attempts.push(attempts[0]);
                                 continue;
                             }
@@ -2138,14 +2225,14 @@ fn drive_loop(
                             let gpu_grid = grid.gpu_grid().expect("cuda screen has gpu grid");
                             let cuda_session =
                                 session.expect("cuda screen has owning cuda session");
-                            let ws_budget_bytes = if cfg.ragged_mc {
+                            let ws_budget_bytes = if ragged {
                                 ticket.reserved_device_bytes
                             } else {
                                 cfg.device_budget_bytes
                                     .saturating_sub(live[&(attempts[0].id.0 as usize)].grid_bytes)
                             };
                             let search_start = Instant::now();
-                            let search_batch = if cfg.ragged_mc {
+                            let search_batch = if ragged {
                                 PreparedDock::search_ragged_mc
                             } else {
                                 PreparedDock::search_homogeneous_batch_cuda
@@ -2160,6 +2247,9 @@ fn drive_loop(
                             let search_ms = search_start.elapsed().as_secs_f64() * 1000.0;
                             let inv = 1.0 / (attempts.len() as f64);
                             stats.packed_launches += launches;
+                            if ragged {
+                                stats.ragged_launches += launches;
+                            }
                             for (pos, (attempt, outcome)) in
                                 attempts.iter().zip(batch_outcomes).enumerate()
                             {
@@ -2173,6 +2263,12 @@ fn drive_loop(
                                 };
                                 match outcome {
                                     Ok(run) => {
+                                        if ragged && cfg.auto_ragged {
+                                            live.get_mut(&index)
+                                                .expect("dispatched task")
+                                                .prepared
+                                                .automatic_ragged_packing = true;
+                                        }
                                         if launches > 0 {
                                             stats.packed_tasks += 1;
                                         }
@@ -2524,6 +2620,7 @@ fn add_stats(total: &mut Stats, source: &Stats) {
     total.max_batch_tasks = total.max_batch_tasks.max(source.max_batch_tasks);
     total.packed_launches += source.packed_launches;
     total.packed_tasks += source.packed_tasks;
+    total.ragged_launches += source.ragged_launches;
     total.prep_backpressure_deferrals += source.prep_backpressure_deferrals;
 }
 
@@ -3073,6 +3170,7 @@ fn format_batch_json(
     );
     let _ = writeln!(out, "    \"resident_mc\": {},", cfg.resident_mc);
     let _ = writeln!(out, "    \"ragged_mc\": {},", cfg.ragged_mc);
+    let _ = writeln!(out, "    \"auto_ragged_mc\": {},", cfg.auto_ragged);
     let _ = writeln!(
         out,
         "    \"search_strategy\": {},",
@@ -3107,7 +3205,7 @@ fn format_batch_json(
     let _ = writeln!(
         out,
         "    \"optimizer\": {},",
-        json_escape(cfg.optimizer.as_str())
+        json_escape(cfg.requested_optimizer())
     );
     let _ = writeln!(
         out,
@@ -3198,8 +3296,8 @@ fn format_batch_json(
     let _ = writeln!(out, "  }},");
     let _ = writeln!(
         out,
-        "  \"batches\": {{ \"dispatched\": {}, \"max_tasks\": {}, \"packed_launches\": {}, \"packed_tasks\": {} }},",
-        s.batches, s.max_batch_tasks, s.packed_launches, s.packed_tasks
+        "  \"batches\": {{ \"dispatched\": {}, \"max_tasks\": {}, \"packed_launches\": {}, \"packed_tasks\": {}, \"ragged_packed_launches\": {} }},",
+        s.batches, s.max_batch_tasks, s.packed_launches, s.packed_tasks, s.ragged_launches
     );
     let _ = writeln!(out, "  \"total_ms\": {:.3},", finite(total_ms));
     let _ = writeln!(out, "  \"stage_timing_ms\": {{");
@@ -3415,7 +3513,7 @@ fn read_manifest_bounded<R: std::io::Read>(
 
 pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     let started = Instant::now();
-    let cfg = parse_args(args)?;
+    let mut cfg = parse_args(args)?;
     let manifest_path = PathBuf::from(&cfg.manifest);
     let file = fs::File::open(&manifest_path)
         .map_err(|e| exec_err(format!("cannot read {}: {e}", cfg.manifest)))?;
@@ -3433,6 +3531,10 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         .filter(|p| !p.as_os_str().is_empty())
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let tasks = parse_manifest(&text, &base, &cfg)?;
+    cfg.configure_output_worker(
+        tasks.len(),
+        std::thread::available_parallelism().map_or(1, usize::from),
+    );
 
     // Overwrite protection for every artifact before any task runs.
     let out_dir = Path::new(&cfg.out_dir);
@@ -3521,7 +3623,7 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         cfg.search_strategy.strategy_id_str()
     );
     println!("rmsd_metric = {}", cfg.rmsd_metric.as_str());
-    println!("optimizer = {}", cfg.optimizer.as_str());
+    println!("optimizer = {}", cfg.requested_optimizer());
     println!("scoring = {}", cfg.scoring.as_str());
     println!("tasks_total = {}", outcome.records.len());
     println!("tasks_completed = {completed}");
@@ -4152,6 +4254,119 @@ mod tests {
     }
 
     #[test]
+    fn auto_output_worker_respects_available_cores_and_admission() {
+        let base = ["--manifest", "m", "--out-dir", "o"];
+        for (options, tasks, cores, expected) in [
+            (&["--backend", "cuda", "--cpu", "2"][..], 2, 2, true),
+            (&["--backend", "cuda", "--cpu", "1"], 2, 8, false),
+            (&["--backend", "cuda", "--cpu", "2"], 2, 1, false),
+            (&["--backend", "cuda"], 1, 8, false),
+            (&["--backend", "cuda", "--max-inflight", "1"], 2, 8, false),
+            (&["--backend", "cuda", "--devices", "0,1"], 2, 8, false),
+            (
+                &["--backend", "cuda", "--cpu", "2", "--prep-prefetch"],
+                2,
+                8,
+                false,
+            ),
+            (&["--backend", "cpu", "--cpu", "1"], 2, 8, false),
+            (&["--output-worker"], 1, 1, true),
+        ] {
+            let args = base
+                .iter()
+                .chain(options)
+                .map(|s| s.to_string())
+                .collect::<Vec<_>>();
+            let mut cfg = parse_args(&args).unwrap();
+            cfg.configure_output_worker(tasks, cores);
+            assert_eq!(cfg.output_worker, expected, "{options:?}");
+        }
+    }
+
+    #[test]
+    fn auto_packing_dispatch_uses_real_batch_mapping_budget_and_shape() {
+        let base = [
+            "--manifest",
+            "m",
+            "--out-dir",
+            "o",
+            "--backend",
+            "cuda",
+            "--exhaustiveness",
+            "72",
+        ]
+        .map(str::to_owned);
+        let cfg = parse_args(&base).unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        let rows = ["rigid", "one_torsion", "rigid"].iter().enumerate().map(|(i, name)| {
+            format!(r#"{{"task_id":"t{i}","seed":{i},"ligand":"{name}_ligand.fdmol","receptor":"mini_receptor.fdmol","box":{{"center":[0,0,0],"size":[24,24,24]}}}}"#)
+        }).collect::<Vec<_>>().join(",");
+        let tasks = parse_manifest(&format!("[{rows}]"), &fixtures, &cfg).unwrap();
+        let mut live = BTreeMap::new();
+        let mut attempts = Vec::new();
+        let mut reserved = 0;
+        for (index, task) in tasks.iter().enumerate() {
+            let (prepared, key, grid_bytes, spec) = prepare_one(index, task, false).0.unwrap();
+            reserved += spec.work.device_bytes;
+            live.insert(
+                index,
+                Live {
+                    ligand_atoms: prepared.ligand_atom_count(),
+                    torsions: prepared.torsion_count(),
+                    ligand_bucket: String::new(),
+                    prepared,
+                    key,
+                    grid_bytes,
+                },
+            );
+            attempts.push(TaskAttempt {
+                id: spec.id,
+                attempt: fd_optim::streaming::AttemptId(0),
+                rng_key: index as u64,
+                budget: spec.budget,
+            });
+        }
+        let group = |cfg: &ScreenArgs, attempts: &[TaskAttempt], budget| {
+            cuda_batch_groups(cfg, attempts, &live, Some(64), budget)
+                .into_iter()
+                .map(|(ragged, rows)| (ragged, rows.len()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(group(&cfg, &attempts, reserved), [(true, 3)]);
+        assert_eq!(group(&cfg, &attempts, 1), [(false, 2), (false, 1)]);
+        assert_eq!(
+            group(&cfg, &[attempts[0], attempts[2]], reserved),
+            [(false, 2)]
+        );
+        assert_eq!(group(&cfg, &attempts[..1], reserved), [(false, 1)]);
+        for options in [
+            &["--cuda-mapping", "thread"][..],
+            &["--cuda-mapping", "auto"],
+            &["--optimizer", "opt01"],
+            &["--resident-mc"],
+            &["--devices", "0,1"],
+        ] {
+            let args = [
+                base.to_vec(),
+                options.iter().map(|s| s.to_string()).collect(),
+            ]
+            .concat();
+            let explicit = parse_args(&args).unwrap();
+            assert_eq!(
+                group(&explicit, &attempts, reserved),
+                [(false, 2), (false, 1)]
+            );
+        }
+        // One member resolves to warp under its own small per-task chain count.
+        live.get_mut(&1).unwrap().prepared.cfg.exhaustiveness = 1;
+        assert!(
+            cuda_batch_groups(&cfg, &attempts, &live, Some(64), reserved)
+                .iter()
+                .all(|(ragged, _)| !ragged)
+        );
+    }
+
+    #[test]
     fn ragged_search_modes_preserve_the_requested_global_controller() {
         let args = [
             "--manifest",
@@ -4310,6 +4525,7 @@ mod tests {
             local_evals: BudgetValue::Explicit(32),
             cpu_threads: 1,
             optimizer: OptimizerVariant::Opt00Bfgs,
+            auto_optimizer: false,
             scoring: ScoringKind::Vina,
             spacing: 1.0,
             overwrite: true,

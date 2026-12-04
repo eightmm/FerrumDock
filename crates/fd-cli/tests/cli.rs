@@ -61,7 +61,7 @@ fn valid_plans_never_claim_execution() {
     assert!(default_plan.status.success());
     let default_text = String::from_utf8(default_plan.stdout).unwrap();
     assert!(default_text.contains("executable = false"));
-    assert!(default_text.contains("optimizer = opt00\n"));
+    assert!(default_text.contains("optimizer = auto (resolved during ligand preparation)\n"));
     assert!(default_text.contains("cuda_kernels = rust\n"));
     assert!(default_text.contains("ptx_source = rust-bundled\n"));
     assert!(!default_text.contains("remain unimplemented"));
@@ -256,8 +256,8 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
         "SE(3)-torsion kinematics and LocalChart: available",
         "Molecular scoring / grids: available",
         "CPU grid MC + local molecular docking (opt00..opt03): available",
-        "CUDA grid build + batched opt00..opt03 (--backend cuda --optimizer opt00|opt01|opt02|opt03): available (uses bundled Rust PTX and requires a CUDA driver and GPU)",
-        "CUDA local mapping (--cuda-mapping auto|thread|warp|block): warp and block support opt00 and opt01",
+        "CUDA grid build and batched local solvers (--backend cuda): available (uses bundled Rust PTX and requires a CUDA driver and GPU)",
+        "CUDA local kernel mapping: selected internally and recorded per run",
         "Vinardo scoring profile (--scoring vinardo): available",
         "Raw input gateway inspection (inspect-input): available",
         "Receptor-cached streaming screening CLI (screen): available",
@@ -270,8 +270,8 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
         "CPU dock/screen evaluators reuse validated systems and receptor grids (prepared evaluators): available",
         "FerrumScore S0 (score-complex --scoring ferrum-s0): experimental CPU direct reference",
         "AutoDock 4.2 pair scoring (score-pair --ad4): available (CPU pair reference only)",
-        "Device list validation and multi-device shard runtime (screen --device-ordinals/--devices): available (one thread-owned CUDA session per ordinal; live 2+ GPU execution unverified)",
-        "Screen scheduler options (--prep-prefetch, --output-worker, --host-budget-mib, --device-budget-mib): available (CPU worker threads; nominal budgets, no measured speedup)",
+        "Device list validation and multi-device shard runtime (screen --devices): available (one thread-owned CUDA session per ordinal; live 2+ GPU execution unverified)",
+        "Screen scheduler: bounded prepared-input and output workers with nominal memory budgets",
     ] {
         assert!(text.lines().any(|found| found == line), "{line}");
     }
@@ -552,19 +552,14 @@ fn help_lists_wave2_commands_and_options() {
     for needle in [
         "ferrumdock inspect-input PATH",
         "ferrumdock screen --manifest PATH --out-dir DIR",
-        "[--optimizer opt00|opt01|opt02|opt03|bfgs|lbfgs|adadelta]",
         "[--scoring vina|vinardo]",
-        "--grid-cache-entries N",
         "[--format pdb|pdbqt|sdf|mmcif|xyz]",
         "ferrumdock prepare-input --input PATH --role receptor|ligand",
         "ferrumdock rescore --run-dir DIR --adapter-exe PATH --model-name NAME",
         "ferrumdock score-pair --ad4 --ad4-a TYPE --ad4-b TYPE --distance ANGSTROM",
         "[--refine-direct none|rescore|minimize]",
         "[--refine-top-k N]",
-        "[--cuda-mapping auto|thread|warp|block]",
-        "[--device-ordinal N | --device-ordinals N[,N...]]",
-        "[--devices N[,N...]]",
-        "[--prep-prefetch] [--output-worker]",
+        "[--device-ordinal N | --devices N[,N...]]",
         "[--host-budget-mib N] [--device-budget-mib N]",
         "default to 0.0 e; they affect electrostatics",
         "inspected-only",
@@ -1810,10 +1805,43 @@ fn removed_cuda_kernel_option_is_rejected_before_input_access() {
 }
 
 #[test]
-fn resident_mc_help_and_incompatible_options() {
-    let help = run(&["--help"]);
-    assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stdout).contains("--resident-mc"));
+fn public_help_leaves_execution_tuning_to_the_runtime() {
+    for args in [
+        &["--help"][..],
+        &["dock", "--help"],
+        &["screen", "-h"],
+        &["help", "dock"],
+        &["help", "screen"],
+    ] {
+        let output = run(args);
+        assert!(output.status.success(), "{args:?}");
+        let help = String::from_utf8(output.stdout).unwrap();
+        for flag in [
+            "--optimizer",
+            "--cuda-mapping",
+            "--resident-mc",
+            "--ragged-mc",
+            "--device-diversity",
+            "--device-schedule",
+            "--ensemble-workers",
+            "--grid-cache-entries",
+            "--max-inflight",
+            "--prep-prefetch",
+            "--output-worker",
+            "--precondition",
+        ] {
+            assert!(!help.contains(flag), "{args:?} advertises {flag}");
+        }
+        let shows_dock = args == ["--help"] || args.contains(&"dock");
+        let shows_screen = args == ["--help"] || args.contains(&"screen");
+        assert_eq!(help.contains("ferrumdock dock --receptor"), shows_dock);
+        assert_eq!(help.contains("ferrumdock screen --manifest"), shows_screen);
+        assert!(help.contains("--scoring vina|vinardo"));
+    }
+}
+
+#[test]
+fn resident_mc_compatibility_override_rejects_incompatible_options() {
     for (args, expected) in [
         (
             vec!["dock", "--backend", "cpu", "--resident-mc"],

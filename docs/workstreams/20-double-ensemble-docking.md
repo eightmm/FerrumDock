@@ -15,7 +15,11 @@ Source inspection: main [a3f5275a](https://github.com/eightmm/FerrumDock/commit/
 
 The experimental ensemble command supports bounded CPU ligand/start partitions,
 CUDA receptor-group sharding, and packed explicit starts with CUDA resident MC.
-All three reuse a receptor grid. The CUDA options have live-device tests for
+All three reuse a receptor grid. After building a receptor's grid, the CPU backend
+automatically searches independent starts in parallel, up to the available CPU
+thread budget and the number of remaining starts for that receptor. Parallel
+starts can interleave journal events. Each start keeps its seed and its own
+dispatch and terminal event order. The CUDA options have live-device tests for
 packed versus individual starts and sharded versus single-device results.
 These physical tests remain pending.
 

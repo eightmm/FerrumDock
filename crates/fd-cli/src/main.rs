@@ -36,7 +36,7 @@ const DEFAULT_GRID_SPACING: f64 = 0.375;
 /// Margin on each side of the ligand for the default search box.
 const DEFAULT_BOX_MARGIN: f64 = 4.0;
 
-const HELP: &str = "FerrumDock 0.1.0 — experimental empirical docking CLI
+const GENERAL_USAGE: &str = "FerrumDock 0.1.0 — experimental empirical docking CLI
 
 USAGE:
   ferrumdock status
@@ -50,7 +50,6 @@ USAGE:
                         [--ferrum-features PATH]
                         [--spacing ANGSTROM] [--center X,Y,Z] [--size X,Y,Z]
   ferrumdock plan [--backend cpu|cuda] [--scoring vina|vinardo]
-                  [--optimizer opt00|opt01|opt02|opt03|bfgs|lbfgs|adadelta]
                   [--seed N] [--chains N] [--max-evaluations N]
   ferrumdock score-pair --distance ANGSTROM [--radius-a ANGSTROM]
                         [--radius-b ANGSTROM] [--hydrophobic] [--hbond]
@@ -63,38 +62,58 @@ USAGE:
   ferrumdock rescore --run-dir DIR --adapter-exe PATH --model-name NAME
                         --out-json PATH [--adapter-arg ARG]...
   ferrumdock demo [--max-iterations N]
-  ferrumdock dock --receptor PATH --ligand PATH
+";
+
+const DOCK_USAGE: &str = "  ferrumdock dock --receptor PATH --ligand PATH
                   (--box-json PATH | --center X,Y,Z --size X,Y,Z) --out-dir PATH
-                  [--seed N] [--seeds S1,S2,...] [--num-seeds N]
+                  [--backend cpu|cuda] [--scoring vina|vinardo]
+                  [--seed N] [--num-seeds N] [--seeds S1,S2,...]
                   [--exhaustiveness N] [--num-modes N]
                   [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N | --cpu N]
-                  [--search-strategy mc|lga|csa] [--rmsd-metric direct|symmetry] [--device-diversity]
-                  [--optimizer opt00|opt01|opt02|opt03] [--backend cpu|cuda]
-                  [--cuda-mapping auto|thread|warp|block] [--resident-mc]
-                  [--scoring vina|vinardo] [--device-ordinal N] [--spacing ANGSTROM]
+                  [--search-strategy mc|lga|csa] [--rmsd-metric direct|symmetry]
+                  [--device-ordinal N] [--spacing ANGSTROM]
                   [--refine-direct none|rescore|minimize] [--refine-top-k N]
-                  [--restraints-json PATH] [--init-sampler random|halton]
-                  [--precondition none|diagonal] [--overwrite]
+                  [--restraints-json PATH] [--init-sampler random|halton] [--overwrite]
   ferrumdock dock --receptor-ensemble PATH --ligand-ensemble PATH --out-dir DIR
                   --mc-steps N --local-evals N
                   --ensemble-max-proposals N --ensemble-max-evaluations N
                   [--ensemble-starts N] [--backend cpu|cuda] [--device-ordinal N | --devices LIST]
-                  [--ensemble-workers N] [--resident-mc]
                   [--spacing ANGSTROM] [--num-modes N] [--seed N] [--cpu-threads N | --cpu N]
-  ferrumdock screen --manifest PATH --out-dir DIR [--backend cpu|cuda] [--resident-mc] [--ragged-mc]
-                  [--cuda-mapping auto|thread|warp|block]
-                  [--search-strategy mc|lga|csa] [--rmsd-metric direct|symmetry] [--device-diversity]
-                  [--optimizer opt00|opt01|opt02|opt03] [--scoring vina|vinardo]
-                  [--seed N] [--exhaustiveness N] [--num-modes N]
-                  [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N | --cpu N]
-                  [--spacing ANGSTROM] [--refine-direct none|rescore|minimize]
-                  [--refine-top-k N]
-                  [--device-ordinal N | --device-ordinals N[,N...]]
-                  [--devices N[,N...]] [--device-schedule static|dynamic]
-                  [--max-inflight N] [--grid-cache-entries N] [--prep-prefetch] [--output-worker]
-                  [--host-budget-mib N] [--device-budget-mib N] [--overwrite]
+";
 
-status      Show implemented capabilities; does not probe CUDA hardware.
+const SCREEN_USAGE: &str = "  ferrumdock screen --manifest PATH --out-dir DIR [--backend cpu|cuda]
+                  [--scoring vina|vinardo] [--search-strategy mc|lga|csa]
+                  [--rmsd-metric direct|symmetry] [--seed N] [--exhaustiveness N] [--num-modes N]
+                  [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N | --cpu N]
+                  [--spacing ANGSTROM] [--refine-direct none|rescore|minimize] [--refine-top-k N]
+                  [--device-ordinal N | --devices N[,N...]]
+                  [--host-budget-mib N] [--device-budget-mib N] [--overwrite]
+";
+
+const DOCK_DESCRIPTION: &str =
+    "Dock prepared receptor and ligand inputs on the CPU (default) or CUDA.
+Search defaults to Monte Carlo with random starts and DOF-scaled effort. The
+runtime chooses the local solver and CUDA kernel mapping. Each run records its
+optimizer and execution path in manifest.json. CUDA requires a driver and GPU.
+--refine-direct optionally scores or minimizes retained poses with the direct
+pair sum. --refine-top-k limits refinement to that many diverse poses.
+--restraints-json adds CPU search restraints. --init-sampler halton uses a
+seeded Halton cohort with one initialization attempt per start.
+Double-ensemble docking uses the shared manifest box, Vina scoring, and one
+chain per start. Independent CPU starts share a receptor grid and the available
+CPU thread budget. Supply the four work limits shown above.
+";
+
+const SCREEN_DESCRIPTION: &str =
+    "Dock tasks from a prepared-input JSON manifest. Tasks reuse compatible receptor
+grids. CUDA groups compatible tasks within the available workspace. Per-task
+manifests record the actual execution path. Memory budgets are nominal MiB.
+Find per-task outputs under tasks/<task_id>/ and batch results in
+batch_summary.tsv and batch_manifest.json. Exit 0 means all tasks completed,
+exit 1 indicates an execution failure and exit 2 indicates a usage error.
+";
+
+const COMMAND_DESCRIPTIONS: &str = "status      Show implemented capabilities; does not probe CUDA hardware.
 atom-types  List raw AD labels and explicit Vina XS parameters separately.
 inspect-pdbqt  Inspect atom records only; does not validate molecular topology.
 inspect-prepared  Import a .fdmol manifest with its PDBQT: validate the declared
@@ -151,59 +170,8 @@ rescore     Run an external fd-rescore-batch-v1 adapter on the retained poses of
             private temporary file on stdin. Kill terminates only the direct child
             process, so adapters must not spawn detached grandchildren that hold
             inherited stdio handles. No trained model is bundled.
-dock        Run single-complex global + local docking on prepared .fdmol inputs into --out-dir
-            (CPU or CUDA, opt00..opt03, --scoring vina|vinardo). CUDA uses bundled Rust PTX
-            to build the receptor grid on the device and requires a CUDA driver and GPU.
-            --search-strategy mc|lga|csa selects global search (default mc).
-            --rmsd-metric direct|symmetry selects
-            heavy-atom RMSD for clustering and rmsd_from_best (default direct).
-            --cuda-mapping auto|thread|warp|block requires CUDA and selects the host-controlled
-            local-optimization mapping (default auto). Warp and block mappings require opt00 or opt01.
-            --resident-mc uses warp-per-chain mapping and requires CUDA, --search-strategy mc,
-            optimizer opt00 or opt01, and --cuda-mapping auto or warp. --refine-direct
-            none|rescore|minimize (default none) optionally re-evaluates or minimizes
-            the retained poses with the direct pair sum and reports it beside the grid score.
-            --refine-top-k N selects up to N diverse poses for rescore or minimize;
-            it requires --refine-direct rescore or minimize. CPU-only opt-ins (exit 2 with
-            --backend cuda): --restraints-json PATH adds fd-restraints-v1 flat-bottom
-            distance restraints to the search objective only (never to reported scores or
-            refinement); --precondition diagonal solves local optimizations in geometry-scaled
-            coordinates (opt00|opt01 only). --init-sampler halton uses a deterministic scrambled
-            Halton cohort with one initialization attempt on CPU or CUDA --resident-mc.
-            Defaults are unchanged: no restraints, random starts, no preconditioning.
-            Double-ensemble docking uses prepared fdensemble-v1 manifests and their shared
-            box. It uses Vina scoring and opt00 with one MC chain per logical
-            start (default one start per member pair). Explicit positive proposal and
-            local evaluation counts and request-wide caps are required. --num-modes
-            caps the written poses. --ensemble-workers runs independent CPU starts against
-            one shared receptor grid within the --cpu-threads (alias --cpu) budget.
-            --devices partitions whole receptor groups across CUDA devices.
-            --resident-mc runs CUDA MC for the explicit conformer starts of each pair.
-            It packs starts of the same ligand and uses device RNG for proposals.
-screen      Prepared-input batch docking from a JSON task manifest into
-            --out-dir/tasks/<task_id>/ plus batch_summary.tsv and batch_manifest.json.
-            Receptor grids are cached by receptor, box, spacing, scoring, backend, and CUDA grid PTX.
-            CUDA kernel mapping and --resident-mc use the same options as dock.
-            --ragged-mc runs host MC across mixed ligand layouts on one cached grid,
-            with CUDA thread-per-pose BFGS (opt00) for each initialization and proposal.
-            Combine the flags for ragged device-resident MC (opt00 or opt01) with one warp per chain.
-            Supports --search-strategy mc|lga|csa and --rmsd-metric direct|symmetry.
-            Both dock and screen accept --device-diversity for CUDA CSA or LGA with direct
-            RMSD. The GPU selects CSA bank replacements or prunes the LGA candidate archive.
-            --device-ordinals (alias --devices) validates a device list with the multi-GPU
-            pool rules (non-empty, non-negative, unique, mutually exclusive with
-            --device-ordinal). One ordinal runs on that device; 2+ ordinals start one
-            thread-owned CUDA session per visible ordinal. --device-schedule static (default)
-            partitions estimated work. With dynamic, idle devices claim bounded task windows.
-            Both modes report in manifest order. An invisible ordinal is an exit-1 error.
-            --prep-prefetch overlaps one CPU prepared-input worker with docking;
-            --output-worker overlaps CPU artifact writing with subsequent searches;
-            resource budgets are nominal scheduler accounting, not RSS/VRAM guarantees.
-            --refine-direct none|rescore|minimize and --refine-top-k N apply the same CPU
-            direct-pair refinement as dock to every completed task (--refine-top-k requires
-            --refine-direct rescore or minimize).
-            Exit 0 only if every task completed; exit 1 when any task failed (the batch
-            files are still written); exit 2 for usage errors before any task runs.
+dock        Search a prepared complex or conformer ensemble. See ferrumdock dock --help.
+screen      Dock a manifest of prepared tasks. See ferrumdock screen --help.
 
 Prepared import requires externally declared chemistry; nothing is perceived.
 inspect-pdbqt reads atom records only and does not infer connectivity or XS types.
@@ -247,16 +215,32 @@ fn main() -> ExitCode {
     }
 }
 
+fn print_help(command: Option<&str>) {
+    match command {
+        Some("dock") => print!("{DOCK_USAGE}\n{DOCK_DESCRIPTION}"),
+        Some("screen") => print!("{SCREEN_USAGE}\n{SCREEN_DESCRIPTION}"),
+        _ => print!("{GENERAL_USAGE}{DOCK_USAGE}{SCREEN_USAGE}\n{COMMAND_DESCRIPTIONS}"),
+    }
+}
+
 fn dispatch(args: &[String]) -> Result<(), CliError> {
     let Some((command, rest)) = args.split_first() else {
-        print!("{HELP}");
+        print_help(None);
         return Ok(());
     };
-    if (matches!(command.as_str(), "--help" | "-h" | "help") && rest.is_empty())
-        || (rest.len() == 1 && matches!(rest[0].as_str(), "--help" | "-h"))
-    {
-        print!("{HELP}");
+    if matches!(command.as_str(), "--help" | "-h" | "help") && rest.is_empty() {
+        print_help(None);
         return Ok(());
+    }
+    if rest.len() == 1 {
+        if matches!(rest[0].as_str(), "--help" | "-h") {
+            print_help(Some(command));
+            return Ok(());
+        }
+        if command == "help" && matches!(rest[0].as_str(), "dock" | "screen") {
+            print_help(Some(&rest[0]));
+            return Ok(());
+        }
     }
     match command.as_str() {
         "--version" if rest.is_empty() => {
@@ -302,7 +286,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("Molecular scoring / grids: available");
     println!("CPU grid MC + local molecular docking (opt00..opt03): available");
     println!(
-        "CUDA grid build + batched opt00..opt03 (--backend cuda --optimizer opt00|opt01|opt02|opt03): {} ({})",
+        "CUDA grid build and batched local solvers (--backend cuda): {} ({})",
         if cuda.implemented {
             "available"
         } else {
@@ -314,9 +298,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
             cuda.reason
         }
     );
-    println!(
-        "CUDA local mapping (--cuda-mapping auto|thread|warp|block): warp and block support opt00 and opt01"
-    );
+    println!("CUDA local kernel mapping: selected internally and recorded per run");
     println!("Vinardo scoring profile (--scoring vinardo): available");
     println!(
         "FerrumScore S0 (score-complex --scoring ferrum-s0): experimental CPU direct reference"
@@ -332,17 +314,17 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("External preparation adapter runner (prepare-input): available (no bundled adapter)");
     println!("External rescoring subprocess contract (rescore / fd-rescore-batch-v1): available (no bundled ML weights)");
     println!("Direct-sum pose refinement (dock/screen --refine-direct none|rescore|minimize [--refine-top-k N]): available");
-    println!("Opt-in CPU dock search features (--restraints-json, --init-sampler halton, --precondition diagonal): available (CPU only; defaults unchanged)");
+    println!("Dock initialization: random or seeded Halton (CPU and CUDA MC); CPU search supports distance restraints and diagonal preconditioning");
     println!("Search strategies (--search-strategy mc|lga|csa) and symmetry RMSD (--rmsd-metric symmetry): available");
-    println!("CUDA screen --ragged-mc: shared-grid mixed ligands with host opt00 or resident opt00/opt01");
-    println!("CUDA --device-diversity: direct-RMSD CSA bank and LGA archive decisions; host-controlled reproduction and rounds");
+    println!("CUDA screen: shared-grid batching for compatible mixed ligands");
+    println!("CUDA population diversity: direct-RMSD CSA bank and LGA archive decisions with host-controlled rounds");
     println!("CPU dock/screen evaluators reuse validated systems and receptor grids (prepared evaluators): available");
     println!("AutoDock 4.2 pair scoring (score-pair --ad4): available (CPU pair reference only)");
     println!(
-        "Device list validation and multi-device shard runtime (screen --device-ordinals/--devices): available (one thread-owned CUDA session per ordinal; live 2+ GPU execution unverified)"
+        "Device list validation and multi-device shard runtime (screen --devices): available (one thread-owned CUDA session per ordinal; live 2+ GPU execution unverified)"
     );
     println!(
-        "Screen scheduler options (--prep-prefetch, --output-worker, --host-budget-mib, --device-budget-mib): available (CPU worker threads; nominal budgets, no measured speedup)"
+        "Screen scheduler: bounded prepared-input and output workers with nominal memory budgets"
     );
     println!(
         "CUDA backend build status: implemented={}, reason=\"{}\"",
@@ -954,7 +936,9 @@ fn plan(args: &[String]) -> Result<(), CliError> {
         println!("ptx_source = {}", dock::CUDA_PTX_SOURCE);
     }
     println!("scoring = {scoring}");
-    if canonical_optimizer == optimizer {
+    if !options.values.contains_key("--optimizer") {
+        println!("optimizer = auto (resolved during ligand preparation)");
+    } else if canonical_optimizer == optimizer {
         println!("optimizer = {optimizer}");
     } else {
         println!("optimizer = {optimizer} (legacy alias for {canonical_optimizer})");

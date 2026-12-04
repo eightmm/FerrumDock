@@ -9,6 +9,69 @@ use fd_cuda::cross_ligand::{BucketSpec, LigandRequest, RaggedLocalOptWorkspace};
 use fd_optim::mc_search::{run_mc_search_mixed_batch, McTaskLayout};
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[derive(Default)]
+struct RaggedTaskWork {
+    evaluations: usize,
+    unknown_evaluations: bool,
+    error: Option<String>,
+    timing: fd_cuda::cross_ligand::BatchTiming,
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn active_pose_groups(
+    work: &[RaggedTaskWork],
+    owners: &[(usize, usize)],
+    caps: &[usize],
+) -> BTreeMap<(usize, usize), Vec<usize>> {
+    let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
+    for (position, (&(owner, _), &cap)) in owners.iter().zip(caps).enumerate() {
+        if work[owner].error.is_none() {
+            groups.entry((owner, cap)).or_default().push(position);
+        }
+    }
+    groups
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+impl RaggedTaskWork {
+    fn record_row(
+        &mut self,
+        row: fd_cuda::cross_ligand::LigandOutcome,
+        positions: &[usize],
+        mut write_pose: impl FnMut(usize, fd_cuda::LocalOptPoseResult) -> Result<(), SearchError>,
+    ) {
+        self.evaluations += row.observed_evaluations as usize;
+        self.unknown_evaluations |= !row.evaluations_complete;
+        let decoded = row.result.and_then(|solved| {
+            if solved.poses.len() != positions.len() {
+                return Err("ragged result pose count mismatch".into());
+            }
+            for (&position, pose) in positions.iter().zip(solved.poses) {
+                write_pose(position, pose).map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        });
+        if let Err(error) = decoded {
+            self.error.get_or_insert(error);
+        }
+    }
+
+    fn failure(&self, reason: &str, wall_ms: f64) -> SearchFailure {
+        SearchFailure {
+            exit_code: 1,
+            message: format!("CUDA ragged MC search failed: {reason}"),
+            total_evaluations: self.evaluations,
+            evaluations_complete: !self.unknown_evaluations,
+            resident_proposals: None,
+            search_ms: wall_ms,
+            cuda_kernel_ms: self.timing.kernel_ms,
+            cuda_htod_ms: self.timing.htod_ms,
+            cuda_dtoh_ms: self.timing.dtoh_ms,
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 impl PreparedDock {
     pub(crate) fn search_ragged_mc(
         tasks: &[&Self],
@@ -53,14 +116,16 @@ impl PreparedDock {
         // local-evaluation cap. Different groups can share a single launch.
         let mut previous_layout = Vec::new();
         let mut detail = None;
-        let mut evaluations = vec![0usize; tasks.len()];
-        let mut complete = vec![true; tasks.len()];
-        let mut timing = vec![fd_cuda::cross_ligand::BatchTiming::default(); tasks.len()];
+        let mut work: Vec<_> = tasks.iter().map(|_| RaggedTaskWork::default()).collect();
         let mut packed = 0;
         let search = run_mc_search_mixed_batch(&configs, &layouts, None, |owners, starts, caps| {
-            let mut indices = BTreeMap::<(usize, usize), Vec<usize>>::new();
-            for (i, (&(owner, _), &cap)) in owners.iter().zip(caps).enumerate() {
-                indices.entry((owner, cap)).or_default().push(i);
+            let indices = active_pose_groups(&work, owners, caps);
+            // Failed tasks can still have live MC chains, but no subsequent
+            // stage may submit them or count synthetic failures as device work.
+            let mut outputs =
+                vec![Err(SearchError::EvaluatorMismatch("ragged task failed")); starts.len()];
+            if indices.is_empty() {
+                return Ok(outputs);
             }
             let layout: Vec<_> = indices
                 .iter()
@@ -121,79 +186,45 @@ impl PreparedDock {
             }
             let share = 1.0 / active.len() as f64;
             for owner in active {
-                timing[owner].launches += report.timing.launches;
-                timing[owner].htod_ms += report.timing.htod_ms * share;
-                timing[owner].kernel_ms += report.timing.kernel_ms * share;
-                timing[owner].dtoh_ms += report.timing.dtoh_ms * share;
+                let timing = &mut work[owner].timing;
+                timing.launches += report.timing.launches;
+                timing.htod_ms += report.timing.htod_ms * share;
+                timing.kernel_ms += report.timing.kernel_ms * share;
+                timing.dtoh_ms += report.timing.dtoh_ms * share;
             }
 
             // Preserve all known work even if a sibling request's readback fails.
-            let mut outputs: Vec<_> = (0..starts.len()).map(|_| None).collect();
-            let mut error = None;
+            let mut wrong_owner = report.outcomes.len() != indices.len();
             for (i, ((&(owner, _), positions), row)) in
                 indices.iter().zip(report.outcomes).enumerate()
             {
                 if row.task_id != i as u64 {
-                    complete[owner] = false;
-                    error.get_or_insert_with(|| "ragged result ownership mismatch".into());
+                    wrong_owner = true;
                     continue;
                 }
-                evaluations[owner] += row.observed_evaluations as usize;
-                complete[owner] &= row.evaluations_complete;
-                match row.result {
-                    Ok(solved) if solved.poses.len() == positions.len() => {
-                        for (&position, output) in positions.iter().zip(solved.poses) {
-                            match cuda_opt_outcome(output, &tasks[owner].system) {
-                                Ok(outcome) => outputs[position] = Some(Ok(outcome)),
-                                Err(e) => {
-                                    error.get_or_insert_with(|| e.to_string());
-                                }
-                            }
-                        }
-                    }
-                    Ok(_) => {
-                        error.get_or_insert_with(|| {
-                            "ragged result ownership or count mismatch".into()
-                        });
-                    }
-                    Err(e) => {
-                        error.get_or_insert(e);
-                    }
+                work[owner].record_row(row, positions, |position, pose| {
+                    outputs[position] = Ok(cuda_opt_outcome(pose, &tasks[owner].system)?);
+                    Ok(())
+                });
+            }
+            if wrong_owner {
+                for &(owner, _) in indices.keys() {
+                    work[owner].unknown_evaluations = true;
                 }
+                return Err(failed("ragged result ownership mismatch".to_owned()));
             }
-            if let Some(e) = error {
-                return Err(failed(e));
+            if work.iter().all(|task| task.error.is_some()) {
+                return Err(failed("all ragged tasks failed".to_owned()));
             }
-            outputs
-                .into_iter()
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| failed("missing ragged result".into()))
+            Ok(outputs)
         });
         let share = 1.0 / tasks.len() as f64;
         let wall = clock.elapsed().as_secs_f64() * 1000.0 * share;
         let results = match search {
             Err(err) => {
-                let (code, msg) = exec_err(format!(
-                    "CUDA ragged MC search failed: {}",
-                    detail.unwrap_or_else(|| err.error.to_string())
-                ));
-                evaluations
-                    .into_iter()
-                    .zip(complete)
-                    .zip(&timing)
-                    .map(|((total_evaluations, evaluations_complete), t)| {
-                        Err(SearchFailure {
-                            exit_code: code,
-                            message: msg.clone(),
-                            total_evaluations,
-                            evaluations_complete,
-                            resident_proposals: None,
-                            search_ms: wall,
-                            cuda_kernel_ms: t.kernel_ms,
-                            cuda_htod_ms: t.htod_ms,
-                            cuda_dtoh_ms: t.dtoh_ms,
-                        })
-                    })
+                let reason = detail.unwrap_or_else(|| err.error.to_string());
+                work.iter()
+                    .map(|task| Err(task.failure(task.error.as_deref().unwrap_or(&reason), wall)))
                     .collect()
             }
             Ok(results) => {
@@ -202,6 +233,10 @@ impl PreparedDock {
                     .into_iter()
                     .enumerate()
                     .map(|(i, search)| {
+                        let task = &work[i];
+                        if let Some(error) = &task.error {
+                            return Err(task.failure(error, wall));
+                        }
                         let charge = if i == 0 {
                             first_charge
                         } else {
@@ -218,13 +253,13 @@ impl PreparedDock {
                                 compute_capability: (info.compute_major, info.compute_minor),
                                 ptx_source: CUDA_PTX_SOURCE.to_owned(),
                                 kernel_mapping: "ragged-thread-per-pose".into(),
-                                batches_executed: timing[i].launches,
+                                batches_executed: task.timing.launches,
                                 grid_upload_ms: charge.htod_ms,
                                 grid_kernel_ms: charge.kernel_ms,
                                 grid_validate_dtoh_ms: charge.dtoh_ms,
-                                htod_ms: timing[i].htod_ms,
-                                kernel_ms: timing[i].kernel_ms,
-                                dtoh_ms: timing[i].dtoh_ms,
+                                htod_ms: task.timing.htod_ms,
+                                kernel_ms: task.timing.kernel_ms,
+                                dtoh_ms: task.timing.dtoh_ms,
                             }),
                             charge,
                         })
@@ -484,4 +519,80 @@ fn ragged_resident(
         })
         .collect();
     (results, packed)
+}
+
+#[cfg(all(test, target_os = "linux", target_pointer_width = "64"))]
+mod tests {
+    use super::*;
+    use fd_cuda::cross_ligand::{LigandOutcome, LigandSolve};
+
+    #[test]
+    fn failed_readback_keeps_its_counter_and_only_excludes_its_owner() {
+        let mut work = [RaggedTaskWork::default(), RaggedTaskWork::default()];
+        let good = fd_cuda::LocalOptPoseResult {
+            pose: LocalOptPoseF32 {
+                translation: [0.0; 3],
+                orientation: [1.0, 0.0, 0.0, 0.0],
+                torsions: vec![],
+            },
+            inter_energy: 0.0,
+            intra_energy: 0.0,
+            box_penalty: 0.0,
+            total_energy: 0.0,
+            gradient_norm: 0.0,
+            max_box_violation: 0.0,
+            iterations: 1,
+            evaluations: 2,
+            line_search_steps: 0,
+            termination: LocalOptTermination::GradientConverged,
+        };
+        let success = LigandOutcome {
+            task_id: 1,
+            num_atoms: 1,
+            observed_evaluations: 2,
+            evaluations_complete: true,
+            result: Ok(LigandSolve {
+                poses: vec![good],
+                best_index: 0,
+                total_evaluations: 2,
+            }),
+        };
+        let mut bad_pose = RaggedTaskWork::default();
+        bad_pose.record_row(success.clone(), &[0], |_, _| {
+            Err(SearchError::EvaluatorMismatch("invalid pose"))
+        });
+        assert_eq!(bad_pose.error.as_deref(), Some("invalid pose"));
+        assert_eq!(bad_pose.evaluations, 2);
+        assert!(!bad_pose.unknown_evaluations);
+        // One task may have several cap groups in the submitted stage. Even a
+        // good row after its bad row still contributes observed work.
+        work[0].record_row(
+            LigandOutcome {
+                task_id: 0,
+                num_atoms: 1,
+                observed_evaluations: 3,
+                evaluations_complete: false,
+                result: Err("invalid device counter".into()),
+            },
+            &[0],
+            |_, _| panic!("failed result decoded"),
+        );
+        work[0].record_row(success.clone(), &[1], |_, _| Ok(()));
+        let mut written = vec![];
+        work[1].record_row(success, &[2], |position, pose| {
+            written.push((position, pose.evaluations));
+            Ok(())
+        });
+        let failure = work[0].failure(work[0].error.as_ref().unwrap(), 0.0);
+        assert_eq!(failure.total_evaluations, 5);
+        assert!(!failure.evaluations_complete);
+        assert!(failure.message.contains("invalid device counter"));
+        assert_eq!(written, vec![(2, 2)]);
+        assert_eq!(work[1].evaluations, 2);
+        assert!(!work[1].unknown_evaluations);
+        assert_eq!(
+            active_pose_groups(&work, &[(0, 0), (0, 1), (1, 0)], &[4, 3, 3]),
+            BTreeMap::from([((1, 3), vec![2])])
+        );
+    }
 }

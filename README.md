@@ -9,9 +9,9 @@ and flexible small molecules using prepared `fdmol-v1` manifests and PDBQT
 files. Rust validates inputs, schedules tasks, builds multi-threaded active-type
 FP64 CPU grids, and runs parallel CPU or host-controlled Monte Carlo search with
 DOF-scaled default budgets (`--mc-steps auto`, `--local-evals auto`). On the CUDA
-backend, Rust-authored bundled PTX is the sole CUDA kernel implementation and
-records `rust-bundled` provenance. `--cuda-mapping` selects host-MC mapping;
-`--resident-mc` remains opt-in for device-resident Monte Carlo search.
+backend, the runtime selects a kernel mapping and loads the bundled Rust PTX.
+Each run manifest records the solver,
+execution path and bundled PTX provenance.
 
 ## Quick start
 
@@ -33,13 +33,13 @@ out=$(mktemp -d)
   --ligand "$fixture/ligand.fdmol" --scoring vinardo
 "$fd" dock --receptor "$fixture/receptor.fdmol" \
   --ligand "$fixture/ligand.fdmol" --box-json "$fixture/box.json" \
-  --backend cpu --scoring vina --optimizer opt00 --seed 42 \
+  --backend cpu --scoring vina --seed 42 \
   --exhaustiveness 2 --mc-steps 4 --local-evals 64 --num-modes 3 \
   --out-dir "$out/3ptb"
 ```
 
-Default-budget CPU (`--cpu-threads 8` / `--cpu 8`), multi-seed GPU (`--resident-mc`),
-and optional direct refinement work directly on prepared `.fdmol` inputs:
+Use the default search budgets for CPU docking with direct refinement, or run
+eight seeds on one GPU with the same prepared inputs.
 
 ```bash
 # Default DOF-scaled search budgets (auto) on 8 CPU threads with direct refinement
@@ -47,10 +47,10 @@ and optional direct refinement work directly on prepared `.fdmol` inputs:
   --ligand "$fixture/ligand.fdmol" --box-json "$fixture/box.json" \
   --backend cpu --cpu-threads 8 --refine-direct minimize --out-dir "$out/3ptb-cpu"
 
-# Multi-seed GPU resident-MC batch packing on CUDA (opt00/opt01)
+# Eight seeds on one GPU, sharing the receptor grid
 "$fd" dock --receptor "$fixture/receptor.fdmol" \
   --ligand "$fixture/ligand.fdmol" --box-json "$fixture/box.json" \
-  --backend cuda --resident-mc --num-seeds 8 --out-dir "$out/3ptb-cuda"
+  --backend cuda --num-seeds 8 --out-dir "$out/3ptb-cuda"
 ```
 
 `dock` writes `poses.pdbqt`, `poses.sdf`, `scores.tsv`, and `manifest.json`.
@@ -79,16 +79,11 @@ JIT-compiles the bundled `sm_75` PTX at runtime. Ordinary execution requires no
 
 ## Execution and support
 
-- **Docking.** Choose analytic Vina or Vinardo pair terms and local optimizers
-  `opt00` through `opt03`, DOF-scaled default budgets (`--mc-steps auto`,
-  `--local-evals auto`), configurable CPU threads (`--cpu-threads` / `--cpu`),
-  plus multi-seed `--seeds S1,S2,...` or `--num-seeds N`
-  (writing `<out-dir>/seeds/seed_<S>/` plus `multi_seed_summary.tsv` and
-  `multi_seed_manifest.json`). CUDA uses Rust bundled PTX with `rust-bundled`
-  provenance. `--cuda-mapping auto|thread|warp|block` selects host-MC mapping;
-  `--resident-mc` opts into device-resident Monte Carlo execution (`opt00`/`opt01`),
-  and multi-seed CUDA runs pack chains across seeds into bounded GPU launches
-  with exact per-seed parity.
+- **Docking.** Choose Vina or Vinardo scoring, a seed and the search effort.
+  FerrumDock selects a local solver and scales the default MC and local evaluation
+  budgets to the ligand. Multi-seed runs share the receptor grid and write each
+  seed under `<out-dir>/seeds/seed_<S>/`, plus `multi_seed_summary.tsv` and
+  `multi_seed_manifest.json`. Use `ferrumdock dock --help` for run options.
   After either search backend, `--refine-direct`
   selects `none` (default), `rescore` (CPU direct scoring), or `minimize`
   (bounded CPU direct refinement). `--refine-top-k N` selects a positive number
@@ -111,24 +106,11 @@ JIT-compiles the bundled `sm_75` PTX at runtime. Ordinary execution requires no
   (`score-pair --ad4`), a CPU FP64 trilinear receptor grid (`fd_scoring::Ad4ReceptorGrid`),
   and strict AutoGrid `.map` parsing (`fd_scoring::ad4_map`),
   while AD4 GPU grids and `dock`/`screen` integration remain unimplemented. [Chemistry and scoring](docs/chemistry-and-scoring.md)
-- **Screening.** `screen` caches receptor grids (keyed with grid kernel and
-  PTX provenance), reports atom-count and
-  torsion buckets, and packs compatible identical-ligand CUDA tasks under
-  `--max-inflight` (`packed_launches`, `packed_tasks`) with exact parity against
-  sequential execution. `--resident-mc` opts into single-device resident MC on
-  Rust bundled PTX (`opt00`/`opt01`). `--ragged-mc` batches distinct ligand
-  topologies against a shared receptor grid. Combine it with `--resident-mc`
-  for device-resident chains. `--cuda-mapping block` assigns 128 threads to a
-  pose in host-controlled BFGS/L-BFGS. These mappings are experimental.
-  `--prep-prefetch` overlaps prepared-input loading and
-  `--output-worker` overlaps artifact writing with docking. For CUDA,
-  `--device-ordinals` (alias `--devices`) selects thread-owned CUDA sessions. Static sharding is the
-  default. With `--device-schedule dynamic`, idle devices claim the next bounded
-  window of tasks and retain their receptor grids between windows.
-  `--host-budget-mib` and `--device-budget-mib` are nominal scheduler budgets.
-  Execution and scaling on two or more physical GPUs remain unverified.
-  [Prepared prefetch](docs/prepared-prefetch.md), [Output worker](docs/output-worker.md),
-  [Multi-device runtime](docs/multi-device-runtime.md)
+- **Screening.** Supply a prepared-task manifest and select the backend. The
+  scheduler reuses receptor grids, groups compatible CUDA tasks and accounts
+  for work within the host and device memory budgets. The batch manifest records
+  packing statistics and each task records its execution path. See
+  `ferrumdock screen --help` or the [screening reference](docs/cli-and-artifacts.md#mixed-ligand-cuda-screening).
 - **External adapters.** `prepare-input` and `rescore` launch separate
   processes directly, without a shell, with private file-backed staging and
   I/O, timeouts, and output validation. Adapters run with the caller's
@@ -144,8 +126,9 @@ JIT-compiles the bundled `sm_75` PTX at runtime. Ordinary execution requires no
   the 48-run CR-08 Blackwell comparison, wire opt-in `--resident-mc` into
   `dock` and `screen`, and add library `fd-optim::lga`, `grid_binning`
   cell-list neighbor acceleration, and F0/F1 custom profiles (`fd-scoring::custom`).
-  Default CLI execution still uses host-controlled MC and `opt00`; all CUDA
-  kernels use Rust bundled PTX. `--resident-mc` remains opt-in.
+  Random-start Monte Carlo uses the host controller by default. The host and
+  device controllers use different random streams. Historical measurements
+  below identify the controller used for each comparison.
   `fd-core::geometry_metric` provides a fixed-chart CPU scaling reference.
   [Device search](docs/device-resident-search-next.md),
   [Geometry scaling](docs/geometry-aware-optimizer.md),

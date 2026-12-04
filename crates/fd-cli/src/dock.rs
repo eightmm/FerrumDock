@@ -2219,10 +2219,30 @@ pub(crate) struct DockArgs {
     pub(crate) local_evals: BudgetValue,
     pub(crate) cpu_threads: usize,
     pub(crate) optimizer: OptimizerVariant,
+    /// An omitted optimizer may switch to L-BFGS above the dense BFGS dimension limit.
+    pub(crate) auto_optimizer: bool,
     pub(crate) scoring: ScoringKind,
     pub(crate) spacing: f64,
     pub(crate) overwrite: bool,
     pub(crate) opt_ins: SearchOptIns,
+}
+
+impl DockArgs {
+    fn optimizer_for_ligand(
+        &self,
+        active_torsions: usize,
+    ) -> Result<OptimizerVariant, (u8, String)> {
+        if !opt00_dof_exceeds_limit(self.optimizer, active_torsions) {
+            return Ok(self.optimizer);
+        }
+        if self.auto_optimizer {
+            return Ok(OptimizerVariant::Opt01Lbfgs);
+        }
+        Err(usage_err(format!(
+            "ligand DOF {} exceeds opt00 full-BFGS limit {MAX_BFGS_DIMENSION}; use --optimizer opt01|opt02|opt03",
+            active_torsions.saturating_add(6)
+        )))
+    }
 }
 
 #[derive(Clone)]
@@ -2292,6 +2312,31 @@ pub(crate) fn checked_effort_for_backend(
         )));
     }
     checked_effort(exhaustiveness, mc_steps, local_evals)
+}
+
+fn resident_init_attempts(explicit_starts: bool) -> u32 {
+    if explicit_starts {
+        1
+    } else {
+        McChunkOptions::default().max_init_attempts
+    }
+}
+
+pub(crate) fn validate_resident_budget(
+    mc_steps: usize,
+    local_evals: usize,
+    explicit_starts: bool,
+) -> Result<(), (u8, String)> {
+    if mc_steps
+        .checked_add(resident_init_attempts(explicit_starts) as usize)
+        .and_then(|n| n.checked_mul(local_evals))
+        .is_none_or(|n| n > u32::MAX as usize)
+    {
+        return Err(usage_err(
+            "--resident-mc per-chain evaluation budget exceeds the u32 device limit",
+        ));
+    }
+    Ok(())
 }
 
 /// Phase time charged to a task whose search failed: preparation, the grid
@@ -3155,6 +3200,9 @@ pub(crate) struct PreparedDock {
     /// Opt-in restraints resolved to prepared atom order (WS18); CPU search only.
     restraint_set: Option<RestraintSet>,
     rmsd_info: RmsdMetricInfo,
+    /// Internal packing preserves the solo configuration hash. Execution
+    /// telemetry still records the actual ragged kernel.
+    pub(crate) automatic_ragged_packing: bool,
     /// Wall time spent in `prepare` (file reads, parsing, system construction).
     prepare_ms: f64,
 }
@@ -3403,6 +3451,8 @@ impl PreparedDock {
         box_source: PreparedBoxSource,
         prepare_start: Instant,
     ) -> Result<Self, (u8, String)> {
+        let mut cfg = cfg.clone();
+        cfg.optimizer = cfg.optimizer_for_ligand(ligand.active_torsion_count)?;
         let profile = cfg.scoring.profile();
         let system = build_molecular_system_with_profile(
             &receptor,
@@ -3419,13 +3469,6 @@ impl PreparedDock {
             ),
             None => None,
         };
-        if opt00_dof_exceeds_limit(cfg.optimizer, ligand.active_torsion_count) {
-            return Err(usage_err(format!(
-                "ligand DOF {} exceeds opt00 full-BFGS limit {MAX_BFGS_DIMENSION}; use --optimizer opt01|opt02|opt03",
-                6 + ligand.active_torsion_count
-            )));
-        }
-
         let heavy_indices = heavy_atom_indices(&ligand);
         if heavy_indices.is_empty() {
             return Err(usage_err("ligand contains no heavy atoms"));
@@ -3452,19 +3495,10 @@ impl PreparedDock {
                 resolved_local_evals,
             )?;
         }
-        if cfg.resident_mc
-            && resolved_mc_steps
-                .checked_add(if matches!(box_source, PreparedBoxSource::Ensemble) {
-                    1
-                } else {
-                    4
-                })
-                .and_then(|n| n.checked_mul(resolved_local_evals))
-                .is_none_or(|n| n > u32::MAX as usize)
-        {
-            return Err(usage_err(
-                "--resident-mc per-chain evaluation budget exceeds the u32 device limit",
-            ));
+        if cfg.resident_mc {
+            let explicit_starts = matches!(box_source, PreparedBoxSource::Ensemble)
+                || cfg.opt_ins.init_sampler == InitSamplerKind::Halton;
+            validate_resident_budget(resolved_mc_steps, resolved_local_evals, explicit_starts)?;
         }
 
         let rmsd_info = build_rmsd_metric(&ligand, &heavy_indices, cfg.rmsd_metric)?;
@@ -3478,10 +3512,10 @@ impl PreparedDock {
         );
         search_cfg.rmsd_metric = rmsd_info.metric.clone();
         configure_local_opt(&mut search_cfg, cfg.optimizer, resolved_local_evals);
-        apply_init_sampler(&mut search_cfg, cfg, ligand.active_torsion_count)?;
+        apply_init_sampler(&mut search_cfg, &cfg, ligand.active_torsion_count)?;
 
         Ok(Self {
-            cfg: cfg.clone(),
+            cfg,
             receptor,
             ligand,
             receptor_bytes,
@@ -3495,6 +3529,7 @@ impl PreparedDock {
             search_cfg,
             restraint_set,
             rmsd_info,
+            automatic_ragged_packing: false,
             prepare_ms: prepare_start.elapsed().as_secs_f64() * 1000.0,
         })
     }
@@ -3527,12 +3562,17 @@ impl PreparedDock {
             search_cfg,
             restraint_set: self.restraint_set.clone(),
             rmsd_info: self.rmsd_info.clone(),
+            automatic_ragged_packing: false,
             prepare_ms: 0.0,
         }
     }
 
     pub(crate) fn resolved_local_evals(&self) -> usize {
         self.resolved_local_evals
+    }
+
+    pub(crate) fn optimizer(&self) -> OptimizerVariant {
+        self.cfg.optimizer
     }
 
     pub(crate) fn ligand_atom_count(&self) -> usize {
@@ -3597,6 +3637,31 @@ impl PreparedDock {
             self.heavy_indices.len(),
             capacity,
         )?)
+    }
+
+    /// Automatic packing must not let a single ligand's invalid descriptor or
+    /// local options turn into a prelaunch failure for a different ligand.
+    pub(crate) fn supports_ragged_host_mc(&self, sm_count: Option<u32>) -> bool {
+        self.optimizer() == OptimizerVariant::Opt00Bfgs
+            && self.host_mc_mapping(sm_count) == GridKernelMapping::ThreadPerPose
+            // A distinct remaining quota per chain could duplicate descriptors.
+            // Screen's ordinary MC has one shared local cap per ligand.
+            && self.search_cfg.max_total_evaluations.is_none()
+            && self.search_cfg.validate().is_ok()
+            && cuda_opt_options(&self.search_cfg.local_opt, self.resolved_local_evals).is_ok()
+            && build_cuda_ligand_desc(&self.ligand, &self.system, self.cfg.scoring).is_ok()
+    }
+
+    fn host_mc_mapping(&self, sm_count: Option<u32>) -> GridKernelMapping {
+        resolve_cuda_local_opt_mapping(
+            self.cfg.cuda_mapping,
+            self.cfg.optimizer,
+            self.ligand_atom_count(),
+            self.torsion_count(),
+            self.system.intra_pairs.len(),
+            self.cfg.exhaustiveness,
+            sm_count,
+        )
     }
 
     pub(crate) fn torsion_count(&self) -> usize {
@@ -4446,15 +4511,7 @@ impl PreparedDock {
         // (full chunks and remainder chunks alike) executes the exact same
         // kernel mapping as a solo `dock` run.
         let sm_count = u32::try_from(session.device_info().multiprocessor_count).ok();
-        let mapping = resolve_cuda_local_opt_mapping(
-            lead.cfg.cuda_mapping,
-            lead.cfg.optimizer,
-            ligand_desc.atoms.len(),
-            ligand_desc.joints.len(),
-            ligand_desc.intra_pairs.len(),
-            num_chains,
-            sm_count,
-        );
+        let mapping = lead.host_mc_mapping(sm_count);
 
         let mut all_runs = Vec::with_capacity(tasks.len());
         let mut packed_launches = 0usize;
@@ -5269,7 +5326,14 @@ impl PreparedDock {
                 cuda_kernels: (cfg.backend == BackendKind::Cuda).then(|| CUDA_KERNELS.to_owned()),
                 cuda_mapping: cuda_exec
                     .as_ref()
-                    .map(|c| c.kernel_mapping.clone())
+                    .map(|c| {
+                        if self.automatic_ragged_packing {
+                            debug_assert_eq!(c.kernel_mapping, "ragged-thread-per-pose");
+                            grid_kernel_mapping_label(GridKernelMapping::ThreadPerPose).to_owned()
+                        } else {
+                            c.kernel_mapping.clone()
+                        }
+                    })
                     .or_else(|| {
                         (cfg.backend == BackendKind::Cuda)
                             .then(|| fallback_cuda_mapping_label(cfg).to_owned())
@@ -6165,7 +6229,7 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     if let Some(fallback) = prepared.rmsd_info.symmetry_fallback {
         println!("rmsd_symmetry_fallback = {fallback}");
     }
-    println!("optimizer = {}", cfg.optimizer.as_str());
+    println!("optimizer = {}", prepared.optimizer().as_str());
     println!("scoring = {}", cfg.scoring.as_str());
     if summary.refine_direct != RefineDirectMode::None {
         println!("refine_direct = {}", summary.refine_direct.as_str());
@@ -6483,7 +6547,7 @@ fn run_multiseed_dock(
     }
     json.push_str(&format!(
         "  \"optimizer\": {},\n",
-        json_escape(cfg.optimizer.as_str())
+        json_escape(prepared_seeds[0].optimizer().as_str())
     ));
     json.push_str(&format!(
         "  \"scoring_profile\": {},\n",
@@ -6633,7 +6697,7 @@ fn run_multiseed_dock(
     if let Some(fallback) = rmsd_info.symmetry_fallback {
         println!("rmsd_symmetry_fallback = {fallback}");
     }
-    println!("optimizer = {}", cfg.optimizer.as_str());
+    println!("optimizer = {}", prepared_seeds[0].optimizer().as_str());
     println!("scoring = {}", cfg.scoring.as_str());
     println!(
         "budget_policy = {}",
@@ -6855,22 +6919,14 @@ fn parse_seed_list(raw: &str) -> Result<Vec<u64>, (u8, String)> {
     Ok(seeds)
 }
 
-#[allow(clippy::type_complexity)]
-/// Parse and cross-validate the opt-in CPU search flags. Every rejection is a
+/// Parse and cross-validate the opt-in search flags. Every rejection is a
 /// usage error raised before any input is read or any GPU work starts.
 fn parse_search_opt_ins(
     values: &BTreeMap<String, String>,
     backend: BackendKind,
     optimizer: OptimizerVariant,
-    resident_mc: bool,
-    search_strategy: SearchStrategyKind,
+    init_sampler: InitSamplerKind,
 ) -> Result<SearchOptIns, (u8, String)> {
-    let init_sampler = InitSamplerKind::parse(
-        values
-            .get("--init-sampler")
-            .map(String::as_str)
-            .unwrap_or("random"),
-    )?;
     let precondition = PreconditionKind::parse(
         values
             .get("--precondition")
@@ -6887,15 +6943,10 @@ fn parse_search_opt_ins(
         if restraints_path.is_some() {
             return Err(cuda_reject("--restraints-json"));
         }
-        if init_sampler != InitSamplerKind::Random && !resident_mc {
-            return Err(cuda_reject("--init-sampler halton"));
-        }
         if precondition != PreconditionKind::None {
             return Err(cuda_reject("--precondition diagonal"));
         }
     }
-    debug_assert!(!resident_mc || backend == BackendKind::Cuda);
-    let _ = (resident_mc, search_strategy);
     if precondition == PreconditionKind::Diagonal
         && !matches!(
             optimizer,
@@ -6996,7 +7047,6 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         }
     };
 
-    let resident_mc = flag_set.contains("--resident-mc");
     let device_ordinal = match values.get("--device-ordinal") {
         Some(raw) => {
             if backend != BackendKind::Cuda {
@@ -7028,17 +7078,38 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
             )));
         }
     };
-    let cuda_mapping = validate_cuda_execution_options(
-        backend,
-        resident_mc,
-        values.get("--cuda-mapping").map(String::as_str),
-        optimizer,
-    )?;
     let search_strategy = SearchStrategyKind::parse(
         values
             .get("--search-strategy")
             .map(String::as_str)
             .unwrap_or("mc"),
+    )?;
+    let init_sampler = InitSamplerKind::parse(
+        values
+            .get("--init-sampler")
+            .map(String::as_str)
+            .unwrap_or("random"),
+    )?;
+    // CUDA MC consumes explicit Halton starts on the resident path. Random
+    // starts retain the host PCG64 stream unless resident MC is explicitly requested.
+    let cuda_halton = backend == BackendKind::Cuda && init_sampler == InitSamplerKind::Halton;
+    if cuda_halton
+        && (search_strategy != SearchStrategyKind::Mc
+            || !matches!(
+                optimizer,
+                OptimizerVariant::Opt00Bfgs | OptimizerVariant::Opt01Lbfgs
+            ))
+    {
+        return Err(usage_err(
+            "--init-sampler halton on CUDA requires MC search and optimizer opt00 or opt01",
+        ));
+    }
+    let resident_mc = flag_set.contains("--resident-mc") || cuda_halton;
+    let cuda_mapping = validate_cuda_execution_options(
+        backend,
+        resident_mc,
+        values.get("--cuda-mapping").map(String::as_str),
+        optimizer,
     )?;
     validate_search_strategy_options(search_strategy, resident_mc)?;
     let rmsd_metric = RmsdMetricKind::parse(
@@ -7074,8 +7145,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         None
     };
 
-    let mut opt_ins =
-        parse_search_opt_ins(&values, backend, optimizer, resident_mc, search_strategy)?;
+    let mut opt_ins = parse_search_opt_ins(&values, backend, optimizer, init_sampler)?;
     opt_ins.device_diversity = validate_device_diversity(
         flag_set.contains("--device-diversity"),
         backend,
@@ -7188,15 +7258,12 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         BudgetValue::Auto => 128,
     };
     checked_effort_for_backend(backend, exhaustiveness, check_steps, check_evals)?;
-    if resident_mc
-        && check_steps
-            .checked_add(4)
-            .and_then(|n| n.checked_mul(check_evals))
-            .is_none_or(|n| n > u32::MAX as usize)
-    {
-        return Err(usage_err(
-            "--resident-mc per-chain evaluation budget exceeds the u32 device limit",
-        ));
+    if resident_mc {
+        validate_resident_budget(
+            check_steps,
+            check_evals,
+            init_sampler == InitSamplerKind::Halton,
+        )?;
     }
     Ok((
         DockArgs {
@@ -7217,6 +7284,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
             local_evals,
             cpu_threads,
             optimizer,
+            auto_optimizer: !values.contains_key("--optimizer"),
             scoring,
             spacing,
             overwrite: flag_set.contains("--overwrite"),
@@ -7378,7 +7446,7 @@ fn build_resident_chunk_options(config: &SearchConfig) -> Result<McChunkOptions,
             ..LocalOptVariantParams::default()
         },
         chunk_steps: 0,
-        max_init_attempts: if config.initial_poses.is_some() { 1 } else { 4 },
+        max_init_attempts: resident_init_attempts(config.initial_poses.is_some()),
         temperature_energy: config.temperature_energy as f32,
         translation_step_angstrom: config.translation_step_angstrom as f32,
         rotation_step_rad: config.rotation_step_rad as f32,
@@ -7958,11 +8026,10 @@ mod tests {
     }
 
     #[test]
-    fn explicit_resident_halton_starts_use_the_ligand_pivot_and_one_attempt() {
+    fn cuda_halton_automatically_uses_resident_starts_with_one_attempt() {
         let cfg = parse_dock_args(&base_args(&[
             "--backend",
             "cuda",
-            "--resident-mc",
             "--init-sampler",
             "halton",
             "--exhaustiveness",
@@ -7979,6 +8046,7 @@ mod tests {
         cfg.box_spec =
             BoxSpec::JsonFile(fixture("pdb_complexes/3ptb/box.json").display().to_string());
         let task = PreparedDock::prepare(&cfg).unwrap();
+        assert!(task.cfg.resident_mc);
         let poses = resident_chain_starts(&task.search_cfg, &task.system).unwrap();
         let reference = task.search_cfg.initial_poses.as_ref().unwrap();
         assert_eq!(poses.len(), 3);
@@ -7999,6 +8067,48 @@ mod tests {
         let mut invalid = task.search_cfg.clone();
         invalid.max_init_retries_per_chain = 1;
         assert!(resident_chain_starts(&invalid, &task.system).is_err());
+    }
+
+    #[test]
+    fn cuda_random_and_explicit_resident_keep_their_seeded_execution_paths() {
+        let default = parse_dock_args(&base_args(&["--backend", "cuda"])).unwrap();
+        assert!(!default.resident_mc);
+        let random = parse_dock_args(&base_args(&[
+            "--backend",
+            "cuda",
+            "--init-sampler",
+            "random",
+        ]))
+        .unwrap();
+        assert!(!random.resident_mc);
+        let resident =
+            parse_dock_args(&base_args(&["--backend", "cuda", "--resident-mc"])).unwrap();
+        assert!(resident.resident_mc);
+        // Explicit starts spend one initialization solve. Legacy random starts
+        // may spend four, so only Halton fits this per-chain device budget.
+        assert!(validate_resident_budget(1, u32::MAX as usize / 2, true).is_ok());
+        assert!(validate_resident_budget(1, u32::MAX as usize / 2, false).is_err());
+    }
+
+    #[test]
+    fn implicit_and_explicit_optimizers_respect_the_dense_bfgs_limit() {
+        let max_torsions = MAX_BFGS_DIMENSION - 6;
+        let implicit = parse_dock_args(&base_args(&[])).unwrap();
+        assert_eq!(
+            implicit.optimizer_for_ligand(max_torsions).unwrap(),
+            OptimizerVariant::Opt00Bfgs
+        );
+        assert_eq!(
+            implicit.optimizer_for_ligand(max_torsions + 1).unwrap(),
+            OptimizerVariant::Opt01Lbfgs
+        );
+        let dense = parse_dock_args(&base_args(&["--optimizer", "opt00"])).unwrap();
+        assert!(dense.optimizer_for_ligand(max_torsions + 1).is_err());
+        let pinned = parse_dock_args(&base_args(&["--optimizer", "opt02"])).unwrap();
+        assert_eq!(
+            pinned.optimizer_for_ligand(max_torsions + 1).unwrap(),
+            OptimizerVariant::Opt02CautiousLbfgs
+        );
     }
 
     #[test]
@@ -8108,6 +8218,7 @@ mod tests {
             local_evals: BudgetValue::Explicit(32),
             cpu_threads: 1,
             optimizer: OptimizerVariant::Opt00Bfgs,
+            auto_optimizer: false,
             scoring: ScoringKind::Vina,
             spacing: 0.5,
             overwrite: false,
@@ -8247,6 +8358,7 @@ mod tests {
             local_evals: BudgetValue::Explicit(8),
             cpu_threads: 1,
             optimizer: OptimizerVariant::Opt00Bfgs,
+            auto_optimizer: false,
             scoring: ScoringKind::Vina,
             spacing: 0.5,
             overwrite: false,
@@ -8635,6 +8747,7 @@ mod tests {
             local_evals: BudgetValue::Explicit(64),
             cpu_threads: 1,
             optimizer: OptimizerVariant::Opt00Bfgs,
+            auto_optimizer: false,
             scoring: ScoringKind::Vina,
             spacing: 0.5,
             overwrite: false,

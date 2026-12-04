@@ -1154,9 +1154,7 @@ fn cpu_manifest_reports_no_cuda_devices() {
 #[test]
 fn resident_mc_screen_options_validate_before_io() {
     let help = bin(&["--help"]);
-    assert!(String::from_utf8_lossy(&help.stdout)
-        .lines()
-        .any(|line| line.contains("ferrumdock screen") && line.contains("--resident-mc")));
+    assert!(!String::from_utf8_lossy(&help.stdout).contains("--resident-mc"));
     for (args, expected) in [
         (
             vec![
@@ -1730,6 +1728,77 @@ fn live_gpu_screen_ragged_mc_matches_solo_thread_bfgs() {
                     "{artifact}"
                 );
             }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU ordinal 0"]
+fn live_auto_mixed_screen_preserves_solo_identity_and_outputs() {
+    let dir = scratch("gpu-auto-mixed");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+    // Small fixtures select the solo thread kernel at these per-task chain
+    // counts. Only scientific input and ordinary screen capacity differ.
+    let sms = fd_cuda::probe_cuda_devices().unwrap()[0].multiprocessor_count;
+    let chains = if sms >= 32 { sms + 1 } else { 16384 };
+    let manifest = write_manifest(&dir, &["rigid", "one_torsion"].map(|name| format!(
+        r#"{{"task_id":"{name}","ligand":"{}/{name}_ligand.fdmol","receptor":"{}/mini_receptor.fdmol","box":{{"center":[0,0,0],"size":[24,24,24]}}}}"#,
+        fixture.display(), fixture.display()
+    )));
+    let chains = chains.to_string();
+    let opts = [
+        "--backend",
+        "cuda",
+        "--exhaustiveness",
+        &chains,
+        "--mc-steps",
+        "1",
+        "--local-evals",
+        "8",
+        "--spacing",
+        "1.0",
+    ];
+    for width in ["1", "2"] {
+        let result = screen(
+            &manifest,
+            &dir.join(width),
+            &[&opts[..], &["--max-inflight", width]].concat(),
+        );
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    for id in ["rigid", "one_torsion"] {
+        let relative = Path::new("tasks").join(id);
+        let solo = dir.join("1").join(&relative);
+        let mixed = dir.join("2").join(&relative);
+        let solo_task = fs::read_to_string(solo.join("manifest.json")).unwrap();
+        let mixed_task = fs::read_to_string(mixed.join("manifest.json")).unwrap();
+        assert!(mixed_task.contains(r#""kernel_mapping": "ragged-thread-per-pose""#));
+        assert!(solo_task.contains(r#""kernel_mapping": "thread-per-pose""#));
+        for field in ["config_sha256", "total_evaluations"] {
+            let prefix = format!(r#""{field}":"#);
+            let field_line = |text: &str| {
+                text.lines()
+                    .find(|l| l.trim().starts_with(&prefix))
+                    .unwrap()
+                    .trim()
+                    .to_owned()
+            };
+            assert_eq!(
+                field_line(&mixed_task),
+                field_line(&solo_task),
+                "{id}: {field}"
+            );
+        }
+        for artifact in ["scores.tsv", "poses.sdf", "poses.pdbqt"] {
+            assert_eq!(
+                fs::read(solo.join(artifact)).unwrap(),
+                fs::read(mixed.join(artifact)).unwrap()
+            );
         }
     }
     fs::remove_dir_all(dir).unwrap();

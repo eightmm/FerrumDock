@@ -102,8 +102,8 @@ pub fn configure_local_opt(cfg: &mut SearchConfig, variant: OptimizerVariant, lo
     }
 }
 
-/// `opt00` keeps a dense BFGS matrix, so its DOF count is capped. Callers fail
-/// closed with this check before any grid or workspace allocation.
+/// `opt00` keeps a dense BFGS matrix. Check its DOF limit before allocating
+/// a grid or optimizer workspace.
 pub fn opt00_dof_exceeds_limit(variant: OptimizerVariant, torsions: usize) -> bool {
     variant == OptimizerVariant::Opt00Bfgs && torsions.saturating_add(6) > MAX_BFGS_DIMENSION
 }

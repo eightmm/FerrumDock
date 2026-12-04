@@ -554,27 +554,19 @@ fn read_run(
     let text = fs::read_to_string(run.join("manifest.json")).unwrap();
     let manifest = Parser::new(&text).parse_document().unwrap();
     assert_eq!(string(field(&manifest, "schema")), "fd-dock-ensemble-v1");
-    let ledger = fs::read_to_string(run.join("work-ledger.jsonl")).unwrap();
-    let entries: Vec<_> = ledger
-        .lines()
-        .map(|line| Parser::new(line).parse_document().unwrap())
-        .collect();
+    let entries = read_checked_ledger(run, pair_count);
     let plan = &entries[0];
     assert_eq!(string(field(plan, "schema")), "fd-dock-ensemble-work-v1");
     assert_eq!(
         string(field(plan, "request_id")),
         string(field(&manifest, "request_id"))
     );
-    assert_eq!(array(field(plan, "starts")).len(), pair_count);
-    assert_eq!(entries.len(), 1 + 2 * pair_count);
-    for (index, events) in entries[1..].chunks_exact(2).enumerate() {
-        assert_eq!(string(field(&events[0], "event")), "dispatch");
-        assert!(matches!(
-            field(&events[0], "search_evaluations"),
-            Value::Null
-        ));
-        assert_eq!(string(field(&events[1], "event")), "terminal");
-        let terminal = field(&events[1], "start");
+    for event in &entries[1..] {
+        if string(field(event, "event")) == "dispatch" {
+            continue;
+        }
+        let terminal = field(event, "start");
+        let index = number(field(terminal, "start_ordinal")) as usize;
         let row = &array(field(&manifest, "starts"))[index];
         assert_eq!(pair(terminal), pair(row));
         assert_eq!(
@@ -1047,18 +1039,21 @@ fn ensemble_accounts_for_every_start_when_no_pose_fits_the_box() {
     assert_eq!(candidates.len(), rejected as usize);
 }
 
-fn assert_parallel_ledger(path: &Path, starts: usize) {
+fn read_checked_ledger(path: &Path, starts: usize) -> Vec<Value> {
     let ledger = fs::read_to_string(path.join("work-ledger.jsonl")).unwrap();
-    let mut lines = ledger
+    let events: Vec<_> = ledger
         .lines()
-        .map(|line| Parser::new(line).parse_document().unwrap());
-    let reservation = lines.next().unwrap();
-    assert_eq!(array(field(&reservation, "starts")).len(), starts);
+        .map(|line| Parser::new(line).parse_document().unwrap())
+        .collect();
+    assert_eq!(array(field(&events[0], "starts")).len(), starts);
     let mut phases = vec![0; starts];
-    for event in lines {
-        let (row, before) = match string(field(&event, "event")) {
-            "dispatch" => (&event, 0),
-            "terminal" => (field(&event, "start"), 1),
+    for event in &events[1..] {
+        let (row, before) = match string(field(event, "event")) {
+            "dispatch" => {
+                assert!(matches!(field(event, "search_evaluations"), Value::Null));
+                (event, 0)
+            }
+            "terminal" => (field(event, "start"), 1),
             other => panic!("unexpected work-ledger event {other}"),
         };
         let ordinal = number(field(row, "start_ordinal")) as usize;
@@ -1066,6 +1061,7 @@ fn assert_parallel_ledger(path: &Path, starts: usize) {
         phases[ordinal] += 1;
     }
     assert_eq!(phases, vec![2; starts]);
+    events
 }
 
 #[test]
@@ -1074,32 +1070,30 @@ fn cpu_ensemble_workers_preserve_pose_bytes_and_accounting_across_ligands_and_st
     create_members(&dir);
     let (receptors, ligands) = write_full_ensembles(&dir, false);
     let mut snapshots = Vec::new();
-    for workers in ["1", "3"] {
-        let out = dir.path(&format!("workers-{workers}"));
+    for (threads, workers) in [("3", Some("1")), ("3", Some("3")), ("3", None), ("8", None)] {
+        let out = dir.path(&format!(
+            "cpu-{threads}-workers-{}",
+            workers.unwrap_or("auto")
+        ));
         let mut args = ensemble_args("cpu", &receptors, &ligands, &out, 12);
-        args.extend(
-            [
-                "--ensemble-starts",
-                "3",
-                "--cpu-threads",
-                "3",
-                "--ensemble-workers",
-                workers,
-            ]
-            .map(str::to_owned),
-        );
+        args.extend(["--ensemble-starts", "3", "--cpu-threads", threads].map(str::to_owned));
+        if let Some(workers) = workers {
+            args.extend(["--ensemble-workers", workers].map(str::to_owned));
+        }
         let result = bin(&args);
         assert!(
             out.join("manifest.json").is_file(),
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        assert_parallel_ledger(&out, 12);
+        read_checked_ledger(&out, 12);
         let mut snapshot = snapshot_outputs(&out);
         snapshot.remove(Path::new("work-ledger.jsonl"));
         snapshots.push((result.status.code(), snapshot));
     }
-    assert_eq!(snapshots[0], snapshots[1]);
+    for snapshot in &snapshots[1..] {
+        assert_eq!(snapshot, &snapshots[0]);
+    }
 }
 
 #[test]
@@ -1120,7 +1114,7 @@ fn ensemble_two_device_receptor_groups_match_single_device() {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        assert_parallel_ledger(&out, 4);
+        read_checked_ledger(&out, 4);
         let mut snapshot = snapshot_outputs(&out);
         snapshot.remove(Path::new("work-ledger.jsonl"));
         let manifest =
@@ -1173,7 +1167,7 @@ fn resident_ensemble_packs_explicit_starts_within_each_request_cap() {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        assert_parallel_ledger(&out, count);
+        read_checked_ledger(&out, count);
         let raw = fs::read_to_string(out.join("manifest.json")).unwrap();
         let manifest = Parser::new(&raw).parse_document().unwrap();
         let config = field(&manifest, "config");
