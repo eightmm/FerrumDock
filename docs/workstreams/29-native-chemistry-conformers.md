@@ -151,3 +151,25 @@ authorized by this document. No default native promotion until relevant
 profile/state/format rows pass hard gates and reviewed performance/coverage
 tradeoff; retain explicit reference path for unqualified inputs, not silent
 fallback. No dependency or implementation test is executed by this PR.
+
+## Implementation PR index
+
+These independent documentation branches are based on main 1b5f07a9;
+implement on landed dependencies, not as competing runtime/chemistry code.
+
+| PR | Workstream | Dependency |
+| --- | --- | --- |
+| [#61 WS29-A](https://github.com/eightmm/FerrumDock/pull/61) | Native ligand preparation | #30, #26/#47/#48, #22, #55 |
+| [#62 WS29-B](https://github.com/eightmm/FerrumDock/pull/62) | Ligand 3D sampling and isolated FF | Prepared graph first, A for raw path; #38/#44 |
+| [#63 WS29-C](https://github.com/eightmm/FerrumDock/pull/63) | SMILES/2D embedding | A/B |
+| [#64 WS29-D](https://github.com/eightmm/FerrumDock/pull/64) | Native receptor preparation | #30 and shared A graph/state |
+| [#65 WS29-E](https://github.com/eightmm/FerrumDock/pull/65) | Receptor rotamer packing | Verified prepared receptor, D for raw path; #44 |
+| [#66 WS29-F](https://github.com/eightmm/FerrumDock/pull/66) | Pipeline/cache/Parquet integration | Qualified providers, #22/#25/#30/#53/#55/#58 |
+| [#67 WS29-G](https://github.com/eightmm/FerrumDock/pull/67) | Conformance, promotion and conditional GPU | A–F, #31/#50/#51/#52 |
+
+Start A, D graph preparation and B torsion baseline in coordinated parallel
+lanes. B FF and C embedding are distinct from initial torsion sampling;
+E can first use prepared standard protein. F incrementally integrates
+qualified providers; G qualifies each capability without requiring
+unmeasured GPU generation or all chemistry coverage at once.
+All seven child PRs are Draft specifications, not completed code.
