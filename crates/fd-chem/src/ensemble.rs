@@ -34,16 +34,29 @@
 //! Meeko `SMILES IDX`, `H PARENT` and `INDEX MAP` remarks are checked against
 //! the prepared serials and, where resolvable, the retained-H graph. Accepted
 //! remarks are preserved verbatim. Source indices refer to upstream records.
+//! Ligand `SMILES` remarks accept a single plain token. CXSMILES and extended
+//! stereo classes are unsupported. For `@`/`@@` and directional-bond stereo,
+//! every SMILES atom must map to a prepared atom of matching element and
+//! connectivity, covering all prepared heavy atoms. Retained H omitted from
+//! SMILES needs a valid `H PARENT` record. The same SMILES spelling and
+//! canonical mapping must be used across members.
 //! The caller must establish absolute stereo, protonation, tautomer and merged
 //! H state during upstream preparation and declare the shared state ID. The
 //! prepared format carries only the graph and available atom annotations.
-//! The loader checks relative tetrahedral and ordinary double-bond geometry,
-//! including determinate geometry in the reference. It excludes equivalent
-//! terminal atoms and simple equivalent terminal groups before testing stereo.
-//! Potential heteroatom centers, cumulated double bonds and potential axes
-//! between unsaturated atoms retain their local bond vectors. Ring symmetry,
-//! complex substituent equivalence and barriers to axial rotation require
-//! upstream perception and can lead to conservative rejection here.
+//! In the supplied PDBQT coordinates, mapped bond lengths and valence angles
+//! may differ by at most 0.15 Å and 15° from the reference. Each ligand member
+//! also uses a broad covalent length interval (0.5 Å floor and ±0.55 Å about
+//! the bond-order-adjusted covalent radius sum) and a 30° minimum angle.
+//! The loader requires determinate, consistent orientations at potential
+//! tetrahedral, heteroatom and cumulated or ordinary double-bond stereo
+//! features. Projected E/Z flanks can deviate up to 30° from parallel or
+//! antiparallel across an ordinary double bond with the same sign as the
+//! reference. The potential stereo check excludes equivalent terminal atoms
+//! and simple equivalent terminal groups. The prepared graph has no stereo labels
+//! or rotational barriers. Single-bond torsions, including aryl–carbonyl and
+//! biaryl torsions, may vary. Confirm stable axial state upstream when it is
+//! absent from the prepared data. Ring symmetry and complex substituent
+//! equivalence can lead to conservative rejection here.
 //! Retained REMARKs are capped at 16,384 records and 1 MiB of text per member,
 //! and 32,768 records and 4 MiB of text per ensemble, before PDBQT parsing.
 //!
@@ -51,7 +64,9 @@
 //! side-chain atoms connected to the same residue's alpha carbon, including
 //! H bonded to a side-chain heavy atom. Backbone and undeclared atoms must stay
 //! within [FIXED_ATOM_TOLERANCE_ANGSTROM] by Euclidean distance in the original
-//! coordinates. Each member remains rigid at search time.
+//! coordinates. Intra-residue bonds and angles involving mobile atoms must
+//! satisfy absolute geometry limits and the same relative tolerances as ligand
+//! geometry. Each member remains rigid at search time.
 
 use crate::molecule::{load_prepared_snapshot, read_snapshot_file, SnapshotLimits};
 use crate::{
@@ -83,6 +98,16 @@ pub const FIXED_ATOM_TOLERANCE_ANGSTROM: f64 = 0.001;
 
 const MAX_ID_LEN: usize = 64;
 const ROUNDING_EPSILON: f64 = 1e-9;
+// Allow preparation and conformer relaxation differences at PDBQT precision.
+const MAX_BOND_LENGTH_CHANGE_ANGSTROM: f64 = 0.15;
+const MAX_BOND_ANGLE_CHANGE_DEGREES: f64 = 15.0;
+const MIN_LIGAND_BOND_LENGTH_ANGSTROM: f64 = 0.5;
+const LIGAND_BOND_TOLERANCE_ANGSTROM: f64 = 0.55;
+const MIN_LIGAND_BOND_ANGLE_DEGREES: f64 = 30.0;
+const MAX_EZ_TWIST_DEGREES: f64 = 30.0;
+const MOBILE_RECEPTOR_BOND_TOLERANCE_ANGSTROM: f64 = 0.20;
+// Broad bounds around the tetrahedral and trigonal geometries of amino acids.
+const MOBILE_RECEPTOR_ANGLE_RANGE_DEGREES: std::ops::RangeInclusive<f64> = 75.0..=150.0;
 // The text and owned String record counts are separate allocation bounds.
 const MAX_MEMBER_REMARKS: usize = 16_384;
 const MAX_MEMBER_REMARK_BYTES: usize = 1024 * 1024;
@@ -539,6 +564,7 @@ fn load(path: &Path, role: MoleculeRole) -> Result<Loaded, EnsembleError> {
     let mut remaining_remarks = MAX_ENSEMBLE_REMARKS;
     let mut remaining_remark_bytes = MAX_ENSEMBLE_REMARK_BYTES;
     let mut members = Vec::with_capacity(manifest.members.len());
+    let mut reference_stereo = None;
     // Load the reference first so incompatible members can be rejected as they
     // arrive. Sort the successful result independently of acquisition order.
     let member_ids = std::iter::once(manifest.reference).chain(
@@ -614,15 +640,19 @@ fn load(path: &Path, role: MoleculeRole) -> Result<Loaded, EnsembleError> {
             member_id: id.to_owned(),
             generator: generator.to_owned(),
         };
-        validate_member(&member)?;
+        let declared_stereo = validate_member(&member)?;
         if let Some(reference) = members.first() {
             compare_members(reference, &member, &manifest.mobile)?;
+            if declared_stereo != reference_stereo {
+                return Err(member_error(id, "Meeko SMILES stereo declaration or its canonical mapping differs from the reference"));
+            }
         } else {
             if role == MoleculeRole::Receptor {
                 validate_mobile_atoms(&member, &manifest.mobile)?;
             }
             let reference = CanonicalMember::new(&member);
-            compare_stereo(&reference, &reference, &reference.bonds())?;
+            compare_geometry(&reference, &reference, &reference.bonds(), &manifest.mobile)?;
+            reference_stereo = declared_stereo;
         }
         members.push(member);
     }
@@ -640,7 +670,7 @@ fn load(path: &Path, role: MoleculeRole) -> Result<Loaded, EnsembleError> {
     })
 }
 
-fn validate_member(member: &EnsembleMember) -> Result<(), EnsembleError> {
+fn validate_member(member: &EnsembleMember) -> Result<Option<DeclaredStereo>, EnsembleError> {
     let mol = &member.molecule;
     if mol.provenance.role == MoleculeRole::Ligand {
         // Validate zero-offset geometry, root anchor and every active axis.
@@ -675,15 +705,46 @@ impl MeekoAtomMap {
     }
 }
 
-fn validate_meeko_remarks(member: &EnsembleMember) -> Result<(), EnsembleError> {
+#[derive(PartialEq, Eq)]
+struct DeclaredStereo {
+    smiles: String,
+    mapped_atoms: Vec<usize>,
+    tetrahedral_senses: Vec<bool>,
+}
+
+fn validate_meeko_remarks(
+    member: &EnsembleMember,
+) -> Result<Option<DeclaredStereo>, EnsembleError> {
     let mol = &member.molecule;
     let mut smiles = MeekoAtomMap::default();
     let mut input = MeekoAtomMap::default();
     let mut hydrogens = BTreeMap::new();
+    let mut smiles_text = None;
     for line in &mol.remarks {
         let mut fields = line.split_ascii_whitespace().skip(1);
         let kind = match (fields.next(), fields.next()) {
             (Some("SMILES"), Some("IDX")) => "SMILES IDX",
+            (Some("SMILES"), token) if mol.provenance.role == MoleculeRole::Ligand => {
+                if line.contains('|') {
+                    return Err(member_error(
+                        &member.member_id,
+                        "Meeko SMILES CXSMILES is unsupported in prepared ensembles",
+                    ));
+                }
+                let Some(token) = token.filter(|_| fields.next().is_none()) else {
+                    return Err(member_error(
+                        &member.member_id,
+                        "Meeko SMILES requires a single plain token",
+                    ));
+                };
+                if smiles_text.replace(token).is_some() {
+                    return Err(member_error(
+                        &member.member_id,
+                        "duplicate Meeko SMILES declaration",
+                    ));
+                }
+                continue;
+            }
             (Some("INDEX"), Some("MAP")) => "INDEX MAP",
             (Some("H"), Some("PARENT")) => "H PARENT",
             _ => continue,
@@ -722,8 +783,22 @@ fn validate_meeko_remarks(member: &EnsembleMember) -> Result<(), EnsembleError> 
             }
         }
     }
+    // Bind the original SMILES IDX, before H PARENT can infer any indices.
+    let declared = smiles_text
+        .filter(|text| text.contains(['@', '/', '\\']))
+        .map(|text| {
+            bind_stereo_smiles(text, &smiles, &hydrogens, &CanonicalMember::new(member)).map_err(
+                |detail| {
+                    member_error(
+                        &member.member_id,
+                        format!("Meeko SMILES stereo declaration: {detail}"),
+                    )
+                },
+            )
+        })
+        .transpose()?;
     if hydrogens.is_empty() {
-        return Ok(());
+        return Ok(declared);
     }
     let parent_error =
         |detail| member_error(&member.member_id, format!("Meeko H PARENT: {detail}"));
@@ -751,7 +826,207 @@ fn validate_meeko_remarks(member: &EnsembleMember) -> Result<(), EnsembleError> 
             }
         }
     }
-    Ok(())
+    Ok(declared)
+}
+
+// Check the mapping against the supported plain SMILES graph. The stereo token
+// spelling is an upstream declaration. Coordinate checks use relative signs.
+fn bind_stereo_smiles(
+    text: &str,
+    map: &MeekoAtomMap,
+    hydrogens: &BTreeMap<usize, u32>,
+    member: &CanonicalMember<'_>,
+) -> Result<DeclaredStereo, &'static str> {
+    let mol = &member.member.molecule;
+    let index_error = "SMILES IDX must cover every source and prepared atom (use H PARENT for omitted retained H)";
+    let syntax_error = "unsupported plain SMILES syntax";
+    let bond_error = "SMILES IDX does not match the prepared covalent graph";
+    let mut prepared_bonds = BTreeMap::new();
+    let mut neighbors = vec![Vec::new(); member.order.len()];
+    for bond in &mol.bonds {
+        let (a, b) = (bond.atom_a, bond.atom_b);
+        neighbors[a].push((b, bond));
+        neighbors[b].push((a, bond));
+        if map.by_prepared.contains_key(&a) && map.by_prepared.contains_key(&b) {
+            prepared_bonds.insert((a.min(b), a.max(b)), bond);
+        }
+    }
+    for (i, atom) in mol.atoms.iter().enumerate() {
+        let has_parent_record = atom.element == Element::H && hydrogens.contains_key(&i);
+        if !(map.by_prepared.contains_key(&i) || has_parent_record) {
+            return Err(index_error);
+        }
+    }
+    let mut check_bond = |a: usize, b: usize, marker| {
+        let bond = prepared_bonds
+            .remove(&(a.min(b), a.max(b)))
+            .ok_or(bond_error)?;
+        let matches = match marker {
+            Some(b'=') => double(bond),
+            Some(b'#') => bond.order == BondOrder::Triple && !bond.aromatic,
+            Some(b':') => bond.aromatic,
+            Some(b'/' | b'\\') => {
+                single(bond)
+                    && [a, b]
+                        .iter()
+                        .any(|&i| neighbors[i].iter().any(|&(_, neighbor)| double(neighbor)))
+            }
+            Some(b'-') => single(bond),
+            None => bond.order == BondOrder::Single || bond.aromatic,
+            _ => false,
+        };
+        matches.then_some(()).ok_or(bond_error)
+    };
+    let mut remaining = text;
+    let mut current = None;
+    let mut pending = None;
+    let mut branches = Vec::new();
+    let mut rings = BTreeMap::<u8, (usize, Option<u8>)>::new();
+    let mut mapped_atoms = Vec::new();
+    let mut centers = Vec::new();
+    while let Some(&token) = remaining.as_bytes().first() {
+        match token {
+            b'(' if pending.is_none() => {
+                branches.push((current.ok_or(syntax_error)?, mapped_atoms.len()))
+            }
+            b')' if pending.is_none() => {
+                let (parent, count) = branches.pop().ok_or(syntax_error)?;
+                if count == mapped_atoms.len() {
+                    return Err(syntax_error);
+                }
+                current = Some(parent);
+            }
+            b'-' | b'=' | b'#' | b':' | b'/' | b'\\' if current.is_some() && pending.is_none() => {
+                pending = Some(token);
+            }
+            b'0'..=b'9' | b'%' => {
+                let atom = current.ok_or(syntax_error)?;
+                let ring = if token == b'%' {
+                    let digits = remaining.get(1..3).ok_or(syntax_error)?;
+                    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(syntax_error);
+                    }
+                    remaining = &remaining[2..];
+                    digits.parse::<u8>().map_err(|_| syntax_error)?
+                } else {
+                    token - b'0'
+                };
+                let marker = pending.take();
+                if let Some((other, other_marker)) = rings.remove(&ring) {
+                    if marker.is_some() && other_marker.is_some() && marker != other_marker {
+                        return Err(syntax_error);
+                    }
+                    check_bond(other, atom, marker.or(other_marker))?;
+                } else {
+                    rings.insert(ring, (atom, marker));
+                }
+            }
+            _ => {
+                let (symbol, chiral, rest) = smiles_atom(remaining)?;
+                let source = (mapped_atoms.len() + 1) as u32;
+                let &atom = map.by_source.get(&source).ok_or(index_error)?;
+                if !mol.atoms[atom]
+                    .element
+                    .symbol()
+                    .eq_ignore_ascii_case(symbol)
+                {
+                    return Err("SMILES IDX maps a source atom to a different prepared element");
+                }
+                if let Some(parent) = current {
+                    check_bond(parent, atom, pending.take())?;
+                }
+                if chiral {
+                    centers.push(atom);
+                }
+                mapped_atoms.push(member.inverse[atom]);
+                current = Some(atom);
+                remaining = rest;
+                continue;
+            }
+        }
+        remaining = &remaining[1..];
+    }
+    if pending.is_some() || !branches.is_empty() || !rings.is_empty() {
+        return Err(syntax_error);
+    }
+    if mapped_atoms.len() != map.by_source.len() {
+        return Err(index_error);
+    }
+    if !prepared_bonds.is_empty() {
+        return Err(bond_error);
+    }
+    let coords = member.coordinates();
+    let mut tetrahedral_senses = Vec::with_capacity(centers.len());
+    for atom in centers {
+        let mut adjacent: Vec<_> = neighbors[atom]
+            .iter()
+            .map(|&(j, b)| (member.inverse[j], b))
+            .collect();
+        adjacent.sort_unstable_by_key(|&(j, _)| j);
+        if !(3..=4).contains(&adjacent.len()) {
+            return Err("mapped tetrahedral stereo requires three or four prepared neighbors");
+        }
+        let sense = center_sense(&coords, member.inverse[atom], &adjacent, 4)
+            .ok_or("mapped tetrahedral stereo geometry is indeterminate")?;
+        tetrahedral_senses.push(sense);
+    }
+    Ok(DeclaredStereo {
+        smiles: text.to_owned(),
+        mapped_atoms,
+        tetrahedral_senses,
+    })
+}
+
+fn smiles_atom(text: &str) -> Result<(&str, bool, &str), &'static str> {
+    let syntax_error = "unsupported plain SMILES atom or extended stereo syntax";
+    if let Some(bracket) = text.strip_prefix('[') {
+        let (atom, rest) = bracket.split_once(']').ok_or(syntax_error)?;
+        let atom = atom.trim_start_matches(|c: char| c.is_ascii_digit());
+        let Some(&letter) = atom.as_bytes().first().filter(|b| b.is_ascii_alphabetic()) else {
+            return Err(syntax_error);
+        };
+        let len = if letter.is_ascii_uppercase()
+            && atom.as_bytes().get(1).is_some_and(u8::is_ascii_lowercase)
+        {
+            2
+        } else {
+            1
+        };
+        let (symbol, modifiers) = atom.split_at(len);
+        let chiral = modifiers.starts_with('@');
+        let modifiers = modifiers
+            .strip_prefix("@@")
+            .or_else(|| modifiers.strip_prefix('@'))
+            .unwrap_or(modifiers);
+        let modifiers = if let Some(hydrogens) = modifiers.strip_prefix('H') {
+            hydrogens.trim_start_matches(|c: char| c.is_ascii_digit())
+        } else {
+            modifiers
+        };
+        let modifiers = if modifiers.starts_with(['+', '-']) {
+            modifiers
+                .trim_start_matches(['+', '-'])
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+        } else {
+            modifiers
+        };
+        if !(modifiers.is_empty()
+            || modifiers
+                .strip_prefix(':')
+                .is_some_and(|map| !map.is_empty() && map.bytes().all(|b| b.is_ascii_digit())))
+        {
+            return Err(syntax_error);
+        }
+        return Ok((symbol, chiral, rest));
+    }
+    let len = if text.starts_with("Cl") || text.starts_with("Br") {
+        2
+    } else if b"CNOPSFIconps".contains(&text.as_bytes()[0]) {
+        1
+    } else {
+        return Err(syntax_error);
+    };
+    Ok((&text[..len], false, &text[len..]))
 }
 
 fn residue_label(record: &str) -> &str {
@@ -1027,13 +1302,14 @@ fn compare_members(
             "canonical ROOT, active BRANCH topology or TORSDOF differs from the reference",
         ));
     }
-    compare_stereo(&reference, &candidate, &bonds)
+    compare_geometry(&reference, &candidate, &bonds, mobile)
 }
 
-fn compare_stereo(
+fn compare_geometry(
     reference: &CanonicalMember<'_>,
     candidate: &CanonicalMember<'_>,
     bonds: &[Bond],
+    mobile: &BTreeSet<&str>,
 ) -> Result<(), EnsembleError> {
     let left = reference.coordinates();
     let right = candidate.coordinates();
@@ -1042,22 +1318,157 @@ fn compare_stereo(
         neighbors[bond.atom_a].push((bond.atom_b, bond));
         neighbors[bond.atom_b].push((bond.atom_a, bond));
     }
+    let atom_ids: Vec<_> = candidate.member.canonical_to_index.keys().collect();
+    compare_stereo(reference, candidate, &left, &right, &neighbors, &atom_ids)?;
+    compare_local_geometry(candidate, &left, &right, &neighbors, &atom_ids, mobile)
+}
+
+fn compare_local_geometry(
+    candidate: &CanonicalMember<'_>,
+    left: &[Vec3],
+    right: &[Vec3],
+    neighbors: &[Vec<(usize, &Bond)>],
+    atom_ids: &[&String],
+    mobile: &BTreeSet<&str>,
+) -> Result<(), EnsembleError> {
+    let mol = &candidate.member.molecule;
+    let receptor = mol.provenance.role == MoleculeRole::Receptor;
+    if receptor && mobile.is_empty() {
+        return Ok(());
+    }
+    let movable: Vec<_> = atom_ids
+        .iter()
+        .map(|id| mobile.contains(id.as_str()))
+        .collect();
+    let atom = |i: usize| &mol.atoms[candidate.order[i]];
+    let residue = |i| residue_label(&atom(i).raw.raw_record);
+    let error = |message| member_error(&candidate.member.member_id, message);
+    for (i, adjacent) in neighbors.iter().enumerate() {
+        for &(j, bond) in adjacent {
+            if i >= j || (receptor && (!(movable[i] || movable[j]) || residue(i) != residue(j))) {
+                continue;
+            }
+            let before = (left[j] - left[i]).norm();
+            let after = (right[j] - right[i]).norm();
+            let plausible = if receptor {
+                standard_receptor_bond_length(atom(i).element, atom(j).element, bond).is_some_and(
+                    |ideal| (after - ideal).abs() <= MOBILE_RECEPTOR_BOND_TOLERANCE_ANGSTROM,
+                )
+            } else {
+                let estimate = covalent_bond_length(atom(i).element, atom(j).element, bond);
+                after >= MIN_LIGAND_BOND_LENGTH_ANGSTROM
+                    && (after - estimate).abs() <= LIGAND_BOND_TOLERANCE_ANGSTROM + ROUNDING_EPSILON
+            };
+            if !plausible
+                || (after - before).abs() > MAX_BOND_LENGTH_CHANGE_ANGSTROM + ROUNDING_EPSILON
+            {
+                return Err(error(format!(
+                    "invalid covalent bond length {:?}-{:?}: {after:.3} Å (reference {before:.3} Å)",
+                    atom_ids[i], atom_ids[j]
+                )));
+            }
+        }
+    }
+    for (i, adjacent) in neighbors.iter().enumerate() {
+        if receptor
+            && !movable[i]
+            && !adjacent
+                .iter()
+                .any(|&(j, _)| movable[j] && residue(i) == residue(j))
+        {
+            continue;
+        }
+        for (position, &(j, _)) in adjacent.iter().enumerate() {
+            for &(k, _) in &adjacent[position + 1..] {
+                if receptor
+                    && (!(movable[i] || movable[j] || movable[k])
+                        || residue(i) != residue(j)
+                        || residue(i) != residue(k))
+                {
+                    continue;
+                }
+                let angle = |coords: &[Vec3]| {
+                    let a = unit(coords[j] - coords[i])?;
+                    let b = unit(coords[k] - coords[i])?;
+                    Some(a.cross(b).norm().atan2(a.dot(b)).to_degrees())
+                };
+                let before = angle(left);
+                let after = angle(right);
+                if !before.zip(after).is_some_and(|(before, after)| {
+                    (after - before).abs() <= MAX_BOND_ANGLE_CHANGE_DEGREES + ROUNDING_EPSILON
+                        && if receptor {
+                            MOBILE_RECEPTOR_ANGLE_RANGE_DEGREES.contains(&after)
+                        } else {
+                            after >= MIN_LIGAND_BOND_ANGLE_DEGREES
+                        }
+                }) {
+                    return Err(error(format!(
+                        "invalid covalent bond angle {:?}-{:?}-{:?} (maximum change from reference {MAX_BOND_ANGLE_CHANGE_DEGREES}°)",
+                        atom_ids[j], atom_ids[i], atom_ids[k]
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn standard_receptor_bond_length(a: Element, b: Element, bond: &Bond) -> Option<f64> {
+    let allowed = |e| {
+        matches!(
+            e,
+            Element::H | Element::C | Element::N | Element::O | Element::S
+        )
+    };
+    (allowed(a) && allowed(b) && bond.order != BondOrder::Triple)
+        .then(|| covalent_bond_length(a, b, bond))
+}
+
+fn covalent_bond_length(a: Element, b: Element, bond: &Bond) -> f64 {
+    // Cordero et al. (2008), DOI 10.1039/B801115J, single-bond covalent radii.
+    // Use broad bounds, with coarse bond-order corrections, for input sanity.
+    let radius = |element| match element {
+        Element::H => 0.31,
+        Element::C => 0.76,
+        Element::N => 0.71,
+        Element::O => 0.66,
+        Element::F => 0.57,
+        Element::P => 1.07,
+        Element::S => 1.05,
+        Element::Cl => 1.02,
+        Element::Br => 1.20,
+        Element::I => 1.39,
+        Element::Si => 1.11,
+        Element::At => 1.50,
+        Element::Mg => 1.41,
+        Element::Mn => 1.39,
+        Element::Zn => 1.22,
+        Element::Ca => 1.76,
+        Element::Fe => 1.32,
+    };
+    let shortening = match bond.order {
+        BondOrder::Single if !bond.aromatic => 0.0,
+        BondOrder::Single | BondOrder::Aromatic => 0.10,
+        BondOrder::Double => 0.17,
+        BondOrder::Triple => 0.30,
+    };
+    radius(a) + radius(b) - shortening
+}
+
+fn compare_stereo(
+    reference: &CanonicalMember<'_>,
+    candidate: &CanonicalMember<'_>,
+    left: &[Vec3],
+    right: &[Vec3],
+    neighbors: &[Vec<(usize, &Bond)>],
+    atom_ids: &[&String],
+) -> Result<(), EnsembleError> {
     let atom = |i: usize| &reference.member.molecule.atoms[reference.order[i]];
     let element = |i: usize| atom(i).element;
     let equivalent = |i, j| {
         let (a, b) = (atom(i), atom(j));
         a.element == b.element && a.isotope == b.isotope && a.formal_charge == b.formal_charge
     };
-    let local_equal: Vec<_> = neighbors
-        .iter()
-        .enumerate()
-        .map(|(i, adjacent)| {
-            adjacent.iter().all(|&(j, _)| {
-                ((left[j] - left[i]) - (right[j] - right[i])).norm() <= ROUNDING_EPSILON
-            })
-        })
-        .collect();
-    let atom_ids: Vec<_> = candidate.member.canonical_to_index.keys().collect();
     let mismatch = |location| {
         member_error(
             &candidate.member.member_id,
@@ -1081,63 +1492,37 @@ fn compare_stereo(
             })
             // Conjugated trigonal N can be planar. Keep the conservative
             // check for appreciably pyramidal (e.g. bridged) nitrogens.
-            && planar_center(&left, i, adjacent)
-            && planar_center(&right, i, adjacent);
+            && planar_center(left, i, adjacent)
+            && planar_center(right, i, adjacent);
         let fixed_center = matches!(
             element(i),
             Element::O | Element::P | Element::S | Element::Si
         ) || (element(i) == Element::N && all_single && !amidic);
         if !(carbon || fixed_center)
-            || has_equivalent_substituents(i, adjacent, &neighbors, equivalent)
+            || has_equivalent_substituents(i, adjacent, neighbors, equivalent)
         {
             continue;
         }
         let sense = |coords: &[Vec3]| center_sense(coords, i, adjacent, if carbon { 4 } else { 6 });
-        let before = sense(&left);
-        if before.is_none() || before != sense(&right) || (fixed_center && !local_equal[i]) {
+        let before = sense(left);
+        if before.is_none() || before != sense(right) {
             return Err(mismatch(format!("canonical atom {:?}", atom_ids[i])));
         }
     }
 
-    let unsaturated = |i: usize| {
-        neighbors[i].iter().any(|&(_, b)| b.aromatic || double(b))
-            && !neighbors[i]
-                .iter()
-                .any(|&(_, b)| b.order == BondOrder::Triple)
-    };
     let stereo_flanks = |center: usize, inward| {
         let flanks: Vec<_> = neighbors[center]
             .iter()
             .copied()
             .filter(|&(atom, _)| atom != inward)
             .collect();
-        if flanks.is_empty() || has_equivalent_substituents(center, &flanks, &neighbors, equivalent)
+        if flanks.is_empty() || has_equivalent_substituents(center, &flanks, neighbors, equivalent)
         {
             None
         } else {
             Some(flanks)
         }
     };
-    for bond in bonds {
-        let (a, b) = (bond.atom_a, bond.atom_b);
-        if !(single(bond) && unsaturated(a) && unsaturated(b)) {
-            continue;
-        }
-        if let (Some(fa), Some(fb)) = (stereo_flanks(a, b), stereo_flanks(b, a)) {
-            // The graph cannot establish restricted rotation or absolute axial
-            // state. Keep the local vectors of each distinguishable flank.
-            if !local_equal[a]
-                || !local_equal[b]
-                || axis_flanks(&left, &[a, b], &fa, &fb).is_none()
-                || axis_flanks(&right, &[a, b], &fa, &fb).is_none()
-            {
-                return Err(mismatch(format!(
-                    "potential stereo axis {:?}-{:?}",
-                    atom_ids[a], atom_ids[b]
-                )));
-            }
-        }
-    }
     let double_neighbors: Vec<Vec<_>> = neighbors
         .iter()
         .map(|adjacent| {
@@ -1174,24 +1559,25 @@ fn compare_stereo(
         let (Some(fa), Some(fb)) = (stereo_flanks(a, next), stereo_flanks(b, previous)) else {
             continue;
         };
+        let min_ez_cos = MAX_EZ_TWIST_DEGREES.to_radians().cos() - ROUNDING_EPSILON;
         let relation = |coords: &[Vec3]| {
             let (u, v) = axis_flanks(coords, &chain, &fa, &fb)?;
             let cos = u.dot(v);
-            if chain.len() % 2 == 0 {
+            if chain.len() == 2 {
+                (cos.abs() >= min_ez_cos).then_some(cos > 0.0)
+            } else if chain.len() % 2 == 0 {
                 (cos.abs() > 0.5).then_some(cos > 0.0)
             } else {
-                (cos.abs() < 0.5).then_some(true)
+                let axis = unit(coords[b] - coords[a])?;
+                (cos.abs() < 0.5).then_some(axis.dot(u.cross(v)) > 0.0)
             }
         };
-        let before = relation(&left);
-        let cumulated = chain.len() > 2;
+        let before = relation(left);
         if before.is_none()
-            || before != relation(&right)
-            || (cumulated
-                && (chain.iter().any(|&i| !local_equal[i])
-                    || chain[1..chain.len() - 1]
-                        .iter()
-                        .any(|&i| neighbors[i].len() != 2)))
+            || before != relation(right)
+            || chain[1..chain.len() - 1]
+                .iter()
+                .any(|&i| neighbors[i].len() != 2)
         {
             return Err(mismatch(format!(
                 "double bond {:?}-{:?}",
@@ -1438,6 +1824,10 @@ mod tests {
 
     fn identity(serials: &[u32]) -> Vec<(u32, u32)> {
         serials.iter().map(|&s| (s, s)).collect()
+    }
+
+    fn reference_only(manifest: &str) -> &str {
+        manifest.split_once("member alt ").unwrap().0
     }
 
     fn ligand_request(workspace: &Workspace) -> PathBuf {
@@ -1828,6 +2218,42 @@ mod tests {
         assert_eq!(load_receptor_ensemble(&path).unwrap().members.len(), 2);
     }
 
+    #[test]
+    fn rejects_impossible_mobile_receptor_geometry_in_reference_and_alternate() {
+        let ws = Workspace::new();
+        let rows = identity(&[101, 102, 103, 104, 105, 106, 107, 108, 120, 121, 122, 200]);
+        let manifest = request("receptor", &rows, &rows);
+        let mobile = "mobile a107\nmobile a108\n";
+        let single = ws.file(
+            "single.fdensemble",
+            &(reference_only(&manifest).to_owned() + mobile),
+        );
+        let pair = ws.file("pair.fdensemble", &(manifest + mobile));
+        let cb = Vec3::new(1.98, -0.76, 1.22);
+        let axis = unit(cb - Vec3::new(1.46, 0., 0.)).unwrap();
+        let collinear = cb + axis * 1.42;
+        let hydrogen = collinear + Vec3::new(0.32, -0.47, 0.78);
+        let bad_angle = xyz(
+            &xyz(RECEPTOR, 107, collinear.x, collinear.y, collinear.z),
+            108,
+            hydrogen.x,
+            hydrogen.y,
+            hydrogen.z,
+        );
+        for (bad, reason) in [
+            (xyz(RECEPTOR, 107, cb.x, cb.y, cb.z), "bond length"),
+            (xyz(RECEPTOR, 107, 4.9, -0.78, 1.22), "bond length"),
+            (bad_angle, "bond angle"),
+        ] {
+            ws.member("ref", RECEPTOR_GRAPH, &bad);
+            reject(load_receptor_ensemble(&single), reason);
+            ws.member("ref", RECEPTOR_GRAPH, RECEPTOR);
+            ws.member("alt", RECEPTOR_GRAPH, &bad);
+            reject(load_receptor_ensemble(&pair), reason);
+            reject(load_receptor_ensemble(&pair), "member \"alt\"");
+        }
+    }
+
     fn stereo_atom(serial: u32, x: f64, y: f64, z: f64, ad: &str) -> String {
         format!("ATOM  {serial:>5}  X   LIG A   1    {x:>8.3}{y:>8.3}{z:>8.3}              {:>8.3} {ad}\n", 0.)
     }
@@ -1856,6 +2282,92 @@ mod tests {
     }
 
     #[test]
+    fn ligand_accepts_active_rotor_but_rejects_changed_lengths_and_angles() {
+        let ws = Workspace::new();
+        let path = ligand_request(&ws);
+        let origin = Vec3::new(2.04, 1.44, 0.);
+        let axis = unit(origin - Vec3::new(1.53, 0., 0.)).unwrap();
+        let (sin, cos) = 0.93_f64.sin_cos();
+        let rotated = [(11, 3.47, 1.43), (12, 3.79, 2.34)].into_iter().fold(
+            LIGAND.to_owned(),
+            |pdbqt, (serial, x, y)| {
+                let v = Vec3::new(x, y, 0.) - origin;
+                let p = origin + v * cos + axis.cross(v) * sin + axis * (axis.dot(v) * (1. - cos));
+                xyz(&pdbqt, serial, p.x, p.y, p.z)
+            },
+        );
+        ws.member("alt", LIGAND_GRAPH, &rotated);
+        assert_eq!(load_ligand_ensemble(&path).unwrap().members.len(), 2);
+
+        // Stretch only C–O without changing the C–O–H angle.
+        let stretched = xyz(&xyz(LIGAND, 11, 3.97, 1.43, 0.), 12, 4.29, 2.34, 0.);
+        ws.member("alt", LIGAND_GRAPH, &stretched);
+        reject(load_ligand_ensemble(&path), "bond length");
+
+        // Keep O–H length and change only its angle at O.
+        let bent = xyz(LIGAND, 12, 3.15, 2.34, 0.);
+        ws.member("alt", LIGAND_GRAPH, &bent);
+        reject(load_ligand_ensemble(&path), "bond angle");
+    }
+
+    #[test]
+    fn ligand_accepts_aryl_carbonyl_and_biaryl_rotation() {
+        let ws = Workspace::new();
+        let ring = [
+            (0., 0., 0., "A"),
+            (-0.7, 1.212, 0., "A"),
+            (-2.1, 1.212, 0., "A"),
+            (-2.8, 0., 0., "A"),
+            (-2.1, -1.212, 0., "A"),
+            (-0.7, -1.212, 0., "A"),
+        ];
+        let aromatic_ring = |start| {
+            (start..start + 6).map(move |i| {
+                let j = if i == start + 5 { start } else { i + 1 };
+                format!("bond {i} {j} aromatic aromatic=true rotatable=false")
+            })
+        };
+        for biaryl in [false, true] {
+            let mut atoms = ring.to_vec();
+            let mut bonds: Vec<_> = aromatic_ring(1).collect();
+            bonds.push("bond 1 7 single aromatic=false rotatable=false".into());
+            if biaryl {
+                atoms.extend(ring.map(|(x, y, z, ad)| (1.48 - x, y, z, ad)));
+                bonds.extend(aromatic_ring(7));
+            } else {
+                atoms.extend([
+                    (1.48, 0., 0., "C"),
+                    (2.09, 1.057, 0., "OA"),
+                    (2.23, -1.299, 0., "C"),
+                ]);
+                bonds.extend([
+                    "bond 7 8 double aromatic=false rotatable=false".into(),
+                    "bond 7 9 single aromatic=false rotatable=false".into(),
+                ]);
+            }
+            let bonds: Vec<_> = bonds.iter().map(String::as_str).collect();
+            let rows = identity(&(1..=atoms.len() as u32).collect::<Vec<_>>());
+            let path = ws.file("ligand.fdensemble", &request("ligand", &rows, &rows));
+            stereo_member(&ws, "ref", &atoms, &bonds);
+            // Cross the coplanar state without any declared stable axial stereo.
+            for angle in [0.91_f64, -0.91] {
+                let (sin, cos) = angle.sin_cos();
+                let rotated: Vec<_> = atoms[..6]
+                    .iter()
+                    .copied()
+                    .chain(
+                        atoms[6..]
+                            .iter()
+                            .map(|&(x, y, z, ad)| (x, cos * y - sin * z, sin * y + cos * z, ad)),
+                    )
+                    .collect();
+                stereo_member(&ws, "alt", &rotated, &bonds);
+                assert_eq!(load_ligand_ensemble(&path).unwrap().members.len(), 2);
+            }
+        }
+    }
+
+    #[test]
     fn rejects_tetrahedral_inversion_and_indeterminate_centers() {
         let ws = Workspace::new();
         let rows = identity(&[1, 2, 3, 4, 5]);
@@ -1880,6 +2392,221 @@ mod tests {
         ] {
             stereo_member(&ws, "alt", &changed, &bonds);
             reject(load_ligand_ensemble(&path), "stereo geometry");
+        }
+    }
+
+    #[test]
+    fn preserves_declared_smiles_stereo_and_its_canonical_mapping() {
+        let ws = Workspace::new();
+        let rows = identity(&[1, 2, 3, 4, 5]);
+        let manifest = request("ligand", &rows, &rows);
+        let path = ws.file("ligand.fdensemble", &manifest);
+        let atoms = [
+            (0., 0., 0., "C"),
+            (0.78, 0.78, 0.78, "F"),
+            (-1., -1., 1., "Cl"),
+            (-1.12, 1.12, -1.12, "Br"),
+            (1.23, -1.23, -1.23, "I"),
+        ];
+        let bonds =
+            [2, 3, 4, 5].map(|i| format!("bond 1 {i} single aromatic=false rotatable=false"));
+        let graph = stereo_member(&ws, "ref", &atoms, &bonds.each_ref().map(String::as_str));
+        let pdbqt = fs::read_to_string(ws.0.join("members/ref/coordinates.pdbqt")).unwrap();
+        let declaration = "REMARK SMILES F[C@](Cl)(Br)I\nREMARK SMILES IDX 1 2 2 1 3 3 4 4 5 5\n";
+        ws.member("ref", &graph, &format!("{declaration}{pdbqt}"));
+        ws.member("alt", &graph, &format!("{declaration}{pdbqt}"));
+        assert_eq!(load_ligand_ensemble(&path).unwrap().members.len(), 2);
+        for changed in [
+            declaration.replace("C@", "C@@"),
+            declaration.replace("1 2 2 1", "1 1 2 2"),
+            String::new(),
+        ] {
+            ws.member("alt", &graph, &format!("{changed}{pdbqt}"));
+            reject(
+                load_ligand_ensemble(&path),
+                "Meeko SMILES stereo declaration",
+            );
+        }
+        let unsupported = declaration.replace("(Br)I\n", "(Br)I |wU:1.1|\n");
+        ws.member("ref", &graph, &format!("{unsupported}{pdbqt}"));
+        let single = ws.file("single.fdensemble", reference_only(&manifest));
+        reject(load_ligand_ensemble(&single), "CXSMILES is unsupported");
+    }
+
+    #[test]
+    fn rejects_unsupported_meeko_stereo_records() {
+        let ws = Workspace::new();
+        let rows = identity(&[1, 2, 3, 4, 5]);
+        let manifest = request("ligand", &rows, &rows);
+        let path = ws.file("single.fdensemble", reference_only(&manifest));
+        let atoms = [
+            (0., 0., 0., "C"),
+            (0.78, 0.78, 0.78, "F"),
+            (-1., -1., 1., "Cl"),
+            (-1.12, 1.12, -1.12, "Br"),
+            (1.23, -1.23, -1.23, "I"),
+        ];
+        let bonds =
+            [2, 3, 4, 5].map(|i| format!("bond 1 {i} single aromatic=false rotatable=false"));
+        let graph = stereo_member(&ws, "ref", &atoms, &bonds.each_ref().map(String::as_str));
+        let pdbqt = fs::read_to_string(ws.0.join("members/ref/coordinates.pdbqt")).unwrap();
+        for smiles in [
+            "F[C@](Cl)(Br)I |a:1|",
+            "F[C@](Cl)(Br)I |&1:1|",
+            "F[C@](Cl)(Br)I|o1:1|",
+            "FC(Cl)(Br)I |wU:1.1|",
+            "F[C@SP1](Cl)(Br)I",
+        ] {
+            let remarks =
+                format!("REMARK SMILES {smiles}\nREMARK SMILES IDX 1 2 2 1 3 3 4 4 5 5\n");
+            ws.member("ref", &graph, &format!("{remarks}{pdbqt}"));
+            reject(load_ligand_ensemble(&path), "unsupported");
+        }
+    }
+
+    #[test]
+    fn rejects_missing_or_inconsistent_stereo_source_maps() {
+        let ws = Workspace::new();
+        let rows = identity(&[1, 2, 3, 4, 5]);
+        let manifest = request("ligand", &rows, &rows);
+        let path = ws.file("ligand.fdensemble", &manifest);
+        let singleton = ws.file("single.fdensemble", reference_only(&manifest));
+        let atoms = [
+            (0., 0., 0., "C"),
+            (0.78, 0.78, 0.78, "F"),
+            (-1., -1., 1., "Cl"),
+            (-0.88, 0.88, -0.88, "C"),
+            (-0.88, 0.88, -2.42, "C"),
+        ];
+        let bonds = [
+            "bond 1 2 single aromatic=false rotatable=false",
+            "bond 1 3 single aromatic=false rotatable=false",
+            "bond 1 4 single aromatic=false rotatable=false",
+            "bond 4 5 single aromatic=false rotatable=false",
+        ];
+        let graph = stereo_member(&ws, "ref", &atoms, &bonds);
+        let pdbqt = fs::read_to_string(ws.0.join("members/ref/coordinates.pdbqt")).unwrap();
+        let write_members = |pairs| {
+            for id in ["ref", "alt"] {
+                ws.member(
+                    id,
+                    &graph,
+                    &format!("REMARK SMILES F[C@H](Cl)CC\n{pairs}{pdbqt}"),
+                );
+            }
+        };
+        write_members("REMARK SMILES IDX 1 2 2 1 3 3 4 4 5 5\n");
+        assert_eq!(load_ligand_ensemble(&path).unwrap().members.len(), 2);
+        for pairs in [
+            "",
+            "REMARK SMILES IDX 1 2 3 3 4 4 5 5\n",
+            "REMARK SMILES IDX 1 2 2 1 3 3 4 4 6 5\n",
+            "REMARK SMILES IDX 1 3 2 1 3 2 4 4 5 5\n",
+            "REMARK SMILES IDX 1 2 2 1 3 3 4 5 5 4\n",
+        ] {
+            write_members(pairs);
+            for request in [&singleton, &path] {
+                reject(
+                    load_ligand_ensemble(request),
+                    "Meeko SMILES stereo declaration",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_impossible_ligand_bond_lengths_in_the_reference() {
+        let ws = Workspace::new();
+        let rows = identity(&[1, 2]);
+        let manifest = request("ligand", &rows, &rows);
+        let path = ws.file("ligand.fdensemble", &manifest);
+        let singleton = ws.file("single.fdensemble", reference_only(&manifest));
+        for length in [1.52, 3.0] {
+            for id in ["ref", "alt"] {
+                stereo_member(
+                    &ws,
+                    id,
+                    &[(0., 0., 0., "C"), (length, 0., 0., "C")],
+                    &["bond 1 2 single aromatic=false rotatable=false"],
+                );
+            }
+            for request in [&singleton, &path] {
+                if length == 1.52 {
+                    assert!(load_ligand_ensemble(request).is_ok());
+                } else {
+                    reject(
+                        load_ligand_ensemble(request),
+                        "invalid covalent bond length",
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_twisted_double_bonds_with_unchanged_ez_sign() {
+        let ws = Workspace::new();
+        let rows = identity(&[1, 2, 3, 4]);
+        let manifest = request("ligand", &rows, &rows);
+        let path = ws.file("ligand.fdensemble", &manifest);
+        let singleton = ws.file("single.fdensemble", reference_only(&manifest));
+        let bonds = [
+            "bond 1 2 double aromatic=false rotatable=false",
+            "bond 1 3 single aromatic=false rotatable=false",
+            "bond 2 4 single aromatic=false rotatable=false",
+        ];
+        let atoms = |degrees: f64| {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            [
+                (0., 0., 0., "C"),
+                (1.33, 0., 0., "C"),
+                (-0.68, 1.18, 0., "F"),
+                (2.2, 1.5 * cos, 1.5 * sin, "Cl"),
+            ]
+        };
+        stereo_member(&ws, "ref", &atoms(0.), &bonds);
+        stereo_member(&ws, "alt", &atoms(29.), &bonds);
+        assert_eq!(load_ligand_ensemble(&path).unwrap().members.len(), 2);
+        stereo_member(&ws, "alt", &atoms(31.), &bonds);
+        reject(load_ligand_ensemble(&path), "double bond");
+        stereo_member(&ws, "alt", &atoms(50.), &bonds);
+        reject(load_ligand_ensemble(&path), "double bond");
+        stereo_member(&ws, "ref", &atoms(50.), &bonds);
+        reject(load_ligand_ensemble(&singleton), "double bond");
+        reject(load_ligand_ensemble(&path), "double bond");
+    }
+
+    #[test]
+    fn pinned_prepared_stereo_ligands_accept_rotated_pdbqt() {
+        let ws = Workspace::new();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes");
+        let axis = unit(Vec3::new(1., 2., 3.)).unwrap();
+        let (sin, cos) = 0.713_f64.sin_cos();
+        for name in ["1stp", "1hsg", "10gs", "3ptb"] {
+            let folder = fixtures.join(name);
+            let graph_path = folder.join("ligand.fdmol");
+            let source = crate::load_prepared_molecule(&graph_path).unwrap();
+            let graph = fs::read_to_string(graph_path).unwrap();
+            let pdbqt = fs::read_to_string(folder.join("ligand.pdbqt")).unwrap();
+            let rows = identity(&source.serial_to_index.keys().copied().collect::<Vec<_>>());
+            let rotated = source.atoms.iter().fold(pdbqt.clone(), |pdbqt, atom| {
+                let p = atom.raw.position_angstrom;
+                let q = p * cos + axis.cross(p) * sin + axis * (axis.dot(p) * (1. - cos));
+                xyz(&pdbqt, atom.raw.serial, q.x, q.y, q.z)
+            });
+            ws.member("ref", &graph, &pdbqt);
+            ws.member("alt", &graph, &rotated);
+            let path = ws.file("ligand.fdensemble", &request("ligand", &rows, &rows));
+            let loaded =
+                load_ligand_ensemble(&path).unwrap_or_else(|error| panic!("{name}: {error}"));
+            let [alt, original] = loaded.members.as_slice() else {
+                panic!("{name}: expected two members")
+            };
+            assert_ne!(alt.pdbqt_sha256, original.pdbqt_sha256, "{name}");
+            assert_eq!(
+                original.pdbqt_sha256, source.provenance.input_sha256,
+                "{name}"
+            );
         }
     }
 
@@ -1963,6 +2690,11 @@ mod tests {
                 fs::read_to_string(ws.0.join(format!("members/{id}/coordinates.pdbqt"))).unwrap();
             ws.member(id, &format!("{graph}atom 3 isotope=2\n"), &pdbqt);
         }
+        assert_eq!(load_ligand_ensemble(&path).unwrap().members.len(), 2);
+        let inverted = atoms.map(|(x, y, z, ad)| (x, y, -z, ad));
+        let graph = stereo_member(&ws, "alt", &inverted, &bonds);
+        let pdbqt = fs::read_to_string(ws.0.join("members/alt/coordinates.pdbqt")).unwrap();
+        ws.member("alt", &format!("{graph}atom 3 isotope=2\n"), &pdbqt);
         reject(load_ligand_ensemble(&path), "canonical atom \"a1\"");
     }
 
@@ -1982,16 +2714,17 @@ mod tests {
             (1.3, 0., 0., "C"),
             (2.6, 0., 0., "C"),
             (-0.7, 1., 0., "F"),
-            (3.3, 0., 1., "Cl"),
+            (3.3, 0., 1.5, "Cl"),
         ];
         stereo_member(&ws, "ref", &atoms, &bonds);
-        stereo_member(&ws, "alt", &atoms, &bonds);
+        let rotated = atoms.map(|(x, y, z, ad)| (-y, x, z, ad));
+        stereo_member(&ws, "alt", &rotated, &bonds);
         assert!(load_ligand_ensemble(&path).is_ok());
         let mut changed = atoms;
-        changed[4].2 = -1.;
+        changed[4].2 = -1.5;
         stereo_member(&ws, "alt", &changed, &bonds);
         reject(load_ligand_ensemble(&path), "member \"alt\"");
-        changed[4] = (3.3, 1., 0., "Cl");
+        changed[4] = (3.3, 1.5, 0., "Cl");
         stereo_member(&ws, "ref", &changed, &bonds);
         reject(load_ligand_ensemble(&path), "member \"ref\"");
     }

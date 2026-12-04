@@ -11,7 +11,7 @@ use fd_chem::{sha256_hex, PrepareError};
 use fd_core::{EvalError, Pose, Vec3};
 use fd_cuda::CudaSession;
 use fd_optim::mc_search::{derive_stream_rng, OptimizerVariant, RngPhase, SearchConfig};
-use fd_scoring::{default_cpu_threads, SearchBox, XS_TYPE_COUNT};
+use fd_scoring::{default_cpu_threads, SearchBox};
 
 use crate::dock::{
     exec_err, grid_node_counts, parse_bounded_threads, parse_pos_usize, usage_err, BackendKind,
@@ -21,26 +21,34 @@ use crate::dock::{
 use crate::ensemble_output::{
     self, PairCandidate, RunProvenance, SearchEvaluations, StartRecord, WorkLedger,
 };
+use crate::ensemble_policy::{self, AdaptiveQuotas, Stage};
 use crate::Options;
 
 type CliResult<T> = Result<T, (u8, String)>;
 
-const ENSEMBLE_OPTIONS: [&str; 5] = [
+const ENSEMBLE_OPTIONS: [&str; 6] = [
     "--receptor-ensemble",
     "--ligand-ensemble",
     "--ensemble-max-proposals",
     "--ensemble-max-evaluations",
     "--ensemble-starts",
+    "--ensemble-policy",
+];
+const STAGE_OPTIONS: [&str; 4] = [
+    "--ensemble-stage1-starts",
+    "--ensemble-stage2-starts",
+    "--ensemble-stage2-pairs",
+    "--ensemble-exploratory-pairs",
 ];
 const INIT_RETRIES: usize = 0;
 const MAX_STARTS: usize = 4096;
 const MAX_CANDIDATE_COORD_BYTES: usize = 128 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
-const CUDA_GRID_AND_WORKSPACE_BYTES: u64 = 512 * 1024 * 1024;
 
 pub(crate) fn requested(args: &[String]) -> bool {
-    args.iter()
-        .any(|arg| ENSEMBLE_OPTIONS.contains(&arg.as_str()))
+    args.iter().any(|arg| {
+        ENSEMBLE_OPTIONS.contains(&arg.as_str()) || STAGE_OPTIONS.contains(&arg.as_str())
+    })
 }
 
 struct EnsembleArgs {
@@ -56,6 +64,7 @@ struct EnsembleArgs {
     mc_steps: usize,
     local_evals: usize,
     starts_per_pair: usize,
+    adaptive: Option<AdaptiveQuotas>,
     max_proposals: u64,
     max_evaluations: u64,
 }
@@ -63,6 +72,7 @@ struct EnsembleArgs {
 impl EnsembleArgs {
     fn parse(args: &[String]) -> CliResult<Self> {
         let mut valued = ENSEMBLE_OPTIONS.to_vec();
+        valued.extend(STAGE_OPTIONS);
         valued.extend([
             "--out-dir",
             "--backend",
@@ -150,14 +160,43 @@ impl EnsembleArgs {
                 .map_err(|_| usage_err("--seed requires an unsigned integer"))?,
             None => DEFAULT_SEED,
         };
-        let starts_per_pair = parse_pos_usize(
-            options.values.get("--ensemble-starts"),
-            "--ensemble-starts",
-            1,
-        )?;
+        let (starts_per_pair, adaptive) = match options.value("--ensemble-policy", "equal") {
+            "equal" => {
+                if STAGE_OPTIONS
+                    .iter()
+                    .any(|flag| options.values.contains_key(*flag))
+                {
+                    return Err(usage_err("stage quotas require --ensemble-policy adaptive"));
+                }
+                (
+                    parse_pos_usize(
+                        options.values.get("--ensemble-starts"),
+                        "--ensemble-starts",
+                        1,
+                    )?,
+                    None,
+                )
+            }
+            "adaptive" => {
+                if options.values.contains_key("--ensemble-starts") {
+                    return Err(usage_err(
+                        "--ensemble-starts conflicts with --ensemble-policy adaptive",
+                    ));
+                }
+                (
+                    required_positive("--ensemble-stage1-starts")?,
+                    Some(AdaptiveQuotas {
+                        starts: required_positive("--ensemble-stage2-starts")?,
+                        pairs: required_positive("--ensemble-stage2-pairs")?,
+                        exploratory: required_positive("--ensemble-exploratory-pairs")?,
+                    }),
+                )
+            }
+            _ => return Err(usage_err("--ensemble-policy requires equal or adaptive")),
+        };
         if starts_per_pair > MAX_STARTS {
             return Err(usage_err(format!(
-                "--ensemble-starts exceeds the {MAX_STARTS} logical start limit"
+                "ensemble starts per pair exceeds the {MAX_STARTS} logical start limit"
             )));
         }
         let local_evals = required_positive("--local-evals")?;
@@ -184,6 +223,7 @@ impl EnsembleArgs {
             mc_steps: required_positive("--mc-steps")?,
             local_evals,
             starts_per_pair,
+            adaptive,
             max_proposals: cap("--ensemble-max-proposals")?,
             max_evaluations: cap("--ensemble-max-evaluations")?,
         })
@@ -224,14 +264,13 @@ impl EnsembleArgs {
 #[derive(Debug, PartialEq, Eq)]
 struct Plan {
     starts: usize,
-    starts_per_receptor: usize,
     reserved_proposals: u64,
     reserved_evaluations: u64,
 }
 
 impl Plan {
     fn new(receptor_count: usize, ligand_count: usize, args: &EnsembleArgs) -> CliResult<Self> {
-        receptor_count
+        let pair_count = receptor_count
             .checked_mul(ligand_count)
             .filter(|n| (1..=MAX_ENSEMBLE_PAIRS).contains(n))
             .ok_or_else(|| {
@@ -239,11 +278,23 @@ impl Plan {
                     "ensemble requires 1..={MAX_ENSEMBLE_PAIRS} member pairs"
                 ))
             })?;
-        let starts_per_receptor = ligand_count
+        let stage2_starts = match args.adaptive {
+            Some(q) => {
+                if q.pairs > pair_count
+                    || q.exploratory >= q.pairs
+                    || q.exploratory >= receptor_count
+                {
+                    return Err(usage_err("adaptive pair quotas require room for the reference pair and a distinct non-reference receptor per exploratory pair"));
+                }
+                q.starts
+                    .checked_mul(q.pairs)
+                    .ok_or_else(|| usage_err("stage 2 start reservation overflows"))?
+            }
+            None => 0,
+        };
+        let starts = pair_count
             .checked_mul(args.starts_per_pair)
-            .ok_or_else(|| usage_err("ensemble start count overflows"))?;
-        let starts = receptor_count
-            .checked_mul(starts_per_receptor)
+            .and_then(|broad| broad.checked_add(stage2_starts))
             .filter(|n| (1..=MAX_STARTS).contains(n))
             .ok_or_else(|| {
                 usage_err(format!(
@@ -268,7 +319,6 @@ impl Plan {
         }
         Ok(Self {
             starts,
-            starts_per_receptor,
             reserved_proposals,
             reserved_evaluations,
         })
@@ -281,8 +331,18 @@ fn search_evaluation_cap(mc_steps: usize, local_evals: usize) -> Option<usize> {
         .checked_mul(local_evals)
 }
 
-fn start_id(receptor: &str, ligand: &str, master_seed: u64, start_index: usize) -> LogicalStartId {
+fn start_id(
+    receptor: &str,
+    ligand: &str,
+    master_seed: u64,
+    start_index: usize,
+    stage: Stage,
+) -> LogicalStartId {
     let mut key = b"fdensemble-host-mc-seed-v1\0".to_vec();
+    if stage != Stage::Equal {
+        key.extend_from_slice(stage.name().as_bytes());
+        key.push(0);
+    }
     key.extend_from_slice(&master_seed.to_be_bytes());
     for member in [receptor, ligand] {
         key.extend_from_slice(&(member.len() as u64).to_be_bytes());
@@ -425,21 +485,42 @@ fn start_records(
     let mut records = Vec::with_capacity(plan.starts);
     for (receptor_index, receptor) in receptor_ids.into_iter().enumerate() {
         for (ligand_index, ligand) in ligand_ids.iter().enumerate() {
-            for start_index in 0..args.starts_per_pair {
-                records.push(StartRecord {
-                    id: start_id(receptor.as_ref(), ligand.as_ref(), args.seed, start_index),
-                    receptor_index,
-                    ligand_index,
-                    grid_identity: None,
-                    search_evaluations: SearchEvaluations::Known(0),
-                    proposals: Some(0),
-                    direct_evaluations: 0,
-                    error: None,
-                });
-            }
+            let stage = if args.adaptive.is_some() {
+                Stage::Broad
+            } else {
+                Stage::Equal
+            };
+            records.extend(pair_records(
+                (receptor.as_ref(), ligand.as_ref()),
+                (receptor_index, ligand_index),
+                args.seed,
+                stage,
+                args.starts_per_pair,
+            ));
         }
     }
     records
+}
+
+fn pair_records<'a>(
+    ids: (&'a str, &'a str),
+    indices: (usize, usize),
+    seed: u64,
+    stage: Stage,
+    starts: usize,
+) -> impl Iterator<Item = StartRecord> + 'a {
+    (0..starts).map(move |index| StartRecord {
+        id: start_id(ids.0, ids.1, seed, index, stage),
+        receptor_index: indices.0,
+        ligand_index: indices.1,
+        stage,
+        unsupported: false,
+        grid_identity: None,
+        search_evaluations: SearchEvaluations::Known(0),
+        proposals: Some(0),
+        direct_evaluations: 0,
+        error: None,
+    })
 }
 
 fn grid_identity(
@@ -462,8 +543,9 @@ pub(crate) struct PairAttempts<'a> {
 }
 
 impl PairAttempts<'_> {
-    pub(crate) fn fail_before_search(&mut self, message: &str) -> CliResult<()> {
+    pub(crate) fn fail_before_search(&mut self, code: u8, message: &str) -> CliResult<()> {
         for (offset, record) in self.records.iter_mut().enumerate() {
+            record.unsupported = code == 2;
             record.error = Some(message.to_owned());
             self.ledger
                 .terminal(self.first_ordinal + offset, record, 0)?;
@@ -482,7 +564,12 @@ pub(super) fn run_with_reservation(
 ) -> CliResult<()> {
     let args = EnsembleArgs::parse(args)?;
     let out_dir = Path::new(&args.out_dir);
-    ensemble_output::check_destination(out_dir)?;
+    ensemble_output::check_destination(out_dir).map_err(|(code, mut message)| {
+        if code == 2 && args.adaptive.is_some() {
+            message.push_str("; see work-ledger.jsonl for recorded work if present");
+        }
+        (code, message)
+    })?;
     let receptors =
         load_receptor_ensemble(Path::new(&args.receptor_path)).map_err(snapshot_error)?;
     let ligands = load_ligand_ensemble(Path::new(&args.ligand_path)).map_err(snapshot_error)?;
@@ -493,13 +580,8 @@ pub(super) fn run_with_reservation(
     }
     let plan = Plan::new(receptors.members.len(), ligands.members.len(), &args)?;
     check_output_bounds(&receptors, &ligands, &plan, args.num_modes)?;
-    let grid_nodes = grid_node_counts(&receptors.search_box, args.spacing)
+    grid_node_counts(&receptors.search_box, args.spacing)
         .map_err(|(_, message)| usage_err(message))?;
-    let device_grid_bytes =
-        (grid_nodes.iter().product::<usize>() * XS_TYPE_COUNT * size_of::<f32>()) as u64;
-    let workspace_budget = CUDA_GRID_AND_WORKSPACE_BYTES
-        .checked_sub(device_grid_bytes)
-        .ok_or_else(|| usage_err("ensemble CUDA grid exceeds the device memory limit"))?;
     let reference = ligands
         .members
         .iter()
@@ -527,13 +609,15 @@ pub(super) fn run_with_reservation(
         &args,
         &plan,
     );
-    let provenance = RunProvenance {
+    let mut provenance = RunProvenance {
         backend: args.backend.as_str().to_owned(),
         seed: args.seed,
         spacing: args.spacing,
         mc_steps: args.mc_steps,
         local_evals: args.local_evals,
         starts_per_pair: args.starts_per_pair,
+        adaptive: args.adaptive,
+        pairs: Vec::new(),
         max_proposals: args.max_proposals,
         max_evaluations: args.max_evaluations,
         reserved_proposals: plan.reserved_proposals,
@@ -544,77 +628,40 @@ pub(super) fn run_with_reservation(
     ledger.plan(&receptors, &ligands, &provenance, &records, &symmetry)?;
     let mut candidates = Vec::with_capacity(plan.starts);
     let cfg = args.pair_config(receptors.search_box);
-    for (receptor_index, (receptor, group)) in receptors
-        .members
-        .iter()
-        .zip(records.chunks_exact_mut(plan.starts_per_receptor))
-        .enumerate()
-    {
-        // The synchronous host controller and each pair-local workspace finish
-        // before this group's immutable grid is dropped on the session thread.
-        let mut grid: Option<(String, DockGrid)> = None;
-        let mut grid_failure: Option<(Option<String>, String)> = None;
-        for (ligand_index, (ligand, pair)) in ligands
-            .members
-            .iter()
-            .zip(group.chunks_exact_mut(args.starts_per_pair))
-            .enumerate()
-        {
-            let mut attempts = PairAttempts {
-                ledger: &ledger,
-                first_ordinal: receptor_index * plan.starts_per_receptor
-                    + ligand_index * args.starts_per_pair,
-                records: pair,
-                candidates: &mut candidates,
-            };
-            if let Some((identity, error)) = &grid_failure {
-                for record in attempts.records.iter_mut() {
-                    record.grid_identity.clone_from(identity);
-                }
-                attempts.fail_before_search(error)?;
-                continue;
-            }
-            let prepared = match PreparedDock::prepare_ensemble_pair(
-                &cfg,
-                receptor,
-                ligand,
-                receptors.search_box,
-            ) {
-                Ok(prepared) => prepared,
-                Err((_, error)) => {
-                    attempts.fail_before_search(&error)?;
-                    continue;
-                }
-            };
-            if grid.is_none() {
-                let identity = grid_identity(&prepared, &receptors, receptor);
-                match identity {
-                    Ok(identity) => match DockGrid::build(&prepared, session.as_ref()) {
-                        Ok(built) => grid = Some((identity, built)),
-                        Err((_, error)) => grid_failure = Some((Some(identity), error)),
-                    },
-                    Err((_, error)) => grid_failure = Some((None, error)),
-                }
-                if let Some((identity, error)) = &grid_failure {
-                    for record in attempts.records.iter_mut() {
-                        record.grid_identity.clone_from(identity);
-                    }
-                    attempts.fail_before_search(error)?;
-                    continue;
-                }
-            }
-            let (identity, grid) = grid
-                .as_ref()
-                .expect("grid was built for this receptor group");
-            for record in attempts.records.iter_mut() {
-                record.grid_identity = Some(identity.clone());
-            }
-            prepared.search_ensemble_pair(
-                grid,
-                session.as_ref(),
-                workspace_budget,
-                &mut attempts,
-            )?;
+    let executor = StageExecutor {
+        cfg: &cfg,
+        receptors: &receptors,
+        ligands: &ligands,
+        session: session.as_ref(),
+        ledger: &ledger,
+    };
+    executor.execute(0, &mut records, &mut candidates)?;
+    if let Some(quota) = args.adaptive {
+        let broad_count = records.len();
+        let ranks = ensemble_output::broad_ranks(&candidates, &records, &ligands, &symmetry)?;
+        let pairs = ensemble_policy::select_pairs(
+            &records,
+            args.starts_per_pair,
+            &receptors,
+            &ligands,
+            &ranks,
+            quota,
+        );
+        for pair in pairs.iter().filter(|pair| pair.kept()) {
+            records.extend(pair_records(
+                (&pair.id.receptor_member_id, &pair.id.ligand_member_id),
+                (pair.receptor, pair.ligand),
+                args.seed,
+                Stage::Focused,
+                quota.starts,
+            ));
+        }
+        ledger.barrier(&pairs, broad_count, &records[broad_count..])?;
+        executor.execute(broad_count, &mut records[broad_count..], &mut candidates)?;
+        provenance.pairs = pairs;
+        for pair in &mut provenance.pairs {
+            pair.finish(&records);
+            ledger.pair_terminal(pair)?;
         }
     }
     let written = ensemble_output::publish(
@@ -633,7 +680,7 @@ pub(super) fn run_with_reservation(
     if failed != 0 || written == 0 {
         return Err(exec_err(format!(
             "ensemble docking wrote {written} poses with {failed}/{} failed starts; see {}",
-            plan.starts,
+            records.len(),
             out_dir.join("manifest.json").display()
         )));
     }
@@ -642,9 +689,88 @@ pub(super) fn run_with_reservation(
         args.backend.as_str().to_uppercase()
     );
     println!("out_dir = {}", args.out_dir);
-    println!("logical_starts = {}", plan.starts);
+    println!("logical_starts = {}", records.len());
     println!("modes_written = {written}");
     Ok(())
+}
+
+struct StageExecutor<'a> {
+    cfg: &'a DockArgs,
+    receptors: &'a ReceptorEnsemble,
+    ligands: &'a LigandEnsemble,
+    session: Option<&'a CudaSession>,
+    ledger: &'a WorkLedger,
+}
+
+impl StageExecutor<'_> {
+    fn execute(
+        &self,
+        mut ordinal: usize,
+        records: &mut [StartRecord],
+        candidates: &mut Vec<PairCandidate>,
+    ) -> CliResult<()> {
+        for group in records.chunk_by_mut(|a, b| a.receptor_index == b.receptor_index) {
+            let receptor = &self.receptors.members[group[0].receptor_index];
+            // One synchronous grid lease per receptor group per stage. A
+            // barrier may rebuild a grid without retaining every grid in VRAM.
+            let mut grid: Option<(String, DockGrid)> = None;
+            let mut grid_failure: Option<(Option<String>, (u8, String))> = None;
+            for pair in group.chunk_by_mut(|a, b| a.ligand_index == b.ligand_index) {
+                let ligand = &self.ligands.members[pair[0].ligand_index];
+                let mut attempts = PairAttempts {
+                    ledger: self.ledger,
+                    first_ordinal: ordinal,
+                    records: pair,
+                    candidates,
+                };
+                ordinal += attempts.records.len();
+                if let Some((identity, (code, error))) = &grid_failure {
+                    for record in attempts.records.iter_mut() {
+                        record.grid_identity.clone_from(identity);
+                    }
+                    attempts.fail_before_search(*code, error)?;
+                    continue;
+                }
+                let prepared = match PreparedDock::prepare_ensemble_pair(
+                    self.cfg,
+                    receptor,
+                    ligand,
+                    self.receptors.search_box,
+                ) {
+                    Ok(prepared) => prepared,
+                    Err((code, error)) => {
+                        attempts.fail_before_search(code, &error)?;
+                        continue;
+                    }
+                };
+                if grid.is_none() {
+                    let identity = grid_identity(&prepared, self.receptors, receptor);
+                    match identity {
+                        Ok(identity) => match DockGrid::build(&prepared, self.session) {
+                            Ok(built) => grid = Some((identity, built)),
+                            Err(error) => grid_failure = Some((Some(identity), error)),
+                        },
+                        Err(error) => grid_failure = Some((None, error)),
+                    }
+                    if let Some((identity, (code, error))) = &grid_failure {
+                        for record in attempts.records.iter_mut() {
+                            record.grid_identity.clone_from(identity);
+                        }
+                        attempts.fail_before_search(*code, error)?;
+                        continue;
+                    }
+                }
+                let (identity, grid) = grid
+                    .as_ref()
+                    .expect("grid was built for this receptor group");
+                for record in attempts.records.iter_mut() {
+                    record.grid_identity = Some(identity.clone());
+                }
+                prepared.search_ensemble_pair(grid, self.session, &mut attempts)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -712,7 +838,6 @@ mod tests {
             Plan::new(2, 2, &args).unwrap(),
             Plan {
                 starts: 8,
-                starts_per_receptor: 4,
                 reserved_proposals: 24,
                 reserved_evaluations: 168
             },
@@ -736,6 +861,60 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_caps_cover_both_stages_once_and_require_viable_exploration() {
+        let mut flags = cli();
+        flags.extend(
+            [
+                "--ensemble-policy",
+                "adaptive",
+                "--ensemble-stage1-starts",
+                "1",
+                "--ensemble-stage2-starts",
+                "2",
+                "--ensemble-stage2-pairs",
+                "2",
+                "--ensemble-exploratory-pairs",
+                "1",
+            ]
+            .map(str::to_owned),
+        );
+        let mut args = EnsembleArgs::parse(&flags).unwrap();
+        let plan = Plan::new(2, 2, &args).unwrap();
+        assert_eq!(plan.starts, 4 + 2 * 2);
+        assert_eq!(
+            (plan.reserved_proposals, plan.reserved_evaluations),
+            (24, 168)
+        );
+        args.max_proposals -= 1;
+        assert!(Plan::new(2, 2, &args)
+            .unwrap_err()
+            .1
+            .contains("requires 24 proposals"));
+        args.max_proposals += 1;
+        args.max_evaluations -= 1;
+        assert!(Plan::new(2, 2, &args)
+            .unwrap_err()
+            .1
+            .contains("168 evaluations"));
+        assert!(Plan::new(1, 4, &args)
+            .unwrap_err()
+            .1
+            .contains("distinct non-reference receptor"));
+        args.adaptive.as_mut().unwrap().starts = usize::MAX;
+        assert!(Plan::new(2, 2, &args).unwrap_err().1.contains("overflows"));
+
+        let stages = [Stage::Equal, Stage::Broad, Stage::Focused];
+        let seeds = stages.map(|stage| start_id("r", "l", 42, 0, stage).seed);
+        assert_eq!(
+            seeds
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            3
+        );
+    }
+
+    #[test]
     fn lexicographic_pair_and_start_ordinals_do_not_drive_rng() {
         let mut args = EnsembleArgs::parse(&cli()).unwrap();
         args.starts_per_pair = 2;
@@ -755,8 +934,8 @@ mod tests {
         assert_ne!(starts[7].id.seed, starts[5].id.seed);
         assert_ne!(starts[7].id.seed, starts[3].id.seed);
         assert_ne!(
-            start_id("ab", "c", 42, 0).seed,
-            start_id("a", "bc", 42, 0).seed
+            start_id("ab", "c", 42, 0, Stage::Equal).seed,
+            start_id("a", "bc", 42, 0, Stage::Equal).seed
         );
 
         let make_config = || {
@@ -827,7 +1006,7 @@ mod tests {
         let mut candidates = Vec::new();
         with_test_attempts("rigid", &mut starts, &mut candidates, |attempts| {
             prepared
-                .search_ensemble_pair(&grid, None, 0, attempts)
+                .search_ensemble_pair(&grid, None, attempts)
                 .unwrap();
         });
         assert_eq!(starts[0].error, None);
@@ -960,7 +1139,7 @@ mod tests {
         let mut candidates = Vec::new();
         with_test_attempts("infeasible", &mut starts, &mut candidates, |attempts| {
             prepared
-                .search_ensemble_pair(&grid, None, 0, attempts)
+                .search_ensemble_pair(&grid, None, attempts)
                 .unwrap();
         });
         assert!(candidates.is_empty());

@@ -1,8 +1,10 @@
 # WS20 [P1] — GPU-native double ensemble docking
 
-Status: **Wave O18 implements experimental E20-01 through E20-03** using
-external prepared inputs, host MC with opt00 on CPU or CUDA, and common-reference
-pose selection. E20-04 through E20-08 and #40 remain deferred. The
+Status: **The experimental external path implements E20-01 through E20-05**:
+prepared `fdensemble-v1` inputs, common-reference selection, an optional
+prepared-member/ligand-conformer builder, and opt-in bounded adaptive search.
+Equal pair allocation remains the default. E20-06 through E20-08 and #40
+remain deferred. The
 [CLI contract](../cli-and-artifacts.md#external-double-ensemble-dock-experimental-wave-o18) defines
 the implemented interface and the [release checklist](../release-checklist.md)
 records verification. The design below preserves the original proposed
@@ -111,7 +113,17 @@ Candidate ID must include request, pair, seed/stage and candidate identity; reta
 
 ## 6. E20-04 — Optional conformer providers
 
-First use external prepared ensembles. Add offline/optional providers through #30, never a Python callback in the hot path.
+Current scope is deliberately limited to bundling prepared members and optional
+ligand conformers. `tools/generate_ensemble.py` can build a validated
+`fdensemble-v1` from prepared `fdmol-v1`/PDBQT members. Its optional ligand
+generation uses pinned RDKit/Meeko ETKDGv3 and MMFF94 when available, driven by
+an authoritative source SDF, the `prepare_input.py` sidecar and explicit
+options. The prepared-input path has no optional Python dependency; requesting
+an RDKit-backed option without RDKit fails explicitly. Provenance and options
+are recorded. This does not implement automatic receptor ensemble generation.
+
+Prepared ensemble inputs remain the baseline. The optional offline builder is
+outside the Rust runtime and never runs as a hot-path callback.
 
 Receptor: identify pocket residues using explicit box or declared pocket coordinates and a configurable proximity rule (initial candidates 6–8 A, ~4–16 flexible residues; no hidden native ligand information). Sample backbone-conditioned rotamers, e.g. a pinned and license-reviewed Dunbrack table or externally supplied library. Couple side-chain choices with MC packing and steric/internal energy, rather than enumerate all rotamer combinations. Preserve fixed atoms/backbone and validate residue geometry, stereochemistry, disulfides, histidine/protonation policy and clash criteria. No unsupported modified/metal-bound residue repair. Use constrained side-chain relaxation with a documented objective. Select diverse, plausible pocket states by rotamer/chi diversity, pocket volume/interaction-field difference and internal energy; preserve input member and avoid retaining only near-identical lowest apo-energy states. Bound generation attempts and retain rejection reasons. Starting experiment: 128–512 raw samples, keep 4/8/16/32 members. External neural packing/MD/backbone variants remain optional future providers; no new model dependency.
 
@@ -121,7 +133,20 @@ Do not claim these counts as optimal or mandatory. Compare external vs generated
 
 ## 7. E20-05 — Bounded adaptive ensemble search
 
-Coordinate with WS19, reuse one staged budget policy. Begin with equal, explicit pair allocation, then compare one candidate adaptive schedule after baseline evidence. Illustrative stages:
+An opt-in `--ensemble-policy adaptive` uses bounded integer quotas for
+stage-1 starts across all pairs, stage-2 starts and pairs, and exploratory
+pairs. `equal` remains the default; adaptive conflicts with
+`--ensemble-starts`. Existing per-start Monte Carlo and local-evaluation caps
+bound scientific work. The stage-1 barrier selects by comparable common-
+reference score and diversity, protects a baseline, and reserves exploration
+for underexplored receptor states; it does not use holo RMSD. Stage-2 work is
+recorded without charging stage-1 effort again. Pair terminal ledger events
+distinguish completed, pruned, failed and unsupported outcomes. This is an
+experimental allocation policy, not evidence of improved quality or speed.
+
+The current CLI provides equal allocation by default and an opt-in adaptive
+policy. Compare adaptive schedules against equal allocation only with matched
+scientific budgets and after the common-reference rank is verified. Stages:
 1. Broad inexpensive search across eligible member pairs, random or conformer-seeded, including a protected baseline member; optional rigid-body starts only if genuine chart supported.
 2. Keep promising and diverse candidates/pairs, reserve exploratory quota for underexplored states. Scores for selection use comparable policy, not hidden holo RMSD.
 3. Spend remaining work on SE(3)+torsion MC/local solves; retain alternative basins and receptor states, not just one per lowest score.
@@ -170,13 +195,13 @@ No default promotion without reproducible quality/time Pareto benefit and no reg
 | E20-01 external schema, validation | fd-chem prepared graph + fd-cli resolved request (#22/#30). Valid/invalid mapping, stereo/state/coordinate/digest/fixed-atom and overflow fixtures. |
 | E20-02 CPU baseline then GPU scheduling | fd-cli dock/screen, fd-optim scheduler, fd-cuda existing grid/dispatch. Singleton unchanged; 2x2 results vs independent jobs; incompatible grouping rejected; exact grid selection and leases; fixed budget, split/reordered batch, RNG, injected failure and replay. |
 | E20-03 rank/output | #32/#34/#36 existing archive/report/finalization. Per-run intra-reference rank inversion regression, equal-score ties, two receptor states with same pose, valid mapping, actual matched receptor output and partial failures. |
-| E20-04 generators | #30 optional providers. Deterministic seeds, graph/state retention, clashes/energy/diversity, bounds and provenance; no model dependencies in core. |
-| E20-05 adaptive | #38 shared policy + #23 ledger. Caps, minimum quota, deterministic pruning, protected exploration, no double accounting, counterexample where broad rank misses correct basin. |
+| E20-04 generators | Prepared bundling and optional pinned RDKit/Meeko ETKDGv3/MMFF94 ligand conformers are implemented. Automatic receptor generation remains open. |
+| E20-05 adaptive | Opt-in bounded equal/adaptive staged policy and terminal pair ledger outcomes are implemented. Quality/performance comparison remains open. |
 | E20-06 refinement | fd-core kinematics, fd-scoring objective, fd-optim local solver; #36 validation. CPU finite differences, fixed atoms, joint geometry/stereo/clash and matching output; then optional GPU parity. |
 | E20-07 grid performance | #24/#25/#27/#42. Independent/full/delta energies and gradients, cache key changes and active lease lifetime, measured VRAM/lookup/builder evidence. |
 | E20-08 evidence | #31. Pinned fixtures, matched work/time, honest failure denominator and quality/throughput frontier. |
 
-E20-01–03 plus focused tests are the first useful external-ensemble milestone. E20-04/05 may proceed after it, E20-06/07 are conditional measured extensions. Baseline #20/41/42 and CUDA gates take precedence; preserve current default and existing work. Read AGENTS.md/PROJECT.md and current PR discussion before coding. Submit small implementation PRs with actual source/test changes and scope; record evidence, not plan completion as implementation. Run applicable offline Rust workspace tests, format/lint and targeted CPU/CUDA checks per AGENTS.md, including physical device measurements before any performance assertion. No code, tests, GPU execution, default changes or merges are part of this draft.
+E20-01–05 provide an experimental external-ensemble milestone. E20-06/07 are conditional measured extensions; E20-08 remains the comparative evidence gate. Baseline #20/41/42 and CUDA gates take precedence; preserve current defaults. No performance or quality benefit is claimed for the generator or adaptive policy.
 
 ### Background references (conceptual; pin revisions and licenses before implementation)
 

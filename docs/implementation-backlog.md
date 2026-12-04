@@ -289,14 +289,21 @@ member identity and chemistry, bounded deterministic pair/start planning,
 CPU/CUDA execution with independent receptor grids, common-reference candidate
 pooling, symmetry-aware clustering, matched receptor snapshots, and partial
 work accounting. It uses Vina host-MC `opt00` with external conformers and
-rigid receptor members. Physical multi-GPU execution and comparative
-performance or quality remain open. [CLI contract](cli-and-artifacts.md#external-double-ensemble-dock-experimental-wave-o18),
+rigid receptor members. E20-04 adds prepared-member bundling and optional
+pinned RDKit/Meeko ETKDGv3/MMFF94 ligand conformers from the preparation
+sidecar; the prepared path adds no dependency. E20-05 adds opt-in bounded
+adaptive staging; equal allocation remains default and `--ensemble-starts`
+conflicts with adaptive policy. The ledger records terminal pair outcomes and
+does not double-charge stage-1 work. Receptor conformer generation, flexible
+refinement, grid optimization, and comparative performance or quality remain
+open. [CLI contract](cli-and-artifacts.md#external-double-ensemble-dock-experimental-wave-o18),
 [Release evidence](release-checklist.md),
 [WS20 plan](workstreams/20-double-ensemble-docking.md)
 
-E20-04–08 remain deferred: optional conformer generators, adaptive search,
-flexible receptor refinement, grid optimization and comparative scientific /
-performance evidence. Project decision #40 also remains deferred.
+E20-06–08 remain deferred: flexible receptor refinement, grid optimization,
+and comparative scientific/performance evidence. Automatic receptor
+conformer generation remains deferred within E20-04. Project decision #40 also
+remains deferred.
 
 ## 5. Deferred topics, retained without making them release gates
 

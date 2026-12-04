@@ -3610,14 +3610,13 @@ impl PreparedDock {
         &self,
         grid: &DockGrid,
         session: Option<&CudaSession>,
-        device_budget_bytes: u64,
         attempts: &mut PairAttempts<'_>,
     ) -> Result<(), (u8, String)> {
         match (&grid.data, session) {
             (GridData::Cpu(grid), None) => {
                 let evaluator = match self.cpu_grid_evaluator(grid) {
                     Ok(evaluator) => evaluator,
-                    Err((_, error)) => return attempts.fail_before_search(&error),
+                    Err((code, error)) => return attempts.fail_before_search(code, &error),
                 };
                 self.run_ensemble_starts(
                     &evaluator,
@@ -3630,11 +3629,17 @@ impl PreparedDock {
                     attempts,
                 )
             }
-            (GridData::Gpu(grid), Some(session)) => {
+            (GridData::Gpu(gpu_grid), Some(session)) => {
+                // The checked full grid has at most ReceptorGrid::MAX_VALUES entries.
+                let device_grid_bytes = (grid.nodes.iter().product::<usize>()
+                    * XS_TYPE_COUNT
+                    * std::mem::size_of::<f32>()
+                    + std::mem::size_of::<FdGridHeaderF32>())
+                    as u64;
                 let evaluator =
-                    match self.ensemble_gpu_evaluator(grid, session, device_budget_bytes) {
+                    match self.ensemble_gpu_evaluator(gpu_grid, session, device_grid_bytes) {
                         Ok(evaluator) => evaluator,
-                        Err((_, error)) => return attempts.fail_before_search(&error),
+                        Err((code, error)) => return attempts.fail_before_search(code, &error),
                     };
                 self.run_ensemble_starts(
                     &evaluator,
@@ -3647,7 +3652,9 @@ impl PreparedDock {
                     attempts,
                 )
             }
-            _ => attempts.fail_before_search("grid backend does not match the requested backend"),
+            _ => {
+                attempts.fail_before_search(1, "grid backend does not match the requested backend")
+            }
         }
     }
 
@@ -3655,12 +3662,14 @@ impl PreparedDock {
         &'a self,
         grid: &'a GpuReceptorGrid,
         session: &CudaSession,
-        device_budget_bytes: u64,
+        device_grid_bytes: u64,
     ) -> Result<GpuGridEvaluator<'a>, (u8, String)> {
+        const GRID_AND_WORKSPACE_BYTES: u64 = 512 * 1024 * 1024;
         let ligand_desc = build_cuda_ligand_desc(&self.ligand, &self.system, self.cfg.scoring)?;
         if self
             .cuda_workspace_device_bytes()
-            .is_none_or(|n| n > device_budget_bytes)
+            .and_then(|workspace| device_grid_bytes.checked_add(workspace))
+            .is_none_or(|bytes| bytes > GRID_AND_WORKSPACE_BYTES)
         {
             return Err(usage_err(
                 "ensemble CUDA grid and local optimizer workspace exceed the device memory limit",
@@ -3728,6 +3737,25 @@ impl PreparedDock {
                 let result = run_mc_search(&evaluator, &config);
                 record.proposals = Some(evaluator.local_solves.get().saturating_sub(1));
                 let (observed, device_failure) = observed_work();
+                if record.stage != crate::ensemble_policy::Stage::Equal
+                    && (observed
+                        > config
+                            .max_total_evaluations
+                            .expect("bounded explicit start")
+                        || record
+                            .proposals
+                            .is_some_and(|n| n > config.proposals_per_chain))
+                {
+                    record.search_evaluations = if device_failure.is_some() {
+                        SearchEvaluations::AtLeast(observed)
+                    } else {
+                        SearchEvaluations::Known(observed)
+                    };
+                    let message = "observed MC work exceeds the adaptive start reservation";
+                    record.error = Some(message.to_owned());
+                    attempts.ledger.terminal(ordinal, record, 0)?;
+                    return Err(exec_err(message));
+                }
                 if let Some(error) = device_failure {
                     device_failed = true;
                     record.search_evaluations = SearchEvaluations::AtLeast(observed);
@@ -3794,13 +3822,21 @@ impl PreparedDock {
         )?
         .pop()
         .expect("one candidate produces one grid pose record");
-        Ok(PairCandidate {
+        let result = PairCandidate {
             start_ordinal,
             receptor_index: record.receptor_index,
             ligand_index: record.ligand_index,
             original,
             direct,
-        })
+        };
+        if record.stage != crate::ensemble_policy::Stage::Equal {
+            result.validate_for_barrier(
+                &self.ligand,
+                &self.heavy_indices,
+                self.search_cfg.search_box,
+            )?;
+        }
+        Ok(result)
     }
 
     pub(crate) fn search_homogeneous_batch_cpu(

@@ -3,6 +3,7 @@
 mod dock;
 mod ensemble_dock;
 mod ensemble_output;
+mod ensemble_policy;
 mod ferrum_cmd;
 mod ferrum_features;
 mod inspect_input;
@@ -78,7 +79,10 @@ USAGE:
   ferrumdock dock --receptor-ensemble PATH --ligand-ensemble PATH --out-dir DIR
                   --mc-steps N --local-evals N
                   --ensemble-max-proposals N --ensemble-max-evaluations N
-                  [--ensemble-starts N] [--backend cpu|cuda] [--device-ordinal N]
+                  [--ensemble-policy equal|adaptive] [--ensemble-starts N]
+                  [--ensemble-stage1-starts N --ensemble-stage2-starts N
+                   --ensemble-stage2-pairs N --ensemble-exploratory-pairs N]
+                  [--backend cpu|cuda] [--device-ordinal N]
                   [--spacing ANGSTROM] [--num-modes N] [--seed N] [--cpu-threads N | --cpu N]
   ferrumdock screen --manifest PATH --out-dir DIR [--backend cpu|cuda] [--resident-mc]
                   [--cuda-mapping auto|thread|warp]
@@ -174,7 +178,10 @@ dock        Run single-complex global + local docking on prepared .fdmol inputs 
             box. It uses Vina scoring, host MC and opt00 with one chain per logical
             start (default one start per member pair). Explicit positive proposal and
             local evaluation counts and request-wide caps are required. --num-modes
-            caps the written poses. --cpu-threads (alias --cpu) applies to CPU docking.
+            caps the written poses. Adaptive search requires four positive stage quotas.
+            Stage 2 reserves one reference pair and distinct exploratory receptor states
+            within its pair cap. --ensemble-starts applies only to equal allocation.
+            --cpu-threads (alias --cpu) applies to CPU docking.
             --resident-mc is incompatible with explicit conformer starts.
 screen      Prepared-input batch docking from a JSON task manifest into
             --out-dir/tasks/<task_id>/ plus batch_summary.tsv and batch_manifest.json.

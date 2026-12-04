@@ -434,6 +434,50 @@ fn ensemble_rejects_request_caps_below_planned_work() {
     }
 }
 
+#[test]
+fn ensemble_rejects_frame_and_box_mismatches_before_reserving_output() {
+    let dir = Scratch::new();
+    create_members(&dir);
+    let (receptor, ligand) = write_full_ensembles(&dir, false);
+    let valid = fs::read_to_string(&ligand).unwrap();
+    for (label, from, to) in [
+        ("frame", "frame=synthetic-pocket", "frame=another-pocket"),
+        ("center", "center=3.5,-0.5,2", "center=3.75,-0.5,2"),
+        ("size", "size=10,10,10", "size=10,10,11"),
+    ] {
+        assert!(valid.contains(from));
+        fs::write(&ligand, valid.replace(from, to)).unwrap();
+        for backend in ["cpu", "cuda"] {
+            let out = dir.path(&format!("{backend}-{label}-mismatch"));
+            let mut args = ensemble_args(backend, &receptor, &ligand, &out, 4);
+            if backend == "cuda" {
+                set_option(&mut args, "--device-ordinal", "9999");
+            }
+            let output = bin(&args);
+            assert_exit(&output, 2, label);
+            let diagnostic = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                diagnostic.contains("same frame and search box"),
+                "{backend} {label}: {diagnostic}"
+            );
+            assert!(!out.exists(), "{backend} {label} reserved {out:?}");
+        }
+    }
+}
+
+fn read_manifest(run: &Path) -> Value {
+    let text = fs::read_to_string(run.join("manifest.json")).unwrap();
+    Parser::new(&text).parse_document().unwrap()
+}
+
+fn read_ledger(run: &Path) -> Vec<Value> {
+    let text = fs::read_to_string(run.join("work-ledger.jsonl")).unwrap();
+    assert!(text.ends_with('\n'), "ledger has an incomplete final row");
+    text.lines()
+        .map(|line| Parser::new(line).parse_document().unwrap())
+        .collect()
+}
+
 fn field<'a>(value: &'a Value, name: &str) -> &'a Value {
     let Value::Object(fields) = value else {
         panic!("expected an object for {name}, got {value:?}");
@@ -502,6 +546,651 @@ fn pair(row: &Value) -> Pair {
         string(field(row, "receptor_member_id")).into(),
         string(field(row, "ligand_member_id")).into(),
     )
+}
+
+fn start_identity(row: &Value) -> (Pair, usize, &str, usize, f64, usize) {
+    (
+        pair(row),
+        number(field(row, "start_index")) as usize,
+        string(field(row, "stage")),
+        number(field(row, "start_ordinal")) as usize,
+        number(field(row, "seed")),
+        number(field(row, "attempt")) as usize,
+    )
+}
+
+#[test]
+fn ensemble_equal_multistart_preserves_order_and_filters_candidates() {
+    const STARTS_PER_PAIR: usize = 8;
+    const STARTS: usize = RECEPTORS.len() * LIGANDS.len() * STARTS_PER_PAIR;
+    let dir = Scratch::new();
+    create_members(&dir);
+    // Input order must not become dispatch order.
+    let (receptor, ligand) = write_full_ensembles(&dir, true);
+    let full = dir.path("equal-full");
+    let mut args = ensemble_args("cpu", &receptor, &ligand, &full, STARTS);
+    set_option(&mut args, "--num-modes", &STARTS.to_string());
+    args.extend(["--ensemble-starts".into(), STARTS_PER_PAIR.to_string()]);
+    assert_exit(&bin(&args), 0, "equal multistart");
+
+    let manifest = read_manifest(&full);
+    let rows = array(field(&manifest, "starts"));
+    let entries = read_ledger(&full);
+    assert_eq!(string(field(&entries[0], "event")), "reservation");
+    let planned = array(field(&entries[0], "starts"));
+    assert_eq!(planned.len(), STARTS);
+    assert_eq!(rows.len(), STARTS);
+    assert_eq!(entries.len(), 1 + 2 * STARTS);
+    let mut seeds = BTreeSet::new();
+    for (ordinal, (row, events)) in rows.iter().zip(entries[1..].chunks_exact(2)).enumerate() {
+        let (pair, index, stage, observed_ordinal, seed, attempt) = start_identity(row);
+        assert_eq!(
+            pair.0,
+            RECEPTORS[ordinal / (LIGANDS.len() * STARTS_PER_PAIR)]
+        );
+        assert_eq!(pair.1, LIGANDS[ordinal / STARTS_PER_PAIR % LIGANDS.len()]);
+        assert_eq!(index, ordinal % STARTS_PER_PAIR);
+        assert_eq!(stage, "grid-search");
+        assert_eq!(observed_ordinal, ordinal);
+        assert_eq!(attempt, 1);
+        assert!(
+            seeds.insert(seed.to_bits()),
+            "reused seed for {pair:?}/{index}"
+        );
+        assert_eq!(string(field(&events[0], "event")), "dispatch");
+        assert_eq!(string(field(&events[1], "event")), "terminal");
+        let terminal = field(&events[1], "start");
+        for recorded in [&planned[ordinal], &events[0], terminal] {
+            assert_eq!(start_identity(recorded), start_identity(row));
+        }
+        assert_eq!(string(field(terminal, "status")), "completed");
+        assert_eq!(string(field(row, "status")), "completed");
+    }
+
+    let candidates = array(field(&manifest, "candidates"));
+    assert_eq!(candidates.len(), STARTS);
+    let mut winners = BTreeMap::new();
+    let mut redundant = 0;
+    for candidate in candidates {
+        let selection = field(candidate, "selection");
+        let receptor = string(field(candidate, "receptor_member_id"));
+        let key = (number(field(selection, "basin_id")) as usize, receptor);
+        let energy = number(field(candidate, "rank_energy"));
+        match string(field(candidate, "status")) {
+            "retained" => {
+                let rank = number(field(selection, "rank"));
+                assert!(winners.insert(key, (rank, energy)).is_none());
+            }
+            "redundant" => {
+                let (rank, winner_energy) = winners[&key];
+                assert_eq!(number(field(selection, "retained_rank")), rank);
+                assert!(energy >= winner_energy);
+                redundant += 1;
+            }
+            status => panic!("unexpected candidate status in uncapped pool: {status}"),
+        }
+    }
+    assert!(redundant > 0, "fixture must exercise redundant filtering");
+    assert!(winners.len() > 1, "fixture must exercise mode truncation");
+
+    let capped = dir.path("equal-capped");
+    set_option(&mut args, "--out-dir", capped.to_str().unwrap());
+    set_option(&mut args, "--num-modes", "1");
+    assert_exit(&bin(&args), 0, "capped equal multistart");
+    let capped_manifest = read_manifest(&capped);
+    let capped_candidates = array(field(&capped_manifest, "candidates"));
+    assert_eq!(capped_candidates.len(), candidates.len());
+    assert_eq!(
+        number(field(field(&capped_manifest, "summary"), "poses_written")),
+        1.0
+    );
+    assert_eq!(string(field(&capped_candidates[0], "status")), "retained");
+    assert_eq!(
+        number(field(field(&capped_candidates[0], "selection"), "rank")),
+        1.0
+    );
+    let mut capped_count = 0;
+    for (before, after) in candidates.iter().zip(capped_candidates) {
+        for key in ["start_ordinal", "source_candidate_id", "rank_energy"] {
+            assert_eq!(number(field(before, key)), number(field(after, key)));
+        }
+        if string(field(after, "status")) == "mode-cap" {
+            assert!(matches!(field(after, "selection"), Value::Null));
+            capped_count += 1;
+        }
+    }
+    assert!(capped_count > 0);
+    let pose_count = fs::read_dir(capped)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .filter(|name| name.to_string_lossy().starts_with("pose-"))
+        .count();
+    assert_eq!(pose_count, 1);
+}
+
+#[test]
+fn ensemble_rank_policy_discloses_omitted_receptor_conformational_energy() {
+    let dir = Scratch::new();
+    create_members(&dir);
+    let (receptor, ligand) = write_full_ensembles(&dir, false);
+    let out = dir.path("rank-policy");
+    assert_exit(
+        &bin(&ensemble_args("cpu", &receptor, &ligand, &out, 4)),
+        0,
+        "rank policy",
+    );
+    let text = fs::read_to_string(out.join("manifest.json")).unwrap();
+    let manifest = Parser::new(&text).parse_document().unwrap();
+    let policy = field(&manifest, "rank_policy");
+    assert_eq!(
+        string(field(policy, "quantity")),
+        "direct_intermolecular_plus_intramolecular"
+    );
+    // The shared parser discards boolean values.
+    field(policy, "includes_receptor_conformational_energy");
+    let compact: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    assert!(compact.contains(r#""includes_receptor_conformational_energy":false"#));
+    let caveat = string(field(policy, "caveat")).to_ascii_lowercase();
+    for term in [
+        "empirical",
+        "interaction",
+        "ligand strain",
+        "receptor conformational energy",
+        "binding free energy",
+    ] {
+        assert!(caveat.contains(term), "{term} missing from {caveat:?}");
+    }
+}
+
+const STAGE1_STARTS: usize = 1;
+const STAGE2_STARTS: usize = 2;
+const STAGE2_PAIRS: usize = 2;
+const EXPLORATORY_PAIRS: usize = 1;
+const PAIR_COUNT: usize = RECEPTORS.len() * LIGANDS.len();
+const BROAD_STARTS: usize = PAIR_COUNT * STAGE1_STARTS;
+const ADAPTIVE_STARTS: usize = BROAD_STARTS + STAGE2_PAIRS * STAGE2_STARTS;
+
+fn adaptive_args(backend: &str, receptor: &Path, ligand: &Path, out: &Path) -> Vec<String> {
+    let mut args = ensemble_args(backend, receptor, ligand, out, ADAPTIVE_STARTS);
+    args.extend(["--ensemble-policy".into(), "adaptive".into()]);
+    for (flag, value) in [
+        ("--ensemble-stage1-starts", STAGE1_STARTS),
+        ("--ensemble-stage2-starts", STAGE2_STARTS),
+        ("--ensemble-stage2-pairs", STAGE2_PAIRS),
+        ("--ensemble-exploratory-pairs", EXPLORATORY_PAIRS),
+    ] {
+        args.extend([flag.into(), value.to_string()]);
+    }
+    args
+}
+
+#[test]
+fn ensemble_adaptive_rejects_invalid_quotas_and_caps_before_reservation() {
+    let dir = Scratch::new();
+    create_members(&dir);
+    let (receptor, ligand) = write_full_ensembles(&dir, false);
+    let out = dir.path("invalid-adaptive");
+    let mut base = adaptive_args("cuda", &receptor, &ligand, &out);
+    set_option(&mut base, "--device-ordinal", "9999");
+    for (flag, value, diagnostic) in [
+        ("--ensemble-stage1-starts", "0", "stage1"),
+        ("--ensemble-stage2-starts", "0", "stage2"),
+        ("--ensemble-stage2-pairs", "0", "stage2"),
+        ("--ensemble-exploratory-pairs", "0", "exploratory"),
+        ("--ensemble-stage1-starts", "1.5", "stage1"),
+        ("--ensemble-stage2-starts", "4097", "start"),
+        ("--ensemble-exploratory-pairs", "3", "exploratory"),
+        ("--ensemble-policy", "unknown", "policy"),
+    ] {
+        let mut args = base.clone();
+        set_option(&mut args, flag, value);
+        let output = bin(&args);
+        assert_exit(&output, 2, &format!("{flag} {value}"));
+        let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+        assert!(stderr.contains(diagnostic), "{flag} {value}: {stderr}");
+        assert!(!stderr.contains("unknown option"), "{stderr}");
+        assert!(!out.exists());
+    }
+    let mut conflicting = base.clone();
+    conflicting.extend(["--ensemble-starts".into(), "1".into()]);
+    assert_usage(&bin(&conflicting), "--ensemble-starts");
+    assert!(!out.exists());
+    let mut missing = base.clone();
+    remove_option(&mut missing, "--ensemble-stage1-starts");
+    assert_usage(&bin(&missing), "--ensemble-stage1-starts");
+    assert!(!out.exists());
+    let mut equal = base.clone();
+    set_option(&mut equal, "--ensemble-policy", "equal");
+    assert_exit(&bin(&equal), 2, "adaptive quotas in equal policy");
+    assert!(!out.exists());
+    for (flag, cap, unit) in [
+        (
+            "--ensemble-max-proposals",
+            PROPOSAL_CAP_PER_PAIR,
+            "proposals",
+        ),
+        (
+            "--ensemble-max-evaluations",
+            EVALUATION_CAP_PER_PAIR,
+            "evaluations",
+        ),
+    ] {
+        let mut args = base.clone();
+        set_option(&mut args, flag, &(ADAPTIVE_STARTS * cap - 1).to_string());
+        let output = bin(&args);
+        assert_exit(&output, 2, flag);
+        let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+        assert!(stderr.contains(unit), "{flag}: {stderr}");
+        assert!(!out.exists());
+    }
+}
+
+#[test]
+fn ensemble_cpu_adaptive_stages_conserve_effort_and_replay() {
+    check_adaptive_run("cpu");
+}
+
+#[test]
+fn ensemble_adaptive_recovers_a_receptor_with_no_valid_broad_rank() {
+    let dir = Scratch::new();
+    create_members(&dir);
+    let (receptor, ligand) = write_full_ensembles(&dir, false);
+    // This seed and bounded broad search miss both ligands on rec-b. The
+    // independent stage-2 starts can find a valid pose on that receptor.
+    for path in [&receptor, &ligand] {
+        let manifest = fs::read_to_string(path).unwrap();
+        fs::write(
+            path,
+            manifest.replace(&format!("size={SIZE}"), "size=7,7,7"),
+        )
+        .unwrap();
+    }
+    let out = dir.path("adaptive-recovery");
+    let mut args = adaptive_args("cpu", &receptor, &ligand, &out);
+    for (key, value) in [
+        ("--seed", "32"),
+        ("--mc-steps", "1"),
+        ("--local-evals", "4"),
+        ("--spacing", "1"),
+        ("--ensemble-max-proposals", "8"),
+        ("--ensemble-max-evaluations", "72"),
+    ] {
+        set_option(&mut args, key, value);
+    }
+    args.extend(["--cpu-threads".into(), "1".into()]);
+    assert_exit(&bin(&args), 1, "adaptive search with observed broad misses");
+    let entries = read_ledger(&out);
+    let alternate = |row: &Value| string(field(row, "receptor_member_id")) == RECEPTORS[1];
+    let barrier_index = entries
+        .iter()
+        .position(|row| string(field(row, "event")) == "barrier")
+        .unwrap();
+    let broad_misses: Vec<_> = entries[..barrier_index]
+        .iter()
+        .filter(|row| string(field(row, "event")) == "terminal")
+        .map(|row| field(row, "start"))
+        .filter(|row| alternate(row))
+        .collect();
+    assert_eq!(broad_misses.len(), LIGANDS.len());
+    for row in broad_misses {
+        assert_eq!(string(field(row, "stage")), "stage1");
+        assert_eq!(string(field(row, "status")), "failed");
+        assert!(string(field(row, "error")).starts_with("no_valid_pose: NoFeasiblePoses"));
+        assert!((1.0..=8.0).contains(&number(field(row, "search_evaluations"))));
+        assert_eq!(number(field(row, "candidate_count")), 0.0);
+        assert_eq!(number(field(row, "direct_evaluations")), 0.0);
+    }
+    let decisions = array(field(&entries[barrier_index], "pairs"));
+    assert!(decisions.iter().any(|row| {
+        !alternate(row) && matches!(field(row, "stage1_best_rank_energy"), Value::Number(_))
+    }));
+    let alternate_pairs: Vec<_> = decisions.iter().filter(|row| alternate(row)).collect();
+    assert_eq!(alternate_pairs.len(), LIGANDS.len());
+    for row in &alternate_pairs {
+        assert!(matches!(field(row, "stage1_best_rank_energy"), Value::Null));
+        assert!(matches!(
+            field(row, "stage1_best_start_ordinal"),
+            Value::Null
+        ));
+    }
+    let selected = (RECEPTORS[1].to_owned(), LIGANDS[0].to_owned());
+    assert_eq!(pair(alternate_pairs[0]), selected);
+    assert_eq!(string(field(alternate_pairs[0], "decision")), "exploratory");
+    assert_eq!(string(field(alternate_pairs[1], "decision")), "failed");
+
+    let recovered: Vec<_> = entries[barrier_index + 1..]
+        .iter()
+        .filter(|row| string(field(row, "event")) == "terminal")
+        .map(|row| field(row, "start"))
+        .filter(|row| alternate(row))
+        .collect();
+    assert_eq!(recovered.len(), STAGE2_STARTS);
+    for row in recovered {
+        assert_eq!(pair(row), selected);
+        assert_eq!(string(field(row, "stage")), "stage2");
+        assert_eq!(string(field(row, "status")), "completed");
+        assert_eq!(number(field(row, "direct_evaluations")), 1.0);
+    }
+    let recovered_pair = entries
+        .iter()
+        .filter(|row| string(field(row, "event")) == "pair-terminal")
+        .map(|row| field(row, "pair"))
+        .find(|row| pair(row) == selected)
+        .unwrap();
+    assert_eq!(string(field(recovered_pair, "status")), "completed");
+    let manifest = read_manifest(&out);
+    assert_eq!(
+        string(field(field(&manifest, "summary"), "status")),
+        "partial"
+    );
+    assert!(array(field(&manifest, "candidates")).iter().any(|row| {
+        pair(row) == selected
+            && string(field(row, "source_stage")) == "stage2"
+            && string(field(row, "status")) == "retained"
+    }));
+}
+
+#[test]
+#[ignore = "requires a physical NVIDIA Blackwell CUDA device with bundled Rust PTX"]
+fn ensemble_cuda_adaptive_stages_conserve_effort_and_replay() {
+    check_adaptive_run("cuda");
+}
+
+fn check_adaptive_run(backend: &str) {
+    let dir = Scratch::new();
+    create_members(&dir);
+    let (receptor, ligand) = write_full_ensembles(&dir, true);
+    let out = dir.path("adaptive");
+    let args = adaptive_args(backend, &receptor, &ligand, &out);
+    let output = bin(&args);
+    if !out.join("manifest.json").is_file() {
+        assert_exit(&output, 0, "adaptive docking");
+    }
+    check_adaptive_artifacts(&out, backend, &output);
+
+    let replay = dir.path("adaptive-replay");
+    let mut replay_args = args;
+    set_option(&mut replay_args, "--out-dir", replay.to_str().unwrap());
+    let replayed = bin(&replay_args);
+    assert_exit(&replayed, output.status.code().unwrap(), "adaptive replay");
+    assert_eq!(snapshot_outputs(&out), snapshot_outputs(&replay));
+}
+
+fn check_adaptive_artifacts(out: &Path, backend: &str, output: &Output) {
+    let manifest = read_manifest(out);
+    let config = field(&manifest, "config");
+    assert_eq!(string(field(config, "backend")), backend);
+    assert_eq!(string(field(config, "ensemble_policy")), "adaptive");
+    for (key, quota) in [
+        ("stage1_starts", STAGE1_STARTS),
+        ("stage2_starts", STAGE2_STARTS),
+        ("stage2_pairs", STAGE2_PAIRS),
+        ("exploratory_pairs", EXPLORATORY_PAIRS),
+    ] {
+        assert_eq!(number(field(config, key)), quota as f64);
+    }
+    let reserved_proposals = number(field(config, "reserved_proposals"));
+    let reserved_evaluations = number(field(config, "reserved_evaluations"));
+    assert_eq!(
+        reserved_proposals,
+        (ADAPTIVE_STARTS * PROPOSAL_CAP_PER_PAIR) as f64
+    );
+    assert_eq!(
+        reserved_evaluations,
+        (ADAPTIVE_STARTS * EVALUATION_CAP_PER_PAIR) as f64
+    );
+    assert!(reserved_proposals <= number(field(config, "max_proposals")));
+    assert!(reserved_evaluations <= number(field(config, "max_evaluations")));
+
+    let starts = array(field(&manifest, "starts"));
+    assert_eq!(starts.len(), ADAPTIVE_STARTS);
+    let entries = read_ledger(out);
+    assert_eq!(string(field(&entries[0], "event")), "reservation");
+    assert_eq!(
+        string(field(&entries[0], "request_id")),
+        string(field(&manifest, "request_id"))
+    );
+    let reservation = field(&entries[0], "config");
+    assert_eq!(
+        number(field(reservation, "reserved_proposals")),
+        reserved_proposals
+    );
+    assert_eq!(
+        number(field(reservation, "reserved_evaluations")),
+        reserved_evaluations
+    );
+    let mut dispatched = BTreeSet::new();
+    let mut finished = BTreeSet::new();
+    let mut pair_terminals = BTreeMap::new();
+    let mut barrier = None;
+    let mut proposals = 0.0;
+    let mut search_evaluations = 0.0;
+    let mut direct_evaluations = 0.0;
+    let broad_plan = array(field(&entries[0], "starts"));
+    assert_eq!(broad_plan.len(), BROAD_STARTS);
+    for (planned, start) in broad_plan.iter().zip(starts) {
+        assert_eq!(start_identity(planned), start_identity(start));
+    }
+    // Read charged work only from terminal events. Dispatch marks unknown
+    // work and must never contribute to the actual-effort totals.
+    for entry in &entries[1..] {
+        let event = string(field(entry, "event"));
+        let row = match event {
+            "dispatch" => entry,
+            "terminal" => field(entry, "start"),
+            "barrier" => {
+                assert!(finished.iter().copied().eq(0..BROAD_STARTS));
+                assert!(barrier.replace(entry).is_none());
+                let focused_plan = array(field(entry, "starts"));
+                assert_eq!(focused_plan.len(), ADAPTIVE_STARTS - BROAD_STARTS);
+                for (planned, start) in focused_plan.iter().zip(&starts[BROAD_STARTS..]) {
+                    assert_eq!(start_identity(planned), start_identity(start));
+                }
+                continue;
+            }
+            "pair-terminal" => {
+                assert_eq!(finished.len(), ADAPTIVE_STARTS);
+                let terminal = field(entry, "pair");
+                assert!(pair_terminals.insert(pair(terminal), terminal).is_none());
+                continue;
+            }
+            event => panic!("unexpected work-ledger event: {event}"),
+        };
+        let (_, _, _, ordinal, _, attempt) = start_identity(row);
+        assert_eq!(start_identity(row), start_identity(&starts[ordinal]));
+        assert_eq!(attempt, 1);
+        if event == "dispatch" {
+            if ordinal >= BROAD_STARTS {
+                assert!(barrier.is_some());
+            }
+            assert!(
+                dispatched.insert(ordinal),
+                "duplicate dispatch for {ordinal}"
+            );
+            for key in ["proposals", "search_evaluations", "direct_evaluations"] {
+                assert!(matches!(field(row, key), Value::Null));
+            }
+        } else {
+            assert!(
+                dispatched.contains(&ordinal),
+                "missing dispatch for {ordinal}"
+            );
+            assert!(finished.insert(ordinal), "duplicate terminal for {ordinal}");
+            let status = string(field(row, "status"));
+            assert_eq!(status, string(field(&starts[ordinal], "status")));
+            for (key, sum, bound) in [
+                ("proposals", &mut proposals, PROPOSAL_CAP_PER_PAIR),
+                (
+                    "search_evaluations",
+                    &mut search_evaluations,
+                    EVALUATION_CAP_PER_PAIR - 1,
+                ),
+                ("direct_evaluations", &mut direct_evaluations, 1),
+            ] {
+                let work = number(field(row, key));
+                assert!((0.0..=bound as f64).contains(&work));
+                assert_eq!(number(field(&starts[ordinal], key)), work);
+                *sum += work;
+            }
+            if status == "completed" {
+                assert_eq!(number(field(row, "proposals")), MC_STEPS as f64);
+                assert!(number(field(row, "search_evaluations")) > 0.0);
+                assert_eq!(number(field(row, "direct_evaluations")), 1.0);
+            }
+        }
+    }
+    assert_eq!(dispatched.len(), ADAPTIVE_STARTS);
+    assert_eq!(finished, dispatched);
+    assert!(proposals > 0.0 && proposals <= reserved_proposals);
+    assert!(search_evaluations > 0.0);
+    assert!(search_evaluations + direct_evaluations <= reserved_evaluations);
+    let effort = field(&manifest, "actual_effort");
+    for (key, total) in [
+        ("proposals", proposals),
+        ("search_evaluations", search_evaluations),
+    ] {
+        let subtotal = field(effort, key);
+        assert_eq!(number(field(subtotal, "known_subtotal")), total);
+        assert_eq!(number(field(subtotal, "unknown_starts")), 0.0);
+    }
+    assert_eq!(
+        number(field(effort, "direct_evaluations")),
+        direct_evaluations
+    );
+
+    let mut explored = BTreeMap::new();
+    let mut seeds = BTreeSet::new();
+    let mut failed_pairs = BTreeSet::new();
+    let mut broad_miss_pairs = BTreeSet::new();
+    let first_stage = string(field(&starts[0], "stage"));
+    let second_stage = string(field(&starts[BROAD_STARTS], "stage"));
+    assert_eq!((first_stage, second_stage), ("stage1", "stage2"));
+    for (ordinal, row) in starts.iter().enumerate() {
+        let (pair, index, stage, observed_ordinal, seed, attempt) = start_identity(row);
+        let expected_stage = if ordinal < BROAD_STARTS {
+            first_stage
+        } else {
+            second_stage
+        };
+        assert_eq!(stage, expected_stage);
+        assert_eq!(observed_ordinal, ordinal);
+        assert_eq!(attempt, 1);
+        assert!(seeds.insert(seed.to_bits()), "reused logical RNG seed");
+        let status = string(field(row, "status"));
+        if backend == "cuda" && status == "failed" {
+            let error = string(field(row, "error"));
+            assert!(error.starts_with("no_valid_pose:"));
+            if stage == first_stage
+                && error == "no_valid_pose: NoFeasiblePoses with zero feasible candidates"
+            {
+                broad_miss_pairs.insert(pair.clone());
+            } else {
+                failed_pairs.insert(pair.clone());
+            }
+        } else {
+            assert_eq!(status, "completed");
+        }
+        let indices = explored.entry(pair).or_insert_with(BTreeMap::new);
+        assert!(indices
+            .entry(stage)
+            .or_insert_with(BTreeSet::new)
+            .insert(index));
+    }
+    let reference = (RECEPTORS[0].to_owned(), LIGANDS[0].to_owned());
+    assert_eq!(explored.len(), PAIR_COUNT);
+    assert!(
+        explored[&reference].contains_key(second_stage),
+        "reference pair was pruned"
+    );
+    let selected: BTreeSet<_> = explored
+        .iter()
+        .filter_map(|(pair, stages)| stages.contains_key(second_stage).then_some(pair))
+        .collect();
+    assert_eq!(selected.len(), STAGE2_PAIRS);
+    assert!(
+        selected.iter().any(|pair| pair.0 == RECEPTORS[1]),
+        "underexplored receptor got no stage-2 work"
+    );
+    for (receptor, ligand) in RECEPTORS.into_iter().flat_map(|r| LIGANDS.map(|l| (r, l))) {
+        let stages = &explored[&(receptor.into(), ligand.into())];
+        assert_eq!(stages[first_stage].len(), STAGE1_STARTS);
+        if let Some(indices) = stages.get(second_stage) {
+            assert_eq!(indices.len(), STAGE2_STARTS);
+        }
+    }
+
+    // Pair outcomes are distinct from start outcomes: a pruned pair still
+    // has a completed, charged stage-1 start and no stage-2 dispatch.
+    let outcomes = array(field(&manifest, "pairs"));
+    assert_eq!(outcomes.len(), PAIR_COUNT);
+    assert_eq!(pair_terminals.len(), PAIR_COUNT);
+    let barriers = array(field(barrier.unwrap(), "pairs"));
+    assert_eq!(barriers.len(), PAIR_COUNT);
+    let candidates = array(field(&manifest, "candidates"));
+    let mut terminal_pairs = BTreeSet::new();
+    let mut broad_rank = Vec::new();
+    let mut pruned = 0;
+    for (row, planned) in outcomes.iter().zip(barriers) {
+        let pair = pair(row);
+        assert!(terminal_pairs.insert(pair.clone()));
+        assert_eq!(pair, self::pair(planned));
+        let status = string(field(row, "status"));
+        let decision = string(field(row, "decision"));
+        assert!(matches!(field(planned, "status"), Value::Null));
+        assert_eq!(decision, string(field(planned, "decision")));
+        let terminal = pair_terminals[&pair];
+        assert_eq!(status, string(field(terminal, "status")));
+        assert_eq!(decision, string(field(terminal, "decision")));
+        if let Value::Number(ordinal) = field(row, "stage1_best_start_ordinal") {
+            let ordinal = *ordinal;
+            assert!(ordinal < BROAD_STARTS as f64);
+            let candidate = candidates
+                .iter()
+                .find(|candidate| number(field(candidate, "start_ordinal")) == ordinal)
+                .unwrap();
+            assert_eq!(self::pair(candidate), pair);
+            assert_eq!(string(field(candidate, "source_stage")), first_stage);
+            let energy = number(field(candidate, "rank_energy"));
+            assert_eq!(number(field(planned, "stage1_best_rank_energy")), energy);
+            assert_eq!(number(field(row, "stage1_best_rank_energy")), energy);
+            broad_rank.push((energy, pair.clone()));
+        }
+        if selected.contains(&pair) {
+            let expected = if pair == reference {
+                "protected"
+            } else {
+                "exploratory"
+            };
+            assert_eq!(decision, expected);
+            let expected = if failed_pairs.contains(&pair) {
+                "failed"
+            } else {
+                "completed"
+            };
+            assert_eq!(status, expected);
+        } else if failed_pairs.contains(&pair) || broad_miss_pairs.contains(&pair) {
+            assert_eq!((decision, status), ("failed", "failed"));
+        } else {
+            assert_eq!((decision, status), ("pruned", "pruned"));
+            pruned += 1;
+        }
+    }
+    assert!(pruned > 0, "fixture must exercise pair pruning");
+    assert!(terminal_pairs.iter().eq(explored.keys()));
+    if backend == "cpu" {
+        assert_eq!(broad_rank.len(), PAIR_COUNT);
+        broad_rank.sort_by(|(a, pair_a), (b, pair_b)| a.total_cmp(b).then(pair_a.cmp(pair_b)));
+        let top_by_energy: BTreeSet<_> = broad_rank
+            .iter()
+            .take(STAGE2_PAIRS)
+            .map(|(_, pair)| pair)
+            .collect();
+        assert_ne!(selected, top_by_energy, "fixture must discriminate protected allocation from energy-only selection: {broad_rank:?}");
+    }
+    let summary = field(&manifest, "summary");
+    let failed = number(field(summary, "failed_starts"));
+    assert_exit(output, i32::from(failed > 0.0), "adaptive terminal status");
+    assert!(number(field(summary, "poses_written")) > 0.0);
 }
 
 #[derive(Debug, PartialEq)]
