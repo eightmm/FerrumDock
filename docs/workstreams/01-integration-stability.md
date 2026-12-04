@@ -296,3 +296,36 @@ scorer × optimizer × strategy Cartesian combination supported. Establish
 a small opt00-first validated matrix, then conditional challengers. Keep
 MC default until paired evidence supports a change; CSA is the leading
 native-residency experiment, not an already selected default.
+
+
+<!-- ferrumdock-ws25-27-completion-v1 -->
+## Completion gates and remaining work — 2026-12-04
+
+This supplements the native completion queue immediately above. Baseline
+6d4ee052, reviewed existing open #20–49 and created three independent
+implementation-contract Draft PRs. Use existing owners for already planned
+compute work rather than create duplicates.
+
+| Gate | Owner | Exit condition |
+| --- | --- | --- |
+| Continuous P0 | [#51 WS26](https://github.com/eightmm/FerrumDock/pull/51) | Compose independent oracle and actual backend evidence into executable cross-operation conformance rows; fixed score/minimize/dock/finalize/screen/ensemble/API semantics and explicit required GPU tests. Begin with Vina CPU/CUDA; add each scorer/search capability as it lands. |
+| After #22/#46 resolver and #29/#49/#31 evidence | [#50 WS25](https://github.com/eightmm/FerrumDock/pull/50) | Versioned, inspectable execution presets, resolved request provenance, explicit overrides and evidence-gated small Pareto set; no combinatorial expansion, no hidden scientific changes or default promotion. Legacy recipe first. |
+| After #25/#30/#49 implementation | [#52 WS27](https://github.com/eightmm/FerrumDock/pull/52) | Reproducible operator runbook, assigned single-node 1/2/4-GPU strong/weak scaling and sustained bounded screening, safe interruption/recovery and complete artifact validation. Actual hardware required for advertised capabilities; no automatic job submission. |
+
+Reconcile older open PRs before any merge: main includes S0/partial S1
+(#39-related), deterministic shortlist regression work (#41-related),
+the 432-run controlled CPU evidence (#43-related), and E20-01–03 double
+ensemble (#44-related). Recheck their exact diffs, ancestry, and acceptance
+tests; retain outstanding increments, especially #42 grid/DMA ownership.
+At this audit #39/#42/#44 were reported nonmergeable; never blindly resolve
+conflicts or close a PR solely because a related commit landed. #45 remains
+an unmerged code change. #46–49 and #50–52 are implementation specifications,
+not completed CUDA features.
+
+The CPU comparison favors LGA top-1 in the small pilot, while CSA is the
+initial native-residency feasibility lane in #49; this does not establish
+a default or contradict evaluating LGA as a scientific challenger. Fix
+actual work accounting first, then benchmark comparable resident policies.
+Keep #37 conditional and #40 deferred. Do not change license (D-015) or
+publish a release without owner decision. No hidden CPU fallback, external
+AI scoring, C++ device backend, data fitting or unauthorized resource use.
