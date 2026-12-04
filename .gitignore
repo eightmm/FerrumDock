@@ -1,6 +1,8 @@
 /target/
 /results/
 /data/local/
+__pycache__/
+*.py[cod]
 *.profraw
 *.nsys-rep
 *.ncu-rep
