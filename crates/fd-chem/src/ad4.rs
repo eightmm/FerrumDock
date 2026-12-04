@@ -46,6 +46,45 @@ fn sites(molecule: &PreparedMolecule) -> Result<Vec<Ad4Site>, EvalError> {
         .collect()
 }
 
+fn derived_identity(
+    receptor_sites: &[Ad4Site],
+    ligand_sites: &[Ad4Site],
+    intra_pairs: &[(usize, usize)],
+    torsion_count: usize,
+) -> String {
+    let mut text = format!(
+        "ad4-derived-v1\nrec {} lig {} intra {} tors {}\n",
+        receptor_sites.len(),
+        ligand_sites.len(),
+        intra_pairs.len(),
+        torsion_count,
+    );
+    for site in receptor_sites {
+        text.push_str(&format!(
+            "r {} {} {} {:?} {}\n",
+            site.position.x.to_bits(),
+            site.position.y.to_bits(),
+            site.position.z.to_bits(),
+            site.atom_type,
+            site.charge.to_bits(),
+        ));
+    }
+    for site in ligand_sites {
+        text.push_str(&format!(
+            "l {} {} {} {:?} {}\n",
+            site.position.x.to_bits(),
+            site.position.y.to_bits(),
+            site.position.z.to_bits(),
+            site.atom_type,
+            site.charge.to_bits(),
+        ));
+    }
+    for &(a, b) in intra_pairs {
+        text.push_str(&format!("p {a} {b}\n"));
+    }
+    sha256_hex(text.as_bytes())
+}
+
 /// Immutable AD4 preparation of one receptor and one ligand.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreparedAd4 {
@@ -58,6 +97,7 @@ pub struct PreparedAd4 {
     pub torsion_count: usize,
     receptor_digest: String,
     ligand_digest: String,
+    derived_digest: String,
 }
 
 impl PreparedAd4 {
@@ -79,16 +119,35 @@ impl PreparedAd4 {
                 }
             }
         }
+        let torsion_count = ligand
+            .reported_torsdof
+            .unwrap_or(ligand.active_torsion_count);
+        let derived_digest =
+            derived_identity(&receptor_sites, &ligand_sites, &intra_pairs, torsion_count);
         Ok(Self {
             receptor_sites,
             ligand_sites,
             intra_pairs,
-            torsion_count: ligand
-                .reported_torsdof
-                .unwrap_or(ligand.active_torsion_count),
+            torsion_count,
             receptor_digest: identity(receptor),
             ligand_digest: identity(ligand),
+            derived_digest,
         })
+    }
+
+    fn verify_derived_state(&self) -> Result<(), EvalError> {
+        let current = derived_identity(
+            &self.receptor_sites,
+            &self.ligand_sites,
+            &self.intra_pairs,
+            self.torsion_count,
+        );
+        if current != self.derived_digest {
+            return Err(EvalError::InvalidInput(
+                "AD4 derived state was altered after preparation",
+            ));
+        }
+        Ok(())
     }
 
     /// Digest of the receptor state the sites came from.
@@ -109,6 +168,7 @@ impl PreparedAd4 {
         profile: Ad4Profile,
         search_box: SearchBox,
     ) -> Result<Ad4LigandModel, EvalError> {
+        self.verify_derived_state()?;
         if identity(ligand) != self.ligand_digest {
             return Err(EvalError::InvalidInput(
                 "AD4 ligand differs from the prepared ligand state",
@@ -133,6 +193,7 @@ impl PreparedAd4 {
         profile: Ad4Profile,
         search_box: SearchBox,
     ) -> Result<Ad4DirectPoseEvaluator, EvalError> {
+        self.verify_derived_state()?;
         Ad4DirectPoseEvaluator::new(
             self.ligand_model(ligand, profile, search_box)?,
             self.receptor_sites.clone(),
@@ -147,6 +208,12 @@ impl PreparedAd4 {
         grid: Ad4ReceptorGrid,
         search_box: SearchBox,
     ) -> Result<Ad4GridPoseEvaluator, EvalError> {
+        self.verify_derived_state()?;
+        if !grid.matches_receptor_sites(&self.receptor_sites) {
+            return Err(EvalError::InvalidInput(
+                "AD4 receptor grid does not match prepared receptor sites",
+            ));
+        }
         let profile = *grid.profile();
         Ad4GridPoseEvaluator::new(self.ligand_model(ligand, profile, search_box)?, grid)
     }
@@ -287,5 +354,70 @@ mod tests {
             "{d:?} {g:?}"
         );
         assert_eq!(d.torsional_penalty, 0.2983);
+    }
+
+    #[test]
+    fn post_construction_mutations_and_wrong_receptor_grid_are_rejected() {
+        let (rec, lig) = (receptor(), ligand());
+        let prepared = PreparedAd4::new(&rec, &lig).unwrap();
+        let profile = Ad4Profile::default();
+        let box_spec = search_box();
+
+        let mut types = Vec::new();
+        for site in &prepared.ligand_sites {
+            if !types.contains(&site.atom_type) {
+                types.push(site.atom_type);
+            }
+        }
+        let matching_grid =
+            Ad4ReceptorGrid::new(&prepared.receptor_sites, &box_spec, 0.5, &profile, &types)
+                .unwrap();
+
+        // 1. Mutating ligand_sites charge or atom_type fails closed.
+        let mut mutated_lig_charge = prepared.clone();
+        mutated_lig_charge.ligand_sites[0].charge += 0.25;
+        assert!(mutated_lig_charge
+            .ligand_model(&lig, profile, box_spec)
+            .is_err());
+        assert!(mutated_lig_charge
+            .direct_evaluator(&lig, profile, box_spec)
+            .is_err());
+        assert!(mutated_lig_charge
+            .grid_evaluator(&lig, matching_grid.clone(), box_spec)
+            .is_err());
+
+        // 2. Clearing intra_pairs or altering torsion_count fails closed.
+        let mut mutated_pairs = prepared.clone();
+        mutated_pairs.intra_pairs.clear();
+        assert!(mutated_pairs
+            .direct_evaluator(&lig, profile, box_spec)
+            .is_err());
+        assert!(mutated_pairs
+            .grid_evaluator(&lig, matching_grid.clone(), box_spec)
+            .is_err());
+
+        let mut mutated_tors = prepared.clone();
+        mutated_tors.torsion_count += 1;
+        assert!(mutated_tors
+            .direct_evaluator(&lig, profile, box_spec)
+            .is_err());
+
+        // 3. Mutating receptor_sites fails closed in direct and grid evaluators.
+        let mut mutated_rec = prepared.clone();
+        mutated_rec.receptor_sites[0].charge += 0.1;
+        assert!(mutated_rec
+            .direct_evaluator(&lig, profile, box_spec)
+            .is_err());
+        assert!(mutated_rec
+            .grid_evaluator(&lig, matching_grid, box_spec)
+            .is_err());
+
+        // 4. A grid built for another receptor (same box, profile and probe types) is rejected.
+        let mut other_rec_sites = prepared.receptor_sites.clone();
+        other_rec_sites[0].position.x += 0.125;
+        let other_grid =
+            Ad4ReceptorGrid::new(&other_rec_sites, &box_spec, 0.5, &profile, &types).unwrap();
+        assert!(!other_grid.matches_receptor_sites(&prepared.receptor_sites));
+        assert!(prepared.grid_evaluator(&lig, other_grid, box_spec).is_err());
     }
 }

@@ -31,10 +31,68 @@ pub struct Ad4ReceptorGrid {
     probe_types: Vec<Ad4AtomType>,
     /// The weights and cutoff the maps were built with.
     profile: Ad4Profile,
+    receptor_site_count: usize,
+    receptor_fingerprint: [u64; 2],
     /// One map per entry of `probe_types`, `[k][j][i]` with x fastest.
     affinity: Vec<Vec<f64>>,
     elec: Vec<f64>,
     desolv: Vec<f64>,
+}
+
+fn canonical_f64_bits(value: f64) -> u64 {
+    if value == 0.0 {
+        0.0_f64.to_bits()
+    } else {
+        value.to_bits()
+    }
+}
+
+fn ad4_type_tag(atom_type: Ad4AtomType) -> u8 {
+    match atom_type {
+        Ad4AtomType::H => 0,
+        Ad4AtomType::HD => 1,
+        Ad4AtomType::HS => 2,
+        Ad4AtomType::C => 3,
+        Ad4AtomType::A => 4,
+        Ad4AtomType::N => 5,
+        Ad4AtomType::NA => 6,
+        Ad4AtomType::NS => 7,
+        Ad4AtomType::OA => 8,
+        Ad4AtomType::OS => 9,
+        Ad4AtomType::F => 10,
+        Ad4AtomType::Mg => 11,
+        Ad4AtomType::P => 12,
+        Ad4AtomType::SA => 13,
+        Ad4AtomType::S => 14,
+        Ad4AtomType::Cl => 15,
+        Ad4AtomType::Ca => 16,
+        Ad4AtomType::Mn => 17,
+        Ad4AtomType::Fe => 18,
+        Ad4AtomType::Zn => 19,
+        Ad4AtomType::Br => 20,
+        Ad4AtomType::I => 21,
+    }
+}
+
+fn receptor_sites_fingerprint(sites: &[Ad4Site]) -> [u64; 2] {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            h1 = (h1 ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b);
+            h2 = h2.rotate_left(13);
+        }
+    };
+    feed(&(sites.len() as u64).to_le_bytes());
+    for site in sites {
+        feed(&canonical_f64_bits(site.position.x).to_le_bytes());
+        feed(&canonical_f64_bits(site.position.y).to_le_bytes());
+        feed(&canonical_f64_bits(site.position.z).to_le_bytes());
+        feed(&[ad4_type_tag(site.atom_type)]);
+        feed(&canonical_f64_bits(site.charge).to_le_bytes());
+    }
+    [h1, h2]
 }
 
 /// Upper bound on temporary `f64` values allocated across concurrent worker
@@ -307,10 +365,35 @@ impl Ad4ReceptorGrid {
             nodes,
             probe_types: probe_types.to_vec(),
             profile: *profile,
+            receptor_site_count: receptor_sites.len(),
+            receptor_fingerprint: receptor_sites_fingerprint(receptor_sites),
             affinity,
             elec,
             desolv,
         })
+    }
+
+    pub fn receptor_site_count(&self) -> usize {
+        self.receptor_site_count
+    }
+
+    pub fn receptor_fingerprint(&self) -> [u64; 2] {
+        self.receptor_fingerprint
+    }
+
+    /// Returns `true` only if `receptor_sites` are all finite and match the
+    /// exact site slice used to build this grid.
+    pub fn matches_receptor_sites(&self, receptor_sites: &[Ad4Site]) -> bool {
+        if receptor_sites.len() != self.receptor_site_count {
+            return false;
+        }
+        if receptor_sites
+            .iter()
+            .any(|s| !s.position.is_finite() || !s.charge.is_finite())
+        {
+            return false;
+        }
+        receptor_sites_fingerprint(receptor_sites) == self.receptor_fingerprint
     }
 
     pub fn spacing_angstrom(&self) -> f64 {
