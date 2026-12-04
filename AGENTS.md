@@ -85,6 +85,35 @@ and errors. The five CPU crates forbid unsafe code, and their interfaces
 remain experimental. The CLI builds without a GPU or CUDA toolkit. A requested
 CUDA backend must fail explicitly when unavailable.
 
+## Deployment and hardware-portability invariants
+
+Follow the product requirements in [PROJECT.md](PROJECT.md) and the
+[WS30 portable deployment contract](docs/workstreams/30-portable-deployment.md).
+Preserve a compiler-free user installation target: one native executable per
+qualified OS/CPU target, with embedded Rust PTX and distributable validated
+parameter data. Keep kernel regeneration maintainer-only. No mandatory
+CUDA Toolkit, nvcc, external docking programs, Python/Conda, RDKit/Meeko or
+network for qualified native workflows. CPU execution must not discover or
+load CUDA when explicitly selected. An explicit CUDA request must fail closed
+if unavailable; do not silently substitute CPU or reduce scientific work.
+
+Maintain a generic qualified PTX baseline and use capability-based device
+selection (actual compute capability, features, launch and memory limits).
+No GPU-name-specific scientific path or mandatory per-device rebuild.
+Optional specialized artifacts must share the reviewed source/ABI, be
+versioned and bundled, and pass independent numerical and real-hardware
+qualification. Operational choices stay internal; record actual backend,
+kernel/hash, precision and resolved policy. Do not promise universal GPU or
+OS support from successful compilation or a single device test.
+
+Minimize external build/runtime dependencies; justify and pin new crates,
+audit transitive licenses and parameter-data rights, and preserve
+locked/offline provisioning. Do not trade correctness or safe standard
+libraries for an artificial zero-dependency count. Distinguish current support
+from release targets; public packaging requires the existing FD-013 license,
+clean-machine and reproducibility gates. Extend the existing #31/#50–52
+workstreams instead of creating duplicate release or scheduler infrastructure.
+
 ## Scientific and chemistry invariants
 
 - Measure coordinates in angstroms and angles in radians. Define gradients
