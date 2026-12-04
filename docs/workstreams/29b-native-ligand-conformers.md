@@ -1,7 +1,11 @@
 # WS29-B [P0/P1] — 3D conformer sampling and molecular geometry force field
 
-Parent [#60](https://github.com/eightmm/FerrumDock/pull/60). Design-only.
-Baseline 1b5f07a9. Depends on A where native raw graph needed; first accept
+Parent [#60](https://github.com/eightmm/FerrumDock/pull/60). Status: the B01
+torsion-sampling foundation, the B02/B03 isolated geometry-restraint objective
+and the B05 tests are implemented in `crates/fd-optim/src/conformer.rs` (Wave
+O29, see [implementation status](#implementation-status)); embedding from a
+raw graph, Cartesian ring/fragment sampling (B04), a named force field and any
+CUDA port are not. Baseline 1b5f07a9. Depends on A where native raw graph needed; first accept
 existing validated prepared ligand plus authoritative all-atom data for
 models requiring it. Reuse fd-core pose/kinematics, fd-optim sampling,
 local solvers, RMSD and stereo/roundtrip. #38 owns docking initialization
@@ -76,3 +80,22 @@ constraints. Test ring-rich conformer diversity, no native-label leakage,
 valid geometry yield, aligned RMSD and downstream pose recovery at matched
 total work vs random starts and pinned ETKDG/MMFF. No CUDA port until G
 measures actual bottleneck and reference passes. No default promotion here.
+## Implementation status
+
+Library only, CPU FP64, zero new dependencies, `#![forbid(unsafe_code)]`;
+`crates/fd-optim/src/conformer.rs` and `crates/fd-optim/tests/ws29b_conformers.rs`.
+No CLI, docking or default behavior changed.
+
+| Item | State |
+| --- | --- |
+| B01 deterministic torsion sampler | Candidate `k` is a pure function of `(seed, k)` (scrambled Halton angle per torsion over `fd_core::MolecularKinematics`); candidate 0 is the unchanged input conformer; no translation or orientation search. Torsion rotation preserves bond lengths, angles, ring geometry, stereocenters and atom order (tested on a fixture with a stereocenter, a five-membered ring and three nested torsions). It does not sample puckering or rigid-fragment motion, and torsion priors are not implemented (uniform scrambled coverage only). |
+| B01 retention | `retain_diverse` processes candidates by ascending index, so the retained set is identical for any arrival order (tested with reversed and shuffled input and a duplicate-index error). Validity (finite, no clash between atoms three or more bonds apart), an optional same-model energy window and greedy diversity by symmetry-aware aligned RMSD; every candidate has exactly one recorded fate and a shortfall is reported, never filled. If the input conformer is invalid it is not kept. |
+| B01 RMSD | `kabsch_align`, `aligned_rmsd`, `symmetry_aligned_rmsd`: Horn quaternion superposition, so the rotation is always proper (`det = +1`). A mirror image of a chiral set is not superposed onto it; a planar set is, because its mirror image is a rotation. Isolated-conformer RMSD only; the receptor-frame docking RMSD is unchanged. Automorphisms are supplied by the caller (for example from `rmsd::AutomorphismGroup`). |
+| B02/B03 geometry objective | `GeometryModel` (`fd-internal-geometry-restraint-v1`): harmonic bond and angle, periodic torsion, out-of-plane planarity, 12-6 Lennard-Jones and Coulomb with 1-2/1-3 excluded, 1-4 scaled and a constant dielectric. Every parameter is the caller's; every bond and angle of the graph must have a term (`MissingParameter` otherwise); torsions and planarity are an explicit list and are never inferred. `restraints_from_reference` derives bonded minima from a reference geometry. It is **not** UFF or MMFF and makes no parity claim: there is no pinned external oracle, no parameter table and no atom typing. |
+| Cartesian gradient and gauge | Exact analytic `dE/dx` per term over `3 * N` coordinates, checked against central finite differences for every term separately and the aggregate (worst error 3.8e-8 over four displaced geometries, bound 1e-6), plus closed-form checks of the non-bonded forms and a dihedral sign convention. Net force and torque vanish (`gauge_residual`); the existing L-BFGS reference stays in the internal-coordinate subspace (`minimize_geometry` reports centroid drift). Coincident atoms, a linear angle, a collinear dihedral axis, a degenerate plane and non-finite input are `EvalError`s, not clamps. |
+| Reference oracle, UFF/MMFF, stretch-bend | open |
+| B02 atom typing, charges, all-atom H authority from prepared chemistry | open: the objective takes caller-supplied parameters and has no `fd-chem` coupling |
+| B04 Cartesian refinement, ring/fragment perturbation, convergence-vs-truncation retention policy | open |
+| Embedding from a raw graph (distance geometry), ETKDG/MMFF comparison, docking-recovery benchmark | open |
+| CUDA port | not started; gated on measuring a bottleneck and passing the reference |
+| #55 persistence of seed, model, parameters and termination | open |
