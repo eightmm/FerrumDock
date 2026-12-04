@@ -6,7 +6,7 @@ use std::io::{self, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use fd_chem::ensemble::{EnsembleMember, LigandEnsemble, LogicalStartId, ReceptorEnsemble};
-use fd_chem::{parse_manifest, sha256_hex};
+use fd_chem::{parse_manifest, sha256_hex, PreparedMolecule};
 use fd_cli::cpu_runtime::{heavy_atom_indices, FEASIBILITY_BOX_TOLERANCE_ANGSTROM};
 use fd_core::{ScoreDirection, Vec3};
 use fd_optim::mc_search::SearchBoxBounds;
@@ -16,12 +16,12 @@ use fd_optim::rmsd::{
 };
 use fd_scoring::{EnergyBreakdown, EvaluationMode, ReportedScore};
 
+use crate::ensemble_policy::{AdaptiveQuotas, BroadRank, PairDecision, Stage};
 use crate::manifest::json_escape;
 use crate::writer::{format_poses_pdbqt, OutputMetadata, PoseOutputRecord};
 
 const SCHEMA: &str = "fd-dock-ensemble-v1";
 const WORK_LEDGER: &str = "work-ledger.jsonl";
-const SEARCH_STAGE: &str = "grid-search";
 const RANK_STAGE: &str = "matched-direct-rescore";
 
 type OutputResult<T> = Result<T, (u8, String)>;
@@ -56,6 +56,8 @@ impl SearchEvaluations {
 }
 
 pub(crate) struct StartRecord {
+    pub(crate) stage: Stage,
+    pub(crate) unsupported: bool,
     pub(crate) id: LogicalStartId,
     pub(crate) receptor_index: usize,
     pub(crate) ligand_index: usize,
@@ -67,7 +69,37 @@ pub(crate) struct StartRecord {
     pub(crate) error: Option<String>,
 }
 
+impl StartRecord {
+    pub(crate) fn bounded_pose_miss(&self) -> bool {
+        if self.unsupported
+            || self.grid_identity.is_none()
+            || self.proposals.is_none()
+            || !matches!(self.search_evaluations, SearchEvaluations::Known(n) if n > 0)
+        {
+            return false;
+        }
+        // The MC adapter reports this exact diagnostic after a successful
+        // search with an initialized chain and an empty feasible archive.
+        // Failed initialization can also hide evaluator errors.
+        matches!(
+            (self.error.as_deref(), self.direct_evaluations),
+            (
+                Some("no_valid_pose: NoFeasiblePoses with zero feasible candidates"),
+                0
+            ) | (
+                Some(
+                    "adaptive candidate rejected: infeasible"
+                        | "adaptive candidate rejected: invalid-geometry"
+                ),
+                1
+            )
+        )
+    }
+}
+
 pub(crate) struct RunProvenance {
+    pub(crate) adaptive: Option<AdaptiveQuotas>,
+    pub(crate) pairs: Vec<PairDecision>,
     pub(crate) backend: String,
     pub(crate) resident_mc: bool,
     pub(crate) seed: u64,
@@ -388,32 +420,49 @@ impl PairCandidate {
 fn validate_ledger(
     receptors: &ReceptorEnsemble,
     ligands: &LigandEnsemble,
-    starts_per_pair: usize,
+    run: &RunProvenance,
     starts: &[StartRecord],
     candidates: &[PairCandidate],
 ) -> OutputResult<Vec<usize>> {
-    let planned = receptors
-        .members
-        .len()
-        .checked_mul(ligands.members.len())
-        .and_then(|pairs| pairs.checked_mul(starts_per_pair));
-    if starts.is_empty() || planned != Some(starts.len()) {
+    let mut expected = BTreeSet::new();
+    let first_stage = if run.adaptive.is_some() {
+        Stage::Broad
+    } else {
+        Stage::Equal
+    };
+    for r in 0..receptors.members.len() {
+        for l in 0..ligands.members.len() {
+            expected.extend((0..run.starts_per_pair).map(|i| (r, l, first_stage, i)));
+        }
+    }
+    if let Some(q) = run.adaptive {
+        let kept = run.pairs.iter().filter(|pair| pair.kept());
+        if kept.clone().count() > q.pairs
+            || run.pairs.len() != receptors.members.len() * ligands.members.len()
+        {
+            return Err(exec_err(
+                "barrier pair decisions do not match the reservation",
+            ));
+        }
+        for pair in kept {
+            expected.extend((0..q.starts).map(|i| (pair.receptor, pair.ligand, Stage::Focused, i)));
+        }
+    }
+    if starts.is_empty() || starts.len() != expected.len() {
         return Err(exec_err(
             "ensemble start ledger does not cover the planned pairs and starts",
         ));
     }
-    let mut start_ids = BTreeSet::new();
     for start in starts {
-        if start.id.start_index >= starts_per_pair
-            || !start_ids.insert((
-                start.receptor_index,
-                start.ligand_index,
-                start.id.start_index,
-            ))
-            || receptors
-                .members
-                .get(start.receptor_index)
-                .is_none_or(|m| m.member_id != start.id.pair_id.receptor_member_id)
+        if !expected.remove(&(
+            start.receptor_index,
+            start.ligand_index,
+            start.stage,
+            start.id.start_index,
+        )) || receptors
+            .members
+            .get(start.receptor_index)
+            .is_none_or(|m| m.member_id != start.id.pair_id.receptor_member_id)
             || ligands
                 .members
                 .get(start.ligand_index)
@@ -439,6 +488,16 @@ fn validate_ledger(
             ));
         }
         counts[candidate.start_ordinal] += 1;
+    }
+    if run.adaptive.is_some()
+        && starts.iter().zip(&counts).any(|(start, &count)| {
+            count != usize::from(start.error.is_none())
+                || (count == 1 && (start.direct_evaluations != 1 || start.unsupported))
+        })
+    {
+        return Err(exec_err(
+            "adaptive terminal outcome does not match candidate evidence",
+        ));
     }
     Ok(counts)
 }
@@ -524,11 +583,12 @@ fn geometry_json(report: &PoseGeometryReport) -> String {
 
 fn start_identity(ordinal: usize, start: &StartRecord) -> String {
     let mut fields = format!(
-        r#""start_ordinal":{ordinal},"receptor_member_id":{},"ligand_member_id":{},"seed":{},"start_index":{},"stage":"{SEARCH_STAGE}","attempt":1"#,
+        r#""start_ordinal":{ordinal},"receptor_member_id":{},"ligand_member_id":{},"seed":{},"start_index":{},"stage":"{}","attempt":1"#,
         json_escape(&start.id.pair_id.receptor_member_id),
         json_escape(&start.id.pair_id.ligand_member_id),
         start.id.seed,
-        start.id.start_index
+        start.id.start_index,
+        start.stage.name()
     );
     if let Some(device) = start.cuda_device_ordinal {
         fields.push_str(&format!(r#","cuda_device_ordinal":{device}"#));
@@ -537,7 +597,9 @@ fn start_identity(ordinal: usize, start: &StartRecord) -> String {
 }
 
 fn terminal_start(ordinal: usize, start: &StartRecord, count: usize) -> String {
-    let status = if start.error.is_some() {
+    let status = if start.stage != Stage::Equal && start.unsupported {
+        "unsupported"
+    } else if start.error.is_some() {
         "failed"
     } else if count == 0 {
         "no-candidates"
@@ -625,21 +687,20 @@ struct PosePool<'a> {
     pose_limit: usize,
 }
 
-impl PosePool<'_> {
-    fn select(
-        &mut self,
-        candidate: &mut PairCandidate,
-        start: &StartRecord,
-        member: &EnsembleMember,
+impl PairCandidate {
+    fn check_geometry(
+        &self,
+        molecule: &PreparedMolecule,
         heavy_map: &[usize],
-    ) -> OutputResult<CandidateOutcome> {
-        if !candidate.score_inputs_valid() {
-            return Ok(CandidateOutcome::new("invalid-score"));
+        bounds: SearchBoxBounds,
+        geometry_config: &GeometryCheckConfig,
+    ) -> (CandidateOutcome, Option<Vec<Vec3>>) {
+        if !self.score_inputs_valid() {
+            return (CandidateOutcome::new("invalid-score"), None);
         }
-        let molecule = &member.molecule;
-        let pose = &mut candidate.original;
+        let pose = &self.original;
         if pose.coords.len() != molecule.atoms.len() {
-            return Ok(CandidateOutcome::new("invalid-coordinate-count"));
+            return (CandidateOutcome::new("invalid-coordinate-count"), None);
         }
         let reference: Vec<_> = molecule
             .atoms
@@ -660,27 +721,63 @@ impl PosePool<'_> {
             Some(&reference),
             &bonds,
             None,
-            &self.geometry_config,
+            geometry_config,
         ) {
             Ok(report) => {
                 outcome.geometry = Some(geometry_json(&report));
                 if !report.valid {
-                    return Ok(outcome);
+                    return (outcome, None);
                 }
             }
             Err(reason) => {
                 outcome.error = Some(reason.to_string());
-                return Ok(outcome);
+                return (outcome, None);
             }
         }
         let heavy: Vec<_> = heavy_map.iter().map(|&index| pose.coords[index]).collect();
-        outcome.checked_box_violation = self.bounds.max_violation(&heavy);
-        if !pose.feasible
-            || outcome.checked_box_violation > self.bounds.feasibility_tolerance_angstrom
-        {
+        outcome.checked_box_violation = bounds.max_violation(&heavy);
+        if !pose.feasible || outcome.checked_box_violation > bounds.feasibility_tolerance_angstrom {
             outcome.status = "infeasible";
-            return Ok(outcome);
+            return (outcome, None);
         }
+        (outcome, Some(heavy))
+    }
+
+    pub(crate) fn validate_for_barrier(
+        &self,
+        molecule: &PreparedMolecule,
+        heavy: &[usize],
+        mut bounds: SearchBoxBounds,
+    ) -> OutputResult<()> {
+        bounds.feasibility_tolerance_angstrom = FEASIBILITY_BOX_TOLERANCE_ANGSTROM;
+        let (outcome, coords) =
+            self.check_geometry(molecule, heavy, bounds, &GeometryCheckConfig::default());
+        coords.map(|_| ()).ok_or_else(|| {
+            let mut message = format!("adaptive candidate rejected: {}", outcome.status);
+            if let Some(error) = outcome.error {
+                message.push_str(": ");
+                message.push_str(&error);
+            }
+            exec_err(message)
+        })
+    }
+}
+
+impl PosePool<'_> {
+    fn select(
+        &mut self,
+        candidate: &mut PairCandidate,
+        start: &StartRecord,
+        member: &EnsembleMember,
+        heavy_map: &[usize],
+    ) -> OutputResult<CandidateOutcome> {
+        let molecule = &member.molecule;
+        let (mut outcome, heavy) =
+            candidate.check_geometry(molecule, heavy_map, self.bounds, &self.geometry_config);
+        let Some(heavy) = heavy else {
+            return Ok(outcome);
+        };
+        let pose = &mut candidate.original;
         let basin = first_matching_basin(&self.basins, &heavy, self.metric)?;
         let existing_rank = self
             .basins
@@ -765,14 +862,62 @@ impl PosePool<'_> {
     }
 }
 
+fn rank_order(a: &PairCandidate, b: &PairCandidate, starts: &[StartRecord]) -> std::cmp::Ordering {
+    a.rank_energy()
+        .total_cmp(&b.rank_energy())
+        .then_with(|| starts[a.start_ordinal].id.cmp(&starts[b.start_ordinal].id))
+        .then_with(|| {
+            starts[a.start_ordinal]
+                .stage
+                .cmp(&starts[b.start_ordinal].stage)
+        })
+        .then_with(|| a.source_key().cmp(&b.source_key()))
+}
+
 fn energy_sorted(mut candidates: Vec<PairCandidate>, starts: &[StartRecord]) -> Vec<PairCandidate> {
-    candidates.sort_unstable_by(|a, b| {
-        a.rank_energy()
-            .total_cmp(&b.rank_energy())
-            .then_with(|| starts[a.start_ordinal].id.cmp(&starts[b.start_ordinal].id))
-            .then_with(|| a.source_key().cmp(&b.source_key()))
-    });
+    candidates.sort_unstable_by(|a, b| rank_order(a, b, starts));
     candidates
+}
+
+// Each start has already passed the final score/geometry/box checks. Use
+// canonical heavy-atom order and the output metric to compare pair leaders.
+pub(crate) fn broad_ranks(
+    candidates: &[PairCandidate],
+    starts: &[StartRecord],
+    ligands: &LigandEnsemble,
+    metric: &RmsdMetric,
+) -> OutputResult<BTreeMap<(usize, usize), BroadRank>> {
+    let maps = heavy_maps(ligands)?;
+    let mut ordered: Vec<_> = candidates.iter().collect();
+    ordered.sort_unstable_by(|a, b| rank_order(a, b, starts));
+    let mut ranks = BTreeMap::new();
+    let mut basins = Vec::new();
+    for c in ordered {
+        let key = (c.receptor_index, c.ligand_index);
+        if ranks.contains_key(&key) {
+            continue;
+        }
+        let heavy = maps[c.ligand_index]
+            .iter()
+            .map(|&i| c.original.coords[i])
+            .collect::<Vec<_>>();
+        let basin = first_matching_basin(&basins, &heavy, metric)?;
+        if basin == basins.len() {
+            basins.push(Basin {
+                center: heavy,
+                best_by_receptor: BTreeMap::new(),
+            });
+        }
+        ranks.insert(
+            key,
+            BroadRank {
+                energy: c.rank_energy(),
+                basin: basin + 1,
+                ordinal: c.start_ordinal,
+            },
+        );
+    }
+    Ok(ranks)
 }
 
 fn request_identity(
@@ -786,9 +931,16 @@ fn request_identity(
     } else {
         ""
     };
+    let allocation = match run.adaptive {
+        None => format!(r#""starts_per_pair":{}"#, run.starts_per_pair),
+        Some(q) => format!(
+            r#""ensemble_policy":"adaptive","stage1_starts":{},"stage2_starts":{},"stage2_pairs":{},"exploratory_pairs":{}"#,
+            run.starts_per_pair, q.starts, q.pairs, q.exploratory
+        ),
+    };
     let config = format!(
         concat!(
-            r#"{{"backend":{},"seed":{},"spacing_angstrom":{},"mc_steps":{},"local_evals":{},"starts_per_pair":{},"#,
+            r#"{{"backend":{},"seed":{},"spacing_angstrom":{},"mc_steps":{},"local_evals":{},{},"#,
             r#""max_proposals":{},"max_evaluations":{},"reserved_proposals":{},"reserved_evaluations":{},"num_modes":{},"optimizer":"opt00","strategy":"mc"{}}}"#
         ),
         json_escape(&run.backend),
@@ -796,7 +948,7 @@ fn request_identity(
         run.spacing,
         run.mc_steps,
         run.local_evals,
-        run.starts_per_pair,
+        allocation,
         run.max_proposals,
         run.max_evaluations,
         run.reserved_proposals,
@@ -819,9 +971,24 @@ fn request_identity(
     (config, request_id)
 }
 
+fn pair_json(pair: &PairDecision) -> String {
+    format!(
+        r#"{{"receptor_member_id":{},"ligand_member_id":{},"stage1_best_rank_energy":{},"stage1_best_start_ordinal":{},"stage1_basin":{},"decision":"{}","status":{}}}"#,
+        json_escape(&pair.id.receptor_member_id),
+        json_escape(&pair.id.ligand_member_id),
+        number(pair.rank.map_or(f64::NAN, |r| r.energy)),
+        optional_number(pair.rank.map(|r| r.ordinal)),
+        optional_number(pair.rank.map(|r| r.basin)),
+        pair.decision.name(),
+        optional_text(pair.status)
+    )
+}
+
 pub(crate) struct WorkLedger {
     root: PathBuf,
     file: std::sync::Mutex<Option<File>>,
+    #[cfg(test)]
+    interrupt_after_focused_dispatch: bool,
 }
 
 fn parent_dir(path: &Path) -> &Path {
@@ -873,6 +1040,8 @@ impl WorkLedger {
         Ok(Self {
             root: root.to_owned(),
             file: std::sync::Mutex::new(Some(file)),
+            #[cfg(test)]
+            interrupt_after_focused_dispatch: false,
         })
     }
 
@@ -899,6 +1068,35 @@ impl WorkLedger {
         Ok(())
     }
 
+    fn planned_rows(starts: &[StartRecord], first: usize) -> String {
+        starts
+            .iter()
+            .enumerate()
+            .map(|(i, start)| format!("{{{}}}", start_identity(first + i, start)))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    pub(crate) fn barrier(
+        &self,
+        pairs: &[PairDecision],
+        first: usize,
+        starts: &[StartRecord],
+    ) -> OutputResult<()> {
+        self.append(format!(
+            r#"{{"event":"barrier","pairs":[{}],"starts":[{}]}}"#,
+            pairs.iter().map(pair_json).collect::<Vec<_>>().join(","),
+            Self::planned_rows(starts, first)
+        ))
+    }
+
+    pub(crate) fn pair_terminal(&self, pair: &PairDecision) -> OutputResult<()> {
+        self.append(format!(
+            r#"{{"event":"pair-terminal","pair":{}}}"#,
+            pair_json(pair)
+        ))
+    }
+
     pub(crate) fn plan(
         &self,
         receptors: &ReceptorEnsemble,
@@ -908,18 +1106,20 @@ impl WorkLedger {
         metric: &RmsdMetric,
     ) -> OutputResult<()> {
         let (config, request_id) = request_identity(receptors, ligands, run, metric);
-        let rows: Vec<_> = starts
-            .iter()
-            .enumerate()
-            .map(|(ordinal, start)| format!("{{{}}}", start_identity(ordinal, start)))
-            .collect();
+        let rows = Self::planned_rows(starts, 0);
+        let total = starts.len() + run.adaptive.map_or(0, |q| q.pairs * q.starts);
         self.append(format!(r#"{{"schema":"fd-dock-ensemble-work-v1","event":"reservation","request_id":"{request_id}","config":{config},"per_start_reserved_proposals":{},"per_start_reserved_evaluations":{},"starts":[{}]}}"#,
-            run.reserved_proposals / starts.len() as u64, run.reserved_evaluations / starts.len() as u64, rows.join(",")))
+            run.reserved_proposals / total as u64, run.reserved_evaluations / total as u64, rows))
     }
 
     pub(crate) fn dispatch(&self, ordinal: usize, start: &StartRecord) -> OutputResult<()> {
         self.append(format!(r#"{{"event":"dispatch",{},"grid_identity":{},"outcome":"unknown","search_evaluations":null,"proposals":null,"direct_evaluations":null}}"#,
-            start_identity(ordinal, start), optional_text(start.grid_identity.as_deref())))
+            start_identity(ordinal, start), optional_text(start.grid_identity.as_deref())))?;
+        #[cfg(test)]
+        if self.interrupt_after_focused_dispatch && start.stage == Stage::Focused {
+            return Err(exec_err("interrupted after durable focused dispatch"));
+        }
+        Ok(())
     }
 
     pub(crate) fn terminal(
@@ -965,7 +1165,7 @@ pub(crate) fn publish(
     search_box.validate().map_err(exec_err)?;
     let mut bounds = SearchBoxBounds::new(search_box.center, search_box.size).map_err(exec_err)?;
     bounds.feasibility_tolerance_angstrom = FEASIBILITY_BOX_TOLERANCE_ANGSTROM;
-    let counts = validate_ledger(receptors, ligands, run.starts_per_pair, starts, &candidates)?;
+    let counts = validate_ledger(receptors, ligands, run, starts, &candidates)?;
     let heavy_maps = heavy_maps(ligands)?;
     if let RmsdMetric::SymmetryAware(group) = metric {
         if group.atom_count != heavy_maps[0].len() || group.permutations.is_empty() {
@@ -981,7 +1181,7 @@ pub(crate) fn publish(
     let (config, request_id) = request_identity(receptors, ligands, run, metric);
     writeln!(out, "{{\n  \"schema\": \"{SCHEMA}\",\n  \"request_id\": \"{request_id}\",\n  \"work_ledger\": \"{WORK_LEDGER}\",\n  \"config\": {config},").map_err(io)?;
     writeln!(out, concat!(r#"  "frame":{},"search_box":{{"center_angstrom":[{},{},{}],"size_angstrom":[{},{},{}],"penalty_stiffness":{}}},"#,
-        "\n", r#"  "rank_policy":{{"scoring_profile":"vina","stage":"{}","quantity":"direct_intermolecular_plus_intramolecular","units":"kcal/mol","direction":"lower-is-better","intra_reference":"none","includes_search_penalties":false}},"#,
+        "\n", r#"  "rank_policy":{{"scoring_profile":"vina","stage":"{}","quantity":"direct_intermolecular_plus_intramolecular","units":"kcal/mol","direction":"lower-is-better","intra_reference":"none","includes_search_penalties":false,"includes_receptor_conformational_energy":false,"caveat":"Empirical receptor-ligand interaction plus ligand strain (raw intramolecular energy) under the Vina profile. Estimating binding free energy requires additional terms, including the omitted receptor conformational energy."}},"#,
         "\n", r#"  "clustering":{{"metric":{},"exact":true,"frame":"receptor","cutoff_angstrom":{},"assignment":"first-basin-strictly-below-cutoff","retention":"best-per-receptor-per-basin"}},"#,
         "\n", r#"  "validation":{{"bond_length_tolerance_angstrom":{},"min_interatomic_distance_angstrom":{},"heavy_box_tolerance_angstrom":{}}},"#),
         json_escape(&receptors.frame), search_box.center.x, search_box.center.y, search_box.center.z,
@@ -1006,6 +1206,10 @@ pub(crate) fn publish(
         (&ligands.manifest_bytes, &ligands.manifest_sha256),
         &ligands.members,
     )?;
+    if run.adaptive.is_some() {
+        let rows = run.pairs.iter().map(pair_json).collect::<Vec<_>>();
+        writeln!(out, r#"  "pairs":[{}],"#, rows.join(",")).map_err(io)?;
+    }
     write_starts(&mut out, starts, &counts).map_err(io)?;
 
     let mut pool = PosePool {
@@ -1049,7 +1253,7 @@ pub(crate) fn publish(
             r#""source_rmsd_from_best_angstrom":{},"source_feasible":{},"source_max_box_violation_angstrom":{},"checked_heavy_box_violation_angstrom":{},"#,
             r#""original_report":{},"direct":{},"rank_energy":{},"geometry":{},"status":"{status}","error":{},"selection":{}}}"#),
             candidate.start_ordinal, json_escape(&start.id.pair_id.receptor_member_id), json_escape(&start.id.pair_id.ligand_member_id),
-            start.id.seed, start.id.start_index, SEARCH_STAGE, RANK_STAGE, candidate.original.candidate_id, candidate.original.chain_id,
+            start.id.seed, start.id.start_index, start.stage.name(), RANK_STAGE, candidate.original.candidate_id, candidate.original.chain_id,
             candidate.original.proposal_index, number(original_rmsd), candidate.original.feasible, number(candidate.original.max_box_violation),
             number(checked_box_violation), original_score_json(&candidate.original.score), direct_score_json(&candidate.direct),
             number(candidate.rank_energy()), geometry.as_deref().unwrap_or("null"), optional_text(error.as_deref()), selection.as_deref().unwrap_or("null"),
@@ -1057,7 +1261,17 @@ pub(crate) fn publish(
     }
 
     let poses_written = pool.poses_written;
-    let failed_starts = starts.iter().filter(|start| start.error.is_some()).count();
+    let unsuccessful = starts.iter().filter(|start| start.error.is_some()).count();
+    let unsupported_starts = starts
+        .iter()
+        .filter(|s| s.stage != Stage::Equal && s.unsupported)
+        .count();
+    let failed_starts = unsuccessful - unsupported_starts;
+    let adaptive_summary = if run.adaptive.is_some() {
+        format!(r#""unsupported_starts":{unsupported_starts},"#)
+    } else {
+        String::new()
+    };
     let no_candidate_starts = starts
         .iter()
         .zip(&counts)
@@ -1065,7 +1279,7 @@ pub(crate) fn publish(
         .count();
     let status = if poses_written == 0 {
         "failed"
-    } else if failed_starts + no_candidate_starts + rejected > 0 {
+    } else if unsuccessful + no_candidate_starts + rejected > 0 {
         "partial"
     } else {
         "complete"
@@ -1094,9 +1308,9 @@ pub(crate) fn publish(
     let direct_evaluations: u128 = starts.iter().map(|s| s.direct_evaluations as u128).sum();
     writeln!(out, concat!("\n  ],\n",
         r#"  "actual_effort":{{"search_evaluations":{},"proposals":{},"direct_evaluations":{direct_evaluations}}},"#, "\n",
-        r#"  "summary":{{"status":"{status}","starts":{},"failed_starts":{failed_starts},"no_candidate_starts":{no_candidate_starts},"rejected_candidates":{rejected},"basins":{},"poses_written":{poses_written}}}"#, "\n}}"),
+        r#"  "summary":{{"status":"{status}","starts":{},{adaptive_summary}"failed_starts":{failed_starts},"no_candidate_starts":{no_candidate_starts},"rejected_candidates":{rejected},"basins":{},"poses_written":{poses_written}}}"#, "\n}}"),
         evaluations, proposals, starts.len(), pool.basins.len(),
-        direct_evaluations = direct_evaluations, status = status, failed_starts = failed_starts,
+        direct_evaluations = direct_evaluations, status = status, failed_starts = failed_starts, adaptive_summary = adaptive_summary,
         no_candidate_starts = no_candidate_starts, rejected = rejected, poses_written = poses_written).map_err(io)?;
     out.flush()
         .and_then(|()| out.get_ref().sync_all())
@@ -1148,7 +1362,8 @@ mod tests {
             let ligand = include_str!("../../../fixtures/rigid_ligand.pdbqt");
             let ligand_manifest = include_str!("../../../fixtures/rigid_ligand.fdmol");
             let receptor_variant = receptor
-                .replace("   3.400  -0.780", "   3.100  -0.780")
+                .replace("   3.400  -0.780   1.220", "   1.535  -0.136   2.416")
+                .replace("   3.720  -1.250   2.000", "   1.857  -0.630   3.181")
                 .replace('\n', "\r\n");
             let atom_lines: Vec<_> = ligand
                 .lines()
@@ -1164,7 +1379,8 @@ mod tests {
                     .join("\n")
             );
             let header = "fdensemble-v1\nstate_id=test-state\nframe=test-frame\ncenter=0,0,0\nsize=30,30,30\n";
-            let mut receptors = format!("{header}role=receptor\nreference=r-a\nmobile atom107\n");
+            let mut receptors =
+                format!("{header}role=receptor\nreference=r-a\nmobile atom107\nmobile atom108\n");
             let mut ligands = format!("{header}role=ligand\nreference=l-z\n");
             for (id, pdbqt, manifest, fixture_name) in [
                 ("r-a", receptor, receptor_manifest, "mini_receptor"),
@@ -1223,6 +1439,8 @@ mod tests {
             );
             let run = RunProvenance {
                 resident_mc: false,
+                adaptive: None,
+                pairs: Vec::new(),
                 backend: "cpu-f64".into(),
                 seed: 42,
                 spacing: 0.375,
@@ -1277,6 +1495,8 @@ mod tests {
                     let ligand_index = ordinal % 2;
                     StartRecord {
                         cuda_device_ordinal: None,
+                        stage: Stage::Equal,
+                        unsupported: false,
                         id: LogicalStartId {
                             pair_id: PairId {
                                 receptor_member_id: self.receptors.members[receptor_index]
@@ -1453,6 +1673,11 @@ mod tests {
             2
         );
         let json = manifest(&root);
+        let rank = field(&json, "rank_policy");
+        assert!(fs::read_to_string(root.join("manifest.json"))
+            .unwrap()
+            .contains(r#""includes_receptor_conformational_energy":false"#));
+        assert!(text(field(rank, "caveat")).contains("ligand strain"));
         let candidates = array(field(&json, "candidates"));
         let best = &candidates[0];
         assert_eq!(numeric(field(best, "source_candidate_id")), 2.0);
@@ -1746,6 +1971,208 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_barrier_uses_matched_direct_pair_leaders_and_rechecks_pose_feasibility() {
+        let inputs = TestInputs::new();
+        let mut better = inputs.candidate(2, 2, -7.0, -7.0);
+        better.direct.intermolecular = -3.0;
+        better.direct.intramolecular = -4.0;
+        better.direct.constraint_penalty = 100.0;
+        better.direct.search_objective = 93.0;
+        let worse = inputs.candidate(0, 1, -1.0, -5.0);
+        assert!(worse.original.score.reported_score < better.original.score.reported_score);
+        let ranks = broad_ranks(
+            &[worse, better],
+            &inputs.starts(),
+            &inputs.ligands,
+            &inputs.metric,
+        )
+        .unwrap();
+        assert_eq!(ranks[&(1, 0)].energy, -7.0);
+        assert_eq!(ranks[&(1, 0)].ordinal, 2);
+        assert_eq!(ranks[&(0, 0)].energy, -5.0);
+        let mut candidate = inputs.candidate(0, 1, 0.0, -100.0);
+        let molecule = &inputs.ligands.members[0].molecule;
+        let heavy = heavy_atom_indices(molecule);
+        let bounds = SearchBoxBounds::new(Vec3::ZERO, Vec3::new(30., 30., 30.)).unwrap();
+        candidate
+            .validate_for_barrier(molecule, &heavy, bounds)
+            .unwrap();
+        for pos in &mut candidate.original.coords {
+            pos.x += 50.;
+        }
+        assert!(candidate.original.feasible);
+        assert!(candidate
+            .validate_for_barrier(molecule, &heavy, bounds)
+            .unwrap_err()
+            .1
+            .contains("infeasible"));
+    }
+
+    #[test]
+    fn barrier_and_terminal_evidence_distinguish_unsupported_and_operational_failure() {
+        use crate::ensemble_policy::{select_pairs, Decision};
+        let inputs = TestInputs::new();
+        let mut starts = inputs.starts();
+        for start in &mut starts {
+            start.stage = Stage::Broad;
+        }
+        starts[1].error = Some("unsupported reference".into());
+        starts[1].unsupported = true;
+        starts[2].error = Some("search failure".into());
+        starts[3].error = Some("unsupported evaluator".into());
+        starts[3].unsupported = true;
+        let ranks = broad_ranks(
+            &[inputs.candidate(0, 0, 0., -5.)],
+            &starts,
+            &inputs.ligands,
+            &inputs.metric,
+        )
+        .unwrap();
+        let mut pairs = select_pairs(
+            &starts,
+            1,
+            &inputs.receptors,
+            &inputs.ligands,
+            &ranks,
+            AdaptiveQuotas {
+                starts: 1,
+                pairs: 2,
+                exploratory: 1,
+            },
+        );
+        assert_eq!(
+            pairs.iter().map(|p| p.decision).collect::<Vec<_>>(),
+            [
+                Decision::Ranked,
+                Decision::Protected,
+                Decision::Failed,
+                Decision::Unsupported
+            ]
+        );
+        let mut focused = inputs.starts().remove(1);
+        focused.stage = Stage::Focused;
+        focused.unsupported = true;
+        focused.error = Some("unsupported reference".into());
+        starts.push(focused);
+        let mut focused_ranked = inputs.starts().remove(0);
+        focused_ranked.stage = Stage::Focused;
+        starts.push(focused_ranked);
+        for p in &mut pairs {
+            p.finish(&starts);
+        }
+        assert_eq!(
+            pairs.iter().map(|p| p.status.unwrap()).collect::<Vec<_>>(),
+            ["completed", "unsupported", "failed", "unsupported"]
+        );
+    }
+
+    #[test]
+    fn rankless_pairs_need_observed_scientific_misses_for_every_broad_start() {
+        use crate::ensemble_policy::{select_pairs, Decision};
+
+        let inputs = TestInputs::new();
+        let mut starts = inputs.starts();
+        for start in &mut starts {
+            start.stage = Stage::Broad;
+        }
+        let failures = [
+            ("CUDA search error", SearchEvaluations::AtLeast(13), false),
+            (
+                "no_valid_pose: AllChainsFailedInitialization with zero feasible candidates",
+                SearchEvaluations::Known(13),
+                false,
+            ),
+            (
+                "no_valid_pose: NoFeasiblePoses with zero feasible candidates",
+                SearchEvaluations::Known(0),
+                false,
+            ),
+            ("unsupported evaluator", SearchEvaluations::Known(0), true),
+        ];
+        // The alternate state has two pairs. Each has one scientific miss
+        // and one failure, so neither is eligible for the exploration seat.
+        for start in &mut starts[2..] {
+            start.error =
+                Some("no_valid_pose: NoFeasiblePoses with zero feasible candidates".into());
+            start.direct_evaluations = 0;
+        }
+        let mut broad: Vec<_> = starts
+            .iter()
+            .flat_map(|start| {
+                (0..2).map(move |index| {
+                    let mut id = start.id.clone();
+                    id.start_index = index;
+                    StartRecord {
+                        id,
+                        grid_identity: start.grid_identity.clone(),
+                        error: start.error.clone(),
+                        ..*start
+                    }
+                })
+            })
+            .collect();
+        for (message, evaluations, unsupported) in failures {
+            for index in [5, 7] {
+                broad[index].error = Some(message.into());
+                broad[index].search_evaluations = evaluations;
+                broad[index].unsupported = unsupported;
+            }
+            let pairs = select_pairs(
+                &broad,
+                2,
+                &inputs.receptors,
+                &inputs.ligands,
+                &BTreeMap::from([(
+                    (0, 0),
+                    BroadRank {
+                        energy: -5.0,
+                        basin: 1,
+                        ordinal: 0,
+                    },
+                )]),
+                AdaptiveQuotas {
+                    starts: 1,
+                    pairs: 2,
+                    exploratory: 1,
+                },
+            );
+            assert_eq!(pairs[0].decision, Decision::Ranked);
+            assert_eq!(pairs[1].decision, Decision::Protected);
+            for pair in &pairs[2..] {
+                assert_eq!(
+                    pair.decision,
+                    if unsupported {
+                        Decision::Unsupported
+                    } else {
+                        Decision::Failed
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn frame_and_box_mismatches_reject_before_reservation() {
+        let inputs = TestInputs::new();
+        let path = inputs.root.join("l.fdensemble");
+        let original = fs::read_to_string(&path).unwrap();
+        let output = inputs.root.join("mismatch");
+        for (from, to) in [
+            ("frame=test-frame", "frame=other"),
+            ("size=30,30,30", "size=30,31,30"),
+        ] {
+            fs::write(&path, original.replace(from, to)).unwrap();
+            let error = crate::ensemble_dock::run_with_reservation(&inputs.cli(&output), |_| {
+                panic!("frame/box mismatch reached output reservation")
+            })
+            .unwrap_err();
+            assert_eq!(error.0, 2);
+            assert!(error.1.contains("same frame and search box"));
+            assert!(!output.exists());
+        }
+    }
+
+    #[test]
     fn reservation_race_and_interrupted_publication_do_not_repeat_work() {
         let inputs = TestInputs::new();
         let root = inputs.root.join("race");
@@ -1845,6 +2272,167 @@ mod tests {
         for counter in ["search_evaluations", "proposals", "direct_evaluations"] {
             assert!(matches!(field(&rows[3], counter), Value::Null));
         }
+        assert!(!root.join("manifest.json").exists());
+    }
+
+    #[test]
+    fn parallel_adaptive_stages_preserve_selected_pairs_poses_and_absolute_ordinals() {
+        let inputs = TestInputs::new();
+        let run = |threads: &str| {
+            let root = inputs.root.join(format!("adaptive-{threads}"));
+            let mut args = inputs.cli(&root);
+            for (flag, value) in [
+                ("--ensemble-max-proposals", "64"),
+                ("--ensemble-max-evaluations", "1296"),
+                ("--cpu-threads", threads),
+            ] {
+                let index = args.iter().position(|arg| arg == flag).unwrap();
+                args[index + 1] = value.to_owned();
+            }
+            args.extend(
+                [
+                    "--ensemble-policy",
+                    "adaptive",
+                    "--ensemble-stage1-starts",
+                    "2",
+                    "--ensemble-stage2-starts",
+                    "3",
+                    "--ensemble-stage2-pairs",
+                    "2",
+                    "--ensemble-exploratory-pairs",
+                    "1",
+                ]
+                .map(str::to_owned),
+            );
+            crate::ensemble_dock::run(&args).unwrap();
+            root
+        };
+        let serial = run("1");
+        let parallel = run("4");
+        let poses = fs::read_dir(&serial)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().starts_with("pose-"))
+            .collect::<Vec<_>>();
+        assert!(!poses.is_empty());
+        for name in poses
+            .into_iter()
+            .chain([std::ffi::OsString::from("manifest.json")])
+        {
+            assert_eq!(
+                fs::read(serial.join(&name)).unwrap(),
+                fs::read(parallel.join(name)).unwrap()
+            );
+        }
+        // Worker order can interleave ledger records; the durable events
+        // for each reserved start and the stage barrier must still agree.
+        let sorted_events = |path: &Path| {
+            let journal = fs::read_to_string(path.join(WORK_LEDGER)).unwrap();
+            let mut events: Vec<_> = journal.lines().map(str::to_owned).collect();
+            let barrier = events
+                .iter()
+                .position(|row| row.contains(r#""event":"barrier""#))
+                .unwrap();
+            assert!(events[..barrier]
+                .iter()
+                .all(|row| !row.contains(r#""stage":"stage2""#)));
+            assert!(events[barrier + 1..]
+                .iter()
+                .all(|row| !row.contains(r#""stage":"stage1""#)));
+            events.sort();
+            events
+        };
+        assert_eq!(sorted_events(&serial), sorted_events(&parallel));
+    }
+
+    #[test]
+    fn adaptive_interruption_preserves_the_barrier_and_does_not_charge_an_unknown_dispatch() {
+        let inputs = TestInputs::new();
+        let root = inputs.root.join("adaptive-interrupted");
+        let mut args = inputs.cli(&root);
+        for (flag, value) in [
+            ("--ensemble-max-proposals", "24"),
+            ("--ensemble-max-evaluations", "486"),
+        ] {
+            let index = args.iter().position(|arg| arg == flag).unwrap();
+            args[index + 1] = value.to_owned();
+        }
+        args.extend(
+            [
+                "--ensemble-policy",
+                "adaptive",
+                "--ensemble-stage1-starts",
+                "1",
+                "--ensemble-stage2-starts",
+                "1",
+                "--ensemble-stage2-pairs",
+                "2",
+                "--ensemble-exploratory-pairs",
+                "1",
+            ]
+            .map(str::to_owned),
+        );
+        let error = crate::ensemble_dock::run_with_reservation(&args, |path| {
+            let mut ledger = WorkLedger::reserve(path)?;
+            ledger.interrupt_after_focused_dispatch = true;
+            Ok(ledger)
+        })
+        .unwrap_err();
+        assert!(error
+            .1
+            .contains("interrupted after durable focused dispatch"));
+
+        let journal = root.join(WORK_LEDGER);
+        let before = fs::read_to_string(&journal).unwrap();
+        assert!(before.ends_with('\n'));
+        let rows: Vec<_> = before
+            .lines()
+            .map(|line| Parser::new(line).parse_document().unwrap())
+            .collect();
+        assert_eq!(rows.len(), 11);
+        assert_eq!(text(field(&rows[0], "event")), "reservation");
+        let mut known_proposals = 0.0;
+        let mut known_evaluations = 0.0;
+        for (ordinal, events) in rows[1..9].chunks_exact(2).enumerate() {
+            assert_eq!(text(field(&events[0], "event")), "dispatch");
+            assert_eq!(text(field(&events[1], "event")), "terminal");
+            let terminal = field(&events[1], "start");
+            for row in [&events[0], terminal] {
+                assert_eq!(text(field(row, "stage")), "stage1");
+                assert_eq!(numeric(field(row, "start_ordinal")), ordinal as f64);
+                assert_eq!(numeric(field(row, "attempt")), 1.0);
+            }
+            known_proposals += numeric(field(terminal, "proposals"));
+            known_evaluations += numeric(field(terminal, "search_evaluations"))
+                + numeric(field(terminal, "direct_evaluations"));
+        }
+        assert!(known_proposals > 0.0 && known_proposals <= 16.0);
+        assert!(known_evaluations > 0.0 && known_evaluations <= 324.0);
+        assert_eq!(text(field(&rows[9], "event")), "barrier");
+        let focused = array(field(&rows[9], "starts"));
+        assert_eq!(focused.len(), 2);
+        assert_eq!(numeric(field(&focused[1], "start_ordinal")), 5.0);
+        let dispatch = &rows[10];
+        assert_eq!(text(field(dispatch, "event")), "dispatch");
+        assert_eq!(text(field(dispatch, "outcome")), "unknown");
+        assert_eq!(text(field(dispatch, "stage")), "stage2");
+        assert_eq!(numeric(field(dispatch, "start_ordinal")), 4.0);
+        for key in ["receptor_member_id", "ligand_member_id"] {
+            assert_eq!(text(field(dispatch, key)), text(field(&focused[0], key)));
+        }
+        for key in ["attempt", "seed"] {
+            assert_eq!(
+                numeric(field(dispatch, key)),
+                numeric(field(&focused[0], key))
+            );
+        }
+        for counter in ["search_evaluations", "proposals", "direct_evaluations"] {
+            assert!(matches!(field(dispatch, counter), Value::Null));
+        }
+        let retry = crate::ensemble_dock::run(&args).unwrap_err();
+        assert_eq!(retry.0, 2);
+        assert!(retry.1.contains(WORK_LEDGER));
+        assert_eq!(fs::read_to_string(journal).unwrap(), before);
         assert!(!root.join("manifest.json").exists());
     }
 

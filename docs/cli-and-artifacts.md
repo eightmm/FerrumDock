@@ -24,7 +24,6 @@ for replaying older command lines and running controlled benchmarks.
 | `demo` | Runs CPU BFGS on a synthetic quadratic. | Solution, evaluation counts and termination on stdout. |
 | `dock` | Runs single- or multi-seed Monte Carlo search (`--seeds`/`--num-seeds`) with local optimization on prepared inputs using the CPU or CUDA backend; experimental external double-ensemble mode accepts receptor and ligand `fdensemble-v1` manifests. | Singleton and multi-seed artifacts as described above, or `manifest.json` (`fd-dock-ensemble-v1`) plus selected ligand poses and matched receptor snapshots for double-ensemble runs. |
 | `screen` | Streams a JSON task manifest (`fd-screen-manifest-v1`) through CPU or CUDA docking with receptor-grid caching and optional CUDA sharding. | Docking artifacts under `--out-dir/tasks/<task_id>/` as available, plus `batch_summary.tsv` and `batch_manifest.json` (`fd-screen-batch-v1`) in `--out-dir`. |
-| `rescore` | Sends retained poses from a completed docking run to an external `fd-rescore-batch-v1` adapter. | `--out-json` (`fd-rescore-result-v1`) and a ranking on stdout. The result records the external score direction and unit alongside the separate empirical score. |
 
 ### Inputs, execution and exit codes
 
@@ -145,38 +144,73 @@ for replaying older command lines and running controlled benchmarks.
   `refine_direct_ms` and `write_ms`; stages that did not run are 0.
   [Prefetch](prepared-prefetch.md),
   [Output worker](output-worker.md), [Device runtime](multi-device-runtime.md)
-- `rescore` reads `manifest.json`, `scores.tsv` and `poses.pdbqt` from the
-  completed run and checks artifact digests and byte counts before sending
-  poses to the no-gradient `fd-rescore-batch-v1` adapter. External rank follows
-  the adapter's declared score direction and retains each pose's original dock
-  rank. `prepare-input` and `rescore` publish only to new paths.
-  [Integrity contract](#5-failure-cancellation-and-output-integrity)
+- `prepare-input` publishes only to new paths.
 
 #### External double-ensemble `dock` (experimental, Wave O18)
 
-This mode searches supplied receptor and ligand conformer ensembles. It does
-not generate conformers, flex receptor atoms, infer state relationships or
-calibrate a binding free energy. Use the two versioned manifests and a new
-output directory:
+This mode searches supplied receptor and ligand conformer ensembles. Prepared
+`fdensemble-v1` inputs work without optional Python packages. Optional
+`tools/generate_ensemble.py` bundles prepared members using Python's standard
+library. The bundle contains `ensemble.fdensemble`, `generation.json`, and
+prepared snapshots. This example creates a receptor bundle containing one
+reference member:
+
+```sh
+python3 tools/generate_ensemble.py receptor \
+  --reference rec-a fixtures/mini_receptor.fdmol --state-id prepared-receptor \
+  --frame pocket --center 3.5,-0.5,2 --size 10,10,10 --out receptor-bundle
+```
+
+Use repeatable `--member ID FDMOL` arguments for alternates.
+`--atom-map ID JSON` supplies a complete JSON object from reference serial
+strings to member serial integers when correspondence is ambiguous.
+`--mobile REFERENCE_SERIAL` identifies receptor side-chain atoms. The tool
+retains the reference and records its RMSD diversity and comparable-energy
+filters. Ligand RMSD uses rigid alignment and checks up to 32 mappings for
+equivalent terminal atoms. Receptor RMSD uses the declared frame. The default
+1.0 Å nonbonded heavy-atom cutoff screens for near-coincidence. Energy
+filtering for supplied members uses `--energy-label MODEL UNIT REFERENCE`
+and `--energy ID VALUE` rows.
+
+With RDKit 2026.9.3 and Meeko 0.8.0, ligand mode accepts
+`--etkdg ATTEMPTS --source-sdf SDF --preparation-json JSON`. It verifies the
+source and atom map from `prepare_input.py`, uses seeded ETKDGv3 and MMFF94,
+and records generator outcomes. The Rust runtime consumes the prepared
+bundles directly. Pass the two manifests to `dock` with a new output directory:
 
 ```text
 ferrumdock dock --receptor-ensemble PATH --ligand-ensemble PATH \
   --out-dir NEW --mc-steps N --local-evals N \
   --ensemble-max-proposals N --ensemble-max-evaluations N \
-  [--ensemble-starts N] [--seed N] [--spacing A] [--num-modes N] \
+  [--ensemble-policy equal|adaptive] [--ensemble-starts N] \
+  [--ensemble-stage1-starts N] [--ensemble-stage2-starts N] \
+  [--ensemble-stage2-pairs N] [--ensemble-exploratory-pairs N] \
+  [--seed N] [--spacing A] [--num-modes N] \
   [--backend cpu|cuda] [--device-ordinal N | --devices LIST] \
   [--cpu-threads N | --cpu N]
 ```
 
-All four work limits and `--ensemble-starts` are positive integers.
-`--ensemble-starts` defaults to 1. `--device-ordinal` is CUDA-only, while
+Work limits and allocation quotas are positive integers. Equal allocation
+is the default and uses one `--ensemble-starts` per pair unless specified.
+Adaptive allocation requires all four stage quota flags and rejects
+`--ensemble-starts`. Stage 1 grants `--ensemble-stage1-starts` to every pair.
+At the barrier, valid matched-direct scores and receptor-frame pose diversity
+determine which pairs advance. The pair cap `--ensemble-stage2-pairs` includes
+the protected reference pair and up to `--ensemble-exploratory-pairs` pairs
+from distinct non-reference receptor states. A supported pair that reported
+bounded broad starts with no feasible pose can qualify for exploration
+without a Stage 1 rank. Unfilled exploratory slots return to
+eligible ranked work. Each promoted pair receives `--ensemble-stage2-starts`
+new starts. The reservation covers both stages and the ledger charges actual
+effort per start. `--device-ordinal` and `--devices` select CUDA devices, while
 `--cpu-threads`/`--cpu` are CPU-only. The path uses Vina `opt00` with
 host-controlled Monte Carlo by default. CUDA `--resident-mc` packs explicit starts
 from the same pair and evolves each chain with device RNG. The manifest records
 `resident-mc` and its RNG policy. Both modes use the same seed derivation,
 per-start initialization and work caps. Each logical pair/start gets one explicit ligand
 conformer start, initialized with seeded rigid translation and rotation and
-zero torsion offsets. Initialization retries are disabled. Start ordinals and output ordering follow lexicographic member order regardless of scheduling.
+zero torsion offsets. Initialization retries are disabled. Within each stage, start ordinals and
+output ordering follow lexicographic member order regardless of scheduling.
 On CPU, independent ligand/start jobs for the current receptor share its
 immutable grid. The runtime uses up to the CPU thread budget and caps
 concurrency at the number of available jobs. The compatibility override
@@ -188,10 +222,13 @@ CUDA ordinal. Parallel ledger events can interleave; join dispatch and terminal
 rows by `start_ordinal`. Each logical start keeps its original seed. The common box and coordinate frame come from the two
 manifests; no automatic alignment is performed.
 
-The proposal reservation is `starts * mc_steps`; the evaluation reservation is
-`starts * ((mc_steps + 1) * local_evals + 1)`, checked before dispatch. The
+Proposal reservations use `starts * mc_steps`. Evaluation reservations use
+`starts * ((mc_steps + 1) * local_evals + 1)`. Both are checked before dispatch.
+Adaptive reservations count all Stage 1 starts plus the Stage 2 pair cap times
+starts per promoted pair. The
 candidate-pool objective is matched-receptor raw Vina direct intermolecular
-plus intramolecular energy. Search penalties, pose validity and per-start
+plus intramolecular energy, an empirical interaction and ligand strain
+estimate that omits receptor conformational energy. Search penalties, pose validity and per-start
 reported scores remain separate. One best feasible candidate is retained per
 start, then CPU direct rescoring is performed once per candidate. Clustering
 uses exact symmetry-aware ligand heavy-atom RMSD in the receptor frame. It
@@ -230,14 +267,21 @@ original snapshots per ensemble. Fixed atoms use a 0.001 A tolerance.
 
 Members must retain the same prepared graph/types and exact numeric partial
 charges. Optional formal charge, isotope and retained-parent identity must
-match, including the absence of an annotation. The loader checks relative
-stereochemistry and recognized Meeko atom and hydrogen mappings. The preparer
-establishes absolute stereochemistry and chemical state and declares the
-common frame. Receptors stay rigid, and ranking uses an empirical objective.
+match, including the absence of an annotation. The loader checks relative bond
+geometry and stereochemistry while allowing rigid rotations and valid torsions.
+Mapped ligand bond lengths and angles may differ by up to 0.15 Å and 15°
+from the reference. Ordinary double-bond geometry allows up to 30° projected
+twist from coplanarity. The loader also checks the absolute and relative
+geometry of mobile side-chain bonds and angles. Recognized Meeko atom and
+hydrogen mappings are validated. Supported stereo declarations require the
+same plain SMILES spelling and a complete verified canonical map. The preparer
+establishes absolute stereo and chemical state and declares the common frame.
 
 The command reserves a new output directory before search.
 `work-ledger.jsonl` (`fd-dock-ensemble-work-v1`) records the reserved work,
-dispatched attempts, and completed outcomes. After an interruption, use
+dispatched attempts, and completed outcomes. Adaptive runs add a `barrier`
+with Stage 2 decisions and final `pair-terminal` rows for `completed`,
+`pruned`, `failed`, and `unsupported` pairs. After an interruption, use
 newline-terminated rows as evidence and treat a dispatch without a terminal
 row as having unknown effort. Automatic resume remains open. An existing
 destination is rejected before another search starts.
@@ -463,30 +507,12 @@ transactional. Protect existing output by default and require an explicit
 overwrite policy. Validate output paths derived from task IDs rather than using
 raw molecule names as paths.
 
-On Linux, Rust preparation output and rescoring input files are opened with
+On Linux, preparation output files are opened with
 `O_NOFOLLOW | O_NONBLOCK` and checked as regular files. The preparation runner
-checks the opened descriptor via `/proc/self/fd` against its pre-child output
-root and device. CLI staging and publication also check descriptor containment
-under the destination root. Preparation and rescoring subprocesses use
-`0o700` scratch and `0o600` private temporary files. Stdio is file-backed for
-adapter output in both runners and for the rescoring request. The CLI
-rescoring limit is 300 s, 16 MiB of stdout and a 4 MiB stderr file cap
-(`MAX_STDERR_FILE_BYTES`). For rescoring, the host polls the direct child: if the first poll
-returns an exit status, it proceeds directly to output/status checks. When the
-first poll sees the child still running (`Ok(None)`), stdout/stderr size caps
-take precedence over `Timeout` (killing and reaping if still alive). Otherwise,
-`elapsed_before_poll >= timeout` selects `Timeout` and kills/reaps if still
-alive (preserving `Timeout` even if a second poll sees the child exit right
-before `kill()`). An overflow seen while the
-child runs reports `adapter killed: <stream> exceeded <limit> bytes` and sets
-`killed` only when the host issued `kill()` and then observed `SIGKILL`
-termination; a child that exited on its own, including in the race window
-before the kill, flows into the post-exit checks and is reported as
-`adapter output rejected: <stream> exceeded <limit> bytes`. When both streams
-exceed their limits, the host reports `stdout` before `stderr`
-deterministically. `wait()` I/O errors are propagated, never reported as
-`killed`.
-Executables run with the caller's permissions.
+checks descriptor containment and bounded private file-backed I/O. External AI
+scoring subprocesses are not supported. Executables run with the caller's
+permissions. See the [preparation runner](../crates/fd-chem/src/prep_adapter.rs)
+for the current timeout and output-limit behavior.
 
 `prepare-input` checks destination directories by `(dev, ino)`.
 It stages each file as a `create_new` (`0o600`) temp file next to its
@@ -511,12 +537,9 @@ and a crash between publishing the PDBQT link and `molecule.fdmol` can leave an
 orphaned PDBQT that makes retries reject `AlreadyExists` rather than overwrite.
 Protection against a concurrent same-UID process
 mutating `--out-dir` or staged temp paths is best-effort, and rollback leaves
-a narrow `(dev, ino)` check-then-unlink race. `rescore` requires a completed `fd-dock-run-v1` and verifies
-the SHA-256 and byte counts of `poses.pdbqt` and `scores.tsv` using
-`manifest.json` as the trust anchor. The command then publishes the result
-JSON via a no-clobber hard link. [Preparation CLI](../crates/fd-cli/src/prepare_input.rs),
-[Preparation runner](../crates/fd-chem/src/prep_adapter.rs),
-[Rescoring CLI](../crates/fd-cli/src/rescore_cmd.rs)
+a narrow `(dev, ino)` check-then-unlink race.
+[Preparation CLI](../crates/fd-cli/src/prepare_input.rs),
+[Preparation runner](../crates/fd-chem/src/prep_adapter.rs)
 
 On cancellation or asynchronous GPU failure, do not free buffers still in use.
 The runtime must reach a defined completion/cleanup boundary before publishing

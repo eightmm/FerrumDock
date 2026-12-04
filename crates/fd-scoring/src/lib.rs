@@ -25,7 +25,6 @@ pub mod oracle;
 pub mod plugin_registry;
 pub mod profiles;
 pub mod reporting;
-pub mod rescore;
 pub mod restraints;
 
 pub use ad4_grid::{Ad4GridEvaluation, Ad4ReceptorGrid};

@@ -3242,6 +3242,25 @@ impl PreparedBoxSource {
     }
 }
 
+pub(crate) const ENSEMBLE_DEVICE_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+
+fn exceeds_adaptive_start_budget(
+    record: &StartRecord,
+    config: &SearchConfig,
+    observed: usize,
+) -> bool {
+    record.stage != crate::ensemble_policy::Stage::Equal
+        && (observed
+            > config
+                .max_total_evaluations
+                .expect("bounded explicit start")
+            || record
+                .proposals
+                .is_some_and(|n| n > config.proposals_per_chain))
+}
+
+const ADAPTIVE_BUDGET_ERROR: &str = "observed MC work exceeds the adaptive start reservation";
+
 /// A built receptor grid plus the cost of building it.
 pub(crate) struct DockGrid {
     data: GridData,
@@ -3793,19 +3812,31 @@ impl PreparedDock {
         &self,
         grid: &DockGrid,
         session: Option<&CudaSession>,
-        device_budget_bytes: u64,
         attempts: &mut PairAttempts<'_>,
     ) -> Result<(), (u8, String)> {
         match (&grid.data, session) {
             (GridData::Cpu(grid), None) => self.search_ensemble_cpu(grid, attempts),
-            (GridData::Gpu(grid), Some(_)) if self.cfg.resident_mc => {
-                self.search_ensemble_resident(grid, device_budget_bytes, attempts)
-            }
-            (GridData::Gpu(grid), Some(session)) => {
+            (GridData::Gpu(gpu_grid), Some(session)) => {
+                // DockGrid has already validated its dimensions against the grid value limit.
+                let grid_bytes = (grid.nodes.iter().product::<usize>()
+                    * XS_TYPE_COUNT
+                    * std::mem::size_of::<f32>()
+                    + std::mem::size_of::<FdGridHeaderF32>())
+                    as u64;
+                let Some(workspace_budget) = ENSEMBLE_DEVICE_BUDGET_BYTES.checked_sub(grid_bytes)
+                else {
+                    return attempts.fail_before_search(
+                        2,
+                        "ensemble CUDA grid exceeds the device memory limit",
+                    );
+                };
+                if self.cfg.resident_mc {
+                    return self.search_ensemble_resident(gpu_grid, workspace_budget, attempts);
+                }
                 let evaluator =
-                    match self.ensemble_gpu_evaluator(grid, session, device_budget_bytes) {
+                    match self.ensemble_gpu_evaluator(gpu_grid, session, workspace_budget) {
                         Ok(evaluator) => evaluator,
-                        Err((_, error)) => return attempts.fail_before_search(&error),
+                        Err((code, error)) => return attempts.fail_before_search(code, &error),
                     };
                 self.run_ensemble_starts(
                     &evaluator,
@@ -3818,7 +3849,9 @@ impl PreparedDock {
                     attempts,
                 )
             }
-            _ => attempts.fail_before_search("grid backend does not match the requested backend"),
+            _ => {
+                attempts.fail_before_search(1, "grid backend does not match the requested backend")
+            }
         }
     }
 
@@ -3834,8 +3867,10 @@ impl PreparedDock {
             .cuda_workspace_device_bytes()
             .is_none_or(|bytes| bytes > device_budget_bytes)
         {
-            return attempts
-                .fail_before_search("ensemble resident workspace exceeds the device memory limit");
+            return attempts.fail_before_search(
+                2,
+                "ensemble resident workspace exceeds the device memory limit",
+            );
         }
         let mut configs = Vec::with_capacity(attempts.records.len());
         for (offset, record) in attempts.records.iter_mut().enumerate() {
@@ -3874,26 +3909,37 @@ impl PreparedDock {
         let (mut groups, _) =
             Self::search_concurrent_resident_groups_cuda(&[group], device_budget_bytes);
         let results = groups.pop().expect("one resident start group");
-        for ((offset, _), result) in configs.iter().zip(results) {
+        let mut budget_exceeded = false;
+        for ((offset, config), result) in configs.iter().zip(results) {
             let ordinal = attempts.first_ordinal + offset;
             let record = &mut attempts.records[*offset];
-            let candidate = match result {
+            let (observed, search) = match result {
                 Ok(run) => {
-                    record.search_evaluations =
-                        SearchEvaluations::Known(run.search.accounting.total_joint_evaluations);
+                    let observed = run.search.accounting.total_joint_evaluations;
+                    record.search_evaluations = SearchEvaluations::Known(observed);
                     record.proposals = Some(run.search.accounting.proposals_attempted);
-                    self.ensemble_candidate(&run.search, ordinal, record)
-                        .map_err(|(_, error)| error)
+                    (observed, Ok(run.search))
                 }
                 Err(error) => {
                     record.proposals = error.resident_proposals;
-                    record.search_evaluations = if error.resident_proposals.is_some() {
+                    record.unsupported = error.exit_code == 2;
+                    record.search_evaluations = if error.evaluations_complete {
                         SearchEvaluations::Known(error.total_evaluations)
                     } else {
                         SearchEvaluations::AtLeast(error.total_evaluations)
                     };
-                    Err(error.message)
+                    (error.total_evaluations, Err(error.message))
                 }
+            };
+            let candidate = if exceeds_adaptive_start_budget(record, config, observed) {
+                // The entire batch has run. Charge every other start before failing this stage.
+                budget_exceeded = true;
+                Err(ADAPTIVE_BUDGET_ERROR.to_owned())
+            } else {
+                search.and_then(|result| {
+                    self.ensemble_candidate(&result, ordinal, record)
+                        .map_err(|(_, error)| error)
+                })
             };
             let count = usize::from(candidate.is_ok());
             match candidate {
@@ -3901,6 +3947,9 @@ impl PreparedDock {
                 Err(error) => record.error = Some(error),
             }
             attempts.ledger.terminal(ordinal, record, count)?;
+        }
+        if budget_exceeded {
+            return Err(exec_err(ADAPTIVE_BUDGET_ERROR));
         }
         Ok(())
     }
@@ -3912,7 +3961,7 @@ impl PreparedDock {
     ) -> Result<(), (u8, String)> {
         let evaluator = match self.cpu_grid_evaluator(grid) {
             Ok(evaluator) => evaluator,
-            Err((_, error)) => return attempts.fail_before_search(&error),
+            Err((code, error)) => return attempts.fail_before_search(code, &error),
         };
         self.run_ensemble_starts(
             &evaluator,
@@ -3930,12 +3979,12 @@ impl PreparedDock {
         &'a self,
         grid: &'a GpuReceptorGrid,
         session: &CudaSession,
-        device_budget_bytes: u64,
+        workspace_budget: u64,
     ) -> Result<GpuGridEvaluator<'a>, (u8, String)> {
         let ligand_desc = build_cuda_ligand_desc(&self.ligand, &self.system, self.cfg.scoring)?;
         if self
             .cuda_workspace_device_bytes()
-            .is_none_or(|n| n > device_budget_bytes)
+            .is_none_or(|bytes| bytes > workspace_budget)
         {
             return Err(usage_err(
                 "ensemble CUDA grid and local optimizer workspace exceed the device memory limit",
@@ -4004,6 +4053,16 @@ impl PreparedDock {
                 let result = run_mc_search(&evaluator, &config);
                 record.proposals = Some(evaluator.local_solves.get().saturating_sub(1));
                 let (observed, device_failure) = observed_work();
+                if exceeds_adaptive_start_budget(record, &config, observed) {
+                    record.search_evaluations = if device_failure.is_some() {
+                        SearchEvaluations::AtLeast(observed)
+                    } else {
+                        SearchEvaluations::Known(observed)
+                    };
+                    record.error = Some(ADAPTIVE_BUDGET_ERROR.to_owned());
+                    attempts.ledger.terminal(ordinal, record, 0)?;
+                    return Err(exec_err(ADAPTIVE_BUDGET_ERROR));
+                }
                 if let Some(error) = device_failure {
                     device_failed = true;
                     record.search_evaluations = SearchEvaluations::AtLeast(observed);
@@ -4070,13 +4129,21 @@ impl PreparedDock {
         )?
         .pop()
         .expect("one candidate produces one grid pose record");
-        Ok(PairCandidate {
+        let result = PairCandidate {
             start_ordinal,
             receptor_index: record.receptor_index,
             ligand_index: record.ligand_index,
             original,
             direct,
-        })
+        };
+        if record.stage != crate::ensemble_policy::Stage::Equal {
+            result.validate_for_barrier(
+                &self.ligand,
+                &self.heavy_indices,
+                self.search_cfg.search_box,
+            )?;
+        }
+        Ok(result)
     }
 
     pub(crate) fn search_homogeneous_batch_cpu(

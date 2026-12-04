@@ -11,7 +11,7 @@ checklist records the measured hardware and software boundaries.
    [PROJECT.md](../PROJECT.md), [AGENTS.md](../AGENTS.md)
 2. Check the CLI and the current implementation on the checked-out revision.
    [Project README](../README.md), [CLI handoff](cli-handoff.md),
-   [13-command inventory](cli-and-artifacts.md#1-current-command-surface)
+   [CLI command inventory](cli-and-artifacts.md#1-current-command-surface)
 3. Use the milestone plan and current detailed status to locate an eligible
    increment. Read the component contract and its relevant open decisions.
    [Milestone plan](implementation-plan.md#task-graph),
@@ -81,7 +81,7 @@ rather than editing them to imply that later checks were already run.
 | FD-009 optimizer comparison | Automorphism-corrected RMSD, `opt01` histories 3/5/7 and rejection of 11 at `FD_LBFGS_MAX_HISTORY=7`. Three seeds are recorded and `opt00` remains the default. [Report](../benchmarks/fd009_optimizer_report.md), [manifest](../benchmarks/fd009_manifest.json) |
 | MC / LGA / CSA CPU pilot | Shared 16 raw starts, four prepared complexes, three seeds, evaluation-count and search-time budgets; 432 completed/audited runs. BFGS remains fixed; no default or GPU promotion. [Report](../benchmarks/search_policy_cpu_report.md), [protocol](../benchmarks/search_policy_protocol.md), [artifacts](../benchmarks/results/search_policy_cpu_2026-12-03/) |
 | FD-010 and FD-011 CUDA screening | `screen` reports bucketing, stage timings and cache metrics. FD-010 timing covers the single-device per-ligand path. The CUDA library adds a shared-grid `cross_ligand` solver and a `multi_gpu` pool verified on one live GPU plus simulated 2/4-device tests. [Screening report](../benchmarks/fd010_screening_report.md), [CUDA tests](../crates/fd-cuda/tests/multi_gpu_and_batch.rs) |
-| FD-012.01/.02, FD-014.03/.04 and raw inputs | `rescore` runs a direction-aware `fd-rescore-batch-v1` subprocess. `score-pair --ad4` reports typed CPU AD4 pair energies and gradients. `prepare-input` runs an external preparation adapter and validates its output. `inspect-input` covers `pdb`, `pdbqt`, `sdf` (V2000/V3000), `mmcif` and `xyz`. XYZ remains `inspected-only` without preparation policy enforcement. [Status and component links](implementation-backlog.md#recorded-status-2026-12-02) |
+| FD-012.01/.02, FD-014.03/.04 and raw inputs | `rescore` external AI subprocess command was retired in PR `#45` (native `--refine-direct rescore\|minimize` remains). `score-pair --ad4` reports typed CPU AD4 pair energies and gradients. `prepare-input` runs an external preparation adapter and validates its output. `inspect-input` covers `pdb`, `pdbqt`, `sdf` (V2000/V3000), `mmcif` and `xyz`. XYZ remains `inspected-only` without preparation policy enforcement. [Status and component links](implementation-backlog.md#recorded-status-2026-12-02) |
 
 Wave H–N and baseline `53b663e` library, protocol, benchmark and CLI additions
 are listed in the [project module inventory](../PROJECT.md#workspace-and-implementation-evidence);
@@ -89,14 +89,11 @@ the CLI exposes multi-seed `dock` (`--seeds`/`--num-seeds`), exact-parity
 homogeneous GPU batch packing in `dock` and `screen`, parallel active-type FP64
 CPU grids and parallel CPU local search (`--cpu-threads`/`--cpu`), default
 `dof-scaled-v1` `--mc-steps auto`/`--local-evals auto` budgets, `dock --refine-direct`
-/ `--refine-top-k`, `screen --refine-direct`/`--refine-top-k`, prepared CPU evaluators (outputs byte-identical, 3.5–15.7× CPU `dock` wall time; [addendum](../benchmarks/unidock_comparison_report.md)), manifest `pose_geometry` and multi-seed `ensemble_poses`, `score-complex --scoring ferrum-s0` ([FerrumScore](ferrumscore-effdock.md)), opt-in `--resident-mc` on `dock` and `screen`, raw
-inspection, `prepare-input`, `rescore` and AD4 pair scoring. Default execution
-retains host-controlled MC, Rust bundled PTX, and `opt00`; historical CR-08 (48-run
-Blackwell report recorded in Wave L) remains open while multi-complex Rust-PTX
-quality/parity differences remain an open validation gate.
-G3–G5 harden the adapter file and subprocess boundaries and verify dock artifacts
-before rescoring. Single-launch heterogeneous distinct-ligand GPU batches,
-single-ligand warp-cooperative (`CR-06`) CLI wiring, physical 2+ GPU tests,
+/ `--refine-top-k`, `screen --refine-direct`/`--refine-top-k`, prepared CPU evaluators (outputs byte-identical, 3.5–15.7× CPU `dock` wall time; [addendum](../benchmarks/unidock_comparison_report.md)), manifest `pose_geometry` and multi-seed `ensemble_poses`, `score-complex --scoring ferrum-s0` ([FerrumScore](ferrumscore-effdock.md)), raw-input inspection, `prepare-input` and AD4 pair scoring. Random-start MC uses the
+host controller by default. CUDA Halton docking selects resident MC. The runtime
+selects a local solver and CUDA mapping, and can group eligible mixed ligands
+in a single-device screen. Live mixed-batch parity and throughput,
+multi-complex Rust-PTX quality and physical 2+ GPU tests,
 upstream Vina spline tables, AD4 GPU grids/docking, trained weights and the
 project license (`D-015`/`Q-019`) remain open.
 [CLI and artifact integrity](cli-and-artifacts.md#5-failure-cancellation-and-output-integrity),

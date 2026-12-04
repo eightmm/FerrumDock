@@ -35,11 +35,11 @@ cargo run --release -p fd-cli --locked --offline -- dock \
 
 ## 현재 CLI와 산출물
 
-`status`, `--help`로 13개 명령을 확인한다. 입력/타입 조회는 `atom-types`,
+`status`, `--help`로 12개 명령을 확인한다. 입력/타입 조회는 `atom-types`,
 `inspect-pdbqt`, `inspect-prepared`, `inspect-input`을 사용한다. `score-complex`와
 `score-pair`는 점수 레퍼런스, `plan`과 `demo`는 설정 검증과 수치 예제다.
-`dock`, `screen`은 도킹을 실행하고 `prepare-input`, `rescore`는 외부
-어댑터를 호출한다.
+`dock`, `screen`은 도킹을 실행하고 `prepare-input`은 외부
+입력 준비 어댑터를 호출한다.
 [명령과 산출물](cli-and-artifacts.md#1-current-command-surface)
 [릴리스 검증 기록](release-checklist.md#3-recorded-verification-2026-12-02)
 
@@ -62,14 +62,13 @@ CPU의 MC·LGA·CSA, CUDA의 MC에서 사용할 수 있다. CUDA에서는
 | `screen`, FD-010/011 | `screen --manifest PATH --out-dir DIR`에 작업 목록과 출력 경로를 지정한다. 단일 GPU에서는 `--backend cuda`를 추가한다. 그리드·최적화 설정·메모리 예산이 호환되는 작업을 묶으며, 개별 실행에서 같은 thread-per-pose 커널을 쓰는 서로 다른 리간드도 함께 처리할 수 있다. 한 작업이 다른 커널을 요구해도 나머지 작업끼리 묶을 수 있다. CPU·메모리 예산과 큐에 여유가 있으면 다음 준비 입력을 읽고 이전 결과를 쓰는 동안 GPU가 탐색한다. `batch_manifest.json`에는 배치 실행 횟수와 자원 사용 통계가, 작업별 `manifest.json`에는 실제 실행 방식이 기록된다. 물리 GPU 여러 장의 성능 검증은 남아 있다. [다중 장치](multi-device-runtime.md), [단일 GPU 검증 절차](../benchmarks/fd010_screening_report.md#qualifying-the-current-automatic-scheduler) |
 | `inspect-input` | `--format`은 `pdb`, `pdbqt`, `sdf`(V2000/V3000), `mmcif`(`_atom_site`), `xyz`(단일 프레임)를 받는다. XYZ에는 chain, bond, model 정보가 없으므로 준비 정책을 적용하지 않고 `inspected-only`로 보고한다. [Gateway](../crates/fd-chem/src/gateway.rs) |
 | `prepare-input` | `fd_chem::prep_adapter`로 외부 프로그램을 실행하고 요청한 역할의 `fdmol-v1`과 PDBQT를 검증한다. protonation, 수소, bond order, charge 결정은 외부 도구의 책임이다. [준비 어댑터](../crates/fd-chem/src/prep_adapter.rs) |
-| `rescore`, FD-012.01/.02 | 완료된 `dock`의 최종 pose를 `fd_scoring::rescore`의 `fd-rescore-batch-v1` subprocess로 평가한다. pose ID, 외부 점수 방향과 단위를 확인하고 empirical 점수를 별도로 보존한다. 학습된 외부 모델 가중치는 구현되어 있지 않다. [Rescore 계약](../crates/fd-scoring/src/rescore.rs) |
+| `rescore` (retired), FD-012.01/.02 | Historical external-rescoring command retired in PR `#45` (classical empirical docking/minimization only); `--refine-direct rescore\|minimize` remains supported for native empirical final refinement. |
 | `score-pair --ad4`, FD-014.03/.04 | `--ad4-a TYPE --ad4-b TYPE --distance ANGSTROM`으로 `fd_scoring::ad4`의 AD4.2 CPU pair energy와 gradient를 계산한다. 라이브러리는 조합 가능한 CPU term 7개도 제공한다. AD4 GPU grid와 docking은 구현되어 있지 않다. [AD4](../crates/fd-scoring/src/ad4.rs), [custom terms](../crates/fd-scoring/src/custom.rs) |
 
 Wave G3–G5에서는 Linux에서 `O_NOFOLLOW | O_NONBLOCK`과
 `/proc/self/fd`로 준비 결과를 검증한다. 외부 프로세스는 private scratch의
 파일 디스크립터를 사용한다. 준비 결과는 `(dev, ino)`로 확인하며 hard link로
-게시하고 실패 시 확인된 객체만 정리한다. `rescore`는 `manifest.json`에
-기록된 `poses.pdbqt`, `scores.tsv`의 SHA-256과 byte 수를 먼저 검증한다.
+게시하고 실패 시 확인된 객체만 정리한다.
 [파일 및 프로세스 경계](cli-and-artifacts.md#5-failure-cancellation-and-output-integrity)
 
 ## 비교 근거와 다음 작업
@@ -117,7 +116,7 @@ Wave G3–G5에서는 Linux에서 `O_NOFOLLOW | O_NONBLOCK`과
 | 입력/파싱/원자 대응 | [Prepared input](prepared-input-spec.md), [Chemistry/scoring](chemistry-and-scoring.md) |
 | 좌표/미분/MC/후보 관리 | [Pose and search](search-and-pose-spec.md) |
 | CUDA ABI/메모리/스트림/재시도 | [CUDA backend](cuda-backend-spec.md) |
-| Scorer 교체/외부 rescoring | [Scoring extensions](scoring-extension-spec.md) |
+| 경험적 점수 함수와 직접 재평가 | [Scoring extensions](scoring-extension-spec.md) |
 | CLI/결과 파일/부분 실패 | [CLI and artifacts](cli-and-artifacts.md) |
 | 수치/호환성/성능 검증 | [Compatibility/validation](compatibility-and-validation.md), [Benchmarks](benchmarks.md) |
 | 빌드/지원 환경/배포 | [Runtime and release](runtime-and-release.md) |

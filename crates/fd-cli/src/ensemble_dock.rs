@@ -14,7 +14,7 @@ use fd_chem::{sha256_hex, PrepareError};
 use fd_core::{EvalError, Pose, Vec3};
 use fd_cuda::CudaSession;
 use fd_optim::mc_search::{derive_stream_rng, OptimizerVariant, RngPhase, SearchConfig};
-use fd_scoring::{default_cpu_threads, SearchBox, XS_TYPE_COUNT};
+use fd_scoring::{default_cpu_threads, SearchBox};
 
 use crate::dock::{
     exec_err, grid_node_counts, parse_bounded_threads, parse_pos_usize, usage_err, BackendKind,
@@ -24,27 +24,35 @@ use crate::dock::{
 use crate::ensemble_output::{
     self, PairCandidate, RunProvenance, SearchEvaluations, StartRecord, WorkLedger,
 };
+use crate::ensemble_policy::{self, AdaptiveQuotas, Stage};
 use crate::Options;
 
 type CliResult<T> = Result<T, (u8, String)>;
 
-const ENSEMBLE_OPTIONS: [&str; 6] = [
+const ENSEMBLE_OPTIONS: [&str; 7] = [
     "--receptor-ensemble",
     "--ligand-ensemble",
     "--ensemble-max-proposals",
     "--ensemble-max-evaluations",
     "--ensemble-starts",
     "--ensemble-workers",
+    "--ensemble-policy",
+];
+const STAGE_OPTIONS: [&str; 4] = [
+    "--ensemble-stage1-starts",
+    "--ensemble-stage2-starts",
+    "--ensemble-stage2-pairs",
+    "--ensemble-exploratory-pairs",
 ];
 const INIT_RETRIES: usize = 0;
 const MAX_STARTS: usize = 4096;
 const MAX_CANDIDATE_COORD_BYTES: usize = 128 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 256 * 1024 * 1024;
-const CUDA_GRID_AND_WORKSPACE_BYTES: u64 = 512 * 1024 * 1024;
 
 pub(crate) fn requested(args: &[String]) -> bool {
-    args.iter()
-        .any(|arg| ENSEMBLE_OPTIONS.contains(&arg.as_str()))
+    args.iter().any(|arg| {
+        ENSEMBLE_OPTIONS.contains(&arg.as_str()) || STAGE_OPTIONS.contains(&arg.as_str())
+    })
 }
 
 struct EnsembleArgs {
@@ -63,6 +71,7 @@ struct EnsembleArgs {
     mc_steps: usize,
     local_evals: usize,
     starts_per_pair: usize,
+    adaptive: Option<AdaptiveQuotas>,
     max_proposals: u64,
     max_evaluations: u64,
 }
@@ -70,6 +79,7 @@ struct EnsembleArgs {
 impl EnsembleArgs {
     fn parse(args: &[String]) -> CliResult<Self> {
         let mut valued = ENSEMBLE_OPTIONS.to_vec();
+        valued.extend(STAGE_OPTIONS);
         valued.extend([
             "--out-dir",
             "--backend",
@@ -181,14 +191,43 @@ impl EnsembleArgs {
                 .map_err(|_| usage_err("--seed requires an unsigned integer"))?,
             None => DEFAULT_SEED,
         };
-        let starts_per_pair = parse_pos_usize(
-            options.values.get("--ensemble-starts"),
-            "--ensemble-starts",
-            1,
-        )?;
+        let (starts_per_pair, adaptive) = match options.value("--ensemble-policy", "equal") {
+            "equal" => {
+                if STAGE_OPTIONS
+                    .iter()
+                    .any(|flag| options.values.contains_key(*flag))
+                {
+                    return Err(usage_err("stage quotas require --ensemble-policy adaptive"));
+                }
+                (
+                    parse_pos_usize(
+                        options.values.get("--ensemble-starts"),
+                        "--ensemble-starts",
+                        1,
+                    )?,
+                    None,
+                )
+            }
+            "adaptive" => {
+                if options.values.contains_key("--ensemble-starts") {
+                    return Err(usage_err(
+                        "--ensemble-starts conflicts with --ensemble-policy adaptive",
+                    ));
+                }
+                (
+                    required_positive("--ensemble-stage1-starts")?,
+                    Some(AdaptiveQuotas {
+                        starts: required_positive("--ensemble-stage2-starts")?,
+                        pairs: required_positive("--ensemble-stage2-pairs")?,
+                        exploratory: required_positive("--ensemble-exploratory-pairs")?,
+                    }),
+                )
+            }
+            _ => return Err(usage_err("--ensemble-policy requires equal or adaptive")),
+        };
         if starts_per_pair > MAX_STARTS {
             return Err(usage_err(format!(
-                "--ensemble-starts exceeds the {MAX_STARTS} logical start limit"
+                "ensemble starts per pair exceeds the {MAX_STARTS} logical start limit"
             )));
         }
         let local_evals = required_positive("--local-evals")?;
@@ -227,6 +266,7 @@ impl EnsembleArgs {
             mc_steps,
             local_evals,
             starts_per_pair,
+            adaptive,
             max_proposals: cap("--ensemble-max-proposals")?,
             max_evaluations: cap("--ensemble-max-evaluations")?,
         })
@@ -268,14 +308,13 @@ impl EnsembleArgs {
 #[derive(Debug, PartialEq, Eq)]
 struct Plan {
     starts: usize,
-    starts_per_receptor: usize,
     reserved_proposals: u64,
     reserved_evaluations: u64,
 }
 
 impl Plan {
     fn new(receptor_count: usize, ligand_count: usize, args: &EnsembleArgs) -> CliResult<Self> {
-        receptor_count
+        let pair_count = receptor_count
             .checked_mul(ligand_count)
             .filter(|n| (1..=MAX_ENSEMBLE_PAIRS).contains(n))
             .ok_or_else(|| {
@@ -283,11 +322,23 @@ impl Plan {
                     "ensemble requires 1..={MAX_ENSEMBLE_PAIRS} member pairs"
                 ))
             })?;
-        let starts_per_receptor = ligand_count
+        let stage2_starts = match args.adaptive {
+            Some(q) => {
+                if q.pairs > pair_count
+                    || q.exploratory >= q.pairs
+                    || q.exploratory >= receptor_count
+                {
+                    return Err(usage_err("adaptive pair quotas require room for the reference pair and a distinct non-reference receptor per exploratory pair"));
+                }
+                q.starts
+                    .checked_mul(q.pairs)
+                    .ok_or_else(|| usage_err("stage 2 start reservation overflows"))?
+            }
+            None => 0,
+        };
+        let starts = pair_count
             .checked_mul(args.starts_per_pair)
-            .ok_or_else(|| usage_err("ensemble start count overflows"))?;
-        let starts = receptor_count
-            .checked_mul(starts_per_receptor)
+            .and_then(|broad| broad.checked_add(stage2_starts))
             .filter(|n| (1..=MAX_STARTS).contains(n))
             .ok_or_else(|| {
                 usage_err(format!(
@@ -312,7 +363,6 @@ impl Plan {
         }
         Ok(Self {
             starts,
-            starts_per_receptor,
             reserved_proposals,
             reserved_evaluations,
         })
@@ -325,8 +375,18 @@ fn search_evaluation_cap(mc_steps: usize, local_evals: usize) -> Option<usize> {
         .checked_mul(local_evals)
 }
 
-fn start_id(receptor: &str, ligand: &str, master_seed: u64, start_index: usize) -> LogicalStartId {
+fn start_id(
+    receptor: &str,
+    ligand: &str,
+    master_seed: u64,
+    start_index: usize,
+    stage: Stage,
+) -> LogicalStartId {
     let mut key = b"fdensemble-host-mc-seed-v1\0".to_vec();
+    if stage != Stage::Equal {
+        key.extend_from_slice(stage.name().as_bytes());
+        key.push(0);
+    }
     key.extend_from_slice(&master_seed.to_be_bytes());
     for member in [receptor, ligand] {
         key.extend_from_slice(&(member.len() as u64).to_be_bytes());
@@ -469,23 +529,46 @@ fn start_records(
     let mut records = Vec::with_capacity(plan.starts);
     for (receptor_index, receptor) in receptor_ids.into_iter().enumerate() {
         for (ligand_index, ligand) in ligand_ids.iter().enumerate() {
-            for start_index in 0..args.starts_per_pair {
-                records.push(StartRecord {
-                    id: start_id(receptor.as_ref(), ligand.as_ref(), args.seed, start_index),
-                    receptor_index,
-                    ligand_index,
-                    grid_identity: None,
-                    cuda_device_ordinal: (args.backend == BackendKind::Cuda)
-                        .then(|| args.devices[receptor_index % args.devices.len()]),
-                    search_evaluations: SearchEvaluations::Known(0),
-                    proposals: Some(0),
-                    direct_evaluations: 0,
-                    error: None,
-                });
-            }
+            let stage = if args.adaptive.is_some() {
+                Stage::Broad
+            } else {
+                Stage::Equal
+            };
+            records.extend(pair_records(
+                (receptor.as_ref(), ligand.as_ref()),
+                (receptor_index, ligand_index),
+                args,
+                stage,
+                args.starts_per_pair,
+            ));
         }
     }
     records
+}
+
+fn pair_records<'a>(
+    ids: (&'a str, &'a str),
+    indices: (usize, usize),
+    args: &EnsembleArgs,
+    stage: Stage,
+    starts: usize,
+) -> impl Iterator<Item = StartRecord> + 'a {
+    let seed = args.seed;
+    let cuda_device_ordinal =
+        (args.backend == BackendKind::Cuda).then(|| args.devices[indices.0 % args.devices.len()]);
+    (0..starts).map(move |index| StartRecord {
+        id: start_id(ids.0, ids.1, seed, index, stage),
+        receptor_index: indices.0,
+        ligand_index: indices.1,
+        stage,
+        cuda_device_ordinal,
+        unsupported: false,
+        grid_identity: None,
+        search_evaluations: SearchEvaluations::Known(0),
+        proposals: Some(0),
+        direct_evaluations: 0,
+        error: None,
+    })
 }
 
 fn grid_identity(
@@ -508,8 +591,9 @@ pub(crate) struct PairAttempts<'a> {
 }
 
 impl PairAttempts<'_> {
-    pub(crate) fn fail_before_search(&mut self, message: &str) -> CliResult<()> {
+    pub(crate) fn fail_before_search(&mut self, code: u8, message: &str) -> CliResult<()> {
         for (offset, record) in self.records.iter_mut().enumerate() {
+            record.unsupported = code == 2;
             record.error = Some(message.to_owned());
             self.ledger
                 .terminal(self.first_ordinal + offset, record, 0)?;
@@ -522,30 +606,88 @@ impl PairAttempts<'_> {
 /// data, while CUDA grid and workspace handles stay on their owning thread.
 struct EnsembleSearch<'a> {
     args: &'a EnsembleArgs,
-    plan: &'a Plan,
     receptors: &'a ReceptorEnsemble,
     ligands: &'a LigandEnsemble,
     ledger: &'a WorkLedger,
-    workspace_budget: u64,
 }
 
 impl EnsembleSearch<'_> {
+    fn execute_stage(
+        &self,
+        mut ordinal: usize,
+        records: &mut [StartRecord],
+        candidates: &mut Vec<PairCandidate>,
+        session: Option<&CudaSession>,
+        pool: Option<&MultiGpuPool>,
+    ) -> CliResult<()> {
+        let Some(pool) = pool else {
+            for group in records.chunk_by_mut(|a, b| a.receptor_index == b.receptor_index) {
+                let receptor = group[0].receptor_index;
+                candidates.extend(self.receptor_group(receptor, ordinal, group, session)?);
+                ordinal += group.len();
+            }
+            return Ok(());
+        };
+
+        // Static GPU routing is indexed by receptor, including receptors with
+        // no focused starts. This keeps the device recorded at reservation.
+        let mut remaining = records;
+        let mut tasks = Vec::with_capacity(self.receptors.members.len());
+        for index in 0..self.receptors.members.len() {
+            let count = remaining.partition_point(|record| record.receptor_index == index);
+            let (group, rest) = remaining.split_at_mut(count);
+            tasks.push(ReceptorGroup {
+                first_ordinal: ordinal,
+                starts: Mutex::new(group),
+            });
+            ordinal += count;
+            remaining = rest;
+        }
+        let report = pool.run(&tasks, |slot| {
+            let session = CudaSession::new(slot.ordinal).map_err(|e| e.to_string())?;
+            Ok(GpuReceptorWorker {
+                session,
+                search: self,
+            })
+        });
+        for task in report.records {
+            match task.result {
+                Ok(output) => candidates.extend(output),
+                Err(failure)
+                    if failure.kind == fd_cuda::multi_gpu::FailureKind::DeviceInitFailed =>
+                {
+                    let group = &mut tasks[task.task_index];
+                    let records = group
+                        .starts
+                        .get_mut()
+                        .map_err(|_| exec_err("ensemble group lock poisoned"))?;
+                    PairAttempts {
+                        ledger: self.ledger,
+                        first_ordinal: group.first_ordinal,
+                        records,
+                        candidates,
+                    }
+                    .fail_before_search(1, &failure.message)?;
+                }
+                // Keep the ledger of previously dispatched work intact.
+                Err(failure) => return Err(exec_err(failure.message)),
+            }
+        }
+        Ok(())
+    }
+
     fn search_partition(
         &self,
-        mut remaining: &mut [StartRecord],
+        mut ordinal: usize,
+        remaining: &mut [StartRecord],
         lead: (usize, &PreparedDock),
         prepare: impl Fn(usize) -> CliResult<PreparedDock>,
         search: impl Fn(&PreparedDock, &mut PairAttempts<'_>) -> CliResult<()>,
     ) -> CliResult<Vec<PairCandidate>> {
         let mut output = Vec::new();
-        let starts = self.args.starts_per_pair;
-        while let Some(first) = remaining.first() {
-            let ligand = first.ligand_index;
-            let ordinal = first.receptor_index * self.plan.starts_per_receptor
-                + ligand * starts
-                + first.id.start_index;
-            let len = remaining.len().min(starts - first.id.start_index);
-            let (records, rest) = remaining.split_at_mut(len);
+        for records in remaining.chunk_by_mut(|a, b| a.ligand_index == b.ligand_index) {
+            let ligand = records[0].ligand_index;
+            let count = records.len();
             let mut attempts = PairAttempts {
                 ledger: self.ledger,
                 first_ordinal: ordinal,
@@ -557,15 +699,15 @@ impl EnsembleSearch<'_> {
             } else {
                 match prepare(ligand) {
                     Ok(prepared) => search(&prepared, &mut attempts)?,
-                    Err((_, message)) => {
+                    Err((code, message)) => {
                         for record in attempts.records.iter_mut() {
                             record.grid_identity = None;
                         }
-                        attempts.fail_before_search(&message)?;
+                        attempts.fail_before_search(code, &message)?;
                     }
                 }
             }
-            remaining = rest;
+            ordinal += count;
         }
         Ok(output)
     }
@@ -573,7 +715,8 @@ impl EnsembleSearch<'_> {
     fn receptor_group(
         &self,
         index: usize,
-        records: &mut [StartRecord],
+        mut ordinal: usize,
+        mut remaining: &mut [StartRecord],
         session: Option<&CudaSession>,
     ) -> CliResult<Vec<PairCandidate>> {
         let receptor = &self.receptors.members[index];
@@ -590,27 +733,29 @@ impl EnsembleSearch<'_> {
                 search_box,
             )
         };
-        let starts = self.args.starts_per_pair;
-        let group_ordinal = index * self.plan.starts_per_receptor;
         let mut candidates = Vec::new();
-        // An unpreparable first ligand must not prevent the remaining pairs
-        // from building this receptor's common full-type grid.
-        for ligand_index in 0..self.ligands.members.len() {
-            let offset = ligand_index * starts;
-            let mut attempts = PairAttempts {
-                ledger: self.ledger,
-                first_ordinal: group_ordinal + offset,
-                records: &mut records[offset..offset + starts],
-                candidates: &mut candidates,
-            };
+        // The focused stage can skip arbitrary pairs and use a different
+        // start count. Keep ordinals from the actual reserved stage slice.
+        while let Some(first) = remaining.first() {
+            let ligand_index = first.ligand_index;
             let lead = match prepare(ligand_index) {
                 Ok(prepared) => prepared,
-                Err((_, message)) => {
-                    attempts.fail_before_search(&message)?;
+                Err((code, message)) => {
+                    let len = remaining.partition_point(|r| r.ligand_index == ligand_index);
+                    let (failed, rest) = remaining.split_at_mut(len);
+                    PairAttempts {
+                        ledger: self.ledger,
+                        first_ordinal: ordinal,
+                        records: failed,
+                        candidates: &mut candidates,
+                    }
+                    .fail_before_search(code, &message)?;
+                    ordinal += len;
+                    remaining = rest;
                     continue;
                 }
             };
-            let tail = &mut records[offset..];
+            let tail = remaining;
             let identity = grid_identity(&lead, self.receptors, receptor);
             let grid = match &identity {
                 Ok(key) => {
@@ -623,14 +768,14 @@ impl EnsembleSearch<'_> {
             };
             let grid = match grid {
                 Ok(grid) => grid,
-                Err((_, message)) => {
+                Err((code, message)) => {
                     PairAttempts {
                         ledger: self.ledger,
-                        first_ordinal: group_ordinal + offset,
+                        first_ordinal: ordinal,
                         records: tail,
                         candidates: &mut candidates,
                     }
-                    .fail_before_search(&message)?;
+                    .fail_before_search(code, &message)?;
                     break;
                 }
             };
@@ -646,11 +791,12 @@ impl EnsembleSearch<'_> {
                 std::thread::scope(|scope| -> CliResult<()> {
                     let prepare = &prepare;
                     let mut handles = Vec::new();
-                    for chunk in tail.chunks_mut(len) {
+                    for (i, chunk) in tail.chunks_mut(len).enumerate() {
                         handles.push(
                             std::thread::Builder::new()
                                 .spawn_scoped(scope, move || {
                                     self.search_partition(
+                                        ordinal + i * len,
                                         chunk,
                                         lead,
                                         prepare,
@@ -673,17 +819,11 @@ impl EnsembleSearch<'_> {
                 })?;
             } else {
                 candidates.extend(self.search_partition(
+                    ordinal,
                     tail,
                     lead,
                     prepare,
-                    |prepared, attempts| {
-                        prepared.search_ensemble_pair(
-                            &grid,
-                            session,
-                            self.workspace_budget,
-                            attempts,
-                        )
-                    },
+                    |prepared, attempts| prepared.search_ensemble_pair(&grid, session, attempts),
                 )?);
             }
             break;
@@ -692,22 +832,28 @@ impl EnsembleSearch<'_> {
     }
 }
 
+struct ReceptorGroup<'a> {
+    first_ordinal: usize,
+    starts: Mutex<&'a mut [StartRecord]>,
+}
+
 struct GpuReceptorWorker<'a, 'b> {
     session: CudaSession,
     search: &'a EnsembleSearch<'b>,
 }
 
-impl DeviceExecutor<Mutex<&mut [StartRecord]>, Vec<PairCandidate>> for GpuReceptorWorker<'_, '_> {
+impl DeviceExecutor<ReceptorGroup<'_>, Vec<PairCandidate>> for GpuReceptorWorker<'_, '_> {
     fn execute(
         &mut self,
         index: usize,
-        task: &Mutex<&mut [StartRecord]>,
+        task: &ReceptorGroup<'_>,
     ) -> Result<Vec<PairCandidate>, TaskError> {
         let mut group = task
+            .starts
             .lock()
             .map_err(|_| TaskError::fatal("ensemble group lock poisoned"))?;
         self.search
-            .receptor_group(index, &mut group, Some(&self.session))
+            .receptor_group(index, task.first_ordinal, &mut group, Some(&self.session))
             .map_err(|(_, error)| TaskError::fatal(error))
     }
 }
@@ -722,7 +868,12 @@ pub(super) fn run_with_reservation(
 ) -> CliResult<()> {
     let args = EnsembleArgs::parse(args)?;
     let out_dir = Path::new(&args.out_dir);
-    ensemble_output::check_destination(out_dir)?;
+    ensemble_output::check_destination(out_dir).map_err(|(code, mut message)| {
+        if code == 2 && args.adaptive.is_some() {
+            message.push_str("; see work-ledger.jsonl for recorded work if present");
+        }
+        (code, message)
+    })?;
     let receptors =
         load_receptor_ensemble(Path::new(&args.receptor_path)).map_err(snapshot_error)?;
     let ligands = load_ligand_ensemble(Path::new(&args.ligand_path)).map_err(snapshot_error)?;
@@ -733,13 +884,8 @@ pub(super) fn run_with_reservation(
     }
     let plan = Plan::new(receptors.members.len(), ligands.members.len(), &args)?;
     check_output_bounds(&receptors, &ligands, &plan, args.num_modes)?;
-    let grid_nodes = grid_node_counts(&receptors.search_box, args.spacing)
+    grid_node_counts(&receptors.search_box, args.spacing)
         .map_err(|(_, message)| usage_err(message))?;
-    let device_grid_bytes =
-        (grid_nodes.iter().product::<usize>() * XS_TYPE_COUNT * size_of::<f32>()) as u64;
-    let workspace_budget = CUDA_GRID_AND_WORKSPACE_BYTES
-        .checked_sub(device_grid_bytes)
-        .ok_or_else(|| usage_err("ensemble CUDA grid exceeds the device memory limit"))?;
     let reference = ligands
         .members
         .iter()
@@ -748,7 +894,10 @@ pub(super) fn run_with_reservation(
     let symmetry = PreparedDock::ensemble_rmsd_metric(&reference.molecule)?;
     // Keep validation before output reservation, including ordinal availability.
     let pool = if args.devices.len() > 1 {
-        let config = MultiGpuConfig::new(args.devices.clone(), CUDA_GRID_AND_WORKSPACE_BYTES);
+        let config = MultiGpuConfig::new(
+            args.devices.clone(),
+            crate::dock::ENSEMBLE_DEVICE_BUDGET_BYTES,
+        );
         Some(MultiGpuPool::new(config).map_err(exec_err)?)
     } else {
         None
@@ -775,7 +924,7 @@ pub(super) fn run_with_reservation(
         &args,
         &plan,
     );
-    let provenance = RunProvenance {
+    let mut provenance = RunProvenance {
         backend: args.backend.as_str().to_owned(),
         resident_mc: args.resident_mc,
         seed: args.seed,
@@ -783,6 +932,8 @@ pub(super) fn run_with_reservation(
         mc_steps: args.mc_steps,
         local_evals: args.local_evals,
         starts_per_pair: args.starts_per_pair,
+        adaptive: args.adaptive,
+        pairs: Vec::new(),
         max_proposals: args.max_proposals,
         max_evaluations: args.max_evaluations,
         reserved_proposals: plan.reserved_proposals,
@@ -792,49 +943,51 @@ pub(super) fn run_with_reservation(
     let ledger = reserve(out_dir)?;
     ledger.plan(&receptors, &ligands, &provenance, &records, &symmetry)?;
     let mut candidates = Vec::with_capacity(plan.starts);
-    let search = EnsembleSearch {
+    let executor = EnsembleSearch {
         args: &args,
-        plan: &plan,
         receptors: &receptors,
         ligands: &ligands,
         ledger: &ledger,
-        workspace_budget,
     };
-    let groups = records.chunks_exact_mut(plan.starts_per_receptor);
-    if let Some(pool) = pool {
-        let groups: Vec<_> = groups.map(Mutex::new).collect();
-        let report = pool.run(&groups, |slot| {
-            let session = CudaSession::new(slot.ordinal).map_err(|e| e.to_string())?;
-            Ok(GpuReceptorWorker {
-                session,
-                search: &search,
-            })
-        });
-        for task in report.records {
-            match task.result {
-                Ok(output) => candidates.extend(output),
-                Err(failure)
-                    if failure.kind == fd_cuda::multi_gpu::FailureKind::DeviceInitFailed =>
-                {
-                    let mut records = groups[task.task_index]
-                        .lock()
-                        .map_err(|_| exec_err("ensemble group lock poisoned"))?;
-                    PairAttempts {
-                        ledger: &ledger,
-                        first_ordinal: task.task_index * plan.starts_per_receptor,
-                        records: &mut records,
-                        candidates: &mut candidates,
-                    }
-                    .fail_before_search(&failure.message)?;
-                }
-                // Preserve the durable evidence of already dispatched starts
-                // when a worker or its journal failed partway through a group.
-                Err(failure) => return Err(exec_err(failure.message)),
-            }
+    executor.execute_stage(
+        0,
+        &mut records,
+        &mut candidates,
+        session.as_ref(),
+        pool.as_ref(),
+    )?;
+    if let Some(quota) = args.adaptive {
+        let broad_count = records.len();
+        let ranks = ensemble_output::broad_ranks(&candidates, &records, &ligands, &symmetry)?;
+        let pairs = ensemble_policy::select_pairs(
+            &records,
+            args.starts_per_pair,
+            &receptors,
+            &ligands,
+            &ranks,
+            quota,
+        );
+        for pair in pairs.iter().filter(|pair| pair.kept()) {
+            records.extend(pair_records(
+                (&pair.id.receptor_member_id, &pair.id.ligand_member_id),
+                (pair.receptor, pair.ligand),
+                &args,
+                Stage::Focused,
+                quota.starts,
+            ));
         }
-    } else {
-        for (index, group) in groups.enumerate() {
-            candidates.extend(search.receptor_group(index, group, session.as_ref())?);
+        ledger.barrier(&pairs, broad_count, &records[broad_count..])?;
+        executor.execute_stage(
+            broad_count,
+            &mut records[broad_count..],
+            &mut candidates,
+            session.as_ref(),
+            pool.as_ref(),
+        )?;
+        provenance.pairs = pairs;
+        for pair in &mut provenance.pairs {
+            pair.finish(&records);
+            ledger.pair_terminal(pair)?;
         }
     }
     let written = ensemble_output::publish(
@@ -853,7 +1006,7 @@ pub(super) fn run_with_reservation(
     if failed != 0 || written == 0 {
         return Err(exec_err(format!(
             "ensemble docking wrote {written} poses with {failed}/{} failed starts; see {}",
-            plan.starts,
+            records.len(),
             out_dir.join("manifest.json").display()
         )));
     }
@@ -862,7 +1015,7 @@ pub(super) fn run_with_reservation(
         args.backend.as_str().to_uppercase()
     );
     println!("out_dir = {}", args.out_dir);
-    println!("logical_starts = {}", plan.starts);
+    println!("logical_starts = {}", records.len());
     println!("modes_written = {written}");
     Ok(())
 }
@@ -965,7 +1118,6 @@ mod tests {
             Plan::new(2, 2, &args).unwrap(),
             Plan {
                 starts: 8,
-                starts_per_receptor: 4,
                 reserved_proposals: 24,
                 reserved_evaluations: 168
             },
@@ -989,6 +1141,60 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_caps_cover_both_stages_once_and_require_viable_exploration() {
+        let mut flags = cli();
+        flags.extend(
+            [
+                "--ensemble-policy",
+                "adaptive",
+                "--ensemble-stage1-starts",
+                "1",
+                "--ensemble-stage2-starts",
+                "2",
+                "--ensemble-stage2-pairs",
+                "2",
+                "--ensemble-exploratory-pairs",
+                "1",
+            ]
+            .map(str::to_owned),
+        );
+        let mut args = EnsembleArgs::parse(&flags).unwrap();
+        let plan = Plan::new(2, 2, &args).unwrap();
+        assert_eq!(plan.starts, 4 + 2 * 2);
+        assert_eq!(
+            (plan.reserved_proposals, plan.reserved_evaluations),
+            (24, 168)
+        );
+        args.max_proposals -= 1;
+        assert!(Plan::new(2, 2, &args)
+            .unwrap_err()
+            .1
+            .contains("requires 24 proposals"));
+        args.max_proposals += 1;
+        args.max_evaluations -= 1;
+        assert!(Plan::new(2, 2, &args)
+            .unwrap_err()
+            .1
+            .contains("168 evaluations"));
+        assert!(Plan::new(1, 4, &args)
+            .unwrap_err()
+            .1
+            .contains("distinct non-reference receptor"));
+        args.adaptive.as_mut().unwrap().starts = usize::MAX;
+        assert!(Plan::new(2, 2, &args).unwrap_err().1.contains("overflows"));
+
+        let stages = [Stage::Equal, Stage::Broad, Stage::Focused];
+        let seeds = stages.map(|stage| start_id("r", "l", 42, 0, stage).seed);
+        assert_eq!(
+            seeds
+                .into_iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            3
+        );
+    }
+
+    #[test]
     fn lexicographic_pair_and_start_ordinals_do_not_drive_rng() {
         let mut args = EnsembleArgs::parse(&cli()).unwrap();
         args.starts_per_pair = 2;
@@ -1008,8 +1214,8 @@ mod tests {
         assert_ne!(starts[7].id.seed, starts[5].id.seed);
         assert_ne!(starts[7].id.seed, starts[3].id.seed);
         assert_ne!(
-            start_id("ab", "c", 42, 0).seed,
-            start_id("a", "bc", 42, 0).seed
+            start_id("ab", "c", 42, 0, Stage::Equal).seed,
+            start_id("a", "bc", 42, 0, Stage::Equal).seed
         );
 
         let make_config = || {
@@ -1080,7 +1286,7 @@ mod tests {
         let mut candidates = Vec::new();
         with_test_attempts("rigid", &mut starts, &mut candidates, |attempts| {
             prepared
-                .search_ensemble_pair(&grid, None, 0, attempts)
+                .search_ensemble_pair(&grid, None, attempts)
                 .unwrap();
         });
         assert_eq!(starts[0].error, None);
@@ -1213,7 +1419,7 @@ mod tests {
         let mut candidates = Vec::new();
         with_test_attempts("infeasible", &mut starts, &mut candidates, |attempts| {
             prepared
-                .search_ensemble_pair(&grid, None, 0, attempts)
+                .search_ensemble_pair(&grid, None, attempts)
                 .unwrap();
         });
         assert!(candidates.is_empty());

@@ -8,7 +8,7 @@ docking builds active-type FP64 grids in parallel and optimizes chains across
 `--local-evals auto`). The implementation also includes shared-grid CUDA batch
 solving, opt-in `--resident-mc`, a CUDA device pool, CPU AD4/custom pair and
 grid/map scoring (`ad4_grid`, `ad4_map`, `custom` F0/F1), `fd-optim::lga`,
-expanded raw-input inspection, and external preparation and rescoring commands.
+expanded raw-input inspection, external input preparation and native empirical refinement.
 Updated 2026-12-03 for `53b663e`.
 
 Wave H/I/J add candidate device kernels and tested library/tool modules;
@@ -78,7 +78,7 @@ All paths marked *planned* are proposed destinations, not existing implementatio
 | FD-009 | Controlled optimizer comparisons | FD-008 | `fd-cuda` (`fd009_optimizer_bench`), `benchmarks/` | Blackwell measurements include symmetry-corrected RMSD, three seeds and history ablation. `opt00` remains the default. [Report](../benchmarks/fd009_optimizer_report.md) |
 | FD-010 | Batched screening and scheduling | FD-008 | `fd-optim` (`scheduler`, `streaming`), `fd-cli` (`screen`), `fd-cuda::cross_ligand` | CLI bucketing and stage timings measured on one device. The shared-grid CUDA solver has separate library coverage. [Single-device report](../benchmarks/fd010_screening_report.md) |
 | FD-011 | Receptor heterogeneity and multi-GPU | FD-010 | `fd-cuda::multi_gpu`, `fd-cli` (`screen`) | Pool implemented with live single-GPU and simulated 2/4-device tests. `screen --devices` / `--device-ordinals` validates selected ordinals before dispatching static CUDA shards. Live validation on 2+ physical GPUs, dynamic scheduling and scaling measurements remain open. [Runtime](multi-device-runtime.md) |
-| FD-012 | External rescoring adapter | FD-008, separately prioritized | `fd_scoring::rescore`, `fd-cli` | FD-012.01/.02 and `ferrumdock rescore` implement the no-gradient subprocess boundary. Trained weights and search integration remain open |
+| FD-012 | External rescoring adapter (retired) | FD-008 | Removed in PR `#45` | Historical `ferrumdock rescore` subprocess command retired in PR `#45`; classical empirical docking and native `--refine-direct` retained |
 | CR-00..CR-08 | Gated CUDA Rust migration workstream cross-cutting FD-004/006/007/009/010/011/013 | FD-004, FD-006 | [`cuda-rust-migration.md`](cuda-rust-migration.md) | **Wave O17 uses bundled Rust PTX as the sole CUDA backend.** Multi-complex FD-009 scale profiling and remaining CR-08 validation are open. [Q-023](open-decisions.md) |
 | FD-013 | Initial supported release, environment matrix and packaging | FD-008, toolchain work begins with FD-004 | `docs/release-checklist.md`, CI | Checklist current. License (`D-015`/`Q-019`) and packaging remain open |
 | FD-014 | Additional empirical scorer profiles and native extension mechanism | FD-008, separately prioritized | `fd-scoring`, profile typing and CUDA variants | Vinardo on CPU/CUDA and CLI. FD-014.03/.04 add `score-pair --ad4` for CPU AD4.2 pair scoring and seven composable CPU terms in the library. AD4 GPU grids and docking remain unimplemented |
@@ -90,7 +90,7 @@ oracle; commit `dca3b3d` and its review fixes) and PR #6 (streaming pipeline;
 The commit message of `dca3b3d` labels part of that work FD-015 to FD-017; those
 IDs are not defined in the backlog.
 
-FD-009 and FD-010 follow-ups can proceed independently. The FD-012 subprocess adapter remains optional for empirical docking.
+FD-009 and FD-010 follow-ups can proceed independently. The external AI rescoring command tracked under FD-012 has been retired.
 FD-013 turns a validated subset into a supported distribution. FD-014 records
 the empirical-SF extension goal without requiring multiple scorers for the first
 prototype or release. Detailed prerequisites are in the backlog.
@@ -345,9 +345,9 @@ Blackwell Max-Q (CC 12.0, driver 580.178.04), and bundled PTX. The
   mapping, preserves request order and keeps empirical scores and external
   predictions separate. The rank key honors the adapter's higher-is-better or
   lower-is-better direction while retaining the raw prediction.
-  `ferrumdock rescore` applies that contract to retained poses from completed
-  `dock` runs. Trained weights and search integration remain unimplemented.
-  [Library and contract](../crates/fd-scoring/src/rescore.rs), [CLI](../crates/fd-cli/src/rescore_cmd.rs)
+  Historical external-AI `ferrumdock rescore` subprocess support was retired in
+  PR `#45` (`fd_scoring::rescore` / `rescore_cmd` removed; classical empirical
+  docking/scoring and native `--refine-direct rescore|minimize` retained).
 - **FD-013**: the release checklist records the verified environment and
   open gates. Project license (`D-015`/`Q-019`) and packaging are open, with
   `publish = false`. [Release checklist](release-checklist.md)

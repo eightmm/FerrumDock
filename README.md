@@ -72,7 +72,6 @@ JIT-compiles the bundled `sm_75` PTX at runtime. Ordinary execution requires no
 | `plan` | Validate and print a docking configuration as a dry run. |
 | `score-pair` | Evaluate an analytic CPU pair contribution and its derivatives. |
 | `prepare-input` | Run an external preparation adapter and validate its `fdmol-v1` and PDBQT output. |
-| `rescore` | Send poses from a completed run to an external `fd-rescore-batch-v1` adapter. |
 | `demo` | Minimize a synthetic quadratic with CPU BFGS. |
 | `dock` | Search a prepared receptor–ligand complex with CPU or CUDA. |
 | `screen` | Stream prepared tasks from a JSON manifest with receptor-grid reuse. |
@@ -106,19 +105,19 @@ JIT-compiles the bundled `sm_75` PTX at runtime. Ordinary execution requires no
   (`score-pair --ad4`), a CPU FP64 trilinear receptor grid (`fd_scoring::Ad4ReceptorGrid`),
   and strict AutoGrid `.map` parsing (`fd_scoring::ad4_map`),
   while AD4 GPU grids and `dock`/`screen` integration remain unimplemented. [Chemistry and scoring](docs/chemistry-and-scoring.md)
-- **Screening.** Supply a prepared-task manifest and select the backend. The
-  scheduler reuses receptor grids, groups compatible CUDA tasks and accounts
-  for work within the host and device memory budgets. The batch manifest records
-  packing statistics and each task records its execution path. See
-  `ferrumdock screen --help` or the [screening reference](docs/cli-and-artifacts.md#mixed-ligand-cuda-screening).
-- **External adapters.** `prepare-input` and `rescore` launch separate
-  processes directly, without a shell, with private file-backed staging and
-  I/O, timeouts, and output validation. Adapters run with the caller's
-  permissions. `rescore` verifies the pose and score artifact digests before
-  invoking the adapter and reports external scores separately. FerrumDock
-  ships no ML weights. The optional Python tools are standalone.
-  [Preparation bridge](tools/prepare_input.py), [Engine comparator](benchmarks/compare_engines.py),
-  [Adapter contracts](docs/cli-and-artifacts.md)
+- **Screening.** The scheduler reuses receptor grids and groups eligible
+  single-GPU tasks that share a grid, including tasks with different ligands.
+  With enough CPU capacity and host memory it also overlaps input preparation
+  and artifact writing with docking. The batch manifest records mixed-task
+  coverage and input preparation counts. Each task records its execution path.
+  [Screening reference](docs/cli-and-artifacts.md#mixed-ligand-cuda-screening),
+  [single-GPU qualification](benchmarks/fd010_screening_report.md#qualifying-the-current-automatic-scheduler)
+- **Optional chemistry preparation.** `prepare-input` launches a separate
+  validated preparation process directly, without a shell, with bounded
+  file-backed I/O. It runs with the caller's permissions. No external AI
+  scoring subprocess or model runtime is part of FerrumDock. Classical direct
+  rescoring/minimization stays native.
+  [Preparation bridge](tools/prepare_input.py), [Engine comparator](benchmarks/compare_engines.py)
 - **GPU and optimizer development.** Rust PTX is the owner-authorized CUDA
   backend. Historical CR-08 evidence records unresolved parity; cutover does not
   claim broader validation. The runtime retains library-side cooperative dispatch,
@@ -215,7 +214,7 @@ NVIDIA RTX PRO 6000 Blackwell Max-Q (compute capability 12.0), driver
 | --- | --- |
 | [`crates/fd-core`](crates/fd-core) | Pose and torsion kinematics, fixed local charts, and the CPU geometry metric. |
 | [`crates/fd-chem`](crates/fd-chem) | Input parsing, prepared chemistry and provenance, typing, and preparation adapters. |
-| [`crates/fd-scoring`](crates/fd-scoring) | Direct and grid scoring, analytic derivatives, and external rescoring. |
+| [`crates/fd-scoring`](crates/fd-scoring) | Direct and grid empirical scoring and analytic derivatives. |
 | [`crates/fd-optim`](crates/fd-optim) | CPU optimizers, Monte Carlo search, candidate selection, and scheduling. |
 | [`crates/fd-cuda`](crates/fd-cuda) | Driver and device ownership, kernel ABI, and checked host packing. |
 | [`crates/fd-cli`](crates/fd-cli) | Commands, screening workers, manifests, and result artifacts. |

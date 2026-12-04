@@ -3,13 +3,13 @@
 mod dock;
 mod ensemble_dock;
 mod ensemble_output;
+mod ensemble_policy;
 mod ferrum_cmd;
 mod ferrum_features;
 mod inspect_input;
 mod json_min;
 mod manifest;
 mod prepare_input;
-mod rescore_cmd;
 mod restraints_json;
 mod screen;
 mod writer;
@@ -59,8 +59,6 @@ USAGE:
   ferrumdock prepare-input --input PATH --role receptor|ligand
                         --adapter-exe PATH --adapter-version VER --out-dir DIR
                         [--adapter-arg ARG]... [--timeout-secs N] [--json]
-  ferrumdock rescore --run-dir DIR --adapter-exe PATH --model-name NAME
-                        --out-json PATH [--adapter-arg ARG]...
   ferrumdock demo [--max-iterations N]
 ";
 
@@ -77,7 +75,10 @@ const DOCK_USAGE: &str = "  ferrumdock dock --receptor PATH --ligand PATH
   ferrumdock dock --receptor-ensemble PATH --ligand-ensemble PATH --out-dir DIR
                   --mc-steps N --local-evals N
                   --ensemble-max-proposals N --ensemble-max-evaluations N
-                  [--ensemble-starts N] [--backend cpu|cuda] [--device-ordinal N | --devices LIST]
+                  [--ensemble-policy equal|adaptive] [--ensemble-starts N]
+                  [--ensemble-stage1-starts N --ensemble-stage2-starts N
+                   --ensemble-stage2-pairs N --ensemble-exploratory-pairs N]
+                  [--backend cpu|cuda] [--device-ordinal N | --devices LIST]
                   [--spacing ANGSTROM] [--num-modes N] [--seed N] [--cpu-threads N | --cpu N]
 ";
 
@@ -101,7 +102,10 @@ pair sum. --refine-top-k limits refinement to that many diverse poses.
 seeded Halton cohort with one initialization attempt per start.
 Double-ensemble docking uses the shared manifest box, Vina scoring, and one
 chain per start. Independent CPU starts share a receptor grid and the available
-CPU thread budget. Supply the four work limits shown above.
+CPU thread budget. Set the per-start work limits and request-wide caps.
+Equal allocation uses --ensemble-starts for each pair. Adaptive allocation
+uses the four stage quotas to retain the reference pair and explore distinct
+receptor states in stage 2.
 ";
 
 const SCREEN_DESCRIPTION: &str =
@@ -160,16 +164,6 @@ prepare-input  Run an external preparation adapter
             overwritten; symbolic links refused; a failed run leaves nothing behind),
             while the content-addressed cache key and provenance are printed to stdout
             as text or JSON (--json). No chemistry is prepared or invented by FerrumDock.
-rescore     Run an external fd-rescore-batch-v1 adapter on the retained poses of a
-            completed dock --run-dir (poses.pdbqt, scores.tsv, manifest.json) and write
-            --out-json. External scores stay separate from the empirical score and are
-            never added to it. poses.pdbqt and scores.tsv must match the sha256 digests
-            and byte counts recorded inside manifest.json (manifest.json itself is not
-            digest-checked). The adapter runs synchronously and
-            bounded (300 s timeout, 16 MiB stdout; it is killed beyond either). The request is passed as a
-            private temporary file on stdin. Kill terminates only the direct child
-            process, so adapters must not spawn detached grandchildren that hold
-            inherited stdio handles. No trained model is bundled.
 dock        Search a prepared complex or conformer ensemble. See ferrumdock dock --help.
 screen      Dock a manifest of prepared tasks. See ferrumdock screen --help.
 
@@ -177,8 +171,8 @@ Prepared import requires externally declared chemistry; nothing is perceived.
 inspect-pdbqt reads atom records only and does not infer connectivity or XS types.
 dock and screen use analytic Vina/Vinardo-form pair terms (not upstream spline tables) and
 do not claim full Vina/GNINA parity or measured multi-GPU scaling (multi-device screen is
-unverified on physical multi-GPU hardware); external AI rescoring is an adapter contract
-only (no model weights are shipped).
+unverified on physical multi-GPU hardware). External AI rescoring is out of scope;
+classical direct rescoring and refinement remain available.
 See docs/release-checklist.md for the verified support matrix.
 ";
 
@@ -260,7 +254,6 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         "prepare-input" => {
             prepare_input::run(rest).map_err(|(code, message)| CliError { code, message })
         }
-        "rescore" => rescore_cmd::run(rest).map_err(|(code, message)| CliError { code, message }),
         "screen" => screen::run(rest).map_err(|(code, message)| CliError { code, message }),
         "score-complex" => score_complex(rest),
         "plan" => plan(rest),
@@ -312,7 +305,6 @@ fn status(args: &[String]) -> Result<(), CliError> {
         "Input gateway formats (inspect-input): PDB, PDBQT, SDF V2000/V3000, mmCIF atom_site, XYZ"
     );
     println!("External preparation adapter runner (prepare-input): available (no bundled adapter)");
-    println!("External rescoring subprocess contract (rescore / fd-rescore-batch-v1): available (no bundled ML weights)");
     println!("Direct-sum pose refinement (dock/screen --refine-direct none|rescore|minimize [--refine-top-k N]): available");
     println!("Dock initialization: random or seeded Halton (CPU and CUDA MC); CPU search supports distance restraints and diagonal preconditioning");
     println!("Search strategies (--search-strategy mc|lga|csa) and symmetry RMSD (--rmsd-metric symmetry): available");
@@ -332,10 +324,10 @@ fn status(args: &[String]) -> Result<(), CliError> {
     );
     println!("CUDA hardware probed by status: {}", cuda.hardware_probed);
     println!(
-        "Live 2+ GPU hardware scaling (unverified), upstream Vina spline tables, AD4 GPU grids/docking, trained ML rescoring weights, project license (D-015): not implemented / open"
+        "Live 2+ GPU hardware scaling (unverified), upstream Vina spline tables, AD4 GPU grids/docking, project license (D-015): not implemented / open"
     );
     println!(
-        "Open gaps: physical 2+ GPU hardware validation and measured scaling; upstream Vina spline tables; AD4 in dock/screen or on GPU; trained external ML model weights; project license (D-015)"
+        "Open gaps: physical 2+ GPU hardware validation and measured scaling; upstream Vina spline tables; AD4 in dock/screen or on GPU; FerrumScore CUDA docking; project license (D-015)"
     );
     println!(
         "Analytic pair potential (not upstream spline tables); full Vina/GNINA parity not claimed"
