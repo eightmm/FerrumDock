@@ -89,7 +89,7 @@ impl PreparedDock {
         let clock = Instant::now();
         let descriptors = match tasks
             .iter()
-            .map(|t| build_cuda_ligand_desc(&t.ligand, &t.system, t.cfg.scoring))
+            .map(|t| build_cuda_ligand_desc(&t.ligand, &t.system, t.cfg.scoring.profile()))
             .collect::<Result<Vec<_>, _>>()
         {
             Ok(d) => d,
@@ -324,7 +324,7 @@ fn ragged_resident(
             let cfg = &t.search_cfg;
             let n = cfg.num_chains;
             let options = build_resident_chunk_options(cfg)?;
-            let ligand = build_cuda_ligand_desc(&t.ligand, &t.system, t.cfg.scoring)?;
+            let ligand = build_cuda_ligand_desc(&t.ligand, &t.system, t.cfg.scoring.profile())?;
             let starts = resident_chain_starts(cfg, &t.system)?;
             let total = cfg
                 .max_total_evaluations

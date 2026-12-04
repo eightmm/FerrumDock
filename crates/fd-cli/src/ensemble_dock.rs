@@ -120,6 +120,12 @@ impl EnsembleArgs {
                 )))
             }
         };
+        crate::dock::resolve_search_capability(
+            fd_cli::capability::Operation::Ensemble,
+            backend,
+            fd_cli::capability::Profile::Vina,
+            crate::dock::RefineDirectMode::None,
+        )?;
         if resident_mc && backend != BackendKind::Cuda {
             return Err(usage_err("--resident-mc requires --backend cuda"));
         }

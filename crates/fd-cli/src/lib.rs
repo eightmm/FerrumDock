@@ -3,6 +3,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod capability;
 pub mod cpu_runtime;
+#[doc(hidden)]
+pub mod cuda_runtime;
 pub mod research_api;
 pub mod screen_intake;

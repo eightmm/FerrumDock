@@ -1,5 +1,4 @@
-//! Research Rust docking API (P2 #23): a typed, argv-free entry point to the
-//! CPU grid-docking path.
+//! Typed, argv-free research entry points for prepared grid docking.
 //!
 //! [`dock`] takes a [`DockRequest`] and returns a [`DockResult`] or a
 //! [`DockError`]. It never parses arguments, prints, exits the process, reads
@@ -7,10 +6,8 @@
 //! path or by value. The interface is experimental and not a stable ABI.
 //!
 //! Scope and honesty:
-//! * Only the CPU receptor-grid search is implemented. `Backend::Cuda` is
-//!   checked for a usable device and then refused: if no device or driver is
-//!   usable the error is [`DockError::BackendUnavailable`], otherwise
-//!   [`DockError::BackendNotImplemented`]. It never falls back to the CPU.
+//! * [`dock_grid`] supports CPU and explicit CUDA grid Monte Carlo. [`dock`]
+//!   preserves its legacy CPU execution and CUDA availability diagnostics.
 //! * Direct-mode refinement, run-directory artifacts and manifests belong to
 //!   the CLI and are not part of this API.
 //! * The scoring, search and grid code is the same library code the CLI uses
@@ -25,30 +22,35 @@
 //!   versions is not promised.
 //! * Pairwise analytic agreement with a profile is not full Vina parity.
 
+use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
+use crate::capability::{self, ObjectiveMode, Operation};
 use crate::cpu_runtime::{
     base_search_config, configure_local_opt, heavy_atom_indices, opt00_dof_exceeds_limit,
     CpuGridEvaluator,
+};
+use crate::cuda_runtime::{
+    build_cuda_grid, build_cuda_ligand_desc, cuda_opt_outcome, solve_cuda_batch,
 };
 use fd_chem::{
     build_molecular_system_with_profile, load_prepared_molecule, sha256_hex, BondSource,
     HydrogenPolicy, PrepareError, PreparedMolecule,
 };
 use fd_core::Vec3;
-use fd_cuda::CudaSession;
+use fd_cuda::{CudaSession, GpuLocalOptWorkspace, GridKernelMapping};
 use fd_optim::mc_search::{
-    run_mc_search_with_cancel, OptimizerVariant, SearchAccounting, SearchBoxBounds,
-    SearchStopReason,
+    run_mc_search_mixed_batch, run_mc_search_with_cancel, McTaskLayout, OptimizerVariant,
+    SearchAccounting, SearchBoxBounds, SearchError, SearchStopReason,
 };
 use fd_optim::rmsd::direct_rmsd;
 use fd_optim::MAX_BFGS_DIMENSION;
 use fd_scoring::{
-    profile_for, report_score, EnergyBreakdown, EvaluationMode, ReceptorGrid, ReportedScore,
-    ReportingMode, ScoringProfileId, SearchBox, TorsionAccounting, VinaPairScorer,
+    profile_for, report_score, EnergyBreakdown, EvaluationMode, MolecularSystem, ReceptorGrid,
+    ReportedScore, ReportingMode, ScoringProfileId, SearchBox, TorsionAccounting, VinaPairScorer,
 };
 
 const MAX_EFFORT_FIELD: usize = 1 << 20;
@@ -56,7 +58,7 @@ const MAX_EFFORT_FIELD: usize = 1 << 20;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     Cpu,
-    /// Requested device ordinal. Not runnable through this API yet.
+    /// Requested device ordinal for [`dock_grid`].
     Cuda {
         ordinal: i32,
     },
@@ -221,7 +223,7 @@ pub enum DockError {
         backend: String,
         reason: String,
     },
-    /// A usable device exists but this API has no GPU path yet.
+    /// A usable CUDA device exists, but the legacy [`dock`] entry point is CPU-only.
     BackendNotImplemented {
         backend: String,
     },
@@ -386,24 +388,61 @@ fn request_digest(
     sha256_hex(text.as_bytes())
 }
 
-/// Dock one ligand into one receptor box. See the module docs for scope.
+/// Dock one ligand with the legacy CPU entry point.
 pub fn dock(req: &DockRequest, cancel: Option<&AtomicBool>) -> Result<DockResult, DockError> {
-    let search_box = req.validate()?;
+    let search_box = validate_capability(req)?;
+    let session = open_requested_session(req.backend)?;
+    if session.is_some() {
+        return Err(DockError::BackendNotImplemented {
+            backend: req.backend.label(),
+        });
+    }
+    dock_prepared_grid(req, search_box, None, cancel)
+}
 
-    match req.backend {
-        Backend::Cpu => {}
+/// Dock one ligand on the explicitly selected backend with a thread-owned
+/// device session for CUDA. Cancellation is checked at safe MC batch boundaries.
+pub fn dock_grid(req: &DockRequest, cancel: Option<&AtomicBool>) -> Result<DockResult, DockError> {
+    let search_box = validate_capability(req)?;
+    let session = open_requested_session(req.backend)?;
+    dock_prepared_grid(req, search_box, session.as_ref(), cancel)
+}
+
+fn validate_capability(req: &DockRequest) -> Result<SearchBox, DockError> {
+    let backend = match req.backend {
+        Backend::Cpu => capability::Backend::Cpu,
+        Backend::Cuda { .. } => capability::Backend::Cuda,
+    };
+    capability::resolve(capability::Request {
+        operation: Operation::ResearchApi,
+        mode: ObjectiveMode::Grid,
+        backend,
+        profile: req.profile.into(),
+    })
+    .map_err(|error| DockError::InvalidRequest(error.to_string()))?;
+    req.validate()
+}
+
+fn open_requested_session(backend: Backend) -> Result<Option<CudaSession>, DockError> {
+    match backend {
+        Backend::Cpu => Ok(None),
         Backend::Cuda { ordinal } => {
-            let backend = req.backend.label();
-            return match CudaSession::new(ordinal) {
-                Err(e) => Err(DockError::BackendUnavailable {
-                    backend,
-                    reason: e.to_string(),
-                }),
-                Ok(_) => Err(DockError::BackendNotImplemented { backend }),
-            };
+            CudaSession::new(ordinal)
+                .map(Some)
+                .map_err(|error| DockError::BackendUnavailable {
+                    backend: backend.label(),
+                    reason: error.to_string(),
+                })
         }
     }
+}
 
+fn dock_prepared_grid(
+    req: &DockRequest,
+    search_box: SearchBox,
+    session: Option<&CudaSession>,
+    cancel: Option<&AtomicBool>,
+) -> Result<DockResult, DockError> {
     let prepare_start = Instant::now();
     let receptor = load(&req.receptor, "receptor")?;
     let ligand = load(&req.ligand, "ligand")?;
@@ -450,29 +489,57 @@ pub fn dock(req: &DockRequest, cancel: Option<&AtomicBool>) -> Result<DockResult
     let prepare_ms = prepare_start.elapsed().as_secs_f64() * 1000.0;
 
     let grid_start = Instant::now();
-    let grid = ReceptorGrid::build_for_ligand_types(
-        &system,
-        &receptor.provenance.input_sha256,
-        &receptor.provenance.typing_policy,
-        req.grid_spacing_angstrom,
-        req.profile,
-        fd_scoring::default_cpu_threads(),
-    )
-    .map_err(|e| DockError::Input {
-        what: "receptor grid",
-        message: e.to_string(),
-    })?;
-    let grid_ms = grid_start.elapsed().as_secs_f64() * 1000.0;
-
-    let evaluator = CpuGridEvaluator::new(&system, &grid, &heavy, 1);
-    let search_start = Instant::now();
-    let search = run_mc_search_with_cancel(&evaluator, &cfg, cancel).map_err(|e| {
-        DockError::SearchFailed {
+    let (search, grid_ms, search_ms) = if let Some(session) = session {
+        let (grid, _, _) =
+            build_cuda_grid(session, &system, req.grid_spacing_angstrom, req.profile).map_err(
+                |(_, message)| DockError::Input {
+                    what: "CUDA receptor grid",
+                    message,
+                },
+            )?;
+        let desc =
+            build_cuda_ligand_desc(&ligand, &system, req.profile).map_err(|(_, message)| {
+                DockError::Input {
+                    what: "CUDA ligand layout",
+                    message,
+                }
+            })?;
+        let grid_ms = grid_start.elapsed().as_secs_f64() * 1000.0;
+        let search_start = Instant::now();
+        let search = run_cuda_mc(&system, &grid, &desc, &heavy, &cfg, cancel)?;
+        (
+            search,
+            grid_ms,
+            search_start.elapsed().as_secs_f64() * 1000.0,
+        )
+    } else {
+        let grid = ReceptorGrid::build_for_ligand_types(
+            &system,
+            &receptor.provenance.input_sha256,
+            &receptor.provenance.typing_policy,
+            req.grid_spacing_angstrom,
+            req.profile,
+            fd_scoring::default_cpu_threads(),
+        )
+        .map_err(|e| DockError::Input {
+            what: "receptor grid",
             message: e.to_string(),
-            total_evaluations: evaluator.evaluations(),
-        }
-    })?;
-    let search_ms = search_start.elapsed().as_secs_f64() * 1000.0;
+        })?;
+        let grid_ms = grid_start.elapsed().as_secs_f64() * 1000.0;
+        let evaluator = CpuGridEvaluator::new(&system, &grid, &heavy, 1);
+        let search_start = Instant::now();
+        let search = run_mc_search_with_cancel(&evaluator, &cfg, cancel).map_err(|e| {
+            DockError::SearchFailed {
+                message: e.to_string(),
+                total_evaluations: evaluator.evaluations(),
+            }
+        })?;
+        (
+            search,
+            grid_ms,
+            search_start.elapsed().as_secs_f64() * 1000.0,
+        )
+    };
 
     let provenance = Provenance {
         fd_version: env!("CARGO_PKG_VERSION"),
@@ -491,7 +558,7 @@ pub fn dock(req: &DockRequest, cancel: Option<&AtomicBool>) -> Result<DockResult
         box_size: [search_box.size.x, search_box.size.y, search_box.size.z],
         grid_spacing_angstrom: req.grid_spacing_angstrom,
         request_digest: request_digest(req, &receptor, &ligand),
-        kernel_digest: None,
+        kernel_digest: session.map(|_| fd_cuda::grid_ptx_sha256()),
     };
     let timings = DockTimings {
         prepare_ms,
@@ -563,4 +630,76 @@ pub fn dock(req: &DockRequest, cancel: Option<&AtomicBool>) -> Result<DockResult
         }
         _ => Ok(result),
     }
+}
+
+fn run_cuda_mc(
+    system: &MolecularSystem,
+    grid: &fd_cuda::GpuReceptorGrid,
+    desc: &fd_cuda::LocalOptLigandDesc,
+    heavy: &[usize],
+    cfg: &fd_optim::mc_search::SearchConfig,
+    cancel: Option<&AtomicBool>,
+) -> Result<fd_optim::mc_search::McSearchResult, DockError> {
+    let mut evaluations = 0usize;
+    let mut device_error = None;
+    let capacity = cfg.num_chains.min(32);
+    let mut workspace =
+        GpuLocalOptWorkspace::new(grid, desc, grid.profile().default_weights(), capacity).map_err(
+            |error| DockError::SearchFailed {
+                message: error.to_string(),
+                total_evaluations: 0,
+            },
+        )?;
+    let results = run_mc_search_mixed_batch(
+        std::slice::from_ref(cfg),
+        &[McTaskLayout {
+            active_torsions: desc.joints.len(),
+            heavy_atom_indices: heavy,
+        }],
+        cancel,
+        |_, starts, budgets| {
+            let mut by_budget = BTreeMap::<_, Vec<_>>::new();
+            for (index, &budget) in budgets.iter().enumerate() {
+                by_budget.entry(budget).or_default().push(index);
+            }
+            let mut outcomes = vec![None; starts.len()];
+            for (budget, indices) in by_budget {
+                for indices in indices.chunks(capacity) {
+                    let batch: Vec<_> =
+                        indices.iter().map(|&index| starts[index].clone()).collect();
+                    let result = solve_cuda_batch(
+                        &mut workspace,
+                        grid,
+                        system,
+                        GridKernelMapping::ThreadPerPose,
+                        &batch,
+                        &cfg.local_opt,
+                        budget,
+                    )
+                    .map_err(|error| {
+                        device_error = Some(error);
+                        SearchError::EvaluatorMismatch("CUDA local solver failed")
+                    })?;
+                    if result.results.len() != batch.len() {
+                        return Err(SearchError::EvaluatorMismatch(
+                            "CUDA local solver result count mismatch",
+                        ));
+                    }
+                    for (&index, pose) in indices.iter().zip(result.results) {
+                        evaluations = evaluations.saturating_add(pose.evaluations as usize);
+                        outcomes[index] = Some(cuda_opt_outcome(pose, system));
+                    }
+                }
+            }
+            Ok(outcomes
+                .into_iter()
+                .map(|outcome| outcome.expect("each start was solved"))
+                .collect())
+        },
+    )
+    .map_err(|error| DockError::SearchFailed {
+        message: device_error.unwrap_or_else(|| error.error.to_string()),
+        total_evaluations: evaluations,
+    })?;
+    Ok(results.into_iter().next().expect("one task was searched"))
 }

@@ -651,9 +651,10 @@ pub mod resource_mgr;
 
 mod grid;
 pub use grid::{
-    evaluate_poses_grid_gpu, evaluate_poses_grid_rust, CudaScoringProfile, FdGridHeaderF32,
-    FdIntraPairU32, FdLigandAtomTemplateF32, FdPoseEnergyGradOutF32, FdVec3F32, GpuReceptorGrid,
-    GridKernelMapping, PoseGridBatchResult, MAX_GRID_VALUES,
+    evaluate_pose_grid_energies_gpu, evaluate_poses_grid_gpu, evaluate_poses_grid_rust,
+    CudaScoringProfile, FdGridHeaderF32, FdIntraPairU32, FdLigandAtomTemplateF32,
+    FdPoseEnergyGradOutF32, FdVec3F32, GpuReceptorGrid, GridKernelMapping, PoseGridBatchResult,
+    PoseGridEnergyBatchResult, MAX_GRID_VALUES,
 };
 
 mod local_opt;

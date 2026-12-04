@@ -9,6 +9,7 @@ mod ferrum_features;
 mod inspect_input;
 mod json_min;
 mod manifest;
+mod minimize_cmd;
 mod prepare_input;
 mod restraints_json;
 mod screen;
@@ -24,12 +25,15 @@ use fd_chem::{
     build_molecular_system_with_profile, load_prepared_molecule, parse_atom_record, AdAtomType,
     BondSource, HydrogenPolicy, MoleculeRole, PrepareError, PreparedMolecule, XsAtomType,
 };
+use fd_cli::capability::{self, Backend, ObjectiveMode, Operation, Profile};
+use fd_cli::cuda_runtime::{build_cuda_grid, score_grid_poses};
 use fd_core::{Pose, Vec3};
 use fd_optim::{minimize, BfgsOptions};
 use fd_scoring::ad4::{Ad4AtomType, Ad4Profile, Ad4Site, Ad4Terms};
 use fd_scoring::{
-    default_cpu_threads, profile_for, report_score, Ad4ReceptorGrid, AtomSite, Quadratic,
-    ReceptorGrid, ReportingMode, ScoringProfileId, SearchBox, TorsionAccounting, VinaPairScorer,
+    default_cpu_threads, profile_for, report_score, Ad4ReceptorGrid, AtomSite, EnergyBreakdown,
+    EvaluationMode, MolecularSystem, Quadratic, ReceptorGrid, ReportingMode, ScoringProfileId,
+    SearchBox, TorsionAccounting, VinaPairScorer,
 };
 
 const DEFAULT_GRID_SPACING: f64 = 0.375;
@@ -47,8 +51,9 @@ USAGE:
                         [--model N] [--chains A,B] [--json]
   ferrumdock score-complex --receptor PATH --ligand PATH [--mode direct|grid]
                         [--scoring vina|vinardo|ad4|ferrum-s0|ferrum-s1]
-                        [--ferrum-features PATH]
+                        [--backend cpu|cuda] [--device-ordinal N] [--ferrum-features PATH]
                         [--spacing ANGSTROM] [--center X,Y,Z] [--size X,Y,Z]
+  ferrumdock minimize --receptor PATH --ligand PATH --out-dir DIR
   ferrumdock plan [--backend cpu|cuda] [--scoring vina|vinardo]
                   [--seed N] [--chains N] [--max-evaluations N]
   ferrumdock score-pair --distance ANGSTROM [--radius-a ANGSTROM]
@@ -60,6 +65,12 @@ USAGE:
                         --adapter-exe PATH --adapter-version VER --out-dir DIR
                         [--adapter-arg ARG]... [--timeout-secs N] [--json]
   ferrumdock demo [--max-iterations N]
+";
+
+const MINIMIZE_USAGE: &str = "  ferrumdock minimize --receptor PATH --ligand PATH --out-dir DIR
+                        [--mode direct|grid] [--scoring vina|vinardo] [--backend cpu|cuda]
+                        [--device-ordinal N] [--optimizer opt00|opt01|opt02|opt03] [--local-evals N]
+                        [--spacing ANGSTROM] [--box-json PATH | --center X,Y,Z --size X,Y,Z]
 ";
 
 const DOCK_USAGE: &str = "  ferrumdock dock --receptor PATH --ligand PATH
@@ -96,8 +107,8 @@ const DOCK_DESCRIPTION: &str =
 Search defaults to Monte Carlo with random starts and DOF-scaled effort. The
 runtime chooses the local solver and CUDA kernel mapping. Each run records its
 optimizer and execution path in manifest.json. CUDA requires a driver and GPU.
---refine-direct optionally scores or minimizes retained poses with the direct
-pair sum. --refine-top-k limits refinement to that many diverse poses.
+On CPU, --refine-direct optionally scores or minimizes retained poses with the
+direct pair sum. --refine-top-k limits refinement to that many diverse poses.
 --restraints-json adds CPU search restraints. --init-sampler halton uses a
 seeded Halton cohort with one initialization attempt per start.
 Double-ensemble docking uses the shared manifest box, Vina scoring, and one
@@ -106,6 +117,7 @@ CPU thread budget. CUDA --devices assigns whole receptor groups to devices.
 Supply explicit MC and local budgets and the two request-wide caps.
 Equal allocation uses --ensemble-starts. Adaptive allocation requires all
 four stage quotas and selects which pairs advance after the broad stage.
+Ensemble --backend selects grid search. Matched direct ranking runs on CPU.
 ";
 
 const SCREEN_DESCRIPTION: &str =
@@ -137,6 +149,11 @@ score-complex  Score the identity pose (input coordinates) of a prepared recepto
             --ferrum-features PATH (fd-ferrum-features-v1): every feature is declared by
             PDBQT serial, none is perceived, and pi stacking, cation-pi, halogen, metal
             and torsion-strain terms are not included.
+minimize    Minimize the input pose without searching. Default objective is direct
+            and default optimizer/budget is opt00 with 128 local evaluations.
+            Uses the same default box and grid spacing as score-complex.
+            Writes poses.pdbqt, poses.sdf and manifest.json to a new run directory.
+            See ferrumdock minimize --help for options.
 plan        Validate and print a proposed docking configuration (design-only dry run;
             never executes docking — use dock or screen to run).
 score-pair  Evaluate five analytic Vina pair terms on two explicitly typed sites.
@@ -210,10 +227,32 @@ fn main() -> ExitCode {
 }
 
 fn print_help(command: Option<&str>) {
-    match command {
-        Some("dock") => print!("{DOCK_USAGE}\n{DOCK_DESCRIPTION}"),
-        Some("screen") => print!("{SCREEN_USAGE}\n{SCREEN_DESCRIPTION}"),
-        _ => print!("{GENERAL_USAGE}{DOCK_USAGE}{SCREEN_USAGE}\n{COMMAND_DESCRIPTIONS}"),
+    use Operation::*;
+    let operations: &[Operation] = match command {
+        Some("dock") => {
+            print!("{DOCK_USAGE}\n{DOCK_DESCRIPTION}");
+            &[Dock, Ensemble]
+        }
+        Some("screen") => {
+            print!("{SCREEN_USAGE}\n{SCREEN_DESCRIPTION}");
+            &[Screen]
+        }
+        Some("score-complex") => {
+            print!("{GENERAL_USAGE}\n{COMMAND_DESCRIPTIONS}");
+            &[Score]
+        }
+        Some("minimize") => {
+            print!("{MINIMIZE_USAGE}\nMinimize the supplied prepared pose. Defaults are CPU direct mode, opt00 and 128 local evaluations.\n");
+            &[Minimize]
+        }
+        _ => {
+            print!("{GENERAL_USAGE}{DOCK_USAGE}{SCREEN_USAGE}\n{COMMAND_DESCRIPTIONS}");
+            &[Score, Minimize, Dock, Screen, Ensemble, ResearchApi]
+        }
+    };
+    println!("\nPrepared operation capabilities (operation, backend, objective, profiles)");
+    for line in capability::descriptions(operations) {
+        println!("{line}");
     }
 }
 
@@ -231,7 +270,12 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
             print_help(Some(command));
             return Ok(());
         }
-        if command == "help" && matches!(rest[0].as_str(), "dock" | "screen") {
+        if command == "help"
+            && matches!(
+                rest[0].as_str(),
+                "dock" | "screen" | "score-complex" | "minimize"
+            )
+        {
             print_help(Some(&rest[0]));
             return Ok(());
         }
@@ -256,6 +300,7 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         }
         "screen" => screen::run(rest).map_err(|(code, message)| CliError { code, message }),
         "score-complex" => score_complex(rest),
+        "minimize" => minimize_cmd::run(rest),
         "plan" => plan(rest),
         "score-pair" => score_pair(rest),
         "demo" => demo(rest),
@@ -322,6 +367,16 @@ fn status(args: &[String]) -> Result<(), CliError> {
         "CUDA backend build status: implemented={}, reason=\"{}\"",
         cuda.implemented, cuda.reason
     );
+    for line in capability::descriptions(&[
+        Operation::Score,
+        Operation::Minimize,
+        Operation::Dock,
+        Operation::Screen,
+        Operation::Ensemble,
+        Operation::ResearchApi,
+    ]) {
+        println!("{line}");
+    }
     println!("CUDA hardware probed by status: {}", cuda.hardware_probed);
     println!(
         "Live 2+ GPU hardware scaling (unverified), upstream Vina spline tables, AD4 GPU grids/docking, project license (D-015): not implemented / open"
@@ -519,6 +574,8 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
             "--receptor",
             "--ligand",
             "--mode",
+            "--backend",
+            "--device-ordinal",
             "--scoring",
             "--spacing",
             "--center",
@@ -540,6 +597,8 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
         "vina",
         &["vina", "vinardo", "ad4", "ferrum-s0", "ferrum-s1"],
     )?;
+    let profile: Profile = scoring.parse().map_err(CliError::usage)?;
+    let (resolved, ordinal) = resolve_pose_operation(&options, Operation::Score, profile)?;
     let features = options.values.get("--ferrum-features");
     if features.is_some() && scoring != "ferrum-s1" {
         return Err(CliError::usage(
@@ -547,10 +606,9 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
         ));
     }
     if scoring == "ferrum-s1" {
-        if mode != "direct"
-            || ["--spacing", "--center", "--size"]
-                .iter()
-                .any(|key| options.values.contains_key(*key))
+        if ["--spacing", "--center", "--size"]
+            .iter()
+            .any(|key| options.values.contains_key(*key))
         {
             return Err(CliError::usage(
                 "ferrum-s1 supports direct physical scoring only, without grid or box options",
@@ -566,10 +624,9 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
         return ferrum_cmd::score_s1(&receptor, &ligand, features);
     }
     if scoring == "ferrum-s0" {
-        if mode != "direct"
-            || ["--spacing", "--center", "--size"]
-                .iter()
-                .any(|key| options.values.contains_key(*key))
+        if ["--spacing", "--center", "--size"]
+            .iter()
+            .any(|key| options.values.contains_key(*key))
         {
             return Err(CliError::usage(
                 "ferrum-s0 supports direct physical scoring only, without grid or box options",
@@ -591,72 +648,62 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
     if scoring == "ad4" {
         return score_complex_ad4(&receptor, &ligand, mode, spacing, center, size);
     }
-    let profile = if scoring == "vinardo" {
-        ScoringProfileId::Vinardo
-    } else {
-        ScoringProfileId::Vina
-    };
-    let (low, high) = ligand
-        .to_scoring_sites()
-        .iter()
-        .map(|&(index, _)| ligand.atoms[index].raw.position_angstrom)
-        .fold(
-            (
-                Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
-                Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
-            ),
-            |(low, high), p| {
-                (
-                    Vec3::new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z)),
-                    Vec3::new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z)),
-                )
-            },
-        );
-    let margin = 2.0 * DEFAULT_BOX_MARGIN;
-    let search_box = SearchBox::new(
-        center.unwrap_or_else(|| (low + high) * 0.5),
-        size.unwrap_or_else(|| high - low + Vec3::new(margin, margin, margin)),
-    )
-    .map_err(|error| CliError::usage(format!("invalid search box: {error}")))?;
-    let system = build_molecular_system_with_profile(
-        &receptor,
-        &ligand,
-        search_box,
-        VinaPairScorer::for_profile(profile),
-        profile,
-    )
-    .map_err(|error| CliError::usage(error.to_string()))?;
+    let profile = profile.analytic().expect("remaining profiles are analytic");
+    let system = build_pose_system(&receptor, &ligand, profile, center, size)?;
+    let search_box = system.search_box;
     let pose = Pose::identity(ligand.active_torsion_count);
     let mut grid_nodes = None;
-    let evaluation = if mode == "grid" {
-        let grid = ReceptorGrid::build_with_profile(
-            &system,
-            &receptor.provenance.input_sha256,
-            &receptor.provenance.typing_policy,
-            spacing,
-            profile,
-        )
-        .map_err(CliError::execution)?;
-        grid_nodes = Some(grid.node_counts());
-        system.evaluate_grid(&grid, &pose)
-    } else {
-        system.evaluate_direct(&pose)
-    }
-    .map_err(CliError::execution)?;
-    let breakdown = evaluation.breakdown;
+    let breakdown = match (resolved.request.backend, resolved.request.mode) {
+        (Backend::Cpu, ObjectiveMode::Direct) => {
+            system
+                .evaluate_direct(&pose)
+                .map_err(CliError::execution)?
+                .breakdown
+        }
+        (Backend::Cpu, ObjectiveMode::Grid) => {
+            let grid = build_cpu_pose_grid(&system, &receptor, spacing)?;
+            grid_nodes = Some(grid.node_counts());
+            system
+                .evaluate_grid(&grid, &pose)
+                .map_err(CliError::execution)?
+                .breakdown
+        }
+        (Backend::Cuda, ObjectiveMode::Grid) => {
+            resolved
+                .validate_variable_intra(system.intra_pairs.len())
+                .map_err(|error| CliError::usage(error.to_string()))?;
+            let session = fd_cuda::CudaSession::new(ordinal).map_err(CliError::execution)?;
+            let (grid, nodes, _) = build_cuda_grid(&session, &system, spacing, profile)
+                .map_err(|(code, message)| CliError { code, message })?;
+            grid_nodes = Some(nodes);
+            cuda_pose_breakdown(&system, &grid, &pose)?
+        }
+        (Backend::Cuda, ObjectiveMode::Direct) => {
+            unreachable!("capability resolver rejects CUDA direct")
+        }
+    };
     let score = report_score(
         &breakdown,
         ReportingMode::ScoreOnly,
-        TorsionAccounting {
-            vina_effective_torsions: ligand.vina_effective_torsions,
-            active_torsion_count: ligand.active_torsion_count,
-            reported_torsdof: ligand.reported_torsdof,
-        },
+        torsion_accounting(&ligand),
         profile_for(profile).rotor_weight(),
     )
     .map_err(CliError::execution)?;
 
-    println!("CPU molecular scoring reference — not docking or an established Vina affinity");
+    if resolved.request.backend == Backend::Cuda {
+        println!("CUDA fixed-pose grid scoring");
+        println!("backend = cuda");
+        println!("precision = fp32");
+        println!("device_ordinal = {ordinal}");
+        println!("ptx_source = {}", dock::CUDA_PTX_SOURCE);
+        println!("ptx_sha256 = {}", fd_cuda::grid_ptx_sha256());
+        println!("kernel_mapping = thread-per-pose");
+        println!("energy_only_evaluations = 1");
+        println!("local_optimizer_evaluations = 0");
+        println!("local_optimizer_iterations = 0");
+    } else {
+        println!("CPU molecular scoring reference — not docking or an established Vina affinity");
+    }
     println!("scoring = {scoring}");
     println!("evaluation_mode = {mode}");
     println!("pose = identity");
@@ -699,8 +746,135 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
     println!("reported_score = {:.12}", score.reported_score);
     println!("score_direction = lower-is-better");
     println!("Analytic pairs, not upstream spline tables; upstream parity has not been checked.");
-    println!("No pose was searched or optimized. CUDA is not used.");
+    if resolved.request.backend == Backend::Cuda {
+        println!("No pose was searched or optimized.");
+    } else {
+        println!("No pose was searched or optimized. CUDA is not used.");
+    }
     Ok(())
+}
+
+fn resolve_pose_operation(
+    options: &Options,
+    operation: Operation,
+    profile: Profile,
+) -> Result<(capability::Resolved, i32), CliError> {
+    let backend = options
+        .choice("--backend", "cpu", &["cpu", "cuda"])?
+        .parse()
+        .map_err(CliError::usage)?;
+    let mode = options
+        .choice("--mode", "direct", &["direct", "grid"])?
+        .parse()
+        .map_err(CliError::usage)?;
+    let resolved = capability::resolve(capability::Request {
+        operation,
+        mode,
+        backend,
+        profile,
+    })
+    .map_err(|error| CliError::usage(error.to_string()))?;
+    let ordinal = match options.values.get("--device-ordinal") {
+        None => 0,
+        Some(raw) if backend == Backend::Cuda => raw
+            .parse::<i32>()
+            .ok()
+            .filter(|&ordinal| ordinal >= 0)
+            .ok_or_else(|| CliError::usage("--device-ordinal requires a non-negative integer"))?,
+        Some(_) => {
+            return Err(CliError::usage(
+                "--device-ordinal applies only to --backend cuda",
+            ))
+        }
+    };
+    Ok((resolved, ordinal))
+}
+
+fn build_pose_system(
+    receptor: &PreparedMolecule,
+    ligand: &PreparedMolecule,
+    profile: ScoringProfileId,
+    center: Option<Vec3>,
+    size: Option<Vec3>,
+) -> Result<MolecularSystem, CliError> {
+    let (low, high) = ligand
+        .to_scoring_sites()
+        .iter()
+        .map(|&(index, _)| ligand.atoms[index].raw.position_angstrom)
+        .fold(
+            (
+                Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
+                Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY),
+            ),
+            |(low, high), p| {
+                (
+                    Vec3::new(low.x.min(p.x), low.y.min(p.y), low.z.min(p.z)),
+                    Vec3::new(high.x.max(p.x), high.y.max(p.y), high.z.max(p.z)),
+                )
+            },
+        );
+    let margin = 2.0 * DEFAULT_BOX_MARGIN;
+    let search_box = SearchBox::new(
+        center.unwrap_or_else(|| (low + high) * 0.5),
+        size.unwrap_or_else(|| high - low + Vec3::new(margin, margin, margin)),
+    )
+    .map_err(|error| CliError::usage(format!("invalid search box: {error}")))?;
+    build_molecular_system_with_profile(
+        receptor,
+        ligand,
+        search_box,
+        VinaPairScorer::for_profile(profile),
+        profile,
+    )
+    .map_err(|error| CliError::usage(error.to_string()))
+}
+
+fn build_cpu_pose_grid(
+    system: &MolecularSystem,
+    receptor: &PreparedMolecule,
+    spacing: f64,
+) -> Result<ReceptorGrid, CliError> {
+    ReceptorGrid::build_with_profile(
+        system,
+        &receptor.provenance.input_sha256,
+        &receptor.provenance.typing_policy,
+        spacing,
+        system.scoring_profile(),
+    )
+    .map_err(CliError::execution)
+}
+
+fn torsion_accounting(ligand: &PreparedMolecule) -> TorsionAccounting {
+    TorsionAccounting {
+        vina_effective_torsions: ligand.vina_effective_torsions,
+        active_torsion_count: ligand.active_torsion_count,
+        reported_torsdof: ligand.reported_torsdof,
+    }
+}
+
+fn cuda_pose_breakdown(
+    system: &MolecularSystem,
+    grid: &fd_cuda::GpuReceptorGrid,
+    pose: &Pose,
+) -> Result<EnergyBreakdown, CliError> {
+    let batch = score_grid_poses(system, grid, std::slice::from_ref(pose))
+        .map_err(|(code, message)| CliError { code, message })?;
+    let [energy] = batch.outputs.as_slice() else {
+        return Err(CliError::execution("CUDA pose-grid result count mismatch"));
+    };
+    if energy.status != 0 {
+        return Err(CliError::execution(
+            "CUDA pose-grid evaluation encountered a singular pair",
+        ));
+    }
+    Ok(EnergyBreakdown {
+        intermolecular: f64::from(energy.inter_energy),
+        intramolecular: f64::from(energy.intra_energy),
+        box_penalty: f64::from(energy.box_penalty),
+        constraint_penalty: 0.0,
+        search_objective: f64::from(energy.total_energy),
+        evaluation_mode: EvaluationMode::Grid,
+    })
 }
 
 fn extract_ad4_sites(molecule: &PreparedMolecule, role: &str) -> Result<Vec<Ad4Site>, CliError> {
@@ -903,6 +1077,13 @@ fn plan(args: &[String]) -> Result<(), CliError> {
     )?;
     let backend = options.choice("--backend", "cuda", &["cpu", "cuda"])?;
     let scoring = options.choice("--scoring", "vina", &["vina", "vinardo"])?;
+    capability::resolve(capability::Request {
+        operation: Operation::Dock,
+        mode: ObjectiveMode::Grid,
+        backend: backend.parse().map_err(CliError::usage)?,
+        profile: scoring.parse().map_err(CliError::usage)?,
+    })
+    .map_err(|error| CliError::usage(error.to_string()))?;
     let optimizer = options.choice(
         "--optimizer",
         "opt00",

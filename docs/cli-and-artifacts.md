@@ -18,7 +18,8 @@ for replaying older command lines and running controlled benchmarks.
 | `inspect-prepared PATH` | Imports an `fdmol-v1` manifest and its PDBQT, validating the declared graph, torsion tree and provenance. | Molecule and atom-map diagnostics with assigned XS types on stdout. |
 | `inspect-input PATH` | Inspects PDB, PDBQT, SDF (V2000/V3000), mmCIF (`_atom_site`) or single-frame XYZ. Applies the selected inspection policy where applicable. | Text or `--json` diagnostics on stdout. |
 | `prepare-input` | Runs an explicitly selected external adapter and validates its prepared output for the requested receptor or ligand role. | `molecule.fdmol` (`fdmol-v1`) and its referenced PDBQT in `--out-dir`. Text or `--json` provenance and cache key on stdout. |
-| `score-complex` | Scores the input pose of a prepared complex on the CPU with analytic Vina or Vinardo terms in direct (default) or grid mode; `--scoring ad4` and the experimental `--scoring ferrum-s0` and partial `--scoring ferrum-s1 --ferrum-features PATH` ([FerrumScore](ferrumscore-effdock.md), direct only, no box options) are separate references. | Score components and scoring metadata on stdout. |
+| `score-complex` | Scores the input pose of a prepared complex with analytic Vina or Vinardo terms in CPU direct (default), CPU grid, or supported CUDA grid mode; `--scoring ad4` and the experimental `--scoring ferrum-s0` and partial `--scoring ferrum-s1 --ferrum-features PATH` ([FerrumScore](ferrumscore-effdock.md), direct only, no box options) are separate references. | Score components and scoring metadata on stdout. |
+| `minimize` | Locally optimizes the input pose using Vina or Vinardo on CPU direct/grid or CUDA grid with opt00–opt03. | `poses.pdbqt`, `poses.sdf` and `manifest.json` (`fd-minimize-v1`) in a new run directory. |
 | `plan` | Validates a design-only docking configuration as a dry run. | Plan on stdout. |
 | `score-pair` | Evaluates one CPU reference pair using manual radii/features, explicit XS types, or explicit AD4 types with `--ad4`. | Pair energy and derivatives on stdout. |
 | `demo` | Runs CPU BFGS on a synthetic quadratic. | Solution, evaluation counts and termination on stdout. |
@@ -57,10 +58,11 @@ for replaying older command lines and running controlled benchmarks.
   grid construction run in parallel across `--cpu-threads N` (`--cpu N`,
   default `available_parallelism()`), and single/multi-seed CPU `dock` builds
   only the XS probe types present in the ligand (`build_for_ligand_types`).
-  After either search backend, `dock --refine-direct rescore` evaluates
-  retained poses with the CPU direct objective and `minimize` also attempts
-  bounded CPU local optimization. The default `none` uses grid scoring for the
-  final results. The optional stage records grid and direct scores separately.
+  On CPU, `dock --refine-direct rescore` evaluates retained poses with the
+  direct objective. The `minimize` refinement option also attempts bounded
+  local optimization. The default `none` uses grid scoring for the final
+  results. The optional stage records grid and direct scores separately.
+  An explicit CUDA request with direct refinement exits 2 before execution.
   [Direct refinement](open-decisions.md#q-007-resolution)
   CPU `dock` and `screen` evaluate through prepared evaluators that validate
   the system, grid and receptor fingerprint once (byte-identical artifacts).
@@ -126,7 +128,7 @@ for replaying older command lines and running controlled benchmarks.
   devices. The `--device-budget-mib` (default 4096 MiB) and `--max-inflight`
   are per worker on the CUDA shard path. Credits estimate scheduler usage.
   Observed RSS and free VRAM require separate measurement.
-  `screen` also accepts `--refine-direct none|rescore|minimize` and
+  On CPU, `screen` also accepts `--refine-direct none|rescore|minimize` and
   `--refine-top-k N` (same semantics as `dock`; `--refine-top-k` requires
   `rescore` or `minimize`), applied to every task that reaches the output stage
   and recorded in `batch_manifest.json`. Each task and every bucket and batch
@@ -142,6 +144,39 @@ for replaying older command lines and running controlled benchmarks.
   [Prefetch](prepared-prefetch.md),
   [Output worker](output-worker.md), [Device runtime](multi-device-runtime.md)
 - `prepare-input` publishes only to new paths.
+
+#### Standalone scoring and minimization
+
+Both subcommands take receptor and ligand `.fdmol` paths. Vina and Vinardo
+default to CPU direct mode. `--mode grid` uses 0.375 Å spacing unless
+`--spacing ANGSTROM` is given. Both commands accept `--center X,Y,Z` and
+`--size X,Y,Z`. The default box encloses the ligand scoring atoms with a
+4 Å margin on each side. `minimize` also accepts `--box-json PATH` as an
+alternative to center and size.
+
+```sh
+ferrumdock score-complex --receptor receptor.fdmol --ligand ligand.fdmol \
+  --backend cuda --mode grid --scoring vina --device-ordinal 0
+ferrumdock minimize --receptor receptor.fdmol --ligand ligand.fdmol \
+  --backend cuda --mode grid --scoring vinardo --optimizer opt01 \
+  --local-evals 128 --out-dir minimized
+```
+
+CUDA fixed-pose scoring supports Vina and Vinardo with zero variable intra
+pairs. CUDA minimization supports Vina and Vinardo, including their
+profile-specific intramolecular terms. The shared resolver rejects CUDA
+direct, CUDA AD4, and CUDA Ferrum requests with exit 2. A supported request
+with an unavailable device or driver exits 1. The CUDA ordinal defaults to
+0. CPU minimization supports Vina and Vinardo in both direct and grid mode.
+
+`minimize` defaults to opt00 and a positive local-evaluation cap of 128. It
+reports a separate initial observation, actual joint evaluations and
+termination. The solver optimizes the declared objective, including the
+box penalty. Reported scores use the same score-only convention as
+`score-complex`. The existing PDBQT and SDF serializers preserve the prepared
+atom order and graph. The run directory must be new. Each file is published
+atomically and the manifest appears last, with artifact hashes, both scores,
+final pose and work accounting. [Operation details](workstreams/21-native-cuda-operations.md#wave-o23-implementation)
 
 #### External double-ensemble `dock` (experimental, Wave O18)
 

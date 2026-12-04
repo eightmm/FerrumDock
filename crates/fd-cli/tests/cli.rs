@@ -1578,6 +1578,11 @@ fn public_help_leaves_execution_tuning_to_the_runtime() {
         assert_eq!(help.contains("ferrumdock screen --manifest"), shows_screen);
         assert!(help.contains("--scoring vina|vinardo"));
     }
+    let minimize_help = run(&["minimize", "--help"]);
+    assert!(minimize_help.status.success());
+    let help = String::from_utf8(minimize_help.stdout).unwrap();
+    assert!(help.contains("--optimizer opt00|opt01|opt02|opt03"));
+    assert!(help.contains("--local-evals N"));
 }
 
 #[test]

@@ -596,12 +596,20 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             .get("--scoring")
             .map(String::as_str)
             .unwrap_or("vina"),
+        fd_cli::capability::Operation::Screen,
+        backend,
     )?;
     let refine_direct = RefineDirectMode::parse(
         values
             .get("--refine-direct")
             .map(String::as_str)
             .unwrap_or("none"),
+    )?;
+    crate::dock::resolve_search_capability(
+        fd_cli::capability::Operation::Screen,
+        backend,
+        scoring.profile().into(),
+        refine_direct,
     )?;
     let refine_selection = match values.get("--refine-top-k") {
         None => None,

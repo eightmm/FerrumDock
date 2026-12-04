@@ -142,6 +142,13 @@ pub struct PoseGridBatchResult {
     pub timing: PairBatchTiming,
 }
 
+/// Energies and statuses for unchanged poses, in input order.
+#[derive(Debug, Clone)]
+pub struct PoseGridEnergyBatchResult {
+    pub outputs: Vec<FdPoseEnergyGradOutF32>,
+    pub timing: PairBatchTiming,
+}
+
 fn validate_grid(ordinal: i32, h: FdGridHeaderF32, values: &[f32]) -> Result<(), CudaError> {
     let len = validate_header(ordinal, h)?;
     if len != values.len() || values.iter().any(|v| !v.is_finite()) {
@@ -393,6 +400,9 @@ impl GpuReceptorGrid {
     pub fn profile(&self) -> CudaScoringProfile {
         CudaScoringProfile::Vina
     }
+    pub fn build_weights(&self) -> Option<FdVinaWeightsF32> {
+        None
+    }
 }
 impl GpuReceptorGrid {
     #[allow(clippy::arc_with_non_send_sync)]
@@ -622,11 +632,66 @@ pub fn evaluate_poses_grid_gpu(
             pose_coords,
             num_poses,
             mapping,
+            true,
         )
     }
     #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
     {
         let _ = (grid, mapping);
+        Err(CudaError::DriverLibraryUnavailable)
+    }
+}
+
+/// Evaluate fixed coordinates without launching a local solver. The bundled
+/// kernels use device gradient scratch, but only energies/statuses are downloaded.
+/// The Vinardo lattice is supported when there are no variable intra pairs:
+/// the bundled pose kernels implement the Vina intramolecular potential.
+pub fn evaluate_pose_grid_energies_gpu(
+    grid: &GpuReceptorGrid,
+    atoms: &[FdLigandAtomTemplateF32],
+    intra_pairs: &[FdIntraPairU32],
+    pose_coords: &[FdVec3F32],
+    num_poses: usize,
+    mapping: GridKernelMapping,
+) -> Result<PoseGridEnergyBatchResult, CudaError> {
+    let profile = grid.profile();
+    let weights = profile.default_weights();
+    if profile == CudaScoringProfile::Vinardo && !intra_pairs.is_empty() {
+        return Err(CudaError::InvalidInput(
+            "pose-grid kernels lack Vinardo intramolecular terms",
+        ));
+    }
+    if grid.build_weights().is_some_and(|w| w != weights)
+        || atoms.iter().any(|atom| {
+            profile.xs_radius(atom.type_id) != Some(atom.radius)
+                || CudaScoringProfile::xs_flags(atom.type_id) != Some(atom.flags)
+        })
+    {
+        return Err(CudaError::InvalidInput(
+            "pose/grid scoring profile mismatch",
+        ));
+    }
+    validate_batch(atoms, intra_pairs, weights, pose_coords, num_poses)?;
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    {
+        let result = evaluate_on_device(
+            grid,
+            atoms,
+            intra_pairs,
+            weights,
+            pose_coords,
+            num_poses,
+            mapping,
+            false,
+        )?;
+        Ok(PoseGridEnergyBatchResult {
+            outputs: result.outputs,
+            timing: result.timing,
+        })
+    }
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+    {
+        let _ = mapping;
         Err(CudaError::DriverLibraryUnavailable)
     }
 }
@@ -663,6 +728,7 @@ fn evaluate_on_device(
     coords: &[FdVec3F32],
     num_poses: usize,
     mapping: GridKernelMapping,
+    download_gradients: bool,
 ) -> Result<PoseGridBatchResult, CudaError> {
     use std::{sync::Arc, time::Instant};
     let start = Instant::now();
@@ -712,10 +778,13 @@ fn evaluate_on_device(
     }
     let kernel_ms = f64::from(begin.elapsed_ms(&end)?);
     let mut outputs = vec![FdPoseEnergyGradOutF32::default(); num_poses];
-    let mut atom_grads = vec![FdVec3F32::default(); coords.len()];
+    let mut atom_grads = Vec::new();
     let transfer = Instant::now();
     out.copy_to_slice(&mut outputs)?;
-    grad.copy_to_slice(&mut atom_grads)?;
+    if download_gradients {
+        atom_grads.resize(coords.len(), FdVec3F32::default());
+        grad.copy_to_slice(&mut atom_grads)?;
+    }
     let dtoh_ms = transfer.elapsed().as_secs_f64() * 1000.0;
     if outputs.iter().any(|o| {
         o.status > 1

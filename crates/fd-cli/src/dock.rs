@@ -23,11 +23,10 @@ use fd_cuda::coop_dispatch::{
     select_execution_mapping, CoopWorkloadSpec, DeviceLaunchProfile, ExecutionMapping,
 };
 use fd_cuda::{
-    ChainInitSpec, CudaLocalOptimizerVariant, CudaScoringProfile, CudaSession, FdAtomSiteF32,
-    FdGridHeaderF32, FdIntraPairU32, FdLocalOptAtomF32, GpuLocalOptWorkspace, GpuMcWorkspace,
-    GpuReceptorGrid, GridKernelMapping, LocalOptLigandDesc, LocalOptOptions, LocalOptPoseF32,
-    LocalOptTermination, LocalOptVariantParams, McChunkOptions, PairBatchTiming, PendingMcChunk,
-    TorsionJointDesc, FD_NO_XS_TYPE,
+    ChainInitSpec, CudaLocalOptimizerVariant, CudaScoringProfile, CudaSession, FdGridHeaderF32,
+    GpuLocalOptWorkspace, GpuMcWorkspace, GpuReceptorGrid, GridKernelMapping, LocalOptLigandDesc,
+    LocalOptOptions, LocalOptPoseF32, LocalOptTermination, LocalOptVariantParams, McChunkOptions,
+    PairBatchTiming, PendingMcChunk,
 };
 use fd_optim::csa::CsaConfig;
 use fd_optim::lga::LgaConfig;
@@ -50,8 +49,7 @@ use fd_scoring::RestraintSet;
 use fd_scoring::{
     default_cpu_threads, profile_for, report_score, EnergyBreakdown, EvaluationMode,
     MolecularSystem, ReceptorGrid, ReportedScore, ReportingMode, ScoringProfileId, SearchBox,
-    TorsionAccounting, VinaPairScorer, XsSiteTemplate, ALL_XS_TYPES_MASK, MAX_CPU_THREADS,
-    XS_TYPE_COUNT,
+    TorsionAccounting, VinaPairScorer, ALL_XS_TYPES_MASK, MAX_CPU_THREADS, XS_TYPE_COUNT,
 };
 
 use crate::ensemble_dock::PairAttempts;
@@ -65,6 +63,16 @@ use crate::manifest::{
 };
 use crate::restraints_json::{load_restraints_file, RestraintsFile};
 use crate::writer::{format_poses_pdbqt, format_poses_sdf, OutputMetadata, PoseOutputRecord};
+#[cfg(test)]
+use fd_cli::cuda_runtime::cuda_grid_header;
+pub(crate) use fd_cli::cuda_runtime::grid_node_counts;
+use fd_cli::cuda_runtime::{
+    build_cuda_grid, build_cuda_ligand_desc, cuda_opt_options, cuda_opt_outcome, cuda_opt_start,
+    cuda_variant, cuda_variant_params,
+};
+#[cfg(test)]
+use fd_cuda::{FdAtomSiteF32, FD_NO_XS_TYPE};
+
 use fd_cli::cpu_runtime::{
     base_search_config, configure_local_opt, heavy_atom_indices, opt00_dof_exceeds_limit,
     CpuDirectEvaluator, CpuGridEvaluator,
@@ -2160,12 +2168,23 @@ pub(crate) enum ScoringKind {
 }
 
 impl ScoringKind {
-    pub(crate) fn parse(raw: &str) -> Result<Self, (u8, String)> {
-        match raw {
-            "vina" => Ok(Self::Vina),
-            "vinardo" => Ok(Self::Vinardo),
-            other => Err(usage_err(format!(
-                "unsupported --scoring '{other}'; choose vina, vinardo"
+    pub(crate) fn parse(
+        raw: &str,
+        operation: fd_cli::capability::Operation,
+        backend: BackendKind,
+    ) -> Result<Self, (u8, String)> {
+        use fd_cli::capability::Profile;
+        let profile: Profile = raw.parse().map_err(|_| {
+            usage_err(format!(
+                "unsupported --scoring '{raw}'; choose vina, vinardo"
+            ))
+        })?;
+        resolve_search_capability(operation, backend, profile, RefineDirectMode::None)?;
+        match profile {
+            Profile::Vina => Ok(Self::Vina),
+            Profile::Vinardo => Ok(Self::Vinardo),
+            _ => Err(usage_err(format!(
+                "unsupported --scoring '{raw}'; choose vina, vinardo"
             ))),
         }
     }
@@ -2185,11 +2204,40 @@ impl ScoringKind {
     }
 
     fn cuda(self) -> CudaScoringProfile {
-        match self {
-            Self::Vina => CudaScoringProfile::Vina,
-            Self::Vinardo => CudaScoringProfile::Vinardo,
-        }
+        fd_cli::cuda_runtime::scoring_profile(self.profile())
     }
+}
+
+pub(crate) fn resolve_search_capability(
+    operation: fd_cli::capability::Operation,
+    backend: BackendKind,
+    profile: fd_cli::capability::Profile,
+    refinement: RefineDirectMode,
+) -> Result<(), (u8, String)> {
+    use fd_cli::capability::{self, Backend, ObjectiveMode, Operation, Request};
+    let backend = match backend {
+        BackendKind::Cpu => Backend::Cpu,
+        BackendKind::Cuda => Backend::Cuda,
+    };
+    let request = Request {
+        operation,
+        mode: ObjectiveMode::Grid,
+        backend,
+        profile,
+    };
+    capability::resolve(request).map_err(|error| usage_err(error.to_string()))?;
+    let operation = match refinement {
+        RefineDirectMode::None => return Ok(()),
+        RefineDirectMode::Rescore => Operation::Score,
+        RefineDirectMode::Minimize => Operation::Minimize,
+    };
+    capability::resolve(Request {
+        operation,
+        mode: ObjectiveMode::Direct,
+        ..request
+    })
+    .map_err(|error| usage_err(format!("--refine-direct: {error}")))?;
+    Ok(())
 }
 
 impl BackendKind {
@@ -2391,15 +2439,6 @@ pub(crate) struct GridCharge {
     pub(crate) dtoh_ms: f64,
 }
 
-fn cuda_variant(variant: OptimizerVariant) -> CudaLocalOptimizerVariant {
-    match variant {
-        OptimizerVariant::Opt00Bfgs => CudaLocalOptimizerVariant::Opt00Bfgs,
-        OptimizerVariant::Opt01Lbfgs => CudaLocalOptimizerVariant::Opt01Lbfgs,
-        OptimizerVariant::Opt02CautiousLbfgs => CudaLocalOptimizerVariant::Opt02CautiousLbfgs,
-        OptimizerVariant::Opt03Adadelta => CudaLocalOptimizerVariant::Opt03Adadelta,
-    }
-}
-
 /// CUDA batched fixed-chart local-optimizer evaluator (opt00..opt03) backed by
 /// [`GpuReceptorGrid`] and [`GpuLocalOptWorkspace`]. Never falls back to CPU.
 struct GpuGridEvaluator<'a> {
@@ -2485,133 +2524,6 @@ impl<E: PoseSearchEvaluator> PoseSearchEvaluator for EnsembleMcEvaluator<'_, E> 
         self.inner
             .optimize_batch(starts, config, max_evaluations_per_pose)
     }
-}
-
-fn cuda_variant_params(config: &LocalOptConfig) -> LocalOptVariantParams {
-    LocalOptVariantParams {
-        lbfgs_history: u32::try_from(config.lbfgs_history)
-            .unwrap_or(u32::MAX)
-            .min(fd_cuda::FD_LBFGS_MAX_HISTORY),
-        cautious_eps: config.cautious_eps as f32,
-        curvature_c2: config.curvature_c2 as f32,
-        max_step: LocalOptVariantParams::default().max_step,
-        adadelta_rho: config.adadelta_rho as f32,
-        adadelta_eps: config.adadelta_eps as f32,
-        adadelta_max_step_norm: config.adadelta_max_step_norm as f32,
-    }
-}
-
-fn cuda_opt_options(
-    config: &LocalOptConfig,
-    budget: usize,
-) -> Result<LocalOptOptions, SearchError> {
-    let max_iterations = u32::try_from(config.max_iterations)
-        .map_err(|_| SearchError::InvalidConfig("max_iterations exceeds u32"))?;
-    let max_evaluations = u32::try_from(budget)
-        .map_err(|_| SearchError::InvalidConfig("max_evaluations exceeds u32"))?;
-    let max_line_search_steps = u32::try_from(config.max_line_search_steps)
-        .map_err(|_| SearchError::InvalidConfig("max_line_search_steps exceeds u32"))?;
-
-    let initial_step = (config.initial_step as f32).max(1e-6);
-    let min_step = (config.min_step as f32).max(1e-10).min(initial_step);
-    let gpu_opts = LocalOptOptions {
-        max_iterations,
-        max_evaluations,
-        max_line_search_steps,
-        gradient_tolerance: (config.gradient_tolerance as f32).max(1e-7),
-        initial_step,
-        min_step,
-        armijo_c1: config.armijo_c1 as f32,
-        backtrack_factor: config.backtrack_factor as f32,
-        max_chart_rotation_rad: (config.rotation_chart_radius as f32).min(3.13),
-    };
-    gpu_opts
-        .validate()
-        .map_err(|_| SearchError::InvalidConfig("CUDA local optimizer options invalid"))?;
-    Ok(gpu_opts)
-}
-
-fn cuda_opt_start(start: &Pose, system: &MolecularSystem) -> Result<LocalOptPoseF32, SearchError> {
-    let pivot = system.kinematics.pivot_ref();
-    start.validate()?;
-    if start.torsions.len() != system.kinematics.joints().len() {
-        return Err(SearchError::EvaluatorMismatch(
-            "start pose torsion count disagrees with evaluator",
-        ));
-    }
-    let offset = start.translation - pivot;
-    let q = start.orientation.canonicalize();
-    Ok(LocalOptPoseF32 {
-        translation: [offset.x as f32, offset.y as f32, offset.z as f32],
-        orientation: [q.w() as f32, q.x() as f32, q.y() as f32, q.z() as f32],
-        torsions: start.torsions.iter().map(|&t| t as f32).collect(),
-    })
-}
-
-fn cuda_opt_outcome(
-    gpu_out: fd_cuda::LocalOptPoseResult,
-    system: &MolecularSystem,
-) -> Result<LocalOptOutcome, SearchError> {
-    let pivot = system.kinematics.pivot_ref();
-    let num_atoms = system.kinematics.reference_coords().len();
-    let offset = Vec3::new(
-        f64::from(gpu_out.pose.translation[0]),
-        f64::from(gpu_out.pose.translation[1]),
-        f64::from(gpu_out.pose.translation[2]),
-    );
-    let orientation = UnitQuaternion::new_normalized(
-        f64::from(gpu_out.pose.orientation[0]),
-        f64::from(gpu_out.pose.orientation[1]),
-        f64::from(gpu_out.pose.orientation[2]),
-        f64::from(gpu_out.pose.orientation[3]),
-    )?
-    .canonicalize();
-    let torsions = gpu_out
-        .pose
-        .torsions
-        .iter()
-        .map(|&t| wrap_angle_pi(f64::from(t)))
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let kinematics_pose = Pose {
-        translation: offset,
-        orientation,
-        torsions: torsions.clone(),
-    };
-    let mut atom_coords = vec![Vec3::ZERO; num_atoms];
-    system
-        .kinematics
-        .apply_pose(&kinematics_pose, &mut atom_coords)?;
-
-    let world_pose = Pose {
-        translation: offset + pivot,
-        orientation,
-        torsions,
-    };
-    let termination = match gpu_out.termination {
-        LocalOptTermination::GradientConverged => LocalTermination::GradientConverged,
-        LocalOptTermination::BestStateNotConverged => LocalTermination::BestStateNotConverged,
-        LocalOptTermination::MaximumIterations => LocalTermination::MaximumIterations,
-        LocalOptTermination::MaximumEvaluations => LocalTermination::MaximumEvaluations,
-        LocalOptTermination::LineSearchFailed | LocalOptTermination::NumericalFailure => {
-            LocalTermination::LineSearchFailed
-        }
-    };
-    Ok(LocalOptOutcome {
-        pose: world_pose,
-        energy: PoseEnergy {
-            intermolecular: f64::from(gpu_out.inter_energy),
-            intramolecular: f64::from(gpu_out.intra_energy),
-            box_penalty: f64::from(gpu_out.box_penalty),
-            constraint_penalty: 0.0,
-            search_objective: f64::from(gpu_out.total_energy),
-        },
-        atom_coords,
-        gradient_norm: f64::from(gpu_out.gradient_norm),
-        iterations: gpu_out.iterations as usize,
-        evaluations: gpu_out.evaluations as usize,
-        termination,
-    })
 }
 
 impl PoseSearchEvaluator for GpuGridEvaluator<'_> {
@@ -3650,7 +3562,7 @@ impl PreparedDock {
             && self.search_cfg.max_total_evaluations.is_none()
             && self.search_cfg.validate().is_ok()
             && cuda_opt_options(&self.search_cfg.local_opt, self.resolved_local_evals).is_ok()
-            && build_cuda_ligand_desc(&self.ligand, &self.system, self.cfg.scoring).is_ok()
+            && build_cuda_ligand_desc(&self.ligand, &self.system, self.cfg.scoring.profile()).is_ok()
     }
 
     fn host_mc_mapping(&self, sm_count: Option<u32>) -> GridKernelMapping {
@@ -3961,7 +3873,8 @@ impl PreparedDock {
         session: &CudaSession,
         workspace_budget: u64,
     ) -> Result<GpuGridEvaluator<'a>, (u8, String)> {
-        let ligand_desc = build_cuda_ligand_desc(&self.ligand, &self.system, self.cfg.scoring)?;
+        let ligand_desc =
+            build_cuda_ligand_desc(&self.ligand, &self.system, self.cfg.scoring.profile())?;
         if self
             .cuda_workspace_device_bytes()
             .is_none_or(|bytes| bytes > workspace_budget)
@@ -4378,13 +4291,13 @@ impl PreparedDock {
         device_budget_bytes: u64,
     ) -> (Vec<Result<SearchRun, SearchFailure>>, usize) {
         let lead = tasks[0];
-        let ligand_desc = match build_cuda_ligand_desc(&lead.ligand, &lead.system, lead.cfg.scoring)
-        {
-            Ok(desc) => desc,
-            Err((exit_code, msg)) => {
-                return (zero_eval_batch_failures(tasks.len(), exit_code, msg), 0)
-            }
-        };
+        let ligand_desc =
+            match build_cuda_ligand_desc(&lead.ligand, &lead.system, lead.cfg.scoring.profile()) {
+                Ok(desc) => desc,
+                Err((exit_code, msg)) => {
+                    return (zero_eval_batch_failures(tasks.len(), exit_code, msg), 0)
+                }
+            };
         let total_moving: usize = ligand_desc
             .joints
             .iter()
@@ -4763,7 +4676,11 @@ impl PreparedDock {
             }
             let lead = group.tasks[0].prepared;
             let config = group.tasks[0].config;
-            let desc = match build_cuda_ligand_desc(&lead.ligand, &lead.system, lead.cfg.scoring) {
+            let desc = match build_cuda_ligand_desc(
+                &lead.ligand,
+                &lead.system,
+                lead.cfg.scoring.profile(),
+            ) {
                 Ok(desc) => desc,
                 Err((exit_code, msg)) => {
                     for (t_idx, fail) in zero_eval_batch_failures(group.tasks.len(), exit_code, msg)
@@ -6192,24 +6109,12 @@ impl DockGrid {
                 })
             }
             Some(session) => {
-                let profile = cfg.scoring.cuda();
-                let (header, nodes) = cuda_grid_header(&prepared.system, cfg.spacing)?;
-                let sites = prepared
-                    .system
-                    .receptor_sites
-                    .iter()
-                    .map(|(pos, template)| {
-                        profile
-                            .xs_site(
-                                u32::from(template.xs_type_id),
-                                [pos.x as f32, pos.y as f32, pos.z as f32],
-                            )
-                            .ok_or_else(|| exec_err("receptor XS type outside the CUDA table"))
-                    })
-                    .collect::<Result<Vec<FdAtomSiteF32>, _>>()?;
-                let (gpu_grid, timing) = session
-                    .build_grid_on_device(header, &sites, profile.default_weights(), profile)
-                    .map_err(|e| exec_err(format!("CUDA grid build failed: {e}")))?;
+                let (gpu_grid, nodes, timing) = build_cuda_grid(
+                    session,
+                    &prepared.system,
+                    cfg.spacing,
+                    cfg.scoring.profile(),
+                )?;
                 Ok(Self {
                     data: GridData::Gpu(gpu_grid),
                     nodes,
@@ -6802,155 +6707,6 @@ fn run_multiseed_dock(
     Ok(())
 }
 
-/// Grid node counts along each axis, matching `ReceptorGrid`'s lattice.
-pub(crate) fn grid_node_counts(
-    search_box: &SearchBox,
-    spacing: f64,
-) -> Result<[usize; 3], (u8, String)> {
-    if !spacing.is_finite() || spacing <= 0.0 {
-        return Err(usage_err("grid spacing must be finite and positive"));
-    }
-    let size = search_box.size;
-    let mut nodes = [0_usize; 3];
-    for (slot, extent) in nodes.iter_mut().zip([size.x, size.y, size.z]) {
-        let cells = (extent / spacing).ceil().max(1.0);
-        if cells >= ReceptorGrid::MAX_VALUES as f64 {
-            return Err(exec_err(
-                "grid exceeds value limit; increase spacing or reduce search box",
-            ));
-        }
-        *slot = cells as usize + 1;
-    }
-    nodes
-        .iter()
-        .try_fold(XS_TYPE_COUNT, |total, &n| total.checked_mul(n))
-        .filter(|&t| t <= ReceptorGrid::MAX_VALUES)
-        .ok_or_else(|| {
-            exec_err("grid exceeds value limit; increase spacing or reduce search box")
-        })?;
-    Ok(nodes)
-}
-
-/// Device grid header matching the CPU [`ReceptorGrid`] lattice: origin at the
-/// box minimum corner, `ceil(size / spacing) + 1` nodes per axis, and a box
-/// maximum snapped to the last node when it exceeds it by f32 rounding only.
-fn cuda_grid_header(
-    system: &MolecularSystem,
-    spacing: f64,
-) -> Result<(FdGridHeaderF32, [usize; 3]), (u8, String)> {
-    system
-        .validate()
-        .map_err(|e| usage_err(format!("invalid molecular system: {e}")))?;
-    let nodes = grid_node_counts(&system.search_box, spacing)?;
-    let origin = system.search_box.min_corner();
-    let max_corner = system.search_box.max_corner();
-    let origin_f32 = [origin.x as f32, origin.y as f32, origin.z as f32];
-    let spacing_f32 = spacing as f32;
-    let clamp_max = |max_val: f64, orig_f32: f32, n: usize| -> f32 {
-        let end = spacing_f32.mul_add((n - 1) as f32, orig_f32);
-        let raw = max_val as f32;
-        if raw > end && (raw - end) <= 8.0 * f32::EPSILON * end.abs().max(1.0) {
-            end
-        } else {
-            raw
-        }
-    };
-    let header = FdGridHeaderF32 {
-        origin_x: origin_f32[0],
-        origin_y: origin_f32[1],
-        origin_z: origin_f32[2],
-        spacing: spacing_f32,
-        nx: nodes[0] as u32,
-        ny: nodes[1] as u32,
-        nz: nodes[2] as u32,
-        num_types: XS_TYPE_COUNT as u32,
-        box_min_x: origin_f32[0],
-        box_min_y: origin_f32[1],
-        box_min_z: origin_f32[2],
-        box_max_x: clamp_max(max_corner.x, origin_f32[0], nodes[0]),
-        box_max_y: clamp_max(max_corner.y, origin_f32[1], nodes[1]),
-        box_max_z: clamp_max(max_corner.z, origin_f32[2], nodes[2]),
-        penalty_stiffness: system.search_box.penalty_stiffness as f32,
-    };
-    Ok((header, nodes))
-}
-
-fn build_cuda_ligand_desc(
-    ligand: &PreparedMolecule,
-    system: &MolecularSystem,
-    scoring: ScoringKind,
-) -> Result<LocalOptLigandDesc, (u8, String)> {
-    let mut atoms = Vec::with_capacity(ligand.atoms.len());
-    for (idx, atom) in ligand.atoms.iter().enumerate() {
-        let pos = atom.raw.position_angstrom;
-        let entry = match atom.xs_type {
-            Some(xs) => {
-                let type_id = xs as u8;
-                let tmpl =
-                    XsSiteTemplate::from_type_id_with_profile(idx, type_id, scoring.profile())
-                        .map_err(exec_err)?;
-                let flags = u32::from(tmpl.hydrophobic)
-                    | (u32::from(tmpl.donor) << 1)
-                    | (u32::from(tmpl.acceptor) << 2);
-                FdLocalOptAtomF32 {
-                    ref_x: pos.x as f32,
-                    ref_y: pos.y as f32,
-                    ref_z: pos.z as f32,
-                    radius: tmpl.radius_angstrom as f32,
-                    type_id: u32::from(type_id),
-                    flags,
-                    _pad0: 0,
-                    _pad1: 0,
-                }
-            }
-            None => FdLocalOptAtomF32 {
-                ref_x: pos.x as f32,
-                ref_y: pos.y as f32,
-                ref_z: pos.z as f32,
-                radius: 0.0,
-                type_id: FD_NO_XS_TYPE,
-                flags: 0,
-                _pad0: 0,
-                _pad1: 0,
-            },
-        };
-        atoms.push(entry);
-    }
-
-    let p = system.kinematics.pivot_ref();
-    let joints = system
-        .kinematics
-        .joints()
-        .iter()
-        .map(|j| TorsionJointDesc {
-            parent_atom: j.parent_atom as u32,
-            child_atom: j.child_atom as u32,
-            moving_atoms: j.moving_atoms.iter().map(|&m| m as u32).collect(),
-        })
-        .collect();
-
-    // `system.intra_pairs` indices refer to `system.ligand_sites`; convert back
-    // to full `ligand.atoms` indices expected by `LocalOptLigandDesc`.
-    let intra_pairs = system
-        .intra_pairs
-        .iter()
-        .map(|&(a, b)| FdIntraPairU32 {
-            atom_a: system.ligand_sites[a].atom_index as u32,
-            atom_b: system.ligand_sites[b].atom_index as u32,
-        })
-        .collect();
-
-    let desc = LocalOptLigandDesc {
-        atoms,
-        pivot_ref: [p.x as f32, p.y as f32, p.z as f32],
-        joints,
-        intra_pairs,
-    };
-    desc.validate()
-        .map_err(|e| usage_err(format!("invalid CUDA ligand descriptor: {e}")))?;
-    Ok(desc)
-}
-
 #[cfg(test)]
 fn parse_dock_args(args: &[String]) -> Result<DockArgs, (u8, String)> {
     parse_dock_args_with_refine(args).map(|(cfg, _, _)| cfg)
@@ -7189,12 +6945,20 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
             .get("--scoring")
             .map(String::as_str)
             .unwrap_or("vina"),
+        fd_cli::capability::Operation::Dock,
+        backend,
     )?;
     let refine_direct = RefineDirectMode::parse(
         values
             .get("--refine-direct")
             .map(String::as_str)
             .unwrap_or("none"),
+    )?;
+    resolve_search_capability(
+        fd_cli::capability::Operation::Dock,
+        backend,
+        scoring.profile().into(),
+        refine_direct,
     )?;
     let refine_selection = if let Some(raw) = values.get("--refine-top-k") {
         let top_k = parse_pos_usize(Some(raw), "--refine-top-k", 1)?;
@@ -8060,7 +7824,7 @@ mod tests {
         let cpu = ReceptorGrid::build(&system, "hash", "policy", 0.5).unwrap();
         assert_eq!(cpu.node_counts(), nodes);
         assert_eq!(header.num_types as usize, XS_TYPE_COUNT);
-        let desc = build_cuda_ligand_desc(&ligand, &system, ScoringKind::Vina).unwrap();
+        let desc = build_cuda_ligand_desc(&ligand, &system, ScoringKind::Vina.profile()).unwrap();
         assert_eq!(desc.atoms.len(), ligand.atoms.len());
         let non_xs = desc
             .atoms
@@ -8942,7 +8706,7 @@ mod tests {
             let (gpu_grid, _) = session
                 .build_grid_on_device(header, &sites, cuda_profile.default_weights(), cuda_profile)
                 .unwrap();
-            let desc = build_cuda_ligand_desc(&ligand, &system, scoring).unwrap();
+            let desc = build_cuda_ligand_desc(&ligand, &system, scoring.profile()).unwrap();
             let ws = session
                 .create_local_opt_workspace(&gpu_grid, &desc, cuda_profile.default_weights(), 4)
                 .unwrap();
