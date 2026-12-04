@@ -119,10 +119,12 @@ explosion: specialization requires measured gain and maintained coverage.
 
 Investigate older-than-sm_75 support only if real demand, compiler/driver
 and kernel features allow it. Do not simply lower the target string.
-Do not add AMD HIP/Vulkan/OpenCL, Apple Metal or Windows GPU support to
-this PR; preserve backend-independent core so a later native backend
-can be considered with actual demand, parity, dependency and maintenance
-analysis. No cross-vendor compatibility promise.
+Owner clarification: current scope is Linux x86_64 CPU and NVIDIA CUDA
+only. AMD/HIP, Apple Metal, Intel/OpenCL/Vulkan and other accelerator
+backends, and Windows/macOS package work, are explicitly excluded from
+the current project workstream. Do not create implementation PRs for
+these. Preserve backend-independent scientific core without adding a
+speculative backend abstraction. No cross-vendor compatibility promise.
 
 ### P30-03 [P0]: CPU independence and explicit backend semantics
 
@@ -237,3 +239,25 @@ Deliver staged increments on actual landed dependencies and keep
 PROJECT.md/AGENTS.md/release checklist/support matrix accurate.
 No public release, kernel rewrite, dependency change, platform support
 or test pass is claimed by this documentation PR.
+
+## 6. Implementation PR index (owner scope clarification)
+
+Independent documentation packages based on main 95e197fa. Implement
+against landed dependencies and existing runtime/release ownership.
+No AMD/Apple/other GPU or non-Linux package work.
+
+| PR | Scope | Dependencies |
+| --- | --- | --- |
+| [#69 WS30-A](https://github.com/eightmm/FerrumDock/pull/69) | Actual NVIDIA capability and adaptive dispatch (P30-01) | #22/#25/#50/#51/#53 |
+| [#70 WS30-B](https://github.com/eightmm/FerrumDock/pull/70) | Generic PTX and conditional bundled specialization (P30-02) | A, #21/#51 |
+| [#71 WS30-C](https://github.com/eightmm/FerrumDock/pull/71) | Driver-free CPU and doctor (P30-03/04) | A probe boundary, #22/#50 |
+| [#72 WS30-D](https://github.com/eightmm/FerrumDock/pull/72) | Single binary, dependency and clean-room packaging (P30-05) | #31/#56/#59/#67 |
+| [#73 WS30-E](https://github.com/eightmm/FerrumDock/pull/73) | NVIDIA conformance and release matrix (P30-06) | A–D, #31/#51/#52 |
+
+A and C can proceed with existing common runtime contracts; B retains
+the baseline unless measured specialization is justified. D can prepare
+internal candidate packaging in parallel, public distribution remains
+license-gated. E qualifies actual artifact/device/driver/operation rows
+and keeps a single support matrix. Existing explicit backend defaults
+unchanged; auto backend only under separate reviewed policy. These Draft
+PRs contain implementation specifications, not completed code or tests.
