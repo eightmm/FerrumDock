@@ -1,0 +1,125 @@
+# WS28-E [P0 release gate] — Conformance, migration and default cutover
+
+Work packages O28-05/06 for [#54](https://github.com/eightmm/FerrumDock/pull/54).
+Design-only baseline main 6d4ee052. Depends on A–D for relevant supported
+operations; #20 baseline CI, #31 benchmark/release, #45 external AI removal,
+#50 internal presets, #51 conformance and #52 operational qualification.
+Do not duplicate their harnesses, claim GPU evidence or promote unsupported
+operations. This lane owns result consumer migration and promotion criteria.
+
+## E01: Inventory consumers and migration
+
+Current compare_engines.py (around 260,267) expects dock/poses.pdbqt or
+poses.pdbqt; old manifest formats include fd-dock-run-v1, multi-seed,
+fd-screen-batch-v1 and fd-dock-ensemble-v1. Locate all hard-coded file
+paths and manifest/TSV fields in CLI tests, benchmarks, examples,
+research_api consumers, README, docs, workflows and scripts. Maintain
+machine-readable consumer/field mapping and test fixture coverage.
+Historical benchmark artifacts immutable; never rewrite measurements.
+Benchmark adapter consumes validated Parquet directly for FerrumDock
+scores/geometry where practical, or explicit PDBQT export for pinned
+external comparator. Time export separately, include it in end-to-end
+only when comparison requires same output; do not give new sink an unfair
+boundary. Preserve unit, reference, rank and work identity. Do not revive
+external AI rescore (#45). Prepared fdmol/PDBQT input path unchanged.
+
+Provide versioned legacy import/migration only for formats with sufficient
+authoritative data; preserve provenance of source artifact digests, schema,
+rounded coordinates and missing fields. Never invent missing chemical graph,
+unrounded coordinates, scores, effort or rankings. If a legacy result cannot
+satisfy canonical required fields, explicitly reject or provide read-only
+legacy inspection/export; no misleading full migration. No permanent dual
+writer or multiple canonical formats. Temporary shadow writer compares
+identical finalized results, never recomputes search. Include schema and
+export in status/help only when implemented. Update release notes and
+schema policy, examples and troubleshooting.
+
+## E02: Scientific and integrity acceptance matrix
+
+Integrate #51 cross-operation conformance with result checks; rows carry
+operation, scorer/profile/version, backend, precision, fixture, exact request,
+expected status, ranks/pose IDs, coordinates/score tolerances, work and
+publication evidence. Mark unsupported/not-run/blocked explicitly. Required
+live GPU row fails qualification when unavailable; CPU tests cannot substitute.
+Preserve current scientific checks and declared tolerances; no loosening to
+force parity. Use same finalized result for codec exactness; independently
+compare scientific backend results only at existing validated tolerance.
+Require:
+- A schema cross-reader/golden IDs, all field and null semantics, local FK
+  closure and cross-group duplicate content equivalence.
+- B storage finite/FP64 exact, projection, bounded resource and corrupt input
+  rejection; Rust 1.85.1 locked/offline clean build, strict Clippy/test.
+- C SDF/PDBQT/TSV correct supported chemistry and all representable scores,
+  paired receptor and top-k semantics, source-independent export, explicit
+  unsupported, no-clobber.
+- D status/work/attempt, group commit/ack, fault recovery and merge; no false
+  completion, silent retry, missing failures or unbounded state.
+- Operation parity: singleton dock, multi-seed, screen, double-ensemble,
+  score-only and minimize as supported; failure and zero valid poses; CPU
+  and actual CUDA on advertised capabilities only. No silent CPU fallback.
+- Verify actual commands in CI/release and Python/PyArrow/DuckDB interoperability
+  tests isolated from normal Rust runtime.
+
+## E03: Measure output performance honestly
+
+Two complementary experiments:
+1. Storage-only replay of identical finalized typed results (legacy text
+   vs Parquet vs explicit export cost). Record exact fixture generation,
+   schema, counts, coordinate/score equality and failure statuses; no
+   scientific search in this timing. Include one task, 1k/100k tasks and
+   1M when practical; variable atom counts, 1/10 modes, multiple receptor
+   members, failed tasks, repeated vs distinct ligands. Use real prepared
+   fixture data or clearly synthetic stress records; no fabricated science.
+2. End-to-end fixed scientific workloads with matched request/seed/budget/
+   retention/validity. CPU, actual 1 GPU and 2/4 GPU where authorized by #52,
+   distinct-ligand ragged path as qualified; cold/warm FS, slow writer,
+   full disk injection only in disposable directories. Do not consume shared
+   GPU resources or submit jobs automatically.
+
+Measure bytes on disk (including duplicated topology/receptor payload,
+journal and metadata), file count, write/close/hash/fsync time, wall including
+final manifest, p50/p95 task/queue/ack latency, peak RSS and queue bytes,
+CPU time, actual GPU utilization/idle, score-only projection and full decode/
+SDF export throughput, verification and recovery time. Record compression
+ratio, row groups/chunk sizes, platform/FS type, compiler/crate versions,
+kernel and configuration digest. Distinguish shared overhead from individual
+task measured latency. Report small-run startup/build overhead; compare
+against same validation and durability policy. Tune only internal versioned
+parameters (ZSTD level, row-group, chunk thresholds, writer count), not user
+flags. Record confidence/repeats and limits; no universal speed claim from
+homogeneous or synthetic microbench. If repeated receptor overhead dominates,
+measure and propose separately gated immutable catalog optimization; keep v1
+local closure until warranted.
+
+Set release thresholds **before** the final comparison using agreed workload
+and baseline (no fabricated numeric target here). Hard gates: exact
+canonical coordinate/score/ID round trip, all terminal rows/integrity,
+bounded memory/no credit deadlock, no scientific changes, clean reproducible
+build, functional exporter. Soft performance gates require review of
+singleton latency, throughput, disk use, GPU idle and recovery tradeoff;
+document non-inferiority target or approved exception before promotion.
+No default promotion based solely on reduced file count. #52 live GPU
+qualification separate from CPU acceptance; do not claim scaling if unavailable.
+
+## E04: Cutover checklist
+
+- Baseline #20 CI stable; implementation dependencies landed and reviewed.
+- All currently supported molecular operation result paths share common
+  typed schema. If operation cannot meet gate, keep release cutover blocked
+  or explicitly withdraw unsupported capability via reviewed decision;
+  do not silently retain two defaults. Score/minimize new capabilities
+  only enter supported matrix when separately qualified.
+- Migration smoke run in disposable dirs; docs/CLI/benchmarks/tests updated.
+  Preserve existing stdout human summaries and exit semantics where reasonable.
+- Remove default PDBQT/SDF/TSV duplicate writes and temporary shadow/profile
+  switch; explicit native export remains. Existing input and historical
+  readers unaffected. Publish version/schema migration note and rollback
+  instructions via reviewed release revision, not a permanent mode matrix.
+- Update #51/#52 acceptance evidence and #50 policy references, docs index
+  and PROJECT.md only with measured results. No broad schema, GPU, recovery,
+  performance or chemistry support claims not tested.
+- Report actual commit, test results, benchmarks, known blockers, unsupported
+  cases and dependencies. A doc-only PR is not implementation completion.
+
+This lane intentionally does not change main, create benchmark data, run GPU
+jobs or activate deferred FerrumScore fitting/bulk data generation.
