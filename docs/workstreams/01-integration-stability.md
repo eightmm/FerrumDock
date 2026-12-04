@@ -257,3 +257,42 @@ free-energy or universal RNA/DNA docking claim arises from atomic notation.
 This update changes only workstream plan documents and PR descriptions.
 No source code, tests, benchmark runs, data acquisition, parameter fitting,
 main-branch update, merge or release promotion is performed.
+
+
+## Owner scope update — 2026-12-04: native empirical CUDA completion
+
+Baseline [6d4ee052](https://github.com/eightmm/FerrumDock/commit/6d4ee0527a40e3cee54745dfa48d3e7897ee0dfd).
+Current main CPU CI passed; O18 reports 660 release tests and single-Blackwell
+live lanes. These are revision-scoped results, not full scientific or multi-GPU
+validation. CUDA C++ has been removed by owner decision; the only supported
+device source is Rust/cuda-oxide. Do not revive the old dual-backend migration
+path. Independent CPU FP64 remains a scientific reference and usable backend.
+
+The owner excludes external AI rescoring. #45 is an actual removal PR
+(CLI command, subprocess scoring module, adapter-only tests, active support
+docs). Keep classical direct rescore/minimize, optional chemistry preparation,
+native empirical outputs, and provenance. Do not restore FD-012 or add
+neural inference. #40 and bulk data/fitting remain explicitly deferred.
+
+| Order | Execution owner / PR | Exit condition |
+| --- | --- | --- |
+| 0 | #45 + #20 | Retire external score subprocess, CI green; reconcile old already-landed diffs and stale docs with current main. |
+| 1 | #46 WS21 + #22, #23, #25, #36 | Shared typed capability and actual work ledger; native CUDA fixed-pose direct/grid evaluation, independent minimize, GPU finalization and typed API, no hidden CPU scoring. |
+| 2A | #48 WS23 + #28/#39/#30 | Fixed-parameter FerrumScore S0 pose/gradient reference then CUDA; complete directional S1/S2, compatible feature/chemistry preparation, torsion and supported water/ion states. |
+| 2B | #47 WS22 + #26 | AD4 CPU map/objective contract, typed AD4 GPU direct/map value+gradient, score/minimize/dock/screen; native grid generation after map-reference parity. |
+| 3 | #49 WS24 + #23/#24/#25/#29/#34/#38 | Exact interrupted-work ledger, explicit starts, native resident CSA first then LGA and MC coverage, actual ragged screening and bounded resource/lease validation. |
+| 4 | #46/#48/#49 + #30/#44 | Native direct final refinement, reusable API, ensemble search/batching and common-reference ranking; solvent-aware fixed-parameter CPU/GPU profile and rigid protein/RNA/DNA/mixed receptor capability. |
+| Continuous | #21/#27/#31/#33/#35/#36 | Independent FP64 and Rust PTX term/gradient/trajectory tests; profile-specific capability gates, real single/multi-GPU evidence, representative quality/time and validity, default selection. |
+
+Reference/chemistry and isolated device math may proceed concurrently;
+serialize shared ABI, evaluator, runtime and CLI edits. Use the already
+implemented MC/LGA/CSA CLI, ragged BFGS library, O18 ensemble, prepared CPU
+evaluators, S0/S1 reference and #43 evidence. Do not count open draft PRs
+as unimplemented if equivalent code landed by other commits. GPU computing
+means score/gradient/local minimization and the admitted search path use
+CUDA with explicit backend identity; it does not require file I/O,
+chemistry perception or all host scheduling on GPU. Do not declare every
+scorer × optimizer × strategy Cartesian combination supported. Establish
+a small opt00-first validated matrix, then conditional challengers. Keep
+MC default until paired evidence supports a change; CSA is the leading
+native-residency experiment, not an already selected default.
