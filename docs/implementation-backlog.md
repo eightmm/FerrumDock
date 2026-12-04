@@ -27,7 +27,7 @@ The historical starting point is the [bootstrap](bootstrap-validation.md).
 | FD-010 | Single-device CLI measured; homogeneous GPU packing, `--resident-mc`, prefetch/output workers implemented | `screen` caches receptor grids (`grid_ptx_sha256` provenance), packs compatible identical-ligand CUDA tasks under `--max-inflight` with exact parity, supports `auto` budgets and `--cpu-threads`/`--cpu`, and exposes opt-in `--resident-mc`. Single-launch heterogeneous distinct-ligand GPU dispatch (`fd-cuda::heterogeneous` / `hetero_dispatch`), overlap measurement, and actual memory accounting remain open. [Report](../benchmarks/fd010_screening_report.md), [prefetch](prepared-prefetch.md), [output worker](output-worker.md), [solver](../crates/fd-cuda/src/cross_ligand.rs) |
 | FD-011 | Device pool and CLI sharding implemented, hardware validation partial | `fd-cuda::multi_gpu` has one-live-GPU and simulated 2/4-device evidence. PR #9 adds static `screen --devices`/`--device-ordinals` sharding, device-thread sessions and manifest-order aggregation. Physical 2+ GPU execution/scaling remain open. [Pool tests](../crates/fd-cuda/tests/multi_gpu_and_batch.rs), [CLI runtime](multi-device-runtime.md) |
 | CR-00..CR-08 | Rust PTX selected as sole CUDA backend by owner-authorized O17 cutover; historical CR-08 parity gates remain open | `rust-bundled` is the sole provenance; `--cuda-kernels` selection is removed. `--resident-mc` stays opt-in (`opt00`/`opt01`), and `--cuda-mapping` remains available. The cutover does not claim multi-complex parity, Compute Sanitizer, or wider CUDA validation. [Historical RFC/evidence](cuda-rust-migration.md), [Q-023](open-decisions.md) |
-| FD-012.01/.02 | Library and CLI implemented | `rescore` uses the no-gradient `fd-rescore-batch-v1` subprocess contract, joins by pose ID and carries external score direction/scale separately from empirical scores. Stub adapters cover the CLI path. [Rescorer](../crates/fd-scoring/src/rescore.rs), [CLI tests](../crates/fd-cli/tests/cli.rs) |
+| FD-012 | Out of scope | External AI rescoring removed; native direct scoring/refinement remains. Do not reactivate without an explicit new owner decision. |
 | FD-013 | Checklist current | Rust and Python policy CI are implemented. Packaging, broader hardware evidence and license `D-015` remain open. [Release checklist](release-checklist.md) |
 | FD-014.01/.02 | Vina/Vinardo CPU and CUDA profiles | CPU reference and profile oracle, CPU/CUDA grids, `score-complex`, `dock`, and `screen` with `--scoring vinardo`. [Crystal-pose comparison](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison) |
 | FD-014.03/.04 | CPU pair, grid, `.map`, F0/F1 implemented | `score-pair --ad4` exposes typed AD4.2 pair energy and Cartesian gradients; `fd_scoring::ad4_grid` provides a binned CPU FP64 trilinear AD4 grid and `ad4_map` parses AutoGrid `.map` files. `fd_scoring::custom` adds seven composable CPU terms plus `ElementRadialProfile` and `ElementFeatureProfile`. AD4 GPU grids/docking remain unimplemented. [AD4](../crates/fd-scoring/src/ad4.rs), [custom terms](../crates/fd-scoring/src/custom.rs) |
@@ -86,7 +86,7 @@ wiring, AD4 GPU grids/docking and trained external model weights.
 | P0 | Establish prepared chemistry, reference math and a useful CUDA prototype | FD-001 through FD-005 |
 | P1 | Produce and validate real end-to-end docking | FD-006 through FD-008 |
 | P2 | Improve an established baseline and make a supported release | FD-009, FD-010, FD-013; FD-014 as prioritized |
-| P3 | Scale or extend after prerequisites and a concrete workload justify it | FD-011, FD-012 and deferred research |
+| P3 | Scale or extend after prerequisites and a concrete workload justify it | FD-011 and deferred research |
 
 Work on one small increment at a time. Dependencies below refer either to a
 milestone gate or to an earlier item in the same milestone. Existing reference
@@ -242,17 +242,13 @@ canonical task IDs or implemented capabilities.
 | FD-011.03 | FD-010 | Multi-device task ownership and error isolation | CLI static shards and library per-ordinal ownership are implemented. Single-GPU live and simulated 2/4-device pool tests cover cache behavior and failures. The CLI two-device test awaits hardware. [Runtime](multi-device-runtime.md) |
 | FD-011.04 | .02, .03 | Fixed-work and scaled-work measurements | Device utilization, CPU/I/O limits, total cost and quality reported with scaling efficiency |
 
-### FD-012 — External rescoring
+### FD-012 — External AI rescoring (retired)
 
-| ID | Depends on | Work | Completion evidence |
-| --- | --- | --- | --- |
-| FD-012.01 | FD-008 plus a separately prioritized adapter task | Versioned pose-batch/score metadata and atom mapping contract | **Library implemented:** `fd-rescore-batch-v1` validates pose identity and mapping and preserves declared direction and units, with scores returned in request order |
-| FD-012.02 | .01 | First no-gradient final-rescoring adapter | **Library and CLI implemented.** `ferrumdock rescore` sends explicit coordinate copies through a synchronous UTF-8 JSON subprocess. The adapter owns any device work. Stub tests cover the library contract and CLI, including artifact verification and file-backed stdio. Trained weights remain open |
-| FD-012.03 | .02 plus a demonstrated need | Gradient-refinement/chunked-search capability design | Energy/gradient consistency and execution budgets validated before any search integration |
-
-Do not make a model, PyTorch, Python SDK or DLPack integration a dependency of
-FD-001–FD-008. "Zero copy" is conditional on compatible layouts and lifetimes,
-not an unconditional promise.
+The previously implemented external subprocess runner, CLI and tests are
+removed. Historical source and results remain in Git history. Do not restore
+this path, create another model adapter, or make neural inference part of
+the current release. Native classical direct scoring/refinement is unrelated
+to this removal. Data fitting #40 stays deferred.
 
 ### FD-013 — Initial supported release
 

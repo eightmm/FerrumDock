@@ -262,8 +262,7 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
         "Raw input gateway inspection (inspect-input): available",
         "Receptor-cached streaming screening CLI (screen): available",
         "CUDA hardware probed by status: false",
-        "Live 2+ GPU hardware scaling (unverified), upstream Vina spline tables, AD4 GPU grids/docking, trained ML rescoring weights, project license (D-015): not implemented / open",
-        "External rescoring subprocess contract (rescore / fd-rescore-batch-v1): available (no bundled ML weights)",
+        "Live 2+ GPU hardware scaling (unverified), upstream Vina spline tables, AD4 GPU grids/docking, project license (D-015): not implemented / open",
         "Input gateway formats (inspect-input): PDB, PDBQT, SDF V2000/V3000, mmCIF atom_site, XYZ",
         "Direct-sum pose refinement (dock/screen --refine-direct none|rescore|minimize [--refine-top-k N]): available",
         "Search strategies (--search-strategy mc|lga|csa) and symmetry RMSD (--rmsd-metric symmetry): available",
@@ -557,7 +556,6 @@ fn help_lists_wave2_commands_and_options() {
         "--grid-cache-entries N",
         "[--format pdb|pdbqt|sdf|mmcif|xyz]",
         "ferrumdock prepare-input --input PATH --role receptor|ligand",
-        "ferrumdock rescore --run-dir DIR --adapter-exe PATH --model-name NAME",
         "ferrumdock score-pair --ad4 --ad4-a TYPE --ad4-b TYPE --distance ANGSTROM",
         "[--refine-direct none|rescore|minimize]",
         "[--refine-top-k N]",
@@ -569,7 +567,6 @@ fn help_lists_wave2_commands_and_options() {
         "default to 0.0 e; they affect electrostatics",
         "inspected-only",
         "printed to stdout",
-        "synchronously and\n            bounded",
     ] {
         assert!(text.contains(needle), "{needle}");
     }
@@ -1497,272 +1494,15 @@ mod external {
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
 
-    #[test]
-    fn rescore_ranks_retained_poses_without_mixing_scores() {
-        let dir = scratch("rescore");
-        let run_dir = dir.join("dock");
-        let case = |name: &str| {
-            format!(
-                "{}/../../fixtures/pdb_complexes/3ptb/{name}",
-                env!("CARGO_MANIFEST_DIR")
-            )
-        };
-        let docked = run(&[
-            "dock",
-            "--receptor",
-            &case("receptor.fdmol"),
-            "--ligand",
-            &case("ligand.fdmol"),
-            "--box-json",
-            &case("box.json"),
-            "--out-dir",
-            run_dir.to_str().unwrap(),
-            "--seed",
-            "2",
-            "--exhaustiveness",
-            "2",
-            "--mc-steps",
-            "3",
-            "--local-evals",
-            "32",
-            "--num-modes",
-            "3",
-            "--spacing",
-            "1.0",
-            "--optimizer",
-            "opt01",
-        ]);
-        assert!(
-            docked.status.success(),
-            "{}",
-            String::from_utf8_lossy(&docked.stderr)
-        );
-        let poses = std::fs::read_to_string(run_dir.join("poses.pdbqt")).unwrap();
-        let models = poses
-            .lines()
-            .filter(|line| line.starts_with("MODEL"))
-            .count();
-        assert!(models >= 2, "need at least two poses");
-
-        // Higher-is-better adapter that echoes pose order with scores 1..n.
-        let adapter = script(
-            &dir,
-            "rescore.sh",
-            r#"input=$(cat)
-ids=$(printf '%s' "$input" | grep -o '"pose_id":"[^"]*"' | sed 's/"pose_id"://')
-n=0
-out=""
-for id in $ids; do
-  n=$((n+1))
-  out="$out${out:+,}{\"pose_id\":$id,\"raw_score\":$n}"
-done
-printf '{"schema_version":"fd-rescore-batch-v1","score_direction":"HigherIsBetter","unit":"mock-pK","predictions":[%s]}' "$out"
-"#,
-        );
-        let out_json = dir.join("rescored.json");
-        let output = run(&[
-            "rescore",
-            "--run-dir",
-            run_dir.to_str().unwrap(),
-            "--adapter-exe",
-            "/bin/sh",
-            "--adapter-arg",
-            &adapter,
-            "--model-name",
-            "mock-model",
-            "--out-json",
-            out_json.to_str().unwrap(),
-        ]);
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let text = String::from_utf8(output.stdout).unwrap();
-        assert_eq!(
-            field_text(&text, "external_score_direction"),
-            "higher-is-better"
-        );
-        assert!(text.contains("were not combined"));
-        // Highest external score ranks first, so the last dock pose is external rank 1.
-        let first_row = text
-            .lines()
-            .skip_while(|line| !line.starts_with("external_rank"))
-            .nth(1)
-            .unwrap();
-        let columns: Vec<&str> = first_row.split('\t').collect();
-        assert_eq!(columns[0], "1");
-        assert_eq!(columns[1], format!("pose-{models}"));
-        assert_eq!(columns[2], models.to_string());
-        let json = std::fs::read_to_string(&out_json).unwrap();
-        assert!(json.contains("\"scores_combined\": false"), "{json}");
-        assert!(json.contains("\"external_unit\": \"mock-pK\""), "{json}");
-        assert!(json.contains("\"empirical_unit\": \"kcal/mol\""), "{json}");
-        // Never overwrites.
-        let again = run(&[
-            "rescore",
-            "--run-dir",
-            run_dir.to_str().unwrap(),
-            "--adapter-exe",
-            "/bin/sh",
-            "--adapter-arg",
-            &adapter,
-            "--model-name",
-            "mock-model",
-            "--out-json",
-            out_json.to_str().unwrap(),
-        ]);
-        assert_eq!(again.status.code(), Some(2));
-
-        // A response missing a pose, a failing adapter and bad run dirs are rejected.
-        let missing_pose = script(
-            &dir,
-            "short.sh",
-            "cat >/dev/null\nprintf '{\"schema_version\":\"fd-rescore-batch-v1\",\"score_direction\":\"LowerIsBetter\",\"unit\":\"u\",\"predictions\":[{\"pose_id\":\"pose-1\",\"raw_score\":1}]}'\n",
-        );
-        let failing = script(&dir, "fail.sh", "cat >/dev/null\necho nope >&2\nexit 4\n");
-        for (name, adapter_script, code) in [("short", &missing_pose, 1), ("fail", &failing, 1)] {
-            let out = dir.join(format!("{name}.json"));
-            let output = run(&[
-                "rescore",
-                "--run-dir",
-                run_dir.to_str().unwrap(),
-                "--adapter-exe",
-                "/bin/sh",
-                "--adapter-arg",
-                adapter_script,
-                "--model-name",
-                "m",
-                "--out-json",
-                out.to_str().unwrap(),
-            ]);
-            assert_eq!(output.status.code(), Some(code), "{name}");
-            assert!(!out.exists(), "{name}");
-        }
-        let empty = dir.join("empty-run");
-        std::fs::create_dir_all(&empty).unwrap();
-        let output = run(&[
-            "rescore",
-            "--run-dir",
-            empty.to_str().unwrap(),
-            "--adapter-exe",
-            "/bin/sh",
-            "--model-name",
-            "m",
-            "--out-json",
-            dir.join("none.json").to_str().unwrap(),
-        ]);
-        assert_eq!(output.status.code(), Some(1));
-        assert_eq!(run(&["rescore", "--run-dir", "x"]).status.code(), Some(2));
-
-        // Tampered or stale artifacts fail the manifest sha256/bytes check.
-        let rescore_run = |run_dir: &std::path::Path, out: &std::path::Path| {
-            run(&[
-                "rescore",
-                "--run-dir",
-                run_dir.to_str().unwrap(),
-                "--adapter-exe",
-                "/bin/sh",
-                "--adapter-arg",
-                &adapter,
-                "--model-name",
-                "m",
-                "--out-json",
-                out.to_str().unwrap(),
-            ])
-        };
-        for name in ["poses.pdbqt", "scores.tsv"] {
-            let copy = dir.join(format!("tampered-{name}"));
-            std::fs::create_dir_all(&copy).unwrap();
-            for file in ["manifest.json", "poses.pdbqt", "scores.tsv"] {
-                std::fs::copy(run_dir.join(file), copy.join(file)).unwrap();
-            }
-            let mut text = std::fs::read_to_string(copy.join(name)).unwrap();
-            text.push('\n');
-            std::fs::write(copy.join(name), text).unwrap();
-            let out = dir.join(format!("tampered-{name}.json"));
-            let output = rescore_run(&copy, &out);
-            assert_eq!(output.status.code(), Some(2), "{name}");
-            assert!(
-                String::from_utf8_lossy(&output.stderr).contains("does not match manifest.json"),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            assert!(!out.exists());
-        }
-
-        // An incomplete manifest, and a symlinked artifact, are refused.
-        let bad = dir.join("bad-manifest");
-        std::fs::create_dir_all(&bad).unwrap();
-        let manifest_text = std::fs::read_to_string(run_dir.join("manifest.json")).unwrap();
-        std::fs::write(
-            bad.join("manifest.json"),
-            manifest_text.replacen("\"status\": \"completed\"", "\"status\": \"failed\"", 1),
-        )
-        .unwrap();
-        assert_eq!(
-            rescore_run(&bad, &dir.join("bad.json")).status.code(),
-            Some(2)
-        );
-        let linked = dir.join("linked-run");
-        std::fs::create_dir_all(&linked).unwrap();
-        for file in ["manifest.json", "scores.tsv"] {
-            std::fs::copy(run_dir.join(file), linked.join(file)).unwrap();
-        }
-        std::os::unix::fs::symlink(run_dir.join("poses.pdbqt"), linked.join("poses.pdbqt"))
-            .unwrap();
-        assert_eq!(
-            rescore_run(&linked, &dir.join("linked.json")).status.code(),
-            Some(2)
-        );
-
-        // A missing ligand molecule_id is rejected, not defaulted to "".
-        let no_id = dir.join("no-ligand-id");
-        std::fs::create_dir_all(&no_id).unwrap();
-        for file in ["scores.tsv", "poses.pdbqt"] {
-            std::fs::copy(run_dir.join(file), no_id.join(file)).unwrap();
-        }
-        let ligand_at = manifest_text.find("\"ligand\"").expect("ligand section");
-        let id_at = ligand_at
-            + manifest_text[ligand_at..]
-                .find("\"molecule_id\"")
-                .expect("ligand molecule_id");
-        let mut edited = manifest_text.clone();
-        edited.replace_range(id_at..id_at + 13, "\"molecule_xx\"");
-        std::fs::write(no_id.join("manifest.json"), edited).unwrap();
-        let output = rescore_run(&no_id, &dir.join("no-id.json"));
-        assert_eq!(output.status.code(), Some(2));
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("inputs.ligand.molecule_id"),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-
-        // A FIFO in place of an artifact is refused immediately, never opened.
-        let fifo_run = dir.join("fifo-run");
-        std::fs::create_dir_all(&fifo_run).unwrap();
-        for file in ["manifest.json", "scores.tsv"] {
-            std::fs::copy(run_dir.join(file), fifo_run.join(file)).unwrap();
-        }
-        assert!(Command::new("mkfifo")
-            .arg(fifo_run.join("poses.pdbqt"))
-            .status()
-            .unwrap()
-            .success());
-        assert_eq!(
-            rescore_run(&fifo_run, &dir.join("fifo.json")).status.code(),
-            Some(2)
-        );
-
-        // A symlinked --out-json is refused and its target untouched.
-        let target = dir.join("victim.json");
-        let link = dir.join("link.json");
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        assert_eq!(rescore_run(&run_dir, &link).status.code(), Some(2));
-        assert!(!target.exists());
-        std::fs::remove_dir_all(dir).unwrap();
-    }
+#[test]
+fn removed_external_rescore_command_is_rejected() {
+    let output = run(&["rescore", "--run-dir", "missing"]);
+    assert_eq!(output.status.code(), Some(2));
+    let help = String::from_utf8(run(&["--help"]).stdout).unwrap();
+    assert!(!help.contains("ferrumdock rescore --"));
+    assert!(help.contains("--refine-direct none|rescore|minimize"));
 }
 
 #[test]
