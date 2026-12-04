@@ -280,13 +280,14 @@ fn ensemble_rejects_incompatible_flags_before_cuda_dispatch() {
         &["--box-json", "singleton.json"],
         &["--center", CENTER],
         &["--size", SIZE],
-        &["--resident-mc"],
         &["--seeds", "42,43"],
         &["--num-seeds", "2"],
         &["--overwrite"],
         &["--scoring", "vinardo"],
         &["--optimizer", "opt01"],
         &["--exhaustiveness", "2"],
+        &["--devices", "0,1"],
+        &["--ensemble-workers", "2"],
     ] {
         let mut args = base.clone();
         if matches!(flags[0], "--seeds" | "--num-seeds") {
@@ -575,7 +576,16 @@ fn ensemble_equal_multistart_preserves_order_and_filters_candidates() {
 
     let manifest = read_manifest(&full);
     let rows = array(field(&manifest, "starts"));
-    let entries = read_ledger(&full);
+    let mut entries = read_checked_ledger(&full, STARTS);
+    entries[1..].sort_by_key(|event| {
+        let dispatch = string(field(event, "event")) == "dispatch";
+        let row = if dispatch {
+            event
+        } else {
+            field(event, "start")
+        };
+        (number(field(row, "start_ordinal")) as usize, !dispatch)
+    });
     assert_eq!(string(field(&entries[0], "event")), "reservation");
     let planned = array(field(&entries[0], "starts"));
     assert_eq!(planned.len(), STARTS);
@@ -896,12 +906,58 @@ fn ensemble_cuda_adaptive_stages_conserve_effort_and_replay() {
     check_adaptive_run("cuda");
 }
 
+#[test]
+#[ignore = "requires two physical NVIDIA CUDA devices"]
+fn adaptive_ensemble_preserves_device_and_ledger_identity_across_stages() {
+    let dir = Scratch::new();
+    create_members(&dir);
+    let (receptor, ligand) = write_full_ensembles(&dir, true);
+    for resident in [false, true] {
+        let out = dir.path(if resident { "resident" } else { "host" });
+        let mut args = adaptive_args("cuda", &receptor, &ligand, &out);
+        remove_option(&mut args, "--device-ordinal");
+        args.extend(["--devices".into(), "0,1".into()]);
+        if resident {
+            args.push("--resident-mc".into());
+        }
+        let output = bin(&args);
+        if !out.join("manifest.json").is_file() {
+            assert_exit(&output, 0, "multi-device adaptive docking");
+        }
+        check_adaptive_artifacts(&out, "cuda", &output);
+        let check_device = |row: &Value| {
+            let receptor = string(field(row, "receptor_member_id"));
+            let expected = RECEPTORS.iter().position(|&id| id == receptor).unwrap();
+            assert_eq!(number(field(row, "cuda_device_ordinal")), expected as f64);
+        };
+        for row in array(field(&read_manifest(&out), "starts")) {
+            check_device(row);
+        }
+        for event in read_ledger(&out) {
+            match string(field(&event, "event")) {
+                "reservation" | "barrier" => {
+                    for row in array(field(&event, "starts")) {
+                        check_device(row);
+                    }
+                }
+                "dispatch" => check_device(&event),
+                "terminal" => check_device(field(&event, "start")),
+                "pair-terminal" => (),
+                other => panic!("unexpected work-ledger event: {other}"),
+            }
+        }
+    }
+}
+
 fn check_adaptive_run(backend: &str) {
     let dir = Scratch::new();
     create_members(&dir);
     let (receptor, ligand) = write_full_ensembles(&dir, true);
     let out = dir.path("adaptive");
-    let args = adaptive_args(backend, &receptor, &ligand, &out);
+    let mut args = adaptive_args(backend, &receptor, &ligand, &out);
+    if backend == "cpu" {
+        args.extend(["--cpu-threads", "3", "--ensemble-workers", "1"].map(str::to_owned));
+    }
     let output = bin(&args);
     if !out.join("manifest.json").is_file() {
         assert_exit(&output, 0, "adaptive docking");
@@ -911,9 +967,23 @@ fn check_adaptive_run(backend: &str) {
     let replay = dir.path("adaptive-replay");
     let mut replay_args = args;
     set_option(&mut replay_args, "--out-dir", replay.to_str().unwrap());
+    if backend == "cpu" {
+        set_option(&mut replay_args, "--ensemble-workers", "3");
+    }
     let replayed = bin(&replay_args);
     assert_exit(&replayed, output.status.code().unwrap(), "adaptive replay");
-    assert_eq!(snapshot_outputs(&out), snapshot_outputs(&replay));
+    check_adaptive_artifacts(&replay, backend, &replayed);
+    let evidence = |path: &Path| {
+        let mut artifacts = snapshot_outputs(path);
+        let journal = artifacts.remove(Path::new("work-ledger.jsonl")).unwrap();
+        let mut rows: Vec<_> = journal
+            .split(|&byte| byte == b'\n')
+            .map(<[u8]>::to_vec)
+            .collect();
+        rows.sort_unstable();
+        (artifacts, rows)
+    };
+    assert_eq!(evidence(&out), evidence(&replay));
 }
 
 fn check_adaptive_artifacts(out: &Path, backend: &str, output: &Output) {
@@ -1242,27 +1312,19 @@ fn read_run(
     let text = fs::read_to_string(run.join("manifest.json")).unwrap();
     let manifest = Parser::new(&text).parse_document().unwrap();
     assert_eq!(string(field(&manifest, "schema")), "fd-dock-ensemble-v1");
-    let ledger = fs::read_to_string(run.join("work-ledger.jsonl")).unwrap();
-    let entries: Vec<_> = ledger
-        .lines()
-        .map(|line| Parser::new(line).parse_document().unwrap())
-        .collect();
+    let entries = read_checked_ledger(run, pair_count);
     let plan = &entries[0];
     assert_eq!(string(field(plan, "schema")), "fd-dock-ensemble-work-v1");
     assert_eq!(
         string(field(plan, "request_id")),
         string(field(&manifest, "request_id"))
     );
-    assert_eq!(array(field(plan, "starts")).len(), pair_count);
-    assert_eq!(entries.len(), 1 + 2 * pair_count);
-    for (index, events) in entries[1..].chunks_exact(2).enumerate() {
-        assert_eq!(string(field(&events[0], "event")), "dispatch");
-        assert!(matches!(
-            field(&events[0], "search_evaluations"),
-            Value::Null
-        ));
-        assert_eq!(string(field(&events[1], "event")), "terminal");
-        let terminal = field(&events[1], "start");
+    for event in &entries[1..] {
+        if string(field(event, "event")) == "dispatch" {
+            continue;
+        }
+        let terminal = field(event, "start");
+        let index = number(field(terminal, "start_ordinal")) as usize;
         let row = &array(field(&manifest, "starts"))[index];
         assert_eq!(pair(terminal), pair(row));
         assert_eq!(
@@ -1733,4 +1795,172 @@ fn ensemble_accounts_for_every_start_when_no_pose_fits_the_box() {
         f64::from(rejected)
     );
     assert_eq!(candidates.len(), rejected as usize);
+}
+
+fn read_checked_ledger(path: &Path, starts: usize) -> Vec<Value> {
+    let ledger = fs::read_to_string(path.join("work-ledger.jsonl")).unwrap();
+    let events: Vec<_> = ledger
+        .lines()
+        .map(|line| Parser::new(line).parse_document().unwrap())
+        .collect();
+    assert_eq!(array(field(&events[0], "starts")).len(), starts);
+    let mut phases = vec![0; starts];
+    for event in &events[1..] {
+        let (row, before) = match string(field(event, "event")) {
+            "dispatch" => {
+                assert!(matches!(field(event, "search_evaluations"), Value::Null));
+                (event, 0)
+            }
+            "terminal" => (field(event, "start"), 1),
+            other => panic!("unexpected work-ledger event {other}"),
+        };
+        let ordinal = number(field(row, "start_ordinal")) as usize;
+        assert_eq!(phases[ordinal], before);
+        phases[ordinal] += 1;
+    }
+    assert_eq!(phases, vec![2; starts]);
+    events
+}
+
+#[test]
+fn cpu_ensemble_workers_preserve_pose_bytes_and_accounting_across_ligands_and_starts() {
+    let dir = Scratch::new();
+    create_members(&dir);
+    let (receptors, ligands) = write_full_ensembles(&dir, false);
+    let mut snapshots = Vec::new();
+    for (threads, workers) in [("3", Some("1")), ("3", Some("3")), ("3", None), ("8", None)] {
+        let out = dir.path(&format!(
+            "cpu-{threads}-workers-{}",
+            workers.unwrap_or("auto")
+        ));
+        let mut args = ensemble_args("cpu", &receptors, &ligands, &out, 12);
+        args.extend(["--ensemble-starts", "3", "--cpu-threads", threads].map(str::to_owned));
+        if let Some(workers) = workers {
+            args.extend(["--ensemble-workers", workers].map(str::to_owned));
+        }
+        let result = bin(&args);
+        assert!(
+            out.join("manifest.json").is_file(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        read_checked_ledger(&out, 12);
+        let mut snapshot = snapshot_outputs(&out);
+        snapshot.remove(Path::new("work-ledger.jsonl"));
+        snapshots.push((result.status.code(), snapshot));
+    }
+    for snapshot in &snapshots[1..] {
+        assert_eq!(snapshot, &snapshots[0]);
+    }
+}
+
+#[test]
+#[ignore = "requires two physical NVIDIA CUDA devices"]
+fn ensemble_two_device_receptor_groups_match_single_device() {
+    let dir = Scratch::new();
+    create_members(&dir);
+    let (receptors, ligands) = write_full_ensembles(&dir, false);
+    let mut outputs = Vec::new();
+    for devices in ["0", "0,1"] {
+        let out = dir.path(&format!("devices-{devices}"));
+        let mut args = ensemble_args("cuda", &receptors, &ligands, &out, 4);
+        remove_option(&mut args, "--device-ordinal");
+        args.extend(["--devices".into(), devices.into()]);
+        let result = bin(&args);
+        assert!(
+            out.join("manifest.json").is_file(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        read_checked_ledger(&out, 4);
+        let mut snapshot = snapshot_outputs(&out);
+        snapshot.remove(Path::new("work-ledger.jsonl"));
+        let manifest =
+            String::from_utf8(snapshot.remove(Path::new("manifest.json")).unwrap()).unwrap();
+        let json = Parser::new(&manifest).parse_document().unwrap();
+        for (i, start) in array(field(&json, "starts")).iter().enumerate() {
+            let expected = usize::from(devices == "0,1" && i >= 2);
+            assert_eq!(number(field(start, "cuda_device_ordinal")), expected as f64);
+        }
+        outputs.push((
+            result.status.code(),
+            snapshot,
+            manifest.replace(r#""cuda_device_ordinal":1"#, r#""cuda_device_ordinal":0"#),
+        ));
+    }
+    assert_eq!(outputs[0], outputs[1]);
+}
+
+#[test]
+#[ignore = "requires a physical NVIDIA CUDA device"]
+fn resident_ensemble_packs_explicit_starts_within_each_request_cap() {
+    let dir = Scratch::new();
+    create_members(&dir);
+    let receptor = write_ensemble(
+        &dir,
+        "rec.ens",
+        "receptor",
+        RECEPTORS[0],
+        &[(RECEPTORS[0], RECEPTORS[0])],
+    );
+    let ligand = write_ensemble(
+        &dir,
+        "lig.ens",
+        "ligand",
+        LIGANDS[0],
+        &[(LIGANDS[0], LIGANDS[0])],
+    );
+    let mut first = None;
+    for count in [1, 3] {
+        let out = dir.path(&format!("resident-{count}"));
+        let mut args = ensemble_args("cuda", &receptor, &ligand, &out, count);
+        args.extend([
+            "--resident-mc".to_string(),
+            "--ensemble-starts".into(),
+            count.to_string(),
+        ]);
+        let result = bin(&args);
+        assert!(
+            out.join("manifest.json").is_file(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        read_checked_ledger(&out, count);
+        let raw = fs::read_to_string(out.join("manifest.json")).unwrap();
+        let manifest = Parser::new(&raw).parse_document().unwrap();
+        let config = field(&manifest, "config");
+        assert_eq!(string(field(config, "search_execution")), "resident-mc");
+        assert_eq!(
+            string(field(config, "rng_policy")),
+            "pcg32-device-splitmix-v1"
+        );
+        let starts = array(field(&manifest, "starts"));
+        for start in starts {
+            let evals = number(field(start, "search_evaluations"));
+            assert!(evals > 0.0 && evals <= ((1 + MC_STEPS) * LOCAL_EVALS) as f64);
+            assert!(number(field(start, "proposals")) <= MC_STEPS as f64);
+        }
+        // Start 0 keeps its independent chain even when packed with starts 1 and 2.
+        let start = raw
+            .lines()
+            .find(|line| line.trim_start().starts_with(r#"{"start_ordinal":0,"#))
+            .unwrap()
+            .trim_end_matches(',')
+            .to_owned();
+        let quality = array(field(&manifest, "candidates"))
+            .iter()
+            .find(|row| number(field(row, "start_ordinal")) == 0.0)
+            .map(|row| {
+                (
+                    number(field(row, "rank_energy")),
+                    number(field(field(row, "original_report"), "search_objective")),
+                )
+            });
+        let evidence = (start, quality);
+        if let Some(solo) = &first {
+            assert_eq!(solo, &evidence);
+        } else {
+            first = Some(evidence);
+        }
+    }
 }

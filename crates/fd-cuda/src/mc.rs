@@ -29,6 +29,8 @@ pub struct FdMcConfigF32 {
     pub feasibility_tolerance: f32,
     pub optimizer_variant: u32,
     pub chunk_steps: u32,
+    /// One for explicit starts, up to four for randomized initialization.
+    pub max_init_attempts: u32,
 }
 
 /// C ABI per-chain Markov, best-pose, RNG, and evaluation budget state.
@@ -72,6 +74,8 @@ pub struct McChunkOptions {
     pub local_opt: LocalOptOptions,
     pub local_opt_params: LocalOptVariantParams,
     pub chunk_steps: u32,
+    /// One for explicit starts, up to four for randomized initialization.
+    pub max_init_attempts: u32,
     pub temperature_energy: f32,
     pub translation_step_angstrom: f32,
     pub rotation_step_rad: f32,
@@ -92,6 +96,7 @@ impl Default for McChunkOptions {
                 ..LocalOptOptions::default()
             },
             local_opt_params: LocalOptVariantParams::default(),
+            max_init_attempts: 4,
             chunk_steps: 16,
             temperature_energy: 1.2,
             translation_step_angstrom: 2.0,
@@ -106,6 +111,54 @@ impl Default for McChunkOptions {
 }
 
 impl McChunkOptions {
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    pub(crate) fn device_config(
+        self,
+        pivot_ref: [f32; 3],
+        profile: CudaScoringProfile,
+    ) -> FdMcConfigF32 {
+        let options = self;
+        let opt_cfg = FdLocalOptConfigF32 {
+            pivot_x: pivot_ref[0],
+            pivot_y: pivot_ref[1],
+            pivot_z: pivot_ref[2],
+            gradient_tolerance: options.local_opt.gradient_tolerance,
+            initial_step: options.local_opt.initial_step,
+            min_step: options.local_opt.min_step,
+            armijo_c1: options.local_opt.armijo_c1,
+            backtrack_factor: options.local_opt.backtrack_factor,
+            max_chart_rotation_rad: options.local_opt.max_chart_rotation_rad,
+            max_iterations: options.local_opt.max_iterations,
+            max_evaluations: options.local_opt.max_evaluations,
+            max_line_search_steps: options.local_opt.max_line_search_steps,
+            lbfgs_history: options.local_opt_params.lbfgs_history,
+            profile_id: profile as u32,
+            cautious_eps: options.local_opt_params.cautious_eps,
+            curvature_c2: options.local_opt_params.curvature_c2,
+            max_step: options.local_opt_params.max_step,
+            adadelta_rho: options.local_opt_params.adadelta_rho,
+            adadelta_eps: options.local_opt_params.adadelta_eps,
+            adadelta_max_step_norm: options.local_opt_params.adadelta_max_step_norm,
+        };
+        FdMcConfigF32 {
+            opt: opt_cfg,
+            temperature_energy: options.temperature_energy,
+            translation_step_angstrom: options.translation_step_angstrom,
+            rotation_step_rad: options.rotation_step_rad,
+            torsion_step_rad: options.torsion_step_rad,
+            prob_translation: options.prob_translation,
+            prob_rotation: options.prob_rotation,
+            prob_torsion: options.prob_torsion,
+            feasibility_tolerance: options.feasibility_tolerance,
+            optimizer_variant: match options.optimizer {
+                CudaLocalOptimizerVariant::Opt01Lbfgs => 1,
+                _ => 0,
+            },
+            chunk_steps: options.chunk_steps,
+            max_init_attempts: options.max_init_attempts,
+        }
+    }
+
     /// Validate MC chunk configuration before CUDA upload.
     pub fn validate(&self) -> Result<(), CudaError> {
         if !matches!(
@@ -114,6 +167,11 @@ impl McChunkOptions {
         ) {
             return Err(CudaError::InvalidInput(
                 "resident MC chunk supports Opt00Bfgs and Opt01Lbfgs only",
+            ));
+        }
+        if !(1..=4).contains(&self.max_init_attempts) {
+            return Err(CudaError::InvalidInput(
+                "MC max_init_attempts must be in 1..=4",
             ));
         }
         self.local_opt.validate()?;
@@ -795,44 +853,7 @@ impl GpuMcWorkspace {
             self.context.ensure_submissions()?;
 
             let total_start = Instant::now();
-            let opt_cfg = FdLocalOptConfigF32 {
-                pivot_x: self.pivot_ref[0],
-                pivot_y: self.pivot_ref[1],
-                pivot_z: self.pivot_ref[2],
-                gradient_tolerance: options.local_opt.gradient_tolerance,
-                initial_step: options.local_opt.initial_step,
-                min_step: options.local_opt.min_step,
-                armijo_c1: options.local_opt.armijo_c1,
-                backtrack_factor: options.local_opt.backtrack_factor,
-                max_chart_rotation_rad: options.local_opt.max_chart_rotation_rad,
-                max_iterations: options.local_opt.max_iterations,
-                max_evaluations: options.local_opt.max_evaluations,
-                max_line_search_steps: options.local_opt.max_line_search_steps,
-                lbfgs_history: options.local_opt_params.lbfgs_history,
-                profile_id: self.profile as u32,
-                cautious_eps: options.local_opt_params.cautious_eps,
-                curvature_c2: options.local_opt_params.curvature_c2,
-                max_step: options.local_opt_params.max_step,
-                adadelta_rho: options.local_opt_params.adadelta_rho,
-                adadelta_eps: options.local_opt_params.adadelta_eps,
-                adadelta_max_step_norm: options.local_opt_params.adadelta_max_step_norm,
-            };
-            let mc_cfg = FdMcConfigF32 {
-                opt: opt_cfg,
-                temperature_energy: options.temperature_energy,
-                translation_step_angstrom: options.translation_step_angstrom,
-                rotation_step_rad: options.rotation_step_rad,
-                torsion_step_rad: options.torsion_step_rad,
-                prob_translation: options.prob_translation,
-                prob_rotation: options.prob_rotation,
-                prob_torsion: options.prob_torsion,
-                feasibility_tolerance: options.feasibility_tolerance,
-                optimizer_variant: match options.optimizer {
-                    CudaLocalOptimizerVariant::Opt01Lbfgs => 1,
-                    _ => 0,
-                },
-                chunk_steps: options.chunk_steps,
-            };
+            let mc_cfg = options.device_config(self.pivot_ref, self.profile);
 
             let cuda = self.cuda.as_mut().ok_or(CudaError::InvalidInput(
                 "MC workspace is poisoned after a failed stream synchronization",
@@ -1210,11 +1231,12 @@ mod tests {
     fn mc_abi_layouts_match_device_crate() {
         assert_eq!(
             (size_of::<FdMcConfigF32>(), align_of::<FdMcConfigF32>()),
-            (120, 4)
+            (124, 4)
         );
         assert_eq!(offset_of!(FdMcConfigF32, temperature_energy), 80);
         assert_eq!(offset_of!(FdMcConfigF32, optimizer_variant), 112);
         assert_eq!(offset_of!(FdMcConfigF32, chunk_steps), 116);
+        assert_eq!(offset_of!(FdMcConfigF32, max_init_attempts), 120);
 
         assert_eq!(
             (
@@ -1352,28 +1374,31 @@ mod tests {
             McWarpPolicy::Fixed(McChunkMode::Warp4),
         )
         .unwrap();
-        ws.init_chains_with_specs(&vec![pose; specs.len()], &specs)
-            .unwrap();
-        for steps in [0, 3] {
-            let out = ws
-                .run_chunk(
-                    &grid,
-                    McChunkOptions {
-                        chunk_steps: steps,
-                        ..McChunkOptions::default()
-                    },
-                )
+        for attempts in [1, 4] {
+            ws.init_chains_with_specs(&vec![pose.clone(); specs.len()], &specs)
                 .unwrap();
-            for (chain, budget) in out.chains.iter().zip(budgets) {
-                let st = chain.state;
-                let used = budget.min(4);
-                assert_eq!(st.initialized, 2);
-                assert_eq!(st.has_best, 0);
-                assert_eq!(st.total_evaluations, used);
-                assert_eq!(st.proposals_rejected_local, used);
-                assert_eq!(st.proposals_attempted, 0);
-                assert_eq!(st.remaining_evals, budget - used);
-                assert_eq!(st.budget_exhausted, u32::from(used == budget));
+            for steps in [0, 3] {
+                let out = ws
+                    .run_chunk(
+                        &grid,
+                        McChunkOptions {
+                            chunk_steps: steps,
+                            max_init_attempts: attempts,
+                            ..McChunkOptions::default()
+                        },
+                    )
+                    .unwrap();
+                for (chain, budget) in out.chains.iter().zip(budgets) {
+                    let st = chain.state;
+                    let used = budget.min(attempts);
+                    assert_eq!(st.initialized, 2);
+                    assert_eq!(st.has_best, 0);
+                    assert_eq!(st.total_evaluations, used);
+                    assert_eq!(st.proposals_rejected_local, used);
+                    assert_eq!(st.proposals_attempted, 0);
+                    assert_eq!(st.remaining_evals, budget - used);
+                    assert_eq!(st.budget_exhausted, u32::from(used == budget));
+                }
             }
         }
     }

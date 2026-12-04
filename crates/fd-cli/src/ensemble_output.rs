@@ -41,7 +41,7 @@ pub(crate) enum SearchEvaluations {
 }
 
 impl SearchEvaluations {
-    fn observed(self) -> usize {
+    pub(crate) fn observed(self) -> usize {
         match self {
             Self::Known(n) | Self::AtLeast(n) => n,
         }
@@ -62,6 +62,7 @@ pub(crate) struct StartRecord {
     pub(crate) receptor_index: usize,
     pub(crate) ligand_index: usize,
     pub(crate) grid_identity: Option<String>,
+    pub(crate) cuda_device_ordinal: Option<i32>,
     pub(crate) search_evaluations: SearchEvaluations,
     pub(crate) proposals: Option<usize>,
     pub(crate) direct_evaluations: usize,
@@ -100,6 +101,7 @@ pub(crate) struct RunProvenance {
     pub(crate) adaptive: Option<AdaptiveQuotas>,
     pub(crate) pairs: Vec<PairDecision>,
     pub(crate) backend: String,
+    pub(crate) resident_mc: bool,
     pub(crate) seed: u64,
     pub(crate) spacing: f64,
     pub(crate) mc_steps: usize,
@@ -580,14 +582,18 @@ fn geometry_json(report: &PoseGeometryReport) -> String {
 }
 
 fn start_identity(ordinal: usize, start: &StartRecord) -> String {
-    format!(
+    let mut fields = format!(
         r#""start_ordinal":{ordinal},"receptor_member_id":{},"ligand_member_id":{},"seed":{},"start_index":{},"stage":"{}","attempt":1"#,
         json_escape(&start.id.pair_id.receptor_member_id),
         json_escape(&start.id.pair_id.ligand_member_id),
         start.id.seed,
         start.id.start_index,
         start.stage.name()
-    )
+    );
+    if let Some(device) = start.cuda_device_ordinal {
+        fields.push_str(&format!(r#","cuda_device_ordinal":{device}"#));
+    }
+    fields
 }
 
 fn terminal_start(ordinal: usize, start: &StartRecord, count: usize) -> String {
@@ -927,10 +933,15 @@ fn request_identity(
             run.starts_per_pair, q.starts, q.pairs, q.exploratory
         ),
     };
+    let execution = if run.resident_mc {
+        r#","search_execution":"resident-mc","rng_policy":"pcg32-device-splitmix-v1""#
+    } else {
+        ""
+    };
     let config = format!(
         concat!(
             r#"{{"backend":{},"seed":{},"spacing_angstrom":{},"mc_steps":{},"local_evals":{},{},"#,
-            r#""max_proposals":{},"max_evaluations":{},"reserved_proposals":{},"reserved_evaluations":{},"num_modes":{},"optimizer":"opt00","strategy":"mc"}}"#
+            r#""max_proposals":{},"max_evaluations":{},"reserved_proposals":{},"reserved_evaluations":{},"num_modes":{},"optimizer":"opt00","strategy":"mc"{}}}"#
         ),
         json_escape(&run.backend),
         run.seed,
@@ -942,7 +953,8 @@ fn request_identity(
         run.max_evaluations,
         run.reserved_proposals,
         run.reserved_evaluations,
-        run.num_modes
+        run.num_modes,
+        execution
     );
     let mut request = format!(
         "{SCHEMA}|{}|{}|{}|{config}",
@@ -974,7 +986,7 @@ fn pair_json(pair: &PairDecision) -> String {
 
 pub(crate) struct WorkLedger {
     root: PathBuf,
-    file: File,
+    file: std::sync::Mutex<Option<File>>,
     #[cfg(test)]
     interrupt_after_focused_dispatch: bool,
 }
@@ -1027,7 +1039,7 @@ impl WorkLedger {
         sync_directory(root)?;
         Ok(Self {
             root: root.to_owned(),
-            file,
+            file: std::sync::Mutex::new(Some(file)),
             #[cfg(test)]
             interrupt_after_focused_dispatch: false,
         })
@@ -1037,10 +1049,23 @@ impl WorkLedger {
     // subsequent dispatch is allowed until the preceding write is synced.
     fn append(&self, mut row: String) -> OutputResult<()> {
         row.push('\n');
-        (&self.file)
+        // A partial write or failed sync invalidates the journal for every
+        // worker. Subsequent dispatches must stop before spending more work.
+        let mut state = self
+            .file
+            .lock()
+            .map_err(|_| exec_err("ensemble ledger lock poisoned"))?;
+        let file = state
+            .as_mut()
+            .ok_or_else(|| exec_err("ensemble ledger previously failed"))?;
+        if let Err(error) = file
             .write_all(row.as_bytes())
-            .and_then(|()| self.file.sync_all())
-            .map_err(|e| output_error(&self.root.join(WORK_LEDGER), e))
+            .and_then(|()| file.sync_all())
+        {
+            *state = None;
+            return Err(output_error(&self.root.join(WORK_LEDGER), error));
+        }
+        Ok(())
     }
 
     fn planned_rows(starts: &[StartRecord], first: usize) -> String {
@@ -1415,6 +1440,7 @@ mod tests {
             let run = RunProvenance {
                 adaptive: None,
                 pairs: Vec::new(),
+                resident_mc: false,
                 backend: "cpu-f64".into(),
                 seed: 42,
                 spacing: 0.375,
@@ -1470,6 +1496,7 @@ mod tests {
                     StartRecord {
                         stage: Stage::Equal,
                         unsupported: false,
+                        cuda_device_ordinal: None,
                         id: LogicalStartId {
                             pair_id: PairId {
                                 receptor_member_id: self.receptors.members[receptor_index]

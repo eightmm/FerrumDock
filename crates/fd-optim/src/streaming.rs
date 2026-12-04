@@ -142,6 +142,8 @@ impl std::error::Error for PipelineError {}
 pub struct BatchTicket {
     pub id: BatchId,
     pub device: u32,
+    /// Workspace credits held for these tasks, excluding all grid allocations.
+    pub reserved_device_bytes: u64,
     /// Cache key pinned on the selected device for the life of this batch.
     pub grid_key: String,
     /// Device allocations to release before using this reservation.
@@ -541,16 +543,16 @@ struct BatchPlan {
 /// Groups prepared tasks by their complete compatibility and shape keys.
 #[derive(Debug)]
 pub struct MicrobatchAssembler<'a> {
-    groups: BTreeMap<(&'a BatchCompatibilityKey, ShapeClass), Vec<&'a LiveTask>>,
+    groups: BTreeMap<(&'a BatchCompatibilityKey, Option<ShapeClass>), Vec<&'a LiveTask>>,
 }
 
 impl<'a> MicrobatchAssembler<'a> {
-    fn new(tasks: &'a BTreeMap<TaskId, LiveTask>) -> Self {
+    fn new(tasks: &'a BTreeMap<TaskId, LiveTask>, mixed_shapes: bool) -> Self {
         let mut groups: BTreeMap<_, Vec<_>> = BTreeMap::new();
         for task in tasks.values() {
             if matches!(task.state, TaskState::Ready) {
                 groups
-                    .entry((&task.spec.key, task.spec.shape))
+                    .entry((&task.spec.key, (!mixed_shapes).then_some(task.spec.shape)))
                     .or_default()
                     .push(task);
             }
@@ -966,8 +968,26 @@ impl StreamingPipeline {
     /// The oldest reservable task in an eligible group takes priority. A
     /// reservation may evict idle grids outside that batch's receptor key.
     pub fn dispatch(&mut self, now: u64) -> Result<Option<BatchTicket>, PipelineError> {
+        self.dispatch_with_shapes(now, false)
+    }
+
+    /// Reserve work for a kernel accepting different ligand shapes under the
+    /// same full compatibility key. Per-task resource and scientific budgets
+    /// are charged exactly as in homogeneous dispatch.
+    pub fn dispatch_mixed_shapes(
+        &mut self,
+        now: u64,
+    ) -> Result<Option<BatchTicket>, PipelineError> {
+        self.dispatch_with_shapes(now, true)
+    }
+
+    fn dispatch_with_shapes(
+        &mut self,
+        now: u64,
+        mixed_shapes: bool,
+    ) -> Result<Option<BatchTicket>, PipelineError> {
         self.check_time(now)?;
-        let Some(plan) = MicrobatchAssembler::new(&self.tasks).plan(self, now) else {
+        let Some(plan) = MicrobatchAssembler::new(&self.tasks, mixed_shapes).plan(self, now) else {
             self.now = now;
             return Ok(None);
         };
@@ -1046,6 +1066,7 @@ impl StreamingPipeline {
         Ok(Some(BatchTicket {
             id,
             device: plan.device,
+            reserved_device_bytes: plan.device_bytes,
             grid_key,
             evicted_grids: evictions,
             tasks,

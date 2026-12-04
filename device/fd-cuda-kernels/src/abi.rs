@@ -232,6 +232,7 @@ pub struct FdMcConfigF32 {
     pub feasibility_tolerance: f32,
     pub optimizer_variant: u32,
     pub chunk_steps: u32,
+    pub max_init_attempts: u32,
 }
 
 #[repr(C)]
@@ -345,11 +346,12 @@ const _: () = {
     assert!(offset_of!(FdRaggedLocalOptPoseU32, aux_offset) == 36);
     assert!(offset_of!(FdRaggedLocalOptPoseU32, config_index) == 40);
 
-    assert!(size_of::<FdMcConfigF32>() == 120 && align_of::<FdMcConfigF32>() == 4);
+    assert!(size_of::<FdMcConfigF32>() == 124 && align_of::<FdMcConfigF32>() == 4);
     assert!(
         offset_of!(FdMcConfigF32, temperature_energy) == 80
             && offset_of!(FdMcConfigF32, optimizer_variant) == 112
             && offset_of!(FdMcConfigF32, chunk_steps) == 116
+            && offset_of!(FdMcConfigF32, max_init_attempts) == 120
     );
 
     assert!(size_of::<FdMcChainStateF32>() == 120 && align_of::<FdMcChainStateF32>() == 8);

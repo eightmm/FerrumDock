@@ -2,6 +2,9 @@
 
 use std::mem::size_of;
 use std::path::Path;
+use std::sync::Mutex;
+
+use fd_cuda::multi_gpu::{DeviceExecutor, MultiGpuConfig, MultiGpuPool, TaskError};
 
 use fd_chem::ensemble::{
     load_ligand_ensemble, load_receptor_ensemble, EnsembleError, EnsembleMember, LigandEnsemble,
@@ -16,7 +19,7 @@ use fd_scoring::{default_cpu_threads, SearchBox};
 use crate::dock::{
     exec_err, grid_node_counts, parse_bounded_threads, parse_pos_usize, usage_err, BackendKind,
     BoxSpec, BudgetValue, DockArgs, DockGrid, PreparedDock, RmsdMetricKind, ScoringKind,
-    SearchStrategyKind, DEFAULT_NUM_MODES, DEFAULT_SEED, DEFAULT_SPACING,
+    SearchStrategyKind, DEFAULT_NUM_MODES, DEFAULT_SEED, DEFAULT_SPACING, ENSEMBLE_CUDA_BYTES,
 };
 use crate::ensemble_output::{
     self, PairCandidate, RunProvenance, SearchEvaluations, StartRecord, WorkLedger,
@@ -26,13 +29,14 @@ use crate::Options;
 
 type CliResult<T> = Result<T, (u8, String)>;
 
-const ENSEMBLE_OPTIONS: [&str; 6] = [
+const ENSEMBLE_OPTIONS: [&str; 7] = [
     "--receptor-ensemble",
     "--ligand-ensemble",
     "--ensemble-max-proposals",
     "--ensemble-max-evaluations",
     "--ensemble-starts",
     "--ensemble-policy",
+    "--ensemble-workers",
 ];
 const STAGE_OPTIONS: [&str; 4] = [
     "--ensemble-stage1-starts",
@@ -56,8 +60,11 @@ struct EnsembleArgs {
     ligand_path: String,
     out_dir: String,
     backend: BackendKind,
+    resident_mc: bool,
     device_ordinal: i32,
     cpu_threads: usize,
+    search_workers: usize,
+    devices: Vec<i32>,
     spacing: f64,
     seed: u64,
     num_modes: usize,
@@ -77,6 +84,7 @@ impl EnsembleArgs {
             "--out-dir",
             "--backend",
             "--device-ordinal",
+            "--devices",
             "--cpu-threads",
             "--cpu",
             "--spacing",
@@ -87,11 +95,7 @@ impl EnsembleArgs {
         ]);
         let options = Options::parse(args, &valued, &["--resident-mc"])
             .map_err(|e| usage_err(format!("ensemble dock: {}", e.message)))?;
-        if options.switches.contains("--resident-mc") {
-            return Err(usage_err(
-                "--resident-mc does not support explicit conformer starts",
-            ));
-        }
+        let resident_mc = options.switches.contains("--resident-mc");
         let required = |flag| {
             options
                 .values
@@ -116,6 +120,9 @@ impl EnsembleArgs {
                 )))
             }
         };
+        if resident_mc && backend != BackendKind::Cuda {
+            return Err(usage_err("--resident-mc requires --backend cuda"));
+        }
         let device_ordinal = match options.values.get("--device-ordinal") {
             None => 0,
             Some(raw) if backend == BackendKind::Cuda => raw
@@ -144,6 +151,30 @@ impl EnsembleArgs {
         {
             return Err(usage_err(
                 "--cpu-threads and --cpu apply to ensemble CPU docking",
+            ));
+        }
+        let devices = match options.values.get("--devices") {
+            None => vec![device_ordinal],
+            Some(_) if options.values.contains_key("--device-ordinal") => {
+                return Err(usage_err(
+                    "--device-ordinal and --devices are mutually exclusive",
+                ))
+            }
+            Some(raw) => crate::screen::parse_device_ordinals(raw, backend == BackendKind::Cuda)?,
+        };
+        let search_workers = match options.values.get("--ensemble-workers") {
+            None if backend == BackendKind::Cpu => cpu_threads,
+            None => 1,
+            Some(_) if backend != BackendKind::Cpu => {
+                return Err(usage_err(
+                    "--ensemble-workers applies only to --backend cpu",
+                ))
+            }
+            Some(raw) => parse_bounded_threads(raw, "--ensemble-workers")?,
+        };
+        if search_workers > cpu_threads {
+            return Err(usage_err(
+                "--ensemble-workers exceeds the CPU thread budget; increase --cpu-threads",
             ));
         }
         let spacing = match options.values.get("--spacing") {
@@ -206,13 +237,25 @@ impl EnsembleArgs {
                 u32::MAX
             )));
         }
+        let mc_steps = required_positive("--mc-steps")?;
+        if resident_mc
+            && search_evaluation_cap(mc_steps, local_evals)
+                .is_none_or(|cap| u32::try_from(cap).is_err())
+        {
+            return Err(usage_err(
+                "--resident-mc per-start evaluation cap exceeds the u32 device limit",
+            ));
+        }
         Ok(Self {
             receptor_path: required("--receptor-ensemble")?.clone(),
             ligand_path: required("--ligand-ensemble")?.clone(),
             out_dir: required("--out-dir")?.clone(),
             backend,
+            resident_mc,
             device_ordinal,
             cpu_threads,
+            search_workers,
+            devices,
             spacing,
             seed,
             num_modes: parse_pos_usize(
@@ -220,13 +263,18 @@ impl EnsembleArgs {
                 "--num-modes",
                 DEFAULT_NUM_MODES,
             )?,
-            mc_steps: required_positive("--mc-steps")?,
+            mc_steps,
             local_evals,
             starts_per_pair,
             adaptive,
             max_proposals: cap("--ensemble-max-proposals")?,
             max_evaluations: cap("--ensemble-max-evaluations")?,
         })
+    }
+
+    fn assigned_device(&self, receptor_index: usize) -> Option<i32> {
+        (self.backend == BackendKind::Cuda)
+            .then(|| self.devices[receptor_index % self.devices.len()])
     }
 
     fn pair_config(&self, search_box: SearchBox) -> DockArgs {
@@ -240,7 +288,7 @@ impl EnsembleArgs {
             },
             backend: self.backend,
             cuda_mapping: Default::default(),
-            resident_mc: false,
+            resident_mc: self.resident_mc,
             search_strategy: SearchStrategyKind::Mc,
             // Only the best feasible grid candidate leaves a start. Pooling
             // uses exact symmetry in reference ligand order after remapping.
@@ -253,6 +301,7 @@ impl EnsembleArgs {
             local_evals: BudgetValue::Explicit(self.local_evals),
             cpu_threads: self.cpu_threads,
             optimizer: OptimizerVariant::Opt00Bfgs,
+            auto_optimizer: false,
             scoring: ScoringKind::Vina,
             spacing: self.spacing,
             overwrite: false,
@@ -496,6 +545,7 @@ fn start_records(
                 args.seed,
                 stage,
                 args.starts_per_pair,
+                args.assigned_device(receptor_index),
             ));
         }
     }
@@ -508,6 +558,7 @@ fn pair_records<'a>(
     seed: u64,
     stage: Stage,
     starts: usize,
+    cuda_device_ordinal: Option<i32>,
 ) -> impl Iterator<Item = StartRecord> + 'a {
     (0..starts).map(move |index| StartRecord {
         id: start_id(ids.0, ids.1, seed, index, stage),
@@ -516,6 +567,7 @@ fn pair_records<'a>(
         stage,
         unsupported: false,
         grid_identity: None,
+        cuda_device_ordinal,
         search_evaluations: SearchEvaluations::Known(0),
         proposals: Some(0),
         direct_evaluations: 0,
@@ -554,6 +606,258 @@ impl PairAttempts<'_> {
     }
 }
 
+/// One receptor grid per group. The CPU workers borrow its immutable host
+/// data, while CUDA grid and workspace handles stay on their owning thread.
+struct EnsembleSearch<'a> {
+    args: &'a EnsembleArgs,
+    receptors: &'a ReceptorEnsemble,
+    ligands: &'a LigandEnsemble,
+    ledger: &'a WorkLedger,
+}
+
+impl EnsembleSearch<'_> {
+    fn search_partition(
+        &self,
+        mut ordinal: usize,
+        records: &mut [StartRecord],
+        lead: (usize, &PreparedDock),
+        prepare: impl Fn(usize) -> CliResult<PreparedDock>,
+        search: impl Fn(&PreparedDock, &mut PairAttempts<'_>) -> CliResult<()>,
+    ) -> CliResult<Vec<PairCandidate>> {
+        let mut output = Vec::new();
+        for pair in records.chunk_by_mut(|a, b| a.ligand_index == b.ligand_index) {
+            let ligand = pair[0].ligand_index;
+            let mut attempts = PairAttempts {
+                ledger: self.ledger,
+                first_ordinal: ordinal,
+                records: pair,
+                candidates: &mut output,
+            };
+            ordinal += attempts.records.len();
+            if ligand == lead.0 {
+                search(lead.1, &mut attempts)?;
+            } else {
+                match prepare(ligand) {
+                    Ok(prepared) => search(&prepared, &mut attempts)?,
+                    Err((code, message)) => {
+                        for record in attempts.records.iter_mut() {
+                            record.grid_identity = None;
+                        }
+                        attempts.fail_before_search(code, &message)?;
+                    }
+                }
+            }
+        }
+        Ok(output)
+    }
+
+    fn receptor_group(
+        &self,
+        first_ordinal: usize,
+        records: &mut [StartRecord],
+        session: Option<&CudaSession>,
+    ) -> CliResult<Vec<PairCandidate>> {
+        let receptor = &self.receptors.members[records[0].receptor_index];
+        let search_box = self.receptors.search_box;
+        let mut cfg = self.args.pair_config(search_box);
+        if let Some(session) = session {
+            cfg.device_ordinal = session.device_info().ordinal;
+        }
+        let prepare = |i: usize| {
+            PreparedDock::prepare_ensemble_pair(
+                &cfg,
+                receptor,
+                &self.ligands.members[i],
+                search_box,
+            )
+        };
+        let mut candidates = Vec::new();
+        let mut offset = 0;
+        // Pick the first preparable ligand in this stage to build the shared grid.
+        while offset < records.len() {
+            let tail = &mut records[offset..];
+            let ligand_index = tail[0].ligand_index;
+            let lead = match prepare(ligand_index) {
+                Ok(prepared) => prepared,
+                Err((code, message)) => {
+                    let len = tail
+                        .iter()
+                        .take_while(|r| r.ligand_index == ligand_index)
+                        .count();
+                    PairAttempts {
+                        ledger: self.ledger,
+                        first_ordinal: first_ordinal + offset,
+                        records: &mut tail[..len],
+                        candidates: &mut candidates,
+                    }
+                    .fail_before_search(code, &message)?;
+                    offset += len;
+                    continue;
+                }
+            };
+            let group_ordinal = first_ordinal + offset;
+            let identity = grid_identity(&lead, self.receptors, receptor);
+            let grid = match &identity {
+                Ok(key) => {
+                    for record in &mut *tail {
+                        record.grid_identity = Some(key.clone());
+                    }
+                    DockGrid::build(&lead, session)
+                }
+                Err(error) => Err(error.clone()),
+            };
+            let grid = match grid {
+                Ok(grid) => grid,
+                Err((code, message)) => {
+                    PairAttempts {
+                        ledger: self.ledger,
+                        first_ordinal: group_ordinal,
+                        records: tail,
+                        candidates: &mut candidates,
+                    }
+                    .fail_before_search(code, &message)?;
+                    break;
+                }
+            };
+            let lead = (ligand_index, &lead);
+            // Grid construction has finished. Each independent CPU start has
+            // one MC chain, so local optimization runs on its partition's thread.
+            let workers = self.args.search_workers.min(tail.len());
+            if workers > 1 {
+                let cpu = grid
+                    .cpu_grid()
+                    .expect("CPU ensemble workers require a host grid");
+                let len = tail.len().div_ceil(workers);
+                std::thread::scope(|scope| -> CliResult<()> {
+                    let prepare = &prepare;
+                    let mut handles = Vec::new();
+                    for (index, chunk) in tail.chunks_mut(len).enumerate() {
+                        handles.push(
+                            std::thread::Builder::new()
+                                .spawn_scoped(scope, move || {
+                                    self.search_partition(
+                                        group_ordinal + index * len,
+                                        chunk,
+                                        lead,
+                                        prepare,
+                                        |prepared, attempts| {
+                                            prepared.search_ensemble_cpu(cpu, attempts)
+                                        },
+                                    )
+                                })
+                                .map_err(exec_err)?,
+                        );
+                    }
+                    for handle in handles {
+                        candidates.extend(
+                            handle
+                                .join()
+                                .map_err(|_| exec_err("ensemble CPU worker panicked"))??,
+                        );
+                    }
+                    Ok(())
+                })?;
+            } else {
+                candidates.extend(self.search_partition(
+                    group_ordinal,
+                    tail,
+                    lead,
+                    prepare,
+                    |prepared, attempts| prepared.search_ensemble_pair(&grid, session, attempts),
+                )?);
+            }
+            break;
+        }
+        Ok(candidates)
+    }
+    fn execute_stage(
+        &self,
+        mut ordinal: usize,
+        records: &mut [StartRecord],
+        session: Option<&CudaSession>,
+        pool: Option<&MultiGpuPool>,
+        candidates: &mut Vec<PairCandidate>,
+    ) -> CliResult<()> {
+        let groups = records
+            .chunk_by_mut(|a, b| a.receptor_index == b.receptor_index)
+            .map(|records| {
+                let first = ordinal;
+                ordinal += records.len();
+                (first, records)
+            });
+        if let Some(pool) = pool {
+            // Static pool slots are assigned by task index. Leave gaps for
+            // pruned receptors so a receptor stays on its planned device.
+            let mut tasks: Vec<_> = (0..self.receptors.members.len()).map(|_| None).collect();
+            for (first, records) in groups {
+                let receptor = records[0].receptor_index;
+                tasks[receptor] = Some((first, Mutex::new(records)));
+            }
+            let report = pool.run(&tasks, |slot| {
+                let session = CudaSession::new(slot.ordinal).map_err(|e| e.to_string())?;
+                Ok(GpuReceptorWorker {
+                    session,
+                    search: self,
+                })
+            });
+            for task in report.records {
+                let Some((first, records)) = &tasks[task.task_index] else {
+                    continue;
+                };
+                match task.result {
+                    Ok(output) => candidates.extend(output),
+                    Err(failure)
+                        if failure.kind == fd_cuda::multi_gpu::FailureKind::DeviceInitFailed =>
+                    {
+                        let mut records = records
+                            .lock()
+                            .map_err(|_| exec_err("ensemble group lock poisoned"))?;
+                        PairAttempts {
+                            ledger: self.ledger,
+                            first_ordinal: *first,
+                            records: &mut records,
+                            candidates,
+                        }
+                        .fail_before_search(1, &failure.message)?;
+                    }
+                    // Retain the journal if a worker failed partway through.
+                    Err(failure) => return Err(exec_err(failure.message)),
+                }
+            }
+        } else {
+            for (first, records) in groups {
+                candidates.extend(self.receptor_group(first, records, session)?);
+            }
+        }
+        Ok(())
+    }
+}
+
+type GpuReceptorTask<'a> = Option<(usize, Mutex<&'a mut [StartRecord]>)>;
+
+struct GpuReceptorWorker<'a, 'b> {
+    session: CudaSession,
+    search: &'a EnsembleSearch<'b>,
+}
+
+impl DeviceExecutor<GpuReceptorTask<'_>, Vec<PairCandidate>> for GpuReceptorWorker<'_, '_> {
+    fn execute(
+        &mut self,
+        _index: usize,
+        task: &GpuReceptorTask<'_>,
+    ) -> Result<Vec<PairCandidate>, TaskError> {
+        let Some((first, records)) = task else {
+            return Ok(Vec::new());
+        };
+        let mut records = records
+            .lock()
+            .map_err(|_| TaskError::fatal("ensemble group lock poisoned"))?;
+        self.search
+            .receptor_group(*first, &mut records, Some(&self.session))
+            .map_err(|(_, error)| TaskError::fatal(error))
+    }
+}
+
 pub(crate) fn run(args: &[String]) -> CliResult<()> {
     run_with_reservation(args, WorkLedger::reserve)
 }
@@ -588,14 +892,22 @@ pub(super) fn run_with_reservation(
         .find(|m| m.member_id == ligands.reference_member_id)
         .ok_or_else(|| usage_err("ensemble reference ligand was not found"))?;
     let symmetry = PreparedDock::ensemble_rmsd_metric(&reference.molecule)?;
-    let session = match args.backend {
-        BackendKind::Cpu => None,
-        BackendKind::Cuda => Some(CudaSession::new(args.device_ordinal).map_err(|e| {
+    // Keep validation before output reservation, including ordinal availability.
+    let pool = if args.devices.len() > 1 {
+        let config = MultiGpuConfig::new(args.devices.clone(), ENSEMBLE_CUDA_BYTES);
+        Some(MultiGpuPool::new(config).map_err(exec_err)?)
+    } else {
+        None
+    };
+    let session = if args.backend == BackendKind::Cuda && pool.is_none() {
+        Some(CudaSession::new(args.devices[0]).map_err(|e| {
             exec_err(format!(
                 "CUDA backend initialization failed on device {}: {e}",
-                args.device_ordinal
+                args.devices[0]
             ))
-        })?),
+        })?)
+    } else {
+        None
     };
 
     let ligand_ids: Vec<_> = ligands
@@ -611,6 +923,7 @@ pub(super) fn run_with_reservation(
     );
     let mut provenance = RunProvenance {
         backend: args.backend.as_str().to_owned(),
+        resident_mc: args.resident_mc,
         seed: args.seed,
         spacing: args.spacing,
         mc_steps: args.mc_steps,
@@ -627,15 +940,19 @@ pub(super) fn run_with_reservation(
     let ledger = reserve(out_dir)?;
     ledger.plan(&receptors, &ligands, &provenance, &records, &symmetry)?;
     let mut candidates = Vec::with_capacity(plan.starts);
-    let cfg = args.pair_config(receptors.search_box);
-    let executor = StageExecutor {
-        cfg: &cfg,
+    let executor = EnsembleSearch {
+        args: &args,
         receptors: &receptors,
         ligands: &ligands,
-        session: session.as_ref(),
         ledger: &ledger,
     };
-    executor.execute(0, &mut records, &mut candidates)?;
+    executor.execute_stage(
+        0,
+        &mut records,
+        session.as_ref(),
+        pool.as_ref(),
+        &mut candidates,
+    )?;
     if let Some(quota) = args.adaptive {
         let broad_count = records.len();
         let ranks = ensemble_output::broad_ranks(&candidates, &records, &ligands, &symmetry)?;
@@ -654,10 +971,17 @@ pub(super) fn run_with_reservation(
                 args.seed,
                 Stage::Focused,
                 quota.starts,
+                args.assigned_device(pair.receptor),
             ));
         }
         ledger.barrier(&pairs, broad_count, &records[broad_count..])?;
-        executor.execute(broad_count, &mut records[broad_count..], &mut candidates)?;
+        executor.execute_stage(
+            broad_count,
+            &mut records[broad_count..],
+            session.as_ref(),
+            pool.as_ref(),
+            &mut candidates,
+        )?;
         provenance.pairs = pairs;
         for pair in &mut provenance.pairs {
             pair.finish(&records);
@@ -692,85 +1016,6 @@ pub(super) fn run_with_reservation(
     println!("logical_starts = {}", records.len());
     println!("modes_written = {written}");
     Ok(())
-}
-
-struct StageExecutor<'a> {
-    cfg: &'a DockArgs,
-    receptors: &'a ReceptorEnsemble,
-    ligands: &'a LigandEnsemble,
-    session: Option<&'a CudaSession>,
-    ledger: &'a WorkLedger,
-}
-
-impl StageExecutor<'_> {
-    fn execute(
-        &self,
-        mut ordinal: usize,
-        records: &mut [StartRecord],
-        candidates: &mut Vec<PairCandidate>,
-    ) -> CliResult<()> {
-        for group in records.chunk_by_mut(|a, b| a.receptor_index == b.receptor_index) {
-            let receptor = &self.receptors.members[group[0].receptor_index];
-            // One synchronous grid lease per receptor group per stage. A
-            // barrier may rebuild a grid without retaining every grid in VRAM.
-            let mut grid: Option<(String, DockGrid)> = None;
-            let mut grid_failure: Option<(Option<String>, (u8, String))> = None;
-            for pair in group.chunk_by_mut(|a, b| a.ligand_index == b.ligand_index) {
-                let ligand = &self.ligands.members[pair[0].ligand_index];
-                let mut attempts = PairAttempts {
-                    ledger: self.ledger,
-                    first_ordinal: ordinal,
-                    records: pair,
-                    candidates,
-                };
-                ordinal += attempts.records.len();
-                if let Some((identity, (code, error))) = &grid_failure {
-                    for record in attempts.records.iter_mut() {
-                        record.grid_identity.clone_from(identity);
-                    }
-                    attempts.fail_before_search(*code, error)?;
-                    continue;
-                }
-                let prepared = match PreparedDock::prepare_ensemble_pair(
-                    self.cfg,
-                    receptor,
-                    ligand,
-                    self.receptors.search_box,
-                ) {
-                    Ok(prepared) => prepared,
-                    Err((code, error)) => {
-                        attempts.fail_before_search(code, &error)?;
-                        continue;
-                    }
-                };
-                if grid.is_none() {
-                    let identity = grid_identity(&prepared, self.receptors, receptor);
-                    match identity {
-                        Ok(identity) => match DockGrid::build(&prepared, self.session) {
-                            Ok(built) => grid = Some((identity, built)),
-                            Err(error) => grid_failure = Some((Some(identity), error)),
-                        },
-                        Err(error) => grid_failure = Some((None, error)),
-                    }
-                    if let Some((identity, (code, error))) = &grid_failure {
-                        for record in attempts.records.iter_mut() {
-                            record.grid_identity.clone_from(identity);
-                        }
-                        attempts.fail_before_search(*code, error)?;
-                        continue;
-                    }
-                }
-                let (identity, grid) = grid
-                    .as_ref()
-                    .expect("grid was built for this receptor group");
-                for record in attempts.records.iter_mut() {
-                    record.grid_identity = Some(identity.clone());
-                }
-                prepared.search_ensemble_pair(grid, self.session, &mut attempts)?;
-            }
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
@@ -828,6 +1073,39 @@ mod tests {
             args.extend(extra.into_iter().map(str::to_owned));
             assert!(matches!(EnsembleArgs::parse(&args), Err((2, _))));
         }
+    }
+
+    #[test]
+    fn cpu_search_uses_the_thread_budget_by_default() {
+        let mut flags = cli();
+        flags.extend(["--cpu", "4"].map(str::to_owned));
+        assert_eq!(EnsembleArgs::parse(&flags).unwrap().search_workers, 4);
+        flags.extend(["--ensemble-workers", "2"].map(str::to_owned));
+        assert_eq!(EnsembleArgs::parse(&flags).unwrap().search_workers, 2);
+        *flags.last_mut().unwrap() = "5".into();
+        assert!(matches!(EnsembleArgs::parse(&flags), Err((2, _))));
+
+        let mut cuda = cli();
+        cuda.extend(["--backend", "cuda"].map(str::to_owned));
+        let args = EnsembleArgs::parse(&cuda).unwrap();
+        assert_eq!(args.search_workers, 1);
+        assert!(!args.resident_mc);
+    }
+
+    #[test]
+    fn resident_ensemble_requires_cuda_and_reserves_one_initial_solve() {
+        let mut flags = cli();
+        flags.extend(["--backend", "cuda", "--resident-mc", "--devices", "3,1"].map(str::to_owned));
+        let args = EnsembleArgs::parse(&flags).unwrap();
+        let search_box = SearchBox::new(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        assert!(args.pair_config(search_box).resident_mc);
+        let plan = Plan::new(2, 1, &args).unwrap();
+        assert_eq!(plan.reserved_evaluations, 2 * ((3 + 1) * 5 + 1));
+        let starts = start_records(["r1", "r2"], &["l1"], &args, &plan);
+        assert_eq!(starts[0].cuda_device_ordinal, Some(3));
+        assert_eq!(starts[1].cuda_device_ordinal, Some(1));
+        flags[7] = u32::MAX.to_string();
+        assert!(matches!(EnsembleArgs::parse(&flags), Err((2, error)) if error.contains("u32")));
     }
 
     #[test]

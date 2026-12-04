@@ -2,6 +2,7 @@ name: benchmark-policy tests
 on:
   push:
     paths:
+      - 'benchmarks/screen_scaling.py'
       - 'benchmarks/compare_engines.py'
       - 'benchmarks/search_policy_comparison.py'
       - 'benchmarks/results/search_policy_cpu_2026-12-03/**'
@@ -9,6 +10,7 @@ on:
       - '.github/workflows/benchmark-policy.yml'
   pull_request:
     paths:
+      - 'benchmarks/screen_scaling.py'
       - 'benchmarks/compare_engines.py'
       - 'benchmarks/search_policy_comparison.py'
       - 'benchmarks/results/search_policy_cpu_2026-12-03/**'

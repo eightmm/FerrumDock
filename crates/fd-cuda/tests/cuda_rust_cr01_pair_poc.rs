@@ -37,17 +37,22 @@ fn rust_ptx_and_manifest_provenance() {
         "fd_vina_pair_batch_f32",
         "fd_vina_grid_pose_thread_f32",
         "fd_vina_grid_pose_warp_f32",
+        "fd_vina_grid_pose_block_f32",
         "fd_vina_build_grid_f32",
         "fd_vina_build_grid_checked_f32",
         "fd_vina_local_opt_bfgs_thread_f32",
         "fd_vina_local_opt_ragged_f32",
+        "fd_population_diversity_f64",
         "fd_vina_local_opt_lbfgs_thread_f32",
         "fd_vina_local_opt_cautious_lbfgs_thread_f32",
         "fd_vina_local_opt_adadelta_thread_f32",
         "fd_vina_local_opt_bfgs_warp_f32",
+        "fd_vina_local_opt_bfgs_block_f32",
         "fd_vina_local_opt_lbfgs_warp_f32",
+        "fd_vina_local_opt_lbfgs_block_f32",
         "fd_vina_mc_chunk_f32",
         "fd_vina_mc_chunk_warp_f32",
+        "fd_vina_mc_chunk_ragged_f32",
     ] {
         assert!(
             ptx_text.contains(&format!(".visible .entry {entry}(")),
@@ -58,26 +63,31 @@ fn rust_ptx_and_manifest_provenance() {
             "manifest missing entry {entry}"
         );
     }
-    let ragged_params = ptx_text
-        .split_once(".visible .entry fd_vina_local_opt_ragged_f32(")
-        .and_then(|(_, body)| body.split_once(')'))
-        .expect("ragged PTX parameter list")
-        .0;
-    let mut parameters = ragged_params
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty());
-    for _ in 0..20 {
+    for (entry, pointers) in [
+        ("fd_vina_local_opt_ragged_f32", 20),
+        ("fd_vina_mc_chunk_ragged_f32", 27),
+    ] {
+        let ragged_params = ptx_text
+            .split_once(&format!(".visible .entry {entry}("))
+            .and_then(|(_, body)| body.split_once(')'))
+            .expect("ragged PTX parameter list")
+            .0;
+        let mut parameters = ragged_params
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty());
+        for _ in 0..pointers {
+            assert!(parameters
+                .next()
+                .unwrap_or_default()
+                .starts_with(".param .u64 .ptr "));
+        }
         assert!(parameters
             .next()
             .unwrap_or_default()
-            .starts_with(".param .u64 .ptr "));
+            .starts_with(".param .u32 "));
+        assert!(parameters.next().is_none());
     }
-    assert!(parameters
-        .next()
-        .unwrap_or_default()
-        .starts_with(".param .u32 "));
-    assert!(parameters.next().is_none());
     assert!(ptx_text.contains("sqrt.rn.f32"));
     assert!(ptx_text.contains("ex2.approx.f32"));
 
@@ -124,14 +134,15 @@ fn rust_ptx_and_manifest_provenance() {
 }
 
 #[test]
-fn rust_ptx_hot_bodies_use_fp64_only_for_grid_build() {
+fn rust_ptx_fp64_is_limited_to_grid_build_and_population_diversity() {
     let ptx = fs::read_to_string(repo_root().join("kernels/rust-ptx/fd_cuda_kernels.ptx"))
         .expect("read Rust PTX");
     let mut allow_fp64 = false;
     for (line_index, line) in ptx.lines().enumerate() {
         let line = line.trim_start();
         if let Some(entry) = line.strip_prefix(".visible .entry ") {
-            allow_fp64 = entry.starts_with("fd_vina_build_grid_f32(")
+            allow_fp64 = entry.starts_with("fd_population_diversity_f64(")
+                || entry.starts_with("fd_vina_build_grid_f32(")
                 || entry.starts_with("fd_vina_build_grid_checked_f32(");
         } else if line.starts_with(".func ") {
             // Preserve the two existing out-of-range, cold angle fallbacks.

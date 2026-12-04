@@ -591,3 +591,76 @@ fn live_ws05_ragged_blackwell() {
         summarize("ragged (cached workspace)", &ragged_samples);
     });
 }
+
+/// Compare complete per-chain state, including RNG, before and after pausing
+/// one task at a chunk boundary while the other advances on the same grid.
+#[test]
+#[ignore = "requires live NVIDIA GPU ordinal 0"]
+fn live_ragged_resident_mixed_optimizers_and_paused_tasks_match_solo() {
+    use fd_cuda::cross_ligand::resident::{RaggedMcWorkspace, ResidentRequest};
+    use fd_cuda::{ChainInitSpec, GpuMcWorkspace, McChunkOptions};
+
+    let fixture = fixture_batch();
+    let session = CudaSession::new(ORDINAL).unwrap();
+    let (grid, _) = session
+        .build_grid_on_device(fixture.header, &fixture.sites, WEIGHTS, PROFILE)
+        .unwrap();
+    let mut solo = Vec::new();
+    let mut requests = Vec::new();
+    for (t, mut r) in fixture.requests.into_iter().take(2).enumerate() {
+        r.poses.truncate(3 + t);
+        let options = McChunkOptions {
+            optimizer: if t == 0 {
+                CudaLocalOptimizerVariant::Opt00Bfgs
+            } else {
+                CudaLocalOptimizerVariant::Opt01Lbfgs
+            },
+            local_opt: r.options,
+            max_init_attempts: 1,
+            ..Default::default()
+        };
+        let chains: Vec<_> = (0..r.poses.len())
+            .map(|i| ChainInitSpec {
+                seed: 93,
+                ligand_identity_hash: r.task_id,
+                logical_chain_id: i,
+                eval_budget: Some((r.options.max_evaluations + 2) * (i as u32 + 1)),
+            })
+            .collect();
+        let mut ws = GpuMcWorkspace::new_rust(&grid, &r.ligand, WEIGHTS, r.poses.len()).unwrap();
+        ws.init_chains_with_specs(&r.poses, &chains).unwrap();
+        solo.push((ws, options));
+        requests.push(ResidentRequest {
+            task_id: r.task_id,
+            profile: PROFILE,
+            ligand: r.ligand,
+            starts: r.poses,
+            chains,
+            options,
+        });
+    }
+    let mut mixed = RaggedMcWorkspace::new(&session, &grid, requests, &RAGGED_SPEC).unwrap();
+    let mut expected = vec![Vec::new(); 2];
+    for steps in [
+        [Some(0), Some(0)],
+        [Some(1), Some(2)],
+        [None, Some(1)],
+        [Some(2), None],
+    ] {
+        for (i, ((ws, opts), step)) in solo.iter_mut().zip(steps).enumerate() {
+            if let Some(chunk_steps) = step {
+                expected[i] = ws
+                    .run_chunk(
+                        &grid,
+                        McChunkOptions {
+                            chunk_steps,
+                            ..*opts
+                        },
+                    )
+                    .unwrap()
+                    .chains;
+            }
+        }
+        assert_eq!(mixed.run_round(&steps).unwrap().tasks, expected);
+    }
+}

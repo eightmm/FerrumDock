@@ -90,14 +90,10 @@ homogeneous GPU batch packing in `dock` and `screen`, parallel active-type FP64
 CPU grids and parallel CPU local search (`--cpu-threads`/`--cpu`), default
 `dof-scaled-v1` `--mc-steps auto`/`--local-evals auto` budgets, `dock --refine-direct`
 / `--refine-top-k`, `screen --refine-direct`/`--refine-top-k`, prepared CPU evaluators (outputs byte-identical, 3.5–15.7× CPU `dock` wall time; [addendum](../benchmarks/unidock_comparison_report.md)), manifest `pose_geometry` and multi-seed `ensemble_poses`, `score-complex --scoring ferrum-s0` ([FerrumScore](ferrumscore-effdock.md)), opt-in `--resident-mc` on `dock` and `screen`, raw
-inspection, `prepare-input`, `rescore` and AD4 pair scoring. Default execution
-retains host-controlled MC, Rust bundled PTX, and `opt00`; historical CR-08 (48-run
-Blackwell report recorded in Wave L) remains open while multi-complex Rust-PTX
-quality/parity differences remain an open validation gate.
-G3–G5 harden the adapter file and subprocess boundaries and verify dock artifacts
-before rescoring. Single-launch heterogeneous distinct-ligand GPU batches,
-single-ligand warp-cooperative (`CR-06`) CLI wiring, physical 2+ GPU tests,
-upstream Vina spline tables, AD4 GPU grids/docking, trained weights and the
-project license (`D-015`/`Q-019`) remain open.
+inspection, `prepare-input` and AD4 pair scoring. Wave O21 adds internal solver
+and CUDA kernel selection, compatible mixed-ligand CUDA screening and bounded
+workers for equal and adaptive ensemble search. Live multi-GPU execution,
+multi-complex Rust PTX quality and parity, upstream Vina spline tables,
+AD4 GPU grids/docking and the project license (`D-015`/`Q-019`) remain open.
 [CLI and artifact integrity](cli-and-artifacts.md#5-failure-cancellation-and-output-integrity),
 [Release verification](release-checklist.md#3-recorded-verification-2026-12-02)

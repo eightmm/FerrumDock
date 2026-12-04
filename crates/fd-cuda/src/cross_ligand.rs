@@ -12,6 +12,9 @@
 //! The ragged BFGS path also accepts distinct topologies in one launch.
 //! Both paths preserve task IDs and per-ligand pose order.
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub mod resident;
+
 use crate::{
     CudaError, CudaLocalOptimizerVariant, CudaScoringProfile, GpuLocalOptWorkspace,
     LocalOptLigandDesc, LocalOptOptions, LocalOptPoseF32, LocalOptPoseResult,
@@ -305,12 +308,19 @@ pub struct LigandSolve {
 pub struct LigandOutcome {
     pub task_id: u64,
     pub num_atoms: usize,
+    /// Sum of trustworthy per-pose counters, even when pose decoding fails.
+    pub observed_evaluations: u64,
+    /// False when some submitted poses have no trustworthy counter.
+    pub evaluations_complete: bool,
     pub result: Result<LigandSolve, String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct BatchTiming {
     pub pack_ms: f64,
+    /// Synchronous CUDA copy times, excluding allocation and host packing.
+    pub htod_ms: f64,
+    pub dtoh_ms: f64,
     pub kernel_ms: f64,
     pub unpack_ms: f64,
     pub setup_ms: f64,
@@ -389,10 +399,14 @@ pub fn run_plan<L: GroupLauncher>(
         });
         for &i in &group.requests {
             let r = &requests[i];
+            let mut observed_evaluations = 0;
+            let mut evaluations_complete = false;
             let result = match &mut results {
                 Err(e) => Err(e.clone()),
                 Ok(remaining) => {
                     let poses: Vec<_> = remaining.by_ref().take(r.poses.len()).collect();
+                    observed_evaluations = poses.iter().map(|p| u64::from(p.evaluations)).sum();
+                    evaluations_complete = true;
                     if poses
                         .iter()
                         .any(|p| p.pose.torsions.len() != r.ligand.joints.len())
@@ -404,6 +418,8 @@ pub fn run_plan<L: GroupLauncher>(
                 }
             };
             outcomes[i] = Some(LigandOutcome {
+                observed_evaluations,
+                evaluations_complete,
                 task_id: r.task_id,
                 num_atoms: r.ligand.atoms.len(),
                 result,
@@ -461,6 +477,16 @@ fn prepare_ragged(
     spec: &BucketSpec,
     profile: CudaScoringProfile,
 ) -> Result<RaggedInput, BatchError> {
+    prepare_ragged_for(requests, spec, profile, false)
+}
+
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
+fn prepare_ragged_for(
+    requests: &[LigandRequest],
+    spec: &BucketSpec,
+    profile: CudaScoringProfile,
+    resident: bool,
+) -> Result<RaggedInput, BatchError> {
     validate_requests(requests, spec, profile)?;
     let mut total_poses = 0usize;
     let mut tasks = Vec::new();
@@ -469,7 +495,9 @@ fn prepare_ragged(
             task_id: r.task_id,
             reason: e.to_string(),
         };
-        if r.variant != CudaLocalOptimizerVariant::Opt00Bfgs {
+        if r.variant != CudaLocalOptimizerVariant::Opt00Bfgs
+            && !(resident && r.variant == CudaLocalOptimizerVariant::Opt01Lbfgs)
+        {
             return Err(invalid(CudaError::InvalidInput(
                 "ragged local opt requires opt00 BFGS",
             )));
@@ -490,7 +518,20 @@ fn prepare_ragged(
         });
     }
 
-    let packed = pack_ragged(&tasks, profile, spec.max_workspace_bytes)?;
+    let uses_history = resident
+        && requests
+            .iter()
+            .any(|r| r.variant == CudaLocalOptimizerVariant::Opt01Lbfgs);
+    let packed = if uses_history {
+        crate::heterogeneous::pack_ragged_with_history(
+            &tasks,
+            profile,
+            spec.max_workspace_bytes,
+            true,
+        )?
+    } else {
+        pack_ragged(&tasks, profile, spec.max_workspace_bytes)?
+    };
     let mut configs = host_buffer(requests.len(), FdLocalOptConfigF32::default())?;
     let mut translations = host_buffer(total_poses, FdVec3F32::default())?;
     let mut orientations = host_buffer(total_poses, FdVec4F32::default())?;
@@ -644,8 +685,19 @@ impl RaggedReadback {
                         )
                     })
                     .collect::<Result<Vec<_>, _>>();
+                let mut observed_evaluations = 0;
+                let mut evaluations_complete = true;
+                for summary in &self.summaries[start..end] {
+                    if summary.evaluations <= r.options.max_evaluations {
+                        observed_evaluations += u64::from(summary.evaluations);
+                    } else {
+                        evaluations_complete = false;
+                    }
+                }
                 start = end;
                 LigandOutcome {
+                    observed_evaluations,
+                    evaluations_complete,
                     task_id: r.task_id,
                     num_atoms: r.ligand.atoms.len(),
                     result: poses.map(summarize_poses).map_err(|e| e.to_string()),
@@ -683,7 +735,7 @@ impl RaggedDeviceBuffers {
         context: &Arc<CudaContext>,
         input: &RaggedInput,
         weights: FdVinaWeightsF32,
-    ) -> Result<Self, CudaError> {
+    ) -> Result<(Self, f64), CudaError> {
         macro_rules! alloc {
             ($count:expr) => {
                 CudaBuffer::alloc(Arc::clone(context), $count)?
@@ -713,6 +765,7 @@ impl RaggedDeviceBuffers {
             work_hessian: alloc!(scratch.aux),
             poses: alloc!(n),
         };
+        let upload = Instant::now();
         buffers.atoms.copy_from_slice(&ligands.atoms)?;
         if !ligands.joints.is_empty() {
             buffers.joints.copy_from_slice(&ligands.joints)?;
@@ -733,7 +786,7 @@ impl RaggedDeviceBuffers {
             buffers.in_torsions.copy_from_slice(&input.torsions)?;
         }
         buffers.poses.copy_from_slice(&packed.poses)?;
-        Ok(buffers)
+        Ok((buffers, upload.elapsed().as_secs_f64() * 1000.0))
     }
 }
 
@@ -754,7 +807,8 @@ struct RaggedCuda {
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub struct RaggedLocalOptWorkspace<'a> {
     cuda: Option<RaggedCuda>,
-    requests: &'a [LigandRequest],
+    requests: Cow<'a, [LigandRequest]>,
+    pending_htod_ms: f64,
     poses: Vec<FdRaggedLocalOptPoseU32>,
     torsion_count: usize,
     pack_ms: f64,
@@ -773,6 +827,27 @@ impl<'a> RaggedLocalOptWorkspace<'a> {
         requests: &'a [LigandRequest],
         spec: &BucketSpec,
     ) -> Result<Self, BatchError> {
+        Self::from_requests(session, grid, weights, Cow::Borrowed(requests), spec)
+    }
+
+    /// Own the validated layout for a series of solves with changing starts.
+    pub fn from_owned_requests(
+        session: &CudaSession,
+        grid: &GpuReceptorGrid,
+        weights: FdVinaWeightsF32,
+        requests: Vec<LigandRequest>,
+        spec: &BucketSpec,
+    ) -> Result<RaggedLocalOptWorkspace<'static>, BatchError> {
+        RaggedLocalOptWorkspace::from_requests(session, grid, weights, Cow::Owned(requests), spec)
+    }
+
+    fn from_requests(
+        session: &CudaSession,
+        grid: &GpuReceptorGrid,
+        weights: FdVinaWeightsF32,
+        requests: Cow<'a, [LigandRequest]>,
+        spec: &BucketSpec,
+    ) -> Result<Self, BatchError> {
         if !Arc::ptr_eq(&session.context, grid.context()) {
             return Err(CudaError::InvalidInput(
                 "grid belongs to a different CUDA session/context",
@@ -789,9 +864,10 @@ impl<'a> RaggedLocalOptWorkspace<'a> {
             .into());
         }
         let start = Instant::now();
-        let input = prepare_ragged(requests, spec, grid.profile())?;
+        let input = prepare_ragged(&requests, spec, grid.profile())?;
         let pack_ms = start.elapsed().as_secs_f64() * 1000.0;
         let start = Instant::now();
+        let (buffers, pending_htod_ms) = RaggedDeviceBuffers::upload(context, &input, weights)?;
         let cuda = RaggedCuda {
             context: Arc::clone(context),
             grid: grid.buffer_lease(),
@@ -799,11 +875,12 @@ impl<'a> RaggedLocalOptWorkspace<'a> {
             stream: CudaStream::create(Arc::clone(context))?,
             begin: CudaEvent::create(Arc::clone(context))?,
             end: CudaEvent::create(Arc::clone(context))?,
-            buffers: RaggedDeviceBuffers::upload(context, &input, weights)?,
+            buffers,
         };
         Ok(Self {
             cuda: Some(cuda),
             requests,
+            pending_htod_ms,
             poses: input.packed.poses,
             torsion_count: input.packed.scratch.torsions,
             pack_ms,
@@ -811,35 +888,105 @@ impl<'a> RaggedLocalOptWorkspace<'a> {
         })
     }
 
+    /// Update starts in the original request and pose order without uploading
+    /// the immutable topology, grid or optimizer configuration again.
+    pub fn replace_starts(&mut self, starts: &[Vec<LocalOptPoseF32>]) -> Result<(), CudaError> {
+        if starts.len() != self.requests.len() {
+            return Err(CudaError::InvalidInput(
+                "ragged start request count changed",
+            ));
+        }
+        let mut trans = Vec::with_capacity(self.poses.len());
+        let mut quat = Vec::with_capacity(self.poses.len());
+        let mut torsions = Vec::with_capacity(self.torsion_count);
+        for (poses, request) in starts.iter().zip(self.requests.iter()) {
+            if poses.len() != request.poses.len() {
+                return Err(CudaError::InvalidInput("ragged start count changed"));
+            }
+            crate::local_opt::validate_poses(
+                poses,
+                request.ligand.joints.len(),
+                request.ligand.atoms.len(),
+            )?;
+            for pose in poses {
+                let [x, y, z] = pose.translation;
+                let [w, qx, qy, qz] = pose.orientation;
+                trans.push(FdVec3F32 { x, y, z, _pad: 0.0 });
+                quat.push(FdVec4F32 {
+                    w,
+                    x: qx,
+                    y: qy,
+                    z: qz,
+                });
+                torsions.extend_from_slice(&pose.torsions);
+            }
+        }
+        let cuda = self
+            .cuda
+            .as_ref()
+            .ok_or(CudaError::InvalidInput("ragged workspace is unusable"))?;
+        cuda.context.ensure_submissions()?;
+        let start = Instant::now();
+        let buffers = &cuda.buffers;
+        let upload = buffers
+            .in_trans
+            .copy_from_slice(&trans)
+            .and_then(|()| buffers.in_quat.copy_from_slice(&quat))
+            .and_then(|()| {
+                if torsions.is_empty() {
+                    Ok(())
+                } else {
+                    buffers.in_torsions.copy_from_slice(&torsions)
+                }
+            });
+        self.pending_htod_ms += start.elapsed().as_secs_f64() * 1000.0;
+        if upload.is_err() {
+            // A partial copy makes the old pose cohort unusable.
+            self.cuda.take();
+        }
+        upload
+    }
+
     /// Submit one synchronous solve. Each request gets one outcome in input
     /// order. Launch or readback errors are reported for every affected task.
     pub fn solve(&mut self) -> BatchReport {
         let start = Instant::now();
         let mut timing = BatchTiming {
+            htod_ms: std::mem::take(&mut self.pending_htod_ms),
             buckets: 1,
             ..BatchTiming::default()
         };
-        let outcomes = self.solve_inner(&mut timing).unwrap_or_else(|error| {
-            let reason = error.to_string();
-            self.requests
-                .iter()
-                .map(|r| LigandOutcome {
-                    task_id: r.task_id,
-                    num_atoms: r.ligand.atoms.len(),
-                    result: Err(reason.clone()),
-                })
-                .collect()
-        });
+        let mut attempted_launch = false;
+        let outcomes = self
+            .solve_inner(&mut timing, &mut attempted_launch)
+            .unwrap_or_else(|error| {
+                let reason = error.to_string();
+                self.requests
+                    .iter()
+                    .map(|r| LigandOutcome {
+                        observed_evaluations: 0,
+                        evaluations_complete: !attempted_launch,
+                        task_id: r.task_id,
+                        num_atoms: r.ligand.atoms.len(),
+                        result: Err(reason.clone()),
+                    })
+                    .collect()
+            });
         timing.wall_ms = start.elapsed().as_secs_f64() * 1000.0;
         BatchReport { outcomes, timing }
     }
 
-    fn solve_inner(&mut self, timing: &mut BatchTiming) -> Result<Vec<LigandOutcome>, CudaError> {
+    fn solve_inner(
+        &mut self,
+        timing: &mut BatchTiming,
+        attempted_launch: &mut bool,
+    ) -> Result<Vec<LigandOutcome>, CudaError> {
         let cuda = self.cuda.as_ref().ok_or(CudaError::InvalidInput(
             "ragged local opt workspace is unusable after a failed synchronization",
         ))?;
         cuda.context.ensure_submissions()?;
         let submitted = cuda.begin.record(&cuda.stream).and_then(|()| {
+            *attempted_launch = true;
             cuda.function
                 .launch_ragged_local_opt(&cuda.stream, &cuda.grid, &cuda.buffers)?;
             timing.launches = 1;
@@ -862,6 +1009,7 @@ impl<'a> RaggedLocalOptWorkspace<'a> {
             summaries: host_buffer(n, FdLocalOptSummaryF32::default())?,
             torsions: host_buffer(self.torsion_count, 0.0)?,
         };
+        let download = Instant::now();
         cuda.buffers
             .out_trans
             .copy_to_slice(&mut output.translations)?;
@@ -876,8 +1024,9 @@ impl<'a> RaggedLocalOptWorkspace<'a> {
                 .out_torsions
                 .copy_to_slice(&mut output.torsions)?;
         }
+        timing.dtoh_ms = download.elapsed().as_secs_f64() * 1000.0;
         let start = Instant::now();
-        let outcomes = output.outcomes(self.requests, &self.poses);
+        let outcomes = output.outcomes(&self.requests, &self.poses);
         timing.unpack_ms = start.elapsed().as_secs_f64() * 1000.0;
         Ok(outcomes)
     }
@@ -997,7 +1146,7 @@ mod tests {
         }
     }
 
-    fn req(task_id: u64, atoms: usize, xs: &[f32]) -> LigandRequest {
+    pub(super) fn req(task_id: u64, atoms: usize, xs: &[f32]) -> LigandRequest {
         LigandRequest {
             task_id,
             profile: CudaScoringProfile::Vina,
@@ -1009,7 +1158,7 @@ mod tests {
         }
     }
 
-    const SPEC: BucketSpec = BucketSpec {
+    pub(super) const SPEC: BucketSpec = BucketSpec {
         max_atoms: 64,
         max_torsions: 8,
         max_intra_pairs: 64,
@@ -1281,6 +1430,12 @@ mod tests {
             assert_eq!(result.pose.torsions, start.torsions);
         }
         assert_eq!(outcomes[1].result.as_ref().unwrap().poses[0].evaluations, 3);
+        output.translations[1].x = f32::NAN;
+        let outcomes = output.outcomes(&requests, &input.packed.poses);
+        assert!(outcomes[0].result.is_err());
+        assert_eq!(outcomes[0].observed_evaluations, 2);
+        assert!(outcomes[0].evaluations_complete);
+        output.translations[1].x = 1.0;
         output.summaries[1].evaluations = 2;
         let outcomes = output.outcomes(&requests, &input.packed.poses);
         assert!(outcomes[0]
@@ -1288,6 +1443,9 @@ mod tests {
             .as_ref()
             .unwrap_err()
             .contains("per-pose budget"));
-        assert!(outcomes[1].result.is_ok());
+        assert_eq!(outcomes[0].observed_evaluations, 1);
+        assert!(!outcomes[0].evaluations_complete);
+        assert_eq!(outcomes[1].observed_evaluations, 3);
+        assert!(outcomes[1].evaluations_complete && outcomes[1].result.is_ok());
     }
 }

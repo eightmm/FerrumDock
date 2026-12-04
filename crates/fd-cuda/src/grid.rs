@@ -132,6 +132,8 @@ pub struct FdPoseEnergyGradOutF32 {
 pub enum GridKernelMapping {
     ThreadPerPose,
     WarpPerPose,
+    /// One full 128-thread CTA cooperates on each pose.
+    BlockPerPose,
 }
 #[derive(Debug, Clone)]
 pub struct PoseGridBatchResult {
@@ -669,6 +671,7 @@ fn evaluate_on_device(
     let function = c.function(match mapping {
         GridKernelMapping::ThreadPerPose => "fd_vina_grid_pose_thread_f32",
         GridKernelMapping::WarpPerPose => "fd_vina_grid_pose_warp_f32",
+        GridKernelMapping::BlockPerPose => "fd_vina_grid_pose_block_f32",
     })?;
     let a = crate::CudaBuffer::alloc(Arc::clone(c), atoms.len())?;
     let p = crate::CudaBuffer::alloc(Arc::clone(c), pairs.len().max(1))?;
@@ -1971,6 +1974,7 @@ mod tests {
         for mapping in [
             GridKernelMapping::ThreadPerPose,
             GridKernelMapping::WarpPerPose,
+            GridKernelMapping::BlockPerPose,
         ] {
             evaluate_poses_grid_gpu(&grid, &atoms, &pairs, weights, &coords, 129, mapping).unwrap();
             let result =

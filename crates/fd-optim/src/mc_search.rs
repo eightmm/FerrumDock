@@ -761,9 +761,34 @@ impl From<RmsdError> for SearchError {
     }
 }
 
+/// Optional native diversity decisions for an ordered batch of population poses.
+pub trait PopulationDiversity {
+    /// Return an inserted/replaced slot per offer or None for rejection.
+    /// The first initial members are incumbents. Archive input is already
+    /// energy-ordered and filtered by its energy window.
+    fn select(
+        &self,
+        mode: PopulationMode,
+        poses: &[&CandidatePose],
+        initial: usize,
+        capacity: usize,
+        cutoff: f64,
+    ) -> Result<Vec<Option<usize>>, SearchError>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PopulationMode {
+    CsaBank,
+    OrderedArchive,
+}
+
 /// Generic pose evaluation & local-optimization backend trait supporting both CPU
 /// reference systems and GPU batched device backends.
 pub trait PoseSearchEvaluator {
+    fn population_diversity(&self) -> Option<&dyn PopulationDiversity> {
+        None
+    }
+
     /// Number of active torsion DOFs (`pose.torsions.len()`).
     fn active_torsions(&self) -> usize;
 
@@ -1142,51 +1167,73 @@ pub fn run_mc_search_batch_with_evals<E: PoseSearchEvaluator + ?Sized>(
     configs: &[SearchConfig],
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<McSearchResult>, BatchSearchError> {
-    let zero_evals = || vec![0usize; configs.len()];
-    if configs.is_empty() {
-        return Err(BatchSearchError {
-            error: SearchError::InvalidConfig(
-                "run_mc_search_batch requires at least one SearchConfig",
-            ),
-            task_evaluations: zero_evals(),
-        });
-    }
-    let first_local_opt = &configs[0].local_opt;
-    for cfg in configs {
-        if let Err(error) = cfg.validate() {
-            return Err(BatchSearchError {
-                error,
-                task_evaluations: zero_evals(),
-            });
-        }
-        if &cfg.local_opt != first_local_opt {
+    if let Some(first) = configs.first() {
+        if configs.iter().any(|cfg| cfg.local_opt != first.local_opt) {
             return Err(BatchSearchError {
                 error: SearchError::InvalidConfig(
                     "run_mc_search_batch requires matching local_opt configuration across tasks",
                 ),
-                task_evaluations: zero_evals(),
+                task_evaluations: vec![0; configs.len()],
             });
         }
     }
-    let active_torsions = evaluator.active_torsions();
-    for cfg in configs {
-        cfg.validate_initial_poses(cfg.num_chains, active_torsions)
-            .map_err(|error| BatchSearchError {
-                error,
-                task_evaluations: zero_evals(),
-            })?;
+    let layouts = vec![
+        McTaskLayout {
+            active_torsions: evaluator.active_torsions(),
+            heavy_atom_indices: evaluator.heavy_atom_indices(),
+        };
+        configs.len()
+    ];
+    run_mc_search_mixed_batch(configs, &layouts, cancel, |_, starts, budgets| {
+        evaluator.optimize_batch(starts, &configs[0].local_opt, budgets)
+    })
+}
+
+/// Geometry used by the MC controller for an individual ligand.
+#[derive(Clone, Copy)]
+pub struct McTaskLayout<'a> {
+    pub active_torsions: usize,
+    pub heavy_atom_indices: &'a [usize],
+}
+
+/// Run independent MC controllers in lockstep. Each local solve receives
+/// (task index, chain index), its world-space start and its remaining budget.
+/// Results must be returned in the same order. Scientific state and geometry
+/// are local to each task, including tasks omitted from a later stage.
+pub fn run_mc_search_mixed_batch(
+    configs: &[SearchConfig],
+    layouts: &[McTaskLayout<'_>],
+    cancel: Option<&AtomicBool>,
+    mut optimize: impl FnMut(
+        &[(usize, usize)],
+        &[Pose],
+        &[usize],
+    ) -> Result<Vec<Result<LocalOptOutcome, SearchError>>, SearchError>,
+) -> Result<Vec<McSearchResult>, BatchSearchError> {
+    let invalid = |error| BatchSearchError {
+        error,
+        task_evaluations: vec![0; configs.len()],
+    };
+    if configs.is_empty() || configs.len() != layouts.len() {
+        return Err(invalid(SearchError::InvalidConfig(
+            "MC requires one ligand layout per task and at least one task",
+        )));
     }
-    let heavy_indices = evaluator.heavy_atom_indices();
-    if heavy_indices.is_empty() {
-        return Err(BatchSearchError {
-            error: SearchError::EvaluatorMismatch("evaluator must expose at least one heavy atom"),
-            task_evaluations: zero_evals(),
-        });
+    for (cfg, layout) in configs.iter().zip(layouts) {
+        cfg.validate().map_err(invalid)?;
+        cfg.validate_initial_poses(cfg.num_chains, layout.active_torsions)
+            .map_err(invalid)?;
+        if layout.heavy_atom_indices.is_empty() {
+            return Err(invalid(SearchError::EvaluatorMismatch(
+                "evaluator must expose at least one heavy atom",
+            )));
+        }
     }
 
     let mut tasks: Vec<TaskSearchState<'_>> = configs
         .iter()
-        .map(|config| {
+        .zip(layouts)
+        .map(|(config, layout)| {
             let chains = (0..config.num_chains)
                 .map(|c| {
                     let quota = match config.max_total_evaluations {
@@ -1197,7 +1244,7 @@ pub fn run_mc_search_batch_with_evals<E: PoseSearchEvaluator + ?Sized>(
                     };
                     ChainState {
                         initialized: false,
-                        current_pose: Pose::identity(active_torsions),
+                        current_pose: Pose::identity(layout.active_torsions),
                         current_energy: PoseEnergy::default(),
                         remaining_quota: quota,
                     }
@@ -1221,7 +1268,7 @@ pub fn run_mc_search_batch_with_evals<E: PoseSearchEvaluator + ?Sized>(
 
     let is_cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
 
-    let run_stages =
+    let mut run_stages =
         |tasks: &mut [TaskSearchState<'_>]| -> Result<Vec<McSearchResult>, SearchError> {
             // Stage 1: Bounded random chain initialization with batched local minimization.
             let max_init_retries = configs
@@ -1266,7 +1313,7 @@ pub fn run_mc_search_batch_with_evals<E: PoseSearchEvaluator + ?Sized>(
                                 None => sample_initial_pose(
                                     &mut rng,
                                     &task.config.search_box,
-                                    active_torsions,
+                                    layouts[task_idx].active_torsions,
                                 )?,
                             };
                             batch_owners.push((task_idx, chain_id));
@@ -1285,8 +1332,7 @@ pub fn run_mc_search_batch_with_evals<E: PoseSearchEvaluator + ?Sized>(
                 if batch_owners.is_empty() {
                     break;
                 }
-                let outcomes =
-                    evaluator.optimize_batch(&batch_starts, first_local_opt, &batch_budgets)?;
+                let outcomes = optimize(&batch_owners, &batch_starts, &batch_budgets)?;
                 if outcomes.len() != batch_owners.len() {
                     return Err(SearchError::EvaluatorMismatch(
                         "optimize_batch returned mismatched result count",
@@ -1302,9 +1348,10 @@ pub fn run_mc_search_batch_with_evals<E: PoseSearchEvaluator + ?Sized>(
                             task.accounting.total_local_iterations += outcome.iterations;
                             chain.remaining_quota =
                                 chain.remaining_quota.saturating_sub(outcome.evaluations);
-                            let Ok(heavy_coords) =
-                                extract_heavy_coords(&outcome.atom_coords, heavy_indices)
-                            else {
+                            let Ok(heavy_coords) = extract_heavy_coords(
+                                &outcome.atom_coords,
+                                layouts[task_idx].heavy_atom_indices,
+                            ) else {
                                 continue;
                             };
                             if !outcome.termination.is_eligible() || !outcome.energy.is_finite() {
@@ -1402,7 +1449,7 @@ pub fn run_mc_search_batch_with_evals<E: PoseSearchEvaluator + ?Sized>(
                             let move_kind = select_move(
                                 &mut sel_rng,
                                 task.config.mutation_probs,
-                                active_torsions,
+                                layouts[task_idx].active_torsions,
                             );
                             let mut val_rng = derive_stream_rng(
                                 task.config.seed,
@@ -1438,8 +1485,7 @@ pub fn run_mc_search_batch_with_evals<E: PoseSearchEvaluator + ?Sized>(
                 if batch_owners.is_empty() {
                     break;
                 }
-                let outcomes =
-                    evaluator.optimize_batch(&batch_starts, first_local_opt, &batch_budgets)?;
+                let outcomes = optimize(&batch_owners, &batch_starts, &batch_budgets)?;
                 if outcomes.len() != batch_owners.len() {
                     return Err(SearchError::EvaluatorMismatch(
                         "optimize_batch returned mismatched result count",
@@ -1458,9 +1504,10 @@ pub fn run_mc_search_batch_with_evals<E: PoseSearchEvaluator + ?Sized>(
                             chain.remaining_quota =
                                 chain.remaining_quota.saturating_sub(outcome.evaluations);
 
-                            let Ok(heavy_coords) =
-                                extract_heavy_coords(&outcome.atom_coords, heavy_indices)
-                            else {
+                            let Ok(heavy_coords) = extract_heavy_coords(
+                                &outcome.atom_coords,
+                                layouts[task_idx].heavy_atom_indices,
+                            ) else {
                                 task.accounting.proposals_rejected_local_failure += 1;
                                 continue;
                             };
@@ -2096,6 +2143,70 @@ mod tests {
             run_mc_search_batch(&batch_eval, &mismatch, None),
             Err(SearchError::InvalidConfig(_))
         ));
+    }
+
+    #[test]
+    fn mixed_layout_mc_matches_separate_searches_with_unequal_work() {
+        let flexible = MolecularTestEvaluator::new(test_system());
+        let mut rigid_system = test_system();
+        rigid_system.kinematics = MolecularKinematics::new(
+            rigid_system.kinematics.reference_coords().to_vec(),
+            Vec3::ZERO,
+            vec![],
+        )
+        .unwrap();
+        let mut rigid = MolecularTestEvaluator::new(rigid_system);
+        rigid.heavy_indices = vec![1, 3];
+        let evaluators = [flexible, rigid];
+        let bounds = SearchBoxBounds::new(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
+        let mut a = SearchConfig::new(bounds);
+        a.num_chains = 3;
+        a.local_opt.max_evaluations = 16;
+        a.proposals_per_chain = 3;
+        let mut b = a.clone();
+        b.num_chains = 2;
+        b.seed = 71;
+        b.local_opt.max_evaluations = 12;
+        b.proposals_per_chain = 1;
+        b.max_total_evaluations = Some(45);
+        let configs = [a, b];
+        let solo: Vec<_> = evaluators
+            .iter()
+            .zip(&configs)
+            .map(|(eval, cfg)| run_mc_search(eval, cfg).unwrap())
+            .collect();
+        let layouts: Vec<_> = evaluators
+            .iter()
+            .map(|eval| McTaskLayout {
+                active_torsions: eval.active_torsions(),
+                heavy_atom_indices: eval.heavy_atom_indices(),
+            })
+            .collect();
+        let mut stages = Vec::new();
+        let mixed = run_mc_search_mixed_batch(&configs, &layouts, None, |owners, starts, caps| {
+            stages.push(
+                owners
+                    .iter()
+                    .map(|&(t, _)| t)
+                    .collect::<std::collections::BTreeSet<_>>(),
+            );
+            Ok(owners
+                .iter()
+                .zip(starts)
+                .zip(caps)
+                .map(|((&(owner, _), start), &cap)| {
+                    assert_eq!(start.torsions.len(), layouts[owner].active_torsions);
+                    optimize_pose_local(&evaluators[owner], start, &configs[owner].local_opt, cap)
+                })
+                .collect())
+        })
+        .unwrap();
+        assert_eq!(mixed, solo);
+        assert!(stages.iter().any(|owners| owners.len() == 2));
+        assert!(stages.iter().any(|owners| owners.len() == 1));
+        assert!(mixed
+            .iter()
+            .all(|result| result.accounting.chains_initialized > 0));
     }
 
     #[test]

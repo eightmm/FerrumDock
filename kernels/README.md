@@ -25,10 +25,15 @@ box contributes `0.5 * k * excess²` on each exterior axis. Intramolecular pairs
 use distinct in-range atom indices and each unordered pair is supplied once.
 A coincident pair contributes zero and sets the singular-pair status for its pose.
 
-Both grid mappings launch 128 threads per block. The thread mapping assigns one
-pose to each thread. The warp mapping assigns one pose to each warp and uses
-warp shuffles for pose totals and atomics for shared atom gradients. FP32
-summation order can differ between mappings.
+The grid kernels launch 128 threads per block. A thread, warp or full block
+owns each pose depending on the selected mapping. The block uses four warps
+to evaluate atom and pair spans and shared memory to combine their partial
+sums. FP32 summation order can differ. Host-controlled BFGS and L-BFGS
+support the same mappings. Ragged resident MC uses one warp per chain.
+
+The population diversity kernel handles ordered CSA bank replacement and
+LGA archive filtering with direct FP64 receptor-frame RMSD. It consumes a
+bounded batch of offers and records each selection decision.
 
 CPU builds embed the checked-in Rust-authored PTX and need no CUDA toolkit.
 See the [Rust PTX manifest](rust-ptx/manifest.json) for artifact hashes,

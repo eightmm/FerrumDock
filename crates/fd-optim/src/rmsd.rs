@@ -1308,16 +1308,10 @@ fn canonical_f64(value: f64) -> f64 {
     value + 0.0
 }
 
-/// Energy-sorted greedy Top-K diversity clustering using receptor-frame RMSD.
-///
-/// Rejects any candidate with non-finite energy or coordinates, sorts with a
-/// strict total order `(canonical_energy, chain_id, proposal_index, candidate_id)`,
-/// optionally filters by `energy_window` above the lowest energy, and retains
-/// up to `max_modes` poses separated by at least `rmsd_cutoff`.
-pub fn cluster_top_k<T: Clone + DiversePoseCandidate>(
-    candidates: &[T],
+pub(crate) fn ordered_for_clustering<'a, T: DiversePoseCandidate>(
+    candidates: &'a [T],
     config: &ClusteringConfig,
-) -> Result<Vec<T>, RmsdError> {
+) -> Result<Vec<&'a T>, RmsdError> {
     config.validate()?;
     if candidates.is_empty() {
         return Ok(Vec::new());
@@ -1351,14 +1345,26 @@ pub fn cluster_top_k<T: Clone + DiversePoseCandidate>(
             .then_with(|| a.tie_break_key().cmp(&b.tie_break_key()))
     });
 
-    let best_energy = ordered[0].sort_energy();
+    if let Some(window) = config.energy_window {
+        let limit = ordered[0].sort_energy() + window;
+        ordered.truncate(ordered.partition_point(|pose| pose.sort_energy() <= limit));
+    }
+    Ok(ordered)
+}
+
+/// Energy-sorted greedy Top-K diversity clustering using receptor-frame RMSD.
+///
+/// Rejects any candidate with non-finite energy or coordinates, sorts with a
+/// strict total order `(canonical_energy, chain_id, proposal_index, candidate_id)`,
+/// optionally filters by `energy_window` above the lowest energy, and retains
+/// up to `max_modes` poses separated by at least `rmsd_cutoff`.
+pub fn cluster_top_k<T: Clone + DiversePoseCandidate>(
+    candidates: &[T],
+    config: &ClusteringConfig,
+) -> Result<Vec<T>, RmsdError> {
+    let ordered = ordered_for_clustering(candidates, config)?;
     let mut retained: Vec<T> = Vec::with_capacity(config.max_modes.min(ordered.len()));
     for candidate in ordered {
-        if let Some(window) = config.energy_window {
-            if candidate.sort_energy() > best_energy + window {
-                break;
-            }
-        }
         let coords = candidate.heavy_coords();
         let mut distinct = true;
         for kept in &retained {

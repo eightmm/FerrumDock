@@ -1,6 +1,6 @@
 //! Opt-in CPU search features on `dock` (WS18 restraints, WS19 Halton starts,
 //! WS10 diagonal preconditioning): validation, provenance and behavior on 3ptb.
-//! Every case runs on the CPU; none needs a GPU.
+//! The resident replay comparison requires a physical CUDA device.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -169,16 +169,13 @@ fn incompatible_combinations_are_usage_errors_before_any_work() {
             "--restraints-json",
         ),
         (
-            vec!["--backend", "cuda", "--init-sampler", "halton"],
-            "--init-sampler",
-        ),
-        (
             vec![
                 "--backend",
                 "cuda",
-                "--resident-mc",
                 "--init-sampler",
                 "halton",
+                "--search-strategy",
+                "lga",
             ],
             "--init-sampler",
         ),
@@ -378,6 +375,37 @@ fn halton_starts_are_deterministic_recorded_and_work_for_every_strategy() {
         );
         assert!(output.status.success(), "{strategy}: {}", stderr(&output));
         assert_finite_scores(&out);
+    }
+}
+
+#[test]
+#[ignore = "requires a physical CUDA GPU"]
+fn live_resident_halton_replays_the_explicit_cohort() {
+    let dir = scratch("resident-halton");
+    let first = dir.join("first");
+    let second = dir.join("second");
+    for (out, explicit) in [(&first, false), (&second, true)] {
+        let mut flags = vec!["--backend", "cuda", "--init-sampler", "halton"];
+        if explicit {
+            flags.push("--resident-mc");
+        }
+        let output = dock(out, &flags);
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(
+            json_string(&manifest(out), "init_sampler").as_deref(),
+            Some("halton")
+        );
+        assert_finite_scores(out);
+    }
+    for key in ["config_sha256", "search_execution", "rng_policy"] {
+        let auto = json_string(&manifest(&first), key).unwrap();
+        assert_eq!(Some(auto), json_string(&manifest(&second), key));
+    }
+    for name in ["scores.tsv", "poses.sdf", "poses.pdbqt"] {
+        assert_eq!(
+            fs::read(first.join(name)).unwrap(),
+            fs::read(second.join(name)).unwrap()
+        );
     }
 }
 

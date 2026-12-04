@@ -249,6 +249,54 @@ impl CsaBank {
         }
     }
 
+    fn offer_batch<E: PoseSearchEvaluator + ?Sized>(
+        &mut self,
+        evaluator: &E,
+        offers: Vec<CandidatePose>,
+        cutoff: f64,
+    ) -> Result<usize, SearchError> {
+        if offers.is_empty() {
+            return Ok(0);
+        }
+        let selector = evaluator
+            .population_diversity()
+            .filter(|_| matches!(self.metric, RmsdMetric::DirectAtomOrder));
+        let Some(selector) = selector else {
+            let mut accepted = 0;
+            for candidate in offers {
+                accepted += usize::from(self.offer(candidate, cutoff)?.accepted());
+            }
+            return Ok(accepted);
+        };
+        let poses: Vec<_> = self.members.iter().chain(&offers).collect();
+        let decisions = selector.select(
+            crate::mc_search::PopulationMode::CsaBank,
+            &poses,
+            self.len(),
+            self.capacity.min(poses.len()),
+            cutoff,
+        )?;
+        if decisions.len() != offers.len() {
+            return Err(SearchError::EvaluatorMismatch("CSA decision count"));
+        }
+        let mut accepted = 0;
+        for (candidate, update) in offers.into_iter().zip(decisions) {
+            if let Some(slot) = update {
+                if slot == self.members.len() && slot < self.capacity {
+                    self.members.push(candidate);
+                    self.used.push(false);
+                } else if slot < self.members.len() {
+                    self.members[slot] = candidate;
+                    self.used[slot] = false;
+                } else {
+                    return Err(SearchError::EvaluatorMismatch("invalid CSA bank slot"));
+                }
+                accepted += 1;
+            }
+        }
+        Ok(accepted)
+    }
+
     fn replace_if_lower(
         &mut self,
         idx: usize,
@@ -497,7 +545,7 @@ pub fn run_csa_search<E: PoseSearchEvaluator + ?Sized>(
     };
 
     // Stage 1: random seeds, retried per slot up to the configured retries.
-    'init: for retry in 0..=search.max_init_retries_per_chain {
+    for retry in 0..=search.max_init_retries_per_chain {
         if is_cancelled() {
             cancelled = true;
             break;
@@ -525,16 +573,19 @@ pub fn run_csa_search<E: PoseSearchEvaluator + ?Sized>(
         }
         let (cands, ran) = run_batch(starts, &slots, 0, &mut remaining, &mut acct, &mut next_id)?;
         acct.init_attempts += ran;
-        for c in cands {
-            track_best(&mut best, &c);
-            if !c.feasible {
-                acct.proposals_infeasible += 1;
-                continue;
-            }
-            bank.offer(c, d_init)?;
-            if bank.len() >= csa.bank_size {
-                break 'init;
-            }
+        let offers = cands
+            .into_iter()
+            .filter(|c| {
+                track_best(&mut best, c);
+                if !c.feasible {
+                    acct.proposals_infeasible += 1;
+                }
+                c.feasible
+            })
+            .collect();
+        bank.offer_batch(evaluator, offers, d_init)?;
+        if bank.len() >= csa.bank_size {
+            break;
         }
     }
     acct.chains_initialized = bank.len();
@@ -614,18 +665,20 @@ pub fn run_csa_search<E: PoseSearchEvaluator + ?Sized>(
             &mut next_id,
         )?;
         acct.proposals_attempted += ran;
-        for c in cands {
-            track_best(&mut best, &c);
-            if !c.feasible {
-                acct.proposals_infeasible += 1;
-                continue;
-            }
-            if bank.offer(c, d_cut)?.accepted() {
-                acct.proposals_accepted_mc += 1;
-            } else {
-                acct.proposals_rejected_mc += 1;
-            }
-        }
+        let offers: Vec<_> = cands
+            .into_iter()
+            .filter(|c| {
+                track_best(&mut best, c);
+                if !c.feasible {
+                    acct.proposals_infeasible += 1;
+                }
+                c.feasible
+            })
+            .collect();
+        let offered = offers.len();
+        let accepted = bank.offer_batch(evaluator, offers, d_cut)?;
+        acct.proposals_accepted_mc += accepted;
+        acct.proposals_rejected_mc += offered - accepted;
     }
     if search.max_total_evaluations.is_some() && remaining == 0 {
         budget_exhausted = true;

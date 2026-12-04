@@ -1,7 +1,12 @@
-# Optional CPU output worker
+# Bounded screen output worker
 
-`screen --output-worker` moves owned prepared molecular data and completed
-search results into a bounded CPU writer. The shard owner's CUDA context, grid
+Single-device CUDA screening can move completed search results and their
+prepared molecules to a bounded CPU writer while the next search runs.
+Automatic overlap requires multiple tasks and at least two in-flight slots.
+The available CPU cores and the configured thread budget must cover the
+CUDA owner, the writer, and any explicit prefetch producer. Other runs use
+inline output by default. Older benchmark commands can request the writer
+explicitly with `--output-worker`. The shard owner's CUDA context, grid
 and device workspaces stay on its thread. The writer receives a copy of the
 grid dimensions. The owner may continue preparing and searching while output
 is produced. Output credits and host admission count remain held until the

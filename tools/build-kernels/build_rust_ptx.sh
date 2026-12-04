@@ -78,16 +78,21 @@ grep -q "^\.target ${TARGET_ARCH}$" "${GENERATED_PTX}" || {
 for entry in \
     fd_vina_pair_batch_f32 \
     fd_vina_grid_pose_thread_f32 \
+    fd_vina_grid_pose_block_f32 \
     fd_vina_grid_pose_warp_f32 \
     fd_vina_build_grid_f32 \
     fd_vina_build_grid_checked_f32 \
     fd_vina_local_opt_bfgs_thread_f32 \
+    fd_population_diversity_f64 \
     fd_vina_local_opt_ragged_f32 \
     fd_vina_local_opt_lbfgs_thread_f32 \
     fd_vina_local_opt_cautious_lbfgs_thread_f32 \
     fd_vina_local_opt_adadelta_thread_f32 \
+    fd_vina_local_opt_bfgs_block_f32 \
     fd_vina_local_opt_bfgs_warp_f32 \
+    fd_vina_local_opt_lbfgs_block_f32 \
     fd_vina_local_opt_lbfgs_warp_f32 \
+    fd_vina_mc_chunk_ragged_f32 \
     fd_vina_mc_chunk_f32 \
     fd_vina_mc_chunk_warp_f32
 do
@@ -132,16 +137,21 @@ cat > "${MANIFEST_OUT}" <<EOF
   "entry_points": [
     "fd_vina_pair_batch_f32",
     "fd_vina_grid_pose_thread_f32",
+    "fd_vina_grid_pose_block_f32",
     "fd_vina_grid_pose_warp_f32",
     "fd_vina_build_grid_f32",
     "fd_vina_build_grid_checked_f32",
     "fd_vina_local_opt_bfgs_thread_f32",
     "fd_vina_local_opt_ragged_f32",
+    "fd_population_diversity_f64",
     "fd_vina_local_opt_lbfgs_thread_f32",
     "fd_vina_local_opt_cautious_lbfgs_thread_f32",
     "fd_vina_local_opt_adadelta_thread_f32",
+    "fd_vina_local_opt_bfgs_block_f32",
     "fd_vina_local_opt_bfgs_warp_f32",
+    "fd_vina_local_opt_lbfgs_block_f32",
     "fd_vina_local_opt_lbfgs_warp_f32",
+    "fd_vina_mc_chunk_ragged_f32",
     "fd_vina_mc_chunk_f32",
     "fd_vina_mc_chunk_warp_f32"
   ],

@@ -222,6 +222,7 @@ pub struct RefinementSelection {
 /// nothing and leave `config_sha256` unchanged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchOptInSummary {
+    pub device_diversity: bool,
     pub restraint_count: usize,
     pub restraints_sha256: Option<String>,
     /// `random` or `halton`.
@@ -233,6 +234,7 @@ pub struct SearchOptInSummary {
 impl Default for SearchOptInSummary {
     fn default() -> Self {
         Self {
+            device_diversity: false,
             restraint_count: 0,
             restraints_sha256: None,
             init_sampler: "random".to_owned(),
@@ -578,6 +580,9 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
             input.opt_ins.precondition
         );
     }
+    if input.opt_ins.device_diversity {
+        config_canonical.push_str("|population_diversity=cuda-direct-f64");
+    }
     let config_sha256 = sha256_hex(config_canonical.as_bytes());
     let run_id = format!("fd-{}", &config_sha256[..16]);
     let build_profile = if cfg!(debug_assertions) {
@@ -826,6 +831,9 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         let _ = write!(out, "    \"refine_rmsd_cutoff_angstrom\": {cutoff:.6}");
     }
     if !input.opt_ins.is_default() {
+        if input.opt_ins.device_diversity {
+            let _ = write!(out, ",\n    \"population_diversity\": \"cuda-direct-f64\"");
+        }
         if let Some(sha) = &input.opt_ins.restraints_sha256 {
             let _ = writeln!(out, ",");
             let _ = writeln!(
@@ -944,6 +952,11 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
                 json_escape(&cuda.device_name)
             );
             let _ = writeln!(out, "    \"driver_version\": {},", cuda.driver_version);
+            let _ = writeln!(
+                out,
+                "    \"ptx_sha256\": {},",
+                json_escape(&fd_cuda::grid_ptx_sha256())
+            );
             let _ = writeln!(
                 out,
                 "    \"compute_capability\": [{}, {}],",

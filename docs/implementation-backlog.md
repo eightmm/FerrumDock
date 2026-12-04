@@ -64,8 +64,7 @@ remain deferred.
 Wave E1 synchronized `status`, `plan` and CPU CI (`8e33d29`). Wave G1
 (`285db4f`) integrated the current 13-command CLI. Wave G3–G5 harden
 Linux adapter file opens, descriptor containment, private subprocess stdio,
-inode-pinned preparation publication/rollback and rescoring SHA-256 and byte
-checks against `manifest.json`. With the integrated CLI, one CUDA ordinal
+inode-pinned preparation publication and rollback. With the integrated CLI, one CUDA ordinal
 selects the single-device path and two or more visible ordinals use static
 shards. Argument, manifest-content and output-conflict checks exit 2 before
 probe. Unavailable CUDA or invisible ordinals exit 1.
@@ -78,6 +77,23 @@ validation and scaling, FD-003.04 upstream term/gradient comparisons and
 Vina spline tables, broader CR-08 parity validation, single-launch heterogeneous
 distinct-ligand GPU batches, single-ligand warp-cooperative (`CR-06`) CLI
 wiring, AD4 GPU grids/docking and trained external model weights.
+
+### Parallel execution update (2026-12-04)
+
+CUDA execution adds opt-in same-grid variable-topology MC, four-warp
+BFGS/L-BFGS per pose, explicit resident starts, and FP64 direct-RMSD
+population diversity selection. CSA/LGA reproduction and round control
+continue on the host. Ensemble search supports bounded CPU start workers
+and per-receptor device ownership in both equal and adaptive policies.
+The focused stage preserves receptor-to-device mapping and reserves its own
+starts before dispatch. The O21 integration on `1b5f07a` passed 691 release
+workspace tests. Serial and parallel CPU adaptive runs produced the same
+artifacts and the same ledger records, with worker-dependent event ordering.
+The bundled PTX and its six source hashes match the manifest. Live single-
+and multi-GPU qualification is pending.
+See the [CLI contracts](cli-and-artifacts.md),
+[ensemble evidence](workstreams/20-double-ensemble-docking.md) and
+[multi-device qualification](multi-device-runtime.md).
 
 ## 1. Priority and work rules
 

@@ -1,6 +1,6 @@
 # CLI 구현 인계
 
-기준일 2026-12-03, 통합 기준 `53b663e`. 먼저 프로젝트 범위와 작업 규칙을
+2026-12-04 기준. 먼저 프로젝트 범위와 작업 규칙을
 읽고 실제 HEAD, working tree, 관련 PR의 base/head 및 CI를 확인한다.
 백로그에서 완료 근거와 선행조건을 확인해 다음 작업을 선택한다.
 [프로젝트 개요](../PROJECT.md), [에이전트 규칙](../AGENTS.md), [문서 목차](README.md),
@@ -33,12 +33,12 @@ cargo run --release -p fd-cli --locked --offline -- dock \
 실장치 테스트는 할당된 GPU에서 별도 실행한다.
 [GPU 검증 명령](release-checklist.md#4-cpu-vs-gpu-validation)
 
-## Current and Wave G CLI
+## 현재 CLI와 산출물
 
-`status`, `--help`로 13개 명령을 확인한다. 입력/타입 조회는 `atom-types`,
+`status`, `--help`로 12개 명령을 확인한다. 입력/타입 조회는 `atom-types`,
 `inspect-pdbqt`, `inspect-prepared`, `inspect-input`을 사용한다. `score-complex`와
 `score-pair`는 점수 레퍼런스, `plan`과 `demo`는 설정 검증과 수치 예제다.
-`dock`, `screen`은 도킹을 실행하고 `prepare-input`, `rescore`는 외부
+`dock`, `screen`은 도킹을 실행하고 `prepare-input`은 외부 준비
 어댑터를 호출한다.
 [명령과 산출물](cli-and-artifacts.md#1-current-command-surface)
 [릴리스 검증 기록](release-checklist.md#3-recorded-verification-2026-12-02)
@@ -50,12 +50,16 @@ Wave O12 변경: CPU `dock`/`screen`은 준비된 evaluator로 시스템·grid·
 `validate_pose_geometry` 요약)가, `multi_seed_manifest.json`에는 완료된 seed를 합친
 RMSD 다양성 top-K인 `ensemble_poses`가 있다. `score-complex --scoring ferrum-s0`과 부분 구현 `--scoring ferrum-s1 --ferrum-features PATH`는 실험적
 CPU direct 레퍼런스이며 `dock`/`screen`에서는 쓸 수 없다([FerrumScore](ferrumscore-effdock.md)).
-`restraints`, `stratified_init`(Halton), `geom_precond`(대각 precondition)는 `dock`의 opt-in CPU 플래그로 연결되어 있다(`screen`/CUDA 제외).
+`dock`에서 거리 제약과 대각 사전조건화는 CPU 탐색에 적용한다. Halton 초기화는
+CPU의 MC·LGA·CSA, CUDA의 MC에서 사용할 수 있다. CUDA에서는
+`--init-sampler halton`을 지정하면 GPU 상주 MC가 자동으로 초기 pose를 받는다.
+기본 무작위 MC는 기존 호스트 PCG64 난수열을 사용한다. 각 실행의
+`manifest.json`에서 `search_execution`, `rng_policy`, `optimizer`를 확인할 수 있다.
 
-| 명령과 작업 | 현재 동작 (`53b663e`) |
+| 명령과 작업 | 현재 동작 |
 | --- | --- |
-| `dock`, Q-007 | 준비된 `fdmol-v1`로 CPU/CUDA grid MC + local search를 수행한다. 기본 탐색 예산은 `--mc-steps auto`, `--local-evals auto` (`dof-scaled-v1`)이며, `--cpu-threads`/`--cpu`로 병렬 active-type FP64 그리드 및 병렬 체인 최적화를 제어한다. `--seeds S1,S2,...` 또는 `--num-seeds N`은 단일 그리드 + 동종 GPU 배치 패킹으로 멀티시드 실행을 수행하고 `<out-dir>/seeds/seed_<S>/` 및 `multi_seed_summary.tsv`/`multi_seed_manifest.json` (`fd-dock-multiseed-v1`)을 기록한다. CUDA는 Rust bundled PTX와 `rust-bundled` provenance를 사용한다. `--cuda-kernels` 선택은 제거되었고, `--cuda-mapping` 및 opt-in `--resident-mc`(`opt00`/`opt01`)는 유지된다. `--refine-direct none\|rescore\|minimize` 및 `--refine-top-k N`을 지원한다. CPU 전용 opt-in `--restraints-json PATH`(`fd-restraints-v1`, 탐색 목적함수에만 반영), `--init-sampler random\|halton`, `--precondition none\|diagonal`(`opt00`/`opt01`)은 `--backend cuda`에서 종료 코드 2이며 기본값에서는 manifest와 `config_sha256`이 바뀌지 않는다. [Q-007](open-decisions.md#q-007-resolution) |
-| `screen`, FD-010/011 | `--manifest PATH --out-dir DIR`에 준비된 작업을 지정한다. `--mc-steps N\|auto`, `--local-evals N\|auto`(manifest 내 `"auto"` 포함), `--cpu-threads`/`--cpu`, opt-in `--resident-mc`를 지원하고, 호환되는 동일 리간드 CUDA 작업을 `--max-inflight` 하에서 동종 배치 패킹한다. PR #7/#11의 `--prep-prefetch`와 `--output-worker`는 CPU 작업을 도킹과 겹쳐 실행한다. `--host-budget-mib`, `--device-budget-mib`는 스케줄러 추정치다. PR #9의 `--devices` 또는 `--device-ordinals`에서 ordinal 하나는 단일 장치를 선택하고, 2개 이상이면 장치별 CUDA 소유 스레드가 정적 shard를 실행한다. 인자/manifest/출력 충돌 검증은 종료 코드 2, 장치 탐색 실패/비표시 ordinal은 코드 1이다. `--refine-direct none\|rescore\|minimize`와 `--refine-top-k N`은 `dock`과 같은 의미로 완료된 모든 작업에 적용된다(`--refine-top-k`는 `rescore` 또는 `minimize`가 필요). 물리 GPU 2대 이상 실행과 이종 리간드 단일 런치 패킹은 미구현·미검증이다. [다중 장치](multi-device-runtime.md), [Prefetch](prepared-prefetch.md), [Output worker](output-worker.md), [FD-010 보고서](../benchmarks/fd010_screening_report.md) |
+| `dock`, Q-007 | 준비된 수용체와 리간드, 탐색 상자, 출력 경로를 지정한다. 기본 MC 단계 수와 국소 최적화 평가 횟수는 리간드 크기와 활성 비틀림 수에서 결정된다. 일반 도킹은 총 자유도 256까지 BFGS를 사용하고, 이를 넘으면 L-BFGS를 선택한다. CPU 병렬도와 CUDA 커널 배치도 자동으로 결정한다. `--seeds S1,S2,...` 또는 `--num-seeds N`으로 여러 seed가 그리드를 공유하며, seed별 출력과 `multi_seed_summary.tsv` 및 `multi_seed_manifest.json`을 남긴다. `--refine-direct rescore` 또는 `minimize`는 최종 후보에 직접 점수 계산을 적용한다. [도킹 및 산출물](cli-and-artifacts.md), [Q-007](open-decisions.md#q-007-resolution) |
+| `screen`, FD-010/011 | `screen --manifest PATH --out-dir DIR`에 작업 목록과 출력 경로를 지정한다. 단일 GPU에서는 `--backend cuda`를 추가한다. 그리드·최적화 설정·메모리 예산이 호환되는 작업을 묶으며, 개별 실행에서 같은 thread-per-pose 커널을 쓰는 서로 다른 리간드도 함께 처리할 수 있다. CPU와 진행 중인 작업 수에 여유가 있으면 완료된 작업의 파일 출력을 다음 GPU 탐색과 겹친다. `batch_manifest.json`에는 배치 실행 횟수와 자원 사용 통계가, 작업별 `manifest.json`에는 실제 실행 방식이 기록된다. 물리 GPU 여러 장의 성능 검증은 남아 있다. [다중 장치](multi-device-runtime.md), [출력 병렬 처리](output-worker.md) |
 | `inspect-input` | `--format`은 `pdb`, `pdbqt`, `sdf`(V2000/V3000), `mmcif`(`_atom_site`), `xyz`(단일 프레임)를 받는다. XYZ에는 chain, bond, model 정보가 없으므로 준비 정책을 적용하지 않고 `inspected-only`로 보고한다. [Gateway](../crates/fd-chem/src/gateway.rs) |
 | `prepare-input` | `fd_chem::prep_adapter`로 외부 프로그램을 실행하고 요청한 역할의 `fdmol-v1`과 PDBQT를 검증한다. protonation, 수소, bond order, charge 결정은 외부 도구의 책임이다. [준비 어댑터](../crates/fd-chem/src/prep_adapter.rs) |
 | `rescore` (retired), FD-012.01/.02 | Historical external-rescoring command retired in PR `#45` (classical empirical docking/minimization only); `--refine-direct rescore|minimize` remains supported for native empirical final refinement. |
@@ -64,8 +68,7 @@ CPU direct 레퍼런스이며 `dock`/`screen`에서는 쓸 수 없다([FerrumSco
 Wave G3–G5에서는 Linux에서 `O_NOFOLLOW | O_NONBLOCK`과
 `/proc/self/fd`로 준비 결과를 검증한다. 외부 프로세스는 private scratch의
 파일 디스크립터를 사용한다. 준비 결과는 `(dev, ino)`로 확인하며 hard link로
-게시하고 실패 시 확인된 객체만 정리한다. `rescore`는 `manifest.json`에
-기록된 `poses.pdbqt`, `scores.tsv`의 SHA-256과 byte 수를 먼저 검증한다.
+게시하고 실패 시 확인된 객체만 정리한다.
 [파일 및 프로세스 경계](cli-and-artifacts.md#5-failure-cancellation-and-output-integrity)
 
 ## 비교 근거와 다음 작업
@@ -83,15 +86,11 @@ Wave G3–G5에서는 Linux에서 `O_NOFOLLOW | O_NONBLOCK`과
   기록한다. `m = 11`은 `FD_LBFGS_MAX_HISTORY=7`에서 거절되며 기본값은
   `opt00`이다. [보고서](../benchmarks/fd009_optimizer_report.md),
   [manifest](../benchmarks/fd009_manifest.json)
-- FD-010의 `cross_ligand`와 CLI 동종 배치 패킹(`dock --seeds`/`--num-seeds`,
-  `screen --max-inflight`), opt-in `--resident-mc`가 통합되었으며, `fd-cuda::multi_gpu`
-  라이브러리는 GPU 1대와 모의 2/4대 테스트 기록이 있다. PR #12의 `fd-cuda::heterogeneous`와
-  Wave H의 `hetero_dispatch`는 서로 다른 리간드의 host packing·계획을 구현했다.
-  다음 핵심 과제는 `screen`의 **이종 리간드(heterogeneous) GPU 단일 런치 패킹 연결**,
-  단일 고DOF 리간드용 **warp-cooperative 커널(`CR-06`) `dock` 연결**, `CR-08` 다중 복합체
-  품질 격차 해소, 그리고 FD-011 물리 2+ GPU 검증이다.
-  [다음 CUDA 작업](device-resident-search-next.md),
-  [Pool 검증](../crates/fd-cuda/tests/multi_gpu_and_batch.rs)
+- FD-010은 동일 리간드의 다중 seed 배치, 서로 다른 리간드의 제한된 GPU 배치,
+  장치별 작업 계획을 지원한다. 고자유도 리간드는 GPU 조건에 따라 warp 단위
+  국소 최적화 커널을 사용한다. CR-08의 다중 복합체 품질 비교와 FD-011의 물리
+  다중 GPU 검증은 남아 있다. [CUDA 작업](device-resident-search-next.md),
+  [장치 풀 검증](../crates/fd-cuda/tests/multi_gpu_and_batch.rs)
 - Wave M/N에서 `fd-scoring::ad4_grid`/`ad4_map`, `fd-scoring::custom` F0/F1 프로파일,
   `fd-optim::lga`, CPU active-type 병렬 그리드/탐색 및 `auto` 자유도 예산(`53b663e`)이
   추가되었다. 단일 복합체 CPU vs GPU 실측 및 53b663e 검증 수치는

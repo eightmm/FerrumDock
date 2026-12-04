@@ -82,7 +82,7 @@ All paths marked *planned* are proposed destinations, not existing implementatio
 | CR-00..CR-08 | Gated CUDA Rust migration workstream cross-cutting FD-004/006/007/009/010/011/013 | FD-004, FD-006 | [`cuda-rust-migration.md`](cuda-rust-migration.md) | **Wave O17 uses bundled Rust PTX as the sole CUDA backend.** Multi-complex FD-009 scale profiling and remaining CR-08 validation are open. [Q-023](open-decisions.md) |
 | FD-013 | Initial supported release, environment matrix and packaging | FD-008, toolchain work begins with FD-004 | `docs/release-checklist.md`, CI | Checklist current. License (`D-015`/`Q-019`) and packaging remain open |
 | FD-014 | Additional empirical scorer profiles and native extension mechanism | FD-008, separately prioritized | `fd-scoring`, profile typing and CUDA variants | Vinardo on CPU/CUDA and CLI. FD-014.03/.04 add `score-pair --ad4` for CPU AD4.2 pair scoring and seven composable CPU terms in the library. AD4 GPU grids and docking remain unimplemented |
-| Raw-input gateway and preparation | Raw structure inspection and external preparation | FD-001 | `fd_chem::gateway`, `fd_chem::prep_adapter`, `fd-cli` | `inspect-input` covers PDB, PDBQT, SDF V2000/V3000, mmCIF and XYZ. `prepare-input` validates external preparation output. [CLI handoff](cli-handoff.md#current-and-wave-g-cli) |
+| Raw-input gateway and preparation | Raw structure inspection and external preparation | FD-001 | `fd_chem::gateway`, `fd_chem::prep_adapter`, `fd-cli` | `inspect-input` covers PDB, PDBQT, SDF V2000/V3000, mmCIF and XYZ. `prepare-input` validates external preparation output. [CLI handoff](cli-handoff.md#현재-cli와-산출물) |
 
 PR #3-#5 (raw-input gateway `fd-chem::gateway`, `inspect-input`, Vinardo profile
 oracle; commit `dca3b3d` and its review fixes) and PR #6 (streaming pipeline;
@@ -373,7 +373,7 @@ valid list of two or more exited with code 1 before any task ran. The current
 runtime dispatches static shards for two or more visible ordinals. Vina/Vinardo
 still use the analytic pair potential. Upstream Vina spline tables are
 unimplemented.
-[CLI handoff](cli-handoff.md#current-and-wave-g-cli), [verification](release-checklist.md#3-recorded-verification-2026-12-02),
+[CLI handoff](cli-handoff.md#현재-cli와-산출물), [verification](release-checklist.md#3-recorded-verification-2026-12-02),
 [Current runtime](multi-device-runtime.md)
 
 ## Required completion note

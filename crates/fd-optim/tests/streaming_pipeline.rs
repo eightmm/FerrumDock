@@ -1070,3 +1070,29 @@ fn empty_and_all_invalid_manifests_drain_without_launches() {
     assert!(invalid.dispatch(2).unwrap().is_none());
     drained(&invalid);
 }
+
+#[test]
+fn mixed_shape_dispatch_preserves_grid_key_work_and_individual_budgets() {
+    let mut p = pipeline(config(2), vec![device(0, 1, 128)], 1..=3);
+    load(&mut p, 0, "a", 0);
+    load(&mut p, 0, "b", 0);
+    prepare(&mut p, task(1, "a"), 1);
+    let mut different = task(2, "a");
+    different.shape.torsions = 12;
+    different.shape.atoms = 47;
+    prepare(&mut p, different, 1);
+    prepare(&mut p, task(3, "b"), 1);
+    assert!(p.dispatch(1).unwrap().is_none());
+    let mixed = p.dispatch_mixed_shapes(1).unwrap().unwrap();
+    assert_eq!(ids(&mixed), BTreeSet::from([1, 2]));
+    assert_eq!(mixed.grid_key, "a");
+    for a in &mixed.tasks {
+        assert_eq!(a.budget, budget(a.id.0));
+    }
+    succeed(&mut p, &mixed);
+    p.close();
+    let last = p.dispatch_mixed_shapes(2).unwrap().unwrap();
+    assert_eq!(ids(&last), BTreeSet::from([3]));
+    succeed(&mut p, &last);
+    drained(&p);
+}

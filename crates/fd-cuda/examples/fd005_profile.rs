@@ -1,7 +1,6 @@
 //! FD-005 Blackwell profile benchmark for Rust CUDA grid pose evaluation.
 //!
-//! Zero-dependency example evaluating `GridKernelMapping::ThreadPerPose` vs
-//! `GridKernelMapping::WarpPerPose` via `CudaSession` across batch sizes
+//! Evaluates thread-, warp- and block-per-pose mappings via `CudaSession` across batch sizes
 //! (1, 16, 64, 256, 1024, 4096, 16384) and the four prepared PDB complexes
 //! (`3ptb`, `1stp`, `10gs`, `1hsg`) in `fixtures/pdb_complexes/`.
 //!
@@ -24,6 +23,11 @@ const RUST_PTX_SOURCE: &str = "rust-bundled";
 const RUST_PTX: &[u8] = include_bytes!("../../../kernels/rust-ptx/fd_cuda_kernels.ptx");
 const COMPLEX_IDS: [&str; 4] = ["3ptb", "1stp", "10gs", "1hsg"];
 const BATCH_SIZES: [usize; 7] = [1, 16, 64, 256, 1024, 4096, 16384];
+const MAPPINGS: [GridKernelMapping; 3] = [
+    GridKernelMapping::ThreadPerPose,
+    GridKernelMapping::WarpPerPose,
+    GridKernelMapping::BlockPerPose,
+];
 const GRID_SPACING: f64 = 0.375;
 const BOX_PENALTY_STIFFNESS: f64 = 1000.0;
 const VINA_CUTOFF: f64 = 8.0;
@@ -1097,6 +1101,7 @@ fn mapping_label(m: GridKernelMapping) -> &'static str {
     match m {
         GridKernelMapping::ThreadPerPose => "ThreadPerPose",
         GridKernelMapping::WarpPerPose => "WarpPerPose",
+        GridKernelMapping::BlockPerPose => "BlockPerPose",
     }
 }
 
@@ -1415,10 +1420,7 @@ fn main() {
     let mut ptx_source = "unknown";
     for (f, grid) in fixtures.iter().zip(&gpu_grids) {
         let id_coords = generate_pose_coords(f, 1, 0);
-        for mapping in [
-            GridKernelMapping::ThreadPerPose,
-            GridKernelMapping::WarpPerPose,
-        ] {
+        for mapping in MAPPINGS {
             let res = evaluate_poses_grid_rust(
                 grid,
                 &f.ligand_templates,
@@ -1494,10 +1496,7 @@ fn main() {
             let seed = 0xFD00_5000_0000_0001u64 + (c_idx as u64) * 1000 + batch_size as u64;
             let coords = generate_pose_coords(f, batch_size, seed);
 
-            for mapping in [
-                GridKernelMapping::ThreadPerPose,
-                GridKernelMapping::WarpPerPose,
-            ] {
+            for mapping in MAPPINGS {
                 let mut probe_ms = 0.0;
                 for w in 0..WARMUP_ITERS {
                     let t0 = Instant::now();
