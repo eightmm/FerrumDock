@@ -1,0 +1,467 @@
+//! Pose-dependent AutoDock 4.2 reference evaluators (WS22 A01, CPU FP64).
+//!
+//! [`Ad4DirectPoseEvaluator`] sums the analytic pair model of [`crate::ad4`]
+//! over receptor-ligand pairs; [`Ad4GridPoseEvaluator`] interpolates an
+//! [`Ad4ReceptorGrid`] instead. Both add the same ligand intramolecular pairs,
+//! report a box penalty and the torsional penalty apart from the raw energy,
+//! and project `dE/dx` through [`MolecularKinematics`] (exact SO(3) left
+//! Jacobian away from a [`LocalChart`] origin). Nothing here is AutoGrid
+//! parity: smoothing, upstream map files and unbound-state corrections are
+//! not applied.
+//!
+//! Definitions. `energy() = inter + intra` (weighted, kcal/mol, pair model
+//! only); `search_objective() = energy() + box_penalty`;
+//! `inter_plus_torsion() = inter + n_torsions * w_tors` is the quantity
+//! `score-complex --scoring ad4` reports. The torsional penalty is constant in
+//! the pose and so has no gradient. The grid mode has no per-term inter
+//! components: its maps are pre-weighted sums.
+use crate::ad4::{Ad4AtomType, Ad4Profile, Ad4Site, Ad4Terms, Ad4Weights};
+use crate::{Ad4ReceptorGrid, SearchBox};
+use fd_core::{EvalError, LocalChart, MolecularKinematics, Pose, Vec3};
+use std::collections::BTreeSet;
+
+/// Largest disagreement, in angstroms, between a ligand site and the
+/// kinematics reference coordinate of the same atom.
+const REFERENCE_TOLERANCE_ANGSTROM: f64 = 1e-6;
+
+/// Pose-independent ligand description shared by both evaluators.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ad4LigandModel {
+    kinematics: MolecularKinematics,
+    /// Prepared atom order, at the kinematics reference conformer.
+    sites: Vec<Ad4Site>,
+    intra_pairs: Vec<(usize, usize)>,
+    profile: Ad4Profile,
+    search_box: SearchBox,
+    torsion_count: usize,
+    /// Atoms that carry the box penalty: every non-hydrogen.
+    box_atoms: Vec<usize>,
+}
+
+fn is_hydrogen(t: Ad4AtomType) -> bool {
+    matches!(t, Ad4AtomType::H | Ad4AtomType::HD | Ad4AtomType::HS)
+}
+
+fn validate_sites(sites: &[Ad4Site]) -> Result<(), EvalError> {
+    if sites.is_empty() {
+        return Err(EvalError::InvalidInput("AD4 evaluator needs sites"));
+    }
+    for site in sites {
+        if !site.position.is_finite() {
+            return Err(EvalError::NonFinite("AD4 site position"));
+        }
+        if !site.charge.is_finite() {
+            return Err(EvalError::NonFinite("AD4 partial charge"));
+        }
+    }
+    Ok(())
+}
+
+impl Ad4LigandModel {
+    /// `sites` are in the kinematics (prepared) atom order at its reference
+    /// conformer. `intra_pairs` are the explicit variable-distance pairs
+    /// (`a < b`, no duplicates); 1-2/1-3/1-4 and fixed-distance pairs must have
+    /// been excluded by the chemistry layer. `torsion_count` is the AD4
+    /// torsion count for the reported penalty.
+    pub fn new(
+        kinematics: MolecularKinematics,
+        sites: Vec<Ad4Site>,
+        intra_pairs: Vec<(usize, usize)>,
+        torsion_count: usize,
+        profile: Ad4Profile,
+        search_box: SearchBox,
+    ) -> Result<Self, EvalError> {
+        validate_sites(&sites)?;
+        search_box.validate()?;
+        let reference = kinematics.reference_coords();
+        if reference.len() != sites.len() {
+            return Err(EvalError::Dimension {
+                expected: reference.len(),
+                actual: sites.len(),
+            });
+        }
+        for (site, &r) in sites.iter().zip(reference) {
+            let gap = (site.position - r).norm();
+            if gap.is_nan() || gap > REFERENCE_TOLERANCE_ANGSTROM {
+                return Err(EvalError::InvalidInput(
+                    "AD4 ligand sites disagree with the kinematics reference",
+                ));
+            }
+        }
+        let mut seen = BTreeSet::new();
+        for &(a, b) in &intra_pairs {
+            if a >= b || b >= sites.len() || !seen.insert((a, b)) {
+                return Err(EvalError::InvalidInput(
+                    "invalid or duplicate AD4 intra pair",
+                ));
+            }
+        }
+        let box_atoms = (0..sites.len())
+            .filter(|&i| !is_hydrogen(sites[i].atom_type))
+            .collect();
+        Ok(Self {
+            kinematics,
+            sites,
+            intra_pairs,
+            profile,
+            search_box,
+            torsion_count,
+            box_atoms,
+        })
+    }
+
+    pub fn kinematics(&self) -> &MolecularKinematics {
+        &self.kinematics
+    }
+    pub fn profile(&self) -> &Ad4Profile {
+        &self.profile
+    }
+    pub fn search_box(&self) -> &SearchBox {
+        &self.search_box
+    }
+    pub fn dof(&self) -> usize {
+        6 + self.kinematics.joints().len()
+    }
+    pub fn torsion_count(&self) -> usize {
+        self.torsion_count
+    }
+}
+
+/// Reusable buffers and outputs.
+#[derive(Clone, Debug, Default)]
+pub struct Ad4Scratch {
+    coords: Vec<Vec3>,
+    posed: Vec<Ad4Site>,
+    atom_gradients: Vec<Vec3>,
+    box_gradients: Vec<Vec3>,
+    box_param_gradient: Vec<f64>,
+    energy_gradient: Vec<f64>,
+    objective_gradient: Vec<f64>,
+}
+
+impl Ad4Scratch {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Posed ligand coordinates, prepared atom order.
+    pub fn coordinates(&self) -> &[Vec3] {
+        &self.coords
+    }
+    /// `dE/dx` of [`Ad4PoseEvaluation::energy`] per ligand atom.
+    pub fn atom_gradients(&self) -> &[Vec3] {
+        &self.atom_gradients
+    }
+    /// Derivative of the energy with respect to a [`Pose::retract`] increment
+    /// at zero: `[translation, world rotation, torsions]`.
+    pub fn energy_gradient(&self) -> &[f64] {
+        &self.energy_gradient
+    }
+    /// Same layout for [`Ad4PoseEvaluation::search_objective`].
+    pub fn objective_gradient(&self) -> &[f64] {
+        &self.objective_gradient
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ad4EvaluationMode {
+    Direct,
+    Grid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Ad4PoseEvaluation {
+    pub mode: Ad4EvaluationMode,
+    /// Weighted receptor-ligand energy.
+    pub inter: f64,
+    /// Weighted per-term split of `inter`; `None` for grid maps, which are
+    /// pre-weighted sums.
+    pub inter_terms: Option<Ad4Terms>,
+    /// Weighted ligand intramolecular energy and its terms.
+    pub intra: f64,
+    pub intra_terms: Ad4Terms,
+    pub box_penalty: f64,
+    pub torsion_count: usize,
+    /// `torsion_count * w_tors`, not part of any gradient.
+    pub torsional_penalty: f64,
+}
+
+impl Ad4PoseEvaluation {
+    pub fn energy(&self) -> f64 {
+        self.inter + self.intra
+    }
+    pub fn search_objective(&self) -> f64 {
+        self.energy() + self.box_penalty
+    }
+    pub fn inter_plus_torsion(&self) -> f64 {
+        self.inter + self.torsional_penalty
+    }
+}
+
+fn weighted(t: Ad4Terms, w: Ad4Weights) -> Ad4Terms {
+    Ad4Terms {
+        vdw: t.vdw * w.vdw,
+        hbond: t.hbond * w.hbond,
+        elec: t.elec * w.elec,
+        desolv: t.desolv * w.desolv,
+    }
+}
+
+fn add_terms(a: &mut Ad4Terms, b: Ad4Terms) {
+    a.vdw += b.vdw;
+    a.hbond += b.hbond;
+    a.elec += b.elec;
+    a.desolv += b.desolv;
+}
+
+/// Pose, kinematics, intra pairs, box, projection; `inter` supplies the
+/// receptor-ligand part from the posed sites.
+fn evaluate_pose(
+    model: &Ad4LigandModel,
+    mode: Ad4EvaluationMode,
+    pose: &Pose,
+    scratch: &mut Ad4Scratch,
+    inter: impl FnOnce(&[Ad4Site], &mut [Vec3]) -> Result<(f64, Option<Ad4Terms>), EvalError>,
+) -> Result<Ad4PoseEvaluation, EvalError> {
+    let n = model.sites.len();
+    scratch.coords.resize(n, Vec3::ZERO);
+    model.kinematics.apply_pose(pose, &mut scratch.coords)?;
+    scratch.posed.clear();
+    scratch.posed.extend(
+        model
+            .sites
+            .iter()
+            .zip(&scratch.coords)
+            .map(|(s, &position)| Ad4Site { position, ..*s }),
+    );
+    scratch.atom_gradients.clear();
+    scratch.atom_gradients.resize(n, Vec3::ZERO);
+    let (inter_energy, inter_terms) = inter(&scratch.posed, &mut scratch.atom_gradients)?;
+
+    let weights = model.profile.weights();
+    let mut intra = 0.0;
+    let mut intra_terms = Ad4Terms::default();
+    for &(a, b) in &model.intra_pairs {
+        let pair = model
+            .profile
+            .evaluate(&scratch.posed[a], &scratch.posed[b])?;
+        intra += pair.energy;
+        add_terms(&mut intra_terms, weighted(pair.terms, weights));
+        scratch.atom_gradients[a] = scratch.atom_gradients[a] + pair.gradient_left;
+        scratch.atom_gradients[b] = scratch.atom_gradients[b] + pair.gradient_right;
+    }
+
+    let mut box_penalty = 0.0;
+    scratch.box_gradients.clear();
+    scratch.box_gradients.resize(n, Vec3::ZERO);
+    for &atom in &model.box_atoms {
+        let (energy, gradient) = model.search_box.penalty(scratch.coords[atom]);
+        box_penalty += energy;
+        scratch.box_gradients[atom] = gradient;
+    }
+    let torsional_penalty = model.torsion_count as f64 * weights.tors;
+    let evaluation = Ad4PoseEvaluation {
+        mode,
+        inter: inter_energy,
+        inter_terms,
+        intra,
+        intra_terms,
+        box_penalty,
+        torsion_count: model.torsion_count,
+        torsional_penalty,
+    };
+    if !evaluation.search_objective().is_finite()
+        || !torsional_penalty.is_finite()
+        || scratch.atom_gradients.iter().any(|g| !g.is_finite())
+        || scratch.box_gradients.iter().any(|g| !g.is_finite())
+    {
+        return Err(EvalError::NonFinite("AD4 pose evaluation"));
+    }
+
+    scratch.energy_gradient.resize(pose.dof(), 0.0);
+    model.kinematics.project_gradient(
+        pose,
+        &scratch.coords,
+        &scratch.atom_gradients,
+        &mut scratch.energy_gradient,
+    )?;
+    // Projection is linear: the box part is projected on its own and added.
+    scratch.box_param_gradient.resize(pose.dof(), 0.0);
+    model.kinematics.project_gradient(
+        pose,
+        &scratch.coords,
+        &scratch.box_gradients,
+        &mut scratch.box_param_gradient,
+    )?;
+    scratch.objective_gradient.clear();
+    scratch.objective_gradient.extend(
+        scratch
+            .energy_gradient
+            .iter()
+            .zip(&scratch.box_param_gradient)
+            .map(|(e, b)| e + b),
+    );
+    Ok(evaluation)
+}
+
+fn evaluate_chart(
+    chart: &LocalChart,
+    z: &[f64],
+    scratch: &mut Ad4Scratch,
+    score_out: &mut [f64],
+    objective_out: &mut [f64],
+    run: impl FnOnce(&Pose, &mut Ad4Scratch) -> Result<Ad4PoseEvaluation, EvalError>,
+) -> Result<Ad4PoseEvaluation, EvalError> {
+    let pose = chart.pose_at(z)?;
+    let evaluation = run(&pose, scratch)?;
+    chart.pullback_gradient(z, &scratch.energy_gradient, score_out)?;
+    chart.pullback_gradient(z, &scratch.objective_gradient, objective_out)?;
+    Ok(evaluation)
+}
+
+/// Receptor-ligand pair sum over explicit receptor sites.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ad4DirectPoseEvaluator {
+    model: Ad4LigandModel,
+    receptor: Vec<Ad4Site>,
+}
+
+impl Ad4DirectPoseEvaluator {
+    pub fn new(model: Ad4LigandModel, receptor: Vec<Ad4Site>) -> Result<Self, EvalError> {
+        validate_sites(&receptor)?;
+        Ok(Self { model, receptor })
+    }
+
+    pub fn model(&self) -> &Ad4LigandModel {
+        &self.model
+    }
+
+    pub fn evaluate(
+        &self,
+        pose: &Pose,
+        scratch: &mut Ad4Scratch,
+    ) -> Result<Ad4PoseEvaluation, EvalError> {
+        let weights = self.model.profile.weights();
+        evaluate_pose(
+            &self.model,
+            Ad4EvaluationMode::Direct,
+            pose,
+            scratch,
+            |posed, gradients| {
+                let mut energy = 0.0;
+                let mut terms = Ad4Terms::default();
+                for (i, ligand) in posed.iter().enumerate() {
+                    for receptor in &self.receptor {
+                        let pair = self.model.profile.evaluate(ligand, receptor)?;
+                        energy += pair.energy;
+                        add_terms(&mut terms, weighted(pair.terms, weights));
+                        gradients[i] = gradients[i] + pair.gradient_left;
+                    }
+                }
+                Ok((energy, Some(terms)))
+            },
+        )
+    }
+
+    /// Chart-coordinate gradients of the energy (`score_out`) and the search
+    /// objective (`objective_out`).
+    pub fn evaluate_chart(
+        &self,
+        chart: &LocalChart,
+        z: &[f64],
+        scratch: &mut Ad4Scratch,
+        score_out: &mut [f64],
+        objective_out: &mut [f64],
+    ) -> Result<Ad4PoseEvaluation, EvalError> {
+        evaluate_chart(chart, z, scratch, score_out, objective_out, |p, s| {
+            self.evaluate(p, s)
+        })
+    }
+}
+
+/// Receptor-ligand energy from trilinear receptor maps.
+#[derive(Clone, Debug)]
+pub struct Ad4GridPoseEvaluator {
+    model: Ad4LigandModel,
+    grid: Ad4ReceptorGrid,
+}
+
+impl Ad4GridPoseEvaluator {
+    /// The grid must hold a map for every ligand atom type, have been built
+    /// with the model's profile (weights and cutoff) and cover its search box.
+    pub fn new(model: Ad4LigandModel, grid: Ad4ReceptorGrid) -> Result<Self, EvalError> {
+        if model
+            .sites
+            .iter()
+            .any(|s| !grid.probe_types().contains(&s.atom_type))
+        {
+            return Err(EvalError::InvalidInput(
+                "AD4 grid has no map for a ligand atom type",
+            ));
+        }
+        if grid.profile() != &model.profile {
+            return Err(EvalError::InvalidInput(
+                "AD4 grid was built with a different profile than the ligand model",
+            ));
+        }
+        let (low, high) = grid.bounds();
+        let (box_low, box_high) = (model.search_box.min_corner(), model.search_box.max_corner());
+        // Tolerate rounding of the lattice corner arithmetic only.
+        let slack = 1e-9 * (1.0 + high.norm());
+        let covers = low.x <= box_low.x + slack
+            && low.y <= box_low.y + slack
+            && low.z <= box_low.z + slack
+            && high.x >= box_high.x - slack
+            && high.y >= box_high.y - slack
+            && high.z >= box_high.z - slack;
+        if !covers {
+            return Err(EvalError::InvalidInput(
+                "AD4 grid does not cover the search box",
+            ));
+        }
+        Ok(Self { model, grid })
+    }
+
+    pub fn model(&self) -> &Ad4LigandModel {
+        &self.model
+    }
+
+    pub fn grid(&self) -> &Ad4ReceptorGrid {
+        &self.grid
+    }
+
+    /// A ligand atom outside the lattice is `OutOfDomain`, never extrapolated.
+    pub fn evaluate(
+        &self,
+        pose: &Pose,
+        scratch: &mut Ad4Scratch,
+    ) -> Result<Ad4PoseEvaluation, EvalError> {
+        evaluate_pose(
+            &self.model,
+            Ad4EvaluationMode::Grid,
+            pose,
+            scratch,
+            |posed, gradients| {
+                let mut energy = 0.0;
+                for (i, site) in posed.iter().enumerate() {
+                    let value = self.grid.evaluate_site(site)?;
+                    energy += value.energy;
+                    gradients[i] = gradients[i] + value.gradient;
+                }
+                Ok((energy, None))
+            },
+        )
+    }
+
+    pub fn evaluate_chart(
+        &self,
+        chart: &LocalChart,
+        z: &[f64],
+        scratch: &mut Ad4Scratch,
+        score_out: &mut [f64],
+        objective_out: &mut [f64],
+    ) -> Result<Ad4PoseEvaluation, EvalError> {
+        evaluate_chart(chart, z, scratch, score_out, objective_out, |p, s| {
+            self.evaluate(p, s)
+        })
+    }
+}

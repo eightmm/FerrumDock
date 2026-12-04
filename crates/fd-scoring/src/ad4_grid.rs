@@ -29,6 +29,8 @@ pub struct Ad4ReceptorGrid {
     spacing: f64,
     nodes: [usize; 3],
     probe_types: Vec<Ad4AtomType>,
+    /// The weights and cutoff the maps were built with.
+    profile: Ad4Profile,
     /// One map per entry of `probe_types`, `[k][j][i]` with x fastest.
     affinity: Vec<Vec<f64>>,
     elec: Vec<f64>,
@@ -304,6 +306,7 @@ impl Ad4ReceptorGrid {
             spacing: spacing_angstrom,
             nodes,
             probe_types: probe_types.to_vec(),
+            profile: *profile,
             affinity,
             elec,
             desolv,
@@ -317,6 +320,11 @@ impl Ad4ReceptorGrid {
     /// Lattice node counts along x, y and z.
     pub fn nodes(&self) -> [usize; 3] {
         self.nodes
+    }
+
+    /// Profile (weights and cutoff) the maps were built with.
+    pub fn profile(&self) -> &Ad4Profile {
+        &self.profile
     }
 
     pub fn probe_types(&self) -> &[Ad4AtomType] {
