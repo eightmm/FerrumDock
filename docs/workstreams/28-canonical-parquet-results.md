@@ -293,9 +293,12 @@ Durability protocol (integrate with #30 M05/M06, not another journal engine):
    for an interrupted run. A truncated final journal line is not a commit;
    corruption in a committed prefix or mismatched file fails closed.
    Orphan staging/published groups are quarantined/refused until a verified
-   reconciliation; do not infer success from paths. Resume skips exactly
-   verified matching terminal tasks; retry incomplete/failed work only under
-   explicit attempt policy, preserving spent/unknown effort. Use bounded
+   reconciliation; do not infer success from paths. Resume skips exactly verified matching terminal tasks. Retry incomplete or
+   failed **nonterminal attempts** only before a final task row commits, under
+   explicit attempt policy preserving spent/unknown effort. Once a final task
+   row (including failure) commits, it is immutable in that run; an operator
+   retry of committed failures creates a new child run with explicit parent
+   run/task/attempt lineage (WS28-D). Never replace a final row in place. Use bounded
    disk-backed/external sort reconciliation when the task list exceeds memory;
    do not add a database server or unbounded hash set. Same-UID adversarial
    filesystem and crash-durability guarantees remain bounded by actual platform
@@ -419,3 +422,26 @@ unaffected. No changes to bundled PTX, kernels, or default scientific policies.
 This document supersedes the proposed multi-output-profile idea for canonical
 molecular results only. It does not describe currently implemented Parquet
 support. Existing outputs remain supported until the staged cutover.
+
+## 9. Implementation PR index (2026-12-04)
+
+The following are independent documentation-only work packages based on
+main 6d4ee052; they refine this design rather than create alternative
+implementations. Stack or retarget actual code changes on landed dependencies.
+
+| PR | Increment | Ownership / dependency |
+| --- | --- | --- |
+| [#55 — WS28-A](https://github.com/eightmm/FerrumDock/pull/55) | O28-01 | Typed schema, IDs, rank/score semantics; #22/#23/#26/#30/#36 |
+| [#56 — WS28-B](https://github.com/eightmm/FerrumDock/pull/56) | O28-02 | Native codec, dependency/MSRV/offline build and bounded sealed group; A |
+| [#57 — WS28-C](https://github.com/eightmm/FerrumDock/pull/57) | O28-03 | SDF/PDBQT/TSV export, chemistry fidelity and external readers; A/B and D committed reader |
+| [#58 — WS28-D](https://github.com/eightmm/FerrumDock/pull/58) | O28-04 | Result sink, existing scheduler/journal, retry/recovery and Slurm merge; A/B, #25/#30/#53 |
+| [#59 — WS28-E](https://github.com/eightmm/FerrumDock/pull/59) | O28-05/06 | Benchmark consumer migration, scientific and storage conformance, release cutover; A–D, #20/#31/#51/#52 |
+
+Implement A and the B codec before production integration; C can develop
+against validated committed golden fixtures while D wires the actual result
+sink. E owns final qualification, not a premature default switch. Keep current
+output compatible until all required gates pass. The child work packages add
+explicit rank scopes, nested schema evolution and hostile-input limits,
+dependency provisioning for locked offline CI, standalone chemistry export,
+immutable terminal retry semantics, and the benchmark path migration.
+No implementation or test result is implied by the creation of these Draft PRs.
