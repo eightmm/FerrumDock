@@ -1152,16 +1152,115 @@ pub struct ConformerReport {
     pub rejected_energy: u64,
     pub duplicates: u64,
     pub retained: usize,
+    /// Valid candidates that were never compared because the target had been
+    /// reached; counted so that no attempted candidate is unaccounted for.
+    pub skipped_after_target: u64,
     /// `target_count - retained`, zero when the target was reached.
     pub shortfall: usize,
     pub input_retained: bool,
     pub termination: SamplingTermination,
 }
 
+impl ConformerReport {
+    /// Sum of every fate; always equals `attempted`.
+    pub fn accounted(&self) -> u64 {
+        self.invalid_non_finite
+            + self.invalid_clash
+            + self.model_failures
+            + self.rejected_energy
+            + self.duplicates
+            + self.retained as u64
+            + self.skipped_after_target
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConformerSet {
     pub conformers: Vec<Candidate>,
     pub report: ConformerReport,
+}
+
+/// Every torsion joint must be a rotatable acyclic bridge of `topology`: the
+/// bond `parent-child` exists, the atoms it moves are exactly one side of the
+/// graph, and no other bond joins the moved and the fixed atoms. A joint on a
+/// ring bond, or whose moving set cuts any other bond, would stretch bonds and
+/// is rejected.
+pub fn validate_joints(
+    kinematics: &MolecularKinematics,
+    topology: &MolecularTopology,
+) -> Result<(), ConformerError> {
+    let n = topology.atom_count();
+    if kinematics.reference_coords().len() != n {
+        return invalid("topology atom count differs from the kinematics");
+    }
+    for (k, joint) in kinematics.joints().iter().enumerate() {
+        let (u, v) = (joint.parent_atom, joint.child_atom);
+        if u >= n || v >= n || !topology.bonds().contains(&(u.min(v), u.max(v))) {
+            return invalid(format!("torsion joint {k} is not a bond of the topology"));
+        }
+        let mut moved = vec![false; n];
+        moved[v] = true;
+        for &a in &joint.moving_atoms {
+            if a >= n {
+                return invalid(format!("torsion joint {k} moves an out-of-range atom"));
+            }
+            moved[a] = true;
+        }
+        if moved[u] {
+            return invalid(format!("torsion joint {k} moves its own parent atom"));
+        }
+        for &(a, b) in topology.bonds() {
+            let crosses = moved[a] != moved[b];
+            let is_axis = (a, b) == (u.min(v), u.max(v));
+            if crosses && !is_axis {
+                return invalid(format!(
+                    "torsion joint {k} would stretch bond {a}-{b} (a ring bond or an incomplete moving set)"
+                ));
+            }
+            if is_axis && !crosses {
+                return invalid(format!("torsion joint {k} is not a bridge"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_model(
+    model: Option<&GeometryModel>,
+    topology: &MolecularTopology,
+) -> Result<(), ConformerError> {
+    if let Some(m) = model {
+        if m.topology() != topology {
+            return invalid("the geometry model was built for a different bond graph");
+        }
+    }
+    Ok(())
+}
+
+fn check_symmetry(
+    atoms: &[usize],
+    symmetry: &[Vec<usize>],
+    n: usize,
+) -> Result<(), ConformerError> {
+    if atoms.is_empty() || atoms.iter().any(|&i| i >= n) {
+        return invalid("rmsd_atoms is empty or out of range");
+    }
+    let mut seen = BTreeSet::new();
+    if !atoms.iter().all(|a| seen.insert(*a)) {
+        return invalid("rmsd_atoms repeats an atom");
+    }
+    for perm in symmetry {
+        if perm.len() != atoms.len() {
+            return invalid("a symmetry permutation has the wrong length");
+        }
+        let mut hit = vec![false; atoms.len()];
+        for &j in perm {
+            if j >= atoms.len() || std::mem::replace(&mut hit[j], true) {
+                return invalid("a symmetry permutation is not a bijection");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Evaluate the torsion candidates `0..max_attempts` of `kinematics` (candidate
@@ -1184,6 +1283,8 @@ pub fn sample_conformers(
     if model.is_some_and(|m| m.atom_count() != n) {
         return invalid("model atom count differs from the kinematics");
     }
+    check_model(model, topology)?;
+    validate_joints(kinematics, topology)?;
     if config.energy_window.is_some() && model.is_none() {
         return invalid("an energy window needs a geometry model");
     }
@@ -1228,28 +1329,32 @@ pub fn retain_diverse(
     config: &ConformerConfig,
 ) -> Result<ConformerSet, ConformerError> {
     config.validate()?;
-    candidates.sort_by_key(|c| c.index);
-    if candidates.windows(2).any(|w| w[0].index == w[1].index) {
-        return invalid("duplicate candidate index");
-    }
     let n = topology.atom_count();
-    let dist = topology.distances();
-    let identity: Vec<Vec<usize>>;
+    // Everything that can reject the call is checked before any early exit.
+    check_model(model, topology)?;
+    if model.is_some_and(|m| m.atom_count() != n) {
+        return invalid("model atom count differs from the topology");
+    }
+    if config.energy_window.is_some() && model.is_none() {
+        return invalid("an energy window needs a geometry model");
+    }
     let atoms: Vec<usize> = match &config.rmsd_atoms {
-        Some(a) => {
-            if a.is_empty() || a.iter().any(|&i| i >= n) {
-                return invalid("rmsd_atoms is empty or out of range");
-            }
-            a.clone()
-        }
+        Some(a) => a.clone(),
         None => (0..n).collect(),
     };
+    let identity: Vec<Vec<usize>>;
     let symmetry: &[Vec<usize>] = if config.symmetry.is_empty() {
         identity = vec![(0..atoms.len()).collect()];
         &identity
     } else {
         &config.symmetry
     };
+    check_symmetry(&atoms, symmetry, n)?;
+    candidates.sort_by_key(|c| c.index);
+    if candidates.windows(2).any(|w| w[0].index == w[1].index) {
+        return invalid("duplicate candidate index");
+    }
+    let dist = topology.distances();
     let mut report = ConformerReport {
         attempted: candidates.len() as u64,
         invalid_non_finite: 0,
@@ -1258,6 +1363,7 @@ pub fn retain_diverse(
         rejected_energy: 0,
         duplicates: 0,
         retained: 0,
+        skipped_after_target: 0,
         shortfall: 0,
         input_retained: false,
         termination: SamplingTermination::AttemptsExhausted,
@@ -1265,6 +1371,9 @@ pub fn retain_diverse(
     // Validity first; energies for the survivors (same state, comparable).
     let mut valid = Vec::new();
     for mut c in candidates {
+        // An incoming energy is never trusted: it is recomputed from the
+        // coordinates by the model, or discarded when there is no model.
+        c.energy = None;
         if c.coordinates.len() != n || !c.coordinates.iter().all(|p| p.is_finite()) {
             report.invalid_non_finite += 1;
             continue;
@@ -1303,9 +1412,11 @@ pub fn retain_diverse(
         .fold(f64::INFINITY, f64::min);
     let mut retained: Vec<Candidate> = Vec::new();
     let mut retained_points: Vec<Vec<Vec3>> = Vec::new();
-    for c in valid {
+    let valid_count = valid.len();
+    for (position, c) in valid.into_iter().enumerate() {
         if retained.len() >= config.target_count {
             report.termination = SamplingTermination::TargetReached;
+            report.skipped_after_target = (valid_count - position) as u64;
             break;
         }
         if let (Some(window), Some(e)) = (config.energy_window, c.energy) {

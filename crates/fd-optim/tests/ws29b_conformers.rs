@@ -494,14 +494,9 @@ fn shortfall_duplicates_clashes_and_failures_are_accounted() {
     assert_eq!(s.report.retained + s.report.shortfall, 50);
     assert!(s.report.shortfall > 0);
     assert_eq!(s.report.termination, SamplingTermination::AttemptsExhausted);
-    let accounted = s.report.invalid_non_finite
-        + s.report.invalid_clash
-        + s.report.model_failures
-        + s.report.rejected_energy
-        + s.report.duplicates
-        + s.report.retained as u64;
     assert_eq!(
-        accounted, s.report.attempted,
+        s.report.accounted(),
+        s.report.attempted,
         "every candidate has exactly one fate"
     );
     // A target that is reached.
@@ -520,6 +515,11 @@ fn shortfall_duplicates_clashes_and_failures_are_accounted() {
         SamplingTermination::TargetReached
     );
     assert_eq!((reached.report.retained, reached.report.shortfall), (3, 0));
+    assert!(
+        reached.report.skipped_after_target > 0,
+        "unprocessed candidates are counted"
+    );
+    assert_eq!(reached.report.accounted(), reached.report.attempted);
     // A huge RMSD cutoff keeps only the input; everything else is a duplicate.
     let one = sample_conformers(
         &kin,
@@ -1441,4 +1441,295 @@ fn singular_and_nonfinite_geometries_are_errors_not_clamps() {
         plane.evaluate_terms(&flat(&on_line), None).is_err(),
         "three collinear plane atoms"
     );
+}
+
+// ------------------------------------------------- review regressions (WS29-B)
+
+fn candidates_for(cfg: &ConformerConfig) -> Vec<Candidate> {
+    let kin = kinematics();
+    (0..cfg.max_attempts)
+        .map(|index| {
+            let torsions = if index == 0 {
+                vec![0.0; 3]
+            } else {
+                candidate_torsions(cfg.seed, index, 3).unwrap()
+            };
+            let pose = Pose {
+                translation: Vec3::ZERO,
+                orientation: UnitQuaternion::IDENTITY,
+                torsions: torsions.clone(),
+            };
+            let mut coordinates = vec![Vec3::ZERO; 12];
+            kin.apply_pose(&pose, &mut coordinates).unwrap();
+            Candidate {
+                index,
+                torsions,
+                coordinates,
+                energy: None,
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn joints_must_be_acyclic_bridges_of_the_topology() {
+    let topo = topology();
+    validate_joints(&kinematics(), &topo).unwrap();
+    let with_joint = |j: TorsionJoint| {
+        let reference = reference();
+        let pivot = reference[2];
+        MolecularKinematics::new(reference, pivot, vec![j]).unwrap()
+    };
+    let rejected = |j: TorsionJoint| {
+        let kin = with_joint(j);
+        assert!(validate_joints(&kin, &topo).is_err());
+        assert!(sample_conformers(&kin, &topo, None, &config()).is_err());
+    };
+    // A ring bond: rotating the rest of the ring stretches the closing bond.
+    rejected(TorsionJoint {
+        parent_atom: 7,
+        child_atom: 8,
+        moving_atoms: vec![9, 10, 11],
+    });
+    // A pair that is not a bond of the graph.
+    rejected(TorsionJoint {
+        parent_atom: 2,
+        child_atom: 4,
+        moving_atoms: vec![5, 7, 8, 9, 10, 11],
+    });
+    // An incomplete moving set cuts the C4-C5 bond.
+    rejected(TorsionJoint {
+        parent_atom: 2,
+        child_atom: 3,
+        moving_atoms: vec![4],
+    });
+    // A moving set that also drags an atom bonded to the fixed side.
+    rejected(TorsionJoint {
+        parent_atom: 2,
+        child_atom: 3,
+        moving_atoms: vec![4, 5, 6, 7, 8, 9, 10, 11],
+    });
+    // A bridge that moves nothing but its (on-axis) child is still a bridge only
+    // when the child has no other neighbor.
+    rejected(TorsionJoint {
+        parent_atom: 1,
+        child_atom: 2,
+        moving_atoms: vec![],
+    });
+    // Out-of-range atoms are errors, not panics.
+    let kin = with_joint(TorsionJoint {
+        parent_atom: 2,
+        child_atom: 3,
+        moving_atoms: vec![4, 5, 7, 8, 9, 10, 11],
+    });
+    let small = MolecularTopology::new(5, &[(2, 3)]).unwrap();
+    assert!(validate_joints(&kin, &small).is_err());
+}
+
+fn other_graph_model() -> GeometryModel {
+    // Same atoms, but without the ring-closing bond.
+    let bonds: Vec<(usize, usize)> = BONDS.iter().copied().filter(|&b| b != (11, 7)).collect();
+    GeometryModel::restraints_from_reference(
+        MolecularTopology::new(12, &bonds).unwrap(),
+        &reference(),
+        atoms(),
+        policy(),
+        constants(),
+        &[],
+        &[],
+    )
+    .unwrap()
+}
+
+#[test]
+fn the_model_must_describe_the_same_bond_graph() {
+    let (kin, topo) = (kinematics(), topology());
+    let other = other_graph_model();
+    assert_eq!(
+        other.atom_count(),
+        topo.atom_count(),
+        "same atoms, different graph"
+    );
+    assert!(sample_conformers(&kin, &topo, Some(&other), &config()).is_err());
+    assert!(retain_diverse(candidates_for(&config()), &topo, Some(&other), &config()).is_err());
+    // The graph the model was built on is accepted.
+    sample_conformers(&kin, &topo, Some(&model()), &config()).unwrap();
+}
+
+#[test]
+fn incoming_energies_are_never_trusted() {
+    let (topo, m) = (topology(), model());
+    let cfg = ConformerConfig {
+        max_attempts: 60,
+        target_count: 6,
+        ..config()
+    };
+    let clean = candidates_for(&cfg);
+    // An energy window without a model is rejected by the public function too.
+    let windowed = ConformerConfig {
+        energy_window: Some(1.0),
+        ..cfg.clone()
+    };
+    assert!(retain_diverse(clean.clone(), &topo, None, &windowed).is_err());
+    // Forged scores are discarded without a model, and recomputed with one.
+    let forged: Vec<Candidate> = clean
+        .iter()
+        .enumerate()
+        .map(|(i, c)| Candidate {
+            energy: Some(match i % 3 {
+                0 => f64::NAN,
+                1 => -1e9,
+                _ => f64::INFINITY,
+            }),
+            ..c.clone()
+        })
+        .collect();
+    let plain = retain_diverse(clean.clone(), &topo, None, &cfg).unwrap();
+    let from_forged = retain_diverse(forged.clone(), &topo, None, &cfg).unwrap();
+    assert_eq!(from_forged, plain);
+    assert!(from_forged.conformers.iter().all(|c| c.energy.is_none()));
+    let modeled = retain_diverse(clean, &topo, Some(&m), &cfg).unwrap();
+    let recomputed = retain_diverse(forged, &topo, Some(&m), &cfg).unwrap();
+    assert_eq!(recomputed, modeled);
+    for c in &recomputed.conformers {
+        let flat: Vec<f64> = c.coordinates.iter().flat_map(|p| [p.x, p.y, p.z]).collect();
+        assert_eq!(
+            c.energy,
+            Some(m.evaluate_terms(&flat, None).unwrap().total())
+        );
+    }
+}
+
+#[test]
+fn symmetry_and_rmsd_atoms_are_validated_before_any_early_exit() {
+    let (topo, kin) = (topology(), kinematics());
+    let cfg = ConformerConfig {
+        target_count: 1,
+        ..config()
+    };
+    // A broken permutation used to be reached only at the first comparison,
+    // which target_count = 1 never performs.
+    for symmetry in [
+        vec![vec![0, 0, 1]],
+        vec![(0..12).collect::<Vec<usize>>(), (0..11).collect()],
+        vec![vec![99; 12]],
+        vec![(0..12).map(|i| if i == 5 { 4 } else { i }).collect()],
+    ] {
+        let bad = ConformerConfig {
+            symmetry,
+            ..cfg.clone()
+        };
+        assert!(
+            sample_conformers(&kin, &topo, None, &bad).is_err(),
+            "{:?}",
+            bad.symmetry
+        );
+        assert!(retain_diverse(candidates_for(&bad), &topo, None, &bad).is_err());
+    }
+    // And when no candidate is valid at all.
+    let none_valid = ConformerConfig {
+        symmetry: vec![vec![0, 0]],
+        min_nonbonded_distance: 99.0,
+        ..cfg.clone()
+    };
+    assert!(retain_diverse(candidates_for(&none_valid), &topo, None, &none_valid).is_err());
+    assert!(
+        retain_diverse(Vec::new(), &topo, None, &none_valid).is_err(),
+        "even with no candidates"
+    );
+    // rmsd_atoms: duplicates, out of range, empty; permutation length follows it.
+    for atoms in [vec![0, 1, 1], vec![0, 12], vec![]] {
+        let bad = ConformerConfig {
+            rmsd_atoms: Some(atoms),
+            ..cfg.clone()
+        };
+        assert!(sample_conformers(&kin, &topo, None, &bad).is_err());
+    }
+    let wrong_length = ConformerConfig {
+        rmsd_atoms: Some(vec![0, 1, 2]),
+        symmetry: vec![vec![0, 1]],
+        ..cfg.clone()
+    };
+    assert!(sample_conformers(&kin, &topo, None, &wrong_length).is_err());
+    // A valid subset with a valid automorphism passes.
+    let ok = ConformerConfig {
+        rmsd_atoms: Some(vec![0, 1, 2]),
+        symmetry: vec![vec![0, 1, 2]],
+        ..cfg
+    };
+    assert_eq!(
+        sample_conformers(&kin, &topo, None, &ok)
+            .unwrap()
+            .report
+            .retained,
+        1
+    );
+}
+
+#[test]
+fn every_attempted_candidate_is_accounted_for_exactly_once() {
+    let (kin, topo, m) = (kinematics(), topology(), model());
+    let scenarios = [
+        config(),
+        ConformerConfig {
+            target_count: 1,
+            ..config()
+        },
+        ConformerConfig {
+            target_count: 2,
+            rmsd_cutoff: 1e3,
+            ..config()
+        },
+        ConformerConfig {
+            min_nonbonded_distance: 50.0,
+            ..config()
+        },
+        ConformerConfig {
+            energy_window: Some(0.0),
+            ..config()
+        },
+        ConformerConfig {
+            max_attempts: 1,
+            target_count: 5,
+            ..config()
+        },
+        ConformerConfig {
+            target_count: 1000,
+            max_attempts: 40,
+            ..config()
+        },
+    ];
+    for cfg in scenarios {
+        for model in [None, Some(&m)] {
+            if model.is_none() && cfg.energy_window.is_some() {
+                continue;
+            }
+            let r = sample_conformers(&kin, &topo, model, &cfg).unwrap().report;
+            assert_eq!(r.attempted, cfg.max_attempts);
+            assert_eq!(r.accounted(), r.attempted, "{cfg:?} -> {r:?}");
+            assert_eq!(r.shortfall, cfg.target_count.saturating_sub(r.retained));
+            if r.termination == SamplingTermination::TargetReached {
+                assert_eq!(r.retained, cfg.target_count);
+            } else {
+                assert_eq!(
+                    r.skipped_after_target, 0,
+                    "nothing is skipped without a reached target"
+                );
+            }
+        }
+    }
+    // Stopping early at target_count = 1 skips, and says so.
+    let one = sample_conformers(
+        &kin,
+        &topo,
+        None,
+        &ConformerConfig {
+            target_count: 1,
+            ..config()
+        },
+    )
+    .unwrap();
+    assert_eq!(one.report.retained, 1);
+    assert!(one.report.skipped_after_target > 0);
+    assert_eq!(one.report.termination, SamplingTermination::TargetReached);
 }
