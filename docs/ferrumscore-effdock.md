@@ -109,6 +109,67 @@ accept S1.
 Not in S1: aromatic pi stacking, cation-pi, halogen bonds, metal coordination,
 torsion strain, and the data-driven fitting (#40).
 
+## Pose-dependent evaluation and the feature plan
+
+`fd_scoring::ferrum_pose::FerrumPoseEvaluator` evaluates S0 or S1 at a `Pose`
+and returns the score, the separate box penalty and projected gradients. It
+adds no formula: it reuses `PreparedPhysical` (S0) and `PreparedInteractions`
+(S1), which `evaluate_s0`/`evaluate_s1` now delegate to, and the existing
+`MolecularKinematics::{apply_pose, project_gradient}`.
+
+- Prepared once: rigid receptor, element-pair mixing (`x_i x_j`, `sqrt(D_i D_j)`,
+  barrier window) per element pair, checked and de-duplicated intra-pair
+  membership with its 1-4 scale, receptor hydrophobes, charge-group centers and
+  H-bond site frames, and ligand feature membership. Per pose only coordinates
+  enter: every ligand cone axis, bond quality, group center and neighbor vector
+  is recomputed from that pose, never cached from the reference conformer.
+- Per call: `apply_pose`, gather of heavy-atom rows, S0 (+ S1) energy and
+  `dE/dx`, scatter into prepared atom order (hydrogens are exactly zero), and
+  `project_gradient`. Gradients are `dE/dx` (not forces); the pose layout is
+  `[translation, world rotation, torsions]`, and `evaluate_chart` applies the
+  exact SO(3) left Jacobian away from a `LocalChart` origin.
+- The box penalty (`SearchBox`, heavy-atom centers) is reported as
+  `box_penalty` and differentiated separately; `energy()` is the score,
+  `search_objective()` adds the penalty, and `objective_gradient()` is the
+  projection of both. The score never contains it.
+- Fail-closed: heavy-atom map of wrong length, repeated or out-of-range atom,
+  or a map that disagrees with the kinematics reference conformer (1e-6 A);
+  invalid features; wrong torsion count; non-finite pose or coordinates;
+  a ligand heavy atom exactly on a receptor atom (`SingularGeometry`).
+- `evaluate_s0`/`evaluate_s1` outputs are unchanged: on 20 random 12x24-atom
+  complexes (with H-bond rows, charge groups and intra pairs) the energies and
+  every gradient component compare bit-for-bit with the pre-change build.
+- H-bond row evaluation still allocates small per-row vectors; the evaluator is
+  a CPU reference, not an allocation-free hot path.
+
+`fd_chem::ferrum::FerrumFeaturePlan` is the immutable feature declaration tied
+to a `PreparedFerrum` heavy-atom map. Each category (`hydrophobes`,
+`charge_groups`, `hbond_donors`, `hbond_acceptors`, per side) is
+`FeatureSet::Unknown` or `Confirmed(list)`; an empty confirmed list asserts
+absence, and S1 refuses an `Unknown` category instead of reading it as empty.
+Construction canonicalizes (sorted rows, members and neighbors), bounds counts
+(65 536 per category, 16 group members, 4 cone neighbors), checks row ranges,
+requires each cone neighbor to be covalently bonded to its site and charge-group
+members to lie within 3 bonds of one another on the authoritative graph, and runs
+the scorer's own membership/weight/target validation once. A receptor without an
+authoritative graph is range-checked only and reports
+`receptor_graph_verified() == false`. `id()` is a SHA-256 over the canonical
+declaration, the heavy-atom binding, the interaction parameter id and that flag.
+`PreparedFerrum::{pose_evaluator_s0, pose_evaluator_s1}` build the evaluators and
+reject a ligand or plan that does not match the prepared map. This is a
+contract and validator, **not** a feature producer: the SMARTS/residue-template
+perception of the pinned reference remains item 1 below. The CLI's
+`fd-ferrum-features-v1` file is unchanged and maps onto an all-`Confirmed`
+`SideFeatures` via `SideFeatures::confirmed`.
+
+Verification: central finite differences of the S0 and S1 energy over every
+pose-tangent component (translation, rotation, three torsions with two nested)
+and every heavy-atom Cartesian coordinate on eight poses give a worst absolute
+error of 3.5e-8 (bound 1e-6, no tolerance loosened); the `LocalChart` gradient
+with a rotation coordinate of norm about 1.0 agrees to 1e-8. Rigid motion of the
+receptor and reference conformer leaves S0/S1 invariant and rotates gradients.
+Numerical parity with the EFF Python reference remains unverified.
+
 ## Remaining implementation sequence
 
 1. A validated feature producer for the pinned EFF typing (donor/acceptor

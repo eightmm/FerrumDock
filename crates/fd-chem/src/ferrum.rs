@@ -1,8 +1,14 @@
 //! Bridge validated prepared chemistry to the independent FerrumScore reference.
-use crate::{BondSource, Element, MoleculeRole, PreparedMolecule};
+use crate::{sha256_hex, BondSource, Element, MoleculeRole, PreparedMolecule};
 use fd_core::EvalError;
 use fd_scoring::ferrum::{FerrumAtom, IntraPair, IntraScale, PhysicalEvaluation, S1Evaluation};
-use fd_scoring::ferrum_interactions::InteractionFeatures;
+use fd_scoring::ferrum_interactions::{
+    ChargeGroup, HbondFeatures, HbondSite, InteractionFeatures, PreparedInteractions,
+    INTERACTION_ID,
+};
+use fd_scoring::ferrum_pose::FerrumPoseEvaluator;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreparedFerrum {
@@ -100,5 +106,543 @@ impl PreparedFerrum {
 
     pub fn evaluate(&self) -> Result<PhysicalEvaluation, EvalError> {
         fd_scoring::ferrum::evaluate_s0(&self.receptor, &self.ligand, &self.intra_pairs)
+    }
+
+    /// The ligand this plan was built from must be passed again for its
+    /// kinematics; reject a different molecule or a changed reference conformer.
+    fn kinematics_for(
+        &self,
+        ligand: &PreparedMolecule,
+    ) -> Result<fd_core::MolecularKinematics, EvalError> {
+        let (atoms, indices) = heavy(ligand)?;
+        if atoms != self.ligand || indices != self.ligand_atom_indices {
+            return Err(EvalError::InvalidInput(
+                "FerrumScore ligand differs from the prepared heavy-atom plan",
+            ));
+        }
+        ligand
+            .to_kinematics()
+            .map_err(|_| EvalError::InvalidInput("FerrumScore ligand kinematics unavailable"))
+    }
+
+    /// Pose-dependent S0 evaluator over `ligand`'s torsion tree. The receptor,
+    /// element mixing and intra-pair membership are prepared once.
+    pub fn pose_evaluator_s0(
+        &self,
+        ligand: &PreparedMolecule,
+    ) -> Result<FerrumPoseEvaluator, EvalError> {
+        FerrumPoseEvaluator::new(
+            &self.receptor,
+            &self.ligand,
+            &self.ligand_atom_indices,
+            &self.intra_pairs,
+            self.kinematics_for(ligand)?,
+        )
+    }
+
+    /// Pose-dependent S1 evaluator. `plan` must be complete (no `Unknown`
+    /// category) and built for exactly this heavy-atom map.
+    pub fn pose_evaluator_s1(
+        &self,
+        ligand: &PreparedMolecule,
+        plan: &FerrumFeaturePlan,
+    ) -> Result<FerrumPoseEvaluator, EvalError> {
+        if plan.binding != self.binding() {
+            return Err(EvalError::InvalidInput(
+                "FerrumScore feature plan belongs to a different heavy-atom map",
+            ));
+        }
+        let (receptor, ligand_features) = plan
+            .interaction_features()
+            .map_err(|_| EvalError::InvalidInput("FerrumScore feature plan is incomplete"))?;
+        FerrumPoseEvaluator::new_s1(
+            &self.receptor,
+            &self.ligand,
+            &self.ligand_atom_indices,
+            &self.intra_pairs,
+            self.kinematics_for(ligand)?,
+            &receptor,
+            &ligand_features,
+        )
+    }
+
+    /// Hash of the two heavy-atom index maps and element identities: what a
+    /// feature plan is bound to.
+    fn binding(&self) -> String {
+        let mut text = String::from("ferrum-heavy-map-v1\n");
+        for (side, atoms, indices) in [
+            ("receptor", &self.receptor, &self.receptor_atom_indices),
+            ("ligand", &self.ligand, &self.ligand_atom_indices),
+        ] {
+            text.push_str(&format!("{side} {}\n", atoms.len()));
+            for (atom, index) in atoms.iter().zip(indices) {
+                text.push_str(&format!("{index} {}\n", atom.atomic_number));
+            }
+        }
+        sha256_hex(text.as_bytes())
+    }
+}
+
+/// Status of one interaction-feature category. `Confirmed(vec![])` is a
+/// positive assertion that the category is absent; `Unknown` means nobody has
+/// determined it, and S1 refuses to evaluate with it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum FeatureSet<T> {
+    Unknown,
+    Confirmed(Vec<T>),
+}
+
+/// One side's declarations in heavy-atom rows (indices into
+/// [`PreparedFerrum::receptor`] or [`PreparedFerrum::ligand`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SideFeatures {
+    pub hydrophobes: FeatureSet<usize>,
+    pub charge_groups: FeatureSet<ChargeGroup>,
+    pub hbond_donors: FeatureSet<HbondSite>,
+    pub hbond_acceptors: FeatureSet<HbondSite>,
+}
+
+impl SideFeatures {
+    pub fn unknown() -> Self {
+        Self {
+            hydrophobes: FeatureSet::Unknown,
+            charge_groups: FeatureSet::Unknown,
+            hbond_donors: FeatureSet::Unknown,
+            hbond_acceptors: FeatureSet::Unknown,
+        }
+    }
+
+    /// Every category confirmed, as the `fd-ferrum-features-v1` file asserts.
+    pub fn confirmed(features: &InteractionFeatures) -> Self {
+        Self {
+            hydrophobes: FeatureSet::Confirmed(features.hydrophobes.clone()),
+            charge_groups: FeatureSet::Confirmed(features.charge_groups.clone()),
+            hbond_donors: FeatureSet::Confirmed(features.hbond.donors.clone()),
+            hbond_acceptors: FeatureSet::Confirmed(features.hbond.acceptors.clone()),
+        }
+    }
+
+    /// The confirmed categories, with `Unknown` ones read as empty. Only for
+    /// validating what is known; never an assertion of absence.
+    fn known(&self) -> InteractionFeatures {
+        fn list<T: Clone>(set: &FeatureSet<T>) -> Vec<T> {
+            match set {
+                FeatureSet::Confirmed(v) => v.clone(),
+                FeatureSet::Unknown => Vec::new(),
+            }
+        }
+        InteractionFeatures {
+            hydrophobes: list(&self.hydrophobes),
+            charge_groups: list(&self.charge_groups),
+            hbond: HbondFeatures {
+                donors: list(&self.hbond_donors),
+                acceptors: list(&self.hbond_acceptors),
+            },
+        }
+    }
+
+    pub fn unknown_categories(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.hydrophobes == FeatureSet::Unknown {
+            out.push("hydrophobes");
+        }
+        if self.charge_groups == FeatureSet::Unknown {
+            out.push("charge_groups");
+        }
+        if self.hbond_donors == FeatureSet::Unknown {
+            out.push("hbond_donors");
+        }
+        if self.hbond_acceptors == FeatureSet::Unknown {
+            out.push("hbond_acceptors");
+        }
+        out
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FeaturePlanError {
+    /// A feature category is `Unknown` where a score needs a determination.
+    Unknown {
+        side: &'static str,
+        category: &'static str,
+    },
+    /// A bounded-size, graph or index rule is violated.
+    Invalid(String),
+    Eval(EvalError),
+}
+
+impl fmt::Display for FeaturePlanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unknown { side, category } => {
+                write!(f, "{side} feature category {category} is unknown")
+            }
+            Self::Invalid(message) => f.write_str(message),
+            Self::Eval(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for FeaturePlanError {}
+
+impl From<EvalError> for FeaturePlanError {
+    fn from(error: EvalError) -> Self {
+        Self::Eval(error)
+    }
+}
+
+/// Upper bounds that keep a declaration, its hash and device spans finite.
+pub const MAX_FEATURES_PER_CATEGORY: usize = 1 << 16;
+pub const MAX_GROUP_MEMBERS: usize = 16;
+pub const MAX_SITE_NEIGHBORS: usize = 4;
+/// Largest bond-path length between two members of one charge group
+/// (carboxylate, guanidinium and phosphate oxygens are two bonds apart).
+pub const MAX_GROUP_PATH_BONDS: usize = 3;
+
+/// Validated, canonical and immutable interaction-feature plan bound to one
+/// [`PreparedFerrum`] heavy-atom map. It is host-side preparation: it records
+/// *which* atoms take part in which feature; every coordinate-dependent axis,
+/// center and quality is computed from the evaluated pose.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FerrumFeaturePlan {
+    receptor: SideFeatures,
+    ligand: SideFeatures,
+    receptor_graph_verified: bool,
+    binding: String,
+    id: String,
+}
+
+fn bond_adjacency(molecule: &PreparedMolecule) -> BTreeMap<usize, BTreeSet<usize>> {
+    let mut adjacency: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for bond in &molecule.bonds {
+        adjacency
+            .entry(bond.atom_a)
+            .or_default()
+            .insert(bond.atom_b);
+        adjacency
+            .entry(bond.atom_b)
+            .or_default()
+            .insert(bond.atom_a);
+    }
+    adjacency
+}
+
+fn within_bonds(
+    adjacency: &BTreeMap<usize, BTreeSet<usize>>,
+    from: usize,
+    to: usize,
+    limit: usize,
+) -> bool {
+    let mut frontier = vec![from];
+    let mut seen = BTreeSet::from([from]);
+    for _ in 0..limit {
+        let mut next = Vec::new();
+        for atom in frontier {
+            for &n in adjacency.get(&atom).into_iter().flatten() {
+                if n == to {
+                    return true;
+                }
+                if seen.insert(n) {
+                    next.push(n);
+                }
+            }
+        }
+        frontier = next;
+    }
+    false
+}
+
+fn canonical_sites(sites: &[HbondSite]) -> Vec<HbondSite> {
+    let mut out: Vec<HbondSite> = sites
+        .iter()
+        .map(|s| HbondSite {
+            neighbors: {
+                let mut n = s.neighbors.clone();
+                n.sort_unstable();
+                n
+            },
+            ..s.clone()
+        })
+        .collect();
+    out.sort_by_key(|s| s.atom);
+    out
+}
+
+fn canonical_side(side: &SideFeatures) -> SideFeatures {
+    let hydrophobes = match &side.hydrophobes {
+        FeatureSet::Confirmed(v) => {
+            let mut v = v.clone();
+            v.sort_unstable();
+            FeatureSet::Confirmed(v)
+        }
+        FeatureSet::Unknown => FeatureSet::Unknown,
+    };
+    let charge_groups = match &side.charge_groups {
+        FeatureSet::Confirmed(groups) => {
+            let mut groups: Vec<ChargeGroup> = groups
+                .iter()
+                .map(|g| {
+                    let mut members = g.members.clone();
+                    members.sort_by_key(|m| m.0);
+                    ChargeGroup {
+                        members,
+                        charge: g.charge,
+                    }
+                })
+                .collect();
+            groups.sort_by_key(|g| g.members.first().map(|m| m.0));
+            FeatureSet::Confirmed(groups)
+        }
+        FeatureSet::Unknown => FeatureSet::Unknown,
+    };
+    let sites = |set: &FeatureSet<HbondSite>| match set {
+        FeatureSet::Confirmed(v) => FeatureSet::Confirmed(canonical_sites(v)),
+        FeatureSet::Unknown => FeatureSet::Unknown,
+    };
+    SideFeatures {
+        hydrophobes,
+        charge_groups,
+        hbond_donors: sites(&side.hbond_donors),
+        hbond_acceptors: sites(&side.hbond_acceptors),
+    }
+}
+
+fn canonical_text(side_name: &str, side: &SideFeatures, text: &mut String) {
+    text.push_str(&format!("side {side_name}\n"));
+    match &side.hydrophobes {
+        FeatureSet::Unknown => text.push_str("hydrophobes unknown\n"),
+        FeatureSet::Confirmed(v) => text.push_str(&format!("hydrophobes {v:?}\n")),
+    }
+    match &side.charge_groups {
+        FeatureSet::Unknown => text.push_str("charge_groups unknown\n"),
+        FeatureSet::Confirmed(groups) => {
+            text.push_str(&format!("charge_groups {}\n", groups.len()));
+            for g in groups {
+                let members: Vec<String> = g
+                    .members
+                    .iter()
+                    .map(|(i, w)| format!("{i}:{:016x}", w.to_bits()))
+                    .collect();
+                text.push_str(&format!("group {} {}\n", g.charge, members.join(",")));
+            }
+        }
+    }
+    for (name, set) in [
+        ("donors", &side.hbond_donors),
+        ("acceptors", &side.hbond_acceptors),
+    ] {
+        match set {
+            FeatureSet::Unknown => text.push_str(&format!("{name} unknown\n")),
+            FeatureSet::Confirmed(sites) => {
+                text.push_str(&format!("{name} {}\n", sites.len()));
+                for s in sites {
+                    text.push_str(&format!(
+                        "site {} {:?} {:016x}\n",
+                        s.atom,
+                        s.neighbors,
+                        s.target_cosine.to_bits()
+                    ));
+                }
+            }
+        }
+    }
+}
+
+impl FerrumFeaturePlan {
+    /// Validate and canonicalize declarations against `prepared`'s heavy-atom
+    /// map and the covalent graphs of `receptor` and `ligand`.
+    ///
+    /// * counts are bounded and every row index is a heavy atom of its side;
+    /// * every H-bond neighbor is covalently bonded to its site in the graph
+    ///   (always for the authoritative ligand graph; for the receptor only when
+    ///   its graph is authoritative, recorded in
+    ///   [`Self::receptor_graph_verified`]);
+    /// * charge-group members lie within [`MAX_GROUP_PATH_BONDS`] bonds of each
+    ///   other on a graph that is verified in the same way;
+    /// * membership, weights and cone targets pass the scorer's own checks.
+    ///
+    /// `Unknown` categories are kept and reported, never read as absence.
+    pub fn new(
+        prepared: &PreparedFerrum,
+        receptor: &PreparedMolecule,
+        ligand: &PreparedMolecule,
+        receptor_features: SideFeatures,
+        ligand_features: SideFeatures,
+    ) -> Result<Self, FeaturePlanError> {
+        let receptor_features = canonical_side(&receptor_features);
+        let ligand_features = canonical_side(&ligand_features);
+        let receptor_graph_verified =
+            receptor.provenance.bond_source == BondSource::AuthoritativeGraph;
+        for (side, features, indices, molecule, verified) in [
+            (
+                "receptor",
+                &receptor_features,
+                &prepared.receptor_atom_indices,
+                receptor,
+                receptor_graph_verified,
+            ),
+            (
+                "ligand",
+                &ligand_features,
+                &prepared.ligand_atom_indices,
+                ligand,
+                true,
+            ),
+        ] {
+            Self::check_side(side, features, indices, molecule, verified)?;
+        }
+        // The scorer's own membership/weight/target validation, once, now. An
+        // unknown category is checked as empty here only; it stays unknown.
+        PreparedInteractions::new(
+            &prepared.receptor,
+            prepared.ligand.len(),
+            &receptor_features.known(),
+            &ligand_features.known(),
+        )?;
+        let binding = prepared.binding();
+        let mut text = format!(
+            "ferrum-feature-plan-v1\n{INTERACTION_ID}\nbinding {binding}\nreceptor_graph_verified {receptor_graph_verified}\n"
+        );
+        canonical_text("receptor", &receptor_features, &mut text);
+        canonical_text("ligand", &ligand_features, &mut text);
+        Ok(Self {
+            receptor: receptor_features,
+            ligand: ligand_features,
+            receptor_graph_verified,
+            binding,
+            id: sha256_hex(text.as_bytes()),
+        })
+    }
+
+    fn check_side(
+        side: &'static str,
+        features: &SideFeatures,
+        indices: &[usize],
+        molecule: &PreparedMolecule,
+        graph_verified: bool,
+    ) -> Result<(), FeaturePlanError> {
+        let invalid = |m: &str| FeaturePlanError::Invalid(format!("{side}: {m}"));
+        let rows = indices.len();
+        let adjacency = bond_adjacency(molecule);
+        if let FeatureSet::Confirmed(v) = &features.hydrophobes {
+            if v.len() > MAX_FEATURES_PER_CATEGORY || v.iter().any(|&i| i >= rows) {
+                return Err(invalid("hydrophobe count or row out of range"));
+            }
+        }
+        if let FeatureSet::Confirmed(groups) = &features.charge_groups {
+            if groups.len() > MAX_FEATURES_PER_CATEGORY {
+                return Err(invalid("too many charge groups"));
+            }
+            for group in groups {
+                if group.members.is_empty() || group.members.len() > MAX_GROUP_MEMBERS {
+                    return Err(invalid("charge group member count out of bounds"));
+                }
+                if group.members.iter().any(|m| m.0 >= rows) {
+                    return Err(invalid("charge group row out of range"));
+                }
+                if graph_verified {
+                    let first = indices[group.members[0].0];
+                    for &(row, _) in &group.members[1..] {
+                        if !within_bonds(&adjacency, first, indices[row], MAX_GROUP_PATH_BONDS) {
+                            return Err(invalid(
+                                "charge group members are not bonded within the group radius",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for sites in [&features.hbond_donors, &features.hbond_acceptors] {
+            let FeatureSet::Confirmed(sites) = sites else {
+                continue;
+            };
+            if sites.len() > MAX_FEATURES_PER_CATEGORY {
+                return Err(invalid("too many H-bond sites"));
+            }
+            for site in sites {
+                if site.atom >= rows || site.neighbors.iter().any(|&n| n >= rows) {
+                    return Err(invalid("H-bond site row out of range"));
+                }
+                if site.neighbors.is_empty() || site.neighbors.len() > MAX_SITE_NEIGHBORS {
+                    return Err(invalid("H-bond site neighbor count out of bounds"));
+                }
+                if graph_verified {
+                    let a = indices[site.atom];
+                    for &n in &site.neighbors {
+                        if !adjacency.get(&a).is_some_and(|s| s.contains(&indices[n])) {
+                            return Err(invalid(
+                                "H-bond cone neighbor is not covalently bonded to its site",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn collect(
+        receptor: &SideFeatures,
+        ligand: &SideFeatures,
+    ) -> Result<(InteractionFeatures, InteractionFeatures), FeaturePlanError> {
+        let side = |name: &'static str, s: &SideFeatures| {
+            let unknown = |category| FeaturePlanError::Unknown {
+                side: name,
+                category,
+            };
+            let FeatureSet::Confirmed(hydrophobes) = &s.hydrophobes else {
+                return Err(unknown("hydrophobes"));
+            };
+            let FeatureSet::Confirmed(charge_groups) = &s.charge_groups else {
+                return Err(unknown("charge_groups"));
+            };
+            let FeatureSet::Confirmed(donors) = &s.hbond_donors else {
+                return Err(unknown("hbond_donors"));
+            };
+            let FeatureSet::Confirmed(acceptors) = &s.hbond_acceptors else {
+                return Err(unknown("hbond_acceptors"));
+            };
+            Ok(InteractionFeatures {
+                hydrophobes: hydrophobes.clone(),
+                charge_groups: charge_groups.clone(),
+                hbond: HbondFeatures {
+                    donors: donors.clone(),
+                    acceptors: acceptors.clone(),
+                },
+            })
+        };
+        Ok((side("receptor", receptor)?, side("ligand", ligand)?))
+    }
+
+    /// Canonical `(receptor, ligand)` features for the S1 evaluator. An
+    /// `Unknown` category is an error, not an empty list.
+    pub fn interaction_features(
+        &self,
+    ) -> Result<(InteractionFeatures, InteractionFeatures), FeaturePlanError> {
+        Self::collect(&self.receptor, &self.ligand)
+    }
+
+    pub fn is_complete(&self) -> bool {
+        self.interaction_features().is_ok()
+    }
+
+    pub fn receptor(&self) -> &SideFeatures {
+        &self.receptor
+    }
+
+    pub fn ligand(&self) -> &SideFeatures {
+        &self.ligand
+    }
+
+    /// `false` when the receptor graph is not authoritative: its H-bond
+    /// neighbors and charge groups were then checked only for index range.
+    pub fn receptor_graph_verified(&self) -> bool {
+        self.receptor_graph_verified
+    }
+
+    /// SHA-256 over the canonical declaration, heavy-atom binding, interaction
+    /// parameter id and graph-verification state.
+    pub fn id(&self) -> &str {
+        &self.id
     }
 }

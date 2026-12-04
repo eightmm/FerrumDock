@@ -55,119 +55,230 @@ pub struct InteractionEvaluation {
     pub ligand_gradients: Vec<Vec3>,
 }
 
-fn validate_features(
-    atoms: &[FerrumAtom],
-    features: &InteractionFeatures,
-) -> Result<Vec<Vec3>, EvalError> {
-    if atoms.is_empty() || atoms.iter().any(|a| !a.position.is_finite()) {
+/// Structure and weights of one side's features. Coordinates are not read.
+fn validate_structure(atom_count: usize, features: &InteractionFeatures) -> Result<(), EvalError> {
+    if atom_count == 0 {
         return Err(EvalError::InvalidInput("invalid interaction coordinates"));
     }
-    validate_hbond(atoms.len(), &features.hbond)?;
+    validate_hbond(atom_count, &features.hbond)?;
     let mut seen = BTreeSet::new();
     for &i in &features.hydrophobes {
-        if i >= atoms.len() || !seen.insert(i) {
+        if i >= atom_count || !seen.insert(i) {
             return Err(EvalError::InvalidInput("invalid or duplicate hydrophobe"));
         }
     }
     let mut seen = BTreeSet::new();
-    let mut centers = Vec::new();
     for group in &features.charge_groups {
         if !matches!(group.charge, -1 | 1) || group.members.is_empty() {
             return Err(EvalError::InvalidInput("invalid formal charge group"));
         }
-        let mut center = Vec3::ZERO;
         let mut sum = 0.0;
         for &(i, w) in &group.members {
-            if i >= atoms.len() || !seen.insert(i) || !w.is_finite() || w <= 0.0 {
+            if i >= atom_count || !seen.insert(i) || !w.is_finite() || w <= 0.0 {
                 return Err(EvalError::InvalidInput("invalid charge group member"));
             }
             sum += w;
-            center = center + atoms[i].position * w;
         }
-        if (sum - 1.0).abs() > 1e-12 || !center.is_finite() {
+        if (sum - 1.0).abs() > 1e-12 {
             return Err(EvalError::InvalidInput(
                 "charge group weights must sum to one",
             ));
         }
-        centers.push(center);
     }
-    Ok(centers)
+    Ok(())
 }
 
-/// Stable soft-OR per ligand hydrophobe and screened formal-charge group energy.
-/// Empty feature lists are an explicit caller assertion of absence; this is
-/// not a complete feature extractor or the full EFF interaction scorer.
+/// Weighted charge-group centers at the given coordinates.
+fn group_centers(
+    positions: &[Vec3],
+    groups: &[ChargeGroup],
+    out: &mut Vec<Vec3>,
+) -> Result<(), EvalError> {
+    out.clear();
+    for group in groups {
+        let mut center = Vec3::ZERO;
+        for &(i, w) in &group.members {
+            center = center + positions[i] * w;
+        }
+        if !center.is_finite() {
+            return Err(EvalError::InvalidInput(
+                "charge group weights must sum to one",
+            ));
+        }
+        out.push(center);
+    }
+    Ok(())
+}
+
+/// Energy components of one interaction evaluation, kcal/mol.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct InteractionTerms {
+    pub hydrophobic: f64,
+    pub hydrogen_bond: f64,
+    pub screened_formal_charge: f64,
+}
+
+/// Immutable interaction plan. The rigid receptor side (hydrophobes, charge
+/// group centers and H-bond site frames) is resolved once; the ligand side
+/// keeps only its validated feature membership. Every ligand axis, center,
+/// quality and neighbor vector is recomputed from the coordinates passed to
+/// [`Self::evaluate_into`], never cached from an earlier conformer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreparedInteractions {
+    ligand_len: usize,
+    receptor_positions: Vec<Vec3>,
+    receptor_hydrophobes: Vec<usize>,
+    receptor_groups: Vec<(i8, Vec3)>,
+    receptor_donors: Vec<ReceptorSite>,
+    receptor_acceptors: Vec<ReceptorSite>,
+    ligand: InteractionFeatures,
+}
+
+impl PreparedInteractions {
+    fn hydrogen_bond_energy(&self, ligand: &[Vec3], gradients: &mut [Vec3]) -> f64 {
+        hydrogen_bond_energy_impl(self, ligand, gradients)
+    }
+
+    pub fn new(
+        receptor: &[FerrumAtom],
+        ligand_len: usize,
+        rec_features: &InteractionFeatures,
+        lig_features: &InteractionFeatures,
+    ) -> Result<Self, EvalError> {
+        if receptor.iter().any(|a| !a.position.is_finite()) {
+            return Err(EvalError::InvalidInput("invalid interaction coordinates"));
+        }
+        validate_structure(receptor.len(), rec_features)?;
+        validate_structure(ligand_len, lig_features)?;
+        let receptor_positions: Vec<Vec3> = receptor.iter().map(|a| a.position).collect();
+        let mut centers = Vec::new();
+        group_centers(
+            &receptor_positions,
+            &rec_features.charge_groups,
+            &mut centers,
+        )?;
+        Ok(Self {
+            ligand_len,
+            receptor_groups: rec_features
+                .charge_groups
+                .iter()
+                .zip(centers)
+                .map(|(g, c)| (g.charge, c))
+                .collect(),
+            receptor_donors: receptor_sites(&receptor_positions, &rec_features.hbond.donors),
+            receptor_acceptors: receptor_sites(&receptor_positions, &rec_features.hbond.acceptors),
+            receptor_hydrophobes: rec_features.hydrophobes.clone(),
+            receptor_positions,
+            ligand: lig_features.clone(),
+        })
+    }
+
+    pub fn ligand_len(&self) -> usize {
+        self.ligand_len
+    }
+
+    /// Stable soft-OR per ligand hydrophobe, screened formal-charge group and
+    /// saturated H-bond energies at `ligand` heavy-atom coordinates, with
+    /// `dE/dx` written to `gradients` (overwritten, `ligand_len()` entries).
+    pub fn evaluate_into(
+        &self,
+        ligand: &[Vec3],
+        gradients: &mut [Vec3],
+    ) -> Result<InteractionTerms, EvalError> {
+        if ligand.len() != self.ligand_len || gradients.len() != ligand.len() {
+            return Err(EvalError::Dimension {
+                expected: self.ligand_len,
+                actual: ligand.len().min(gradients.len()),
+            });
+        }
+        if ligand.iter().any(|p| !p.is_finite()) {
+            return Err(EvalError::InvalidInput("invalid interaction coordinates"));
+        }
+        let mut lig_centers = Vec::new();
+        group_centers(ligand, &self.ligand.charge_groups, &mut lig_centers)?;
+        let hydro_switch = QuinticSwitch::new(3.5, 4.5)?;
+        // EFF uses a switch on squared distance for group electrostatics.
+        let charge_switch = QuinticSwitch::new(64.0, 100.0)?;
+        let mut hydrophobic = 0.0;
+        let mut screened_formal_charge = 0.0;
+        gradients.fill(Vec3::ZERO);
+        for &i in &self.ligand.hydrophobes {
+            let mut log_unoccupied = 0.0;
+            let mut log_gradient = Vec3::ZERO;
+            for &j in &self.receptor_hydrophobes {
+                let delta = ligand[i] - self.receptor_positions[j];
+                let r = delta.norm();
+                if !r.is_finite() {
+                    return Err(EvalError::NonFinite("hydrophobe distance"));
+                }
+                let (q, dq) = hydro_switch.value_and_derivative(r);
+                let scaled = OCCUPANCY_FACTOR * q.clamp(0.0, 1.0);
+                log_unoccupied += (-scaled).ln_1p();
+                if dq != 0.0 {
+                    log_gradient =
+                        log_gradient + delta * (-OCCUPANCY_FACTOR * dq / (r * (1.0 - scaled)));
+                }
+            }
+            hydrophobic += 0.25 * log_unoccupied.exp_m1();
+            gradients[i] = gradients[i] + log_gradient * (0.25 * log_unoccupied.exp());
+        }
+        for (i, group) in self.ligand.charge_groups.iter().enumerate() {
+            let mut group_gradient = Vec3::ZERO;
+            for &(rec_charge, rec_center) in &self.receptor_groups {
+                let delta = lig_centers[i] - rec_center;
+                let r2 = delta.norm_sq();
+                if !r2.is_finite() {
+                    return Err(EvalError::NonFinite("charge group distance"));
+                }
+                if r2 >= 100.0 {
+                    continue;
+                }
+                let rho = (r2 + 0.75_f64.powi(2)).sqrt();
+                let amplitude = (332.06371 / 78.5) * f64::from(group.charge * rec_charge);
+                let raw = amplitude * (-0.127 * rho).exp() / rho;
+                let (s, ds) = charge_switch.value_and_derivative(r2);
+                screened_formal_charge += s * raw;
+                group_gradient =
+                    group_gradient + delta * (2.0 * ds * raw - s * raw * (0.127 + 1.0 / rho) / rho);
+            }
+            for &(atom, weight) in &group.members {
+                gradients[atom] = gradients[atom] + group_gradient * weight;
+            }
+        }
+        let hydrogen_bond = self.hydrogen_bond_energy(ligand, gradients);
+        if !hydrophobic.is_finite()
+            || !hydrogen_bond.is_finite()
+            || !screened_formal_charge.is_finite()
+            || gradients.iter().any(|g| !g.is_finite())
+        {
+            return Err(EvalError::NonFinite("FerrumScore interaction evaluation"));
+        }
+        Ok(InteractionTerms {
+            hydrophobic,
+            hydrogen_bond,
+            screened_formal_charge,
+        })
+    }
+}
+
+/// One-shot wrapper over [`PreparedInteractions`]. Empty feature lists are an
+/// explicit caller assertion of absence; this is not a complete feature
+/// extractor or the full EFF interaction scorer.
 pub fn evaluate(
     receptor: &[FerrumAtom],
     ligand: &[FerrumAtom],
     rec_features: &InteractionFeatures,
     lig_features: &InteractionFeatures,
 ) -> Result<InteractionEvaluation, EvalError> {
-    let rec_centers = validate_features(receptor, rec_features)?;
-    let lig_centers = validate_features(ligand, lig_features)?;
-    let hydro_switch = QuinticSwitch::new(3.5, 4.5)?;
-    // EFF uses a switch on squared distance for group electrostatics.
-    let charge_switch = QuinticSwitch::new(64.0, 100.0)?;
-    let mut hydrophobic = 0.0;
-    let mut screened_formal_charge = 0.0;
-    let mut gradients = vec![Vec3::ZERO; ligand.len()];
-    for &i in &lig_features.hydrophobes {
-        let mut log_unoccupied = 0.0;
-        let mut log_gradient = Vec3::ZERO;
-        for &j in &rec_features.hydrophobes {
-            let delta = ligand[i].position - receptor[j].position;
-            let r = delta.norm();
-            if !r.is_finite() {
-                return Err(EvalError::NonFinite("hydrophobe distance"));
-            }
-            let (q, dq) = hydro_switch.value_and_derivative(r);
-            let scaled = OCCUPANCY_FACTOR * q.clamp(0.0, 1.0);
-            log_unoccupied += (-scaled).ln_1p();
-            if dq != 0.0 {
-                log_gradient =
-                    log_gradient + delta * (-OCCUPANCY_FACTOR * dq / (r * (1.0 - scaled)));
-            }
-        }
-        hydrophobic += 0.25 * log_unoccupied.exp_m1();
-        gradients[i] = gradients[i] + log_gradient * (0.25 * log_unoccupied.exp());
-    }
-    for (i, group) in lig_features.charge_groups.iter().enumerate() {
-        let mut group_gradient = Vec3::ZERO;
-        for (j, rec_group) in rec_features.charge_groups.iter().enumerate() {
-            let delta = lig_centers[i] - rec_centers[j];
-            let r2 = delta.norm_sq();
-            if !r2.is_finite() {
-                return Err(EvalError::NonFinite("charge group distance"));
-            }
-            if r2 >= 100.0 {
-                continue;
-            }
-            let rho = (r2 + 0.75_f64.powi(2)).sqrt();
-            let amplitude = (332.06371 / 78.5) * f64::from(group.charge * rec_group.charge);
-            let raw = amplitude * (-0.127 * rho).exp() / rho;
-            let (s, ds) = charge_switch.value_and_derivative(r2);
-            screened_formal_charge += s * raw;
-            group_gradient =
-                group_gradient + delta * (2.0 * ds * raw - s * raw * (0.127 + 1.0 / rho) / rho);
-        }
-        for &(atom, weight) in &group.members {
-            gradients[atom] = gradients[atom] + group_gradient * weight;
-        }
-    }
-    let hydrogen_bond =
-        hydrogen_bond_energy(receptor, ligand, rec_features, lig_features, &mut gradients)?;
-    if !hydrophobic.is_finite()
-        || !hydrogen_bond.is_finite()
-        || !screened_formal_charge.is_finite()
-        || gradients.iter().any(|g| !g.is_finite())
-    {
-        return Err(EvalError::NonFinite("FerrumScore interaction evaluation"));
-    }
+    let plan = PreparedInteractions::new(receptor, ligand.len(), rec_features, lig_features)?;
+    let positions: Vec<Vec3> = ligand.iter().map(|a| a.position).collect();
+    let mut ligand_gradients = vec![Vec3::ZERO; ligand.len()];
+    let terms = plan.evaluate_into(&positions, &mut ligand_gradients)?;
     Ok(InteractionEvaluation {
-        hydrophobic,
-        hydrogen_bond,
-        screened_formal_charge,
-        ligand_gradients: gradients,
+        hydrophobic: terms.hydrophobic,
+        hydrogen_bond: terms.hydrogen_bond,
+        screened_formal_charge: terms.screened_formal_charge,
+        ligand_gradients,
     })
 }
 
@@ -274,13 +385,13 @@ struct SiteFrame {
     norm: f64,
 }
 
-fn site_frame(atoms: &[FerrumAtom], site: &HbondSite) -> SiteFrame {
-    let p = atoms[site.atom].position;
+fn site_frame(positions: &[Vec3], site: &HbondSite) -> SiteFrame {
+    let p = positions[site.atom];
     let mut sum = Vec3::ZERO;
     let mut bonds = Vec::with_capacity(site.neighbors.len());
     let mut bond_quality = 1.0;
     for &n in &site.neighbors {
-        let b = p - atoms[n].position;
+        let b = p - positions[n];
         let length = b.norm();
         let (q, dq) = q5((length - BOND_QUALITY_ZERO_BELOW)
             / (BOND_QUALITY_FULL_ABOVE - BOND_QUALITY_ZERO_BELOW));
@@ -350,6 +461,7 @@ fn frame_backprop(
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
 struct ReceptorSite {
     position: Vec3,
     direction: Vec3,
@@ -357,13 +469,13 @@ struct ReceptorSite {
     target_cosine: f64,
 }
 
-fn receptor_sites(atoms: &[FerrumAtom], sites: &[HbondSite]) -> Vec<ReceptorSite> {
+fn receptor_sites(positions: &[Vec3], sites: &[HbondSite]) -> Vec<ReceptorSite> {
     sites
         .iter()
         .filter_map(|site| {
-            let frame = site_frame(atoms, site);
+            let frame = site_frame(positions, site);
             frame.valid.then(|| ReceptorSite {
-                position: atoms[site.atom].position,
+                position: positions[site.atom],
                 direction: frame.direction,
                 quality: frame.quality,
                 target_cosine: site.target_cosine,
@@ -460,15 +572,14 @@ fn row_coefficients(weights: &[f64]) -> (f64, Vec<f64>) {
 
 /// Ligand donors saturate over receptor acceptors; receptor donors saturate
 /// over ligand acceptors. Both directions follow the pinned reference.
-fn hydrogen_bond_energy(
-    receptor: &[FerrumAtom],
-    ligand: &[FerrumAtom],
-    rec: &InteractionFeatures,
-    lig: &InteractionFeatures,
+fn hydrogen_bond_energy_impl(
+    plan: &PreparedInteractions,
+    ligand: &[Vec3],
     gradients: &mut [Vec3],
-) -> Result<f64, EvalError> {
-    let rec_donors = receptor_sites(receptor, &rec.hbond.donors);
-    let rec_acceptors = receptor_sites(receptor, &rec.hbond.acceptors);
+) -> f64 {
+    let rec_donors = &plan.receptor_donors;
+    let rec_acceptors = &plan.receptor_acceptors;
+    let lig = &plan.ligand;
     let mut energy = 0.0;
 
     let lig_donors: Vec<(&HbondSite, SiteFrame)> = lig
@@ -479,7 +590,7 @@ fn hydrogen_bond_energy(
         .filter(|(_, f)| f.valid)
         .collect();
     for (site, frame) in &lig_donors {
-        let position = ligand[site.atom].position;
+        let position = ligand[site.atom];
         let pairs: Vec<PairWeight> = rec_acceptors
             .iter()
             .filter_map(|r| pair_weight(position, frame, site.target_cosine, true, r))
@@ -514,20 +625,14 @@ fn hydrogen_bond_energy(
         };
         lig_acceptors.len()
     ];
-    for donor in &rec_donors {
+    for donor in rec_donors {
         // Pair weights of this receptor donor with every ligand acceptor.
         let pairs: Vec<(usize, PairWeight)> = lig_acceptors
             .iter()
             .enumerate()
             .filter_map(|(i, (site, frame))| {
-                pair_weight(
-                    ligand[site.atom].position,
-                    frame,
-                    site.target_cosine,
-                    false,
-                    donor,
-                )
-                .map(|p| (i, p))
+                pair_weight(ligand[site.atom], frame, site.target_cosine, false, donor)
+                    .map(|p| (i, p))
             })
             .collect();
         let weights: Vec<f64> = pairs.iter().map(|(_, p)| p.weight).collect();
@@ -543,5 +648,5 @@ fn hydrogen_bond_energy(
     for ((site, frame), acc) in lig_acceptors.iter().zip(&accumulators) {
         frame_backprop(site.atom, frame, acc.g_direction, acc.g_quality, gradients);
     }
-    Ok(energy)
+    energy
 }

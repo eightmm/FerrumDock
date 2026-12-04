@@ -18,6 +18,7 @@ pub mod ad4_map;
 pub mod custom;
 pub mod ferrum;
 pub mod ferrum_interactions;
+pub mod ferrum_pose;
 pub mod grid;
 pub mod grid_binning;
 pub mod molecular;

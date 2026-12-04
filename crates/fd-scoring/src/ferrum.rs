@@ -109,9 +109,31 @@ struct PairValue {
     derivative: f64,
 }
 
+/// Element-pair mixing, resolved once: `xx = x_a x_b`, `depth = sqrt(d_a d_b)`
+/// and the intermolecular steric barrier window. Values use the same operation
+/// order as the per-pair expressions they replace.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PairParameters {
+    xx: f64,
+    depth: f64,
+    barrier_safe: f64,
+    barrier_switch: QuinticSwitch,
+}
+
+impl PairParameters {
+    fn new(a: ElementParameters, b: ElementParameters) -> Result<Self, EvalError> {
+        let safe = 0.8 * (a.radius + b.radius);
+        Ok(Self {
+            xx: a.x * b.x,
+            depth: (a.depth * b.depth).sqrt(),
+            barrier_safe: safe,
+            barrier_switch: QuinticSwitch::new(safe, safe + 0.5)?,
+        })
+    }
+}
+
 fn pair(
-    a: ElementParameters,
-    b: ElementParameters,
+    p: &PairParameters,
     r: f64,
     scale: f64,
     inter: bool,
@@ -126,8 +148,8 @@ fn pair(
     let mut result = PairValue::default();
     if r < switch.r_off() {
         let rho2 = r * r + 0.75_f64.powi(2);
-        let ratio6 = (a.x * b.x / rho2).powi(3);
-        let depth = (a.depth * b.depth).sqrt() * scale;
+        let ratio6 = (p.xx / rho2).powi(3);
+        let depth = p.depth * scale;
         let rep = depth * ratio6 * ratio6;
         let att = -2.0 * depth * ratio6;
         let (s, ds) = switch.value_and_derivative(r);
@@ -136,10 +158,9 @@ fn pair(
         result.derivative = ds * (rep + att) - s * r / rho2 * (12.0 * rep + 6.0 * att);
     }
     if inter {
-        let safe = 0.8 * (a.radius + b.radius);
-        let barrier_switch = QuinticSwitch::new(safe, safe + 0.5)?;
+        let barrier_switch = &p.barrier_switch;
         if r < barrier_switch.r_off() {
-            let z = (safe - r) / 0.1;
+            let z = (p.barrier_safe - r) / 0.1;
             // Stable softplus and sigmoid for positive and negative z.
             let penetration = 0.1 * (z.max(0.0) + (-z.abs()).exp().ln_1p());
             let sigmoid = if z >= 0.0 {
@@ -157,60 +178,161 @@ fn pair(
     Ok(result)
 }
 
+/// Immutable S0 evaluation plan: the rigid receptor, ligand element identity,
+/// resolved element-pair mixing and the checked intra-pair membership are
+/// built once; each pose then only supplies ligand heavy-atom coordinates.
+/// Receptor and ligand rows stay in their prepared heavy-atom order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreparedPhysical {
+    receptor_positions: Vec<Vec3>,
+    receptor_types: Vec<usize>,
+    ligand_types: Vec<usize>,
+    type_count: usize,
+    table: Vec<PairParameters>,
+    intra_pairs: Vec<IntraPair>,
+    switch: QuinticSwitch,
+}
+
+impl PreparedPhysical {
+    /// Validate elements, coordinates and intra-pair membership. Ligand
+    /// coordinates in `ligand` are checked only for finiteness here; poses are
+    /// validated again on every [`Self::evaluate_into`].
+    pub fn new(
+        receptor: &[FerrumAtom],
+        ligand: &[FerrumAtom],
+        intra_pairs: &[IntraPair],
+    ) -> Result<Self, EvalError> {
+        let rec = validated_parameters(receptor)?;
+        let lig = validated_parameters(ligand)?;
+        let switch = QuinticSwitch::new(6.0, 8.0)?;
+        let mut seen = BTreeSet::new();
+        for p in intra_pairs {
+            if p.a >= ligand.len() || p.b >= ligand.len() || p.a == p.b {
+                return Err(EvalError::InvalidInput("invalid FerrumScore intra pair"));
+            }
+            if !seen.insert((p.a.min(p.b), p.a.max(p.b))) {
+                return Err(EvalError::InvalidInput("duplicate FerrumScore intra pair"));
+            }
+        }
+        let mut numbers: Vec<u8> = receptor
+            .iter()
+            .chain(ligand)
+            .map(|a| a.atomic_number)
+            .collect();
+        numbers.sort_unstable();
+        numbers.dedup();
+        let type_of = |z: u8| numbers.binary_search(&z).expect("collected element");
+        let mut representative = vec![None; numbers.len()];
+        for (atom, params) in receptor.iter().zip(&rec).chain(ligand.iter().zip(&lig)) {
+            representative[type_of(atom.atomic_number)] = Some(*params);
+        }
+        let type_count = numbers.len();
+        let mut table = Vec::with_capacity(type_count * type_count);
+        for a in &representative {
+            for b in &representative {
+                table.push(PairParameters::new(
+                    a.expect("every type has an atom"),
+                    b.expect("every type has an atom"),
+                )?);
+            }
+        }
+        Ok(Self {
+            receptor_positions: receptor.iter().map(|a| a.position).collect(),
+            receptor_types: receptor.iter().map(|a| type_of(a.atomic_number)).collect(),
+            ligand_types: ligand.iter().map(|a| type_of(a.atomic_number)).collect(),
+            type_count,
+            table,
+            intra_pairs: intra_pairs.to_vec(),
+            switch,
+        })
+    }
+
+    pub fn ligand_len(&self) -> usize {
+        self.ligand_types.len()
+    }
+
+    /// Terms and `dE/dx` of the five S0 components at `ligand` heavy-atom
+    /// positions. `gradients` is overwritten and must have `ligand_len()`
+    /// entries; no allocation happens per call.
+    pub fn evaluate_into(
+        &self,
+        ligand: &[Vec3],
+        gradients: &mut [Vec3],
+    ) -> Result<PhysicalTerms, EvalError> {
+        if ligand.len() != self.ligand_types.len() || gradients.len() != ligand.len() {
+            return Err(EvalError::Dimension {
+                expected: self.ligand_types.len(),
+                actual: ligand.len().min(gradients.len()),
+            });
+        }
+        if ligand.iter().any(|p| !p.is_finite()) {
+            return Err(EvalError::NonFinite("FerrumScore position"));
+        }
+        let n = self.type_count;
+        let mut terms = PhysicalTerms::default();
+        gradients.fill(Vec3::ZERO);
+        for (i, &l) in ligand.iter().enumerate() {
+            let row = self.ligand_types[i] * n;
+            for (j, &p) in self.receptor_positions.iter().enumerate() {
+                let delta = l - p;
+                let r = delta.norm();
+                let v = pair(
+                    &self.table[row + self.receptor_types[j]],
+                    r,
+                    1.0,
+                    true,
+                    &self.switch,
+                )?;
+                terms.inter_lj_repulsive += v.repulsive;
+                terms.inter_lj_attractive += v.attractive;
+                terms.inter_steric_barrier += v.barrier;
+                gradients[i] = gradients[i] + delta * (v.derivative / r);
+            }
+        }
+        for p in &self.intra_pairs {
+            let delta = ligand[p.a] - ligand[p.b];
+            let r = delta.norm();
+            let scale = match p.scale {
+                IntraScale::Nonbonded => 1.0,
+                IntraScale::OneFour => 0.5,
+            };
+            let v = pair(
+                &self.table[self.ligand_types[p.a] * n + self.ligand_types[p.b]],
+                r,
+                scale,
+                false,
+                &self.switch,
+            )?;
+            terms.intra_lj_repulsive += v.repulsive;
+            terms.intra_lj_attractive += v.attractive;
+            let g = delta * (v.derivative / r);
+            gradients[p.a] = gradients[p.a] + g;
+            gradients[p.b] = gradients[p.b] - g;
+        }
+        if !terms.total().is_finite() || gradients.iter().any(|g| !g.is_finite()) {
+            return Err(EvalError::NonFinite("FerrumScore physical evaluation"));
+        }
+        Ok(terms)
+    }
+}
+
 /// FP64 direct reference. The rigid receptor has no returned gradients.
 /// Intra-pair membership is explicit: the chemistry layer excludes 1-2/1-3
 /// and fixed-distance pairs; variable 1-4 pairs receive scale 0.5.
 /// No hidden crystal reference, box penalty, torsion correction or XS typing.
+/// One-shot wrapper over [`PreparedPhysical`].
 pub fn evaluate_s0(
     receptor: &[FerrumAtom],
     ligand: &[FerrumAtom],
     intra_pairs: &[IntraPair],
 ) -> Result<PhysicalEvaluation, EvalError> {
-    let rec = validated_parameters(receptor)?;
-    let lig = validated_parameters(ligand)?;
-    let switch = QuinticSwitch::new(6.0, 8.0)?;
-    let mut seen = BTreeSet::new();
-    for p in intra_pairs {
-        if p.a >= ligand.len() || p.b >= ligand.len() || p.a == p.b {
-            return Err(EvalError::InvalidInput("invalid FerrumScore intra pair"));
-        }
-        if !seen.insert((p.a.min(p.b), p.a.max(p.b))) {
-            return Err(EvalError::InvalidInput("duplicate FerrumScore intra pair"));
-        }
-    }
-    let mut terms = PhysicalTerms::default();
-    let mut gradients = vec![Vec3::ZERO; ligand.len()];
-    for (i, l) in ligand.iter().enumerate() {
-        for (j, p) in receptor.iter().enumerate() {
-            let delta = l.position - p.position;
-            let r = delta.norm();
-            let v = pair(lig[i], rec[j], r, 1.0, true, &switch)?;
-            terms.inter_lj_repulsive += v.repulsive;
-            terms.inter_lj_attractive += v.attractive;
-            terms.inter_steric_barrier += v.barrier;
-            gradients[i] = gradients[i] + delta * (v.derivative / r);
-        }
-    }
-    for p in intra_pairs {
-        let delta = ligand[p.a].position - ligand[p.b].position;
-        let r = delta.norm();
-        let scale = match p.scale {
-            IntraScale::Nonbonded => 1.0,
-            IntraScale::OneFour => 0.5,
-        };
-        let v = pair(lig[p.a], lig[p.b], r, scale, false, &switch)?;
-        terms.intra_lj_repulsive += v.repulsive;
-        terms.intra_lj_attractive += v.attractive;
-        let g = delta * (v.derivative / r);
-        gradients[p.a] = gradients[p.a] + g;
-        gradients[p.b] = gradients[p.b] - g;
-    }
-    if !terms.total().is_finite() || gradients.iter().any(|g| !g.is_finite()) {
-        return Err(EvalError::NonFinite("FerrumScore physical evaluation"));
-    }
+    let plan = PreparedPhysical::new(receptor, ligand, intra_pairs)?;
+    let positions: Vec<Vec3> = ligand.iter().map(|a| a.position).collect();
+    let mut ligand_gradients = vec![Vec3::ZERO; ligand.len()];
+    let terms = plan.evaluate_into(&positions, &mut ligand_gradients)?;
     Ok(PhysicalEvaluation {
         terms,
-        ligand_gradients: gradients,
+        ligand_gradients,
     })
 }
 
