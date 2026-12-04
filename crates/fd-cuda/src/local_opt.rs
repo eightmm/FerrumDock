@@ -712,6 +712,7 @@ struct LocalOptCudaResources {
     functions: [crate::CudaFunction; 4],
     /// Cooperative warp kernels (`opt00`, `opt01`).
     warp_functions: [crate::CudaFunction; 2],
+    block_functions: [crate::CudaFunction; 2],
     stream: crate::CudaStream,
     upload_begin: crate::CudaEvent,
     begin: crate::CudaEvent,
@@ -906,6 +907,10 @@ impl GpuLocalOptWorkspace {
             context.function(CudaLocalOptimizerVariant::ALL[2].kernel_name())?,
             context.function(CudaLocalOptimizerVariant::ALL[3].kernel_name())?,
         ];
+        let block_functions = [
+            context.function("fd_vina_local_opt_bfgs_block_f32")?,
+            context.function("fd_vina_local_opt_lbfgs_block_f32")?,
+        ];
         let warp_functions = [
             context.function("fd_vina_local_opt_bfgs_warp_f32")?,
             context.function("fd_vina_local_opt_lbfgs_warp_f32")?,
@@ -948,6 +953,7 @@ impl GpuLocalOptWorkspace {
         let cuda = LocalOptCudaResources {
             functions,
             warp_functions,
+            block_functions,
             stream,
             begin: crate::CudaEvent::create(Arc::clone(&context))?,
             upload_begin: crate::CudaEvent::create(Arc::clone(&context))?,
@@ -1112,6 +1118,15 @@ impl GpuLocalOptWorkspace {
             let start = Instant::now();
             let function = match mapping {
                 crate::GridKernelMapping::ThreadPerPose => &cuda.functions[variant as usize],
+                crate::GridKernelMapping::BlockPerPose => match variant {
+                    CudaLocalOptimizerVariant::Opt00Bfgs => &cuda.block_functions[0],
+                    CudaLocalOptimizerVariant::Opt01Lbfgs => &cuda.block_functions[1],
+                    _ => {
+                        return Err(CudaError::InvalidInput(
+                            "block-per-pose mapping requires opt00 or opt01",
+                        ))
+                    }
+                },
                 crate::GridKernelMapping::WarpPerPose => match variant {
                     CudaLocalOptimizerVariant::Opt00Bfgs => &cuda.warp_functions[0],
                     CudaLocalOptimizerVariant::Opt01Lbfgs => &cuda.warp_functions[1],
@@ -3090,7 +3105,7 @@ pub(crate) mod tests {
     #[test]
     #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
     fn live_gpu_local_opt_reuses_staging_across_batch_sizes_and_errors() {
-        use crate::GridKernelMapping::{ThreadPerPose, WarpPerPose};
+        use crate::GridKernelMapping::{BlockPerPose, ThreadPerPose, WarpPerPose};
         use CudaLocalOptimizerVariant as V;
 
         let (header, values) = build_synthetic_grid();
@@ -3118,19 +3133,20 @@ pub(crate) mod tests {
                     "pose batch exceeds workspace max_batch_size"
                 ))
             ));
-            for mapping in [ThreadPerPose, WarpPerPose] {
+            for mapping in [ThreadPerPose, WarpPerPose, BlockPerPose] {
                 for variant in V::ALL {
                     let mut run = |batch: &[LocalOptPoseF32]| {
                         workspace.minimize_batch_with_variant_and_mapping(
                             &grid, variant, mapping, batch, options, params,
                         )
                     };
-                    if mapping == WarpPerPose
+                    if mapping != ThreadPerPose
                         && matches!(variant, V::Opt02CautiousLbfgs | V::Opt03Adadelta)
                     {
-                        assert!(matches!(run(&poses[..capacity]), Err(CudaError::InvalidInput(
-                            "warp-per-pose mapping is only supported for OPT-00 BFGS and OPT-01 L-BFGS"
-                        ))));
+                        assert!(matches!(
+                            run(&poses[..capacity]),
+                            Err(CudaError::InvalidInput(_))
+                        ));
                         continue;
                     }
                     let expected = run(&poses[..capacity]).unwrap();
@@ -4047,6 +4063,32 @@ pub(crate) mod tests {
                     c.total,
                     c.termination
                 );
+            }
+            // Reuse the FP64 reference and the fixture's existing tolerance for the
+            // four-warp solver. Include both real ligand topologies and both scorers.
+            if matches!(variant, V::Opt00Bfgs | V::Opt01Lbfgs) {
+                let block = ws
+                    .minimize_batch_with_variant_and_mapping(
+                        case.grid,
+                        variant,
+                        crate::GridKernelMapping::BlockPerPose,
+                        &case.poses,
+                        short,
+                        params,
+                    )
+                    .unwrap();
+                for (idx, (start, actual)) in case.poses.iter().zip(&block.results).enumerate() {
+                    let reference = cpu(start, short);
+                    assert!(
+                        (f64::from(actual.total_energy) - reference.total).abs() <= case.short_tol,
+                        "{} {variant:?} block pose {idx}: gpu {} vs cpu {}",
+                        case.name,
+                        actual.total_energy,
+                        reference.total
+                    );
+                    assert_ne!(actual.termination, LocalOptTermination::NumericalFailure);
+                    assert!(actual.evaluations <= short.max_evaluations);
+                }
             }
             let (mut max_long, mut max_rmsd, mut max_self) = (0.0f64, 0.0f64, 0.0f64);
             let (mut sum_gpu, mut sum_cpu) = (0.0f64, 0.0f64);

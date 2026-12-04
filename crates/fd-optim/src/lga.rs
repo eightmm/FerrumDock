@@ -21,11 +21,13 @@
 //! never coincide with `mc-chains` or `csa` streams.
 
 use crate::mc_search::{
-    derive_stream_rng, CandidatePose, LocalTermination, McSearchResult, Pcg64, PoseEnergy,
-    PoseSearchEvaluator, RngPhase, SearchAccounting, SearchBoxBounds, SearchConfig, SearchError,
-    SearchStopReason,
+    derive_stream_rng, CandidatePose, LocalTermination, McSearchResult, Pcg64, PopulationMode,
+    PoseEnergy, PoseSearchEvaluator, RngPhase, SearchAccounting, SearchBoxBounds, SearchConfig,
+    SearchError, SearchStopReason,
 };
-use crate::rmsd::{cluster_top_k, ClusteringConfig, DiversePoseCandidate};
+use crate::rmsd::{
+    cluster_top_k, ordered_for_clustering, ClusteringConfig, DiversePoseCandidate, RmsdMetric,
+};
 use fd_core::{wrap_angle_pi, EvalError, Pose, UnitQuaternion, Vec3};
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -120,6 +122,45 @@ fn fitness_order(a: &CandidatePose, b: &CandidatePose) -> std::cmp::Ordering {
     b.feasible
         .cmp(&a.feasible)
         .then_with(|| objective_order(a, b))
+}
+
+fn cluster_archive<E: PoseSearchEvaluator + ?Sized>(
+    evaluator: &E,
+    archive: &[CandidatePose],
+    cfg: &ClusteringConfig,
+) -> Result<Vec<CandidatePose>, SearchError> {
+    let selector = evaluator
+        .population_diversity()
+        .filter(|_| matches!(cfg.metric, RmsdMetric::DirectAtomOrder));
+    let Some(selector) = selector else {
+        return Ok(cluster_top_k(archive, cfg)?);
+    };
+    let ordered = ordered_for_clustering(archive, cfg)?;
+    if ordered.is_empty() {
+        return Ok(Vec::new());
+    }
+    let updates = selector.select(
+        PopulationMode::OrderedArchive,
+        &ordered,
+        0,
+        cfg.max_modes.min(ordered.len()),
+        cfg.rmsd_cutoff,
+    )?;
+    if updates.len() != ordered.len() {
+        return Err(SearchError::EvaluatorMismatch("archive decision count"));
+    }
+    let mut kept = Vec::new();
+    for (candidate, slot) in ordered.into_iter().zip(updates) {
+        if let Some(slot) = slot {
+            if slot != kept.len() || slot >= cfg.max_modes {
+                return Err(SearchError::EvaluatorMismatch(
+                    "invalid archive selection slot",
+                ));
+            }
+            kept.push(candidate.clone());
+        }
+    }
+    Ok(kept)
 }
 
 fn sample_initial_pose(
@@ -435,7 +476,7 @@ pub fn run_lga_search<E: PoseSearchEvaluator + ?Sized>(
                     energy_window: search.energy_window,
                     metric: search.rmsd_metric.clone(),
                 };
-                *archive = cluster_top_k(archive, &prune_cfg)?;
+                *archive = cluster_archive(evaluator, archive, &prune_cfg)?;
             }
         }
         Ok(())
@@ -604,7 +645,7 @@ pub fn run_lga_search<E: PoseSearchEvaluator + ?Sized>(
         energy_window: search.energy_window,
         metric: search.rmsd_metric.clone(),
     };
-    let candidates = cluster_top_k(&archive, &final_cfg)?;
+    let candidates = cluster_archive(evaluator, &archive, &final_cfg)?;
     run.acct.cancelled = cancelled;
     let stop_reason = if cancelled {
         SearchStopReason::Cancelled

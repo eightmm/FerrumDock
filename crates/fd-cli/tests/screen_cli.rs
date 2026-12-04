@@ -964,6 +964,81 @@ fn live_two_device_screen_preserves_task_identity() {
     for id in ["a", "b", "c", "d"] {
         assert_task_artifacts(&out, id);
     }
+    let dynamic = dir.join("dynamic");
+    let output = screen(
+        &manifest,
+        &dynamic,
+        &[
+            &FAST[..],
+            &[
+                "--backend",
+                "cuda",
+                "--devices",
+                "0,1",
+                "--device-schedule",
+                "dynamic",
+                "--max-inflight",
+                "1",
+                "--prep-prefetch",
+            ],
+        ]
+        .concat(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let batch = fs::read_to_string(dynamic.join("batch_manifest.json")).unwrap();
+    assert!(batch.contains(r#""routing": "dynamic-work-queue""#));
+    let rows = summary_rows(&dynamic);
+    assert_eq!(rows.len(), 4);
+    // Compare on the actual ordinal for each task. Different GPU models can
+    // legitimately produce different floating-point trajectories.
+    for ordinal in ["0", "1"] {
+        let single = dir.join(format!("ordinal-{ordinal}"));
+        let output = screen(
+            &manifest,
+            &single,
+            &[
+                &FAST[..],
+                &[
+                    "--backend",
+                    "cuda",
+                    "--device-ordinal",
+                    ordinal,
+                    "--max-inflight",
+                    "1",
+                ],
+            ]
+            .concat(),
+        );
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        for (row, id) in rows.iter().zip(["a", "b", "c", "d"]) {
+            assert_eq!(row["task_id"], id);
+            let task_dir = Path::new("tasks").join(id);
+            let run = fs::read_to_string(dynamic.join(&task_dir).join("manifest.json")).unwrap();
+            let assigned = manifest_ms(&run, "device_ordinal");
+            assert!(
+                assigned == 0.0 || assigned == 1.0,
+                "invalid ordinal {assigned}"
+            );
+            if assigned != ordinal.parse::<f64>().unwrap() {
+                continue;
+            }
+            for name in ["scores.tsv", "poses.pdbqt", "poses.sdf"] {
+                let path = task_dir.join(name);
+                assert_eq!(
+                    fs::read(dynamic.join(&path)).unwrap(),
+                    fs::read(single.join(&path)).unwrap()
+                );
+            }
+        }
+    }
     let _ = fs::remove_dir_all(dir);
 }
 
@@ -1543,4 +1618,220 @@ fn screen_refine_direct_applies_and_validates_flags() {
     assert_eq!(bad_mode.status.code(), Some(2));
     assert!(!bad.exists());
     let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn ragged_mc_rejects_incompatible_search_before_opening_manifest() {
+    let cases: &[&[&str]] = &[
+        &["--backend", "cpu"],
+        &["--backend", "cuda", "--cuda-mapping", "block"],
+        &["--backend", "cuda", "--optimizer", "opt01"],
+        &["--backend", "cuda", "--search-strategy", "lga"],
+        &["--backend", "cuda", "--cuda-mapping", "warp"],
+    ];
+    for flags in cases {
+        let args = [
+            &[
+                "screen",
+                "--manifest",
+                "unused",
+                "--out-dir",
+                "unused",
+                "--ragged-mc",
+            ][..],
+            flags,
+        ]
+        .concat();
+        let output = bin(&args);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--ragged-mc"));
+    }
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU ordinal 0"]
+fn live_gpu_screen_ragged_mc_matches_solo_thread_bfgs() {
+    let dir = scratch("gpu-ragged-mc");
+    let manifest = write_manifest(
+        &dir,
+        &[
+            task(
+                "short",
+                "3ptb",
+                r#", "seed": 41, "mc_steps": 2, "local_evals": 32"#,
+            ),
+            // Different geometry and different chain/local/proposal budgets, same receptor frame.
+            task(
+                "long",
+                "1stp",
+                r#", "seed": 42, "exhaustiveness": 5, "mc_steps": 5, "local_evals": 64"#,
+            )
+            .replace(
+                &complex_file("1stp", "receptor.fdmol"),
+                &complex_file("3ptb", "receptor.fdmol"),
+            )
+            .replace(
+                &complex_file("1stp", "box.json"),
+                &complex_file("3ptb", "box.json"),
+            ),
+        ],
+    );
+    for (label, flags) in [
+        ("host", &["--cuda-mapping", "thread"][..]),
+        (
+            "resident-bfgs",
+            &["--resident-mc", "--optimizer", "opt00"][..],
+        ),
+        (
+            "resident-lbfgs",
+            &["--resident-mc", "--optimizer", "opt01"][..],
+        ),
+    ] {
+        let common = [&["--backend", "cuda", "--spacing", "0.5"][..], flags].concat();
+        let solo = dir.join(format!("solo-{label}"));
+        let batch = dir.join(format!("mixed-{label}"));
+        let baseline = screen(
+            &manifest,
+            &solo,
+            &[&common[..], &["--max-inflight", "1"]].concat(),
+        );
+        assert!(
+            baseline.status.success(),
+            "{}",
+            String::from_utf8_lossy(&baseline.stderr)
+        );
+        let mixed = screen(
+            &manifest,
+            &batch,
+            &[&common[..], &["--max-inflight", "2", "--ragged-mc"]].concat(),
+        );
+        assert!(
+            mixed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&mixed.stderr)
+        );
+        assert_eq!(stdout_count(&mixed, "grid_cache_misses"), 1);
+        assert!(stdout_count(&mixed, "packed_launches") >= 2);
+        assert_eq!(stdout_count(&mixed, "packed_tasks"), 2);
+        for (a, b) in summary_rows(&solo).iter().zip(summary_rows(&batch)) {
+            for field in [
+                "task_id",
+                "best_reported_score",
+                "total_evaluations",
+                "modes_written",
+            ] {
+                assert_eq!(a[field], b[field], "{field}");
+            }
+            for artifact in ["scores.tsv", "poses.sdf", "poses.pdbqt"] {
+                let path = Path::new("tasks").join(&a["task_id"]).join(artifact);
+                assert_eq!(
+                    fs::read(solo.join(&path)).unwrap(),
+                    fs::read(batch.join(path)).unwrap(),
+                    "{artifact}"
+                );
+            }
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn device_diversity_rejects_incompatible_search_before_cuda_discovery() {
+    let dir = scratch("population-flags");
+    let manifest = write_manifest(&dir, &[task("one", "3ptb", "")]);
+    for args in [
+        vec!["--device-diversity", "--search-strategy", "csa"],
+        vec![
+            "--device-diversity",
+            "--backend",
+            "cuda",
+            "--search-strategy",
+            "mc",
+        ],
+        vec![
+            "--device-diversity",
+            "--backend",
+            "cuda",
+            "--search-strategy",
+            "lga",
+            "--rmsd-metric",
+            "symmetry",
+        ],
+    ] {
+        let output = screen(&manifest, &dir.join("unwritten"), &args);
+        assert_eq!(output.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&output.stderr).contains("--device-diversity requires"));
+        assert!(!dir.join("unwritten/batch_manifest.json").exists());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires one visible NVIDIA device"]
+fn live_population_diversity_matches_host_for_both_strategies() {
+    let dir = scratch("population-parity");
+    let manifest = write_manifest(
+        &dir,
+        &[
+            task("seed-42", "3ptb", r#", "seed":42"#),
+            task("seed-43", "3ptb", r#", "seed":43"#),
+        ],
+    );
+    for strategy in ["csa", "lga"] {
+        let common = [
+            "--backend",
+            "cuda",
+            "--search-strategy",
+            strategy,
+            "--exhaustiveness",
+            "4",
+            "--mc-steps",
+            "16",
+            "--local-evals",
+            "32",
+            "--num-modes",
+            "3",
+            "--spacing",
+            "1.0",
+        ];
+        let reference = dir.join(format!("{strategy}-host"));
+        let device = dir.join(format!("{strategy}-device"));
+        for (out, flags) in [
+            (&reference, common.to_vec()),
+            (&device, [&common[..], &["--device-diversity"]].concat()),
+        ] {
+            let output = screen(&manifest, out, &flags);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        let actual = summary_rows(&device);
+        let expected = summary_rows(&reference);
+        assert_eq!(actual.len(), 2);
+        for (a, b) in actual.iter().zip(&expected) {
+            for field in [
+                "task_id",
+                "status",
+                "best_reported_score",
+                "total_evaluations",
+                "modes_written",
+            ] {
+                assert_eq!(a[field], b[field], "{strategy} {field}");
+            }
+            let id = &a["task_id"];
+            for name in ["scores.tsv", "poses.pdbqt", "poses.sdf"] {
+                let path = Path::new("tasks").join(id).join(name);
+                assert_eq!(
+                    fs::read(device.join(&path)).unwrap(),
+                    fs::read(reference.join(&path)).unwrap()
+                );
+            }
+            let run =
+                fs::read_to_string(device.join("tasks").join(id).join("manifest.json")).unwrap();
+            assert!(run.contains(r#""population_diversity": "cuda-direct-f64""#));
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
 }

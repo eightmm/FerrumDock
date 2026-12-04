@@ -173,16 +173,6 @@ fn incompatible_combinations_are_usage_errors_before_any_work() {
             "--init-sampler",
         ),
         (
-            vec![
-                "--backend",
-                "cuda",
-                "--resident-mc",
-                "--init-sampler",
-                "halton",
-            ],
-            "--init-sampler",
-        ),
-        (
             vec!["--backend", "cuda", "--precondition", "diagonal"],
             "--precondition",
         ),
@@ -378,6 +368,38 @@ fn halton_starts_are_deterministic_recorded_and_work_for_every_strategy() {
         );
         assert!(output.status.success(), "{strategy}: {}", stderr(&output));
         assert_finite_scores(&out);
+    }
+}
+
+#[test]
+#[ignore = "requires a physical CUDA GPU"]
+fn live_resident_halton_replays_the_explicit_cohort() {
+    let dir = scratch("resident-halton");
+    let first = dir.join("first");
+    let second = dir.join("second");
+    for out in [&first, &second] {
+        let output = dock(
+            out,
+            &[
+                "--backend",
+                "cuda",
+                "--resident-mc",
+                "--init-sampler",
+                "halton",
+            ],
+        );
+        assert!(output.status.success(), "{}", stderr(&output));
+        assert_eq!(
+            json_string(&manifest(out), "init_sampler").as_deref(),
+            Some("halton")
+        );
+        assert_finite_scores(out);
+    }
+    for name in ["scores.tsv", "poses.sdf", "poses.pdbqt"] {
+        assert_eq!(
+            fs::read(first.join(name)).unwrap(),
+            fs::read(second.join(name)).unwrap()
+        );
     }
 }
 

@@ -85,7 +85,7 @@ JIT-compiles the bundled `sm_75` PTX at runtime. Ordinary execution requires no
   plus multi-seed `--seeds S1,S2,...` or `--num-seeds N`
   (writing `<out-dir>/seeds/seed_<S>/` plus `multi_seed_summary.tsv` and
   `multi_seed_manifest.json`). CUDA uses Rust bundled PTX with `rust-bundled`
-  provenance. `--cuda-mapping auto|thread|warp` selects host-MC mapping;
+  provenance. `--cuda-mapping auto|thread|warp|block` selects host-MC mapping;
   `--resident-mc` opts into device-resident Monte Carlo execution (`opt00`/`opt01`),
   and multi-seed CUDA runs pack chains across seeds into bounded GPU launches
   with exact per-seed parity.
@@ -116,10 +116,15 @@ JIT-compiles the bundled `sm_75` PTX at runtime. Ordinary execution requires no
   torsion buckets, and packs compatible identical-ligand CUDA tasks under
   `--max-inflight` (`packed_launches`, `packed_tasks`) with exact parity against
   sequential execution. `--resident-mc` opts into single-device resident MC on
-  Rust bundled PTX (`opt00`/`opt01`). `--prep-prefetch` overlaps prepared-input loading and
+  Rust bundled PTX (`opt00`/`opt01`). `--ragged-mc` batches distinct ligand
+  topologies against a shared receptor grid. Combine it with `--resident-mc`
+  for device-resident chains. `--cuda-mapping block` assigns 128 threads to a
+  pose in host-controlled BFGS/L-BFGS. These mappings are experimental.
+  `--prep-prefetch` overlaps prepared-input loading and
   `--output-worker` overlaps artifact writing with docking. For CUDA,
-  `--device-ordinals` (alias `--devices`) selects devices and statically shards
-  work across multiple thread-owned CUDA sessions when given multiple ordinals.
+  `--device-ordinals` (alias `--devices`) selects thread-owned CUDA sessions. Static sharding is the
+  default. With `--device-schedule dynamic`, idle devices claim the next bounded
+  window of tasks and retain their receptor grids between windows.
   `--host-budget-mib` and `--device-budget-mib` are nominal scheduler budgets.
   Execution and scaling on two or more physical GPUs remain unverified.
   [Prepared prefetch](docs/prepared-prefetch.md), [Output worker](docs/output-worker.md),

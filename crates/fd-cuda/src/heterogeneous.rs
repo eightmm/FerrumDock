@@ -301,13 +301,19 @@ impl RaggedScratch {
         &mut self,
         range: &LigandRange,
         config_index: u32,
+        reserve_lbfgs: bool,
     ) -> Result<impl Iterator<Item = FdRaggedLocalOptPoseU32>, CudaError> {
         let dim = range.dof as usize;
         let overflow = || invalid("ragged local opt workspace size overflow");
         let vec_stride = dim.checked_mul(8).ok_or_else(overflow)?;
         // BFGS uses a dense Hessian. The kernel's homogeneous aux stride also
         // allows an L-BFGS ring, but the ragged entry always passes pose zero.
-        let aux_stride = dim.checked_mul(dim).ok_or_else(overflow)?;
+        let aux_stride = if reserve_lbfgs {
+            crate::local_opt::local_opt_aux_stride(dim)
+        } else {
+            dim.checked_mul(dim)
+        }
+        .ok_or_else(overflow)?;
         let count = range.chains.count;
         let reserve = |total: &mut usize, stride| {
             extend_count(
@@ -379,13 +385,25 @@ pub(crate) fn pack_ragged(
     profile: CudaScoringProfile,
     budget: u64,
 ) -> Result<RaggedPacking, CudaError> {
+    pack_ragged_with_history(tasks, profile, budget, false)
+}
+
+/// Resident opt01 uses the same descriptors with room for the full L-BFGS
+/// history for each chain, including small systems where it exceeds dim².
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
+pub(crate) fn pack_ragged_with_history(
+    tasks: &[LigandTask<'_>],
+    profile: CudaScoringProfile,
+    budget: u64,
+    reserve_lbfgs: bool,
+) -> Result<RaggedPacking, CudaError> {
     let mut plan = plan_packing(tasks, profile, None)?;
     let mut scratch = RaggedScratch::default();
     let groups = plan
         .ranges
         .iter()
         .enumerate()
-        .map(|(index, range)| scratch.extend(range, index as u32))
+        .map(|(index, range)| scratch.extend(range, index as u32, reserve_lbfgs))
         .collect::<Result<Vec<_>, _>>()?;
     let device_bytes = scratch.device_bytes(&plan)?;
     if device_bytes > budget {

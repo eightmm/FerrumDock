@@ -68,9 +68,9 @@ USAGE:
                   [--seed N] [--seeds S1,S2,...] [--num-seeds N]
                   [--exhaustiveness N] [--num-modes N]
                   [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N | --cpu N]
-                  [--search-strategy mc|lga|csa] [--rmsd-metric direct|symmetry]
+                  [--search-strategy mc|lga|csa] [--rmsd-metric direct|symmetry] [--device-diversity]
                   [--optimizer opt00|opt01|opt02|opt03] [--backend cpu|cuda]
-                  [--cuda-mapping auto|thread|warp] [--resident-mc]
+                  [--cuda-mapping auto|thread|warp|block] [--resident-mc]
                   [--scoring vina|vinardo] [--device-ordinal N] [--spacing ANGSTROM]
                   [--refine-direct none|rescore|minimize] [--refine-top-k N]
                   [--restraints-json PATH] [--init-sampler random|halton]
@@ -78,18 +78,19 @@ USAGE:
   ferrumdock dock --receptor-ensemble PATH --ligand-ensemble PATH --out-dir DIR
                   --mc-steps N --local-evals N
                   --ensemble-max-proposals N --ensemble-max-evaluations N
-                  [--ensemble-starts N] [--backend cpu|cuda] [--device-ordinal N]
+                  [--ensemble-starts N] [--backend cpu|cuda] [--device-ordinal N | --devices LIST]
+                  [--ensemble-workers N] [--resident-mc]
                   [--spacing ANGSTROM] [--num-modes N] [--seed N] [--cpu-threads N | --cpu N]
-  ferrumdock screen --manifest PATH --out-dir DIR [--backend cpu|cuda] [--resident-mc]
-                  [--cuda-mapping auto|thread|warp]
-                  [--search-strategy mc|lga|csa] [--rmsd-metric direct|symmetry]
+  ferrumdock screen --manifest PATH --out-dir DIR [--backend cpu|cuda] [--resident-mc] [--ragged-mc]
+                  [--cuda-mapping auto|thread|warp|block]
+                  [--search-strategy mc|lga|csa] [--rmsd-metric direct|symmetry] [--device-diversity]
                   [--optimizer opt00|opt01|opt02|opt03] [--scoring vina|vinardo]
                   [--seed N] [--exhaustiveness N] [--num-modes N]
                   [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N | --cpu N]
                   [--spacing ANGSTROM] [--refine-direct none|rescore|minimize]
                   [--refine-top-k N]
                   [--device-ordinal N | --device-ordinals N[,N...]]
-                  [--devices N[,N...]]
+                  [--devices N[,N...]] [--device-schedule static|dynamic]
                   [--max-inflight N] [--grid-cache-entries N] [--prep-prefetch] [--output-worker]
                   [--host-budget-mib N] [--device-budget-mib N] [--overwrite]
 
@@ -156,8 +157,8 @@ dock        Run single-complex global + local docking on prepared .fdmol inputs 
             --search-strategy mc|lga|csa selects global search (default mc).
             --rmsd-metric direct|symmetry selects
             heavy-atom RMSD for clustering and rmsd_from_best (default direct).
-            --cuda-mapping auto|thread|warp requires CUDA and selects the host-controlled
-            local-optimization mapping (default auto). Warp mapping requires opt00 or opt01.
+            --cuda-mapping auto|thread|warp|block requires CUDA and selects the host-controlled
+            local-optimization mapping (default auto). Warp and block mappings require opt00 or opt01.
             --resident-mc uses warp-per-chain mapping and requires CUDA, --search-strategy mc,
             optimizer opt00 or opt01, and --cuda-mapping auto or warp. --refine-direct
             none|rescore|minimize (default none) optionally re-evaluates or minimizes
@@ -166,26 +167,35 @@ dock        Run single-complex global + local docking on prepared .fdmol inputs 
             it requires --refine-direct rescore or minimize. CPU-only opt-ins (exit 2 with
             --backend cuda): --restraints-json PATH adds fd-restraints-v1 flat-bottom
             distance restraints to the search objective only (never to reported scores or
-            refinement); --init-sampler halton replaces random starts with a deterministic
-            scrambled Halton cohort (no initialization retries); --precondition diagonal
-            solves local optimizations in geometry-scaled coordinates (opt00|opt01 only).
+            refinement); --precondition diagonal solves local optimizations in geometry-scaled
+            coordinates (opt00|opt01 only). --init-sampler halton uses a deterministic scrambled
+            Halton cohort with one initialization attempt on CPU or CUDA --resident-mc.
             Defaults are unchanged: no restraints, random starts, no preconditioning.
             Double-ensemble docking uses prepared fdensemble-v1 manifests and their shared
-            box. It uses Vina scoring, host MC and opt00 with one chain per logical
+            box. It uses Vina scoring and opt00 with one MC chain per logical
             start (default one start per member pair). Explicit positive proposal and
             local evaluation counts and request-wide caps are required. --num-modes
-            caps the written poses. --cpu-threads (alias --cpu) applies to CPU docking.
-            --resident-mc is incompatible with explicit conformer starts.
+            caps the written poses. --ensemble-workers runs independent CPU starts against
+            one shared receptor grid within the --cpu-threads (alias --cpu) budget.
+            --devices partitions whole receptor groups across CUDA devices.
+            --resident-mc runs CUDA MC for the explicit conformer starts of each pair.
+            It packs starts of the same ligand and uses device RNG for proposals.
 screen      Prepared-input batch docking from a JSON task manifest into
             --out-dir/tasks/<task_id>/ plus batch_summary.tsv and batch_manifest.json.
             Receptor grids are cached by receptor, box, spacing, scoring, backend, and CUDA grid PTX.
             CUDA kernel mapping and --resident-mc use the same options as dock.
+            --ragged-mc runs host MC across mixed ligand layouts on one cached grid,
+            with CUDA thread-per-pose BFGS (opt00) for each initialization and proposal.
+            Combine the flags for ragged device-resident MC (opt00 or opt01) with one warp per chain.
             Supports --search-strategy mc|lga|csa and --rmsd-metric direct|symmetry.
+            Both dock and screen accept --device-diversity for CUDA CSA or LGA with direct
+            RMSD. The GPU selects CSA bank replacements or prunes the LGA candidate archive.
             --device-ordinals (alias --devices) validates a device list with the multi-GPU
             pool rules (non-empty, non-negative, unique, mutually exclusive with
             --device-ordinal). One ordinal runs on that device; 2+ ordinals start one
-            thread-owned CUDA session per visible ordinal (static sharding, results in
-            manifest order; an invisible ordinal is an exit-1 error, never a CPU fallback).
+            thread-owned CUDA session per visible ordinal. --device-schedule static (default)
+            partitions estimated work. With dynamic, idle devices claim bounded task windows.
+            Both modes report in manifest order. An invisible ordinal is an exit-1 error.
             --prep-prefetch overlaps one CPU prepared-input worker with docking;
             --output-worker overlaps CPU artifact writing with subsequent searches;
             resource budgets are nominal scheduler accounting, not RSS/VRAM guarantees.
@@ -304,7 +314,9 @@ fn status(args: &[String]) -> Result<(), CliError> {
             cuda.reason
         }
     );
-    println!("CUDA local mapping (--cuda-mapping auto|thread|warp): warp supports opt00 and opt01");
+    println!(
+        "CUDA local mapping (--cuda-mapping auto|thread|warp|block): warp and block support opt00 and opt01"
+    );
     println!("Vinardo scoring profile (--scoring vinardo): available");
     println!(
         "FerrumScore S0 (score-complex --scoring ferrum-s0): experimental CPU direct reference"
@@ -322,6 +334,8 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("Direct-sum pose refinement (dock/screen --refine-direct none|rescore|minimize [--refine-top-k N]): available");
     println!("Opt-in CPU dock search features (--restraints-json, --init-sampler halton, --precondition diagonal): available (CPU only; defaults unchanged)");
     println!("Search strategies (--search-strategy mc|lga|csa) and symmetry RMSD (--rmsd-metric symmetry): available");
+    println!("CUDA screen --ragged-mc: shared-grid mixed ligands with host opt00 or resident opt00/opt01");
+    println!("CUDA --device-diversity: direct-RMSD CSA bank and LGA archive decisions; host-controlled reproduction and rounds");
     println!("CPU dock/screen evaluators reuse validated systems and receptor grids (prepared evaluators): available");
     println!("AutoDock 4.2 pair scoring (score-pair --ad4): available (CPU pair reference only)");
     println!(

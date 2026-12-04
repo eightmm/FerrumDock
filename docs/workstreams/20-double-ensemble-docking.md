@@ -11,6 +11,24 @@ Owner direction, 2026-12-03: treat ligand initial geometry and receptor conforma
 
 Source inspection: main [a3f5275a](https://github.com/eightmm/FerrumDock/commit/a3f5275a0a07ad3caabcc4618986907918552d3f). Open PRs #20–43 were inspected at planning time. Recheck ancestry, source, checks and PR state before implementation. This standalone document intentionally avoids edits to shared roadmap/runtime files while multiple workstreams are open.
 
+## Parallel execution evidence
+
+The experimental ensemble command supports bounded CPU ligand/start partitions,
+CUDA receptor-group sharding, and packed explicit starts with CUDA resident MC.
+All three reuse a receptor grid. The CUDA options have live-device tests for
+packed versus individual starts and sharded versus single-device results.
+These physical tests remain pending.
+
+A local release build ran the pinned 3PTB receptor and ligand as single-member
+ensembles with the fixture's box, seed 42, 1 Å spacing, 32 starts, 32 MC proposals,
+and 32 local evaluations per solve. Each run used four CPU threads for grid
+construction. On an Intel Xeon Platinum 8573C, three interleaved runs with one
+search worker took 0.321, 0.408 and 0.545 seconds. Four search workers took
+0.297, 0.325 and 0.375 seconds. Median whole-process time improved by 1.25× on
+this workload. All six runs completed 32 starts and wrote nine poses with
+identical manifests and pose files. The manifest SHA-256 was
+`70603026c6e4e91258241053115552191d43df2a4114997f82b3174a44c8e8ff`.
+
 ## 1. Scope and rationale
 
 Use pre-generated, same-chemical-state receptor conformers (initially fixed backbone and alternate pocket side chains) and ligand conformers (initially supplied externally, then optional ETKDG). A member is rigid on the receptor side during a search trajectory; a ligand member provides reference geometry for SE(3) and independent acyclic torsion search. This retains static grids, regular compute and independent search jobs instead of rebuilding fields after every receptor chi mutation. GPU parallelism is a throughput opportunity, not a guarantee of lower cost: grids, cache capacity, start quality and fixed total budget must be measured.

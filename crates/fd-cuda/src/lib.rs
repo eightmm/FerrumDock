@@ -768,3 +768,5 @@ pub fn grid_ptx_sha256() -> String {
         .get_or_init(|| ptx_digest::sha256_hex(RUST_BUNDLED_PTX.as_bytes()))
         .clone()
 }
+
+pub mod population;

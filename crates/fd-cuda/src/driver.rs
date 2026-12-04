@@ -1120,6 +1120,7 @@ mod linux {
         ($($ty:ty),* $(,)?) => { $(impl private::Sealed for $ty {} impl CudaValue for $ty {})* };
     }
     cuda_values!(
+        f64,
         f32,
         u32,
         crate::FdGridHeaderF32,
@@ -1335,6 +1336,81 @@ mod linux {
     }
     impl CudaFunction {
         #[allow(clippy::too_many_arguments)]
+        pub(crate) fn launch_population_diversity(
+            &self,
+            stream: &CudaStream,
+            xyz: &CudaBuffer<f64>,
+            ranks: &CudaBuffer<u32>,
+            slots: &CudaBuffer<u32>,
+            distances: &CudaBuffer<f64>,
+            decisions: &CudaBuffer<u32>,
+            mut plan: crate::population::DiversityPlan,
+        ) -> Result<(), CudaError> {
+            let count = plan.validate(ranks.len(), xyz.len())?;
+            if self.name != "fd_population_diversity_f64"
+                || slots.len() < plan.capacity as usize
+                || distances.len() < plan.capacity as usize
+                || decisions.len() < (count - plan.initial) as usize
+                || [
+                    &stream.context,
+                    &xyz.context,
+                    &ranks.context,
+                    &slots.context,
+                    &distances.context,
+                    &decisions.context,
+                ]
+                .iter()
+                .any(|ctx| !Arc::ptr_eq(&self.context, ctx))
+            {
+                return Err(CudaError::InvalidInput(
+                    "invalid population selection launch",
+                ));
+            }
+            let mut count = count;
+            let mut mode = plan.mode as u32;
+            let mut addresses = [xyz.ptr, ranks.ptr, slots.ptr, distances.ptr, decisions.ptr];
+            let mut args = [
+                (&mut addresses[0] as *mut u64).cast(),
+                (&mut addresses[1] as *mut u64).cast(),
+                (&mut addresses[2] as *mut u64).cast(),
+                (&mut addresses[3] as *mut u64).cast(),
+                (&mut addresses[4] as *mut u64).cast(),
+                (&mut count as *mut u32).cast(),
+                (&mut plan.atoms as *mut u32).cast(),
+                (&mut plan.capacity as *mut u32).cast(),
+                (&mut plan.initial as *mut u32).cast(),
+                (&mut plan.cutoff as *mut f64).cast(),
+                (&mut mode as *mut u32).cast(),
+            ];
+            self.context.set_current()?;
+            stream.track_submission(&[
+                self.module_uses(),
+                &xyz.uses,
+                &ranks.uses,
+                &slots.uses,
+                &distances.uses,
+                &decisions.uses,
+            ])?;
+            // SAFETY: The buffers and dimensions above match the kernel ABI.
+            // One block owns all bank updates and the stream tracks every allocation.
+            check("cuLaunchKernel(population diversity)", unsafe {
+                (self.context.driver.launch)(
+                    self.handle,
+                    1,
+                    1,
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    stream.handle,
+                    args.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            })
+        }
+
+        #[allow(clippy::too_many_arguments)]
         pub(crate) fn launch_grid(
             &self,
             stream: &CudaStream,
@@ -1410,6 +1486,7 @@ mod linux {
             let per_block = match mapping {
                 crate::GridKernelMapping::ThreadPerPose => 128,
                 crate::GridKernelMapping::WarpPerPose => 4,
+                crate::GridKernelMapping::BlockPerPose => 1,
             };
             stream.track_submission(&[
                 self.module_uses(),
@@ -1768,6 +1845,7 @@ mod linux {
             let per_block = match mapping {
                 crate::GridKernelMapping::ThreadPerPose => 128u32,
                 crate::GridKernelMapping::WarpPerPose => 4u32,
+                crate::GridKernelMapping::BlockPerPose => 1,
             };
             let blocks = num_poses.div_ceil(per_block);
             stream.track_submission(&[
@@ -1815,6 +1893,12 @@ mod linux {
         }
     }
 
+    impl<T: CudaValue> CudaBuffer<T> {
+        fn kernel_argument(&self) -> (u64, &Arc<CudaContext>, &ResourceUses) {
+            (self.ptr, &self.context, &self.uses)
+        }
+    }
+
     impl CudaFunction {
         pub(crate) fn launch_ragged_local_opt(
             &self,
@@ -1823,7 +1907,7 @@ mod linux {
             buffers: &crate::cross_ligand::RaggedDeviceBuffers,
         ) -> Result<(), CudaError> {
             let context = &self.context;
-            let mut num_poses = u32::try_from(buffers.poses.len)
+            let num_poses = u32::try_from(buffers.poses.len)
                 .map_err(|_| CudaError::InvalidInput("ragged local opt pose count exceeds u32"))?;
             let n = num_poses as usize;
             if self.name != crate::cross_ligand::RAGGED_LOCAL_OPT_ENTRY
@@ -1839,54 +1923,108 @@ mod linux {
             {
                 return Err(CudaError::InvalidInput("invalid ragged local opt launch"));
             }
-            macro_rules! argument {
-                ($buffer:expr) => {
-                    ($buffer.ptr, &$buffer.context, &$buffer.uses)
-                };
+            let device_args = [
+                grid.values().kernel_argument(),
+                grid.header().kernel_argument(),
+                buffers.atoms.kernel_argument(),
+                buffers.joints.kernel_argument(),
+                buffers.moving_atoms.kernel_argument(),
+                buffers.pairs.kernel_argument(),
+                buffers.weights.kernel_argument(),
+                buffers.configs.kernel_argument(),
+                buffers.in_trans.kernel_argument(),
+                buffers.in_quat.kernel_argument(),
+                buffers.in_torsions.kernel_argument(),
+                buffers.out_trans.kernel_argument(),
+                buffers.out_quat.kernel_argument(),
+                buffers.out_torsions.kernel_argument(),
+                buffers.out_summary.kernel_argument(),
+                buffers.work_coords.kernel_argument(),
+                buffers.work_atom_grads.kernel_argument(),
+                buffers.work_vecs.kernel_argument(),
+                buffers.work_hessian.kernel_argument(),
+                buffers.poses.kernel_argument(),
+            ];
+            self.launch_ragged(stream, device_args, num_poses, 128)
+        }
+
+        pub(crate) fn launch_ragged_mc(
+            &self,
+            stream: &CudaStream,
+            grid: &crate::grid::GpuGridBufferLease,
+            base: &crate::cross_ligand::RaggedDeviceBuffers,
+            mc: &crate::cross_ligand::resident::ResidentBuffers,
+        ) -> Result<(), CudaError> {
+            let n = u32::try_from(base.poses.len)
+                .map_err(|_| CudaError::InvalidInput("ragged chain count exceeds u32"))?;
+            if self.name != crate::cross_ligand::resident::ENTRY
+                || n == 0
+                || mc.states.len != n as usize
+                || grid.header().len != 1
+                || base.weights.len != 1
+                || mc.configs.len != base.configs.len
+            {
+                return Err(CudaError::InvalidInput("invalid ragged MC launch"));
             }
             let device_args = [
-                argument!(grid.values()),
-                argument!(grid.header()),
-                argument!(buffers.atoms),
-                argument!(buffers.joints),
-                argument!(buffers.moving_atoms),
-                argument!(buffers.pairs),
-                argument!(buffers.weights),
-                argument!(buffers.configs),
-                argument!(buffers.in_trans),
-                argument!(buffers.in_quat),
-                argument!(buffers.in_torsions),
-                argument!(buffers.out_trans),
-                argument!(buffers.out_quat),
-                argument!(buffers.out_torsions),
-                argument!(buffers.out_summary),
-                argument!(buffers.work_coords),
-                argument!(buffers.work_atom_grads),
-                argument!(buffers.work_vecs),
-                argument!(buffers.work_hessian),
-                argument!(buffers.poses),
+                grid.values().kernel_argument(),
+                grid.header().kernel_argument(),
+                base.atoms.kernel_argument(),
+                base.joints.kernel_argument(),
+                base.moving_atoms.kernel_argument(),
+                base.pairs.kernel_argument(),
+                base.weights.kernel_argument(),
+                mc.configs.kernel_argument(),
+                mc.states.kernel_argument(),
+                mc.cur_t.kernel_argument(),
+                mc.cur_q.kernel_argument(),
+                mc.cur_tor.kernel_argument(),
+                mc.best_t.kernel_argument(),
+                mc.best_q.kernel_argument(),
+                mc.best_tor.kernel_argument(),
+                base.in_trans.kernel_argument(),
+                base.in_quat.kernel_argument(),
+                base.in_torsions.kernel_argument(),
+                base.out_trans.kernel_argument(),
+                base.out_quat.kernel_argument(),
+                base.out_torsions.kernel_argument(),
+                base.out_summary.kernel_argument(),
+                base.work_coords.kernel_argument(),
+                base.work_atom_grads.kernel_argument(),
+                base.work_vecs.kernel_argument(),
+                base.work_hessian.kernel_argument(),
+                base.poses.kernel_argument(),
             ];
-            if !device_args
-                .iter()
-                .all(|(_, owner, _)| Arc::ptr_eq(context, owner))
+            self.launch_ragged(stream, device_args, n, 4)
+        }
+
+        fn launch_ragged<const N: usize>(
+            &self,
+            stream: &CudaStream,
+            device_args: [(u64, &Arc<CudaContext>, &ResourceUses); N],
+            mut count: u32,
+            items_per_block: u32,
+        ) -> Result<(), CudaError> {
+            let context = &self.context;
+            if !Arc::ptr_eq(context, &stream.context)
+                || !device_args
+                    .iter()
+                    .all(|(_, owner, _)| Arc::ptr_eq(context, owner))
             {
-                return Err(CudaError::InvalidInput(
-                    "different ragged local opt CUDA contexts",
-                ));
+                return Err(CudaError::InvalidInput("different ragged CUDA contexts"));
             }
             let mut pointers = device_args.map(|(ptr, _, _)| ptr);
-            let mut args = [std::ptr::null_mut::<c_void>(); 21];
-            for (arg, ptr) in args.iter_mut().zip(&mut pointers) {
-                *arg = (ptr as *mut u64).cast();
-            }
-            args[20] = (&mut num_poses as *mut u32).cast();
+            let mut args: Vec<*mut c_void> = pointers
+                .iter_mut()
+                .map(|ptr| (ptr as *mut u64).cast())
+                .collect();
+            args.push((&mut count as *mut u32).cast());
             const THREADS: u32 = 128;
-            let blocks = num_poses.div_ceil(THREADS);
+            let blocks = count.div_ceil(items_per_block);
             context.set_current()?;
-            let mut uses = [self.module_uses(); 21];
-            for (slot, (_, _, resource)) in uses[1..].iter_mut().zip(device_args) {
-                *slot = resource;
-            }
+            let uses: Vec<_> = std::iter::once(self.module_uses())
+                .chain(device_args.into_iter().map(|(_, _, resource)| resource))
+                .collect();
             stream.track_submission(&uses)?;
             // SAFETY: the named kernel takes the device pointers above followed
             // by a u32 pose count. Ragged packing checks each span and the

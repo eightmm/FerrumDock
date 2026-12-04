@@ -79,6 +79,17 @@ Vina spline tables, broader CR-08 parity validation, single-launch heterogeneous
 distinct-ligand GPU batches, single-ligand warp-cooperative (`CR-06`) CLI
 wiring, AD4 GPU grids/docking and trained external model weights.
 
+### Parallel execution update (2026-12-04)
+
+CUDA execution adds opt-in same-grid variable-topology MC, four-warp
+BFGS/L-BFGS per pose, explicit resident starts, and FP64 direct-RMSD
+population diversity selection. CSA/LGA reproduction and round control
+continue on the host. Ensemble search supports bounded CPU start workers
+and per-receptor device ownership. Hardware qualification is pending.
+See the [CLI contracts](cli-and-artifacts.md),
+[ensemble evidence](workstreams/20-double-ensemble-docking.md) and
+[multi-device qualification](multi-device-runtime.md).
+
 ## 1. Priority and work rules
 
 | Priority | Purpose | Milestones |

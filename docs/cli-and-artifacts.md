@@ -63,11 +63,9 @@ Run `ferrumdock --help` for command syntax and
   [Direct refinement](open-decisions.md#q-007-resolution)
   CPU `dock` and `screen` evaluate through prepared evaluators that validate
   the system, grid and receptor fingerprint once (byte-identical artifacts).
-  Opt-in CPU search features (Wave O15). All default off, are rejected with
-  exit 2 under `--backend cuda` (including `--resident-mc`, which draws its own
-  starts) before any CUDA work, and leave `manifest.json`, `config_sha256` and
-  results of runs that do not use them unchanged. They apply to `dock` only,
-  not `screen`:
+  The following `dock` options record their parameters in the run manifest.
+  Restraints and diagonal preconditioning require the CPU backend. Halton
+  initialization supports CPU search and CUDA resident MC.
   - `--restraints-json PATH` reads an `fd-restraints-v1` file of flat-bottom
     distance restraints `{"ligand_serial", "point":[x,y,z] | "receptor_serial",
     "lower_angstrom", "upper_angstrom", "force_constant"}` (PDBQT serials,
@@ -86,6 +84,11 @@ Run `ferrumdock --help` for command syntax and
     local optimization in diagonal geometry-scaled coordinates (`opt00` and
     `opt01` only); the accepted point comes from the evaluation cache, so a solve
     never exceeds its evaluation budget and all evaluations are counted. Recorded as `precondition`.
+  For host-controlled CUDA local solves, `--cuda-mapping block` uses 128
+  threads per pose with `opt00` or `opt01`. The default auto policy retains
+  its previous thread/warp selection. CUDA manifests record the SHA-256
+  of the executable's bundled PTX under `cuda_execution.ptx_sha256`.
+
   When any is active `config_sha256` includes `restraint_count`,
   `restraints_sha256`, `init_sampler` and `precondition` as applicable.
   `fd_cli::research_api` and the `dock`/`screen` commands share one CPU runtime
@@ -151,18 +154,26 @@ ferrumdock dock --receptor-ensemble PATH --ligand-ensemble PATH \
   --out-dir NEW --mc-steps N --local-evals N \
   --ensemble-max-proposals N --ensemble-max-evaluations N \
   [--ensemble-starts N] [--seed N] [--spacing A] [--num-modes N] \
-  [--backend cpu|cuda] [--device-ordinal N] [--cpu-threads N | --cpu N]
+  [--backend cpu|cuda] [--device-ordinal N | --devices LIST] \
+  [--cpu-threads N | --cpu N] [--ensemble-workers N] [--resident-mc]
 ```
 
 All four work limits and `--ensemble-starts` are positive integers.
 `--ensemble-starts` defaults to 1. `--device-ordinal` is CUDA-only, while
 `--cpu-threads`/`--cpu` are CPU-only. The path uses Vina `opt00` with
-host-controlled Monte Carlo. Each logical pair/start gets one explicit ligand
+host-controlled Monte Carlo by default. CUDA `--resident-mc` packs explicit starts
+from the same pair and evolves each chain with device RNG. The manifest records
+`resident-mc` and its RNG policy. Both modes use the same seed derivation,
+per-start initialization and work caps. Each logical pair/start gets one explicit ligand
 conformer start, initialized with seeded rigid translation and rotation and
-zero torsion offsets. Initialization retries are disabled. Member pairs and
-starts are visited in lexicographic order. Splitting or reordering execution
-preserves each logical start's deterministic seed. Each receptor group gets a
-full, separate grid. The common box and coordinate frame come from the two
+zero torsion offsets. Initialization retries are disabled. Start ordinals and output ordering follow lexicographic member order regardless of scheduling.
+CPU `--ensemble-workers N` runs up to N ligand/start work partitions in parallel
+against one immutable receptor grid (default 1, maximum `--cpu-threads`).
+CUDA `--devices 0,1,...` assigns whole receptor groups to the listed devices in
+round-robin order. Each device owns its CUDA session and builds each assigned
+receptor grid once. The work ledger and manifest record each start's assigned
+CUDA ordinal. Parallel ledger events can interleave; join dispatch and terminal
+rows by `start_ordinal`. Each logical start keeps its original seed. The common box and coordinate frame come from the two
 manifests; no automatic alignment is performed.
 
 The proposal reservation is `starts * mc_steps`; the evaluation reservation is
@@ -223,7 +234,7 @@ destination is rejected before another search starts.
 molecular artifact SHA-256 digests, per-start and per-candidate outcomes, and the known
 portion of any interrupted work. Each selected ligand pose links to a matched
 receptor PDBQT and a loadable `fdmol-v1` snapshot. Invalid combinations such as
-singleton inputs, explicit CLI box arguments, automatic budgets, `--resident-mc`,
+singleton inputs, explicit CLI box arguments, automatic budgets,
 and overwrite options exit 2 before dispatch. Runtime failures exit 1. See
 [WS20](workstreams/20-double-ensemble-docking.md) for the remaining comparison
 and implementation gates.
@@ -232,14 +243,27 @@ Exit 0 indicates success. Exit 1 covers execution failures, including a demo
 that fails to converge and a docking search with `no_valid_pose`. Exit 2 covers
 usage and validation errors.
 
+### Population diversity on CUDA
+
+For `dock` and `screen`, `--device-diversity` enables direct receptor-frame FP64
+RMSD decisions for `--backend cuda --search-strategy csa|lga --rmsd-metric direct`.
+A CUDA block processes each batch of feasible CSA offers in order, updating its
+bank after each decision. For LGA, it greedily prunes the energy-ordered candidate
+archive. The host updates the corresponding pose objects from the returned slot
+indices and still controls parent selection, mutation, crossover, per-proposal
+budgets and rounds. The existing `search_execution` records the host controller,
+and `population_diversity=cuda-direct-f64` identifies the optional operation.
+The device workspace estimate includes XYZ, ranks, slot and decision buffers.
+
 ### Screening device selection
 
 CUDA execution requires a supported build, driver and device. Unavailable CUDA
 terminates without CPU fallback. `screen --device-ordinals` (alias `--devices`)
 requires CUDA and accepts a comma-separated list of unique, non-negative
 integers. Pass one list flag or `--device-ordinal`. One ordinal selects the
-single-device path. Two or more visible ordinals use deterministic static
-shards. Each nonempty shard's thread owns its CUDA session, grid cache and
+single-device path. Two or more visible ordinals default to deterministic static
+shards. With `--device-schedule dynamic`, each available worker takes a bounded
+window from the shared queue. Each worker owns its CUDA session, grid cache and
 workspaces. Results retain original manifest order and device assignment.
 
 Invalid arguments, manifest contents and output conflicts exit 2 before CUDA
@@ -257,9 +281,9 @@ Docking uses analytic pair terms. Upstream Vina spline tables and full
 Vina/GNINA parity remain open. AD4 and the seven composable custom terms
 are CPU pair references. The standalone latency runner compares prepared
 single complexes, and the FD-010 report uses the single-device per-ligand path.
-Heterogeneous host packing and the geometry metric remain library references.
+The geometry metric is a library reference. Mixed-ligand CUDA MC is available in screen.
 Model selection, trained weights, multi-complex matched-quality parity for
-opt-in `--resident-mc`, single-launch heterogeneous GPU batches, project license
+opt-in `--resident-mc` and mixed-ligand search, project license
 and release packaging remain open. [External latency runner](external-benchmark-runner.md),
 [Heterogeneous packing](device-resident-search-next.md),
 [Geometry reference](geometry-aware-optimizer.md), [Verified environments](release-checklist.md)
@@ -370,13 +394,29 @@ ligand internal contribution, internal reference, box/constraint penalties,
 conformational correction and reported score. Ranking direction and units travel
 with each score.
 
+### Mixed-ligand CUDA screening
+
+`screen --backend cuda --ragged-mc` packs independent ligand shapes sharing
+the same receptor grid into one CUDA BFGS launch per host MC stage.
+`--ragged-mc --resident-mc` keeps each chain's RNG, current and best poses,
+and effort counters on-device. One warp handles each chain and the resident
+path supports opt00 and opt01. Per-task budgets and sampling seeds come from
+the manifest in both modes. The batch manifest reports the requested flags
+and each task records its actual kernel mapping. A cap on `--max-inflight`
+limits simultaneous tasks and `--device-budget-mib` bounds device
+workspaces including cached grids. The GPU parity check compares scores, poses and evaluation counts using the ignored `live_gpu_screen_ragged_mc_matches_solo_thread_bfgs`
+test in `crates/fd-cli/tests/screen_cli.rs`.
+
 ### Docking and screening output layout
 
 A completed `dock` run writes its pose files and score table before publishing
 `manifest.json` with status `completed`. When the search produces no feasible
 pose, it writes a header-only `scores.tsv` and a `no_valid_pose` manifest, then
 exits 1. `screen` uses the same run layout for completed tasks and records all
-terminal task outcomes in the batch summary and manifest.
+terminal task outcomes in the batch summary and manifest. A task with
+`evaluations_complete: false` reports the observed lower bound in
+`total_evaluations` after a CUDA failure. The batch summary counts these tasks
+in `tasks_with_unknown_evaluations`.
 
 SDF output must use an authoritative chemical graph and reversible atom map.
 Coordinates and AD labels alone do not recover bond order or missing hydrogens.
