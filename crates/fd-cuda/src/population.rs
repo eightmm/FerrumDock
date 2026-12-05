@@ -354,6 +354,28 @@ mod tests {
     }
 
     #[test]
+    fn bundled_population_kernel_uses_the_resident_row_abi() {
+        let formals = crate::RUST_BUNDLED_PTX
+            .split_once(".visible .entry fd_population_diversity_f64(")
+            .unwrap()
+            .1
+            .split_once(')')
+            .unwrap()
+            .0;
+        let mut parameters = formals.lines().map(str::trim).filter(|s| !s.is_empty());
+        for prefix in [".param .u64 .ptr "; 6]
+            .into_iter()
+            .chain([".param .u32 "; 5])
+            .chain([".param .f64 ", ".param .u32 "])
+        {
+            assert!(parameters
+                .next()
+                .is_some_and(|line| line.starts_with(prefix)));
+        }
+        assert!(parameters.next().is_none());
+    }
+
+    #[test]
     fn selection_layout_and_limits() {
         let mut plan = DiversityPlan {
             mode: DiversityMode::CsaBank,
