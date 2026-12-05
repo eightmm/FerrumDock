@@ -15,6 +15,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+FIXTURE = ROOT / "fixtures/pdb_complexes/3ptb"
 sys.path.insert(0, str(ROOT / "benchmarks"))
 from ops_qualification import file_digest, kernel_identity  # noqa: E402
 
@@ -50,6 +51,14 @@ def elf_info(binary):
 
 def json_bytes(value):
     return (json.dumps(value, indent=2, sort_keys=True, ensure_ascii=True) + "\n").encode()
+
+
+def check_fixture_score(text):
+    # The pinned Vina 1.2.7 fixture records the score to three decimals.
+    expected = json.loads((FIXTURE / "vina_reference.json").read_text())["total"]
+    match = re.search(r"^reported_score = ([-+.\deE]+)$", text, re.MULTILINE)
+    if not match or abs(float(match[1]) - expected) > 0.0005:
+        raise ValueError("prepared 3ptb CPU score differs from the pinned reference")
 
 
 def archive(path, members, epoch):
@@ -96,10 +105,9 @@ def stage(path):
                 ptx_hash, revision, "not_probed"):
             raise ValueError("binary identity or CPU driver-independence check failed")
         scored = output(binary, "score-complex", "--backend", "cpu", "--mode", "direct",
-                        "--receptor", ROOT / "fixtures/mini_receptor.fdmol",
-                        "--ligand", ROOT / "fixtures/rigid_ligand.fdmol", env=runtime, cwd=scratch)
-        if "reported_score = " not in scored:
-            raise ValueError("prepared CPU score did not produce a reported score")
+                        "--receptor", FIXTURE / "receptor.fdmol",
+                        "--ligand", FIXTURE / "ligand.fdmol", env=runtime, cwd=scratch)
+        check_fixture_score(scored)
     members = {"ferrumdock": (binary.read_bytes(), 0o755),
                "support-matrix.md": ((ROOT / "docs/release-checklist.md").read_bytes(), 0o644),
                "kernel-manifest.json": ((ROOT / "kernels/rust-ptx/manifest.json").read_bytes(), 0o644),

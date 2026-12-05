@@ -2079,7 +2079,7 @@ pub(crate) fn validate_cuda_execution_options(
 
 /// Deterministically resolve the host-MC CUDA local-optimization mapping from
 /// the requested policy, optimizer variant, ligand size, per-task
-/// chain count (`exhaustiveness`), and hardware SM count.
+/// chain count (`exhaustiveness`), and the selected device's measured limits.
 ///
 /// Crucially, `per_task_chains` is the single-task `exhaustiveness`, NOT the
 /// packed homogeneous chunk size (`chunk.len() * exhaustiveness`). Because
@@ -2096,7 +2096,7 @@ pub(crate) fn resolve_cuda_local_opt_mapping(
     active_torsions: usize,
     intra_pair_count: usize,
     per_task_chains: usize,
-    sm_count: Option<u32>,
+    launch_profile: DeviceLaunchProfile,
 ) -> GridKernelMapping {
     match requested {
         CudaMappingKind::Thread => GridKernelMapping::ThreadPerPose,
@@ -2118,11 +2118,7 @@ pub(crate) fn resolve_cuda_local_opt_mapping(
             ) else {
                 return GridKernelMapping::ThreadPerPose;
             };
-            let mut profile = DeviceLaunchProfile::default();
-            if let Some(sms) = sm_count.filter(|&n| n > 0) {
-                profile.sm_count = sms;
-            }
-            match select_execution_mapping(spec, profile) {
+            match select_execution_mapping(spec, launch_profile) {
                 Ok(plan) => match plan.selected {
                     ExecutionMapping::ThreadPerPose => GridKernelMapping::ThreadPerPose,
                     // Keep the measured auto policy. A full block is explicitly opt-in.
@@ -3557,9 +3553,9 @@ impl PreparedDock {
 
     /// Automatic packing must not let a single ligand's invalid descriptor or
     /// local options turn into a prelaunch failure for a different ligand.
-    pub(crate) fn supports_ragged_host_mc(&self, sm_count: Option<u32>) -> bool {
+    pub(crate) fn supports_ragged_host_mc(&self, launch_profile: DeviceLaunchProfile) -> bool {
         self.optimizer() == OptimizerVariant::Opt00Bfgs
-            && self.host_mc_mapping(sm_count) == GridKernelMapping::ThreadPerPose
+            && self.host_mc_mapping(launch_profile) == GridKernelMapping::ThreadPerPose
             // A distinct remaining quota per chain could duplicate descriptors.
             // Screen's ordinary MC has one shared local cap per ligand.
             && self.search_cfg.max_total_evaluations.is_none()
@@ -3568,7 +3564,7 @@ impl PreparedDock {
             && build_cuda_ligand_desc(&self.ligand, &self.system, self.cfg.scoring.profile()).is_ok()
     }
 
-    fn host_mc_mapping(&self, sm_count: Option<u32>) -> GridKernelMapping {
+    fn host_mc_mapping(&self, launch_profile: DeviceLaunchProfile) -> GridKernelMapping {
         resolve_cuda_local_opt_mapping(
             self.cfg.cuda_mapping,
             self.cfg.optimizer,
@@ -3576,7 +3572,7 @@ impl PreparedDock {
             self.torsion_count(),
             self.system.intra_pairs.len(),
             self.cfg.exhaustiveness,
-            sm_count,
+            launch_profile,
         )
     }
 
@@ -3893,7 +3889,7 @@ impl PreparedDock {
             ligand_desc.joints.len(),
             ligand_desc.intra_pairs.len(),
             self.cfg.exhaustiveness,
-            u32::try_from(session.device_info().multiprocessor_count).ok(),
+            session.device_info().launch_profile,
         );
         let workspace = session
             .create_local_opt_workspace(
@@ -4321,7 +4317,7 @@ impl PreparedDock {
             {
                 return (zero_eval_batch_failures(tasks.len(), exit_code, msg), 0);
             }
-            let sm_count = u32::try_from(session.device_info().multiprocessor_count).ok();
+            let launch_profile = session.device_info().launch_profile;
             let mapping = resolve_cuda_local_opt_mapping(
                 lead.cfg.cuda_mapping,
                 lead.cfg.optimizer,
@@ -4329,7 +4325,7 @@ impl PreparedDock {
                 ligand_desc.joints.len(),
                 ligand_desc.intra_pairs.len(),
                 poses_per_task,
-                sm_count,
+                launch_profile,
             );
             let ws_start = Instant::now();
             let workspace = match session.create_local_opt_workspace(
@@ -4492,8 +4488,8 @@ impl PreparedDock {
         // `chunk.len() * num_chains`) so every task in a homogeneous batch
         // (full chunks and remainder chunks alike) executes the exact same
         // kernel mapping as a solo `dock` run.
-        let sm_count = u32::try_from(session.device_info().multiprocessor_count).ok();
-        let mapping = lead.host_mc_mapping(sm_count);
+        let launch_profile = session.device_info().launch_profile;
+        let mapping = lead.host_mc_mapping(launch_profile);
 
         let mut all_runs = Vec::with_capacity(tasks.len());
         let mut packed_launches = 0usize;
@@ -8395,7 +8391,7 @@ mod tests {
                 14,
                 80,
                 8,
-                Some(64),
+                DeviceLaunchProfile::default(),
             ),
             GridKernelMapping::ThreadPerPose
         );
@@ -8407,7 +8403,7 @@ mod tests {
                 14,
                 80,
                 8,
-                Some(64),
+                DeviceLaunchProfile::default(),
             ),
             GridKernelMapping::ThreadPerPose
         );
@@ -8419,7 +8415,7 @@ mod tests {
                 1,
                 4,
                 1024,
-                Some(64),
+                DeviceLaunchProfile::default(),
             ),
             GridKernelMapping::WarpPerPose
         );
@@ -8433,7 +8429,10 @@ mod tests {
                 1,
                 4,
                 8,
-                Some(128),
+                DeviceLaunchProfile {
+                    sm_count: 128,
+                    ..DeviceLaunchProfile::default()
+                },
             ),
             GridKernelMapping::WarpPerPose
         );
@@ -8445,7 +8444,7 @@ mod tests {
                 2,
                 6,
                 65_536,
-                Some(64),
+                DeviceLaunchProfile::default(),
             ),
             GridKernelMapping::ThreadPerPose
         );
@@ -8457,7 +8456,7 @@ mod tests {
                 14,
                 100,
                 512,
-                Some(64),
+                DeviceLaunchProfile::default(),
             ),
             GridKernelMapping::WarpPerPose
         );

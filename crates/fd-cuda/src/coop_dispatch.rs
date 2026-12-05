@@ -284,7 +284,7 @@ fn evaluate_candidate(
         ExecutionMapping::WarpPerPose => {
             let block = if w.pose_batch_size <= d.sm_count {
                 CUDA_WARP_SIZE
-            } else if w.pose_batch_size <= d.sm_count * 4 {
+            } else if w.pose_batch_size <= d.sm_count.saturating_mul(4) {
                 (CUDA_WARP_SIZE * 2).min(d.max_threads_per_block)
             } else {
                 128u32.min(d.max_threads_per_block)
@@ -475,7 +475,7 @@ fn classify_reason(
     match selected {
         ExecutionMapping::ThreadPerPose => DispatchReason::SmallLigandHighBatchThroughput,
         ExecutionMapping::WarpPerPose => {
-            if w.pose_batch_size < d.sm_count * 2 && w.parallel_work_units() < 40 {
+            if w.pose_batch_size < d.sm_count.saturating_mul(2) && w.parallel_work_units() < 40 {
                 DispatchReason::SmallBatchLatencySaturateSms
             } else if w.optimizer_kind == CudaLocalOptimizerVariant::Opt00Bfgs && w.opt_dim >= 12 {
                 DispatchReason::OptimizerStatePressureCoop

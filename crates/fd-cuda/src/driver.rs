@@ -42,6 +42,8 @@ pub struct CudaDeviceInfo {
     pub driver_version: i32,
     pub warp_size: i32,
     pub launch_limits: CudaLaunchLimits,
+    /// Occupancy-model inputs observed on this visible device.
+    pub launch_profile: crate::coop_dispatch::DeviceLaunchProfile,
 }
 
 impl CudaDeviceInfo {
@@ -67,6 +69,9 @@ impl CudaDeviceInfo {
                 "invalid CUDA device attributes",
             ));
         }
+        self.launch_profile
+            .validate()
+            .map_err(|_| CudaError::UnsupportedDevice("invalid CUDA multiprocessor resources"))?;
         self.launch_limits.check(1, 1, 1, 0)
     }
 }
@@ -367,21 +372,34 @@ mod linux {
                     u32::try_from(attribute(id)?)
                         .map_err(|_| CudaError::UnsupportedDevice("negative CUDA launch limit"))
                 };
+                let multiprocessors = attribute(16)?;
+                let max_threads_per_block = limit(1)?;
+                let max_block_x = limit(2)?;
                 Ok(CudaDeviceInfo {
                     ordinal,
                     name,
                     total_memory_bytes: memory,
                     compute_major: attribute(75)?,
                     compute_minor: attribute(76)?,
-                    multiprocessor_count: attribute(16)?,
+                    multiprocessor_count: multiprocessors,
                     driver_version: version,
                     warp_size: attribute(10)?,
                     launch_limits: CudaLaunchLimits {
-                        max_threads_per_block: limit(1)?,
-                        max_block_x: limit(2)?,
+                        max_threads_per_block,
+                        max_block_x,
                         max_grid_x: limit(5)?,
                         max_grid_y: limit(6)?,
                         max_shared_bytes: limit(8)?,
+                    },
+                    launch_profile: crate::coop_dispatch::DeviceLaunchProfile {
+                        sm_count: u32::try_from(multiprocessors).map_err(|_| {
+                            CudaError::UnsupportedDevice("negative CUDA multiprocessor count")
+                        })?,
+                        max_threads_per_sm: limit(39)?,
+                        max_blocks_per_sm: limit(106)?,
+                        max_threads_per_block: max_threads_per_block.min(max_block_x),
+                        shared_mem_per_sm_bytes: limit(81)?,
+                        registers_per_sm: limit(82)?,
                     },
                 })
             }

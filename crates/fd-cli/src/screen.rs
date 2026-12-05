@@ -23,6 +23,7 @@ use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender, TryRecvError}
 use std::time::Instant;
 
 use fd_core::Vec3;
+use fd_cuda::coop_dispatch::DeviceLaunchProfile;
 use fd_cuda::multi_gpu::{
     DeviceExecutor, DeviceStatus, FailureKind, MultiGpuConfig, MultiGpuPool, PartitionMode,
     TaskError,
@@ -1223,12 +1224,15 @@ fn ragged_descriptor_bytes(chains: usize) -> Option<u64> {
 /// A task that fits solo remains admissible even at a tight device budget.
 fn can_pack_ragged<'a>(
     tasks: impl Iterator<Item = &'a PreparedDock>,
-    sm_count: Option<u32>,
+    launch_profile: Option<DeviceLaunchProfile>,
     reserved_bytes: u64,
 ) -> bool {
+    let Some(launch_profile) = launch_profile else {
+        return false;
+    };
     let mut bytes = 0_u64;
     for task in tasks {
-        if !task.supports_ragged_host_mc(sm_count) {
+        if !task.supports_ragged_host_mc(launch_profile) {
             return false;
         }
         let Some(required) = task
@@ -1248,7 +1252,7 @@ fn cuda_batch_groups<'a>(
     cfg: &ScreenArgs,
     attempts: &'a [TaskAttempt],
     live: &BTreeMap<usize, Live>,
-    sm_count: Option<u32>,
+    launch_profile: Option<DeviceLaunchProfile>,
     reserved_bytes: u64,
 ) -> Vec<(bool, Vec<&'a TaskAttempt>)> {
     if cfg.ragged_mc {
@@ -1271,7 +1275,7 @@ fn cuda_batch_groups<'a>(
         && groups.len() > 1
         && can_pack_ragged(
             attempts.iter().map(|a| &live[&(a.id.0 as usize)].prepared),
-            sm_count,
+            launch_profile,
             reserved_bytes,
         )
     {
@@ -2183,14 +2187,12 @@ fn drive_loop(
                     if cfg.backend == BackendKind::Cuda
                         && (ticket.tasks.len() >= 2 || cfg.ragged_mc)
                     {
-                        let sm_count = session.and_then(|cuda| {
-                            u32::try_from(cuda.device_info().multiprocessor_count).ok()
-                        });
+                        let launch_profile = session.map(|cuda| cuda.device_info().launch_profile);
                         for (ragged, attempts) in cuda_batch_groups(
                             cfg,
                             &ticket.tasks,
                             &live,
-                            sm_count,
+                            launch_profile,
                             ticket.reserved_device_bytes,
                         ) {
                             if attempts.len() == 1 && !ragged {
@@ -4312,10 +4314,16 @@ mod tests {
             });
         }
         let group = |cfg: &ScreenArgs, attempts: &[TaskAttempt], budget| {
-            cuda_batch_groups(cfg, attempts, &live, Some(64), budget)
-                .into_iter()
-                .map(|(ragged, rows)| (ragged, rows.len()))
-                .collect::<Vec<_>>()
+            cuda_batch_groups(
+                cfg,
+                attempts,
+                &live,
+                Some(DeviceLaunchProfile::default()),
+                budget,
+            )
+            .into_iter()
+            .map(|(ragged, rows)| (ragged, rows.len()))
+            .collect::<Vec<_>>()
         };
         assert_eq!(group(&cfg, &attempts, reserved), [(true, 3)]);
         assert_eq!(group(&cfg, &attempts, 1), [(false, 2), (false, 1)]);
@@ -4344,11 +4352,15 @@ mod tests {
         }
         // One member resolves to warp under its own small per-task chain count.
         live.get_mut(&1).unwrap().prepared.cfg.exhaustiveness = 1;
-        assert!(
-            cuda_batch_groups(&cfg, &attempts, &live, Some(64), reserved)
-                .iter()
-                .all(|(ragged, _)| !ragged)
-        );
+        assert!(cuda_batch_groups(
+            &cfg,
+            &attempts,
+            &live,
+            Some(DeviceLaunchProfile::default()),
+            reserved
+        )
+        .iter()
+        .all(|(ragged, _)| !ragged));
     }
 
     #[test]

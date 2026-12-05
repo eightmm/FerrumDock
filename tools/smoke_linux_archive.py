@@ -12,7 +12,7 @@ import tarfile
 import tempfile
 import uuid
 
-from stage_linux import ROOT, SYSTEM_LIBS, file_digest
+from stage_linux import FIXTURE, SYSTEM_LIBS, check_fixture_score, file_digest
 
 
 def prepare(archive, root):
@@ -49,9 +49,9 @@ def prepare(archive, root):
         dest.chmod(0o555)
     fixtures = root / "fixtures"
     fixtures.mkdir()
-    for name in ("mini_receptor", "rigid_ligand"):
+    for name in ("receptor", "ligand"):
         for suffix in (".fdmol", ".pdbqt"):
-            shutil.copyfile(ROOT / "fixtures" / (name + suffix), fixtures / (name + suffix))
+            shutil.copyfile(FIXTURE / (name + suffix), fixtures / (name + suffix))
     return manifest
 
 
@@ -72,10 +72,9 @@ def exercise(prefix, manifest):
         report = json.loads(check(prefix, "doctor", "--json", *args, code=code))
         if report["problem"]["kind"] != "missing_driver" or report["module_load"] != "not_probed":
             raise ValueError("expected missing driver without module load")
-    inputs = ("--receptor", "/fixtures/mini_receptor.fdmol", "--ligand", "/fixtures/rigid_ligand.fdmol")
+    inputs = ("--receptor", "/fixtures/receptor.fdmol", "--ligand", "/fixtures/ligand.fdmol")
     score = check(prefix, "score-complex", "--backend", "cpu", "--mode", "direct", *inputs)
-    if "reported_score = " not in score:
-        raise ValueError("missing prepared score")
+    check_fixture_score(score)
     check(prefix, "score-complex", "--backend", "cuda", "--mode", "grid", *inputs, code=1)
 
 

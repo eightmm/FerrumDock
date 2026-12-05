@@ -132,7 +132,7 @@ fn device_json(device: &CudaDeviceInfo) -> String {
         Err(_) => "unsupported",
     };
     format!(
-        r#"{{"ordinal":{},"name":{},"compute_capability":[{},{}],"driver_api_version":{},"total_memory_bytes":{},"multiprocessors":{},"warp_size":{},"target_status":"{}","max_threads_per_block":{},"max_block_x":{},"max_grid_x":{},"max_grid_y":{},"max_shared_bytes":{}}}"#,
+        r#"{{"ordinal":{},"name":{},"compute_capability":[{},{}],"driver_api_version":{},"total_memory_bytes":{},"multiprocessors":{},"warp_size":{},"target_status":"{}","max_threads_per_block":{},"max_block_x":{},"max_grid_x":{},"max_grid_y":{},"max_shared_bytes":{},"max_threads_per_sm":{},"max_blocks_per_sm":{},"shared_bytes_per_sm":{},"registers_per_sm":{}}}"#,
         device.ordinal,
         json_escape(&device.name),
         device.compute_major,
@@ -146,7 +146,11 @@ fn device_json(device: &CudaDeviceInfo) -> String {
         limits.max_block_x,
         limits.max_grid_x,
         limits.max_grid_y,
-        limits.max_shared_bytes
+        limits.max_shared_bytes,
+        device.launch_profile.max_threads_per_sm,
+        device.launch_profile.max_blocks_per_sm,
+        device.launch_profile.shared_mem_per_sm_bytes,
+        device.launch_profile.registers_per_sm
     )
 }
 
@@ -335,6 +339,10 @@ mod tests {
             multiprocessor_count: 8,
             warp_size: 32,
             total_memory_bytes: 1 << 30,
+            launch_profile: fd_cuda::coop_dispatch::DeviceLaunchProfile {
+                sm_count: 8,
+                ..Default::default()
+            },
             launch_limits: CudaLaunchLimits {
                 max_threads_per_block: 1024,
                 max_block_x: 1024,

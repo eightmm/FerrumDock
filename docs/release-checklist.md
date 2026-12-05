@@ -67,7 +67,7 @@ On an assigned GPU host, `ferrumdock doctor --backend cuda --device-ordinal 0
 --smoke --json` checks a single energy and gradient on the visible device.
 The diagnostic records the embedded PTX identity, driver API version, observed
 limits, module outcome and numerical smoke separately. Qualification still
-requires the [scientific](../benchmarks/operation_conformance.py) and
+requires the [scientific](../benchmarks/conformance_gate.py) and
 [operational](../benchmarks/ops_qualification.py) evidence for that exact binary,
 device and driver. Public distribution remains subject to the project's license
 and notice review.
