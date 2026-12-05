@@ -396,3 +396,21 @@ mod tests {
         assert_eq!(offset_of!(FdPairEvalOutF32, _pad), 20);
     }
 }
+
+/// Bounds, penalty and array lengths for direct fixed-pose scoring. All
+/// positions are in angstroms and stiffness is in kcal/mol/angstrom^2.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FdDirectConfig {
+    pub low: [f32; 3],
+    pub high: [f32; 3],
+    pub stiffness: f32,
+    pub receptors: u32,
+    pub atoms: u32,
+    pub pairs: u32,
+    pub profile: u32,
+}
+const _: () = {
+    assert!(core::mem::size_of::<FdDirectConfig>() == 44);
+    assert!(core::mem::offset_of!(FdDirectConfig, receptors) == 28);
+};

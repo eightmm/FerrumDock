@@ -669,9 +669,6 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
                 .breakdown
         }
         (Backend::Cuda, ObjectiveMode::Grid) => {
-            resolved
-                .validate_variable_intra(system.intra_pairs.len())
-                .map_err(|error| CliError::usage(error.to_string()))?;
             let session = fd_cuda::CudaSession::new(ordinal).map_err(CliError::execution)?;
             let (grid, nodes, _) = build_cuda_grid(&session, &system, spacing, profile)
                 .map_err(|(code, message)| CliError { code, message })?;
@@ -679,7 +676,14 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
             cuda_pose_breakdown(&system, &grid, &pose)?
         }
         (Backend::Cuda, ObjectiveMode::Direct) => {
-            unreachable!("capability resolver rejects CUDA direct")
+            let session = fd_cuda::CudaSession::new(ordinal).map_err(CliError::execution)?;
+            let values = fd_cli::cuda_runtime::score_direct_poses(
+                &session,
+                &system,
+                std::slice::from_ref(&pose),
+            )
+            .map_err(|(code, message)| CliError { code, message })?;
+            cuda_energy_breakdown(&values, EvaluationMode::Direct)?
         }
     };
     let score = report_score(
@@ -691,13 +695,20 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
     .map_err(CliError::execution)?;
 
     if resolved.request.backend == Backend::Cuda {
-        println!("CUDA fixed-pose grid scoring");
+        println!("CUDA fixed-pose {mode} scoring");
         println!("backend = cuda");
         println!("precision = fp32");
         println!("device_ordinal = {ordinal}");
         println!("ptx_source = {}", dock::CUDA_PTX_SOURCE);
         println!("ptx_sha256 = {}", fd_cuda::grid_ptx_sha256());
-        println!("kernel_mapping = thread-per-pose");
+        println!(
+            "kernel_mapping = {}",
+            if mode == "grid" {
+                "thread-per-pose"
+            } else {
+                "block-per-pose"
+            }
+        );
         println!("energy_only_evaluations = 1");
         println!("local_optimizer_evaluations = 0");
         println!("local_optimizer_iterations = 0");
@@ -859,12 +870,19 @@ fn cuda_pose_breakdown(
 ) -> Result<EnergyBreakdown, CliError> {
     let batch = score_grid_poses(system, grid, std::slice::from_ref(pose))
         .map_err(|(code, message)| CliError { code, message })?;
-    let [energy] = batch.outputs.as_slice() else {
-        return Err(CliError::execution("CUDA pose-grid result count mismatch"));
+    cuda_energy_breakdown(&batch.outputs, EvaluationMode::Grid)
+}
+
+fn cuda_energy_breakdown(
+    outputs: &[fd_cuda::FdPoseEnergyGradOutF32],
+    evaluation_mode: EvaluationMode,
+) -> Result<EnergyBreakdown, CliError> {
+    let [energy] = outputs else {
+        return Err(CliError::execution("CUDA pose result count mismatch"));
     };
     if energy.status != 0 {
         return Err(CliError::execution(
-            "CUDA pose-grid evaluation encountered a singular pair",
+            "CUDA fixed-pose evaluation encountered a singular pair",
         ));
     }
     Ok(EnergyBreakdown {
@@ -873,7 +891,7 @@ fn cuda_pose_breakdown(
         box_penalty: f64::from(energy.box_penalty),
         constraint_penalty: 0.0,
         search_objective: f64::from(energy.total_energy),
-        evaluation_mode: EvaluationMode::Grid,
+        evaluation_mode,
     })
 }
 

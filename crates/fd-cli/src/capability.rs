@@ -96,7 +96,6 @@ pub struct Request {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scope {
     Full,
-    NoVariableIntra,
     HostDirectRanking,
 }
 
@@ -129,17 +128,17 @@ const TABLE: &[Row] = &[
     },
     Row {
         operations: &[Score],
-        mode: Grid,
+        mode: Direct,
         backend: Cuda,
-        profiles: &[Vina],
+        profiles: ANALYTIC,
         scope: Full,
     },
     Row {
         operations: &[Score],
         mode: Grid,
         backend: Cuda,
-        profiles: &[Vinardo],
-        scope: NoVariableIntra,
+        profiles: ANALYTIC,
+        scope: Full,
     },
     Row {
         operations: &[Minimize],
@@ -198,18 +197,6 @@ pub struct Resolved {
     pub scope: Scope,
 }
 
-impl Resolved {
-    pub fn validate_variable_intra(self, pair_count: usize) -> Result<(), Unsupported> {
-        if self.scope == NoVariableIntra && pair_count != 0 {
-            return Err(Unsupported {
-                request: self.request,
-                reason: "the bundled pose-grid kernels lack Vinardo intramolecular terms",
-            });
-        }
-        Ok(())
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unsupported {
     request: Request,
@@ -266,7 +253,6 @@ pub fn descriptions(operations: &[Operation]) -> impl Iterator<Item = String> + 
                 .join(", ");
             let details = match row.scope {
                 Full => "",
-                NoVariableIntra => " (ligands without variable intramolecular pairs)",
                 HostDirectRanking => " (grid search with declared CPU direct ranking)",
             };
             Some(format!(

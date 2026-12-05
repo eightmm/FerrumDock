@@ -146,38 +146,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
             let mut workspace =
                 GpuLocalOptWorkspace::new(&grid, &desc, grid.profile().default_weights(), 1)
                     .map_err(CliError::execution)?;
-            let (initial, initial_work) = if grid.profile() == fd_cuda::CudaScoringProfile::Vinardo
-                && !system.intra_pairs.is_empty()
-            {
-                // The profiled solver can report its initial joint evaluation.
-                // Its iteration cap is independently zero, and checked below.
-                let snapshot = LocalOptConfig {
-                    variant: OptimizerVariant::Opt01Lbfgs,
-                    max_iterations: 0,
-                    ..config.local_opt
-                };
-                let initial = solve_one(&mut workspace, &grid, &system, &start, &snapshot, 2)?;
-                if initial.iterations != 0
-                    || initial.evaluations != 1
-                    || initial.termination == LocalOptTermination::NumericalFailure
-                {
-                    return Err(CliError::execution(
-                        "invalid CUDA Vinardo initial joint evaluation",
-                    ));
-                }
-                let energy = cuda_opt_outcome(initial, &system)
-                    .map_err(CliError::execution)?
-                    .energy;
-                (
-                    energy_breakdown(energy, EvaluationMode::Grid),
-                    InitialWork::CudaJoint,
-                )
-            } else {
-                (
-                    cuda_pose_breakdown(&system, &grid, &identity)?,
-                    InitialWork::CudaEnergy,
-                )
-            };
+            let initial = cuda_pose_breakdown(&system, &grid, &identity)?;
             let result = solve_one(
                 &mut workspace,
                 &grid,
@@ -200,7 +169,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
                     search_objective: initial.search_objective,
                 };
             }
-            (initial, outcome, initial_work, termination)
+            (initial, outcome, InitialWork::CudaEnergy, termination)
         }
         (Backend::Cuda, ObjectiveMode::Direct) => unreachable!("resolver rejects CUDA direct"),
     };
@@ -376,13 +345,12 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
 enum InitialWork {
     CpuJoint,
     CudaEnergy,
-    CudaJoint,
 }
 impl InitialWork {
     fn counts(self) -> (usize, usize) {
         match self {
             Self::CudaEnergy => (1, 0),
-            Self::CpuJoint | Self::CudaJoint => (0, 1),
+            Self::CpuJoint => (0, 1),
         }
     }
 
@@ -390,7 +358,6 @@ impl InitialWork {
         match self {
             Self::CpuJoint => "cpu-molecular-value-gradient",
             Self::CudaEnergy => "cuda-pose-grid-energy-output",
-            Self::CudaJoint => "cuda-solver-initial-value-gradient",
         }
     }
 }

@@ -1123,6 +1123,7 @@ mod linux {
         f64,
         f32,
         u32,
+        crate::direct::FdDirectConfig,
         crate::FdGridHeaderF32,
         crate::FdLigandAtomTemplateF32,
         crate::FdIntraPairU32,
@@ -1228,6 +1229,16 @@ mod linux {
                 uses: ResourceUses::default(),
                 _type: PhantomData,
             })
+        }
+        pub(crate) fn from_slice(
+            context: &Arc<CudaContext>,
+            values: &[T],
+        ) -> Result<Self, CudaError> {
+            let buffer = Self::alloc(context.clone(), values.len().max(1))?;
+            if !values.is_empty() {
+                buffer.copy_from_slice(values)?;
+            }
+            Ok(buffer)
         }
         pub fn len(&self) -> usize {
             self.len
@@ -1425,6 +1436,7 @@ mod linux {
             num_atoms: u32,
             num_pairs: u32,
             num_poses: u32,
+            profile: crate::CudaScoringProfile,
             mapping: crate::GridKernelMapping,
         ) -> Result<(), CudaError> {
             let context = &self.context;
@@ -1470,6 +1482,7 @@ mod linux {
                 grads.ptr,
             );
             let (mut na, mut np, mut ns) = (num_atoms, num_pairs, num_poses);
+            let mut profile_id = profile as u32;
             let mut args = [
                 (&mut g as *mut u64).cast(),
                 (&mut h as *mut u64).cast(),
@@ -1482,6 +1495,7 @@ mod linux {
                 (&mut na as *mut u32).cast(),
                 (&mut np as *mut u32).cast(),
                 (&mut ns as *mut u32).cast(),
+                (&mut profile_id as *mut u32).cast(),
             ];
             let per_block = match mapping {
                 crate::GridKernelMapping::ThreadPerPose => 128,
@@ -1945,7 +1959,7 @@ mod linux {
                 buffers.work_hessian.kernel_argument(),
                 buffers.poses.kernel_argument(),
             ];
-            self.launch_ragged(stream, device_args, num_poses, 128)
+            self.launch_pose_count(stream, device_args, num_poses, 128)
         }
 
         pub(crate) fn launch_ragged_mc(
@@ -1995,10 +2009,54 @@ mod linux {
                 base.work_hessian.kernel_argument(),
                 base.poses.kernel_argument(),
             ];
-            self.launch_ragged(stream, device_args, n, 4)
+            self.launch_pose_count(stream, device_args, n, 4)
         }
 
-        fn launch_ragged<const N: usize>(
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn launch_direct(
+            &self,
+            stream: &CudaStream,
+            receptor: &CudaBuffer<crate::FdAtomSiteF32>,
+            atoms: &CudaBuffer<crate::FdLigandAtomTemplateF32>,
+            pairs: &CudaBuffer<crate::FdIntraPairU32>,
+            coords: &CudaBuffer<crate::FdVec3F32>,
+            weights: &CudaBuffer<crate::FdVinaWeightsF32>,
+            params: &CudaBuffer<crate::direct::FdDirectConfig>,
+            output: &CudaBuffer<crate::FdPoseEnergyGradOutF32>,
+            config: crate::direct::FdDirectConfig,
+        ) -> Result<(), CudaError> {
+            let poses = u32::try_from(output.len())
+                .map_err(|_| CudaError::InvalidInput("direct pose count exceeds u32"))?;
+            if self.name != "fd_direct_pose_energy_f32"
+                || poses == 0
+                || params.len() != 1
+                || weights.len() != 1
+                || receptor.len() != config.receptors as usize
+                || atoms.len() != config.atoms as usize
+                || pairs.len() != (config.pairs as usize).max(1)
+                || atoms.len().checked_mul(output.len()) != Some(coords.len())
+            {
+                return Err(CudaError::InvalidInput(
+                    "invalid direct scoring launch spans",
+                ));
+            }
+            self.launch_pose_count(
+                stream,
+                [
+                    receptor.kernel_argument(),
+                    atoms.kernel_argument(),
+                    pairs.kernel_argument(),
+                    coords.kernel_argument(),
+                    weights.kernel_argument(),
+                    params.kernel_argument(),
+                    output.kernel_argument(),
+                ],
+                poses,
+                1,
+            )
+        }
+
+        fn launch_pose_count<const N: usize>(
             &self,
             stream: &CudaStream,
             device_args: [(u64, &Arc<CudaContext>, &ResourceUses); N],
@@ -2011,7 +2069,7 @@ mod linux {
                     .iter()
                     .all(|(_, owner, _)| Arc::ptr_eq(context, owner))
             {
-                return Err(CudaError::InvalidInput("different ragged CUDA contexts"));
+                return Err(CudaError::InvalidInput("different CUDA launch contexts"));
             }
             let mut pointers = device_args.map(|(ptr, _, _)| ptr);
             let mut args: Vec<*mut c_void> = pointers
@@ -2027,7 +2085,7 @@ mod linux {
                 .collect();
             stream.track_submission(&uses)?;
             // SAFETY: the named kernel takes the device pointers above followed
-            // by a u32 pose count. Ragged packing checks each span and the
+            // by a u32 pose count. The caller checks each span and the
             // workspace allocates/uploads those exact arrays. All buffers are
             // in this context and the caller retains them until completion.
             check("cuLaunchKernel", unsafe {

@@ -77,6 +77,7 @@ grep -q "^\.target ${TARGET_ARCH}$" "${GENERATED_PTX}" || {
 }
 for entry in \
     fd_vina_pair_batch_f32 \
+    fd_direct_pose_energy_f32 \
     fd_vina_grid_pose_thread_f32 \
     fd_vina_grid_pose_block_f32 \
     fd_vina_grid_pose_warp_f32 \
@@ -136,6 +137,7 @@ cat > "${MANIFEST_OUT}" <<EOF
   "target": "${TARGET_ARCH}",
   "entry_points": [
     "fd_vina_pair_batch_f32",
+    "fd_direct_pose_energy_f32",
     "fd_vina_grid_pose_thread_f32",
     "fd_vina_grid_pose_block_f32",
     "fd_vina_grid_pose_warp_f32",

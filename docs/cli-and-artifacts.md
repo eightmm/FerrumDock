@@ -164,10 +164,11 @@ ferrumdock minimize --receptor receptor.fdmol --ligand ligand.fdmol \
   --local-evals 128 --out-dir minimized
 ```
 
-CUDA fixed-pose scoring supports Vina and Vinardo with zero variable intra
-pairs. CUDA minimization supports Vina and Vinardo, including their
-profile-specific intramolecular terms. The shared resolver rejects CUDA
-direct, CUDA AD4, and CUDA Ferrum requests with exit 2. A supported request
+CUDA fixed-pose scoring supports direct and grid Vina and Vinardo, including
+variable intramolecular terms. The direct kernel sums receptor and ligand pairs
+in FP32 and returns their contributions and the box penalty for each supplied
+pose. CUDA minimization uses the grid mode for both profiles. Unsupported CUDA
+minimization modes and profiles exit 2. A supported request
 with an unavailable device or driver exits 1. The CUDA ordinal defaults to
 0. CPU minimization supports Vina and Vinardo in both direct and grid mode.
 
