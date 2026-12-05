@@ -234,3 +234,114 @@ fn s1_rejects_endless_special_feature_files() {
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("exceeds"));
 }
+
+#[test]
+fn minimize_publishes_native_profile_terms_and_charges_only_the_solver_budget() {
+    use std::fs;
+    #[allow(dead_code)]
+    #[path = "../src/json_min.rs"]
+    mod json_min;
+    use json_min::{into_object, take, take_number, take_string, Parser};
+
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes/1stp");
+    let features = write_features("minimize", S1_FEATURES);
+    let root = features.parent().unwrap();
+    for (profile, score_name) in [
+        ("ad4", "ad4_inter_plus_tors_kcal_mol"),
+        ("ferrum-s0", "ferrum_physical_score"),
+        ("ferrum-s1", "ferrum_s1_score"),
+    ] {
+        let command = |cmd: &str| {
+            let mut c = Command::new(env!("CARGO_BIN_EXE_ferrumdock"));
+            c.arg(cmd)
+                .arg("--scoring")
+                .arg(profile)
+                .arg("--receptor")
+                .arg(fixture.join("receptor.fdmol"))
+                .arg("--ligand")
+                .arg(fixture.join("ligand.fdmol"));
+            if profile == "ferrum-s1" {
+                c.arg("--ferrum-features").arg(&features);
+            }
+            c
+        };
+        let initial = command("score-complex").output().unwrap();
+        assert!(
+            initial.status.success(),
+            "{}",
+            String::from_utf8_lossy(&initial.stderr)
+        );
+        let expected = value(&String::from_utf8(initial.stdout).unwrap(), score_name);
+        let out = root.join(profile);
+        let output = command("minimize")
+            .arg("--out-dir")
+            .arg(&out)
+            .args(["--local-evals", "1"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let raw = fs::read_to_string(out.join("manifest.json")).unwrap();
+        let mut doc = into_object(Parser::new(&raw).parse_document().unwrap(), "manifest").unwrap();
+        assert_eq!(
+            take_string(&mut doc, "schema_version").unwrap(),
+            "fd-minimize-direct-v1"
+        );
+        assert_eq!(take_string(&mut doc, "scoring").unwrap(), profile);
+        assert_eq!(
+            take_number(&mut doc, "local_joint_evaluations").unwrap(),
+            1.
+        );
+        assert_eq!(take_number(&mut doc, "total_evaluations").unwrap(), 1.);
+        for key in ["initial_score", "final_score"] {
+            let mut score = into_object(take(&mut doc, key).unwrap(), key).unwrap();
+            let e = take_number(&mut score, "reported_score").unwrap();
+            assert!((e - expected).abs() < 1e-7, "{profile} {e} {expected}");
+        }
+        assert!(!raw.contains("conformational_divisor"));
+        if profile == "ferrum-s1" {
+            assert_eq!(
+                take_string(&mut doc, "features_sha256").unwrap(),
+                fd_chem::sha256_hex(S1_FEATURES.as_bytes())
+            );
+        }
+        let pdbqt = fs::read_to_string(out.join("poses.pdbqt")).unwrap();
+        assert!(pdbqt.contains(&format!("PROFILE={profile}")));
+        assert!(!pdbqt.contains("VINA RESULT"));
+        let original = fs::read_to_string(fixture.join("ligand.pdbqt")).unwrap();
+        let atoms = |text: &str| {
+            text.lines()
+                .filter(|l| l.starts_with("ATOM") || l.starts_with("HETATM"))
+                .map(|l| fd_chem::parse_atom_record(l).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let original = atoms(&original);
+        let final_atoms = atoms(&pdbqt);
+        assert_eq!(original.len(), final_atoms.len());
+        for (a, b) in original.iter().zip(&final_atoms) {
+            assert_eq!(
+                (a.serial, a.ad_type, a.partial_charge, a.position_angstrom),
+                (b.serial, b.ad_type, b.partial_charge, b.position_angstrom)
+            );
+        }
+        let sdf = fs::read(out.join("poses.sdf")).unwrap();
+        let document = fd_chem::gateway::parse_sdf_v2000(&sdf).unwrap();
+        assert_eq!(document.records[0].atoms.len(), original.len());
+        assert!(document.records[0]
+            .data_items
+            .iter()
+            .any(|p| p.name == "FERRUMDOCK_PROFILE" && p.value_lines == [profile]));
+        let bad = command("minimize")
+            .arg("--out-dir")
+            .arg(root.join("wrong-optimizer"))
+            .args(["--optimizer", "opt01"])
+            .output()
+            .unwrap();
+        assert_eq!(bad.status.code(), Some(2));
+        assert!(!root.join("wrong-optimizer").exists());
+    }
+    fs::remove_dir_all(root).unwrap();
+}

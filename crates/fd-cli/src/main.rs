@@ -78,8 +78,8 @@ USAGE:
 ";
 
 const MINIMIZE_USAGE: &str = "  ferrumdock minimize --receptor PATH --ligand PATH --out-dir DIR
-                        [--mode direct|grid] [--scoring vina|vinardo] [--backend cpu|cuda]
-                        [--device-ordinal N] [--optimizer opt00|opt01|opt02|opt03] [--local-evals N]
+                        [--mode direct|grid] [--scoring vina|vinardo|ad4|ferrum-s0|ferrum-s1] [--backend cpu|cuda]
+                        [--ferrum-features PATH] [--device-ordinal N] [--optimizer opt00|opt01|opt02|opt03] [--local-evals N]
                         [--spacing ANGSTROM] [--box-json PATH | --center X,Y,Z --size X,Y,Z]
 ";
 
@@ -902,6 +902,22 @@ fn build_pose_system(
     center: Option<Vec3>,
     size: Option<Vec3>,
 ) -> Result<MolecularSystem, CliError> {
+    let search_box = ligand_search_box(ligand, center, size)?;
+    build_molecular_system_with_profile(
+        receptor,
+        ligand,
+        search_box,
+        VinaPairScorer::for_profile(profile),
+        profile,
+    )
+    .map_err(|error| CliError::usage(error.to_string()))
+}
+
+fn ligand_search_box(
+    ligand: &PreparedMolecule,
+    center: Option<Vec3>,
+    size: Option<Vec3>,
+) -> Result<SearchBox, CliError> {
     let (low, high) = ligand
         .to_scoring_sites()
         .iter()
@@ -919,19 +935,11 @@ fn build_pose_system(
             },
         );
     let margin = 2.0 * DEFAULT_BOX_MARGIN;
-    let search_box = SearchBox::new(
+    SearchBox::new(
         center.unwrap_or_else(|| (low + high) * 0.5),
         size.unwrap_or_else(|| high - low + Vec3::new(margin, margin, margin)),
     )
-    .map_err(|error| CliError::usage(format!("invalid search box: {error}")))?;
-    build_molecular_system_with_profile(
-        receptor,
-        ligand,
-        search_box,
-        VinaPairScorer::for_profile(profile),
-        profile,
-    )
-    .map_err(|error| CliError::usage(error.to_string()))
+    .map_err(|error| CliError::usage(format!("invalid search box: {error}")))
 }
 
 fn build_cpu_pose_grid(

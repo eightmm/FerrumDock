@@ -144,7 +144,7 @@ const TABLE: &[Row] = &[
         operations: &[Minimize],
         mode: Direct,
         backend: Cpu,
-        profiles: ANALYTIC,
+        profiles: &[Vina, Vinardo, Ad4, FerrumS0, FerrumS1],
         scope: Full,
     },
     Row {

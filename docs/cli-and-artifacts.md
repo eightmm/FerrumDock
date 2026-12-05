@@ -187,6 +187,23 @@ atom order and graph. The run directory must be new. Each file is published
 atomically and the manifest appears last, with artifact hashes, both scores,
 final pose and work accounting. [Operation details](workstreams/21-native-cuda-operations.md#wave-o23-implementation)
 
+#### Direct AD4 and FerrumScore minimization
+
+`ferrumdock minimize --scoring ad4 --receptor receptor.fdmol --ligand ligand.fdmol --out-dir minimized`
+runs CPU FP64 opt00 from the supplied coordinates. The same command accepts
+`ferrum-s0` and `ferrum-s1`; S1 requires the declared feature file used by
+`score-complex --ferrum-features`. The initial joint value and gradient count
+toward `--local-evals`. The result keeps the optimizer's accepted pose and
+records whether it converged, exhausted its budget or stopped its line search.
+
+The output includes `poses.pdbqt`, `poses.sdf` and `manifest.json` with
+schema `fd-minimize-direct-v1`. The manifest distinguishes the optimized
+search objective (with a box penalty) from AD4 intermolecular plus torsional
+energy or the Ferrum physical/interaction score. It records the profile's own
+terms, the initial and final score, the feature-file digest for S1, work
+counts and output hashes. The PDBQT header and SDF tags identify the profile.
+The equivalent in-memory Rust operation is `fd_cli::research_api::minimize_direct`.
+
 #### Prepared ligand conformers
 
 `ferrumdock conformers --ligand-ensemble reference.fdensemble --out-dir generated`

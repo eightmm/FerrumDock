@@ -1,3 +1,5 @@
+mod native;
+
 use std::path::Path;
 
 use fd_cli::capability::{Backend, ObjectiveMode, Operation, Profile};
@@ -43,6 +45,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
             "--center",
             "--size",
             "--box-json",
+            "--ferrum-features",
         ],
         &[],
     )?;
@@ -60,9 +63,12 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
     let (resolved, ordinal) =
         resolve_pose_operation(&options, Operation::Minimize, requested_profile)?;
     let request = resolved.request;
-    let profile = requested_profile
-        .analytic()
-        .expect("minimize uses analytic profiles");
+    let features_path = options.values.get("--ferrum-features");
+    if (requested_profile == Profile::FerrumS1) != features_path.is_some() {
+        return Err(CliError::usage(
+            "--ferrum-features is required exclusively for ferrum-s1",
+        ));
+    }
     let (receptor_path, ligand_path) = (required("--receptor")?, required("--ligand")?);
     let out_dir = Path::new(required("--out-dir")?);
     let optimizer: OptimizerVariant = options
@@ -73,6 +79,11 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
         )?
         .parse()
         .map_err(|error: fd_optim::mc_search::SearchError| CliError::usage(error.to_string()))?;
+    if requested_profile.analytic().is_none() && optimizer != OptimizerVariant::Opt00Bfgs {
+        return Err(CliError::usage(
+            "AD4 and FerrumScore direct minimization currently supports --optimizer opt00",
+        ));
+    }
     let budget =
         crate::dock::parse_pos_usize(options.values.get("--local-evals"), "--local-evals", 128)
             .map_err(cli_error)?;
@@ -103,6 +114,18 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
             "ligand exceeds the opt00 full-BFGS dimension limit",
         ));
     }
+    let Some(profile) = requested_profile.analytic() else {
+        let search_box = crate::ligand_search_box(&ligand, center, size)?;
+        return native::minimize(
+            out_dir,
+            &receptor,
+            &ligand,
+            requested_profile,
+            features_path.map(String::as_str),
+            search_box,
+            budget,
+        );
+    };
     let system = build_pose_system(&receptor, &ligand, profile, center, size)?;
     let search_box = system.search_box;
     let mut bounds =
@@ -261,14 +284,8 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
     };
     let (initial_energy_only, initial_joint) = initial_work.counts();
 
-    reserve_directory(out_dir)?;
-    // Publish the manifest last so it marks the completed run.
-    let publish = || -> Result<(), CliError> {
-        let pdbqt = write_atomic_artifact(out_dir, "poses.pdbqt", "pdbqt", pdbqt.as_bytes())
-            .map_err(CliError::execution)?;
-        let sdf = write_atomic_artifact(out_dir, "poses.sdf", "sdf", sdf.as_bytes())
-            .map_err(CliError::execution)?;
-        let manifest = format!(
+    publish_minimum(out_dir, pdbqt.as_bytes(), sdf.as_bytes(), |pdbqt, sdf| {
+        format!(
             concat!(
                 "{{\n",
                 r#"  "schema_version":"fd-minimize-v1","operation":"minimize","backend":"{}","precision":"{}","scoring":"{}","evaluation_mode":"{}","optimizer":"{}","cuda":{},"#,
@@ -312,9 +329,37 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
             initial_energy_only,
             initial_joint,
             outcome.evaluations + 1,
-            artifact_json(&pdbqt),
-            artifact_json(&sdf),
-        );
+            artifact_json(pdbqt),
+            artifact_json(sdf),
+        )
+    })?;
+    println!("backend = {}", request.backend.label());
+    println!("evaluation_mode = {}", request.mode.label());
+    println!(
+        "initial_reported_score = {:.12}",
+        initial_score.reported_score
+    );
+    println!("final_reported_score = {:.12}", final_score.reported_score);
+    println!("local_joint_evaluations = {}", outcome.evaluations);
+    println!("termination = {termination}");
+    println!("manifest = {}", out_dir.join("manifest.json").display());
+    Ok(())
+}
+
+fn publish_minimum(
+    out_dir: &Path,
+    pdbqt_bytes: &[u8],
+    sdf_bytes: &[u8],
+    manifest: impl FnOnce(&crate::manifest::ArtifactRecord, &crate::manifest::ArtifactRecord) -> String,
+) -> Result<(), CliError> {
+    reserve_directory(out_dir)?;
+    // Publish the manifest last so it marks the completed run.
+    let publish = || -> Result<(), CliError> {
+        let pdbqt = write_atomic_artifact(out_dir, "poses.pdbqt", "pdbqt", pdbqt_bytes)
+            .map_err(CliError::execution)?;
+        let sdf = write_atomic_artifact(out_dir, "poses.sdf", "sdf", sdf_bytes)
+            .map_err(CliError::execution)?;
+        let manifest = manifest(&pdbqt, &sdf);
         write_atomic_artifact(out_dir, "manifest.json", "json", manifest.as_bytes())
             .map_err(CliError::execution)?;
         Ok(())
@@ -328,16 +373,6 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
         let _ = std::fs::remove_dir(out_dir);
         return Err(error);
     }
-    println!("backend = {}", request.backend.label());
-    println!("evaluation_mode = {}", request.mode.label());
-    println!(
-        "initial_reported_score = {:.12}",
-        initial_score.reported_score
-    );
-    println!("final_reported_score = {:.12}", final_score.reported_score);
-    println!("local_joint_evaluations = {}", outcome.evaluations);
-    println!("termination = {termination}");
-    println!("manifest = {}", out_dir.join("manifest.json").display());
     Ok(())
 }
 
