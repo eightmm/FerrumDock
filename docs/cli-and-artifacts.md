@@ -168,7 +168,8 @@ ferrumdock minimize --receptor receptor.fdmol --ligand ligand.fdmol \
 CUDA fixed-pose scoring supports direct and grid Vina and Vinardo, including
 variable intramolecular terms. The direct kernel sums receptor and ligand pairs
 in FP32 and returns their contributions and the box penalty for each supplied
-pose. CUDA minimization uses the grid mode for both profiles. Unsupported CUDA
+pose. CUDA minimization uses the grid mode for both profiles. FerrumScore S0 also
+accepts explicit CUDA direct scoring and reports its five physical components. Unsupported CUDA
 minimization modes and profiles exit 2. A supported request
 with an unavailable device or driver exits 1. The CUDA ordinal defaults to
 0. CPU minimization supports Vina and Vinardo in both direct and grid mode.

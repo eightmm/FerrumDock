@@ -354,7 +354,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("CUDA local kernel mapping: selected internally and recorded per run");
     println!("Vinardo scoring profile (--scoring vinardo): available");
     println!(
-        "FerrumScore S0 (score-complex --scoring ferrum-s0): experimental CPU direct reference"
+        "FerrumScore S0 (score-complex --scoring ferrum-s0): experimental CPU direct reference and CUDA direct evaluator"
     );
     println!(
         "FerrumScore S1 partial (score-complex --scoring ferrum-s1 --ferrum-features PATH): experimental CPU direct reference; declared features only, no pi/halogen/metal/torsion terms"
@@ -649,7 +649,11 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
         }
         let receptor = load_molecule(receptor_path)?;
         let ligand = load_molecule(ligand_path)?;
-        return ferrum_cmd::score(&receptor, &ligand);
+        return ferrum_cmd::score(
+            &receptor,
+            &ligand,
+            (resolved.request.backend == Backend::Cuda).then_some(ordinal),
+        );
     }
     if mode == "direct" && options.values.contains_key("--spacing") {
         return Err(CliError::usage("--spacing applies only to --mode grid"));

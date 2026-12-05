@@ -653,6 +653,7 @@ pub mod multi_gpu;
 pub mod resource_mgr;
 
 pub mod direct;
+pub mod ferrum;
 mod grid;
 pub use grid::{
     evaluate_pose_grid_energies_gpu, evaluate_poses_grid_gpu, evaluate_poses_grid_rust,

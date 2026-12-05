@@ -1241,6 +1241,9 @@ mod linux {
         f32,
         u32,
         crate::direct::FdDirectConfig,
+        crate::ferrum::abi::Site,
+        crate::ferrum::abi::Neighbor,
+        crate::ferrum::abi::AtomResult,
         crate::FdGridHeaderF32,
         crate::FdLigandAtomTemplateF32,
         crate::FdIntraPairU32,
@@ -2178,6 +2181,43 @@ mod linux {
                     output.kernel_argument(),
                 ],
                 poses,
+                1,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn launch_ferrum_s0(
+            &self,
+            stream: &CudaStream,
+            rec: &CudaBuffer<crate::ferrum::abi::Site>,
+            lig: &CudaBuffer<crate::ferrum::abi::Site>,
+            offsets: &CudaBuffer<u32>,
+            neighbors: &CudaBuffer<crate::ferrum::abi::Neighbor>,
+            rec_count: &CudaBuffer<u32>,
+            out: &CudaBuffer<crate::ferrum::abi::AtomResult>,
+        ) -> Result<(), CudaError> {
+            let count = u32::try_from(lig.len())
+                .map_err(|_| CudaError::InvalidInput("FerrumScore length exceeds u32"))?;
+            if self.name != "fd_ferrum_s0_atoms_f32"
+                || count == 0
+                || rec.is_empty()
+                || out.len() != lig.len()
+                || offsets.len() != lig.len() + 1
+                || rec_count.len() != 1
+            {
+                return Err(CudaError::InvalidInput("invalid FerrumScore launch spans"));
+            }
+            self.launch_pose_count(
+                stream,
+                [
+                    rec.kernel_argument(),
+                    lig.kernel_argument(),
+                    offsets.kernel_argument(),
+                    neighbors.kernel_argument(),
+                    rec_count.kernel_argument(),
+                    out.kernel_argument(),
+                ],
+                count,
                 1,
             )
         }

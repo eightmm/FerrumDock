@@ -78,6 +78,7 @@ grep -q "^\.target ${TARGET_ARCH}$" "${GENERATED_PTX}" || {
 for entry in \
     fd_vina_pair_batch_f32 \
     fd_direct_pose_energy_f32 \
+    fd_ferrum_s0_atoms_f32 \
     fd_vina_grid_pose_thread_f32 \
     fd_vina_grid_pose_block_f32 \
     fd_vina_grid_pose_warp_f32 \
@@ -112,6 +113,8 @@ SOURCE_FILES=(
     "Cargo.toml"
     "rust-toolchain.toml"
     "src/abi.rs"
+    "src/ferrum.rs"
+    "src/ferrum_abi.rs"
     "src/lib.rs"
 )
 
@@ -138,6 +141,7 @@ cat > "${MANIFEST_OUT}" <<EOF
   "entry_points": [
     "fd_vina_pair_batch_f32",
     "fd_direct_pose_energy_f32",
+    "fd_ferrum_s0_atoms_f32",
     "fd_vina_grid_pose_thread_f32",
     "fd_vina_grid_pose_block_f32",
     "fd_vina_grid_pose_warp_f32",
@@ -167,6 +171,8 @@ cat > "${MANIFEST_OUT}" <<EOF
     "Cargo.toml": "${SHA_CARGO_TOML}",
     "rust-toolchain.toml": "${SHA_TOOLCHAIN}",
     "src/abi.rs": "${SHA_ABI_RS}",
+    "src/ferrum.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/ferrum.rs" | cut -d' ' -f1)",
+    "src/ferrum_abi.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/ferrum_abi.rs" | cut -d' ' -f1)",
     "src/lib.rs": "${SHA_LIB_RS}"
   }
 }
