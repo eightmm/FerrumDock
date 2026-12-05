@@ -665,3 +665,97 @@ fn scratch_reuse_leaves_no_stale_state() {
     assert_eq!(reused.objective_gradient(), fresh.objective_gradient());
     assert_eq!(reused.atom_gradients(), fresh.atom_gradients());
 }
+
+fn imported_map(scale: f64) -> fd_scoring::ad4_map::Ad4GridMap {
+    use std::fmt::Write as _;
+    let mut ascii = String::from("GRID_PARAMETER_FILE test.gpf\nGRID_DATA_FILE test.fld\nMACROMOLECULE test.pdbqt\nSPACING 2\nNELEMENTS 8 8 8\nCENTER 0 0 0\n");
+    for iz in 0..9 {
+        for iy in 0..9 {
+            for ix in 0..9 {
+                let (x, y, z) = (
+                    (ix as f64 - 4.) * 2.,
+                    (iy as f64 - 4.) * 2.,
+                    (iz as f64 - 4.) * 2.,
+                );
+                writeln!(
+                    ascii,
+                    "{}",
+                    scale * (1. + x + 2. * y - 3. * z + 0.01 * x * y * z)
+                )
+                .unwrap();
+            }
+        }
+    }
+    fd_scoring::ad4_map::Ad4GridMap::parse_ascii(&ascii).unwrap()
+}
+
+#[test]
+fn imported_maps_chart_derivatives_and_separate_weighted_terms() {
+    use fd_scoring::ad4_map::Ad4MapSet;
+    use fd_scoring::ad4_pose::Ad4ImportedMapPoseEvaluator;
+    let make_model = || {
+        model(
+            Ad4Profile::default(),
+            SearchBox::new(Vec3::ZERO, Vec3::new(16., 16., 16.)).unwrap(),
+        )
+    };
+    let affinity = grid_types()
+        .into_iter()
+        .map(|t| (t, imported_map(1.0)))
+        .collect();
+    let maps = Ad4MapSet::new(affinity, imported_map(-0.8), imported_map(1.2)).unwrap();
+    let eval = Ad4ImportedMapPoseEvaluator::new(make_model(), maps).unwrap();
+    let mut scratch = Ad4Scratch::new();
+    let reference = eval.evaluate(&Pose::identity(3), &mut scratch).unwrap();
+    let direct_formula: f64 = ligand_sites()
+        .iter()
+        .map(|s| {
+            let p = s.position;
+            (1.0 + p.x + 2.0 * p.y - 3.0 * p.z + 0.01 * p.x * p.y * p.z)
+                * (1.0 - 0.8 * s.charge + 1.2 * s.charge.abs())
+        })
+        .sum();
+    close(reference.inter, direct_formula, 1e-11);
+    close(
+        reference.intra,
+        direct()
+            .evaluate(&Pose::identity(3), &mut scratch)
+            .unwrap()
+            .intra,
+        1e-12,
+    );
+    assert!(reference.inter_terms.is_none());
+    assert_eq!(reference.mode, Ad4EvaluationMode::ImportedAutoGrid);
+    let chart = LocalChart::new(Jitter(54321).pose(3)).unwrap();
+    let z = [0.1, -0.2, 0.15, 0.17, -0.23, 0.31, 0.07, -0.3, 0.15];
+    let mut grad = [0.; 9];
+    let mut obj = [0.; 9];
+    eval.evaluate_chart(&chart, &z, &mut scratch, &mut grad, &mut obj)
+        .unwrap();
+    for k in 0..9 {
+        let energy = |delta: f64| {
+            let mut point = z;
+            point[k] += delta;
+            eval.evaluate(&chart.pose_at(&point).unwrap(), &mut Ad4Scratch::new())
+                .unwrap()
+                .energy()
+        };
+        close(grad[k], (energy(1e-6) - energy(-1e-6)) / 2e-6, 3e-7);
+        close(grad[k], obj[k], 1e-12);
+    }
+    let incomplete = Ad4MapSet::new(
+        vec![(T::C, imported_map(1.))],
+        imported_map(0.),
+        imported_map(0.),
+    )
+    .unwrap();
+    assert!(Ad4ImportedMapPoseEvaluator::new(make_model(), incomplete).is_err());
+    let outside = Pose {
+        translation: Vec3::new(20., 0., 0.),
+        ..Pose::identity(3)
+    };
+    assert!(matches!(
+        eval.evaluate(&outside, &mut scratch),
+        Err(EvalError::OutOfDomain(_))
+    ));
+}

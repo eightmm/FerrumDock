@@ -1,5 +1,50 @@
 # Complete the traditional AD4 scoring path
 
+## Imported AutoGrid receptor maps
+
+`ferrumdock score-complex --ad4-maps /path/to/receptor --ligand ligand.fdmol`
+loads `receptor.<AD-type>.map` for every prepared ligand atom type, plus
+`receptor.e.map` and `receptor.d.map`. These maps supply the receptor
+potential. The CLI verifies the six header declarations across channels,
+checks coverage, hashes each consumed file and reports the recorded
+macromolecule name. Input files carry the supplied map author's parameter
+choices, including any smoothing. Header identity is supplied by the map author.
+
+The CPU FP64 pose evaluator sums `affinity[type] + q * e + abs(q) * d`
+at each ligand atom, including retained hydrogens. It evaluates variable
+ligand pairs with the existing analytic AD4 model. Energy, box penalty and
+intermolecular-plus-torsional reporting stay separate. The optional smaller
+`--center` / `--size` box must lie within the map lattice. Any posed atom
+outside that lattice yields an error. The library exposes Cartesian and
+pose-chart derivatives through `Ad4ImportedMapPoseEvaluator`. Synthetic
+trilinear fields verify interpolation, charge weighting and analytical gradients.
+
+### Independent map interpolation check
+
+Three fixed 1IEP ligand translations were scored with classic AutoDock 4.2.6
+(Debian 4.2.6-9, executable SHA-256
+`51b43b296217e958cfb59be0b3f2190a0ba25fe929e69d9391da18ef91493c3d`).
+The ligand and eight maps came from AutoDock-Vina commit
+`bb64e5e26b520569a86360d69248069b5e665b3f`,
+`example/basic_docking/solution`. The test checks SHA-256 for all nine
+upstream files. AutoDock used `epdb` at the input coordinates, ligand
+types A, C, HD, N, NA and OA, the matching affinity maps, and the supplied
+electrostatic and desolvation maps. The two translated inputs add the
+listed offset to every atom and retain PDBQT precision.
+
+| Offset in Å | FerrumDock intermolecular (kcal/mol) | AutoDock4 epdb (kcal/mol) |
+| --- | ---: | ---: |
+| −0.571, 0.110, −0.307 | −11.75809640 | −11.7581 |
+| 0, 0, 0 | −16.46003986 | −16.4600 |
+| 0.311, −0.137, 0.479 | −14.08419286 | −14.0842 |
+
+With `FD_AD4_1IEP_SOLUTION` set to the local upstream fixture directory, run
+`cargo test --locked --offline -p fd-chem --test imported_autogrid_reference -- --ignored`.
+The comparison covers the raw intermolecular map sum. Vina 1.2.7's AD4
+score-only implementation softens positive channel energies with a scale of
+1000 kcal/mol. High-energy clashes can consequently produce a different
+intermolecular value in that executable.
+
 Status: proposed FD-014.03 implementation plan (base 41b69f27).
 Separate from the experimental element/feature-based FerrumDock score.
 References: [AutoDock4](https://github.com/ccsb-scripps/AutoDock4),

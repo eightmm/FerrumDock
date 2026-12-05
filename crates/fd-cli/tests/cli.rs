@@ -1975,3 +1975,51 @@ fn search_strategy_and_rmsd_metric_help_and_invalid_options() {
         );
     }
 }
+
+#[test]
+fn score_imported_autogrid_channels_from_a_prefix() {
+    let dir = scratch("imported-autogrid");
+    let prefix = dir.join("target");
+    let ligand = fixture("two_torsion_ligand.fdmol");
+    let args = [
+        "score-complex",
+        "--ad4-maps",
+        prefix.to_str().unwrap(),
+        "--ligand",
+        &ligand,
+    ];
+    let header = "GRID_PARAMETER_FILE target.gpf\nGRID_DATA_FILE target.maps.fld\nMACROMOLECULE target.pdbqt\nSPACING 3\nNELEMENTS 4 4 4\nCENTER 0 0 0\n";
+    let map = |kind: &str, value: i64, header: &str| {
+        let bytes = format!("{header}{}", format!("{value}\n").repeat(125));
+        std::fs::write(dir.join(format!("target.{kind}.map")), bytes).unwrap();
+    };
+    for (kind, value) in [("C", 1), ("OA", 2), ("HD", 3), ("e", 4), ("d", 5)] {
+        map(kind, value, header);
+    }
+    let okay = run(&args);
+    assert!(
+        okay.status.success(),
+        "{}",
+        String::from_utf8_lossy(&okay.stderr)
+    );
+    let text = String::from_utf8(okay.stdout).unwrap();
+    assert!(text.contains("evaluation_mode = imported-autogrid4"));
+    for channel in ["C", "OA", "HD", "e", "d"] {
+        let bytes = std::fs::read(dir.join(format!("target.{channel}.map"))).unwrap();
+        assert!(text.contains(&format!(
+            "map_sha256[{channel}] = {}",
+            fd_chem::sha256_hex(&bytes)
+        )));
+    }
+    // 3 carbons, one OA, one HD; signed charges sum to zero,
+    // |q| sum is .78 elementary charge units.
+    assert!(text.contains("intermolecular_ad4_kcal_mol = 11.900000000000"));
+    let mut wrong_box = args.to_vec();
+    wrong_box.extend(["--size", "20,20,20"]);
+    assert!(!run(&wrong_box).status.success());
+    map("d", 5, &header.replace("target.gpf", "other.gpf"));
+    assert!(!run(&args).status.success());
+    std::fs::remove_file(dir.join("target.HD.map")).unwrap();
+    assert!(!run(&args).status.success());
+    std::fs::remove_dir_all(dir).unwrap();
+}

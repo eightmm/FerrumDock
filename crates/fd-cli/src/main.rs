@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod ad4_maps;
 mod conformers;
 mod dock;
 mod doctor;
@@ -60,6 +61,7 @@ USAGE:
                         [--scoring vina|vinardo|ad4|ferrum-s0|ferrum-s1]
                         [--backend cpu|cuda] [--device-ordinal N] [--ferrum-features PATH]
                         [--spacing ANGSTROM] [--center X,Y,Z] [--size X,Y,Z]
+  ferrumdock score-complex --ad4-maps PREFIX --ligand PATH
   ferrumdock minimize --receptor PATH --ligand PATH --out-dir DIR
   ferrumdock plan [--backend cpu|cuda] [--scoring vina|vinardo]
                   [--seed N] [--chains N] [--max-evaluations N]
@@ -618,10 +620,11 @@ fn load_molecule(path: &str) -> Result<PreparedMolecule, CliError> {
 }
 
 fn score_complex(args: &[String]) -> Result<(), CliError> {
-    let options = Options::parse(
+    let mut options = Options::parse(
         args,
         &[
             "--receptor",
+            "--ad4-maps",
             "--ligand",
             "--mode",
             "--backend",
@@ -634,13 +637,23 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
         ],
         &[],
     )?;
+    if options.values.contains_key("--ad4-maps") {
+        options
+            .values
+            .entry("--scoring".to_string())
+            .or_insert_with(|| "ad4".to_string());
+        options
+            .values
+            .entry("--mode".to_string())
+            .or_insert_with(|| "grid".to_string());
+    }
     let path = |key: &str| {
         options
             .values
             .get(key)
             .ok_or_else(|| CliError::usage(format!("score-complex requires {key} PATH")))
     };
-    let (receptor_path, ligand_path) = (path("--receptor")?, path("--ligand")?);
+    let ligand_path = path("--ligand")?;
     let mode = options.choice("--mode", "direct", &["direct", "grid"])?;
     let scoring = options.choice(
         "--scoring",
@@ -655,6 +668,26 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
             "--ferrum-features applies only to --scoring ferrum-s1",
         ));
     }
+    if let Some(prefix) = options.values.get("--ad4-maps") {
+        if scoring != "ad4" || mode != "grid" || resolved.request.backend != Backend::Cpu {
+            return Err(CliError::usage("--ad4-maps requires CPU grid AD4 scoring"));
+        }
+        if ["--spacing", "--receptor"]
+            .iter()
+            .any(|k| options.values.contains_key(*k))
+        {
+            return Err(CliError::usage(
+                "--ad4-maps supplies the receptor potential and its fixed grid spacing",
+            ));
+        }
+        return ad4_maps::score(
+            prefix,
+            &load_molecule(ligand_path)?,
+            options.triple("--center")?,
+            options.triple("--size")?,
+        );
+    }
+    let receptor_path = path("--receptor")?;
     if scoring == "ferrum-s1" {
         if ["--spacing", "--center", "--size"]
             .iter()
