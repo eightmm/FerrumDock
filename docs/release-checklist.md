@@ -78,6 +78,18 @@ The collector runs and hashes the nominated executable without rebuilding it
 or requiring Cargo on the validation host. Use the identical extracted
 binary across hosts. Public distribution remains subject to license and notice review.
 
+For the new fixed-pose scorers and persistent population bank, run the
+hardware-gated numerical regressions on the same checkout and device. They
+compare profile components, ligand derivatives, flexible pose scores and
+diversity decisions against CPU references.
+
+```sh
+cargo test --release --locked --offline -p fd-cuda --test ad4_direct -- --ignored
+cargo test --release --locked --offline -p fd-cuda --test ferrum_s0 -- --ignored
+cargo test --release --locked --offline -p fd-cuda --lib population::tests::ordered_bank_and_archive_updates_match_reference_boundaries -- --ignored
+cargo test --release --locked --offline -p fd-cli --test ws21_operations -- --ignored
+```
+
 ## 2. Environment & Toolchain Matrix
 
 | Axis | Baseline / Target | Required Evidence Before Advertising Support | Current Verification Status |
