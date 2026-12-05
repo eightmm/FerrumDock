@@ -3,7 +3,7 @@
 use super::reader::Dataset;
 use super::*;
 use crate::writer::{format_dataset_pdbqt, format_dataset_sdf, DatasetPoseTag, OutputMetadata};
-use fd_chem::prepare_molecule;
+use fd_chem::molecule::prepare_molecule_bounded;
 use fd_core::ScoreDirection;
 use fd_scoring::ReportedScore;
 use std::fmt::Write as _;
@@ -161,7 +161,8 @@ fn visit(path: &Path, format: Option<&Format>, top: usize, out: &mut dyn Write) 
         let r = Row(row, 0);
         let m = std::str::from_utf8(r.binary("fdmol")?)?;
         let p = std::str::from_utf8(r.binary("pdbqt")?)?;
-        Ok(prepare_molecule(m, p)?)
+        limits::archived_source(m, p)?;
+        Ok(prepare_molecule_bounded(m, p, MAX_GRAPH_ENTRIES)?)
     };
     // Physical order has no identity semantics. Match geometry by the task's
     // foreign key, and typed topology by its prepared artifact key.
@@ -359,18 +360,15 @@ pub(crate) fn export(root: &Path, path: &Path, top: usize) -> Result<()> {
     if parent.canonicalize()?.starts_with(root.canonicalize()?) {
         return Err("export destination must be outside dataset".into());
     }
-    let staged = parent.join(format!(".fd-export-{}.tmp", std::process::id()));
+    let staging = publication::Staging::new(parent, &publication::random_id()?)?;
+    let staged = staging.path.join("export");
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&staged)?;
-    let result = (|| -> Result<()> {
-        visit(root, Some(&format), top, &mut f)?;
-        f.sync_all()?;
-        fs::hard_link(&staged, path)?;
-        File::open(parent)?.sync_all()?;
-        Ok(())
-    })();
-    fs::remove_file(staged)?;
-    result
+    visit(root, Some(&format), top, &mut f)?;
+    f.sync_all()?;
+    fs::hard_link(&staged, path)?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
 }

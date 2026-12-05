@@ -518,6 +518,20 @@ pub fn prepare_molecule(
     prepare_from_bytes(parse_manifest(manifest_text)?, pdbqt_text.as_bytes(), None)
 }
 
+/// Prepare an archived manifest/template pair while limiting derived 1–2 to
+/// 1–4 exclusions. Callers also bound source sizes and torsion-tree storage.
+pub fn prepare_molecule_bounded(
+    manifest_text: &str,
+    pdbqt_text: &str,
+    max_exclusions: usize,
+) -> Result<PreparedMolecule, PrepareError> {
+    prepare_from_bytes(
+        parse_manifest(manifest_text)?,
+        pdbqt_text.as_bytes(),
+        Some(max_exclusions),
+    )
+}
+
 /// The ensemble supplies credits before parsing, including a limit for the
 /// derived bonded exclusions, whose count does not scale with file size alone.
 pub(crate) struct SnapshotLimits {

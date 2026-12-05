@@ -1,8 +1,8 @@
 //! Integrity and footer inspection. This command does not decode data pages.
 use super::*;
 use crate::json_min::{into_object, reject_unknown, take, take_serial, take_string, Parser, Value};
+use bytes::Bytes;
 use std::fmt::Write as _;
-use std::io::{Seek, SeekFrom};
 
 const TABLES: [&str; 4] = ["molecules", "conformers", "tasks", "poses"];
 
@@ -15,7 +15,25 @@ fn regular(path: &Path, limit: u64) -> Result<File> {
         )
         .into());
     }
+    #[cfg(target_os = "linux")]
+    let f = File::from(rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::NOFOLLOW,
+        rustix::fs::Mode::empty(),
+    )?);
+    #[cfg(not(target_os = "linux"))]
     let f = File::open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened = f.metadata()?;
+        if meta.dev() != opened.dev() || meta.ino() != opened.ino() {
+            return Err("result file changed during open".into());
+        }
+    }
     if !f.metadata()?.is_file() {
         return Err("opened result is not a regular file".into());
     }
@@ -41,7 +59,7 @@ fn digest(value: &str) -> bool {
 pub(in crate::result_dataset) struct Table {
     pub kind: String,
     pub rows: usize,
-    pub reader: ParquetRecordBatchReaderBuilder<File>,
+    pub reader: ParquetRecordBatchReaderBuilder<Bytes>,
 }
 
 pub(in crate::result_dataset) struct Dataset {
@@ -111,18 +129,8 @@ pub(in crate::result_dataset) fn open(path: &Path) -> Result<Dataset> {
         if bytes.len() as u64 != length || sha256_hex(&bytes) != hash {
             return Err(format!("{kind} file length or SHA-256 mismatch").into());
         }
-        let footer = &bytes[bytes.len() - 8..];
-        let footer_len = u32::from_le_bytes(footer[..4].try_into()?);
-        if !bytes.starts_with(b"PAR1")
-            || &footer[4..] != b"PAR1"
-            || u64::from(footer_len) > length - 12
-            || footer_len > 4 * 1024 * 1024
-        {
-            return Err(format!("invalid {kind} Parquet footer").into());
-        }
-        drop(bytes);
-        file.seek(SeekFrom::Start(0))?;
-        let reader = ParquetRecordBatchReaderBuilder::try_new(file)?;
+        limits::preflight(&bytes, rows)?;
+        let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes))?;
         let fingerprint = schema::fingerprint(&kind, reader.schema().fields())?;
         let meta = reader.schema().metadata();
         for (key, value) in [
@@ -136,19 +144,6 @@ pub(in crate::result_dataset) fn open(path: &Path) -> Result<Dataset> {
         ] {
             if meta.get(key).map(String::as_str) != Some(value) {
                 return Err(format!("{kind} metadata mismatch: {key}").into());
-            }
-        }
-        if reader.metadata().file_metadata().num_rows() != rows as i64
-            || reader.metadata().num_row_groups() > rows.div_ceil(1024).max(1)
-        {
-            return Err(format!("{kind} footer counts outside dataset bounds").into());
-        }
-        for group in reader.metadata().row_groups() {
-            if group.num_columns() > 128
-                || group.total_byte_size() < 0
-                || group.total_byte_size() > 128 * 1024 * 1024
-            {
-                return Err("row group exceeds preview bounds".into());
             }
         }
         tables.push(Table { kind, rows, reader });

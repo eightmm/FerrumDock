@@ -52,13 +52,20 @@ and SDF preserve the pose ID and ranking scope. Missing retained structures
 produce a header-only TSV and a diagnostic on molecular export.
 
 Each dataset contains one chunk, `chunks/000000`. The writer reads back every
-closed Parquet table before publishing the final manifest and synchronizes
-files/directories on the local filesystem. An interrupted directory without a
-manifest is incomplete. Use a fresh destination for a retry. Output capacity is
+closed Parquet table before writing the final manifest. On Linux the writer
+completes the primary docking manifest first. It then syncs a private Parquet staging
+tree and atomically renames it into place with
+no-replace semantics and syncs its parent. An ordinary write error cleans the
+staging tree. A process kill can leave a hidden staging directory beside the
+destination. Readers open the named dataset and ignore staging directories. Output capacity is
 checked before the grid/search using 16 MiB combined source data, 100,000
 catalog atoms and 262,144 requested pose atoms. Data pages use Zstandard
 level 3. The implementation caps file length at 64 MiB and each individual
-row group at 1,024 rows.
+row group at 1,024 rows. Readers verify the compact-Thrift footer and each page
+header before materializing Arrow arrays. Page and column byte ranges, counts,
+codec, decompression size and a 128 MiB decoded-table cap are checked against
+the verified immutable file bytes. Each input permits up to two million
+derived bonded exclusions and torsion subtree memberships.
 
 The preview currently covers single-seed dock, including no-valid-pose.
 Canonical cutover, screen/multi-seed/ensemble/score/minimize/failed-preparation
@@ -70,7 +77,9 @@ a separate workstream.
 ## Build and interoperability checks
 
 The native codec uses Apache Arrow/Parquet 59.3.3 (Apache-2.0), selected from
-the Rust 1.85-compatible line. Only the Arrow bridge and Zstandard features
+the Rust 1.85-compatible line. The reader checks compact-Thrift page headers
+through the bounded protocol in `parquet-format-safe` 0.2.4. Linux publication
+uses `rustix` 1.1.6 for atomic no-replace rename. Only the Arrow bridge and Zstandard features
 are enabled on the Parquet crate. The lockfile pins the transitive dependencies.
 The Zstandard build uses a C compiler. Python is optional for cross-reader
 testing. On Linux x86_64 use the following provisioning and verification steps.

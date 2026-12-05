@@ -3467,6 +3467,7 @@ impl PreparedDock {
 
     fn publish_manifest(&self, out: &Path, run: &RunManifestInput) -> Result<(), (u8, String)> {
         let text = format_manifest_json(run).map_err(exec_err)?;
+        write_atomic_artifact(out, "manifest.json", "json", text.as_bytes()).map_err(exec_err)?;
         if let (Some(path), Some([rec, lig])) =
             (&self.cfg.opt_ins.parquet_dir, &self.parquet_sources)
         {
@@ -3479,7 +3480,6 @@ impl PreparedDock {
             )
             .map_err(exec_err)?;
         }
-        write_atomic_artifact(out, "manifest.json", "json", text.as_bytes()).map_err(exec_err)?;
         Ok(())
     }
 

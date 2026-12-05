@@ -2,6 +2,8 @@
 //! stays distinct from the proposed canonical v1 until all operation adapters exist.
 
 mod export;
+mod limits;
+mod publication;
 mod reader;
 mod schema;
 pub(super) use export::{export, validate};
@@ -37,6 +39,7 @@ const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_POSE_ATOMS: usize = 256 * 1024;
 const MAX_CATALOG_ATOMS: usize = 100_000;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_GRAPH_ENTRIES: usize = 2_000_000;
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 type Source<'a> = (&'a PreparedMolecule, &'a [u8], &'a [u8]);
 type Column = (FieldRef, ArrayRef);
@@ -52,6 +55,19 @@ pub(super) fn check_size(
         l.manifest_bytes.len(),
         l.pdbqt_bytes.len(),
     ];
+    for mol in [&r.molecule, &l.molecule] {
+        if mol.bonded_exclusions.len() > MAX_GRAPH_ENTRIES
+            || mol
+                .branches
+                .iter()
+                .map(|b| b.subtree_atom_indices.len())
+                .try_fold(0usize, usize::checked_add)
+                .is_none_or(|n| n > MAX_GRAPH_ENTRIES)
+            || mol.bonds.len() > limits::MAX_LEAF_VALUES
+        {
+            return Err((2, "graph exceeds the Parquet preview capacity".into()));
+        }
+    }
     if inputs
         .into_iter()
         .try_fold(0usize, usize::checked_add)
@@ -73,6 +89,9 @@ pub(super) fn check_size(
 }
 
 pub(super) fn check_destination(path: &Path, out: &Path) -> std::result::Result<(), String> {
+    if !cfg!(target_os = "linux") {
+        return Err("--parquet-dir requires Linux no-replace directory publication".into());
+    }
     fn resolved(path: &Path) -> io::Result<std::path::PathBuf> {
         match path.canonicalize() {
             Ok(p) => Ok(p),
@@ -523,6 +542,8 @@ fn write_table(path: &Path, kind: &str, batches: &[RecordBatch]) -> Result<Strin
     let props = WriterProperties::builder()
         .set_compression(Compression::ZSTD(ZstdLevel::try_new(3)?))
         .set_dictionary_enabled(false)
+        .set_encoding(parquet::basic::Encoding::PLAIN)
+        .set_writer_version(parquet::file::properties::WriterVersion::PARQUET_1_0)
         .set_max_row_group_row_count(Some(1024))
         .build();
     let schema = batches[0].schema();
@@ -537,7 +558,10 @@ fn write_table(path: &Path, kind: &str, batches: &[RecordBatch]) -> Result<Strin
         return Err("Parquet preview file exceeds size limit".into());
     }
     let rows: usize = batches.iter().map(RecordBatch::num_rows).sum();
-    let reader = ParquetRecordBatchReaderBuilder::try_new(File::open(path)?)?;
+    let bytes = bytes::Bytes::from(fs::read(path)?);
+    limits::preflight(&bytes, rows)?;
+    let digest = sha256_hex(&bytes);
+    let reader = ParquetRecordBatchReaderBuilder::try_new(bytes)?;
     if reader.schema() != &schema || reader.metadata().file_metadata().num_rows() != rows as i64 {
         return Err("written Parquet schema or row count mismatch".into());
     }
@@ -548,7 +572,6 @@ fn write_table(path: &Path, kind: &str, batches: &[RecordBatch]) -> Result<Strin
     if decoded != rows {
         return Err("incomplete Parquet readback".into());
     }
-    let digest = sha256_hex(&fs::read(path)?);
     Ok(format!(
         "{{\"table\":\"{kind}\",\"rows\":{rows},\"bytes\":{length},\"sha256\":\"{digest}\"}}"
     ))
@@ -561,9 +584,7 @@ pub(super) fn write_dataset(
     rec: Source<'_>,
     lig: Source<'_>,
 ) -> Result<()> {
-    let mut nonce = [0u8; 32];
-    File::open("/dev/urandom")?.read_exact(&mut nonce)?;
-    let run_id = sha256_hex(&nonce);
+    let run_id = publication::random_id()?;
     let frame = identity(
         "fd-preview/frame",
         &[rec.0.provenance.input_sha256.as_bytes()],
@@ -575,8 +596,8 @@ pub(super) fn write_dataset(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
-    fs::create_dir(path)?;
-    let chunks = path.join("chunks");
+    let staging = publication::Staging::new(parent, &run_id)?;
+    let chunks = staging.path.join("chunks");
     let chunk = chunks.join(CHUNK);
     fs::create_dir(&chunks)?;
     fs::create_dir(&chunk)?;
@@ -607,15 +628,14 @@ pub(super) fn write_dataset(
     File::open(&chunk)?.sync_all()?;
     File::open(&chunks)?.sync_all()?;
     let manifest=format!("{{\"schema\":\"{SCHEMA}\",\"run_id\":\"{run_id}\",\"chunk_id\":\"{CHUNK}\",\"status\":{},\"tables\":[{}]}}\n",json_escape(run.status.as_str()),tables.join(","));
-    let temp = path.join(".manifest.tmp");
+    let temp = staging.path.join("manifest.json");
     let mut marker = OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(&temp)?;
     marker.write_all(manifest.as_bytes())?;
     marker.sync_all()?;
-    fs::rename(temp, path.join("manifest.json"))?;
-    File::open(path)?.sync_all()?;
-    File::open(parent)?.sync_all()?;
+    File::open(&staging.path)?.sync_all()?;
+    staging.publish(path)?;
     Ok(())
 }
