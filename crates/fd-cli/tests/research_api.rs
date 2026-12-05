@@ -338,3 +338,135 @@ fn provenance_tracks_every_result_affecting_request_field() {
     let iso_digest = dock(&r, None).unwrap().provenance.request_digest;
     assert_ne!(iso_digest, base.request_digest);
 }
+
+#[test]
+fn cpu_direct_ad4_and_ferrum_minimize_same_nonidentity_start_with_strict_budgets() {
+    use fd_chem::ad4::PreparedAd4;
+    use fd_chem::ferrum::{FerrumFeaturePlan, PreparedFerrum, SideFeatures};
+    use fd_cli::research_api::{minimize_direct, DirectMinimizeProfile as Profile, DirectScore};
+    use fd_core::{Pose, UnitQuaternion};
+    use fd_scoring::ad4::Ad4Profile;
+    use fd_scoring::ad4_pose::Ad4Scratch;
+    use fd_scoring::ferrum_interactions::InteractionFeatures;
+    use fd_scoring::ferrum_pose::FerrumScratch;
+    use fd_scoring::SearchBox;
+
+    // Select the metal-free synthetic receptor fragment for the S0/S1 stratum.
+    let manifest = std::fs::read_to_string(fixture("mini_receptor.fdmol")).unwrap();
+    let pdbqt = std::fs::read_to_string(fixture("mini_receptor.pdbqt")).unwrap();
+    let rec = fd_chem::prepare_molecule(
+        &manifest
+            .lines()
+            .filter(|line| !line.starts_with("input_sha256 "))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        &pdbqt
+            .lines()
+            .filter(|line| !line.starts_with("HETATM"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+    .unwrap();
+    let lig = fd_chem::load_prepared_molecule(&fixture("two_torsion_ligand.fdmol")).unwrap();
+    let search_box = SearchBox::new(Vec3::new(2., 1., 2.), Vec3::new(16., 16., 16.)).unwrap();
+    let start = Pose {
+        translation: Vec3::new(0.2, 0.4, 2.1),
+        orientation: UnitQuaternion::from_rotation_vector(Vec3::new(0.3, -0.2, 0.15)).unwrap(),
+        torsions: vec![0.37, -0.28],
+    };
+    let ad4 = PreparedAd4::new(&rec, &lig)
+        .unwrap()
+        .direct_evaluator(&lig, Ad4Profile::default(), search_box)
+        .unwrap();
+    let prepared = PreparedFerrum::new(&rec, &lig).unwrap();
+    let s0 = prepared
+        .pose_evaluator_s0(&lig)
+        .unwrap()
+        .with_search_box(search_box)
+        .unwrap();
+    let side = SideFeatures::confirmed(&InteractionFeatures {
+        hydrophobes: vec![0],
+        ..Default::default()
+    });
+    let features = FerrumFeaturePlan::new(&prepared, &rec, &lig, side.clone(), side).unwrap();
+    let s1 = prepared
+        .pose_evaluator_s1(&lig, &features)
+        .unwrap()
+        .with_search_box(search_box)
+        .unwrap();
+    let reference_eval = |profile: Profile<'_>, pose: &Pose| match profile {
+        Profile::Ad4 => DirectScore::Ad4(ad4.evaluate(pose, &mut Ad4Scratch::new()).unwrap()),
+        Profile::FerrumS0 => {
+            DirectScore::Ferrum(s0.evaluate(pose, &mut FerrumScratch::new()).unwrap())
+        }
+        Profile::FerrumS1(_) => {
+            DirectScore::Ferrum(s1.evaluate(pose, &mut FerrumScratch::new()).unwrap())
+        }
+    };
+    for profile in [
+        Profile::Ad4,
+        Profile::FerrumS0,
+        Profile::FerrumS1(&features),
+    ] {
+        for budget in [1, 2, 12, 64] {
+            let result = minimize_direct(&rec, &lig, profile, search_box, &start, budget).unwrap();
+            assert!((1..=budget).contains(&result.evaluations));
+            assert_eq!(result.initial_score, reference_eval(profile, &start));
+            assert_eq!(result.final_score, reference_eval(profile, &result.pose));
+            assert!(
+                result.final_score.search_objective() <= result.initial_score.search_objective()
+            );
+            let mut coords = vec![Vec3::ZERO; lig.atoms.len()];
+            lig.to_kinematics()
+                .unwrap()
+                .apply_pose(&result.pose, &mut coords)
+                .unwrap();
+            assert_eq!(coords, result.coordinates);
+            if budget == 1 {
+                assert_eq!(result.evaluations, 1);
+                assert_eq!(result.iterations, 0);
+                assert_eq!(result.initial_score, result.final_score);
+                assert_eq!(
+                    result.termination,
+                    fd_optim::Termination::MaximumEvaluations
+                );
+            }
+            if budget == 64 {
+                assert!(
+                    result.final_score.search_objective() < result.initial_score.search_objective()
+                );
+                assert_eq!(
+                    result,
+                    minimize_direct(&rec, &lig, profile, search_box, &start, budget).unwrap()
+                );
+            }
+        }
+    }
+    assert!(minimize_direct(&rec, &lig, Profile::Ad4, search_box, &start, 0).is_err());
+    assert!(minimize_direct(
+        &rec,
+        &lig,
+        Profile::FerrumS0,
+        search_box,
+        &Pose::identity(0),
+        16
+    )
+    .is_err());
+    let unknown = FerrumFeaturePlan::new(
+        &prepared,
+        &rec,
+        &lig,
+        SideFeatures::unknown(),
+        SideFeatures::unknown(),
+    )
+    .unwrap();
+    assert!(minimize_direct(
+        &rec,
+        &lig,
+        Profile::FerrumS1(&unknown),
+        search_box,
+        &start,
+        16
+    )
+    .is_err());
+}
