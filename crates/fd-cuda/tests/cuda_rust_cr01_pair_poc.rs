@@ -127,6 +127,7 @@ fn rust_ptx_and_manifest_provenance() {
         "src/ferrum.rs",
         "src/ferrum_abi.rs",
         "src/lib.rs",
+        "src/population.rs",
     ];
     let mut sha256sum_lines = String::new();
     let mut file_hashes = Vec::new();

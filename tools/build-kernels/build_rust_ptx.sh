@@ -119,6 +119,7 @@ SOURCE_FILES=(
     "src/ferrum.rs"
     "src/ferrum_abi.rs"
     "src/lib.rs"
+    "src/population.rs"
 )
 
 SOURCE_SHA256="$(
@@ -179,7 +180,8 @@ cat > "${MANIFEST_OUT}" <<EOF
     "src/ad4_abi.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/ad4_abi.rs" | cut -d' ' -f1)",
     "src/ferrum.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/ferrum.rs" | cut -d' ' -f1)",
     "src/ferrum_abi.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/ferrum_abi.rs" | cut -d' ' -f1)",
-    "src/lib.rs": "${SHA_LIB_RS}"
+    "src/lib.rs": "${SHA_LIB_RS}",
+    "src/population.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/population.rs" | cut -d' ' -f1)"
   }
 }
 EOF
