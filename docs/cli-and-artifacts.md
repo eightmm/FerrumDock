@@ -19,7 +19,7 @@ for replaying older command lines and running controlled benchmarks.
 | `inspect-prepared PATH` | Imports an `fdmol-v1` manifest and its PDBQT, validating the declared graph, torsion tree and provenance. | Molecule and atom-map diagnostics with assigned XS types on stdout. |
 | `inspect-input PATH` | Inspects PDB, PDBQT, SDF (V2000/V3000), mmCIF (`_atom_site`) or single-frame XYZ. Applies the selected inspection policy where applicable. | Text or `--json` diagnostics on stdout. |
 | `prepare-input` | Runs an explicitly selected external adapter and validates its prepared output for the requested receptor or ligand role. | `molecule.fdmol` (`fdmol-v1`) and its referenced PDBQT in `--out-dir`. Text or `--json` provenance and cache key on stdout. |
-| `score-complex` | Scores the input pose of a prepared complex with analytic Vina or Vinardo terms in CPU direct (default), CPU grid, or supported CUDA grid mode; `--scoring ad4` and the experimental `--scoring ferrum-s0` and partial `--scoring ferrum-s1 --ferrum-features PATH` ([FerrumScore](ferrumscore-effdock.md), direct only, no box options) are separate references. | Score components and scoring metadata on stdout. |
+| `score-complex` | Scores a prepared input pose. Vina and Vinardo support direct and grid evaluation on CPU and CUDA. AD4 supports CPU direct, CPU grid (including imported AutoGrid maps), and CUDA direct. Experimental FerrumScore supports S0 on CPU and CUDA direct, and partial S1 on CPU direct with declared features. | Score components and scoring metadata on stdout. |
 | `minimize` | Locally optimizes the input pose using Vina or Vinardo on CPU direct/grid or CUDA grid with opt00–opt03. | `poses.pdbqt`, `poses.sdf` and `manifest.json` (`fd-minimize-v1`) in a new run directory. |
 | `plan` | Validates a design-only docking configuration as a dry run. | Plan on stdout. |
 | `score-pair` | Evaluates one CPU reference pair using manual radii/features, explicit XS types, or explicit AD4 types with `--ad4`. | Pair energy and derivatives on stdout. |
@@ -168,8 +168,7 @@ ferrumdock minimize --receptor receptor.fdmol --ligand ligand.fdmol \
 CUDA fixed-pose scoring supports direct and grid Vina and Vinardo, including
 variable intramolecular terms. The direct kernel sums receptor and ligand pairs
 in FP32 and returns their contributions and the box penalty for each supplied
-pose. CUDA minimization uses the grid mode for both profiles. FerrumScore S0 also
-accepts explicit CUDA direct scoring and reports its five physical components. Unsupported CUDA
+pose. CUDA minimization uses the grid mode for both profiles. CUDA direct AD4 returns four weighted inter- and intramolecular terms and per-site gradients. The CLI reports intermolecular energy plus the torsional entropy correction and lists intramolecular energy separately. CUDA direct FerrumScore S0 reports its five physical components. Both kernels use FP32 pair arithmetic and FP64 host component sums. Unsupported CUDA
 minimization modes and profiles exit 2. A supported request
 with an unavailable device or driver exits 1. The CUDA ordinal defaults to
 0. CPU minimization supports Vina and Vinardo in both direct and grid mode.

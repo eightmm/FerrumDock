@@ -3,6 +3,8 @@
 extern crate std;
 
 pub mod abi;
+mod ad4;
+mod ad4_abi;
 mod ferrum;
 mod ferrum_abi;
 

@@ -154,9 +154,8 @@ score-complex  Score the identity pose (input coordinates) of a prepared recepto
             (Vina/Vinardo; AD4 grid rejects out-of-grid queries). Direct mode
             rejects any evaluated pair of coincident atom centers. AD4 reports
             intermolecular + torsional entropy only and is not available in
-            dock/screen. ferrum-s0 is an experimental CPU direct physical
-            reference (no grid or box options, not a Vina-style score) and is
-            likewise not available in dock/screen. ferrum-s1 adds hydrophobic,
+            dock/screen. Direct CUDA supports AD4 and experimental FerrumScore
+            S0. FerrumScore direct scoring accepts no grid or box options. ferrum-s1 adds hydrophobic,
             heavy-atom H-bond cone and screened formal-charge terms and requires
             --ferrum-features PATH (fd-ferrum-features-v1): every feature is declared by
             PDBQT serial, none is perceived, and pi stacking, cation-pi, halogen, metal
@@ -174,8 +173,8 @@ score-pair  Evaluate five analytic Vina pair terms on two explicitly typed sites
             --xs-*, --radius-*, --hydrophobic or --hbond. [--charge-a Q --charge-b Q]
             are partial charges in e and default to 0.0 e; they affect electrostatics
             and charge-dependent desolvation, and both applied values are printed
-            (charges_e). Pair reference only: AD4 is not available in dock/screen and
-            no GPU path exists.
+            (charges_e). score-pair uses the CPU. For a prepared molecular pose
+            use score-complex --scoring ad4.
 demo        Minimize a synthetic quadratic with CPU BFGS + Armijo.
 inspect-input  Inspect a raw PDB/PDBQT/SDF (V2000/V3000)/mmCIF/XYZ file through the chemistry gateway: detect or
             validate the format, report records, chains, models, altlocs, hetero
@@ -434,7 +433,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
         "Live 2+ GPU hardware scaling (unverified), upstream Vina spline tables, AD4 GPU grids/docking, project license (D-015): not implemented / open"
     );
     println!(
-        "Open gaps: physical 2+ GPU hardware validation and measured scaling; upstream Vina spline tables; AD4 in dock/screen or on GPU; FerrumScore CUDA docking; project license (D-015)"
+        "Open gaps: physical 2+ GPU hardware validation and measured scaling; upstream Vina spline tables; AD4 docking and CUDA AD4 grids; FerrumScore CUDA docking; project license (D-015)"
     );
     println!(
         "Analytic pair potential (not upstream spline tables); full Vina/GNINA parity not claimed"
@@ -733,7 +732,15 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
     let receptor = load_molecule(receptor_path)?;
     let ligand = load_molecule(ligand_path)?;
     if scoring == "ad4" {
-        return score_complex_ad4(&receptor, &ligand, mode, spacing, center, size);
+        return score_complex_ad4(
+            &receptor,
+            &ligand,
+            mode,
+            spacing,
+            center,
+            size,
+            (resolved.request.backend == Backend::Cuda).then_some(ordinal),
+        );
     }
     let profile = profile.analytic().expect("remaining profiles are analytic");
     let system = build_pose_system(&receptor, &ligand, profile, center, size)?;
@@ -1026,6 +1033,7 @@ fn score_complex_ad4(
     spacing: f64,
     center: Option<Vec3>,
     size: Option<Vec3>,
+    cuda_ordinal: Option<i32>,
 ) -> Result<(), CliError> {
     if receptor.provenance.role != MoleculeRole::Receptor {
         return Err(CliError::usage("expected a receptor .fdmol for --receptor"));
@@ -1058,7 +1066,30 @@ fn score_complex_ad4(
     let weights = profile.weights();
     let mut grid_nodes = None;
     let mut direct_terms: Option<(Ad4Terms, Ad4Terms)> = None;
-    let intermolecular = if mode == "grid" {
+    let mut gpu_intra = None;
+    let intermolecular = if let Some(ordinal) = cuda_ordinal {
+        let session = fd_cuda::CudaSession::new(ordinal).map_err(CliError::execution)?;
+        let (intra_pairs, _) = fd_chem::ad4::ligand_topology(ligand);
+        let evaluated = fd_cuda::ad4::evaluate_direct(
+            &session,
+            &receptor_sites,
+            &ligand_sites,
+            &intra_pairs,
+            &profile,
+        )
+        .map_err(CliError::execution)?;
+        let weighted = |t: Ad4Terms| Ad4Terms {
+            vdw: t.vdw * weights.vdw,
+            hbond: t.hbond * weights.hbond,
+            elec: t.elec * weights.elec,
+            desolv: t.desolv * weights.desolv,
+        };
+        let sum = |t: Ad4Terms| t.vdw + t.hbond + t.elec + t.desolv;
+        let inter = weighted(evaluated.inter);
+        direct_terms = Some((evaluated.inter, inter));
+        gpu_intra = Some((sum(weighted(evaluated.intra)), intra_pairs.len()));
+        sum(inter)
+    } else if mode == "grid" {
         let mut probe_types = Vec::new();
         for site in &ligand_sites {
             if !probe_types.contains(&site.atom_type) {
@@ -1124,9 +1155,18 @@ fn score_complex_ad4(
         .report_score(intermolecular, torsdof_used)
         .map_err(CliError::execution)?;
 
-    println!(
-        "CPU AutoDock 4.2 molecular scoring reference — not docking or full AutoDock 4.2 parity"
-    );
+    if let Some(ordinal) = cuda_ordinal {
+        println!("CUDA analytic radial AD4 direct scoring");
+        println!("backend = cuda");
+        println!("device_ordinal = {ordinal}");
+        println!("precision = fp32 (fp64 host component sums)");
+        println!("ptx_source = {}", dock::CUDA_PTX_SOURCE);
+        println!("ptx_sha256 = {}", fd_cuda::grid_ptx_sha256());
+        println!("joint_evaluations = 1");
+        println!("local_optimizer_evaluations = 0");
+    } else {
+        println!("CPU AutoDock 4.2 molecular scoring reference — not docking or full AutoDock 4.2 parity");
+    }
     println!("scoring = ad4");
     println!("evaluation_mode = {mode}");
     println!("pose = identity");
@@ -1162,6 +1202,12 @@ fn score_complex_ad4(
         reported.reported_score
     );
     println!("score_direction = lower-is-better");
+    if let Some((intra, pairs)) = gpu_intra {
+        println!("intramolecular_pairs = {pairs}");
+        println!("intramolecular_ad4_kcal_mol = {intra:.12}");
+        println!("The reported AD4 score uses the intermolecular sum plus torsional entropy.");
+        return Ok(());
+    }
     println!("Caveat: intermolecular pair sum plus torsional entropy only; intramolecular/unbound corrections and AutoGrid smoothing are not applied.");
     println!("No pose was searched or optimized. AD4 is not available in dock/screen and CUDA is not used.");
     Ok(())

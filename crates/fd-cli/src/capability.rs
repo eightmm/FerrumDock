@@ -130,7 +130,7 @@ const TABLE: &[Row] = &[
         operations: &[Score],
         mode: Direct,
         backend: Cuda,
-        profiles: &[Vina, Vinardo, FerrumS0],
+        profiles: &[Vina, Vinardo, Ad4, FerrumS0],
         scope: Full,
     },
     Row {

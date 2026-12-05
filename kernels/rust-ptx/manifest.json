@@ -3,12 +3,13 @@
   "crate_name": "fd-cuda-kernels",
   "crate_dir": "device/fd-cuda-kernels",
   "ptx_path": "kernels/rust-ptx/fd_cuda_kernels.ptx",
-  "ptx_sha256": "74e029028454be472ea2adf648c37ddf12a43579b4c19172fb6f623ec2fcc24e",
+  "ptx_sha256": "809439d4d0bdeb64c50e0410cd626008a9ef3a704bcfac7de2522ee85f92f0bf",
   "ptx_version": "7.0",
   "target": "sm_75",
   "entry_points": [
     "fd_vina_pair_batch_f32",
     "fd_direct_pose_energy_f32",
+    "fd_ad4_direct_atoms_f32",
     "fd_ferrum_s0_atoms_f32",
     "fd_vina_grid_pose_thread_f32",
     "fd_vina_grid_pose_block_f32",
@@ -32,15 +33,17 @@
   "cuda_rust_commit": "32b93c104dc6e6445a9884f8e16f4862f2da951f",
   "rustc_version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
   "rustup_toolchain": "1.99.1",
-  "source_sha256": "6ff102d835efc98fa21c4e535be4779cbff7b79cf79d62f2161d05fb613dde40",
+  "source_sha256": "7c6ea07755d14fe45b87413c215b4f281ead0465df666f725ee769495e3a21a9",
   "source_files": {
     ".cargo/config.toml": "1ee7a970b1a9e83f60a065527089d5465394017ba01e405b659991c05475253b",
     "Cargo.lock": "9c644bd6bd49acb574bdcf958fe245ae3c6f68833be5c9190cfd1d444c6ec045",
     "Cargo.toml": "e840f5ead198c5d79bc5e3bc9e8d191577a41a2bd301bbfc11890a6eed7f8f13",
     "rust-toolchain.toml": "2dbd2bff5dc50353b867bdf4ef4d747ae2243ea14d4ba89ed8e4fa347c9fe23b",
     "src/abi.rs": "019ff50215b51b2222c97a7da329dc65a69622edd3321542681c991df6674a3f",
+    "src/ad4.rs": "d9f3a6239a1f1b5e9740435c928855a3b57b2d1919ba3e73ada27cf87307eef4",
+    "src/ad4_abi.rs": "b8275e6be91d02c83670eee5b68803bf168a8e0a2339d454d1a55c270dcb39b5",
     "src/ferrum.rs": "4828a087a03c0475b98f85de96cdc1c79d17ab59ae2c8d00d032015218f6bcff",
     "src/ferrum_abi.rs": "3160540a51220b2b177cfa3e89f55da4a5fc53f35e36984ba9955db7b4974bdf",
-    "src/lib.rs": "d6b9814050b849d72b10a90eec01a2a1340cbc9e179ea84cac5f25c44931d2b3"
+    "src/lib.rs": "1c1e3062752b316822c7f7fe8aa0df2513effff5b472880bec2b2f2ded1fd407"
   }
 }

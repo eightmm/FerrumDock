@@ -85,7 +85,8 @@ fn derived_identity(
     sha256_hex(text.as_bytes())
 }
 
-fn ligand_topology(ligand: &PreparedMolecule) -> (Vec<(usize, usize)>, usize) {
+/// Variable-distance prepared atom pairs and reported AD4 torsion count.
+pub fn ligand_topology(ligand: &PreparedMolecule) -> (Vec<(usize, usize)>, usize) {
     let mut intra_pairs = Vec::new();
     for a in 0..ligand.atoms.len() {
         for b in a + 1..ligand.atoms.len() {

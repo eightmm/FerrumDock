@@ -652,6 +652,8 @@ pub mod cross_ligand;
 pub mod multi_gpu;
 pub mod resource_mgr;
 
+pub mod ad4;
+mod atom_rows;
 pub mod direct;
 pub mod ferrum;
 mod grid;

@@ -730,14 +730,30 @@ fn advertised_capabilities_match_dispatch() {
                 "{line}"
             );
         }
-        if (lower.contains("ad4") || lower.contains("ferrumscore"))
-            && (lower.contains("cuda") || lower.contains("gpu"))
-        {
+        let words: Vec<_> = lower.split_whitespace().collect();
+        if matches!(
+            words.as_slice(),
+            ["minimize" | "dock" | "screen" | "ensemble", "cuda", ..]
+        ) {
             assert!(
-                lower.starts_with("open gaps:") || lower.contains("not implemented / open"),
+                !lower.contains("ad4") && !lower.contains("ferrum"),
                 "{line}"
             );
         }
+    }
+    if capability.implemented {
+        let rows: Vec<_> = status
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("score-complex cuda "))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "score-complex cuda direct — vina, vinardo, ad4, ferrum-s0",
+                "score-complex cuda grid — vina, vinardo",
+            ]
+        );
     }
     let help = run(0, &["--help"]);
     assert!(!help

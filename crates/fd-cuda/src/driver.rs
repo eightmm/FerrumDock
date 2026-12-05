@@ -1241,6 +1241,9 @@ mod linux {
         f32,
         u32,
         crate::direct::FdDirectConfig,
+        crate::ad4::abi::Site,
+        crate::ad4::abi::Params,
+        crate::ad4::abi::AtomResult,
         crate::ferrum::abi::Site,
         crate::ferrum::abi::Neighbor,
         crate::ferrum::abi::AtomResult,
@@ -1258,6 +1261,78 @@ mod linux {
         crate::FdMcConfigF32,
         crate::FdMcChainStateF32
     );
+    /// Each per-atom kernel fixes its parameter/output ABI and module symbol.
+    pub(crate) trait ScoringSite: CudaValue {
+        type Parameters: CudaValue;
+        type Row: CudaValue + Default;
+        const ENTRY: &'static str;
+        fn receptor_count(params: Self::Parameters) -> usize;
+    }
+    impl ScoringSite for crate::ferrum::abi::Site {
+        type Parameters = u32;
+        type Row = crate::ferrum::abi::AtomResult;
+        const ENTRY: &'static str = "fd_ferrum_s0_atoms_f32";
+        fn receptor_count(count: u32) -> usize {
+            count as usize
+        }
+    }
+    impl ScoringSite for crate::ad4::abi::Site {
+        type Parameters = crate::ad4::abi::Params;
+        type Row = crate::ad4::abi::AtomResult;
+        const ENTRY: &'static str = "fd_ad4_direct_atoms_f32";
+        fn receptor_count(p: Self::Parameters) -> usize {
+            p.receptor_count as usize
+        }
+    }
+
+    pub(crate) fn evaluate_atom_rows<S: ScoringSite>(
+        session: &crate::CudaSession,
+        receptor: &[S],
+        ligand: &[S],
+        offsets: &[u32],
+        edges: &[crate::ferrum::abi::Neighbor],
+        params: S::Parameters,
+    ) -> Result<Vec<S::Row>, CudaError> {
+        let count = u32::try_from(ligand.len())
+            .map_err(|_| CudaError::InvalidInput("ligand length exceeds u32"))?;
+        if count == 0
+            || receptor.is_empty()
+            || S::receptor_count(params) != receptor.len()
+            || offsets.len() != ligand.len() + 1
+            || offsets.first() != Some(&0)
+            || offsets.last().map(|&v| v as usize) != Some(edges.len())
+            || offsets.windows(2).any(|w| w[0] > w[1])
+            || edges.iter().any(|e| e.atom >= count)
+        {
+            return Err(CudaError::InvalidInput("invalid per-atom scoring spans"));
+        }
+        let ctx = &session.context;
+        let stream = CudaStream::create(ctx.clone())?;
+        let function = ctx.function(S::ENTRY)?;
+        let rec = CudaBuffer::from_slice(ctx, receptor)?;
+        let lig = CudaBuffer::from_slice(ctx, ligand)?;
+        let starts = CudaBuffer::from_slice(ctx, offsets)?;
+        let neighbors = CudaBuffer::from_slice(ctx, edges)?;
+        let config = CudaBuffer::from_slice(ctx, &[params])?;
+        let output = CudaBuffer::<S::Row>::alloc(ctx.clone(), ligand.len())?;
+        function.launch_pose_count(
+            &stream,
+            [
+                rec.kernel_argument(),
+                lig.kernel_argument(),
+                starts.kernel_argument(),
+                neighbors.kernel_argument(),
+                config.kernel_argument(),
+                output.kernel_argument(),
+            ],
+            count,
+            1,
+        )?;
+        stream.synchronize()?;
+        let mut rows = vec![S::Row::default(); ligand.len()];
+        output.copy_to_slice(&mut rows)?;
+        Ok(rows)
+    }
     pub struct CudaHostPinned<T: CudaValue> {
         context: Arc<CudaContext>,
         ptr: *mut T,
@@ -2185,43 +2260,6 @@ mod linux {
             )
         }
 
-        #[allow(clippy::too_many_arguments)]
-        pub(crate) fn launch_ferrum_s0(
-            &self,
-            stream: &CudaStream,
-            rec: &CudaBuffer<crate::ferrum::abi::Site>,
-            lig: &CudaBuffer<crate::ferrum::abi::Site>,
-            offsets: &CudaBuffer<u32>,
-            neighbors: &CudaBuffer<crate::ferrum::abi::Neighbor>,
-            rec_count: &CudaBuffer<u32>,
-            out: &CudaBuffer<crate::ferrum::abi::AtomResult>,
-        ) -> Result<(), CudaError> {
-            let count = u32::try_from(lig.len())
-                .map_err(|_| CudaError::InvalidInput("FerrumScore length exceeds u32"))?;
-            if self.name != "fd_ferrum_s0_atoms_f32"
-                || count == 0
-                || rec.is_empty()
-                || out.len() != lig.len()
-                || offsets.len() != lig.len() + 1
-                || rec_count.len() != 1
-            {
-                return Err(CudaError::InvalidInput("invalid FerrumScore launch spans"));
-            }
-            self.launch_pose_count(
-                stream,
-                [
-                    rec.kernel_argument(),
-                    lig.kernel_argument(),
-                    offsets.kernel_argument(),
-                    neighbors.kernel_argument(),
-                    rec_count.kernel_argument(),
-                    out.kernel_argument(),
-                ],
-                count,
-                1,
-            )
-        }
-
         fn launch_pose_count<const N: usize>(
             &self,
             stream: &CudaStream,
@@ -2669,7 +2707,8 @@ mod linux {
 pub use linux::CudaContext;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub(crate) use linux::{
-    CudaBuffer, CudaDriver, CudaEvent, CudaFunction, CudaHostPinned, CudaMcKernel, CudaStream,
+    evaluate_atom_rows, CudaBuffer, CudaDriver, CudaEvent, CudaFunction, CudaHostPinned,
+    CudaMcKernel, CudaStream,
 };
 
 /// Explicitly load the driver, initialize it and enumerate hardware.

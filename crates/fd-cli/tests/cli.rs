@@ -267,7 +267,7 @@ fn status_separates_prepared_import_from_unimplemented_stages() {
         "Direct-sum pose refinement (dock/screen --refine-direct none|rescore|minimize [--refine-top-k N]): available",
         "Search strategies (--search-strategy mc|lga|csa) and symmetry RMSD (--rmsd-metric symmetry): available",
         "CPU dock/screen evaluators reuse validated systems and receptor grids (prepared evaluators): available",
-        "FerrumScore S0 (score-complex --scoring ferrum-s0): experimental CPU direct reference",
+        "FerrumScore S0 (score-complex --scoring ferrum-s0): experimental CPU direct reference and CUDA direct evaluator",
         "AutoDock 4.2 pair scoring (score-pair --ad4): available (CPU pair reference only)",
         "Device list validation and multi-device shard runtime (screen --devices): available (one thread-owned CUDA session per ordinal; live 2+ GPU execution unverified)",
         "Screen scheduler: bounded prepared-input and output workers with nominal memory budgets",
