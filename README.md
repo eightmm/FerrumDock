@@ -65,11 +65,15 @@ JIT-compiles the bundled `sm_75` PTX at runtime. Ordinary execution requires no
 | Command | Purpose |
 | --- | --- |
 | `status` | Report build capabilities without probing CUDA hardware. |
+| `doctor` | Inspect visible devices and optionally run a CUDA pair smoke test. |
 | `atom-types` | List raw AutoDock labels and Vina XS types. |
 | `inspect-pdbqt` | Validate PDBQT atom records. |
 | `inspect-prepared` | Validate a prepared molecule's declared graph, torsions, and provenance. |
 | `inspect-input` | Inspect PDB, PDBQT, SDF V2000/V3000, mmCIF `_atom_site`, or single-frame XYZ. |
-| `score-complex` | Score a prepared input pose on the CPU with Vina or Vinardo. |
+| `score-complex` | Score a prepared pose with Vina, Vinardo, AD4 or experimental FerrumScore. Use `status` for the supported backend and mode combinations. |
+| `minimize` | Locally optimize a prepared input pose under an evaluation budget. |
+| `conformers` | Sample torsions from a prepared ligand ensemble and export validated conformers. |
+| `inspect-results`, `validate-results`, `export` | Inspect, check or export a single-seed Parquet result dataset. |
 | `plan` | Validate and print a docking configuration as a dry run. |
 | `score-pair` | Evaluate an analytic CPU pair contribution and its derivatives. |
 | `prepare-input` | Run an external preparation adapter and validate its `fdmol-v1` and PDBQT output. |
@@ -97,15 +101,13 @@ JIT-compiles the bundled `sm_75` PTX at runtime. Ordinary execution requires no
   Each task `manifest.json` also carries an additive `pose_geometry` summary
   (`validate_pose_geometry` over every written pose), and
   `multi_seed_manifest.json` carries a pooled, RMSD-diverse `ensemble_poses`
-  top-K across completed seeds. `score-complex --scoring ferrum-s0` runs the
-  experimental FerrumScore S0 CPU direct reference
-  ([FerrumScore](docs/ferrumscore-effdock.md)); it is not available in
-  `dock` or `screen`.
-  Upstream Vina spline tables are unimplemented
-  and full Vina/GNINA parity remains unclaimed. AD4.2 has CPU pair scoring
-  (`score-pair --ad4`), a CPU FP64 trilinear receptor grid (`fd_scoring::Ad4ReceptorGrid`),
-  and strict AutoGrid `.map` parsing (`fd_scoring::ad4_map`),
-  while AD4 GPU grids and `dock`/`screen` integration remain unimplemented. [Chemistry and scoring](docs/chemistry-and-scoring.md)
+  top-K across completed seeds.
+- **Fixed-pose scoring.** Vina and Vinardo run in direct or grid mode on CPU and CUDA.
+  Analytic AD4 and experimental FerrumScore S0 support direct evaluation on either
+  backend. For reference AutoGrid maps, pass `score-complex --ad4-maps PREFIX
+  --ligand ligand.fdmol` on CPU. Partial FerrumScore S1 takes a declared feature
+  file and runs on CPU. Upstream Vina spline parity, AD4 CUDA grids and AD4/FerrumScore
+  docking remain open. [CLI and artifacts](docs/cli-and-artifacts.md), [AD4 reference comparison](docs/ad4-scoring-parity.md)
 - **Screening.** Supply a prepared-task manifest and select the backend. The
   scheduler reuses receptor grids, groups compatible CUDA tasks and accounts
   for work within the host and device memory budgets. The batch manifest records

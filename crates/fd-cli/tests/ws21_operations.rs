@@ -431,6 +431,67 @@ fn live_cuda_score_and_minimize_reuse_fixed_pose_grid() {
 
 #[test]
 #[ignore = "requires live NVIDIA GPU and bundled Rust PTX"]
+fn live_ad4_and_ferrum_fixed_pose_cli_report_the_cpu_component_convention() {
+    let profiles: &[(&str, &[&str])] = &[
+        (
+            "ad4",
+            &[
+                "vdw",
+                "hbond",
+                "elec",
+                "desolv",
+                "intermolecular_ad4_kcal_mol",
+                "ad4_inter_plus_tors_kcal_mol",
+            ],
+        ),
+        (
+            "ferrum-s0",
+            &[
+                "inter_lj_repulsive",
+                "inter_lj_attractive",
+                "inter_steric_barrier",
+                "intra_lj_repulsive",
+                "intra_lj_attractive",
+                "ferrum_physical_score",
+            ],
+        ),
+    ];
+    for &(profile, fields) in profiles {
+        let evaluate = |backend| {
+            text(
+                prepared("score-complex", RECEPTOR, LIGAND)
+                    .args([
+                        "--backend",
+                        backend,
+                        "--mode",
+                        "direct",
+                        "--scoring",
+                        profile,
+                    ])
+                    .output()
+                    .unwrap(),
+            )
+        };
+        let cpu = evaluate("cpu");
+        let gpu = evaluate("cuda");
+        assert!(gpu.lines().any(|line| line == "backend = cuda"));
+        assert!(gpu.contains(&format!("ptx_sha256 = {}", fd_cuda::grid_ptx_sha256())));
+        assert_eq!(field(&gpu, "joint_evaluations = "), 1.0);
+        assert_eq!(field(&gpu, "local_optimizer_evaluations = "), 0.0);
+        for &component in fields {
+            let key = format!("{component} = ");
+            let reference = field(&cpu, &key);
+            let actual = field(&gpu, &key);
+            assert!(
+                (actual - reference).abs() <= 0.002 + reference.abs() * 5e-5,
+                "{profile} {component}: {actual} versus {reference}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and bundled Rust PTX"]
 fn live_research_grid_selects_cuda_and_preserves_evaluation_cap() {
     let mut req = research_request();
     req.backend = Backend::Cuda { ordinal: 0 };

@@ -9,6 +9,17 @@ requires code and verification evidence.
 
 The historical starting point is the [bootstrap](bootstrap-validation.md).
 
+### Native runtime and result implementation (2026-12-05)
+
+| Area | Implemented | Remaining acceptance |
+| --- | --- | --- |
+| Fixed-pose evaluation | Vina/Vinardo CUDA direct and flexible grids, AD4 and FerrumScore S0 CUDA direct terms and atom gradients, CPU imported AutoGrid maps | Live CUDA comparisons for the new kernels, AD4 GPU grids and molecular search, extended FerrumScore profiles |
+| Population search and devices | LGA and CSA reuse a persistent direct-RMSD coordinate bank on a selected device. Device-specific launch validation and driver-free diagnostics are available. | Resident candidate generation and selection, physical multi-device equivalence and throughput |
+| Prepared chemistry | Ring membership from declared bonds and reproducible sampling of prepared ligand torsions with symmetry, stereo and RMSD checks | General raw-input chemistry perception and receptor conformer generation |
+| Result datasets | Single-seed `dock --parquet-dir`, bounded independent reader, atomic Linux publication, SDF/PDBQT/TSV export | Screen/ensemble output, multi-task restart/merge, larger workload qualification |
+
+[AD4 molecular evidence](ad4-scoring-parity.md), [CLI contracts](cli-and-artifacts.md), [Release gates](release-checklist.md)
+
 ### Recorded status (2026-12-02)
 
 | Items | Status | Evidence and limits |
