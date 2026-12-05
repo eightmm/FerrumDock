@@ -8,6 +8,11 @@ resolved choices, including `cuda_kernels: "rust"` and
 `ptx_source: "rust-bundled"` on CUDA. Explicit tuning flags remain available
 for replaying older command lines and running controlled benchmarks.
 
+CUDA LGA and CSA with the existing `--device-diversity` option retain direct-RMSD
+heavy-atom coordinates on the GPU across bank and archive updates. Each update
+uploads new coordinate rows, the offer order and ranks. The host still owns
+candidate generation, parent selection and the search ledger.
+
 ## 1. Current command surface
 
 | Command | Current behavior | Output |

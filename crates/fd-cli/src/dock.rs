@@ -2447,6 +2447,7 @@ struct GpuGridEvaluator<'a> {
     system: &'a MolecularSystem,
     gpu_grid: &'a GpuReceptorGrid,
     workspace: RefCell<GpuLocalOptWorkspace>,
+    population_workspace: RefCell<Option<fd_cuda::population::GpuPopulationWorkspace>>,
     mapping: GridKernelMapping,
     heavy_indices: &'a [usize],
     device_ordinal: i32,
@@ -3565,27 +3566,41 @@ impl PreparedDock {
         if !self.cfg.opt_ins.device_diversity {
             return Some(solve);
         }
-        let (poses, capacity) = match strategy_config_for(
-            self.cfg.search_strategy,
-            self.cfg.exhaustiveness,
-            self.resolved_mc_steps,
-        ) {
-            StrategyConfig::Lga(_) => {
-                let cap = self.search_cfg.archive_capacity;
-                (cap.checked_add(1)?, cap)
-            }
-            StrategyConfig::Csa(cfg) => (
-                cfg.bank_size
-                    .checked_add(cfg.seeds_per_round.checked_mul(cfg.children_per_seed)?)?,
-                cfg.bank_size,
-            ),
-            StrategyConfig::McChains => return None,
-        };
+        let (poses, capacity) = self.population_shape()?;
         solve.checked_add(fd_cuda::population::workspace_bytes(
             poses,
             self.heavy_indices.len(),
             capacity,
         )?)
+    }
+
+    pub(crate) fn population_host_bytes(&self) -> Option<u64> {
+        if !self.cfg.opt_ins.device_diversity {
+            return Some(0);
+        }
+        let (poses, _) = self.population_shape()?;
+        fd_cuda::population::host_workspace_bytes(poses, self.heavy_indices.len())
+    }
+
+    fn population_shape(&self) -> Option<(usize, usize)> {
+        Some(
+            match strategy_config_for(
+                self.cfg.search_strategy,
+                self.cfg.exhaustiveness,
+                self.resolved_mc_steps,
+            ) {
+                StrategyConfig::Lga(_) => {
+                    let cap = self.search_cfg.archive_capacity;
+                    (cap.checked_add(1)?, cap)
+                }
+                StrategyConfig::Csa(cfg) => (
+                    cfg.bank_size
+                        .checked_add(cfg.seeds_per_round.checked_mul(cfg.children_per_seed)?)?,
+                    cfg.bank_size,
+                ),
+                StrategyConfig::McChains => return None,
+            },
+        )
     }
 
     /// Automatic packing must not let a single ligand's invalid descriptor or
@@ -3941,6 +3956,7 @@ impl PreparedDock {
             system: &self.system,
             gpu_grid: grid,
             workspace: RefCell::new(workspace),
+            population_workspace: RefCell::new(None),
             mapping,
             heavy_indices: &self.heavy_indices,
             device_ordinal: self.cfg.device_ordinal,
@@ -4396,6 +4412,7 @@ impl PreparedDock {
                 system: &lead.system,
                 gpu_grid,
                 workspace: RefCell::new(workspace),
+                population_workspace: RefCell::new(None),
                 mapping,
                 heavy_indices: &lead.heavy_indices,
                 device_ordinal: lead.cfg.device_ordinal,
@@ -4567,6 +4584,7 @@ impl PreparedDock {
                 system: &lead.system,
                 gpu_grid,
                 workspace: RefCell::new(workspace),
+                population_workspace: RefCell::new(None),
                 mapping,
                 heavy_indices: &lead.heavy_indices,
                 device_ordinal: lead.cfg.device_ordinal,
@@ -8771,6 +8789,7 @@ mod tests {
                 system: &system,
                 gpu_grid: &gpu_grid,
                 workspace: RefCell::new(ws),
+                population_workspace: RefCell::new(None),
                 mapping,
                 heavy_indices: &heavy_indices,
                 device_ordinal: 0,

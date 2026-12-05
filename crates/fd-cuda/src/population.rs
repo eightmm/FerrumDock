@@ -43,23 +43,230 @@ impl DiversityPlan {
     }
 }
 
-/// Device allocations for coordinates, ranks, slots, distances and decisions.
+/// Device allocations for resident coordinates, row indices, ranks, bank slots, distances and decisions.
 /// Includes one decision per pose, an upper bound for batches with an initial bank.
 pub fn workspace_bytes(poses: usize, atoms: usize, capacity: usize) -> Option<u64> {
     let p = u64::try_from(poses).ok()?;
     let a = u64::try_from(atoms).ok()?;
     p.checked_mul(a)?
         .checked_mul(24)?
-        .checked_add(p.checked_mul(8)?)?
+        .checked_add(p.checked_mul(12)?)?
         .checked_add(u64::try_from(capacity).ok()?.checked_mul(12)?)
 }
 
+/// Nominal host reservation for packed input, resident bit keys, row maps,
+/// ordered ranks and transfer ranges on a 64-bit host.
+pub fn host_workspace_bytes(poses: usize, atoms: usize) -> Option<u64> {
+    let poses = u64::try_from(poses).ok()?;
+    let stride_bytes = u64::try_from(atoms).ok()?.checked_mul(24)?;
+    // One in-flight lookup key in addition to input and retained coordinate rows.
+    poses
+        .checked_mul(2)?
+        .checked_add(1)?
+        .checked_mul(stride_bytes)?
+        .checked_add(poses.checked_mul(256)?)
+}
+
+// One immutable XYZ row per distinct coordinate sequence in the latest round.
+// Exact bit keys guard against reusing a candidate ID across tasks or seeds.
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
+#[derive(Default)]
+struct CoordinateRows {
+    slots: std::collections::HashMap<Vec<u64>, u32>,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
+#[derive(Debug, PartialEq)]
+struct Upload {
+    source: usize,
+    dest: usize,
+    count: usize,
+}
+
+#[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
+impl CoordinateRows {
+    fn arrange(&mut self, xyz: &[f64], stride: usize, capacity: usize) -> (Vec<u32>, Vec<Upload>) {
+        let mut keep = vec![false; capacity];
+        let mut key = Vec::with_capacity(stride);
+        let mut order = Vec::with_capacity(xyz.len() / stride);
+        for row in xyz.chunks_exact(stride) {
+            key.clear();
+            key.extend(row.iter().map(|x| x.to_bits()));
+            let selected = self.slots.get(&key).copied().unwrap_or(u32::MAX);
+            if selected != u32::MAX {
+                keep[selected as usize] = true;
+            }
+            order.push(selected);
+        }
+        self.slots.retain(|_, slot| keep[*slot as usize]);
+        let mut free = keep.iter().enumerate().filter(|(_, used)| !**used);
+        let mut uploads: Vec<Upload> = Vec::new();
+        for (i, (slot, row)) in order.iter_mut().zip(xyz.chunks_exact(stride)).enumerate() {
+            if *slot != u32::MAX {
+                continue;
+            }
+            key.clear();
+            key.extend(row.iter().map(|x| x.to_bits()));
+            if let Some(&same) = self.slots.get(&key) {
+                *slot = same;
+                continue;
+            }
+            // At most one slot per input row. Caller verifies pose count <= capacity.
+            let (dest, _) = free.next().expect("enough resident coordinate slots");
+            *slot = dest as u32;
+            self.slots.insert(std::mem::take(&mut key), *slot);
+            if let Some(last) = uploads.last_mut() {
+                if last.source + last.count == i && last.dest + last.count == dest {
+                    last.count += 1;
+                    continue;
+                }
+            }
+            uploads.push(Upload {
+                source: i,
+                dest,
+                count: 1,
+            });
+        }
+        (order, uploads)
+    }
+}
+
+/// Thread-owned coordinate bank and scratch buffers shared by diversity selections.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub struct GpuPopulationWorkspace {
+    owner: std::sync::Arc<crate::CudaContext>,
+    atoms: u32,
+    rows: CoordinateRows,
+    function: crate::CudaFunction,
+    stream: crate::CudaStream,
+    begin: crate::CudaEvent,
+    end: crate::CudaEvent,
+    coords: crate::CudaBuffer<f64>,
+    order: crate::CudaBuffer<u32>,
+    ranks: crate::CudaBuffer<u32>,
+    slots: crate::CudaBuffer<u32>,
+    distances: crate::CudaBuffer<f64>,
+    decisions: crate::CudaBuffer<u32>,
+}
+
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+pub struct GpuPopulationWorkspace {
+    _private: (),
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+impl GpuPopulationWorkspace {
+    fn new(
+        grid: &GpuReceptorGrid,
+        plan: DiversityPlan,
+        poses: usize,
+        coords: usize,
+    ) -> Result<Self, CudaError> {
+        use crate::{CudaBuffer, CudaEvent, CudaStream};
+        let ctx = grid.context();
+        Ok(Self {
+            owner: ctx.clone(),
+            atoms: plan.atoms,
+            rows: CoordinateRows::default(),
+            function: ctx.function("fd_population_diversity_f64")?,
+            stream: CudaStream::create(ctx.clone())?,
+            begin: CudaEvent::create(ctx.clone())?,
+            end: CudaEvent::create(ctx.clone())?,
+            coords: CudaBuffer::alloc(ctx.clone(), coords)?,
+            order: CudaBuffer::alloc(ctx.clone(), poses)?,
+            ranks: CudaBuffer::alloc(ctx.clone(), poses)?,
+            slots: CudaBuffer::alloc(ctx.clone(), plan.capacity as usize)?,
+            distances: CudaBuffer::alloc(ctx.clone(), plan.capacity as usize)?,
+            decisions: CudaBuffer::alloc(ctx.clone(), poses)?,
+        })
+    }
+
+    fn select(
+        &mut self,
+        plan: DiversityPlan,
+        count: u32,
+        xyz: &[f64],
+        ranks: &[u32],
+        grid: &GpuReceptorGrid,
+        start: std::time::Instant,
+    ) -> Result<(Vec<Option<usize>>, PairBatchTiming), CudaError> {
+        use std::time::Instant;
+        let stride = plan.atoms as usize * 3;
+        let (order, uploads) = self.rows.arrange(xyz, stride, self.order.len());
+        let upload = Instant::now();
+        for chunk in uploads {
+            let begin = chunk.source * stride;
+            self.coords.copy_from_slice_at(
+                chunk.dest * stride,
+                &xyz[begin..begin + chunk.count * stride],
+            )?;
+        }
+        self.order.copy_from_slice(&order)?;
+        self.ranks.copy_from_slice(ranks)?;
+        let htod_ms = upload.elapsed().as_secs_f64() * 1000.0;
+        self.begin.record(&self.stream)?;
+        self.function.launch_population_diversity(
+            &self.stream,
+            &self.coords,
+            &self.order,
+            &self.ranks,
+            &self.slots,
+            &self.distances,
+            &self.decisions,
+            plan,
+            count,
+        )?;
+        self.end.record(&self.stream)?;
+        self.stream.synchronize()?;
+        let kernel_ms = f64::from(self.begin.elapsed_ms(&self.end)?);
+        let mut output = vec![u32::MAX; (count - plan.initial) as usize];
+        let download = Instant::now();
+        self.decisions.copy_to_slice(&mut output)?;
+        let dtoh_ms = download.elapsed().as_secs_f64() * 1000.0;
+        let updates = output
+            .into_iter()
+            .map(|slot| match slot {
+                u32::MAX => Ok(None),
+                n if n < plan.capacity => Ok(Some(n as usize)),
+                _ => Err(CudaError::InvalidInput(
+                    "invalid device diversity decision or nonfinite RMSD",
+                )),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let device = grid.info();
+        Ok((
+            updates,
+            PairBatchTiming {
+                htod_ms,
+                kernel_ms,
+                dtoh_ms,
+                total_ms: start.elapsed().as_secs_f64() * 1000.0,
+                device_name: device.name.clone(),
+                driver_version: device.driver_version,
+                compute_capability: (device.compute_major, device.compute_minor),
+                ptx_source: crate::RUST_PTX_SOURCE,
+            },
+        ))
+    }
+}
+
 impl GpuReceptorGrid {
-    /// Receptor-frame heavy atom coordinates occupy contiguous XYZ triples in
-    /// pose order. A lower rank denotes a better objective/tie-break key.
-    /// Each offered pose receives its written bank slot or None for rejection.
+    /// Evaluate a single bank update without retaining allocations.
     pub fn select_population(
         &self,
+        plan: DiversityPlan,
+        xyz: &[f64],
+        ranks: &[u32],
+    ) -> Result<(Vec<Option<usize>>, PairBatchTiming), CudaError> {
+        self.select_population_cached(&mut None, plan, xyz, ranks)
+    }
+
+    /// Preserve exact receptor-frame heavy atom coordinates across successive CSA/LGA rounds.
+    /// Input order and rank still govern all update decisions. Discard the workspace on an
+    /// execution failure so stale or incompletely transferred state is never reused.
+    pub fn select_population_cached(
+        &self,
+        workspace: &mut Option<GpuPopulationWorkspace>,
         plan: DiversityPlan,
         xyz: &[f64],
         ranks: &[u32],
@@ -70,62 +277,34 @@ impl GpuReceptorGrid {
         }
         #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
         {
-            use crate::{CudaBuffer, CudaEvent, CudaStream};
-            use std::time::Instant;
-            let start = Instant::now();
-            let ctx = self.context();
-            let function = ctx.function("fd_population_diversity_f64")?;
-            let stream = CudaStream::create(ctx.clone())?;
-            let coords = CudaBuffer::alloc(ctx.clone(), xyz.len())?;
-            let scores = CudaBuffer::alloc(ctx.clone(), ranks.len())?;
-            let slots = CudaBuffer::alloc(ctx.clone(), plan.capacity as usize)?;
-            let distances = CudaBuffer::alloc(ctx.clone(), plan.capacity as usize)?;
-            let decisions = CudaBuffer::alloc(ctx.clone(), (count - plan.initial) as usize)?;
-            let begin = CudaEvent::create(ctx.clone())?;
-            let end = CudaEvent::create(ctx.clone())?;
-            let upload = Instant::now();
-            coords.copy_from_slice(xyz)?;
-            scores.copy_from_slice(ranks)?;
-            let htod_ms = upload.elapsed().as_secs_f64() * 1000.0;
-            begin.record(&stream)?;
-            function.launch_population_diversity(
-                &stream, &coords, &scores, &slots, &distances, &decisions, plan,
-            )?;
-            end.record(&stream)?;
-            stream.synchronize()?;
-            let kernel_ms = f64::from(begin.elapsed_ms(&end)?);
-            let mut output = vec![u32::MAX; decisions.len()];
-            let download = Instant::now();
-            decisions.copy_to_slice(&mut output)?;
-            let dtoh_ms = download.elapsed().as_secs_f64() * 1000.0;
-            let updates = output
-                .into_iter()
-                .map(|slot| match slot {
-                    u32::MAX => Ok(None),
-                    n if n < plan.capacity => Ok(Some(n as usize)),
-                    _ => Err(CudaError::InvalidInput(
-                        "invalid device diversity decision or nonfinite RMSD",
-                    )),
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            let device = self.info();
-            Ok((
-                updates,
-                PairBatchTiming {
-                    htod_ms,
-                    kernel_ms,
-                    dtoh_ms,
-                    total_ms: start.elapsed().as_secs_f64() * 1000.0,
-                    device_name: device.name.clone(),
-                    driver_version: device.driver_version,
-                    compute_capability: (device.compute_major, device.compute_minor),
-                    ptx_source: crate::RUST_PTX_SOURCE,
-                },
-            ))
+            let start = std::time::Instant::now();
+            if workspace.as_ref().is_none_or(|w| {
+                !std::sync::Arc::ptr_eq(&w.owner, self.context())
+                    || w.atoms != plan.atoms
+                    || w.order.len() < ranks.len()
+                    || w.slots.len() < plan.capacity as usize
+            }) {
+                // Release the old allocation before growth, within the scheduler's reservation.
+                *workspace = None;
+                *workspace = Some(GpuPopulationWorkspace::new(
+                    self,
+                    plan,
+                    ranks.len(),
+                    xyz.len(),
+                )?);
+            }
+            let result = workspace
+                .as_mut()
+                .expect("created above")
+                .select(plan, count, xyz, ranks, self, start);
+            if result.is_err() {
+                *workspace = None;
+            }
+            result
         }
         #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
         {
-            let _ = count;
+            let _ = (count, workspace);
             Err(CudaError::DriverLibraryUnavailable)
         }
     }
@@ -134,6 +313,45 @@ impl GpuReceptorGrid {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_rows_reorder_and_evict_without_reuploading_unchanged_coordinates() {
+        let mut rows = CoordinateRows::default();
+        let (map, first) = rows.arrange(&[1., 2., 3., 4., 5., 6.], 2, 3);
+        assert_eq!(map, [0, 1, 2]);
+        assert_eq!(
+            first,
+            [Upload {
+                source: 0,
+                dest: 0,
+                count: 3
+            }]
+        );
+        let (map, second) = rows.arrange(&[5., 6., 7., 8., 1., 2.], 2, 3);
+        assert_eq!(map, [2, 1, 0]);
+        assert_eq!(
+            second,
+            [Upload {
+                source: 1,
+                dest: 1,
+                count: 1
+            }]
+        );
+        let (map, third) = rows.arrange(&[7., 8., 7., 8.], 2, 3);
+        assert_eq!(map, [1, 1]);
+        assert!(third.is_empty());
+        let (map, last) = rows.arrange(&[0., 0., -0., 0., -0., 0.], 2, 3);
+        assert_eq!(map, [0, 1, 1]);
+        assert_eq!(
+            last,
+            [Upload {
+                source: 0,
+                dest: 0,
+                count: 2
+            }]
+        );
+        assert_eq!(rows.slots.len(), 2);
+    }
 
     #[test]
     fn selection_layout_and_limits() {
@@ -145,7 +363,9 @@ mod tests {
             cutoff: 1.0,
         };
         assert_eq!(plan.validate(4, 24).unwrap(), 4);
-        assert_eq!(workspace_bytes(4, 2, 3), Some(260));
+        assert_eq!(workspace_bytes(4, 2, 3), Some(276));
+        assert_eq!(host_workspace_bytes(4, 2), Some(1456));
+        assert!(host_workspace_bytes(usize::MAX, usize::MAX).is_none());
         assert!(plan.validate(4, 23).is_err());
         assert!(plan.validate(2, 12).is_err());
         plan.mode = DiversityMode::OrderedArchive;
@@ -187,8 +407,25 @@ mod device_tests {
             capacity: 2,
             cutoff: 1.25,
         };
-        let (updates, _) = grid.select_population(plan, &coords, &ranks).unwrap();
+        let mut workspace = None;
+        let (updates, _) = grid
+            .select_population_cached(&mut workspace, plan, &coords, &ranks)
+            .unwrap();
         assert_eq!(updates, [Some(0), None, Some(1), None]);
+        // Start from the survivors in their new bank order. Two offers are
+        // resident at non-identity physical offsets, and the last offer is new.
+        let next: Vec<_> = [1.0, 4.0, 2.0, 6.25]
+            .into_iter()
+            .flat_map(|x| [x, 0.0, 0.0])
+            .collect();
+        let next_ranks = [1, 0, 2, 3];
+        let (reference, _) = grid.select_population(plan, &next, &next_ranks).unwrap();
+        assert_eq!(
+            grid.select_population_cached(&mut workspace, plan, &next, &next_ranks)
+                .unwrap()
+                .0,
+            reference
+        );
         plan.mode = DiversityMode::OrderedArchive;
         plan.initial = 0;
         plan.capacity = 3;

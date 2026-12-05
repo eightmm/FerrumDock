@@ -1443,14 +1443,29 @@ mod linux {
             self.len == 0
         }
         pub fn copy_from_slice(&self, values: &[T]) -> Result<(), CudaError> {
-            if values.len() > self.len {
+            self.copy_from_slice_at(0, values)
+        }
+        pub(crate) fn copy_from_slice_at(
+            &self,
+            offset: usize,
+            values: &[T],
+        ) -> Result<(), CudaError> {
+            if offset
+                .checked_add(values.len())
+                .is_none_or(|end| end > self.len)
+            {
                 return Err(CudaError::InvalidInput("copy exceeds buffer"));
             }
+            let destination = offset
+                .checked_mul(mem::size_of::<T>())
+                .and_then(|n| u64::try_from(n).ok())
+                .and_then(|n| self.ptr.checked_add(n))
+                .ok_or(CudaError::InvalidInput("device copy offset overflow"))?;
             self.context.set_current()?;
-            // SAFETY: source is initialized, destination is allocated, and size is bounded.
+            // SAFETY: initialized host data and the checked subrange lie within their allocations.
             check("cuMemcpyHtoD_v2", unsafe {
                 (self.context.driver.htod)(
-                    self.ptr,
+                    destination,
                     values.as_ptr().cast(),
                     mem::size_of_val(values),
                 )
@@ -1546,20 +1561,36 @@ mod linux {
             &self,
             stream: &CudaStream,
             xyz: &CudaBuffer<f64>,
+            rows: &CudaBuffer<u32>,
             ranks: &CudaBuffer<u32>,
             slots: &CudaBuffer<u32>,
             distances: &CudaBuffer<f64>,
             decisions: &CudaBuffer<u32>,
             mut plan: crate::population::DiversityPlan,
+            mut count: u32,
         ) -> Result<(), CudaError> {
-            let count = plan.validate(ranks.len(), xyz.len())?;
+            let max_rows = rows.len();
+            let coordinate_count = |n: usize| {
+                n.checked_mul(plan.atoms as usize)
+                    .and_then(|n| n.checked_mul(3))
+            };
+            let logical_coords = coordinate_count(count as usize).ok_or(
+                CudaError::InvalidInput("population coordinate count overflow"),
+            )?;
+            plan.validate(count as usize, logical_coords)?;
+            let mut row_capacity = u32::try_from(max_rows)
+                .map_err(|_| CudaError::InvalidInput("population capacity overflow"))?;
             if self.name != "fd_population_diversity_f64"
+                || count > row_capacity
+                || ranks.len() < count as usize
+                || coordinate_count(max_rows) != Some(xyz.len())
                 || slots.len() < plan.capacity as usize
                 || distances.len() < plan.capacity as usize
                 || decisions.len() < (count - plan.initial) as usize
                 || [
                     &stream.context,
                     &xyz.context,
+                    &rows.context,
                     &ranks.context,
                     &slots.context,
                     &distances.context,
@@ -1572,16 +1603,24 @@ mod linux {
                     "invalid population selection launch",
                 ));
             }
-            let mut count = count;
             let mut mode = plan.mode as u32;
-            let mut addresses = [xyz.ptr, ranks.ptr, slots.ptr, distances.ptr, decisions.ptr];
+            let mut addresses = [
+                xyz.ptr,
+                rows.ptr,
+                ranks.ptr,
+                slots.ptr,
+                distances.ptr,
+                decisions.ptr,
+            ];
             let mut args = [
                 (&mut addresses[0] as *mut u64).cast(),
                 (&mut addresses[1] as *mut u64).cast(),
                 (&mut addresses[2] as *mut u64).cast(),
                 (&mut addresses[3] as *mut u64).cast(),
                 (&mut addresses[4] as *mut u64).cast(),
+                (&mut addresses[5] as *mut u64).cast(),
                 (&mut count as *mut u32).cast(),
+                (&mut row_capacity as *mut u32).cast(),
                 (&mut plan.atoms as *mut u32).cast(),
                 (&mut plan.capacity as *mut u32).cast(),
                 (&mut plan.initial as *mut u32).cast(),
@@ -1593,6 +1632,7 @@ mod linux {
             stream.track_submission(&[
                 self.module_uses(),
                 &xyz.uses,
+                &rows.uses,
                 &ranks.uses,
                 &slots.uses,
                 &distances.uses,

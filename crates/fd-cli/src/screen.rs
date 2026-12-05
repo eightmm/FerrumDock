@@ -1316,6 +1316,12 @@ fn task_spec(
             })
             .ok_or_else(|| overflow("CUDA workspace size"))?,
     };
+    let host_bytes = prepared
+        .population_host_bytes()
+        .and_then(|n| n.checked_add(prepared.receptor_input_bytes() as u64))
+        .and_then(|n| n.checked_add(prepared.ligand_input_bytes() as u64))
+        .and_then(|n| n.checked_add(65_536))
+        .ok_or_else(|| overflow("host workspace size"))?;
     let output_bytes = (cfg.num_modes as u64)
         .checked_mul(atoms * 160)
         .and_then(|b| b.checked_add(65_536))
@@ -1344,8 +1350,7 @@ fn task_spec(
             retained_candidates: cfg.num_modes as u32,
         },
         work: WorkEstimate {
-            host_bytes: (prepared.receptor_input_bytes() + prepared.ligand_input_bytes()) as u64
-                + 65_536,
+            host_bytes,
             staging_bytes: 65_536,
             device_bytes,
             output_bytes,
