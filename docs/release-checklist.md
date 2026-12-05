@@ -69,8 +69,14 @@ The diagnostic records the embedded PTX identity, driver API version, observed
 limits, module outcome and numerical smoke separately. Qualification still
 requires the [scientific](../benchmarks/conformance_gate.py) and
 [operational](../benchmarks/ops_qualification.py) evidence for that exact binary,
-device and driver. Public distribution remains subject to the project's license
-and notice review.
+device and driver. Build the conformance runner on the QA build host using `cargo test -p fd-cli
+--release --locked --offline --test ws26_conformance --no-run`. With a matching
+source tree and that test executable copied onto the validation host, run
+`python3 benchmarks/conformance_gate.py --run --require-gpu --artifact
+/path/to/extracted/ferrumdock --test-runner /path/to/ws26_conformance`.
+The collector runs and hashes the nominated executable without rebuilding it
+or requiring Cargo on the validation host. Use the identical extracted
+binary across hosts. Public distribution remains subject to license and notice review.
 
 ## 2. Environment & Toolchain Matrix
 

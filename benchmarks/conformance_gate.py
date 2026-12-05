@@ -208,15 +208,30 @@ def validate(data, artifact, ptx, cpu_only):
     return report
 
 
-def collect(artifact_path, ptx, cpu_only):
-    cmd = ["cargo", "test", "-p", "fd-cli", "--test", "ws26_conformance", "--release",
-           "--locked", "--offline", "--", "--test-threads=1"]
+def collect(artifact_path, ptx, cpu_only, runner=None, pin_artifact=False):
+    artifact_path = artifact_path.resolve()
+    initial = sha256(artifact_path) if pin_artifact else None
+    if runner is not None:
+        cmd = [str(runner.resolve())]
+    else:
+        cmd = ["cargo", "test", "-p", "fd-cli", "--test", "ws26_conformance", "--release",
+               "--locked", "--offline"]
+        target = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
+        if pin_artifact and artifact_path == (target / "release/ferrumdock").resolve():
+            # Cargo builds the CLI alongside integration tests. Protect a pinned
+            # candidate at Cargo's own output path from being rebuilt in place.
+            cmd += ["--target-dir", str(target / "ws26-runner")]
+        cmd.append("--")
+    cmd.append("--test-threads=1")
     if not cpu_only:
         cmd.append("--include-ignored")
     with tempfile.TemporaryDirectory(prefix="ws26-evidence-") as scratch:
         result = subprocess.run(cmd, cwd=ROOT, stdout=sys.stderr, check=False,
-                                env={**os.environ, "FD_WS26_EVIDENCE_DIR": scratch})
+                                env={**os.environ, "FD_WS26_EVIDENCE_DIR": scratch,
+                                     "FD_WS26_ARTIFACT": str(artifact_path), "FD_WS26_SOURCE_ROOT": str(ROOT)})
         artifact = sha256(artifact_path)
+        if initial is not None and artifact != initial:
+            raise ValueError("trusted executable changed during conformance execution")
         rows = []
         for path in sorted(Path(scratch).glob("*.json")):
             measurement = read_json(path)
@@ -271,17 +286,23 @@ def main(argv=None):
     lane.add_argument("--require-gpu", action="store_true", help="require actual GPU rows (default)")
     raw_target = os.environ.get("CARGO_TARGET_DIR")
     target = (ROOT / raw_target) if raw_target else (ROOT / "target")
-    parser.add_argument("--artifact", type=Path, default=target / "release/ferrumdock",
-                        help="trusted ferrumdock executable to hash independently")
+    parser.add_argument("--artifact", type=Path,
+                        help="trusted ferrumdock executable to exercise and hash (default target/release/ferrumdock)")
+    parser.add_argument("--test-runner", type=Path,
+                        help="prebuilt ws26_conformance test executable for a host without Cargo; use with --run --artifact")
     parser.add_argument("--out", type=Path, help=".md or .json report (default JSON to stdout)")
     args = parser.parse_args(argv)
+    pin_artifact = args.artifact is not None
+    if args.test_runner and (not pin_artifact or not args.run):
+        parser.error("--test-runner requires --run and --artifact")
+    args.artifact = args.artifact or target / "release/ferrumdock"
     if args.self_test:
         suite = unittest.defaultTestLoader.discover(str(ROOT / "benchmarks/tests"), "test_conformance_gate.py")
         return int(suite.countTestCases() == 0 or not unittest.TextTestRunner().run(suite).wasSuccessful())
     if args.out:
         if args.out.suffix.lower() not in (".md", ".json"):
             parser.error("--out requires a .json or .md filename")
-        if args.out.resolve() in {p.resolve() for p in (args.input, args.artifact, BUNDLE) if p}:
+        if args.out.resolve() in {p.resolve() for p in (args.input, args.artifact, args.test_runner, BUNDLE) if p}:
             parser.error("--out must be distinct from evidence inputs")
     try:
         manifest_data = read_json(BUNDLE)
@@ -289,7 +310,7 @@ def main(argv=None):
         if args.out and args.out.resolve() == ptx_file.resolve():
             parser.error("--out must be distinct from evidence inputs")
         ptx = bundle_sha()
-        data = collect(args.artifact, ptx, args.allow_gpu_not_run) if args.run else read_json(args.input)
+        data = collect(args.artifact, ptx, args.allow_gpu_not_run, args.test_runner, pin_artifact) if args.run else read_json(args.input)
         report = validate(data, sha256(args.artifact), ptx, args.allow_gpu_not_run)
     except (OSError, ValueError, TypeError, RecursionError, KeyError) as exc:
         report = dict(schema_version=SCHEMA, qualification="rejected", errors=[str(exc)], rows=[])
