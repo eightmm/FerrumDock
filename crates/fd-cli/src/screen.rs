@@ -2192,7 +2192,7 @@ fn drive_loop(
                     if cfg.backend == BackendKind::Cuda
                         && (ticket.tasks.len() >= 2 || cfg.ragged_mc)
                     {
-                        let launch_profile = session.map(|cuda| cuda.device_info().launch_profile);
+                        let launch_profile = session.map(CudaSession::launch_profile);
                         for (ragged, attempts) in cuda_batch_groups(
                             cfg,
                             &ticket.tasks,

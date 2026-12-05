@@ -354,6 +354,36 @@ mod tests {
     }
 
     #[test]
+    fn transfer_ranges_reconstruct_exact_bits_across_changing_rounds() {
+        // Exercise aliases, a short tail and evictions from noncontiguous physical slots.
+        let mut cache = CoordinateRows::default();
+        let mut physical = [u64::MAX; 7 * 3];
+        let mut state = 42_u64;
+        for round in 0..64 {
+            let mut xyz = Vec::new();
+            for _ in 0..1 + round % 7 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let n = ((state >> 32) % 10) as f64;
+                xyz.extend([n, -n, if n < 5. { 0. } else { -0. }]);
+            }
+            let (order, updates) = cache.arrange(&xyz, 3, 7);
+            for chunk in updates {
+                let span = &xyz[chunk.source * 3..(chunk.source + chunk.count) * 3];
+                for (dest, src) in physical[chunk.dest * 3..].iter_mut().zip(span) {
+                    *dest = src.to_bits();
+                }
+            }
+            for (logical, row) in order.iter().zip(xyz.chunks_exact(3)) {
+                let start = *logical as usize * 3;
+                assert!(physical[start..start + 3]
+                    .iter()
+                    .zip(row)
+                    .all(|(a, b)| *a == b.to_bits()));
+            }
+        }
+    }
+
+    #[test]
     fn bundled_population_kernel_uses_the_resident_row_abi() {
         let formals = crate::RUST_BUNDLED_PTX
             .split_once(".visible .entry fd_population_diversity_f64(")

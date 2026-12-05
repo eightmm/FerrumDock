@@ -3941,7 +3941,7 @@ impl PreparedDock {
             ligand_desc.joints.len(),
             ligand_desc.intra_pairs.len(),
             self.cfg.exhaustiveness,
-            session.device_info().launch_profile,
+            session.launch_profile(),
         );
         let workspace = session
             .create_local_opt_workspace(
@@ -4370,7 +4370,7 @@ impl PreparedDock {
             {
                 return (zero_eval_batch_failures(tasks.len(), exit_code, msg), 0);
             }
-            let launch_profile = session.device_info().launch_profile;
+            let launch_profile = session.launch_profile();
             let mapping = resolve_cuda_local_opt_mapping(
                 lead.cfg.cuda_mapping,
                 lead.cfg.optimizer,
@@ -4542,7 +4542,7 @@ impl PreparedDock {
         // `chunk.len() * num_chains`) so every task in a homogeneous batch
         // (full chunks and remainder chunks alike) executes the exact same
         // kernel mapping as a solo `dock` run.
-        let launch_profile = session.device_info().launch_profile;
+        let launch_profile = session.launch_profile();
         let mapping = lead.host_mc_mapping(launch_profile);
 
         let mut all_runs = Vec::with_capacity(tasks.len());

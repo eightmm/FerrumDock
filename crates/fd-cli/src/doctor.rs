@@ -127,12 +127,16 @@ struct Report {
 
 fn device_json(device: &CudaDeviceInfo) -> String {
     let limits = device.launch_limits;
+    let occupancy = device.launch_profile.map_or_else(|| "null".to_owned(), |p| {
+        format!(r#"{{"max_threads_per_sm":{},"max_blocks_per_sm":{},"shared_bytes_per_sm":{},"registers_per_sm":{}}}"#,
+            p.max_threads_per_sm,p.max_blocks_per_sm,p.shared_mem_per_sm_bytes,p.registers_per_sm)
+    });
     let target = match device.check_bundled_target() {
         Ok(()) => "compatible_unqualified",
         Err(_) => "unsupported",
     };
     format!(
-        r#"{{"ordinal":{},"name":{},"compute_capability":[{},{}],"driver_api_version":{},"total_memory_bytes":{},"multiprocessors":{},"warp_size":{},"target_status":"{}","max_threads_per_block":{},"max_block_x":{},"max_grid_x":{},"max_grid_y":{},"max_shared_bytes":{},"max_threads_per_sm":{},"max_blocks_per_sm":{},"shared_bytes_per_sm":{},"registers_per_sm":{}}}"#,
+        r#"{{"ordinal":{},"name":{},"compute_capability":[{},{}],"driver_api_version":{},"total_memory_bytes":{},"multiprocessors":{},"warp_size":{},"target_status":"{}","max_threads_per_block":{},"max_block_x":{},"max_grid_x":{},"max_grid_y":{},"max_shared_bytes":{},"multiprocessor_limits":{}}}"#,
         device.ordinal,
         json_escape(&device.name),
         device.compute_major,
@@ -147,10 +151,7 @@ fn device_json(device: &CudaDeviceInfo) -> String {
         limits.max_grid_x,
         limits.max_grid_y,
         limits.max_shared_bytes,
-        device.launch_profile.max_threads_per_sm,
-        device.launch_profile.max_blocks_per_sm,
-        device.launch_profile.shared_mem_per_sm_bytes,
-        device.launch_profile.registers_per_sm
+        occupancy
     )
 }
 
@@ -339,10 +340,10 @@ mod tests {
             multiprocessor_count: 8,
             warp_size: 32,
             total_memory_bytes: 1 << 30,
-            launch_profile: fd_cuda::coop_dispatch::DeviceLaunchProfile {
+            launch_profile: Some(fd_cuda::coop_dispatch::DeviceLaunchProfile {
                 sm_count: 8,
                 ..Default::default()
-            },
+            }),
             launch_limits: CudaLaunchLimits {
                 max_threads_per_block: 1024,
                 max_block_x: 1024,
@@ -412,6 +413,25 @@ mod tests {
                     .is_ok()
             );
         }
+    }
+
+    #[test]
+    fn missing_limits_reject_only_the_affected_device_without_launching() {
+        let devices = || {
+            let mut old = device(0, 8, 0);
+            old.launch_profile = None;
+            Ok(vec![old, device(1, 8, 6)])
+        };
+        let (report, _, code) = diagnose(&args("--smoke"), devices, |_| panic!()).unwrap();
+        assert_eq!(code, 1);
+        assert_eq!(report.problem.unwrap().kind, "unsupported_device");
+        let (_, _, code) = diagnose(
+            &args("--backend cuda --device-ordinal 1"),
+            devices,
+            |_| panic!(),
+        )
+        .unwrap();
+        assert_eq!(code, 0);
     }
 
     #[test]

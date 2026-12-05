@@ -245,6 +245,10 @@ impl CudaSession {
     pub fn device_info(&self) -> &CudaDeviceInfo {
         &self.info
     }
+    /// A session is created only after the selected device's limits were validated.
+    pub fn launch_profile(&self) -> coop_dispatch::DeviceLaunchProfile {
+        self.info.launch_profile.expect("validated CUDA session")
+    }
     /// Create a reusable GPU local-optimization workspace bound to this session and `grid`.
     pub fn create_local_opt_workspace(
         &self,

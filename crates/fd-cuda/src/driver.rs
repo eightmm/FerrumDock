@@ -43,7 +43,7 @@ pub struct CudaDeviceInfo {
     pub warp_size: i32,
     pub launch_limits: CudaLaunchLimits,
     /// Occupancy-model inputs observed on this visible device.
-    pub launch_profile: crate::coop_dispatch::DeviceLaunchProfile,
+    pub launch_profile: Option<crate::coop_dispatch::DeviceLaunchProfile>,
 }
 
 impl CudaDeviceInfo {
@@ -70,6 +70,9 @@ impl CudaDeviceInfo {
             ));
         }
         self.launch_profile
+            .ok_or(CudaError::UnsupportedDevice(
+                "CUDA driver does not report the required multiprocessor limits",
+            ))?
             .validate()
             .map_err(|_| CudaError::UnsupportedDevice("invalid CUDA multiprocessor resources"))?;
         self.launch_limits.check(1, 1, 1, 0)
@@ -391,15 +394,26 @@ mod linux {
                         max_grid_y: limit(6)?,
                         max_shared_bytes: limit(8)?,
                     },
-                    launch_profile: crate::coop_dispatch::DeviceLaunchProfile {
-                        sm_count: u32::try_from(multiprocessors).map_err(|_| {
-                            CudaError::UnsupportedDevice("negative CUDA multiprocessor count")
-                        })?,
-                        max_threads_per_sm: limit(39)?,
-                        max_blocks_per_sm: limit(106)?,
-                        max_threads_per_block: max_threads_per_block.min(max_block_x),
-                        shared_mem_per_sm_bytes: limit(81)?,
-                        registers_per_sm: limit(82)?,
+                    launch_profile: match (|| {
+                        Ok(crate::coop_dispatch::DeviceLaunchProfile {
+                            sm_count: u32::try_from(multiprocessors).map_err(|_| {
+                                CudaError::UnsupportedDevice("negative CUDA multiprocessor count")
+                            })?,
+                            max_threads_per_sm: limit(39)?,
+                            max_blocks_per_sm: limit(106)?,
+                            max_threads_per_block: max_threads_per_block.min(max_block_x),
+                            shared_mem_per_sm_bytes: limit(81)?,
+                            registers_per_sm: limit(82)?,
+                        })
+                    })() {
+                        Ok(profile) => Some(profile),
+                        // Older drivers may not implement every occupancy attribute.
+                        // Keep this ordinal visible to discovery and other devices usable.
+                        Err(CudaError::DriverCallFailed {
+                            fn_name: "cuDeviceGetAttribute",
+                            code: 1,
+                        }) => None,
+                        Err(error) => return Err(error),
                     },
                 })
             }
