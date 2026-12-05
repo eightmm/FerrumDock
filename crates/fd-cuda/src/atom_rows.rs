@@ -1,5 +1,38 @@
 use super::{ferrum::abi::Neighbor, CudaError};
+use fd_core::Vec3;
 use std::collections::HashSet;
+
+/// Put both molecules in the same ligand-local frame *before* rounding to FP32.
+/// This keeps small separations at the binding site independent of the world origin.
+pub(crate) fn pack_molecules<T, U>(
+    receptor: &[T],
+    ligand: &[T],
+    position: impl Fn(&T) -> Vec3,
+    pack_site: impl Fn(&T, [f32; 3]) -> Result<U, CudaError>,
+) -> Result<(Vec<U>, Vec<U>), CudaError> {
+    for sites in [receptor, ligand] {
+        if sites.is_empty() || u32::try_from(sites.len()).is_err() {
+            return Err(CudaError::InvalidInput("invalid molecular site count"));
+        }
+    }
+    let origin = position(&ligand[0]);
+    let pack = |sites: &[T]| {
+        sites
+            .iter()
+            .map(|site| {
+                let d = position(site) - origin;
+                let xyz = [d.x as f32, d.y as f32, d.z as f32];
+                if !xyz.iter().all(|v| v.is_finite()) {
+                    return Err(CudaError::InvalidInput(
+                        "molecular coordinate exceeds finite local FP32 range",
+                    ));
+                }
+                pack_site(site, xyz)
+            })
+            .collect::<Result<Vec<U>, _>>()
+    };
+    Ok((pack(receptor)?, pack(ligand)?))
+}
 
 /// Build two directed neighbor lists from each unique undirected input edge.
 pub(crate) fn adjacency<I>(count: usize, pairs: I) -> Result<(Vec<u32>, Vec<Neighbor>), CudaError>
@@ -37,4 +70,31 @@ where
         }
     }
     Ok((offsets, edges))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn molecular_packing_preserves_separations_after_large_translation() {
+        let pack = |receptor: &[Vec3], ligand: &[Vec3]| {
+            pack_molecules(receptor, ligand, |p| *p, |_, xyz| Ok(xyz))
+        };
+        let receptor = [Vec3::new(1.0, 1.5, -3.0)];
+        let ligand = [Vec3::new(4.5, 1.0, -2.5), Vec3::new(2.0, -1.25, 0.5)];
+        let expected = pack(&receptor, &ligand).unwrap();
+        assert_eq!(expected.0, [[-3.5, 0.5, -0.5]]);
+        assert_eq!(expected.1, [[0.0; 3], [-2.5, -2.25, 3.0]]);
+        let shift = Vec3::new(1e9, -1e9, 5e8);
+        let moved = pack(&receptor.map(|p| p + shift), &ligand.map(|p| p + shift)).unwrap();
+        assert_eq!(moved, expected);
+        assert!(pack(&[], &ligand).is_err());
+        assert!(pack(&receptor, &[]).is_err());
+        for value in [f64::NAN, f64::INFINITY, f64::MAX] {
+            let invalid = [Vec3::new(value, 0.0, 0.0)];
+            assert!(pack(&invalid, &ligand).is_err());
+            assert!(pack(&receptor, &invalid).is_err());
+        }
+    }
 }

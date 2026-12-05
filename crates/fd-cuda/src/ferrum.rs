@@ -6,32 +6,15 @@ use fd_scoring::ferrum::{FerrumAtom, IntraPair, IntraScale, PhysicalEvaluation, 
 pub(crate) mod abi;
 use abi::{Neighbor, Site};
 
-fn sites(atoms: &[FerrumAtom]) -> Result<Vec<Site>, CudaError> {
-    if atoms.is_empty() || u32::try_from(atoms.len()).is_err() {
-        return Err(CudaError::InvalidInput(
-            "invalid FerrumScore heavy atom count",
-        ));
-    }
-    atoms
-        .iter()
-        .map(|atom| {
-            let params = fd_scoring::ferrum::parameters(atom.atomic_number)
-                .map_err(|_| CudaError::InvalidInput("unsupported FerrumScore element"))?;
-            let p = atom.position;
-            let position = [p.x as f32, p.y as f32, p.z as f32];
-            if !position.iter().all(|x| x.is_finite()) {
-                return Err(CudaError::InvalidInput(
-                    "nonfinite FerrumScore coordinate in FP32",
-                ));
-            }
-            Ok(Site {
-                position,
-                x: params.x as f32,
-                depth: params.depth as f32,
-                radius: params.radius as f32,
-            })
-        })
-        .collect()
+fn pack_site(atom: &FerrumAtom, position: [f32; 3]) -> Result<Site, CudaError> {
+    let params = fd_scoring::ferrum::parameters(atom.atomic_number)
+        .map_err(|_| CudaError::InvalidInput("unsupported FerrumScore element"))?;
+    Ok(Site {
+        position,
+        x: params.x as f32,
+        depth: params.depth as f32,
+        radius: params.radius as f32,
+    })
 }
 
 fn adjacency(count: usize, pairs: &[IntraPair]) -> Result<(Vec<u32>, Vec<Neighbor>), CudaError> {
@@ -58,8 +41,8 @@ pub fn evaluate_s0(
     ligand: &[FerrumAtom],
     pairs: &[IntraPair],
 ) -> Result<PhysicalEvaluation, CudaError> {
-    let receptor = sites(receptor)?;
-    let ligand = sites(ligand)?;
+    let (receptor, ligand) =
+        crate::atom_rows::pack_molecules(receptor, ligand, |s| s.position, pack_site)?;
     let (offsets, edges) = adjacency(ligand.len(), pairs)?;
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     {

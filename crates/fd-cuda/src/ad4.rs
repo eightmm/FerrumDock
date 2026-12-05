@@ -14,36 +14,26 @@ pub struct DirectEvaluation {
     pub gradients: Vec<Vec3>,
 }
 
-fn pack(sites: &[Ad4Site]) -> Result<Vec<abi::Site>, CudaError> {
-    if sites.is_empty() || u32::try_from(sites.len()).is_err() {
-        return Err(CudaError::InvalidInput("invalid AD4 site count"));
+fn pack_site(s: &Ad4Site, position: [f32; 3]) -> Result<abi::Site, CudaError> {
+    let p = s.atom_type.parameters();
+    let q = s.charge as f32;
+    if !q.is_finite() {
+        return Err(CudaError::InvalidInput(
+            "AD4 charge exceeds finite FP32 range",
+        ));
     }
-    sites
-        .iter()
-        .map(|s| {
-            let p = s.atom_type.parameters();
-            let q = s.charge as f32;
-            let coords = s.position;
-            let position = [coords.x as f32, coords.y as f32, coords.z as f32];
-            if !position.iter().all(|v| v.is_finite()) || !q.is_finite() {
-                return Err(CudaError::InvalidInput(
-                    "AD4 site exceeds finite FP32 range",
-                ));
-            }
-            let (min, depth) = p.acceptor.unwrap_or((0.0, 0.0));
-            Ok(abi::Site {
-                position,
-                charge: q,
-                rii: p.rii as f32,
-                depth: p.epsii as f32,
-                volume: p.volume as f32,
-                solpar: p.solpar as f32,
-                donor: u32::from(p.donor),
-                acceptor_min: min as f32,
-                acceptor_depth: depth as f32,
-            })
-        })
-        .collect()
+    let (min, depth) = p.acceptor.unwrap_or((0.0, 0.0));
+    Ok(abi::Site {
+        position,
+        charge: q,
+        rii: p.rii as f32,
+        depth: p.epsii as f32,
+        volume: p.volume as f32,
+        solpar: p.solpar as f32,
+        donor: u32::from(p.donor),
+        acceptor_min: min as f32,
+        acceptor_depth: depth as f32,
+    })
 }
 
 /// Compute weighted Cartesian derivatives and all four inter/intra terms. Inputs
@@ -55,8 +45,7 @@ pub fn evaluate_direct(
     pairs: &[(usize, usize)],
     profile: &Ad4Profile,
 ) -> Result<DirectEvaluation, CudaError> {
-    let rec = pack(receptor)?;
-    let lig = pack(ligand)?;
+    let (rec, lig) = crate::atom_rows::pack_molecules(receptor, ligand, |s| s.position, pack_site)?;
     let (offsets, edges) =
         crate::atom_rows::adjacency(lig.len(), pairs.iter().map(|&(a, b)| (a, b, 1.0)))?;
     let w = profile.weights();

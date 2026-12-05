@@ -16,11 +16,21 @@ fn terms(t: PhysicalTerms) -> [f64; 5] {
 #[ignore = "requires live NVIDIA GPU and bundled Rust PTX"]
 fn live_ferrum_s0_terms_gradients_scales_cutoffs_and_failures() {
     let gpu = CudaSession::new(0).unwrap();
+    let shift = Vec3::new(1e9, -1e9, 5e8);
     let atom = |atomic_number, x, y, z| FerrumAtom {
         atomic_number,
-        position: Vec3::new(x, y, z),
+        position: Vec3::new(x, y, z) + shift,
     };
-    let receptor = [atom(8, 0.0, 0.0, 0.0), atom(6, 1.25, 0.0, 2.0)];
+    let mut receptor = vec![atom(8, 0.0, 0.0, 0.0), atom(6, 1.25, 0.0, 2.0)];
+    // Dense contacts exercise all four warps and the next 128-site stride.
+    receptor.extend((0..130).map(|i| {
+        atom(
+            6,
+            f64::from(i % 5) * 0.25,
+            -2.5 - f64::from(i / 5 % 5) * 0.25,
+            f64::from(i / 25) * 0.25,
+        )
+    }));
     let pairs = [
         IntraPair {
             a: 1,

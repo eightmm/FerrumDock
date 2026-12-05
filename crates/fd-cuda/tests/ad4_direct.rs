@@ -7,12 +7,23 @@ use fd_scoring::ad4::{Ad4AtomType, Ad4Profile, Ad4Site, Ad4Terms};
 fn live_ad4_components_and_gradients_match_fp64_for_charged_and_hbond_pairs() {
     use Ad4AtomType::*;
     let session = CudaSession::new(0).unwrap();
+    let shift = Vec3::new(1e9, -1e9, 5e8);
     let site = |x, y, z, atom_type, charge| Ad4Site {
-        position: Vec3::new(x, y, z),
+        position: Vec3::new(x, y, z) + shift,
         atom_type,
         charge,
     };
-    let receptor = [site(0.0, 0.0, 0.0, OA, -0.45), site(-1.0, 0.5, 1.0, C, 0.2)];
+    let mut receptor = vec![site(0.0, 0.0, 0.0, OA, -0.45), site(-1.0, 0.5, 1.0, C, 0.2)];
+    // Dense contacts exercise all four warps and the next 128-site stride.
+    receptor.extend((0..130).map(|i| {
+        site(
+            f64::from(i % 5) * 0.25,
+            -2.5 - f64::from(i / 5 % 5) * 0.25,
+            f64::from(i / 25) * 0.25,
+            C,
+            0.125,
+        )
+    }));
     let ligand = [
         site(1.95, 0.0, 0.0, HD, 0.4),
         site(3.125, 1.5, 0.5, N, -0.3),
@@ -31,8 +42,8 @@ fn live_ad4_components_and_gradients_match_fp64_for_charged_and_hbond_pairs() {
         sum.desolv += t.desolv;
     };
     for (i, a) in ligand.iter().enumerate() {
-        for b in receptor {
-            let pair = profile.evaluate(a, &b).unwrap();
+        for b in &receptor {
+            let pair = profile.evaluate(a, b).unwrap();
             add(&mut inter, pair.terms);
             gradient[i] = gradient[i] + pair.gradient_left;
         }
