@@ -35,6 +35,11 @@ jobs:
         run: python3 tools/stage_linux.py "$RUNNER_TEMP/ferrumdock-linux-x86_64-internal.tar.gz"
       - name: Driver-free archive smoke in a minimal Linux root
         run: python3 tools/smoke_linux_archive.py "$RUNNER_TEMP/ferrumdock-linux-x86_64-internal.tar.gz"
+      - name: Cross-read the release CLI's Parquet output with PyArrow
+        run: |
+          python3 -m venv "$RUNNER_TEMP/parquet-check"
+          "$RUNNER_TEMP/parquet-check/bin/pip" install --only-binary=:all: pyarrow==19.0.1
+          "$RUNNER_TEMP/parquet-check/bin/python" tools/check_result_dataset.py ./target/release/ferrumdock
       - name: Reference smoke checks
         run: |
           ./target/release/ferrumdock status
