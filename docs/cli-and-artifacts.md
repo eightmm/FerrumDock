@@ -13,6 +13,7 @@ for replaying older command lines and running controlled benchmarks.
 | Command | Current behavior | Output |
 | --- | --- | --- |
 | `status` | Reports implemented capabilities and CUDA build status without probing hardware. | Text report on stdout. |
+| `doctor [--backend cpu\|cuda] [--device-ordinal N] [--smoke] [--json]` | Checks visible devices against the embedded PTX target. CPU selection skips the CUDA loader. Only an explicit smoke requests a context, module and one numerical pair. | Text or `fd-doctor-v1` JSON on stdout. Default discovery reports an absent driver with exit 0. Explicit CUDA or smoke failure exits 1. Invalid arguments or an out-of-range visible ordinal exit 2. |
 | `atom-types` | Lists raw AutoDock labels and explicit Vina XS parameters separately. | Type tables on stdout. |
 | `inspect-pdbqt PATH` | Validates atom records and serial uniqueness. Rejects `MODEL` containers and skips topology records. | Atom counts and charge summary on stdout. |
 | `inspect-prepared PATH` | Imports an `fdmol-v1` manifest and its PDBQT, validating the declared graph, torsion tree and provenance. | Molecule and atom-map diagnostics with assigned XS types on stdout. |

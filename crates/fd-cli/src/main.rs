@@ -2,6 +2,7 @@
 
 mod conformers;
 mod dock;
+mod doctor;
 mod ensemble_dock;
 mod ensemble_output;
 mod ensemble_policy;
@@ -45,6 +46,7 @@ const GENERAL_USAGE: &str = "FerrumDock 0.1.0 — experimental empirical docking
 
 USAGE:
   ferrumdock status
+  ferrumdock doctor [--json] [--backend cpu|cuda] [--device-ordinal N] [--smoke]
   ferrumdock atom-types
   ferrumdock inspect-pdbqt PATH
   ferrumdock inspect-prepared PATH
@@ -132,6 +134,7 @@ exit 1 indicates an execution failure and exit 2 indicates a usage error.
 ";
 
 const COMMAND_DESCRIPTIONS: &str = "status      Show implemented capabilities; does not probe CUDA hardware.
+doctor      Inspect visible device capabilities. CPU-only skips the driver; --smoke checks one CUDA pair.
 atom-types  List raw AD labels and explicit Vina XS parameters separately.
 inspect-pdbqt  Inspect atom records only; does not validate molecular topology.
 inspect-prepared  Import a .fdmol manifest with its PDBQT: validate the declared
@@ -235,6 +238,10 @@ fn print_help(command: Option<&str>) {
             print!("{}", conformers::HELP);
             return;
         }
+        Some("doctor") => {
+            println!("ferrumdock doctor [--json] [--backend cpu|cuda] [--device-ordinal N] [--smoke]\nInspect visible CUDA devices without creating a context. --backend cpu skips discovery. --smoke runs a single pair on the selected visible ordinal (default 0).");
+            return;
+        }
         Some("dock") => {
             print!("{DOCK_USAGE}\n{DOCK_DESCRIPTION}");
             &[Dock, Ensemble]
@@ -279,7 +286,7 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         if command == "help"
             && matches!(
                 rest[0].as_str(),
-                "dock" | "screen" | "score-complex" | "minimize"
+                "dock" | "screen" | "score-complex" | "minimize" | "doctor"
             )
         {
             print_help(Some(&rest[0]));
@@ -296,6 +303,7 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         }
         "conformers" => conformers::run(rest),
         "status" => status(rest),
+        "doctor" => doctor::run(rest),
         "atom-types" => atom_types(rest),
         "inspect-pdbqt" => inspect_pdbqt(rest),
         "inspect-prepared" => inspect_prepared(rest),

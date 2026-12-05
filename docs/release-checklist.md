@@ -37,13 +37,40 @@ distinguishes Wave H–N library and tool work from CLI capabilities. Recorded
 GPU evidence is for one RTX PRO 6000 Blackwell Max-Q; physical 2+ GPU scaling
 remains open.
 
-The CLI exposes 12 commands. Screen argument, manifest-content and output
+Screen argument, manifest-content and output
 conflict errors exit 2 before CUDA discovery. Unavailable CUDA and invisible
 ordinals exit 1. Wave G3–G5 add Linux descriptor containment, private file-backed
 adapter stdio, inode-checked preparation publication/rollback.
 [Command inventory](cli-and-artifacts.md#1-current-command-surface),
 [Screen device selection](cli-and-artifacts.md#screening-device-selection),
 [File and subprocess contracts](cli-and-artifacts.md#5-failure-cancellation-and-output-integrity)
+
+### Internal Linux artifact checks
+
+From a clean Linux x86_64 checkout with the pinned host toolchain and offline
+Cargo dependencies provisioned, run the following commands. The first builds one
+CPU/CUDA executable with a baseline x86-64 CPU target. It checks the binary's
+ELF dependencies and GLIBC symbol versions, verifies kernel source and PTX
+digests, and stages a local archive with checksums, build identity, resolved
+Cargo packages and the support matrix. The second checks the extracted
+executable and a prepared CPU fixture in a minimal driver-free Linux root.
+Docker imports a temporary local image and disables container networking.
+An unprivileged host with Bubblewrap can use `--engine bwrap` for the same
+filesystem and command checks.
+
+```sh
+python3 tools/stage_linux.py /tmp/ferrumdock-linux-x86_64-internal.tar.gz
+python3 tools/smoke_linux_archive.py /tmp/ferrumdock-linux-x86_64-internal.tar.gz
+```
+
+On an assigned GPU host, `ferrumdock doctor --backend cuda --device-ordinal 0
+--smoke --json` checks a single energy and gradient on the visible device.
+The diagnostic records the embedded PTX identity, driver API version, observed
+limits, module outcome and numerical smoke separately. Qualification still
+requires the [scientific](../benchmarks/operation_conformance.py) and
+[operational](../benchmarks/ops_qualification.py) evidence for that exact binary,
+device and driver. Public distribution remains subject to the project's license
+and notice review.
 
 ## 2. Environment & Toolchain Matrix
 

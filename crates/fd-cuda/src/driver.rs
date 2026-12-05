@@ -11,6 +11,8 @@ pub enum CudaError {
     DriverCallFailed { fn_name: &'static str, code: i32 },
     InvalidInput(&'static str),
     NoDevices,
+    UnsupportedDevice(&'static str),
+    LaunchLimit(&'static str),
 }
 
 impl fmt::Display for CudaError {
@@ -22,6 +24,7 @@ impl fmt::Display for CudaError {
                 write!(f, "{fn_name} failed with CUDA error {code}")
             }
             Self::InvalidInput(message) => f.write_str(message),
+            Self::UnsupportedDevice(reason) | Self::LaunchLimit(reason) => f.write_str(reason),
             Self::NoDevices => f.write_str("no CUDA devices found"),
         }
     }
@@ -37,6 +40,66 @@ pub struct CudaDeviceInfo {
     pub compute_minor: i32,
     pub multiprocessor_count: i32,
     pub driver_version: i32,
+    pub warp_size: i32,
+    pub launch_limits: CudaLaunchLimits,
+}
+
+impl CudaDeviceInfo {
+    /// Necessary hardware conditions only. The driver must still JIT the module.
+    pub fn check_bundled_target(&self) -> Result<(), CudaError> {
+        if (self.compute_major, self.compute_minor) < crate::BUNDLED_MIN_CC {
+            return Err(CudaError::UnsupportedDevice(
+                "bundled sm_75 PTX requires compute capability 7.5 or newer",
+            ));
+        }
+        if self.warp_size != 32 {
+            return Err(CudaError::UnsupportedDevice(
+                "bundled kernels require 32-lane warps",
+            ));
+        }
+        if self.compute_minor < 0
+            || self.driver_version <= 0
+            || self.total_memory_bytes == 0
+            || self.multiprocessor_count <= 0
+            || self.launch_limits.max_shared_bytes == 0
+        {
+            return Err(CudaError::UnsupportedDevice(
+                "invalid CUDA device attributes",
+            ));
+        }
+        self.launch_limits.check(1, 1, 1, 0)
+    }
+}
+
+/// Driver limits for the one-dimensional thread blocks and 1D/2D grids used by the bundle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CudaLaunchLimits {
+    pub max_threads_per_block: u32,
+    pub max_block_x: u32,
+    pub max_grid_x: u32,
+    pub max_grid_y: u32,
+    pub max_shared_bytes: u32,
+}
+
+impl CudaLaunchLimits {
+    fn check(&self, grid_x: u32, grid_y: u32, threads: u32, shared: u32) -> Result<(), CudaError> {
+        if grid_x == 0 || grid_y == 0 || grid_x > self.max_grid_x || grid_y > self.max_grid_y {
+            return Err(CudaError::LaunchLimit(
+                "CUDA grid dimensions exceed device limits",
+            ));
+        }
+        if threads == 0 || threads > self.max_threads_per_block || threads > self.max_block_x {
+            return Err(CudaError::LaunchLimit(
+                "CUDA block dimensions exceed device limits",
+            ));
+        }
+        if shared > self.max_shared_bytes {
+            return Err(CudaError::LaunchLimit(
+                "CUDA dynamic shared memory exceeds device limit",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Point-in-time memory figures reported by the active CUDA context.
@@ -248,9 +311,8 @@ mod linux {
             mem::forget(library);
             Ok(driver)
         }
-        pub fn devices(&self) -> Result<Vec<CudaDeviceInfo>, CudaError> {
-            // SAFETY: all function pointers have CUDA's declared ABI, the library is
-            // live, and each output pointer references valid writable storage.
+        fn inventory(&self) -> Result<(i32, i32), CudaError> {
+            // SAFETY: driver is live; both outputs point to writable integers.
             unsafe {
                 check("cuInit", (self.init)(0))?;
                 let mut version = 0;
@@ -260,39 +322,68 @@ mod linux {
                 if count <= 0 {
                     return Err(CudaError::NoDevices);
                 }
-                let mut devices = Vec::new();
-                for ordinal in 0..count {
-                    let mut device = 0;
-                    check("cuDeviceGet", (self.device)(&mut device, ordinal))?;
-                    let mut name = [0 as c_char; 256];
+                Ok((version, count))
+            }
+        }
+
+        pub fn devices(&self) -> Result<Vec<CudaDeviceInfo>, CudaError> {
+            let (version, count) = self.inventory()?;
+            (0..count)
+                .map(|ordinal| self.describe(ordinal, version))
+                .collect()
+        }
+
+        pub fn selected_device(&self, ordinal: i32) -> Result<CudaDeviceInfo, CudaError> {
+            let (version, count) = self.inventory()?;
+            if !(0..count).contains(&ordinal) {
+                return Err(CudaError::InvalidInput("device ordinal out of range"));
+            }
+            self.describe(ordinal, version)
+        }
+
+        fn describe(&self, ordinal: i32, version: i32) -> Result<CudaDeviceInfo, CudaError> {
+            // SAFETY: the driver is live, each output is writable and the bounded name is terminated.
+            unsafe {
+                let mut device = 0;
+                check("cuDeviceGet", (self.device)(&mut device, ordinal))?;
+                let mut name = [0 as c_char; 256];
+                check(
+                    "cuDeviceGetName",
+                    (self.name)(name.as_mut_ptr(), name.len() as i32, device),
+                )?;
+                name[255] = 0;
+                let name = CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned();
+                let mut memory = 0;
+                check("cuDeviceTotalMem_v2", (self.memory)(&mut memory, device))?;
+                let attribute = |id| {
+                    let mut value = 0;
                     check(
-                        "cuDeviceGetName",
-                        (self.name)(name.as_mut_ptr(), name.len() as i32, device),
+                        "cuDeviceGetAttribute",
+                        (self.attribute)(&mut value, id, device),
                     )?;
-                    // Force termination even if a faulty driver does not provide it.
-                    name[255] = 0;
-                    let name = CStr::from_ptr(name.as_ptr()).to_string_lossy().into_owned();
-                    let mut memory = 0;
-                    check("cuDeviceTotalMem_v2", (self.memory)(&mut memory, device))?;
-                    let attribute = |id| {
-                        let mut value = 0;
-                        check(
-                            "cuDeviceGetAttribute",
-                            (self.attribute)(&mut value, id, device),
-                        )?;
-                        Ok(value)
-                    };
-                    devices.push(CudaDeviceInfo {
-                        ordinal,
-                        name,
-                        total_memory_bytes: memory,
-                        compute_major: attribute(75)?,
-                        compute_minor: attribute(76)?,
-                        multiprocessor_count: attribute(16)?,
-                        driver_version: version,
-                    });
-                }
-                Ok(devices)
+                    Ok(value)
+                };
+                let limit = |id| {
+                    u32::try_from(attribute(id)?)
+                        .map_err(|_| CudaError::UnsupportedDevice("negative CUDA launch limit"))
+                };
+                Ok(CudaDeviceInfo {
+                    ordinal,
+                    name,
+                    total_memory_bytes: memory,
+                    compute_major: attribute(75)?,
+                    compute_minor: attribute(76)?,
+                    multiprocessor_count: attribute(16)?,
+                    driver_version: version,
+                    warp_size: attribute(10)?,
+                    launch_limits: CudaLaunchLimits {
+                        max_threads_per_block: limit(1)?,
+                        max_block_x: limit(2)?,
+                        max_grid_x: limit(5)?,
+                        max_grid_y: limit(6)?,
+                        max_shared_bytes: limit(8)?,
+                    },
+                })
             }
         }
     }
@@ -301,6 +392,7 @@ mod linux {
         driver: Arc<CudaDriver>,
         handle: *mut c_void,
         device: c_int,
+        launch_limits: CudaLaunchLimits,
         submissions_stopped: Cell<bool>,
         drain_epoch: Cell<u64>,
         retired: RefCell<Vec<(ResourceUses, Allocation)>>,
@@ -310,16 +402,14 @@ mod linux {
     impl CudaContext {
         pub(crate) fn create(
             driver: Arc<CudaDriver>,
-            ordinal: i32,
+            info: &CudaDeviceInfo,
         ) -> Result<Arc<Self>, CudaError> {
-            if ordinal < 0 {
-                return Err(CudaError::InvalidInput("negative device ordinal"));
-            }
+            info.check_bundled_target()?;
+            let ordinal = info.ordinal;
             let mut device = 0;
             let mut handle = std::ptr::null_mut();
             // SAFETY: driver is live and output pointers are valid; retain does not push a context.
             unsafe {
-                check("cuInit", (driver.init)(0))?;
                 check("cuDeviceGet", (driver.device)(&mut device, ordinal))?;
                 check(
                     "cuDevicePrimaryCtxRetain",
@@ -330,6 +420,7 @@ mod linux {
                 driver,
                 handle,
                 device,
+                launch_limits: info.launch_limits,
                 submissions_stopped: Cell::new(false),
                 drain_epoch: Cell::new(0),
                 retired: RefCell::default(),
@@ -813,6 +904,13 @@ mod linux {
                 driver,
                 handle: std::ptr::null_mut(),
                 device: 0,
+                launch_limits: CudaLaunchLimits {
+                    max_threads_per_block: 1024,
+                    max_block_x: 1024,
+                    max_grid_x: i32::MAX as u32,
+                    max_grid_y: 65535,
+                    max_shared_bytes: 49152,
+                },
                 submissions_stopped: Cell::new(false),
                 drain_epoch: Cell::new(0),
                 retired: RefCell::default(),
@@ -1024,9 +1122,10 @@ mod linux {
             use super::{CudaBuffer, CudaContext, CudaDriver};
             use std::sync::Arc;
             let driver = Arc::new(CudaDriver::load().unwrap());
+            let info = driver.selected_device(0).unwrap();
             for fifo in [true, false] {
-                let first = CudaContext::create(Arc::clone(&driver), 0).unwrap();
-                let second = CudaContext::create(Arc::clone(&driver), 0).unwrap();
+                let first = CudaContext::create(Arc::clone(&driver), &info).unwrap();
+                let second = CudaContext::create(Arc::clone(&driver), &info).unwrap();
                 let exercise = |context: &Arc<CudaContext>| {
                     let buffer = CudaBuffer::<f32>::alloc(Arc::clone(context), 1).unwrap();
                     buffer.copy_from_slice(&[3.0]).unwrap();
@@ -1045,7 +1144,7 @@ mod linux {
                     exercise(&first);
                     drop(first);
                 }
-                let next = CudaContext::create(Arc::clone(&driver), 0).unwrap();
+                let next = CudaContext::create(Arc::clone(&driver), &info).unwrap();
                 exercise(&next);
             }
         }
@@ -1393,6 +1492,7 @@ mod linux {
                 (&mut plan.cutoff as *mut f64).cast(),
                 (&mut mode as *mut u32).cast(),
             ];
+            self.context.launch_limits.check(1, 1, 128, 0)?;
             self.context.set_current()?;
             stream.track_submission(&[
                 self.module_uses(),
@@ -1502,6 +1602,9 @@ mod linux {
                 crate::GridKernelMapping::WarpPerPose => 4,
                 crate::GridKernelMapping::BlockPerPose => 1,
             };
+            context
+                .launch_limits
+                .check(num_poses.div_ceil(per_block), 1, 128, 0)?;
             stream.track_submission(&[
                 self.module_uses(),
                 &grid.uses,
@@ -1600,6 +1703,9 @@ mod linux {
                 (&mut o as *mut u64).cast(),
                 (&mut nf as *mut u64).cast(),
             ];
+            context
+                .launch_limits
+                .check(blocks, header.num_types, 128, 0)?;
             stream.track_submission(&[
                 self.module_uses(),
                 &receptor.uses,
@@ -1666,6 +1772,7 @@ mod linux {
                 (&mut n as *mut u32).cast(),
             ];
             let blocks = count.div_ceil(256);
+            context.launch_limits.check(blocks, 1, 256, 0)?;
             stream.track_submission(&[
                 self.module_uses(),
                 &left.uses,
@@ -1862,6 +1969,7 @@ mod linux {
                 crate::GridKernelMapping::BlockPerPose => 1,
             };
             let blocks = num_poses.div_ceil(per_block);
+            context.launch_limits.check(blocks, 1, block_size, 0)?;
             stream.track_submission(&[
                 self.module_uses(),
                 &grid.uses,
@@ -2083,6 +2191,7 @@ mod linux {
             let uses: Vec<_> = std::iter::once(self.module_uses())
                 .chain(device_args.into_iter().map(|(_, _, resource)| resource))
                 .collect();
+            context.launch_limits.check(blocks, 1, THREADS, 0)?;
             stream.track_submission(&uses)?;
             // SAFETY: the named kernel takes the device pointers above followed
             // by a u32 pose count. The caller checks each span and the
@@ -2388,6 +2497,12 @@ mod linux {
                 (&mut np as *mut u32).cast(),
                 (&mut nchains as *mut u32).cast(),
             ];
+            context.launch_limits.check(
+                geometry.blocks,
+                1,
+                geometry.threads,
+                geometry.shared_bytes,
+            )?;
             stream.track_submission(&[
                 self.function.module_uses(),
                 &grid.uses,
@@ -2507,4 +2622,40 @@ pub fn probe_cuda_devices() -> Result<Vec<CudaDeviceInfo>, CudaError> {
 #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
 pub fn probe_cuda_devices() -> Result<Vec<CudaDeviceInfo>, CudaError> {
     Err(CudaError::DriverLibraryUnavailable)
+}
+
+#[cfg(test)]
+mod launch_limits_tests {
+    use super::*;
+
+    #[test]
+    fn checks_all_kernel_dimensions_and_dynamic_memory() {
+        let limits = CudaLaunchLimits {
+            max_threads_per_block: 256,
+            max_block_x: 128,
+            max_grid_x: 4,
+            max_grid_y: 2,
+            max_shared_bytes: 8192,
+        };
+        assert!(limits.check(4, 2, 128, 8192).is_ok());
+        for (x, y, threads, shared) in [
+            (5, 1, 32, 0),
+            (1, 3, 32, 0),
+            (1, 1, 129, 0),
+            (1, 1, 32, 8193),
+            (0, 1, 32, 0),
+            (1, 0, 32, 0),
+            (1, 1, 0, 0),
+        ] {
+            assert!(matches!(
+                limits.check(x, y, threads, shared),
+                Err(CudaError::LaunchLimit(_))
+            ));
+        }
+        let constrained = CudaLaunchLimits {
+            max_threads_per_block: 32,
+            ..limits
+        };
+        assert!(constrained.check(1, 1, 33, 0).is_err());
+    }
 }
