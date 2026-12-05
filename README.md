@@ -15,11 +15,12 @@ execution path and bundled PTX provenance.
 
 ## Quick start
 
-With Rust **1.85.1** (pinned by the repository) and a native linker installed,
-build from the repository root. The workspace has zero external Cargo
-dependencies. A CPU build requires no CUDA toolkit.
+Build from the repository root using Rust **1.85.1**, a linker and a C compiler
+for Zstandard. Provision the pinned host dependencies once on the build host.
+CPU execution requires no CUDA toolkit. The Parquet writer runs inside the CLI.
 
 ```bash
+cargo fetch --locked --target x86_64-unknown-linux-gnu
 cargo build --release --locked --offline -p fd-cli
 fd=./target/release/ferrumdock
 fixture=fixtures/pdb_complexes/3ptb
@@ -228,3 +229,6 @@ NVIDIA RTX PRO 6000 Blackwell Max-Q (compute capability 12.0), driver
 | Understand the engine | [Architecture](docs/architecture.md) · [Pose and search](docs/search-and-pose-spec.md) · [CUDA backend](docs/cuda-backend-spec.md) |
 | Evaluate results | [Compatibility and validation](docs/compatibility-and-validation.md) · [Benchmark protocol](docs/benchmarks.md) · [Release checklist](docs/release-checklist.md) |
 | Follow development | [Project charter](PROJECT.md) · [Implementation backlog](docs/implementation-backlog.md) · [Full documentation index](docs/README.md) |
+
+Single-seed `dock --parquet-dir NEW_DIR` also persists a self-contained Parquet
+preview of the same retained poses. [Result dataset](docs/result-dataset.md)

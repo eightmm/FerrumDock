@@ -9,14 +9,15 @@ pub(crate) use population::validate_device_diversity;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use fd_chem::ensemble::EnsembleMember;
+#[cfg(test)]
+use fd_chem::load_prepared_molecule;
 use fd_chem::{
-    build_molecular_system_with_profile, load_prepared_molecule, sha256_hex, BondOrder, Element,
-    PreparedMolecule,
+    build_molecular_system_with_profile, sha256_hex, BondOrder, Element, PreparedMolecule,
 };
 use fd_core::{wrap_angle_pi, EvalError, Pose, UnitQuaternion, Vec3};
 use fd_cuda::coop_dispatch::{
@@ -1952,6 +1953,7 @@ impl PreconditionKind {
 /// manifests, `config_sha256` and results identical to a run without them.
 #[derive(Clone, Default)]
 pub(crate) struct SearchOptIns {
+    pub(crate) parquet_dir: Option<PathBuf>,
     pub(crate) restraints: Option<std::sync::Arc<RestraintsFile>>,
     pub(crate) device_diversity: bool,
     pub(crate) init_sampler: InitSamplerKind,
@@ -3102,6 +3104,7 @@ pub(crate) struct PreparedDock {
     ligand: PreparedMolecule,
     receptor_bytes: Vec<u8>,
     ligand_bytes: Vec<u8>,
+    parquet_sources: Option<[Vec<u8>; 2]>,
     search_box: SearchBox,
     box_source: String,
     system: MolecularSystem,
@@ -3311,14 +3314,26 @@ impl PreparedDock {
     /// Read and validate inputs, the search box and the molecular system.
     pub(crate) fn prepare(cfg: &DockArgs) -> Result<Self, (u8, String)> {
         let prepare_start = Instant::now();
-        let receptor_bytes = fs::read(&cfg.receptor_path)
-            .map_err(|e| exec_err(format!("cannot read {}: {e}", cfg.receptor_path)))?;
-        let ligand_bytes = fs::read(&cfg.ligand_path)
-            .map_err(|e| exec_err(format!("cannot read {}: {e}", cfg.ligand_path)))?;
-        let receptor = load_prepared_molecule(Path::new(&cfg.receptor_path))
-            .map_err(|e| usage_err(format!("{}: {e}", cfg.receptor_path)))?;
-        let ligand = load_prepared_molecule(Path::new(&cfg.ligand_path))
-            .map_err(|e| usage_err(format!("{}: {e}", cfg.ligand_path)))?;
+        let inputs = |path: &str| {
+            fd_chem::molecule::load_prepared_files(Path::new(path)).map_err(|e| match &e {
+                fd_chem::PrepareError::Io {
+                    path: failing,
+                    error,
+                } if failing == path && error.kind() != std::io::ErrorKind::InvalidData => {
+                    exec_err(format!("cannot read {path}: {error}"))
+                }
+                _ => usage_err(format!("{path}: {e}")),
+            })
+        };
+        let receptor = inputs(&cfg.receptor_path)?;
+        let ligand = inputs(&cfg.ligand_path)?;
+        let parquet_sources = match &cfg.opt_ins.parquet_dir {
+            Some(_) => {
+                crate::result_dataset::check_size(&receptor, &ligand, cfg.num_modes)?;
+                Some([receptor.pdbqt_bytes, ligand.pdbqt_bytes])
+            }
+            None => None,
+        };
 
         let (search_box, box_source) = match &cfg.box_spec {
             BoxSpec::JsonFile(path) => (load_box_json(path)?, PreparedBoxSource::Json),
@@ -3328,14 +3343,16 @@ impl PreparedDock {
                 PreparedBoxSource::Flags,
             ),
         };
-        Self::prepare_loaded(
+        let mut prepared = Self::prepare_loaded(
             cfg,
-            (receptor, receptor_bytes),
-            (ligand, ligand_bytes),
+            (receptor.molecule, receptor.manifest_bytes),
+            (ligand.molecule, ligand.manifest_bytes),
             search_box,
             box_source,
             prepare_start,
-        )
+        )?;
+        prepared.parquet_sources = parquet_sources;
+        Ok(prepared)
     }
 
     pub(crate) fn prepare_ensemble_pair(
@@ -3432,6 +3449,7 @@ impl PreparedDock {
             ligand,
             receptor_bytes,
             ligand_bytes,
+            parquet_sources: None,
             search_box,
             box_source: box_source.as_str().to_owned(),
             system,
@@ -3444,6 +3462,24 @@ impl PreparedDock {
             automatic_ragged_packing: false,
             prepare_ms: prepare_start.elapsed().as_secs_f64() * 1000.0,
         })
+    }
+
+    fn publish_manifest(&self, out: &Path, run: &RunManifestInput) -> Result<(), (u8, String)> {
+        let text = format_manifest_json(run).map_err(exec_err)?;
+        if let (Some(path), Some([rec, lig])) =
+            (&self.cfg.opt_ins.parquet_dir, &self.parquet_sources)
+        {
+            crate::result_dataset::write_dataset(
+                path,
+                run,
+                &text,
+                (&self.receptor, &self.receptor_bytes, rec),
+                (&self.ligand, &self.ligand_bytes, lig),
+            )
+            .map_err(exec_err)?;
+        }
+        write_atomic_artifact(out, "manifest.json", "json", text.as_bytes()).map_err(exec_err)?;
+        Ok(())
     }
 
     pub(crate) fn resolved_mc_steps(&self) -> usize {
@@ -3465,6 +3501,7 @@ impl PreparedDock {
             ligand: self.ligand.clone(),
             receptor_bytes: self.receptor_bytes.clone(),
             ligand_bytes: self.ligand_bytes.clone(),
+            parquet_sources: None,
             search_box: self.search_box,
             box_source: self.box_source.clone(),
             system: self.system.clone(),
@@ -5413,24 +5450,24 @@ impl PreparedDock {
                 num_modes_requested: cfg.num_modes,
                 num_modes_written: 0,
             };
-            let manifest_text = format_manifest_json(&manifest_input(
-                RunStatus::NoValidPose,
-                1,
-                effort,
-                0,
-                0.0,
-                write_ms,
-                empty_poses,
-                Vec::new(),
-                vec![scores_art],
-                Some(format!(
-                    "no feasible pose found inside the declared search box ({:?})",
-                    search.stop_reason
-                )),
-            ))
-            .map_err(exec_err)?;
-            write_atomic_artifact(out_dir, "manifest.json", "json", manifest_text.as_bytes())
-                .map_err(exec_err)?;
+            self.publish_manifest(
+                out_dir,
+                &manifest_input(
+                    RunStatus::NoValidPose,
+                    1,
+                    effort,
+                    0,
+                    0.0,
+                    write_ms,
+                    empty_poses,
+                    Vec::new(),
+                    vec![scores_art],
+                    Some(format!(
+                        "no feasible pose found inside the declared search box ({:?})",
+                        search.stop_reason
+                    )),
+                ),
+            )?;
             return Err(exec_err(
                 "no_valid_pose: search completed with zero feasible candidates inside the search box",
             ));
@@ -5556,21 +5593,21 @@ impl PreparedDock {
             num_modes_requested: cfg.num_modes,
             num_modes_written: pose_records.len(),
         };
-        let manifest_text = format_manifest_json(&manifest_input(
-            RunStatus::Completed,
-            0,
-            effort,
-            direct_refine_evaluations,
-            refine_direct_ms,
-            write_ms,
-            pose_records.clone(),
-            pose_refinements,
-            vec![art_pdbqt, art_sdf, art_tsv],
-            None,
-        ))
-        .map_err(exec_err)?;
-        write_atomic_artifact(out_dir, "manifest.json", "json", manifest_text.as_bytes())
-            .map_err(exec_err)?;
+        self.publish_manifest(
+            out_dir,
+            &manifest_input(
+                RunStatus::Completed,
+                0,
+                effort,
+                direct_refine_evaluations,
+                refine_direct_ms,
+                write_ms,
+                pose_records.clone(),
+                pose_refinements,
+                vec![art_pdbqt, art_sdf, art_tsv],
+                None,
+            ),
+        )?;
 
         Ok(DockSummary {
             modes_written: pose_records.len(),
@@ -6785,6 +6822,7 @@ fn parse_search_opt_ins(
         None => None,
     };
     Ok(SearchOptIns {
+        parquet_dir: None,
         device_diversity: false,
         restraints,
         init_sampler,
@@ -6807,6 +6845,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         "--center",
         "--size",
         "--out-dir",
+        "--parquet-dir",
         "--seed",
         "--seeds",
         "--num-seeds",
@@ -7043,6 +7082,13 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
     } else {
         vec![base_seed]
     };
+    opt_ins.parquet_dir = values.get("--parquet-dir").map(PathBuf::from);
+    if let Some(path) = &opt_ins.parquet_dir {
+        if seeds.len() != 1 {
+            return Err(usage_err("--parquet-dir currently requires a single seed"));
+        }
+        crate::result_dataset::check_destination(path, Path::new(&out_dir)).map_err(usage_err)?;
+    }
     let seed = seeds[0];
     let exhaustiveness = parse_pos_usize(
         values.get("--exhaustiveness"),

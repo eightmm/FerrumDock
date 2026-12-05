@@ -17,3 +17,7 @@ fd-chem = { path = "../fd-chem" }
 fd-scoring = { path = "../fd-scoring" }
 fd-optim = { path = "../fd-optim" }
 fd-cuda = { path = "../fd-cuda" }
+arrow-buffer = "=59.3.3"
+arrow-array = "=59.3.3"
+arrow-schema = "=59.3.3"
+parquet = { version = "=59.3.3", default-features = false, features = ["arrow", "zstd"] }

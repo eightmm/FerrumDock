@@ -475,6 +475,11 @@ impl From<TypingError> for PrepareError {
 /// Read a `.fdmol` file and the PDBQT it names relative to its directory.
 /// The path check is lexical; symbolic links are followed.
 pub fn load_prepared_molecule(manifest_path: &Path) -> Result<PreparedMolecule, PrepareError> {
+    Ok(load_prepared_files(manifest_path)?.molecule)
+}
+
+/// Read and parse the same input bytes that a result archive will persist.
+pub fn load_prepared_files(manifest_path: &Path) -> Result<PreparedSnapshot, PrepareError> {
     let io = |path: &Path| {
         let path = path.display().to_string();
         move |error| PrepareError::Io { path, error }
@@ -496,7 +501,12 @@ pub fn load_prepared_molecule(manifest_path: &Path) -> Result<PreparedMolecule, 
         .unwrap_or_else(|| Path::new(""))
         .join(relative);
     let bytes = fs::read(&pdbqt_path).map_err(io(&pdbqt_path))?;
-    prepare_from_bytes(manifest, &bytes, None)
+    let molecule = prepare_from_bytes(manifest, &bytes, None)?;
+    Ok(PreparedSnapshot {
+        molecule,
+        manifest_bytes: text.into_bytes(),
+        pdbqt_bytes: bytes,
+    })
 }
 
 /// Prepare from in-memory manifest and PDBQT text. A `pdbqt` path in the
@@ -522,7 +532,7 @@ pub(crate) struct SnapshotLimits {
 }
 
 #[derive(Debug)]
-pub(crate) struct PreparedSnapshot {
+pub struct PreparedSnapshot {
     pub molecule: PreparedMolecule,
     pub manifest_bytes: Vec<u8>,
     pub pdbqt_bytes: Vec<u8>,

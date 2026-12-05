@@ -14,6 +14,7 @@ mod manifest;
 mod minimize_cmd;
 mod prepare_input;
 mod restraints_json;
+mod result_dataset;
 mod screen;
 mod writer;
 
@@ -47,6 +48,9 @@ const GENERAL_USAGE: &str = "FerrumDock 0.1.0 — experimental empirical docking
 USAGE:
   ferrumdock status
   ferrumdock doctor [--json] [--backend cpu|cuda] [--device-ordinal N] [--smoke]
+  ferrumdock inspect-results DATASET_DIR
+  ferrumdock validate-results DATASET_DIR
+  ferrumdock export DATASET_DIR --out NEW_PATH [--top-k N]
   ferrumdock atom-types
   ferrumdock inspect-pdbqt PATH
   ferrumdock inspect-prepared PATH
@@ -81,6 +85,7 @@ const DOCK_USAGE: &str = "  ferrumdock dock --receptor PATH --ligand PATH
                   (--box-json PATH | --center X,Y,Z --size X,Y,Z) --out-dir PATH
                   [--backend cpu|cuda] [--scoring vina|vinardo]
                   [--seed N] [--num-seeds N] [--seeds S1,S2,...]
+                  [--parquet-dir NEW_DIR]
                   [--exhaustiveness N] [--num-modes N]
                   [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N | --cpu N]
                   [--search-strategy mc|lga|csa] [--rmsd-metric direct|symmetry]
@@ -304,6 +309,36 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         "conformers" => conformers::run(rest),
         "status" => status(rest),
         "doctor" => doctor::run(rest),
+        "inspect-results" => {
+            let [path] = rest else {
+                return Err(CliError::usage("inspect-results requires DATASET_DIR"));
+            };
+            let summary = result_dataset::inspect(Path::new(path)).map_err(CliError::execution)?;
+            println!("{summary}");
+            Ok(())
+        }
+        "validate-results" => {
+            let [path] = rest else {
+                return Err(CliError::usage("validate-results requires DATASET_DIR"));
+            };
+            let count = result_dataset::validate(Path::new(path)).map_err(CliError::execution)?;
+            println!("validated_poses = {count}");
+            Ok(())
+        }
+        "export" => {
+            let (root, flags) = rest
+                .split_first()
+                .ok_or_else(|| CliError::usage("export requires a dataset and --out path"))?;
+            let opt = Options::parse(flags, &["--out", "--top-k"], &[])?;
+            let out = opt
+                .values
+                .get("--out")
+                .ok_or_else(|| CliError::usage("export requires --out path"))?;
+            let top = usize::try_from(opt.unsigned("--top-k", u64::MAX, true)?)
+                .map_err(CliError::execution)?;
+            result_dataset::export(Path::new(root), Path::new(out), top)
+                .map_err(CliError::execution)
+        }
         "atom-types" => atom_types(rest),
         "inspect-pdbqt" => inspect_pdbqt(rest),
         "inspect-prepared" => inspect_prepared(rest),

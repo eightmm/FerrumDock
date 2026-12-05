@@ -185,6 +185,12 @@ pub(crate) fn format_pdbqt_atom_line(
     Ok(line)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct DatasetPoseTag<'a> {
+    pub pose_id: &'a str,
+    pub metric: &'a str,
+}
+
 /// Format ranked poses as a deterministic multi-MODEL PDBQT document.
 ///
 /// Each `MODEL` preserves the original `ROOT`/`ENDROOT`/`BRANCH`/`ENDBRANCH`/
@@ -194,6 +200,24 @@ pub fn format_poses_pdbqt(
     ligand: &PreparedMolecule,
     poses: &[PoseOutputRecord],
     meta: &OutputMetadata,
+) -> Result<String, WriterError> {
+    format_pdbqt(ligand, poses, meta, None)
+}
+
+pub(crate) fn format_dataset_pdbqt(
+    ligand: &PreparedMolecule,
+    pose: &PoseOutputRecord,
+    meta: &OutputMetadata,
+    tag: DatasetPoseTag<'_>,
+) -> Result<String, WriterError> {
+    format_pdbqt(ligand, std::slice::from_ref(pose), meta, Some(tag))
+}
+
+fn format_pdbqt(
+    ligand: &PreparedMolecule,
+    poses: &[PoseOutputRecord],
+    meta: &OutputMetadata,
+    dataset: Option<DatasetPoseTag<'_>>,
 ) -> Result<String, WriterError> {
     validate_ligand_and_poses(ligand, poses)?;
 
@@ -224,13 +248,17 @@ pub fn format_poses_pdbqt(
     for pose in poses {
         let s = &pose.score;
         let _ = writeln!(out, "MODEL {:>4}", pose.rank);
-        let _ = writeln!(
-            out,
-            "REMARK VINA RESULT: {:9.3}  {:8.3}  {:8.3}",
-            clean_zero(s.reported_score, 0.0005),
-            clean_zero(pose.rmsd_from_best, 0.0005),
-            clean_zero(pose.rmsd_from_best, 0.0005),
-        );
+        if let Some(tag) = dataset {
+            let _=writeln!(out, "REMARK FERRUMDOCK POSE_ID={} RANK_SCOPE=0/final RMSD_METRIC={} RMSD_FROM_BEST_ANGSTROM={}",tag.pose_id,tag.metric,pose.rmsd_from_best);
+        } else {
+            let _ = writeln!(
+                out,
+                "REMARK VINA RESULT: {:9.3}  {:8.3}  {:8.3}",
+                clean_zero(s.reported_score, 0.0005),
+                clean_zero(pose.rmsd_from_best, 0.0005),
+                clean_zero(pose.rmsd_from_best, 0.0005),
+            );
+        }
         let _ = writeln!(
             out,
             "REMARK FERRUMDOCK RANK={} CANDIDATE_ID={} CHAIN={} PROPOSAL={} FEASIBLE={}",
@@ -388,6 +416,27 @@ pub fn format_poses_sdf(
     if ligand.provenance.bond_source != BondSource::AuthoritativeGraph {
         return Err(WriterError::MissingAuthoritativeGraph);
     }
+    format_sdf(ligand, poses, meta, None)
+}
+
+pub(crate) fn format_dataset_sdf(
+    ligand: &PreparedMolecule,
+    pose: &PoseOutputRecord,
+    meta: &OutputMetadata,
+    tag: DatasetPoseTag<'_>,
+) -> Result<String, WriterError> {
+    format_sdf(ligand, std::slice::from_ref(pose), meta, Some(tag))
+}
+
+fn format_sdf(
+    ligand: &PreparedMolecule,
+    poses: &[PoseOutputRecord],
+    meta: &OutputMetadata,
+    dataset: Option<DatasetPoseTag<'_>>,
+) -> Result<String, WriterError> {
+    if ligand.provenance.bond_source != BondSource::AuthoritativeGraph {
+        return Err(WriterError::MissingAuthoritativeGraph);
+    }
     validate_ligand_and_poses(ligand, poses)?;
     if ligand.atoms.len() > 999 || ligand.bonds.len() > 999 {
         return Err(WriterError::SdfLimitExceeded {
@@ -465,6 +514,15 @@ pub fn format_poses_sdf(
         write_sdf_property_chunks(&mut out, "ISO", &iso_entries);
         let _ = writeln!(out, "M  END");
 
+        if let Some(tag) = dataset {
+            for (name, value) in [
+                ("FERRUMDOCK_POSE_ID", tag.pose_id),
+                ("FERRUMDOCK_RANK_SCOPE", "0/final"),
+                ("FERRUMDOCK_RMSD_METRIC", tag.metric),
+            ] {
+                let _ = writeln!(out, ">  <{name}>\n{value}\n");
+            }
+        }
         let tags: [(&str, String); 15] = [
             ("FERRUMDOCK_MOLECULE_ID", meta.molecule_id.clone()),
             ("FERRUMDOCK_RANK", pose.rank.to_string()),
