@@ -1313,14 +1313,53 @@ fn compare_geometry(
 ) -> Result<(), EnsembleError> {
     let left = reference.coordinates();
     let right = candidate.coordinates();
+    compare_coordinates(reference, candidate, &left, &right, bonds, mobile)
+}
+
+/// Validate an isolated candidate against a loaded reference ligand. Coordinates
+/// use prepared atom order. The reference's graph, mapping and stereo constraints
+/// remain authoritative; this also checks the absolute bond and angle limits.
+pub fn check_ligand_conformer(
+    reference: &EnsembleMember,
+    positions: &[Vec3],
+) -> Result<(), EnsembleError> {
+    if reference.molecule.provenance.role != MoleculeRole::Ligand
+        || positions.len() != reference.molecule.atoms.len()
+        || !positions.iter().all(|p| p.is_finite())
+    {
+        return Err(member_error(
+            &reference.member_id,
+            "invalid ligand conformer coordinates",
+        ));
+    }
+    let canonical = CanonicalMember::new(reference);
+    let right: Vec<_> = canonical.order.iter().map(|&i| positions[i]).collect();
+    compare_coordinates(
+        &canonical,
+        &canonical,
+        &canonical.coordinates(),
+        &right,
+        &canonical.bonds(),
+        &BTreeSet::new(),
+    )
+}
+
+fn compare_coordinates(
+    reference: &CanonicalMember<'_>,
+    candidate: &CanonicalMember<'_>,
+    left: &[Vec3],
+    right: &[Vec3],
+    bonds: &[Bond],
+    mobile: &BTreeSet<&str>,
+) -> Result<(), EnsembleError> {
     let mut neighbors = vec![Vec::new(); left.len()];
     for bond in bonds {
         neighbors[bond.atom_a].push((bond.atom_b, bond));
         neighbors[bond.atom_b].push((bond.atom_a, bond));
     }
     let atom_ids: Vec<_> = candidate.member.canonical_to_index.keys().collect();
-    compare_stereo(reference, candidate, &left, &right, &neighbors, &atom_ids)?;
-    compare_local_geometry(candidate, &left, &right, &neighbors, &atom_ids, mobile)
+    compare_stereo(reference, candidate, left, right, &neighbors, &atom_ids)?;
+    compare_local_geometry(candidate, left, right, &neighbors, &atom_ids, mobile)
 }
 
 fn compare_local_geometry(

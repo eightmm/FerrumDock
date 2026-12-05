@@ -165,7 +165,7 @@ impl Drop for StagedFile {
     }
 }
 
-fn write_artifact(
+pub(crate) fn write_artifact(
     root: &Path,
     name: &str,
     bytes: &[u8],

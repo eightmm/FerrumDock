@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod conformers;
 mod dock;
 mod ensemble_dock;
 mod ensemble_output;
@@ -64,6 +65,7 @@ USAGE:
   ferrumdock prepare-input --input PATH --role receptor|ligand
                         --adapter-exe PATH --adapter-version VER --out-dir DIR
                         [--adapter-arg ARG]... [--timeout-secs N] [--json]
+  ferrumdock conformers --ligand-ensemble PATH --out-dir DIR [--count N] [--seed N]
   ferrumdock demo [--max-iterations N]
 ";
 
@@ -229,6 +231,10 @@ fn main() -> ExitCode {
 fn print_help(command: Option<&str>) {
     use Operation::*;
     let operations: &[Operation] = match command {
+        Some("conformers") => {
+            print!("{}", conformers::HELP);
+            return;
+        }
         Some("dock") => {
             print!("{DOCK_USAGE}\n{DOCK_DESCRIPTION}");
             &[Dock, Ensemble]
@@ -288,6 +294,7 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
             );
             Ok(())
         }
+        "conformers" => conformers::run(rest),
         "status" => status(rest),
         "atom-types" => atom_types(rest),
         "inspect-pdbqt" => inspect_pdbqt(rest),

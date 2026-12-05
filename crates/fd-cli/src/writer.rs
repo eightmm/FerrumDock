@@ -163,7 +163,7 @@ fn format_pdbqt_coord(
     Ok(formatted)
 }
 
-fn format_pdbqt_atom_line(
+pub(crate) fn format_pdbqt_atom_line(
     raw_record: &str,
     pos: Vec3,
     atom_index: usize,

@@ -181,6 +181,26 @@ atom order and graph. The run directory must be new. Each file is published
 atomically and the manifest appears last, with artifact hashes, both scores,
 final pose and work accounting. [Operation details](workstreams/21-native-cuda-operations.md#wave-o23-implementation)
 
+#### Prepared ligand conformers
+
+`ferrumdock conformers --ligand-ensemble reference.fdensemble --out-dir generated`
+samples torsions in one validated ligand member. Supply `generated/ligand.fdensemble`
+to the existing ensemble docking command with a receptor ensemble in the same
+frame and box. Use a new output directory. `--count` (default 8, maximum 32)
+includes the reference. `--seed` defaults to 1.
+
+The command preserves the reference PDBQT bytes, canonical atom map, state,
+frame, preparation metadata and torsion tree. For each attempted candidate
+it derives a separate random stream from the seed and attempt number, rotates
+only declared torsions, then validates the coordinates at output precision.
+It checks bond geometry, stereo, and the 0.5 Å nonbonded collision floor.
+Retention requires at least 0.5 Å heavy-atom RMSD after proper rotational
+alignment under every exact stereo-constrained graph permutation. Sampling
+stops after eight attempts per requested additional member. The manifest
+records the attempt, rejection, retained and shortfall counts. This procedure
+samples starts for docking. It supplies no isolated force-field energy,
+ring-pucker sampling, hydrogen addition or SMILES embedding.
+
 #### External double-ensemble `dock` (experimental, Wave O18)
 
 This mode searches supplied receptor and ligand conformer ensembles. Prepared
