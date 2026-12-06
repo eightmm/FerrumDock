@@ -7,6 +7,11 @@
 //! `(name, version)`; an unknown name, an unsupported version, or invalid
 //! weights are explicit errors, never a fallback to another strategy.
 
+pub use crate::mc_search::replica::{
+    run_replica_bh_v1, ReplicaDiagnostics, ReplicaSearchFailure, REPLICA_EXCHANGE_INTERVAL_V1,
+    REPLICA_LADDERS_V1, REPLICA_TEMPERATURES_V1,
+};
+
 use crate::csa::{run_csa_search, CsaConfig};
 use crate::lga::{run_lga_search, LgaConfig};
 use crate::mc_search::{
@@ -20,6 +25,12 @@ pub struct StrategyId {
     pub name: &'static str,
     pub version: u32,
 }
+
+/// Experimental temperature-exchange research entry point [`run_replica_bh_v1`].
+pub const REPLICA_BH_V1: StrategyId = StrategyId {
+    name: "replica-bh",
+    version: 1,
+};
 
 pub const MC_CHAINS_V1: StrategyId = StrategyId {
     name: "mc-chains",

@@ -1,4 +1,4 @@
-//! Reproducible CPU comparison of the experimental MC/LGA/CSA policies.
+//! Reproducible CPU comparison of MC/LGA/CSA and opt-in replica basin hopping.
 //!
 //! Run with `cargo run --release --locked --offline -p fd-cli --example
 //! search_policy_bench -- --output results.jsonl`. Use `--help` for a smoke run.
@@ -16,14 +16,17 @@ use fd_optim::csa::CsaConfig;
 use fd_optim::lga::LgaConfig;
 use fd_optim::mc_search::{
     derive_stream_rng, optimize_pose_local_counted, CandidatePose, CountedLocalOptResult,
-    LocalOptConfig, LocalOptOutcome, OptimizerVariant, PoseEnergy, PoseEvaluation,
+    LocalOptConfig, LocalOptOutcome, LocalOptWork, OptimizerVariant, PoseEnergy, PoseEvaluation,
     PoseSearchEvaluator, RngPhase, SearchBoxBounds, SearchConfig, SearchError,
 };
 use fd_optim::rmsd::{
     automorphism_rmsd, cluster_top_k, direct_rmsd, validate_pose_geometry, AutomorphismGroup,
-    ClusteringConfig, GeometryCheckConfig, GraphNodeLabel, RmsdMetric,
+    ClusteringConfig, DiversePoseCandidate, GeometryCheckConfig, GraphNodeLabel, RmsdMetric,
 };
-use fd_optim::search_strategy::{run_strategy, StrategyConfig};
+use fd_optim::search_strategy::{
+    run_replica_bh_v1, run_strategy, ReplicaDiagnostics, StrategyConfig, REPLICA_BH_V1,
+    REPLICA_EXCHANGE_INTERVAL_V1, REPLICA_LADDERS_V1, REPLICA_TEMPERATURES_V1,
+};
 use fd_scoring::{
     profile_for, report_score, EnergyBreakdown, EvaluationMode, GridEvalScratch, MolecularSystem,
     PreparedGridEvaluator, ReceptorGrid, ReportingMode, ScoringProfileId, SearchBox,
@@ -47,6 +50,48 @@ const BOX_TOLERANCE: f64 = 1e-3;
 const CLUSTER_CUTOFF: f64 = 2.0;
 const SUCCESS_RMSD: f64 = 2.0;
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Arm {
+    Mc,
+    Lga,
+    Csa,
+    RebhNoSwap,
+    RebhSwap,
+}
+
+const LEGACY_ARMS: [Arm; 3] = [Arm::Mc, Arm::Lga, Arm::Csa];
+
+impl Arm {
+    fn from_arg(value: &str) -> AnyResult<Self> {
+        match value {
+            "mc" => Ok(Self::Mc),
+            "lga" => Ok(Self::Lga),
+            "csa" => Ok(Self::Csa),
+            "rebh_noswap" => Ok(Self::RebhNoSwap),
+            "rebh_swap" => Ok(Self::RebhSwap),
+            _ => Err(format!("unknown search arm {value:?}").into()),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Mc => "mc-chains-v1",
+            Self::Lga => "lga-v1",
+            Self::Csa => "csa-v1",
+            Self::RebhNoSwap => "rebh_noswap",
+            Self::RebhSwap => "rebh_swap",
+        }
+    }
+
+    fn exchange_enabled(self) -> Option<bool> {
+        match self {
+            Self::RebhNoSwap => Some(false),
+            Self::RebhSwap => Some(true),
+            _ => None,
+        }
+    }
+}
+
 struct Options {
     fixtures: PathBuf,
     complexes: Vec<String>,
@@ -56,6 +101,7 @@ struct Options {
     time_evaluation_cap: usize,
     local_evals: usize,
     repeats: usize,
+    arms: Vec<Arm>,
     grid_threads: usize,
     output: Option<PathBuf>,
     source_revision: String,
@@ -76,6 +122,7 @@ impl Options {
             time_evaluation_cap: 4_194_304,
             local_evals: 128,
             repeats: 3,
+            arms: LEGACY_ARMS.to_vec(),
             grid_threads: 1,
             output: None,
             source_revision: "unspecified".into(),
@@ -86,12 +133,14 @@ impl Options {
         while let Some(key) = args.next() {
             if key == "--help" || key == "-h" {
                 println!(
-                    "CPU MC/LGA/CSA benchmark, JSONL output\n\
+                    "CPU search-policy benchmark, JSONL output\n\
                      --complexes 3ptb,1stp,1hsg,10gs --seeds 42,43,44\n\
                      --budgets 8192,32768 --local-evals 128 --repeats 3\n\
                      OR --time-budgets-ms 500,2000 --time-eval-cap 4194304\n\
                      --fixtures PATH --grid-threads 1 --output FILE\n\
                      --source-revision COMMIT\n\
+                     Default arms: mc,lga,csa. Replica comparison:\n\
+                     --arms mc,lga,csa,rebh_noswap,rebh_swap\n\
                      Smoke: --complexes 3ptb --seeds 42 --budgets 2048 \
                      --local-evals 32 --repeats 1\n\
                      Evaluation caps must be >= 16 * local-evals. --budgets and\n\
@@ -123,6 +172,12 @@ impl Options {
                 }
                 "--local-evals" => o.local_evals = value.parse()?,
                 "--repeats" => o.repeats = value.parse()?,
+                "--arms" => {
+                    o.arms = value
+                        .split(',')
+                        .map(Arm::from_arg)
+                        .collect::<AnyResult<_>>()?;
+                }
                 "--grid-threads" => o.grid_threads = value.parse()?,
                 "--output" => o.output = Some(value.into()),
                 "--source-revision" => o.source_revision = value,
@@ -134,6 +189,19 @@ impl Options {
         }
         if explicit_time_cap && o.time_budgets_ms.is_empty() {
             return Err("--time-eval-cap requires --time-budgets-ms".into());
+        }
+        let arms: BTreeSet<_> = o.arms.iter().copied().collect();
+        if arms.len() != o.arms.len() {
+            return Err("duplicate search arm".into());
+        }
+        if !o.has_replica_arms() {
+            if arms != BTreeSet::from(LEGACY_ARMS) {
+                return Err(
+                    "the legacy panel uses mc,lga,csa. A custom panel must include a replica arm."
+                        .into(),
+                );
+            }
+            o.arms = LEGACY_ARMS.to_vec();
         }
         for &ms in &o.time_budgets_ms {
             if !ms.is_finite()
@@ -191,6 +259,10 @@ impl Options {
         } else {
             "search_time"
         }
+    }
+
+    fn has_replica_arms(&self) -> bool {
+        self.arms.iter().any(|arm| arm.exchange_enabled().is_some())
     }
 
     fn conditions(&self) -> Vec<(usize, Option<f64>)> {
@@ -470,6 +542,58 @@ fn shifted_pose(pose: &Pose, system: &MolecularSystem) -> Pose {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ObjectiveImprovement {
+    objective: f64,
+    observer_ordinal: usize,
+    joint_evaluations: usize,
+    elapsed_ms: f64,
+}
+
+impl ObjectiveImprovement {
+    fn json(self) -> String {
+        let mut j = Json::new();
+        j.float("reference_objective_kcal_mol", self.objective);
+        j.number("observer_ordinal", self.observer_ordinal);
+        j.number("joint_evaluations", self.joint_evaluations);
+        j.float("search_elapsed_ms", self.elapsed_ms);
+        j.finish()
+    }
+}
+
+#[derive(Default)]
+struct ReferenceProgress {
+    initial_best: Option<f64>,
+    initial_joint_evaluations: Option<usize>,
+    first_new_best: Option<ObjectiveImprovement>,
+    last_new_best: Option<ObjectiveImprovement>,
+}
+
+impl ReferenceProgress {
+    fn observe(&mut self, objective: f64, ordinal: usize, calls: usize, start: Instant) {
+        if ordinal < STARTS {
+            self.initial_best = Some(
+                self.initial_best
+                    .map_or(objective, |best| best.min(objective)),
+            );
+        } else if self
+            .last_new_best
+            .map(|event| event.objective)
+            .or(self.initial_best)
+            .is_some_and(|best| objective < best)
+        {
+            let new_best = ObjectiveImprovement {
+                objective,
+                observer_ordinal: ordinal,
+                joint_evaluations: calls,
+                elapsed_ms: elapsed_ms(start),
+            };
+            self.first_new_best.get_or_insert(new_best);
+            self.last_new_best = Some(new_best);
+        }
+    }
+}
+
 struct MeasuredEvaluator<'a> {
     fixture: &'a Fixture,
     prepared: PreparedGridEvaluator<'a>,
@@ -487,6 +611,7 @@ struct MeasuredEvaluator<'a> {
     failed_local_calls: Cell<usize>,
     local_ms: Cell<f64>,
     pool: RefCell<Vec<CandidatePose>>,
+    reference_progress: Option<RefCell<ReferenceProgress>>,
     initial_observed: RefCell<Vec<Pose>>,
     initial_with_work: Cell<usize>,
     initial_completed: Cell<usize>,
@@ -517,6 +642,7 @@ impl<'a> MeasuredEvaluator<'a> {
             failed_local_calls: Cell::new(0),
             local_ms: Cell::new(0.0),
             pool: RefCell::new(Vec::new()),
+            reference_progress: None,
             initial_observed: RefCell::new(Vec::new()),
             initial_with_work: Cell::new(0),
             initial_completed: Cell::new(0),
@@ -675,6 +801,9 @@ impl PoseSearchEvaluator for MeasuredEvaluator<'_> {
                 if local_id + 1 == STARTS {
                     self.initial_phase_ms
                         .set(self.search_started.get().map(elapsed_ms));
+                    if let Some(progress) = &self.reference_progress {
+                        progress.borrow_mut().initial_joint_evaluations = Some(self.calls.get());
+                    }
                 }
             }
             match result {
@@ -696,6 +825,16 @@ impl PoseSearchEvaluator for MeasuredEvaluator<'_> {
                         && outcome.atom_coords.iter().all(|c| c.is_finite())
                         && violation <= BOX_TOLERANCE
                     {
+                        if let (Some(progress), Some(start)) =
+                            (&self.reference_progress, self.search_started.get())
+                        {
+                            progress.borrow_mut().observe(
+                                outcome.energy.search_objective,
+                                local_id,
+                                self.calls.get(),
+                                start,
+                            );
+                        }
                         self.pool.borrow_mut().push(CandidatePose {
                             candidate_id: local_id as u64,
                             chain_id: 0,
@@ -901,27 +1040,173 @@ fn config(
     c
 }
 
-fn strategy(arm: usize, budget: usize) -> (&'static str, StrategyConfig) {
+fn legacy_strategy(arm: Arm, budget: usize) -> Option<StrategyConfig> {
     match arm {
-        0 => ("mc-chains-v1", StrategyConfig::McChains),
-        1 => (
-            "lga-v1",
-            StrategyConfig::Lga(LgaConfig {
-                population_size: STARTS,
-                generations: budget,
-                local_search_rate: 1.0,
-                ..Default::default()
-            }),
-        ),
-        _ => (
-            "csa-v1",
-            StrategyConfig::Csa(CsaConfig {
-                bank_size: STARTS,
-                rounds: budget,
-                ..Default::default()
-            }),
-        ),
+        Arm::Mc => Some(StrategyConfig::McChains),
+        Arm::Lga => Some(StrategyConfig::Lga(LgaConfig {
+            population_size: STARTS,
+            generations: budget,
+            local_search_rate: 1.0,
+            ..Default::default()
+        })),
+        Arm::Csa => Some(StrategyConfig::Csa(CsaConfig {
+            bank_size: STARTS,
+            rounds: budget,
+            ..Default::default()
+        })),
+        Arm::RebhNoSwap | Arm::RebhSwap => None,
     }
+}
+
+#[derive(Clone, Copy)]
+struct CandidateRef<'a>(&'a CandidatePose);
+
+impl DiversePoseCandidate for CandidateRef<'_> {
+    fn sort_energy(&self) -> f64 {
+        self.0.sort_energy()
+    }
+
+    fn heavy_coords(&self) -> &[Vec3] {
+        self.0.heavy_coords()
+    }
+
+    fn tie_break_key(&self) -> (usize, usize, u64) {
+        self.0.tie_break_key()
+    }
+}
+
+fn reference_diagnostics(
+    eval: &MeasuredEvaluator<'_>,
+    progress: &ReferenceProgress,
+    clustering: &ClusteringConfig,
+    search_ms: f64,
+) -> AnyResult<String> {
+    let start = Instant::now();
+    let pool = eval.pool.borrow();
+    let candidates: Vec<_> = pool.iter().map(CandidateRef).collect();
+    let mut all_basins = clustering.clone();
+    all_basins.max_modes = pool.len().max(1);
+    let basins = cluster_top_k(&candidates, &all_basins)?;
+    let mut j = Json::new();
+    j.number("unique_reference_basins", basins.len());
+    j.optional_float("initial_best_objective_kcal_mol", progress.initial_best);
+    j.raw(
+        "initial_joint_evaluations",
+        progress
+            .initial_joint_evaluations
+            .map_or_else(|| "null".into(), |calls| calls.to_string()),
+    );
+    for (key, event) in [
+        ("first_new_best", progress.first_new_best),
+        ("last_new_best", progress.last_new_best),
+    ] {
+        j.raw(
+            key,
+            event.map_or_else(|| "null".into(), ObjectiveImprovement::json),
+        );
+    }
+    let stagnation_origin = if let Some(last) = progress.last_new_best {
+        Some((last.joint_evaluations, last.elapsed_ms))
+    } else if progress.initial_best.is_some() {
+        progress
+            .initial_joint_evaluations
+            .zip(eval.initial_phase_ms.get())
+    } else {
+        None
+    };
+    j.raw(
+        "stagnation_joint_evaluations",
+        stagnation_origin.map_or_else(
+            || "null".into(),
+            |(calls, _)| (eval.calls.get() - calls).to_string(),
+        ),
+    );
+    j.optional_float(
+        "stagnation_ms",
+        stagnation_origin.map(|(_, elapsed)| search_ms - elapsed),
+    );
+    j.float("post_search_diagnostics_ms", elapsed_ms(start));
+    Ok(j.finish())
+}
+
+fn replica_config() -> String {
+    let mut j = Json::new();
+    j.string("schema", "fd-replica-bh-diagnostics-v1");
+    j.string("strategy_id", &REPLICA_BH_V1.to_string());
+    j.raw(
+        "temperatures_kcal_mol",
+        array(REPLICA_TEMPERATURES_V1.into_iter().map(number)),
+    );
+    j.number("ladders", REPLICA_LADDERS_V1);
+    j.number("rounds_between_exchanges", REPLICA_EXCHANGE_INTERVAL_V1);
+    j.string("slot_layout", "contiguous_ladders_cold_to_hot");
+    j.string(
+        "exchange_pair_schedule",
+        "ladder_local_alternating_even_odd_adjacent",
+    );
+    j.string(
+        "slot_quota",
+        "quotient_plus_remainder_in_flat_slot_order_no_redistribution",
+    );
+    j.string("walker_round_trip", "cold_to_hot_to_cold");
+    j.finish()
+}
+
+fn replica_diagnostics(replica: &ReplicaReceipt) -> String {
+    let mut j = Json::new();
+    j.boolean("exchange_enabled", replica.exchange_enabled);
+    let work = replica.work;
+    let mut receipt = Json::new();
+    receipt.number("known_joint_evaluations", work.joint_evaluations);
+    receipt.number(
+        "known_energy_only_evaluations",
+        work.energy_only_evaluations,
+    );
+    receipt.number("known_other_evaluations", work.other_evaluations);
+    receipt.number("unresolved_evaluations", replica.unresolved);
+    receipt.boolean("indeterminate", replica.indeterminate);
+    receipt.boolean("exact", !replica.indeterminate && replica.unresolved == 0);
+    j.raw("work", receipt.finish());
+    let d = &replica.diagnostics;
+    let mut exchange = Json::new();
+    exchange.string(
+        "scope",
+        if replica.before_fatal_error {
+            "before_fatal_error"
+        } else {
+            "through_search_return"
+        },
+    );
+    for (key, edges) in [
+        ("edge_attempts", d.edge_attempts),
+        ("edge_accepts", d.edge_accepts),
+    ] {
+        exchange.raw(
+            key,
+            array(
+                edges
+                    .iter()
+                    .map(|row| array(row.iter().map(ToString::to_string))),
+            ),
+        );
+    }
+    exchange.raw(
+        "walker_round_trips",
+        array(d.walker_round_trips.iter().map(ToString::to_string)),
+    );
+    let mut skipped = Json::new();
+    for (key, count) in [
+        ("exhausted", d.skipped_exhausted),
+        ("failed", d.skipped_failed),
+        ("cancelled", d.skipped_cancelled),
+        ("partial_round", d.skipped_partial_round),
+        ("invalid", d.skipped_invalid),
+    ] {
+        skipped.number(key, count);
+    }
+    exchange.raw("skipped_pairs", skipped.finish());
+    j.raw("exchange", exchange.finish());
+    j.finish()
 }
 
 struct RunSpec<'a> {
@@ -930,9 +1215,18 @@ struct RunSpec<'a> {
     time_budget_ms: Option<f64>,
     repeat: usize,
     order: usize,
-    arm: usize,
+    arm: Arm,
     cohort: &'a [Pose],
     cohort_digest: &'a str,
+}
+
+struct ReplicaReceipt {
+    exchange_enabled: bool,
+    work: LocalOptWork,
+    unresolved: usize,
+    indeterminate: bool,
+    before_fatal_error: bool,
+    diagnostics: ReplicaDiagnostics,
 }
 
 fn run_one(
@@ -941,7 +1235,8 @@ fn run_one(
     f: &Fixture,
     spec: RunSpec<'_>,
 ) -> AnyResult<()> {
-    let (name, policy) = strategy(spec.arm, spec.budget);
+    let name = spec.arm.name();
+    let policy = legacy_strategy(spec.arm, spec.budget);
     let cfg = config(f, spec.cohort, spec.seed, spec.budget, options.local_evals);
     let budget_label = spec
         .time_budget_ms
@@ -952,21 +1247,60 @@ fn run_one(
         f.name, spec.seed, budget_label, spec.repeat, name
     );
     let cancel = AtomicBool::new(false);
-    let eval = MeasuredEvaluator::new(f, spec.budget, &cancel)?;
+    let mut eval = MeasuredEvaluator::new(f, spec.budget, &cancel)?;
+    if options.has_replica_arms() {
+        eval.reference_progress = Some(RefCell::default());
+    }
     let start = Instant::now();
     eval.begin_search(start, spec.time_budget_ms)?;
-    let result = run_strategy(&eval, &cfg, &policy, Some(&cancel));
+    let (result, replica) = if let Some(policy) = &policy {
+        (run_strategy(&eval, &cfg, policy, Some(&cancel)), None)
+    } else {
+        let exchange_enabled = spec.arm.exchange_enabled().ok_or("missing replica arm")?;
+        match run_replica_bh_v1(&eval, &cfg, exchange_enabled, Some(&cancel)) {
+            Ok((counted, diagnostics)) => (
+                Ok(counted.result),
+                Some(ReplicaReceipt {
+                    exchange_enabled,
+                    work: counted.work,
+                    unresolved: 0,
+                    indeterminate: false,
+                    before_fatal_error: false,
+                    diagnostics,
+                }),
+            ),
+            Err(failed) => {
+                let receipt = failed.failure;
+                let ([work], [unresolved], [indeterminate]) = (
+                    receipt.task_work.as_slice(),
+                    receipt.task_unresolved_evaluations.as_slice(),
+                    receipt.task_indeterminate_evaluations.as_slice(),
+                ) else {
+                    return Err("replica search returned an invalid single-task receipt".into());
+                };
+                (
+                    Err(receipt.error),
+                    Some(ReplicaReceipt {
+                        exchange_enabled,
+                        work: *work,
+                        unresolved: *unresolved,
+                        indeterminate: *indeterminate,
+                        before_fatal_error: true,
+                        diagnostics: *failed.diagnostics,
+                    }),
+                )
+            }
+        }
+    };
     let search_ms = elapsed_ms(start);
     let selection_start = Instant::now();
-    let common = cluster_top_k(
-        &eval.pool.borrow(),
-        &ClusteringConfig {
-            rmsd_cutoff: CLUSTER_CUTOFF,
-            max_modes: MODES,
-            energy_window: None,
-            metric: RmsdMetric::SymmetryAware(f.graph.clone()),
-        },
-    )?;
+    let clustering = ClusteringConfig {
+        rmsd_cutoff: CLUSTER_CUTOFF,
+        max_modes: MODES,
+        energy_window: None,
+        metric: RmsdMetric::SymmetryAware(f.graph.clone()),
+    };
+    let common = cluster_top_k(&eval.pool.borrow(), &clustering)?;
     let selection_ms = elapsed_ms(selection_start);
     let metric_start = Instant::now();
     let common_quality = quality(f, &common)?;
@@ -977,6 +1311,12 @@ fn run_one(
             .map(|r| r.candidates.as_slice())
             .unwrap_or(&[]),
     )?;
+    let reference = eval
+        .reference_progress
+        .as_ref()
+        .map(|progress| reference_diagnostics(&eval, &progress.borrow(), &clustering, search_ms))
+        .transpose()?;
+    let replica_json = replica.as_ref().map(replica_diagnostics);
     let metric_ms = elapsed_ms(metric_start);
     let observed = eval.initial_observed.borrow();
     let starts_match = observed.as_slice() == spec.cohort;
@@ -1085,7 +1425,8 @@ fn run_one(
     j.float("search_plus_selection_ms", search_ms + selection_ms);
     j.float("metric_and_candidate_serialization_ms", metric_ms);
     j.float("shared_fixture_setup_ms", f.setup_ms);
-    let sharing_runs = options.seeds.len() * options.conditions().len() * options.repeats * 3;
+    let sharing_runs =
+        options.seeds.len() * options.conditions().len() * options.repeats * options.arms.len();
     j.float(
         "amortized_prepared_task_ms",
         f.setup_ms / sharing_runs as f64 + search_ms + selection_ms + metric_ms,
@@ -1095,14 +1436,34 @@ fn run_one(
         f.setup_ms + search_ms + selection_ms + metric_ms,
     );
     j.string("timing_scope", "CPU search includes initialization, native selection and capture; common selection separate; prepared totals are stage-sum estimates excluding raw preparation, process startup, cohort/config construction and output IO");
-    j.string("resolved_native_policy", &format!("{policy:?}"));
+    if let Some(policy) = &policy {
+        j.string("resolved_native_policy", &format!("{policy:?}"));
+    } else if let Some(r) = &replica {
+        j.string(
+            "resolved_native_policy",
+            &format!("{} exchange_enabled={}", REPLICA_BH_V1, r.exchange_enabled),
+        );
+    }
+    if let Some(reference) = reference {
+        j.raw("reference_diagnostics", reference);
+    }
+    if let Some(replica_json) = replica_json {
+        j.raw("replica_bh", replica_json);
+    }
     j.raw("common_output", common_quality.summary);
     j.raw("native_output", native_quality.summary);
     match &result {
         Ok(r) => {
+            let controller_matches = r.accounting.total_joint_evaluations == eval.calls.get()
+                && r.accounting.total_energy_only_evaluations == 0;
+            let replica_mismatch = replica.as_ref().is_some_and(|receipt| {
+                !controller_matches || receipt.work != LocalOptWork::joint(eval.calls.get())
+            });
             j.string(
                 "status",
-                if eval.initial_deadline_interrupted.get() {
+                if replica_mismatch {
+                    "search_error"
+                } else if eval.initial_deadline_interrupted.get() {
                     "initialization_deadline_exhausted"
                 } else if common.is_empty() {
                     "no_common_candidate"
@@ -1110,6 +1471,12 @@ fn run_one(
                     "ok"
                 },
             );
+            if replica_mismatch {
+                j.string(
+                    "error",
+                    "replica controller work differs from independent evaluation counts",
+                );
+            }
             j.string("stop_reason", &format!("{:?}", r.stop_reason));
             j.number(
                 "controller_joint_evaluations",
@@ -1119,16 +1486,10 @@ fn run_one(
                 "controller_energy_only_evaluations",
                 r.accounting.total_energy_only_evaluations,
             );
-            j.boolean(
-                "controller_matches_measured",
-                r.accounting.total_joint_evaluations == eval.calls.get()
-                    && r.accounting.total_energy_only_evaluations == 0,
-            );
+            j.boolean("controller_matches_measured", controller_matches);
             j.string(
                 "counter_accounting_status",
-                if r.accounting.total_joint_evaluations == eval.calls.get()
-                    && r.accounting.total_energy_only_evaluations == 0
-                {
+                if controller_matches {
                     "controller_and_independent_actual_counters_agree"
                 } else {
                     "controller_differs_use_independent_actual_calls_and_inspect_failures"
@@ -1194,7 +1555,14 @@ fn run(options: Options) -> AnyResult<()> {
     let mut out = BufWriter::new(writer);
     let mut header = Json::new();
     header.string("record", "protocol");
-    header.string("schema", "fd-search-policy-cpu-v1");
+    header.string(
+        "schema",
+        if options.has_replica_arms() {
+            "fd-search-policy-cpu-v2"
+        } else {
+            "fd-search-policy-cpu-v1"
+        },
+    );
     header.string("budget_mode", options.budget_mode());
     header.string("source_revision", &options.source_revision);
     header.string(
@@ -1247,7 +1615,7 @@ fn run(options: Options) -> AnyResult<()> {
             * options.seeds.len()
             * options.conditions().len()
             * options.repeats
-            * 3,
+            * options.arms.len(),
     );
     header.string("quality_scope", "receptor-frame direct and retained-graph heavy-atom RMSD; no alignment; reference only used after search");
     header.string(
@@ -1274,6 +1642,16 @@ fn run(options: Options) -> AnyResult<()> {
         ),
     );
     header.string("mc_config", "temperature=1.2 kcal/mol; translation_step=2A; rotation_step=1rad; torsion_step=pi; mutation probabilities=0.35/0.35/0.30; horizon=global cap per chain; native archive=64");
+    if options.has_replica_arms() {
+        header.raw(
+            "arms",
+            array(options.arms.iter().map(|arm| quote(arm.name()))),
+        );
+        header.raw("replica_bh", replica_config());
+        header.string("reference_refinement", "none_search_only_smoke");
+        header.string("reference_diagnostics_scope", "The complete captured pool is clustered by objective and retained-graph receptor-frame RMSD at the common output cutoff. Best progress is strict improvement over eligible initialization. Final stagnation is elapsed search and actual joint calls since the most recent improvement or the end of initialization.");
+        header.string("reference_diagnostics_timing", "New-best timestamps include capture during search. Full-pool basin counting is outside search and common Top-K selection and included in metric time.");
+    }
     writeln!(out, "{}", header.finish())?;
     out.flush()?;
     for complex in &options.complexes {
@@ -1347,7 +1725,7 @@ fn run(options: Options) -> AnyResult<()> {
                 options.conditions().into_iter().enumerate()
             {
                 for repeat in 0..options.repeats {
-                    for order in 0..3 {
+                    for order in 0..options.arms.len() {
                         run_one(
                             &mut out,
                             &options,
@@ -1358,7 +1736,8 @@ fn run(options: Options) -> AnyResult<()> {
                                 time_budget_ms,
                                 repeat,
                                 order,
-                                arm: (seed_index + budget_index + repeat + order) % 3,
+                                arm: options.arms[(seed_index + budget_index + repeat + order)
+                                    % options.arms.len()],
                                 cohort: &cohort,
                                 cohort_digest: &digest,
                             },
@@ -1544,13 +1923,13 @@ mod tests {
     fn expired_deadline_keeps_interrupted_initialization_explicit_for_all_policies() {
         let f = tiny_fixture();
         let cohort = f.cohort(42).unwrap();
-        for arm in 0..3 {
+        for arm in LEGACY_ARMS {
             let cancel = AtomicBool::new(false);
             let eval = MeasuredEvaluator::new(&f, 128, &cancel).unwrap();
             let start = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
             eval.begin_search(start, Some(0.001)).unwrap();
             let cfg = config(&f, &cohort, 42, 128, 8);
-            let (_, policy) = strategy(arm, 128);
+            let policy = legacy_strategy(arm, 128).unwrap();
             let result = run_strategy(&eval, &cfg, &policy, Some(&cancel)).unwrap();
             if matches!(policy, StrategyConfig::McChains) {
                 assert_eq!(result.accounting.total_joint_evaluations, eval.calls.get());
