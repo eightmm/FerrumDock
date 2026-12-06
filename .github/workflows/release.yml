@@ -1,0 +1,43 @@
+name: Internal Linux package
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - '**'
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - name: Provision the pinned host toolchain and locked dependencies
+        run: |
+          rustup toolchain install 1.85.1 --profile minimal
+          cargo +1.85.1 fetch --locked --target x86_64-unknown-linux-gnu
+      - name: Check local installer
+        run: python3 -m unittest discover -s tools/release -p test_install.py
+      - name: Build and compare two internal packages
+        run: |
+          tools/release/package.sh --out-dir "$RUNNER_TEMP/package-a" --target-dir "$RUNNER_TEMP/build-a"
+          tools/release/package.sh --out-dir "$RUNNER_TEMP/package-b" --target-dir "$RUNNER_TEMP/build-b"
+          (cd "$RUNNER_TEMP/package-a" && sha256sum -c SHA256SUMS)
+          (cd "$RUNNER_TEMP/package-b" && sha256sum -c SHA256SUMS)
+          cmp "$RUNNER_TEMP/package-a/SHA256SUMS" "$RUNNER_TEMP/package-b/SHA256SUMS"
+      - name: Upload internal workflow artifact
+        if: github.event.repository.private == true
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ferrumdock-linux-x86_64-internal
+          path: |
+            ${{ runner.temp }}/package-a/ferrumdock-*-x86_64-linux-gnu.tar.gz
+            ${{ runner.temp }}/package-a/SHA256SUMS
+            ${{ runner.temp }}/package-a/provenance.json
+          if-no-files-found: error
+          compression-level: 0

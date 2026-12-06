@@ -305,6 +305,7 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
                 "ferrumdock {} (reference bootstrap)",
                 env!("CARGO_PKG_VERSION")
             );
+            print_package_identity();
             Ok(())
         }
         "conformers" => conformers::run(rest),
@@ -362,10 +363,23 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
     }
 }
 
+fn print_package_identity() {
+    if let (Some(revision), Some(dirty)) = (
+        option_env!("FD_BUILD_REVISION"),
+        option_env!("FD_PACKAGE_DIRTY"),
+    ) {
+        println!("build_revision = {revision}\nbuild_dirty = {dirty}");
+    }
+}
+
 fn status(args: &[String]) -> Result<(), CliError> {
     Options::parse(args, &[], &[])?;
     let cuda = fd_cuda::status();
     println!("FerrumDock: experimental empirical docking CLI");
+    if option_env!("FD_PACKAGE_DIRTY").is_some() {
+        println!("version = {}", env!("CARGO_PKG_VERSION"));
+        print_package_identity();
+    }
     println!("CPU analytic Vina pair terms + Cartesian derivatives: available");
     println!("CPU generic BFGS / L-BFGS / cautious L-BFGS / ADADELTA: available");
     println!("PDBQT atom-record inspection / explicit AD and XS type registry: available");

@@ -63,6 +63,38 @@ python3 tools/stage_linux.py /tmp/ferrumdock-linux-x86_64-internal.tar.gz
 python3 tools/smoke_linux_archive.py /tmp/ferrumdock-linux-x86_64-internal.tar.gz
 ```
 
+The [versioned package and user-level installer](install.md) extend these
+internal checks. The package reuses the ELF, kernel identity, and prepared
+3ptb reference checks and adds a stripped executable, build provenance,
+checksums, and third-party license inventory. The release workflow builds
+on manual and tag-triggered runs. It uploads the artifacts only for a
+private repository.
+
+**Versioned package rehearsal (2026-12-07, dirty worktree based on `b2c0965`).**
+Two independent locked, offline Rust 1.85.1 builds with a baseline x86-64
+CPU target produced byte-identical packages. The 4,655,666-byte
+`ferrumdock-0.1.0-x86_64-linux-gnu.tar.gz` has SHA-256
+`5f2403b898d8c05cc2bf6940b6e975087f36bdd7aa45596a58ecda614a7cadbe`.
+The worktree provenance records `SOURCE_DATE_EPOCH=1796571897` and the
+bundled kernel manifest, source and PTX hashes.
+
+On the Linux x86-64 validation host (glibc 2.43), the stripped executable
+required symbols through `GLIBC_2.39`. ELF startup dependencies were
+`libc.so.6`, `libm.so.6`, and `libgcc_s.so.1`. CUDA discovery and
+execution load the NVIDIA driver dynamically. Installation, repeat installation and repeat
+uninstall passed with an empty environment, temporary HOME and minimal
+PATH. The installed binary passed `--version`, `--help`, `status`, and
+`doctor --backend cpu` without CUDA discovery. Prepared 3ptb direct CPU
+scoring returned `-5.806419363766`, within the pinned reference tolerance.
+The same archive passed the existing read-only, driver-free Bubblewrap
+smoke for CPU execution and explicit CUDA failure.
+
+Before a supported distribution, repeat the reproducibility checks from a
+clean release checkout on the selected build image, qualify the minimum
+OS and run the exact artifact on assigned driver-only NVIDIA hardware.
+The license and attribution review, broader device and driver matrix,
+scientific conformance and release notes remain FD-013 gates.
+
 On an assigned GPU host, `ferrumdock doctor --backend cuda --device-ordinal 0
 --smoke --json` checks a single energy and gradient on the visible device.
 The diagnostic records the embedded PTX identity, driver API version, observed
@@ -367,7 +399,14 @@ at fixed wall time and time at matched pose quality against pinned baselines.
 
 ## 5. License, Provenance, and Dependency Notices
 
-- **Workspace dependencies:** Zero external third-party Cargo crates (`Cargo.toml` uses only Rust stdlib and workspace crates `fd-core`, `fd-chem`, `fd-scoring`, `fd-optim`, `fd-cuda`, `fd-cli`).
+- **Workspace dependencies:** At base `b2c0965`, locked offline Cargo
+  metadata for Linux x86-64 resolves 53 external crates, including Arrow,
+  Parquet, and Zstandard dependencies. The package records each name,
+  version, declared license, and source and includes 108 cached license
+  and notice texts. FlatBuffers 25.12.19 declares Apache-2.0 but its cached
+  crate had no standalone license or notice text. Obtain and verify the
+  applicable text before public distribution.
+  [Package notice](../tools/release/NOTICE.txt)
 - **Project license (`D-015`/`Q-019`) remains open.** Distribution depends on the owner selecting a license and recording it. The workspace still sets `publish = false`. [Cargo.toml](../Cargo.toml)
 - **Upstream source provenance:**
   - AutoDock Vina (`bb64e5e26b520569a86360d69248069b5e665b3f`): PDBQT field offsets, XS radii, pair-potential equations, and rotational reporting weight `0.05846` are independently implemented from documented equations and checked against pinned reference values; no upstream docking engine code was copied.
