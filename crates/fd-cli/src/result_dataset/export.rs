@@ -2,7 +2,9 @@
 //! Cartesian poses. No external preparation files or rescoring are needed.
 use super::reader::Dataset;
 use super::*;
-use crate::writer::{format_dataset_pdbqt, format_dataset_sdf, DatasetPoseTag, OutputMetadata};
+use crate::writer::{
+    format_dataset_pdbqt, format_dataset_sdf, DatasetPoseTag, DatasetSdfTag, OutputMetadata,
+};
 use fd_chem::molecule::prepare_molecule_bounded;
 use fd_core::ScoreDirection;
 use fd_scoring::ReportedScore;
@@ -295,15 +297,37 @@ fn visit(path: &Path, format: Option<&Format>, top: usize, out: &mut dyn Write) 
             if count > top {
                 continue;
             }
-            let tag = DatasetPoseTag {
-                pose_id: &id,
-                metric: task.text("rmsd_metric")?,
-            };
             match format {
                 Some(Format::Pdbqt) => {
+                    let tag = DatasetPoseTag {
+                        pose_id: &id,
+                        metric: task.text("rmsd_metric")?,
+                    };
                     out.write_all(format_dataset_pdbqt(ligand, &pose, &meta, tag)?.as_bytes())?
                 }
                 Some(Format::Sdf) => {
+                    let mut refinement = Vec::new();
+                    if task.text("refine_direct")? != "none" {
+                        for name in PoseRefinementRecord::COLUMNS.iter().copied() {
+                            refinement.push((name.to_owned(), optional_number(&r, name, i)?));
+                        }
+                    }
+                    let tag = DatasetSdfTag {
+                        pose_id: &id,
+                        run_id: &d.run_id,
+                        metric: task.text("rmsd_metric")?,
+                        task_id: r.text("task_id")?,
+                        attempt_id: r.text("attempt_id")?,
+                        rank_scope: r.text("rank_scope")?,
+                        receptor_conformer_id: r.text("receptor_conformer_id")?,
+                        ligand_conformer_id: r.text("ligand_conformer_id")?,
+                        ligand_prepared_id: r.text("ligand_prepared_id")?,
+                        frame_id: r.text("frame_id")?,
+                        scoring_profile: r.text("scoring_profile")?,
+                        score_direction: r.text("score_direction")?,
+                        evaluation_mode: r.text("evaluation_mode")?,
+                        refinement: &refinement,
+                    };
                     out.write_all(format_dataset_sdf(ligand, &pose, &meta, tag)?.as_bytes())?
                 }
                 Some(Format::Tsv) => {
@@ -340,6 +364,15 @@ fn visit(path: &Path, format: Option<&Format>, top: usize, out: &mut dyn Write) 
         return Err("no retained structures to export".into());
     }
     Ok(count)
+}
+
+fn optional_number(row: &Row<'_>, name: &str, index: usize) -> Result<Option<f64>> {
+    let values = row.array::<Float64Array>(name)?;
+    if values.is_null(index) {
+        Ok(None)
+    } else {
+        row.number(name).map(Some)
+    }
 }
 
 pub(crate) fn validate(root: &Path) -> Result<usize> {
