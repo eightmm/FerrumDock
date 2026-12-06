@@ -376,8 +376,13 @@ mod linux {
                         .map_err(|_| CudaError::UnsupportedDevice("negative CUDA launch limit"))
                 };
                 let multiprocessors = attribute(16)?;
-                let max_threads_per_block = limit(1)?;
-                let max_block_x = limit(2)?;
+                let launch_limits = CudaLaunchLimits {
+                    max_threads_per_block: limit(1)?,
+                    max_block_x: limit(2)?,
+                    max_grid_x: limit(5)?,
+                    max_grid_y: limit(6)?,
+                    max_shared_bytes: limit(8)?,
+                };
                 Ok(CudaDeviceInfo {
                     ordinal,
                     name,
@@ -387,13 +392,7 @@ mod linux {
                     multiprocessor_count: multiprocessors,
                     driver_version: version,
                     warp_size: attribute(10)?,
-                    launch_limits: CudaLaunchLimits {
-                        max_threads_per_block,
-                        max_block_x,
-                        max_grid_x: limit(5)?,
-                        max_grid_y: limit(6)?,
-                        max_shared_bytes: limit(8)?,
-                    },
+                    launch_limits,
                     launch_profile: match (|| {
                         Ok(crate::coop_dispatch::DeviceLaunchProfile {
                             sm_count: u32::try_from(multiprocessors).map_err(|_| {
@@ -401,8 +400,13 @@ mod linux {
                             })?,
                             max_threads_per_sm: limit(39)?,
                             max_blocks_per_sm: limit(106)?,
-                            max_threads_per_block: max_threads_per_block.min(max_block_x),
+                            max_threads_per_block: launch_limits
+                                .max_threads_per_block
+                                .min(launch_limits.max_block_x),
+                            max_grid_x: launch_limits.max_grid_x,
+                            shared_mem_per_block_bytes: launch_limits.max_shared_bytes,
                             shared_mem_per_sm_bytes: limit(81)?,
+                            registers_per_block: limit(12)?,
                             registers_per_sm: limit(82)?,
                         })
                     })() {
@@ -829,6 +833,14 @@ mod linux {
             static TEST_MODULE_UNLOADS: Cell<usize> = const { Cell::new(0) };
         }
 
+        const MOCK_LAUNCH_LIMITS: CudaLaunchLimits = CudaLaunchLimits {
+            max_threads_per_block: 1024,
+            max_block_x: 1024,
+            max_grid_x: i32::MAX as u32,
+            max_grid_y: 65_535,
+            max_shared_bytes: 49_152,
+        };
+
         fn failing_dma_driver() -> Arc<CudaDriver> {
             macro_rules! unused {
                 ($($ty:ty),*) => {{
@@ -931,18 +943,34 @@ mod linux {
             })
         }
 
+        #[test]
+        fn sub_sm75_is_rejected_before_context_driver_calls() {
+            let driver = failing_dma_driver();
+            let info = CudaDeviceInfo {
+                ordinal: 0,
+                name: "mock device".into(),
+                total_memory_bytes: 1 << 30,
+                compute_major: 6,
+                compute_minor: 1,
+                multiprocessor_count: 64,
+                driver_version: 12_000,
+                warp_size: 32,
+                launch_limits: MOCK_LAUNCH_LIMITS,
+                launch_profile: Some(crate::coop_dispatch::DeviceLaunchProfile::default()),
+            };
+            // The mock's device and context retain calls would both return a driver error.
+            assert!(matches!(
+                CudaContext::create(driver, &info),
+                Err(CudaError::UnsupportedDevice(_))
+            ));
+        }
+
         fn mock_context(driver: Arc<CudaDriver>) -> Arc<CudaContext> {
             Arc::new(CudaContext {
                 driver,
                 handle: std::ptr::null_mut(),
                 device: 0,
-                launch_limits: CudaLaunchLimits {
-                    max_threads_per_block: 1024,
-                    max_block_x: 1024,
-                    max_grid_x: i32::MAX as u32,
-                    max_grid_y: 65535,
-                    max_shared_bytes: 49152,
-                },
+                launch_limits: MOCK_LAUNCH_LIMITS,
                 submissions_stopped: Cell::new(false),
                 drain_epoch: Cell::new(0),
                 retired: RefCell::default(),
