@@ -146,6 +146,51 @@ fn terminal_heavy_atoms_and_hydrogens_stay_rigid() {
 }
 
 #[test]
+fn triple_bond_neighbors_and_terminal_polar_hydrogens_stay_rigid() {
+    // Hex-3-yne: the two single bonds incident to the triple-bond atoms do
+    // not add redundant coaxial joints. Terminal single bonds stay rigid by
+    // the existing heavy-substituent rule.
+    let (atoms, bonds) = explicit_h(
+        (0..6).map(|i| heavy("C", i)).collect(),
+        vec![(0, 1, 1), (1, 2, 1), (2, 3, 3), (3, 4, 1), (4, 5, 1)],
+    );
+    assert_eq!(rotors(&geometry(&atoms, &bonds)), []);
+
+    // The same rule leaves ordinary internal rotors active outside those
+    // immediate triple-bond neighbors.
+    let (atoms, bonds) = explicit_h(
+        (0..8).map(|i| heavy("C", i)).collect(),
+        vec![
+            (0, 1, 1),
+            (1, 2, 1),
+            (2, 3, 1),
+            (3, 4, 3),
+            (4, 5, 1),
+            (5, 6, 1),
+            (6, 7, 1),
+        ],
+    );
+    assert_eq!(rotors(&geometry(&atoms, &bonds)), [(1, 2), (5, 6)]);
+
+    for terminal in ["O", "S", "N"] {
+        let (atoms, bonds) = explicit_h(
+            vec![
+                heavy("C", 0),
+                heavy("C", 1),
+                heavy("C", 2),
+                heavy(terminal, 3),
+            ],
+            vec![(0, 1, 1), (1, 2, 1), (2, 3, 1)],
+        );
+        assert_eq!(
+            rotors(&geometry(&atoms, &bonds)),
+            [(1, 2)],
+            "terminal {terminal}"
+        );
+    }
+}
+
+#[test]
 fn declared_amide_and_thioamide_bonds_do_not_rotate() {
     for chalcogen in ["O", "S"] {
         let (atoms, mut bonds) = explicit_h(
