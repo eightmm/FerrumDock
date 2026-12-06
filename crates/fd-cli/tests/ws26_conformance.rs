@@ -9,14 +9,22 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
+use fd_chem::{ad4::PreparedAd4, ferrum::PreparedFerrum, PreparedMolecule};
 use fd_chem::{
     build_molecular_system_with_profile, load_prepared_molecule, parse_atom_record, sha256_hex,
 };
-use fd_core::{Objective, Pose, Vec3};
+use fd_cli::cpu_runtime::{heavy_atom_indices, FEASIBILITY_BOX_TOLERANCE_ANGSTROM};
+use fd_core::{Objective, Pose, UnitQuaternion, Vec3};
+use fd_optim::mc_search::SearchBoxBounds;
 use fd_optim::{minimize, BfgsOptions, Termination};
+use fd_scoring::ad4::{Ad4Profile, Ad4Terms};
+use fd_scoring::ad4_pose::Ad4Scratch;
+use fd_scoring::ferrum::PhysicalTerms;
+use fd_scoring::ferrum_pose::FerrumScratch;
+use fd_scoring::profiles::profile_for;
 use fd_scoring::{
-    FixedChartObjective, PreparedDirectEvaluator, PreparedGridEvaluator, ReceptorGrid,
-    ScoringProfileId, SearchBox, VinaPairScorer,
+    EnergyBreakdown, FixedChartObjective, PreparedDirectEvaluator, PreparedGridEvaluator,
+    ReceptorGrid, ScoringProfileId, SearchBox, VinaPairScorer,
 };
 
 #[allow(dead_code)]
@@ -162,6 +170,10 @@ fn delta(a: f64, b: f64, limit: f64) -> f64 {
     error
 }
 fn evidence(id: &str, error: f64, device_ptx: Option<&str>) {
+    detailed_evidence(id, error, device_ptx, "");
+}
+
+fn detailed_evidence(id: &str, error: f64, device_ptx: Option<&str>, details: &str) {
     let Some(dir) = std::env::var_os("FD_WS26_EVIDENCE_DIR") else {
         return;
     };
@@ -169,7 +181,7 @@ fn evidence(id: &str, error: f64, device_ptx: Option<&str>) {
     let artifact = SHA.get_or_init(|| sha256_hex(&fs::read(tested_binary()).unwrap()));
     let ptx = device_ptx.map_or_else(|| "null".into(), |hash| format!("\"{hash}\""));
     let record = format!(
-        r#"{{"row_id":"{id}","artifact_digest":"{artifact}","observed_error":{error},"device_evaluated":{},"ptx_sha256":{ptx}}}"#,
+        r#"{{"row_id":"{id}","artifact_digest":"{artifact}","observed_error":{error},"device_evaluated":{},"ptx_sha256":{ptx}{details}}}"#,
         device_ptx.is_some()
     );
     let path = Path::new(&dir).join(format!("{id}.json"));
@@ -315,6 +327,655 @@ fn score_only_matches_prepared_docking_objective_at_start() {
             evidence(&format!("score-{name}-{mode}"), error, None);
         }
     }
+}
+
+const ENERGY_TOLERANCE: f64 = 1e-9;
+const MINIMIZE_BUDGET: &str = "16";
+
+fn component_evidence(id: &str, observations: &[(&str, f64, f64)]) {
+    let mut details = String::from(r#","components":{"#);
+    let mut error: f64 = 0.0;
+    for (i, &(key, observed, expected)) in observations.iter().enumerate() {
+        error = error.max(delta(observed, expected, ENERGY_TOLERANCE));
+        if i > 0 {
+            details.push(',');
+        }
+        write!(details, r#""{key}":{observed}"#).unwrap();
+    }
+    details.push('}');
+    detailed_evidence(id, error, None, &details);
+}
+
+fn printed(out: &str, key: &str) -> f64 {
+    property(out, key).parse().unwrap()
+}
+
+fn component_receptor(dir: &Path) -> PathBuf {
+    // A single carbon close contact and a separate N–HD donor activate
+    // distinct S0 and AD4 channels with the prepared one-torsion ligand.
+    let pdbqt = concat!(
+        "ATOM    101  C   SER A   1      -2.500   0.000   0.000  1.00  0.00     0.200 C\n",
+        "ATOM    102  N   SER A   1       6.000   1.430   0.000  1.00  0.00    -0.300 N\n",
+        "ATOM    103  HN  SER A   1       5.000   1.430   0.000  1.00  0.00     0.150 HD\n",
+    );
+    let input = dir.join("component-receptor.fdmol");
+    fs::write(dir.join("component-receptor.pdbqt"), pdbqt).unwrap();
+    fs::write(
+        &input,
+        format!(
+            concat!(
+                "schema_version fdmol-v1\nmolecule_id ws26-component-receptor\nrole receptor\n",
+                "pdbqt component-receptor.pdbqt\ninput_sha256 {}\ncoordinate_unit angstrom\n",
+                "charge_unit elementary_charge\npreparation_tool hand-authored-synthetic\n",
+                "preparation_version 1\npreparation_options hand-authored component oracle\n",
+                "typing_policy vina-xs-bb64e5e-v1\nhydrogen_policy united-nonpolar-polar-retained\n",
+                "bond_source authoritative-graph\nbond 102 103 single aromatic=false rotatable=false\n",
+            ),
+            sha256_hex(pdbqt.as_bytes())
+        ),
+    )
+    .unwrap();
+    input
+}
+
+fn score_request<'a>(
+    receptor: &'a str,
+    ligand: &'a str,
+    profile: &'a str,
+    mode: &'a str,
+) -> Vec<&'a str> {
+    vec![
+        "--receptor",
+        receptor,
+        "--ligand",
+        ligand,
+        "--scoring",
+        profile,
+        "--mode",
+        mode,
+        "--backend",
+        "cpu",
+    ]
+}
+
+#[test]
+fn native_cpu_direct_components_match_independent_synthetic_oracles() {
+    let dir = Scratch::new();
+    let receptor = component_receptor(&dir.0);
+    let ligand = fixture("one_torsion_ligand");
+    // Fixed values from scalar substitution of the 5 × 3 AD4 pairs and 4 × 2
+    // heavy S0 pairs; S0 intra contains only the half-weight C1–O1 1–4 pair.
+    // See the WS26 workstream for the input and formula conventions.
+    for (profile, expected) in [
+        (
+            "ad4",
+            &[
+                ("vdw", 6.695_783_120_580_528),
+                ("hbond", 9.019_745_587_690_577),
+                ("elec", -0.030_018_490_066_204_894),
+                ("desolv", 0.044_630_784_987_754_14),
+                ("intermolecular_ad4_kcal_mol", 15.730_141_003_192_655),
+                ("torsdof_used", 1.0),
+                ("torsional_entropy_kcal_mol", 0.2983),
+                ("ad4_inter_plus_tors_kcal_mol", 16.028_441_003_192_654),
+            ][..],
+        ),
+        (
+            "ferrum-s0",
+            &[
+                ("inter_lj_repulsive", 13.766_838_276_906_297),
+                ("inter_lj_attractive", -3.334_171_065_144_267_3),
+                ("inter_steric_barrier", 0.546_167_667_721_378_7),
+                ("intra_lj_repulsive", 0.024_086_089_843_726_694),
+                ("intra_lj_attractive", -0.061_834_846_380_884_344),
+                ("ferrum_physical_score", 10.941_086_122_946_25),
+            ][..],
+        ),
+    ] {
+        let mut args = vec!["score-complex"];
+        args.extend(score_request(
+            receptor.to_str().unwrap(),
+            &ligand,
+            profile,
+            "direct",
+        ));
+        let out = run(0, &args);
+        assert_eq!(property(&out, "evaluation_mode"), "direct");
+        assert_eq!(property(&out, "pose"), "identity");
+        assert_eq!(property(&out, "scoring"), profile);
+        let observed: Vec<_> = expected
+            .iter()
+            .map(|&(key, value)| (key, printed(&out, key), value))
+            .collect();
+        component_evidence(&format!("score-{profile}-components"), &observed);
+    }
+}
+
+#[test]
+fn imported_ad4_maps_isolate_affinity_and_signed_and_absolute_charge() {
+    let scratch = Scratch::new();
+    let ligand = fixture("one_torsion_ligand");
+    let mut observations = Vec::new();
+    // Affinity uses the ligand's three carbons, one OA and one HD. Their
+    // x coordinates sum to 10.83 Å. The signed and absolute charge sums
+    // are 0.05 and 0.83 e. Exercise each field alone before combining them.
+    for (case, affinity, electrostatic, desolvation, expected) in [
+        ("affinity", 1, 0, 0, 11.7075),
+        ("signed_charge", 0, 3, 0, 0.15),
+        ("absolute_charge", 0, 0, 5, 4.15),
+        ("combined", 1, 3, 5, 16.0075),
+    ] {
+        let prefix = scratch.0.join(case);
+        let mut hashes = Vec::new();
+        for (kind, constant, slope) in [
+            ("C", affinity, 0.25 * f64::from(affinity)),
+            ("OA", 2 * affinity, 0.25 * f64::from(affinity)),
+            ("HD", 4 * affinity, 0.25 * f64::from(affinity)),
+            ("e", electrostatic, 0.0),
+            ("d", desolvation, 0.0),
+        ] {
+            let mut map = String::from(concat!(
+                "GRID_PARAMETER_FILE target.gpf\nGRID_DATA_FILE target.maps.fld\n",
+                "MACROMOLECULE target.pdbqt\nSPACING 3\nNELEMENTS 4 4 4\nCENTER 0 0 0\n",
+            ));
+            for index in 0..125 {
+                let x = f64::from(index % 5 * 3 - 6);
+                writeln!(map, "{}", f64::from(constant) + slope * x).unwrap();
+            }
+            fs::write(prefix.with_extension(format!("{kind}.map")), &map).unwrap();
+            hashes.push((format!("map_sha256[{kind}]"), sha256_hex(map.as_bytes())));
+        }
+        let out = run(
+            0,
+            &[
+                "score-complex",
+                "--ad4-maps",
+                prefix.to_str().unwrap(),
+                "--ligand",
+                &ligand,
+            ],
+        );
+        assert_eq!(property(&out, "evaluation_mode"), "imported-autogrid4");
+        assert_eq!(property(&out, "pose"), "identity");
+        for (key, hash) in hashes {
+            assert_eq!(property(&out, &key), hash);
+        }
+        observations.push((case, printed(&out, "intermolecular_ad4_kcal_mol"), expected));
+        if case == "combined" {
+            observations.push((
+                "reported_score",
+                printed(&out, "ad4_inter_plus_tors_kcal_mol"),
+                expected + 0.2983,
+            ));
+        }
+    }
+    component_evidence("score-ad4-imported-maps", &observations);
+}
+
+fn numbers(value: &Value, key: &str) -> Vec<f64> {
+    rows(value, key)
+        .iter()
+        .map(|v| match v {
+            Value::Number(n) if n.is_finite() => *n,
+            _ => panic!("expected finite number in {key}"),
+        })
+        .collect()
+}
+
+fn vec3(value: &Value, key: &str) -> Vec3 {
+    let [x, y, z] = numbers(value, key).try_into().unwrap();
+    Vec3::new(x, y, z)
+}
+
+fn replay_pose(manifest: &Value, pivot: Vec3, torsions: usize) -> Pose {
+    let serialized = field(manifest, "final_pose");
+    let [w, x, y, z] = numbers(serialized, "quaternion_wxyz").try_into().unwrap();
+    delta(w * w + x * x + y * y + z * z, 1.0, 1e-12);
+    let pose = Pose {
+        translation: vec3(serialized, "world_translation_angstrom") - pivot,
+        orientation: UnitQuaternion::new_normalized(w, x, y, z).unwrap(),
+        torsions: numbers(serialized, "torsions_radians"),
+    };
+    assert_eq!(pose.torsions.len(), torsions);
+    pose
+}
+
+type ScoreValues = BTreeMap<&'static str, f64>;
+
+fn vina_terms(e: EnergyBreakdown, divisor: f64) -> ScoreValues {
+    BTreeMap::from([
+        ("intermolecular", e.intermolecular),
+        ("intramolecular", e.intramolecular),
+        ("box_penalty", e.box_penalty),
+        ("constraint_penalty", e.constraint_penalty),
+        ("search_objective", e.search_objective),
+        ("intramolecular_reference", e.intramolecular),
+        ("conformational_divisor", divisor),
+        ("reported_score", e.intermolecular / divisor),
+    ])
+}
+
+fn ferrum_terms(t: PhysicalTerms) -> ScoreValues {
+    BTreeMap::from([
+        ("inter_lj_repulsive", t.inter_lj_repulsive),
+        ("inter_lj_attractive", t.inter_lj_attractive),
+        ("inter_steric_barrier", t.inter_steric_barrier),
+        ("intra_lj_repulsive", t.intra_lj_repulsive),
+        ("intra_lj_attractive", t.intra_lj_attractive),
+        ("hydrophobic", 0.0),
+        ("hydrogen_bond", 0.0),
+        ("screened_formal_charge", 0.0),
+    ])
+}
+
+fn compare_ad4_terms(terms: &Value, expected: Ad4Terms) {
+    for (key, value) in [
+        ("vdw", expected.vdw),
+        ("hbond", expected.hbond),
+        ("electrostatic", expected.elec),
+        ("desolvation", expected.desolv),
+    ] {
+        delta(num(terms, key), value, ENERGY_TOLERANCE);
+    }
+}
+
+fn score_values_json(values: &ScoreValues) -> String {
+    let fields: Vec<_> = values
+        .iter()
+        .map(|(key, value)| format!(r#""{key}":{value}"#))
+        .collect();
+    format!("{{{}}}", fields.join(","))
+}
+
+#[test]
+fn cpu_minimize_replays_full_precision_pose_and_accounted_work() {
+    let scratch = Scratch::new();
+    let synthetic_receptor = component_receptor(&scratch.0);
+    for (profile, mode, analytic) in [
+        ("vina", "direct", Some(ScoringProfileId::Vina)),
+        ("vina", "grid", Some(ScoringProfileId::Vina)),
+        ("vinardo", "direct", Some(ScoringProfileId::Vinardo)),
+        ("vinardo", "grid", Some(ScoringProfileId::Vinardo)),
+        ("ad4", "direct", None),
+        ("ferrum-s0", "direct", None),
+    ] {
+        let id = format!("minimize-{profile}-{mode}");
+        let (receptor_path, ligand_path, center, size) = if analytic.is_some() {
+            (
+                fixture("pdb_complexes/3ptb/receptor"),
+                fixture("pdb_complexes/3ptb/ligand"),
+                "-1.8555,14.366,16.748",
+                "4,4,4",
+            )
+        } else {
+            (
+                synthetic_receptor.to_str().unwrap().to_owned(),
+                fixture("one_torsion_ligand"),
+                "1,1,0",
+                "4,4,4",
+            )
+        };
+        let inline_vec = |v: &str| {
+            let [x, y, z] = v
+                .split(',')
+                .map(|f| f.parse().unwrap())
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            Vec3::new(x, y, z)
+        };
+        let bounds = SearchBox::new(inline_vec(center), inline_vec(size)).unwrap();
+        let mut request = score_request(&receptor_path, &ligand_path, profile, mode);
+        if mode == "grid" {
+            request.extend(["--spacing", "0.5"]);
+        }
+        let box_args = ["--center", center, "--size", size];
+        let mut score_args = vec!["score-complex"];
+        score_args.extend_from_slice(&request);
+        if profile != "ferrum-s0" {
+            score_args.extend(box_args);
+        }
+        let score_only = run(0, &score_args);
+        let mut args = vec!["minimize"];
+        args.extend(request);
+        args.extend(box_args);
+        args.extend(["--optimizer", "opt00", "--local-evals", MINIMIZE_BUDGET]);
+        let out = scratch.0.join(&id);
+        args.extend(["--out-dir", out.to_str().unwrap()]);
+        let cli = run(0, &args);
+        let manifest_path = out.join("manifest.json");
+        let manifest = json(&manifest_path);
+        let analytic_run = analytic.is_some();
+        let schema = if analytic_run {
+            "fd-minimize-v1"
+        } else {
+            "fd-minimize-direct-v1"
+        };
+        for (key, expected) in [
+            ("schema_version", schema),
+            ("operation", "minimize"),
+            ("backend", "cpu"),
+            ("precision", "fp64"),
+            ("scoring", profile),
+            ("evaluation_mode", mode),
+            ("optimizer", "opt00"),
+        ] {
+            assert_eq!(string(&manifest, key), expected, "{id} {key}");
+        }
+        assert_eq!(
+            property(&cli, "termination"),
+            string(&manifest, "termination")
+        );
+        let configured_box = field(&manifest, "box");
+        assert_eq!(vec3(configured_box, "center_angstrom"), bounds.center);
+        assert_eq!(vec3(configured_box, "size_angstrom"), bounds.size);
+        assert_eq!(
+            num(configured_box, "penalty_stiffness"),
+            bounds.penalty_stiffness
+        );
+        if analytic_run {
+            assert!(matches!(field(&manifest, "cuda"), Value::Null));
+            if mode == "grid" {
+                assert_eq!(num(&manifest, "grid_spacing_angstrom"), 0.5);
+            } else {
+                assert!(matches!(
+                    field(&manifest, "grid_spacing_angstrom"),
+                    Value::Null
+                ));
+            }
+        }
+        let rec = load_prepared_molecule(Path::new(&receptor_path)).unwrap();
+        let lig = load_prepared_molecule(Path::new(&ligand_path)).unwrap();
+        check_minimized_inputs(&manifest, &rec, &lig);
+        let kine = lig.to_kinematics().unwrap();
+        let identity = Pose::identity(lig.active_torsion_count);
+        let final_pose = replay_pose(&manifest, kine.pivot_ref(), lig.active_torsion_count);
+        let [start, final_score] = [
+            field(&manifest, "initial_score"),
+            field(&manifest, "final_score"),
+        ];
+        let mut scoring_atoms = heavy_atom_indices(&lig);
+        let [start_reference, replay] = if let Some(scoring) = analytic {
+            let system = build_molecular_system_with_profile(
+                &rec,
+                &lig,
+                bounds,
+                VinaPairScorer::for_profile(scoring),
+                scoring,
+            )
+            .unwrap();
+            scoring_atoms = system
+                .ligand_sites
+                .iter()
+                .map(|site| site.atom_index)
+                .collect();
+            let grid = (mode == "grid").then(|| {
+                ReceptorGrid::build_for_ligand_types(
+                    &system,
+                    &rec.provenance.input_sha256,
+                    &rec.provenance.typing_policy,
+                    0.5,
+                    scoring,
+                    1,
+                )
+                .unwrap()
+            });
+            let divisor = 1.0 + profile_for(scoring).rotor_weight() * lig.vina_effective_torsions;
+            [&identity, &final_pose].map(|pose| {
+                let evaluation = if let Some(grid) = &grid {
+                    system.evaluate_grid(grid, pose)
+                } else {
+                    system.evaluate_direct(pose)
+                }
+                .unwrap();
+                assert!(evaluation.param_gradient.iter().all(|g| g.is_finite()));
+                vina_terms(evaluation.breakdown, divisor)
+            })
+        } else if profile == "ad4" {
+            let evaluator = PreparedAd4::new(&rec, &lig)
+                .unwrap()
+                .direct_evaluator(&lig, Ad4Profile::default(), bounds)
+                .unwrap();
+            [(&identity, start), (&final_pose, final_score)].map(|(pose, recorded)| {
+                let mut scratch = Ad4Scratch::new();
+                let e = evaluator.evaluate(pose, &mut scratch).unwrap();
+                assert!(scratch.objective_gradient().iter().all(|g| g.is_finite()));
+                compare_ad4_terms(
+                    field(recorded, "weighted_inter_terms"),
+                    e.inter_terms.unwrap(),
+                );
+                compare_ad4_terms(field(recorded, "weighted_intra_terms"), e.intra_terms);
+                BTreeMap::from([
+                    ("intermolecular", e.inter),
+                    ("intramolecular", e.intra),
+                    ("box_penalty", e.box_penalty),
+                    ("search_objective", e.inter + e.intra + e.box_penalty),
+                    ("torsdof", lig.reported_torsdof.unwrap() as f64),
+                    ("torsional_penalty", 0.2983),
+                    ("inter_plus_torsion", e.inter + 0.2983),
+                    ("reported_score", e.inter + 0.2983),
+                ])
+            })
+        } else {
+            let evaluator = PreparedFerrum::new(&rec, &lig)
+                .unwrap()
+                .pose_evaluator_s0(&lig)
+                .unwrap()
+                .with_search_box(bounds)
+                .unwrap();
+            [&identity, &final_pose].map(|pose| {
+                let mut scratch = FerrumScratch::new();
+                let e = evaluator.evaluate(pose, &mut scratch).unwrap();
+                assert!(scratch.objective_gradient().iter().all(|g| g.is_finite()));
+                let mut terms = ferrum_terms(e.terms.physical);
+                let physical: f64 = terms.values().sum();
+                terms.extend([
+                    ("reported_score", physical),
+                    ("search_objective", physical + e.box_penalty),
+                    ("box_penalty", e.box_penalty),
+                ]);
+                terms
+            })
+        };
+        let measured = |score: &Value, reference: &ScoreValues| -> (ScoreValues, f64) {
+            let mut error: f64 = 0.0;
+            let values = reference
+                .iter()
+                .map(|(&key, &expected)| {
+                    let value = num(score, key);
+                    error = error.max(delta(value, expected, ENERGY_TOLERANCE));
+                    (key, value)
+                })
+                .collect();
+            (values, error)
+        };
+        let (initial, start_error) = measured(start, &start_reference);
+        let (final_values, replay_error) = measured(final_score, &replay);
+        let score_key = match profile {
+            "ad4" => "ad4_inter_plus_tors_kcal_mol",
+            "ferrum-s0" => "ferrum_physical_score",
+            _ => "reported_score",
+        };
+        if analytic_run {
+            for (&key, &value) in &initial {
+                delta(printed(&score_only, key), value, ENERGY_TOLERANCE);
+            }
+        } else if profile == "ad4" {
+            delta(
+                printed(&score_only, "intermolecular_ad4_kcal_mol"),
+                initial["intermolecular"],
+                ENERGY_TOLERANCE,
+            );
+        } else {
+            for key in [
+                "inter_lj_repulsive",
+                "inter_lj_attractive",
+                "inter_steric_barrier",
+                "intra_lj_repulsive",
+                "intra_lj_attractive",
+            ] {
+                delta(printed(&score_only, key), initial[key], ENERGY_TOLERANCE);
+            }
+        }
+        let score_only_reported = printed(&score_only, score_key);
+        let score_only_error = delta(
+            initial["reported_score"],
+            score_only_reported,
+            ENERGY_TOLERANCE,
+        );
+        assert!(initial["box_penalty"] > 0.0, "{id}");
+        assert!(
+            final_values["search_objective"] < initial["search_objective"],
+            "{id}"
+        );
+        assert!(final_values["box_penalty"] >= 0.0, "{id}");
+        delta(
+            printed(&cli, "initial_reported_score"),
+            initial["reported_score"],
+            ENERGY_TOLERANCE,
+        );
+        delta(
+            printed(&cli, "final_reported_score"),
+            final_values["reported_score"],
+            ENERGY_TOLERANCE,
+        );
+
+        let budget: usize = MINIMIZE_BUDGET.parse().unwrap();
+        let (local, iterations, total) =
+            check_minimized_work(&manifest, &cli, analytic_run, budget);
+        let hashes = check_minimized_artifacts(
+            &out,
+            &manifest,
+            &kine,
+            &lig,
+            &final_pose,
+            bounds,
+            &scoring_atoms,
+        );
+        let mut details = format!(
+            r#","minimum":{{"schema_version":"{schema}","initial":{},"initial_replay":{},"final":{},"replay":{},"score_only_reported_score":{score_only_reported},"termination":"{}","local_limit":{budget},"local_joint_evaluations":{local},"local_iterations":{iterations},"total_evaluations":{total},"initial_evaluation":"{}","initial_joint_evaluations":{},"artifact_sha256":{{"#,
+            score_values_json(&initial),
+            score_values_json(&start_reference),
+            score_values_json(&final_values),
+            score_values_json(&replay),
+            string(&manifest, "termination"),
+            string(&manifest, "initial_evaluation"),
+            usize::from(analytic_run),
+        );
+        for (key, hash) in hashes {
+            write!(details, r#""{key}":"{hash}","#).unwrap();
+        }
+        let manifest_sha = sha256_hex(&fs::read(manifest_path).unwrap());
+        write!(details, r#""manifest.json":"{manifest_sha}"}}}}"#).unwrap();
+        detailed_evidence(
+            &id,
+            start_error.max(replay_error).max(score_only_error),
+            None,
+            &details,
+        );
+    }
+}
+
+fn check_minimized_inputs(manifest: &Value, rec: &PreparedMolecule, lig: &PreparedMolecule) {
+    assert_eq!(
+        string(manifest, "receptor_sha256"),
+        rec.provenance.input_sha256
+    );
+    assert_eq!(
+        string(manifest, "ligand_sha256"),
+        lig.provenance.input_sha256
+    );
+}
+
+fn check_minimized_work(
+    manifest: &Value,
+    cli: &str,
+    analytic: bool,
+    budget: usize,
+) -> (usize, usize, usize) {
+    let count = |key| {
+        let value = num(manifest, key);
+        assert!(value >= 0.0 && value.fract() == 0.0 && value <= (budget + 1) as f64);
+        value as usize
+    };
+    let local = count("local_joint_evaluations");
+    let iterations = count("local_iterations");
+    let total = count("total_evaluations");
+    assert_eq!(count("local_evaluation_limit"), budget);
+    assert_eq!(printed(cli, "local_joint_evaluations"), local as f64);
+    // Nine analytic chart trials consume budget before reaching the evaluator.
+    // The native direct solver counts all calls in its own local budget.
+    assert_eq!(local, if analytic { 7 } else { budget });
+    assert_eq!(iterations, 1);
+    assert_eq!(total, local + usize::from(analytic));
+    assert_eq!(
+        string(manifest, "initial_evaluation"),
+        if analytic {
+            assert_eq!(count("initial_energy_only_evaluations"), 0);
+            assert_eq!(count("initial_joint_evaluations"), 1);
+            "cpu-molecular-value-gradient"
+        } else {
+            "included-in-local-budget"
+        }
+    );
+    assert_eq!(string(manifest, "termination"), "maximum-evaluations");
+    (local, iterations, total)
+}
+
+fn check_minimized_artifacts(
+    out: &Path,
+    manifest: &Value,
+    kine: &fd_core::MolecularKinematics,
+    ligand: &PreparedMolecule,
+    pose: &Pose,
+    bounds: SearchBox,
+    scoring_atoms: &[usize],
+) -> BTreeMap<&'static str, String> {
+    let mut coords = vec![Vec3::ZERO; ligand.atoms.len()];
+    kine.apply_pose(pose, &mut coords).unwrap();
+    let max_box_violation = SearchBoxBounds::new(bounds.center, bounds.size)
+        .unwrap()
+        .max_violation(&scoring_atoms.iter().map(|&i| coords[i]).collect::<Vec<_>>());
+    let pose_record = field(manifest, "final_pose");
+    delta(
+        num(pose_record, "max_box_violation_angstrom"),
+        max_box_violation,
+        1e-10,
+    );
+    let feasible = max_box_violation <= FEASIBILITY_BOX_TOLERANCE_ANGSTROM;
+    assert!(matches!(field(pose_record, "feasible"), Value::Bool));
+    let raw_manifest = fs::read_to_string(out.join("manifest.json")).unwrap();
+    assert!(raw_manifest.contains(&format!(r#""feasible":{feasible}"#)));
+
+    let mut hashes = BTreeMap::new();
+    for entry in rows(manifest, "artifacts") {
+        let bytes = check_artifact(out, entry);
+        let name = match string(entry, "path") {
+            "poses.pdbqt" => {
+                let text = std::str::from_utf8(&bytes).unwrap();
+                let parsed: Vec<_> = text
+                    .lines()
+                    .filter(|s| s.starts_with("ATOM  ") || s.starts_with("HETATM"))
+                    .map(|s| parse_atom_record(s).unwrap())
+                    .collect();
+                assert_eq!(parsed.len(), coords.len());
+                for ((atom, source), position) in parsed.iter().zip(&ligand.atoms).zip(&coords) {
+                    assert_eq!(
+                        (atom.serial, &atom.raw_ad_type),
+                        (source.raw.serial, &source.raw.raw_ad_type)
+                    );
+                    let error = atom.position_angstrom - *position;
+                    assert!(error.x.abs().max(error.y.abs()).max(error.z.abs()) <= 0.000_501);
+                }
+                "poses.pdbqt"
+            }
+            "poses.sdf" => "poses.sdf",
+            other => panic!("unexpected minimize artifact {other}"),
+        };
+        assert!(hashes.insert(name, sha256_hex(&bytes)).is_none());
+    }
+    assert_eq!(hashes.len(), 2);
+    hashes
 }
 
 fn dock(code: i32, out: &Path, backend: &str, seed: &str, real: bool, extra: &[&str]) -> String {

@@ -26,6 +26,10 @@ def matrix(cpu_only=False):
                          artifact_digest=ARTIFACT, ptx_sha256=PTX if gpu else None,
                          observed_error=None if unrun else case.absolute,
                          device_evaluated=gpu and not unrun))
+        if key in gate.COMPONENT_REFERENCES:
+            rows[-1].update(components=dict(gate.COMPONENT_REFERENCES[key]), observed_error=0)
+        if case.operation == "minimize":
+            rows[-1].update(minimum=minimum_fixture(case.profile), observed_error=0)
     payload = dict(schema_version=gate.SCHEMA, rows=rows, hardware_available=not cpu_only, suite_exit_code=0)
     if not cpu_only:
         payload["cuda_execution"] = dict(
@@ -33,6 +37,42 @@ def matrix(cpu_only=False):
             batches_executed=1, driver_version=13000, device_name="test GPU",
         )
     return payload
+
+
+def minimum_fixture(profile):
+    analytic = profile in ("vina", "vinardo")
+    def score(final):
+        penalty = 0.0 if final else 1.0
+        if profile == "ad4":
+            reported = gate.COMPONENT_REFERENCES["score-ad4-components"]["ad4_inter_plus_tors_kcal_mol"]
+            inter = (reported - 0.2983) if not final else 0.0
+            reported = inter + 0.2983
+            return dict(reported_score=reported, intermolecular=inter, intramolecular=0.5,
+                        box_penalty=penalty, search_objective=inter + 0.5 + penalty,
+                        torsdof=1, torsional_penalty=0.2983, inter_plus_torsion=reported)
+        if profile == "ferrum-s0":
+            reference = gate.COMPONENT_REFERENCES["score-ferrum-s0-components"]
+            terms = {key: reference[key] / (2 if final else 1) for key in gate.S0_TERMS}
+            reported = sum(terms.values())
+            return dict(terms, **dict.fromkeys(gate.S0_FEATURES, 0), reported_score=reported,
+                        box_penalty=penalty, search_objective=reported + penalty)
+        inter = -2.0 if final else -1.0
+        return dict(reported_score=inter, intermolecular=inter, intramolecular=0.25,
+                    intramolecular_reference=0.25, conformational_divisor=1.0,
+                    box_penalty=penalty, constraint_penalty=0, search_objective=inter + 0.25 + penalty)
+
+    initial, final = score(False), score(True)
+    local = 7 if analytic else gate.MINIMIZE_BUDGET
+    return dict(
+        schema_version="fd-minimize-v1" if analytic else "fd-minimize-direct-v1",
+        initial=initial, initial_replay=dict(initial), final=final, replay=dict(final),
+        score_only_reported_score=initial["reported_score"], termination="maximum-evaluations",
+        local_limit=gate.MINIMIZE_BUDGET, local_joint_evaluations=local, local_iterations=1,
+        total_evaluations=local + int(analytic),
+        initial_evaluation="cpu-molecular-value-gradient" if analytic else "included-in-local-budget",
+        initial_joint_evaluations=int(analytic),
+        artifact_sha256=dict.fromkeys(("manifest.json", "poses.pdbqt", "poses.sdf"), ARTIFACT),
+    )
 
 
 def validate(data, cpu=False):
@@ -54,7 +94,56 @@ class ConformanceTests(unittest.TestCase):
         self.assertEqual(report["qualification"], "live_gpu_qualified")
         self.assertEqual(report["errors"], [])
         self.assertEqual(report["expected_ptx_sha256"], PTX)
-        self.assertEqual(len(report["rows"]), 11)
+        self.assertEqual(len(report["rows"]), 20)
+
+    def test_required_components_reject_swaps_with_unchanged_total(self):
+        for key, a, b in (
+            ("score-ad4-components", "vdw", "hbond"),
+            ("score-ferrum-s0-components", "inter_lj_repulsive", "intra_lj_repulsive"),
+            ("score-ad4-imported-maps", "signed_charge", "absolute_charge"),
+        ):
+            with self.subTest(key=key):
+                data = matrix(True)
+                measurement = row(data, key)["components"]
+                measurement[a], measurement[b] = measurement[b], measurement[a]
+                self.rejected(data, "differs from the independent component reference", True)
+                del row(data, key)["components"]
+                self.rejected(data, "missing or invalid component evidence", True)
+                data["rows"].remove(row(data, key))
+                self.rejected(data, f"missing row ID {key}", True)
+
+    def test_minimize_requires_independent_replay_and_accounted_work(self):
+        for profile in ("vina", "vinardo", "ad4", "ferrum-s0"):
+            key = f"minimize-{profile}-direct"
+            with self.subTest(profile=profile):
+                data = matrix(True)
+                minimum = row(data, key)["minimum"]
+                minimum["replay"]["reported_score"] += 0.5
+                self.rejected(data, "minimize scoring and replay disagree", True)
+                minimum["replay"]["reported_score"] = minimum["final"]["reported_score"]
+                minimum["total_evaluations"] += 1
+                self.rejected(data, "minimize termination or evaluation accounting", True)
+                del minimum["artifact_sha256"]["poses.pdbqt"]
+                self.rejected(data, "invalid minimize artifact hashes", True)
+                del row(data, key)["minimum"]
+                self.rejected(data, "missing or invalid minimize evidence", True)
+                data["rows"].remove(row(data, key))
+                self.rejected(data, f"missing row ID {key}", True)
+
+    def test_minimize_rejects_matching_values_with_wrong_reporting_rule(self):
+        data = matrix(True)
+        minimum = row(data, "minimize-ad4-direct")["minimum"]
+        for stage in ("final", "replay"):
+            score = minimum[stage]
+            score["reported_score"] = score["search_objective"]
+        self.rejected(data, "minimize reporting or objective identities disagree", True)
+
+    def test_minimize_rejects_extreme_finite_values(self):
+        data = matrix(True)
+        minimum = row(data, "minimize-ad4-direct")["minimum"]
+        for stage in ("final", "replay"):
+            minimum[stage].update(intermolecular=10**308, intramolecular=10**308, box_penalty=0.5)
+        self.rejected(data, "minimize reporting or objective identities disagree", True)
 
     def test_cpu_label_requires_explicit_opt_out(self):
         self.assertEqual(validate(matrix(True), True)["qualification"], "cpu_only_not_gpu_qualified")
@@ -80,7 +169,7 @@ class ConformanceTests(unittest.TestCase):
 
     def test_missing_duplicate_unknown_and_downgraded_cases(self):
         data = matrix()
-        data["rows"].pop()
+        data["rows"].remove(row(data, "cuda-ensemble"))
         self.rejected(data, "missing row ID cuda-ensemble")
         data["rows"].append(data["rows"][0])
         self.rejected(data, "duplicate row ID")

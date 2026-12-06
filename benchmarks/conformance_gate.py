@@ -47,6 +47,44 @@ CASES.update({
     "cuda-screen": Case("screen", "vina", "grid", "cuda", "mc/opt00", 0),
     "cuda-ensemble": Case("ensemble", "vina", "grid+direct-rescore", "cuda", "resident-mc/opt00", 0),
 })
+# Fixed scalar calculations for the WS26 synthetic receptor and prepared ligand.
+# Keep these references independent of the observations imported from the runner.
+COMPONENT_REFERENCES = {
+    "score-ad4-components": {
+        "vdw": 6.695783120580528, "hbond": 9.019745587690577,
+        "elec": -0.030018490066204894, "desolv": 0.04463078498775414,
+        "intermolecular_ad4_kcal_mol": 15.730141003192655, "torsdof_used": 1,
+        "torsional_entropy_kcal_mol": 0.2983, "ad4_inter_plus_tors_kcal_mol": 16.028441003192654,
+    },
+    "score-ferrum-s0-components": {
+        "inter_lj_repulsive": 13.766838276906297, "inter_lj_attractive": -3.3341710651442673,
+        "inter_steric_barrier": 0.5461676677213787, "intra_lj_repulsive": 0.024086089843726694,
+        "intra_lj_attractive": -0.061834846380884344, "ferrum_physical_score": 10.94108612294625,
+    },
+    "score-ad4-imported-maps": {
+        "affinity": 11.7075, "signed_charge": 0.15, "absolute_charge": 4.15,
+        "combined": 16.0075, "reported_score": 16.3058,
+    },
+}
+CASES.update({
+    "score-ad4-components": Case("score-complex", "ad4", "direct", "cpu", "none", 1e-9),
+    "score-ferrum-s0-components": Case("score-complex", "ferrum-s0", "direct", "cpu", "none", 1e-9),
+    "score-ad4-imported-maps": Case("score-complex", "ad4", "imported-autogrid4", "cpu", "none", 1e-9),
+})
+CASES.update({
+    f"minimize-{profile}-{mode}": Case("minimize", profile, mode, "cpu", "opt00", 1e-9)
+    for profile, modes in (("vina", ("direct", "grid")), ("vinardo", ("direct", "grid")),
+                           ("ad4", ("direct",)), ("ferrum-s0", ("direct",)))
+    for mode in modes
+})
+S0_TERMS = COMPONENT_REFERENCES["score-ferrum-s0-components"].keys() - {"ferrum_physical_score"}
+COMMON_SCORE_FIELDS = {"reported_score", "box_penalty", "search_objective"}
+AD4_SCORE_FIELDS = {"intermolecular", "intramolecular", "torsdof", "torsional_penalty",
+                    "inter_plus_torsion"}
+S0_FEATURES = {"hydrophobic", "hydrogen_bond", "screened_formal_charge"}
+VINA_SCORE_FIELDS = {"intermolecular", "intramolecular", "intramolecular_reference",
+                     "constraint_penalty", "conformational_divisor"}
+MINIMIZE_BUDGET = 16
 FIELDS = set(CASES["status"].policy()) | {
     "row_id", "status", "artifact_digest", "ptx_sha256", "observed_error", "device_evaluated"
 }
@@ -107,6 +145,112 @@ def nonnegative(value):
     return type(value) in (float, int) and value >= 0 and (type(value) is int or math.isfinite(value))
 
 
+def finite_number(value):
+    return type(value) in (float, int) and -sys.float_info.max <= value <= sys.float_info.max
+
+
+def numeric_fields(values, fields):
+    return (isinstance(values, dict) and values.keys() == fields
+            and all(finite_number(value) for value in values.values()))
+
+
+def component_errors(row, case, reference):
+    values = row.get("components")
+    if not numeric_fields(values, reference.keys()):
+        return ["missing or invalid component evidence"]
+    errors = [f"{field} differs from the independent component reference"
+              for field, value in values.items() if abs(value - reference[field]) > case.absolute]
+    maximum = max(abs(values[field] - expected) for field, expected in reference.items())
+    if not errors and row["observed_error"] != maximum:
+        errors.append("observed error differs from the independent component errors")
+    return errors
+
+
+def minimum_semantics(score, profile, absolute):
+    score = {key: float(value) for key, value in score.items()}
+    if score["box_penalty"] < 0:
+        return False
+    if profile == "ad4":
+        physical = score["intermolecular"] + score["intramolecular"]
+        reported = score["intermolecular"] + 0.2983
+        checks = ((score["torsdof"], 1), (score["torsional_penalty"], 0.2983),
+                  (score["inter_plus_torsion"], reported))
+    elif profile == "ferrum-s0":
+        physical = sum(score[key] for key in sorted(S0_TERMS))
+        reported = physical
+        checks = [(score[key], 0) for key in S0_FEATURES]
+    else:
+        if score["conformational_divisor"] < 1 or score["constraint_penalty"] != 0:
+            return False
+        physical = score["intermolecular"] + score["intramolecular"]
+        reported = score["intermolecular"] / score["conformational_divisor"]
+        checks = ((score["intramolecular_reference"], score["intramolecular"]),)
+    checks = [*checks, (score["reported_score"], reported),
+              (score["search_objective"], physical + score["box_penalty"])]
+    return all(abs(left - right) <= absolute for left, right in checks)
+
+
+def minimum_errors(row, case):
+    minimum = row.get("minimum")
+    if not isinstance(minimum, dict):
+        return ["missing or invalid minimize evidence"]
+    profile = case.profile
+    analytic = profile in ("vina", "vinardo")
+    absolute = case.absolute
+    fields = COMMON_SCORE_FIELDS | (VINA_SCORE_FIELDS if analytic else AD4_SCORE_FIELDS
+                                  if profile == "ad4" else S0_TERMS | S0_FEATURES)
+    stages = ("initial", "initial_replay", "final", "replay")
+    if not all(numeric_fields(minimum.get(stage), fields) for stage in stages):
+        return ["missing or invalid minimize score fields"]
+    initial, initial_replay, final, replay = (minimum[stage] for stage in stages)
+    score_only = minimum.get("score_only_reported_score")
+    if not finite_number(score_only):
+        return ["missing or invalid minimize score-only evidence"]
+
+    errors = []
+    maximum = max(abs(initial["reported_score"] - score_only),
+                  *(abs(initial[key] - initial_replay[key]) for key in fields),
+                  *(abs(final[key] - replay[key]) for key in fields))
+    if maximum > absolute or row["observed_error"] != maximum:
+        errors.append("minimize scoring and replay disagree")
+    if initial["box_penalty"] <= 0 or final["search_objective"] >= initial["search_objective"]:
+        errors.append("minimize evidence lacks an informative start or improved objective")
+    if not all(minimum_semantics(minimum[stage], profile, absolute) for stage in stages):
+        errors.append("minimize reporting or objective identities disagree")
+    if profile == "ad4" and abs(initial["reported_score"] -
+                               COMPONENT_REFERENCES["score-ad4-components"]["ad4_inter_plus_tors_kcal_mol"]) > absolute:
+        errors.append("minimize AD4 start differs from the independent reference")
+    if profile == "ferrum-s0":
+        reference = COMPONENT_REFERENCES["score-ferrum-s0-components"]
+        if any(abs(initial[key] - reference[key]) > absolute for key in S0_TERMS):
+            errors.append("minimize S0 start differs from the independent component reference")
+
+    expected = {
+        "schema_version": "fd-minimize-v1" if analytic else "fd-minimize-direct-v1",
+        "initial_evaluation": "cpu-molecular-value-gradient" if analytic else "included-in-local-budget",
+        "initial_joint_evaluations": int(analytic),
+        "local_limit": MINIMIZE_BUDGET,
+    }
+    if any(type(minimum.get(key)) is not type(value) or minimum[key] != value
+           for key, value in expected.items()):
+        errors.append("minimize initial work or budget differs from the case policy")
+    local, iterations, total = (minimum.get(key) for key in
+                                ("local_joint_evaluations", "local_iterations", "total_evaluations"))
+    termination = minimum.get("termination")
+    if (not all(type(value) is int for value in (local, iterations, total))
+            or local != (7 if analytic else MINIMIZE_BUDGET)
+            or iterations != 1
+            or total != local + int(analytic)
+            or termination != "maximum-evaluations"):
+        errors.append("minimize termination or evaluation accounting disagrees")
+    hashes = minimum.get("artifact_sha256")
+    if (not isinstance(hashes, dict) or hashes.keys() != {"manifest.json", "poses.pdbqt", "poses.sdf"}
+            or not all(isinstance(v, str) and len(v) == 64 and set(v) <= set("0123456789abcdef")
+                       for v in hashes.values())):
+        errors.append("missing or invalid minimize artifact hashes")
+    return errors
+
+
 def row_errors(row, artifact, ptx, gpu_available, cpu_only):
     missing = FIELDS - row.keys()
     if missing:
@@ -153,6 +297,12 @@ def row_errors(row, artifact, ptx, gpu_available, cpu_only):
         errors.append("unexecuted row contains a measurement")
     if status == "failed" and error is not None and not nonnegative(error):
         errors.append("invalid failed-row measurement")
+    if case and status == "passed":
+        reference = COMPONENT_REFERENCES.get(row["row_id"])
+        if reference is not None:
+            errors.extend(component_errors(row, case, reference))
+        if case.operation == "minimize":
+            errors.extend(minimum_errors(row, case))
     return errors
 
 
