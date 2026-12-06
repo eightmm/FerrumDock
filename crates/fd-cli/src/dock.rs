@@ -2,6 +2,7 @@
 //! minimization docking wired directly to [`fd_optim::mc_search`] and
 //! [`fd_optim::rmsd`], with atomic run-directory output.
 
+mod pockets;
 mod population;
 mod ragged_mc;
 pub(crate) use population::validate_device_diversity;
@@ -6283,6 +6284,9 @@ impl DockGrid {
 
 /// Entry point for `ferrumdock dock`.
 pub fn run(args: &[String]) -> Result<(), (u8, String)> {
+    if args.iter().any(|arg| arg == "--pocket-set") {
+        return pockets::run(args);
+    }
     if crate::ensemble_dock::requested(args) {
         return crate::ensemble_dock::run(args);
     }

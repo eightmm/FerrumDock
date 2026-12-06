@@ -243,6 +243,99 @@ records the attempt, rejection, retained and shortfall counts. This procedure
 samples starts for docking. It supplies no isolated force-field energy,
 ring-pucker sampling, hydrogen addition or SMILES embedding.
 
+#### Multi-pocket `dock` on prepared inputs
+
+```sh
+ferrumdock dock --receptor receptor.fdmol --ligand ligand.fdmol \
+  --pocket-set sites.txt --out-dir new-run \
+  --exhaustiveness 7 --mc-steps 32 --local-evals 64 --seed 42
+```
+
+The ASCII `fd-pockets-v1` file takes 2–8 boxes in the prepared receptor
+frame, with centers and full edge lengths in angstroms.
+
+```text
+fd-pockets-v1
+pocket primary 12.8,26.5,14.0 14,14,14
+pocket alternate 26,17,16.5 12,12,14
+```
+
+IDs have 1–64 ASCII characters, begin with a letter, digit or underscore,
+and may also contain dots or hyphens after the first character. IDs and
+resolved boxes must each be unique. Closed boxes may intersect. Sorted
+case-sensitive IDs divide the explicit total starts equally, with one
+additional start for the first IDs until the remainder is exhausted.
+The example grants four starts to `alternate` and three to `primary`.
+At least one start per pocket is required, with a maximum of 4096 starts.
+Each start has an independent seed derived from the master seed, its
+length-prefixed ID and its zero-based local ordinal. Reordering rows
+preserves the plan's streams and changes the raw file digest.
+
+The pocket set and both prepared inputs use bounded regular-file reads.
+Prepared snapshots use the ensemble per-member limits, including 8 MiB of
+PDBQT, 16 MiB of manifest text, 4096 bytes per line, 50,000 receptor atoms,
+1024 ligand atoms and 64 ligand branches. Each declared PDBQT path must
+resolve beneath its manifest directory without symlinks.
+
+The CPU path uses MC, Vina and opt00, with an authoritative ligand graph
+and exact receptor-frame symmetry RMSD. Supply one master seed, a new
+output directory and explicit positive integer budgets. Optional controls
+are `--spacing`, `--num-modes` and `--cpu-threads`. Grid construction uses
+the same allocation-aware CPU thread budget as ordinary `dock`.
+CUDA, multi-seed or ensemble inputs, separate box flags, direct refinement,
+and other search options fail during argument validation.
+`--parquet-dir` requires a future dataset schema with source and
+contributing pocket identities. The current schema has one box per task.
+
+For each start, MP-1 reserves `M` proposals, `(I + M) × L` search
+evaluations and one direct ranking evaluation. Here `M` and `L` are the
+explicit proposal and local evaluation caps. The current MC controller
+allows `I = 5` initialization attempts including retries. Unused work
+stays with the assigned start. Each pocket owns at most one live grid.
+A rigid scored atom pair longer than the box diagonal expanded on each
+face by the final feasibility tolerance proves that pocket cannot fit
+the ligand. Such starts spend zero search work.
+
+The best eligible candidate per start must pass the source-box heavy-atom
+feasibility and geometry checks before direct ranking. The coordinates
+encoded in the PDBQT writer’s 8.3 fields must also satisfy the same 0.001 Å
+box tolerance. A rounding-only miss records both violations and consumes
+zero direct rank calls. Eligible candidates retain full precision for ranking.
+Sort by direct
+intermolecular plus intramolecular energy, in kcal/mol, using a common
+ligand and receptor. The usual grid search objective, penalty and Vina
+report remain diagnostics. Greedy clustering against energy-ordered
+representatives uses the fixed receptor frame and a strict 2 Å symmetry
+RMSD threshold. The global `--num-modes` cap applies after pooling.
+Representatives record their originating and contributing pocket IDs.
+
+- `plan.json` records immutable inputs and grid digests, sorted quotas,
+  overlap pairs, per-start RNG seeds, work and output reservations. The
+  output reservation includes preserved source atom records and remarks.
+  The writer charges the exact bytes before each ledger or artifact write.
+- `work-ledger.jsonl` records reservation, dispatch and terminal receipts.
+  Each terminal is identified by pocket, start ordinal and attempt. Rows
+  report initialization and proposal work, direct rank calls, unresolved
+  work and unused quota. A dispatch without a synced terminal has unknown
+  completion. Independent pockets continue after a recoverable grid or
+  evaluator failure.
+- `pose-NNNNNN.pdbqt` preserves the ligand mapping and adds pocket lineage
+  and the common rank energy in a `REMARK FERRUMDOCK` line. The Vina remark
+  retains the originating search report.
+- `manifest.json` publishes last with artifact digests, terminal status,
+  pooled ranks, per-pocket scores, timings, grid counts and memory fields.
+  The plan and final manifest record the resolved budget in `cpu_threads`
+  and its provenance in `cpu_threads_source`.
+  Grid value bytes describe the array payload. Linux RSS samples describe
+  process memory before and after building a grid. Neither is peak RSS.
+
+Success returns 0. A complete all-miss writes its ledger and manifest,
+returns 1, and emits no pose files. An execution or output failure returns
+1 and marks the manifest incomplete when publication remains possible.
+An absent manifest means the run did not finish publication. A conflicting
+or invalid invocation returns 2. Existing destinations are preserved.
+[Search box and final feasibility](search-and-pose-spec.md#5-search-box-validity-and-penalties)
+
 #### External double-ensemble `dock` (experimental, Wave O18)
 
 This mode searches supplied receptor and ligand conformer ensembles. Prepared

@@ -661,7 +661,7 @@ fn safe_snapshot_path(relative: &Path) -> bool {
 /// no-follow open to handle a final path swapped after the initial stat.
 /// Elsewhere an open racing with replacement by a special file can block
 /// before the descriptor's type is checked.
-pub(crate) fn read_snapshot_file(
+pub fn read_snapshot_file(
     root: &Path,
     relative: &Path,
     limit: usize,
@@ -733,7 +733,7 @@ pub(crate) fn read_snapshot_file(
         return Err(byte_limit());
     }
     let mut bytes = Vec::new();
-    file.take(limit as u64 + 1)
+    file.take((limit as u64).saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(io_error)?;
     if bytes.len() > limit {
