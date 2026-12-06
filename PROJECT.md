@@ -29,6 +29,56 @@ Correctness and speed are joint requirements. Measure GPU execution and
 docking quality against pinned GNINA, Vina, Uni-Dock and relevant Vina-GPU
 or AutoDock-GPU modes using their applicable workloads.
 
+## Product requirements: minimal installation and portable execution
+
+Owner direction (2026-12-04; proposed requirements, not a support claim).
+The default product should be one downloadable native executable per supported
+OS/CPU target, usable without a local source or CUDA kernel build. Prioritize
+Linux x86_64 and the same binary for CPU and supported NVIDIA GPUs. No mandatory
+CUDA Toolkit, nvcc, Python/Conda, RDKit/Meeko, external docking executable, or
+container for qualified native operations. A supported GPU mode still requires
+the compatible installed NVIDIA driver; CPU mode must work without any GPU or
+driver. No silent fallback from explicitly requested CUDA to CPU.
+
+Minimize external dependencies and maintain one Rust workspace. Keep core
+chemistry, conformer generation, scoring, search, runtime and device kernels
+native; reuse audited general-purpose dependencies only for justified needs
+(e.g. Arrow/Parquet and compression). Distinguish build-only dependencies
+from user-installed runtime dependencies. Pin and audit versions, licenses,
+data and toolchain compatibility; embed validated kernels and distributable
+parameter data. Preserve locked offline builds after provisioning. The
+separate CUDA Rust compiler/toolchain is maintainer-only for PTX regeneration.
+
+Reduce GPU-model dependence by retaining a generic forward-compatible PTX
+baseline (currently sm_75, PTX ISA 7.0) and selecting compatible kernel
+mapping, solver and batch/workspace layout internally using actual device
+capabilities and resources, not GPU marketing names or manual compile flags.
+Specialized kernels may be bundled only when measured and qualified against
+the same scientific contract; generic fallback within CUDA must be explicit
+in provenance. Do not change search budget, numerical semantics or retained
+results merely to fit a device. CPU uses the same scientific core; preserve
+independent FP64 references and portable CPU baseline. Future auto backend
+selection is evidence-gated and resolved before work; existing explicit
+backend behavior remains unchanged.
+
+Release gates: clean-machine CPU execution with no driver or compilers;
+GPU execution from the same packaged binary with driver only; reproducible
+build identity and checksums, measured OS/CPU/driver/compute-capability
+support matrix, clear install and diagnostic guidance (planned doctor),
+license and dependency notices. Current historical hardware evidence does
+not qualify every GPU generation. Current release scope is Linux x86_64 CPU and NVIDIA CUDA only. AMD/HIP,
+Apple Metal, Intel/OpenCL/Vulkan and other GPU backends, as well as other
+OS release targets, are explicitly out of scope; do not create parallel
+implementation workstreams for them. Older-than-target NVIDIA devices
+require separate justification and live tests.
+No universal GPU/driver compatibility or fully static binary claim.
+
+Implementation contract: [WS30 — portable single-binary deployment](docs/workstreams/30-portable-deployment.md).
+Coordinate existing FD-013 / #31 release, #50 policy, #51 conformance, #52
+operational qualification, #54–59 canonical Parquet and #60–67 native chemistry
+work; do not create competing runtime or release infrastructure. Public
+distribution remains gated by the unresolved project license decision.
+
 ## Product scope
 
 | Experimental baseline | Follow-up gates | Deferred |
