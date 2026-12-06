@@ -6,7 +6,10 @@ use std::fmt;
 
 /// A source chemical state admitted by the native 3D SDF rules.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ValidatedChemicalState(ChemicalState);
+pub struct ValidatedChemicalState {
+    state: ChemicalState,
+    bond_in_ring: Vec<bool>,
+}
 
 impl ValidatedChemicalState {
     /// Parses strict SDF/MOL bytes and admits the one-based record selected by
@@ -25,14 +28,21 @@ impl ValidatedChemicalState {
         let record = document
             .record(ordinal)
             .map_err(NativeLigandError::Selection)?;
-        validate(record)?;
-        ChemicalState::from_sdf_record(&document, ordinal)
-            .map(Self)
-            .map_err(NativeLigandError::Selection)
+        let bond_in_ring = validate(record)?;
+        let state = ChemicalState::from_sdf_record(&document, ordinal)
+            .map_err(NativeLigandError::Selection)?;
+        Ok(Self {
+            state,
+            bond_in_ring,
+        })
     }
 
     pub fn as_state(&self) -> &ChemicalState {
-        &self.0
+        &self.state
+    }
+
+    pub(super) fn bond_in_ring(&self) -> &[bool] {
+        &self.bond_in_ring
     }
 }
 
@@ -140,7 +150,7 @@ struct Neighbor {
     order: usize,
 }
 
-fn validate(record: &SdfRecord) -> Result<(), NativeLigandError> {
+fn validate(record: &SdfRecord) -> Result<Vec<bool>, NativeLigandError> {
     use NativeLigandRejection as Reject;
 
     let reject = |line, reason| NativeLigandError::Rejected {
@@ -246,7 +256,7 @@ fn validate(record: &SdfRecord) -> Result<(), NativeLigandError> {
             ));
         }
     }
-    Ok(())
+    Ok(topology.bond_in_ring)
 }
 
 fn check_atom(atom: &SdfAtom, neighbors: &[Neighbor]) -> Result<(), NativeLigandRejection> {
