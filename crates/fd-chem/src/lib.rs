@@ -28,6 +28,7 @@ pub mod gateway;
 pub mod manifest;
 pub mod molecule;
 pub mod prep_adapter;
+pub mod result_identity;
 pub mod roundtrip;
 
 mod sha256;
