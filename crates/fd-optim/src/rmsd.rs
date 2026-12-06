@@ -68,6 +68,176 @@ pub fn direct_rmsd(a: &[Vec3], b: &[Vec3]) -> Result<f64, RmsdError> {
     Ok(rmsd)
 }
 
+fn validate_perm_bits(perm: &[usize], n: usize, bits: &mut [u64]) -> Result<(), RmsdError> {
+    for &mapped in perm {
+        if mapped >= n {
+            return Err(RmsdError::InvalidAutomorphism(
+                "automorphism is not a valid bijection",
+            ));
+        }
+        let word = mapped >> 6;
+        let mask = 1_u64 << (mapped & 63);
+        if (bits[word] & mask) != 0 {
+            return Err(RmsdError::InvalidAutomorphism(
+                "automorphism is not a valid bijection",
+            ));
+        }
+        bits[word] |= mask;
+    }
+    Ok(())
+}
+
+fn validate_permutation_slice(
+    perm: &[usize],
+    n: usize,
+    heap_bits: &mut Vec<u64>,
+) -> Result<(), RmsdError> {
+    if perm.len() != n {
+        return Err(RmsdError::InvalidAutomorphism(
+            "automorphism permutation length mismatch",
+        ));
+    }
+    if n <= 64 {
+        let mut seen = 0_u64;
+        for &mapped in perm {
+            if mapped >= n {
+                return Err(RmsdError::InvalidAutomorphism(
+                    "automorphism is not a valid bijection",
+                ));
+            }
+            let mask = 1_u64 << mapped;
+            if (seen & mask) != 0 {
+                return Err(RmsdError::InvalidAutomorphism(
+                    "automorphism is not a valid bijection",
+                ));
+            }
+            seen |= mask;
+        }
+        Ok(())
+    } else if n <= 256 {
+        let mut stack_bits = [0_u64; 4];
+        validate_perm_bits(perm, n, &mut stack_bits)
+    } else {
+        let words = n.div_ceil(64);
+        heap_bits.clear();
+        heap_bits.resize(words, 0);
+        validate_perm_bits(perm, n, heap_bits)
+    }
+}
+
+fn max_coord_magnitude(a: &[Vec3], b: &[Vec3]) -> f64 {
+    a.iter()
+        .chain(b)
+        .flat_map(|v| [v.x.abs(), v.y.abs(), v.z.abs()])
+        .fold(0.0_f64, f64::max)
+}
+
+/// Exact smallest non-negative `f64` cutoff `limit_sq` (or `f64::INFINITY`)
+/// such that `(sum_sq / count).sqrt() >= threshold` holds iff
+/// `sum_sq >= limit_sq` for finite `sum_sq >= 0.0`.
+///
+/// Monotonicity of IEEE-754 division and square root guarantees an exact single
+/// bit-boundary over `0..=f64::MAX`, matching `(sum_sq / count).sqrt() >= threshold`
+/// bit-for-bit across subnormals, normals, and threshold ties.
+fn exact_threshold_sq_cutoff(threshold: f64, count: f64) -> f64 {
+    if threshold <= 0.0 {
+        return 0.0;
+    }
+    if !threshold.is_finite() {
+        return f64::INFINITY;
+    }
+    let max_bits = f64::MAX.to_bits();
+    if (f64::MAX / count).sqrt() < threshold {
+        return f64::INFINITY;
+    }
+    let hits = |bits: u64| -> bool { (f64::from_bits(bits) / count).sqrt() >= threshold };
+    let approx = threshold * threshold * count;
+    if approx.is_finite() {
+        let mut bits = approx.to_bits().min(max_bits);
+        for _ in 0..16 {
+            if bits > 0 && hits(bits - 1) {
+                bits -= 1;
+            } else {
+                break;
+            }
+        }
+        for _ in 0..16 {
+            if !hits(bits) && bits < max_bits {
+                bits += 1;
+            } else {
+                break;
+            }
+        }
+        if hits(bits) && (bits == 0 || !hits(bits - 1)) {
+            return f64::from_bits(bits);
+        }
+    }
+    let mut lo = 0_u64;
+    let mut hi = max_bits;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if hits(mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    f64::from_bits(lo)
+}
+
+fn coord_magnitude_and_centroid(a: &[Vec3], b: &[Vec3]) -> (f64, Vec3, f64) {
+    let mut magnitude = 0.0_f64;
+    let mut diff_sum = Vec3::ZERO;
+    let mut max_diff_coord = 0.0_f64;
+    for (&pa, &pb) in a.iter().zip(b) {
+        magnitude = magnitude
+            .max(pa.x.abs())
+            .max(pa.y.abs())
+            .max(pa.z.abs())
+            .max(pb.x.abs())
+            .max(pb.y.abs())
+            .max(pb.z.abs());
+        let d = pa - pb;
+        diff_sum = diff_sum + d;
+        max_diff_coord = max_diff_coord.max(d.x.abs()).max(d.y.abs()).max(d.z.abs());
+    }
+    (magnitude, diff_sum, max_diff_coord)
+}
+
+/// Conservative receptor-frame centroid lower bound. Since every permutation
+/// leaves `mean(b)` invariant in exact arithmetic, `RMSD >= ||mean(a - b)||`.
+/// Subtracting per-atom first cancels shared pocket translations; a conservative
+/// IEEE-754 rounding margin guarantees no near-threshold pose is ever false-rejected.
+fn centroid_rejects_from_stats(
+    count: f64,
+    magnitude: f64,
+    diff_sum: Vec3,
+    max_diff_coord: f64,
+    threshold: f64,
+) -> bool {
+    // Skip below 1e-150 so `norm_sq()` underflow to +0.0 cannot disagree with linear centroid norms.
+    if !threshold.is_finite() || threshold <= 1e-150 {
+        return false;
+    }
+    let sum_bound = 2.0 * count * magnitude;
+    if !sum_bound.is_finite() || sum_bound >= 1e150 {
+        return false;
+    }
+    let mean_diff = diff_sum * (1.0 / count);
+    if mean_diff
+        .x
+        .abs()
+        .max(mean_diff.y.abs())
+        .max(mean_diff.z.abs())
+        >= 1e150
+    {
+        return false;
+    }
+    let centroid_dist = mean_diff.norm();
+    let margin = 128.0 * f64::EPSILON * (count * (count * max_diff_coord + magnitude) + threshold);
+    centroid_dist.is_finite() && margin.is_finite() && centroid_dist > threshold + margin
+}
+
 /// Compute minimum heavy-atom RMSD over an explicit list of valid atom
 /// index permutations (`b[perm[i]]` corresponds to `a[i]`).
 pub fn automorphism_rmsd(
@@ -80,23 +250,31 @@ pub fn automorphism_rmsd(
         return Err(RmsdError::EmptyAutomorphisms);
     }
     let n = a.len();
+    let count = n as f64;
+    let magnitude = max_coord_magnitude(a, b);
+    let bound = 12.0 * magnitude * magnitude * count;
+    let safe_prune = bound.is_finite() && bound < 1e300;
+    let mut heap_bits = Vec::new();
     let mut best_sq = f64::INFINITY;
     for perm in permutations {
-        if perm.len() != n {
-            return Err(RmsdError::InvalidAutomorphism(
-                "automorphism permutation length mismatch",
-            ));
-        }
-        let mut seen = vec![false; n];
+        validate_permutation_slice(perm, n, &mut heap_bits)?;
         let mut sum_sq = 0.0;
-        for (i, &mapped) in perm.iter().enumerate() {
-            if mapped >= n || seen[mapped] {
-                return Err(RmsdError::InvalidAutomorphism(
-                    "automorphism is not a valid bijection",
-                ));
+        if safe_prune {
+            let mut pruned = false;
+            for (i, &mapped) in perm.iter().enumerate() {
+                sum_sq += (a[i] - b[mapped]).norm_sq();
+                if sum_sq >= best_sq {
+                    pruned = true;
+                    break;
+                }
             }
-            seen[mapped] = true;
-            sum_sq += (a[i] - b[mapped]).norm_sq();
+            if pruned {
+                continue;
+            }
+        } else {
+            for (i, &mapped) in perm.iter().enumerate() {
+                sum_sq += (a[i] - b[mapped]).norm_sq();
+            }
         }
         if !sum_sq.is_finite() {
             return Err(RmsdError::NonFiniteCoordinates);
@@ -105,17 +283,16 @@ pub fn automorphism_rmsd(
             best_sq = sum_sq;
         }
     }
-    Ok((best_sq / n as f64).sqrt())
+    Ok((best_sq / count).sqrt())
 }
 
 /// `Some(min RMSD)` over `permutations` exactly when that minimum is strictly
 /// below `threshold`, otherwise `None`.
 ///
 /// Equivalent to `automorphism_rmsd(..)` followed by an `rmsd < threshold`
-/// test, but each permutation stops accumulating once its partial sum cannot
-/// beat the best sum so far or the threshold. Partial sums of non-negative
-/// terms only grow, and the test evaluates the same `sqrt(sum / n)` expression,
-/// so pruning never changes the answer. Every permutation is still validated.
+/// test, using bit-exact squared threshold comparison, zero-allocation bitset
+/// permutation validation, conservative centroid lower-bound rejection, and
+/// partial-sum pruning.
 /// Coordinates large enough for a squared deviation to approach `f64::MAX`
 /// skip pruning and use [`automorphism_rmsd`], keeping its errors.
 pub fn automorphism_rmsd_below(
@@ -135,38 +312,29 @@ pub fn automorphism_rmsd_below(
     let count = n as f64;
     // Squared deviations beyond `f64::MAX` make pruned and full evaluation
     // disagree on errors, so such inputs take the unpruned path.
-    let magnitude = a
-        .iter()
-        .chain(b)
-        .flat_map(|v| [v.x.abs(), v.y.abs(), v.z.abs()])
-        .fold(0.0_f64, f64::max);
+    let (magnitude, diff_sum, max_diff_coord) = coord_magnitude_and_centroid(a, b);
     let bound = 12.0 * magnitude * magnitude * count;
     if !bound.is_finite() || bound >= 1e300 {
         let full = automorphism_rmsd(a, b, permutations)?;
         return Ok((full < threshold).then_some(full));
     }
-    let mut best_sq = f64::INFINITY;
-    let mut seen = vec![false; n];
+    let mut heap_bits = Vec::new();
     for perm in permutations {
-        if perm.len() != n {
-            return Err(RmsdError::InvalidAutomorphism(
-                "automorphism permutation length mismatch",
-            ));
-        }
-        seen.iter_mut().for_each(|s| *s = false);
-        for &mapped in perm {
-            if mapped >= n || seen[mapped] {
-                return Err(RmsdError::InvalidAutomorphism(
-                    "automorphism is not a valid bijection",
-                ));
-            }
-            seen[mapped] = true;
-        }
+        validate_permutation_slice(perm, n, &mut heap_bits)?;
+    }
+    if threshold <= 0.0
+        || centroid_rejects_from_stats(count, magnitude, diff_sum, max_diff_coord, threshold)
+    {
+        return Ok(None);
+    }
+    let mut best_sq = f64::INFINITY;
+    let mut limit_sq = exact_threshold_sq_cutoff(threshold, count);
+    for perm in permutations {
         let mut sum_sq = 0.0;
         let mut pruned = false;
         for (i, &mapped) in perm.iter().enumerate() {
             sum_sq += (a[i] - b[mapped]).norm_sq();
-            if sum_sq >= best_sq || (sum_sq / count).sqrt() >= threshold {
+            if sum_sq >= limit_sq {
                 pruned = true;
                 break;
             }
@@ -174,10 +342,8 @@ pub fn automorphism_rmsd_below(
         if pruned {
             continue;
         }
-        if !sum_sq.is_finite() {
-            return Err(RmsdError::NonFiniteCoordinates);
-        }
         best_sq = sum_sq;
+        limit_sq = sum_sq;
     }
     Ok(best_sq.is_finite().then(|| (best_sq / count).sqrt()))
 }
@@ -221,6 +387,28 @@ impl AutomorphismGroup {
         } else {
             "automorphism-capped-rmsd"
         }
+    }
+
+    /// Validate that `atom_count > 0`, `permutations` is non-empty, and every
+    /// permutation is a valid bijection over `0..atom_count`.
+    pub fn validate(&self) -> Result<(), RmsdError> {
+        if self.atom_count == 0 {
+            return Err(RmsdError::EmptyCoordinates);
+        }
+        if self.permutations.is_empty() {
+            return Err(RmsdError::EmptyAutomorphisms);
+        }
+        let mut heap_bits = Vec::new();
+        for perm in &self.permutations {
+            validate_permutation_slice(perm, self.atom_count, &mut heap_bits)?;
+        }
+        Ok(())
+    }
+
+    /// Prevalidate permutations once into a cache-friendly flat representation
+    /// for repeated threshold/RMSD queries without per-call validation.
+    pub fn to_validated(&self) -> Result<ValidatedAutomorphismGroup, RmsdError> {
+        ValidatedAutomorphismGroup::new(self)
     }
 
     /// Enumerate graph automorphisms preserving `labels` and undirected typed `bonds`
@@ -1210,6 +1398,143 @@ pub struct RmsdMeasurement {
     pub exact: bool,
 }
 
+/// Prevalidated, contiguous storage of an [`AutomorphismGroup`] so repeated
+/// RMSD / clustering queries skip per-call permutation validation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedAutomorphismGroup {
+    atom_count: usize,
+    exact: bool,
+    flat_perms: Vec<usize>,
+}
+
+impl ValidatedAutomorphismGroup {
+    pub fn new(group: &AutomorphismGroup) -> Result<Self, RmsdError> {
+        group.validate()?;
+        let mut flat_perms = Vec::with_capacity(group.permutations.len() * group.atom_count);
+        for perm in &group.permutations {
+            flat_perms.extend_from_slice(perm);
+        }
+        Ok(Self {
+            atom_count: group.atom_count,
+            exact: group.exact,
+            flat_perms,
+        })
+    }
+
+    pub fn atom_count(&self) -> usize {
+        self.atom_count
+    }
+
+    pub fn permutation_count(&self) -> usize {
+        self.flat_perms.len() / self.atom_count
+    }
+
+    pub fn is_exact(&self) -> bool {
+        self.exact
+    }
+
+    pub fn metric_name(&self) -> &'static str {
+        if self.exact {
+            "automorphism-exact-rmsd"
+        } else {
+            "automorphism-capped-rmsd"
+        }
+    }
+
+    fn check_coords(&self, a: &[Vec3], b: &[Vec3]) -> Result<(), RmsdError> {
+        if a.len() != self.atom_count || b.len() != self.atom_count {
+            return Err(RmsdError::LengthMismatch {
+                expected: self.atom_count,
+                actual: a.len().min(b.len()),
+            });
+        }
+        validate_coord_pair(a, b)
+    }
+
+    pub fn rmsd(&self, a: &[Vec3], b: &[Vec3]) -> Result<f64, RmsdError> {
+        self.check_coords(a, b)?;
+        let count = self.atom_count as f64;
+        let magnitude = max_coord_magnitude(a, b);
+        let bound = 12.0 * magnitude * magnitude * count;
+        let safe_prune = bound.is_finite() && bound < 1e300;
+        let mut best_sq = f64::INFINITY;
+        for perm in self.flat_perms.chunks_exact(self.atom_count) {
+            let mut sum_sq = 0.0;
+            if safe_prune {
+                let mut pruned = false;
+                for (i, &mapped) in perm.iter().enumerate() {
+                    sum_sq += (a[i] - b[mapped]).norm_sq();
+                    if sum_sq >= best_sq {
+                        pruned = true;
+                        break;
+                    }
+                }
+                if pruned {
+                    continue;
+                }
+            } else {
+                for (i, &mapped) in perm.iter().enumerate() {
+                    sum_sq += (a[i] - b[mapped]).norm_sq();
+                }
+            }
+            if !sum_sq.is_finite() {
+                return Err(RmsdError::NonFiniteCoordinates);
+            }
+            if sum_sq < best_sq {
+                best_sq = sum_sq;
+            }
+        }
+        Ok((best_sq / count).sqrt())
+    }
+
+    pub fn rmsd_below(
+        &self,
+        a: &[Vec3],
+        b: &[Vec3],
+        threshold: f64,
+    ) -> Result<Option<f64>, RmsdError> {
+        self.check_coords(a, b)?;
+        if threshold.is_nan() {
+            return Err(RmsdError::InvalidInput("RMSD threshold must not be NaN"));
+        }
+        let count = self.atom_count as f64;
+        let (magnitude, diff_sum, max_diff_coord) = coord_magnitude_and_centroid(a, b);
+        let bound = 12.0 * magnitude * magnitude * count;
+        if !bound.is_finite() || bound >= 1e300 {
+            let full = self.rmsd(a, b)?;
+            return Ok((full < threshold).then_some(full));
+        }
+        if threshold <= 0.0
+            || centroid_rejects_from_stats(count, magnitude, diff_sum, max_diff_coord, threshold)
+        {
+            return Ok(None);
+        }
+        let mut best_sq = f64::INFINITY;
+        let mut limit_sq = exact_threshold_sq_cutoff(threshold, count);
+        for perm in self.flat_perms.chunks_exact(self.atom_count) {
+            let mut sum_sq = 0.0;
+            let mut pruned = false;
+            for (i, &mapped) in perm.iter().enumerate() {
+                sum_sq += (a[i] - b[mapped]).norm_sq();
+                if sum_sq >= limit_sq {
+                    pruned = true;
+                    break;
+                }
+            }
+            if pruned {
+                continue;
+            }
+            best_sq = sum_sq;
+            limit_sq = sum_sq;
+        }
+        Ok(best_sq.is_finite().then(|| (best_sq / count).sqrt()))
+    }
+
+    pub fn is_below(&self, a: &[Vec3], b: &[Vec3], threshold: f64) -> Result<bool, RmsdError> {
+        Ok(self.rmsd_below(a, b, threshold)?.is_some())
+    }
+}
+
 /// `compute_rmsd(..).rmsd_angstrom < cutoff` without computing more than the
 /// comparison needs for symmetry-aware metrics.
 pub fn rmsd_is_below(
@@ -1363,17 +1688,34 @@ pub fn cluster_top_k<T: Clone + DiversePoseCandidate>(
     config: &ClusteringConfig,
 ) -> Result<Vec<T>, RmsdError> {
     let ordered = ordered_for_clustering(candidates, config)?;
+    let validated_group = match &config.metric {
+        RmsdMetric::SymmetryAware(group) if ordered.len() > 1 && config.max_modes > 1 => {
+            let expected_len = ordered[0].heavy_coords().len();
+            if expected_len != group.atom_count {
+                return Err(RmsdError::LengthMismatch {
+                    expected: group.atom_count,
+                    actual: expected_len,
+                });
+            }
+            Some(ValidatedAutomorphismGroup::new(group)?)
+        }
+        _ => None,
+    };
     let mut retained: Vec<T> = Vec::with_capacity(config.max_modes.min(ordered.len()));
     for candidate in ordered {
         let coords = candidate.heavy_coords();
         let mut distinct = true;
         for kept in &retained {
-            if rmsd_is_below(
-                coords,
-                kept.heavy_coords(),
-                &config.metric,
-                config.rmsd_cutoff,
-            )? {
+            let below = match &validated_group {
+                Some(group) => group.is_below(coords, kept.heavy_coords(), config.rmsd_cutoff)?,
+                None => rmsd_is_below(
+                    coords,
+                    kept.heavy_coords(),
+                    &config.metric,
+                    config.rmsd_cutoff,
+                )?,
+            };
+            if below {
                 distinct = false;
                 break;
             }
@@ -2016,6 +2358,549 @@ mod tests {
         assert_eq!(
             automorphism_rmsd(&a, &huge, &perms).is_err(),
             automorphism_rmsd_below(&a, &huge, &perms, 1.0).is_err()
+        );
+    }
+
+    /// Naive unoptimized reference corresponding to pre-O2 full permutation scan
+    /// without centroid lower-bound rejection, sqrt-free shortcut, or early exit.
+    fn oracle_automorphism_rmsd_unoptimized(
+        a: &[Vec3],
+        b: &[Vec3],
+        permutations: &[Vec<usize>],
+    ) -> Result<f64, RmsdError> {
+        validate_coord_pair(a, b)?;
+        if permutations.is_empty() {
+            return Err(RmsdError::EmptyAutomorphisms);
+        }
+        let n = a.len();
+        let mut best_sq = f64::INFINITY;
+        for perm in permutations {
+            if perm.len() != n {
+                return Err(RmsdError::InvalidAutomorphism(
+                    "automorphism permutation length mismatch",
+                ));
+            }
+            let mut seen = vec![false; n];
+            let mut sum_sq = 0.0;
+            for (i, &mapped) in perm.iter().enumerate() {
+                if mapped >= n || seen[mapped] {
+                    return Err(RmsdError::InvalidAutomorphism(
+                        "automorphism is not a valid bijection",
+                    ));
+                }
+                seen[mapped] = true;
+                sum_sq += (a[i] - b[mapped]).norm_sq();
+            }
+            if !sum_sq.is_finite() {
+                return Err(RmsdError::NonFiniteCoordinates);
+            }
+            if sum_sq < best_sq {
+                best_sq = sum_sq;
+            }
+        }
+        Ok((best_sq / n as f64).sqrt())
+    }
+
+    fn oracle_automorphism_rmsd_below_unoptimized(
+        a: &[Vec3],
+        b: &[Vec3],
+        permutations: &[Vec<usize>],
+        threshold: f64,
+    ) -> Result<Option<f64>, RmsdError> {
+        if permutations.is_empty() {
+            return Err(RmsdError::EmptyAutomorphisms);
+        }
+        if threshold.is_nan() {
+            return Err(RmsdError::InvalidInput("RMSD threshold must not be NaN"));
+        }
+        let full = oracle_automorphism_rmsd_unoptimized(a, b, permutations)?;
+        Ok((full < threshold).then_some(full))
+    }
+
+    /// Generate direct-product symmetry permutations (e.g. multiple phenyl/t-butyl rotors).
+    fn multi_rotor_perms(group_sizes: &[usize]) -> (usize, Vec<Vec<usize>>) {
+        let n: usize = group_sizes.iter().sum();
+        let mut perms = vec![(0..n).collect::<Vec<usize>>()];
+        let mut offset = 0usize;
+        for &g in group_sizes {
+            let mut next = Vec::with_capacity(perms.len() * g);
+            for p in &perms {
+                for shift in 0..g {
+                    let mut q = p.clone();
+                    for i in 0..g {
+                        q[offset + i] = offset + ((i + shift) % g);
+                    }
+                    next.push(q);
+                }
+            }
+            perms = next;
+            offset += g;
+        }
+        (n, perms)
+    }
+
+    #[test]
+    fn optimized_rmsd_matches_unoptimized_oracle_on_random_symmetric_and_edge_cases() {
+        let mut rng = Lcg(0x005e_ed02);
+        // 1. Symmetric multi-rotor ligands, threshold ties, sub-ULP boundaries, and pocket offsets.
+        for case in 0..600 {
+            let rotor_spec: &[usize] = match case % 5 {
+                0 => &[1, 2, 2],
+                1 => &[3, 2, 2],
+                2 => &[6, 2],
+                3 => &[2, 2, 2, 2],
+                _ => &[1, 4, 2],
+            };
+            let (n, perms) = multi_rotor_perms(rotor_spec);
+            let pocket_offset = if case % 4 == 0 {
+                Vec3::new(500.0, -300.0, 200.0)
+            } else if case % 4 == 1 {
+                Vec3::new(1e5, -2e5, 3e5)
+            } else {
+                Vec3::ZERO
+            };
+            let a_local = rng.coords(n, 4.0);
+            let a: Vec<Vec3> = a_local.iter().map(|&v| v + pocket_offset).collect();
+            let chosen = &perms[(case * 17) % perms.len()];
+            let b: Vec<Vec3> = match case % 6 {
+                // Pure translation right near 2.0 A to stress centroid tie boundary!
+                0 => {
+                    let shift = Vec3::new(
+                        2.0 / 3.0_f64.sqrt(),
+                        2.0 / 3.0_f64.sqrt(),
+                        2.0 / 3.0_f64.sqrt(),
+                    );
+                    a.iter()
+                        .enumerate()
+                        .map(|(i, _)| a[chosen[i]] + shift)
+                        .collect()
+                }
+                // Small internal noise + symmetry perm.
+                1 | 2 => a_local
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| {
+                        a[chosen[i]]
+                            + Vec3::new(rng.unit() - 0.5, rng.unit() - 0.5, rng.unit() - 0.5) * 1.2
+                    })
+                    .collect(),
+                // Coincident atoms!
+                3 => vec![a[0]; n],
+                // Far-apart poses triggering centroid fast-reject.
+                4 => a.iter().map(|&v| v + Vec3::new(5.5, -2.1, 1.3)).collect(),
+                // Random poses.
+                _ => rng
+                    .coords(n, 5.0)
+                    .into_iter()
+                    .map(|v| v + pocket_offset)
+                    .collect(),
+            };
+
+            let oracle_full = oracle_automorphism_rmsd_unoptimized(&a, &b, &perms).unwrap();
+            let fast_full = automorphism_rmsd(&a, &b, &perms).unwrap();
+            assert_eq!(
+                fast_full.to_bits(),
+                oracle_full.to_bits(),
+                "full rmsd mismatch case {case}"
+            );
+
+            let group = AutomorphismGroup {
+                atom_count: n,
+                permutations: perms.clone(),
+                exact: true,
+            };
+            let validated = ValidatedAutomorphismGroup::new(&group).unwrap();
+            assert_eq!(
+                validated.rmsd(&a, &b).unwrap().to_bits(),
+                oracle_full.to_bits(),
+                "validated full rmsd mismatch case {case}"
+            );
+
+            let full_bits = oracle_full.to_bits();
+            let mut thresholds = vec![
+                -1.0,
+                -0.0,
+                0.0,
+                f64::MIN_POSITIVE,
+                oracle_full * 0.5,
+                oracle_full,
+                f64::from_bits(full_bits.saturating_add(1)),
+                f64::from_bits(full_bits.saturating_add(2)),
+                oracle_full * 1.5,
+                2.0,
+                f64::INFINITY,
+            ];
+            if full_bits > 0 {
+                thresholds.push(f64::from_bits(full_bits - 1));
+                thresholds.push(f64::from_bits(full_bits.saturating_sub(2)));
+            }
+            for th in thresholds {
+                let oracle_below =
+                    oracle_automorphism_rmsd_below_unoptimized(&a, &b, &perms, th).unwrap();
+                let fast_below = automorphism_rmsd_below(&a, &b, &perms, th).unwrap();
+                let val_below = validated.rmsd_below(&a, &b, th).unwrap();
+                assert_eq!(
+                    fast_below.map(f64::to_bits),
+                    oracle_below.map(f64::to_bits),
+                    "below mismatch case {case} th={th:e}"
+                );
+                assert_eq!(
+                    val_below.map(f64::to_bits),
+                    oracle_below.map(f64::to_bits),
+                    "validated below mismatch case {case} th={th:e}"
+                );
+                assert_eq!(
+                    validated.is_below(&a, &b, th).unwrap(),
+                    oracle_below.is_some(),
+                    "is_below mismatch case {case} th={th:e}"
+                );
+            }
+        }
+
+        // 2. Large ligand > 256 atoms (heap-bitset fallback path) + coincident atoms + non-finite/NaN rejections.
+        let big_n = 265;
+        let big_perms = vec![
+            (0..big_n).collect::<Vec<_>>(),
+            (0..big_n).map(|i| (i + 1) % big_n).collect(),
+        ];
+        let big_a = rng.coords(big_n, 4.0);
+        let big_b: Vec<Vec3> = big_a
+            .iter()
+            .map(|&v| v + Vec3::new(0.05, 0.0, 0.0))
+            .collect();
+        let big_oracle = oracle_automorphism_rmsd_unoptimized(&big_a, &big_b, &big_perms).unwrap();
+        assert_eq!(
+            automorphism_rmsd(&big_a, &big_b, &big_perms)
+                .unwrap()
+                .to_bits(),
+            big_oracle.to_bits()
+        );
+        assert_eq!(
+            automorphism_rmsd_below(&big_a, &big_b, &big_perms, big_oracle).unwrap(),
+            None
+        );
+        assert_eq!(
+            automorphism_rmsd_below(
+                &big_a,
+                &big_b,
+                &big_perms,
+                f64::from_bits(big_oracle.to_bits() + 1)
+            )
+            .unwrap()
+            .map(f64::to_bits),
+            Some(big_oracle.to_bits())
+        );
+
+        let same_pts = vec![Vec3::new(1.0, 2.0, 3.0); 4];
+        let shifted_same = vec![Vec3::new(3.0, 2.0, 3.0); 4];
+        let small_perms = vec![vec![0, 1, 2, 3], vec![3, 2, 1, 0]];
+        assert_eq!(
+            automorphism_rmsd_below(&same_pts, &shifted_same, &small_perms, 2.0).unwrap(),
+            oracle_automorphism_rmsd_below_unoptimized(&same_pts, &shifted_same, &small_perms, 2.0)
+                .unwrap()
+        );
+        assert_eq!(
+            automorphism_rmsd_below(
+                &same_pts,
+                &shifted_same,
+                &small_perms,
+                f64::from_bits(2.0_f64.to_bits() + 1)
+            )
+            .unwrap()
+            .map(f64::to_bits),
+            oracle_automorphism_rmsd_below_unoptimized(
+                &same_pts,
+                &shifted_same,
+                &small_perms,
+                f64::from_bits(2.0_f64.to_bits() + 1)
+            )
+            .unwrap()
+            .map(f64::to_bits)
+        );
+
+        let mut nan_coords = same_pts.clone();
+        nan_coords[2].y = f64::NAN;
+        assert_eq!(
+            automorphism_rmsd_below(&nan_coords, &shifted_same, &small_perms, 10.0),
+            oracle_automorphism_rmsd_below_unoptimized(
+                &nan_coords,
+                &shifted_same,
+                &small_perms,
+                10.0
+            )
+        );
+        let mut inf_coords = same_pts.clone();
+        inf_coords[1].z = f64::INFINITY;
+        assert_eq!(
+            automorphism_rmsd_below(&same_pts, &inf_coords, &small_perms, 10.0),
+            oracle_automorphism_rmsd_below_unoptimized(&same_pts, &inf_coords, &small_perms, 10.0)
+        );
+        // Subnormal exactness check for exact_threshold_sq_cutoff.
+        let tiny_a = vec![Vec3::ZERO, Vec3::ZERO];
+        let tiny_b = vec![Vec3::new(f64::from_bits(10), 0.0, 0.0), Vec3::ZERO];
+        let tiny_p = vec![vec![0, 1], vec![1, 0]];
+        let tiny_full = oracle_automorphism_rmsd_unoptimized(&tiny_a, &tiny_b, &tiny_p).unwrap();
+        for bits in [
+            tiny_full.to_bits().saturating_sub(1),
+            tiny_full.to_bits(),
+            tiny_full.to_bits() + 1,
+        ] {
+            let th = f64::from_bits(bits);
+            assert_eq!(
+                automorphism_rmsd_below(&tiny_a, &tiny_b, &tiny_p, th)
+                    .unwrap()
+                    .map(f64::to_bits),
+                oracle_automorphism_rmsd_below_unoptimized(&tiny_a, &tiny_b, &tiny_p, th)
+                    .unwrap()
+                    .map(f64::to_bits)
+            );
+        }
+        // Invalid group rejected by ValidatedAutomorphismGroup::new and cluster_top_k.
+        let invalid_group = AutomorphismGroup {
+            atom_count: 2,
+            permutations: vec![vec![0, 1], vec![0, 0]],
+            exact: true,
+        };
+        assert!(ValidatedAutomorphismGroup::new(&invalid_group).is_err());
+
+        // High-symmetry cluster_top_k parity against unoptimized oracle.
+        let (sym_n, sym_perms) = multi_rotor_perms(&[3, 2, 2, 2]);
+        let sym_group = AutomorphismGroup {
+            atom_count: sym_n,
+            permutations: sym_perms.clone(),
+            exact: true,
+        };
+        let cands: Vec<DummyCandidate> = (0..120)
+            .map(|id| {
+                let pocket = if id % 4 == 0 {
+                    Vec3::new(12.0, -4.0, 2.0)
+                } else {
+                    Vec3::ZERO
+                };
+                let perm = &sym_perms[(id as usize) % sym_perms.len()];
+                let base = rng.coords(sym_n, 4.0);
+                let coords = (0..sym_n)
+                    .map(|i| base[perm[i]] + pocket + Vec3::new(0.15, -0.1, 0.05) * rng.unit())
+                    .collect();
+                DummyCandidate {
+                    id,
+                    chain: (id as usize) % 4,
+                    prop: id as usize,
+                    energy: -5.0 - 0.1 * (id as f64) - 0.5 * rng.unit(),
+                    coords,
+                }
+            })
+            .collect();
+        let cfg = ClusteringConfig {
+            rmsd_cutoff: 2.0,
+            max_modes: 16,
+            energy_window: None,
+            metric: RmsdMetric::SymmetryAware(sym_group),
+        };
+        let got = cluster_top_k(&cands, &cfg).unwrap();
+        let ordered = ordered_for_clustering(&cands, &cfg).unwrap();
+        let mut oracle_kept: Vec<DummyCandidate> = Vec::new();
+        for c in ordered {
+            let distinct = oracle_kept.iter().all(|k| {
+                oracle_automorphism_rmsd_below_unoptimized(
+                    &c.coords,
+                    &k.coords,
+                    &sym_perms,
+                    cfg.rmsd_cutoff,
+                )
+                .unwrap()
+                .is_none()
+            });
+            if distinct {
+                oracle_kept.push(c.clone());
+                if oracle_kept.len() == cfg.max_modes {
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            got.iter().map(|c| c.id).collect::<Vec<_>>(),
+            oracle_kept.iter().map(|c| c.id).collect::<Vec<_>>()
+        );
+
+        // Edge transitions flagged during audit: n=64/65/256/257 bitset boundaries,
+        // binary-search cutoff fallback when threshold^2 * count overflows, sum_bound >= 1e150,
+        // and max_modes == 1 invalid-group preservation.
+        for edge_n in [64usize, 65, 256, 257] {
+            let ea = vec![Vec3::ZERO; edge_n];
+            let eb = vec![Vec3::new(0.1, 0.0, 0.0); edge_n];
+            let mut dup = (0..edge_n).collect::<Vec<_>>();
+            dup[edge_n - 1] = 0;
+            let mut oob = (0..edge_n).collect::<Vec<_>>();
+            oob[edge_n - 1] = edge_n;
+            assert!(automorphism_rmsd_below(&ea, &eb, &[dup.clone()], 1.0).is_err());
+            assert!(automorphism_rmsd_below(&ea, &eb, &[oob.clone()], 1.0).is_err());
+            assert!(automorphism_rmsd(&ea, &eb, &[dup]).is_err());
+            assert!(automorphism_rmsd(&ea, &eb, &[oob]).is_err());
+        }
+        // threshold^2 * count overflows (> f64::MAX) while bound < 1e300 exercises binary search.
+        let a_huge_th = vec![Vec3::ZERO, Vec3::ZERO];
+        let b_huge_th = vec![Vec3::new(1.0, 0.0, 0.0), Vec3::ZERO];
+        let p2 = vec![vec![0, 1], vec![1, 0]];
+        let huge_th = 1e200_f64;
+        assert_eq!(
+            automorphism_rmsd_below(&a_huge_th, &b_huge_th, &p2, huge_th)
+                .unwrap()
+                .map(f64::to_bits),
+            oracle_automorphism_rmsd_below_unoptimized(&a_huge_th, &b_huge_th, &p2, huge_th)
+                .unwrap()
+                .map(f64::to_bits)
+        );
+        // sum_bound = 2*count*magnitude >= 1e150 fails centroid open cleanly while keeping exact result.
+        let a_big = vec![Vec3::new(1e148, 0.0, 0.0); 20];
+        let b_big = vec![Vec3::new(-1e148, 0.0, 0.0); 20];
+        let id20 = vec![(0..20).collect::<Vec<_>>()];
+        assert_eq!(
+            automorphism_rmsd_below(&a_big, &b_big, &id20, 1.0).unwrap(),
+            oracle_automorphism_rmsd_below_unoptimized(&a_big, &b_big, &id20, 1.0).unwrap()
+        );
+        // max_modes == 1 with ordered.len() > 1 preserves legacy skip without touching group.
+        let single_cfg = ClusteringConfig {
+            rmsd_cutoff: 2.0,
+            max_modes: 1,
+            energy_window: None,
+            metric: RmsdMetric::SymmetryAware(invalid_group),
+        };
+        let two_cands = &cands[..2];
+        assert_eq!(cluster_top_k(two_cands, &single_cfg).unwrap().len(), 1);
+    }
+
+    #[test]
+    #[ignore = "timing benchmark run explicitly in --release"]
+    fn bench_o2_automorphism_pruning_before_vs_after() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let mut rng = Lcg(0x0202_0202);
+        // 15 heavy atoms, 96 distinct automorphisms (no duplicate permutations).
+        let (n, perms_ext) = multi_rotor_perms(&[1, 6, 2, 2, 2, 2]);
+        let a_ref = rng.coords(n, 4.5);
+        // 160 candidates: 80% separated > 2.0 A, 20% near-duplicates.
+        let candidates: Vec<DummyCandidate> = (0..160)
+            .map(|id| {
+                let offset = if id % 5 == 0 {
+                    Vec3::ZERO
+                } else {
+                    Vec3::new((id as f64 % 7.0) * 1.6, -2.5, 1.8)
+                };
+                let p = &perms_ext[(id as usize) % perms_ext.len()];
+                let coords = (0..n)
+                    .map(|i| a_ref[p[i]] + offset + Vec3::new(0.2, 0.1, -0.1) * rng.unit())
+                    .collect();
+                DummyCandidate {
+                    id,
+                    chain: 0,
+                    prop: id as usize,
+                    energy: -10.0 + 0.05 * (id as f64),
+                    coords,
+                }
+            })
+            .collect();
+        let group = AutomorphismGroup {
+            atom_count: n,
+            permutations: perms_ext.clone(),
+            exact: true,
+        };
+        let cfg = ClusteringConfig {
+            rmsd_cutoff: 2.0,
+            max_modes: 12,
+            energy_window: None,
+            metric: RmsdMetric::SymmetryAware(group.clone()),
+        };
+
+        let iters = 200;
+        let t0 = Instant::now();
+        let mut oracle_count = 0usize;
+        for _ in 0..iters {
+            let ordered = ordered_for_clustering(&candidates, &cfg).unwrap();
+            let mut kept: Vec<&DummyCandidate> = Vec::new();
+            for c in ordered {
+                let distinct = kept.iter().all(|k| {
+                    oracle_automorphism_rmsd_below_unoptimized(
+                        &c.coords,
+                        &k.coords,
+                        &perms_ext,
+                        cfg.rmsd_cutoff,
+                    )
+                    .unwrap()
+                    .is_none()
+                });
+                if distinct {
+                    kept.push(c);
+                    if kept.len() == cfg.max_modes {
+                        break;
+                    }
+                }
+            }
+            oracle_count += black_box(kept.len());
+        }
+        let oracle_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let t1 = Instant::now();
+        let mut fast_count = 0usize;
+        for _ in 0..iters {
+            let kept = cluster_top_k(&candidates, &cfg).unwrap();
+            fast_count += black_box(kept.len());
+        }
+        let fast_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(oracle_count, fast_count);
+
+        // Also time direct pair threshold queries: unoptimized vs automorphism_rmsd_below vs ValidatedAutomorphismGroup.
+        let far_a = &candidates[0].coords;
+        let far_b = &candidates[1].coords;
+        let near_b: Vec<Vec3> = far_a
+            .iter()
+            .map(|&v| v + Vec3::new(0.4, 0.0, 0.0))
+            .collect();
+        let validated = ValidatedAutomorphismGroup::new(&group).unwrap();
+        let pair_iters = 5_000;
+        let tp0 = Instant::now();
+        let mut hits0 = 0usize;
+        for i in 0..pair_iters {
+            let b = if i % 2 == 0 { far_b } else { &near_b };
+            if oracle_automorphism_rmsd_below_unoptimized(far_a, b, &perms_ext, 2.0)
+                .unwrap()
+                .is_some()
+            {
+                hits0 += 1;
+            }
+        }
+        let pair_oracle_ms = tp0.elapsed().as_secs_f64() * 1000.0;
+
+        let tp1 = Instant::now();
+        let mut hits1 = 0usize;
+        for i in 0..pair_iters {
+            let b = if i % 2 == 0 { far_b } else { &near_b };
+            if automorphism_rmsd_below(far_a, b, &perms_ext, 2.0)
+                .unwrap()
+                .is_some()
+            {
+                hits1 += 1;
+            }
+        }
+        let pair_slice_ms = tp1.elapsed().as_secs_f64() * 1000.0;
+
+        let tp2 = Instant::now();
+        let mut hits2 = 0usize;
+        for i in 0..pair_iters {
+            let b = if i % 2 == 0 { far_b } else { &near_b };
+            if validated.is_below(far_a, b, 2.0).unwrap() {
+                hits2 += 1;
+            }
+        }
+        let pair_val_ms = tp2.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(hits0, hits1);
+        assert_eq!(hits0, hits2);
+
+        println!(
+            "O2_BENCH cluster_top_k(200x160x64perms): before_oracle={oracle_ms:.2}ms after={fast_ms:.2}ms speedup={:.2}x | pair_below(5000x64perms): before={pair_oracle_ms:.2}ms slice={pair_slice_ms:.2}ms validated={pair_val_ms:.2}ms speedup_validated={:.2}x",
+            oracle_ms / fast_ms.max(1e-9),
+            pair_oracle_ms / pair_val_ms.max(1e-9)
         );
     }
 }
