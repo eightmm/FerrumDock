@@ -106,6 +106,34 @@ impl Ad4AtomParameters {
 }
 
 impl Ad4AtomType {
+    /// Canonical AutoGrid affinity-map channel spelling for this AD4 type.
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::H => "H",
+            Self::HD => "HD",
+            Self::HS => "HS",
+            Self::C => "C",
+            Self::A => "A",
+            Self::N => "N",
+            Self::NA => "NA",
+            Self::NS => "NS",
+            Self::OA => "OA",
+            Self::OS => "OS",
+            Self::F => "F",
+            Self::Mg => "Mg",
+            Self::P => "P",
+            Self::SA => "SA",
+            Self::S => "S",
+            Self::Cl => "Cl",
+            Self::Ca => "Ca",
+            Self::Mn => "Mn",
+            Self::Fe => "Fe",
+            Self::Zn => "Zn",
+            Self::Br => "Br",
+            Self::I => "I",
+        }
+    }
+
     pub const fn parameters(self) -> Ad4AtomParameters {
         use Ad4AtomParameters as P;
         match self {
@@ -129,6 +157,47 @@ impl Ad4AtomType {
             Self::Br => P::new(4.33, 0.389, 42.5661, -0.00110),
             Self::I => P::new(4.72, 0.550, 55.0585, -0.00110),
         }
+    }
+}
+
+#[cfg(test)]
+mod atom_type_tests {
+    use super::Ad4AtomType;
+    use std::str::FromStr;
+
+    #[test]
+    fn canonical_codes_cover_every_type_and_keep_aliases() {
+        for (canonical, aliases) in [
+            ("H", &["H"][..]),
+            ("HD", &["HD"][..]),
+            ("HS", &["HS"][..]),
+            ("C", &["C"][..]),
+            ("A", &["A"][..]),
+            ("N", &["N"][..]),
+            ("NA", &["NA"][..]),
+            ("NS", &["NS"][..]),
+            ("OA", &["OA"][..]),
+            ("OS", &["OS"][..]),
+            ("F", &["F"][..]),
+            ("Mg", &["Mg", "MG"][..]),
+            ("P", &["P"][..]),
+            ("SA", &["SA"][..]),
+            ("S", &["S"][..]),
+            ("Cl", &["Cl", "CL"][..]),
+            ("Ca", &["Ca", "CA"][..]),
+            ("Mn", &["Mn", "MN"][..]),
+            ("Fe", &["Fe", "FE"][..]),
+            ("Zn", &["Zn", "ZN"][..]),
+            ("Br", &["Br", "BR"][..]),
+            ("I", &["I"][..]),
+        ] {
+            let kind = Ad4AtomType::from_str(canonical).unwrap();
+            assert_eq!(kind.code(), canonical);
+            for alias in aliases {
+                assert_eq!(Ad4AtomType::from_str(alias).unwrap(), kind);
+            }
+        }
+        assert!(Ad4AtomType::from_str("mg").is_err());
     }
 }
 

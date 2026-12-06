@@ -80,11 +80,11 @@ pub(super) fn score(
     for atom in &ligand.atoms {
         let label = atom.raw.raw_ad_type.as_str();
         let kind: Ad4AtomType = label.parse().map_err(CliError::execution)?;
-        channels.insert(format!("{kind:?}"), kind);
+        channels.insert(kind.code(), kind);
     }
     let mut affinity = Vec::new();
-    for (label, kind) in channels {
-        affinity.push((kind, read_map(&label)?));
+    for (channel, kind) in channels {
+        affinity.push((kind, read_map(channel)?));
     }
     let maps =
         Ad4MapSet::new(affinity, read_map("e")?, read_map("d")?).map_err(CliError::execution)?;

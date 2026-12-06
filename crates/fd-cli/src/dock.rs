@@ -3479,7 +3479,8 @@ impl PreparedDock {
 
     fn publish_manifest(&self, out: &Path, run: &RunManifestInput) -> Result<(), (u8, String)> {
         let text = format_manifest_json(run).map_err(exec_err)?;
-        write_atomic_artifact(out, "manifest.json", "json", text.as_bytes()).map_err(exec_err)?;
+        let manifest = write_atomic_artifact(out, "manifest.json", "json", text.as_bytes())
+            .map_err(exec_err)?;
         if let (Some(path), Some([rec, lig])) =
             (&self.cfg.opt_ins.parquet_dir, &self.parquet_sources)
         {
@@ -3490,7 +3491,13 @@ impl PreparedDock {
                 (&self.receptor, &self.receptor_bytes, rec),
                 (&self.ligand, &self.ligand_bytes, lig),
             )
-            .map_err(exec_err)?;
+            .map_err(|error| {
+                exec_err(format!(
+                    "native dock manifest published at {}. Could not complete Parquet dataset publication at {} ({error})",
+                    out.join(manifest.path).display(),
+                    path.display()
+                ))
+            })?;
         }
         Ok(())
     }

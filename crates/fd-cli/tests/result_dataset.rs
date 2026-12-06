@@ -13,7 +13,7 @@ fn invoke(args: &[&str]) -> Output {
         .unwrap()
 }
 
-fn dock(root: &Path, size: &str) -> Output {
+fn dock(root: &Path, size: &str, preview: &Path) -> Output {
     let fixture =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes/3ptb");
     invoke(&[
@@ -43,7 +43,7 @@ fn dock(root: &Path, size: &str) -> Output {
         "--out-dir",
         root.join("legacy").to_str().unwrap(),
         "--parquet-dir",
-        root.join("preview").to_str().unwrap(),
+        preview.to_str().unwrap(),
     ])
 }
 
@@ -55,13 +55,13 @@ fn open(path: &Path) -> ParquetRecordBatchReaderBuilder<fs::File> {
 fn native_parquet_preserves_geometry_sources_ranks_and_rejects_corruption() {
     let root = std::env::temp_dir().join(format!("fd-parquet-{}-success", std::process::id()));
     fs::create_dir(&root).unwrap();
-    let run = dock(&root, "20,20,20");
+    let preview = root.join("preview");
+    let run = dock(&root, "20,20,20", &preview);
     assert!(
         run.status.success(),
         "{}",
         String::from_utf8_lossy(&run.stderr)
     );
-    let preview = root.join("preview");
     let chunk = preview.join("chunks/000000");
     let poses = open(&chunk.join("poses.parquet"));
     let projection = ProjectionMask::roots(
@@ -166,7 +166,7 @@ fn native_parquet_preserves_geometry_sources_ranks_and_rejects_corruption() {
         assert!(!export().status.success());
         assert_eq!(fs::read_to_string(&dest).unwrap(), exported);
     }
-    assert_eq!(dock(&root, "20,20,20").status.code(), Some(2));
+    assert_eq!(dock(&root, "20,20,20", &preview).status.code(), Some(2));
     fs::write(chunk.join("poses.parquet"), b"invalid").unwrap();
     let result = inspect();
     assert!(!result.status.success());
@@ -174,18 +174,59 @@ fn native_parquet_preserves_geometry_sources_ranks_and_rejects_corruption() {
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn parquet_failure_reports_published_native_manifest() {
+    let root = std::env::temp_dir().join(format!("fd-parquet-{}-failure", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    // A dangling parent passes the new-destination check but cannot host staging.
+    let parent = root.join("dataset-parent");
+    std::os::unix::fs::symlink(root.join("missing"), &parent).unwrap();
+    let failure = fs::create_dir_all(&parent).unwrap_err();
+    let preview = parent.join("preview");
+    let run = dock(&root, "20,20,20", &preview);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+
+    let native = root.join("legacy");
+    let manifest = native.join("manifest.json");
+    assert_eq!(run.status.code(), Some(1), "{stderr}");
+    assert!(fs::read_to_string(&manifest)
+        .unwrap()
+        .contains("\"status\": \"completed\""));
+    for artifact in ["poses.pdbqt", "poses.sdf", "scores.tsv"] {
+        assert!(native.join(artifact).is_file());
+    }
+    assert!(!preview.exists());
+    fs::remove_dir_all(&root).unwrap();
+
+    assert!(
+        stderr.contains(&format!(
+            "native dock manifest published at {}",
+            manifest.display()
+        )),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "Could not complete Parquet dataset publication at {} ({failure})",
+            preview.display()
+        )),
+        "{stderr}"
+    );
+}
+
 #[test]
 fn no_pose_task_has_schema_correct_empty_pose_file() {
     let root = std::env::temp_dir().join(format!("fd-parquet-{}-empty", std::process::id()));
     fs::create_dir(&root).unwrap();
-    let run = dock(&root, "0.5,0.5,0.5");
+    let preview = root.join("preview");
+    let run = dock(&root, "0.5,0.5,0.5", &preview);
     assert_eq!(
         run.status.code(),
         Some(1),
         "{}",
         String::from_utf8_lossy(&run.stderr)
     );
-    let preview = root.join("preview");
     let result = invoke(&["inspect-results", preview.to_str().unwrap()]);
     assert!(
         result.status.success(),

@@ -188,6 +188,7 @@ quasi-Newton history. Count all trial evaluations. Hold inputs and scientific
 effort fixed, then compare quality at fixed wall time and time at matched quality.
 
 Run the CPU baseline.
+On a clean checkout, run `cargo fetch --locked` once before these offline checks.
 
 ```sh
 cargo fmt --all -- --check
