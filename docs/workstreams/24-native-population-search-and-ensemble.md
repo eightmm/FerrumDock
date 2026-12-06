@@ -31,10 +31,10 @@ CPU energy/gradient/optimizer execution.
   Blackwell run; not a full mixed global-search or screening measurement.
   screen currently packs identical topology and concurrent resident MC
   groups in separate streams, with static device sharding.
-- Work accounting still charges failed CSA/MC solves nominal 1 and LGA
-  planned cap (see csa.rs and lga.rs). Prior time-budget experiment
-  found discrepancies in 214/216 cases; benchmark guarded actual calls
-  independently. No claim of exact interrupted-work controller accounting.
+- The prior CPU time-budget experiment found accounting discrepancies
+  in 214/216 cases using legacy failure charges. It counted actual calls
+  independently. The counted CPU controllers now report this work through
+  the G01 and G01-b receipts below.
 - O18 external double ensembles validate two member sets and common
   frame/state, bounded pair/start ledger, per-receptor grid and direct
   CPU candidate ranking. 2x2 CPU/GPU equivalence test exists, not
@@ -57,6 +57,34 @@ and after enqueue, partial/failed local solve and cancellation; no extra
 retry or fallback. Reuse #23/#25 lease and quarantine implementation,
 not a new ownership primitive. Preserve existing exact fixed-work
 fixtures and stable MC seeded results.
+
+### G01-b CPU evidence
+
+CPU CSA and LGA settle the G01 per-start receipts against a shared
+evaluation budget. Known work remains available on incomplete batches,
+and unresolved reservations are withheld. Counted CPU LGA counts only
+started value evaluations and records failed value-only offspring as
+population rejections. Legacy LGA retains its batched evaluator interface
+and conservative failure charge. Population controllers check cancellation
+at dispatch boundaries. The local receipt exposes work even when a guard
+denies a call in the final batch.
+
+The shared CPU dock and screen path now propagates counted failures for
+MC, CSA, and LGA. The mixed-receipt regression distinguishes exact counts
+from lower bounds in task order and retains exact zero for a validation
+failure before dispatch. Population tests use independent counters for
+rejected trials, failed solves and value evaluations, and cancellation.
+
+On Rust 1.85.1 against baseline `1768da4`, fixed-work CPU docking produced
+byte-identical PDBQT, SDF and score TSV files with identical manifest
+effort and geometry for all six cases. Cases used opt00, symmetry RMSD,
+spacing 0.75 Å, exhaustiveness 2, 4 MC steps, a 64-call local limit and up
+to 4 modes. Each run made 8 proposals.
+
+| Fixture and settings | MC evaluations | CSA evaluations | LGA evaluations |
+| --- | ---: | ---: | ---: |
+| 3ptb, Vina, seed 42, one CPU thread | 527 | 678 | 140 |
+| 1stp, Vinardo, seed 43, two CPU threads | 412 | 426 | 52 |
 
 ## G02 — Device-resident common population primitives and explicit starts
 
