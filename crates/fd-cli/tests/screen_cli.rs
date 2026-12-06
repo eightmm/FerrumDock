@@ -100,7 +100,7 @@ fn cpu_screen_records_resolved_thread_budget_without_changing_task_identity() {
     let mut task_manifests = Vec::new();
     for (name, extra, threads, source) in [
         ("auto", &[][..], 1, "slurm-cpus-per-task"),
-        ("override", &["--cpu", "2"][..], 2, "explicit"),
+        ("override", &["--cpu-threads", "2"][..], 2, "explicit"),
     ] {
         let out_dir = dir.join(name);
         let output = Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
@@ -892,29 +892,21 @@ fn screen_validates_device_ordinals_before_running_anything() {
     let out_dir = dir.join("out");
     let manifest = write_manifest(&dir, &[task("a", "3ptb", "")]);
     for (extra, code, needle) in [
-        (&["--device-ordinals", "0,0"][..], 2, "duplicate"),
-        (&["--device-ordinals", "-1"], 2, "negative"),
-        (&["--device-ordinals", "0,-2"], 2, "negative"),
-        (&["--device-ordinals", ""], 2, "comma-separated integers"),
+        (&["--devices", "0,0"][..], 2, "duplicate"),
+        (&["--devices", "-1"], 2, "negative"),
+        (&["--devices", "0,-2"], 2, "negative"),
+        (&["--devices", ""], 2, "comma-separated integers"),
+        (&["--devices", "0,,1"], 2, "comma-separated integers"),
+        (&["--devices", "a"], 2, "comma-separated integers"),
+        (&["--devices", "99999999999"], 2, "comma-separated integers"),
         (
-            &["--device-ordinals", "0,,1"],
-            2,
-            "comma-separated integers",
-        ),
-        (&["--device-ordinals", "a"], 2, "comma-separated integers"),
-        (
-            &["--device-ordinals", "99999999999"],
-            2,
-            "comma-separated integers",
-        ),
-        (
-            &["--device-ordinals", "0", "--device-ordinal", "0"],
+            &["--devices", "0", "--device-ordinal", "0"],
             2,
             "mutually exclusive",
         ),
-        (&["--device-ordinals"], 2, "missing value"),
+        (&["--devices"], 2, "missing value"),
         // Valid list but not a CUDA run: rejected rather than ignored.
-        (&["--device-ordinals", "0"], 2, "only to --backend cuda"),
+        (&["--devices", "0"], 2, "only to --backend cuda"),
     ] {
         let mut args = vec!["--seed", "1"];
         args.extend_from_slice(extra);
@@ -948,32 +940,18 @@ fn multi_device_execution_errors_come_after_every_usage_error() {
     let man = manifest.as_str();
     for (args, needle) in [
         (
-            vec![
-                "--backend",
-                "cuda",
-                "--device-ordinals",
-                "0,999",
-                "--out-dir",
-                out,
-            ],
+            vec!["--backend", "cuda", "--devices", "0,999", "--out-dir", out],
             "--manifest",
         ),
         (
-            vec![
-                "--backend",
-                "cuda",
-                "--device-ordinals",
-                "0,999",
-                "--manifest",
-                man,
-            ],
+            vec!["--backend", "cuda", "--devices", "0,999", "--manifest", man],
             "--out-dir",
         ),
         (
             vec![
                 "--backend",
                 "cuda",
-                "--device-ordinals",
+                "--devices",
                 "0,999",
                 "--manifest",
                 man,
@@ -988,7 +966,7 @@ fn multi_device_execution_errors_come_after_every_usage_error() {
             vec![
                 "--backend",
                 "cuda",
-                "--device-ordinals",
+                "--devices",
                 "0,999",
                 "--manifest",
                 man,
@@ -1003,7 +981,7 @@ fn multi_device_execution_errors_come_after_every_usage_error() {
             vec![
                 "--backend",
                 "cuda",
-                "--device-ordinals",
+                "--devices",
                 "0,999",
                 "--manifest",
                 man,
@@ -1022,7 +1000,7 @@ fn multi_device_execution_errors_come_after_every_usage_error() {
     let (code, stderr) = run(&[
         "--backend",
         "cuda",
-        "--device-ordinals",
+        "--devices",
         "0,999",
         "--manifest",
         man,
@@ -1049,7 +1027,7 @@ fn multi_device_execution_errors_follow_manifest_and_effort_validation() {
         &[
             "--backend",
             "cuda",
-            "--device-ordinals",
+            "--devices",
             "0,999",
             "--local-evals",
             "4294967296",
@@ -1061,7 +1039,7 @@ fn multi_device_execution_errors_follow_manifest_and_effort_validation() {
     let output = screen(
         &bad_manifest,
         &out_dir,
-        &["--backend", "cuda", "--device-ordinals", "0,999"],
+        &["--backend", "cuda", "--devices", "0,999"],
     );
     assert_eq!(output.status.code(), Some(2));
     assert!(!out_dir.exists());
@@ -1070,7 +1048,7 @@ fn multi_device_execution_errors_follow_manifest_and_effort_validation() {
     let output = screen(
         &manifest,
         &out_dir,
-        &["--backend", "cuda", "--device-ordinals", "0,999"],
+        &["--backend", "cuda", "--devices", "0,999"],
     );
     assert_eq!(output.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&output.stderr);

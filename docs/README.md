@@ -43,7 +43,7 @@ checklist records the measured hardware and software boundaries.
 | Document | Current scope |
 | --- | --- |
 | [Prepared prefetch](prepared-prefetch.md) | PR #7 prepared-input worker, `--prep-prefetch`, `--host-budget-mib` and `--device-budget-mib` nominal credits |
-| [Multi-device runtime](multi-device-runtime.md) | PR #9 `--devices`/`--device-ordinals`, thread-owned CUDA sessions, deterministic static shards and manifest-order ledger. Physical 2+ GPU tests remain pending |
+| [Multi-device runtime](multi-device-runtime.md) | PR #9 `--devices`, thread-owned CUDA sessions, deterministic static shards and manifest-order ledger. Physical 2+ GPU tests remain pending |
 | [Output worker](output-worker.md) | PR #11 `--output-worker`, bounded handoff and write acknowledgements |
 | [Raw preparation bridge](raw-preparation-bridge.md) | PR #8 standalone `tools/prepare_input.py` for selected PDB and SDF/SMILES with pinned RDKit/Meeko |
 | [External benchmark runner](external-benchmark-runner.md) | PR #10 `benchmarks/compare_engines.py` for prepared single-complex latency against local engines |
@@ -89,7 +89,7 @@ Wave H–N and baseline `53b663e` library, protocol, benchmark and CLI additions
 are listed in the [project module inventory](../PROJECT.md#workspace-and-implementation-evidence);
 the CLI exposes multi-seed `dock` (`--seeds`/`--num-seeds`), exact-parity
 homogeneous GPU batch packing in `dock` and `screen`, parallel active-type FP64
-CPU grids and parallel CPU local search (`--cpu-threads`/`--cpu`), default
+CPU grids and parallel CPU local search (`--cpu-threads`), default
 `dof-scaled-v1` `--mc-steps auto`/`--local-evals auto` budgets, `dock --refine-direct`
 / `--refine-top-k`, `screen --refine-direct`/`--refine-top-k`, prepared CPU evaluators (outputs byte-identical, 3.5–15.7× CPU `dock` wall time; [addendum](../benchmarks/unidock_comparison_report.md)), manifest `pose_geometry` and multi-seed `ensemble_poses`, `score-complex --scoring ferrum-s0` ([FerrumScore](ferrumscore-effdock.md)), opt-in `--resident-mc` on `dock` and `screen`, raw
 inspection, `prepare-input` and AD4 pair scoring. Wave O21 adds internal solver

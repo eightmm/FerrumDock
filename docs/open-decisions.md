@@ -146,8 +146,8 @@ verification. `rescore` uses `manifest.json` as the trust anchor for SHA-256
 and byte checks on `scores.tsv` and `poses.pdbqt`.
 [CLI and artifact integrity](cli-and-artifacts.md#5-failure-cancellation-and-output-integrity)
 
-Baseline `e684a00` integrates PRs #7/#9/#11. `--device-ordinals` and
-`--devices` are aliases. One ordinal selects a single device. Multiple
+Baseline `e684a00` integrates PRs #7/#9/#11. Use `--devices` to select CUDA
+ordinals. One ordinal selects a single device. Multiple
 visible ordinals use static shards and thread-owned sessions with
 manifest-order aggregation. Host budget is nominal and divided by the
 number of selected devices. `--prep-prefetch` and `--output-worker` opt in

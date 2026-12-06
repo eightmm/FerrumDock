@@ -92,7 +92,7 @@ const DOCK_USAGE: &str = "  ferrumdock dock --receptor PATH --ligand PATH
                   [--seed N] [--num-seeds N] [--seeds S1,S2,...]
                   [--parquet-dir NEW_DIR]
                   [--exhaustiveness N] [--num-modes N]
-                  [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N | --cpu N]
+                  [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N]
                   [--search-strategy mc|lga|csa] [--rmsd-metric direct|symmetry]
                   [--device-ordinal N] [--spacing ANGSTROM]
                   [--refine-direct none|rescore|minimize] [--refine-top-k N]
@@ -107,14 +107,14 @@ const DOCK_USAGE: &str = "  ferrumdock dock --receptor PATH --ligand PATH
                   [--ensemble-stage1-starts N --ensemble-stage2-starts N
                    --ensemble-stage2-pairs N --ensemble-exploratory-pairs N]
                   [--backend cpu|cuda] [--device-ordinal N | --devices LIST]
-                  [--spacing ANGSTROM] [--num-modes N] [--seed N] [--cpu-threads N | --cpu N]
+                  [--spacing ANGSTROM] [--num-modes N] [--seed N] [--cpu-threads N]
 ";
 
 const SCREEN_USAGE: &str = "  ferrumdock screen --manifest PATH --out-dir DIR [--backend cpu|cuda]
                   [--preset legacy@1]
                   [--scoring vina|vinardo] [--search-strategy mc|lga|csa]
                   [--rmsd-metric direct|symmetry] [--seed N] [--exhaustiveness N] [--num-modes N]
-                  [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N | --cpu N]
+                  [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N]
                   [--spacing ANGSTROM] [--refine-direct none|rescore|minimize] [--refine-top-k N]
                   [--device-ordinal N | --devices N[,N...]]
                   [--host-budget-mib N] [--device-budget-mib N] [--overwrite]
@@ -1554,6 +1554,14 @@ fn demo(args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
+fn unknown_option(key: &str, removed: &[(&str, &str)]) -> String {
+    let message = format!("unknown option '{key}'; use --help");
+    match removed.iter().find(|(old, _)| *old == key) {
+        Some((_, replacement)) => format!("{message}\nHint: use {replacement} instead."),
+        None => message,
+    }
+}
+
 #[derive(Default)]
 struct Options {
     values: BTreeMap<String, String>,
@@ -1562,6 +1570,15 @@ struct Options {
 
 impl Options {
     fn parse(args: &[String], valued: &[&str], switches: &[&str]) -> Result<Self, CliError> {
+        Self::parse_with_removed(args, valued, switches, &[])
+    }
+
+    fn parse_with_removed(
+        args: &[String],
+        valued: &[&str],
+        switches: &[&str],
+        removed: &[(&str, &str)],
+    ) -> Result<Self, CliError> {
         let mut result = Self::default();
         let mut items = args.iter();
         while let Some(key) = items.next() {
@@ -1577,9 +1594,7 @@ impl Options {
             } else if switches.contains(&key.as_str()) {
                 result.switches.insert(key.clone());
             } else {
-                return Err(CliError::usage(format!(
-                    "unknown option '{key}'; use --help"
-                )));
+                return Err(CliError::usage(unknown_option(key, removed)));
             }
         }
         Ok(result)

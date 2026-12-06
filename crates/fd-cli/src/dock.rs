@@ -6959,6 +6959,9 @@ type ParsedDockArgs = (
     Option<RefinementSelection>,
 );
 
+pub(crate) const REMOVED_DOCK_OPTIONS: &[(&str, &str)] =
+    &[("--cpu", "--cpu-threads"), ("--out", "--out-dir")];
+
 fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)> {
     let valued = [
         "--receptor",
@@ -6976,7 +6979,6 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         "--mc-steps",
         "--local-evals",
         "--cpu-threads",
-        "--cpu",
         "--search-strategy",
         "--rmsd-metric",
         "--optimizer",
@@ -6990,7 +6992,6 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         "--cuda-mapping",
         "--device-ordinal",
         "--spacing",
-        "--out",
     ];
     let switches = ["--overwrite", "--resident-mc", "--device-diversity"];
     let mut values: BTreeMap<String, String> = BTreeMap::new();
@@ -7006,16 +7007,11 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
                 .next()
                 .filter(|v| !v.starts_with("--"))
                 .ok_or_else(|| usage_err(format!("missing value for '{key}'")))?;
-            if key == "--out" {
-                return Err(usage_err(
-                    "single-file --out is not implemented; use --out-dir DIR",
-                ));
-            }
             values.insert(key.clone(), val.clone());
         } else if switches.contains(&key.as_str()) {
             flag_set.insert(key.clone());
         } else {
-            return Err(usage_err(format!("unknown option '{key}'; use --help")));
+            return Err(usage_err(crate::unknown_option(key, REMOVED_DOCK_OPTIONS)));
         }
     }
 
@@ -7225,7 +7221,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         "--local-evals",
         BudgetValue::Auto,
     )?;
-    let cpu_budget = parse_cpu_thread_budget(values.get("--cpu-threads"), values.get("--cpu"))?;
+    let cpu_budget = parse_cpu_thread_budget(values.get("--cpu-threads"))?;
 
     let spacing = match values.get("--spacing") {
         Some(raw) => raw
@@ -7305,21 +7301,13 @@ pub(crate) fn parse_pos_usize(
 
 pub(crate) fn parse_cpu_thread_budget(
     cpu_threads: Option<&String>,
-    cpu: Option<&String>,
 ) -> Result<CpuThreadBudget, (u8, String)> {
-    let explicit_threads = |raw: &str, flag| {
-        parse_bounded_threads(raw, flag).map(|threads| CpuThreadBudget {
-            threads,
+    match cpu_threads {
+        Some(raw) => Ok(CpuThreadBudget {
+            threads: parse_bounded_threads(raw, "--cpu-threads")?,
             source: CpuThreadSource::Explicit,
-        })
-    };
-    match (cpu_threads, cpu) {
-        (Some(_), Some(_)) => Err(usage_err(
-            "--cpu-threads and --cpu are aliases; pass only one",
-        )),
-        (Some(raw), None) => explicit_threads(raw, "--cpu-threads"),
-        (None, Some(raw)) => explicit_threads(raw, "--cpu"),
-        (None, None) => Ok(default_cpu_thread_budget()),
+        }),
+        None => Ok(default_cpu_thread_budget()),
     }
 }
 
@@ -8715,14 +8703,6 @@ mod tests {
         assert_eq!(exp.cpu_budget.threads, 4);
         assert_eq!(exp.cpu_budget.source, CpuThreadSource::Explicit);
 
-        let alias = parse_dock_args(&base_args(&["--cpu", "2"])).unwrap();
-        assert_eq!(alias.cpu_budget.threads, 2);
-        assert_eq!(alias.cpu_budget.source, CpuThreadSource::Explicit);
-
-        let conflict = parse_dock_args(&base_args(&["--cpu", "2", "--cpu-threads", "4"]))
-            .err()
-            .unwrap();
-        assert_eq!(conflict.0, 2);
         let zero = parse_dock_args(&base_args(&["--cpu-threads", "0"]))
             .err()
             .unwrap();

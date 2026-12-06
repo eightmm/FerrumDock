@@ -185,7 +185,7 @@ NVIDIA RTX PRO 6000 Blackwell Max-Q (compute capability 12.0), driver
   [CR-08 report](benchmarks/cr08_rust_vs_cpp_report.md)
 - **CPU optimization and DOF-scaled `auto` budgets (`53b663e`).**
   Parallel active-ligand-type FP64 grid builds (`build_for_ligand_types`) and
-  parallel CPU chain optimization (`--cpu-threads` / `--cpu`) preserve
+  parallel CPU chain optimization (`--cpu-threads`) preserve
   bit-for-bit FP64 parity while speeding up fixed `8×16×128` CPU release docking
   (`seed=42`, `spacing=0.375`, `vina`/`opt00`) by **8.6–12.7×** (from
   `5,651.5–6,914.4 ms` down to `546.8–901.1 ms` at `--cpu-threads 8` and

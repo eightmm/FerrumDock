@@ -60,11 +60,11 @@ candidate generation, parent selection and the search ledger.
   `--optimizer` pins that solver and its existing size limits. Search effort defaults to `--mc-steps auto` (`dof-scaled-v1`:
   `(24 + heavy_atoms + 12 * active_torsions).clamp(32, 512)`) and
   `--local-evals auto` (`(96 + 16 * active_torsions).clamp(128, 384)`), or
-  accepts positive integers to override either budget. CPU docking and CPU
-  grid construction use `--cpu-threads N` or `--cpu N`. By default, the thread
+  accepts positive integers to override either budget. Use `--cpu-threads N` to
+  set the thread budget for CPU docking and grid construction. By default, the
   budget is the smallest available CPU limit from Slurm, Linux cgroup quotas,
-  process affinity, and Rust's `available_parallelism()`. The budget is
-  capped at 1024 threads and defaults to one thread when no limit is available.
+  process affinity, and Rust's `available_parallelism()`. The budget is capped
+  at 1024 threads and defaults to one thread when no limit is available.
   `SLURM_CPUS_ON_NODE` describes the allocation on the node. In a multi-task
   step without `SLURM_CPUS_PER_TASK`, task affinity, or a per-task cgroup limit,
   each process can resolve the same node-wide budget.
@@ -136,7 +136,7 @@ candidate generation, parent selection and the search ledger.
   task paths resolve from the manifest's directory. Task-level seeds and work
   limits (integers or `"auto"` for `mc_steps` and `local_evals`) override the
   corresponding batch CLI defaults. Screen uses the same allocation-aware
-  CPU budget and `--cpu-threads N` (`--cpu N`) overrides as `dock`. The screen
+  CPU budget and `--cpu-threads N` override as `dock`. The screen
   batch and CPU task manifests record the resolved count and limiting source under
   `configuration.cpu_threads` and `configuration.cpu_threads_source`. An
   override is recorded as `explicit`.
@@ -400,7 +400,7 @@ ferrumdock dock --receptor-ensemble PATH --ligand-ensemble PATH \
   [--ensemble-stage2-pairs N] [--ensemble-exploratory-pairs N] \
   [--seed N] [--spacing A] [--num-modes N] \
   [--backend cpu|cuda] [--device-ordinal N | --devices LIST] \
-  [--cpu-threads N | --cpu N]
+  [--cpu-threads N]
 ```
 
 Work limits and allocation quotas are positive integers. Equal allocation
@@ -416,7 +416,7 @@ without a Stage 1 rank. Unfilled exploratory slots return to
 eligible ranked work. Each promoted pair receives `--ensemble-stage2-starts`
 new starts. The reservation covers both stages and the ledger charges actual
 effort per start. `--device-ordinal` is CUDA-only, while
-`--cpu-threads`/`--cpu` are CPU-only. The path uses Vina `opt00` with
+`--cpu-threads` is CPU-only. The path uses Vina `opt00` with
 host-controlled Monte Carlo by default. CUDA `--resident-mc` packs explicit starts
 from the same pair and evolves each chain with device RNG. The manifest records
 `resident-mc` and its RNG policy. Both modes use the same seed derivation,
@@ -530,9 +530,9 @@ The device workspace estimate includes XYZ, ranks, slot and decision buffers.
 ### Screening device selection
 
 CUDA execution requires a supported build, driver and device. Unavailable CUDA
-terminates without CPU fallback. `screen --device-ordinals` (alias `--devices`)
-requires CUDA and accepts a comma-separated list of unique, non-negative
-integers. Pass one list flag or `--device-ordinal`. One ordinal selects the
+terminates without CPU fallback. `screen --devices` requires CUDA and accepts
+a comma-separated list of unique, non-negative integers. Pass either `--devices`
+or `--device-ordinal`. One ordinal selects the
 single-device path. Two or more visible ordinals default to deterministic static
 shards. With `--device-schedule dynamic`, each available worker takes a bounded
 window from the shared queue. Each worker owns its CUDA session, grid cache and

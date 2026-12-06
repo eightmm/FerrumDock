@@ -1,6 +1,6 @@
 # Experimental device-local multi-GPU screen runtime (FD-011)
 
-`screen --devices` and `--device-ordinals` select CUDA ordinals. With two or
+`screen --devices` selects CUDA ordinals. With two or
 more selected ordinals, each nonempty shard runs the single-device screening
 loop on a Rust thread that constructs and owns its CUDA session, receptor grid
 cache and local optimizer workspaces. CUDA handles stay on their creating

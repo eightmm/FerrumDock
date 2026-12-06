@@ -41,7 +41,7 @@ for chemistry/scoring work. Inspect the current source and repository status
 before assuming a task is complete. Check `cargo run -p fd-cli -- status` and
 `cargo run -p fd-cli -- --help`. The `dock` parser and top-level help expose
 `--refine-direct none|rescore|minimize`, `--refine-top-k N` (also on `screen`), `--seeds`/`--num-seeds`,
-`--mc-steps N|auto`, `--local-evals N|auto`, `--cpu-threads N | --cpu N`,
+`--mc-steps N|auto`, `--local-evals N|auto`, `--cpu-threads N`,
 `--cuda-mapping auto|thread|warp`, and `--resident-mc`.
 
 The synthetic optimizer demo and pair-scoring command check development plumbing. They are not docking benchmarks. Build and tests should work on a machine without CUDA. Device-dependent checks belong in the explicit GPU suite.
@@ -77,7 +77,7 @@ All paths marked *planned* are proposed destinations, not existing implementatio
 | FD-008 | Real docking CLI and baseline validation | FD-007 | `fd-cli` (`dock`, `writer`, `manifest`), `dock_real_pdb` | Experimental CPU/CUDA `dock`, Vina/Vinardo, optional CPU final direct refinement (Q-007), and [FD-008.04 86-run PyPI Vina 1.2.7 comparison](../benchmarks/fd008_upstream_comparison.md) |
 | FD-009 | Controlled optimizer comparisons | FD-008 | `fd-cuda` (`fd009_optimizer_bench`), `benchmarks/` | Blackwell measurements include symmetry-corrected RMSD, three seeds and history ablation. `opt00` remains the default. [Report](../benchmarks/fd009_optimizer_report.md) |
 | FD-010 | Batched screening and scheduling | FD-008 | `fd-optim` (`scheduler`, `streaming`), `fd-cli` (`screen`), `fd-cuda::cross_ligand` | CLI bucketing and stage timings measured on one device. The shared-grid CUDA solver has separate library coverage. [Single-device report](../benchmarks/fd010_screening_report.md) |
-| FD-011 | Receptor heterogeneity and multi-GPU | FD-010 | `fd-cuda::multi_gpu`, `fd-cli` (`screen`) | Pool implemented with live single-GPU and simulated 2/4-device tests. `screen --devices` / `--device-ordinals` validates selected ordinals before dispatching static CUDA shards. Live validation on 2+ physical GPUs, dynamic scheduling and scaling measurements remain open. [Runtime](multi-device-runtime.md) |
+| FD-011 | Receptor heterogeneity and multi-GPU | FD-010 | `fd-cuda::multi_gpu`, `fd-cli` (`screen`) | Pool implemented with live single-GPU and simulated 2/4-device tests. `screen --devices` validates selected ordinals before dispatching static CUDA shards. Live validation on 2+ physical GPUs, dynamic scheduling and scaling measurements remain open. [Runtime](multi-device-runtime.md) |
 | FD-012 | External rescoring adapter (retired) | FD-008 | Removed in PR `#45` | Historical `ferrumdock rescore` subprocess command retired in PR `#45`; classical empirical docking and native `--refine-direct` retained |
 | CR-00..CR-08 | Gated CUDA Rust migration workstream cross-cutting FD-004/006/007/009/010/011/013 | FD-004, FD-006 | [`cuda-rust-migration.md`](cuda-rust-migration.md) | **Wave O17 uses bundled Rust PTX as the sole CUDA backend.** Multi-complex FD-009 scale profiling and remaining CR-08 validation are open. [Q-023](open-decisions.md) |
 | FD-013 | Initial supported release, environment matrix and packaging | FD-008, toolchain work begins with FD-004 | `docs/release-checklist.md`, CI | Checklist current. License (`D-015`/`Q-019`) and packaging remain open |
@@ -361,13 +361,13 @@ Blackwell Max-Q (CC 12.0, driver 580.178.04), and bundled PTX. The
   [gateway](../crates/fd-chem/src/gateway.rs), [preparation runner](../crates/fd-chem/src/prep_adapter.rs)
 
 **Wave G1 (`285db4f`)** expanded raw-input inspection, added `prepare-input`,
-`rescore`, `score-pair --ad4` and `screen --device-ordinals` in `crates/fd-cli`,
+`rescore`, `score-pair --ad4` and screen CUDA ordinal selection in `crates/fd-cli`,
 and added the existing `dock --refine-direct` option to top-level help.
 The CPU verification includes subprocess stub tests for `prepare-input` and
 `rescore`, the typed AD4 CPU pair path, and raw-format inspection. Both SDF
 versions use `--format sdf`. XYZ remains `inspected-only` without preparation
 policy enforcement because it carries no chain, bond or model state.
-At the Wave G1 revision, `screen --device-ordinals` used `MultiGpuConfig` for
+At the Wave G1 revision, screen ordinal selection used `MultiGpuConfig` for
 pre-run validation. One ordinal selected the single-device CUDA path, and a
 valid list of two or more exited with code 1 before any task ran. The current
 runtime dispatches static shards for two or more visible ordinals. Vina/Vinardo

@@ -20,7 +20,7 @@ def check(binary, temp):
     subprocess.run([
         binary, "dock", "--receptor", fixture / "receptor.fdmol",
         "--ligand", fixture / "ligand.fdmol", "--box-json", fixture / "box.json",
-        "--out-dir", legacy, "--parquet-dir", dataset, "--cpu", "1",
+        "--out-dir", legacy, "--parquet-dir", dataset, "--cpu-threads", "1",
         "--seed", "42", "--exhaustiveness", "2", "--mc-steps", "2",
         "--local-evals", "48", "--spacing", "1", "--num-modes", "2",
     ], check=True)
