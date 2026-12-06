@@ -110,6 +110,11 @@ impl NativeTorsions {
                 .iter()
                 .any(|neighbor| matches!(orders[neighbor.bond], Double | Triple))
         };
+        let has_triple_bond = |index: usize| {
+            adjacency[index]
+                .iter()
+                .any(|neighbor| orders[neighbor.bond] == Triple)
+        };
         let is_amide = |carbon: usize, nitrogen: usize| {
             element[carbon] == "C"
                 && element[nitrogen] == "N"
@@ -127,6 +132,8 @@ impl NativeTorsions {
                     && element[b] != "H"
                     && has_heavy_substituent(a, b)
                     && has_heavy_substituent(b, a)
+                    && !has_triple_bond(a)
+                    && !has_triple_bond(b)
                     && !(has_multiple_bond(a) && has_multiple_bond(b))
                     && !is_amide(a, b)
                     && !is_amide(b, a)
