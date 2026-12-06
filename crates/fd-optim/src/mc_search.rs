@@ -287,6 +287,70 @@ pub struct LocalOptOutcome {
     pub termination: LocalTermination,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LocalOptWork {
+    pub energy_only_evaluations: usize,
+    pub joint_evaluations: usize,
+    pub other_evaluations: usize,
+}
+
+impl LocalOptWork {
+    pub fn joint(joint_evaluations: usize) -> Self {
+        Self {
+            joint_evaluations,
+            ..Self::default()
+        }
+    }
+
+    fn checked_total(self) -> Option<usize> {
+        self.joint_evaluations
+            .checked_add(self.energy_only_evaluations)?
+            .checked_add(self.other_evaluations)
+    }
+}
+
+/// A local solve's result and work, including calls that returned errors.
+/// For indeterminate completion, work is a lower bound.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CountedLocalOptResult {
+    pub result: Result<LocalOptOutcome, SearchError>,
+    pub work: LocalOptWork,
+    indeterminate: bool,
+}
+
+impl CountedLocalOptResult {
+    pub fn complete(result: Result<LocalOptOutcome, SearchError>, work: LocalOptWork) -> Self {
+        Self {
+            result,
+            work,
+            indeterminate: false,
+        }
+    }
+
+    pub fn indeterminate(error: SearchError, known_work: LocalOptWork) -> Self {
+        Self {
+            result: Err(error),
+            work: known_work,
+            indeterminate: true,
+        }
+    }
+
+    pub fn is_indeterminate(&self) -> bool {
+        self.indeterminate
+    }
+
+    fn from_legacy_result(result: Result<LocalOptOutcome, SearchError>) -> Self {
+        match result {
+            Ok(outcome) => {
+                let work = LocalOptWork::joint(outcome.evaluations);
+                Self::complete(Ok(outcome), work)
+            }
+            // Unmigrated batch overrides retain their historical failure charge.
+            Err(error) => Self::complete(Err(error), LocalOptWork::joint(1)),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct LocalOptConfig {
     pub variant: OptimizerVariant,
@@ -539,6 +603,7 @@ pub struct SearchConfig {
     /// fallback. `None` preserves each strategy's existing initialization.
     pub initial_poses: Option<Vec<Pose>>,
     /// Optional strict global joint-evaluation budget partitioned across chains before launch.
+    /// MC charges all work categories reported by counted local solves to this budget.
     pub max_total_evaluations: Option<usize>,
     /// Metropolis energy temperature `k_B * T` in kcal/mol (`0.0` = greedy downhill/equal).
     pub temperature_energy: f64,
@@ -798,6 +863,12 @@ pub trait PoseSearchEvaluator {
     /// Evaluate energy, coordinates, and `(g_t, g_omega, g_theta)` at `pose`.
     fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError>;
 
+    /// The flag is true once a joint evaluation begins, including if it fails.
+    /// A guard that denies the call before evaluation returns false.
+    fn evaluate_pose_counted(&self, pose: &Pose) -> (Result<PoseEvaluation, EvalError>, bool) {
+        (self.evaluate_pose(pose), true)
+    }
+
     /// Batched evaluation; GPU backends can override with a single batched launch.
     fn evaluate_batch(&self, poses: &[Pose]) -> Vec<Result<PoseEvaluation, EvalError>> {
         poses.iter().map(|p| self.evaluate_pose(p)).collect()
@@ -825,6 +896,29 @@ pub trait PoseSearchEvaluator {
             .map(|(start, &budget)| optimize_pose_local(self, start, config, budget))
             .collect())
     }
+
+    /// Ordered per-start work receipts. A batch that completed only in part
+    /// should return per-start receipts, including any indeterminate starts.
+    /// An outer error leaves all reservations for the batch unresolved.
+    ///
+    /// The compatibility adapter calls the existing batch override. It uses
+    /// the outcome's count on success and the historical one-call charge for
+    /// per-start errors. An evaluator with exact counts should override this
+    /// method, using [`optimize_pose_batch_local_counted`] for serial CPU solves.
+    fn optimize_batch_counted(
+        &self,
+        starts: &[Pose],
+        config: &LocalOptConfig,
+        max_evaluations_per_pose: &[usize],
+    ) -> Result<Vec<CountedLocalOptResult>, SearchError> {
+        self.optimize_batch(starts, config, max_evaluations_per_pose)
+            .map(|results| {
+                results
+                    .into_iter()
+                    .map(CountedLocalOptResult::from_legacy_result)
+                    .collect()
+            })
+    }
 }
 
 /// Compute `J_left(phi)^T * g_omega` for the fixed rotational chart
@@ -840,7 +934,7 @@ struct FixedChartObjective<'a, E: PoseSearchEvaluator + ?Sized> {
     base_pose: Pose,
     rotation_chart_radius: f64,
     cache_limit: usize,
-    evaluator_calls: Cell<usize>,
+    evaluator_calls: &'a Cell<usize>,
     eval_cache: RefCell<VecDeque<EvalCacheEntry>>,
     best_eval: RefCell<Option<(EvalCacheEntry, f64)>>,
 }
@@ -882,8 +976,10 @@ impl<E: PoseSearchEvaluator + ?Sized> Objective for FixedChartObjective<'_, E> {
         let dim = self.dimension();
         validate_buffers(z, grad, dim)?;
         let pose = self.pose_from_chart(z, false)?;
-        self.evaluator_calls.set(self.evaluator_calls.get() + 1);
-        let eval = self.evaluator.evaluate_pose(&pose)?;
+        let (result, started) = self.evaluator.evaluate_pose_counted(&pose);
+        self.evaluator_calls
+            .set(self.evaluator_calls.get() + usize::from(started));
+        let eval = result?;
         if eval.param_gradient.len() != dim {
             return Err(EvalError::Dimension {
                 expected: dim,
@@ -937,6 +1033,47 @@ pub fn optimize_pose_local<E: PoseSearchEvaluator + ?Sized>(
     config: &LocalOptConfig,
     max_evaluations: usize,
 ) -> Result<LocalOptOutcome, SearchError> {
+    optimize_pose_local_counted(evaluator, start_pose, config, max_evaluations).result
+}
+
+/// Optimize a single fixed-chart start, retaining work even on failure.
+pub fn optimize_pose_local_counted<E: PoseSearchEvaluator + ?Sized>(
+    evaluator: &E,
+    start_pose: &Pose,
+    config: &LocalOptConfig,
+    max_evaluations: usize,
+) -> CountedLocalOptResult {
+    let calls = Cell::new(0);
+    let result = solve_fixed_chart(evaluator, start_pose, config, max_evaluations, &calls);
+    CountedLocalOptResult::complete(result, LocalOptWork::joint(calls.get()))
+}
+
+/// Optimize CPU starts serially and return one work receipt per start.
+pub fn optimize_pose_batch_local_counted<E: PoseSearchEvaluator + ?Sized>(
+    evaluator: &E,
+    starts: &[Pose],
+    config: &LocalOptConfig,
+    budgets: &[usize],
+) -> Result<Vec<CountedLocalOptResult>, SearchError> {
+    if starts.len() != budgets.len() {
+        return Err(SearchError::InvalidConfig(
+            "starts and max_evaluations_per_pose lengths must match",
+        ));
+    }
+    Ok(starts
+        .iter()
+        .zip(budgets)
+        .map(|(start, &budget)| optimize_pose_local_counted(evaluator, start, config, budget))
+        .collect())
+}
+
+fn solve_fixed_chart<E: PoseSearchEvaluator + ?Sized>(
+    evaluator: &E,
+    start_pose: &Pose,
+    config: &LocalOptConfig,
+    max_evaluations: usize,
+    evaluator_calls: &Cell<usize>,
+) -> Result<LocalOptOutcome, SearchError> {
     config.validate()?;
     if max_evaluations == 0 {
         return Err(SearchError::InvalidConfig(
@@ -955,7 +1092,7 @@ pub fn optimize_pose_local<E: PoseSearchEvaluator + ?Sized>(
         base_pose: start_pose.clone(),
         rotation_chart_radius: config.rotation_chart_radius,
         cache_limit: config.max_line_search_steps + 4,
-        evaluator_calls: Cell::new(0),
+        evaluator_calls,
         eval_cache: RefCell::new(VecDeque::with_capacity(config.max_line_search_steps + 4)),
         best_eval: RefCell::new(None),
     };
@@ -1108,6 +1245,7 @@ struct ChainState {
     current_pose: Pose,
     current_energy: PoseEnergy,
     remaining_quota: usize,
+    unresolved_evaluations: usize,
 }
 
 struct TaskSearchState<'a> {
@@ -1119,6 +1257,7 @@ struct TaskSearchState<'a> {
     next_candidate_id: u64,
     budget_exhausted: bool,
     cancelled: bool,
+    work: LocalOptWork,
 }
 
 /// Run deterministic Metropolis Monte Carlo docking search.
@@ -1148,6 +1287,46 @@ pub struct BatchSearchError {
     pub task_evaluations: Vec<usize>,
 }
 
+/// A task's search result and accumulated local evaluation work.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CountedMcSearchResult {
+    pub result: McSearchResult,
+    pub work: LocalOptWork,
+}
+
+/// Failure of a counted batch. Each vector is ordered by input task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CountedBatchSearchError {
+    pub error: SearchError,
+    /// Known work, including work returned alongside a failed completion.
+    pub task_work: Vec<LocalOptWork>,
+    /// Unused portions of reservations whose completion could not be verified.
+    pub task_unresolved_evaluations: Vec<usize>,
+}
+
+impl CountedBatchSearchError {
+    fn before_dispatch(error: SearchError, task_count: usize) -> Self {
+        Self {
+            error,
+            task_work: vec![LocalOptWork::default(); task_count],
+            task_unresolved_evaluations: vec![0; task_count],
+        }
+    }
+}
+
+impl From<CountedBatchSearchError> for BatchSearchError {
+    fn from(failure: CountedBatchSearchError) -> Self {
+        Self {
+            error: failure.error,
+            task_evaluations: failure
+                .task_work
+                .into_iter()
+                .map(|work| work.joint_evaluations)
+                .collect(),
+        }
+    }
+}
+
 /// Run multiple independent MC search tasks (for example multiple seeds or
 /// homogeneous screening tasks against one shared evaluator/receptor grid) in
 /// lock-step batched local-optimization launches while guaranteeing bit-identical
@@ -1167,14 +1346,27 @@ pub fn run_mc_search_batch_with_evals<E: PoseSearchEvaluator + ?Sized>(
     configs: &[SearchConfig],
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<McSearchResult>, BatchSearchError> {
+    run_mc_search_batch_counted(evaluator, configs, cancel)
+        .map(|results| results.into_iter().map(|counted| counted.result).collect())
+        .map_err(BatchSearchError::from)
+}
+
+/// Run batched MC and retain per-task work on both completed and failed searches.
+/// Counts are exact for evaluators that supply exact per-start receipts. See
+/// [`PoseSearchEvaluator::optimize_batch_counted`] for legacy batch behavior.
+pub fn run_mc_search_batch_counted<E: PoseSearchEvaluator + ?Sized>(
+    evaluator: &E,
+    configs: &[SearchConfig],
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<CountedMcSearchResult>, CountedBatchSearchError> {
     if let Some(first) = configs.first() {
         if configs.iter().any(|cfg| cfg.local_opt != first.local_opt) {
-            return Err(BatchSearchError {
-                error: SearchError::InvalidConfig(
+            return Err(CountedBatchSearchError::before_dispatch(
+                SearchError::InvalidConfig(
                     "run_mc_search_batch requires matching local_opt configuration across tasks",
                 ),
-                task_evaluations: vec![0; configs.len()],
-            });
+                configs.len(),
+            ));
         }
     }
     let layouts = vec![
@@ -1184,8 +1376,8 @@ pub fn run_mc_search_batch_with_evals<E: PoseSearchEvaluator + ?Sized>(
         };
         configs.len()
     ];
-    run_mc_search_mixed_batch(configs, &layouts, cancel, |_, starts, budgets| {
-        evaluator.optimize_batch(starts, &configs[0].local_opt, budgets)
+    run_mc_search_mixed_batch_counted(configs, &layouts, cancel, |_, starts, budgets| {
+        evaluator.optimize_batch_counted(starts, &configs[0].local_opt, budgets)
     })
 }
 
@@ -1210,10 +1402,29 @@ pub fn run_mc_search_mixed_batch(
         &[usize],
     ) -> Result<Vec<Result<LocalOptOutcome, SearchError>>, SearchError>,
 ) -> Result<Vec<McSearchResult>, BatchSearchError> {
-    let invalid = |error| BatchSearchError {
-        error,
-        task_evaluations: vec![0; configs.len()],
-    };
+    run_mc_search_mixed_batch_counted(configs, layouts, cancel, |owners, starts, budgets| {
+        optimize(owners, starts, budgets).map(|results| {
+            results
+                .into_iter()
+                .map(CountedLocalOptResult::from_legacy_result)
+                .collect()
+        })
+    })
+    .map(|results| results.into_iter().map(|counted| counted.result).collect())
+    .map_err(BatchSearchError::from)
+}
+
+fn run_mc_search_mixed_batch_counted(
+    configs: &[SearchConfig],
+    layouts: &[McTaskLayout<'_>],
+    cancel: Option<&AtomicBool>,
+    mut optimize: impl FnMut(
+        &[(usize, usize)],
+        &[Pose],
+        &[usize],
+    ) -> Result<Vec<CountedLocalOptResult>, SearchError>,
+) -> Result<Vec<CountedMcSearchResult>, CountedBatchSearchError> {
+    let invalid = |error| CountedBatchSearchError::before_dispatch(error, configs.len());
     if configs.is_empty() || configs.len() != layouts.len() {
         return Err(invalid(SearchError::InvalidConfig(
             "MC requires one ligand layout per task and at least one task",
@@ -1247,6 +1458,7 @@ pub fn run_mc_search_mixed_batch(
                         current_pose: Pose::identity(layout.active_torsions),
                         current_energy: PoseEnergy::default(),
                         remaining_quota: quota,
+                        unresolved_evaluations: 0,
                     }
                 })
                 .collect();
@@ -1262,11 +1474,75 @@ pub fn run_mc_search_mixed_batch(
                 next_candidate_id: 1,
                 budget_exhausted: false,
                 cancelled: false,
+                work: LocalOptWork::default(),
             }
         })
         .collect();
 
     let is_cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+
+    let mut dispatch =
+        |tasks: &mut [TaskSearchState<'_>],
+         owners: &[(usize, usize)],
+         starts: &[Pose],
+         budgets: &[usize]| {
+            for (&(task_idx, chain_id), &budget) in owners.iter().zip(budgets) {
+                let chain = &mut tasks[task_idx].chains[chain_id];
+                chain.remaining_quota -= budget;
+                chain.unresolved_evaluations = budget;
+            }
+            let outcomes = optimize(owners, starts, budgets)?;
+            let cancelled = is_cancelled();
+            let mut error = None;
+            // Settle every reported start before processing candidates or returning
+            // a batch error. A missing receipt leaves its full reservation in place.
+            for ((&(task_idx, chain_id), &budget), outcome) in
+                owners.iter().zip(budgets).zip(&outcomes)
+            {
+                let task = &mut tasks[task_idx];
+                task.cancelled |= cancelled;
+                let chain = &mut task.chains[chain_id];
+                let work = outcome.work;
+                task.work.joint_evaluations = task
+                    .work
+                    .joint_evaluations
+                    .saturating_add(work.joint_evaluations);
+                task.work.energy_only_evaluations = task
+                    .work
+                    .energy_only_evaluations
+                    .saturating_add(work.energy_only_evaluations);
+                task.work.other_evaluations = task
+                    .work
+                    .other_evaluations
+                    .saturating_add(work.other_evaluations);
+                match work.checked_total() {
+                    Some(spent) if spent <= budget && !outcome.is_indeterminate() => {
+                        chain.unresolved_evaluations = 0;
+                        chain.remaining_quota += budget - spent;
+                    }
+                    Some(spent) if spent <= budget => {
+                        chain.unresolved_evaluations = budget - spent;
+                        error.get_or_insert_with(|| {
+                            outcome.result.as_ref().err().cloned().unwrap_or(
+                                SearchError::EvaluatorMismatch("indeterminate local solve"),
+                            )
+                        });
+                    }
+                    _ => {
+                        chain.unresolved_evaluations = 0;
+                        error.get_or_insert(SearchError::EvaluatorMismatch(
+                            "local solve exceeded its evaluation reservation",
+                        ));
+                    }
+                }
+            }
+            if outcomes.len() != owners.len() {
+                error.get_or_insert(SearchError::EvaluatorMismatch(
+                    "optimize_batch returned mismatched result count",
+                ));
+            }
+            error.map_or(Ok(outcomes), Err)
+        };
 
     let mut run_stages =
         |tasks: &mut [TaskSearchState<'_>]| -> Result<Vec<McSearchResult>, SearchError> {
@@ -1332,70 +1608,56 @@ pub fn run_mc_search_mixed_batch(
                 if batch_owners.is_empty() {
                     break;
                 }
-                let outcomes = optimize(&batch_owners, &batch_starts, &batch_budgets)?;
-                if outcomes.len() != batch_owners.len() {
-                    return Err(SearchError::EvaluatorMismatch(
-                        "optimize_batch returned mismatched result count",
-                    ));
-                }
+                let outcomes = dispatch(tasks, &batch_owners, &batch_starts, &batch_budgets)?;
 
                 for ((task_idx, chain_id), outcome_res) in batch_owners.into_iter().zip(outcomes) {
                     let task = &mut tasks[task_idx];
                     let chain = &mut task.chains[chain_id];
-                    match outcome_res {
-                        Ok(outcome) => {
-                            task.accounting.total_joint_evaluations += outcome.evaluations;
-                            task.accounting.total_local_iterations += outcome.iterations;
-                            chain.remaining_quota =
-                                chain.remaining_quota.saturating_sub(outcome.evaluations);
-                            let Ok(heavy_coords) = extract_heavy_coords(
-                                &outcome.atom_coords,
-                                layouts[task_idx].heavy_atom_indices,
-                            ) else {
-                                continue;
-                            };
-                            if !outcome.termination.is_eligible() || !outcome.energy.is_finite() {
-                                continue;
-                            }
-                            if outcome.termination.is_truncated() {
-                                task.accounting.proposals_truncated_local += 1;
-                            }
-                            let violation = task.config.search_box.max_violation(&heavy_coords);
-                            let feasible =
-                                violation <= task.config.search_box.feasibility_tolerance_angstrom;
-                            let candidate = CandidatePose {
-                                candidate_id: task.next_candidate_id,
-                                chain_id,
-                                proposal_index: 0,
-                                pose: outcome.pose.clone(),
-                                energy: outcome.energy,
-                                heavy_coords,
-                                atom_coords: outcome.atom_coords,
-                                local_termination: outcome.termination,
-                                local_truncated: outcome.termination.is_truncated(),
-                                local_evaluations: outcome.evaluations,
-                                local_iterations: outcome.iterations,
-                                max_box_violation_angstrom: violation,
-                                feasible,
-                            };
-                            task.next_candidate_id += 1;
-                            update_best_pose(&mut task.best_search_pose, &candidate);
-                            if feasible {
-                                task.archive_pool.push(candidate);
-                            } else {
-                                task.accounting.proposals_infeasible += 1;
-                            }
-                            chain.initialized = true;
-                            chain.current_pose = outcome.pose;
-                            chain.current_energy = outcome.energy;
-                            task.accounting.chains_initialized += 1;
-                        }
-                        Err(_) => {
-                            let charged = 1.min(chain.remaining_quota);
-                            task.accounting.total_joint_evaluations += charged;
-                            chain.remaining_quota = chain.remaining_quota.saturating_sub(charged);
-                        }
+                    let Ok(outcome) = outcome_res.result else {
+                        continue;
+                    };
+                    task.accounting.total_local_iterations += outcome.iterations;
+                    let Ok(heavy_coords) = extract_heavy_coords(
+                        &outcome.atom_coords,
+                        layouts[task_idx].heavy_atom_indices,
+                    ) else {
+                        continue;
+                    };
+                    if !outcome.termination.is_eligible() || !outcome.energy.is_finite() {
+                        continue;
                     }
+                    if outcome.termination.is_truncated() {
+                        task.accounting.proposals_truncated_local += 1;
+                    }
+                    let violation = task.config.search_box.max_violation(&heavy_coords);
+                    let feasible =
+                        violation <= task.config.search_box.feasibility_tolerance_angstrom;
+                    let candidate = CandidatePose {
+                        candidate_id: task.next_candidate_id,
+                        chain_id,
+                        proposal_index: 0,
+                        pose: outcome.pose.clone(),
+                        energy: outcome.energy,
+                        heavy_coords,
+                        atom_coords: outcome.atom_coords,
+                        local_termination: outcome.termination,
+                        local_truncated: outcome.termination.is_truncated(),
+                        local_evaluations: outcome.evaluations,
+                        local_iterations: outcome.iterations,
+                        max_box_violation_angstrom: violation,
+                        feasible,
+                    };
+                    task.next_candidate_id += 1;
+                    update_best_pose(&mut task.best_search_pose, &candidate);
+                    if feasible {
+                        task.archive_pool.push(candidate);
+                    } else {
+                        task.accounting.proposals_infeasible += 1;
+                    }
+                    chain.initialized = true;
+                    chain.current_pose = outcome.pose;
+                    chain.current_energy = outcome.energy;
+                    task.accounting.chains_initialized += 1;
                 }
             }
 
@@ -1485,24 +1747,16 @@ pub fn run_mc_search_mixed_batch(
                 if batch_owners.is_empty() {
                     break;
                 }
-                let outcomes = optimize(&batch_owners, &batch_starts, &batch_budgets)?;
-                if outcomes.len() != batch_owners.len() {
-                    return Err(SearchError::EvaluatorMismatch(
-                        "optimize_batch returned mismatched result count",
-                    ));
-                }
+                let outcomes = dispatch(tasks, &batch_owners, &batch_starts, &batch_budgets)?;
 
                 let mut touched_tasks = vec![false; tasks.len()];
                 for ((task_idx, chain_id), outcome_res) in batch_owners.into_iter().zip(outcomes) {
                     touched_tasks[task_idx] = true;
                     let task = &mut tasks[task_idx];
                     let chain = &mut task.chains[chain_id];
-                    match outcome_res {
+                    match outcome_res.result {
                         Ok(outcome) => {
-                            task.accounting.total_joint_evaluations += outcome.evaluations;
                             task.accounting.total_local_iterations += outcome.iterations;
-                            chain.remaining_quota =
-                                chain.remaining_quota.saturating_sub(outcome.evaluations);
 
                             let Ok(heavy_coords) = extract_heavy_coords(
                                 &outcome.atom_coords,
@@ -1572,9 +1826,6 @@ pub fn run_mc_search_mixed_batch(
                             }
                         }
                         Err(_) => {
-                            let charged = 1.min(chain.remaining_quota);
-                            task.accounting.total_joint_evaluations += charged;
-                            chain.remaining_quota = chain.remaining_quota.saturating_sub(charged);
                             task.accounting.proposals_rejected_local_failure += 1;
                         }
                     }
@@ -1599,8 +1850,10 @@ pub fn run_mc_search_mixed_batch(
 
             let mut results = Vec::with_capacity(tasks.len());
             for task in tasks.iter_mut() {
+                task.accounting.cancelled = task.cancelled;
+                task.accounting.total_joint_evaluations = task.work.joint_evaluations;
+                task.accounting.total_energy_only_evaluations = task.work.energy_only_evaluations;
                 if task.accounting.chains_initialized == 0 {
-                    task.accounting.cancelled = task.cancelled;
                     results.push(McSearchResult {
                         candidates: Vec::new(),
                         best_search_pose: None,
@@ -1629,7 +1882,6 @@ pub fn run_mc_search_mixed_batch(
                     metric: task.config.rmsd_metric.clone(),
                 };
                 let candidates = cluster_top_k(&task.archive_pool, &final_cfg)?;
-                task.accounting.cancelled = task.cancelled;
 
                 let stop_reason = if task.cancelled {
                     SearchStopReason::Cancelled
@@ -1652,13 +1904,26 @@ pub fn run_mc_search_mixed_batch(
             Ok(results)
         };
 
-    run_stages(&mut tasks).map_err(|error| BatchSearchError {
+    let results = run_stages(&mut tasks).map_err(|error| CountedBatchSearchError {
         error,
-        task_evaluations: tasks
+        task_work: tasks.iter().map(|task| task.work).collect(),
+        task_unresolved_evaluations: tasks
             .iter()
-            .map(|t| t.accounting.total_joint_evaluations)
+            .map(|t| {
+                t.chains.iter().fold(0usize, |total, chain| {
+                    total.saturating_add(chain.unresolved_evaluations)
+                })
+            })
             .collect(),
-    })
+    })?;
+    Ok(results
+        .into_iter()
+        .zip(tasks)
+        .map(|(result, task)| CountedMcSearchResult {
+            result,
+            work: task.work,
+        })
+        .collect())
 }
 
 fn update_best_pose(best: &mut Option<CandidatePose>, candidate: &CandidatePose) {
@@ -1770,7 +2035,7 @@ mod tests {
             base_pose,
             rotation_chart_radius: PI - 1e-3,
             cache_limit: 8,
-            evaluator_calls: Cell::new(0),
+            evaluator_calls: &Cell::new(0),
             eval_cache: RefCell::new(VecDeque::new()),
             best_eval: RefCell::new(None),
         };

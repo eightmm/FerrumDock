@@ -1,14 +1,19 @@
 //! Controlled initialization contracts, not molecular docking benchmarks.
 
 use fd_core::{EvalError, Pose, Vec3};
+use fd_optim::cache::sha256;
+use fd_optim::checkpoint::SearchCheckpoint;
 use fd_optim::csa::CsaConfig;
 use fd_optim::lga::LgaConfig;
 use fd_optim::mc_search::{
-    run_mc_search_batch, LocalOptConfig, LocalOptOutcome, LocalTermination, PoseEnergy,
-    PoseEvaluation, PoseSearchEvaluator, SearchBoxBounds, SearchConfig, SearchError,
+    optimize_pose_batch_local_counted, optimize_pose_local_counted, run_mc_search_batch,
+    run_mc_search_batch_counted, run_mc_search_with_cancel, CountedLocalOptResult, LocalOptConfig,
+    LocalOptOutcome, LocalOptWork, LocalTermination, McSearchResult, PoseEnergy, PoseEvaluation,
+    PoseSearchEvaluator, SearchBoxBounds, SearchConfig, SearchError, SearchStopReason,
 };
 use fd_optim::search_strategy::{run_strategy, StrategyConfig};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Default)]
 struct RecordingEvaluator {
@@ -198,4 +203,327 @@ fn mc_batch_preserves_each_tasks_cohort_and_separate_results() {
         .unwrap();
         assert_eq!(result, &separate);
     }
+}
+
+#[derive(Default)]
+struct ScriptedEvaluator<'a> {
+    calls: Cell<usize>,
+    evaluations: &'a [Option<EvalError>],
+    cancel_after: Option<(usize, &'a AtomicBool)>,
+}
+
+impl PoseSearchEvaluator for ScriptedEvaluator<'_> {
+    fn active_torsions(&self) -> usize {
+        1
+    }
+
+    fn heavy_atom_indices(&self) -> &[usize] {
+        &[0]
+    }
+
+    fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+        let call = self.calls.get();
+        self.calls.set(call + 1);
+        if let Some(Some(error)) = self.evaluations.get(call) {
+            return Err(error.clone());
+        }
+        let x = pose.translation;
+        Ok(PoseEvaluation {
+            energy: PoseEnergy {
+                search_objective: x.norm_sq(),
+                ..PoseEnergy::default()
+            },
+            atom_coords: vec![x],
+            param_gradient: vec![2.0 * x.x, 2.0 * x.y, 2.0 * x.z, 0.0, 0.0, 0.0, 0.0],
+        })
+    }
+
+    fn evaluate_pose_counted(&self, pose: &Pose) -> (Result<PoseEvaluation, EvalError>, bool) {
+        if let Some((limit, cancel)) = self.cancel_after {
+            if self.calls.get() >= limit {
+                cancel.store(true, Ordering::Relaxed);
+                return (Err(EvalError::InvalidInput("scripted cancellation")), false);
+            }
+        }
+        (self.evaluate_pose(pose), true)
+    }
+
+    fn optimize_batch_counted(
+        &self,
+        starts: &[Pose],
+        config: &LocalOptConfig,
+        budgets: &[usize],
+    ) -> Result<Vec<CountedLocalOptResult>, SearchError> {
+        optimize_pose_batch_local_counted(self, starts, config, budgets)
+    }
+}
+
+fn one_start(x: f64, budget: usize) -> SearchConfig {
+    let mut c = config();
+    c.num_chains = 1;
+    c.max_total_evaluations = Some(budget);
+    c.local_opt.max_evaluations = budget;
+    c.initial_poses.as_mut().unwrap().truncate(1);
+    c.initial_poses.as_mut().unwrap()[0].translation.x = x;
+    c
+}
+
+#[test]
+fn rejected_trials_and_fatal_initialization_charge_each_backend_call() {
+    let evaluations = [
+        None,
+        Some(EvalError::OutOfDomain("reject this line-search trial")),
+        Some(EvalError::SingularGeometry("abort this solve")),
+    ];
+    let c = one_start(6.0, 8);
+    let e = ScriptedEvaluator {
+        evaluations: &evaluations,
+        ..Default::default()
+    };
+    let start = &c.initial_poses.as_ref().unwrap()[0];
+    let local = optimize_pose_local_counted(&e, start, &c.local_opt, 8);
+    assert!(local.result.is_err());
+    assert_eq!(local.work, LocalOptWork::joint(e.calls.get()));
+    assert_eq!(e.calls.replace(0), 3);
+
+    let result = run_mc_search_with_cancel(&e, &c, None).unwrap();
+    assert_eq!(result.accounting.total_joint_evaluations, e.calls.get());
+    assert_eq!(e.calls.replace(0), 3);
+    assert_eq!(
+        result.stop_reason,
+        SearchStopReason::AllChainsFailedInitialization
+    );
+
+    let rejected = optimize_pose_local_counted(&e, start, &c.local_opt, 0);
+    assert!(rejected.result.is_err());
+    assert_eq!(rejected.work, LocalOptWork::default());
+    assert_eq!(e.calls.get(), 0);
+
+    let mut invalid = start.clone();
+    invalid.translation.x = f64::NAN;
+    let rejected = optimize_pose_local_counted(&e, &invalid, &c.local_opt, 8);
+    assert!(matches!(rejected.result, Err(SearchError::Evaluation(_))));
+    assert_eq!(rejected.work, LocalOptWork::default());
+    assert_eq!(e.calls.get(), 0);
+    assert_eq!(
+        e.optimize_batch(&[invalid], &c.local_opt, &[8]).unwrap(),
+        [rejected.result],
+    );
+
+    // With implicit starts, an authorized retry can use only the one credit
+    // left after the failed solve spent three of its four reserved calls.
+    let mut retry = one_start(6.0, 4);
+    retry.initial_poses = None;
+    retry.max_init_retries_per_chain = 1;
+    let result = run_mc_search_with_cancel(&e, &retry, None).unwrap();
+    assert_eq!(result.accounting.init_attempts, 2);
+    assert_eq!(result.accounting.total_joint_evaluations, e.calls.get());
+    assert_eq!(e.calls.get(), 4);
+    assert_eq!(result.accounting.proposals_attempted, 0);
+}
+
+#[test]
+fn failed_proposal_consumes_its_remaining_chain_quota() {
+    let e = ScriptedEvaluator {
+        evaluations: &[
+            None,
+            None,
+            Some(EvalError::OutOfDomain("reject this line-search trial")),
+            Some(EvalError::SingularGeometry("abort this solve")),
+        ],
+        ..Default::default()
+    };
+    let mut c = one_start(0.0, 4);
+    c.proposals_per_chain = 5;
+    c.mutation_probs.translation = 1.0;
+    c.mutation_probs.rotation = 0.0;
+    c.mutation_probs.torsion = 0.0;
+    let result = run_mc_search_with_cancel(&e, &c, None).unwrap();
+    assert_eq!(result.accounting.total_joint_evaluations, e.calls.get());
+    assert_eq!(e.calls.get(), 4);
+    assert_eq!(result.accounting.proposals_attempted, 1);
+    assert_eq!(result.accounting.proposals_rejected_local_failure, 1);
+    assert_eq!(
+        result.stop_reason,
+        SearchStopReason::EvaluationBudgetExhausted
+    );
+}
+
+#[test]
+fn cancellation_charges_only_work_completed_before_the_guard() {
+    for limit in [0, 2] {
+        let cancel = AtomicBool::new(false);
+        let e = ScriptedEvaluator {
+            cancel_after: Some((limit, &cancel)),
+            ..Default::default()
+        };
+        let result = run_mc_search_with_cancel(&e, &one_start(6.0, 8), Some(&cancel)).unwrap();
+        assert_eq!(result.stop_reason, SearchStopReason::Cancelled);
+        assert_eq!(result.accounting.init_attempts, 1);
+        assert_eq!(result.accounting.proposals_attempted, 0);
+        assert_eq!(result.accounting.total_joint_evaluations, e.calls.get());
+        assert_eq!(e.calls.get(), limit);
+    }
+}
+
+#[test]
+fn partial_batch_keeps_completed_work_and_the_unresolved_reservation() {
+    #[derive(Default)]
+    struct PartialBatch<'a> {
+        evaluators: [ScriptedEvaluator<'static>; 3],
+        value_calls: Cell<usize>,
+        other_calls: Cell<usize>,
+        cancel: Option<&'a AtomicBool>,
+    }
+
+    impl PoseSearchEvaluator for PartialBatch<'_> {
+        fn active_torsions(&self) -> usize {
+            1
+        }
+
+        fn heavy_atom_indices(&self) -> &[usize] {
+            &[0]
+        }
+
+        fn evaluate_pose(&self, _: &Pose) -> Result<PoseEvaluation, EvalError> {
+            unreachable!("each start has its own evaluator")
+        }
+
+        fn optimize_batch_counted(
+            &self,
+            starts: &[Pose],
+            config: &LocalOptConfig,
+            budgets: &[usize],
+        ) -> Result<Vec<CountedLocalOptResult>, SearchError> {
+            assert_eq!(budgets, &[4, 4, 4]);
+            let mut receipts = Vec::new();
+            for (i, (evaluator, start)) in self.evaluators.iter().zip(starts).enumerate() {
+                assert_eq!(evaluator.calls.get(), 0, "no redispatch after failure");
+                if i == 1 {
+                    evaluator.evaluate_pose(start).unwrap();
+                    self.value_calls.set(self.value_calls.get() + 1);
+                    self.other_calls.set(self.other_calls.get() + 1);
+                    let work = LocalOptWork {
+                        energy_only_evaluations: 1,
+                        joint_evaluations: 1,
+                        other_evaluations: 1,
+                    };
+                    let error = SearchError::EvaluatorMismatch("simulated batch interruption");
+                    receipts.push(match self.cancel {
+                        Some(cancel) => {
+                            cancel.store(true, Ordering::Relaxed);
+                            CountedLocalOptResult::complete(Err(error), work)
+                        }
+                        None => CountedLocalOptResult::indeterminate(error, work),
+                    });
+                } else {
+                    receipts.push(optimize_pose_local_counted(
+                        evaluator, start, config, budgets[i],
+                    ));
+                }
+            }
+            Ok(receipts)
+        }
+    }
+
+    let e = PartialBatch::default();
+    let configs = vec![one_start(0.0, 4); 3];
+    let error = run_mc_search_batch_counted(&e, &configs, None).unwrap_err();
+    let observed = |e: &PartialBatch<'_>| {
+        let [first, middle, last] = e
+            .evaluators
+            .each_ref()
+            .map(|evaluator| evaluator.calls.get());
+        assert_eq!([first, middle, last], [1, 1, 1]);
+        [
+            LocalOptWork::joint(first),
+            LocalOptWork {
+                energy_only_evaluations: e.value_calls.get(),
+                joint_evaluations: middle,
+                other_evaluations: e.other_calls.get(),
+            },
+            LocalOptWork::joint(last),
+        ]
+    };
+    assert_eq!(error.task_work, observed(&e));
+    assert_eq!(error.task_unresolved_evaluations, [0, 1, 0]);
+    assert_eq!(
+        error.error,
+        SearchError::EvaluatorMismatch("simulated batch interruption")
+    );
+
+    let cancel = AtomicBool::new(false);
+    let e = PartialBatch {
+        cancel: Some(&cancel),
+        ..PartialBatch::default()
+    };
+    let results = run_mc_search_batch_counted(&e, &configs, Some(&cancel)).unwrap();
+    for (counted, measured) in results.iter().zip(observed(&e)) {
+        assert_eq!(counted.work, measured);
+        assert_eq!(counted.result.stop_reason, SearchStopReason::Cancelled);
+        assert_eq!(
+            counted.result.accounting.total_energy_only_evaluations,
+            measured.energy_only_evaluations,
+        );
+        assert_eq!(
+            counted.result.accounting.total_joint_evaluations,
+            measured.joint_evaluations,
+        );
+        assert_eq!(counted.result.accounting.proposals_attempted, 0);
+    }
+}
+
+#[test]
+fn counted_search_preserves_fixed_work_archive_and_accounting_bytes() {
+    #[derive(Default)]
+    struct LegacyEvaluator(ScriptedEvaluator<'static>);
+
+    impl PoseSearchEvaluator for LegacyEvaluator {
+        fn active_torsions(&self) -> usize {
+            self.0.active_torsions()
+        }
+
+        fn heavy_atom_indices(&self) -> &[usize] {
+            self.0.heavy_atom_indices()
+        }
+
+        fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+            self.0.evaluate_pose(pose)
+        }
+    }
+
+    let mut c = one_start(6.0, 24);
+    c.proposals_per_chain = 3;
+    let legacy_evaluator = LegacyEvaluator::default();
+    let counted_evaluator = ScriptedEvaluator::default();
+    let legacy = run_mc_search_with_cancel(&legacy_evaluator, &c, None).unwrap();
+    let mut results =
+        run_mc_search_batch_counted(&counted_evaluator, std::slice::from_ref(&c), None).unwrap();
+    let counted = results.pop().unwrap();
+    let encode = |result: McSearchResult| {
+        SearchCheckpoint {
+            run_digest: sha256(b"fixed-work-mc"),
+            strategy_name: "mc-chains-v1".into(),
+            strategy_version: 1,
+            seed: c.seed,
+            accounting: result.accounting,
+            chains: Vec::new(),
+            candidates: result.candidates,
+        }
+        .encode()
+        .unwrap()
+    };
+    assert_eq!(legacy.stop_reason, SearchStopReason::Completed);
+    assert_eq!(legacy.accounting.proposals_attempted, c.proposals_per_chain);
+    assert!(!legacy.candidates.is_empty());
+    assert_eq!(legacy, counted.result);
+    assert_eq!(encode(legacy), encode(counted.result));
+    assert_eq!(
+        legacy_evaluator.0.calls.get(),
+        counted_evaluator.calls.get()
+    );
+    assert_eq!(
+        counted.work,
+        LocalOptWork::joint(counted_evaluator.calls.get())
+    );
 }
