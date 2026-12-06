@@ -2971,17 +2971,18 @@ fn cpu_search_failure(
     exit_code: u8,
     message: String,
     work: LocalOptWork,
-    unresolved: usize,
-    observed_evaluations: usize,
+    evaluations_unresolved: bool,
+    observed_evaluations: Option<usize>,
     search_ms: f64,
 ) -> SearchFailure {
     let total = work
         .joint_evaluations
         .checked_add(work.energy_only_evaluations)
         .and_then(|total| total.checked_add(work.other_evaluations));
+    let observed_evaluations = observed_evaluations.unwrap_or_default();
     SearchFailure {
         resident_proposals: None,
-        evaluations_complete: unresolved == 0
+        evaluations_complete: !evaluations_unresolved
             && total.is_some_and(|total| observed_evaluations <= total),
         exit_code,
         message,
@@ -3028,13 +3029,15 @@ fn search_cpu_mc_batch<E: PoseSearchEvaluator>(
                 .task_work
                 .into_iter()
                 .zip(batch_err.task_unresolved_evaluations)
-                .map(|(work, unresolved)| {
+                .zip(batch_err.task_indeterminate_evaluations)
+                .map(|((work, unresolved), indeterminate)| {
                     Err(cpu_search_failure(
                         exit_code,
                         message.clone(),
                         work,
-                        unresolved,
-                        0,
+                        unresolved > 0 || indeterminate,
+                        // CPU workers attach observations to the individual start's receipt.
+                        None,
                         search_ms,
                     ))
                 })
@@ -4277,8 +4280,9 @@ impl PreparedDock {
                         exit_code,
                         message,
                         failure.task_work[0],
-                        failure.task_unresolved_evaluations[0],
-                        observed,
+                        failure.task_unresolved_evaluations[0] > 0
+                            || failure.task_indeterminate_evaluations[0],
+                        Some(observed),
                         task_start.elapsed().as_secs_f64() * 1000.0,
                     )));
                 }
@@ -5391,10 +5395,10 @@ impl PreparedDock {
             .saturating_add(acc.total_energy_only_evaluations);
         let total_attempts = acc.init_attempts + acc.proposals_attempted;
         let total_local_solves = total_attempts.saturating_sub(acc.total_energy_only_evaluations);
-        // MC tracks failed init solves only via `init_attempts - chains_initialized`,
-        // whereas LGA/CSA already record init & proposal evaluation failures directly
-        // in `proposals_rejected_local_failure` (with LGA energy-only batch failures
-        // subtracted out using the evaluator's exact `failed_energy_only_evaluations` counter).
+        // MC derives failed initialization solves from `init_attempts - chains_initialized`.
+        // LGA and CSA include initialization failures in `proposals_rejected_local_failure`.
+        // The legacy CUDA LGA path also includes failed energy-only calls and
+        // subtracts them here. Counted CPU LGA excludes them at the source.
         let failed_local_solves = match cfg.search_strategy {
             SearchStrategyKind::Mc => {
                 acc.proposals_rejected_local_failure
@@ -7616,12 +7620,15 @@ mod tests {
                 config: &LocalOptConfig,
                 budgets: &[usize],
             ) -> Result<Vec<CountedLocalOptResult>, SearchError> {
-                assert_eq!(starts.len(), 3);
-                assert_eq!(budgets, [4, 4, 4]);
+                assert_eq!(starts.len(), 4);
+                assert_eq!(budgets, [4, 4, 4, 4]);
                 let completed = optimize_pose_local_counted(self, &starts[0], config, budgets[0]);
                 assert!(completed.result.is_ok());
 
                 self.evaluate_pose(&starts[1]).unwrap();
+                for _ in 0..budgets[2] {
+                    self.evaluate_pose(&starts[2]).unwrap();
+                }
                 let error = SearchError::InvalidConfig("CPU search worker thread panicked");
                 Ok(vec![
                     completed,
@@ -7632,6 +7639,10 @@ mod tests {
                             joint_evaluations: 1,
                             other_evaluations: 1,
                         },
+                    ),
+                    CountedLocalOptResult::indeterminate(
+                        error.clone(),
+                        LocalOptWork::joint(budgets[2]),
                     ),
                     CountedLocalOptResult::complete(Err(error), LocalOptWork::default()),
                 ])
@@ -7645,14 +7656,15 @@ mod tests {
         config.max_init_retries_per_chain = 0;
         config.initial_poses = Some(vec![Pose::identity(0)]);
         config.local_opt.max_evaluations = 4;
-        let mut configs = vec![config; 3];
+        let mut configs = vec![config; 4];
 
         let evaluator = InterruptedBatch::default();
         let (runs, launches) = search_cpu_mc_batch(&evaluator, &configs, GridCharge::default());
         assert_eq!(launches, 0);
         assert_eq!(runs.len(), configs.len());
         for (run, (expected_total, expected_complete)) in
-            runs.into_iter().zip([(1, true), (3, false), (0, true)])
+            runs.into_iter()
+                .zip([(1, true), (3, false), (4, false), (0, true)])
         {
             let failure = run.err().expect("the interrupted batch fails");
             assert!(
@@ -7665,13 +7677,13 @@ mod tests {
             assert_eq!(failure.total_evaluations, expected_total);
             assert_eq!(failure.evaluations_complete, expected_complete);
         }
-        assert_eq!(evaluator.joint_calls.get(), 2);
+        assert_eq!(evaluator.joint_calls.get(), 6);
 
         configs[1].local_opt.max_evaluations = 3;
         let (runs, launches) = search_cpu_mc_batch(&evaluator, &configs, GridCharge::default());
         assert_eq!(launches, 0);
         assert_eq!(runs.len(), configs.len());
-        assert_eq!(evaluator.joint_calls.get(), 2);
+        assert_eq!(evaluator.joint_calls.get(), 6);
         for run in runs {
             let failure = run.err().expect("the mismatched batch fails validation");
             assert!(failure.message.contains("matching local_opt configuration"));
@@ -7682,15 +7694,17 @@ mod tests {
 
     #[test]
     fn cpu_search_failure_keeps_observed_work_and_marks_overflow_incomplete() {
-        for (unresolved, observed, total, complete) in
-            [(2, 4, 4, false), (0, 4, 4, false), (0, 3, 3, true)]
-        {
+        for (unresolved, observed, total, complete) in [
+            (true, 4, 4, false),
+            (false, 4, 4, false),
+            (false, 3, 3, true),
+        ] {
             let failure = cpu_search_failure(
                 1,
                 String::new(),
                 LocalOptWork::joint(3),
                 unresolved,
-                observed,
+                Some(observed),
                 0.0,
             );
             assert_eq!(failure.total_evaluations, total);
@@ -7705,8 +7719,8 @@ mod tests {
                 energy_only_evaluations: 1,
                 other_evaluations: 0,
             },
-            0,
-            0,
+            false,
+            None,
             0.0,
         );
         assert_eq!(overflow.total_evaluations, usize::MAX);

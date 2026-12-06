@@ -342,6 +342,10 @@ impl CountedLocalOptResult {
         self.indeterminate
     }
 
+    pub(crate) fn evaluation_denied(&self) -> bool {
+        self.evaluation_denied
+    }
+
     fn from_legacy_result(result: Result<LocalOptOutcome, SearchError>) -> Self {
         match result {
             Ok(outcome) => {
@@ -1278,6 +1282,7 @@ struct TaskSearchState<'a> {
     budget_exhausted: bool,
     cancelled: bool,
     work: LocalOptWork,
+    indeterminate_evaluations: bool,
 }
 
 /// Run deterministic Metropolis Monte Carlo docking search.
@@ -1323,6 +1328,9 @@ pub struct CountedBatchSearchError {
     pub task_work: Vec<LocalOptWork>,
     /// Unused portions of reservations whose completion could not be verified.
     pub task_unresolved_evaluations: Vec<usize>,
+    /// An indeterminate receipt can spend its entire reservation without
+    /// establishing completion.
+    pub task_indeterminate_evaluations: Vec<bool>,
 }
 
 impl CountedBatchSearchError {
@@ -1331,6 +1339,7 @@ impl CountedBatchSearchError {
             error,
             task_work: vec![LocalOptWork::default(); task_count],
             task_unresolved_evaluations: vec![0; task_count],
+            task_indeterminate_evaluations: vec![false; task_count],
         }
     }
 }
@@ -1497,6 +1506,7 @@ fn run_mc_search_mixed_batch_counted(
                 budget_exhausted: false,
                 cancelled: false,
                 work: LocalOptWork::default(),
+                indeterminate_evaluations: false,
             }
         })
         .collect();
@@ -1527,6 +1537,7 @@ fn run_mc_search_mixed_batch_counted(
                 task.cancelled |= cancelled && outcome.evaluation_denied;
                 let chain = &mut task.chains[chain_id];
                 let work = outcome.work;
+                task.indeterminate_evaluations |= outcome.is_indeterminate();
                 task.work.joint_evaluations = task
                     .work
                     .joint_evaluations
@@ -1934,6 +1945,10 @@ fn run_mc_search_mixed_batch_counted(
     let results = run_stages(&mut tasks).map_err(|error| CountedBatchSearchError {
         error,
         task_work: tasks.iter().map(|task| task.work).collect(),
+        task_indeterminate_evaluations: tasks
+            .iter()
+            .map(|task| task.indeterminate_evaluations)
+            .collect(),
         task_unresolved_evaluations: tasks
             .iter()
             .map(|t| {

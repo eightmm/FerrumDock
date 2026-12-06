@@ -169,6 +169,7 @@ enum Batch {
     CompletedWithFailure,
     OverBudget,
     Indeterminate,
+    IndeterminateFull,
     Short,
     OuterError,
 }
@@ -221,11 +222,13 @@ impl PoseSearchEvaluator for BatchEvaluator {
             return Ok(receipts);
         }
         let joint_before = self.joint.backend_calls.get();
-        self.evaluate_pose(&starts[1]).unwrap();
-        if matches!(self.batch, Batch::OverBudget) {
-            for _ in 0..2 {
-                self.evaluate_pose(&starts[1]).unwrap();
-            }
+        let joint_calls = match self.batch {
+            Batch::OverBudget => 3,
+            Batch::IndeterminateFull => 2,
+            _ => 1,
+        };
+        for _ in 0..joint_calls {
+            self.evaluate_pose(&starts[1]).unwrap();
         }
         // Synthetic extra categories. Each evaluation is independently
         // observed before it is reported by the local solver.
@@ -236,11 +239,13 @@ impl PoseSearchEvaluator for BatchEvaluator {
             energy_only_evaluations: self.value_calls.get(),
             other_evaluations: self.other_calls.get(),
         };
-        receipts.push(if matches!(self.batch, Batch::Indeterminate) {
-            CountedLocalOptResult::indeterminate(INTERRUPTED, work)
-        } else {
-            CountedLocalOptResult::complete(Err(INTERRUPTED), work)
-        });
+        receipts.push(
+            if matches!(self.batch, Batch::Indeterminate | Batch::IndeterminateFull) {
+                CountedLocalOptResult::indeterminate(INTERRUPTED, work)
+            } else {
+                CountedLocalOptResult::complete(Err(INTERRUPTED), work)
+            },
+        );
         receipts.extend(optimize_pose_batch_local_counted(
             self,
             &starts[2..],
@@ -266,6 +271,7 @@ fn settles_all_completed_work_and_quarantines_unknown_reservations() {
     for strategy in [Strategy::Csa, Strategy::Lga] {
         for (batch, unresolved, known_joint, expected_error) in [
             (Batch::Indeterminate, 1, 3, INTERRUPTED),
+            (Batch::IndeterminateFull, 0, 4, INTERRUPTED),
             (
                 Batch::OverBudget,
                 0,
@@ -291,6 +297,10 @@ fn settles_all_completed_work_and_quarantines_unknown_reservations() {
             let failure = strategy.run(&evaluator, &search, None).unwrap_err();
             assert_eq!(evaluator.batches.get(), 1);
             assert_eq!(failure.task_unresolved_evaluations, [unresolved]);
+            assert_eq!(
+                failure.task_indeterminate_evaluations,
+                [!matches!(batch, Batch::OverBudget)]
+            );
             assert_eq!(failure.error, expected_error);
             let mut expected = evaluator.observed();
             if matches!(batch, Batch::OuterError) {
@@ -353,7 +363,89 @@ fn guarded_local_dispatch_charges_only_started_evaluations() {
             assert_eq!(result.result.accounting.total_joint_evaluations, limit);
             assert_eq!(result.result.accounting.init_attempts, 1);
             assert_eq!(result.result.accounting.proposals_attempted, 0);
+            assert_eq!(result.result.stop_reason, SearchStopReason::Cancelled);
+            assert!(result.result.accounting.cancelled);
         }
+    }
+}
+
+#[test]
+fn final_local_batch_marks_cancellation_only_if_work_is_denied() {
+    let backend_failure = [
+        None,
+        None,
+        Some(EvalError::SingularGeometry("backend failed")),
+    ];
+    for strategy in [Strategy::Csa, Strategy::Lga] {
+        for (deny, failures, total, expected_calls, expected_stop) in [
+            (true, &[][..], 3, 2, SearchStopReason::Cancelled),
+            (
+                false,
+                &backend_failure[..],
+                4,
+                3,
+                SearchStopReason::Completed,
+            ),
+            (
+                false,
+                &[][..],
+                3,
+                3,
+                SearchStopReason::EvaluationBudgetExhausted,
+            ),
+        ] {
+            let cancel = AtomicBool::new(false);
+            let evaluator = Observed {
+                failures,
+                cancel_after: deny.then_some((2, &cancel)),
+                signal_on_call: (!deny).then_some((3, &cancel)),
+                ..Observed::default()
+            };
+            let result = strategy
+                .run(&evaluator, &search(&[0.0, 0.0], total, 1), Some(&cancel))
+                .unwrap();
+            assert!(cancel.load(Ordering::Relaxed));
+            assert_eq!(evaluator.backend_calls.get(), expected_calls);
+            assert_eq!(result.work, LocalOptWork::joint(expected_calls));
+            assert_eq!(result.result.stop_reason, expected_stop, "{strategy:?}");
+            let accounting = &result.result.accounting;
+            assert_eq!(accounting.cancelled, deny);
+            assert_eq!(accounting.total_joint_evaluations, expected_calls);
+            assert_eq!(accounting.init_attempts, 2);
+            assert_eq!(accounting.proposals_attempted, 1);
+            assert_eq!(
+                accounting.proposals_rejected_local_failure,
+                usize::from(deny || !failures.is_empty())
+            );
+            assert!(!result.result.candidates.is_empty());
+        }
+    }
+}
+
+#[test]
+fn final_local_trial_denial_keeps_work_done_in_that_solve() {
+    for strategy in [Strategy::Csa, Strategy::Lga] {
+        let cancel = AtomicBool::new(false);
+        let evaluator = Observed {
+            cancel_after: Some((5, &cancel)),
+            ..Observed::default()
+        };
+        // The two initial solves use two calls each. The last solve starts
+        // and the guard denies its line-search trial.
+        let result = strategy
+            .run(&evaluator, &search(&[6.0, 6.0], 6, 2), Some(&cancel))
+            .unwrap();
+        assert!(cancel.load(Ordering::Relaxed), "{strategy:?}");
+        assert_eq!(evaluator.backend_calls.get(), 5);
+        assert_eq!(result.work, LocalOptWork::joint(5));
+        assert_eq!(result.result.stop_reason, SearchStopReason::Cancelled);
+        let accounting = &result.result.accounting;
+        assert!(accounting.cancelled);
+        assert_eq!(accounting.total_joint_evaluations, 5);
+        assert_eq!(accounting.init_attempts, 2);
+        assert_eq!(accounting.proposals_attempted, 1);
+        assert_eq!(accounting.proposals_rejected_local_failure, 1);
+        assert!(!result.result.candidates.is_empty());
     }
 }
 

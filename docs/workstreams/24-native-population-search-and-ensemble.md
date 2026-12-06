@@ -66,20 +66,73 @@ and unresolved reservations are withheld. Counted CPU LGA counts only
 started value evaluations and records failed value-only offspring as
 population rejections. Legacy LGA retains its batched evaluator interface
 and conservative failure charge. Population controllers check cancellation
-at dispatch boundaries. The local receipt exposes work even when a guard
-denies a call in the final batch.
+at dispatch boundaries. Counted CSA and LGA retain a local or value-evaluation
+guard denial through the final round or solve; when cancellation is set, a
+denial there reports `Cancelled`.
 
 The shared CPU dock and screen path now propagates counted failures for
 MC, CSA, and LGA. The mixed-receipt regression distinguishes exact counts
 from lower bounds in task order and retains exact zero for a validation
-failure before dispatch. Population tests use independent counters for
+failure before dispatch. If a threaded MC start worker panics, completed
+starts retain their receipts and the interrupted start contributes its
+observed calls as a lower bound. That task remains incomplete. Unstarted
+starts retain zero work. Population tests use independent counters for
 rejected trials, failed solves and value evaluations, and cancellation.
 
-On Rust 1.85.1 against baseline `1768da4`, fixed-work CPU docking produced
-byte-identical PDBQT, SDF and score TSV files with identical manifest
-effort and geometry for all six cases. Cases used opt00, symmetry RMSD,
-spacing 0.75 Å, exhaustiveness 2, 4 MC steps, a 64-call local limit and up
-to 4 modes. Each run made 8 proposals.
+On Rust 1.85.1, fixed-work CPU docking against parent
+`160d9411aac888a627524c87e920818aa81e8f51` and the candidate based on
+`d1eaf62` produced byte-identical PDBQT, SDF and score TSV files, with
+identical manifest effort and `pose_geometry` for all six cases. The baseline
+and candidate executable SHA-256 values were
+`9141598ee466ff7a32e58bdbfcca6687a1f3dd164a3f8e27b655c9a13d891503` and
+`68f2a05597bdd69db4e7104fb1716e7c5427c631e038a72aa91526de9d93bd9b`,
+respectively. The candidate source diff from `d1eaf62` had SHA-256
+`ae611a2d4ac8fa640fb1adf74e614dc377e110818ce481cdb14e836ecbe358f1`, from
+`git diff --binary d1eaf62 -- crates | sha256sum`.
+Each run made 8 proposals. Four modes were requested. The exact fixed-work
+commands were:
+
+```sh
+# Set FD to one preserved executable and RUN_ROOT to a fresh output directory.
+for entry in '3ptb vina 42 1' '1stp vinardo 43 2'; do
+  read -r complex scoring seed threads <<< "$entry"
+  fixture="fixtures/pdb_complexes/$complex"
+  for strategy in mc csa lga; do
+    "$FD" dock --backend cpu \
+      --receptor "$fixture/receptor.fdmol" --ligand "$fixture/ligand.fdmol" \
+      --box-json "$fixture/box.json" --out-dir "$RUN_ROOT/$complex-$strategy" \
+      --scoring "$scoring" --seed "$seed" --exhaustiveness 2 \
+      --mc-steps 4 --local-evals 64 --num-modes 4 --spacing 0.75 \
+      --optimizer opt00 --rmsd-metric symmetry --search-strategy "$strategy" \
+      --cpu-threads "$threads"
+  done
+done
+```
+
+The parent source was archived and built with:
+
+```sh
+mkdir -p target/b8-baseline
+git archive 160d9411aac888a627524c87e920818aa81e8f51 | tar -x -C target/b8-baseline
+cargo +1.85.1 build --release --locked --offline -j2 \
+  --manifest-path target/b8-baseline/Cargo.toml -p fd-cli \
+  --target-dir target/b8-baseline-target
+cp target/b8-baseline-target/release/ferrumdock target/b8-baseline-ferrumdock
+```
+
+The candidate was built from the assigned `d1eaf62` worktree after cleaning
+only the local workspace crates' release artifacts to prevent Cargo reusing
+parent-source fingerprints:
+
+```sh
+cargo +1.85.1 clean --release --target-dir target/b8-baseline-target \
+  -p fd-cli -p fd-core -p fd-chem -p fd-scoring -p fd-optim -p fd-cuda
+cargo +1.85.1 build --release --locked --offline -j2 -vv -p fd-cli \
+  --target-dir target/b8-baseline-target
+cp target/b8-baseline-target/release/ferrumdock target/b8-candidate-ferrumdock
+```
+
+Manifest evaluation totals were:
 
 | Fixture and settings | MC evaluations | CSA evaluations | LGA evaluations |
 | --- | ---: | ---: | ---: |

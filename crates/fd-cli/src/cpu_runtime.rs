@@ -141,6 +141,62 @@ thread_local! {
     static CPU_EVAL_SCRATCH: RefCell<GridEvalScratch> = RefCell::new(GridEvalScratch::new());
 }
 
+struct CpuWorkerEvaluator<'a, E> {
+    inner: &'a E,
+    calls: &'a Cell<usize>,
+}
+
+impl<E: PoseSearchEvaluator> PoseSearchEvaluator for CpuWorkerEvaluator<'_, E> {
+    fn active_torsions(&self) -> usize {
+        self.inner.active_torsions()
+    }
+
+    fn heavy_atom_indices(&self) -> &[usize] {
+        self.inner.heavy_atom_indices()
+    }
+
+    fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+        self.calls.set(self.calls.get() + 1);
+        self.inner.evaluate_pose(pose)
+    }
+}
+
+#[derive(Clone, Default)]
+struct CpuWorkerSlot {
+    started: bool,
+    calls: Cell<usize>,
+    result: Option<CountedLocalOptResult>,
+}
+
+impl CpuWorkerSlot {
+    fn optimize<E: PoseSearchEvaluator>(
+        &mut self,
+        evaluator: &E,
+        solve: impl FnOnce(&CpuWorkerEvaluator<'_, E>) -> CountedLocalOptResult,
+    ) {
+        // The slot belongs to this start, and survives unwind until the worker joins.
+        self.started = true;
+        let evaluator = CpuWorkerEvaluator {
+            inner: evaluator,
+            calls: &self.calls,
+        };
+        self.result = Some(solve(&evaluator));
+    }
+
+    fn finish(self, worker_error: &SearchError) -> CountedLocalOptResult {
+        match self.result {
+            Some(result) => result,
+            None if self.started => CountedLocalOptResult::indeterminate(
+                worker_error.clone(),
+                LocalOptWork::joint(self.calls.get()),
+            ),
+            None => {
+                CountedLocalOptResult::complete(Err(worker_error.clone()), LocalOptWork::default())
+            }
+        }
+    }
+}
+
 pub fn pose_evaluation_from_view(view: PoseEvalView<'_>) -> PoseEvaluation {
     let b = view.breakdown;
     PoseEvaluation {
@@ -177,14 +233,15 @@ impl<'a> CpuGridEvaluator<'a> {
 
     fn optimize_one(
         &self,
+        evaluator: &impl PoseSearchEvaluator,
         start: &Pose,
         config: &LocalOptConfig,
         budget: usize,
     ) -> CountedLocalOptResult {
         if self.precondition {
-            optimize_pose_local_diagonal_counted(self, self.system, start, config, budget)
+            optimize_pose_local_diagonal_counted(evaluator, self.system, start, config, budget)
         } else {
-            optimize_pose_local_counted(self, start, config, budget)
+            optimize_pose_local_counted(evaluator, start, config, budget)
         }
     }
 
@@ -288,25 +345,20 @@ impl PoseSearchEvaluator for CpuGridEvaluator<'_> {
             return Ok(starts
                 .iter()
                 .zip(max_evaluations_per_pose)
-                .map(|(start, &budget)| self.optimize_one(start, config, budget))
+                .map(|(start, &budget)| self.optimize_one(self, start, config, budget))
                 .collect());
         }
         let worker_error = SearchError::InvalidConfig("CPU search worker thread panicked");
-        let eval_chunk = |pose_chunk: &[Pose],
-                          budget_chunk: &[usize],
-                          slots: &mut [Option<CountedLocalOptResult>]| {
-            for ((start, &budget), slot) in pose_chunk.iter().zip(budget_chunk).zip(slots) {
-                // A panic can leave this start unresolved. Earlier slots hold
-                // their receipts and subsequent slots have yet to start.
-                *slot = Some(CountedLocalOptResult::indeterminate(
-                    worker_error.clone(),
-                    LocalOptWork::default(),
-                ));
-                *slot = Some(self.optimize_one(start, config, budget));
-            }
-        };
+        let eval_chunk =
+            |pose_chunk: &[Pose], budget_chunk: &[usize], slots: &mut [CpuWorkerSlot]| {
+                for ((start, &budget), slot) in pose_chunk.iter().zip(budget_chunk).zip(slots) {
+                    slot.optimize(self, |evaluator| {
+                        self.optimize_one(evaluator, start, config, budget)
+                    });
+                }
+            };
         let chunk_len = starts.len().div_ceil(threads);
-        let mut slots = vec![None; starts.len()];
+        let mut slots = vec![CpuWorkerSlot::default(); starts.len()];
         let fallback = std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(threads);
             let mut fallback = Vec::new();
@@ -339,14 +391,7 @@ impl PoseSearchEvaluator for CpuGridEvaluator<'_> {
         }
         Ok(slots
             .into_iter()
-            .map(|slot| {
-                slot.unwrap_or_else(|| {
-                    CountedLocalOptResult::complete(
-                        Err(worker_error.clone()),
-                        LocalOptWork::default(),
-                    )
-                })
-            })
+            .map(|slot| slot.finish(&worker_error))
             .collect())
     }
 }
@@ -621,4 +666,61 @@ fn solve_local_diagonal<E: PoseSearchEvaluator + ?Sized>(
         evaluations: objective.calls.get(),
         termination: result.termination.into(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cpu_worker_panic_keeps_only_the_interrupted_starts_work() {
+        struct InterruptedEvaluator {
+            fail: bool,
+        }
+
+        impl PoseSearchEvaluator for InterruptedEvaluator {
+            fn active_torsions(&self) -> usize {
+                0
+            }
+
+            fn heavy_atom_indices(&self) -> &[usize] {
+                &[0]
+            }
+
+            fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+                assert!(!self.fail, "interrupted evaluation");
+                Ok(PoseEvaluation {
+                    energy: PoseEnergy::default(),
+                    atom_coords: vec![pose.translation],
+                    param_gradient: vec![0.0; 6],
+                })
+            }
+        }
+
+        let mut slots: [CpuWorkerSlot; 3] = Default::default();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let start = Pose::identity(0);
+                let config = LocalOptConfig::default();
+                for (slot, fail) in slots.iter_mut().zip([false, true, false]) {
+                    slot.optimize(&InterruptedEvaluator { fail }, |evaluator| {
+                        optimize_pose_local_counted(evaluator, &start, &config, 4)
+                    });
+                }
+            });
+            assert!(worker.join().is_err());
+        });
+
+        let error = SearchError::InvalidConfig("CPU search worker thread panicked");
+        let [completed, interrupted, unstarted] = slots.map(|slot| slot.finish(&error));
+        assert!(completed.result.is_ok());
+        assert!(!completed.is_indeterminate());
+        assert_eq!(completed.work, LocalOptWork::joint(1));
+        assert!(interrupted.is_indeterminate());
+        assert_eq!(interrupted.work, LocalOptWork::joint(1));
+        assert_eq!(interrupted.result.unwrap_err(), error);
+        assert!(!unstarted.is_indeterminate());
+        assert_eq!(unstarted.work, LocalOptWork::default());
+        assert_eq!(unstarted.result.unwrap_err(), error);
+    }
 }
