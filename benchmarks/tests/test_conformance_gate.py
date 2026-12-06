@@ -30,6 +30,16 @@ def matrix(cpu_only=False):
             rows[-1].update(components=dict(gate.COMPONENT_REFERENCES[key]), observed_error=0)
         if case.operation == "minimize":
             rows[-1].update(minimum=minimum_fixture(case.profile), observed_error=0)
+        if case.profile == "ferrum-s1":
+            rows[-1].update(gate.S1_PROVENANCE)
+            if case.operation == "score-gradient":
+                gradient = [0.1] * len(gate.S1_GRADIENT_CHART)
+                rows[-1].update(observed_error=0, gradient=dict(
+                    chart=list(gate.S1_GRADIENT_CHART), step=gate.S1_GRADIENT_STEP,
+                    **{key: list(gradient) for key in ("interaction", "interaction_fd", "objective", "objective_fd")},
+                ))
+            if case.operation == "minimize":
+                rows[-1]["max_atom_displacement_angstrom"] = 0.25
     payload = dict(schema_version=gate.SCHEMA, rows=rows, hardware_available=not cpu_only, suite_exit_code=0)
     if not cpu_only:
         payload["cuda_execution"] = dict(
@@ -50,11 +60,14 @@ def minimum_fixture(profile):
             return dict(reported_score=reported, intermolecular=inter, intramolecular=0.5,
                         box_penalty=penalty, search_objective=inter + 0.5 + penalty,
                         torsdof=1, torsional_penalty=0.2983, inter_plus_torsion=reported)
-        if profile == "ferrum-s0":
-            reference = gate.COMPONENT_REFERENCES["score-ferrum-s0-components"]
-            terms = {key: reference[key] / (2 if final else 1) for key in gate.S0_TERMS}
+        if profile in ("ferrum-s0", "ferrum-s1"):
+            reference = gate.COMPONENT_REFERENCES[f"score-{profile}-components"]
+            terms = {key: reference[key] for key in gate.S0_TERMS}
+            terms.update({key: reference.get(f"interaction_{key}", 0) for key in gate.FERRUM_FEATURES})
+            if final:
+                terms = {key: value / 2 for key, value in terms.items()}
             reported = sum(terms.values())
-            return dict(terms, **dict.fromkeys(gate.S0_FEATURES, 0), reported_score=reported,
+            return dict(terms, reported_score=reported,
                         box_penalty=penalty, search_objective=reported + penalty)
         inter = -2.0 if final else -1.0
         return dict(reported_score=inter, intermolecular=inter, intramolecular=0.25,
@@ -94,12 +107,13 @@ class ConformanceTests(unittest.TestCase):
         self.assertEqual(report["qualification"], "live_gpu_qualified")
         self.assertEqual(report["errors"], [])
         self.assertEqual(report["expected_ptx_sha256"], PTX)
-        self.assertEqual(len(report["rows"]), 20)
+        self.assertEqual(len(report["rows"]), 23)
 
     def test_required_components_reject_swaps_with_unchanged_total(self):
         for key, a, b in (
             ("score-ad4-components", "vdw", "hbond"),
             ("score-ferrum-s0-components", "inter_lj_repulsive", "intra_lj_repulsive"),
+            ("score-ferrum-s1-components", "interaction_hydrophobic", "interaction_hydrogen_bond"),
             ("score-ad4-imported-maps", "signed_charge", "absolute_charge"),
         ):
             with self.subTest(key=key):
@@ -113,7 +127,7 @@ class ConformanceTests(unittest.TestCase):
                 self.rejected(data, f"missing row ID {key}", True)
 
     def test_minimize_requires_independent_replay_and_accounted_work(self):
-        for profile in ("vina", "vinardo", "ad4", "ferrum-s0"):
+        for profile in ("vina", "vinardo", "ad4", "ferrum-s0", "ferrum-s1"):
             key = f"minimize-{profile}-direct"
             with self.subTest(profile=profile):
                 data = matrix(True)
@@ -129,6 +143,42 @@ class ConformanceTests(unittest.TestCase):
                 self.rejected(data, "missing or invalid minimize evidence", True)
                 data["rows"].remove(row(data, key))
                 self.rejected(data, f"missing row ID {key}", True)
+
+    def test_partial_s1_rows_require_exact_profile_and_feature_provenance(self):
+        for key in ("score-ferrum-s1-components", "gradient-ferrum-s1-direct", "minimize-ferrum-s1-direct"):
+            for field in gate.S1_PROVENANCE:
+                with self.subTest(key=key, field=field):
+                    data = matrix(True)
+                    row(data, key)[field] = ARTIFACT
+                    self.rejected(data, "S1 profile or declared feature provenance differs", True)
+
+    def test_partial_s1_gradient_requires_finite_differences_at_the_frozen_chart(self):
+        key = "gradient-ferrum-s1-direct"
+        data = matrix(True)
+        measurement = row(data, key)
+        gradient = measurement["gradient"]
+        gradient["interaction"][0] += 2e-6
+        self.rejected(data, "S1 gradient differs from the central finite differences", True)
+        gradient["interaction"][0] = gradient["interaction_fd"][0]
+        gradient["objective_fd"].pop()
+        self.rejected(data, "invalid S1 gradient vectors", True)
+        gradient["objective_fd"] = list(gradient["objective"])
+        gradient["step"] *= 10
+        self.rejected(data, "S1 gradient chart or step differs", True)
+        data["rows"].remove(measurement)
+        self.rejected(data, f"missing row ID {key}", True)
+
+    def test_partial_s1_minimize_rejects_stationary_geometry_and_term_swaps(self):
+        key = "minimize-ferrum-s1-direct"
+        data = matrix(True)
+        measurement = row(data, key)
+        measurement["max_atom_displacement_angstrom"] = 0
+        self.rejected(data, "S1 replay lacks a moved ligand", True)
+        measurement["max_atom_displacement_angstrom"] = 0.25
+        for stage in ("initial", "initial_replay"):
+            score = measurement["minimum"][stage]
+            score["hydrophobic"], score["hydrogen_bond"] = score["hydrogen_bond"], score["hydrophobic"]
+        self.rejected(data, "S1 start differs from the independent component reference", True)
 
     def test_minimize_rejects_matching_values_with_wrong_reporting_rule(self):
         data = matrix(True)
