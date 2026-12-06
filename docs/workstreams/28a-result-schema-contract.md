@@ -1,10 +1,11 @@
 # WS28-A [P0] — Result schema and scientific identity
 
 Implementation work package for [WS28 / #54](https://github.com/eightmm/FerrumDock/pull/54),
-O28-01. Status: specification only; no implementation or passing tests claimed.
-Baseline main 6d4ee052; inspect current #22/#23/#26/#30/#32/#36/#44/#46/#48/#53
-before implementation. This lane owns schema and conversion contracts, not a
-second docking runtime, prepared chemistry representation or scoring algorithm.
+O28-01. The original planning baseline was `6d4ee052`. The first implementation
+increment on `6305386` adds canonical identities and local prepared-pair
+checks in [fd-chem](../../crates/fd-chem/src/result_identity.rs). The preview
+Parquet writer and existing result and export formats still use their established
+IDs. Storage, recovery, runtime adapter coverage and qualification remain below.
 
 ## A01: One typed boundary
 
@@ -90,6 +91,85 @@ Local FK checks: all required actual receptor/ligand topology and conformer
 refs present, atom counts/frame compatible, pose belongs to its task and
 observed attempt, no duplicate IDs, no successful pose on failed attempt.
 
+### Canonical encoding v1 for prepared pairs
+
+The Rust library uses the existing SHA-256 and emits lowercase hexadecimal
+digests. Each payload starts with the framed UTF-8 prefix
+`ferrumdock/result-identity/v1/` followed by the domain name in the same string.
+All strings, including nested digests, are UTF-8 with an unsigned 64-bit byte
+length. Unicode is used verbatim. List counts, ordinals and indices use unsigned
+64-bit integers. Integers and IEEE 754 binary64 bit patterns use little endian.
+Boolean bytes and option tags use 0 for false or absent and 1 for true or
+present. Other tags below are one byte. Coordinates are finite, interleaved
+x/y/z in angstroms in prepared atom order. A producer widens finite FP32 values
+exactly before passing them to the encoder. The encoder preserves all finite
+bits, including the sign of zero. Frame IDs identify a coordinate system and
+come from the caller.
+
+| Domain | Field order after the domain string |
+| --- | --- |
+| `topology` | Prepared schema, role (receptor 1, ligand 2), typing policy, hydrogen policy (explicit-all 1, united-nonpolar-polar-retained 2), ordered atom list, sorted bond list, root index list, ordered branch list, optional PDBQT TORSDOF. |
+| `conformer` | Topology digest, frame ID, atom count, one xyz triple per atom. |
+| `request` | Operation (dock 1, screen 2, score 3, minimize 4), receptor conformer digest, ligand conformer digest, scorer profile, version and parameter digest, objective (direct 1, grid 2 followed by spacing), optional search box (center xyz, full size xyz, stiffness), operation-specific effort, counted scientific policy list. |
+| `task` | Run instance ID and logical task ordinal. |
+| `attempt` | Task fields and retry ordinal. |
+| `pose` | Attempt fields, logical start ordinal and candidate ordinal, geometry stage (evaluated input 1, searched 2, refined 3 followed by refinement ordinal, minimized 4). |
+
+Each atom record encodes the element symbol, raw AD type code, optional XS type
+code, optional signed 8-bit formal charge, finite binary64 partial charge,
+optional unsigned 16-bit isotope and optional prepared index of the explicitly
+declared retained-hydrogen parent. Each bond record encodes the lower and upper
+prepared indices, order (single 1, double 2, triple 3, aromatic 4), aromatic
+flag and rotatable flag. Bond records are sorted by endpoint pair. Each branch
+record encodes the parent and child prepared indices, optional enclosing branch
+index and counted moving-atom index list. Atom and torsion order are scientific
+input order. Effective torsions, rigid fragments and exclusions derive from the
+verified prepared graph and are checked against the captured snapshot during
+revalidation.
+
+The bounded entry point revalidates a resolved [PreparedSnapshot](../../crates/fd-chem/src/molecule.rs)
+with the existing `fdmol-v1` parser. It checks the caller-supplied combined source
+byte and exclusion limits before parsing, caps derived exclusions at the
+captured count, and verifies the public prepared fields against the parsed
+snapshot. The caller supplies the source budget and accounts for parser
+workspace. The combined byte limit is a bound on input size, with transient
+memory depending on the existing graph and torsion validation. The existing
+format requires an authoritative graph and known hydrogen policy. An
+authoritative empty graph remains distinct from rejected unknown connectivity.
+
+Exact SHA-256 digests of the manifest and PDBQT bytes are source provenance.
+The prepared serial map is validated against those bytes and is used to resolve
+retained-parent and branch links to prepared indices. Serial labels, atom names,
+other display labels, preparation tool metadata, paths, remarks and source
+formatting stay in the source snapshot. Consistent renaming, serial renumbering
+and reserialization can therefore preserve canonical topology while changing
+source digests. Topology identity makes no graph-isomorphism or atom-alignment
+claim. The current `PreparedMolecule` has no attached stereo authority,
+removed-hydrogen map or raw-format source atom map. This increment does not
+infer them or claim identity coverage for those adapters.
+
+For dock/screen the effort payload is the ordered seed list, starts per seed,
+proposals per start, maximum local evaluations and requested modes. Minimize
+encodes maximum local evaluations. Score has no effort payload. Policy entries
+are sorted by tag and encode tag and digest of the caller's versioned canonical
+scientific policy. Tags are objective 1, initialization 2, search 3, optimizer
+4, retention 5, refinement 6, restraints 7 and reporting 8. Dock and screen
+require objective, initialization, search, optimizer, retention and reporting.
+Score requires objective and reporting. Minimize requires objective, optimizer
+and reporting. Optional applicable policies still require a digest supplied by
+the adapter. The public request type has no storage or device scheduling fields.
+The resolved execution identity, replay checks and complete semantic policy
+payloads for every CLI path require the result adapters.
+
+The local validator requires unique catalog, task, attempt, pose and scope
+keys. It checks prepared roles, conformer references, atom counts, actual
+receptor and frame, task and completed attempt ownership, and refinement parent
+lineage. A persisted parent must be local and must precede its child in the same
+candidate's coordinate-changing stages. A lineage-only parent must be absent
+and its logical key remains explicit. Score-only geometry is the prepared input
+ligand in the receptor frame. Preparation rejection can carry no prepared inputs
+or poses. Completed tasks can carry no poses.
+
 ## A04: Scores and ranks
 
 Each evaluation row/struct identifies scorer profile/version/parameter digest,
@@ -117,6 +197,22 @@ but canonical final scope points to pooled selection. Receptor strain/prior
 unavailable is explicit. Cluster support counts state observed/retained policy;
 never thermodynamic populations.
 
+### Implemented local score and rank checks
+
+The library validates explicitly typed availability, finite known terms and
+bit-exact flat projections of a designated typed term. An unavailable typed
+term projects to null. A historical evaluation may mark its missing geometry
+explicitly. Ranking requires the evaluated geometry to be the pose geometry
+and the scope to match the task, geometry stage, scorer/version/parameters,
+evaluation mode, precision, reference policy and identity, direction and unit.
+The prepared pair fixes chemical and frame comparability inside the scope.
+Primary scopes have unique, contiguous ranks with monotonic scores in the
+declared direction, while per-start historical scopes can preserve sparse
+source ranks. Equal scores preserve the supplied rank order. Recording and
+verifying the runtime's actual tie policy, broader ensemble comparison groups,
+the scorer term registry and complete writer/manifest/API adapters remain open.
+The checks consume scores and never recompute a reporting formula.
+
 ## A05: Golden test contract
 
 Required tests (implement alongside actual shared result adapter):
@@ -138,3 +234,11 @@ Required tests (implement alongside actual shared result adapter):
 Produce machine-readable schema and fixture files only after reviewing actual
 common result types. No dependency upgrade or CLI cutover here. WS28-B consumes
 this registry; C consumes validated rows, D consumes typed results; E qualifies.
+
+The [v1 digest vectors](../../fixtures/result_identity/v1.tsv) are reproduced by
+[Rust](../../crates/fd-chem/tests/result_identity.rs) from prepared snapshots and
+an independent [Python](../../benchmarks/tests/test_result_identity.py) encoder.
+They cover Unicode framing, source renames and serialization, atom permutation,
+hydrogen state, protonation, charge, frame, exact FP32 widening, signed zero,
+request policy and effort, retries and stage identities. Rust fixtures also
+exercise local reference, rank, lineage and unknown score rejection paths.
