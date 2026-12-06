@@ -336,7 +336,11 @@ fn evaluate_candidate(
 
     let max_warps_per_sm = d.max_threads_per_sm / CUDA_WARP_SIZE;
     let warps_per_block = block_dim_x.div_ceil(CUDA_WARP_SIZE);
-    let regs_per_block = regs_per_thread * warps_per_block * CUDA_WARP_SIZE;
+    // Model allocation granularity separately from the raw per-thread estimate.
+    let allocated_regs_per_thread = regs_per_thread.next_multiple_of(8);
+    let allocated_regs_per_warp =
+        (allocated_regs_per_thread * CUDA_WARP_SIZE).next_multiple_of(256);
+    let regs_per_block = allocated_regs_per_warp * warps_per_block;
     let blocks_by_smem = u64::from(d.shared_mem_per_sm_bytes)
         .checked_div(shared_bytes)
         .map_or(d.max_blocks_per_sm, |blocks| blocks as u32);

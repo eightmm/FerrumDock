@@ -1590,14 +1590,21 @@ fn dock_3ptb_multiseed_matches_solo_cpu() {
 
     for (out, extra) in [
         (&dir_42, vec!["--seed", "42"]),
-        (&dir_43, vec!["--seed", "43"]),
+        (&dir_43, vec!["--seed", "43", "--cpu-threads", "2"]),
         (&dir_ms, vec!["--seeds", "42,43"]),
-        (&dir_num, vec!["--seed", "42", "--num-seeds", "2"]),
+        (
+            &dir_num,
+            vec!["--seed", "42", "--num-seeds", "2", "--cpu", "2"],
+        ),
     ] {
         let mut args = common(out);
         args.extend(extra.into_iter().map(str::to_owned));
-        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let output = bin(&refs);
+        let output = Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
+            .args(args)
+            .env("SLURM_CPUS_PER_TASK", "1")
+            .env("SLURM_CPUS_ON_NODE", "32")
+            .output()
+            .unwrap();
         assert!(
             output.status.success(),
             "cpu multiseed failed: {}",
@@ -1632,6 +1639,36 @@ fn dock_3ptb_multiseed_matches_solo_cpu() {
     );
     let manifest_ms = fs::read_to_string(dir_ms.join("multi_seed_manifest.json")).unwrap();
     assert!(manifest_ms.contains("\"schema_version\": \"fd-dock-multiseed-v1\""));
+
+    let assert_budget = |path: &Path, threads, source: &str| {
+        let artifact = fs::read_to_string(path).unwrap();
+        assert!(artifact.contains(&format!("\"cpu_threads\": {threads},")));
+        assert!(artifact.contains(&format!("\"cpu_threads_source\": \"{source}\",")));
+        artifact
+    };
+    let id = |artifact: String| {
+        artifact
+            .lines()
+            .find(|line| line.trim_start().starts_with("\"config_sha256\":"))
+            .unwrap()
+            .to_owned()
+    };
+    let solo_default = assert_budget(&dir_42.join("manifest.json"), 1, "slurm-cpus-per-task");
+    let solo_explicit = assert_budget(&dir_43.join("manifest.json"), 2, "explicit");
+    assert_budget(
+        &dir_ms.join("multi_seed_manifest.json"),
+        1,
+        "slurm-cpus-per-task",
+    );
+    assert_budget(&dir_num.join("multi_seed_manifest.json"), 2, "explicit");
+    let multi_default = assert_budget(
+        &dir_ms.join("seeds/seed_43/manifest.json"),
+        1,
+        "slurm-cpus-per-task",
+    );
+    let multi_explicit = assert_budget(&dir_num.join("seeds/seed_42/manifest.json"), 2, "explicit");
+    assert_eq!(id(solo_default), id(multi_explicit));
+    assert_eq!(id(solo_explicit), id(multi_default));
 
     for d in [dir_ms, dir_num, dir_42, dir_43] {
         fs::remove_dir_all(d).unwrap();

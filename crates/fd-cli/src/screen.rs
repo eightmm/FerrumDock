@@ -35,10 +35,10 @@ use fd_optim::streaming::{
     ShapeClass, StreamingPipeline, TaskAttempt, TaskId, TaskSpec, TerminalStatus, WorkEstimate,
 };
 
-use fd_scoring::default_cpu_threads;
+use fd_scoring::CpuThreadBudget;
 
 use crate::dock::{
-    checked_effort_for_backend, exec_err, failed_search_total_ms, parse_bounded_threads,
+    checked_effort_for_backend, exec_err, failed_search_total_ms, parse_cpu_thread_budget,
     parse_pos_usize, remove_stale_artifacts, usage_err, validate_cuda_execution_options,
     validate_search_strategy_options, BackendKind, BoxSpec, BudgetValue, CudaMappingKind, DockArgs,
     DockGrid, GridCharge, HomogeneousBatchKey, PreparedDock, RefineDirectMode, RefinementSpend,
@@ -47,7 +47,8 @@ use crate::dock::{
     REFINE_RMSD_CUTOFF_ANGSTROM,
 };
 use crate::manifest::{
-    check_output_dir_writable, json_escape, write_atomic_artifact, RefinementSelection,
+    check_output_dir_writable, json_escape, write_atomic_artifact, write_cpu_thread_budget,
+    RefinementSelection,
 };
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
@@ -382,7 +383,7 @@ struct ScreenArgs {
     num_modes: usize,
     mc_steps: BudgetValue,
     local_evals: BudgetValue,
-    cpu_threads: usize,
+    cpu_budget: CpuThreadBudget,
     spacing: f64,
     max_inflight: usize,
     grid_cache_entries: usize,
@@ -412,7 +413,7 @@ impl ScreenArgs {
             && self.devices.len() == 1
             && tasks > 1
             && self.max_inflight > 1
-            && cores.min(self.cpu_threads) > 1 + usize::from(self.prep_prefetch);
+            && cores.min(self.cpu_budget.threads) > 1 + usize::from(self.prep_prefetch);
     }
 }
 
@@ -626,16 +627,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         "--local-evals",
         defaults.local_evals,
     )?;
-    let cpu_threads = match (values.get("--cpu-threads"), values.get("--cpu")) {
-        (Some(_), Some(_)) => {
-            return Err(usage_err(
-                "--cpu-threads and --cpu are aliases; pass only one",
-            ));
-        }
-        (Some(raw), None) => parse_bounded_threads(raw, "--cpu-threads")?,
-        (None, Some(raw)) => parse_bounded_threads(raw, "--cpu")?,
-        (None, None) => default_cpu_threads(),
-    };
+    let cpu_budget = parse_cpu_thread_budget(values.get("--cpu-threads"), values.get("--cpu"))?;
     validate_resident_budget_value(resident_mc, mc_steps, local_evals)?;
     let scoring = ScoringKind::parse(
         values
@@ -737,7 +729,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         num_modes: parse_pos_usize(values.get("--num-modes"), "--num-modes", defaults.num_modes)?,
         mc_steps,
         local_evals,
-        cpu_threads,
+        cpu_budget,
         spacing,
         max_inflight: parse_pos_usize(
             values.get("--max-inflight"),
@@ -943,7 +935,7 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
             num_modes: cfg.num_modes,
             mc_steps: cfg.mc_steps,
             local_evals: cfg.local_evals,
-            cpu_threads: cfg.cpu_threads,
+            cpu_budget: cfg.cpu_budget,
             optimizer: cfg.optimizer,
             auto_optimizer: cfg.auto_optimizer,
             scoring: cfg.scoring,
@@ -3254,6 +3246,7 @@ fn format_batch_json(
         json_escape(cfg.scoring.as_str())
     );
     let _ = writeln!(out, "    \"default_seed\": {},", cfg.seed);
+    write_cpu_thread_budget(&mut out, "    ", cfg.cpu_budget);
     let _ = writeln!(out, "    \"spacing_angstrom\": {:.6},", finite(cfg.spacing));
     let _ = writeln!(out, "    \"max_inflight\": {},", cfg.max_inflight);
     let _ = writeln!(
@@ -4574,7 +4567,10 @@ mod tests {
             num_modes: 3,
             mc_steps: BudgetValue::Explicit(3),
             local_evals: BudgetValue::Explicit(32),
-            cpu_threads: 1,
+            cpu_budget: CpuThreadBudget {
+                threads: 1,
+                source: fd_scoring::CpuThreadSource::Explicit,
+            },
             optimizer: OptimizerVariant::Opt00Bfgs,
             auto_optimizer: false,
             scoring: ScoringKind::Vina,

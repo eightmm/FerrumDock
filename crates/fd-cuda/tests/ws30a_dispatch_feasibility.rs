@@ -89,6 +89,39 @@ fn per_block_and_per_sm_register_limits_include_exact_fit() {
 }
 
 #[test]
+fn register_estimates_round_up_to_a_warp_allocation() {
+    // 65 registers per thread need 72 allocated registers per thread, or
+    // 2304 per 32-lane warp, even though the raw estimate is 2080 per warp.
+    let workload = bfgs_workload(14, 3, 6, 8);
+    let exact = DeviceLaunchProfile {
+        registers_per_block: 2304,
+        registers_per_sm: 2304,
+        ..DeviceLaunchProfile::default()
+    };
+    let plan = select_execution_mapping(workload, exact).unwrap();
+    assert_eq!(plan.selected, ExecutionMapping::WarpPerPose);
+    assert_eq!(plan.selected_metrics.block_dim_x, 32);
+    assert_eq!(plan.selected_metrics.estimated_regs_per_thread, 65);
+    assert_eq!(plan.selected_metrics.estimated_active_warps_per_sm, 1);
+
+    for constrained in [
+        DeviceLaunchProfile {
+            registers_per_block: 2303,
+            ..exact
+        },
+        DeviceLaunchProfile {
+            registers_per_sm: 2303,
+            ..exact
+        },
+    ] {
+        assert!(matches!(
+            select_execution_mapping(workload, constrained),
+            Err(CudaError::LaunchLimit(_))
+        ));
+    }
+}
+
+#[test]
 fn grid_limit_includes_exact_fit_and_rejects_all_larger_grids() {
     let workload = bfgs_workload(14, 2, 6, 65_536);
     let exact = DeviceLaunchProfile {

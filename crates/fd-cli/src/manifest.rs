@@ -8,7 +8,9 @@ use std::path::Path;
 
 use fd_chem::{sha256_hex, PreparedMolecule};
 use fd_core::Vec3;
-use fd_scoring::{EvaluationMode, SearchBox, VinaPairScorer, VINA_ROTATIONAL_WEIGHT};
+use fd_scoring::{
+    CpuThreadBudget, EvaluationMode, SearchBox, VinaPairScorer, VINA_ROTATIONAL_WEIGHT,
+};
 
 use crate::writer::{bond_source_label, hydrogen_policy_label, PoseOutputRecord};
 
@@ -258,6 +260,8 @@ pub struct RunManifestInput {
     pub status: RunStatus,
     pub exit_code: u8,
     pub backend: String,
+    /// Operational provenance for CPU grid and search workers.
+    pub cpu_budget: Option<CpuThreadBudget>,
     pub cuda_kernels: Option<String>,
     pub cuda_mapping: Option<String>,
     pub search_execution: String,
@@ -368,6 +372,15 @@ pub(crate) fn json_escape(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+pub(crate) fn write_cpu_thread_budget(out: &mut String, indent: &str, budget: CpuThreadBudget) {
+    let _ = writeln!(out, "{indent}\"cpu_threads\": {},", budget.threads);
+    let _ = writeln!(
+        out,
+        "{indent}\"cpu_threads_source\": {},",
+        json_escape(budget.source.as_str())
+    );
 }
 
 fn eval_mode_str(mode: EvaluationMode) -> &'static str {
@@ -706,6 +719,9 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
     );
     let _ = writeln!(out, "    \"seed\": {},", input.seed);
     let _ = writeln!(out, "    \"backend\": {},", json_escape(&input.backend));
+    if let Some(budget) = input.cpu_budget {
+        write_cpu_thread_budget(&mut out, "    ", budget);
+    }
     if let Some(kernels) = &input.cuda_kernels {
         let _ = writeln!(out, "    \"cuda_kernels\": {},", json_escape(kernels));
     }
@@ -1333,6 +1349,7 @@ mod tests {
             status: RunStatus::Completed,
             exit_code: 0,
             backend: "cuda".to_owned(),
+            cpu_budget: None,
             cuda_kernels: Some("rust".to_owned()),
             cuda_mapping: Some("thread-per-pose".to_owned()),
             search_execution: "host-mc".to_owned(),

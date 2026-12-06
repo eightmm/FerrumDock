@@ -61,9 +61,21 @@ candidate generation, parent selection and the search ledger.
   `(24 + heavy_atoms + 12 * active_torsions).clamp(32, 512)`) and
   `--local-evals auto` (`(96 + 16 * active_torsions).clamp(128, 384)`), or
   accepts positive integers to override either budget. CPU docking and CPU
-  grid construction run in parallel across `--cpu-threads N` (`--cpu N`,
-  default `available_parallelism()`), and single/multi-seed CPU `dock` builds
-  only the XS probe types present in the ligand (`build_for_ligand_types`).
+  grid construction use `--cpu-threads N` or `--cpu N`. By default, the thread
+  budget is the smallest available CPU limit from Slurm, Linux cgroup quotas,
+  process affinity, and Rust's `available_parallelism()`. The budget is
+  capped at 1024 threads and defaults to one thread when no limit is available.
+  `SLURM_CPUS_ON_NODE` describes the allocation on the node. In a multi-task
+  step without `SLURM_CPUS_PER_TASK`, task affinity, or a per-task cgroup limit,
+  each process can resolve the same node-wide budget.
+  [Slurm srun reference](https://slurm.schedmd.com/srun.html#SECTION_OUTPUT-ENVIRONMENT-VARIABLES)
+
+  Single- and multi-seed CPU `dock` build only the XS probe types present in
+  the ligand (`build_for_ligand_types`).
+  CPU run manifests record the resolved number and limiting source in
+  `configuration.cpu_threads` and `configuration.cpu_threads_source`. The
+  multi-seed summary manifest records the same fields at the top level.
+  This provenance is outside the scientific configuration hash.
   `dock --refine-direct rescore` evaluates retained poses with the declared CPU
   direct objective after either CPU or CUDA grid search. The `minimize`
   refinement option also attempts bounded CPU direct local optimization. The
@@ -98,9 +110,11 @@ candidate generation, parent selection and the search ledger.
     `opt01` only); the accepted point comes from the evaluation cache, so a solve
     never exceeds its evaluation budget and all evaluations are counted. Recorded as `precondition`.
   For host-controlled CUDA local solves, `--cuda-mapping block` uses 128
-  threads per pose with `opt00` or `opt01`. The default auto policy retains
-  its previous thread/warp selection. CUDA manifests record the SHA-256
-  of the executable's bundled PTX under `cuda_execution.ptx_sha256`.
+  threads per pose with `opt00` or `opt01`. Auto considers thread mapping for
+  all solvers and warp mapping for `opt00` and `opt01`. If no permitted
+  mapping fits the host resource estimate, local search fails before launch.
+  CUDA manifests record the SHA-256 of the executable's bundled PTX under
+  `cuda_execution.ptx_sha256`.
 
   When any is active `config_sha256` includes `restraint_count`,
   `restraints_sha256`, `init_sampler` and `precondition` as applicable.
@@ -121,10 +135,15 @@ candidate generation, parent selection and the search ledger.
   `schema_version` set to `fd-screen-manifest-v1`, or a bare task array. Relative
   task paths resolve from the manifest's directory. Task-level seeds and work
   limits (integers or `"auto"` for `mc_steps` and `local_evals`) override the
-  corresponding batch CLI defaults, and `--cpu-threads N` (`--cpu N`) configures
-  CPU grid/search parallelism. Ready CUDA tasks on the
-  same resident grid with matching ligand, box, spacing, scoring, optimizer,
-  kernel, and budget parameters pack into bounded homogeneous GPU launches.
+  corresponding batch CLI defaults. Screen uses the same allocation-aware
+  CPU budget and `--cpu-threads N` (`--cpu N`) overrides as `dock`. The screen
+  batch and CPU task manifests record the resolved count and limiting source under
+  `configuration.cpu_threads` and `configuration.cpu_threads_source`. An
+  override is recorded as `explicit`.
+
+  Ready CUDA tasks on the same resident grid with matching ligand, box,
+  spacing, scoring, optimizer, kernel, and budget parameters pack into bounded
+  homogeneous GPU launches.
   Eligible mixed ligands can also share a launch (see below). A single-device
   CUDA screen with multiple tasks and at least two in-flight slots overlaps
   output with search when the CPU budget and available cores can accommodate

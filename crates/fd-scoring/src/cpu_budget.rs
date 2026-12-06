@@ -70,6 +70,9 @@ fn select_budget(
 
 /// Resolve a default worker count from the current process allocation.
 /// Equal limits prefer Slurm, cgroup, affinity, then Rust's portable estimate.
+/// `SLURM_CPUS_ON_NODE` applies to the node allocation as a whole. Tasks in a
+/// shared allocation need a per-task count, affinity, or a cgroup limit to
+/// resolve their own share.
 pub fn default_cpu_thread_budget() -> CpuThreadBudget {
     use CpuThreadSource::*;
 
