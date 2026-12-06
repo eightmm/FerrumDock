@@ -123,7 +123,7 @@ impl Request {
         if args.iter().any(|arg| arg == "--parquet-dir") {
             return Err(usage_err("--parquet-dir is unsupported for multi-pocket dock: the current dataset schema cannot represent pocket lineage"));
         }
-        let opts = crate::Options::parse(
+        let opts = crate::Options::parse_with_removed(
             args,
             &[
                 "--receptor",
@@ -144,13 +144,9 @@ impl Request {
                 "--seed",
             ],
             &[],
+            &[("--cpu", "--cpu-threads")],
         )
-        .map_err(|mut e| {
-            if e.message == "unknown option '--cpu'; use --help" {
-                e.message.push_str("\nHint: use --cpu-threads instead.");
-            }
-            usage_err(format!("multi-pocket dock: {}", e.message))
-        })?;
+        .map_err(|e| usage_err(format!("multi-pocket dock: {}", e.message)))?;
         for (flag, allowed) in [
             ("--backend", "cpu"),
             ("--scoring", "vina"),
@@ -192,7 +188,7 @@ impl Request {
             "--num-modes",
             DEFAULT_NUM_MODES,
         )?;
-        let cpu_budget = parse_cpu_thread_budget(opts.values.get("--cpu-threads"), None)?;
+        let cpu_budget = parse_cpu_thread_budget(opts.values.get("--cpu-threads"))?;
         let (receptor_path, ligand_path, out_dir) = (
             required("--receptor")?.clone(),
             required("--ligand")?.clone(),
