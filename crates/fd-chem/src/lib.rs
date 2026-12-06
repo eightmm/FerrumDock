@@ -30,6 +30,7 @@ pub mod molecule;
 pub mod prep_adapter;
 pub mod result_identity;
 pub mod roundtrip;
+pub mod sidechains;
 
 mod sha256;
 pub mod stereo;

@@ -1,0 +1,496 @@
+//! Offline fixed-backbone same-state receptor members. Only coordinates are
+//! generated. The caller writes changed fields and reopens the ensemble.
+mod library;
+mod residues;
+
+use crate::ensemble;
+use crate::molecule::{load_prepared_snapshot, PreparedSnapshot, SnapshotLimits};
+use crate::{MoleculeRole, PrepareError, PreparedMolecule};
+use fd_core::Vec3;
+use fd_scoring::{AtomSite, SearchBox, VinaPairScorer, VinaWeights};
+pub use library::{ATTRIBUTION, LIBRARY_ID, LIBRARY_LICENSE, LIBRARY_SHA256SUMS};
+use residues::Residue;
+use std::collections::BTreeSet;
+use std::f64::consts::{PI, TAU};
+use std::path::Path;
+
+const TRIALS: usize = 128;
+const MEMBERS: usize = 8;
+// At most two packing passes per proposal (before and after PDBQT encoding).
+const MAX_PAIRS_PER_PASS: usize = 500_000;
+const MAX_MOBILE_ATOMS: usize = 512;
+
+#[derive(Debug, PartialEq)]
+pub struct Generation {
+    pub pair_visits: usize,
+    pub pair_visit_limit: usize,
+    pub selected: Vec<String>,
+    pub skipped: Vec<(String, String)>,
+    pub trials: Vec<Trial>,
+    /// The input member is always first.
+    pub members: Vec<Member>,
+}
+#[derive(Debug, PartialEq)]
+pub struct Trial {
+    pub ordinal: usize,
+    pub residue: String,
+    pub proposal: String,
+    pub outcome: String,
+    pub packing_score: Option<f64>,
+}
+#[derive(Debug, PartialEq)]
+pub struct Member {
+    pub ordinal: usize,
+    /// Before PDBQT rounding, in prepared input order.
+    pub positions: Vec<Vec3>,
+    /// Absolute chi in radians, in selection order and then proximal to distal.
+    pub chis: Vec<Vec<f64>>,
+    pub packing_score: f64,
+}
+
+pub fn load_sidechain_receptor(path: &Path) -> Result<PreparedSnapshot, PrepareError> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let root = parent.canonicalize().map_err(|error| PrepareError::Io {
+        path: parent.display().to_string(),
+        error,
+    })?;
+    let file = path
+        .file_name()
+        .ok_or_else(|| PrepareError::UnsafePdbqtPath(path.display().to_string()))?;
+    let limits = SnapshotLimits {
+        atoms: ensemble::MAX_RECEPTOR_ATOMS_PER_MEMBER,
+        branches: 0,
+        manifest_bytes: ensemble::MAX_MEMBER_MANIFEST_BYTES,
+        pdbqt_bytes: ensemble::MAX_MEMBER_PDBQT_BYTES,
+        total_bytes: ensemble::MAX_ENSEMBLE_SNAPSHOT_BYTES,
+        exclusions: ensemble::MAX_ENSEMBLE_BONDED_EXCLUSIONS,
+        remark_count: ensemble::MAX_MEMBER_REMARKS,
+        remark_bytes: ensemble::MAX_MEMBER_REMARK_BYTES,
+    };
+    let snapshot = load_prepared_snapshot(&root, Path::new(file), &limits)?;
+    if snapshot.molecule.provenance.role != MoleculeRole::Receptor {
+        return Err(PrepareError::RoleMismatch {
+            expected: MoleculeRole::Receptor,
+        });
+    }
+    Ok(snapshot)
+}
+
+fn wrap(angle: f64) -> f64 {
+    (angle + PI).rem_euclid(TAU) - PI
+}
+
+struct SplitMix64(u64);
+impl SplitMix64 {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    fn uniform(&mut self) -> f64 {
+        (self.next() >> 11) as f64 * (1.0 / (1_u64 << 53) as f64)
+    }
+    fn index(&mut self, count: usize) -> usize {
+        let bound = count as u64;
+        loop {
+            let x = self.next();
+            if x >= bound.wrapping_neg() % bound {
+                return (x % bound) as usize;
+            }
+        }
+    }
+}
+
+/// Sweep only the x interval containing potential 1 Å clashes. The initial
+/// receptor is immutable, so rejected residues stay available as fixed atoms.
+struct InputClashes {
+    by_x: Vec<usize>,
+    visits: usize,
+}
+impl InputClashes {
+    fn new(mol: &PreparedMolecule, xyz: &[Vec3]) -> Self {
+        let mut by_x: Vec<_> = mol
+            .atoms
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| a.xs_type.map(|_| i))
+            .collect();
+        by_x.sort_by(|&i, &j| xyz[i].x.total_cmp(&xyz[j].x).then(i.cmp(&j)));
+        Self { by_x, visits: 0 }
+    }
+    fn first(
+        &mut self,
+        mol: &PreparedMolecule,
+        xyz: &[Vec3],
+        moving: &[usize],
+    ) -> Result<Option<String>, String> {
+        for &i in moving.iter().filter(|&&i| mol.atoms[i].xs_type.is_some()) {
+            let start = self.by_x.partition_point(|&j| xyz[j].x < xyz[i].x - 1.);
+            for &j in self.by_x[start..]
+                .iter()
+                .take_while(|&&j| xyz[j].x <= xyz[i].x + 1.)
+            {
+                if self.visits == MAX_PAIRS_PER_PASS {
+                    return Err("SC-0 source clash inspection limit exceeded".into());
+                }
+                self.visits += 1;
+                if i != j
+                    && !mol.bonded_exclusions.contains_key(&(i.min(j), i.max(j)))
+                    && heavy_clash((xyz[i] - xyz[j]).norm_sq())
+                {
+                    return Ok(Some(format!(
+                        "input-heavy-atom-clash {} {}",
+                        mol.atoms[i].raw.serial, mol.atoms[j].raw.serial
+                    )));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+fn heavy_clash(distance_squared: f64) -> bool {
+    distance_squared < 1.0
+}
+
+struct Packing {
+    visits: usize,
+    sites: Vec<Option<AtomSite>>,
+    pairs: Vec<(usize, usize)>,
+    scorer: VinaPairScorer,
+}
+impl Packing {
+    fn new(mol: &PreparedMolecule, moving: &[usize]) -> Result<Self, String> {
+        let sites: Vec<_> = mol
+            .atoms
+            .iter()
+            .map(|a| {
+                a.xs_type
+                    .map(|xs| xs.to_explicit_site(a.raw.position_angstrom))
+                    .transpose()
+            })
+            .collect::<Result<_, _>>()
+            .map_err(|e| e.to_string())?;
+        let mobile: BTreeSet<_> = moving
+            .iter()
+            .copied()
+            .filter(|&i| sites[i].is_some())
+            .collect();
+        let heavy: Vec<_> = sites
+            .iter()
+            .enumerate()
+            .filter_map(|(i, s)| s.as_ref().map(|_| i))
+            .collect();
+        if mobile
+            .len()
+            .checked_mul(heavy.len())
+            .is_none_or(|n| n > MAX_PAIRS_PER_PASS)
+        {
+            return Err("SC-0 packing pair visit limit exceeded".into());
+        }
+        let mut pairs = Vec::new();
+        for &i in &mobile {
+            for &j in &heavy {
+                if i == j
+                    || (j < i && mobile.contains(&j))
+                    || mol.bonded_exclusions.contains_key(&(i.min(j), i.max(j)))
+                {
+                    continue;
+                }
+                pairs.push((i, j));
+            }
+        }
+        let mut scorer = VinaPairScorer::vina();
+        scorer.weights = VinaWeights {
+            repulsion: scorer.weights.repulsion,
+            gauss1: 0.,
+            gauss2: 0.,
+            hydrophobic: 0.,
+            hydrogen_bond: 0.,
+        };
+        Ok(Self {
+            visits: 0,
+            sites,
+            pairs,
+            scorer,
+        })
+    }
+    fn score(&mut self, xyz: &[Vec3], mol: &PreparedMolecule) -> Result<f64, String> {
+        let mut energy = 0.;
+        for &(i, j) in &self.pairs {
+            self.visits += 1;
+            let d2 = (xyz[i] - xyz[j]).norm_sq();
+            if heavy_clash(d2) {
+                return Err(format!(
+                    "heavy-atom-clash {} {}",
+                    mol.atoms[i].raw.serial, mol.atoms[j].raw.serial
+                ));
+            }
+            let a = self.sites[i].as_ref().unwrap();
+            let b = self.sites[j].as_ref().unwrap();
+            // Default Vina repulsion is zero at nonnegative surface distance.
+            if d2 >= (a.radius_angstrom + b.radius_angstrom).powi(2) {
+                continue;
+            }
+            energy += self
+                .scorer
+                .evaluate_energy_at_distance(d2.sqrt(), a, b)
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(energy)
+    }
+}
+
+fn project(original: &[Vec3], xyz: &[Vec3], moving: &[usize]) -> Result<Vec<Vec3>, String> {
+    let mut result = xyz.to_vec();
+    let encode = |x: f64| {
+        let field = format!("{x:8.3}");
+        if field.len() != 8 || !x.is_finite() {
+            return Err("PDBQT-coordinate-field-overflow".to_string());
+        }
+        let decoded: f64 = field
+            .trim()
+            .parse()
+            .map_err(|_| "invalid-coordinate-encoding".to_string())?;
+        if (decoded - x).abs() > 0.00050000001 {
+            return Err("PDBQT-rounding-error".into());
+        }
+        Ok(decoded)
+    };
+    for &i in moving {
+        if xyz[i] != original[i] {
+            let p = xyz[i];
+            result[i] = Vec3::new(encode(p.x)?, encode(p.y)?, encode(p.z)?);
+        }
+    }
+    Ok(result)
+}
+
+fn set_rotamer(
+    r: &Residue,
+    source: &[Vec3],
+    xyz: &mut [Vec3],
+    target: &[f64],
+) -> Result<(), String> {
+    for &i in &r.chis[0].moving {
+        xyz[i] = source[i];
+    }
+    if target != r.original {
+        for (chi, &angle) in r.chis.iter().zip(target) {
+            chi.rotate(xyz, angle)?;
+        }
+    }
+    Ok(())
+}
+
+fn diverse(chis: &[Vec<f64>], other: &[Vec<f64>]) -> bool {
+    chis.iter()
+        .flatten()
+        .zip(other.iter().flatten())
+        .any(|(a, b)| wrap(a - b).abs() >= 15_f64.to_radians())
+}
+
+struct Candidate {
+    ordinal: usize,
+    chis: Vec<Vec<f64>>,
+    score: f64,
+    coords: Vec<Vec3>,
+    encoded: Vec<Vec3>,
+}
+
+pub fn generate(
+    mol: &PreparedMolecule,
+    center: Vec3,
+    size: Vec3,
+    seed: u64,
+) -> Result<Generation, String> {
+    if mol.provenance.role != MoleculeRole::Receptor
+        || mol.atoms.is_empty()
+        || mol.atoms.len() > ensemble::MAX_RECEPTOR_ATOMS_PER_MEMBER
+    {
+        return Err("SC-0 requires a bounded prepared receptor".into());
+    }
+    let region = SearchBox::new(center, size).map_err(|e| e.to_string())?;
+    let library = library::load()?;
+    let original: Vec<_> = mol.atoms.iter().map(|a| a.raw.position_angstrom).collect();
+    let metals = residues::metals(mol);
+    // Each residue is tested once at selection. The same per-pass limit also
+    // bounds every later per-residue raw/encoded metal test.
+    if mol
+        .atoms
+        .len()
+        .checked_mul(metals.len())
+        .is_none_or(|n| n > MAX_PAIRS_PER_PASS)
+    {
+        return Err("SC-0 metal proximity pair visit limit exceeded".into());
+    }
+    let (eligible, mut skipped) = residues::eligible(mol, &original, &region, &metals);
+    let mut selected = Vec::new();
+    let mut baseline = InputClashes::new(mol, &original);
+    for r in eligible {
+        if selected.len() == 8 {
+            skipped.push((r.id, "selection-cap".into()));
+        } else if let Some(reason) = baseline.first(mol, &original, &r.chis[0].moving)? {
+            skipped.push((r.id, reason));
+        } else {
+            selected.push(r);
+        }
+    }
+    let moving: Vec<_> = selected
+        .iter()
+        .flat_map(|r| r.chis[0].moving.iter().copied())
+        .collect();
+    if moving.len() > MAX_MOBILE_ATOMS {
+        return Err("SC-0 retained mobile coordinate limit exceeded".into());
+    }
+    let mut packing = Packing::new(mol, &moving)?;
+    packing.visits = baseline.visits;
+    let score = packing
+        .score(&original, mol)
+        .map_err(|why| format!("input member: {why}"))?;
+    let original_chis: Vec<_> = selected.iter().map(|r| r.original.clone()).collect();
+    let map = mol
+        .atoms
+        .iter()
+        .enumerate()
+        .map(|(i, a)| (format!("a{}", a.raw.serial), i))
+        .collect();
+    let mobile_ids: Vec<_> = moving
+        .iter()
+        .map(|&i| format!("a{}", mol.atoms[i].raw.serial))
+        .collect();
+    let mobile = mobile_ids.iter().map(String::as_str).collect();
+    let check = ensemble::receptor_geometry_check(mol, &map, &mobile);
+    let geometry = |xyz: &[Vec3]| check(xyz).map_err(|e| e.to_string());
+    geometry(&original)?;
+    let mut generation = Generation {
+        pair_visits: packing.visits,
+        pair_visit_limit: MAX_PAIRS_PER_PASS * (2 + 2 * TRIALS),
+        selected: selected.iter().map(|r| r.id.clone()).collect(),
+        skipped,
+        trials: Vec::new(),
+        members: vec![Member {
+            ordinal: 0,
+            positions: original.clone(),
+            chis: original_chis.clone(),
+            packing_score: score,
+        }],
+    };
+    if selected.is_empty() {
+        return Ok(generation);
+    }
+    let mut rng = SplitMix64(seed);
+    let mut current = original.clone();
+    let mut assignment = original_chis;
+    let mut current_score = score;
+    let mut candidates = Vec::new();
+    for ordinal in 1..=TRIALS {
+        let index = rng.index(selected.len());
+        let residue = &selected[index];
+        let (label, target) = if rng.index(8) == 0 {
+            ("input", &residue.original)
+        } else {
+            let rows = &library[residue.name.as_str()];
+            let mut weight = rng.uniform() * rows.iter().map(|r| r.frequency).sum::<f64>();
+            let row = rows
+                .iter()
+                .find(|r| {
+                    weight -= r.frequency;
+                    weight < 0.
+                })
+                .unwrap_or_else(|| rows.last().unwrap());
+            (row.name, &row.chis)
+        };
+        let mut trial = Trial {
+            ordinal,
+            residue: residue.id.clone(),
+            proposal: label.to_string(),
+            outcome: String::new(),
+            packing_score: None,
+        };
+        if assignment[index] == *target {
+            trial.outcome = "no-op".into();
+            trial.packing_score = Some(current_score);
+        } else {
+            let mut xyz = current.clone();
+            let result = (|| {
+                set_rotamer(residue, &original, &mut xyz, target)?;
+                if let Some(why) =
+                    residues::metal_contact(mol, &xyz, &residue.chis[0].moving, &metals)
+                {
+                    return Err(why);
+                }
+                let score = packing.score(&xyz, mol)?;
+                geometry(&xyz)?;
+                let encoded = project(&original, &xyz, &moving)?;
+                if let Some(why) =
+                    residues::metal_contact(mol, &encoded, &residue.chis[0].moving, &metals)
+                {
+                    return Err(format!("rounded-{why}"));
+                }
+                packing
+                    .score(&encoded, mol)
+                    .map_err(|why| format!("rounded-{why}"))?;
+                geometry(&encoded).map_err(|why| format!("rounded-{why}"))?;
+                Ok((score, encoded))
+            })();
+            match result {
+                Err(why) => trial.outcome = why,
+                Ok((score, encoded)) => {
+                    trial.packing_score = Some(score);
+                    let mut chis = assignment.clone();
+                    chis[index] = target.clone();
+                    candidates.push(Candidate {
+                        ordinal,
+                        chis: chis.clone(),
+                        score,
+                        coords: moving.iter().map(|&i| xyz[i]).collect(),
+                        encoded: moving.iter().map(|&i| encoded[i]).collect(),
+                    });
+                    if score <= current_score || rng.uniform().ln() < -(score - current_score) / 1.2
+                    {
+                        trial.outcome = "accepted".into();
+                        current = xyz;
+                        current_score = score;
+                        assignment = chis;
+                    } else {
+                        trial.outcome = "metropolis-rejected".into();
+                    }
+                }
+            }
+        }
+        generation.trials.push(trial);
+    }
+    candidates.sort_by(|a, b| a.score.total_cmp(&b.score).then(a.ordinal.cmp(&b.ordinal)));
+    let mut retained = vec![moving.iter().map(|&i| original[i]).collect::<Vec<_>>()];
+    for c in candidates {
+        if generation.members.len() >= MEMBERS {
+            break;
+        }
+        if !generation.members.iter().all(|m| diverse(&c.chis, &m.chis))
+            || retained.contains(&c.encoded)
+        {
+            continue;
+        }
+        let mut positions = original.clone();
+        for (&i, p) in moving.iter().zip(c.coords) {
+            positions[i] = p;
+        }
+        retained.push(c.encoded);
+        generation.members.push(Member {
+            ordinal: c.ordinal,
+            positions,
+            chis: c.chis,
+            packing_score: c.score,
+        });
+    }
+    generation.pair_visits = packing.visits;
+    Ok(generation)
+}
+
+#[cfg(test)]
+mod tests;

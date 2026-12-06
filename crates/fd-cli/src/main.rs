@@ -14,6 +14,7 @@ mod json_min;
 mod manifest;
 mod minimize_cmd;
 mod prepare_input;
+mod receptor_sidechains;
 mod restraints_json;
 mod result_dataset;
 mod screen;
@@ -74,6 +75,8 @@ USAGE:
                         --adapter-exe PATH --adapter-version VER --out-dir DIR
                         [--adapter-arg ARG]... [--timeout-secs N] [--json]
   ferrumdock conformers --ligand-ensemble PATH --out-dir DIR [--count N] [--seed N]
+  ferrumdock receptor-sidechains --receptor PATH --state-id ID --frame ID
+                        --center X,Y,Z --size X,Y,Z --seed N --out-dir NEW
   ferrumdock demo [--max-iterations N]
 ";
 
@@ -197,6 +200,8 @@ prepare-input  Run an external preparation adapter
             overwritten; symbolic links refused; a failed run leaves nothing behind),
             while the content-addressed cache key and provenance are printed to stdout
             as text or JSON (--json). No chemistry is prepared or invented by FerrumDock.
+receptor-sidechains  Generate fixed-backbone members from a prepared receptor.
+            See ferrumdock receptor-sidechains --help.
 dock        Search a prepared complex or conformer ensemble. See ferrumdock dock --help.
 screen      Dock a manifest of prepared tasks. See ferrumdock screen --help.
 
@@ -249,6 +254,10 @@ fn print_help(command: Option<&str>) {
             print!("{}", conformers::HELP);
             return;
         }
+        Some("receptor-sidechains") => {
+            print!("{}", receptor_sidechains::HELP);
+            return;
+        }
         Some("doctor") => {
             println!("ferrumdock doctor [--json] [--backend cpu|cuda] [--device-ordinal N] [--smoke]\nInspect visible CUDA devices without creating a context. --backend cpu skips discovery. --smoke runs a single pair on the selected visible ordinal (default 0).");
             return;
@@ -297,7 +306,7 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         if command == "help"
             && matches!(
                 rest[0].as_str(),
-                "dock" | "screen" | "score-complex" | "minimize" | "doctor"
+                "dock" | "screen" | "score-complex" | "minimize" | "doctor" | "receptor-sidechains"
             )
         {
             print_help(Some(&rest[0]));
@@ -314,6 +323,7 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
             Ok(())
         }
         "conformers" => conformers::run(rest),
+        "receptor-sidechains" => receptor_sidechains::run(rest),
         "status" => status(rest),
         "doctor" => doctor::run(rest),
         "inspect-results" => {
@@ -420,6 +430,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
         "Input gateway formats (inspect-input): PDB, PDBQT, SDF V2000/V3000, mmCIF atom_site, XYZ"
     );
     println!("External preparation adapter runner (prepare-input): available (no bundled adapter)");
+    println!("Native prepared receptor side-chain members (receptor-sidechains): experimental CPU generation");
     println!("Direct-sum pose refinement (dock/screen --refine-direct none|rescore|minimize [--refine-top-k N]): available");
     println!("Dock initialization: random or seeded Halton (CPU and CUDA MC); CPU search supports distance restraints and diagonal preconditioning");
     println!("Search strategies (--search-strategy mc|lga|csa) and symmetry RMSD (--rmsd-metric symmetry): available");

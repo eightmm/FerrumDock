@@ -109,10 +109,10 @@ const MOBILE_RECEPTOR_BOND_TOLERANCE_ANGSTROM: f64 = 0.20;
 // Broad bounds around the tetrahedral and trigonal geometries of amino acids.
 const MOBILE_RECEPTOR_ANGLE_RANGE_DEGREES: std::ops::RangeInclusive<f64> = 75.0..=150.0;
 // The text and owned String record counts are separate allocation bounds.
-const MAX_MEMBER_REMARKS: usize = 16_384;
-const MAX_MEMBER_REMARK_BYTES: usize = 1024 * 1024;
-const MAX_ENSEMBLE_REMARKS: usize = 32_768;
-const MAX_ENSEMBLE_REMARK_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_MEMBER_REMARKS: usize = 16_384;
+pub(crate) const MAX_MEMBER_REMARK_BYTES: usize = 1024 * 1024;
+pub const MAX_ENSEMBLE_REMARKS: usize = 32_768;
+pub const MAX_ENSEMBLE_REMARK_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct EnsembleMember {
@@ -865,7 +865,7 @@ fn bind_stereo_smiles(
     hydrogens: &BTreeMap<usize, u32>,
     member: &CanonicalMember<'_>,
 ) -> Result<DeclaredStereo, &'static str> {
-    let mol = &member.member.molecule;
+    let mol = member.molecule;
     let index_error = "SMILES IDX must cover every source and prepared atom (use H PARENT for omitted retained H)";
     let syntax_error = "unsupported plain SMILES syntax";
     let bond_error = "SMILES IDX does not match the prepared covalent graph";
@@ -1057,7 +1057,7 @@ fn smiles_atom(text: &str) -> Result<(&str, bool, &str), &'static str> {
     Ok((&text[..len], false, &text[len..]))
 }
 
-fn residue_label(record: &str) -> &str {
+pub(crate) fn residue_label(record: &str) -> &str {
     &record[17..27]
 }
 
@@ -1164,12 +1164,26 @@ struct CanonicalBranch {
 struct CanonicalMember<'a> {
     order: Vec<usize>,
     inverse: Vec<usize>,
-    member: &'a EnsembleMember,
+    member_id: &'a str,
+    molecule: &'a PreparedMolecule,
+    canonical_to_index: &'a BTreeMap<String, usize>,
 }
 
 impl<'a> CanonicalMember<'a> {
     fn new(member: &'a EnsembleMember) -> Self {
-        let order: Vec<_> = member.canonical_to_index.values().copied().collect();
+        Self::from_parts(
+            &member.member_id,
+            &member.molecule,
+            &member.canonical_to_index,
+        )
+    }
+
+    fn from_parts(
+        member_id: &'a str,
+        molecule: &'a PreparedMolecule,
+        canonical_to_index: &'a BTreeMap<String, usize>,
+    ) -> Self {
+        let order: Vec<_> = canonical_to_index.values().copied().collect();
         let mut inverse = vec![0; order.len()];
         for (canonical, &index) in order.iter().enumerate() {
             inverse[index] = canonical;
@@ -1177,20 +1191,22 @@ impl<'a> CanonicalMember<'a> {
         Self {
             order,
             inverse,
-            member,
+            molecule,
+            member_id,
+            canonical_to_index,
         }
     }
 
     fn coordinates(&self) -> Vec<Vec3> {
         self.order
             .iter()
-            .map(|&index| self.member.molecule.atoms[index].raw.position_angstrom)
+            .map(|&index| self.molecule.atoms[index].raw.position_angstrom)
             .collect()
     }
 
     fn bonds(&self) -> Vec<Bond> {
-        let mut bonds = Vec::with_capacity(self.member.molecule.bonds.len());
-        for bond in &self.member.molecule.bonds {
+        let mut bonds = Vec::with_capacity(self.molecule.bonds.len());
+        for bond in &self.molecule.bonds {
             let a = self.inverse[bond.atom_a];
             let b = self.inverse[bond.atom_b];
             bonds.push(Bond {
@@ -1205,7 +1221,6 @@ impl<'a> CanonicalMember<'a> {
 
     fn roots(&self) -> Vec<usize> {
         let mut root: Vec<_> = self
-            .member
             .molecule
             .root_atom_indices
             .iter()
@@ -1216,7 +1231,7 @@ impl<'a> CanonicalMember<'a> {
     }
 
     fn branches(&self) -> Vec<CanonicalBranch> {
-        let branches = &self.member.molecule.branches;
+        let branches = &self.molecule.branches;
         let axis = |index: usize| {
             (
                 self.inverse[branches[index].parent_atom_index],
@@ -1253,7 +1268,7 @@ fn compare_members(
     let reference = CanonicalMember::new(reference);
     let candidate = CanonicalMember::new(member);
     let error = |message| member_error(&member.member_id, message);
-    let a = &reference.member.molecule;
+    let a = reference.molecule;
     let b = &member.molecule;
     let pa = &a.provenance;
     let pb = &b.provenance;
@@ -1372,6 +1387,22 @@ pub fn check_ligand_conformer(
     )
 }
 
+/// Reuse the loader's reference mapping, relative stereochemistry and mobile
+/// bond/angle limits throughout a same-state receptor packing walk.
+pub(crate) fn receptor_geometry_check<'a>(
+    molecule: &'a PreparedMolecule,
+    map: &'a BTreeMap<String, usize>,
+    mobile: &'a BTreeSet<&'a str>,
+) -> impl Fn(&[Vec3]) -> Result<(), EnsembleError> + 'a {
+    let canonical = CanonicalMember::from_parts("reference", molecule, map);
+    let bonds = canonical.bonds();
+    let left = canonical.coordinates();
+    move |positions| {
+        let right: Vec<_> = canonical.order.iter().map(|&i| positions[i]).collect();
+        compare_coordinates(&canonical, &canonical, &left, &right, &bonds, mobile)
+    }
+}
+
 fn compare_coordinates(
     reference: &CanonicalMember<'_>,
     candidate: &CanonicalMember<'_>,
@@ -1385,7 +1416,7 @@ fn compare_coordinates(
         neighbors[bond.atom_a].push((bond.atom_b, bond));
         neighbors[bond.atom_b].push((bond.atom_a, bond));
     }
-    let atom_ids: Vec<_> = candidate.member.canonical_to_index.keys().collect();
+    let atom_ids: Vec<_> = candidate.canonical_to_index.keys().collect();
     compare_stereo(reference, candidate, left, right, &neighbors, &atom_ids)?;
     compare_local_geometry(candidate, left, right, &neighbors, &atom_ids, mobile)
 }
@@ -1398,7 +1429,7 @@ fn compare_local_geometry(
     atom_ids: &[&String],
     mobile: &BTreeSet<&str>,
 ) -> Result<(), EnsembleError> {
-    let mol = &candidate.member.molecule;
+    let mol = candidate.molecule;
     let receptor = mol.provenance.role == MoleculeRole::Receptor;
     if receptor && mobile.is_empty() {
         return Ok(());
@@ -1409,7 +1440,7 @@ fn compare_local_geometry(
         .collect();
     let atom = |i: usize| &mol.atoms[candidate.order[i]];
     let residue = |i| residue_label(&atom(i).raw.raw_record);
-    let error = |message| member_error(&candidate.member.member_id, message);
+    let error = |message| member_error(candidate.member_id, message);
     for (i, adjacent) in neighbors.iter().enumerate() {
         for &(j, bond) in adjacent {
             if i >= j || (receptor && (!(movable[i] || movable[j]) || residue(i) != residue(j))) {
@@ -1418,9 +1449,7 @@ fn compare_local_geometry(
             let before = (left[j] - left[i]).norm();
             let after = (right[j] - right[i]).norm();
             let plausible = if receptor {
-                standard_receptor_bond_length(atom(i).element, atom(j).element, bond).is_some_and(
-                    |ideal| (after - ideal).abs() <= MOBILE_RECEPTOR_BOND_TOLERANCE_ANGSTROM,
-                )
+                plausible_receptor_bond(atom(i).element, atom(j).element, bond, after)
             } else {
                 let estimate = covalent_bond_length(atom(i).element, atom(j).element, bond);
                 after >= MIN_LIGAND_BOND_LENGTH_ANGSTROM
@@ -1454,17 +1483,12 @@ fn compare_local_geometry(
                 {
                     continue;
                 }
-                let angle = |coords: &[Vec3]| {
-                    let a = unit(coords[j] - coords[i])?;
-                    let b = unit(coords[k] - coords[i])?;
-                    Some(a.cross(b).norm().atan2(a.dot(b)).to_degrees())
-                };
-                let before = angle(left);
-                let after = angle(right);
+                let before = bond_angle_degrees(left, i, j, k);
+                let after = bond_angle_degrees(right, i, j, k);
                 if !before.zip(after).is_some_and(|(before, after)| {
                     (after - before).abs() <= MAX_BOND_ANGLE_CHANGE_DEGREES + ROUNDING_EPSILON
                         && if receptor {
-                            MOBILE_RECEPTOR_ANGLE_RANGE_DEGREES.contains(&after)
+                            plausible_receptor_angle(after)
                         } else {
                             after >= MIN_LIGAND_BOND_ANGLE_DEGREES
                         }
@@ -1478,6 +1502,26 @@ fn compare_local_geometry(
         }
     }
     Ok(())
+}
+
+pub(crate) fn plausible_receptor_bond(a: Element, b: Element, bond: &Bond, length: f64) -> bool {
+    standard_receptor_bond_length(a, b, bond)
+        .is_some_and(|ideal| (length - ideal).abs() <= MOBILE_RECEPTOR_BOND_TOLERANCE_ANGSTROM)
+}
+
+pub(crate) fn bond_angle_degrees(
+    coords: &[Vec3],
+    center: usize,
+    j: usize,
+    k: usize,
+) -> Option<f64> {
+    let a = unit(coords[j] - coords[center])?;
+    let b = unit(coords[k] - coords[center])?;
+    Some(a.cross(b).norm().atan2(a.dot(b)).to_degrees())
+}
+
+pub(crate) fn plausible_receptor_angle(angle: f64) -> bool {
+    MOBILE_RECEPTOR_ANGLE_RANGE_DEGREES.contains(&angle)
 }
 
 fn standard_receptor_bond_length(a: Element, b: Element, bond: &Bond) -> Option<f64> {
@@ -1530,7 +1574,7 @@ fn compare_stereo(
     neighbors: &[Vec<(usize, &Bond)>],
     atom_ids: &[&String],
 ) -> Result<(), EnsembleError> {
-    let atom = |i: usize| &reference.member.molecule.atoms[reference.order[i]];
+    let atom = |i: usize| &reference.molecule.atoms[reference.order[i]];
     let element = |i: usize| atom(i).element;
     let equivalent = |i, j| {
         let (a, b) = (atom(i), atom(j));
@@ -1538,7 +1582,7 @@ fn compare_stereo(
     };
     let mismatch = |location| {
         member_error(
-            &candidate.member.member_id,
+            candidate.member_id,
             format!("stereo geometry differs from the reference or is indeterminate at {location}"),
         )
     };
