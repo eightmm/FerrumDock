@@ -15,9 +15,9 @@ use fd_core::{EvalError, Pose, Vec3};
 use fd_optim::csa::CsaConfig;
 use fd_optim::lga::LgaConfig;
 use fd_optim::mc_search::{
-    derive_stream_rng, optimize_pose_local, CandidatePose, LocalOptConfig, LocalOptOutcome,
-    OptimizerVariant, PoseEnergy, PoseEvaluation, PoseSearchEvaluator, RngPhase, SearchBoxBounds,
-    SearchConfig, SearchError,
+    derive_stream_rng, optimize_pose_local_counted, CandidatePose, CountedLocalOptResult,
+    LocalOptConfig, LocalOptOutcome, OptimizerVariant, PoseEnergy, PoseEvaluation,
+    PoseSearchEvaluator, RngPhase, SearchBoxBounds, SearchConfig, SearchError,
 };
 use fd_optim::rmsd::{
     automorphism_rmsd, cluster_top_k, direct_rmsd, validate_pose_geometry, AutomorphismGroup,
@@ -539,17 +539,8 @@ impl<'a> MeasuredEvaluator<'a> {
         }
         Ok(())
     }
-}
 
-impl PoseSearchEvaluator for MeasuredEvaluator<'_> {
-    fn active_torsions(&self) -> usize {
-        self.fixture.ligand.active_torsion_count
-    }
-    fn heavy_atom_indices(&self) -> &[usize] {
-        &self.fixture.heavy
-    }
-
-    fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+    fn guard_evaluation(&self) -> Result<(), EvalError> {
         if self.calls.get() >= self.cap {
             self.prevented_calls.set(self.prevented_calls.get() + 1);
             self.cancel.store(true, Ordering::Relaxed);
@@ -576,6 +567,10 @@ impl PoseSearchEvaluator for MeasuredEvaluator<'_> {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn evaluate_backend(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
         self.calls.set(self.calls.get() + 1);
         let shifted = shifted_pose(pose, &self.fixture.system);
         let mut scratch = self.scratch.borrow_mut();
@@ -603,6 +598,27 @@ impl PoseSearchEvaluator for MeasuredEvaluator<'_> {
             }
         }
     }
+}
+
+impl PoseSearchEvaluator for MeasuredEvaluator<'_> {
+    fn active_torsions(&self) -> usize {
+        self.fixture.ligand.active_torsion_count
+    }
+
+    fn heavy_atom_indices(&self) -> &[usize] {
+        &self.fixture.heavy
+    }
+
+    fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+        self.evaluate_pose_counted(pose).0
+    }
+
+    fn evaluate_pose_counted(&self, pose: &Pose) -> (Result<PoseEvaluation, EvalError>, bool) {
+        match self.guard_evaluation() {
+            Ok(()) => (self.evaluate_backend(pose), true),
+            Err(error) => (Err(error), false),
+        }
+    }
 
     fn optimize_batch(
         &self,
@@ -610,6 +626,19 @@ impl PoseSearchEvaluator for MeasuredEvaluator<'_> {
         config: &LocalOptConfig,
         budgets: &[usize],
     ) -> Result<Vec<Result<LocalOptOutcome, SearchError>>, SearchError> {
+        Ok(self
+            .optimize_batch_counted(starts, config, budgets)?
+            .into_iter()
+            .map(|counted| counted.result)
+            .collect())
+    }
+
+    fn optimize_batch_counted(
+        &self,
+        starts: &[Pose],
+        config: &LocalOptConfig,
+        budgets: &[usize],
+    ) -> Result<Vec<CountedLocalOptResult>, SearchError> {
         if starts.len() != budgets.len() {
             return Err(SearchError::InvalidConfig("local batch length mismatch"));
         }
@@ -623,7 +652,8 @@ impl PoseSearchEvaluator for MeasuredEvaluator<'_> {
             let before = self.calls.get();
             let deadline_before = self.prevented_deadline_calls.get();
             let start = Instant::now();
-            let result = optimize_pose_local(self, pose, config, budget);
+            let counted = optimize_pose_local_counted(self, pose, config, budget);
+            let result = &counted.result;
             self.local_ms.set(self.local_ms.get() + elapsed_ms(start));
             let interrupted = self.prevented_deadline_calls.get() > deadline_before;
             if interrupted {
@@ -647,7 +677,7 @@ impl PoseSearchEvaluator for MeasuredEvaluator<'_> {
                         .set(self.search_started.get().map(elapsed_ms));
                 }
             }
-            match &result {
+            match result {
                 Ok(outcome) => {
                     *self
                         .terminations
@@ -689,7 +719,7 @@ impl PoseSearchEvaluator for MeasuredEvaluator<'_> {
                         .set(self.failed_local_calls.get() + self.calls.get() - before);
                 }
             }
-            results.push(result);
+            results.push(counted);
         }
         Ok(results)
     }
@@ -1522,6 +1552,13 @@ mod tests {
             let cfg = config(&f, &cohort, 42, 128, 8);
             let (_, policy) = strategy(arm, 128);
             let result = run_strategy(&eval, &cfg, &policy, Some(&cancel)).unwrap();
+            if matches!(policy, StrategyConfig::McChains) {
+                assert_eq!(result.accounting.total_joint_evaluations, eval.calls.get());
+                assert_eq!(
+                    result.stop_reason,
+                    fd_optim::mc_search::SearchStopReason::Cancelled
+                );
+            }
             assert!(result.candidates.is_empty());
             assert_eq!(eval.calls.get(), 0);
             assert_eq!(eval.backend_errors.get(), 0);
@@ -1557,6 +1594,26 @@ mod tests {
         assert_eq!(eval.prevented_calls.get(), 0);
         assert_eq!(eval.prevented_deadline_calls.get(), 1);
         assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn mc_counts_actual_work_when_the_independent_cap_interrupts_a_solve() {
+        let f = tiny_fixture();
+        let mut cohort = f.cohort(42).unwrap();
+        cohort[0].translation = f.system.kinematics.pivot_ref();
+        let cancel = AtomicBool::new(false);
+        let eval = MeasuredEvaluator::new(&f, 2, &cancel).unwrap();
+        let cfg = config(&f, &cohort, 42, 128, 8);
+        let result = run_strategy(&eval, &cfg, &StrategyConfig::McChains, Some(&cancel)).unwrap();
+
+        assert!(eval.prevented_calls.get() > 0);
+        assert_eq!(eval.calls.get(), 2);
+        assert_eq!(eval.failed_local_calls.get(), 2);
+        assert_eq!(result.accounting.total_joint_evaluations, eval.calls.get());
+        assert_eq!(
+            result.stop_reason,
+            fd_optim::mc_search::SearchStopReason::Cancelled
+        );
     }
 
     #[test]

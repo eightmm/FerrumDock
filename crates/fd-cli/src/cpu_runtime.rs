@@ -14,8 +14,9 @@ use fd_optim::geom_precond::{
     minimize_preconditioned_bfgs, minimize_preconditioned_lbfgs, DiagonalMetric,
 };
 use fd_optim::mc_search::{
-    optimize_pose_local, LocalOptConfig, LocalOptOutcome, OptimizerVariant, PoseEnergy,
-    PoseEvaluation, PoseSearchEvaluator, SearchBoxBounds, SearchConfig, SearchError,
+    optimize_pose_local_counted, CountedLocalOptResult, LocalOptConfig, LocalOptOutcome,
+    LocalOptWork, OptimizerVariant, PoseEnergy, PoseEvaluation, PoseSearchEvaluator,
+    SearchBoxBounds, SearchConfig, SearchError,
 };
 use fd_optim::rmsd::DEFAULT_RMSD_CUTOFF_ANGSTROM;
 use fd_optim::{BfgsOptions, LbfgsOptions, MAX_BFGS_DIMENSION};
@@ -179,11 +180,11 @@ impl<'a> CpuGridEvaluator<'a> {
         start: &Pose,
         config: &LocalOptConfig,
         budget: usize,
-    ) -> Result<LocalOptOutcome, SearchError> {
+    ) -> CountedLocalOptResult {
         if self.precondition {
-            optimize_pose_local_diagonal(self, self.system, start, config, budget)
+            optimize_pose_local_diagonal_counted(self, self.system, start, config, budget)
         } else {
-            optimize_pose_local(self, start, config, budget)
+            optimize_pose_local_counted(self, start, config, budget)
         }
     }
 
@@ -261,6 +262,19 @@ impl PoseSearchEvaluator for CpuGridEvaluator<'_> {
         config: &LocalOptConfig,
         max_evaluations_per_pose: &[usize],
     ) -> Result<Vec<Result<LocalOptOutcome, SearchError>>, SearchError> {
+        let outcomes = self.optimize_batch_counted(starts, config, max_evaluations_per_pose)?;
+        if let Some(interrupted) = outcomes.iter().find(|outcome| outcome.is_indeterminate()) {
+            return Err(interrupted.result.as_ref().unwrap_err().clone());
+        }
+        Ok(outcomes.into_iter().map(|outcome| outcome.result).collect())
+    }
+
+    fn optimize_batch_counted(
+        &self,
+        starts: &[Pose],
+        config: &LocalOptConfig,
+        max_evaluations_per_pose: &[usize],
+    ) -> Result<Vec<CountedLocalOptResult>, SearchError> {
         if starts.len() != max_evaluations_per_pose.len() {
             return Err(SearchError::InvalidConfig(
                 "starts and max_evaluations_per_pose lengths must match",
@@ -277,46 +291,63 @@ impl PoseSearchEvaluator for CpuGridEvaluator<'_> {
                 .map(|(start, &budget)| self.optimize_one(start, config, budget))
                 .collect());
         }
-        type ChunkOutcomes = Vec<Result<LocalOptOutcome, SearchError>>;
-        let eval_chunk = |pose_chunk: &[Pose], budget_chunk: &[usize]| -> ChunkOutcomes {
-            pose_chunk
-                .iter()
-                .zip(budget_chunk)
-                .map(|(start, &budget)| self.optimize_one(start, config, budget))
-                .collect()
+        let worker_error = SearchError::InvalidConfig("CPU search worker thread panicked");
+        let eval_chunk = |pose_chunk: &[Pose],
+                          budget_chunk: &[usize],
+                          slots: &mut [Option<CountedLocalOptResult>]| {
+            for ((start, &budget), slot) in pose_chunk.iter().zip(budget_chunk).zip(slots) {
+                // A panic can leave this start unresolved. Earlier slots hold
+                // their receipts and subsequent slots have yet to start.
+                *slot = Some(CountedLocalOptResult::indeterminate(
+                    worker_error.clone(),
+                    LocalOptWork::default(),
+                ));
+                *slot = Some(self.optimize_one(start, config, budget));
+            }
         };
         let chunk_len = starts.len().div_ceil(threads);
-        let num_chunks = starts.len().div_ceil(chunk_len);
-        let chunks: Vec<Result<ChunkOutcomes, SearchError>> = std::thread::scope(|scope| {
-            let mut slots: Vec<Option<Result<ChunkOutcomes, SearchError>>> =
-                (0..num_chunks).map(|_| None).collect();
-            let mut handles = Vec::with_capacity(num_chunks);
-            for (idx, (pose_chunk, budget_chunk)) in starts
+        let mut slots = vec![None; starts.len()];
+        let fallback = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(threads);
+            let mut fallback = Vec::new();
+            for (idx, ((pose_chunk, budget_chunk), slot_chunk)) in starts
                 .chunks(chunk_len)
                 .zip(max_evaluations_per_pose.chunks(chunk_len))
+                .zip(slots.chunks_mut(chunk_len))
                 .enumerate()
             {
-                match std::thread::Builder::new()
-                    .spawn_scoped(scope, move || eval_chunk(pose_chunk, budget_chunk))
-                {
-                    Ok(handle) => handles.push((idx, handle)),
-                    // Fall back serially on caller thread if OS refuses additional threads.
-                    Err(_) => slots[idx] = Some(Ok(eval_chunk(pose_chunk, budget_chunk))),
+                match std::thread::Builder::new().spawn_scoped(scope, move || {
+                    eval_chunk(pose_chunk, budget_chunk, slot_chunk)
+                }) {
+                    Ok(handle) => handles.push(handle),
+                    Err(_) => fallback.push(idx),
                 }
             }
-            for (idx, handle) in handles {
-                slots[idx] =
-                    Some(handle.join().map_err(|_| {
-                        SearchError::InvalidConfig("CPU search worker thread panicked")
-                    }));
+            for handle in handles {
+                let _ = handle.join();
             }
-            slots.into_iter().map(|slot| slot.unwrap()).collect()
+            fallback
         });
-        let mut out = Vec::with_capacity(starts.len());
-        for chunk in chunks {
-            out.extend(chunk?);
+        for idx in fallback {
+            let first = idx * chunk_len;
+            let range = first..(first + chunk_len).min(starts.len());
+            eval_chunk(
+                &starts[range.clone()],
+                &max_evaluations_per_pose[range.clone()],
+                &mut slots[range],
+            );
         }
-        Ok(out)
+        Ok(slots
+            .into_iter()
+            .map(|slot| {
+                slot.unwrap_or_else(|| {
+                    CountedLocalOptResult::complete(
+                        Err(worker_error.clone()),
+                        LocalOptWork::default(),
+                    )
+                })
+            })
+            .collect())
     }
 }
 
@@ -373,7 +404,7 @@ struct WorldChartObjective<'a, E: PoseSearchEvaluator + ?Sized> {
     /// Chart based at the start pose expressed in the kinematics frame.
     chart: LocalChart,
     pivot: Vec3,
-    calls: Cell<usize>,
+    calls: &'a Cell<usize>,
     rotation_chart_radius: f64,
     cache_limit: usize,
     /// Most recent evaluations with their chart points, bounded like
@@ -406,8 +437,9 @@ impl<E: PoseSearchEvaluator + ?Sized> Objective for WorldChartObjective<'_, E> {
     fn evaluate(&self, z: &[f64], gradient: &mut [f64]) -> Result<f64, EvalError> {
         fd_core::validate_buffers(z, gradient, self.dimension())?;
         let pose = self.world_pose(z)?;
-        self.calls.set(self.calls.get().saturating_add(1));
-        let evaluation = self.evaluator.evaluate_pose(&pose)?;
+        let (result, started) = self.evaluator.evaluate_pose_counted(&pose);
+        self.calls.set(self.calls.get() + usize::from(started));
+        let evaluation = result?;
         self.chart
             .pullback_gradient(z, &evaluation.param_gradient, gradient)?;
         let objective = evaluation.energy.search_objective;
@@ -430,7 +462,7 @@ impl<E: PoseSearchEvaluator + ?Sized> Objective for WorldChartObjective<'_, E> {
 
 /// Local optimization of one start pose in diagonal geometry-scaled
 /// coordinates (`fd_optim::geom_precond`), for `opt00` (BFGS) and `opt01`
-/// (L-BFGS). It reproduces [`optimize_pose_local`]'s contract (same chart,
+/// (L-BFGS). It reproduces the fixed-chart optimizer's contract (same chart,
 /// budgets and outcome). `evaluations <= max_evaluations` always holds: the
 /// accepted point's energy and coordinates come from the evaluation cache, and
 /// only an uncached point costs one counted extra evaluation, never beyond the
@@ -441,6 +473,29 @@ pub fn optimize_pose_local_diagonal<E: PoseSearchEvaluator + ?Sized>(
     start: &Pose,
     config: &LocalOptConfig,
     max_evaluations: usize,
+) -> Result<LocalOptOutcome, SearchError> {
+    optimize_pose_local_diagonal_counted(evaluator, system, start, config, max_evaluations).result
+}
+
+fn optimize_pose_local_diagonal_counted<E: PoseSearchEvaluator + ?Sized>(
+    evaluator: &E,
+    system: &MolecularSystem,
+    start: &Pose,
+    config: &LocalOptConfig,
+    max_evaluations: usize,
+) -> CountedLocalOptResult {
+    let calls = Cell::new(0);
+    let result = solve_local_diagonal(evaluator, system, start, config, max_evaluations, &calls);
+    CountedLocalOptResult::complete(result, LocalOptWork::joint(calls.get()))
+}
+
+fn solve_local_diagonal<E: PoseSearchEvaluator + ?Sized>(
+    evaluator: &E,
+    system: &MolecularSystem,
+    start: &Pose,
+    config: &LocalOptConfig,
+    max_evaluations: usize,
+    calls: &Cell<usize>,
 ) -> Result<LocalOptOutcome, SearchError> {
     config.validate()?;
     if max_evaluations == 0 {
@@ -476,7 +531,7 @@ pub fn optimize_pose_local_diagonal<E: PoseSearchEvaluator + ?Sized>(
         evaluator,
         chart,
         pivot,
-        calls: Cell::new(0),
+        calls,
         rotation_chart_radius: config.rotation_chart_radius,
         cache_limit: config.max_line_search_steps.saturating_add(4),
         cache: RefCell::new(VecDeque::new()),
@@ -545,8 +600,11 @@ pub fn optimize_pose_local_diagonal<E: PoseSearchEvaluator + ?Sized>(
     let accepted = match cached {
         Some(evaluation) => evaluation,
         None if objective.calls.get() < max_evaluations => {
-            objective.calls.set(objective.calls.get() + 1);
-            evaluator.evaluate_pose(&pose)?
+            let (result, started) = evaluator.evaluate_pose_counted(&pose);
+            objective
+                .calls
+                .set(objective.calls.get() + usize::from(started));
+            result?
         }
         None => {
             return Err(SearchError::EvaluatorMismatch(
