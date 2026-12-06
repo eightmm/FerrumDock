@@ -1,6 +1,6 @@
 # WS29-A [P0] — Native ligand chemistry and in-memory preparation
 
-Parent [#60 / WS29](https://github.com/eightmm/FerrumDock/pull/60). Design-only.
+Parent [#60 / WS29](https://github.com/eightmm/FerrumDock/pull/60).
 Baseline 1b5f07a9; coordinate #30 L03–L07/L09/L11, #26/#47 AD/XS/AD4
 parity, #28/#48 Ferrum features, #22 shared prepared runtime, #55 schema.
 Inspect actual landed code before writing. No second chemistry graph.
@@ -29,6 +29,46 @@ metals/radicals. No silent largest-fragment selection, neutralization,
 tautomerization, protonation or stereoisomer enumeration. Extend SDF
 parser only where tests prove semantics, not based on permissive sniffing.
 SMILES parser and 2D embedding are C; share graph/state and validation.
+
+### Implemented A01/A02 admission
+
+`fd_chem::gateway::ValidatedChemicalState::from_sdf` accepts source bytes, an
+explicit V2000 or V3000 dialect, and a one-based record ordinal. It uses the
+strict SDF reader to validate syntax throughout the input and checks chemistry
+on the selected record. The wrapper exposes the existing `ChemicalState` by
+shared reference. It retains the original source digest, reader, record,
+atom IDs and order, exact parsed FP64 coordinates, bond order and orientation,
+formal charges, isotope encodings and source atom/bond declarations. Declared
+3D includes planar coordinates. The raw inspection and `fdmol-v1` import
+surfaces remain available through their existing entry points.
+
+The admitted subset requires a connected, radical-free graph with a heavy
+atom and distinct positions at each bond's endpoints. Neutral H, F, Cl, Br
+and I require bond-order sum 1, O and S require 2, N requires 3 and C
+requires 4. N with charge +1 requires 4 and O with charge −1 requires 1.
+Sums count only explicit single, double and triple bonds, including bonds to
+explicit H. A nonzero source valence must agree with the sum. The strict reader
+rejects query bonds and the admission step rejects aromatic type 4. Aromaticity
+of explicit single/double representations remains unknown. The isotope value
+retains its source encoding, including an unspecified default or raw V2000
+mass difference.
+
+The stereo gate rejects the chiral flag, nonzero atom parity, nonzero bond
+stereo codes and cumulated double bonds. An all-single center with three or
+more neighbors requires two identical terminal substituents. A double bond
+requires an endpoint with no other covalent neighbor, as in a carbonyl oxygen,
+or with two identical terminal substituents, as in a terminal CH₂. A singly
+substituted neutral imine nitrogen can contribute E/Z stereochemistry because
+of its lone pair. The equivalence check compares element, exact isotope
+encoding, formal charge and incident bond order. This conservative test can
+reject compounds whose equivalent substituents require broader graph
+analysis. Absolute configurations and other stereochemistry perception
+remain later work, including validation of axial stereochemistry.
+
+The [synthetic admission tests](../../crates/fd-chem/tests/native_ligand.rs)
+check bitwise V2000/V3000 geometry preservation, record and atom identity,
+charge and isotopes, and named rejection cases. The output is an in-memory
+source state ahead of scorer parameterization and torsion generation.
 
 ## A03: Docking-specific chemistry
 Implement graph-context valence and ring perception (cycle membership,
