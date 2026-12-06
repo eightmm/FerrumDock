@@ -94,6 +94,9 @@ const DOCK_USAGE: &str = "  ferrumdock dock --receptor PATH --ligand PATH
                   [--device-ordinal N] [--spacing ANGSTROM]
                   [--refine-direct none|rescore|minimize] [--refine-top-k N]
                   [--restraints-json PATH] [--init-sampler random|halton] [--overwrite]
+  ferrumdock dock --receptor PATH --ligand PATH --pocket-set PATH --out-dir NEW_DIR
+                  --exhaustiveness TOTAL_STARTS --mc-steps N --local-evals N
+                  [--seed N] [--num-modes N] [--spacing ANGSTROM] [--cpu-threads N]
   ferrumdock dock --receptor-ensemble PATH --ligand-ensemble PATH --out-dir DIR
                   --mc-steps N --local-evals N
                   --ensemble-max-proposals N --ensemble-max-evaluations N

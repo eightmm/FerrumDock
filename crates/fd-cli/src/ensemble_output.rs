@@ -1048,7 +1048,7 @@ impl WorkLedger {
 
     // Only newline-terminated records are committed replay evidence. No
     // subsequent dispatch is allowed until the preceding write is synced.
-    fn append(&self, mut row: String) -> OutputResult<()> {
+    pub(crate) fn append(&self, mut row: String) -> OutputResult<()> {
         row.push('\n');
         // A partial write or failed sync invalidates the journal for every
         // worker. Subsequent dispatches must stop before spending more work.

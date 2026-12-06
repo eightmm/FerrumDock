@@ -282,6 +282,34 @@ fn atom_limit(role: MoleculeRole) -> usize {
     }
 }
 
+/// Load one prepared member under the ensemble's per-member resource limits.
+/// The canonical directory and relative manifest name bind both input reads.
+pub fn load_bounded_member(
+    root: &Path,
+    relative: &Path,
+    role: MoleculeRole,
+) -> Result<crate::molecule::PreparedSnapshot, PrepareError> {
+    let limits = SnapshotLimits {
+        atoms: atom_limit(role),
+        branches: if role == MoleculeRole::Ligand {
+            MAX_LIGAND_BRANCHES_PER_MEMBER
+        } else {
+            0
+        },
+        manifest_bytes: MAX_MEMBER_MANIFEST_BYTES,
+        pdbqt_bytes: MAX_MEMBER_PDBQT_BYTES,
+        total_bytes: MAX_ENSEMBLE_SNAPSHOT_BYTES,
+        exclusions: MAX_ENSEMBLE_BONDED_EXCLUSIONS,
+        remark_count: MAX_MEMBER_REMARKS,
+        remark_bytes: MAX_MEMBER_REMARK_BYTES,
+    };
+    let member = load_prepared_snapshot(root, relative, &limits)?;
+    if member.molecule.provenance.role != role {
+        return Err(PrepareError::RoleMismatch { expected: role });
+    }
+    Ok(member)
+}
+
 fn parse_manifest(text: &str, role: MoleculeRole) -> Result<Manifest<'_>, EnsembleError> {
     let mut headers = BTreeMap::new();
     let mut members = BTreeMap::new();

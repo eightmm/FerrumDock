@@ -151,7 +151,7 @@ fn clean_zero(val: f64, eps: f64) -> f64 {
     }
 }
 
-fn format_pdbqt_coord(
+pub(crate) fn format_pdbqt_coord(
     val: f64,
     atom_index: usize,
     axis: &'static str,
