@@ -231,6 +231,25 @@ fn dataset_sdf_roundtrips_parquet_metadata_without_source_files() {
         assert_eq!(property(record, "FERRUMDOCK_RANK_SCOPE"), "0/final");
     }
 
+    let top_one = root.join("top-one.sdf");
+    let export_top_one = invoke(&[
+        "export",
+        dataset.to_str().unwrap(),
+        "--out",
+        top_one.to_str().unwrap(),
+        "--top-k",
+        "1",
+    ]);
+    assert!(
+        export_top_one.status.success(),
+        "{}",
+        String::from_utf8_lossy(&export_top_one.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(top_one).unwrap(),
+        format!("{}$$$$\n", records[0]),
+    );
+
     let second = invoke(&[
         "export",
         dataset.to_str().unwrap(),
