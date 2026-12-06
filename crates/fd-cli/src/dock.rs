@@ -33,9 +33,9 @@ use fd_optim::csa::CsaConfig;
 use fd_optim::lga::LgaConfig;
 use fd_optim::mc_search::{
     derive_stream_rng, optimize_pose_local, run_mc_search, run_mc_search_batch_with_evals,
-    CandidatePose, LocalOptConfig, LocalOptOutcome, LocalTermination, McSearchResult,
-    OptimizerVariant, PoseEnergy, PoseEvaluation, PoseSearchEvaluator, RngPhase, SearchAccounting,
-    SearchBoxBounds, SearchConfig, SearchError, SearchStopReason,
+    CandidatePose, CountedLocalOptResult, LocalOptConfig, LocalOptOutcome, LocalTermination,
+    McSearchResult, OptimizerVariant, PoseEnergy, PoseEvaluation, PoseSearchEvaluator, RngPhase,
+    SearchAccounting, SearchBoxBounds, SearchConfig, SearchError, SearchStopReason,
 };
 use fd_optim::rmsd::{
     cluster_top_k, compute_rmsd, direct_rmsd, validate_pose_geometry, AutomorphismGroup,
@@ -2525,6 +2525,18 @@ impl<E: PoseSearchEvaluator> PoseSearchEvaluator for EnsembleMcEvaluator<'_, E> 
             .set(self.local_solves.get() + starts.len());
         self.inner
             .optimize_batch(starts, config, max_evaluations_per_pose)
+    }
+
+    fn optimize_batch_counted(
+        &self,
+        starts: &[Pose],
+        config: &LocalOptConfig,
+        max_evaluations_per_pose: &[usize],
+    ) -> Result<Vec<CountedLocalOptResult>, SearchError> {
+        self.local_solves
+            .set(self.local_solves.get() + starts.len());
+        self.inner
+            .optimize_batch_counted(starts, config, max_evaluations_per_pose)
     }
 }
 
@@ -7519,6 +7531,94 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures")
             .join(rel)
+    }
+
+    #[test]
+    fn ensemble_mc_evaluator_keeps_failed_solve_work_and_remaining_budget() {
+        use fd_optim::mc_search::{optimize_pose_batch_local_counted, run_mc_search_batch_counted};
+
+        #[derive(Default)]
+        struct ObservedEvaluator {
+            calls: Cell<usize>,
+            dispatches: RefCell<Vec<(usize, usize)>>,
+        }
+
+        impl PoseSearchEvaluator for ObservedEvaluator {
+            fn active_torsions(&self) -> usize {
+                0
+            }
+
+            fn heavy_atom_indices(&self) -> &[usize] {
+                &[0]
+            }
+
+            fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+                let call = self.calls.get();
+                self.calls.set(call + 1);
+                match call {
+                    2 => return Err(EvalError::OutOfDomain("reject line-search trial")),
+                    3 => return Err(EvalError::SingularGeometry("abort local solve")),
+                    _ => {}
+                }
+                let x = pose.translation;
+                Ok(PoseEvaluation {
+                    energy: PoseEnergy {
+                        search_objective: x.norm_sq(),
+                        ..PoseEnergy::default()
+                    },
+                    atom_coords: vec![x],
+                    param_gradient: vec![2.0 * x.x, 2.0 * x.y, 2.0 * x.z, 0.0, 0.0, 0.0],
+                })
+            }
+
+            fn optimize_batch_counted(
+                &self,
+                starts: &[Pose],
+                config: &LocalOptConfig,
+                budgets: &[usize],
+            ) -> Result<Vec<CountedLocalOptResult>, SearchError> {
+                assert_eq!(starts.len(), 1);
+                self.dispatches
+                    .borrow_mut()
+                    .push((self.calls.get(), budgets[0]));
+                optimize_pose_batch_local_counted(self, starts, config, budgets)
+            }
+        }
+
+        let inner = ObservedEvaluator::default();
+        let evaluator = EnsembleMcEvaluator {
+            inner: &inner,
+            local_solves: Cell::new(0),
+        };
+        let mut config = SearchConfig::new(
+            SearchBoxBounds::new(Vec3::ZERO, Vec3::new(40.0, 40.0, 40.0)).unwrap(),
+        );
+        config.num_chains = 1;
+        config.max_init_retries_per_chain = 0;
+        config.initial_poses = Some(vec![Pose::identity(0)]);
+        config.max_total_evaluations = Some(5);
+        config.local_opt.max_evaluations = 5;
+        config.proposals_per_chain = 4;
+        config.mutation_probs.translation = 1.0;
+        config.mutation_probs.rotation = 0.0;
+        config.mutation_probs.torsion = 0.0;
+
+        let mut results = run_mc_search_batch_counted(&evaluator, &[config], None).unwrap();
+        let result = results.pop().unwrap();
+        assert_eq!(*inner.dispatches.borrow(), [(0, 5), (1, 4), (4, 1)]);
+        assert_eq!(inner.calls.get(), 5);
+        assert_eq!(result.work.joint_evaluations, inner.calls.get());
+        assert_eq!(
+            result.result.accounting.total_joint_evaluations,
+            inner.calls.get()
+        );
+        assert_eq!(result.result.accounting.proposals_rejected_local_failure, 1);
+        assert_eq!(result.result.accounting.proposals_attempted, 2);
+        assert_eq!(evaluator.local_solves.get(), 3);
+        assert_eq!(
+            result.result.stop_reason,
+            SearchStopReason::EvaluationBudgetExhausted
+        );
     }
 
     #[test]

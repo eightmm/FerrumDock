@@ -316,6 +316,7 @@ pub struct CountedLocalOptResult {
     pub result: Result<LocalOptOutcome, SearchError>,
     pub work: LocalOptWork,
     indeterminate: bool,
+    evaluation_denied: bool,
 }
 
 impl CountedLocalOptResult {
@@ -324,6 +325,7 @@ impl CountedLocalOptResult {
             result,
             work,
             indeterminate: false,
+            evaluation_denied: false,
         }
     }
 
@@ -332,6 +334,7 @@ impl CountedLocalOptResult {
             result: Err(error),
             work: known_work,
             indeterminate: true,
+            evaluation_denied: false,
         }
     }
 
@@ -935,6 +938,7 @@ struct FixedChartObjective<'a, E: PoseSearchEvaluator + ?Sized> {
     rotation_chart_radius: f64,
     cache_limit: usize,
     evaluator_calls: &'a Cell<usize>,
+    evaluation_denied: &'a Cell<bool>,
     eval_cache: RefCell<VecDeque<EvalCacheEntry>>,
     best_eval: RefCell<Option<(EvalCacheEntry, f64)>>,
 }
@@ -979,6 +983,9 @@ impl<E: PoseSearchEvaluator + ?Sized> Objective for FixedChartObjective<'_, E> {
         let (result, started) = self.evaluator.evaluate_pose_counted(&pose);
         self.evaluator_calls
             .set(self.evaluator_calls.get() + usize::from(started));
+        if !started {
+            self.evaluation_denied.set(true);
+        }
         let eval = result?;
         if eval.param_gradient.len() != dim {
             return Err(EvalError::Dimension {
@@ -1044,8 +1051,19 @@ pub fn optimize_pose_local_counted<E: PoseSearchEvaluator + ?Sized>(
     max_evaluations: usize,
 ) -> CountedLocalOptResult {
     let calls = Cell::new(0);
-    let result = solve_fixed_chart(evaluator, start_pose, config, max_evaluations, &calls);
-    CountedLocalOptResult::complete(result, LocalOptWork::joint(calls.get()))
+    let evaluation_denied = Cell::new(false);
+    let result = solve_fixed_chart(
+        evaluator,
+        start_pose,
+        config,
+        max_evaluations,
+        &calls,
+        &evaluation_denied,
+    );
+    CountedLocalOptResult {
+        evaluation_denied: evaluation_denied.get(),
+        ..CountedLocalOptResult::complete(result, LocalOptWork::joint(calls.get()))
+    }
 }
 
 /// Optimize CPU starts serially and return one work receipt per start.
@@ -1073,6 +1091,7 @@ fn solve_fixed_chart<E: PoseSearchEvaluator + ?Sized>(
     config: &LocalOptConfig,
     max_evaluations: usize,
     evaluator_calls: &Cell<usize>,
+    evaluation_denied: &Cell<bool>,
 ) -> Result<LocalOptOutcome, SearchError> {
     config.validate()?;
     if max_evaluations == 0 {
@@ -1093,6 +1112,7 @@ fn solve_fixed_chart<E: PoseSearchEvaluator + ?Sized>(
         rotation_chart_radius: config.rotation_chart_radius,
         cache_limit: config.max_line_search_steps + 4,
         evaluator_calls,
+        evaluation_denied,
         eval_cache: RefCell::new(VecDeque::with_capacity(config.max_line_search_steps + 4)),
         best_eval: RefCell::new(None),
     };
@@ -1279,8 +1299,9 @@ pub fn run_mc_search_with_cancel<E: PoseSearchEvaluator + ?Sized>(
     Ok(results.pop().expect("single config produces single result"))
 }
 
-/// Batch search failure carrying both the root error and each task's exact
-/// accumulated joint evaluation count prior to failure.
+/// Legacy batch failure carrying each task's reported joint evaluation count.
+/// Use [`CountedBatchSearchError`] to retain unresolved reservations and other
+/// evaluation categories. Legacy evaluators can report nominal failure work.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchSearchError {
     pub error: SearchError,
@@ -1339,8 +1360,9 @@ pub fn run_mc_search_batch<E: PoseSearchEvaluator + ?Sized>(
     run_mc_search_batch_with_evals(evaluator, configs, cancel).map_err(|b| b.error)
 }
 
-/// Variant of [`run_mc_search_batch`] that preserves exact per-task
-/// `total_joint_evaluations` counters when any stage fails partway through.
+/// Variant of [`run_mc_search_batch`] that carries reported joint work when
+/// a stage fails. Use [`run_mc_search_batch_counted`] to distinguish known work
+/// from unresolved reservations.
 pub fn run_mc_search_batch_with_evals<E: PoseSearchEvaluator + ?Sized>(
     evaluator: &E,
     configs: &[SearchConfig],
@@ -1500,7 +1522,9 @@ fn run_mc_search_mixed_batch_counted(
                 owners.iter().zip(budgets).zip(&outcomes)
             {
                 let task = &mut tasks[task_idx];
-                task.cancelled |= cancelled;
+                // A guard may interrupt a solve even in the final batch.
+                // Otherwise cancellation takes effect before the next dispatch.
+                task.cancelled |= cancelled && outcome.evaluation_denied;
                 let chain = &mut task.chains[chain_id];
                 let work = outcome.work;
                 task.work.joint_evaluations = task
@@ -1677,10 +1701,13 @@ fn run_mc_search_mixed_batch_counted(
             for proposal_idx in 1..=max_proposals {
                 if is_cancelled() {
                     for task in tasks.iter_mut() {
-                        if task.accounting.chains_initialized > 0
-                            && !task.budget_exhausted
+                        if !task.budget_exhausted
                             && !task.cancelled
                             && proposal_idx <= task.config.proposals_per_chain
+                            && task
+                                .chains
+                                .iter()
+                                .any(|c| c.initialized && c.remaining_quota > 0)
                         {
                             task.cancelled = true;
                         }
@@ -2036,6 +2063,7 @@ mod tests {
             rotation_chart_radius: PI - 1e-3,
             cache_limit: 8,
             evaluator_calls: &Cell::new(0),
+            evaluation_denied: &Cell::new(false),
             eval_cache: RefCell::new(VecDeque::new()),
             best_eval: RefCell::new(None),
         };

@@ -210,6 +210,7 @@ struct ScriptedEvaluator<'a> {
     calls: Cell<usize>,
     evaluations: &'a [Option<EvalError>],
     cancel_after: Option<(usize, &'a AtomicBool)>,
+    cancel_on_completed_call: Option<(usize, &'a AtomicBool)>,
 }
 
 impl PoseSearchEvaluator for ScriptedEvaluator<'_> {
@@ -226,6 +227,11 @@ impl PoseSearchEvaluator for ScriptedEvaluator<'_> {
         self.calls.set(call + 1);
         if let Some(Some(error)) = self.evaluations.get(call) {
             return Err(error.clone());
+        }
+        if let Some((completed, cancel)) = self.cancel_on_completed_call {
+            if self.calls.get() == completed {
+                cancel.store(true, Ordering::Relaxed);
+            }
         }
         let x = pose.translation;
         Ok(PoseEvaluation {
@@ -357,7 +363,9 @@ fn cancellation_charges_only_work_completed_before_the_guard() {
             cancel_after: Some((limit, &cancel)),
             ..Default::default()
         };
-        let result = run_mc_search_with_cancel(&e, &one_start(6.0, 8), Some(&cancel)).unwrap();
+        let mut c = one_start(6.0, 8);
+        c.proposals_per_chain = 0;
+        let result = run_mc_search_with_cancel(&e, &c, Some(&cancel)).unwrap();
         assert_eq!(result.stop_reason, SearchStopReason::Cancelled);
         assert_eq!(result.accounting.init_attempts, 1);
         assert_eq!(result.accounting.proposals_attempted, 0);
@@ -367,12 +375,42 @@ fn cancellation_charges_only_work_completed_before_the_guard() {
 }
 
 #[test]
+fn cancellation_during_a_completed_batch_preserves_its_stop_reason() {
+    for (budget, proposals, calls, expected) in [
+        (4, 0, 1, SearchStopReason::Completed),
+        (4, 1, 2, SearchStopReason::Completed),
+        (1, 1, 1, SearchStopReason::EvaluationBudgetExhausted),
+        (4, 1, 1, SearchStopReason::Cancelled),
+    ] {
+        let cancel = AtomicBool::new(false);
+        let e = ScriptedEvaluator {
+            cancel_on_completed_call: Some((calls, &cancel)),
+            ..Default::default()
+        };
+        let mut c = one_start(0.0, budget);
+        c.proposals_per_chain = proposals;
+        c.mutation_probs.translation = 0.0;
+        c.mutation_probs.rotation = 1.0;
+        c.mutation_probs.torsion = 0.0;
+        let result = run_mc_search_with_cancel(&e, &c, Some(&cancel)).unwrap();
+        assert_eq!(result.stop_reason, expected);
+        assert_eq!(
+            result.accounting.cancelled,
+            expected == SearchStopReason::Cancelled
+        );
+        assert_eq!(result.accounting.init_attempts, 1);
+        assert_eq!(result.accounting.proposals_attempted, calls - 1);
+        assert_eq!(result.accounting.total_joint_evaluations, e.calls.get());
+        assert_eq!(e.calls.get(), calls);
+        assert_eq!(result.candidates.len(), 1);
+    }
+}
+
+#[test]
 fn partial_batch_keeps_completed_work_and_the_unresolved_reservation() {
     #[derive(Default)]
     struct PartialBatch<'a> {
         evaluators: [ScriptedEvaluator<'static>; 3],
-        value_calls: Cell<usize>,
-        other_calls: Cell<usize>,
         cancel: Option<&'a AtomicBool>,
     }
 
@@ -401,8 +439,8 @@ fn partial_batch_keeps_completed_work_and_the_unresolved_reservation() {
                 assert_eq!(evaluator.calls.get(), 0, "no redispatch after failure");
                 if i == 1 {
                     evaluator.evaluate_pose(start).unwrap();
-                    self.value_calls.set(self.value_calls.get() + 1);
-                    self.other_calls.set(self.other_calls.get() + 1);
+                    // Inject mixed work categories that the fixed-chart scorer does
+                    // not produce. Only joint backend calls are observed here.
                     let work = LocalOptWork {
                         energy_only_evaluations: 1,
                         joint_evaluations: 1,
@@ -429,7 +467,7 @@ fn partial_batch_keeps_completed_work_and_the_unresolved_reservation() {
     let e = PartialBatch::default();
     let configs = vec![one_start(0.0, 4); 3];
     let error = run_mc_search_batch_counted(&e, &configs, None).unwrap_err();
-    let observed = |e: &PartialBatch<'_>| {
+    let expected_work = |e: &PartialBatch<'_>| {
         let [first, middle, last] = e
             .evaluators
             .each_ref()
@@ -438,14 +476,14 @@ fn partial_batch_keeps_completed_work_and_the_unresolved_reservation() {
         [
             LocalOptWork::joint(first),
             LocalOptWork {
-                energy_only_evaluations: e.value_calls.get(),
+                energy_only_evaluations: 1,
                 joint_evaluations: middle,
-                other_evaluations: e.other_calls.get(),
+                other_evaluations: 1,
             },
             LocalOptWork::joint(last),
         ]
     };
-    assert_eq!(error.task_work, observed(&e));
+    assert_eq!(error.task_work, expected_work(&e));
     assert_eq!(error.task_unresolved_evaluations, [0, 1, 0]);
     assert_eq!(
         error.error,
@@ -458,23 +496,30 @@ fn partial_batch_keeps_completed_work_and_the_unresolved_reservation() {
         ..PartialBatch::default()
     };
     let results = run_mc_search_batch_counted(&e, &configs, Some(&cancel)).unwrap();
-    for (counted, measured) in results.iter().zip(observed(&e)) {
-        assert_eq!(counted.work, measured);
-        assert_eq!(counted.result.stop_reason, SearchStopReason::Cancelled);
+    let stop_reasons = [
+        SearchStopReason::Cancelled,
+        SearchStopReason::AllChainsFailedInitialization,
+        SearchStopReason::Cancelled,
+    ];
+    for ((counted, expected), stop_reason) in
+        results.iter().zip(expected_work(&e)).zip(stop_reasons)
+    {
+        assert_eq!(counted.work, expected);
+        assert_eq!(counted.result.stop_reason, stop_reason);
         assert_eq!(
             counted.result.accounting.total_energy_only_evaluations,
-            measured.energy_only_evaluations,
+            expected.energy_only_evaluations,
         );
         assert_eq!(
             counted.result.accounting.total_joint_evaluations,
-            measured.joint_evaluations,
+            expected.joint_evaluations,
         );
         assert_eq!(counted.result.accounting.proposals_attempted, 0);
     }
 }
 
 #[test]
-fn counted_search_preserves_fixed_work_archive_and_accounting_bytes() {
+fn counted_and_legacy_paths_match_fixed_work_archive_and_accounting_bytes() {
     #[derive(Default)]
     struct LegacyEvaluator(ScriptedEvaluator<'static>);
 
