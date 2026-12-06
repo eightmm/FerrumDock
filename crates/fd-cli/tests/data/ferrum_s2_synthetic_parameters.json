@@ -1,0 +1,13 @@
+{
+  "schema": "fd-ferrum-s2-parameters-v1",
+  "source": "Synthetic numerical regression values only. No fitted or literature-derived energy.",
+  "rights": "Test fixture authored for this project. No upstream parameter data.",
+  "parallel": {"preferred_angstrom": 5, "half_width_angstrom": 4, "offset_limit_angstrom": 6},
+  "edge": {"preferred_angstrom": 5, "half_width_angstrom": 4, "offset_limit_angstrom": 6},
+  "cation": {"preferred_angstrom": 4, "half_width_angstrom": 3, "offset_limit_angstrom": 4},
+  "pi_depth_kcal_mol": 2, "cation_depth_kcal_mol": 3,
+  "ring_full_double_area_angstrom2": 6, "ring_plane_rms_limit_angstrom": 0.5, "donor_full_length_angstrom": 2,
+  "Cl": {"preferred_angstrom": 3, "half_width_angstrom": 2, "depth_kcal_mol": 1, "donor_half_width_deg": 45, "acceptor_half_width_deg": 60},
+  "Br": {"preferred_angstrom": 3, "half_width_angstrom": 2, "depth_kcal_mol": 2, "donor_half_width_deg": 50, "acceptor_half_width_deg": 65},
+  "I": {"preferred_angstrom": 3, "half_width_angstrom": 2, "depth_kcal_mol": 3, "donor_half_width_deg": 55, "acceptor_half_width_deg": 70}
+}

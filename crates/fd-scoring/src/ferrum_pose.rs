@@ -4,7 +4,7 @@
 //! the rigid receptor, element-pair mixing, checked intra-pair membership,
 //! H-bond/charge/hydrophobe membership with the receptor frames, and the
 //! ligand [`MolecularKinematics`]. One call then maps a [`Pose`] to ligand
-//! coordinates, evaluates S0 (or S0 plus the S1 interactions) on the heavy
+//! coordinates, evaluates S0 and the selected S1/S2 interactions on the heavy
 //! atoms, scatters the heavy-atom derivatives into prepared atom order and
 //! projects them through the existing SE(3)+torsion kinematics. Cone axes,
 //! group centers and bond qualities come from the coordinates of that pose.
@@ -15,6 +15,7 @@
 //! radian, or per [`LocalChart`] coordinate.
 use crate::ferrum::{FerrumAtom, IntraPair, PreparedPhysical, S1Terms, PROFILE_ID, S1_PROFILE_ID};
 use crate::ferrum_interactions::{InteractionFeatures, PreparedInteractions};
+use crate::ferrum_s2::{PreparedS2, S2Parameters, S2Side, S2Terms, S2_PROFILE_ID};
 use crate::molecular::SearchBox;
 use fd_core::{EvalError, LocalChart, MolecularKinematics, Pose, Vec3};
 use std::collections::BTreeSet;
@@ -30,6 +31,7 @@ pub struct FerrumPoseEvaluator {
     heavy_atoms: Vec<usize>,
     physical: PreparedPhysical,
     interactions: Option<PreparedInteractions>,
+    s2: Option<Box<PreparedS2>>,
     search_box: Option<SearchBox>,
 }
 
@@ -81,15 +83,17 @@ pub struct FerrumPoseEvaluation {
     pub profile: &'static str,
     /// Interaction terms are exactly zero for the S0 profile.
     pub terms: S1Terms,
+    /// Present only for the explicitly parameterized S2 profile.
+    pub s2_terms: Option<S2Terms>,
     /// Zero without a box. Not part of [`Self::energy`].
     pub box_penalty: f64,
 }
 
 impl FerrumPoseEvaluation {
-    /// The reported FerrumScore energy: S0 physical terms plus, for S1, the
-    /// interaction terms.
+    /// Physical energy plus the declared profile’s interaction terms.
     pub fn energy(&self) -> f64 {
-        self.terms.total()
+        self.s2_terms
+            .map_or_else(|| self.terms.total(), |s| self.terms.total() + s.total())
     }
     pub fn search_objective(&self) -> f64 {
         self.energy() + self.box_penalty
@@ -130,6 +134,36 @@ impl FerrumPoseEvaluator {
         )
     }
 
+    /// Caller-declared cumulative S2. Both sides use the same heavy-atom order
+    /// for S1 and S2 features. This coordinate-level API cannot inspect bonds,
+    /// aromaticity or atom formal charges. Callers must validate cycles against
+    /// authoritative aromatic edges (including closure), C–X donor connectivity
+    /// and acceptor/group chemistry against the exact prepared molecular graph
+    /// before passing either side. The CLI performs these checks for v2 files.
+    pub fn new_s2(
+        receptor: &[FerrumAtom],
+        ligand: &[FerrumAtom],
+        heavy_atoms: &[usize],
+        intra_pairs: &[IntraPair],
+        kinematics: MolecularKinematics,
+        sides: (&S2Side, &S2Side),
+        parameters: S2Parameters,
+    ) -> Result<Self, EvalError> {
+        let mut evaluator = Self::new_s1(
+            receptor,
+            ligand,
+            heavy_atoms,
+            intra_pairs,
+            kinematics,
+            &sides.0.s1,
+            &sides.1.s1,
+        )?;
+        evaluator.s2 = Some(Box::new(PreparedS2::new(
+            receptor, ligand, sides.0, sides.1, parameters,
+        )?));
+        Ok(evaluator)
+    }
+
     fn build(
         receptor: &[FerrumAtom],
         ligand: &[FerrumAtom],
@@ -167,6 +201,7 @@ impl FerrumPoseEvaluator {
             heavy_atoms: heavy_atoms.to_vec(),
             physical,
             interactions,
+            s2: None,
             search_box: None,
         })
     }
@@ -180,7 +215,9 @@ impl FerrumPoseEvaluator {
     }
 
     pub fn profile_id(&self) -> &'static str {
-        if self.interactions.is_some() {
+        if self.s2.is_some() {
+            S2_PROFILE_ID
+        } else if self.interactions.is_some() {
             S1_PROFILE_ID
         } else {
             PROFILE_ID
@@ -250,6 +287,11 @@ impl FerrumPoseEvaluator {
         let evaluation = FerrumPoseEvaluation {
             profile: self.profile_id(),
             terms,
+            s2_terms: self
+                .s2
+                .as_ref()
+                .map(|plan| plan.accumulate(heavy, &mut scratch.heavy_gradients))
+                .transpose()?,
             box_penalty,
         };
         if !evaluation.search_objective().is_finite()

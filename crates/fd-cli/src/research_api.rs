@@ -26,7 +26,9 @@
 //! * Pairwise analytic agreement with a profile is not full Vina parity.
 
 mod direct_minimize;
-pub use direct_minimize::{minimize_direct, DirectMinimizeProfile, DirectMinimum, DirectScore};
+pub use direct_minimize::{
+    minimize_direct, minimize_ferrum_evaluator, DirectMinimizeProfile, DirectMinimum, DirectScore,
+};
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};

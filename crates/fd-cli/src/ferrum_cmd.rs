@@ -105,3 +105,98 @@ pub(crate) fn score_s1(
     println!("ferrum_s1_score = {:.12}", t.total());
     Ok(())
 }
+
+pub(crate) fn load_s2_evaluator(
+    receptor: &PreparedMolecule,
+    ligand: &PreparedMolecule,
+    features_path: &str,
+    parameters_path: &str,
+) -> Result<(fd_scoring::ferrum_pose::FerrumPoseEvaluator, String, String), CliError> {
+    crate::ferrum_features::s2::load(receptor, ligand, features_path, parameters_path)
+        .map_err(CliError::usage)
+}
+
+pub(crate) fn score_s2(
+    receptor: &PreparedMolecule,
+    ligand: &PreparedMolecule,
+    features_path: &str,
+    parameters_path: &str,
+    format: &str,
+) -> Result<(), CliError> {
+    use fd_scoring::ferrum_pose::FerrumScratch;
+    let (evaluator, feature_sha, param_sha) =
+        load_s2_evaluator(receptor, ligand, features_path, parameters_path)?;
+    let e = evaluator
+        .evaluate(
+            &fd_core::Pose::identity(ligand.active_torsion_count),
+            &mut FerrumScratch::new(),
+        )
+        .map_err(CliError::execution)?;
+    let t = e
+        .s2_terms
+        .ok_or_else(|| CliError::execution("missing S2 term report"))?;
+    let p = e.terms.physical;
+    let fields = [
+        ("inter_lj_repulsive", p.inter_lj_repulsive),
+        ("inter_lj_attractive", p.inter_lj_attractive),
+        ("inter_steric_barrier", p.inter_steric_barrier),
+        ("intra_lj_repulsive", p.intra_lj_repulsive),
+        ("intra_lj_attractive", p.intra_lj_attractive),
+        ("hydrophobic", e.terms.hydrophobic),
+        ("hydrogen_bond", e.terms.hydrogen_bond),
+        ("screened_formal_charge", e.terms.screened_formal_charge),
+        ("pi_stacking", t.pi_stacking),
+        ("cation_pi", t.cation_pi),
+        ("halogen_bond", t.halogen_bond),
+        ("ferrum_s1_score", e.terms.total()),
+        ("reported_score", e.energy()),
+    ];
+    let rec_identity = fd_chem::ferrum::molecule_identity(receptor);
+    let lig_identity = fd_chem::ferrum::molecule_identity(ligand);
+    let labels = [
+        ("receptor_prepared_sha256", rec_identity.as_str()),
+        ("ligand_prepared_sha256", lig_identity.as_str()),
+        ("scoring", "ferrum-s2"),
+        ("profile_id", e.profile),
+        ("backend", "cpu"),
+        ("precision", "fp64"),
+        ("mode", "direct"),
+        ("pose", "identity"),
+        ("energy_unit", "kcal/mol"),
+        ("features_sha256", &feature_sha),
+        ("parameters_sha256", &param_sha),
+        ("receptor_sha256", &receptor.provenance.input_sha256),
+        ("ligand_sha256", &ligand.provenance.input_sha256),
+    ];
+    if format == "tsv" {
+        println!(
+            "{}",
+            labels
+                .iter()
+                .map(|(k, _)| *k)
+                .chain(fields.iter().map(|(k, _)| *k))
+                .collect::<Vec<_>>()
+                .join("\t")
+        );
+        println!(
+            "{}",
+            labels
+                .iter()
+                .map(|(_, v)| v.to_string())
+                .chain(fields.iter().map(|(_, v)| v.to_string()))
+                .collect::<Vec<_>>()
+                .join("\t")
+        );
+    } else {
+        println!(
+            "{{{}}}",
+            labels
+                .iter()
+                .map(|(k, v)| format!("\"{k}\":{}", crate::manifest::json_escape(v)))
+                .chain(fields.iter().map(|(k, v)| format!("\"{k}\":{v}")))
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+    }
+    Ok(())
+}

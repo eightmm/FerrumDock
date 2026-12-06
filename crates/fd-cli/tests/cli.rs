@@ -1689,7 +1689,7 @@ fn score_complex_ad4_direct_and_grid_on_3ptb() {
     let help = run(&["--help"]);
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout)
-        .contains("[--scoring vina|vinardo|ad4|ferrum-s0|ferrum-s1]"));
+        .contains("[--scoring vina|vinardo|ad4|ferrum-s0|ferrum-s1|ferrum-s2]"));
 
     let receptor = fixture("pdb_complexes/3ptb/receptor.fdmol");
     let ligand = fixture("pdb_complexes/3ptb/ligand.fdmol");

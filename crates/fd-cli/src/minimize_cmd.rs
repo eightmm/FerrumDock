@@ -46,6 +46,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
             "--size",
             "--box-json",
             "--ferrum-features",
+            "--ferrum-s2-parameters",
         ],
         &[],
     )?;
@@ -64,9 +65,16 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
         resolve_pose_operation(&options, Operation::Minimize, requested_profile)?;
     let request = resolved.request;
     let features_path = options.values.get("--ferrum-features");
-    if (requested_profile == Profile::FerrumS1) != features_path.is_some() {
+    let parameters_path = options.values.get("--ferrum-s2-parameters");
+    if (requested_profile == Profile::FerrumS2) != parameters_path.is_some() {
         return Err(CliError::usage(
-            "--ferrum-features is required exclusively for ferrum-s1",
+            "--ferrum-s2-parameters is required exclusively for ferrum-s2",
+        ));
+    }
+    if matches!(requested_profile, Profile::FerrumS1 | Profile::FerrumS2) != features_path.is_some()
+    {
+        return Err(CliError::usage(
+            "--ferrum-features is required exclusively for ferrum-s1 or ferrum-s2",
         ));
     }
     let (receptor_path, ligand_path) = (required("--receptor")?, required("--ligand")?);
@@ -121,7 +129,10 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
             &receptor,
             &ligand,
             requested_profile,
-            features_path.map(String::as_str),
+            (
+                features_path.map(String::as_str),
+                parameters_path.map(String::as_str),
+            ),
             search_box,
             budget,
         );

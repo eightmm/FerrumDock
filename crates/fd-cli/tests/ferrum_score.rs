@@ -161,7 +161,7 @@ fn s1_rejects_missing_misplaced_and_unresolvable_features_with_exit_2() {
         Some(2)
     );
 
-    // --ferrum-features belongs to ferrum-s1 only.
+    // S0 and Vina do not consume declared interaction features.
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes/1stp");
     for scoring in ["vina", "ferrum-s0"] {
         let out = Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
@@ -344,4 +344,171 @@ fn minimize_publishes_native_profile_terms_and_charges_only_the_solver_budget() 
         assert!(!root.join("wrong-optimizer").exists());
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+const TEST_PARAMETERS: &str = include_str!("data/ferrum_s2_synthetic_parameters.json");
+
+// These declared subsets are integration fixtures. Each supplied cycle follows
+// aromatic fdmol bonds in order. The omitted sites are outside the test model.
+fn s2_features(root: &Path, rec_rings: &str, lig_rings: &str) -> String {
+    let side = |role: &str, rings: &str| {
+        let molecule =
+            fd_chem::load_prepared_molecule(&root.join(format!("{role}.fdmol"))).unwrap();
+        let prepared = fd_chem::ferrum::molecule_identity(&molecule);
+        let text = std::fs::read_to_string(root.join(format!("{role}.fdmol"))).unwrap();
+        let hash = text
+            .lines()
+            .find_map(|l| l.strip_prefix("input_sha256 "))
+            .unwrap();
+        format!(
+            r#"{{"input_sha256":"{hash}","prepared_sha256":"{prepared}","hydrophobes":[],"charge_groups":[],"hbond_donors":[],"hbond_acceptors":[],"ring_systems":{rings},"halogen_donors":[]}}"#
+        )
+    };
+    format!(
+        r#"{{"schema":"fd-ferrum-features-v2","source":"Selected cycles from checked-in prepared aromatic bonds, numerical test subset","receptor":{},"ligand":{}}}"#,
+        side("receptor", rec_rings),
+        side("ligand", lig_rings)
+    )
+}
+fn s2_run(root: &Path, args: &[&str], op: &str) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
+        .arg(op)
+        .arg("--receptor")
+        .arg(root.join("receptor.fdmol"))
+        .arg("--ligand")
+        .arg(root.join("ligand.fdmol"))
+        .args(["--mode", "direct", "--scoring", "ferrum-s2"])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn s2_fixture_score_and_minimize_all_four_with_bound_files() {
+    for (id, rec, lig) in [
+        (
+            "10gs",
+            "[[[358,359,361,362,360]]]",
+            "[[[30,31,33,35,34,32]]]",
+        ),
+        (
+            "1hsg",
+            "[[[483,484,486,488,487,485]]]",
+            "[[[10,11,13,15,14,12]]]",
+        ),
+        ("1stp", "[[[65,66,68,69,67]]]", "[]"),
+        ("3ptb", "[[[348,349,351,352,350]]]", "[[[7,8,10,12,11,9]]]"),
+    ] {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/pdb_complexes")
+            .join(id);
+        let doc = s2_features(&root, rec, lig);
+        let f = write_features(&format!("s2-{id}"), &doc);
+        let directory = f.parent().unwrap();
+        let p = directory.join("parameters.json");
+        std::fs::write(&p, TEST_PARAMETERS).unwrap();
+        let out = directory.join("minimized");
+        let mut args = vec![
+            "--ferrum-features",
+            f.to_str().unwrap(),
+            "--ferrum-s2-parameters",
+            p.to_str().unwrap(),
+        ];
+        let score = s2_run(&root, &args, "score-complex");
+        args.extend(["--out-dir", out.to_str().unwrap(), "--local-evals", "3"]);
+        let minimum = s2_run(&root, &args, "minimize");
+        if id == "3ptb" {
+            for run in [score, minimum] {
+                assert_eq!(run.status.code(), Some(2));
+                assert!(String::from_utf8_lossy(&run.stderr).contains("element"));
+            }
+            assert!(!out.exists());
+        } else {
+            for run in [&score, &minimum] {
+                assert!(
+                    run.status.success(),
+                    "{id}: {}",
+                    String::from_utf8_lossy(&run.stderr)
+                );
+            }
+            let score = String::from_utf8(score.stdout).unwrap();
+            let manifest = std::fs::read_to_string(out.join("manifest.json")).unwrap();
+            for text in [&score, &manifest] {
+                assert!(text.contains(&fd_chem::sha256_hex(doc.as_bytes())));
+                assert!(text.contains(&fd_chem::sha256_hex(TEST_PARAMETERS.as_bytes())));
+                for key in ["pi_stacking", "cation_pi", "halogen_bond"] {
+                    assert!(text.contains(&format!("\"{key}\":")));
+                }
+            }
+            if id != "1stp" {
+                assert!(
+                    score.contains("\"pi_stacking\":-0.") || score.contains("\"pi_stacking\":-1.")
+                );
+            }
+            let mut tsv_args = args[..4].to_vec();
+            tsv_args.extend(["--format", "tsv"]);
+            let tsv = s2_run(&root, &tsv_args, "score-complex");
+            let tsv = String::from_utf8(tsv.stdout).unwrap();
+            let rows: Vec<_> = tsv.lines().collect();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].split('\t').count(), rows[1].split('\t').count());
+            assert!(rows[0].contains("pi_stacking\tcation_pi\thalogen_bond"));
+            let report = rows[1].split('\t').next_back().unwrap();
+            assert!(manifest.contains(&format!("\"initial_score\":{{\"reported_score\":{report},")));
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+#[test]
+fn s2_rejects_missing_parameters_incomplete_features_mismatched_inputs_and_invalid_cycles() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes/1stp");
+    let doc = s2_features(&root, "[[[65,66,68,69,67]]]", "[]");
+    let f = write_features("s2-input", &doc);
+    let p = f.parent().unwrap().join("params.json");
+    let args = [
+        "--ferrum-features",
+        f.to_str().unwrap(),
+        "--ferrum-s2-parameters",
+        p.to_str().unwrap(),
+    ];
+    assert_eq!(
+        s2_run(&root, &args[..2], "score-complex").status.code(),
+        Some(2)
+    );
+    std::fs::write(&p, TEST_PARAMETERS.replace("\"Cl\"", "\"wrong\"")).unwrap();
+    assert_eq!(s2_run(&root, &args, "score-complex").status.code(), Some(2));
+    std::fs::write(&p, TEST_PARAMETERS).unwrap();
+    for (value, message) in [
+        (
+            doc.replace("prepared_sha256\":\"", "prepared_sha256\":\"bad"),
+            "prepared_sha256",
+        ),
+        (doc.replace("ring_systems", "wrong"), "ring_systems"),
+        (
+            doc.replace("\"input_sha256\":\"", "\"input_sha256\":\"bad"),
+            "input_sha256",
+        ),
+        (
+            doc.replace("65,66,68,69,67", "65,68,69,67"),
+            "aromatic fixed bonds",
+        ),
+        (
+            doc.replace(
+                "\"halogen_donors\":[]",
+                r#""halogen_donors":[{"carbon":65,"halogen":69}]"#,
+            ),
+            "C-X bond",
+        ),
+    ] {
+        std::fs::write(&f, value).unwrap();
+        let out = s2_run(&root, &args, "score-complex");
+        assert_eq!(out.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(message),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
 }
