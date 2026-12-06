@@ -2,7 +2,7 @@ use fd_chem::molecule::PreparedSnapshot;
 use fd_chem::result_identity::*;
 use fd_chem::{prepare_molecule, BondSource, HydrogenPolicy};
 use fd_core::{ScoreDirection, ScoreUnit, Vec3};
-use fd_scoring::{EvaluationMode, SearchBox};
+use fd_scoring::SearchBox;
 use std::collections::BTreeMap;
 
 const FRAME: &str = "수용체/α";
@@ -375,6 +375,42 @@ fn rejects_mutated_or_non_authoritative_snapshot() {
     .is_err());
 }
 
+fn vina_components(reported: ScoreComponent<'_>) -> Vec<ScoreComponent<'_>> {
+    let mut components: Vec<_> = [
+        "intermolecular",
+        "intramolecular",
+        "box_penalty",
+        "constraint_penalty",
+        "search_objective",
+        "intramolecular_reference",
+    ]
+    .into_iter()
+    .map(|name| ScoreComponent { name, ..reported })
+    .collect();
+    components.extend(
+        [
+            "vina_effective_torsions",
+            "active_torsion_count",
+            "reported_torsdof",
+            "rotational_weight",
+            "conformational_divisor",
+        ]
+        .into_iter()
+        .map(|name| ScoreComponent {
+            name,
+            unit: ScoreUnit::Dimensionless,
+            ..reported
+        }),
+    );
+    // Keep other measurements populated when only the reported score is unavailable.
+    for term in &mut components {
+        term.value = Availability::Known(0.0);
+        term.reason = None;
+    }
+    components.push(reported);
+    components
+}
+
 #[test]
 fn local_lineage_scores_and_ranks_preserve_ownership_and_availability() {
     let receptor = PreparedIdentity::from_snapshot(&receptor(), BUDGET).unwrap();
@@ -384,12 +420,15 @@ fn local_lineage_scores_and_ranks_preserve_ownership_and_availability() {
     let refined_conf = Conformer::new(&ligand.topology, FRAME, &[Vec3::ZERO; 3]).unwrap();
     let wrong_frame =
         Conformer::new(&ligand.topology, "different-frame", &[Vec3::ZERO; 3]).unwrap();
+    let other_receptor =
+        Conformer::new(&receptor.topology, FRAME, &[Vec3::new(1.0, 0.0, 0.0)]).unwrap();
     let topologies = [receptor.topology, ligand.topology];
     let conformers = [
         receptor_conf.clone(),
         ligand_conf.clone(),
         refined_conf.clone(),
         wrong_frame.clone(),
+        other_receptor.clone(),
     ];
 
     let searched_key = pose_key(1, GeometryStage::Searched);
@@ -430,7 +469,7 @@ fn local_lineage_scores_and_ranks_preserve_ownership_and_availability() {
         reference: Availability::Known("pair-reference"),
     };
     let zero = ScoreComponent {
-        name: "reported",
+        name: "reported_score",
         unit: ScoreUnit::KcalPerMol,
         value: Availability::Known(-0.0),
         reason: None,
@@ -440,17 +479,19 @@ fn local_lineage_scores_and_ranks_preserve_ownership_and_availability() {
         reason: Some("historical"),
         ..zero
     };
+    let zero_components = vina_components(zero);
     let evaluation = Evaluation {
         kind: evaluation_kind,
         geometry: EvaluatedGeometry::Known(refined_conf.id()),
-        components: &[zero],
+        components: &zero_components,
     };
     let better = ScoreComponent {
         value: Availability::Known(-1.0),
         ..zero
     };
+    let better_components = vina_components(better);
     let better_evaluation = Evaluation {
-        components: &[better],
+        components: &better_components,
         ..evaluation
     };
     let searched = Pose {
@@ -468,7 +509,7 @@ fn local_lineage_scores_and_ranks_preserve_ownership_and_availability() {
         evaluations: &[evaluation],
         projection: Some(ScoreProjection {
             evaluation: 0,
-            component: "reported",
+            component: "reported_score",
             value: Some(-0.0),
         }),
         ..searched
@@ -490,8 +531,14 @@ fn local_lineage_scores_and_ranks_preserve_ownership_and_availability() {
         },
         kind: ScopeKind::Pooled,
         geometry_stage: GeometryStage::Refined(0),
-        evaluation: evaluation_kind,
-        score_component: "reported",
+        comparison_group: ComparisonGroup {
+            actual_receptor: receptor_conf.id(),
+            ligand_topology: topologies[1].id(),
+            frame: FRAME,
+            evaluation: evaluation_kind,
+            score_component: "reported_score",
+        },
+        tie_policy: TiePolicy::CandidateOrder,
     };
     let ranks = [
         Rank {
@@ -499,12 +546,14 @@ fn local_lineage_scores_and_ranks_preserve_ownership_and_availability() {
             pose: refined_key,
             evaluation: 0,
             rank: 2,
+            producer_tie_ordinal: None,
         },
         Rank {
             scope: scope.key,
             pose: other_candidate,
             evaluation: 0,
             rank: 1,
+            producer_tie_ordinal: None,
         },
     ];
     let validate = |tasks: &[Task], poses: &[Pose], scopes: &[RankScope], ranks: &[Rank]| {
@@ -519,6 +568,148 @@ fn local_lineage_scores_and_ranks_preserve_ownership_and_availability() {
         &[ranks[1], ranks[0]],
     )
     .unwrap();
+    let tie_components = vina_components(ScoreComponent {
+        value: Availability::Known(0.0),
+        ..zero
+    });
+    let tied = Pose {
+        evaluations: &[Evaluation {
+            components: &tie_components,
+            ..evaluation
+        }],
+        ..second
+    };
+    let tied_poses = [tied, searched, refined];
+    let candidate_ties = [
+        Rank {
+            rank: 1,
+            ..ranks[0]
+        },
+        Rank {
+            rank: 2,
+            ..ranks[1]
+        },
+    ];
+    validate(&[task], &tied_poses, &[scope], &candidate_ties).unwrap();
+    assert!(validate(&[task], &tied_poses, &[scope], &ranks).is_err());
+
+    let producer_scope = RankScope {
+        tie_policy: TiePolicy::ProducerOrder,
+        ..scope
+    };
+    let producer_ties = [
+        Rank {
+            producer_tie_ordinal: Some(9),
+            ..ranks[0]
+        },
+        Rank {
+            producer_tie_ordinal: Some(3),
+            ..ranks[1]
+        },
+    ];
+    validate(&[task], &tied_poses, &[producer_scope], &producer_ties).unwrap();
+    let duplicate_tie = Rank {
+        producer_tie_ordinal: Some(3),
+        ..producer_ties[0]
+    };
+    for invalid_ties in [&ranks, &[duplicate_tie, producer_ties[1]]] {
+        assert!(validate(&[task], &tied_poses, &[producer_scope], invalid_ties).is_err());
+    }
+    assert!(validate(&[task], &tied_poses, &[scope], &producer_ties).is_err());
+
+    let historical = RankScope {
+        kind: ScopeKind::HistoricalStart(searched_key.candidate.start),
+        ..scope
+    };
+    validate(&[task], &tied_poses, &[historical], &[candidate_ties[1]]).unwrap();
+    let other_start = RankScope {
+        kind: ScopeKind::HistoricalStart(searched_key.candidate.start + 1),
+        ..historical
+    };
+    assert!(validate(&[task], &tied_poses, &[other_start], &[candidate_ties[1]]).is_err());
+
+    let group = scope.comparison_group;
+    for comparison_group in [
+        ComparisonGroup {
+            actual_receptor: other_receptor.id(),
+            ..group
+        },
+        ComparisonGroup {
+            ligand_topology: topologies[0].id(),
+            ..group
+        },
+        ComparisonGroup {
+            frame: wrong_frame.id().as_hex(),
+            ..group
+        },
+        ComparisonGroup {
+            score_component: "conformational_divisor",
+            ..group
+        },
+        ComparisonGroup {
+            score_component: "absent",
+            ..group
+        },
+        ComparisonGroup {
+            evaluation: EvaluationKind {
+                reference: Availability::Unknown,
+                ..group.evaluation
+            },
+            ..group
+        },
+    ] {
+        assert!(validate(
+            &[task],
+            &tied_poses,
+            &[RankScope {
+                comparison_group,
+                ..scope
+            }],
+            &[]
+        )
+        .is_err());
+    }
+    let other_task_key = TaskKey {
+        ordinal: task.key.ordinal + 1,
+        ..task.key
+    };
+    let other_attempt = AttemptKey {
+        task: other_task_key,
+        ..searched_key.attempt
+    };
+    let other_task = Task {
+        key: other_task_key,
+        attempts: &[(other_attempt, AttemptStatus::Completed)],
+        ..task
+    };
+    let other_pose = Pose {
+        key: PoseKey {
+            attempt: other_attempt,
+            ..refined.key
+        },
+        parent: Some(Parent::LineageOnly(PoseKey {
+            attempt: other_attempt,
+            ..searched.key
+        })),
+        ..refined
+    };
+    let tasks = [task, other_task];
+    let poses = [searched, refined, second, other_pose];
+    validate(&tasks, &poses, &[scope], &ranks).unwrap();
+    assert!(validate(
+        &tasks,
+        &poses,
+        &[scope],
+        &[
+            Rank {
+                pose: other_pose.key,
+                ..ranks[0]
+            },
+            ranks[1]
+        ],
+    )
+    .is_err());
+
     let failed_pose = Pose {
         key: failed_key,
         ..searched
@@ -584,7 +775,62 @@ fn local_lineage_scores_and_ranks_preserve_ownership_and_availability() {
         )
         .is_err());
     }
+    for value in [Availability::Known(-2.0), Availability::NotEvaluated] {
+        let mut components = better_components.clone();
+        components
+            .iter_mut()
+            .find(|term| term.name == "intramolecular_reference")
+            .unwrap()
+            .value = value;
+        let pose = Pose {
+            evaluations: &[Evaluation {
+                components: &components,
+                ..better_evaluation
+            }],
+            ..second
+        };
+        assert!(validate(&[task], &[searched, refined, pose], &[scope], &ranks).is_err());
+    }
+    let missing_reference_scope = RankScope {
+        comparison_group: ComparisonGroup {
+            evaluation: EvaluationKind {
+                reference: Availability::NotApplicable,
+                ..evaluation_kind
+            },
+            ..scope.comparison_group
+        },
+        ..scope
+    };
+    assert!(validate(&[task], &[], &[missing_reference_scope], &[]).is_err());
+
+    let other_parameters = Digest::from_bytes(b"different parameters");
     for incompatible in [
+        EvaluationKind {
+            precision: Precision::Fp32,
+            ..evaluation_kind
+        },
+        EvaluationKind {
+            stage: "search",
+            ..evaluation_kind
+        },
+        EvaluationKind {
+            reference_policy: "other-policy",
+            ..evaluation_kind
+        },
+        EvaluationKind {
+            scorer: ScorerIdentity {
+                version: "unmatched implementation",
+                ..evaluation_kind.scorer
+            },
+            ..evaluation_kind
+        },
+        EvaluationKind {
+            scorer: ScorerIdentity {
+                parameters: &other_parameters,
+                ..evaluation_kind.scorer
+            },
+            ..evaluation_kind
+        },
         EvaluationKind {
             mode: EvaluationMode::Grid,
             ..evaluation_kind
@@ -644,17 +890,13 @@ fn local_lineage_scores_and_ranks_preserve_ownership_and_availability() {
         ..refined
     };
     assert!(validate(&[task], &[searched, incorrect_signed_zero], &[], &[]).is_err());
-    for status in [
-        Availability::Unknown,
-        Availability::NotApplicable,
-        Availability::NotEvaluated,
-        Availability::Unsupported,
-    ] {
+    for status in [Availability::Unknown, Availability::NotEvaluated] {
+        let unavailable_components = vina_components(ScoreComponent {
+            value: status,
+            ..unknown
+        });
         let unavailable_evaluation = Evaluation {
-            components: &[ScoreComponent {
-                value: status,
-                ..unknown
-            }],
+            components: &unavailable_components,
             ..evaluation
         };
         let unavailable = Pose {
@@ -712,6 +954,207 @@ fn local_lineage_scores_and_ranks_preserve_ownership_and_availability() {
     };
     validate(&[failed], &[], &[], &[]).unwrap();
     validate(&[task], &[], &[], &[]).unwrap();
+}
+
+#[test]
+fn term_registry_validates_native_profiles_modes_and_availability() {
+    let receptor = PreparedIdentity::from_snapshot(&receptor(), BUDGET).unwrap();
+    let ligand = PreparedIdentity::from_snapshot(&ligand(), BUDGET).unwrap();
+    let receptor_conf = Conformer::new(&receptor.topology, FRAME, &[Vec3::ZERO]).unwrap();
+    let ligand_conf = Conformer::new(&ligand.topology, FRAME, &ligand_coordinates()).unwrap();
+    let topologies = [receptor.topology, ligand.topology];
+    let conformers = [receptor_conf, ligand_conf];
+    let [receptor_conf, ligand_conf] = &conformers;
+    let mut key = pose_key(0, GeometryStage::EvaluatedInput);
+    key.candidate.start = 0;
+    let task = Task {
+        key: key.attempt.task,
+        operation: Operation::Score,
+        status: TaskStatus::Completed,
+        receptor: Some(receptor_conf.id()),
+        ligand: Some(ligand_conf.id()),
+        attempts: &[(key.attempt, AttemptStatus::Completed)],
+    };
+    let parameters = Digest::from_bytes(b"parameters");
+    let validate = |profile, mode, components: &[ScoreComponent]| {
+        let pose = Pose {
+            key,
+            parent: None,
+            actual_receptor: receptor_conf.id(),
+            geometry: ligand_conf.id(),
+            evaluations: &[Evaluation {
+                kind: EvaluationKind {
+                    scorer: ScorerIdentity {
+                        profile,
+                        version: "v1",
+                        parameters: &parameters,
+                    },
+                    mode,
+                    precision: Precision::Fp64,
+                    stage: "fixed-pose",
+                    direction: ScoreDirection::LowerIsBetter,
+                    unit: ScoreUnit::KcalPerMol,
+                    reference_policy: "fixed-pose",
+                    reference: Availability::NotApplicable,
+                },
+                geometry: EvaluatedGeometry::Known(ligand_conf.id()),
+                components,
+            }],
+            projection: None,
+        };
+        validate_chunk(&topologies, &conformers, &[task], &[pose], &[], &[])
+    };
+
+    use EvaluationMode::{Direct, Grid, ImportedAutoGrid};
+    for (profile, mode, forced) in [
+        ("vina", Direct, &[][..]),
+        ("vinardo", Grid, &[][..]),
+        ("ad4", Direct, &[][..]),
+        ("ad4", Grid, &["vdw", "hbond", "elec", "desolv"][..]),
+        (
+            "ad4",
+            ImportedAutoGrid,
+            &["vdw", "hbond", "elec", "desolv"][..],
+        ),
+        ("ferrum-s0", Direct, &[][..]),
+        (
+            "ferrum-s1",
+            Direct,
+            &[
+                "pi_stacking",
+                "cation_pi",
+                "halogen_bond",
+                "metal_coordination",
+                "torsion_strain",
+            ][..],
+        ),
+    ] {
+        let mut row: Vec<_> = score_term_registry(profile, mode)
+            .unwrap()
+            .filter(|term| term.required)
+            .map(|term| ScoreComponent {
+                name: term.id,
+                unit: term.unit,
+                value: match term.availability {
+                    TermAvailability::NotEvaluated => Availability::NotEvaluated,
+                    TermAvailability::Unsupported => Availability::Unsupported,
+                    _ => Availability::Known(0.0),
+                },
+                reason: None,
+            })
+            .collect();
+        validate(profile, mode, &row).unwrap();
+
+        for name in match profile {
+            "vina" | "vinardo" => &[
+                "box_penalty",
+                "constraint_penalty",
+                "conformational_divisor",
+            ][..],
+            "ad4" => &[
+                "torsdof_used",
+                "torsional_penalty",
+                "intra_vdw",
+                "intra_hbond",
+                "intra_elec",
+                "intra_desolv",
+            ][..],
+            _ => &[
+                "inter_lj_repulsive",
+                "inter_lj_attractive",
+                "inter_steric_barrier",
+                "intra_lj_repulsive",
+                "intra_lj_attractive",
+            ][..],
+        } {
+            assert!(
+                row.iter().any(|term| &term.name == name),
+                "missing {profile} {name}"
+            );
+        }
+        if profile == "ferrum-s1" {
+            for name in [
+                "interaction_hydrophobic",
+                "interaction_hydrogen_bond",
+                "interaction_screened_formal_charge",
+            ] {
+                assert!(row.iter().any(
+                    |term| term.name == name && matches!(term.value, Availability::Known(0.0))
+                ));
+            }
+        }
+
+        for name in forced {
+            let term = row.iter_mut().find(|term| &term.name == name).unwrap();
+            let original = *term;
+            for value in [
+                Availability::Known(0.0),
+                Availability::Unknown,
+                Availability::NotApplicable,
+            ] {
+                let term = row.iter_mut().find(|term| &term.name == name).unwrap();
+                term.value = value;
+                assert!(validate(profile, mode, &row).is_err());
+            }
+            *row.iter_mut().find(|term| &term.name == name).unwrap() = original;
+        }
+
+        if profile == "ad4" {
+            let index = row
+                .iter()
+                .position(|term| term.name == "intra_vdw")
+                .unwrap();
+            let original = row[index];
+            row[index].value = Availability::NotEvaluated;
+            assert_eq!(
+                validate(profile, mode, &row).is_err(),
+                mode == ImportedAutoGrid
+            );
+            row[index] = original;
+        }
+
+        let index = row
+            .iter()
+            .position(|term| term.name == "reported_score")
+            .unwrap();
+        let reported = row[index];
+        for (unit, value, reason) in [
+            (ScoreUnit::Dimensionless, reported.value, None),
+            (reported.unit, Availability::Known(f64::NAN), None),
+            (reported.unit, Availability::Known(f64::INFINITY), None),
+            (reported.unit, reported.value, Some("unexpected reason")),
+            (reported.unit, Availability::Unknown, Some(" 	")),
+            (reported.unit, Availability::NotApplicable, None),
+            (reported.unit, Availability::Unsupported, None),
+        ] {
+            row[index] = ScoreComponent {
+                unit,
+                value,
+                reason,
+                ..reported
+            };
+            assert!(validate(profile, mode, &row).is_err());
+        }
+        row[index] = reported;
+        row.push(reported);
+        assert!(validate(profile, mode, &row).is_err());
+        row.last_mut().unwrap().name = "unregistered";
+        assert!(validate(profile, mode, &row).is_err());
+        row.pop();
+        row.remove(index);
+        assert!(validate(profile, mode, &row).is_err());
+    }
+
+    for (profile, mode) in [
+        ("unregistered", Direct),
+        ("ferrum-s0", Grid),
+        ("ferrum-s1", Grid),
+        ("vina", ImportedAutoGrid),
+        ("vinardo", ImportedAutoGrid),
+    ] {
+        assert!(score_term_registry(profile, mode).is_err());
+        assert!(validate(profile, mode, &[]).is_err());
+    }
 }
 
 #[test]

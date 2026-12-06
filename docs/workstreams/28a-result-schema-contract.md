@@ -199,19 +199,54 @@ never thermodynamic populations.
 
 ### Implemented local score and rank checks
 
-The library validates explicitly typed availability, finite known terms and
-bit-exact flat projections of a designated typed term. An unavailable typed
-term projects to null. A historical evaluation may mark its missing geometry
-explicitly. Ranking requires the evaluated geometry to be the pose geometry
-and the scope to match the task, geometry stage, scorer/version/parameters,
-evaluation mode, precision, reference policy and identity, direction and unit.
-The prepared pair fixes chemical and frame comparability inside the scope.
-Primary scopes have unique, contiguous ranks with monotonic scores in the
-declared direction, while per-start historical scopes can preserve sparse
-source ranks. Equal scores preserve the supplied rank order. Recording and
-verifying the runtime's actual tie policy, broader ensemble comparison groups,
-the scorer term registry and complete writer/manifest/API adapters remain open.
-The checks consume scores and never recompute a reporting formula.
+The prepared-pair validator uses the [`fd-score-terms-v1` registry](../../crates/fd-chem/src/result_identity/terms.rs)
+for molecular evaluation rows. Definitions carry canonical term IDs, units,
+presence requirements and permitted availability. The registry version identifies
+the row vocabulary. Scorer version and parameter digest remain independent
+provenance and must agree within a rank scope. The registry has no fields in
+the canonical identity digest payloads.
+
+| Profile | Modes | Term conventions |
+| --- | --- | --- |
+| `vina`, `vinardo` | Direct, grid | Molecular totals, intramolecular reference, box and constraint penalties, search objective, reporting quantities and reported score. `rank_energy` is optional when a separate rank value exists. Pair-level shape values stay outside molecular rows. |
+| `ad4` | Direct, grid, imported AutoGrid | Weighted `vdw`, `hbond`, `elec` and `desolv` are intermolecular terms. Both map modes require these splits to be `NotEvaluated`. Explicit `intra_*` terms preserve the analytic ligand split. The imported-map pose evaluator always computes these terms, the ligand total, box penalty and search objective. The fixed-pose direct and native-grid producers may omit parts of that breakdown. |
+| `ferrum-s0` | Direct | Five physical terms. Positional search output can carry box penalty and search objective independently of the physical score. |
+| `ferrum-s1` | Direct | Five physical terms and three measured interaction terms with the `interaction_` prefix. Partial S1 requires `Unsupported` for `pi_stacking`, `cation_pi`, `halogen_bond`, `metal_coordination` and `torsion_strain`. |
+
+All five profiles use kcal/mol with lower scores preferred. Torsion counts,
+rotational weight and the conformational divisor are dimensionless. Each
+required term has an explicit availability even when its value is missing.
+A finite known value carries no reason and preserves the sign of zero. For an
+unavailable value a reason is optional and must be nonblank if supplied. An
+unknown historical measurement can be declared independently of the
+availability of its geometry. Fixed unavailable states take precedence over
+unknown, so even a historical AD4 grid row must label its unavailable inter
+split as `NotEvaluated`. Missing input `reported_torsdof` for Vina-form
+reporting can be declared `NotApplicable`. A flat projection must match the
+designated term bit for bit and uses null for any permitted unavailable value.
+
+Each scope declares a comparison group. Its actual prepared receptor conformer,
+ligand topology and frame must match the task and its ranked poses. Multiple
+members can have different realized ligand conformers in that frame. They must
+share the selected term, scorer/version/parameters, evaluation mode, precision,
+evaluation stage, score direction and unit, reference policy and reference
+identity. Ranking requires a known score evaluated on that pose and a known or
+inapplicable reference identity. A Vina-form reported-score scope requires a
+known reference identity and the same measured intramolecular reference bits
+for every member. Prepared receptor ensembles or library-wide
+rankings need their own comparability policy and are outside this prepared-pair
+validator.
+
+Primary scopes have unique, contiguous ranks with monotonic scores. Historical
+per-start scopes can preserve sparse source ranks. Ties compare scores
+numerically, so signed zeros tie in ranking and still retain their original
+bits in projections. A scope records either ascending logical start, candidate
+ordinal and retry, or ascending producer-supplied tie ordinal. Producer
+ordinals encode the producer comparator independently of final rank. The
+validator checks the declared order and rejects duplicate tie keys among tied
+members. Runtime adapters still need to carry the source comparator data and
+map producer fields into the registry. Validation consumes the scores without
+recomputing any scoring or reporting formula.
 
 ## A05: Golden test contract
 
