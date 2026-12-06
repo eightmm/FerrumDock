@@ -35,6 +35,9 @@ fn rust_ptx_and_manifest_provenance() {
     let manifest = fs::read_to_string(&manifest_path).expect("read manifest.json");
     for entry in [
         "fd_vina_pair_batch_f32",
+        "fd_direct_pose_energy_f32",
+        "fd_ad4_direct_atoms_f32",
+        "fd_ferrum_s0_atoms_f32",
         "fd_vina_grid_pose_thread_f32",
         "fd_vina_grid_pose_warp_f32",
         "fd_vina_grid_pose_block_f32",
@@ -64,6 +67,9 @@ fn rust_ptx_and_manifest_provenance() {
         );
     }
     for (entry, pointers) in [
+        ("fd_direct_pose_energy_f32", 7),
+        ("fd_ad4_direct_atoms_f32", 6),
+        ("fd_ferrum_s0_atoms_f32", 6),
         ("fd_vina_local_opt_ragged_f32", 20),
         ("fd_vina_mc_chunk_ragged_f32", 27),
     ] {
@@ -88,6 +94,24 @@ fn rust_ptx_and_manifest_provenance() {
             .starts_with(".param .u32 "));
         assert!(parameters.next().is_none());
     }
+    for mapping in ["thread", "warp", "block"] {
+        let name = format!(".visible .entry fd_vina_grid_pose_{mapping}_f32(");
+        let parameters = ptx_text
+            .split_once(&name)
+            .unwrap()
+            .1
+            .split_once(')')
+            .unwrap()
+            .0;
+        let args: Vec<_> = parameters
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert_eq!(args.len(), 12, "{name}");
+        assert!(args[..8].iter().all(|s| s.starts_with(".param .u64 .ptr ")));
+        assert!(args[8..].iter().all(|s| s.starts_with(".param .u32 ")));
+    }
     assert!(ptx_text.contains("sqrt.rn.f32"));
     assert!(ptx_text.contains("ex2.approx.f32"));
 
@@ -98,7 +122,12 @@ fn rust_ptx_and_manifest_provenance() {
         "Cargo.toml",
         "rust-toolchain.toml",
         "src/abi.rs",
+        "src/ad4.rs",
+        "src/ad4_abi.rs",
+        "src/ferrum.rs",
+        "src/ferrum_abi.rs",
         "src/lib.rs",
+        "src/population.rs",
     ];
     let mut sha256sum_lines = String::new();
     let mut file_hashes = Vec::new();

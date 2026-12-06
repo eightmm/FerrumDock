@@ -9,14 +9,15 @@ pub(crate) use population::validate_device_diversity;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use fd_chem::ensemble::EnsembleMember;
+#[cfg(test)]
+use fd_chem::load_prepared_molecule;
 use fd_chem::{
-    build_molecular_system_with_profile, load_prepared_molecule, sha256_hex, BondOrder, Element,
-    PreparedMolecule,
+    build_molecular_system_with_profile, sha256_hex, BondOrder, Element, PreparedMolecule,
 };
 use fd_core::{wrap_angle_pi, EvalError, Pose, UnitQuaternion, Vec3};
 use fd_cuda::coop_dispatch::{
@@ -1952,6 +1953,7 @@ impl PreconditionKind {
 /// manifests, `config_sha256` and results identical to a run without them.
 #[derive(Clone, Default)]
 pub(crate) struct SearchOptIns {
+    pub(crate) parquet_dir: Option<PathBuf>,
     pub(crate) restraints: Option<std::sync::Arc<RestraintsFile>>,
     pub(crate) device_diversity: bool,
     pub(crate) init_sampler: InitSamplerKind,
@@ -2079,7 +2081,7 @@ pub(crate) fn validate_cuda_execution_options(
 
 /// Deterministically resolve the host-MC CUDA local-optimization mapping from
 /// the requested policy, optimizer variant, ligand size, per-task
-/// chain count (`exhaustiveness`), and hardware SM count.
+/// chain count (`exhaustiveness`), and the selected device's measured limits.
 ///
 /// Crucially, `per_task_chains` is the single-task `exhaustiveness`, NOT the
 /// packed homogeneous chunk size (`chunk.len() * exhaustiveness`). Because
@@ -2096,7 +2098,7 @@ pub(crate) fn resolve_cuda_local_opt_mapping(
     active_torsions: usize,
     intra_pair_count: usize,
     per_task_chains: usize,
-    sm_count: Option<u32>,
+    launch_profile: DeviceLaunchProfile,
 ) -> GridKernelMapping {
     match requested {
         CudaMappingKind::Thread => GridKernelMapping::ThreadPerPose,
@@ -2118,11 +2120,7 @@ pub(crate) fn resolve_cuda_local_opt_mapping(
             ) else {
                 return GridKernelMapping::ThreadPerPose;
             };
-            let mut profile = DeviceLaunchProfile::default();
-            if let Some(sms) = sm_count.filter(|&n| n > 0) {
-                profile.sm_count = sms;
-            }
-            match select_execution_mapping(spec, profile) {
+            match select_execution_mapping(spec, launch_profile) {
                 Ok(plan) => match plan.selected {
                     ExecutionMapping::ThreadPerPose => GridKernelMapping::ThreadPerPose,
                     // Keep the measured auto policy. A full block is explicitly opt-in.
@@ -2449,6 +2447,7 @@ struct GpuGridEvaluator<'a> {
     system: &'a MolecularSystem,
     gpu_grid: &'a GpuReceptorGrid,
     workspace: RefCell<GpuLocalOptWorkspace>,
+    population_workspace: RefCell<Option<fd_cuda::population::GpuPopulationWorkspace>>,
     mapping: GridKernelMapping,
     heavy_indices: &'a [usize],
     device_ordinal: i32,
@@ -3106,6 +3105,7 @@ pub(crate) struct PreparedDock {
     ligand: PreparedMolecule,
     receptor_bytes: Vec<u8>,
     ligand_bytes: Vec<u8>,
+    parquet_sources: Option<[Vec<u8>; 2]>,
     search_box: SearchBox,
     box_source: String,
     system: MolecularSystem,
@@ -3315,14 +3315,26 @@ impl PreparedDock {
     /// Read and validate inputs, the search box and the molecular system.
     pub(crate) fn prepare(cfg: &DockArgs) -> Result<Self, (u8, String)> {
         let prepare_start = Instant::now();
-        let receptor_bytes = fs::read(&cfg.receptor_path)
-            .map_err(|e| exec_err(format!("cannot read {}: {e}", cfg.receptor_path)))?;
-        let ligand_bytes = fs::read(&cfg.ligand_path)
-            .map_err(|e| exec_err(format!("cannot read {}: {e}", cfg.ligand_path)))?;
-        let receptor = load_prepared_molecule(Path::new(&cfg.receptor_path))
-            .map_err(|e| usage_err(format!("{}: {e}", cfg.receptor_path)))?;
-        let ligand = load_prepared_molecule(Path::new(&cfg.ligand_path))
-            .map_err(|e| usage_err(format!("{}: {e}", cfg.ligand_path)))?;
+        let inputs = |path: &str| {
+            fd_chem::molecule::load_prepared_files(Path::new(path)).map_err(|e| match &e {
+                fd_chem::PrepareError::Io {
+                    path: failing,
+                    error,
+                } if failing == path && error.kind() != std::io::ErrorKind::InvalidData => {
+                    exec_err(format!("cannot read {path}: {error}"))
+                }
+                _ => usage_err(format!("{path}: {e}")),
+            })
+        };
+        let receptor = inputs(&cfg.receptor_path)?;
+        let ligand = inputs(&cfg.ligand_path)?;
+        let parquet_sources = match &cfg.opt_ins.parquet_dir {
+            Some(_) => {
+                crate::result_dataset::check_size(&receptor, &ligand, cfg.num_modes)?;
+                Some([receptor.pdbqt_bytes, ligand.pdbqt_bytes])
+            }
+            None => None,
+        };
 
         let (search_box, box_source) = match &cfg.box_spec {
             BoxSpec::JsonFile(path) => (load_box_json(path)?, PreparedBoxSource::Json),
@@ -3332,14 +3344,16 @@ impl PreparedDock {
                 PreparedBoxSource::Flags,
             ),
         };
-        Self::prepare_loaded(
+        let mut prepared = Self::prepare_loaded(
             cfg,
-            (receptor, receptor_bytes),
-            (ligand, ligand_bytes),
+            (receptor.molecule, receptor.manifest_bytes),
+            (ligand.molecule, ligand.manifest_bytes),
             search_box,
             box_source,
             prepare_start,
-        )
+        )?;
+        prepared.parquet_sources = parquet_sources;
+        Ok(prepared)
     }
 
     pub(crate) fn prepare_ensemble_pair(
@@ -3436,6 +3450,7 @@ impl PreparedDock {
             ligand,
             receptor_bytes,
             ligand_bytes,
+            parquet_sources: None,
             search_box,
             box_source: box_source.as_str().to_owned(),
             system,
@@ -3448,6 +3463,24 @@ impl PreparedDock {
             automatic_ragged_packing: false,
             prepare_ms: prepare_start.elapsed().as_secs_f64() * 1000.0,
         })
+    }
+
+    fn publish_manifest(&self, out: &Path, run: &RunManifestInput) -> Result<(), (u8, String)> {
+        let text = format_manifest_json(run).map_err(exec_err)?;
+        write_atomic_artifact(out, "manifest.json", "json", text.as_bytes()).map_err(exec_err)?;
+        if let (Some(path), Some([rec, lig])) =
+            (&self.cfg.opt_ins.parquet_dir, &self.parquet_sources)
+        {
+            crate::result_dataset::write_dataset(
+                path,
+                run,
+                &text,
+                (&self.receptor, &self.receptor_bytes, rec),
+                (&self.ligand, &self.ligand_bytes, lig),
+            )
+            .map_err(exec_err)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn resolved_mc_steps(&self) -> usize {
@@ -3469,6 +3502,7 @@ impl PreparedDock {
             ligand: self.ligand.clone(),
             receptor_bytes: self.receptor_bytes.clone(),
             ligand_bytes: self.ligand_bytes.clone(),
+            parquet_sources: None,
             search_box: self.search_box,
             box_source: self.box_source.clone(),
             system: self.system.clone(),
@@ -3532,22 +3566,7 @@ impl PreparedDock {
         if !self.cfg.opt_ins.device_diversity {
             return Some(solve);
         }
-        let (poses, capacity) = match strategy_config_for(
-            self.cfg.search_strategy,
-            self.cfg.exhaustiveness,
-            self.resolved_mc_steps,
-        ) {
-            StrategyConfig::Lga(_) => {
-                let cap = self.search_cfg.archive_capacity;
-                (cap.checked_add(1)?, cap)
-            }
-            StrategyConfig::Csa(cfg) => (
-                cfg.bank_size
-                    .checked_add(cfg.seeds_per_round.checked_mul(cfg.children_per_seed)?)?,
-                cfg.bank_size,
-            ),
-            StrategyConfig::McChains => return None,
-        };
+        let (poses, capacity) = self.population_shape()?;
         solve.checked_add(fd_cuda::population::workspace_bytes(
             poses,
             self.heavy_indices.len(),
@@ -3555,11 +3574,40 @@ impl PreparedDock {
         )?)
     }
 
+    pub(crate) fn population_host_bytes(&self) -> Option<u64> {
+        if !self.cfg.opt_ins.device_diversity {
+            return Some(0);
+        }
+        let (poses, _) = self.population_shape()?;
+        fd_cuda::population::host_workspace_bytes(poses, self.heavy_indices.len())
+    }
+
+    fn population_shape(&self) -> Option<(usize, usize)> {
+        Some(
+            match strategy_config_for(
+                self.cfg.search_strategy,
+                self.cfg.exhaustiveness,
+                self.resolved_mc_steps,
+            ) {
+                StrategyConfig::Lga(_) => {
+                    let cap = self.search_cfg.archive_capacity;
+                    (cap.checked_add(1)?, cap)
+                }
+                StrategyConfig::Csa(cfg) => (
+                    cfg.bank_size
+                        .checked_add(cfg.seeds_per_round.checked_mul(cfg.children_per_seed)?)?,
+                    cfg.bank_size,
+                ),
+                StrategyConfig::McChains => return None,
+            },
+        )
+    }
+
     /// Automatic packing must not let a single ligand's invalid descriptor or
     /// local options turn into a prelaunch failure for a different ligand.
-    pub(crate) fn supports_ragged_host_mc(&self, sm_count: Option<u32>) -> bool {
+    pub(crate) fn supports_ragged_host_mc(&self, launch_profile: DeviceLaunchProfile) -> bool {
         self.optimizer() == OptimizerVariant::Opt00Bfgs
-            && self.host_mc_mapping(sm_count) == GridKernelMapping::ThreadPerPose
+            && self.host_mc_mapping(launch_profile) == GridKernelMapping::ThreadPerPose
             // A distinct remaining quota per chain could duplicate descriptors.
             // Screen's ordinary MC has one shared local cap per ligand.
             && self.search_cfg.max_total_evaluations.is_none()
@@ -3568,7 +3616,7 @@ impl PreparedDock {
             && build_cuda_ligand_desc(&self.ligand, &self.system, self.cfg.scoring.profile()).is_ok()
     }
 
-    fn host_mc_mapping(&self, sm_count: Option<u32>) -> GridKernelMapping {
+    fn host_mc_mapping(&self, launch_profile: DeviceLaunchProfile) -> GridKernelMapping {
         resolve_cuda_local_opt_mapping(
             self.cfg.cuda_mapping,
             self.cfg.optimizer,
@@ -3576,7 +3624,7 @@ impl PreparedDock {
             self.torsion_count(),
             self.system.intra_pairs.len(),
             self.cfg.exhaustiveness,
-            sm_count,
+            launch_profile,
         )
     }
 
@@ -3893,7 +3941,7 @@ impl PreparedDock {
             ligand_desc.joints.len(),
             ligand_desc.intra_pairs.len(),
             self.cfg.exhaustiveness,
-            u32::try_from(session.device_info().multiprocessor_count).ok(),
+            session.launch_profile(),
         );
         let workspace = session
             .create_local_opt_workspace(
@@ -3908,6 +3956,7 @@ impl PreparedDock {
             system: &self.system,
             gpu_grid: grid,
             workspace: RefCell::new(workspace),
+            population_workspace: RefCell::new(None),
             mapping,
             heavy_indices: &self.heavy_indices,
             device_ordinal: self.cfg.device_ordinal,
@@ -4321,7 +4370,7 @@ impl PreparedDock {
             {
                 return (zero_eval_batch_failures(tasks.len(), exit_code, msg), 0);
             }
-            let sm_count = u32::try_from(session.device_info().multiprocessor_count).ok();
+            let launch_profile = session.launch_profile();
             let mapping = resolve_cuda_local_opt_mapping(
                 lead.cfg.cuda_mapping,
                 lead.cfg.optimizer,
@@ -4329,7 +4378,7 @@ impl PreparedDock {
                 ligand_desc.joints.len(),
                 ligand_desc.intra_pairs.len(),
                 poses_per_task,
-                sm_count,
+                launch_profile,
             );
             let ws_start = Instant::now();
             let workspace = match session.create_local_opt_workspace(
@@ -4363,6 +4412,7 @@ impl PreparedDock {
                 system: &lead.system,
                 gpu_grid,
                 workspace: RefCell::new(workspace),
+                population_workspace: RefCell::new(None),
                 mapping,
                 heavy_indices: &lead.heavy_indices,
                 device_ordinal: lead.cfg.device_ordinal,
@@ -4492,8 +4542,8 @@ impl PreparedDock {
         // `chunk.len() * num_chains`) so every task in a homogeneous batch
         // (full chunks and remainder chunks alike) executes the exact same
         // kernel mapping as a solo `dock` run.
-        let sm_count = u32::try_from(session.device_info().multiprocessor_count).ok();
-        let mapping = lead.host_mc_mapping(sm_count);
+        let launch_profile = session.launch_profile();
+        let mapping = lead.host_mc_mapping(launch_profile);
 
         let mut all_runs = Vec::with_capacity(tasks.len());
         let mut packed_launches = 0usize;
@@ -4534,6 +4584,7 @@ impl PreparedDock {
                 system: &lead.system,
                 gpu_grid,
                 workspace: RefCell::new(workspace),
+                population_workspace: RefCell::new(None),
                 mapping,
                 heavy_indices: &lead.heavy_indices,
                 device_ordinal: lead.cfg.device_ordinal,
@@ -5417,24 +5468,24 @@ impl PreparedDock {
                 num_modes_requested: cfg.num_modes,
                 num_modes_written: 0,
             };
-            let manifest_text = format_manifest_json(&manifest_input(
-                RunStatus::NoValidPose,
-                1,
-                effort,
-                0,
-                0.0,
-                write_ms,
-                empty_poses,
-                Vec::new(),
-                vec![scores_art],
-                Some(format!(
-                    "no feasible pose found inside the declared search box ({:?})",
-                    search.stop_reason
-                )),
-            ))
-            .map_err(exec_err)?;
-            write_atomic_artifact(out_dir, "manifest.json", "json", manifest_text.as_bytes())
-                .map_err(exec_err)?;
+            self.publish_manifest(
+                out_dir,
+                &manifest_input(
+                    RunStatus::NoValidPose,
+                    1,
+                    effort,
+                    0,
+                    0.0,
+                    write_ms,
+                    empty_poses,
+                    Vec::new(),
+                    vec![scores_art],
+                    Some(format!(
+                        "no feasible pose found inside the declared search box ({:?})",
+                        search.stop_reason
+                    )),
+                ),
+            )?;
             return Err(exec_err(
                 "no_valid_pose: search completed with zero feasible candidates inside the search box",
             ));
@@ -5560,21 +5611,21 @@ impl PreparedDock {
             num_modes_requested: cfg.num_modes,
             num_modes_written: pose_records.len(),
         };
-        let manifest_text = format_manifest_json(&manifest_input(
-            RunStatus::Completed,
-            0,
-            effort,
-            direct_refine_evaluations,
-            refine_direct_ms,
-            write_ms,
-            pose_records.clone(),
-            pose_refinements,
-            vec![art_pdbqt, art_sdf, art_tsv],
-            None,
-        ))
-        .map_err(exec_err)?;
-        write_atomic_artifact(out_dir, "manifest.json", "json", manifest_text.as_bytes())
-            .map_err(exec_err)?;
+        self.publish_manifest(
+            out_dir,
+            &manifest_input(
+                RunStatus::Completed,
+                0,
+                effort,
+                direct_refine_evaluations,
+                refine_direct_ms,
+                write_ms,
+                pose_records.clone(),
+                pose_refinements,
+                vec![art_pdbqt, art_sdf, art_tsv],
+                None,
+            ),
+        )?;
 
         Ok(DockSummary {
             modes_written: pose_records.len(),
@@ -6789,6 +6840,7 @@ fn parse_search_opt_ins(
         None => None,
     };
     Ok(SearchOptIns {
+        parquet_dir: None,
         device_diversity: false,
         restraints,
         init_sampler,
@@ -6811,6 +6863,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         "--center",
         "--size",
         "--out-dir",
+        "--parquet-dir",
         "--seed",
         "--seeds",
         "--num-seeds",
@@ -7047,6 +7100,13 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
     } else {
         vec![base_seed]
     };
+    opt_ins.parquet_dir = values.get("--parquet-dir").map(PathBuf::from);
+    if let Some(path) = &opt_ins.parquet_dir {
+        if seeds.len() != 1 {
+            return Err(usage_err("--parquet-dir currently requires a single seed"));
+        }
+        crate::result_dataset::check_destination(path, Path::new(&out_dir)).map_err(usage_err)?;
+    }
     let seed = seeds[0];
     let exhaustiveness = parse_pos_usize(
         values.get("--exhaustiveness"),
@@ -8395,7 +8455,7 @@ mod tests {
                 14,
                 80,
                 8,
-                Some(64),
+                DeviceLaunchProfile::default(),
             ),
             GridKernelMapping::ThreadPerPose
         );
@@ -8407,7 +8467,7 @@ mod tests {
                 14,
                 80,
                 8,
-                Some(64),
+                DeviceLaunchProfile::default(),
             ),
             GridKernelMapping::ThreadPerPose
         );
@@ -8419,7 +8479,7 @@ mod tests {
                 1,
                 4,
                 1024,
-                Some(64),
+                DeviceLaunchProfile::default(),
             ),
             GridKernelMapping::WarpPerPose
         );
@@ -8433,7 +8493,10 @@ mod tests {
                 1,
                 4,
                 8,
-                Some(128),
+                DeviceLaunchProfile {
+                    sm_count: 128,
+                    ..DeviceLaunchProfile::default()
+                },
             ),
             GridKernelMapping::WarpPerPose
         );
@@ -8445,7 +8508,7 @@ mod tests {
                 2,
                 6,
                 65_536,
-                Some(64),
+                DeviceLaunchProfile::default(),
             ),
             GridKernelMapping::ThreadPerPose
         );
@@ -8457,7 +8520,7 @@ mod tests {
                 14,
                 100,
                 512,
-                Some(64),
+                DeviceLaunchProfile::default(),
             ),
             GridKernelMapping::WarpPerPose
         );
@@ -8726,6 +8789,7 @@ mod tests {
                 system: &system,
                 gpu_grid: &gpu_grid,
                 workspace: RefCell::new(ws),
+                population_workspace: RefCell::new(None),
                 mapping,
                 heavy_indices: &heavy_indices,
                 device_ordinal: 0,

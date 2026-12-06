@@ -160,7 +160,7 @@ pub struct PoseRefinementRecord {
 }
 
 impl PoseRefinementRecord {
-    const COLUMNS: [&'static str; 11] = [
+    pub(crate) const COLUMNS: [&'static str; 11] = [
         "direct_intermolecular",
         "direct_intramolecular",
         "direct_reported_score",
@@ -175,7 +175,11 @@ impl PoseRefinementRecord {
     ];
 
     fn fields(&self) -> impl Iterator<Item = (&'static str, f64)> + '_ {
-        Self::COLUMNS.into_iter().zip([
+        Self::COLUMNS.into_iter().zip(self.values())
+    }
+
+    pub(crate) fn values(&self) -> [f64; 11] {
+        [
             self.direct_intermolecular,
             self.direct_intramolecular,
             self.direct_reported_score,
@@ -187,7 +191,7 @@ impl PoseRefinementRecord {
             self.direct_post_score,
             self.energy_delta,
             self.refinement_rmsd_delta_angstrom,
-        ])
+        ]
     }
 }
 

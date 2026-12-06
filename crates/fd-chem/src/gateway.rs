@@ -31,6 +31,9 @@
 //!   [`PdbDialect::PdbqtCoordinatesOnly`] dialect, which reads columns 1-66 and
 //!   never interprets the PDBQT partial-charge or AD-type columns.
 
+mod rings;
+pub use rings::SdfRingTopology;
+
 use crate::{sha256_hex, MoleculeRole};
 use fd_core::Vec3;
 use std::borrow::Cow;

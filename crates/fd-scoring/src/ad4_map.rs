@@ -124,7 +124,12 @@ impl Ad4GridMap {
             Self::face_coord(center.y, nelements[1], spacing, 0),
             Self::face_coord(center.z, nelements[2], spacing, 0),
         );
-        if !min.is_finite() {
+        let max = Vec3::new(
+            Self::face_coord(center.x, nelements[0], spacing, nelements[0]),
+            Self::face_coord(center.y, nelements[1], spacing, nelements[1]),
+            Self::face_coord(center.z, nelements[2], spacing, nelements[2]),
+        );
+        if !min.is_finite() || !max.is_finite() {
             return Err(EvalError::NonFinite("AutoGrid map bounds"));
         }
         let mut values = Vec::with_capacity(nodes);
@@ -253,10 +258,11 @@ impl Ad4GridMap {
         );
         let dy = lerp(cx[1][0] - cx[0][0], cx[1][1] - cx[0][1], fz);
         let dz = cy[1] - cy[0];
-        Ok(Ad4MapEvaluation {
-            energy,
-            gradient: Vec3::new(dx / s, dy / s, dz / s),
-        })
+        let gradient = Vec3::new(dx / s, dy / s, dz / s);
+        if !energy.is_finite() || !gradient.is_finite() {
+            return Err(EvalError::NonFinite("AutoGrid interpolation result"));
+        }
+        Ok(Ad4MapEvaluation { energy, gradient })
     }
 
     fn same_lattice(&self, other: &Self) -> bool {
@@ -324,6 +330,19 @@ impl Ad4MapSet {
         })
     }
 
+    /// Metadata common to all validated channels.
+    pub fn metadata(&self) -> &Ad4MapMetadata {
+        self.elec.metadata()
+    }
+
+    pub fn bounds(&self) -> (Vec3, Vec3) {
+        (self.elec.min_corner(), self.elec.max_corner())
+    }
+
+    pub fn has_affinity(&self, atom_type: Ad4AtomType) -> bool {
+        self.affinity.contains_key(&Ad4TypeKey(atom_type))
+    }
+
     pub fn evaluate(
         &self,
         atom_type: Ad4AtomType,
@@ -341,9 +360,11 @@ impl Ad4MapSet {
         let e = self.elec.sample(pos)?;
         let d = self.desolv.sample(pos)?;
         let abs = charge.abs();
-        Ok(Ad4MapEvaluation {
-            energy: a.energy + charge * e.energy + abs * d.energy,
-            gradient: a.gradient + e.gradient * charge + d.gradient * abs,
-        })
+        let energy = a.energy + charge * e.energy + abs * d.energy;
+        let gradient = a.gradient + e.gradient * charge + d.gradient * abs;
+        if !energy.is_finite() || !gradient.is_finite() {
+            return Err(EvalError::NonFinite("charge-weighted AutoGrid result"));
+        }
+        Ok(Ad4MapEvaluation { energy, gradient })
     }
 }

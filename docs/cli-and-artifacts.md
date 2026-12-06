@@ -8,18 +8,24 @@ resolved choices, including `cuda_kernels: "rust"` and
 `ptx_source: "rust-bundled"` on CUDA. Explicit tuning flags remain available
 for replaying older command lines and running controlled benchmarks.
 
+CUDA LGA and CSA with the existing `--device-diversity` option retain direct-RMSD
+heavy-atom coordinates on the GPU across bank and archive updates. Each update
+uploads new coordinate rows, the offer order and ranks. The host still owns
+candidate generation, parent selection and the search ledger.
+
 ## 1. Current command surface
 
 | Command | Current behavior | Output |
 | --- | --- | --- |
 | `status` | Reports implemented capabilities and CUDA build status without probing hardware. | Text report on stdout. |
+| `doctor [--backend cpu\|cuda] [--device-ordinal N] [--smoke] [--json]` | Checks visible devices against the embedded PTX target. CPU selection skips the CUDA loader. Only an explicit smoke requests a context, module and one numerical pair. | Text or `fd-doctor-v1` JSON on stdout. Default discovery reports an absent driver with exit 0. Explicit CUDA or smoke failure exits 1. Invalid arguments or an out-of-range visible ordinal exit 2. |
 | `atom-types` | Lists raw AutoDock labels and explicit Vina XS parameters separately. | Type tables on stdout. |
 | `inspect-pdbqt PATH` | Validates atom records and serial uniqueness. Rejects `MODEL` containers and skips topology records. | Atom counts and charge summary on stdout. |
 | `inspect-prepared PATH` | Imports an `fdmol-v1` manifest and its PDBQT, validating the declared graph, torsion tree and provenance. | Molecule and atom-map diagnostics with assigned XS types on stdout. |
 | `inspect-input PATH` | Inspects PDB, PDBQT, SDF (V2000/V3000), mmCIF (`_atom_site`) or single-frame XYZ. Applies the selected inspection policy where applicable. | Text or `--json` diagnostics on stdout. |
 | `prepare-input` | Runs an explicitly selected external adapter and validates its prepared output for the requested receptor or ligand role. | `molecule.fdmol` (`fdmol-v1`) and its referenced PDBQT in `--out-dir`. Text or `--json` provenance and cache key on stdout. |
-| `score-complex` | Scores the input pose of a prepared complex with analytic Vina or Vinardo terms in CPU direct (default), CPU grid, or supported CUDA grid mode; `--scoring ad4` and the experimental `--scoring ferrum-s0` and partial `--scoring ferrum-s1 --ferrum-features PATH` ([FerrumScore](ferrumscore-effdock.md), direct only, no box options) are separate references. | Score components and scoring metadata on stdout. |
-| `minimize` | Locally optimizes the input pose using Vina or Vinardo on CPU direct/grid or CUDA grid with opt00–opt03. | `poses.pdbqt`, `poses.sdf` and `manifest.json` (`fd-minimize-v1`) in a new run directory. |
+| `score-complex` | Scores a prepared input pose. Vina and Vinardo support direct and grid evaluation on CPU and CUDA. AD4 supports CPU direct, CPU grid (including imported AutoGrid maps), and CUDA direct. Experimental FerrumScore supports S0 on CPU and CUDA direct, and partial S1 on CPU direct with declared features. | Score components and scoring metadata on stdout. |
+| `minimize` | Locally optimizes the input pose using Vina or Vinardo on CPU direct/grid or CUDA grid with opt00–opt03. CPU direct also supports AD4 and experimental FerrumScore S0/S1 with opt00. | `poses.pdbqt`, `poses.sdf` and `manifest.json` (`fd-minimize-v1` for Vina/Vinardo or `fd-minimize-direct-v1` for AD4/FerrumScore) in a new run directory. |
 | `plan` | Validates a design-only docking configuration as a dry run. | Plan on stdout. |
 | `score-pair` | Evaluates one CPU reference pair using manual radii/features, explicit XS types, or explicit AD4 types with `--ad4`. | Pair energy and derivatives on stdout. |
 | `demo` | Runs CPU BFGS on a synthetic quadratic. | Solution, evaluation counts and termination on stdout. |
@@ -164,10 +170,11 @@ ferrumdock minimize --receptor receptor.fdmol --ligand ligand.fdmol \
   --local-evals 128 --out-dir minimized
 ```
 
-CUDA fixed-pose scoring supports Vina and Vinardo with zero variable intra
-pairs. CUDA minimization supports Vina and Vinardo, including their
-profile-specific intramolecular terms. The shared resolver rejects CUDA
-direct, CUDA AD4, and CUDA Ferrum requests with exit 2. A supported request
+CUDA fixed-pose scoring supports direct and grid Vina and Vinardo, including
+variable intramolecular terms. The direct kernel sums receptor and ligand pairs
+in FP32 and returns their contributions and the box penalty for each supplied
+pose. CUDA minimization uses the grid mode for both profiles. CUDA direct AD4 returns four weighted inter- and intramolecular terms and per-site gradients. The CLI reports intermolecular energy plus the torsional entropy correction and lists intramolecular energy separately. CUDA direct FerrumScore S0 reports its five physical components. Both kernels use FP32 pair arithmetic and FP64 host component sums. Unsupported CUDA
+minimization modes and profiles exit 2. A supported request
 with an unavailable device or driver exits 1. The CUDA ordinal defaults to
 0. CPU minimization supports Vina and Vinardo in both direct and grid mode.
 
@@ -179,6 +186,43 @@ box penalty. Reported scores use the same score-only convention as
 atom order and graph. The run directory must be new. Each file is published
 atomically and the manifest appears last, with artifact hashes, both scores,
 final pose and work accounting. [Operation details](workstreams/21-native-cuda-operations.md#wave-o23-implementation)
+
+#### Direct AD4 and FerrumScore minimization
+
+`ferrumdock minimize --scoring ad4 --receptor receptor.fdmol --ligand ligand.fdmol --out-dir minimized`
+runs CPU FP64 opt00 from the supplied coordinates. The same command accepts
+`ferrum-s0` and `ferrum-s1`; S1 requires the declared feature file used by
+`score-complex --ferrum-features`. The initial joint value and gradient count
+toward `--local-evals`. The result keeps the optimizer's accepted pose and
+records whether it converged, exhausted its budget or stopped its line search.
+
+The output includes `poses.pdbqt`, `poses.sdf` and `manifest.json` with
+schema `fd-minimize-direct-v1`. The manifest distinguishes the optimized
+search objective (with a box penalty) from AD4 intermolecular plus torsional
+energy or the Ferrum physical/interaction score. It records the profile's own
+terms, the initial and final score, the feature-file digest for S1, work
+counts and output hashes. The PDBQT header and SDF tags identify the profile.
+The equivalent in-memory Rust operation is `fd_cli::research_api::minimize_direct`.
+
+#### Prepared ligand conformers
+
+`ferrumdock conformers --ligand-ensemble reference.fdensemble --out-dir generated`
+samples torsions in one validated ligand member. Supply `generated/ligand.fdensemble`
+to the existing ensemble docking command with a receptor ensemble in the same
+frame and box. Use a new output directory. `--count` (default 8, maximum 32)
+includes the reference. `--seed` defaults to 1.
+
+The command preserves the reference PDBQT bytes, canonical atom map, state,
+frame, preparation metadata and torsion tree. For each attempted candidate
+it derives a separate random stream from the seed and attempt number, rotates
+only declared torsions, then validates the coordinates at output precision.
+It checks bond geometry, stereo, and the 0.5 Å nonbonded collision floor.
+Retention requires at least 0.5 Å heavy-atom RMSD after proper rotational
+alignment under every exact stereo-constrained graph permutation. Sampling
+stops after eight attempts per requested additional member. The manifest
+records the attempt, rejection, retained and shortfall counts. This procedure
+samples starts for docking. It supplies no isolated force-field energy,
+ring-pucker sampling, hydrogen addition or SMILES embedding.
 
 #### External double-ensemble `dock` (experimental, Wave O18)
 

@@ -179,7 +179,6 @@ fn unsupported_cuda_requests_fail_before_opening_inputs_or_creating_output() {
     let scratch = Scratch::new("unsupported");
     let out = scratch.0.join("result");
     for (command_name, scoring, mode) in [
-        ("score-complex", "vina", "direct"),
         ("score-complex", "ad4", "grid"),
         ("score-complex", "ferrum-s0", "grid"),
         ("score-complex", "ferrum-s1", "direct"),
@@ -265,23 +264,6 @@ fn unsupported_cuda_requests_fail_before_opening_inputs_or_creating_output() {
         );
         assert!(!out.exists());
     }
-    let flexible = prepared("score-complex", RECEPTOR, LIGAND)
-        .args([
-            "--backend",
-            "cuda",
-            "--mode",
-            "grid",
-            "--scoring",
-            "vinardo",
-            "--device-ordinal",
-            "9999",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(flexible.status.code(), Some(2));
-    assert!(String::from_utf8(flexible.stderr)
-        .unwrap()
-        .contains("Vinardo intramolecular"));
 }
 
 #[test]
@@ -295,6 +277,8 @@ fn supported_cuda_requests_report_unavailable_device_without_artifacts() {
             "cuda",
             "--mode",
             "grid",
+            "--scoring",
+            "vinardo",
             "--device-ordinal",
             "9999",
         ]);
@@ -340,12 +324,53 @@ fn native_research_cpu_preserves_results_and_invalid_cuda_never_falls_back() {
 
 #[test]
 #[ignore = "requires live NVIDIA GPU and bundled Rust PTX"]
+fn live_cuda_direct_scores_flexible_ligand_and_box_against_cpu() {
+    for profile in ["vina", "vinardo"] {
+        let score = |backend| {
+            text(
+                prepared("score-complex", RECEPTOR, LIGAND)
+                    .args([
+                        "--backend",
+                        backend,
+                        "--mode",
+                        "direct",
+                        "--scoring",
+                        profile,
+                        "--center",
+                        "-2,14,17",
+                        "--size",
+                        "4,4,4",
+                    ])
+                    .output()
+                    .unwrap(),
+            )
+        };
+        let cpu = score("cpu");
+        let gpu = score("cuda");
+        assert!(gpu.contains("kernel_mapping = block-per-pose"));
+        assert!(gpu.contains("local_optimizer_evaluations = 0"));
+        for term in [
+            "intermolecular = ",
+            "intramolecular = ",
+            "box_penalty = ",
+            "search_objective = ",
+        ] {
+            let expected = field(&cpu, term);
+            assert!(
+                (field(&gpu, term) - expected).abs() < 2e-3 + expected.abs() * 2e-6,
+                "{profile}: {term}"
+            );
+        }
+        assert_ne!(field(&gpu, "intramolecular = "), 0.0);
+        assert!(field(&gpu, "box_penalty = ") > 0.0);
+    }
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and bundled Rust PTX"]
 fn live_cuda_score_and_minimize_reuse_fixed_pose_grid() {
     let scratch = Scratch::new("cuda");
-    for (scoring, receptor, ligand) in [
-        ("vina", RECEPTOR, LIGAND),
-        ("vinardo", "mini_receptor.fdmol", "two_torsion_ligand.fdmol"),
-    ] {
+    for (scoring, receptor, ligand) in [("vina", RECEPTOR, LIGAND), ("vinardo", RECEPTOR, LIGAND)] {
         let flags = ["--mode", "grid", "--scoring", scoring, "--spacing", "0.5"];
         let cpu = text(
             prepared("score-complex", receptor, ligand)
@@ -402,31 +427,67 @@ fn live_cuda_score_and_minimize_reuse_fixed_pose_grid() {
             assert!(out.join("poses.pdbqt").is_file() && out.join("poses.sdf").is_file());
         }
     }
-    let out = scratch.0.join("vinardo-with-intra");
-    text(
-        prepared("minimize", RECEPTOR, LIGAND)
-            .args([
-                "--backend",
-                "cuda",
-                "--mode",
-                "grid",
-                "--scoring",
-                "vinardo",
-                "--local-evals",
-                "8",
-                "--out-dir",
-            ])
-            .arg(&out)
-            .output()
-            .unwrap(),
-    );
-    let manifest = fs::read_to_string(out.join("manifest.json")).unwrap();
-    assert_eq!(number(&manifest, "initial_joint_evaluations"), 1.0);
-    assert_eq!(number(&manifest, "initial_energy_only_evaluations"), 0.0);
-    assert_ne!(
-        number(object(&manifest, "initial_score"), "intramolecular"),
-        0.0
-    );
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and bundled Rust PTX"]
+fn live_ad4_and_ferrum_fixed_pose_cli_report_the_cpu_component_convention() {
+    let profiles: &[(&str, &[&str])] = &[
+        (
+            "ad4",
+            &[
+                "vdw",
+                "hbond",
+                "elec",
+                "desolv",
+                "intermolecular_ad4_kcal_mol",
+                "ad4_inter_plus_tors_kcal_mol",
+            ],
+        ),
+        (
+            "ferrum-s0",
+            &[
+                "inter_lj_repulsive",
+                "inter_lj_attractive",
+                "inter_steric_barrier",
+                "intra_lj_repulsive",
+                "intra_lj_attractive",
+                "ferrum_physical_score",
+            ],
+        ),
+    ];
+    for &(profile, fields) in profiles {
+        let evaluate = |backend| {
+            text(
+                prepared("score-complex", RECEPTOR, LIGAND)
+                    .args([
+                        "--backend",
+                        backend,
+                        "--mode",
+                        "direct",
+                        "--scoring",
+                        profile,
+                    ])
+                    .output()
+                    .unwrap(),
+            )
+        };
+        let cpu = evaluate("cpu");
+        let gpu = evaluate("cuda");
+        assert!(gpu.lines().any(|line| line == "backend = cuda"));
+        assert!(gpu.contains(&format!("ptx_sha256 = {}", fd_cuda::grid_ptx_sha256())));
+        assert_eq!(field(&gpu, "joint_evaluations = "), 1.0);
+        assert_eq!(field(&gpu, "local_optimizer_evaluations = "), 0.0);
+        for &component in fields {
+            let key = format!("{component} = ");
+            let reference = field(&cpu, &key);
+            let actual = field(&gpu, &key);
+            assert!(
+                (actual - reference).abs() <= 0.002 + reference.abs() * 5e-5,
+                "{profile} {component}: {actual} versus {reference}"
+            );
+        }
+    }
 }
 
 #[test]

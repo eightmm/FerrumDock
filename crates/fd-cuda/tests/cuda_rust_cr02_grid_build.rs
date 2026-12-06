@@ -170,31 +170,19 @@ fn live_cuda_3ptb_grid_build_matches_cpu_vina_and_vinardo() {
             1,
             GridKernelMapping::ThreadPerPose,
         );
-        match cuda_profile {
-            CudaScoringProfile::Vina => {
-                let output = eval.expect("canonical evaluator accepts the bundled Vina grid");
-                assert_eq!(output.timing.ptx_source, "rust-bundled");
-                assert_eq!(output.outputs[0].status, 0);
-                let point = Vec3::new(
-                    f64::from(dummy_coord.x),
-                    f64::from(dummy_coord.y),
-                    f64::from(dummy_coord.z),
-                );
-                let (expected, _) = cpu_q_grid.evaluate_point(0, point).unwrap();
-                assert!(
-                    (f64::from(output.outputs[0].total_energy) - expected).abs()
-                        < 1e-4 * expected.abs().max(1.0)
-                );
-            }
-            CudaScoringProfile::Vinardo => {
-                assert!(matches!(
-                    eval,
-                    Err(CudaError::InvalidInput(
-                        "pose grid evaluation supports only Vina intramolecular terms"
-                    ))
-                ));
-            }
-        }
+        let output = eval.expect("canonical evaluator accepts the bundled profile grid");
+        assert_eq!(output.timing.ptx_source, "rust-bundled");
+        assert_eq!(output.outputs[0].status, 0);
+        let point = Vec3::new(
+            f64::from(dummy_coord.x),
+            f64::from(dummy_coord.y),
+            f64::from(dummy_coord.z),
+        );
+        let (expected, _) = cpu_q_grid.evaluate_point(0, point).unwrap();
+        assert!(
+            (f64::from(output.outputs[0].total_energy) - expected).abs()
+                < 1e-4 * expected.abs().max(1.0)
+        );
         let gpu_vals = gpu_grid.read_values().expect("read CUDA grid");
         assert_eq!(gpu_vals.len(), XS_TYPE_COUNT * nx * ny * nz);
         assert!(gpu_vals.iter().all(|v| v.is_finite()));

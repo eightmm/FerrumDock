@@ -1964,3 +1964,69 @@ fn resident_ensemble_packs_explicit_starts_within_each_request_cap() {
         }
     }
 }
+
+#[test]
+fn native_conformers_replay_preserve_identity_and_report_rigid_shortfall() {
+    use fd_chem::ensemble::load_ligand_ensemble;
+    let dir = Scratch::new();
+    for (stem, name) in [
+        ("pdb_complexes/1stp/ligand", "flex"),
+        ("rigid_ligand", "rigid"),
+    ] {
+        let pdbqt = fs::read_to_string(fixture(&format!("{stem}.pdbqt"))).unwrap();
+        write_member(&dir, stem, name, &pdbqt);
+        let input = write_ensemble(
+            &dir,
+            &format!("{name}.fdensemble"),
+            "ligand",
+            name,
+            &[(name, name)],
+        );
+        let mut first = None;
+        for replay in 0..2 {
+            let dest = dir.path(&format!("{name}-{replay}"));
+            let args: Vec<_> = [
+                "conformers",
+                "--ligand-ensemble",
+                input.to_str().unwrap(),
+                "--out-dir",
+                dest.to_str().unwrap(),
+                "--count",
+                "3",
+                "--seed",
+                "927",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+            let output = bin(&args);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let result = load_ligand_ensemble(&dest.join("ligand.fdensemble")).unwrap();
+            assert_eq!(result.reference_member_id, name);
+            let reference = result.members.iter().find(|m| m.member_id == name).unwrap();
+            assert_eq!(reference.pdbqt_bytes, pdbqt.as_bytes());
+            if name == "flex" {
+                assert_eq!(result.members.len(), 3);
+                assert!(result
+                    .members
+                    .iter()
+                    .any(|m| m.pdbqt_sha256 != reference.pdbqt_sha256));
+            } else {
+                assert_eq!(result.members.len(), 1);
+                assert!(std::str::from_utf8(&result.manifest_bytes)
+                    .unwrap()
+                    .contains("shortfall=2"));
+            }
+            if let Some(prior) = &first {
+                assert_eq!(prior, &result);
+            } else {
+                first = Some(result);
+            }
+            assert!(!bin(&args).status.success());
+        }
+    }
+}

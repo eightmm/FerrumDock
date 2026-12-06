@@ -254,7 +254,7 @@ fn validate_grid_build(
     Ok(len)
 }
 
-fn validate_batch(
+pub(crate) fn validate_batch(
     atoms: &[FdLigandAtomTemplateF32],
     pairs: &[FdIntraPairU32],
     weights: FdVinaWeightsF32,
@@ -606,7 +606,7 @@ fn cull_receptor_sites_for_lattice(
 /// on that axis; endpoints use the interior one-sided slope. The separate box
 /// penalty is 0.5 * stiffness * squared excess. Coincident intra pairs are
 /// skipped and set status 1 while retaining other contributions. Intra pairs
-/// use Vina equations only, so a non-Vina grid is rejected.
+/// use the grid's declared Vina or Vinardo potential.
 pub fn evaluate_poses_grid_gpu(
     grid: &GpuReceptorGrid,
     atoms: &[FdLigandAtomTemplateF32],
@@ -617,9 +617,15 @@ pub fn evaluate_poses_grid_gpu(
     mapping: GridKernelMapping,
 ) -> Result<PoseGridBatchResult, CudaError> {
     validate_batch(atoms, intra_pairs, weights, pose_coords, num_poses)?;
-    if grid.profile() != CudaScoringProfile::Vina {
+    if grid.profile() == CudaScoringProfile::Vinardo
+        && (grid.build_weights().is_some_and(|w| w != weights)
+            || atoms.iter().any(|a| {
+                grid.profile().xs_radius(a.type_id) != Some(a.radius)
+                    || CudaScoringProfile::xs_flags(a.type_id) != Some(a.flags)
+            }))
+    {
         return Err(CudaError::InvalidInput(
-            "pose grid evaluation supports only Vina intramolecular terms",
+            "pose/grid scoring profile mismatch",
         ));
     }
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -644,8 +650,7 @@ pub fn evaluate_poses_grid_gpu(
 
 /// Evaluate fixed coordinates without launching a local solver. The bundled
 /// kernels use device gradient scratch, but only energies/statuses are downloaded.
-/// The Vinardo lattice is supported when there are no variable intra pairs:
-/// the bundled pose kernels implement the Vina intramolecular potential.
+/// Variable intramolecular pairs use the same profile as the receptor grid.
 pub fn evaluate_pose_grid_energies_gpu(
     grid: &GpuReceptorGrid,
     atoms: &[FdLigandAtomTemplateF32],
@@ -656,11 +661,6 @@ pub fn evaluate_pose_grid_energies_gpu(
 ) -> Result<PoseGridEnergyBatchResult, CudaError> {
     let profile = grid.profile();
     let weights = profile.default_weights();
-    if profile == CudaScoringProfile::Vinardo && !intra_pairs.is_empty() {
-        return Err(CudaError::InvalidInput(
-            "pose-grid kernels lack Vinardo intramolecular terms",
-        ));
-    }
     if grid.build_weights().is_some_and(|w| w != weights)
         || atoms.iter().any(|atom| {
             profile.xs_radius(atom.type_id) != Some(atom.radius)
@@ -770,6 +770,7 @@ fn evaluate_on_device(
         atoms.len() as u32,
         pairs.len() as u32,
         num_poses as u32,
+        grid.profile(),
         mapping,
     )?;
     if let Err(e) = end.record(&stream).and_then(|()| end.synchronize()) {

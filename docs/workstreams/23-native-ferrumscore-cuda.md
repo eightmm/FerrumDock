@@ -1,5 +1,17 @@
 # WS23 — FerrumScore native CUDA closure (EFF-derived fixed parameters)
 
+## Direct CUDA S0
+
+`score-complex --scoring ferrum-s0 --mode direct --backend cuda` evaluates the
+five S0 physical terms and Cartesian derivatives for each ligand heavy atom.
+The existing preparation determines element parameters, exclusions and 1–4
+scales. The device uses FP32 with one block per ligand atom. The host sums
+the returned component values in FP64. The live numerical test covers mixed
+elements, the barrier and cutoff, both intra scales, all gradient components
+and coincident-atom rejection. A passing physical-device run is still needed.
+S1 CUDA, FerrumScore search and native local optimization remain open.
+
+
 Status: F01-F03 CPU FP64 reference implemented in Wave O22 (see
 [implementation status](#implementation-status)); F02b/F03b CUDA, F04, F05 and
 the S2 terms remain open. Originally a proposed contract, based on main 6d4ee052. Extends

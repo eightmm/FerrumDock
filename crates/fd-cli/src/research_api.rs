@@ -8,8 +8,11 @@
 //! Scope and honesty:
 //! * [`dock_grid`] supports CPU and explicit CUDA grid Monte Carlo. [`dock`]
 //!   preserves its legacy CPU execution and CUDA availability diagnostics.
-//! * Direct-mode refinement, run-directory artifacts and manifests belong to
-//!   the CLI and are not part of this API.
+//! * [`minimize_direct`] refines a supplied pose using CPU AD4, FerrumScore
+//!   S0, or S1 with an explicit feature plan, under a joint evaluation budget.
+//! * Post-search refinement of a docking archive and run-directory artifacts
+//!   are handled by the CLI. Single-start direct minimization returns an
+//!   in-memory result with profile-specific terms.
 //! * The scoring, search and grid code is the same library code the CLI uses
 //!   (`fd-chem`, `fd-scoring`, `fd-optim`) and the CPU evaluator, heavy-atom
 //!   selection and local-optimizer defaults live in [`crate::cpu_runtime`],
@@ -21,6 +24,9 @@
 //!   [`DockResult::timings`]. Bitwise agreement across hardware or compiler
 //!   versions is not promised.
 //! * Pairwise analytic agreement with a profile is not full Vina parity.
+
+mod direct_minimize;
+pub use direct_minimize::{minimize_direct, DirectMinimizeProfile, DirectMinimum, DirectScore};
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};

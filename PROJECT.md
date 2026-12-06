@@ -128,8 +128,7 @@ and `--resident-mc` remains opt-in. [CUDA Rust migration](docs/cuda-rust-migrati
 
 ## Workspace and implementation evidence
 
-The six workspace crates use Rust std and workspace dependencies only.
-`Cargo.lock` lists zero external Cargo dependencies. `rust-toolchain.toml`
+The six workspace crates include a CLI with locked Arrow, Parquet and compression dependencies for result datasets. Fetch the locked dependencies before building offline. `rust-toolchain.toml`
 pins Rust **1.85.1**. All five CPU crates use `#![forbid(unsafe_code)]`.
 `fd-cuda` uses `#![deny(unsafe_code)]` with its sole allowance on
 `crates/fd-cuda/src/driver.rs`. CPU builds need no CUDA toolkit. CUDA

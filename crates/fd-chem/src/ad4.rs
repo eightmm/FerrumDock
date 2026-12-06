@@ -85,6 +85,46 @@ fn derived_identity(
     sha256_hex(text.as_bytes())
 }
 
+/// Variable-distance prepared atom pairs and reported AD4 torsion count.
+pub fn ligand_topology(ligand: &PreparedMolecule) -> (Vec<(usize, usize)>, usize) {
+    let mut intra_pairs = Vec::new();
+    for a in 0..ligand.atoms.len() {
+        for b in a + 1..ligand.atoms.len() {
+            if !ligand.is_excluded_intra_pair(a, b) {
+                intra_pairs.push((a, b));
+            }
+        }
+    }
+    let torsion_count = ligand
+        .reported_torsdof
+        .unwrap_or(ligand.active_torsion_count);
+    (intra_pairs, torsion_count)
+}
+
+/// Build a ligand-only model when imported receptor maps supply the complete
+/// intermolecular potential. No receptor atoms or substitute charges are needed.
+pub fn map_ligand_model(
+    ligand: &PreparedMolecule,
+    search_box: SearchBox,
+) -> Result<Ad4LigandModel, EvalError> {
+    if ligand.provenance.role != MoleculeRole::Ligand {
+        return Err(EvalError::InvalidInput(
+            "imported AD4 maps require a ligand",
+        ));
+    }
+    let (pairs, torsions) = ligand_topology(ligand);
+    Ad4LigandModel::new(
+        ligand
+            .to_kinematics()
+            .map_err(|_| EvalError::InvalidInput("AD4 ligand kinematics unavailable"))?,
+        sites(ligand)?,
+        pairs,
+        torsions,
+        Ad4Profile::default(),
+        search_box,
+    )
+}
+
 /// Immutable AD4 preparation of one receptor and one ligand.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PreparedAd4 {
@@ -111,17 +151,7 @@ impl PreparedAd4 {
         }
         let receptor_sites = sites(receptor)?;
         let ligand_sites = sites(ligand)?;
-        let mut intra_pairs = Vec::new();
-        for a in 0..ligand.atoms.len() {
-            for b in a + 1..ligand.atoms.len() {
-                if !ligand.is_excluded_intra_pair(a, b) {
-                    intra_pairs.push((a, b));
-                }
-            }
-        }
-        let torsion_count = ligand
-            .reported_torsdof
-            .unwrap_or(ligand.active_torsion_count);
+        let (intra_pairs, torsion_count) = ligand_topology(ligand);
         let derived_digest =
             derived_identity(&receptor_sites, &ligand_sites, &intra_pairs, torsion_count);
         Ok(Self {

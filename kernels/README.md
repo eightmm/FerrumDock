@@ -23,6 +23,8 @@ coordinates are clamped per axis. The grid derivative is zero strictly outside
 that axis domain and uses the adjacent cell slope at an endpoint. The search
 box contributes `0.5 * k * excess²` on each exterior axis. Intramolecular pairs
 use distinct in-range atom indices and each unordered pair is supplied once.
+The final unsigned 32-bit grid-pose kernel argument selects the potential
+(0 for Vina and 1 for Vinardo) and comes from the receptor grid.
 A coincident pair contributes zero and sets the singular-pair status for its pose.
 
 The grid kernels launch 128 threads per block. A thread, warp or full block

@@ -225,6 +225,20 @@ class ConformanceTests(unittest.TestCase):
             with mock.patch.object(gate, "BUNDLE", manifest), self.assertRaisesRegex(ValueError, "ptx_path"):
                 gate.bundle_sha()
 
+    def test_staged_artifact_is_pinned_and_prebuilt_runner_bypasses_cargo(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = Path(tmp) / "binary"
+            artifact.write_bytes(b"first")
+            runner = Path(tmp) / "qa-runner"
+            def mutate(command, **kwargs):
+                self.assertEqual(command, [str(runner), "--test-threads=1"])
+                self.assertEqual(kwargs["env"]["FD_WS26_ARTIFACT"], str(artifact))
+                artifact.write_bytes(b"second")
+                return mock.Mock(returncode=0)
+            with mock.patch.object(gate.subprocess, "run", side_effect=mutate):
+                with self.assertRaisesRegex(ValueError, "changed during conformance"):
+                    gate.collect(artifact, PTX, True, runner, True)
+
     def test_collection_never_fills_missing_passes(self):
         with tempfile.TemporaryDirectory() as tmp:
             artifact = Path(tmp) / "binary"
@@ -234,6 +248,7 @@ class ConformanceTests(unittest.TestCase):
                     runner.return_value.returncode = 0
                     data = gate.collect(artifact, PTX, cpu)
                     self.assertEqual("--include-ignored" in runner.call_args.args[0], not cpu)
+                    self.assertEqual(runner.call_args.kwargs["env"]["FD_WS26_ARTIFACT"], str(artifact.resolve()))
                     self.assertEqual(len(data["rows"]), 3 if cpu else 0)
                     self.assertTrue(all(r["status"] == "not_run" for r in data["rows"]))
                     self.assertIn("missing row ID status", gate.validate(data, gate.sha256(artifact), PTX, cpu)["errors"])

@@ -43,35 +43,34 @@ fn live_pose_grid_energies_preserve_order_and_match_joint_kernel() {
             flags: 1,
             _pad: 0,
         }; 2];
-        let intra = if profile == CudaScoringProfile::Vina {
-            &pairs[..]
-        } else {
-            &[]
-        };
         for mapping in [
             GridKernelMapping::ThreadPerPose,
             GridKernelMapping::WarpPerPose,
+            GridKernelMapping::BlockPerPose,
         ] {
-            let score =
-                evaluate_pose_grid_energies_gpu(&grid, &atoms, intra, &coords, 2, mapping).unwrap();
+            let score = evaluate_pose_grid_energies_gpu(&grid, &atoms, &pairs, &coords, 2, mapping)
+                .unwrap();
             assert_eq!(score.outputs.len(), 2);
             assert!(score.outputs.iter().all(|output| output.status == 0));
             assert_eq!(score.outputs[0].box_penalty, 0.0);
             assert_eq!(score.outputs[1].box_penalty, 500.0);
             assert_eq!(score.timing.ptx_source, "rust-bundled");
-            if profile == CudaScoringProfile::Vina {
-                let joint =
-                    evaluate_poses_grid_gpu(&grid, &atoms, intra, weights, &coords, 2, mapping)
-                        .unwrap();
-                assert_eq!(score.outputs, joint.outputs);
-                assert_ne!(score.outputs[0].intra_energy, 0.0);
-            } else {
-                assert!(evaluate_pose_grid_energies_gpu(
-                    &grid, &atoms, &pairs, &coords, 2, mapping
-                )
-                .is_err());
-                assert_eq!(score.outputs[0].intra_energy, 0.0);
-            }
+            let joint =
+                evaluate_poses_grid_gpu(&grid, &atoms, &pairs, weights, &coords, 2, mapping)
+                    .unwrap();
+            assert_eq!(score.outputs, joint.outputs);
+            let d = 1.0_f64 - 2.0 * f64::from(atoms[0].radius);
+            let expected = match profile {
+                CudaScoringProfile::Vinardo => {
+                    -0.045 * (-1.5625 * d * d).exp() + 0.8 * d * d - 0.035
+                }
+                CudaScoringProfile::Vina => {
+                    -0.035579 * (-4.0 * d * d).exp() - 0.005156 * (-0.25 * (d - 3.0).powi(2)).exp()
+                        + 0.840245 * d * d
+                        - 0.035069
+                }
+            };
+            assert!((f64::from(score.outputs[0].intra_energy) - expected).abs() < 2e-5);
         }
     }
     assert_eq!(coords, before);

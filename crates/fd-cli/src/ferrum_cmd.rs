@@ -9,12 +9,33 @@ use crate::ferrum_features::{load_features_file, FEATURES_SCHEMA};
 pub(crate) fn score(
     receptor: &PreparedMolecule,
     ligand: &PreparedMolecule,
+    cuda_ordinal: Option<i32>,
 ) -> Result<(), CliError> {
     let prepared =
         PreparedFerrum::new(receptor, ligand).map_err(|e| CliError::usage(e.to_string()))?;
-    let evaluated = prepared.evaluate().map_err(CliError::execution)?;
+    let evaluated = if let Some(ordinal) = cuda_ordinal {
+        let session = fd_cuda::CudaSession::new(ordinal).map_err(CliError::execution)?;
+        fd_cuda::ferrum::evaluate_s0(
+            &session,
+            &prepared.receptor,
+            &prepared.ligand,
+            &prepared.intra_pairs,
+        )
+        .map_err(CliError::execution)?
+    } else {
+        prepared.evaluate().map_err(CliError::execution)?
+    };
     let t = evaluated.terms;
     println!("FerrumScore S0 — experimental physical score, not binding affinity");
+    if let Some(ordinal) = cuda_ordinal {
+        println!("backend = cuda");
+        println!("precision = fp32 (fp64 host component sums)");
+        println!("device_ordinal = {ordinal}");
+        println!("ptx_sha256 = {}", fd_cuda::grid_ptx_sha256());
+        println!("ptx_source = {}", crate::dock::CUDA_PTX_SOURCE);
+        println!("joint_evaluations = 1");
+        println!("local_optimizer_evaluations = 0");
+    }
     println!("scoring = ferrum-s0");
     println!("profile_id = {PROFILE_ID}");
     println!("evaluation_mode = direct");

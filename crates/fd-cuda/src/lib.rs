@@ -14,11 +14,15 @@
 mod driver;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub use driver::CudaContext;
-pub use driver::{probe_cuda_devices, CudaDeviceInfo, CudaError, CudaMemoryInfo};
+pub use driver::{probe_cuda_devices, CudaDeviceInfo, CudaError, CudaLaunchLimits, CudaMemoryInfo};
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub(crate) use driver::{
     CudaBuffer, CudaDriver, CudaEvent, CudaFunction, CudaHostPinned, CudaStream,
 };
+
+/// Minimum compute capability targeted by the bundled PTX.
+pub const BUNDLED_MIN_CC: (i32, i32) = (7, 5);
+pub const BUNDLED_PTX_VERSION: &str = "7.0";
 
 pub(crate) const RUST_BUNDLED_PTX: &str =
     include_str!("../../../kernels/rust-ptx/fd_cuda_kernels.ptx");
@@ -229,12 +233,8 @@ impl CudaSession {
     pub fn new(ordinal: i32) -> Result<Self, CudaError> {
         use std::sync::Arc;
         let driver = Arc::new(CudaDriver::load()?);
-        let info = driver
-            .devices()?
-            .into_iter()
-            .find(|d| d.ordinal == ordinal)
-            .ok_or(CudaError::InvalidInput("device ordinal out of range"))?;
-        let context = CudaContext::create(driver, ordinal)?;
+        let info = driver.selected_device(ordinal)?;
+        let context = CudaContext::create(driver, &info)?;
         Ok(Self { context, info })
     }
     /// Borrow the thread-owned CUDA context to query its live memory.
@@ -244,6 +244,10 @@ impl CudaSession {
     /// Hardware properties of the CUDA device bound to this session.
     pub fn device_info(&self) -> &CudaDeviceInfo {
         &self.info
+    }
+    /// A session is created only after the selected device's limits were validated.
+    pub fn launch_profile(&self) -> coop_dispatch::DeviceLaunchProfile {
+        self.info.launch_profile.expect("validated CUDA session")
     }
     /// Create a reusable GPU local-optimization workspace bound to this session and `grid`.
     pub fn create_local_opt_workspace(
@@ -492,7 +496,9 @@ mod batch_tests {
     #[test]
     fn ptx_has_expected_entry() {
         assert!(RUST_BUNDLED_PTX.contains(".entry fd_vina_pair_batch_f32("));
-        assert!(RUST_BUNDLED_PTX.contains(".target sm_75"));
+        let (major, minor) = BUNDLED_MIN_CC;
+        assert!(RUST_BUNDLED_PTX.contains(&format!(".target sm_{major}{minor}")));
+        assert!(RUST_BUNDLED_PTX.contains(&format!(".version {BUNDLED_PTX_VERSION}")));
     }
 
     #[test]
@@ -565,7 +571,8 @@ mod batch_tests {
     fn live_rust_pair_kernel_reports_fd_pair_nonfinite_on_overflow() {
         use std::sync::Arc;
         let driver = Arc::new(CudaDriver::load().expect("load libcuda.so.1"));
-        let context = CudaContext::create(driver, 0).expect("create CUDA context");
+        let info = driver.selected_device(0).expect("query CUDA device");
+        let context = CudaContext::create(driver, &info).expect("create CUDA context");
         let stream = CudaStream::create(Arc::clone(&context)).expect("create stream");
         let d_left = CudaBuffer::alloc(Arc::clone(&context), 1).expect("left");
         let d_right = CudaBuffer::alloc(Arc::clone(&context), 1).expect("right");
@@ -649,6 +656,10 @@ pub mod cross_ligand;
 pub mod multi_gpu;
 pub mod resource_mgr;
 
+pub mod ad4;
+mod atom_rows;
+pub mod direct;
+pub mod ferrum;
 mod grid;
 pub use grid::{
     evaluate_pose_grid_energies_gpu, evaluate_poses_grid_gpu, evaluate_poses_grid_rust,

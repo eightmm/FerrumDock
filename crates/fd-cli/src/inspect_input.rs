@@ -543,15 +543,6 @@ pub fn run(args: &[String]) -> CliResult {
                 ])
             })
             .collect();
-        let facts = J::obj(vec![
-            ("source_sha256", J::S(document.source_sha256.clone())),
-            ("record_count", J::n(document.records.len())),
-            ("records", J::A(records)),
-            (
-                "connectivity",
-                J::s("complete-declared (SDF connection table)"),
-            ),
-        ]);
         let record = document.single().map_err(|_| {
             usage_err(format!(
                 "{}: {} SDF records; a multi-record file needs an explicit record selection, which inspect-input does not provide",
@@ -559,6 +550,22 @@ pub fn run(args: &[String]) -> CliResult {
                 document.records.len()
             ))
         })?;
+        let topology = record.ring_topology().map_err(usage_err)?;
+        let facts = J::obj(vec![
+            ("source_sha256", J::S(document.source_sha256.clone())),
+            ("record_count", J::n(document.records.len())),
+            ("records", J::A(records)),
+            ("connected_components", J::n(topology.components)),
+            ("independent_cycles", J::n(topology.cycle_rank)),
+            (
+                "bonds_in_cycles",
+                J::n(topology.bond_in_ring.iter().filter(|&&ring| ring).count()),
+            ),
+            (
+                "connectivity",
+                J::s("complete-declared (SDF connection table)"),
+            ),
+        ]);
         let state = ChemicalState::from_sdf_record(&document, record.ordinal)
             .map_err(|e| usage_err(format!("{}: {e}", args.path)))?;
         (state, facts)

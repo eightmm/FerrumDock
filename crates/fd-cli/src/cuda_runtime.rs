@@ -31,7 +31,18 @@ pub fn build_cuda_grid(
 ) -> InputResult<(GpuReceptorGrid, [usize; 3], PairBatchTiming)> {
     let profile = scoring_profile(profile);
     let (header, nodes) = cuda_grid_header(system, spacing)?;
-    let sites = system
+    let sites = receptor_sites(system, profile)?;
+    let (grid, timing) = session
+        .build_grid_on_device(header, &sites, profile.default_weights(), profile)
+        .map_err(|e| exec_err(format!("CUDA grid build failed: {e}")))?;
+    Ok((grid, nodes, timing))
+}
+
+fn receptor_sites(
+    system: &MolecularSystem,
+    profile: CudaScoringProfile,
+) -> InputResult<Vec<fd_cuda::FdAtomSiteF32>> {
+    system
         .receptor_sites
         .iter()
         .map(|(pos, template)| {
@@ -42,11 +53,7 @@ pub fn build_cuda_grid(
                 )
                 .ok_or_else(|| exec_err("receptor XS type outside the CUDA table"))
         })
-        .collect::<Result<Vec<_>, _>>()?;
-    let (grid, timing) = session
-        .build_grid_on_device(header, &sites, profile.default_weights(), profile)
-        .map_err(|e| exec_err(format!("CUDA grid build failed: {e}")))?;
-    Ok((grid, nodes, timing))
+        .collect()
 }
 
 fn usage_err(message: impl Into<String>) -> (u8, String) {
@@ -348,9 +355,7 @@ pub fn score_grid_poses(
     grid: &GpuReceptorGrid,
     poses: &[Pose],
 ) -> InputResult<fd_cuda::PoseGridEnergyBatchResult> {
-    use fd_cuda::{
-        evaluate_pose_grid_energies_gpu, FdLigandAtomTemplateF32, FdVec3F32, GridKernelMapping,
-    };
+    use fd_cuda::{evaluate_pose_grid_energies_gpu, GridKernelMapping};
 
     system.validate().map_err(exec_err)?;
     let profile = system.scoring_profile();
@@ -362,6 +367,30 @@ pub fn score_grid_poses(
         ));
     }
 
+    let PackedCoordinates {
+        atoms,
+        pairs,
+        coords,
+    } = pack_coordinates(system, poses)?;
+    evaluate_pose_grid_energies_gpu(
+        grid,
+        &atoms,
+        &pairs,
+        &coords,
+        poses.len(),
+        GridKernelMapping::ThreadPerPose,
+    )
+    .map_err(exec_err)
+}
+
+struct PackedCoordinates {
+    atoms: Vec<fd_cuda::FdLigandAtomTemplateF32>,
+    pairs: Vec<FdIntraPairU32>,
+    coords: Vec<fd_cuda::FdVec3F32>,
+}
+
+fn pack_coordinates(system: &MolecularSystem, poses: &[Pose]) -> InputResult<PackedCoordinates> {
+    use fd_cuda::{FdLigandAtomTemplateF32, FdVec3F32};
     let atoms = system
         .ligand_sites
         .iter()
@@ -407,13 +436,43 @@ pub fn score_grid_poses(
             }
         }));
     }
-    evaluate_pose_grid_energies_gpu(
-        grid,
-        &atoms,
-        &pairs,
-        &coords,
-        poses.len(),
-        GridKernelMapping::ThreadPerPose,
+    Ok(PackedCoordinates {
+        atoms,
+        pairs,
+        coords,
+    })
+}
+
+/// Evaluate prepared Vina or Vinardo fixed poses directly against the receptor.
+pub fn score_direct_poses(
+    session: &CudaSession,
+    system: &MolecularSystem,
+    poses: &[Pose],
+) -> InputResult<Vec<fd_cuda::FdPoseEnergyGradOutF32>> {
+    system.validate().map_err(exec_err)?;
+    let profile = system.scoring_profile();
+    if system.scorer.weights != fd_scoring::VinaPairScorer::for_profile(profile).weights {
+        return Err(usage_err(
+            "CUDA direct scoring requires the declared profile weights",
+        ));
+    }
+    let profile = scoring_profile(profile);
+    let receptor = receptor_sites(system, profile)?;
+    let packed = pack_coordinates(system, poses)?;
+    let xyz = |p: Vec3| [p.x as f32, p.y as f32, p.z as f32];
+    fd_cuda::direct::score_direct_poses(
+        session,
+        &fd_cuda::direct::DirectPoseBatch {
+            profile,
+            receptor: &receptor,
+            atoms: &packed.atoms,
+            pairs: &packed.pairs,
+            coords: &packed.coords,
+            poses: poses.len(),
+            box_min: xyz(system.search_box.min_corner()),
+            box_max: xyz(system.search_box.max_corner()),
+            penalty_stiffness: system.search_box.penalty_stiffness as f32,
+        },
     )
     .map_err(exec_err)
 }

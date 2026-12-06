@@ -70,7 +70,12 @@ impl PopulationDiversity for GpuGridEvaluator<'_> {
         }
         let (updates, timing) = self
             .gpu_grid
-            .select_population(plan, &coords, &ranks)
+            .select_population_cached(
+                &mut self.population_workspace.borrow_mut(),
+                plan,
+                &coords,
+                &ranks,
+            )
             .map_err(|error| {
                 let message = error.to_string();
                 *self.last_error.borrow_mut() = Some(message.clone());

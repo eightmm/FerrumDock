@@ -1,3 +1,5 @@
+mod native;
+
 use std::path::Path;
 
 use fd_cli::capability::{Backend, ObjectiveMode, Operation, Profile};
@@ -43,6 +45,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
             "--center",
             "--size",
             "--box-json",
+            "--ferrum-features",
         ],
         &[],
     )?;
@@ -60,9 +63,12 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
     let (resolved, ordinal) =
         resolve_pose_operation(&options, Operation::Minimize, requested_profile)?;
     let request = resolved.request;
-    let profile = requested_profile
-        .analytic()
-        .expect("minimize uses analytic profiles");
+    let features_path = options.values.get("--ferrum-features");
+    if (requested_profile == Profile::FerrumS1) != features_path.is_some() {
+        return Err(CliError::usage(
+            "--ferrum-features is required exclusively for ferrum-s1",
+        ));
+    }
     let (receptor_path, ligand_path) = (required("--receptor")?, required("--ligand")?);
     let out_dir = Path::new(required("--out-dir")?);
     let optimizer: OptimizerVariant = options
@@ -73,6 +79,11 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
         )?
         .parse()
         .map_err(|error: fd_optim::mc_search::SearchError| CliError::usage(error.to_string()))?;
+    if requested_profile.analytic().is_none() && optimizer != OptimizerVariant::Opt00Bfgs {
+        return Err(CliError::usage(
+            "AD4 and FerrumScore direct minimization currently supports --optimizer opt00",
+        ));
+    }
     let budget =
         crate::dock::parse_pos_usize(options.values.get("--local-evals"), "--local-evals", 128)
             .map_err(cli_error)?;
@@ -103,6 +114,18 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
             "ligand exceeds the opt00 full-BFGS dimension limit",
         ));
     }
+    let Some(profile) = requested_profile.analytic() else {
+        let search_box = crate::ligand_search_box(&ligand, center, size)?;
+        return native::minimize(
+            out_dir,
+            &receptor,
+            &ligand,
+            requested_profile,
+            features_path.map(String::as_str),
+            search_box,
+            budget,
+        );
+    };
     let system = build_pose_system(&receptor, &ligand, profile, center, size)?;
     let search_box = system.search_box;
     let mut bounds =
@@ -146,38 +169,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
             let mut workspace =
                 GpuLocalOptWorkspace::new(&grid, &desc, grid.profile().default_weights(), 1)
                     .map_err(CliError::execution)?;
-            let (initial, initial_work) = if grid.profile() == fd_cuda::CudaScoringProfile::Vinardo
-                && !system.intra_pairs.is_empty()
-            {
-                // The profiled solver can report its initial joint evaluation.
-                // Its iteration cap is independently zero, and checked below.
-                let snapshot = LocalOptConfig {
-                    variant: OptimizerVariant::Opt01Lbfgs,
-                    max_iterations: 0,
-                    ..config.local_opt
-                };
-                let initial = solve_one(&mut workspace, &grid, &system, &start, &snapshot, 2)?;
-                if initial.iterations != 0
-                    || initial.evaluations != 1
-                    || initial.termination == LocalOptTermination::NumericalFailure
-                {
-                    return Err(CliError::execution(
-                        "invalid CUDA Vinardo initial joint evaluation",
-                    ));
-                }
-                let energy = cuda_opt_outcome(initial, &system)
-                    .map_err(CliError::execution)?
-                    .energy;
-                (
-                    energy_breakdown(energy, EvaluationMode::Grid),
-                    InitialWork::CudaJoint,
-                )
-            } else {
-                (
-                    cuda_pose_breakdown(&system, &grid, &identity)?,
-                    InitialWork::CudaEnergy,
-                )
-            };
+            let initial = cuda_pose_breakdown(&system, &grid, &identity)?;
             let result = solve_one(
                 &mut workspace,
                 &grid,
@@ -200,7 +192,7 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
                     search_objective: initial.search_objective,
                 };
             }
-            (initial, outcome, initial_work, termination)
+            (initial, outcome, InitialWork::CudaEnergy, termination)
         }
         (Backend::Cuda, ObjectiveMode::Direct) => unreachable!("resolver rejects CUDA direct"),
     };
@@ -292,14 +284,8 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
     };
     let (initial_energy_only, initial_joint) = initial_work.counts();
 
-    reserve_directory(out_dir)?;
-    // Publish the manifest last so it marks the completed run.
-    let publish = || -> Result<(), CliError> {
-        let pdbqt = write_atomic_artifact(out_dir, "poses.pdbqt", "pdbqt", pdbqt.as_bytes())
-            .map_err(CliError::execution)?;
-        let sdf = write_atomic_artifact(out_dir, "poses.sdf", "sdf", sdf.as_bytes())
-            .map_err(CliError::execution)?;
-        let manifest = format!(
+    publish_minimum(out_dir, pdbqt.as_bytes(), sdf.as_bytes(), |pdbqt, sdf| {
+        format!(
             concat!(
                 "{{\n",
                 r#"  "schema_version":"fd-minimize-v1","operation":"minimize","backend":"{}","precision":"{}","scoring":"{}","evaluation_mode":"{}","optimizer":"{}","cuda":{},"#,
@@ -343,22 +329,10 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
             initial_energy_only,
             initial_joint,
             outcome.evaluations + 1,
-            artifact_json(&pdbqt),
-            artifact_json(&sdf),
-        );
-        write_atomic_artifact(out_dir, "manifest.json", "json", manifest.as_bytes())
-            .map_err(CliError::execution)?;
-        Ok(())
-    };
-    if let Err(error) = publish() {
-        for name in ["poses.pdbqt", "poses.sdf", "manifest.json"] {
-            let _ = std::fs::remove_file(out_dir.join(name));
-            let _ =
-                std::fs::remove_file(out_dir.join(format!(".tmp.{name}.{}", std::process::id())));
-        }
-        let _ = std::fs::remove_dir(out_dir);
-        return Err(error);
-    }
+            artifact_json(pdbqt),
+            artifact_json(sdf),
+        )
+    })?;
     println!("backend = {}", request.backend.label());
     println!("evaluation_mode = {}", request.mode.label());
     println!(
@@ -372,17 +346,46 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
     Ok(())
 }
 
+fn publish_minimum(
+    out_dir: &Path,
+    pdbqt_bytes: &[u8],
+    sdf_bytes: &[u8],
+    manifest: impl FnOnce(&crate::manifest::ArtifactRecord, &crate::manifest::ArtifactRecord) -> String,
+) -> Result<(), CliError> {
+    reserve_directory(out_dir)?;
+    // Publish the manifest last so it marks the completed run.
+    let publish = || -> Result<(), CliError> {
+        let pdbqt = write_atomic_artifact(out_dir, "poses.pdbqt", "pdbqt", pdbqt_bytes)
+            .map_err(CliError::execution)?;
+        let sdf = write_atomic_artifact(out_dir, "poses.sdf", "sdf", sdf_bytes)
+            .map_err(CliError::execution)?;
+        let manifest = manifest(&pdbqt, &sdf);
+        write_atomic_artifact(out_dir, "manifest.json", "json", manifest.as_bytes())
+            .map_err(CliError::execution)?;
+        Ok(())
+    };
+    if let Err(error) = publish() {
+        for name in ["poses.pdbqt", "poses.sdf", "manifest.json"] {
+            let _ = std::fs::remove_file(out_dir.join(name));
+            let _ =
+                std::fs::remove_file(out_dir.join(format!(".tmp.{name}.{}", std::process::id())));
+        }
+        let _ = std::fs::remove_dir(out_dir);
+        return Err(error);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum InitialWork {
     CpuJoint,
     CudaEnergy,
-    CudaJoint,
 }
 impl InitialWork {
     fn counts(self) -> (usize, usize) {
         match self {
             Self::CudaEnergy => (1, 0),
-            Self::CpuJoint | Self::CudaJoint => (0, 1),
+            Self::CpuJoint => (0, 1),
         }
     }
 
@@ -390,7 +393,6 @@ impl InitialWork {
         match self {
             Self::CpuJoint => "cpu-molecular-value-gradient",
             Self::CudaEnergy => "cuda-pose-grid-energy-output",
-            Self::CudaJoint => "cuda-solver-initial-value-gradient",
         }
     }
 }

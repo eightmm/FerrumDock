@@ -163,7 +163,7 @@ fn format_pdbqt_coord(
     Ok(formatted)
 }
 
-fn format_pdbqt_atom_line(
+pub(crate) fn format_pdbqt_atom_line(
     raw_record: &str,
     pos: Vec3,
     atom_index: usize,
@@ -185,6 +185,12 @@ fn format_pdbqt_atom_line(
     Ok(line)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct DatasetPoseTag<'a> {
+    pub pose_id: &'a str,
+    pub metric: &'a str,
+}
+
 /// Format ranked poses as a deterministic multi-MODEL PDBQT document.
 ///
 /// Each `MODEL` preserves the original `ROOT`/`ENDROOT`/`BRANCH`/`ENDBRANCH`/
@@ -195,27 +201,28 @@ pub fn format_poses_pdbqt(
     poses: &[PoseOutputRecord],
     meta: &OutputMetadata,
 ) -> Result<String, WriterError> {
+    format_pdbqt(ligand, poses, meta, None)
+}
+
+pub(crate) fn format_dataset_pdbqt(
+    ligand: &PreparedMolecule,
+    pose: &PoseOutputRecord,
+    meta: &OutputMetadata,
+    tag: DatasetPoseTag<'_>,
+) -> Result<String, WriterError> {
+    format_pdbqt(ligand, std::slice::from_ref(pose), meta, Some(tag))
+}
+
+fn format_pdbqt(
+    ligand: &PreparedMolecule,
+    poses: &[PoseOutputRecord],
+    meta: &OutputMetadata,
+    dataset: Option<DatasetPoseTag<'_>>,
+) -> Result<String, WriterError> {
     validate_ligand_and_poses(ligand, poses)?;
 
-    let root_set: BTreeSet<usize> = ligand.root_atom_indices.iter().copied().collect();
-    let branch_bounds: Vec<(usize, usize)> = ligand
-        .branches
-        .iter()
-        .map(|b| {
-            let first = b
-                .subtree_atom_indices
-                .first()
-                .copied()
-                .ok_or(WriterError::InvalidMolecule("empty PDBQT branch subtree"))?;
-            let last = b
-                .subtree_atom_indices
-                .last()
-                .copied()
-                .ok_or(WriterError::InvalidMolecule("empty PDBQT branch subtree"))?;
-            Ok((first, last))
-        })
-        .collect::<Result<_, WriterError>>()?;
-
+    let root_set: BTreeSet<_> = ligand.root_atom_indices.iter().copied().collect();
+    let branch_bounds = branch_bounds(ligand)?;
     let mut out = String::new();
     let torsdof = ligand
         .reported_torsdof
@@ -224,13 +231,17 @@ pub fn format_poses_pdbqt(
     for pose in poses {
         let s = &pose.score;
         let _ = writeln!(out, "MODEL {:>4}", pose.rank);
-        let _ = writeln!(
-            out,
-            "REMARK VINA RESULT: {:9.3}  {:8.3}  {:8.3}",
-            clean_zero(s.reported_score, 0.0005),
-            clean_zero(pose.rmsd_from_best, 0.0005),
-            clean_zero(pose.rmsd_from_best, 0.0005),
-        );
+        if let Some(tag) = dataset {
+            let _=writeln!(out, "REMARK FERRUMDOCK POSE_ID={} RANK_SCOPE=0/final RMSD_METRIC={} RMSD_FROM_BEST_ANGSTROM={}",tag.pose_id,tag.metric,pose.rmsd_from_best);
+        } else {
+            let _ = writeln!(
+                out,
+                "REMARK VINA RESULT: {:9.3}  {:8.3}  {:8.3}",
+                clean_zero(s.reported_score, 0.0005),
+                clean_zero(pose.rmsd_from_best, 0.0005),
+                clean_zero(pose.rmsd_from_best, 0.0005),
+            );
+        }
         let _ = writeln!(
             out,
             "REMARK FERRUMDOCK RANK={} CANDIDATE_ID={} CHAIN={} PROPOSAL={} FEASIBLE={}",
@@ -259,75 +270,110 @@ pub fn format_poses_pdbqt(
         for remark in &ligand.remarks {
             let _ = writeln!(out, "{remark}");
         }
-
-        let mut emitted = 0_usize;
-        let _ = writeln!(out, "ROOT");
-        for &atom_index in &ligand.root_atom_indices {
-            let line = format_pdbqt_atom_line(
-                &ligand.atoms[atom_index].raw.raw_record,
-                pose.coords[atom_index],
-                atom_index,
-            )?;
-            let _ = writeln!(out, "{line}");
-            emitted += 1;
-        }
-        let _ = writeln!(out, "ENDROOT");
-
-        let mut open_branches: Vec<usize> = Vec::new();
-        for atom_index in 0..ligand.atoms.len() {
-            if root_set.contains(&atom_index) {
-                continue;
-            }
-            while let Some(&top) = open_branches.last() {
-                if branch_bounds[top].1 < atom_index {
-                    open_branches.pop();
-                    let branch = &ligand.branches[top];
-                    let _ = writeln!(
-                        out,
-                        "ENDBRANCH {:>3} {:>3}",
-                        branch.parent_serial, branch.child_serial
-                    );
-                } else {
-                    break;
-                }
-            }
-            for (branch_idx, &(first, _)) in branch_bounds.iter().enumerate() {
-                if first == atom_index {
-                    let branch = &ligand.branches[branch_idx];
-                    let _ = writeln!(
-                        out,
-                        "BRANCH {:>3} {:>3}",
-                        branch.parent_serial, branch.child_serial
-                    );
-                    open_branches.push(branch_idx);
-                }
-            }
-            let line = format_pdbqt_atom_line(
-                &ligand.atoms[atom_index].raw.raw_record,
-                pose.coords[atom_index],
-                atom_index,
-            )?;
-            let _ = writeln!(out, "{line}");
-            emitted += 1;
-        }
-        while let Some(top) = open_branches.pop() {
-            let branch = &ligand.branches[top];
-            let _ = writeln!(
-                out,
-                "ENDBRANCH {:>3} {:>3}",
-                branch.parent_serial, branch.child_serial
-            );
-        }
-        if emitted != ligand.atoms.len() {
-            return Err(WriterError::InvalidMolecule(
-                "PDBQT torsion tree does not cover all atoms exactly once",
-            ));
-        }
-        let _ = writeln!(out, "TORSDOF {torsdof}");
+        write_pdbqt_body(
+            &mut out,
+            ligand,
+            &pose.coords,
+            &root_set,
+            &branch_bounds,
+            torsdof,
+        )?;
         let _ = writeln!(out, "ENDMDL");
     }
 
     Ok(out)
+}
+
+fn branch_bounds(ligand: &PreparedMolecule) -> Result<Vec<(usize, usize)>, WriterError> {
+    ligand
+        .branches
+        .iter()
+        .map(|b| {
+            let first = b
+                .subtree_atom_indices
+                .first()
+                .copied()
+                .ok_or(WriterError::InvalidMolecule("empty PDBQT branch subtree"))?;
+            let last = b
+                .subtree_atom_indices
+                .last()
+                .copied()
+                .ok_or(WriterError::InvalidMolecule("empty PDBQT branch subtree"))?;
+            Ok((first, last))
+        })
+        .collect()
+}
+
+fn write_pdbqt_body(
+    out: &mut String,
+    ligand: &PreparedMolecule,
+    coords: &[Vec3],
+    root_set: &BTreeSet<usize>,
+    branch_bounds: &[(usize, usize)],
+    torsdof: usize,
+) -> Result<(), WriterError> {
+    let mut emitted = 0_usize;
+    let _ = writeln!(out, "ROOT");
+    for &atom_index in &ligand.root_atom_indices {
+        let line = format_pdbqt_atom_line(
+            &ligand.atoms[atom_index].raw.raw_record,
+            coords[atom_index],
+            atom_index,
+        )?;
+        let _ = writeln!(out, "{line}");
+        emitted += 1;
+    }
+    let _ = writeln!(out, "ENDROOT");
+
+    let mut open_branches: Vec<usize> = Vec::new();
+    for (atom_index, &coord) in coords.iter().enumerate() {
+        if root_set.contains(&atom_index) {
+            continue;
+        }
+        while let Some(&top) = open_branches.last() {
+            if branch_bounds[top].1 < atom_index {
+                open_branches.pop();
+                let branch = &ligand.branches[top];
+                let _ = writeln!(
+                    out,
+                    "ENDBRANCH {:>3} {:>3}",
+                    branch.parent_serial, branch.child_serial
+                );
+            } else {
+                break;
+            }
+        }
+        for (branch_idx, &(first, _)) in branch_bounds.iter().enumerate() {
+            if first == atom_index {
+                let branch = &ligand.branches[branch_idx];
+                let _ = writeln!(
+                    out,
+                    "BRANCH {:>3} {:>3}",
+                    branch.parent_serial, branch.child_serial
+                );
+                open_branches.push(branch_idx);
+            }
+        }
+        let line =
+            format_pdbqt_atom_line(&ligand.atoms[atom_index].raw.raw_record, coord, atom_index)?;
+        let _ = writeln!(out, "{line}");
+        emitted += 1;
+    }
+    while let Some(top) = open_branches.pop() {
+        let branch = &ligand.branches[top];
+        let _ = writeln!(
+            out,
+            "ENDBRANCH {:>3} {:>3}",
+            branch.parent_serial, branch.child_serial
+        );
+    }
+    if emitted != ligand.atoms.len() {
+        return Err(WriterError::InvalidMolecule(
+            "PDBQT torsion tree does not cover all atoms exactly once",
+        ));
+    }
+    let _ = writeln!(out, "TORSDOF {torsdof}");
+    Ok(())
 }
 
 fn format_sdf_coord(
@@ -388,6 +434,27 @@ pub fn format_poses_sdf(
     if ligand.provenance.bond_source != BondSource::AuthoritativeGraph {
         return Err(WriterError::MissingAuthoritativeGraph);
     }
+    format_sdf(ligand, poses, meta, None)
+}
+
+pub(crate) fn format_dataset_sdf(
+    ligand: &PreparedMolecule,
+    pose: &PoseOutputRecord,
+    meta: &OutputMetadata,
+    tag: DatasetPoseTag<'_>,
+) -> Result<String, WriterError> {
+    format_sdf(ligand, std::slice::from_ref(pose), meta, Some(tag))
+}
+
+fn format_sdf(
+    ligand: &PreparedMolecule,
+    poses: &[PoseOutputRecord],
+    meta: &OutputMetadata,
+    dataset: Option<DatasetPoseTag<'_>>,
+) -> Result<String, WriterError> {
+    if ligand.provenance.bond_source != BondSource::AuthoritativeGraph {
+        return Err(WriterError::MissingAuthoritativeGraph);
+    }
     validate_ligand_and_poses(ligand, poses)?;
     if ligand.atoms.len() > 999 || ligand.bonds.len() > 999 {
         return Err(WriterError::SdfLimitExceeded {
@@ -404,18 +471,7 @@ pub fn format_poses_sdf(
         .collect::<Vec<_>>()
         .join(",");
 
-    let mut chg_entries = Vec::new();
-    let mut iso_entries = Vec::new();
-    for (idx, atom) in ligand.atoms.iter().enumerate() {
-        if let Some(q) = atom.formal_charge {
-            if q != 0 {
-                chg_entries.push((idx + 1, i32::from(q)));
-            }
-        }
-        if let Some(iso) = atom.isotope {
-            iso_entries.push((idx + 1, i32::from(iso)));
-        }
-    }
+    let (chg_entries, iso_entries) = atom_properties(ligand);
 
     let h_policy = hydrogen_policy_label(meta.hydrogen_policy);
     let b_source = bond_source_label(meta.bond_source);
@@ -432,39 +488,17 @@ pub fn format_poses_sdf(
             "hydrogen_policy={h_policy} bond_source={b_source} rank={}",
             pose.rank
         );
-        let _ = writeln!(
-            out,
-            "{:>3}{:>3}  0  0  0  0  0  0  0  0999 V2000",
-            ligand.atoms.len(),
-            ligand.bonds.len()
-        );
+        write_sdf_body(&mut out, ligand, &pose.coords, &chg_entries, &iso_entries)?;
 
-        for (idx, (atom, &pos)) in ligand.atoms.iter().zip(&pose.coords).enumerate() {
-            let x = format_sdf_coord(pos.x, idx, "x")?;
-            let y = format_sdf_coord(pos.y, idx, "y")?;
-            let z = format_sdf_coord(pos.z, idx, "z")?;
-            let sym = atom.element.symbol();
-            let chg = sdf_atom_charge_code(atom.formal_charge);
-            let _ = writeln!(
-                out,
-                "{x}{y}{z} {sym:<3} 0{chg:>3}  0  0  0  0  0  0  0  0  0  0"
-            );
+        if let Some(tag) = dataset {
+            for (name, value) in [
+                ("FERRUMDOCK_POSE_ID", tag.pose_id),
+                ("FERRUMDOCK_RANK_SCOPE", "0/final"),
+                ("FERRUMDOCK_RMSD_METRIC", tag.metric),
+            ] {
+                let _ = writeln!(out, ">  <{name}>\n{value}\n");
+            }
         }
-
-        for bond in &ligand.bonds {
-            let _ = writeln!(
-                out,
-                "{:>3}{:>3}{:>3}  0  0  0  0",
-                bond.atom_a + 1,
-                bond.atom_b + 1,
-                sdf_bond_type(bond.order)
-            );
-        }
-
-        write_sdf_property_chunks(&mut out, "CHG", &chg_entries);
-        write_sdf_property_chunks(&mut out, "ISO", &iso_entries);
-        let _ = writeln!(out, "M  END");
-
         let tags: [(&str, String); 15] = [
             ("FERRUMDOCK_MOLECULE_ID", meta.molecule_id.clone()),
             ("FERRUMDOCK_RANK", pose.rank.to_string()),
@@ -515,6 +549,145 @@ pub fn format_poses_sdf(
     }
 
     Ok(out)
+}
+
+type AtomPropertyEntries = Vec<(usize, i32)>;
+fn atom_properties(ligand: &PreparedMolecule) -> (AtomPropertyEntries, AtomPropertyEntries) {
+    let mut chg_entries = Vec::new();
+    let mut iso_entries = Vec::new();
+    for (idx, atom) in ligand.atoms.iter().enumerate() {
+        if let Some(q) = atom.formal_charge {
+            if q != 0 {
+                chg_entries.push((idx + 1, i32::from(q)));
+            }
+        }
+        if let Some(iso) = atom.isotope {
+            iso_entries.push((idx + 1, i32::from(iso)));
+        }
+    }
+
+    (chg_entries, iso_entries)
+}
+
+fn write_sdf_body(
+    out: &mut String,
+    ligand: &PreparedMolecule,
+    coords: &[Vec3],
+    chg_entries: &[(usize, i32)],
+    iso_entries: &[(usize, i32)],
+) -> Result<(), WriterError> {
+    let _ = writeln!(
+        out,
+        "{:>3}{:>3}  0  0  0  0  0  0  0  0999 V2000",
+        ligand.atoms.len(),
+        ligand.bonds.len()
+    );
+
+    for (idx, (atom, &pos)) in ligand.atoms.iter().zip(coords).enumerate() {
+        let x = format_sdf_coord(pos.x, idx, "x")?;
+        let y = format_sdf_coord(pos.y, idx, "y")?;
+        let z = format_sdf_coord(pos.z, idx, "z")?;
+        let sym = atom.element.symbol();
+        let chg = sdf_atom_charge_code(atom.formal_charge);
+        let _ = writeln!(
+            out,
+            "{x}{y}{z} {sym:<3} 0{chg:>3}  0  0  0  0  0  0  0  0  0  0"
+        );
+    }
+
+    for bond in &ligand.bonds {
+        let _ = writeln!(
+            out,
+            "{:>3}{:>3}{:>3}  0  0  0  0",
+            bond.atom_a + 1,
+            bond.atom_b + 1,
+            sdf_bond_type(bond.order)
+        );
+    }
+
+    write_sdf_property_chunks(out, "CHG", chg_entries);
+    write_sdf_property_chunks(out, "ISO", iso_entries);
+    let _ = writeln!(out, "M  END");
+
+    Ok(())
+}
+
+/// Serialize an isolated minimization using its native profile label and score.
+/// The PDBQT body and V2000 connection table use the docking writer's exact
+/// atom-order, topology, hydrogen and coordinate-formatting logic.
+pub(crate) fn minimized_structures(
+    ligand: &PreparedMolecule,
+    coords: &[Vec3],
+    profile: &str,
+    score: f64,
+) -> Result<(String, String), WriterError> {
+    if ligand.provenance.bond_source != BondSource::AuthoritativeGraph {
+        return Err(WriterError::MissingAuthoritativeGraph);
+    }
+    if ligand.atoms.len() > 999 || ligand.bonds.len() > 999 {
+        return Err(WriterError::SdfLimitExceeded {
+            atoms: ligand.atoms.len(),
+            bonds: ligand.bonds.len(),
+        });
+    }
+    if coords.len() != ligand.atoms.len()
+        || !score.is_finite()
+        || coords.iter().any(|p| !p.is_finite())
+    {
+        return Err(WriterError::InvalidPose(
+            "invalid minimized coordinates or score".to_owned(),
+        ));
+    }
+    let mut pdbqt = format!(
+        "MODEL    1\nREMARK FERRUMDOCK PROFILE={profile} REPORTED_SCORE_KCAL_MOL={score:.8}\n"
+    );
+    for remark in &ligand.remarks {
+        let payload = remark.strip_prefix("REMARK").unwrap_or(remark).trim_start();
+        if ![
+            "VINA RESULT:",
+            "FERRUMDOCK ",
+            "INTER:",
+            "INTRA:",
+            "INTER + INTRA:",
+            "UNBOUND:",
+        ]
+        .iter()
+        .any(|prefix| payload.starts_with(prefix))
+        {
+            let _ = writeln!(pdbqt, "{remark}");
+        }
+    }
+    write_pdbqt_body(
+        &mut pdbqt,
+        ligand,
+        coords,
+        &ligand.root_atom_indices.iter().copied().collect(),
+        &branch_bounds(ligand)?,
+        ligand
+            .reported_torsdof
+            .unwrap_or(ligand.active_torsion_count),
+    )?;
+    pdbqt.push_str("ENDMDL\n");
+    let title: String = ligand.provenance.molecule_id.chars().take(80).collect();
+    let policy = hydrogen_policy_label(ligand.provenance.hydrogen_policy);
+    let mut sdf =
+        format!("{title}\n  FerrumDk          3D\nhydrogen_policy={policy} profile={profile}\n");
+    let (charge, isotope) = atom_properties(ligand);
+    write_sdf_body(&mut sdf, ligand, coords, &charge, &isotope)?;
+    let serials: Vec<_> = ligand
+        .atoms
+        .iter()
+        .enumerate()
+        .map(|(i, a)| format!("{}:{}", i + 1, a.raw.serial))
+        .collect();
+    let _ = writeln!(sdf, ">  <FERRUMDOCK_PROFILE>\n{profile}\n");
+    let _ = writeln!(sdf, ">  <FERRUMDOCK_REPORTED_SCORE_KCAL_MOL>\n{score:.8}\n");
+    let _ = writeln!(
+        sdf,
+        ">  <FERRUMDOCK_ATOM_SERIAL_MAP>\n{}\n\n$$$$",
+        serials.join(",")
+    );
+    Ok((pdbqt, sdf))
 }
 
 #[cfg(test)]
@@ -605,6 +778,29 @@ mod tests {
         for (expected, back) in coords.iter().zip(&reparsed.atoms) {
             assert!((*expected - back.position_angstrom).norm() < 1e-3);
         }
+    }
+
+    #[test]
+    fn minimized_structure_preserves_preparation_and_drops_old_score_remarks() {
+        let mut ligand =
+            load_prepared_molecule(&fixture("pdb_complexes/3ptb/ligand.fdmol")).unwrap();
+        ligand.remarks.extend([
+            "REMARK VINA RESULT: -123.0".to_owned(),
+            "REMARK INTER + INTRA: -400.0".to_owned(),
+            "REMARK FERRUMDOCK PROFILE=old".to_owned(),
+            "REMARK preparation trace".to_owned(),
+        ]);
+        let coords: Vec<_> = ligand
+            .atoms
+            .iter()
+            .map(|a| a.raw.position_angstrom)
+            .collect();
+        let (pdbqt, _) = minimized_structures(&ligand, &coords, "ad4", -1.0).unwrap();
+        assert!(pdbqt.contains("PROFILE=ad4"));
+        assert!(pdbqt.contains("REMARK preparation trace"));
+        assert!(!pdbqt.contains("VINA RESULT"));
+        assert!(!pdbqt.contains("INTER + INTRA:"));
+        assert!(!pdbqt.contains("PROFILE=old"));
     }
 
     #[test]

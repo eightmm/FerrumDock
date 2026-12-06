@@ -24,8 +24,28 @@ use fd_scoring::{
 mod json_min;
 use json_min::{Parser, Value};
 
-const BIN: &str = env!("CARGO_BIN_EXE_ferrumdock");
-const FIX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/");
+fn tested_binary() -> &'static Path {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        std::env::var_os("FD_WS26_ARTIFACT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_ferrumdock")))
+    })
+}
+
+fn source_root() -> &'static Path {
+    static ROOT: OnceLock<PathBuf> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        std::env::var_os("FD_WS26_SOURCE_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+    })
+}
+
+fn fixture_path(relative: &str) -> PathBuf {
+    source_root().join("fixtures").join(relative)
+}
+
 const REC: &str = "mini_receptor";
 const LIG: &str = "rigid_ligand";
 const BOX: [&str; 4] = ["--center", "4,0,0", "--size", "24,24,24"];
@@ -65,7 +85,7 @@ impl Drop for Scratch {
 }
 
 fn run(code: i32, args: &[&str]) -> String {
-    let result = Command::new(BIN).args(args).output().unwrap();
+    let result = Command::new(tested_binary()).args(args).output().unwrap();
     assert_eq!(
         result.status.code(),
         Some(code),
@@ -82,7 +102,10 @@ fn run(code: i32, args: &[&str]) -> String {
 }
 
 fn fixture(stem: &str) -> String {
-    format!("{FIX}{stem}.fdmol")
+    fixture_path(&format!("{stem}.fdmol"))
+        .to_str()
+        .unwrap()
+        .to_owned()
 }
 
 fn json(path: &Path) -> Value {
@@ -143,7 +166,7 @@ fn evidence(id: &str, error: f64, device_ptx: Option<&str>) {
         return;
     };
     static SHA: OnceLock<String> = OnceLock::new();
-    let artifact = SHA.get_or_init(|| sha256_hex(&fs::read(BIN).unwrap()));
+    let artifact = SHA.get_or_init(|| sha256_hex(&fs::read(tested_binary()).unwrap()));
     let ptx = device_ptx.map_or_else(|| "null".into(), |hash| format!("\"{hash}\""));
     let record = format!(
         r#"{{"row_id":"{id}","artifact_digest":"{artifact}","observed_error":{error},"device_evaluated":{},"ptx_sha256":{ptx}}}"#,
@@ -301,7 +324,10 @@ fn dock(code: i32, out: &Path, backend: &str, seed: &str, real: bool, extra: &[&
         (REC, LIG)
     };
     let (r, l) = (fixture(r), fixture(l));
-    let box_json = format!("{FIX}pdb_complexes/3ptb/box.json");
+    let box_json = fixture_path("pdb_complexes/3ptb/box.json")
+        .to_str()
+        .unwrap()
+        .to_owned();
     let mut args = vec![
         "dock",
         "--receptor",
@@ -351,7 +377,7 @@ fn checked_dock(dir: &Path, backend: &str, r: &str, l: &str) -> Value {
         for (ext, key) in [("fdmol", "fdmol_sha256"), ("pdbqt", "pdbqt_sha256")] {
             assert_eq!(
                 string(info, key),
-                sha256_hex(&fs::read(format!("{FIX}{stem}.{ext}")).unwrap())
+                sha256_hex(&fs::read(fixture_path(&format!("{stem}.{ext}"))).unwrap())
             );
         }
     }
@@ -394,7 +420,7 @@ fn ensemble(dir: &Path, backend: &str) -> Value {
     for (role, stem) in [("receptor", REC), ("ligand", LIG)] {
         for ext in ["fdmol", "pdbqt"] {
             let name = format!("{stem}.{ext}");
-            fs::copy(Path::new(FIX).join(&name), dir.join(&name)).unwrap();
+            fs::copy(fixture_path(&name), dir.join(&name)).unwrap();
         }
         let mut description=format!("fdensemble-v1\nrole={role}\nstate_id=test-{role}\nreference={role}\nframe=test\ncenter=4,0,0\nsize=24,24,24\nmember {role} {stem}.fdmol synthetic\n");
         for atom in load_prepared_molecule(Path::new(&fixture(stem)))
@@ -505,7 +531,13 @@ fn screen_manifest(dir: &Path, broken: bool) -> PathBuf {
         } else {
             "pdb_complexes/3ptb/receptor"
         };
-        tasks.push(format!(r#"{{"task_id":"{id}","seed":{seed},"receptor":"{}","ligand":"{}","box_json":"{FIX}pdb_complexes/3ptb/box.json"}}"#,fixture(r),fixture("pdb_complexes/3ptb/ligand")));
+        let box_path = fixture_path("pdb_complexes/3ptb/box.json");
+        tasks.push(format!(
+            r#"{{"task_id":"{id}","seed":{seed},"receptor":"{}","ligand":"{}","box_json":"{}"}}"#,
+            fixture(r),
+            fixture("pdb_complexes/3ptb/ligand"),
+            box_path.display()
+        ));
     }
     let p = dir.join("tasks.json");
     fs::write(&p, format!(r#"{{"tasks":[{}]}}"#, tasks.join(","))).unwrap();
@@ -698,14 +730,30 @@ fn advertised_capabilities_match_dispatch() {
                 "{line}"
             );
         }
-        if (lower.contains("ad4") || lower.contains("ferrumscore"))
-            && (lower.contains("cuda") || lower.contains("gpu"))
-        {
+        let words: Vec<_> = lower.split_whitespace().collect();
+        if matches!(
+            words.as_slice(),
+            ["minimize" | "dock" | "screen" | "ensemble", "cuda", ..]
+        ) {
             assert!(
-                lower.starts_with("open gaps:") || lower.contains("not implemented / open"),
+                !lower.contains("ad4") && !lower.contains("ferrum"),
                 "{line}"
             );
         }
+    }
+    if capability.implemented {
+        let rows: Vec<_> = status
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.starts_with("score-complex cuda "))
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "score-complex cuda direct — vina, vinardo, ad4, ferrum-s0",
+                "score-complex cuda grid — vina, vinardo",
+            ]
+        );
     }
     let help = run(0, &["--help"]);
     assert!(!help
@@ -716,7 +764,7 @@ fn advertised_capabilities_match_dispatch() {
 }
 
 fn bundled_sha() -> String {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = source_root();
     let manifest = json(&root.join("kernels/rust-ptx/manifest.json"));
     let sha = sha256_hex(&fs::read(root.join(string(&manifest, "ptx_path"))).unwrap());
     assert_eq!(sha, string(&manifest, "ptx_sha256"));

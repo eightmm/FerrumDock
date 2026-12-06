@@ -37,7 +37,7 @@ distinguishes Wave H–N library and tool work from CLI capabilities. Recorded
 GPU evidence is for one RTX PRO 6000 Blackwell Max-Q; physical 2+ GPU scaling
 remains open.
 
-The CLI exposes 12 commands. Screen argument, manifest-content and output
+Screen argument, manifest-content and output
 conflict errors exit 2 before CUDA discovery. Unavailable CUDA and invisible
 ordinals exit 1. Wave G3–G5 add Linux descriptor containment, private file-backed
 adapter stdio, inode-checked preparation publication/rollback.
@@ -45,11 +45,56 @@ adapter stdio, inode-checked preparation publication/rollback.
 [Screen device selection](cli-and-artifacts.md#screening-device-selection),
 [File and subprocess contracts](cli-and-artifacts.md#5-failure-cancellation-and-output-integrity)
 
+### Internal Linux artifact checks
+
+From a clean Linux x86_64 checkout with the pinned host toolchain and offline
+Cargo dependencies provisioned, run the following commands. The first builds one
+CPU/CUDA executable with a baseline x86-64 CPU target. It checks the binary's
+ELF dependencies and GLIBC symbol versions, verifies kernel source and PTX
+digests, and stages a local archive with checksums, build identity, resolved
+Cargo packages and the support matrix. The second checks the extracted
+executable and a prepared CPU fixture in a minimal driver-free Linux root.
+Docker imports a temporary local image and disables container networking.
+An unprivileged host with Bubblewrap can use `--engine bwrap` for the same
+filesystem and command checks.
+
+```sh
+python3 tools/stage_linux.py /tmp/ferrumdock-linux-x86_64-internal.tar.gz
+python3 tools/smoke_linux_archive.py /tmp/ferrumdock-linux-x86_64-internal.tar.gz
+```
+
+On an assigned GPU host, `ferrumdock doctor --backend cuda --device-ordinal 0
+--smoke --json` checks a single energy and gradient on the visible device.
+The diagnostic records the embedded PTX identity, driver API version, observed
+limits, module outcome and numerical smoke separately. Qualification still
+requires the [scientific](../benchmarks/conformance_gate.py) and
+[operational](../benchmarks/ops_qualification.py) evidence for that exact binary,
+device and driver. Build the conformance runner on the QA build host using `cargo test -p fd-cli
+--release --locked --offline --test ws26_conformance --no-run`. With a matching
+source tree and that test executable copied onto the validation host, run
+`python3 benchmarks/conformance_gate.py --run --require-gpu --artifact
+/path/to/extracted/ferrumdock --test-runner /path/to/ws26_conformance`.
+The collector runs and hashes the nominated executable without rebuilding it
+or requiring Cargo on the validation host. Use the identical extracted
+binary across hosts. Public distribution remains subject to license and notice review.
+
+For the new fixed-pose scorers and persistent population bank, run the
+hardware-gated numerical regressions on the same checkout and device. They
+compare profile components, ligand derivatives, flexible pose scores and
+diversity decisions against CPU references.
+
+```sh
+cargo test --release --locked --offline -p fd-cuda --test ad4_direct -- --ignored
+cargo test --release --locked --offline -p fd-cuda --test ferrum_s0 -- --ignored
+cargo test --release --locked --offline -p fd-cuda --lib population::tests::ordered_bank_and_archive_updates_match_reference_boundaries -- --ignored
+cargo test --release --locked --offline -p fd-cli --test ws21_operations -- --ignored
+```
+
 ## 2. Environment & Toolchain Matrix
 
 | Axis | Baseline / Target | Required Evidence Before Advertising Support | Current Verification Status |
 | --- | --- | --- | --- |
-| Linux x86_64 CPU | Rust `1.85.1`, zero external Cargo deps (`--locked --offline`) | `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test --workspace`, real PDB smoke tests (`3ptb`, `10gs`) | Required gate on every PR/commit |
+| Linux x86_64 CPU | Rust `1.85.1`, locked dependencies provisioned with `cargo fetch --locked` before offline checks | `cargo fmt`, `cargo clippy -- -D warnings`, `cargo test --workspace`, real PDB smoke tests (`3ptb`, `10gs`) | Required gate on every PR/commit |
 | NVIDIA GPU hardware | NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition (CC 12.0, 188 SMs, 94.97 GiB) | Live GPU numerical agreement within declared tolerances vs FP64 CPU, OOM/capacity/error tests, warm-up & synchronized kernel/HtoD/DtoH timing, E2E docking smoke | Historical one-GPU evidence includes `fd-cuda` live tests, `fd005_profile`, `dock_real_pdb` GPU E2E and the four-complex `fd009_optimizer_bench`; it does not establish broader post-O17 CUDA validation |
 | CUDA toolkit & driver | Historical C++ PTX evidence: CUDA Driver API 13000 (driver 580.178.04 / CUDA 13.0), `sm_75` | Revalidate the Rust PTX manifest target, module load and non-mocked device execution for the declared matrix | Historical verification on Driver 580.178.04 / CUDA 13.0 is recorded in section 3; it does not establish O17 post-cutover coverage |
 | Rust device compiler | Isolated CUDA Rust toolchain for artifact generation; checked-in PTX used at runtime | Reproducible artifact generation and PTX manifest/hash checks | See CUDA Rust migration; not established by CPU CI |

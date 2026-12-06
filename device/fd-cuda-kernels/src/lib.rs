@@ -3,6 +3,11 @@
 extern crate std;
 
 pub mod abi;
+mod ad4;
+mod ad4_abi;
+mod ferrum;
+mod ferrum_abi;
+mod population;
 
 use abi::{
     FD_ACCEPTOR, FD_DONOR, FD_GRID_BUILD_TILE, FD_HYDROPHOBIC, FD_PAIR_NONFINITE, FD_PAIR_OK,
@@ -48,7 +53,42 @@ fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
 }
 
 #[inline(always)]
-fn eval_vina_pair_core(
+fn vinardo_energy_derivative(
+    d: f32,
+    d2: f32,
+    hydrophobic: bool,
+    hbond: bool,
+    w: FdVinaWeightsF32,
+) -> (f32, f32) {
+    let g1 = exp_f32_ptx(-1.5625 * d2);
+    let mut e = w.gauss1 * g1;
+    let mut deriv = w.gauss1 * (-3.125 * d * g1);
+    if d < 0.0 {
+        e += w.repulsion * d2;
+        deriv += w.repulsion * 2.0 * d;
+    }
+    if hydrophobic {
+        if d <= 0.0 {
+            e += w.hydrophobic;
+        } else if d < 2.5 {
+            e += w.hydrophobic * ((2.5 - d) / 2.5);
+            deriv -= w.hydrophobic / 2.5;
+        }
+    }
+    if hbond {
+        if d <= -0.6 {
+            e += w.hydrogen_bond;
+        } else if d < 0.0 {
+            e += w.hydrogen_bond * (-d / 0.6);
+            deriv -= w.hydrogen_bond / 0.6;
+        }
+    }
+    (e, deriv)
+}
+
+#[inline(always)]
+fn eval_pair_core(
+    profile_id: u32,
     x: f32,
     y: f32,
     z: f32,
@@ -91,33 +131,39 @@ fn eval_vina_pair_core(
         return result;
     }
 
-    let g1 = exp_f32_ptx(-4.0 * d_sq);
-    let g2 = exp_f32_ptx(-0.25 * q_sq);
-    let mut energy = w.gauss1 * g1 + w.gauss2 * g2;
-    let mut derivative = w.gauss1 * (-8.0 * d * g1) + w.gauss2 * (-0.5 * q * g2);
+    let hydrophobic = (flags_a & flags_b & FD_HYDROPHOBIC) != 0;
+    let hbond = ((flags_a & FD_DONOR) != 0 && (flags_b & FD_ACCEPTOR) != 0)
+        || ((flags_b & FD_DONOR) != 0 && (flags_a & FD_ACCEPTOR) != 0);
+    let (energy, derivative) = if profile_id == FD_PROFILE_VINARDO {
+        vinardo_energy_derivative(d, d_sq, hydrophobic, hbond, w)
+    } else {
+        let g1 = exp_f32_ptx(-4.0 * d_sq);
+        let g2 = exp_f32_ptx(-0.25 * q_sq);
+        let mut energy = w.gauss1 * g1 + w.gauss2 * g2;
+        let mut derivative = w.gauss1 * (-8.0 * d * g1) + w.gauss2 * (-0.5 * q * g2);
 
-    if d < 0.0 {
-        energy += w.repulsion * d_sq;
-        derivative += w.repulsion * 2.0 * d;
-    }
-    if (flags_a & flags_b & FD_HYDROPHOBIC) != 0 {
-        if d <= 0.5 {
-            energy += w.hydrophobic;
-        } else if d < 1.5 {
-            energy += w.hydrophobic * (1.5 - d);
-            derivative -= w.hydrophobic;
+        if d < 0.0 {
+            energy += w.repulsion * d_sq;
+            derivative += w.repulsion * 2.0 * d;
         }
-    }
-    if ((flags_a & FD_DONOR) != 0 && (flags_b & FD_ACCEPTOR) != 0)
-        || ((flags_b & FD_DONOR) != 0 && (flags_a & FD_ACCEPTOR) != 0)
-    {
-        if d <= -0.7 {
-            energy += w.hydrogen_bond;
-        } else if d < 0.0 {
-            energy += w.hydrogen_bond * (-d / 0.7);
-            derivative -= w.hydrogen_bond / 0.7;
+        if hydrophobic {
+            if d <= 0.5 {
+                energy += w.hydrophobic;
+            } else if d < 1.5 {
+                energy += w.hydrophobic * (1.5 - d);
+                derivative -= w.hydrophobic;
+            }
         }
-    }
+        if hbond {
+            if d <= -0.7 {
+                energy += w.hydrogen_bond;
+            } else if d < 0.0 {
+                energy += w.hydrogen_bond * (-d / 0.7);
+                derivative -= w.hydrogen_bond / 0.7;
+            }
+        }
+        (energy, derivative)
+    };
 
     result.energy = energy;
     result.grad_x = (x / r) * derivative;
@@ -165,7 +211,8 @@ pub unsafe fn fd_vina_pair_batch_f32(
     let a = unsafe { *left.add(i) };
     let b = unsafe { *right.add(i) };
     let w = unsafe { *weights };
-    let result = eval_vina_pair_core(
+    let result = eval_pair_core(
+        abi::FD_PROFILE_VINA,
         a.x - b.x,
         a.y - b.y,
         a.z - b.z,
@@ -176,6 +223,108 @@ pub unsafe fn fd_vina_pair_batch_f32(
         w,
     );
     unsafe { *out.add(i) = result };
+}
+
+/// Sum all receptor/ligand terms for unchanged coordinates, without a lattice.
+/// Each 128-thread block owns one pose and traverses the receptor in tiles.
+///
+/// # Safety
+/// All input spans must match the validated config and pose count. The output
+/// contains one disjoint record per pose and the launch uses 128 threads.
+#[kernel]
+pub unsafe fn fd_direct_pose_energy_f32(
+    receptor: *const FdAtomSiteF32,
+    atoms: *const FdLigandAtomTemplateF32,
+    pairs: *const FdIntraPairU32,
+    coords: *const FdVec3F32,
+    weights: *const FdVinaWeightsF32,
+    config: *const abi::FdDirectConfig,
+    out: *mut FdPoseEnergyGradOutF32,
+    num_poses: u32,
+) {
+    let pose = thread::blockIdx_x() as usize;
+    if pose >= num_poses as usize {
+        return;
+    }
+    let lane = thread::threadIdx_x() as usize;
+    let c = unsafe { *config };
+    let w = unsafe { *weights };
+    let xyz = unsafe { coords.add(pose * c.atoms as usize) };
+    let mut inter = 0.0;
+    let mut intra = 0.0;
+    let mut penalty = 0.0;
+    let mut status = FD_PAIR_OK;
+    let mut i = 0usize;
+    while i < c.atoms as usize {
+        let a = unsafe { *atoms.add(i) };
+        let p = unsafe { *xyz.add(i) };
+        let mut j = lane;
+        while j < c.receptors as usize {
+            let b = unsafe { *receptor.add(j) };
+            let v = eval_pair_core(
+                c.profile,
+                p.x - b.x,
+                p.y - b.y,
+                p.z - b.z,
+                a.radius,
+                b.radius,
+                a.flags,
+                b.flags,
+                w,
+            );
+            inter += v.energy;
+            status |= v.status;
+            j += 128;
+        }
+        if i % 128 == lane {
+            let dx = p.x - clamp_f32(p.x, c.low[0], c.high[0]);
+            let dy = p.y - clamp_f32(p.y, c.low[1], c.high[1]);
+            let dz = p.z - clamp_f32(p.z, c.low[2], c.high[2]);
+            penalty += 0.5 * c.stiffness * (dx * dx + dy * dy + dz * dz);
+        }
+        i += 1;
+    }
+    let mut j = lane;
+    while j < c.pairs as usize {
+        let pair = unsafe { *pairs.add(j) };
+        let left = pair.atom_a as usize;
+        let right = pair.atom_b as usize;
+        let a = unsafe { *atoms.add(left) };
+        let b = unsafe { *atoms.add(right) };
+        let p = unsafe { *xyz.add(left) };
+        let q = unsafe { *xyz.add(right) };
+        let v = eval_pair_core(
+            c.profile,
+            p.x - q.x,
+            p.y - q.y,
+            p.z - q.z,
+            a.radius,
+            b.radius,
+            a.flags,
+            b.flags,
+            w,
+        );
+        intra += v.energy;
+        status |= v.status;
+        j += 128;
+    }
+    inter = local_opt::group_reduce::<true, false>(inter);
+    intra = local_opt::group_reduce::<true, false>(intra);
+    penalty = local_opt::group_reduce::<true, false>(penalty);
+    let singular = local_opt::group_any::<true>((status & FD_PAIR_SINGULAR) != 0);
+    let nonfinite = local_opt::group_any::<true>((status & FD_PAIR_NONFINITE) != 0);
+    if lane == 0 {
+        unsafe {
+            *out.add(pose) = FdPoseEnergyGradOutF32 {
+                inter_energy: inter,
+                intra_energy: intra,
+                box_penalty: penalty,
+                total_energy: inter + intra + penalty,
+                status: u32::from(singular) * FD_PAIR_SINGULAR
+                    | u32::from(nonfinite) * FD_PAIR_NONFINITE,
+            }
+        };
+    }
 }
 
 /// Cell selection retains the interior one-sided derivative at both endpoints.
@@ -309,6 +458,7 @@ pub unsafe fn fd_vina_grid_pose_thread_f32(
     num_atoms: u32,
     num_pairs: u32,
     num_poses: u32,
+    profile_id: u32,
 ) {
     let pose = thread::index_1d().get();
     if pose >= num_poses as usize {
@@ -345,7 +495,8 @@ pub unsafe fn fd_vina_grid_pose_thread_f32(
         let tb = unsafe { *atoms.add(b_idx) };
         let pa = unsafe { *pose_coords.add(left) };
         let pb = unsafe { *pose_coords.add(right) };
-        let v = eval_vina_pair_core(
+        let v = eval_pair_core(
+            profile_id,
             pa.x - pb.x,
             pa.y - pb.y,
             pa.z - pb.z,
@@ -399,6 +550,7 @@ macro_rules! cooperative_grid_entry {
             num_atoms: u32,
             num_pairs: u32,
             num_poses: u32,
+            profile_id: u32,
         ) {
             let lane = if $block {
                 thread::threadIdx_x()
@@ -451,7 +603,8 @@ macro_rules! cooperative_grid_entry {
                 let tb = unsafe { *atoms.add(b_idx) };
                 let pa = unsafe { *pose_coords.add(left) };
                 let pb = unsafe { *pose_coords.add(right) };
-                let v = eval_vina_pair_core(
+                let v = eval_pair_core(
+                    profile_id,
                     pa.x - pb.x,
                     pa.y - pb.y,
                     pa.z - pb.z,
@@ -1426,7 +1579,7 @@ mod local_opt {
         FdLocalOptConfigF32, FdLocalOptSummaryF32, FdMcChainStateF32, FdMcConfigF32,
         FdPairEvalOutF32, FdTorsionJointU32, FdVec3F32, FdVec4F32, FdVinaWeightsF32,
     };
-    use super::{atomic_add_vec3, clamp_f32, exp_f32_ptx, grid_axis};
+    use super::{atomic_add_vec3, clamp_f32, exp_f32_ptx, grid_axis, vinardo_energy_derivative};
     use cuda_device::{float, warp};
 
     #[inline(always)]
@@ -1706,30 +1859,7 @@ mod local_opt {
                 || ((b.flags & FD_DONOR) != 0 && (a.flags & FD_ACCEPTOR) != 0);
 
             let (mut e, mut deriv) = if profile_id == FD_PROFILE_VINARDO {
-                let g1 = exp_f32_ptx(-1.5625 * d2);
-                let mut e = w.gauss1 * g1;
-                let mut deriv = w.gauss1 * (-3.125 * d * g1);
-                if d < 0.0 {
-                    e += w.repulsion * d2;
-                    deriv += w.repulsion * 2.0 * d;
-                }
-                if hydrophobic {
-                    if d <= 0.0 {
-                        e += w.hydrophobic;
-                    } else if d < 2.5 {
-                        e += w.hydrophobic * ((2.5 - d) / 2.5);
-                        deriv -= w.hydrophobic / 2.5;
-                    }
-                }
-                if hbond {
-                    if d <= -0.6 {
-                        e += w.hydrogen_bond;
-                    } else if d < 0.0 {
-                        e += w.hydrogen_bond * (-d / 0.6);
-                        deriv -= w.hydrogen_bond / 0.6;
-                    }
-                }
-                (e, deriv)
+                vinardo_energy_derivative(d, d2, hydrophobic, hbond, w)
             } else {
                 let q = d - 3.0;
                 let q2 = q * q;
@@ -5289,137 +5419,5 @@ mod local_opt {
                 assert!(r2 <= 4.0 + 1e-5, "ball sample out of radius: r2={r2}");
             }
         }
-    }
-}
-
-/// Process a generation's diversity decisions in offer order. One block owns
-/// the bank. Threads measure different incumbent poses concurrently, keeping
-/// each atom sum in the same FP64 order as the host direct RMSD reference.
-/// Mode 0 updates the CSA bank. Mode 1 keeps the first diverse archive poses
-/// from an energy-ordered input. Every update is visible to the next offer.
-///
-/// # Safety
-/// Launch one block. The checked host ABI supplies xyz[poses*atoms*3],
-/// ranks[poses], slots[capacity], distances[capacity], decisions[poses-initial].
-#[kernel]
-#[allow(clippy::too_many_arguments)]
-pub unsafe fn fd_population_diversity_f64(
-    xyz: *const f64,
-    ranks: *const u32,
-    slots: *mut u32,
-    distances: *mut f64,
-    decisions: *mut u32,
-    poses: u32,
-    atoms: u32,
-    capacity: u32,
-    initial: u32,
-    cutoff: f64,
-    mode: u32,
-) {
-    let lane = thread::threadIdx_x() as usize;
-    let threads = thread::blockDim_x() as usize;
-    let cap = capacity as usize;
-    let count = atoms as usize;
-    let mut slot = lane;
-    while slot < cap {
-        unsafe {
-            *slots.add(slot) = if slot < initial as usize {
-                slot as u32
-            } else {
-                u32::MAX
-            }
-        };
-        slot += threads;
-    }
-    thread::sync_threads();
-    let mut offered = initial;
-    while offered < poses {
-        // All lanes observe the last committed bank update at the barrier.
-        // Once enough diverse poses are retained, the reference skips the tail.
-        if mode == 1 && unsafe { *slots.add(cap - 1) } != u32::MAX {
-            let mut tail = offered as usize + lane;
-            while tail < poses as usize {
-                unsafe { *decisions.add(tail - initial as usize) = u32::MAX };
-                tail += threads;
-            }
-            return;
-        }
-        let mut slot = lane;
-        while slot < cap {
-            let incumbent = unsafe { *slots.add(slot) };
-            if incumbent != u32::MAX {
-                let mut sum = 0.0;
-                let mut atom = 0;
-                while atom < count {
-                    let a = (offered as usize * count + atom) * 3;
-                    let b = (incumbent as usize * count + atom) * 3;
-                    let x = unsafe { *xyz.add(a) - *xyz.add(b) };
-                    let y = unsafe { *xyz.add(a + 1) - *xyz.add(b + 1) };
-                    let z = unsafe { *xyz.add(a + 2) - *xyz.add(b + 2) };
-                    let xy = float::add_rn_f64(float::mul_rn_f64(x, x), float::mul_rn_f64(y, y));
-                    sum = float::add_rn_f64(sum, float::add_rn_f64(xy, float::mul_rn_f64(z, z)));
-                    atom += 1;
-                }
-                let rmsd = float::sqrt_rn_f64(float::div_rn_f64(sum, atoms as f64));
-                unsafe { *distances.add(slot) = rmsd };
-            }
-            slot += threads;
-        }
-        thread::sync_threads();
-        if lane == 0 {
-            let mut size = 0;
-            let mut nearest = 0;
-            let mut best_distance = f64::INFINITY;
-            let mut worst = 0;
-            let mut worst_rank = 0;
-            let mut valid = true;
-            while size < cap {
-                let incumbent = unsafe { *slots.add(size) };
-                if incumbent == u32::MAX {
-                    break;
-                }
-                let distance = unsafe { *distances.add(size) };
-                if !distance.is_finite() {
-                    valid = false;
-                    break;
-                }
-                if mode == 1 && distance < cutoff {
-                    best_distance = distance;
-                    break;
-                }
-                if distance < best_distance {
-                    best_distance = distance;
-                    nearest = size;
-                }
-                let rank = unsafe { *ranks.add(incumbent as usize) };
-                // Iterator::max_by uses the last equal element.
-                if rank >= worst_rank {
-                    worst = size;
-                    worst_rank = rank;
-                }
-                size += 1;
-            }
-            let mut choice = u32::MAX;
-            if !valid {
-                choice = u32::MAX - 1;
-            } else if best_distance < cutoff {
-                if mode == 0 {
-                    let incumbent = unsafe { *slots.add(nearest) };
-                    if unsafe { *ranks.add(offered as usize) < *ranks.add(incumbent as usize) } {
-                        choice = nearest as u32;
-                    }
-                }
-            } else if size < cap {
-                choice = size as u32;
-            } else if mode == 0 && unsafe { *ranks.add(offered as usize) } < worst_rank {
-                choice = worst as u32;
-            }
-            if choice < capacity {
-                unsafe { *slots.add(choice as usize) = offered };
-            }
-            unsafe { *decisions.add((offered - initial) as usize) = choice };
-        }
-        thread::sync_threads();
-        offered += 1;
     }
 }

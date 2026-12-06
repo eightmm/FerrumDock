@@ -11,7 +11,7 @@ Fixed upstream/reference parameters only; no data fitting.
 
 ## Implementation status
 
-Library only (no CLI, CUDA or solver wiring), CPU FP64.
+CPU FP64 prepared-pose evaluation and fixed-pose CUDA direct scoring are implemented. The CPU grid path accepts imported AutoGrid maps through `score-complex --ad4-maps PREFIX`.
 
 | Item | State |
 | --- | --- |
@@ -19,17 +19,16 @@ Library only (no CLI, CUDA or solver wiring), CPU FP64.
 | Direct pose evaluator | `fd_scoring::ad4_pose::Ad4DirectPoseEvaluator`: weighted vdW, H-bond, electrostatic and desolvation terms for receptor-ligand and intra pairs, Cartesian gradients projected through `MolecularKinematics` / `LocalChart` (exact SO(3) left Jacobian), box penalty on non-hydrogen atoms and torsional penalty reported apart from the raw energy. |
 | Grid pose evaluator | `Ad4GridPoseEvaluator`: trilinear `Ad4ReceptorGrid` maps plus the same analytic intra pairs. The grid must have a map for every ligand type, carry the model's profile (`Ad4ReceptorGrid::profile`) and cover the search box; a site outside the lattice is `OutOfDomain`. Maps are pre-weighted sums, so no per-term inter split exists in this mode. |
 | Verification | central finite differences over every Cartesian coordinate, every pose-tangent component (three torsions, two nested) and `LocalChart` coordinates with a rotation of norm about 1: worst absolute error 6.8e-9 (direct), 4.0e-9 (grid), bound 1e-6. Grid-vs-direct at 0.375, 0.25 and 0.1875 A: max inter-energy error 1.2e-2, 6.2e-3, 3.3e-3; RMS gradient error 5.1e-2, 1.7e-2, 1.7e-2 (first-order, so it can plateau between neighbors and reaches 6.3e-3 at 0.09375). Rigid motion, exclusion, singular-overlap, shape, type, charge, profile and box rejections are tested. |
-| Imported AutoGrid maps in a pose evaluator (`Ad4MapSet`) | open |
-| A02 device ABI and kernels, A03 dispatch, A04 map generation, A05 acceptance | open |
-| Upstream parity | not claimed: the pair model is analytic and unsmoothed; no AutoGrid or AutoDock-GPU reference values were compared. |
+| Imported AutoGrid maps | Affinity, electrostatic and desolvation maps with validated lattice geometry, trilinear gradients and channel digests. |
+| A02/A03 direct CUDA | Separate AD4 ABI with analytic inter/intra terms, gradients and direct CLI dispatch. CUDA grids, map generation, docking and physical-device acceptance remain open. |
+| Reference comparison | Classic AutoDock imported-map pose checks cover the mapped convention. The unsmoothed direct potential has a separate numerical contract. |
 
 ## Current code and gap
 
 fd-scoring/ad4.rs implements analytic pair components and gradients;
 ad4_grid.rs builds a CPU FP64 separable receptor grid; ad4_map.rs reads
-strict AutoGrid maps. score-complex --scoring ad4 is CPU only.
-dock.rs::ScoringKind and fd-cuda/grid.rs::CudaScoringProfile have only
-Vina/Vinardo. AD4 in dock/screen and CUDA is explicitly unsupported.
+strict AutoGrid maps. Direct CUDA scoring uses its own type/charge ABI and device evaluator.
+The dock/screen and CUDA grid search profiles remain Vina and Vinardo.
 Do not reuse Vina XS types, radius tables, weights, torsion corrections
 or the Vina device grid layout for AD4.
 

@@ -10,6 +10,21 @@ neural dependencies, subprocess score adapter, fitted parameters (#40),
 or implicit CPU fallback. Chemistry preparation, scheduling, file I/O and
 explicitly reported host validation may remain host-side.
 
+## Fixed-pose CUDA scoring update
+
+The Vina and Vinardo direct scorer uses one 128-thread block per pose. It walks
+the prepared receptor and the declared ligand intra-pair list, keeps the pose
+unchanged, and reports intermolecular energy, intramolecular energy and box
+penalty separately. Its workspace scales with the receptor, the ligand pair
+list and the pose coordinates. The grid thread, warp and block entries now
+accept the grid profile and evaluate Vinardo intra pairs with the same potential
+as the local solver. Grid minimization measures its initial pose through the
+fixed-pose energy interface for both profiles.
+
+The new PTX is generated with the pinned cuda-oxide revision and Rust 1.99.1.
+Hardware parity tests compare direct energies and flexible Vinardo grid results
+to CPU references. Live execution of this artifact remains pending.
+
 ## Wave O23 implementation
 
 Base revision `408272ec9a277dee351cc07e5d931424b7ef7e89`.

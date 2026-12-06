@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 
+mod ad4_maps;
+mod conformers;
 mod dock;
+mod doctor;
 mod ensemble_dock;
 mod ensemble_output;
 mod ensemble_policy;
@@ -12,6 +15,7 @@ mod manifest;
 mod minimize_cmd;
 mod prepare_input;
 mod restraints_json;
+mod result_dataset;
 mod screen;
 mod writer;
 
@@ -44,6 +48,10 @@ const GENERAL_USAGE: &str = "FerrumDock 0.1.0 — experimental empirical docking
 
 USAGE:
   ferrumdock status
+  ferrumdock doctor [--json] [--backend cpu|cuda] [--device-ordinal N] [--smoke]
+  ferrumdock inspect-results DATASET_DIR
+  ferrumdock validate-results DATASET_DIR
+  ferrumdock export DATASET_DIR --out NEW_PATH [--top-k N]
   ferrumdock atom-types
   ferrumdock inspect-pdbqt PATH
   ferrumdock inspect-prepared PATH
@@ -53,6 +61,7 @@ USAGE:
                         [--scoring vina|vinardo|ad4|ferrum-s0|ferrum-s1]
                         [--backend cpu|cuda] [--device-ordinal N] [--ferrum-features PATH]
                         [--spacing ANGSTROM] [--center X,Y,Z] [--size X,Y,Z]
+  ferrumdock score-complex --ad4-maps PREFIX --ligand PATH
   ferrumdock minimize --receptor PATH --ligand PATH --out-dir DIR
   ferrumdock plan [--backend cpu|cuda] [--scoring vina|vinardo]
                   [--seed N] [--chains N] [--max-evaluations N]
@@ -64,12 +73,13 @@ USAGE:
   ferrumdock prepare-input --input PATH --role receptor|ligand
                         --adapter-exe PATH --adapter-version VER --out-dir DIR
                         [--adapter-arg ARG]... [--timeout-secs N] [--json]
+  ferrumdock conformers --ligand-ensemble PATH --out-dir DIR [--count N] [--seed N]
   ferrumdock demo [--max-iterations N]
 ";
 
 const MINIMIZE_USAGE: &str = "  ferrumdock minimize --receptor PATH --ligand PATH --out-dir DIR
-                        [--mode direct|grid] [--scoring vina|vinardo] [--backend cpu|cuda]
-                        [--device-ordinal N] [--optimizer opt00|opt01|opt02|opt03] [--local-evals N]
+                        [--mode direct|grid] [--scoring vina|vinardo|ad4|ferrum-s0|ferrum-s1] [--backend cpu|cuda]
+                        [--ferrum-features PATH] [--device-ordinal N] [--optimizer opt00|opt01|opt02|opt03] [--local-evals N]
                         [--spacing ANGSTROM] [--box-json PATH | --center X,Y,Z --size X,Y,Z]
 ";
 
@@ -77,6 +87,7 @@ const DOCK_USAGE: &str = "  ferrumdock dock --receptor PATH --ligand PATH
                   (--box-json PATH | --center X,Y,Z --size X,Y,Z) --out-dir PATH
                   [--backend cpu|cuda] [--scoring vina|vinardo]
                   [--seed N] [--num-seeds N] [--seeds S1,S2,...]
+                  [--parquet-dir NEW_DIR]
                   [--exhaustiveness N] [--num-modes N]
                   [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N | --cpu N]
                   [--search-strategy mc|lga|csa] [--rmsd-metric direct|symmetry]
@@ -130,6 +141,7 @@ exit 1 indicates an execution failure and exit 2 indicates a usage error.
 ";
 
 const COMMAND_DESCRIPTIONS: &str = "status      Show implemented capabilities; does not probe CUDA hardware.
+doctor      Inspect visible device capabilities. CPU-only skips the driver; --smoke checks one CUDA pair.
 atom-types  List raw AD labels and explicit Vina XS parameters separately.
 inspect-pdbqt  Inspect atom records only; does not validate molecular topology.
 inspect-prepared  Import a .fdmol manifest with its PDBQT: validate the declared
@@ -142,9 +154,8 @@ score-complex  Score the identity pose (input coordinates) of a prepared recepto
             (Vina/Vinardo; AD4 grid rejects out-of-grid queries). Direct mode
             rejects any evaluated pair of coincident atom centers. AD4 reports
             intermolecular + torsional entropy only and is not available in
-            dock/screen. ferrum-s0 is an experimental CPU direct physical
-            reference (no grid or box options, not a Vina-style score) and is
-            likewise not available in dock/screen. ferrum-s1 adds hydrophobic,
+            dock/screen. Direct CUDA supports AD4 and experimental FerrumScore
+            S0. FerrumScore direct scoring accepts no grid or box options. ferrum-s1 adds hydrophobic,
             heavy-atom H-bond cone and screened formal-charge terms and requires
             --ferrum-features PATH (fd-ferrum-features-v1): every feature is declared by
             PDBQT serial, none is perceived, and pi stacking, cation-pi, halogen, metal
@@ -162,8 +173,8 @@ score-pair  Evaluate five analytic Vina pair terms on two explicitly typed sites
             --xs-*, --radius-*, --hydrophobic or --hbond. [--charge-a Q --charge-b Q]
             are partial charges in e and default to 0.0 e; they affect electrostatics
             and charge-dependent desolvation, and both applied values are printed
-            (charges_e). Pair reference only: AD4 is not available in dock/screen and
-            no GPU path exists.
+            (charges_e). score-pair uses the CPU. For a prepared molecular pose
+            use score-complex --scoring ad4.
 demo        Minimize a synthetic quadratic with CPU BFGS + Armijo.
 inspect-input  Inspect a raw PDB/PDBQT/SDF (V2000/V3000)/mmCIF/XYZ file through the chemistry gateway: detect or
             validate the format, report records, chains, models, altlocs, hetero
@@ -229,6 +240,14 @@ fn main() -> ExitCode {
 fn print_help(command: Option<&str>) {
     use Operation::*;
     let operations: &[Operation] = match command {
+        Some("conformers") => {
+            print!("{}", conformers::HELP);
+            return;
+        }
+        Some("doctor") => {
+            println!("ferrumdock doctor [--json] [--backend cpu|cuda] [--device-ordinal N] [--smoke]\nInspect visible CUDA devices without creating a context. --backend cpu skips discovery. --smoke runs a single pair on the selected visible ordinal (default 0).");
+            return;
+        }
         Some("dock") => {
             print!("{DOCK_USAGE}\n{DOCK_DESCRIPTION}");
             &[Dock, Ensemble]
@@ -273,7 +292,7 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
         if command == "help"
             && matches!(
                 rest[0].as_str(),
-                "dock" | "screen" | "score-complex" | "minimize"
+                "dock" | "screen" | "score-complex" | "minimize" | "doctor"
             )
         {
             print_help(Some(&rest[0]));
@@ -288,7 +307,39 @@ fn dispatch(args: &[String]) -> Result<(), CliError> {
             );
             Ok(())
         }
+        "conformers" => conformers::run(rest),
         "status" => status(rest),
+        "doctor" => doctor::run(rest),
+        "inspect-results" => {
+            let [path] = rest else {
+                return Err(CliError::usage("inspect-results requires DATASET_DIR"));
+            };
+            let summary = result_dataset::inspect(Path::new(path)).map_err(CliError::execution)?;
+            println!("{summary}");
+            Ok(())
+        }
+        "validate-results" => {
+            let [path] = rest else {
+                return Err(CliError::usage("validate-results requires DATASET_DIR"));
+            };
+            let count = result_dataset::validate(Path::new(path)).map_err(CliError::execution)?;
+            println!("validated_poses = {count}");
+            Ok(())
+        }
+        "export" => {
+            let (root, flags) = rest
+                .split_first()
+                .ok_or_else(|| CliError::usage("export requires a dataset and --out path"))?;
+            let opt = Options::parse(flags, &["--out", "--top-k"], &[])?;
+            let out = opt
+                .values
+                .get("--out")
+                .ok_or_else(|| CliError::usage("export requires --out path"))?;
+            let top = usize::try_from(opt.unsigned("--top-k", u64::MAX, true)?)
+                .map_err(CliError::execution)?;
+            result_dataset::export(Path::new(root), Path::new(out), top)
+                .map_err(CliError::execution)
+        }
         "atom-types" => atom_types(rest),
         "inspect-pdbqt" => inspect_pdbqt(rest),
         "inspect-prepared" => inspect_prepared(rest),
@@ -339,7 +390,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("CUDA local kernel mapping: selected internally and recorded per run");
     println!("Vinardo scoring profile (--scoring vinardo): available");
     println!(
-        "FerrumScore S0 (score-complex --scoring ferrum-s0): experimental CPU direct reference"
+        "FerrumScore S0 (score-complex --scoring ferrum-s0): experimental CPU direct reference and CUDA direct evaluator"
     );
     println!(
         "FerrumScore S1 partial (score-complex --scoring ferrum-s1 --ferrum-features PATH): experimental CPU direct reference; declared features only, no pi/halogen/metal/torsion terms"
@@ -382,7 +433,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
         "Live 2+ GPU hardware scaling (unverified), upstream Vina spline tables, AD4 GPU grids/docking, project license (D-015): not implemented / open"
     );
     println!(
-        "Open gaps: physical 2+ GPU hardware validation and measured scaling; upstream Vina spline tables; AD4 in dock/screen or on GPU; FerrumScore CUDA docking; project license (D-015)"
+        "Open gaps: physical 2+ GPU hardware validation and measured scaling; upstream Vina spline tables; AD4 docking and CUDA AD4 grids; FerrumScore CUDA docking; project license (D-015)"
     );
     println!(
         "Analytic pair potential (not upstream spline tables); full Vina/GNINA parity not claimed"
@@ -568,10 +619,11 @@ fn load_molecule(path: &str) -> Result<PreparedMolecule, CliError> {
 }
 
 fn score_complex(args: &[String]) -> Result<(), CliError> {
-    let options = Options::parse(
+    let mut options = Options::parse(
         args,
         &[
             "--receptor",
+            "--ad4-maps",
             "--ligand",
             "--mode",
             "--backend",
@@ -584,13 +636,23 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
         ],
         &[],
     )?;
+    if options.values.contains_key("--ad4-maps") {
+        options
+            .values
+            .entry("--scoring".to_string())
+            .or_insert_with(|| "ad4".to_string());
+        options
+            .values
+            .entry("--mode".to_string())
+            .or_insert_with(|| "grid".to_string());
+    }
     let path = |key: &str| {
         options
             .values
             .get(key)
             .ok_or_else(|| CliError::usage(format!("score-complex requires {key} PATH")))
     };
-    let (receptor_path, ligand_path) = (path("--receptor")?, path("--ligand")?);
+    let ligand_path = path("--ligand")?;
     let mode = options.choice("--mode", "direct", &["direct", "grid"])?;
     let scoring = options.choice(
         "--scoring",
@@ -605,6 +667,26 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
             "--ferrum-features applies only to --scoring ferrum-s1",
         ));
     }
+    if let Some(prefix) = options.values.get("--ad4-maps") {
+        if scoring != "ad4" || mode != "grid" || resolved.request.backend != Backend::Cpu {
+            return Err(CliError::usage("--ad4-maps requires CPU grid AD4 scoring"));
+        }
+        if ["--spacing", "--receptor"]
+            .iter()
+            .any(|k| options.values.contains_key(*k))
+        {
+            return Err(CliError::usage(
+                "--ad4-maps supplies the receptor potential and its fixed grid spacing",
+            ));
+        }
+        return ad4_maps::score(
+            prefix,
+            &load_molecule(ligand_path)?,
+            options.triple("--center")?,
+            options.triple("--size")?,
+        );
+    }
+    let receptor_path = path("--receptor")?;
     if scoring == "ferrum-s1" {
         if ["--spacing", "--center", "--size"]
             .iter()
@@ -634,7 +716,11 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
         }
         let receptor = load_molecule(receptor_path)?;
         let ligand = load_molecule(ligand_path)?;
-        return ferrum_cmd::score(&receptor, &ligand);
+        return ferrum_cmd::score(
+            &receptor,
+            &ligand,
+            (resolved.request.backend == Backend::Cuda).then_some(ordinal),
+        );
     }
     if mode == "direct" && options.values.contains_key("--spacing") {
         return Err(CliError::usage("--spacing applies only to --mode grid"));
@@ -646,7 +732,15 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
     let receptor = load_molecule(receptor_path)?;
     let ligand = load_molecule(ligand_path)?;
     if scoring == "ad4" {
-        return score_complex_ad4(&receptor, &ligand, mode, spacing, center, size);
+        return score_complex_ad4(
+            &receptor,
+            &ligand,
+            mode,
+            spacing,
+            center,
+            size,
+            (resolved.request.backend == Backend::Cuda).then_some(ordinal),
+        );
     }
     let profile = profile.analytic().expect("remaining profiles are analytic");
     let system = build_pose_system(&receptor, &ligand, profile, center, size)?;
@@ -669,9 +763,6 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
                 .breakdown
         }
         (Backend::Cuda, ObjectiveMode::Grid) => {
-            resolved
-                .validate_variable_intra(system.intra_pairs.len())
-                .map_err(|error| CliError::usage(error.to_string()))?;
             let session = fd_cuda::CudaSession::new(ordinal).map_err(CliError::execution)?;
             let (grid, nodes, _) = build_cuda_grid(&session, &system, spacing, profile)
                 .map_err(|(code, message)| CliError { code, message })?;
@@ -679,7 +770,14 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
             cuda_pose_breakdown(&system, &grid, &pose)?
         }
         (Backend::Cuda, ObjectiveMode::Direct) => {
-            unreachable!("capability resolver rejects CUDA direct")
+            let session = fd_cuda::CudaSession::new(ordinal).map_err(CliError::execution)?;
+            let values = fd_cli::cuda_runtime::score_direct_poses(
+                &session,
+                &system,
+                std::slice::from_ref(&pose),
+            )
+            .map_err(|(code, message)| CliError { code, message })?;
+            cuda_energy_breakdown(&values, EvaluationMode::Direct)?
         }
     };
     let score = report_score(
@@ -691,13 +789,20 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
     .map_err(CliError::execution)?;
 
     if resolved.request.backend == Backend::Cuda {
-        println!("CUDA fixed-pose grid scoring");
+        println!("CUDA fixed-pose {mode} scoring");
         println!("backend = cuda");
         println!("precision = fp32");
         println!("device_ordinal = {ordinal}");
         println!("ptx_source = {}", dock::CUDA_PTX_SOURCE);
         println!("ptx_sha256 = {}", fd_cuda::grid_ptx_sha256());
-        println!("kernel_mapping = thread-per-pose");
+        println!(
+            "kernel_mapping = {}",
+            if mode == "grid" {
+                "thread-per-pose"
+            } else {
+                "block-per-pose"
+            }
+        );
         println!("energy_only_evaluations = 1");
         println!("local_optimizer_evaluations = 0");
         println!("local_optimizer_iterations = 0");
@@ -797,6 +902,22 @@ fn build_pose_system(
     center: Option<Vec3>,
     size: Option<Vec3>,
 ) -> Result<MolecularSystem, CliError> {
+    let search_box = ligand_search_box(ligand, center, size)?;
+    build_molecular_system_with_profile(
+        receptor,
+        ligand,
+        search_box,
+        VinaPairScorer::for_profile(profile),
+        profile,
+    )
+    .map_err(|error| CliError::usage(error.to_string()))
+}
+
+fn ligand_search_box(
+    ligand: &PreparedMolecule,
+    center: Option<Vec3>,
+    size: Option<Vec3>,
+) -> Result<SearchBox, CliError> {
     let (low, high) = ligand
         .to_scoring_sites()
         .iter()
@@ -814,19 +935,11 @@ fn build_pose_system(
             },
         );
     let margin = 2.0 * DEFAULT_BOX_MARGIN;
-    let search_box = SearchBox::new(
+    SearchBox::new(
         center.unwrap_or_else(|| (low + high) * 0.5),
         size.unwrap_or_else(|| high - low + Vec3::new(margin, margin, margin)),
     )
-    .map_err(|error| CliError::usage(format!("invalid search box: {error}")))?;
-    build_molecular_system_with_profile(
-        receptor,
-        ligand,
-        search_box,
-        VinaPairScorer::for_profile(profile),
-        profile,
-    )
-    .map_err(|error| CliError::usage(error.to_string()))
+    .map_err(|error| CliError::usage(format!("invalid search box: {error}")))
 }
 
 fn build_cpu_pose_grid(
@@ -859,12 +972,19 @@ fn cuda_pose_breakdown(
 ) -> Result<EnergyBreakdown, CliError> {
     let batch = score_grid_poses(system, grid, std::slice::from_ref(pose))
         .map_err(|(code, message)| CliError { code, message })?;
-    let [energy] = batch.outputs.as_slice() else {
-        return Err(CliError::execution("CUDA pose-grid result count mismatch"));
+    cuda_energy_breakdown(&batch.outputs, EvaluationMode::Grid)
+}
+
+fn cuda_energy_breakdown(
+    outputs: &[fd_cuda::FdPoseEnergyGradOutF32],
+    evaluation_mode: EvaluationMode,
+) -> Result<EnergyBreakdown, CliError> {
+    let [energy] = outputs else {
+        return Err(CliError::execution("CUDA pose result count mismatch"));
     };
     if energy.status != 0 {
         return Err(CliError::execution(
-            "CUDA pose-grid evaluation encountered a singular pair",
+            "CUDA fixed-pose evaluation encountered a singular pair",
         ));
     }
     Ok(EnergyBreakdown {
@@ -873,7 +993,7 @@ fn cuda_pose_breakdown(
         box_penalty: f64::from(energy.box_penalty),
         constraint_penalty: 0.0,
         search_objective: f64::from(energy.total_energy),
-        evaluation_mode: EvaluationMode::Grid,
+        evaluation_mode,
     })
 }
 
@@ -921,6 +1041,7 @@ fn score_complex_ad4(
     spacing: f64,
     center: Option<Vec3>,
     size: Option<Vec3>,
+    cuda_ordinal: Option<i32>,
 ) -> Result<(), CliError> {
     if receptor.provenance.role != MoleculeRole::Receptor {
         return Err(CliError::usage("expected a receptor .fdmol for --receptor"));
@@ -953,7 +1074,30 @@ fn score_complex_ad4(
     let weights = profile.weights();
     let mut grid_nodes = None;
     let mut direct_terms: Option<(Ad4Terms, Ad4Terms)> = None;
-    let intermolecular = if mode == "grid" {
+    let mut gpu_intra = None;
+    let intermolecular = if let Some(ordinal) = cuda_ordinal {
+        let session = fd_cuda::CudaSession::new(ordinal).map_err(CliError::execution)?;
+        let (intra_pairs, _) = fd_chem::ad4::ligand_topology(ligand);
+        let evaluated = fd_cuda::ad4::evaluate_direct(
+            &session,
+            &receptor_sites,
+            &ligand_sites,
+            &intra_pairs,
+            &profile,
+        )
+        .map_err(CliError::execution)?;
+        let weighted = |t: Ad4Terms| Ad4Terms {
+            vdw: t.vdw * weights.vdw,
+            hbond: t.hbond * weights.hbond,
+            elec: t.elec * weights.elec,
+            desolv: t.desolv * weights.desolv,
+        };
+        let sum = |t: Ad4Terms| t.vdw + t.hbond + t.elec + t.desolv;
+        let inter = weighted(evaluated.inter);
+        direct_terms = Some((evaluated.inter, inter));
+        gpu_intra = Some((sum(weighted(evaluated.intra)), intra_pairs.len()));
+        sum(inter)
+    } else if mode == "grid" {
         let mut probe_types = Vec::new();
         for site in &ligand_sites {
             if !probe_types.contains(&site.atom_type) {
@@ -1019,9 +1163,18 @@ fn score_complex_ad4(
         .report_score(intermolecular, torsdof_used)
         .map_err(CliError::execution)?;
 
-    println!(
-        "CPU AutoDock 4.2 molecular scoring reference — not docking or full AutoDock 4.2 parity"
-    );
+    if let Some(ordinal) = cuda_ordinal {
+        println!("CUDA analytic radial AD4 direct scoring");
+        println!("backend = cuda");
+        println!("device_ordinal = {ordinal}");
+        println!("precision = fp32 (fp64 host component sums)");
+        println!("ptx_source = {}", dock::CUDA_PTX_SOURCE);
+        println!("ptx_sha256 = {}", fd_cuda::grid_ptx_sha256());
+        println!("joint_evaluations = 1");
+        println!("local_optimizer_evaluations = 0");
+    } else {
+        println!("CPU AutoDock 4.2 molecular scoring reference — not docking or full AutoDock 4.2 parity");
+    }
     println!("scoring = ad4");
     println!("evaluation_mode = {mode}");
     println!("pose = identity");
@@ -1057,6 +1210,12 @@ fn score_complex_ad4(
         reported.reported_score
     );
     println!("score_direction = lower-is-better");
+    if let Some((intra, pairs)) = gpu_intra {
+        println!("intramolecular_pairs = {pairs}");
+        println!("intramolecular_ad4_kcal_mol = {intra:.12}");
+        println!("The reported AD4 score uses the intermolecular sum plus torsional entropy.");
+        return Ok(());
+    }
     println!("Caveat: intermolecular pair sum plus torsional entropy only; intramolecular/unbound corrections and AutoGrid smoothing are not applied.");
     println!("No pose was searched or optimized. AD4 is not available in dock/screen and CUDA is not used.");
     Ok(())

@@ -54,16 +54,17 @@ pub struct PhysicalEvaluation {
     pub ligand_gradients: Vec<Vec3>,
 }
 
-#[derive(Clone, Copy)]
-struct ElementParameters {
-    x: f64,
-    depth: f64,
-    radius: f64,
+/// Frozen heavy-element parameters shared by the FP64 and FP32 evaluators.
+#[derive(Clone, Copy, Debug)]
+pub struct ElementParameters {
+    pub x: f64,
+    pub depth: f64,
+    pub radius: f64,
 }
 
 // Frozen ordinary main-group heavy-atom subset of EFF-FF 2.2.0.
 // No metal/obstacle interpretation is inferred from element alone.
-fn parameters(z: u8) -> Result<ElementParameters, EvalError> {
+pub fn parameters(z: u8) -> Result<ElementParameters, EvalError> {
     let (x, depth, radius) = match z {
         5 => (4.083, 0.180, 1.92),
         6 => (3.851, 0.105, 1.70),

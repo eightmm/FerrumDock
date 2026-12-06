@@ -5,9 +5,9 @@
 //! [`Ad4ReceptorGrid`] instead. Both add the same ligand intramolecular pairs,
 //! report a box penalty and the torsional penalty apart from the raw energy,
 //! and project `dE/dx` through [`MolecularKinematics`] (exact SO(3) left
-//! Jacobian away from a [`LocalChart`] origin). Nothing here is AutoGrid
-//! parity: smoothing, upstream map files and unbound-state corrections are
-//! not applied.
+//! Jacobian away from a [`LocalChart`] origin). [`Ad4ImportedMapPoseEvaluator`]
+//! samples supplied AutoGrid files. Intramolecular terms remain the analytic
+//! radial reference across all three evaluators.
 //!
 //! Definitions. `energy() = inter + intra` (weighted, kcal/mol, pair model
 //! only); `search_objective() = energy() + box_penalty`;
@@ -16,6 +16,7 @@
 //! the pose and so has no gradient. The grid mode has no per-term inter
 //! components: its maps are pre-weighted sums.
 use crate::ad4::{Ad4AtomType, Ad4Profile, Ad4Site, Ad4Terms, Ad4Weights};
+use crate::ad4_map::Ad4MapSet;
 use crate::{Ad4ReceptorGrid, SearchBox};
 use fd_core::{EvalError, LocalChart, MolecularKinematics, Pose, Vec3};
 use std::collections::BTreeSet;
@@ -166,6 +167,7 @@ impl Ad4Scratch {
 pub enum Ad4EvaluationMode {
     Direct,
     Grid,
+    ImportedAutoGrid,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -403,21 +405,7 @@ impl Ad4GridPoseEvaluator {
                 "AD4 grid was built with a different profile than the ligand model",
             ));
         }
-        let (low, high) = grid.bounds();
-        let (box_low, box_high) = (model.search_box.min_corner(), model.search_box.max_corner());
-        // Tolerate rounding of the lattice corner arithmetic only.
-        let slack = 1e-9 * (1.0 + high.norm());
-        let covers = low.x <= box_low.x + slack
-            && low.y <= box_low.y + slack
-            && low.z <= box_low.z + slack
-            && high.x >= box_high.x - slack
-            && high.y >= box_high.y - slack
-            && high.z >= box_high.z - slack;
-        if !covers {
-            return Err(EvalError::InvalidInput(
-                "AD4 grid does not cover the search box",
-            ));
-        }
+        validate_box_coverage(&model, grid.bounds())?;
         Ok(Self { model, grid })
     }
 
@@ -435,19 +423,14 @@ impl Ad4GridPoseEvaluator {
         pose: &Pose,
         scratch: &mut Ad4Scratch,
     ) -> Result<Ad4PoseEvaluation, EvalError> {
-        evaluate_pose(
+        evaluate_grid_pose(
             &self.model,
             Ad4EvaluationMode::Grid,
             pose,
             scratch,
-            |posed, gradients| {
-                let mut energy = 0.0;
-                for (i, site) in posed.iter().enumerate() {
-                    let value = self.grid.evaluate_site(site)?;
-                    energy += value.energy;
-                    gradients[i] = gradients[i] + value.gradient;
-                }
-                Ok((energy, None))
+            |site| {
+                let value = self.grid.evaluate_site(site)?;
+                Ok((value.energy, value.gradient))
             },
         )
     }
@@ -463,5 +446,101 @@ impl Ad4GridPoseEvaluator {
         evaluate_chart(chart, z, scratch, score_out, objective_out, |p, s| {
             self.evaluate(p, s)
         })
+    }
+}
+
+fn validate_box_coverage(
+    model: &Ad4LigandModel,
+    (low, high): (Vec3, Vec3),
+) -> Result<(), EvalError> {
+    let (box_low, box_high) = (model.search_box.min_corner(), model.search_box.max_corner());
+    // Tolerate rounding of the lattice corner arithmetic only.
+    let slack = 1e-9 * (1.0 + high.norm());
+    let covers = low.x <= box_low.x + slack
+        && low.y <= box_low.y + slack
+        && low.z <= box_low.z + slack
+        && high.x >= box_high.x - slack
+        && high.y >= box_high.y - slack
+        && high.z >= box_high.z - slack;
+    if !covers {
+        return Err(EvalError::InvalidInput(
+            "AD4 grid does not cover the search box",
+        ));
+    }
+    Ok(())
+}
+
+fn evaluate_grid_pose(
+    model: &Ad4LigandModel,
+    mode: Ad4EvaluationMode,
+    pose: &Pose,
+    scratch: &mut Ad4Scratch,
+    sample: impl Fn(&Ad4Site) -> Result<(f64, Vec3), EvalError>,
+) -> Result<Ad4PoseEvaluation, EvalError> {
+    evaluate_pose(model, mode, pose, scratch, |posed, gradients| {
+        let mut energy = 0.0;
+        for (site, gradient) in posed.iter().zip(gradients) {
+            let (e, g) = sample(site)?;
+            energy += e;
+            *gradient = g;
+        }
+        Ok((energy, None))
+    })
+}
+
+/// Imported AutoGrid 4 preweighted affinity, electrostatic and desolvation
+/// maps, plus the same analytic variable ligand pairs as the direct evaluator.
+#[derive(Clone, Debug)]
+pub struct Ad4ImportedMapPoseEvaluator {
+    model: Ad4LigandModel,
+    maps: Ad4MapSet,
+}
+
+impl Ad4ImportedMapPoseEvaluator {
+    pub fn new(model: Ad4LigandModel, maps: Ad4MapSet) -> Result<Self, EvalError> {
+        if model.sites.iter().any(|s| !maps.has_affinity(s.atom_type)) {
+            return Err(EvalError::InvalidInput(
+                "imported AutoGrid set lacks a ligand affinity channel",
+            ));
+        }
+        validate_box_coverage(&model, maps.bounds())?;
+        Ok(Self { model, maps })
+    }
+
+    pub fn evaluate(
+        &self,
+        pose: &Pose,
+        scratch: &mut Ad4Scratch,
+    ) -> Result<Ad4PoseEvaluation, EvalError> {
+        evaluate_grid_pose(
+            &self.model,
+            Ad4EvaluationMode::ImportedAutoGrid,
+            pose,
+            scratch,
+            |site| {
+                let value = self
+                    .maps
+                    .evaluate(site.atom_type, site.charge, site.position)?;
+                Ok((value.energy, value.gradient))
+            },
+        )
+    }
+
+    pub fn evaluate_chart(
+        &self,
+        chart: &LocalChart,
+        z: &[f64],
+        scratch: &mut Ad4Scratch,
+        score_out: &mut [f64],
+        objective_out: &mut [f64],
+    ) -> Result<Ad4PoseEvaluation, EvalError> {
+        evaluate_chart(
+            chart,
+            z,
+            scratch,
+            score_out,
+            objective_out,
+            |pose, scratch| self.evaluate(pose, scratch),
+        )
     }
 }
