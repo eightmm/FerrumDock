@@ -244,9 +244,13 @@ bits in projections. A scope records either ascending logical start, candidate
 ordinal and retry, or ascending producer-supplied tie ordinal. Producer
 ordinals encode the producer comparator independently of final rank. The
 validator checks the declared order and rejects duplicate tie keys among tied
-members. Runtime adapters still need to carry the source comparator data and
-map producer fields into the registry. Validation consumes the scores without
-recomputing any scoring or reporting formula.
+members. No runtime producer adapter is currently wired to this registry, so
+no writer may emit `ProducerOrder` until an adapter carries the source
+comparator data and tests its mapping against the producer's independent tie
+comparator. The validator checks declared ordinal ordering and duplicate keys.
+An adapter test must also establish that the producer comparator determines the
+ordinals.
+Validation consumes scores without recomputing any scoring or reporting formula.
 
 ## A05: Golden test contract
 

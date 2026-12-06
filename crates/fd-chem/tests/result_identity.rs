@@ -608,6 +608,8 @@ fn local_lineage_scores_and_ranks_preserve_ownership_and_availability() {
         },
     ];
     validate(&[task], &tied_poses, &[producer_scope], &producer_ties).unwrap();
+    // Both candidates have the same known score (including signed-zero numeric tie)
+    // and this ordinal duplicates the other member's producer comparator key.
     let duplicate_tie = Rank {
         producer_tie_ordinal: Some(3),
         ..producer_ties[0]
@@ -921,6 +923,35 @@ fn local_lineage_scores_and_ranks_preserve_ownership_and_availability() {
         .is_err());
     }
 
+    let mut vina_not_applicable = vina_components(zero);
+    vina_not_applicable
+        .iter_mut()
+        .find(|term| term.name == "reported_torsdof")
+        .unwrap()
+        .value = Availability::NotApplicable;
+    let vina_unavailable_evaluation = Evaluation {
+        components: &vina_not_applicable,
+        ..evaluation
+    };
+    let vina_null_projection = Pose {
+        evaluations: &[vina_unavailable_evaluation],
+        projection: Some(ScoreProjection {
+            component: "reported_torsdof",
+            value: None,
+            ..refined.projection.unwrap()
+        }),
+        ..refined
+    };
+    validate(&[task], &[searched, vina_null_projection], &[], &[]).unwrap();
+    let vina_zero_projection = Pose {
+        projection: Some(ScoreProjection {
+            value: Some(0.0),
+            ..vina_null_projection.projection.unwrap()
+        }),
+        ..vina_null_projection
+    };
+    assert!(validate(&[task], &[searched, vina_zero_projection], &[], &[]).is_err());
+
     let score = Task {
         operation: Operation::Score,
         ..task
@@ -1144,6 +1175,73 @@ fn term_registry_validates_native_profiles_modes_and_availability() {
         row.remove(index);
         assert!(validate(profile, mode, &row).is_err());
     }
+
+    let mut s1_components: Vec<_> = score_term_registry("ferrum-s1", Direct)
+        .unwrap()
+        .filter(|term| term.required)
+        .map(|term| ScoreComponent {
+            name: term.id,
+            unit: term.unit,
+            value: if term.availability == TermAvailability::Unsupported {
+                Availability::Unsupported
+            } else {
+                Availability::Known(0.0)
+            },
+            reason: None,
+        })
+        .collect();
+    let partial_term = s1_components
+        .iter_mut()
+        .find(|term| term.name == "pi_stacking")
+        .unwrap();
+    partial_term.value = Availability::Unsupported;
+    let projection = ScoreProjection {
+        evaluation: 0,
+        component: "pi_stacking",
+        value: None,
+    };
+    let s1_pose = Pose {
+        key,
+        parent: None,
+        actual_receptor: receptor_conf.id(),
+        geometry: ligand_conf.id(),
+        evaluations: &[Evaluation {
+            kind: EvaluationKind {
+                scorer: ScorerIdentity {
+                    profile: "ferrum-s1",
+                    version: "v1",
+                    parameters: &parameters,
+                },
+                mode: Direct,
+                precision: Precision::Fp64,
+                stage: "fixed-pose",
+                direction: ScoreDirection::LowerIsBetter,
+                unit: ScoreUnit::KcalPerMol,
+                reference_policy: "fixed-pose",
+                reference: Availability::NotApplicable,
+            },
+            geometry: EvaluatedGeometry::Known(ligand_conf.id()),
+            components: &s1_components,
+        }],
+        projection: Some(projection),
+    };
+    validate_chunk(&topologies, &conformers, &[task], &[s1_pose], &[], &[]).unwrap();
+    let s1_zero_projection = Pose {
+        projection: Some(ScoreProjection {
+            value: Some(0.0),
+            ..projection
+        }),
+        ..s1_pose
+    };
+    assert!(validate_chunk(
+        &topologies,
+        &conformers,
+        &[task],
+        &[s1_zero_projection],
+        &[],
+        &[]
+    )
+    .is_err());
 
     for (profile, mode) in [
         ("unregistered", Direct),
