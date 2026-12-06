@@ -66,3 +66,45 @@ class Qualification(unittest.TestCase):
         summary = scaling.summarize(trials)
         self.assertEqual(summary[1]["efficiency"], 0.8)
         self.assertEqual(summary[3]["efficiency"], 0.75)
+
+    def test_cpu_smoke_requires_explicit_binary_and_never_discovers_devices(self):
+        import argparse
+        args = argparse.Namespace(binary=None, cpu_threads=1)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "explicit --binary"):
+                scaling.cpu_smoke(args, Path(tmp), {})
+
+    def test_cpu_audit_rejects_dropped_rows_and_tampered_artifacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            planned = scaling.cpu_tasks()[:1]
+            output = root / "screen"
+            output.mkdir()
+            directory = output / "tasks" / planned[0]["task_id"]
+            directory.mkdir(parents=True)
+            artifacts = []
+            for name in scaling.ARTIFACTS:
+                artifact = directory / name
+                artifact.write_text("pinned artifact", encoding="utf-8")
+                artifacts.append(dict(path=name, sha256=scaling.digest(artifact)))
+            scaling.write_json(directory / "manifest.json", {
+                "status": "completed", "configuration": {"backend": "cpu", "seed": planned[0]["seed"]},
+                "cuda_execution": None, "effort": {"total_evaluations": 1}, "artifacts": artifacts,
+            })
+            row = dict(task_id=planned[0]["task_id"], seed=planned[0]["seed"], status="completed",
+                       total_evaluations=1, modes_written=1, total_ms=1.0)
+            accounting = dict(tasks_total=1, completed=1, failed=0, cancelled=0,
+                              pipeline_drained=True, credits_released=True)
+            batch = dict(configuration=dict(backend="cpu", devices=0), accounting=accounting, tasks=[row])
+            scaling.write_json(output / "batch_manifest.json", batch)
+            result, _, _ = scaling.audit_cpu(output, planned)
+            self.assertEqual(result["accounting"]["completed"], 1)
+            batch["tasks"] = []
+            scaling.write_json(output / "batch_manifest.json", batch)
+            with self.assertRaisesRegex(ValueError, "accounting incomplete|terminal task"):
+                scaling.audit_cpu(output, planned)
+            batch["tasks"] = [row]
+            scaling.write_json(output / "batch_manifest.json", batch)
+            (directory / scaling.ARTIFACTS[0]).write_text("tampered", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "artifact|manifest"):
+                scaling.audit_cpu(output, planned)

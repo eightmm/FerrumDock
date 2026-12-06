@@ -23,6 +23,36 @@ Build a small documented shell/Python orchestration harness only outside the Rus
 - Operator run directory includes binary/source/PTX digests, driver, exact argv/env allowlist, resource allocation, input manifest hashes, output schema, timestamps and per-device telemetry. No secrets or raw environment dump. Immutable input list and stable task IDs. Existing output no-clobber/overwrite policies respected.
 - Document independent CPU preparation, prepared-only run, smoke validation, restart from verified journal, artifact verification, failure troubleshooting and supported matrix. No implicit download/install or external model.
 
+The bounded Linux CPU rehearsal is available without changing the existing GPU
+scaling path:
+
+```sh
+python3 -B benchmarks/screen_scaling.py --cpu-smoke --binary "$fd" --out "$RUN_ROOT/cpu-smoke"
+python3 -B benchmarks/ops_qualification.py --mode smoke --input "$RUN_ROOT/cpu-smoke/ops-evidence.json"
+python3 -B benchmarks/ops_qualification.py --mode smoke --input "$RUN_ROOT/cpu-smoke/ops-evidence.json" --require-live-gpu
+```
+
+The runner requires an explicit executable, exercises four mixed pinned
+prepared complexes on CPU, audits ordered terminal rows, drained pipeline,
+released credits and native artifact hashes, and records measured whole-process
+wall time, wait4 process peak RSS, native per-task `total_ms`, and exact task
+identities. A second isolated launch intentionally uses a missing receptor;
+its classified failure, one-task denominator, wall time, drain and credit state
+are recorded separately in `report.json`. The successful four-task row is what
+the existing smoke auditor can accept; the intentional failure remains visible
+as its own rehearsal record rather than turning the successful evidence into a
+failed gate. `--require-live-gpu` must still reject this CPU-only evidence.
+Native task time is the runtime's prepare + receptor-grid build + search +
+direct-refinement + artifact-write sum; it excludes process startup and
+inter-task pipeline overhead. The process wall time includes startup, screening,
+and shutdown. The separate rehearsal denominator reports all five planned task
+attempts, including the intentional failure.
+Neither path probes CUDA in the CPU runner. The dedicated Linux/glibc test uses
+`LD_DEBUG=libs` for help, version, status and real CPU score-complex, minimize,
+dock and screen commands. It first confirms the trace detects an attempted
+`libcuda.so.1` lookup; environments without glibc loader tracing report that
+capability as absent. This is a no-device-compute test, not GPU qualification.
+
 ## O27-02 — Physical 1/2/4-GPU qualification workload
 
 Use existing prepared complexes and deterministic replicated mixed topology/receptor/ligand tasks (distinct ligand graphs and conformers as available; label replicated/synthetic workload clearly). Include small/large/variable torsion ligands, multiple receptor grids, multi-seed and supported double ensemble separately. Do not acquire new datasets or fit parameters (#40 stays deferred); scientific confirmation beyond smoke is #31.
