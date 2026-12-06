@@ -710,9 +710,10 @@ Pose energy fields use kcal/mol.
 PDBQT writes separate search and refinement remarks, with
 `SEARCH_OBJECTIVE_SEARCH_STAGE` on the `SEARCH_SCORING_PROFILE` line and
 `REFINED_REPORTED_SCORE`, `INTER`, `INTRA`, `BOX_PENALTY` and
-`REFINED_OBJECTIVE` on the `REFINE_PROFILE_ID` line. SDF uses the same
-phase-specific field names as the score table, uppercased and prefixed with
-`FERRUMDOCK_`. Stdout and multi-seed aggregate files give the profile for their
+`REFINED_OBJECTIVE` on the `REFINE_PROFILE_ID` line. SDF uses the score table's
+field names for the phase-specific energies, scorer IDs and
+`refinement_rmsd_delta_angstrom`, uppercased and prefixed with `FERRUMDOCK_`.
+Stdout and multi-seed aggregate files give the profile for their
 best and pooled reported scores as `reported_score_profile_id`.
 The `search_objective`, `SEARCH_OBJ` and `FERRUMDOCK_SEARCH_OBJECTIVE`
 names belong to the existing path without `--refine-scoring`.
