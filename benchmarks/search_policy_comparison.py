@@ -31,8 +31,23 @@ import unittest
 
 ARMS = ("mc-chains-v1", "lga-v1", "csa-v1")
 ARM_NAMES = dict(zip(ARMS, ("MC", "LGA", "CSA")))
+REPLICA_ARMS = ("rebh_noswap", "rebh_swap")
+ARM_NAMES.update(zip(REPLICA_ARMS, ("RE-BH no swap", "RE-BH swap")))
 SELECTIONS = ("common", "native")
 SCHEMA = "fd-search-policy-cpu-v1"
+REPLICA_SCHEMA = "fd-search-policy-cpu-v2"
+REPLICA_CONFIG = {
+    "schema": "fd-replica-bh-diagnostics-v1",
+    "strategy_id": "replica-bh@1",
+    "temperatures_kcal_mol": [0.6, 1.2, 2.4, 4.8],
+    "ladders": 4,
+    "rounds_between_exchanges": 8,
+    "slot_layout": "contiguous_ladders_cold_to_hot",
+    "exchange_pair_schedule": "ladder_local_alternating_even_odd_adjacent",
+    "slot_quota": "quotient_plus_remainder_in_flat_slot_order_no_redistribution",
+    "walker_round_trip": "cold_to_hot_to_cold",
+}
+SKIP_REASONS = ("exhausted", "failed", "cancelled", "partial_round", "invalid")
 COMPLETE_STATUSES = {"ok", "no_common_candidate"}
 STATUSES = COMPLETE_STATUSES | {"search_error", "initialization_deadline_exhausted"}
 TIME_FIELDS = (
@@ -255,6 +270,123 @@ def budget_value(run, mode):
     return run["evaluation_cap"] if mode == "evaluations" else run["time_budget_ms"]
 
 
+def validate_reference_diagnostics(run, protocol):
+    label = run["run_id"] + ".reference_diagnostics"
+    d = run.get("reference_diagnostics")
+    require(isinstance(d, dict), label + ": missing reference diagnostics")
+    basins = integer(d.get("unique_reference_basins"), label + ".unique_reference_basins")
+    common = run["common_output"]
+    require(basins <= run["common_pool_count"] and min(basins, protocol["top_k"]) == common["returned_count"],
+            label + ": inconsistent full-pool basin count")
+    spent = run["measured_joint_evaluations"]
+    initial = d.get("initial_joint_evaluations")
+    if run["initial_starts_observed"] == protocol["starts"]:
+        require(integer(initial, label + ".initial_joint_evaluations") <= spent, label + ": excess initial work")
+        number(run.get("initial_local_phase_ms"), label + ".initial_local_phase_ms", 0)
+    else:
+        require(initial is None, label + ": a partial initialization has no phase completion work")
+    baseline = d.get("initial_best_objective_kcal_mol")
+    if baseline is not None:
+        number(baseline, label + ".initial_best_objective_kcal_mol")
+        require(run["initial_starts_observed"] > 0 and basins > 0, label + ": initial best has no captured outcome")
+    first, last = d.get("first_new_best"), d.get("last_new_best")
+    require((first is None) == (last is None), label + ": incomplete first/last improvement pair")
+    for event in (first, last):
+        if event is None:
+            continue
+        require(isinstance(event, dict) and baseline is not None and initial is not None,
+                label + ": improvement lacks a completed initialization baseline")
+        objective = number(event.get("reference_objective_kcal_mol"), label + ".improvement.objective")
+        require(objective < baseline, label + ": event does not improve on initialization")
+        ordinal = integer(event.get("observer_ordinal"), label + ".improvement.ordinal", protocol["starts"])
+        require(ordinal < run["local_solves"], label + ": improvement ordinal exceeds local solves")
+        work = integer(event.get("joint_evaluations"), label + ".improvement.joint_evaluations", initial + 1)
+        time = number(event.get("search_elapsed_ms"), label + ".improvement.search_elapsed_ms", run["initial_local_phase_ms"])
+        require(work <= spent and time <= run["search_ms"], label + ": improvement exceeds observed work or time")
+    if last is not None:
+        require(first == last or (
+            first["observer_ordinal"] < last["observer_ordinal"]
+            and first["joint_evaluations"] < last["joint_evaluations"]
+            and first["search_elapsed_ms"] <= last["search_elapsed_ms"]
+            and first["reference_objective_kcal_mol"] > last["reference_objective_kcal_mol"]
+        ), label + ": first and last improvement order is inconsistent")
+        close(last["reference_objective_kcal_mol"], common["top1_objective_kcal_mol"], label + ".last_new_best")
+        origin_work, origin_time = last["joint_evaluations"], last["search_elapsed_ms"]
+    elif baseline is not None and initial is not None:
+        close(baseline, common["top1_objective_kcal_mol"], label + ".initial_best")
+        origin_work, origin_time = initial, run["initial_local_phase_ms"]
+    else:
+        origin_work, origin_time = None, None
+    stagnant = d.get("stagnation_joint_evaluations")
+    if origin_work is None:
+        require(stagnant is None, label + ": stagnation has no baseline")
+    else:
+        require(integer(stagnant, label + ".stagnation_joint_evaluations") == spent - origin_work,
+                label + ": incorrect stagnation work")
+    close(d.get("stagnation_ms"), None if origin_time is None else run["search_ms"] - origin_time,
+          label + ".stagnation_ms")
+    cost = number(d.get("post_search_diagnostics_ms"), label + ".post_search_diagnostics_ms", 0)
+    require(cost <= run["metric_and_candidate_serialization_ms"], label + ": diagnostic time exceeds metric time")
+
+
+def validate_replica_diagnostics(run):
+    label = run["run_id"] + ".replica_bh"
+    d = run.get("replica_bh")
+    require(isinstance(d, dict), label + ": missing replica diagnostics")
+    enabled = boolean(d.get("exchange_enabled"), label + ".exchange_enabled")
+    require(enabled == (run["strategy"] == "rebh_swap"), label + ": exchange setting disagrees with arm")
+    require(run.get("resolved_native_policy") == f"replica-bh@1 exchange_enabled={str(enabled).lower()}",
+            label + ": resolved strategy ID disagrees with the configured controller")
+    work = d.get("work")
+    require(isinstance(work, dict), label + ": missing counted work receipt")
+    joint, energy_only, other, unresolved = (
+        integer(work.get(key), label + ".work." + key)
+        for key in ("known_joint_evaluations", "known_energy_only_evaluations",
+                    "known_other_evaluations", "unresolved_evaluations")
+    )
+    indeterminate = boolean(work.get("indeterminate"), label + ".work.indeterminate")
+    exact = boolean(work.get("exact"), label + ".work.exact")
+    require(exact == (not indeterminate and unresolved == 0), label + ": invalid work exactness")
+    require(joint + energy_only + other + unresolved <= run["evaluation_cap"],
+            label + ": controller work and unresolved reservation exceed cap")
+    actual = run["measured_joint_evaluations"]
+    agreement = energy_only == other == 0 and (joint == actual if exact else joint <= actual)
+    require(agreement or run["status"] == "search_error", label + ": counter disagreement reported as successful")
+    exchange = d.get("exchange")
+    require(isinstance(exchange, dict), label + ": missing exchange counters")
+    if run.get("controller_joint_evaluations") is None:
+        require(run["status"] == "search_error" and exchange.get("scope") == "before_fatal_error",
+                label + ": fatal error must retain exchange counters from before failure")
+    else:
+        require(exact and exchange.get("scope") == "through_search_return",
+                label + ": returned controller lacks resolved diagnostics")
+        require(run.get("controller_matches_measured") or run["status"] == "search_error",
+                label + ": incomplete accounting reported as successful")
+    ladders = REPLICA_CONFIG["ladders"]
+    slots = len(REPLICA_CONFIG["temperatures_kcal_mol"])
+    for key in ("edge_attempts", "edge_accepts"):
+        matrix = exchange.get(key)
+        require(isinstance(matrix, list) and len(matrix) == ladders, label + "." + key + ": wrong ladder count")
+        for row in matrix:
+            require(isinstance(row, list) and len(row) == slots - 1, label + "." + key + ": wrong edge count")
+            for count in row:
+                integer(count, label + "." + key)
+    trips = exchange.get("walker_round_trips")
+    require(isinstance(trips, list) and len(trips) == ladders * slots, label + ": wrong walker count")
+    for count in trips:
+        integer(count, label + ".walker_round_trips")
+    for ladder, (attempts, accepts) in enumerate(zip(exchange["edge_attempts"], exchange["edge_accepts"])):
+        require(all(a <= n for a, n in zip(accepts, attempts)), label + ": edge accepts exceed attempts")
+        require(sum(trips[ladder * slots:(ladder + 1) * slots]) <= min(accepts),
+                label + ": round trips exceed available accepted exchanges")
+    skipped = exchange.get("skipped_pairs")
+    require(isinstance(skipped, dict) and set(skipped) == set(SKIP_REASONS), label + ": missing exchange skip reasons")
+    for reason, count in skipped.items():
+        integer(count, label + ".skipped_pairs." + reason)
+    require(enabled or not (any(map(sum, exchange["edge_attempts"])) or any(trips) or any(skipped.values())),
+            label + ": no-swap control reports exchange activity")
+
+
 def outcome_signature(run, selections):
     # Times and execution order can differ; accounting, poses and quality cannot
     # differ when only an equal-evaluation timing repetition changes.
@@ -265,7 +397,20 @@ def outcome_signature(run, selections):
         "initial_slots_failed", "initial_attempts", "proposals_attempted", "proposals_local_failure",
         "proposals_infeasible", "common_output", "native_output", "resolved_native_policy",
     )
-    return {"run": {k: run.get(k) for k in fields}, "candidates": selections}
+    signature = {"run": {k: run.get(k) for k in fields}, "candidates": selections}
+    if "replica_bh" in run:
+        signature["replica_bh"] = run["replica_bh"]
+    if "reference_diagnostics" in run:
+        diagnostics = run["reference_diagnostics"]
+        reference = {k: diagnostics[k] for k in (
+            "unique_reference_basins", "initial_best_objective_kcal_mol",
+            "initial_joint_evaluations", "stagnation_joint_evaluations",
+        )}
+        for name in ("first_new_best", "last_new_best"):
+            event = diagnostics.get(name)
+            reference[name] = None if event is None else {k: v for k, v in event.items() if k != "search_elapsed_ms"}
+        signature["reference_diagnostics"] = reference
+    return signature
 
 
 def validate_records(records):
@@ -277,7 +422,15 @@ def validate_records(records):
     require(set(counts) <= {"protocol", "fixture", "cohort", "run", "candidate", "completion"}, "unknown record type")
     require(counts["protocol"] == counts["completion"] == 1, "duplicate protocol or completion")
     p = records[0]
-    require(p.get("schema") == SCHEMA, "unsupported schema")
+    require(p.get("schema") in (SCHEMA, REPLICA_SCHEMA), "unsupported schema")
+    replica_protocol = p["schema"] == REPLICA_SCHEMA
+    arms = ARMS
+    if replica_protocol:
+        arms = tuple(unique(p.get("arms"), "protocol.arms"))
+        require(all(arm in ARMS + REPLICA_ARMS for arm in arms) and any(arm in REPLICA_ARMS for arm in arms),
+                "replica protocol requires at least one declared replica arm")
+        require(p.get("replica_bh") == REPLICA_CONFIG, "unsupported replica controller configuration")
+        require(p.get("reference_refinement") == "none_search_only_smoke", "unsupported reference refinement protocol")
     require(isinstance(p.get("source_revision"), str) and p["source_revision"], "missing source revision")
     digest(p.get("harness_source_sha256"), "protocol.harness_source_sha256")
     complexes = unique(p.get("complexes"), "protocol.complexes")
@@ -287,6 +440,10 @@ def validate_records(records):
         integer(seed, "seed")
     for key in ("starts", "local_evaluations", "local_max_iterations", "repeats", "top_k", "grid_threads"):
         integer(p.get(key), "protocol." + key, 1)
+    if replica_protocol:
+        require(p["starts"] == REPLICA_CONFIG["ladders"] * len(REPLICA_CONFIG["temperatures_kcal_mol"]),
+                "replica slot count disagrees with protocol")
+        close(p.get("cluster_cutoff_angstrom"), 2.0, "protocol.cluster_cutoff_angstrom")
     close(p.get("success_rmsd_angstrom"), 2.0, "protocol.success_rmsd_angstrom")
     require(p.get("max_init_retries") == 0, "initial retries would invalidate shared-start comparison")
     mode = p.get("budget_mode", "evaluations")
@@ -299,7 +456,7 @@ def validate_records(records):
         for deadline in budgets:
             require(number(deadline, "time budget", 0) > 0, "time budget must be positive")
         require(caps == [p.get("time_evaluation_cap")], "time mode must have one declared safety evaluation cap")
-    expected = set(itertools.product(complexes, seeds, budgets, range(p["repeats"]), ARMS))
+    expected = set(itertools.product(complexes, seeds, budgets, range(p["repeats"]), arms))
     require(integer(p.get("expected_runs"), "protocol.expected_runs") == len(expected), "declared expected_runs is inconsistent")
     fixtures, cohorts, runs = {}, {}, {}
     candidates = collections.defaultdict(lambda: {s: [] for s in SELECTIONS})
@@ -360,8 +517,8 @@ def validate_records(records):
             except ValueError as error:
                 raise ValidationError(run_id + ": invalid deadline in run_id") from error
         order = integer(run.get("execution_order"), run_id + ".execution_order")
-        expected_arm = ARMS[(seeds.index(seed) + budgets.index(value) + repeat + order) % 3]
-        require(order < 3 and expected_arm == arm, run_id + ": arm rotation does not match protocol")
+        expected_arm = arms[(seeds.index(seed) + budgets.index(value) + repeat + order) % len(arms)]
+        require(order < len(arms) and expected_arm == arm, run_id + ": arm rotation does not match protocol")
         require(run.get("status") in STATUSES, run_id + ": missing terminal status")
         cohort = cohorts[name, seed]
         require(run.get("cohort_sha256") == cohort["cohort_sha256"], run_id + ": cohort mismatch")
@@ -444,6 +601,12 @@ def validate_records(records):
         require(run["common_output"]["returned_count"] <= run["common_pool_count"], run_id + ": output exceeds captured pool")
         if run["status"] in COMPLETE_STATUSES:
             require((run["status"] == "ok") == (run["common_output"]["returned_count"] > 0), run_id + ": incorrect output status")
+        if replica_protocol:
+            validate_reference_diagnostics(run, p)
+            if arm in REPLICA_ARMS:
+                validate_replica_diagnostics(run)
+            else:
+                require("replica_bh" not in run, run_id + ": unexpected replica diagnostics on a legacy arm")
         units[name, seed, value, arm].append(run)
     require(actual == expected, f"missing planned runs: {len(expected - actual)} (present {len(actual)}/{len(expected)})")
     for key, repeats in units.items():
@@ -454,7 +617,7 @@ def validate_records(records):
             for repeated in repeats[1:]:
                 require(outcome_signature(repeated, candidates[repeated["run_id"]]) == signature,
                         f"{key}: equal-evaluation repeat changed quality, coordinates or accounting")
-    return {"protocol": p, "mode": mode, "budgets": budgets, "fixtures": fixtures,
+    return {"protocol": p, "mode": mode, "budgets": budgets, "arms": arms, "fixtures": fixtures,
             "cohorts": cohorts, "runs": runs, "candidates": candidates, "units": units,
             "record_counts": dict(counts)}
 
@@ -519,8 +682,58 @@ LIMITATIONS = [
 ]
 
 
+def summarize_reference(runs):
+    observations = [r["reference_diagnostics"] for r in runs]
+    first = [d["first_new_best"] for d in observations if d["first_new_best"] is not None]
+    return {
+        "observations": len(observations),
+        "unique_reference_basins": stats(d["unique_reference_basins"] for d in observations),
+        "first_new_best_search_elapsed_ms": stats(d["search_elapsed_ms"] for d in first),
+        "first_new_best_joint_evaluations": stats(d["joint_evaluations"] for d in first),
+        "stagnation_ms": stats(d["stagnation_ms"] for d in observations if d["stagnation_ms"] is not None),
+        "stagnation_joint_evaluations": stats(d["stagnation_joint_evaluations"] for d in observations
+                                             if d["stagnation_joint_evaluations"] is not None),
+        "post_search_diagnostics_ms": stats(d["post_search_diagnostics_ms"] for d in observations),
+    }
+
+
+def summarize_exchanges(exchanges):
+    if not exchanges:
+        return {"exchange_observations": 0}
+    ladders = REPLICA_CONFIG["ladders"]
+    slots = len(REPLICA_CONFIG["temperatures_kcal_mol"])
+    summary = {
+        "exchange_observations": len(exchanges),
+        "skipped_pairs": {reason: sum(d["skipped_pairs"][reason] for d in exchanges) for reason in SKIP_REASONS},
+        "walker_round_trips": [sum(d["walker_round_trips"][walker] for d in exchanges)
+                               for walker in range(ladders * slots)],
+    }
+    for key in ("edge_attempts", "edge_accepts"):
+        summary[key] = [[sum(d[key][ladder][edge] for d in exchanges) for edge in range(slots - 1)]
+                        for ladder in range(ladders)]
+    return summary
+
+
+def summarize_replica(runs):
+    observations = [r["replica_bh"] for r in runs]
+    exchanges = collections.defaultdict(list)
+    for diagnostic in observations:
+        exchange = diagnostic["exchange"]
+        exchanges[exchange["scope"]].append(exchange)
+    summary = summarize_exchanges(exchanges["through_search_return"])
+    summary.update(
+        exchange_before_fatal_error=summarize_exchanges(exchanges["before_fatal_error"]),
+        indeterminate_work_observations=sum(d["work"]["indeterminate"] for d in observations),
+        inexact_work_observations=sum(not d["work"]["exact"] for d in observations),
+        unresolved_evaluations=sum(d["work"]["unresolved_evaluations"] for d in observations),
+    )
+    return summary
+
+
 def aggregate(audit):
     p, mode = audit["protocol"], audit["mode"]
+    arms = audit["arms"]
+    replica_protocol = p["schema"] == REPLICA_SCHEMA
     unit_records, groups = [], []
     for (name, seed, budget, arm), repeats in sorted(audit["units"].items()):
         observations = repeats[:1] if mode == "evaluations" else repeats
@@ -533,8 +746,12 @@ def aggregate(audit):
             "time_ms": {key: stats(r[key] for r in repeats) for key in TIME_FIELDS},
             "actual_joint_evaluations": stats(r["measured_joint_evaluations"] for r in repeats),
         })
+        if replica_protocol:
+            unit_records[-1]["reference_diagnostics"] = summarize_reference(repeats)
+            if arm in REPLICA_ARMS:
+                unit_records[-1]["replica_bh"] = summarize_replica(observations)
     for budget in audit["budgets"]:
-        for arm in ARMS:
+        for arm in arms:
             units = [u for u in unit_records if u["budget_value"] == budget and u["strategy"] == arm]
             all_runs = [audit["runs"][rid] for u in units for rid in u["run_ids"]]
             observations = [audit["runs"][rid] for u in units for rid in u["quality_observation_run_ids"]]
@@ -556,6 +773,10 @@ def aggregate(audit):
                 "controller_accounting_unavailable_all_runs": sum(r.get("controller_matches_measured") is None for r in all_runs),
                 "incomplete_observed_initial_cohorts_all_runs": sum(not r["initial_starts_match"] for r in all_runs),
             }
+            if replica_protocol:
+                group["reference_diagnostics"] = summarize_reference(all_runs)
+                if arm in REPLICA_ARMS:
+                    group["replica_bh"] = summarize_replica(observations)
             if mode == "search_time":
                 group["deadline"] = {
                     "overshoot_ms": stats(r["deadline_overshoot_ms"] for r in all_runs),
@@ -570,22 +791,36 @@ def aggregate(audit):
             groups.append(group)
     paired = []
     index = {(u["complex"], u["seed"], u["budget_value"], u["strategy"]): u for u in unit_records}
+    references = [(arm, ARMS[0]) for arm in arms if arm != ARMS[0]] if ARMS[0] in arms else []
+    if all(arm in arms for arm in REPLICA_ARMS):
+        references.append(("rebh_swap", "rebh_noswap"))
     for budget in audit["budgets"]:
-        for arm in ARMS[1:]:
-            pairs = [(index[c, s, budget, ARMS[0]], index[c, s, budget, arm]) for c in p["complexes"] for s in p["seeds"]]
+        for arm, reference in references:
+            pairs = [(index[c, s, budget, reference], index[c, s, budget, arm])
+                     for c in p["complexes"] for s in p["seeds"]]
             ratios = [b["time_ms"]["search_plus_selection_ms"]["median"] / a["time_ms"]["search_plus_selection_ms"]["median"]
                       for a, b in pairs if a["time_ms"]["search_plus_selection_ms"]["median"] > 0]
+            ratio_key = "search_plus_selection_time_ratio_to_mc" if reference == ARMS[0] else "search_plus_selection_time_ratio"
             paired.append({
-                "budget_value": budget, "strategy": arm, "reference_strategy": ARMS[0],
-                "paired_seed_units": len(pairs), "search_plus_selection_time_ratio_to_mc": stats(ratios),
+                "budget_value": budget, "strategy": arm, "reference_strategy": reference,
+                "paired_seed_units": len(pairs), ratio_key: stats(ratios),
                 "common_graph_top1_success_rate_difference": statistics.mean(
                     b["quality"]["common"]["success"]["graph_top1_success"]["rate"]
                     - a["quality"]["common"]["success"]["graph_top1_success"]["rate"] for a, b in pairs),
                 "pairs_with_any_noncomplete_quality_observation": sum(
                     any(status not in COMPLETE_STATUSES for u in (a, b) for status in u["status_counts"]) for a, b in pairs),
             })
+    limitations = LIMITATIONS
+    if replica_protocol:
+        limitations = LIMITATIONS + [
+            "The replica comparison is search-only. The proposed common final reference-refinement reserve is absent.",
+            "Basin counts use objective-ordered greedy clustering over the entire captured pool and depend on the retained-graph RMSD threshold. The audit checks count bounds against the saved common output.",
+            "Reference diagnostics describe observed progress, including partial runs. Times and basin summaries include timing repeats. Exchange totals use the quality observations for each budget mode.",
+            "Exchange counters collected before a fatal error remain available in a separate subtotal. The failed run remains in the quality denominator.",
+        ]
     return {
-        "summary_schema": "fd-search-policy-comparison-v1", "protocol": p,
+        "summary_schema": "fd-search-policy-comparison-v2" if replica_protocol else "fd-search-policy-comparison-v1",
+        "protocol": p,
         "validation": {"complete": True, "record_counts": audit["record_counts"],
                        "expected_runs": p["expected_runs"], "validated_runs": len(audit["runs"]),
                        "paired_seed_arm_units": len(unit_records), "candidate_rmsd_recomputed": True,
@@ -595,7 +830,7 @@ def aggregate(audit):
         "quality_repeat_policy": "one verified deterministic outcome per complex/seed/budget/arm" if mode == "evaluations"
         else "all deadline repetitions retained; same complex/seed repetitions are dependent observations",
         "success_denominator_policy": "all planned quality observations; noncomplete terminal statuses count as failures",
-        "groups": groups, "paired_comparisons": paired, "units": unit_records, "limitations": LIMITATIONS,
+        "groups": groups, "paired_comparisons": paired, "units": unit_records, "limitations": limitations,
     }
 
 
@@ -606,7 +841,9 @@ def format_rate(value):
 def markdown(summary):
     p = summary["protocol"]
     mode = p.get("budget_mode", "evaluations")
-    lines = ["# MC / LGA / CSA CPU search comparison", "",
+    replica_protocol = p["schema"] == REPLICA_SCHEMA
+    title = " / ".join(ARM_NAMES[arm] for arm in p["arms"]) if replica_protocol else "MC / LGA / CSA"
+    lines = [f"# {title} CPU search comparison", "",
              f"Validated **{p['expected_runs']} / {p['expected_runs']} planned runs**, "
              f"{len(p['complexes'])} structures, {len(p['seeds'])} seeds, {p['repeats']} repetitions.", "",
              f"Source revision: {p['source_revision']}. Harness SHA-256: {p['harness_source_sha256']}.", "",
@@ -646,6 +883,24 @@ def markdown(summary):
                 d = group["deadline"]
                 lines.append(f"| {ARM_NAMES[group['strategy']]} | {d['overshoot_ms']['median']:.3f} / {d['overshoot_ms']['max']:.3f} | "
                              f"{d['initialization_interrupted_runs']} | {d['evaluation_safety_cap_reached_runs']} |")
+        if replica_protocol:
+            lines += ["", "| Arm | Median distinct basins | First improvement runs | Median first improvement ms | Median stagnation calls | Exchange accepts / attempts through return | Round trips through return | Accepts / attempts before fatal errors |",
+                      "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+            for group in selected:
+                d = group["reference_diagnostics"]
+                first = d["first_new_best_search_elapsed_ms"]
+                first_ms = f"{first['median']:.3f}" if first["n"] else "—"
+                stagnation = d["stagnation_joint_evaluations"]["median"]
+                exchange = group.get("replica_bh")
+                pairs, trips, prior_pairs = "—", "—", "—"
+                if exchange and exchange["exchange_observations"]:
+                    pairs = f"{sum(map(sum, exchange['edge_accepts']))} / {sum(map(sum, exchange['edge_attempts']))}"
+                    trips = str(sum(exchange["walker_round_trips"]))
+                if exchange and (prior := exchange["exchange_before_fatal_error"])["exchange_observations"]:
+                    prior_pairs = f"{sum(map(sum, prior['edge_accepts']))} / {sum(map(sum, prior['edge_attempts']))}"
+                lines.append(f"| {ARM_NAMES[group['strategy']]} | {d['unique_reference_basins']['median']:g} | "
+                             f"{first['n']}/{d['observations']} | {first_ms} | "
+                             f"{stagnation if stagnation is not None else '—'} | {pairs} | {trips} | {prior_pairs} |")
         lines.append("")
     lines += ["## Interpretation limits", ""] + [f"- {note}" for note in summary["limitations"]]
     return "\n".join(lines) + "\n"
@@ -771,6 +1026,68 @@ def self_test():
             for group in summary["groups"]:
                 self.assertEqual(group["quality_observations"], 2)
                 self.assertEqual(group["quality"]["common"]["success"]["graph_top1_success"]["denominator"], 2)
+
+        def test_fatal_replica_work_is_a_lower_bound_and_retains_prior_exchange(self):
+            run = self.rows[3]
+            work = {"known_joint_evaluations": 148, "known_energy_only_evaluations": 0,
+                    "known_other_evaluations": 0, "unresolved_evaluations": 8,
+                    "indeterminate": True, "exact": False}
+            exchange = {"scope": "before_fatal_error",
+                        "edge_attempts": [[1, 0, 1], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
+                        "edge_accepts": [[1, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
+                        "walker_round_trips": [0] * 16, "skipped_pairs": dict.fromkeys(SKIP_REASONS, 0)}
+            exchange["skipped_pairs"]["partial_round"] = 6
+            run.update(strategy="rebh_swap", evaluation_cap=256, measured_joint_evaluations=153,
+                       resolved_native_policy="replica-bh@1 exchange_enabled=true",
+                       replica_bh={"exchange_enabled": True, "work": work, "exchange": exchange})
+            validate_replica_diagnostics(run)
+            summary = summarize_replica([run])
+            self.assertEqual(summary["exchange_observations"], 0)
+            self.assertNotIn("edge_attempts", summary)
+            self.assertEqual(summary["exchange_before_fatal_error"]["edge_attempts"][0], [1, 0, 1])
+            self.assertEqual(summary["exchange_before_fatal_error"]["edge_accepts"][0], [1, 0, 0])
+            self.assertEqual(summary["exchange_before_fatal_error"]["skipped_pairs"]["partial_round"], 6)
+            audit = {"protocol": self.rows[0], "candidates": {run["run_id"]: {"common": []}}}
+            quality = quality_summary([run], "common", audit)
+            self.assertEqual(quality["success"]["graph_top1_success"],
+                             {"count": 0, "denominator": 1, "rate": 0.0})
+            exchange["scope"] = "through_search_return"
+            with self.assertRaisesRegex(ValidationError, "retain exchange counters from before failure"):
+                validate_replica_diagnostics(run)
+            exchange["scope"] = "before_fatal_error"
+            work["exact"] = True
+            with self.assertRaisesRegex(ValidationError, "invalid work exactness"):
+                validate_replica_diagnostics(run)
+
+        def test_no_swap_cannot_report_exchange_activity(self):
+            run = self.rows[3]
+            work = {"known_joint_evaluations": 1, "known_energy_only_evaluations": 0,
+                    "known_other_evaluations": 0, "unresolved_evaluations": 0,
+                    "indeterminate": False, "exact": True}
+            exchange = {"scope": "through_search_return",
+                        "edge_attempts": [[0, 0, 0] for _ in range(4)],
+                        "edge_accepts": [[0, 0, 0] for _ in range(4)], "walker_round_trips": [0] * 16,
+                        "skipped_pairs": dict.fromkeys(SKIP_REASONS, 0)}
+            run.update(strategy="rebh_noswap", status="ok", controller_joint_evaluations=1,
+                       controller_matches_measured=True, resolved_native_policy="replica-bh@1 exchange_enabled=false",
+                       replica_bh={"exchange_enabled": False, "work": work, "exchange": exchange})
+            validate_replica_diagnostics(run)
+            exchange["edge_attempts"][0][0] = 1
+            with self.assertRaisesRegex(ValidationError, "no-swap control reports exchange activity"):
+                validate_replica_diagnostics(run)
+
+        def test_reference_diagnostic_repeat_signature_excludes_clock_times(self):
+            diagnostic = {"unique_reference_basins": 10, "initial_best_objective_kcal_mol": -2,
+                          "initial_joint_evaluations": 16, "stagnation_joint_evaluations": 15,
+                          "first_new_best": {"reference_objective_kcal_mol": -3, "observer_ordinal": 16,
+                                             "joint_evaluations": 17, "search_elapsed_ms": 0.4}}
+            diagnostic["last_new_best"] = copy.deepcopy(diagnostic["first_new_best"])
+            first = dict(self.rows[3], reference_diagnostics=diagnostic)
+            other = copy.deepcopy(first)
+            other["reference_diagnostics"]["first_new_best"]["search_elapsed_ms"] = 0.5
+            self.assertEqual(outcome_signature(first, {}), outcome_signature(other, {}))
+            other["reference_diagnostics"]["unique_reference_basins"] += 1
+            self.assertNotEqual(outcome_signature(first, {}), outcome_signature(other, {}))
 
     return unittest.TextTestRunner(verbosity=2).run(
         unittest.defaultTestLoader.loadTestsFromTestCase(AcceptanceTests)).wasSuccessful()
