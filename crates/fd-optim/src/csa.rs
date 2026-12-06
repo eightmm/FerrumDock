@@ -21,9 +21,8 @@
 
 use crate::mc_search::{
     derive_stream_rng, CandidatePose, CountedBatchSearchError, CountedLocalOptResult,
-    CountedMcSearchResult, LocalOptOutcome, LocalOptWork, McSearchResult, Pcg64,
-    PoseSearchEvaluator, RngPhase, SearchAccounting, SearchBoxBounds, SearchConfig, SearchError,
-    SearchStopReason,
+    CountedMcSearchResult, LocalOptWork, McSearchResult, Pcg64, PoseSearchEvaluator, RngPhase,
+    SearchAccounting, SearchBoxBounds, SearchConfig, SearchError, SearchStopReason,
 };
 use crate::rmsd::{
     cluster_top_k, compute_rmsd, ClusteringConfig, DiversePoseCandidate, RmsdMetric,
@@ -429,6 +428,7 @@ fn heavy_coords(atom_coords: &[Vec3], heavy: &[usize]) -> Option<Vec<Vec3>> {
 pub(crate) struct PopulationWork {
     remaining: usize,
     unresolved: usize,
+    indeterminate: bool,
     known: LocalOptWork,
 }
 
@@ -437,6 +437,7 @@ impl PopulationWork {
         Self {
             remaining: config.max_total_evaluations.unwrap_or(usize::MAX),
             unresolved: 0,
+            indeterminate: false,
             known: LocalOptWork::default(),
         }
     }
@@ -454,6 +455,10 @@ impl PopulationWork {
                 ))?;
         self.unresolved += evaluations;
         Ok(())
+    }
+
+    pub(crate) fn mark_indeterminate(&mut self) {
+        self.indeterminate = true;
     }
 
     fn charge(&mut self, work: LocalOptWork) {
@@ -478,6 +483,7 @@ impl PopulationWork {
         indeterminate: bool,
     ) -> Result<(), SearchError> {
         self.charge(work);
+        self.indeterminate |= indeterminate;
         let spent = work
             .joint_evaluations
             .checked_add(work.energy_only_evaluations)
@@ -504,7 +510,7 @@ impl PopulationWork {
         &mut self,
         budgets: &[usize],
         optimize: impl FnOnce() -> Result<Vec<CountedLocalOptResult>, SearchError>,
-    ) -> Result<Vec<Result<LocalOptOutcome, SearchError>>, SearchError> {
+    ) -> Result<Vec<CountedLocalOptResult>, SearchError> {
         self.reserve(budgets.iter().sum())?;
         let receipts = optimize()?;
         let mut error = None;
@@ -525,13 +531,14 @@ impl PopulationWork {
             }
         }
         if receipts.len() != budgets.len() {
+            self.mark_indeterminate();
             error.get_or_insert(SearchError::EvaluatorMismatch(
                 "optimize_batch returned mismatched result count",
             ));
         }
         match error {
             Some(error) => Err(error),
-            None => Ok(receipts.into_iter().map(|receipt| receipt.result).collect()),
+            None => Ok(receipts),
         }
     }
 
@@ -553,6 +560,7 @@ impl PopulationWork {
                 error,
                 task_work: vec![self.known],
                 task_unresolved_evaluations: vec![self.unresolved],
+                task_indeterminate_evaluations: vec![self.indeterminate || self.unresolved != 0],
             }),
         }
     }
@@ -578,9 +586,8 @@ pub fn run_csa_search<E: PoseSearchEvaluator + ?Sized>(
 
 /// Run CSA while retaining reported work on success or failure. Exact counts
 /// require receipts from [`PoseSearchEvaluator::optimize_batch_counted`].
-/// A fatal error returns a ledger for one task. Cancellation is checked before
-/// dispatch. A guard denial in the final local batch can reduce the work
-/// reported by the evaluator without changing the stop reason.
+/// A fatal error returns a ledger for one task. A cancellation signal takes
+/// effect before dispatch or when a local receipt reports a guard denial.
 pub fn run_csa_search_counted<E: PoseSearchEvaluator + ?Sized>(
     evaluator: &E,
     search: &SearchConfig,
@@ -618,7 +625,6 @@ fn run_csa<E: PoseSearchEvaluator + ?Sized>(
     let mut bank = CsaBank::new(csa.bank_size, search.rmsd_metric.clone())?;
     let mut best: Option<CandidatePose> = None;
     let mut next_id: u64 = 1;
-    let mut cancelled = false;
     let mut budget_exhausted = false;
     let d_init = csa.initial_cutoff_angstrom;
 
@@ -648,9 +654,13 @@ fn run_csa<E: PoseSearchEvaluator + ?Sized>(
         let outcomes = work.optimize_batch(budgets, || {
             evaluator.optimize_batch_counted(starts, &search.local_opt, budgets)
         })?;
+        acct.cancelled |= is_cancelled()
+            && outcomes
+                .iter()
+                .any(CountedLocalOptResult::evaluation_denied);
         let mut out = Vec::new();
-        for (slot, res) in slots.iter().zip(outcomes) {
-            match res {
+        for (slot, receipt) in slots.iter().zip(outcomes) {
+            match receipt.result {
                 Ok(o) => {
                     acct.total_local_iterations += o.iterations;
                     let Some(hc) = heavy_coords(&o.atom_coords, heavy) else {
@@ -699,8 +709,8 @@ fn run_csa<E: PoseSearchEvaluator + ?Sized>(
 
     // Stage 1: random seeds, retried per slot up to the configured retries.
     for retry in 0..=search.max_init_retries_per_chain {
-        if is_cancelled() {
-            cancelled = true;
+        if acct.cancelled || is_cancelled() {
+            acct.cancelled = true;
             break;
         }
         let needed = csa.bank_size.saturating_sub(bank.len());
@@ -745,11 +755,10 @@ fn run_csa<E: PoseSearchEvaluator + ?Sized>(
     acct.chains_failed_initialization = csa.bank_size.saturating_sub(bank.len());
 
     if bank.is_empty() {
-        acct.cancelled = cancelled;
         return Ok(McSearchResult {
             candidates: Vec::new(),
             best_search_pose: best,
-            stop_reason: if cancelled {
+            stop_reason: if acct.cancelled {
                 SearchStopReason::Cancelled
             } else {
                 SearchStopReason::AllChainsFailedInitialization
@@ -762,8 +771,8 @@ fn run_csa<E: PoseSearchEvaluator + ?Sized>(
     let w = csa.operator_weights;
     let crossover_possible = torsions > 0;
     for round in 1..=csa.rounds {
-        if is_cancelled() {
-            cancelled = true;
+        if acct.cancelled || is_cancelled() {
+            acct.cancelled = true;
             break;
         }
         if work.remaining() == 0 {
@@ -837,8 +846,7 @@ fn run_csa<E: PoseSearchEvaluator + ?Sized>(
         metric: search.rmsd_metric.clone(),
     };
     let candidates = cluster_top_k(bank.members(), &final_cfg)?;
-    acct.cancelled = cancelled;
-    let stop_reason = if cancelled {
+    let stop_reason = if acct.cancelled {
         SearchStopReason::Cancelled
     } else if candidates.is_empty() {
         SearchStopReason::NoFeasiblePoses

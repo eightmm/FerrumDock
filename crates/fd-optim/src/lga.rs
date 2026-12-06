@@ -284,12 +284,16 @@ struct Runner<'a, E: PoseSearchEvaluator + ?Sized> {
     heavy: &'a [usize],
     work: &'a mut PopulationWork,
     legacy_batch: bool,
-    raw_evaluation_denied: bool,
+    cancel: Option<&'a AtomicBool>,
     acct: SearchAccounting,
     next_id: u64,
 }
 
 impl<E: PoseSearchEvaluator + ?Sized> Runner<'_, E> {
+    fn is_cancelled(&self) -> bool {
+        self.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
     /// Score `starts` (locally minimized where `local[i]`, else one
     /// energy-only evaluation). Budgets are planned sequentially from the
     /// shared pool; trailing starts that would get none are not run. Returns
@@ -346,8 +350,10 @@ impl<E: PoseSearchEvaluator + ?Sized> Runner<'_, E> {
                     })
                     .collect())
             })?;
-            for (&i, res) in loc_idx.iter().zip(outs) {
-                if let Ok(o) = res {
+            self.acct.cancelled |=
+                self.is_cancelled() && outs.iter().any(CountedLocalOptResult::evaluation_denied);
+            for (&i, receipt) in loc_idx.iter().zip(outs) {
+                if let Ok(o) = receipt.result {
                     self.acct.total_local_iterations += o.iterations;
                     if o.termination.is_eligible() && o.energy.is_finite() {
                         raw[i] = Some(Raw {
@@ -377,6 +383,7 @@ impl<E: PoseSearchEvaluator + ?Sized> Runner<'_, E> {
                     .collect()
             };
             let returned = outs.len();
+            let cancelled = self.is_cancelled();
             for (&i, (res, started)) in en_idx.iter().zip(outs) {
                 self.work.settle(
                     1,
@@ -387,7 +394,7 @@ impl<E: PoseSearchEvaluator + ?Sized> Runner<'_, E> {
                     false,
                 )?;
                 if !started {
-                    self.raw_evaluation_denied = true;
+                    self.acct.cancelled |= cancelled;
                     continue;
                 }
                 if let Ok(e) = res {
@@ -404,6 +411,7 @@ impl<E: PoseSearchEvaluator + ?Sized> Runner<'_, E> {
                 }
             }
             if returned != s.len() {
+                self.work.mark_indeterminate();
                 return Err(SearchError::EvaluatorMismatch(
                     "evaluate_batch returned mismatched result count",
                 ));
@@ -474,9 +482,8 @@ pub fn run_lga_search<E: PoseSearchEvaluator + ?Sized>(
 /// Run LGA with counted local batches and scalar guarded value evaluations.
 /// Exact local counts require receipts from
 /// [`PoseSearchEvaluator::optimize_batch_counted`]. A fatal error returns a
-/// ledger for one task. Cancellation is checked before dispatch and after a
-/// reported value-evaluation denial. A denial in the final local batch can
-/// reduce reported work without changing the stop reason.
+/// ledger for one task. A cancellation signal takes effect before dispatch
+/// or when a local or value evaluation reports a guard denial.
 pub fn run_lga_search_counted<E: PoseSearchEvaluator + ?Sized>(
     evaluator: &E,
     search: &SearchConfig,
@@ -517,14 +524,13 @@ fn run_lga<E: PoseSearchEvaluator + ?Sized>(
         ));
     }
     let id_hash = search.ligand_identity_hash ^ LGA_STREAM_DOMAIN;
-    let is_cancelled = || cancel.is_some_and(|f| f.load(Ordering::Relaxed));
     let mut run = Runner {
         evaluator,
         search,
         heavy,
         work,
         legacy_batch,
-        raw_evaluation_denied: false,
+        cancel,
         acct: SearchAccounting {
             chains_requested: config.population_size,
             ..SearchAccounting::default()
@@ -534,7 +540,6 @@ fn run_lga<E: PoseSearchEvaluator + ?Sized>(
     let mut pop: Vec<CandidatePose> = Vec::new();
     let mut archive: Vec<CandidatePose> = Vec::new();
     let mut best: Option<CandidatePose> = None;
-    let mut cancelled = false;
     let mut budget_exhausted = false;
 
     let record_one = |candidate: &CandidatePose,
@@ -564,8 +569,8 @@ fn run_lga<E: PoseSearchEvaluator + ?Sized>(
 
     // Initial population, retried up to the configured retries.
     'init: for retry in 0..=search.max_init_retries_per_chain {
-        if is_cancelled() {
-            cancelled = true;
+        if run.acct.cancelled || run.is_cancelled() {
+            run.acct.cancelled = true;
             break;
         }
         let needed = config.population_size.saturating_sub(pop.len());
@@ -608,12 +613,10 @@ fn run_lga<E: PoseSearchEvaluator + ?Sized>(
     run.acct.chains_failed_initialization = config.population_size.saturating_sub(pop.len());
 
     if pop.is_empty() {
-        cancelled |= run.raw_evaluation_denied && is_cancelled();
-        run.acct.cancelled = cancelled;
         return Ok(McSearchResult {
             candidates: Vec::new(),
             best_search_pose: best,
-            stop_reason: if cancelled {
+            stop_reason: if run.acct.cancelled {
                 SearchStopReason::Cancelled
             } else {
                 SearchStopReason::AllChainsFailedInitialization
@@ -623,8 +626,8 @@ fn run_lga<E: PoseSearchEvaluator + ?Sized>(
     }
 
     for generation in 1..=config.generations {
-        if is_cancelled() {
-            cancelled = true;
+        if run.acct.cancelled || run.is_cancelled() {
+            run.acct.cancelled = true;
             break;
         }
         if run.work.remaining() == 0 {
@@ -729,9 +732,7 @@ fn run_lga<E: PoseSearchEvaluator + ?Sized>(
         metric: search.rmsd_metric.clone(),
     };
     let candidates = cluster_archive(evaluator, &archive, &final_cfg)?;
-    cancelled |= run.raw_evaluation_denied && is_cancelled();
-    run.acct.cancelled = cancelled;
-    let stop_reason = if cancelled {
+    let stop_reason = if run.acct.cancelled {
         SearchStopReason::Cancelled
     } else if candidates.is_empty() {
         SearchStopReason::NoFeasiblePoses
