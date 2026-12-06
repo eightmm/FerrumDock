@@ -191,6 +191,24 @@ pub(crate) struct DatasetPoseTag<'a> {
     pub metric: &'a str,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct DatasetSdfTag<'a> {
+    pub pose_id: &'a str,
+    pub run_id: &'a str,
+    pub metric: &'a str,
+    pub task_id: &'a str,
+    pub attempt_id: &'a str,
+    pub rank_scope: &'a str,
+    pub receptor_conformer_id: &'a str,
+    pub ligand_conformer_id: &'a str,
+    pub ligand_prepared_id: &'a str,
+    pub frame_id: &'a str,
+    pub scoring_profile: &'a str,
+    pub score_direction: &'a str,
+    pub evaluation_mode: &'a str,
+    pub refinement: &'a [(String, Option<f64>)],
+}
+
 /// Format ranked poses as a deterministic multi-MODEL PDBQT document.
 ///
 /// Each `MODEL` preserves the original `ROOT`/`ENDROOT`/`BRANCH`/`ENDBRANCH`/
@@ -441,16 +459,74 @@ pub(crate) fn format_dataset_sdf(
     ligand: &PreparedMolecule,
     pose: &PoseOutputRecord,
     meta: &OutputMetadata,
-    tag: DatasetPoseTag<'_>,
+    tag: DatasetSdfTag<'_>,
 ) -> Result<String, WriterError> {
+    validate_dataset_sdf_text(ligand, meta, tag)?;
     format_sdf(ligand, std::slice::from_ref(pose), meta, Some(tag))
+}
+
+fn validate_dataset_sdf_text(
+    ligand: &PreparedMolecule,
+    meta: &OutputMetadata,
+    tag: DatasetSdfTag<'_>,
+) -> Result<(), WriterError> {
+    let values = [
+        ligand.provenance.molecule_id.as_str(),
+        meta.molecule_id.as_str(),
+        meta.backend.as_str(),
+        meta.optimizer.as_str(),
+        tag.pose_id,
+        tag.run_id,
+        tag.metric,
+        tag.task_id,
+        tag.attempt_id,
+        tag.rank_scope,
+        tag.receptor_conformer_id,
+        tag.ligand_conformer_id,
+        tag.ligand_prepared_id,
+        tag.frame_id,
+        tag.scoring_profile,
+        tag.score_direction,
+        tag.evaluation_mode,
+    ];
+    if values.iter().any(|value| {
+        value
+            .chars()
+            .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+            || value.contains("$$$$")
+            || contains_sdf_property_header(value)
+    }) {
+        return Err(WriterError::InvalidPose(
+            "dataset SDF metadata contains an unsafe control sequence or delimiter".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn contains_sdf_property_header(value: &str) -> bool {
+    let Some(after_marker) = value.strip_prefix('>') else {
+        return false;
+    };
+    after_marker
+        .split_once('<')
+        .map(|(_, rest)| rest)
+        .and_then(|name| name.split_once('>'))
+        .is_some_and(|(name, _)| !name.is_empty())
+}
+
+fn sdf_score_number(value: f64, dataset: Option<DatasetSdfTag<'_>>) -> String {
+    if dataset.is_some() {
+        value.to_string()
+    } else {
+        format!("{value:.6}")
+    }
 }
 
 fn format_sdf(
     ligand: &PreparedMolecule,
     poses: &[PoseOutputRecord],
     meta: &OutputMetadata,
-    dataset: Option<DatasetPoseTag<'_>>,
+    dataset: Option<DatasetSdfTag<'_>>,
 ) -> Result<String, WriterError> {
     if ligand.provenance.bond_source != BondSource::AuthoritativeGraph {
         return Err(WriterError::MissingAuthoritativeGraph);
@@ -493,8 +569,23 @@ fn format_sdf(
         if let Some(tag) = dataset {
             for (name, value) in [
                 ("FERRUMDOCK_POSE_ID", tag.pose_id),
-                ("FERRUMDOCK_RANK_SCOPE", "0/final"),
+                ("FERRUMDOCK_RUN_ID", tag.run_id),
+                ("FERRUMDOCK_TASK_ID", tag.task_id),
+                ("FERRUMDOCK_ATTEMPT_ID", tag.attempt_id),
+                ("FERRUMDOCK_RANK_SCOPE", tag.rank_scope),
                 ("FERRUMDOCK_RMSD_METRIC", tag.metric),
+                (
+                    "FERRUMDOCK_RECEPTOR_CONFORMER_ID",
+                    tag.receptor_conformer_id,
+                ),
+                ("FERRUMDOCK_LIGAND_CONFORMER_ID", tag.ligand_conformer_id),
+                ("FERRUMDOCK_LIGAND_PREPARED_ID", tag.ligand_prepared_id),
+                ("FERRUMDOCK_FRAME_ID", tag.frame_id),
+                ("FERRUMDOCK_SCORING_PROFILE", tag.scoring_profile),
+                ("FERRUMDOCK_SCORE_DIRECTION", tag.score_direction),
+                ("FERRUMDOCK_SCORE_UNIT", "kcal/mol"),
+                ("FERRUMDOCK_EVALUATION_MODE", tag.evaluation_mode),
+                ("FERRUMDOCK_RANK_ROLE", "retained"),
             ] {
                 let _ = writeln!(out, ">  <{name}>\n{value}\n");
             }
@@ -507,28 +598,31 @@ fn format_sdf(
             ("FERRUMDOCK_PROPOSAL_INDEX", pose.proposal_index.to_string()),
             (
                 "FERRUMDOCK_REPORTED_SCORE",
-                format!("{:.6}", s.reported_score),
+                sdf_score_number(s.reported_score, dataset),
             ),
             (
                 "FERRUMDOCK_INTERMOLECULAR",
-                format!("{:.6}", s.intermolecular),
+                sdf_score_number(s.intermolecular, dataset),
             ),
             (
                 "FERRUMDOCK_INTRAMOLECULAR",
-                format!("{:.6}", s.intramolecular),
+                sdf_score_number(s.intramolecular, dataset),
             ),
             (
                 "FERRUMDOCK_INTRA_REFERENCE",
-                format!("{:.6}", s.intramolecular_reference),
+                sdf_score_number(s.intramolecular_reference, dataset),
             ),
-            ("FERRUMDOCK_BOX_PENALTY", format!("{:.6}", s.box_penalty)),
+            (
+                "FERRUMDOCK_BOX_PENALTY",
+                sdf_score_number(s.box_penalty, dataset),
+            ),
             (
                 "FERRUMDOCK_SEARCH_OBJECTIVE",
-                format!("{:.6}", s.search_objective),
+                sdf_score_number(s.search_objective, dataset),
             ),
             (
                 "FERRUMDOCK_RMSD_FROM_BEST",
-                format!("{:.6}", pose.rmsd_from_best),
+                sdf_score_number(pose.rmsd_from_best, dataset),
             ),
             ("FERRUMDOCK_HYDROGEN_POLICY", h_policy.to_owned()),
             ("FERRUMDOCK_ATOM_SERIAL_MAP", atom_serial_map.clone()),
@@ -544,6 +638,50 @@ fn format_sdf(
             let _ = writeln!(out, ">  <{name}>");
             let _ = writeln!(out, "{value}");
             let _ = writeln!(out);
+        }
+        if let Some(tag) = dataset {
+            for (name, value) in [
+                (
+                    "FERRUMDOCK_CONSTRAINT_PENALTY",
+                    s.constraint_penalty.to_string(),
+                ),
+                (
+                    "FERRUMDOCK_ROTATIONAL_WEIGHT",
+                    s.rotational_weight.to_string(),
+                ),
+                (
+                    "FERRUMDOCK_CONFORMATIONAL_DIVISOR",
+                    s.conformational_divisor.to_string(),
+                ),
+                (
+                    "FERRUMDOCK_EFFECTIVE_TORSIONS",
+                    s.vina_effective_torsions.to_string(),
+                ),
+                (
+                    "FERRUMDOCK_ACTIVE_TORSION_COUNT",
+                    s.active_torsion_count.to_string(),
+                ),
+                (
+                    "FERRUMDOCK_REPORTED_TORSDOF",
+                    s.reported_torsdof
+                        .map_or_else(|| "unavailable".to_owned(), |n| n.to_string()),
+                ),
+                (
+                    "FERRUMDOCK_MAX_BOX_VIOLATION",
+                    pose.max_box_violation.to_string(),
+                ),
+                ("FERRUMDOCK_FEASIBLE", pose.feasible.to_string()),
+            ] {
+                let _ = writeln!(out, ">  <{name}>\n{value}\n");
+            }
+            for (name, value) in tag.refinement {
+                let serialized = value.map_or_else(|| "unavailable".to_owned(), |v| v.to_string());
+                let _ = writeln!(
+                    out,
+                    ">  <FERRUMDOCK_HISTORICAL_{}>\n{serialized}\n",
+                    name.to_ascii_uppercase()
+                );
+            }
         }
         let _ = writeln!(out, "$$$$");
     }
@@ -864,5 +1002,104 @@ mod tests {
         let reparsed = prepare_molecule(&unhashed, &inner).unwrap();
         assert_eq!(reparsed.atoms.len(), g10.atoms.len());
         assert_eq!(reparsed.branches, g10.branches);
+    }
+
+    #[test]
+    fn dataset_sdf_rejects_control_and_property_header_injection() {
+        let ligand = load_prepared_molecule(&fixture("pdb_complexes/3ptb/ligand.fdmol")).unwrap();
+        let mut pose = PoseOutputRecord {
+            rank: 1,
+            candidate_id: 1,
+            chain_id: 0,
+            proposal_index: 1,
+            coords: ligand
+                .atoms
+                .iter()
+                .map(|a| a.raw.position_angstrom)
+                .collect(),
+            score: dummy_score(),
+            rmsd_from_best: -0.0,
+            max_box_violation: 0.0,
+            feasible: true,
+        };
+        pose.score.reported_score = -0.0;
+        let mut metadata = meta(&ligand);
+        let tag = DatasetSdfTag {
+            pose_id: "pose-1",
+            run_id: "run-1",
+            metric: "heavy-atom-rmsd",
+            task_id: "task-1",
+            attempt_id: "attempt-1",
+            rank_scope: "scope-1",
+            receptor_conformer_id: "receptor-1",
+            ligand_conformer_id: "ligand-1",
+            ligand_prepared_id: "prepared-1",
+            frame_id: "frame-1",
+            scoring_profile: "vina",
+            score_direction: "lower-is-better",
+            evaluation_mode: "direct",
+            refinement: &[],
+        };
+
+        metadata.molecule_id = "ligand\n$$$$\n>  <INJECTED>".to_owned();
+        assert!(format_dataset_sdf(&ligand, &pose, &metadata, tag).is_err());
+
+        metadata = meta(&ligand);
+        let unsafe_tag = DatasetSdfTag {
+            metric: "> (17) <INJECTED>",
+            ..tag
+        };
+        assert!(format_dataset_sdf(&ligand, &pose, &metadata, unsafe_tag).is_err());
+
+        let unsafe_separator = DatasetSdfTag {
+            metric: "metric\u{2028}continuation",
+            ..tag
+        };
+        assert!(format_dataset_sdf(&ligand, &pose, &metadata, unsafe_separator).is_err());
+
+        let unsafe_tab = DatasetSdfTag {
+            task_id: "task\tother",
+            ..tag
+        };
+        assert!(format_dataset_sdf(&ligand, &pose, &metadata, unsafe_tab).is_err());
+
+        metadata.molecule_id = "ligand<A".to_owned();
+        let valid = format_dataset_sdf(&ligand, &pose, &metadata, tag).unwrap();
+        assert!(valid.starts_with("ligand<A_mode_1\n"));
+        assert_eq!(
+            valid
+                .split_once(">  <FERRUMDOCK_REPORTED_SCORE>\n")
+                .unwrap()
+                .1
+                .split_once('\n')
+                .unwrap()
+                .0
+                .parse::<f64>()
+                .unwrap()
+                .to_bits(),
+            (-0.0_f64).to_bits()
+        );
+        assert!(!valid.contains("FERRUMDOCK_HISTORICAL_"));
+
+        let refinement = [
+            ("direct_post_score".to_owned(), Some(-0.0)),
+            ("direct_pre_score".to_owned(), None),
+        ];
+        let refined_tag = DatasetSdfTag {
+            refinement: &refinement,
+            ..tag
+        };
+        let refined = format_dataset_sdf(&ligand, &pose, &metadata, refined_tag).unwrap();
+        let post = refined
+            .split_once(">  <FERRUMDOCK_HISTORICAL_DIRECT_POST_SCORE>\n")
+            .unwrap()
+            .1
+            .split_once('\n')
+            .unwrap()
+            .0
+            .parse::<f64>()
+            .unwrap();
+        assert_eq!(post.to_bits(), (-0.0_f64).to_bits());
+        assert!(refined.contains(">  <FERRUMDOCK_HISTORICAL_DIRECT_PRE_SCORE>\nunavailable\n"));
     }
 }

@@ -60,6 +60,33 @@ untrusted molecule names/remarks. Never treat source metadata as paths.
 Validate counts, identity and independent RDKit parsing in fixture tests.
 Do not claim SDF retains every arbitrary nested structure or exact coordinates.
 
+### Dataset SDF implementation slice (2026-12-06)
+
+The dataset-backed `.sdf` export now writes the stored score components and
+reporting context as `FERRUMDOCK_` properties. Finite score metadata uses
+Rust's shortest round-trip decimal representation, including signed zero;
+coordinates remain V2000 rounded and are not canonical. Properties include
+the stored rank/scope/role, run/task/attempt/pose IDs, receptor and ligand
+conformer IDs, ligand prepared ID, frame, profile, direction, unit, evaluation
+mode, candidate identity, torsion/reporting values, feasibility and box metrics. Null torsdof
+is `unavailable`, never `0`.
+
+When refinement was requested, its stored fields are written in a separate
+`FERRUMDOCK_HISTORICAL_` namespace; null fields are marked `unavailable`.
+Unrefined rows emit no refinement properties. The stored `direct_post_score`
+is associated with the written pose, while `search_score` and
+`direct_pre_score` describe the starting search pose; the export does not
+recompute or collapse these values. Legacy docking/minimization SDF formatting
+is unchanged. Dataset SDF export rejects control characters, Unicode line
+separators, SDF record delimiters and property-header-shaped text in untrusted string
+values before publishing the staged file.
+
+Focused acceptance coverage is in `crates/fd-cli/tests/ws28c_sdf_export.rs`
+and the `dataset_sdf_rejects_control_and_property_header_injection` writer
+unit test. It checks exported identifiers and score bits against the committed
+Parquet rows, top-k ordering, source-file deletion and no-clobber behavior.
+Stereo reconstruction, V3000 support and independent RDKit parity remain open.
+
 ## C03: PDBQT and matched receptor/complex output
 
 Use verified prepared template and atom serial mapping, charges, AD types,
