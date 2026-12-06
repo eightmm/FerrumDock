@@ -896,6 +896,28 @@ pub trait PoseSearchEvaluator {
         (self.evaluate_pose(pose), true)
     }
 
+    /// Evaluate `pose` into caller-owned scratch buffers to avoid per-trial
+    /// coordinate and gradient allocations.
+    ///
+    /// Default implementations forward to [`Self::evaluate_pose_counted`] so
+    /// existing evaluators remain compatible and bit-identical.
+    fn evaluate_pose_into_counted(
+        &self,
+        pose: &Pose,
+        atom_coords: &mut Vec<Vec3>,
+        param_gradient: &mut Vec<f64>,
+    ) -> (Result<PoseEnergy, EvalError>, bool) {
+        let (result, started) = self.evaluate_pose_counted(pose);
+        let energy = result.map(|eval| {
+            atom_coords.clear();
+            atom_coords.extend_from_slice(&eval.atom_coords);
+            param_gradient.clear();
+            param_gradient.extend_from_slice(&eval.param_gradient);
+            eval.energy
+        });
+        (energy, started)
+    }
+
     /// Batched evaluation; GPU backends can override with a single batched launch.
     fn evaluate_batch(&self, poses: &[Pose]) -> Vec<Result<PoseEvaluation, EvalError>> {
         poses.iter().map(|p| self.evaluate_pose(p)).collect()
@@ -956,6 +978,110 @@ pub fn left_jacobian_transpose(phi: Vec3, g_omega: Vec3) -> Vec3 {
 
 type EvalCacheEntry = (Vec<f64>, PoseEnergy, Vec<Vec3>);
 
+const FIXED_CHART_ZEROS_LEN: usize = 256;
+static FIXED_CHART_ZEROS: [f64; FIXED_CHART_ZEROS_LEN] = [0.0; FIXED_CHART_ZEROS_LEN];
+
+struct FixedChartScratch {
+    trial_pose: Pose,
+    trial_coords: Vec<Vec3>,
+    trial_param_grad: Vec<f64>,
+    eval_cache: VecDeque<EvalCacheEntry>,
+    free_cache: Vec<EvalCacheEntry>,
+    has_best: bool,
+    best_entry: EvalCacheEntry,
+    best_grad_norm: f64,
+}
+
+impl Default for FixedChartScratch {
+    fn default() -> Self {
+        Self {
+            trial_pose: Pose::identity(0),
+            trial_coords: Vec::new(),
+            trial_param_grad: Vec::new(),
+            eval_cache: VecDeque::new(),
+            free_cache: Vec::new(),
+            has_best: false,
+            best_entry: (Vec::new(), PoseEnergy::default(), Vec::new()),
+            best_grad_norm: 0.0,
+        }
+    }
+}
+
+impl FixedChartScratch {
+    fn reset_for_solve(&mut self) {
+        while let Some(entry) = self.eval_cache.pop_front() {
+            self.free_cache.push(entry);
+        }
+        self.has_best = false;
+        self.best_grad_norm = 0.0;
+    }
+}
+
+thread_local! {
+    static FIXED_CHART_SCRATCH: RefCell<Option<FixedChartScratch>> = const { RefCell::new(None) };
+}
+
+struct FixedChartScratchGuard {
+    scratch: Option<FixedChartScratch>,
+}
+
+impl FixedChartScratchGuard {
+    fn acquire() -> Self {
+        let scratch = FIXED_CHART_SCRATCH
+            .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+            .ok()
+            .flatten()
+            .map(|mut s| {
+                s.reset_for_solve();
+                s
+            })
+            .unwrap_or_default();
+        Self {
+            scratch: Some(scratch),
+        }
+    }
+
+    fn get(&self) -> &FixedChartScratch {
+        self.scratch
+            .as_ref()
+            .expect("FixedChartScratchGuard active until Drop")
+    }
+
+    fn get_mut(&mut self) -> &mut FixedChartScratch {
+        self.scratch
+            .as_mut()
+            .expect("FixedChartScratchGuard active until Drop")
+    }
+}
+
+impl Drop for FixedChartScratchGuard {
+    fn drop(&mut self) {
+        if let Some(mut scratch) = self.scratch.take() {
+            scratch.reset_for_solve();
+            let _ = FIXED_CHART_SCRATCH.try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    if slot.is_none() {
+                        *slot = Some(scratch);
+                    }
+                }
+            });
+        }
+    }
+}
+
+fn assign_eval_cache_entry(
+    dst: &mut EvalCacheEntry,
+    z: &[f64],
+    energy: PoseEnergy,
+    coords: &[Vec3],
+) {
+    dst.0.clear();
+    dst.0.extend_from_slice(z);
+    dst.1 = energy;
+    dst.2.clear();
+    dst.2.extend_from_slice(coords);
+}
+
 struct FixedChartObjective<'a, E: PoseSearchEvaluator + ?Sized> {
     evaluator: &'a E,
     base_pose: Pose,
@@ -963,35 +1089,61 @@ struct FixedChartObjective<'a, E: PoseSearchEvaluator + ?Sized> {
     cache_limit: usize,
     evaluator_calls: &'a Cell<usize>,
     evaluation_denied: &'a Cell<bool>,
-    eval_cache: RefCell<VecDeque<EvalCacheEntry>>,
-    best_eval: RefCell<Option<(EvalCacheEntry, f64)>>,
+    scratch: RefCell<FixedChartScratchGuard>,
 }
 
-impl<E: PoseSearchEvaluator + ?Sized> FixedChartObjective<'_, E> {
-    fn pose_from_chart(&self, z: &[f64], wrap_torsions: bool) -> Result<Pose, EvalError> {
+impl<'a, E: PoseSearchEvaluator + ?Sized> FixedChartObjective<'a, E> {
+    fn new(
+        evaluator: &'a E,
+        base_pose: Pose,
+        rotation_chart_radius: f64,
+        cache_limit: usize,
+        evaluator_calls: &'a Cell<usize>,
+        evaluation_denied: &'a Cell<bool>,
+    ) -> Self {
+        Self {
+            evaluator,
+            base_pose,
+            rotation_chart_radius,
+            cache_limit,
+            evaluator_calls,
+            evaluation_denied,
+            scratch: RefCell::new(FixedChartScratchGuard::acquire()),
+        }
+    }
+
+    fn write_pose_from_chart(
+        &self,
+        z: &[f64],
+        wrap_torsions: bool,
+        out: &mut Pose,
+    ) -> Result<(), EvalError> {
         let phi = Vec3::new(z[3], z[4], z[5]);
         let r = phi.norm();
         if !r.is_finite() || r >= self.rotation_chart_radius {
             return Err(EvalError::OutOfDomain("rotation chart radius exceeded"));
         }
-        let translation = self.base_pose.translation + Vec3::new(z[0], z[1], z[2]);
-        let orientation = UnitQuaternion::from_rotation_vector(phi)?
+        out.translation = self.base_pose.translation + Vec3::new(z[0], z[1], z[2]);
+        out.orientation = UnitQuaternion::from_rotation_vector(phi)?
             .mul(self.base_pose.orientation)
             .canonicalize();
-        let mut torsions = Vec::with_capacity(self.base_pose.torsions.len());
+        out.torsions.clear();
         for (&theta0, &eta) in self.base_pose.torsions.iter().zip(&z[6..]) {
             let angle = theta0 + eta;
-            torsions.push(if wrap_torsions {
+            out.torsions.push(if wrap_torsions {
                 wrap_angle_pi(angle)?
             } else {
                 angle
             });
         }
-        Ok(Pose {
-            translation,
-            orientation,
-            torsions,
-        })
+        Ok(())
+    }
+
+    fn pose_from_chart(&self, z: &[f64], wrap_torsions: bool) -> Result<Pose, EvalError> {
+        let mut pose = Pose::identity(0);
+        pose.torsions.reserve(self.base_pose.torsions.len());
+        self.write_pose_from_chart(z, wrap_torsions, &mut pose)?;
+        Ok(pose)
     }
 }
 
@@ -1003,57 +1155,70 @@ impl<E: PoseSearchEvaluator + ?Sized> Objective for FixedChartObjective<'_, E> {
     fn evaluate(&self, z: &[f64], grad: &mut [f64]) -> Result<f64, EvalError> {
         let dim = self.dimension();
         validate_buffers(z, grad, dim)?;
-        let pose = self.pose_from_chart(z, false)?;
-        let (result, started) = self.evaluator.evaluate_pose_counted(&pose);
+        let mut guard = self.scratch.borrow_mut();
+        let scratch = guard.get_mut();
+        self.write_pose_from_chart(z, false, &mut scratch.trial_pose)?;
+        let (result, started) = self.evaluator.evaluate_pose_into_counted(
+            &scratch.trial_pose,
+            &mut scratch.trial_coords,
+            &mut scratch.trial_param_grad,
+        );
         self.evaluator_calls
             .set(self.evaluator_calls.get() + usize::from(started));
         if !started {
             self.evaluation_denied.set(true);
         }
-        let eval = result?;
-        if eval.param_gradient.len() != dim {
+        let energy = result?;
+        if scratch.trial_param_grad.len() != dim {
             return Err(EvalError::Dimension {
                 expected: dim,
-                actual: eval.param_gradient.len(),
+                actual: scratch.trial_param_grad.len(),
             });
         }
-        if !eval.energy.is_finite() || !eval.atom_coords.iter().all(|c| c.is_finite()) {
+        if !energy.is_finite() || !scratch.trial_coords.iter().all(|c| c.is_finite()) {
             return Err(EvalError::NonFinite("pose evaluation output"));
         }
-        grad[0..3].copy_from_slice(&eval.param_gradient[0..3]);
+        grad[0..3].copy_from_slice(&scratch.trial_param_grad[0..3]);
         let g_omega = Vec3::new(
-            eval.param_gradient[3],
-            eval.param_gradient[4],
-            eval.param_gradient[5],
+            scratch.trial_param_grad[3],
+            scratch.trial_param_grad[4],
+            scratch.trial_param_grad[5],
         );
         let g_phi = left_jacobian_transpose(Vec3::new(z[3], z[4], z[5]), g_omega);
         grad[3] = g_phi.x;
         grad[4] = g_phi.y;
         grad[5] = g_phi.z;
-        grad[6..].copy_from_slice(&eval.param_gradient[6..]);
+        grad[6..].copy_from_slice(&scratch.trial_param_grad[6..]);
 
         let grad_norm = grad.iter().fold(0.0_f64, |acc, v| acc.hypot(*v));
-        let entry: EvalCacheEntry = (z.to_vec(), eval.energy, eval.atom_coords);
-        {
-            let mut best = self.best_eval.borrow_mut();
-            let replace = match best.as_ref() {
-                None => true,
-                Some(((_, prev_e, _), prev_gn)) => {
-                    eval.energy.search_objective < prev_e.search_objective
-                        || (eval.energy.search_objective == prev_e.search_objective
-                            && grad_norm < *prev_gn)
-                }
+        let replace_best = if !scratch.has_best {
+            true
+        } else {
+            let prev_e = scratch.best_entry.1;
+            energy.search_objective < prev_e.search_objective
+                || (energy.search_objective == prev_e.search_objective
+                    && grad_norm < scratch.best_grad_norm)
+        };
+        if replace_best {
+            assign_eval_cache_entry(&mut scratch.best_entry, z, energy, &scratch.trial_coords);
+            scratch.best_grad_norm = grad_norm;
+            scratch.has_best = true;
+        }
+        if self.cache_limit > 0 {
+            let mut entry = if scratch.eval_cache.len() >= self.cache_limit {
+                scratch
+                    .eval_cache
+                    .pop_front()
+                    .expect("non-empty eval_cache")
+            } else if let Some(recycled) = scratch.free_cache.pop() {
+                recycled
+            } else {
+                (Vec::with_capacity(dim), energy, Vec::new())
             };
-            if replace {
-                *best = Some((entry.clone(), grad_norm));
-            }
+            assign_eval_cache_entry(&mut entry, z, energy, &scratch.trial_coords);
+            scratch.eval_cache.push_back(entry);
         }
-        let mut cache = self.eval_cache.borrow_mut();
-        if cache.len() >= self.cache_limit {
-            cache.pop_front();
-        }
-        cache.push_back(entry);
-        Ok(eval.energy.search_objective)
+        Ok(energy.search_objective)
     }
 }
 
@@ -1130,50 +1295,57 @@ fn solve_fixed_chart<E: PoseSearchEvaluator + ?Sized>(
         ));
     }
     let dim = start_pose.dof();
-    let obj = FixedChartObjective {
+    let obj = FixedChartObjective::new(
         evaluator,
-        base_pose: start_pose.clone(),
-        rotation_chart_radius: config.rotation_chart_radius,
-        cache_limit: config.max_line_search_steps + 4,
+        start_pose.clone(),
+        config.rotation_chart_radius,
+        config.max_line_search_steps + 4,
         evaluator_calls,
         evaluation_denied,
-        eval_cache: RefCell::new(VecDeque::with_capacity(config.max_line_search_steps + 4)),
-        best_eval: RefCell::new(None),
+    );
+    let zeros_fallback;
+    let zeros: &[f64] = if dim <= FIXED_CHART_ZEROS_LEN {
+        &FIXED_CHART_ZEROS[..dim]
+    } else {
+        zeros_fallback = vec![0.0; dim];
+        &zeros_fallback
     };
-    let zeros = vec![0.0; dim];
     let opt_res = match config.variant {
         OptimizerVariant::Opt00Bfgs => {
-            minimize(&obj, &zeros, &config.to_bfgs_options(max_evaluations))?
+            minimize(&obj, zeros, &config.to_bfgs_options(max_evaluations))?
         }
         OptimizerVariant::Opt01Lbfgs => {
-            minimize_lbfgs(&obj, &zeros, &config.to_lbfgs_options(max_evaluations))?
+            minimize_lbfgs(&obj, zeros, &config.to_lbfgs_options(max_evaluations))?
         }
         OptimizerVariant::Opt02CautiousLbfgs => {
-            minimize_cautious_lbfgs(&obj, &zeros, &config.to_cautious_options(max_evaluations))?
+            minimize_cautious_lbfgs(&obj, zeros, &config.to_cautious_options(max_evaluations))?
         }
         OptimizerVariant::Opt03Adadelta => {
-            minimize_adadelta(&obj, &zeros, &config.to_adadelta_options(max_evaluations))?
+            minimize_adadelta(&obj, zeros, &config.to_adadelta_options(max_evaluations))?
         }
     };
 
     let final_pose = obj.pose_from_chart(&opt_res.point, true)?;
-    let (energy, atom_coords) = obj
-        .eval_cache
-        .borrow()
-        .iter()
-        .rev()
-        .find(|(z, _, _)| *z == opt_res.point)
-        .map(|(_, e, coords)| (*e, coords.clone()))
-        .or_else(|| {
-            obj.best_eval
-                .borrow()
-                .as_ref()
-                .filter(|((z, _, _), _)| *z == opt_res.point)
-                .map(|((_, e, coords), _)| (*e, coords.clone()))
-        })
-        .ok_or(SearchError::EvaluatorMismatch(
-            "accepted local-opt point missing from evaluation cache",
-        ))?;
+    let (energy, atom_coords) = {
+        let guard = obj.scratch.borrow();
+        let scratch = guard.get();
+        scratch
+            .eval_cache
+            .iter()
+            .rev()
+            .find(|(z, _, _)| *z == opt_res.point)
+            .map(|(_, e, coords)| (*e, coords.clone()))
+            .or_else(|| {
+                scratch
+                    .has_best
+                    .then_some(&scratch.best_entry)
+                    .filter(|(z, _, _)| *z == opt_res.point)
+                    .map(|(_, e, coords)| (*e, coords.clone()))
+            })
+            .ok_or(SearchError::EvaluatorMismatch(
+                "accepted local-opt point missing from evaluation cache",
+            ))?
+    };
 
     Ok(LocalOptOutcome {
         pose: final_pose,
@@ -2143,16 +2315,9 @@ mod tests {
             orientation: UnitQuaternion::from_rotation_vector(Vec3::new(0.4, -0.3, 0.5)).unwrap(),
             torsions: vec![0.6],
         };
-        let obj = FixedChartObjective {
-            evaluator: &eval,
-            base_pose,
-            rotation_chart_radius: PI - 1e-3,
-            cache_limit: 8,
-            evaluator_calls: &Cell::new(0),
-            evaluation_denied: &Cell::new(false),
-            eval_cache: RefCell::new(VecDeque::new()),
-            best_eval: RefCell::new(None),
-        };
+        let calls = Cell::new(0);
+        let denied = Cell::new(false);
+        let obj = FixedChartObjective::new(&eval, base_pose, PI - 1e-3, 8, &calls, &denied);
         // Non-zero chart point phi = (0.7, -0.5, 0.4) tests J_left(phi)^T != I.
         let z = [0.2, -0.1, 0.15, 0.7, -0.5, 0.4, -0.25];
         let mut grad = vec![0.0; 7];

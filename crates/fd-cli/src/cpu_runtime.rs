@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use fd_chem::{Element, PreparedMolecule};
 use fd_core::geometry_metric::geometry_diagonal;
-use fd_core::{EvalError, LocalChart, Objective, Pose, Vec3};
+use fd_core::{wrap_angle_pi, EvalError, LocalChart, Objective, Pose, UnitQuaternion, Vec3};
 use fd_optim::geom_precond::{
     minimize_preconditioned_bfgs, minimize_preconditioned_lbfgs, DiagonalMetric,
 };
@@ -33,16 +33,26 @@ pub fn shift_pose_to_kinematics(system: &MolecularSystem, pose: &Pose) -> Pose {
     }
 }
 
+fn shift_pose_into(system: &MolecularSystem, pose: &Pose, out: &mut Pose) {
+    out.translation = pose.translation - system.kinematics.pivot_ref();
+    out.orientation = pose.orientation;
+    out.torsions.clear();
+    out.torsions.extend_from_slice(&pose.torsions);
+}
+
+fn pose_energy_from_breakdown(b: fd_scoring::EnergyBreakdown) -> PoseEnergy {
+    PoseEnergy {
+        intermolecular: b.intermolecular,
+        intramolecular: b.intramolecular,
+        box_penalty: b.box_penalty,
+        constraint_penalty: b.constraint_penalty,
+        search_objective: b.search_objective,
+    }
+}
+
 pub fn to_pose_evaluation(eval: fd_scoring::MolecularEvaluation) -> PoseEvaluation {
-    let b = eval.breakdown;
     PoseEvaluation {
-        energy: PoseEnergy {
-            intermolecular: b.intermolecular,
-            intramolecular: b.intramolecular,
-            box_penalty: b.box_penalty,
-            constraint_penalty: b.constraint_penalty,
-            search_objective: b.search_objective,
-        },
+        energy: pose_energy_from_breakdown(eval.breakdown),
         atom_coords: eval.atom_coords,
         param_gradient: eval.param_gradient,
     }
@@ -135,10 +145,24 @@ pub struct CpuGridEvaluator<'a> {
     num_threads: usize,
 }
 
+struct CpuEvalScratch {
+    grid: GridEvalScratch,
+    shifted_pose: Pose,
+}
+
+impl CpuEvalScratch {
+    fn new() -> Self {
+        Self {
+            grid: GridEvalScratch::new(),
+            shifted_pose: Pose::identity(0),
+        }
+    }
+}
+
 thread_local! {
     /// Per-thread work buffers for the prepared CPU evaluators; search workers
     /// share one evaluator across threads.
-    static CPU_EVAL_SCRATCH: RefCell<GridEvalScratch> = RefCell::new(GridEvalScratch::new());
+    static CPU_EVAL_SCRATCH: RefCell<CpuEvalScratch> = RefCell::new(CpuEvalScratch::new());
 }
 
 struct CpuWorkerEvaluator<'a, E> {
@@ -158,6 +182,23 @@ impl<E: PoseSearchEvaluator> PoseSearchEvaluator for CpuWorkerEvaluator<'_, E> {
     fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
         self.calls.set(self.calls.get() + 1);
         self.inner.evaluate_pose(pose)
+    }
+
+    fn evaluate_pose_into_counted(
+        &self,
+        pose: &Pose,
+        atom_coords: &mut Vec<Vec3>,
+        param_gradient: &mut Vec<f64>,
+    ) -> (Result<PoseEnergy, EvalError>, bool) {
+        let prev = self.calls.get();
+        self.calls.set(prev + 1);
+        let (result, started) =
+            self.inner
+                .evaluate_pose_into_counted(pose, atom_coords, param_gradient);
+        if !started {
+            self.calls.set(prev);
+        }
+        (result, started)
     }
 }
 
@@ -281,19 +322,58 @@ impl PoseSearchEvaluator for CpuGridEvaluator<'_> {
 
     fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
         self.observed_evaluations.fetch_add(1, Ordering::Relaxed);
-        let shifted = shift_pose_to_kinematics(self.system, pose);
         match &self.prepared {
             Some(prepared) => CPU_EVAL_SCRATCH.with(|scratch| {
                 let mut scratch = scratch.borrow_mut();
-                let view = prepared.evaluate_pose_with_scratch(&shifted, &mut scratch)?;
+                let CpuEvalScratch { grid, shifted_pose } = &mut *scratch;
+                shift_pose_into(self.system, pose, shifted_pose);
+                let view = prepared.evaluate_pose_with_scratch(shifted_pose, grid)?;
                 Ok(pose_evaluation_from_view(view))
             }),
-            None => Ok(to_pose_evaluation(self.system.evaluate_grid_restrained(
-                self.restraints,
-                self.grid,
-                &shifted,
-            )?)),
+            None => {
+                let shifted = shift_pose_to_kinematics(self.system, pose);
+                Ok(to_pose_evaluation(self.system.evaluate_grid_restrained(
+                    self.restraints,
+                    self.grid,
+                    &shifted,
+                )?))
+            }
         }
+    }
+
+    fn evaluate_pose_into_counted(
+        &self,
+        pose: &Pose,
+        atom_coords: &mut Vec<Vec3>,
+        param_gradient: &mut Vec<f64>,
+    ) -> (Result<PoseEnergy, EvalError>, bool) {
+        self.observed_evaluations.fetch_add(1, Ordering::Relaxed);
+        let result = match &self.prepared {
+            Some(prepared) => CPU_EVAL_SCRATCH.with(|scratch| {
+                let mut scratch = scratch.borrow_mut();
+                let CpuEvalScratch { grid, shifted_pose } = &mut *scratch;
+                shift_pose_into(self.system, pose, shifted_pose);
+                let view = prepared.evaluate_pose_with_scratch(shifted_pose, grid)?;
+                atom_coords.clear();
+                atom_coords.extend_from_slice(view.atom_coords);
+                param_gradient.clear();
+                param_gradient.extend_from_slice(view.param_gradient);
+                Ok(pose_energy_from_breakdown(view.breakdown))
+            }),
+            None => {
+                let shifted = shift_pose_to_kinematics(self.system, pose);
+                self.system
+                    .evaluate_grid_restrained(self.restraints, self.grid, &shifted)
+                    .map(|eval| {
+                        atom_coords.clear();
+                        atom_coords.extend_from_slice(&eval.atom_coords);
+                        param_gradient.clear();
+                        param_gradient.extend_from_slice(&eval.param_gradient);
+                        pose_energy_from_breakdown(eval.breakdown)
+                    })
+            }
+        };
+        (result, true)
     }
 
     fn evaluate_batch(&self, poses: &[Pose]) -> Vec<Result<PoseEvaluation, EvalError>> {
@@ -428,20 +508,161 @@ impl PoseSearchEvaluator for CpuDirectEvaluator<'_> {
     fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
         self.observed_evaluations
             .set(self.observed_evaluations.get().saturating_add(1));
-        let shifted = shift_pose_to_kinematics(self.system, pose);
         match &self.prepared {
             Some(prepared) => CPU_EVAL_SCRATCH.with(|scratch| {
                 let mut scratch = scratch.borrow_mut();
-                let view = prepared.evaluate_pose_with_scratch(&shifted, &mut scratch)?;
+                let CpuEvalScratch { grid, shifted_pose } = &mut *scratch;
+                shift_pose_into(self.system, pose, shifted_pose);
+                let view = prepared.evaluate_pose_with_scratch(shifted_pose, grid)?;
                 Ok(pose_evaluation_from_view(view))
             }),
-            None => Ok(to_pose_evaluation(self.system.evaluate_direct(&shifted)?)),
+            None => {
+                let shifted = shift_pose_to_kinematics(self.system, pose);
+                Ok(to_pose_evaluation(self.system.evaluate_direct(&shifted)?))
+            }
         }
+    }
+
+    fn evaluate_pose_into_counted(
+        &self,
+        pose: &Pose,
+        atom_coords: &mut Vec<Vec3>,
+        param_gradient: &mut Vec<f64>,
+    ) -> (Result<PoseEnergy, EvalError>, bool) {
+        self.observed_evaluations
+            .set(self.observed_evaluations.get().saturating_add(1));
+        let result = match &self.prepared {
+            Some(prepared) => CPU_EVAL_SCRATCH.with(|scratch| {
+                let mut scratch = scratch.borrow_mut();
+                let CpuEvalScratch { grid, shifted_pose } = &mut *scratch;
+                shift_pose_into(self.system, pose, shifted_pose);
+                let view = prepared.evaluate_pose_with_scratch(shifted_pose, grid)?;
+                atom_coords.clear();
+                atom_coords.extend_from_slice(view.atom_coords);
+                param_gradient.clear();
+                param_gradient.extend_from_slice(view.param_gradient);
+                Ok(pose_energy_from_breakdown(view.breakdown))
+            }),
+            None => {
+                let shifted = shift_pose_to_kinematics(self.system, pose);
+                self.system.evaluate_direct(&shifted).map(|eval| {
+                    atom_coords.clear();
+                    atom_coords.extend_from_slice(&eval.atom_coords);
+                    param_gradient.clear();
+                    param_gradient.extend_from_slice(&eval.param_gradient);
+                    pose_energy_from_breakdown(eval.breakdown)
+                })
+            }
+        };
+        (result, true)
     }
 }
 
 /// Damping added to the geometry diagonal so redundant DOFs stay finite.
 const PRECONDITION_DAMPING: f64 = 1e-3;
+
+type WorldCacheEntry = (Vec<f64>, PoseEnergy, Vec<Vec3>);
+
+static WORLD_CHART_ZEROS: [f64; MAX_BFGS_DIMENSION] = [0.0; MAX_BFGS_DIMENSION];
+
+struct WorldChartScratch {
+    trial_pose: Pose,
+    trial_coords: Vec<Vec3>,
+    trial_param_grad: Vec<f64>,
+    cache: VecDeque<WorldCacheEntry>,
+    free_cache: Vec<WorldCacheEntry>,
+    has_best: bool,
+    best_entry: WorldCacheEntry,
+}
+
+impl Default for WorldChartScratch {
+    fn default() -> Self {
+        Self {
+            trial_pose: Pose::identity(0),
+            trial_coords: Vec::new(),
+            trial_param_grad: Vec::new(),
+            cache: VecDeque::new(),
+            free_cache: Vec::new(),
+            has_best: false,
+            best_entry: (Vec::new(), PoseEnergy::default(), Vec::new()),
+        }
+    }
+}
+
+impl WorldChartScratch {
+    fn reset_for_solve(&mut self) {
+        while let Some(entry) = self.cache.pop_front() {
+            self.free_cache.push(entry);
+        }
+        self.has_best = false;
+    }
+}
+
+thread_local! {
+    static WORLD_CHART_SCRATCH: RefCell<Option<WorldChartScratch>> = const { RefCell::new(None) };
+    static DIAGONAL_WEIGHTS_SCRATCH: RefCell<Vec<f64>> = const { RefCell::new(Vec::new()) };
+}
+
+struct WorldChartScratchGuard {
+    scratch: Option<WorldChartScratch>,
+}
+
+impl WorldChartScratchGuard {
+    fn acquire() -> Self {
+        let scratch = WORLD_CHART_SCRATCH
+            .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+            .ok()
+            .flatten()
+            .map(|mut s| {
+                s.reset_for_solve();
+                s
+            })
+            .unwrap_or_default();
+        Self {
+            scratch: Some(scratch),
+        }
+    }
+
+    fn get(&self) -> &WorldChartScratch {
+        self.scratch
+            .as_ref()
+            .expect("WorldChartScratchGuard active until Drop")
+    }
+
+    fn get_mut(&mut self) -> &mut WorldChartScratch {
+        self.scratch
+            .as_mut()
+            .expect("WorldChartScratchGuard active until Drop")
+    }
+}
+
+impl Drop for WorldChartScratchGuard {
+    fn drop(&mut self) {
+        if let Some(mut scratch) = self.scratch.take() {
+            scratch.reset_for_solve();
+            let _ = WORLD_CHART_SCRATCH.try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    if slot.is_none() {
+                        *slot = Some(scratch);
+                    }
+                }
+            });
+        }
+    }
+}
+
+fn assign_world_cache_entry(
+    dst: &mut WorldCacheEntry,
+    z: &[f64],
+    energy: PoseEnergy,
+    coords: &[Vec3],
+) {
+    dst.0.clear();
+    dst.0.extend_from_slice(z);
+    dst.1 = energy;
+    dst.2.clear();
+    dst.2.extend_from_slice(coords);
+}
 
 /// Chart objective over the evaluator in the search's world frame.
 struct WorldChartObjective<'a, E: PoseSearchEvaluator + ?Sized> {
@@ -452,24 +673,49 @@ struct WorldChartObjective<'a, E: PoseSearchEvaluator + ?Sized> {
     calls: &'a Cell<usize>,
     rotation_chart_radius: f64,
     cache_limit: usize,
-    /// Most recent evaluations with their chart points, bounded like
-    /// `fd_optim`'s `FixedChartObjective`, so an accepted point survives
-    /// rejected line-search trials (even ones with a lower raw energy).
-    cache: RefCell<VecDeque<(Vec<f64>, PoseEvaluation)>>,
-    /// Lowest-objective finite evaluation, checked after the cache.
-    best: RefCell<Option<(Vec<f64>, PoseEvaluation)>>,
+    scratch: RefCell<WorldChartScratchGuard>,
 }
 
 impl<E: PoseSearchEvaluator + ?Sized> WorldChartObjective<'_, E> {
-    fn world_pose(&self, z: &[f64]) -> Result<Pose, EvalError> {
+    fn write_world_pose(&self, z: &[f64], out: &mut Pose) -> Result<(), EvalError> {
         if z.len() >= 6 {
             let radius = Vec3::new(z[3], z[4], z[5]).norm();
             if !radius.is_finite() || radius >= self.rotation_chart_radius {
                 return Err(EvalError::OutOfDomain("rotation chart radius exceeded"));
             }
         }
-        let mut pose = self.chart.pose_at(z)?;
-        pose.translation = pose.translation + self.pivot;
+        let dim = self.chart.dimension();
+        if z.len() != dim {
+            return Err(EvalError::Dimension {
+                expected: dim,
+                actual: z.len(),
+            });
+        }
+        if !z.iter().all(|v| v.is_finite()) {
+            return Err(EvalError::NonFinite("chart coordinates"));
+        }
+        let phi = Vec3::new(z[3], z[4], z[5]);
+        if phi.norm() >= LocalChart::ROTATION_RADIUS {
+            return Err(EvalError::OutOfDomain(
+                "chart rotation must have norm below pi",
+            ));
+        }
+        let base = self.chart.base();
+        out.torsions.clear();
+        for (&base_t, &eta) in base.torsions.iter().zip(&z[6..]) {
+            out.torsions.push(wrap_angle_pi(base_t + eta)?);
+        }
+        out.translation = base.translation + Vec3::new(z[0], z[1], z[2]);
+        out.orientation = UnitQuaternion::from_rotation_vector(phi)?.mul(base.orientation);
+        out.validate()?;
+        out.translation = out.translation + self.pivot;
+        Ok(())
+    }
+
+    fn world_pose(&self, z: &[f64]) -> Result<Pose, EvalError> {
+        let mut pose = Pose::identity(0);
+        pose.torsions.reserve(self.chart.base().torsions.len());
+        self.write_world_pose(z, &mut pose)?;
         Ok(pose)
     }
 }
@@ -480,27 +726,38 @@ impl<E: PoseSearchEvaluator + ?Sized> Objective for WorldChartObjective<'_, E> {
     }
 
     fn evaluate(&self, z: &[f64], gradient: &mut [f64]) -> Result<f64, EvalError> {
-        fd_core::validate_buffers(z, gradient, self.dimension())?;
-        let pose = self.world_pose(z)?;
-        let (result, started) = self.evaluator.evaluate_pose_counted(&pose);
+        let dim = self.dimension();
+        fd_core::validate_buffers(z, gradient, dim)?;
+        let mut guard = self.scratch.borrow_mut();
+        let scratch = guard.get_mut();
+        self.write_world_pose(z, &mut scratch.trial_pose)?;
+        let (result, started) = self.evaluator.evaluate_pose_into_counted(
+            &scratch.trial_pose,
+            &mut scratch.trial_coords,
+            &mut scratch.trial_param_grad,
+        );
         self.calls.set(self.calls.get() + usize::from(started));
-        let evaluation = result?;
+        let energy = result?;
         self.chart
-            .pullback_gradient(z, &evaluation.param_gradient, gradient)?;
-        let objective = evaluation.energy.search_objective;
-        let mut best = self.best.borrow_mut();
+            .pullback_gradient(z, &scratch.trial_param_grad, gradient)?;
+        let objective = energy.search_objective;
         if objective.is_finite()
-            && best
-                .as_ref()
-                .is_none_or(|(_, b)| objective < b.energy.search_objective)
+            && (!scratch.has_best || objective < scratch.best_entry.1.search_objective)
         {
-            *best = Some((z.to_vec(), evaluation.clone()));
+            assign_world_cache_entry(&mut scratch.best_entry, z, energy, &scratch.trial_coords);
+            scratch.has_best = true;
         }
-        let mut cache = self.cache.borrow_mut();
-        if cache.len() == self.cache_limit {
-            cache.pop_front();
+        if self.cache_limit > 0 {
+            let mut entry = if scratch.cache.len() >= self.cache_limit {
+                scratch.cache.pop_front().expect("non-empty cache")
+            } else if let Some(recycled) = scratch.free_cache.pop() {
+                recycled
+            } else {
+                (Vec::with_capacity(dim), energy, Vec::new())
+            };
+            assign_world_cache_entry(&mut entry, z, energy, &scratch.trial_coords);
+            scratch.cache.push_back(entry);
         }
-        cache.push_back((z.to_vec(), evaluation));
         Ok(objective)
     }
 }
@@ -559,18 +816,29 @@ fn solve_local_diagonal<E: PoseSearchEvaluator + ?Sized>(
     base.translation = base.translation - pivot;
     let chart = LocalChart::new(base)?;
     let dim = chart.dimension();
-    let zeros = vec![0.0; dim];
-    let mut weights = vec![0.0; system.kinematics.reference_coords().len()];
-    for &index in evaluator.heavy_atom_indices() {
-        weights[index] = 1.0;
-    }
-    let diagonal = geometry_diagonal(
-        &system.kinematics,
-        &chart,
-        &zeros,
-        &weights,
-        PRECONDITION_DAMPING,
-    )?;
+    let zeros_fallback;
+    let zeros: &[f64] = if dim <= MAX_BFGS_DIMENSION {
+        &WORLD_CHART_ZEROS[..dim]
+    } else {
+        zeros_fallback = vec![0.0; dim];
+        &zeros_fallback
+    };
+    let n_ref = system.kinematics.reference_coords().len();
+    let diagonal = DIAGONAL_WEIGHTS_SCRATCH.with(|cell| {
+        let mut weights = cell.borrow_mut();
+        weights.clear();
+        weights.resize(n_ref, 0.0);
+        for &index in evaluator.heavy_atom_indices() {
+            weights[index] = 1.0;
+        }
+        geometry_diagonal(
+            &system.kinematics,
+            &chart,
+            zeros,
+            &weights,
+            PRECONDITION_DAMPING,
+        )
+    })?;
     let metric = DiagonalMetric::from_geometry(&diagonal)?;
     let objective = WorldChartObjective {
         evaluator,
@@ -579,14 +847,13 @@ fn solve_local_diagonal<E: PoseSearchEvaluator + ?Sized>(
         calls,
         rotation_chart_radius: config.rotation_chart_radius,
         cache_limit: config.max_line_search_steps.saturating_add(4),
-        cache: RefCell::new(VecDeque::new()),
-        best: RefCell::new(None),
+        scratch: RefCell::new(WorldChartScratchGuard::acquire()),
     };
     let result = match config.variant {
         OptimizerVariant::Opt00Bfgs => minimize_preconditioned_bfgs(
             &objective,
             &metric,
-            &zeros,
+            zeros,
             &BfgsOptions {
                 max_iterations: config.max_iterations,
                 max_evaluations,
@@ -601,7 +868,7 @@ fn solve_local_diagonal<E: PoseSearchEvaluator + ?Sized>(
         OptimizerVariant::Opt01Lbfgs => minimize_preconditioned_lbfgs(
             &objective,
             &metric,
-            &zeros,
+            zeros,
             &LbfgsOptions {
                 history_size: config.lbfgs_history,
                 max_iterations: config.max_iterations,
@@ -627,29 +894,32 @@ fn solve_local_diagonal<E: PoseSearchEvaluator + ?Sized>(
                 .zip(&result.point)
                 .all(|(a, b)| a.to_bits() == b.to_bits())
     };
-    let cached = objective
-        .cache
-        .borrow()
-        .iter()
-        .rev()
-        .find(|(z, _)| same(z))
-        .map(|(_, evaluation)| evaluation.clone())
-        .or_else(|| {
-            objective
-                .best
-                .borrow()
-                .as_ref()
-                .filter(|(z, _)| same(z))
-                .map(|(_, evaluation)| evaluation.clone())
-        });
-    let accepted = match cached {
-        Some(evaluation) => evaluation,
+    let cached = {
+        let guard = objective.scratch.borrow();
+        let scratch = guard.get();
+        scratch
+            .cache
+            .iter()
+            .rev()
+            .find(|(z, _, _)| same(z))
+            .map(|(_, energy, coords)| (*energy, coords.clone()))
+            .or_else(|| {
+                scratch
+                    .has_best
+                    .then_some(&scratch.best_entry)
+                    .filter(|(z, _, _)| same(z))
+                    .map(|(_, energy, coords)| (*energy, coords.clone()))
+            })
+    };
+    let (energy, atom_coords) = match cached {
+        Some(pair) => pair,
         None if objective.calls.get() < max_evaluations => {
             let (result, started) = evaluator.evaluate_pose_counted(&pose);
             objective
                 .calls
                 .set(objective.calls.get() + usize::from(started));
-            result?
+            let eval = result?;
+            (eval.energy, eval.atom_coords)
         }
         None => {
             return Err(SearchError::EvaluatorMismatch(
@@ -659,8 +929,8 @@ fn solve_local_diagonal<E: PoseSearchEvaluator + ?Sized>(
     };
     Ok(LocalOptOutcome {
         pose,
-        energy: accepted.energy,
-        atom_coords: accepted.atom_coords,
+        energy,
+        atom_coords,
         gradient_norm: result.gradient_norm,
         iterations: result.iterations,
         evaluations: objective.calls.get(),
@@ -722,5 +992,234 @@ mod tests {
         assert!(!unstarted.is_indeterminate());
         assert_eq!(unstarted.work, LocalOptWork::default());
         assert_eq!(unstarted.result.unwrap_err(), error);
+    }
+
+    /// Reference pre-O1 evaluator: delegates ONLY via `evaluate_pose`, forcing
+    /// `shift_pose_to_kinematics`, `pose_evaluation_from_view`, and the default
+    /// `evaluate_pose_into_counted` fallback path.
+    struct LegacyAllocatingGridEvaluator<'a> {
+        system: &'a MolecularSystem,
+        prepared: PreparedGridEvaluator<'a>,
+        heavy_indices: &'a [usize],
+        calls: AtomicUsize,
+    }
+
+    impl PoseSearchEvaluator for LegacyAllocatingGridEvaluator<'_> {
+        fn active_torsions(&self) -> usize {
+            self.system.kinematics.joints().len()
+        }
+
+        fn heavy_atom_indices(&self) -> &[usize] {
+            self.heavy_indices
+        }
+
+        fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let shifted = shift_pose_to_kinematics(self.system, pose);
+            CPU_EVAL_SCRATCH.with(|scratch| {
+                let mut scratch = scratch.borrow_mut();
+                let view = self
+                    .prepared
+                    .evaluate_pose_with_scratch(&shifted, &mut scratch.grid)?;
+                Ok(pose_evaluation_from_view(view))
+            })
+        }
+    }
+
+    struct LegacyAllocatingDirectEvaluator<'a> {
+        system: &'a MolecularSystem,
+        prepared: PreparedDirectEvaluator<'a>,
+        heavy_indices: &'a [usize],
+        calls: Cell<usize>,
+    }
+
+    impl PoseSearchEvaluator for LegacyAllocatingDirectEvaluator<'_> {
+        fn active_torsions(&self) -> usize {
+            self.system.kinematics.joints().len()
+        }
+
+        fn heavy_atom_indices(&self) -> &[usize] {
+            self.heavy_indices
+        }
+
+        fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+            self.calls.set(self.calls.get().saturating_add(1));
+            let shifted = shift_pose_to_kinematics(self.system, pose);
+            CPU_EVAL_SCRATCH.with(|scratch| {
+                let mut scratch = scratch.borrow_mut();
+                let view = self
+                    .prepared
+                    .evaluate_pose_with_scratch(&shifted, &mut scratch.grid)?;
+                Ok(pose_evaluation_from_view(view))
+            })
+        }
+    }
+
+    fn assert_pose_bit_exact(a: &Pose, b: &Pose) {
+        assert_eq!(a.translation.x.to_bits(), b.translation.x.to_bits());
+        assert_eq!(a.translation.y.to_bits(), b.translation.y.to_bits());
+        assert_eq!(a.translation.z.to_bits(), b.translation.z.to_bits());
+        assert_eq!(a.orientation.w().to_bits(), b.orientation.w().to_bits());
+        assert_eq!(a.orientation.x().to_bits(), b.orientation.x().to_bits());
+        assert_eq!(a.orientation.y().to_bits(), b.orientation.y().to_bits());
+        assert_eq!(a.orientation.z().to_bits(), b.orientation.z().to_bits());
+        assert_eq!(a.torsions.len(), b.torsions.len());
+        for (ta, tb) in a.torsions.iter().zip(&b.torsions) {
+            assert_eq!(ta.to_bits(), tb.to_bits());
+        }
+    }
+
+    fn assert_energy_bit_exact(a: PoseEnergy, b: PoseEnergy) {
+        assert_eq!(a.intermolecular.to_bits(), b.intermolecular.to_bits());
+        assert_eq!(a.intramolecular.to_bits(), b.intramolecular.to_bits());
+        assert_eq!(a.box_penalty.to_bits(), b.box_penalty.to_bits());
+        assert_eq!(
+            a.constraint_penalty.to_bits(),
+            b.constraint_penalty.to_bits()
+        );
+        assert_eq!(a.search_objective.to_bits(), b.search_objective.to_bits());
+    }
+
+    fn assert_outcome_bit_exact(a: &LocalOptOutcome, b: &LocalOptOutcome) {
+        assert_pose_bit_exact(&a.pose, &b.pose);
+        assert_energy_bit_exact(a.energy, b.energy);
+        assert_eq!(a.atom_coords.len(), b.atom_coords.len());
+        for (ca, cb) in a.atom_coords.iter().zip(&b.atom_coords) {
+            assert_eq!(ca.x.to_bits(), cb.x.to_bits());
+            assert_eq!(ca.y.to_bits(), cb.y.to_bits());
+            assert_eq!(ca.z.to_bits(), cb.z.to_bits());
+        }
+        assert_eq!(a.gradient_norm.to_bits(), b.gradient_norm.to_bits());
+        assert_eq!(a.iterations, b.iterations);
+        assert_eq!(a.evaluations, b.evaluations);
+        assert_eq!(a.termination, b.termination);
+    }
+
+    #[test]
+    fn scratch_reusing_evaluators_and_charts_are_bit_exact_with_legacy_path() {
+        use fd_chem::{build_molecular_system, load_prepared_molecule};
+        use fd_optim::mc_search::{run_mc_search, run_mc_search_batch};
+        use fd_scoring::{SearchBox, VinaPairScorer};
+        use std::path::PathBuf;
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes");
+        for (name, center, size) in [
+            (
+                "3ptb",
+                Vec3::new(-1.8555, 14.366, 16.748),
+                Vec3::new(20.0, 20.0, 20.0),
+            ),
+            (
+                "10gs",
+                Vec3::new(10.414, 6.174, 27.5935),
+                Vec3::new(20.328, 20.0, 20.0),
+            ),
+        ] {
+            let dir = root.join(name);
+            let receptor = load_prepared_molecule(&dir.join("receptor.fdmol")).unwrap();
+            let ligand = load_prepared_molecule(&dir.join("ligand.fdmol")).unwrap();
+            let search_box = SearchBox::new(center, size).unwrap();
+            let system =
+                build_molecular_system(&receptor, &ligand, search_box, VinaPairScorer::default())
+                    .unwrap();
+            let grid = ReceptorGrid::build(
+                &system,
+                &receptor.provenance.input_sha256,
+                &receptor.provenance.typing_policy,
+                0.5,
+            )
+            .unwrap();
+            let heavy = heavy_atom_indices(&ligand);
+            let fast_grid = CpuGridEvaluator::new(&system, &grid, &heavy, 2);
+            let legacy_grid = LegacyAllocatingGridEvaluator {
+                system: &system,
+                prepared: PreparedGridEvaluator::new(&system, &grid).unwrap(),
+                heavy_indices: &heavy,
+                calls: AtomicUsize::new(0),
+            };
+            let fast_direct = CpuDirectEvaluator::new(&system, &heavy);
+            let legacy_direct = LegacyAllocatingDirectEvaluator {
+                system: &system,
+                prepared: PreparedDirectEvaluator::new(&system).unwrap(),
+                heavy_indices: &heavy,
+                calls: Cell::new(0),
+            };
+
+            let start = Pose {
+                translation: system.kinematics.pivot_ref() + Vec3::new(0.4, -0.3, 0.25),
+                orientation: fd_core::UnitQuaternion::from_rotation_vector(Vec3::new(
+                    0.15, -0.2, 0.1,
+                ))
+                .unwrap(),
+                torsions: (0..ligand.active_torsion_count)
+                    .map(|i| 0.2 * (i as f64 + 1.0))
+                    .collect(),
+            };
+
+            // 1. Fixed-chart local optimization parity (grid + direct, Opt00 + Opt01).
+            for variant in [OptimizerVariant::Opt00Bfgs, OptimizerVariant::Opt01Lbfgs] {
+                let cfg = LocalOptConfig {
+                    variant,
+                    max_evaluations: 48,
+                    max_iterations: 48,
+                    ..LocalOptConfig::default()
+                };
+
+                let f_res = optimize_pose_local_counted(&fast_grid, &start, &cfg, 48);
+                let l_res = optimize_pose_local_counted(&legacy_grid, &start, &cfg, 48);
+                assert_eq!(f_res.work, l_res.work);
+                assert_outcome_bit_exact(&f_res.result.unwrap(), &l_res.result.unwrap());
+
+                let fd_res = optimize_pose_local_counted(&fast_direct, &start, &cfg, 32);
+                let ld_res = optimize_pose_local_counted(&legacy_direct, &start, &cfg, 32);
+                assert_eq!(fd_res.work, ld_res.work);
+                assert_outcome_bit_exact(&fd_res.result.unwrap(), &ld_res.result.unwrap());
+
+                // 2. Diagonal WorldChartObjective local optimization parity.
+                let f_diag =
+                    optimize_pose_local_diagonal(&fast_grid, &system, &start, &cfg, 48).unwrap();
+                let l_diag =
+                    optimize_pose_local_diagonal(&legacy_grid, &system, &start, &cfg, 48).unwrap();
+                assert_outcome_bit_exact(&f_diag, &l_diag);
+            }
+
+            // 3. Full MC search + batched MC search parity (including multi-thread CpuGridEvaluator).
+            let mut bounds = SearchBoxBounds::new(search_box.center, search_box.size).unwrap();
+            bounds.feasibility_tolerance_angstrom = FEASIBILITY_BOX_TOLERANCE_ANGSTROM;
+            let mut mc_cfg = base_search_config(bounds, 42, 0x1234_5678, 2, 4, 5);
+            configure_local_opt(&mut mc_cfg, OptimizerVariant::Opt00Bfgs, 24);
+            let fast_mc = run_mc_search(&fast_grid, &mc_cfg).unwrap();
+            let legacy_mc = run_mc_search(&legacy_grid, &mc_cfg).unwrap();
+            assert_eq!(fast_mc.accounting, legacy_mc.accounting);
+            assert_eq!(fast_mc.stop_reason, legacy_mc.stop_reason);
+            assert_eq!(fast_mc.candidates.len(), legacy_mc.candidates.len());
+            for (fm, lm) in fast_mc.candidates.iter().zip(&legacy_mc.candidates) {
+                assert_pose_bit_exact(&fm.pose, &lm.pose);
+                assert_energy_bit_exact(fm.energy, lm.energy);
+            }
+
+            let mut mc_cfg2 = mc_cfg.clone();
+            mc_cfg2.seed = 43;
+            let batch_cfgs = [mc_cfg.clone(), mc_cfg2];
+            let fast_batch = run_mc_search_batch(&fast_grid, &batch_cfgs, None).unwrap();
+            let legacy_batch = run_mc_search_batch(&legacy_grid, &batch_cfgs, None).unwrap();
+            assert_eq!(fast_batch.len(), legacy_batch.len());
+            for (fb, lb) in fast_batch.iter().zip(&legacy_batch) {
+                assert_eq!(fb.accounting, lb.accounting);
+                assert_eq!(fb.candidates.len(), lb.candidates.len());
+                for (fm, lm) in fb.candidates.iter().zip(&lb.candidates) {
+                    assert_pose_bit_exact(&fm.pose, &lm.pose);
+                    assert_energy_bit_exact(fm.energy, lm.energy);
+                }
+            }
+            assert_eq!(
+                fast_grid.evaluations(),
+                legacy_grid.calls.load(Ordering::Relaxed)
+            );
+            assert_eq!(
+                fast_direct.observed_evaluations.get(),
+                legacy_direct.calls.get()
+            );
+        }
     }
 }
