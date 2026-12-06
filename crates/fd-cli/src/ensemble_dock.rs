@@ -14,7 +14,7 @@ use fd_chem::{sha256_hex, PrepareError};
 use fd_core::{EvalError, Pose, Vec3};
 use fd_cuda::CudaSession;
 use fd_optim::mc_search::{derive_stream_rng, OptimizerVariant, RngPhase, SearchConfig};
-use fd_scoring::{default_cpu_threads, SearchBox};
+use fd_scoring::{default_cpu_thread_budget, CpuThreadBudget, CpuThreadSource, SearchBox};
 
 use crate::dock::{
     exec_err, grid_node_counts, parse_bounded_threads, parse_pos_usize, usage_err, BackendKind,
@@ -62,7 +62,7 @@ struct EnsembleArgs {
     backend: BackendKind,
     resident_mc: bool,
     device_ordinal: i32,
-    cpu_threads: usize,
+    cpu_budget: CpuThreadBudget,
     search_workers: usize,
     devices: Vec<i32>,
     spacing: f64,
@@ -138,7 +138,13 @@ impl EnsembleArgs {
                 .ok_or_else(|| usage_err("--device-ordinal requires a non-negative integer"))?,
             Some(_) => return Err(usage_err("--device-ordinal applies only to --backend cuda")),
         };
-        let cpu_threads = match (
+        let explicit_threads = |raw: &str, flag| {
+            parse_bounded_threads(raw, flag).map(|threads| CpuThreadBudget {
+                threads,
+                source: CpuThreadSource::Explicit,
+            })
+        };
+        let cpu_budget = match (
             options.values.get("--cpu-threads"),
             options.values.get("--cpu"),
         ) {
@@ -147,9 +153,9 @@ impl EnsembleArgs {
                     "--cpu-threads and --cpu are aliases; pass only one",
                 ))
             }
-            (Some(raw), None) => parse_bounded_threads(raw, "--cpu-threads")?,
-            (None, Some(raw)) => parse_bounded_threads(raw, "--cpu")?,
-            (None, None) => default_cpu_threads(),
+            (Some(raw), None) => explicit_threads(raw, "--cpu-threads")?,
+            (None, Some(raw)) => explicit_threads(raw, "--cpu")?,
+            (None, None) => default_cpu_thread_budget(),
         };
         if backend == BackendKind::Cuda
             && (options.values.contains_key("--cpu-threads")
@@ -169,7 +175,7 @@ impl EnsembleArgs {
             Some(raw) => crate::screen::parse_device_ordinals(raw, backend == BackendKind::Cuda)?,
         };
         let search_workers = match options.values.get("--ensemble-workers") {
-            None if backend == BackendKind::Cpu => cpu_threads,
+            None if backend == BackendKind::Cpu => cpu_budget.threads,
             None => 1,
             Some(_) if backend != BackendKind::Cpu => {
                 return Err(usage_err(
@@ -178,7 +184,7 @@ impl EnsembleArgs {
             }
             Some(raw) => parse_bounded_threads(raw, "--ensemble-workers")?,
         };
-        if search_workers > cpu_threads {
+        if search_workers > cpu_budget.threads {
             return Err(usage_err(
                 "--ensemble-workers exceeds the CPU thread budget; increase --cpu-threads",
             ));
@@ -259,7 +265,7 @@ impl EnsembleArgs {
             backend,
             resident_mc,
             device_ordinal,
-            cpu_threads,
+            cpu_budget,
             search_workers,
             devices,
             spacing,
@@ -305,7 +311,7 @@ impl EnsembleArgs {
             num_modes: 1,
             mc_steps: BudgetValue::Explicit(self.mc_steps),
             local_evals: BudgetValue::Explicit(self.local_evals),
-            cpu_threads: self.cpu_threads,
+            cpu_threads: self.cpu_budget.threads,
             optimizer: OptimizerVariant::Opt00Bfgs,
             auto_optimizer: false,
             scoring: ScoringKind::Vina,
@@ -929,6 +935,7 @@ pub(super) fn run_with_reservation(
     );
     let mut provenance = RunProvenance {
         backend: args.backend.as_str().to_owned(),
+        cpu_budget: (args.backend == BackendKind::Cpu).then_some(args.cpu_budget),
         resident_mc: args.resident_mc,
         seed: args.seed,
         spacing: args.spacing,
@@ -1278,7 +1285,7 @@ mod tests {
         let search_box =
             SearchBox::new(Vec3::new(4.0, 0.0, 0.0), Vec3::new(24.0, 24.0, 24.0)).unwrap();
         let mut args = EnsembleArgs::parse(&cli()).unwrap();
-        args.cpu_threads = 1;
+        args.cpu_budget.threads = 1;
         args.spacing = 2.0;
         args.seed = 42;
         let plan = Plan::new(1, 1, &args).unwrap();
@@ -1409,7 +1416,7 @@ mod tests {
         let search_box = SearchBox::new(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
         let mut args = EnsembleArgs::parse(&cli()).unwrap();
         args.local_evals = 1;
-        args.cpu_threads = 1;
+        args.cpu_budget.threads = 1;
         let plan = Plan::new(1, 1, &args).unwrap();
         let mut starts = start_records([&receptor.member_id], &[&ligand.member_id], &args, &plan);
         let prepared = PreparedDock::prepare_ensemble_pair(

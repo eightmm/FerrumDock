@@ -16,6 +16,7 @@ pub mod ad4;
 pub mod ad4_grid;
 pub mod ad4_map;
 pub mod ad4_pose;
+mod cpu_budget;
 pub mod custom;
 pub mod ferrum;
 pub mod ferrum_interactions;
@@ -30,10 +31,11 @@ pub mod reporting;
 pub mod restraints;
 
 pub use ad4_grid::{Ad4GridEvaluation, Ad4ReceptorGrid};
-pub use grid::{
-    default_cpu_threads, ligand_xs_type_mask, GridCacheKey, ReceptorGrid, ALL_XS_TYPES_MASK,
+pub use cpu_budget::{
+    default_cpu_thread_budget, default_cpu_threads, CpuThreadBudget, CpuThreadSource,
     MAX_CPU_THREADS,
 };
+pub use grid::{ligand_xs_type_mask, GridCacheKey, ReceptorGrid, ALL_XS_TYPES_MASK};
 pub use molecular::{
     probe_parameters_for_profile, xs_probe_radius, EnergyBreakdown, EvaluationMode,
     FixedChartObjective, GridEvalScratch, MolecularEvaluation, MolecularSystem, PoseEvalView,

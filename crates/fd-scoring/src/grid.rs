@@ -12,6 +12,8 @@
 //! Node values apply the scorer's hard cutoff, so interpolated values differ
 //! from direct scoring by a resolution-dependent error.
 
+pub use crate::cpu_budget::{default_cpu_threads, MAX_CPU_THREADS};
+
 use crate::grid_binning::{conservative_cutoff, ReceptorCellList};
 use crate::molecular::SiteEnergy;
 use crate::profiles::profile_for;
@@ -113,16 +115,6 @@ fn fingerprint(sites: &[(Vec3, XsSiteTemplate)]) -> u64 {
 
 /// Bitmask covering all 19 Vina XS probe types (`0..XS_TYPE_COUNT`).
 pub const ALL_XS_TYPES_MASK: u32 = (1u32 << XS_TYPE_COUNT) - 1;
-
-/// Safe upper bound on CPU worker threads spawned for grid build or local search.
-pub const MAX_CPU_THREADS: usize = 1024;
-
-/// Default CPU thread count used when callers do not pass an explicit override.
-pub fn default_cpu_threads() -> usize {
-    std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .clamp(1, MAX_CPU_THREADS)
-}
 
 /// Bitmask of valid XS probe types present in `ligand_sites`.
 pub fn ligand_xs_type_mask(ligand_sites: &[XsSiteTemplate]) -> u32 {

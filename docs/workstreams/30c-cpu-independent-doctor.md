@@ -62,13 +62,36 @@ capability error matrix, CPU-only doctor, JSON schema/exit codes,
 invalid args, visible ordinal and no external process/network. Live
 smoke only on authorized selected GPU and reported separately.
 No root privileges, driver resets or GPU job submission. WS30-D
-packaging and E qualification reuse these checks. No code or tests
-executed by this specification.
+packaging and E qualification reuse these checks.
 
-`crates/fd-cli/tests/ws30c_cpu_no_cuda_probe.rs` adds the Linux/glibc
-`LD_DEBUG=libs` acceptance probe for `--help`, `--version`, `status`, and real
-CPU `score-complex`, `minimize`, `dock`, and `screen` calls. A separate
-`ctypes.CDLL("libcuda.so.1")` positive control verifies that the loader trace
-would expose a lookup even when no driver library is installed. The test reports
-the capability absent when Linux/glibc or the helper is unavailable; it runs no
-CUDA compute or device discovery by the application.
+## CPU allocation and loader checks
+
+The default CPU thread budget is the smallest observed positive limit from
+Rust's available parallelism, the Linux calling thread's affinity, visible
+cgroup v1/v2 CPU bandwidth limits, and positive `SLURM_CPUS_PER_TASK` and
+`SLURM_CPUS_ON_NODE` counts. It is capped at the existing 1024-thread maximum
+and falls back to one thread when no limit is available. Fractional CPU quotas
+are rounded down to whole threads with a minimum of one. The cgroup lookup uses
+the process membership, checks quotas through each matched mount root, and
+continues past missing, malformed, or unlimited quota rows.
+[Linux mount information](https://man7.org/linux/man-pages/man5/proc_pid_mountinfo.5.html),
+[cgroup v1 bandwidth](https://docs.kernel.org/scheduler/sched-bwc.html),
+[cgroup v2 bandwidth](https://docs.kernel.org/admin-guide/cgroup-v2.html#cpu-interface-files),
+[Slurm allocation variables](https://slurm.schedmd.com/sbatch.html#SECTION_OUTPUT-ENVIRONMENT-VARIABLES).
+
+`doctor` reports the limiting source alongside `cpu_threads` as
+`cpu_threads_source` in JSON. CPU ensemble docking records the resolved
+`cpu_thread_budget` with `threads` and `source` in the ensemble manifest.
+Existing explicit CPU thread flags retain their precedence and are recorded as
+`explicit` for CPU ensembles. The thread budget is operational provenance
+outside the ensemble request identity.
+
+`crates/fd-cli/tests/ws30c_cpu_no_cuda_probe.rs` covers `--help`, `--version`,
+`status`, CPU `doctor`, `score-complex`, `minimize`, `dock`, and `screen`.
+It also runs CPU `dock --parquet-dir` and verifies that the dataset contains
+poses, then runs `inspect-results`, `validate-results`, and TSV and SDF
+`export`. The probe covers `inspect-input`, `prepare-input` with a local
+fixture adapter, and `conformers`. Each invocation must succeed and produce a
+Linux/glibc `LD_DEBUG=libs` trace with no CUDA library lookup. The separate
+`ctypes.CDLL("libcuda.so.1")` positive control demonstrates that the trace
+exposes a lookup even when the driver library is absent.

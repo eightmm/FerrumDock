@@ -1,7 +1,8 @@
 //! Bounded, allocation-visible CUDA discovery and an opt-in numerical smoke.
-use super::{capability, default_cpu_threads, CliError, Operation, Options};
+use super::{capability, CliError, Operation, Options};
 use crate::manifest::json_escape;
 use fd_cuda::{CudaDeviceInfo, CudaError, FdAtomSiteF32, FdVinaWeightsF32};
+use fd_scoring::default_cpu_thread_budget;
 
 struct Problem {
     kind: &'static str,
@@ -157,6 +158,7 @@ fn device_json(device: &CudaDeviceInfo) -> String {
 
 impl Report {
     fn print(&self, json: bool) {
+        let cpu_budget = default_cpu_thread_budget();
         let (major, minor) = fd_cuda::BUNDLED_MIN_CC;
         let hash = fd_cuda::grid_ptx_sha256();
         if json {
@@ -167,12 +169,13 @@ impl Report {
                     .collect::<Vec<_>>()
                     .join(",");
             println!(
-                r#"{{"schema":"fd-doctor-v1","version":"{}","source_revision":{},"os":"{}","arch":"{}","cpu_threads":{},"cuda_compiled":{},"ptx":{{"sha256":"{}","target":"sm_{}{}","isa":"{}"}},"discovery":"{}","devices":[{}],"selected_ordinal":{},"module_load":"{}","pair_smoke":"{}","build_operations":[{}],"problem":{}}}"#,
+                r#"{{"schema":"fd-doctor-v1","version":"{}","source_revision":{},"os":"{}","arch":"{}","cpu_threads":{},"cpu_threads_source":"{}","cuda_compiled":{},"ptx":{{"sha256":"{}","target":"sm_{}{}","isa":"{}"}},"discovery":"{}","devices":[{}],"selected_ordinal":{},"module_load":"{}","pair_smoke":"{}","build_operations":[{}],"problem":{}}}"#,
                 env!("CARGO_PKG_VERSION"),
                 option_env!("FD_BUILD_REVISION").map_or_else(|| "null".into(), json_escape),
                 std::env::consts::OS,
                 std::env::consts::ARCH,
-                default_cpu_threads(),
+                cpu_budget.threads,
+                cpu_budget.source.as_str(),
                 fd_cuda::status().implemented,
                 hash,
                 major,
@@ -195,11 +198,12 @@ impl Report {
             );
         } else {
             println!(
-                "FerrumDock {}  {} {}  CPU threads {}",
+                "FerrumDock {}  {} {}  CPU threads {} ({})",
                 env!("CARGO_PKG_VERSION"),
                 std::env::consts::OS,
                 std::env::consts::ARCH,
-                default_cpu_threads()
+                cpu_budget.threads,
+                cpu_budget.source.as_str()
             );
             println!(
                 "Bundled PTX ISA {} sm_{major}{minor}  SHA-256 {hash}",
