@@ -311,7 +311,7 @@ impl EnsembleArgs {
             num_modes: 1,
             mc_steps: BudgetValue::Explicit(self.mc_steps),
             local_evals: BudgetValue::Explicit(self.local_evals),
-            cpu_threads: self.cpu_budget.threads,
+            cpu_budget: self.cpu_budget,
             optimizer: OptimizerVariant::Opt00Bfgs,
             auto_optimizer: false,
             scoring: ScoringKind::Vina,

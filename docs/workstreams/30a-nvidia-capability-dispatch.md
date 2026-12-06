@@ -64,14 +64,20 @@ the existing Thread → Warp → Block tie order. When none fits it returns
 `CudaError::LaunchLimit`. Driver discovery populates the profile from the
 [CUDA device attributes](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__TYPES.html).
 The selector estimates shared scratch and register use from the workload.
+It rounds the register estimate up to eight registers per thread and 256
+registers per warp for allocation checks.
+[CUDA occupancy guidance](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#occupancy)
+
 CUDA submission independently validates the actual dimensions and requested
 dynamic shared memory against device limits. Loaded-function register
 allocation and static shared memory remain subject to the CUDA driver.
 
-The existing CLI mapping policy converts an automatic block recommendation to
-warp and uses thread mapping if planning returns an error. Propagating a
-no-fit result through the CLI and resolving against actual JIT function
-resources remain open. The existing `CudaContext::create` checks the bundled
+The CLI auto policy uses the warp mapping for a block recommendation when the
+optimizer supports warp and the warp candidate fits. If warp is unavailable,
+it uses a feasible thread candidate. When neither permitted candidate fits,
+the CLI reports a prelaunch failure with zero search evaluations.
+Resolving against actual JIT function resources remains open.
+`CudaContext::create` checks the bundled
 sm_75 target before retaining a context. Host fixtures cover that typed
 target check before context creation, exact resource boundaries and no-fit
 selection. GPU qualification remains in WS30-E.

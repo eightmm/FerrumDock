@@ -24,10 +24,10 @@ use fd_cuda::coop_dispatch::{
     select_execution_mapping, CoopWorkloadSpec, DeviceLaunchProfile, ExecutionMapping,
 };
 use fd_cuda::{
-    ChainInitSpec, CudaLocalOptimizerVariant, CudaScoringProfile, CudaSession, FdGridHeaderF32,
-    GpuLocalOptWorkspace, GpuMcWorkspace, GpuReceptorGrid, GridKernelMapping, LocalOptLigandDesc,
-    LocalOptOptions, LocalOptPoseF32, LocalOptTermination, LocalOptVariantParams, McChunkOptions,
-    PairBatchTiming, PendingMcChunk,
+    ChainInitSpec, CudaError, CudaLocalOptimizerVariant, CudaScoringProfile, CudaSession,
+    FdGridHeaderF32, GpuLocalOptWorkspace, GpuMcWorkspace, GpuReceptorGrid, GridKernelMapping,
+    LocalOptLigandDesc, LocalOptOptions, LocalOptPoseF32, LocalOptTermination,
+    LocalOptVariantParams, McChunkOptions, PairBatchTiming, PendingMcChunk,
 };
 use fd_optim::csa::{run_csa_search_counted, CsaConfig};
 use fd_optim::lga::{run_lga_search_counted, LgaConfig};
@@ -49,9 +49,10 @@ use fd_optim::stratified_init::HaltonPoseSampler;
 use fd_optim::MAX_BFGS_DIMENSION;
 use fd_scoring::RestraintSet;
 use fd_scoring::{
-    default_cpu_threads, profile_for, report_score, EnergyBreakdown, EvaluationMode,
-    MolecularSystem, ReceptorGrid, ReportedScore, ReportingMode, ScoringProfileId, SearchBox,
-    TorsionAccounting, VinaPairScorer, ALL_XS_TYPES_MASK, MAX_CPU_THREADS, XS_TYPE_COUNT,
+    default_cpu_thread_budget, profile_for, report_score, CpuThreadBudget, CpuThreadSource,
+    EnergyBreakdown, EvaluationMode, MolecularSystem, ReceptorGrid, ReportedScore, ReportingMode,
+    ScoringProfileId, SearchBox, TorsionAccounting, VinaPairScorer, ALL_XS_TYPES_MASK,
+    MAX_CPU_THREADS, XS_TYPE_COUNT,
 };
 
 use crate::ensemble_dock::PairAttempts;
@@ -59,9 +60,9 @@ use crate::ensemble_output::{PairCandidate, SearchEvaluations, StartRecord};
 use crate::manifest::SearchOptInSummary;
 use crate::manifest::{
     check_output_dir_writable, format_manifest_json, format_scores_tsv_with_refinement,
-    json_escape, write_atomic_artifact, CudaExecutionSummary, EffortSummary, MoleculeInputSummary,
-    PoseGeometrySummary, PoseRefinementRecord, RefinementSelection, RunManifestInput, RunStatus,
-    SearchStrategyBudget, TimingSummaryMs,
+    json_escape, write_atomic_artifact, write_cpu_thread_budget, CudaExecutionSummary,
+    EffortSummary, MoleculeInputSummary, PoseGeometrySummary, PoseRefinementRecord,
+    RefinementSelection, RunManifestInput, RunStatus, SearchStrategyBudget, TimingSummaryMs,
 };
 use crate::restraints_json::{load_restraints_file, RestraintsFile};
 use crate::writer::{format_poses_pdbqt, format_poses_sdf, OutputMetadata, PoseOutputRecord};
@@ -2100,39 +2101,47 @@ pub(crate) fn resolve_cuda_local_opt_mapping(
     intra_pair_count: usize,
     per_task_chains: usize,
     launch_profile: DeviceLaunchProfile,
-) -> GridKernelMapping {
-    match requested {
+) -> Result<GridKernelMapping, CudaError> {
+    Ok(match requested {
         CudaMappingKind::Thread => GridKernelMapping::ThreadPerPose,
         CudaMappingKind::Warp => GridKernelMapping::WarpPerPose,
         CudaMappingKind::Block => GridKernelMapping::BlockPerPose,
         CudaMappingKind::Auto => {
-            if !matches!(
-                optimizer,
-                OptimizerVariant::Opt00Bfgs | OptimizerVariant::Opt01Lbfgs
-            ) {
-                return GridKernelMapping::ThreadPerPose;
-            }
-            let Ok(spec) = CoopWorkloadSpec::new(
-                u32::try_from(atom_count.max(1)).unwrap_or(u32::MAX),
-                u32::try_from(active_torsions).unwrap_or(u32::MAX),
-                u32::try_from(intra_pair_count).unwrap_or(u32::MAX),
-                u32::try_from(per_task_chains.max(1)).unwrap_or(u32::MAX),
+            let spec = CoopWorkloadSpec::new(
+                u32::try_from(atom_count).map_err(|_| {
+                    CudaError::InvalidInput("local optimizer atom count exceeds u32")
+                })?,
+                u32::try_from(active_torsions).map_err(|_| {
+                    CudaError::InvalidInput("local optimizer torsion count exceeds u32")
+                })?,
+                u32::try_from(intra_pair_count).map_err(|_| {
+                    CudaError::InvalidInput("local optimizer pair count exceeds u32")
+                })?,
+                u32::try_from(per_task_chains).map_err(|_| {
+                    CudaError::InvalidInput("local optimizer pose count exceeds u32")
+                })?,
                 cuda_variant(optimizer),
-            ) else {
-                return GridKernelMapping::ThreadPerPose;
-            };
-            match select_execution_mapping(spec, launch_profile) {
-                Ok(plan) => match plan.selected {
-                    ExecutionMapping::ThreadPerPose => GridKernelMapping::ThreadPerPose,
-                    // Keep the measured auto policy. A full block is explicitly opt-in.
-                    ExecutionMapping::WarpPerPose | ExecutionMapping::BlockPerPose => {
-                        GridKernelMapping::WarpPerPose
-                    }
-                },
-                Err(_) => GridKernelMapping::ThreadPerPose,
+            )?;
+            let plan = select_execution_mapping(spec, launch_profile)?;
+            let [thread, warp, _] = plan.candidates;
+            // Only opt00 and opt01 support warp, and block remains opt-in.
+            if plan.selected != ExecutionMapping::ThreadPerPose
+                && matches!(
+                    optimizer,
+                    OptimizerVariant::Opt00Bfgs | OptimizerVariant::Opt01Lbfgs
+                )
+                && warp.estimated_active_warps_per_sm > 0
+            {
+                GridKernelMapping::WarpPerPose
+            } else if thread.estimated_active_warps_per_sm > 0 {
+                GridKernelMapping::ThreadPerPose
+            } else {
+                return Err(CudaError::LaunchLimit(
+                    "no automatic local optimizer mapping fits the device launch profile",
+                ));
             }
         }
-    }
+    })
 }
 
 /// Canonical manifest fallback label when no CUDA batch executed (for example
@@ -2268,7 +2277,7 @@ pub(crate) struct DockArgs {
     pub(crate) num_modes: usize,
     pub(crate) mc_steps: BudgetValue,
     pub(crate) local_evals: BudgetValue,
-    pub(crate) cpu_threads: usize,
+    pub(crate) cpu_budget: CpuThreadBudget,
     pub(crate) optimizer: OptimizerVariant,
     /// An omitted optimizer may switch to L-BFGS above the dense BFGS dimension limit.
     pub(crate) auto_optimizer: bool,
@@ -3707,7 +3716,10 @@ impl PreparedDock {
     /// local options turn into a prelaunch failure for a different ligand.
     pub(crate) fn supports_ragged_host_mc(&self, launch_profile: DeviceLaunchProfile) -> bool {
         self.optimizer() == OptimizerVariant::Opt00Bfgs
-            && self.host_mc_mapping(launch_profile) == GridKernelMapping::ThreadPerPose
+            && matches!(
+                self.host_mc_mapping(launch_profile),
+                Ok(GridKernelMapping::ThreadPerPose)
+            )
             // A distinct remaining quota per chain could duplicate descriptors.
             // Screen's ordinary MC has one shared local cap per ligand.
             && self.search_cfg.max_total_evaluations.is_none()
@@ -3716,7 +3728,10 @@ impl PreparedDock {
             && build_cuda_ligand_desc(&self.ligand, &self.system, self.cfg.scoring.profile()).is_ok()
     }
 
-    fn host_mc_mapping(&self, launch_profile: DeviceLaunchProfile) -> GridKernelMapping {
+    fn host_mc_mapping(
+        &self,
+        launch_profile: DeviceLaunchProfile,
+    ) -> Result<GridKernelMapping, CudaError> {
         resolve_cuda_local_opt_mapping(
             self.cfg.cuda_mapping,
             self.cfg.optimizer,
@@ -3807,7 +3822,7 @@ impl PreparedDock {
             &self.system,
             grid,
             &self.heavy_indices,
-            self.cfg.cpu_threads,
+            self.cfg.cpu_budget.threads,
         );
         if let Some(set) = &self.restraint_set {
             evaluator = evaluator
@@ -4042,7 +4057,8 @@ impl PreparedDock {
             ligand_desc.intra_pairs.len(),
             self.cfg.exhaustiveness,
             session.launch_profile(),
-        );
+        )
+        .map_err(|e| exec_err(format!("CUDA local optimizer mapping failed: {e}")))?;
         let workspace = session
             .create_local_opt_workspace(
                 grid,
@@ -4437,7 +4453,7 @@ impl PreparedDock {
                 return (zero_eval_batch_failures(tasks.len(), exit_code, msg), 0);
             }
             let launch_profile = session.launch_profile();
-            let mapping = resolve_cuda_local_opt_mapping(
+            let mapping = match resolve_cuda_local_opt_mapping(
                 lead.cfg.cuda_mapping,
                 lead.cfg.optimizer,
                 ligand_desc.atoms.len(),
@@ -4445,7 +4461,14 @@ impl PreparedDock {
                 ligand_desc.intra_pairs.len(),
                 poses_per_task,
                 launch_profile,
-            );
+            ) {
+                Ok(mapping) => mapping,
+                Err(e) => {
+                    let (exit_code, msg) =
+                        exec_err(format!("CUDA local optimizer mapping failed: {e}"));
+                    return (zero_eval_batch_failures(tasks.len(), exit_code, msg), 0);
+                }
+            };
             let ws_start = Instant::now();
             let workspace = match session.create_local_opt_workspace(
                 gpu_grid,
@@ -4609,7 +4632,14 @@ impl PreparedDock {
         // (full chunks and remainder chunks alike) executes the exact same
         // kernel mapping as a solo `dock` run.
         let launch_profile = session.launch_profile();
-        let mapping = lead.host_mc_mapping(launch_profile);
+        let mapping = match lead.host_mc_mapping(launch_profile) {
+            Ok(mapping) => mapping,
+            Err(e) => {
+                let (exit_code, msg) =
+                    exec_err(format!("CUDA local optimizer mapping failed: {e}"));
+                return (zero_eval_batch_failures(tasks.len(), exit_code, msg), 0);
+            }
+        };
 
         let mut all_runs = Vec::with_capacity(tasks.len());
         let mut packed_launches = 0usize;
@@ -5426,6 +5456,7 @@ impl PreparedDock {
                 status,
                 exit_code,
                 backend: cfg.backend.as_str().to_owned(),
+                cpu_budget: (cfg.backend == BackendKind::Cpu).then_some(cfg.cpu_budget),
                 cuda_kernels: (cfg.backend == BackendKind::Cuda).then(|| CUDA_KERNELS.to_owned()),
                 cuda_mapping: cuda_exec
                     .as_ref()
@@ -6204,7 +6235,7 @@ impl DockGrid {
                         &prepared.receptor.provenance.typing_policy,
                         cfg.spacing,
                         cfg.scoring.profile(),
-                        cfg.cpu_threads,
+                        cfg.cpu_budget.threads,
                     )
                 } else {
                     ReceptorGrid::build_with_profile_and_types(
@@ -6214,7 +6245,7 @@ impl DockGrid {
                         cfg.spacing,
                         cfg.scoring.profile(),
                         ALL_XS_TYPES_MASK,
-                        cfg.cpu_threads,
+                        cfg.cpu_budget.threads,
                     )
                 }
                 .map_err(|e| exec_err(format!("grid build failed: {e}")))?;
@@ -6333,7 +6364,7 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     println!("mc_steps = {}", prepared.resolved_mc_steps());
     println!("local_evals = {}", prepared.resolved_local_evals());
     if cfg.backend == BackendKind::Cpu {
-        println!("cpu_threads = {}", cfg.cpu_threads);
+        println!("cpu_threads = {}", cfg.cpu_budget.threads);
     }
     println!("grid_build_ms = {:.3}", grid.charge.build_ms);
     if let Some(cuda) = &summary.cuda {
@@ -6576,6 +6607,9 @@ fn run_multiseed_dock(
         "  \"backend\": {},\n",
         json_escape(cfg.backend.as_str())
     ));
+    if cfg.backend == BackendKind::Cpu {
+        write_cpu_thread_budget(&mut json, "  ", cfg.cpu_budget);
+    }
     let cuda_kernels_str = if cfg.backend == BackendKind::Cuda {
         CUDA_KERNELS
     } else {
@@ -6797,7 +6831,7 @@ fn run_multiseed_dock(
     println!("mc_steps = {}", prepared_seeds[0].resolved_mc_steps());
     println!("local_evals = {}", prepared_seeds[0].resolved_local_evals());
     if cfg.backend == BackendKind::Cpu {
-        println!("cpu_threads = {}", cfg.cpu_threads);
+        println!("cpu_threads = {}", cfg.cpu_budget.threads);
     }
     println!("seeds_total = {}", seeds.len());
     println!("seeds_completed = {completed_count}");
@@ -7187,16 +7221,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         "--local-evals",
         BudgetValue::Auto,
     )?;
-    let cpu_threads = match (values.get("--cpu-threads"), values.get("--cpu")) {
-        (Some(_), Some(_)) => {
-            return Err(usage_err(
-                "--cpu-threads and --cpu are aliases; pass only one",
-            ));
-        }
-        (Some(raw), None) => parse_bounded_threads(raw, "--cpu-threads")?,
-        (None, Some(raw)) => parse_bounded_threads(raw, "--cpu")?,
-        (None, None) => default_cpu_threads(),
-    };
+    let cpu_budget = parse_cpu_thread_budget(values.get("--cpu-threads"), values.get("--cpu"))?;
 
     let spacing = match values.get("--spacing") {
         Some(raw) => raw
@@ -7241,7 +7266,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
             num_modes,
             mc_steps,
             local_evals,
-            cpu_threads,
+            cpu_budget,
             optimizer,
             auto_optimizer: !values.contains_key("--optimizer"),
             scoring,
@@ -7271,6 +7296,26 @@ pub(crate) fn parse_pos_usize(
             Ok(v)
         }
         None => Ok(default),
+    }
+}
+
+pub(crate) fn parse_cpu_thread_budget(
+    cpu_threads: Option<&String>,
+    cpu: Option<&String>,
+) -> Result<CpuThreadBudget, (u8, String)> {
+    let explicit_threads = |raw: &str, flag| {
+        parse_bounded_threads(raw, flag).map(|threads| CpuThreadBudget {
+            threads,
+            source: CpuThreadSource::Explicit,
+        })
+    };
+    match (cpu_threads, cpu) {
+        (Some(_), Some(_)) => Err(usage_err(
+            "--cpu-threads and --cpu are aliases; pass only one",
+        )),
+        (Some(raw), None) => explicit_threads(raw, "--cpu-threads"),
+        (None, Some(raw)) => explicit_threads(raw, "--cpu"),
+        (None, None) => Ok(default_cpu_thread_budget()),
     }
 }
 
@@ -8403,7 +8448,10 @@ mod tests {
             num_modes: 1,
             mc_steps: BudgetValue::Explicit(1),
             local_evals: BudgetValue::Explicit(32),
-            cpu_threads: 1,
+            cpu_budget: CpuThreadBudget {
+                threads: 1,
+                source: CpuThreadSource::Explicit,
+            },
             optimizer: OptimizerVariant::Opt00Bfgs,
             auto_optimizer: false,
             scoring: ScoringKind::Vina,
@@ -8543,7 +8591,10 @@ mod tests {
             num_modes: 1,
             mc_steps: BudgetValue::Explicit(1),
             local_evals: BudgetValue::Explicit(8),
-            cpu_threads: 1,
+            cpu_budget: CpuThreadBudget {
+                threads: 1,
+                source: CpuThreadSource::Explicit,
+            },
             optimizer: OptimizerVariant::Opt00Bfgs,
             auto_optimizer: false,
             scoring: ScoringKind::Vina,
@@ -8613,6 +8664,8 @@ mod tests {
         for res in &zero_outcomes {
             let f = res.as_ref().err().unwrap();
             assert_eq!(f.total_evaluations, 0);
+            assert!(f.evaluations_complete);
+            assert_eq!(f.resident_proposals, Some(0));
             assert_eq!(f.search_ms, 5.0);
             assert_eq!(f.cuda_htod_ms, 1.25);
         }
@@ -8641,7 +8694,8 @@ mod tests {
         let def = parse_dock_args(&base_args(&[])).unwrap();
         assert_eq!(def.mc_steps, BudgetValue::Auto);
         assert_eq!(def.local_evals, BudgetValue::Auto);
-        assert!(def.cpu_threads >= 1);
+        assert!(def.cpu_budget.threads >= 1);
+        assert_ne!(def.cpu_budget.source, CpuThreadSource::Explicit);
 
         let exp = parse_dock_args(&base_args(&[
             "--mc-steps",
@@ -8654,10 +8708,12 @@ mod tests {
         .unwrap();
         assert_eq!(exp.mc_steps, BudgetValue::Explicit(16));
         assert_eq!(exp.local_evals, BudgetValue::Auto);
-        assert_eq!(exp.cpu_threads, 4);
+        assert_eq!(exp.cpu_budget.threads, 4);
+        assert_eq!(exp.cpu_budget.source, CpuThreadSource::Explicit);
 
         let alias = parse_dock_args(&base_args(&["--cpu", "2"])).unwrap();
-        assert_eq!(alias.cpu_threads, 2);
+        assert_eq!(alias.cpu_budget.threads, 2);
+        assert_eq!(alias.cpu_budget.source, CpuThreadSource::Explicit);
 
         let conflict = parse_dock_args(&base_args(&["--cpu", "2", "--cpu-threads", "4"]))
             .err()
@@ -8750,7 +8806,8 @@ mod tests {
                 80,
                 8,
                 DeviceLaunchProfile::default(),
-            ),
+            )
+            .unwrap(),
             GridKernelMapping::ThreadPerPose
         );
         assert_eq!(
@@ -8762,7 +8819,8 @@ mod tests {
                 80,
                 8,
                 DeviceLaunchProfile::default(),
-            ),
+            )
+            .unwrap(),
             GridKernelMapping::ThreadPerPose
         );
         assert_eq!(
@@ -8774,7 +8832,8 @@ mod tests {
                 4,
                 1024,
                 DeviceLaunchProfile::default(),
-            ),
+            )
+            .unwrap(),
             GridKernelMapping::WarpPerPose
         );
         // Auto chooses warp for low occupancy or flexible ligands and thread
@@ -8791,7 +8850,8 @@ mod tests {
                     sm_count: 128,
                     ..DeviceLaunchProfile::default()
                 },
-            ),
+            )
+            .unwrap(),
             GridKernelMapping::WarpPerPose
         );
         assert_eq!(
@@ -8803,7 +8863,8 @@ mod tests {
                 6,
                 65_536,
                 DeviceLaunchProfile::default(),
-            ),
+            )
+            .unwrap(),
             GridKernelMapping::ThreadPerPose
         );
         assert_eq!(
@@ -8815,7 +8876,8 @@ mod tests {
                 100,
                 512,
                 DeviceLaunchProfile::default(),
-            ),
+            )
+            .unwrap(),
             GridKernelMapping::WarpPerPose
         );
 
@@ -8832,6 +8894,126 @@ mod tests {
         cfg.optimizer = OptimizerVariant::Opt00Bfgs;
         cfg.resident_mc = true;
         assert_eq!(fallback_cuda_mapping_label(&cfg), "warp-per-chain");
+    }
+
+    #[test]
+    fn automatic_cuda_mapping_requires_a_feasible_supported_shape() {
+        let device = DeviceLaunchProfile::default();
+        // Synthetic torsion-heavy workload allows block scratch to fit while
+        // the four independent warp scratch regions exceed the same limit.
+        let spec =
+            CoopWorkloadSpec::new(18, 58, 100, 512, CudaLocalOptimizerVariant::Opt00Bfgs).unwrap();
+        let resolve = |requested, launch_profile| {
+            resolve_cuda_local_opt_mapping(
+                requested,
+                OptimizerVariant::Opt00Bfgs,
+                18,
+                58,
+                100,
+                512,
+                launch_profile,
+            )
+        };
+        let baseline = select_execution_mapping(spec, device).unwrap();
+        assert_eq!(baseline.selected, ExecutionMapping::BlockPerPose);
+        assert!(baseline.candidates[1].estimated_active_warps_per_sm > 0);
+        assert_eq!(
+            resolve(CudaMappingKind::Auto, device).unwrap(),
+            GridKernelMapping::WarpPerPose
+        );
+
+        let no_warp = DeviceLaunchProfile {
+            shared_mem_per_block_bytes: baseline.selected_metrics.dynamic_shared_bytes,
+            ..device
+        };
+        let plan = select_execution_mapping(spec, no_warp).unwrap();
+        let [thread, warp, _] = plan.candidates;
+        assert_eq!(plan.selected, ExecutionMapping::BlockPerPose);
+        assert!(thread.estimated_active_warps_per_sm > 0);
+        assert_eq!(warp.estimated_active_warps_per_sm, 0);
+        assert_eq!(
+            resolve(CudaMappingKind::Auto, no_warp).unwrap(),
+            GridKernelMapping::ThreadPerPose
+        );
+
+        let block_only = DeviceLaunchProfile {
+            registers_per_block: 24_576,
+            ..no_warp
+        };
+        let plan = select_execution_mapping(spec, block_only).unwrap();
+        assert_eq!(plan.selected, ExecutionMapping::BlockPerPose);
+        assert_eq!(plan.candidates[0].estimated_active_warps_per_sm, 0);
+        assert_eq!(plan.candidates[1].estimated_active_warps_per_sm, 0);
+        assert!(matches!(
+            resolve(CudaMappingKind::Auto, block_only),
+            Err(CudaError::LaunchLimit(_))
+        ));
+        assert_eq!(
+            resolve(CudaMappingKind::Block, block_only).unwrap(),
+            GridKernelMapping::BlockPerPose
+        );
+
+        let no_fit = DeviceLaunchProfile {
+            max_grid_x: 1,
+            ..device
+        };
+        let Err(CudaError::LaunchLimit(no_fit_reason)) = select_execution_mapping(spec, no_fit)
+        else {
+            panic!("the mock must exclude every planner candidate");
+        };
+        assert!(matches!(
+            resolve(CudaMappingKind::Auto, no_fit),
+            Err(CudaError::LaunchLimit(reason)) if reason == no_fit_reason
+        ));
+
+        let warp_only = DeviceLaunchProfile {
+            registers_per_block: 2048,
+            ..device
+        };
+        let spec =
+            CoopWorkloadSpec::new(14, 2, 6, 8, CudaLocalOptimizerVariant::Opt02CautiousLbfgs)
+                .unwrap();
+        let plan = select_execution_mapping(spec, warp_only).unwrap();
+        assert_eq!(plan.selected, ExecutionMapping::WarpPerPose);
+        assert_eq!(plan.candidates[0].estimated_active_warps_per_sm, 0);
+        assert!(matches!(
+            resolve_cuda_local_opt_mapping(
+                CudaMappingKind::Auto,
+                OptimizerVariant::Opt02CautiousLbfgs,
+                14,
+                2,
+                6,
+                8,
+                warp_only,
+            ),
+            Err(CudaError::LaunchLimit(_))
+        ));
+    }
+
+    #[test]
+    fn automatic_cuda_mapping_propagates_invalid_workloads() {
+        let resolve = |torsions| {
+            resolve_cuda_local_opt_mapping(
+                CudaMappingKind::Auto,
+                OptimizerVariant::Opt00Bfgs,
+                18,
+                torsions,
+                100,
+                8,
+                DeviceLaunchProfile::default(),
+            )
+        };
+        assert!(matches!(
+            resolve(u32::MAX as usize),
+            Err(CudaError::InvalidInput("opt_dim overflow"))
+        ));
+        #[cfg(target_pointer_width = "64")]
+        assert!(matches!(
+            resolve(u32::MAX as usize + 1),
+            Err(CudaError::InvalidInput(
+                "local optimizer torsion count exceeds u32"
+            ))
+        ));
     }
 
     #[test]
@@ -8935,7 +9117,10 @@ mod tests {
             num_modes: 4,
             mc_steps: BudgetValue::Explicit(1),
             local_evals: BudgetValue::Explicit(64),
-            cpu_threads: 1,
+            cpu_budget: CpuThreadBudget {
+                threads: 1,
+                source: CpuThreadSource::Explicit,
+            },
             optimizer: OptimizerVariant::Opt00Bfgs,
             auto_optimizer: false,
             scoring: ScoringKind::Vina,

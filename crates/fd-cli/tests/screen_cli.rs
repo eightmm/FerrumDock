@@ -93,6 +93,52 @@ const FAST: [&str; 10] = [
     "1.0",
 ];
 
+#[test]
+fn cpu_screen_records_resolved_thread_budget_without_changing_task_identity() {
+    let dir = scratch("cpu-budget");
+    let manifest = write_manifest(&dir, &[task("a", "3ptb", "")]);
+    let mut task_manifests = Vec::new();
+    for (name, extra, threads, source) in [
+        ("auto", &[][..], 1, "slurm-cpus-per-task"),
+        ("override", &["--cpu", "2"][..], 2, "explicit"),
+    ] {
+        let out_dir = dir.join(name);
+        let output = Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
+            .args(["screen", "--backend", "cpu", "--manifest", &manifest])
+            .arg("--out-dir")
+            .arg(&out_dir)
+            .args(FAST)
+            .args(extra)
+            .env("SLURM_CPUS_PER_TASK", "1")
+            .env("SLURM_CPUS_ON_NODE", "32")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let batch = fs::read_to_string(out_dir.join("batch_manifest.json")).unwrap();
+        let task = fs::read_to_string(out_dir.join("tasks/a/manifest.json")).unwrap();
+        for artifact in [&batch, &task] {
+            assert!(artifact.contains(&format!("    \"cpu_threads\": {threads},")));
+            assert!(artifact.contains(&format!("    \"cpu_threads_source\": \"{source}\",")));
+        }
+        task_manifests.push(task);
+    }
+    let ids: Vec<_> = task_manifests
+        .iter()
+        .map(|manifest| {
+            manifest
+                .lines()
+                .find(|line| line.trim_start().starts_with("\"config_sha256\":"))
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(ids[0], ids[1]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 fn manifest_ms(manifest: &str, key: &str) -> f64 {
     let prefix = format!("\"{key}\": ");
     manifest
