@@ -304,6 +304,15 @@ The profile and adapter contracts are in
 | FD-014.03 | .01 | AD4 profile if prioritized | **CPU pair + grid + map reader implemented:** typed AD4.2 radial energies and Cartesian gradients (`ad4`), CPU FP64 trilinear grid (`ad4_grid`) with `ReceptorCellList` binning, and strict AutoGrid `.map` parser/evaluator (`ad4_map`). AD4 GPU grids and `dock`/`screen` integration remain open |
 | FD-014.04 | .01 | Documented custom term/weight extension mechanism | **CPU pair scope + F0/F1 profiles implemented:** validated weighted combinations of Gaussian, repulsion, hydrophobic, H-bond, Lennard-Jones 12–6, electrostatic and desolvation terms plus `ElementRadialProfile` and `ElementFeatureProfile` (`custom`), with Cartesian derivatives. Device and molecular-search integration remain open |
 
+The opt-in CPU Ferrum S0/S1/S2 refinement path records the original Vina/Vinardo
+grid score and objective per retained candidate, and the Ferrum physical score
+and box-inclusive objective for the written pose. S2 uses the shared CPU FP64
+evaluator with graph-bound v2 features and a supplied parameter file. Artifact
+regression tests cover scorer identities, candidate lineage and objective
+arithmetic. The S2 docking case uses declared fixture rings and synthetic
+parameters to check feature schema enforcement and exact-byte provenance.
+[Refinement artifact fields](cli-and-artifacts.md#ferrum-refinement-artifacts)
+
 ## WS20 — External double-ensemble docking (Wave O18)
 
 The experimental `dock --receptor-ensemble ... --ligand-ensemble ...` path

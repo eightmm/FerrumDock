@@ -210,6 +210,36 @@ pub(crate) struct DatasetSdfTag<'a> {
     pub refinement: &'a [(String, Option<f64>)],
 }
 
+#[derive(Clone, Copy)]
+struct RefinedTags<'a> {
+    search: &'a str,
+    profile: &'a str,
+    rows: &'a [crate::manifest::PoseRefinementRecord],
+}
+
+pub(crate) fn ferrum_refined_structures(
+    ligand: &PreparedMolecule,
+    poses: &[PoseOutputRecord],
+    meta: &OutputMetadata,
+    (search, profile): (&str, &str),
+    rows: &[crate::manifest::PoseRefinementRecord],
+) -> Result<(String, String), WriterError> {
+    if rows.len() != poses.len() {
+        return Err(WriterError::InvalidPose(
+            "refinement and pose counts differ".into(),
+        ));
+    }
+    let tags = Some(RefinedTags {
+        search,
+        profile,
+        rows,
+    });
+    Ok((
+        format_pdbqt(ligand, poses, meta, None, tags)?,
+        format_sdf(ligand, poses, meta, None, tags)?,
+    ))
+}
+
 /// Format ranked poses as a deterministic multi-MODEL PDBQT document.
 ///
 /// Each `MODEL` preserves the original `ROOT`/`ENDROOT`/`BRANCH`/`ENDBRANCH`/
@@ -220,7 +250,7 @@ pub fn format_poses_pdbqt(
     poses: &[PoseOutputRecord],
     meta: &OutputMetadata,
 ) -> Result<String, WriterError> {
-    format_pdbqt(ligand, poses, meta, None)
+    format_pdbqt(ligand, poses, meta, None, None)
 }
 
 pub(crate) fn format_dataset_pdbqt(
@@ -229,7 +259,7 @@ pub(crate) fn format_dataset_pdbqt(
     meta: &OutputMetadata,
     tag: DatasetPoseTag<'_>,
 ) -> Result<String, WriterError> {
-    format_pdbqt(ligand, std::slice::from_ref(pose), meta, Some(tag))
+    format_pdbqt(ligand, std::slice::from_ref(pose), meta, Some(tag), None)
 }
 
 fn format_pdbqt(
@@ -237,6 +267,7 @@ fn format_pdbqt(
     poses: &[PoseOutputRecord],
     meta: &OutputMetadata,
     dataset: Option<DatasetPoseTag<'_>>,
+    refined: Option<RefinedTags<'_>>,
 ) -> Result<String, WriterError> {
     validate_ligand_and_poses(ligand, poses)?;
 
@@ -264,10 +295,17 @@ fn format_pdbqt(
         .map(String::as_str)
     };
 
-    for pose in poses {
+    for (i, pose) in poses.iter().enumerate() {
         let s = &pose.score;
         let _ = writeln!(out, "MODEL {:>4}", pose.rank);
-        if let Some(tag) = dataset {
+        if let Some(tag) = refined {
+            let r = &tag.rows[i];
+            let _ = writeln!(
+                out,
+                "REMARK FERRUMDOCK SEARCH_SCORING_PROFILE={} SEARCH_REPORTED_SCORE_SEARCH_STAGE={:.6} SEARCH_OBJECTIVE_SEARCH_STAGE={:.6}",
+                tag.search, r.grid_reported_score, r.search_score,
+            );
+        } else if let Some(tag) = dataset {
             let pose_id = dataset_pdbqt_value(tag.pose_id)?;
             let metric = dataset_pdbqt_value(tag.metric)?;
             let _ = writeln!(
@@ -289,16 +327,31 @@ fn format_pdbqt(
             "REMARK FERRUMDOCK RANK={} CANDIDATE_ID={} CHAIN={} PROPOSAL={} FEASIBLE={}",
             pose.rank, pose.candidate_id, pose.chain_id, pose.proposal_index, pose.feasible,
         );
-        let _ = writeln!(
-            out,
-            "REMARK FERRUMDOCK SCORE_KCAL_MOL={:.6} INTER={:.6} INTRA={:.6} INTRA_REF={:.6} BOX_PENALTY={:.6} SEARCH_OBJ={:.6}",
-            s.reported_score,
-            s.intermolecular,
-            s.intramolecular,
-            s.intramolecular_reference,
-            s.box_penalty,
-            s.search_objective,
-        );
+        if let Some(tag) = refined {
+            let r = &tag.rows[i];
+            let _ = writeln!(
+                out,
+                "REMARK FERRUMDOCK REFINE_PROFILE_ID={} REFINED_REPORTED_SCORE={:.6} INTER={:.6} INTRA={:.6} INTRA_REF={:.6} BOX_PENALTY={:.6} REFINED_OBJECTIVE={:.6}",
+                tag.profile, s.reported_score, s.intermolecular, s.intramolecular,
+                s.intramolecular_reference, s.box_penalty, s.search_objective,
+            );
+            let _ = writeln!(
+                out,
+                "REMARK FERRUMDOCK REFINE_OBJECTIVE_AT_SEARCH_POSE={:.6} REFINED_OBJECTIVE_DELTA={:.6} REFINEMENT_RMSD_DELTA_ANGSTROM={:.6}",
+                r.direct_pre_score, r.energy_delta, r.refinement_rmsd_delta_angstrom,
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "REMARK FERRUMDOCK SCORE_KCAL_MOL={:.6} INTER={:.6} INTRA={:.6} INTRA_REF={:.6} BOX_PENALTY={:.6} SEARCH_OBJ={:.6}",
+                s.reported_score,
+                s.intermolecular,
+                s.intramolecular,
+                s.intramolecular_reference,
+                s.box_penalty,
+                s.search_objective,
+            );
+        }
         let _ = writeln!(
             out,
             "REMARK FERRUMDOCK MOLECULE_ID={molecule_id} TYPING={typing_policy} H_POLICY={} BACKEND={backend} OPTIMIZER={optimizer} SEED={}",
@@ -327,7 +380,7 @@ fn format_pdbqt(
                     continue;
                 }
                 let _ = writeln!(out, "{remark}");
-            } else {
+            } else if refined.is_none() || !is_score_remark(remark.trim_start()) {
                 let _ = writeln!(out, "{remark}");
             }
         }
@@ -495,7 +548,7 @@ pub fn format_poses_sdf(
     if ligand.provenance.bond_source != BondSource::AuthoritativeGraph {
         return Err(WriterError::MissingAuthoritativeGraph);
     }
-    format_sdf(ligand, poses, meta, None)
+    format_sdf(ligand, poses, meta, None, None)
 }
 
 pub(crate) fn format_dataset_sdf(
@@ -505,7 +558,7 @@ pub(crate) fn format_dataset_sdf(
     tag: DatasetSdfTag<'_>,
 ) -> Result<String, WriterError> {
     dataset_sdf_value(&ligand.provenance.molecule_id)?;
-    format_sdf(ligand, std::slice::from_ref(pose), meta, Some(tag))
+    format_sdf(ligand, std::slice::from_ref(pose), meta, Some(tag), None)
 }
 
 fn is_unicode_format(ch: char) -> bool {
@@ -605,6 +658,7 @@ fn format_sdf(
     poses: &[PoseOutputRecord],
     meta: &OutputMetadata,
     dataset: Option<DatasetSdfTag<'_>>,
+    refined: Option<RefinedTags<'_>>,
 ) -> Result<String, WriterError> {
     if ligand.provenance.bond_source != BondSource::AuthoritativeGraph {
         return Err(WriterError::MissingAuthoritativeGraph);
@@ -640,7 +694,7 @@ fn format_sdf(
     };
 
     let mut out = String::new();
-    for pose in poses {
+    for (i, pose) in poses.iter().enumerate() {
         let s = &pose.score;
         let title = format!("{molecule_id}_mode_{}", pose.rank);
         let title_trimmed: String = title.chars().take(80).collect();
@@ -678,6 +732,19 @@ fn format_sdf(
                 let _ = writeln!(out, ">  <{name}>\n{value}\n");
             }
         }
+        if let Some(tag) = refined {
+            let r = &tag.rows[i];
+            let _ = writeln!(
+                out,
+                ">  <FERRUMDOCK_SEARCH_SCORING_PROFILE>\n{}\n",
+                tag.search
+            );
+            let _ = writeln!(out, ">  <FERRUMDOCK_REFINE_PROFILE_ID>\n{}\n", tag.profile);
+            for (name, value) in r.ferrum_fields() {
+                let name = name.to_ascii_uppercase();
+                let _ = writeln!(out, ">  <FERRUMDOCK_{name}>\n{value:.6}\n");
+            }
+        }
         let tags: [(&str, String); 15] = [
             ("FERRUMDOCK_MOLECULE_ID", molecule_id.to_string()),
             ("FERRUMDOCK_RANK", pose.rank.to_string()),
@@ -705,7 +772,11 @@ fn format_sdf(
                 sdf_score_number(s.box_penalty, dataset),
             ),
             (
-                "FERRUMDOCK_SEARCH_OBJECTIVE",
+                if refined.is_some() {
+                    "FERRUMDOCK_REFINED_OBJECTIVE"
+                } else {
+                    "FERRUMDOCK_SEARCH_OBJECTIVE"
+                },
                 sdf_score_number(s.search_objective, dataset),
             ),
             (
@@ -958,6 +1029,85 @@ mod tests {
             backend: "cpu".to_owned(),
             optimizer: "opt00".to_owned(),
             seed: 0,
+        }
+    }
+
+    #[test]
+    fn ferrum_structures_separate_box_penalized_objective_from_reported_energy() {
+        let ligand = load_prepared_molecule(&fixture("pdb_complexes/1stp/ligand.fdmol")).unwrap();
+        let score = ReportedScore {
+            intermolecular: -6.0,
+            intramolecular: -0.5,
+            intramolecular_reference: 0.0,
+            box_penalty: 0.25,
+            search_objective: -6.25,
+            reported_score: -6.5,
+            evaluation_mode: EvaluationMode::Direct,
+            ..dummy_score()
+        };
+        let pose = PoseOutputRecord {
+            rank: 1,
+            candidate_id: 0,
+            chain_id: 0,
+            proposal_index: 0,
+            coords: ligand
+                .atoms
+                .iter()
+                .map(|a| a.raw.position_angstrom)
+                .collect(),
+            score,
+            rmsd_from_best: 0.0,
+            max_box_violation: 0.01,
+            feasible: false,
+        };
+        let row = crate::manifest::PoseRefinementRecord {
+            search_rank_rmsd: Some((1, 0.0)),
+            direct_intermolecular: -6.0,
+            direct_intramolecular: -0.5,
+            direct_reported_score: -6.5,
+            grid_intermolecular: -2.5,
+            grid_intramolecular: -0.5,
+            grid_reported_score: -2.0,
+            search_score: -3.0,
+            direct_pre_score: -6.125,
+            direct_post_score: -6.25,
+            energy_delta: -0.125,
+            refinement_rmsd_delta_angstrom: 0.125,
+        };
+        let (pdbqt, sdf) = ferrum_refined_structures(
+            &ligand,
+            &[pose],
+            &meta(&ligand),
+            ("vina", fd_scoring::ferrum::PROFILE_ID),
+            &[row],
+        )
+        .unwrap();
+
+        let field = |key: &str| {
+            let prefix = format!("{key}=");
+            pdbqt
+                .split_ascii_whitespace()
+                .find_map(|token| token.strip_prefix(&prefix))
+                .unwrap()
+                .parse::<f64>()
+                .unwrap()
+        };
+        assert_eq!(field("SEARCH_OBJECTIVE_SEARCH_STAGE"), -3.0);
+        assert_eq!(field("REFINED_REPORTED_SCORE"), -6.5);
+        assert_eq!(field("INTER") + field("INTRA"), -6.5);
+        assert_eq!(field("BOX_PENALTY"), 0.25);
+        assert_eq!(field("REFINED_OBJECTIVE"), -6.25);
+        assert_eq!(
+            field("REFINED_REPORTED_SCORE") + field("BOX_PENALTY"),
+            -6.25
+        );
+        for (name, value) in [
+            ("SEARCH_OBJECTIVE_SEARCH_STAGE", -3.0),
+            ("REFINED_REPORTED_SCORE", -6.5),
+            ("BOX_PENALTY", 0.25),
+            ("REFINED_OBJECTIVE", -6.25),
+        ] {
+            assert!(sdf.contains(&format!(">  <FERRUMDOCK_{name}>\n{value:.6}\n")));
         }
     }
 

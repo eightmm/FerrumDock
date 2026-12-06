@@ -96,6 +96,8 @@ const DOCK_USAGE: &str = "  ferrumdock dock --receptor PATH --ligand PATH
                   [--search-strategy mc|lga|csa] [--rmsd-metric direct|symmetry]
                   [--device-ordinal N] [--spacing ANGSTROM]
                   [--refine-direct none|rescore|minimize] [--refine-top-k N]
+                  [--refine-scoring ferrum-s0|ferrum-s1|ferrum-s2] [--ferrum-features PATH]
+                  [--ferrum-s2-parameters PATH]
                   [--restraints-json PATH] [--init-sampler random|halton] [--overwrite]
   ferrumdock dock --receptor PATH --ligand PATH --pocket-set PATH --out-dir NEW_DIR
                   --exhaustiveness TOTAL_STARTS --mc-steps N --local-evals N
@@ -126,7 +128,12 @@ Search defaults to Monte Carlo with random starts and DOF-scaled effort. The
 runtime chooses the local solver and CUDA kernel mapping. Each run records its
 optimizer and execution path in manifest.json. CUDA requires a driver and GPU.
 --refine-direct optionally scores or minimizes retained poses with the declared
-CPU direct pair sum after search. --refine-top-k limits refinement to that many diverse poses.
+CPU direct objective after search. With --refine-direct rescore or minimize,
+prepared-complex dock accepts --refine-scoring ferrum-s0, ferrum-s1, or ferrum-s2.
+S1 requires --ferrum-features (fd-ferrum-features-v1). S2 requires
+--ferrum-features (fd-ferrum-features-v2) and --ferrum-s2-parameters.
+Ferrum refinement uses CPU FP64 and ranks by its physical energy.
+--refine-top-k limits refinement to that many diverse poses.
 --restraints-json adds CPU search restraints. --init-sampler halton uses a
 seeded Halton cohort with one initialization attempt per start.
 Double-ensemble docking uses the shared manifest box, Vina scoring, and one

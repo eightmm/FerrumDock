@@ -13,6 +13,11 @@ use fd_scoring::{
     VinaPairScorer,
 };
 
+#[allow(dead_code)]
+#[path = "../src/json_min.rs"]
+mod json_min;
+use json_min::{into_object, take, take_number, take_string, Parser, Value};
+
 fn bin(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
         .args(args)
@@ -2356,4 +2361,562 @@ fn multi_seed_manifest_pools_a_diverse_ensemble_and_keeps_per_seed_runs() {
             .is_file());
     }
     let _ = fs::remove_dir_all(dir);
+}
+
+fn dock_ferrum(id: &str, out: &Path, options: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
+        .arg("dock")
+        .arg("--receptor")
+        .arg(complex_file(id, "receptor.fdmol"))
+        .arg("--ligand")
+        .arg(complex_file(id, "ligand.fdmol"))
+        .arg("--box-json")
+        .arg(complex_file(id, "box.json"))
+        .arg("--out-dir")
+        .arg(out)
+        .args([
+            "--backend",
+            "cpu",
+            "--cpu-threads",
+            "1",
+            "--mc-steps",
+            "2",
+            "--num-modes",
+            "2",
+            "--exhaustiveness",
+            "2",
+            "--spacing",
+            "2",
+        ])
+        .args(options)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn ferrum_refinement_scores_the_search_pose_and_reports_the_written_pose_separately() {
+    let root = temp_dir("ferrum-s1-refine");
+    fs::create_dir_all(&root).unwrap();
+    let side = |donors: &str, acceptors: &str| {
+        format!(
+            r#"{{"hydrophobes":[],"charge_groups":[],"hbond_donors":[{donors}],"hbond_acceptors":[{acceptors}]}}"#
+        )
+    };
+    let features = root.join("features.json");
+    for id in ["1stp", "10gs", "3ptb"] {
+        let (rec, lig) = if id == "1stp" {
+            (
+                side(
+                    r#"{"serial":262,"neighbors":[261],"target_cosine":0.3333333333333333}"#,
+                    "",
+                ),
+                side("", r#"{"serial":17,"neighbors":[16],"target_cosine":0.5}"#),
+            )
+        } else {
+            (side("", ""), side("", ""))
+        };
+        let declaration =
+            format!(r#"{{"schema":"fd-ferrum-features-v1","receptor":{rec},"ligand":{lig}}}"#);
+        fs::write(&features, &declaration).unwrap();
+        let dir = root.join(id);
+        let seed = if id == "1stp" { "42" } else { "0" };
+        let scorer = if id == "10gs" { "vinardo" } else { "vina" };
+        let result = dock_ferrum(
+            id,
+            &dir,
+            &[
+                "--seed",
+                seed,
+                "--scoring",
+                scorer,
+                "--local-evals",
+                "16",
+                "--refine-direct",
+                "minimize",
+                "--refine-top-k",
+                "1",
+                "--refine-scoring",
+                "ferrum-s1",
+                "--ferrum-features",
+                features.to_str().unwrap(),
+            ],
+        );
+        if id == "3ptb" {
+            assert_eq!(result.status.code(), Some(2));
+            assert!(String::from_utf8_lossy(&result.stderr)
+                .contains("unsupported prepared element or metal"));
+            assert!(!dir.join("manifest.json").exists());
+            continue;
+        }
+        assert!(
+            result.status.success(),
+            "{id}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
+        assert_manifest_artifacts_match_disk(&dir, &manifest);
+        assert!(manifest.contains(&format!(
+            r#""features_sha256": "{}""#,
+            sha256_hex(declaration.as_bytes())
+        )));
+        for legacy_field in [
+            &format!(r#""scoring_profile": "{scorer}""#),
+            r#""reporting_mode": "Docking""#,
+            r#""cutoff_angstrom": 8.000000"#,
+            r#""rotational_weight": 0.058460"#,
+        ] {
+            assert!(manifest.contains(legacy_field), "{legacy_field}");
+        }
+        assert!(manifest.contains(r#""refine_reporting_mode": "FerrumDirectEnergy""#));
+        assert!(manifest.contains(r#""refine_scoring": "ferrum-s1""#));
+        assert!(manifest.contains(&format!(r#""search_scoring_profile": "{scorer}""#)));
+        assert!(manifest.contains(r#""refine_precision": "fp64""#));
+        let calls: usize = manifest
+            .split(r#""direct_refine_evaluations": "#)
+            .nth(1)
+            .unwrap()
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!((2..=18).contains(&calls));
+        let rows = tsv_rows(&dir);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        let num = |key: &str| row[key].parse::<f64>().unwrap();
+        let refine_profile = fd_scoring::ferrum::S1_PROFILE_ID;
+        assert_eq!(row["refine_profile_id"], refine_profile);
+        assert_eq!(row["search_scoring_profile"], scorer);
+        assert!(!row.contains_key("search_objective"));
+        assert_eq!(num("reported_score"), num("refined_reported_score"));
+        assert_eq!(num("intermolecular"), num("refined_intermolecular"));
+        assert_eq!(num("intramolecular"), num("refined_intramolecular"));
+        assert!(
+            (num("refined_reported_score") - num("intermolecular") - num("intramolecular")).abs()
+                < 2e-6
+        );
+        assert!(
+            (num("refined_objective") - num("refined_reported_score") - num("box_penalty")).abs()
+                < 2e-6
+        );
+        assert!(
+            (num("refined_objective")
+                - num("refine_objective_at_search_pose")
+                - num("refined_objective_delta"))
+            .abs()
+                < 2e-6
+        );
+        assert!(num("refined_objective_delta") <= 1e-6);
+        assert_eq!(num("search_rank"), 1.);
+        assert_eq!(num("search_rmsd_from_search_best_angstrom"), 0.);
+        assert_eq!(num("rmsd_from_best"), 0.);
+
+        let mut parsed =
+            into_object(Parser::new(&manifest).parse_document().unwrap(), "manifest").unwrap();
+        let Value::Array(mut poses) = take(&mut parsed, "poses").unwrap() else {
+            panic!("expected poses array")
+        };
+        assert_eq!(poses.len(), 1);
+        let mut pose = into_object(poses.pop().unwrap(), "pose").unwrap();
+        assert!(pose.iter().all(|(key, _)| key != "search_objective"));
+
+        let sdf = fs::read_to_string(dir.join("poses.sdf")).unwrap();
+        let property = |key: &str| {
+            let name = format!(">  <FERRUMDOCK_{}>\n", key.to_ascii_uppercase());
+            sdf.split_once(&name).unwrap().1.lines().next().unwrap()
+        };
+        assert!(!sdf.contains(">  <FERRUMDOCK_SEARCH_OBJECTIVE>"));
+        for key in ["search_scoring_profile", "refine_profile_id"] {
+            assert_eq!(take_string(&mut pose, key).unwrap(), row[key]);
+            assert_eq!(property(key), row[key]);
+        }
+        for key in [
+            "reported_score",
+            "intermolecular",
+            "intramolecular",
+            "box_penalty",
+            "search_intermolecular_search_stage",
+            "search_intramolecular_search_stage",
+            "search_reported_score_search_stage",
+            "search_objective_search_stage",
+            "refined_reported_score",
+            "refined_objective",
+            "refine_objective_at_search_pose",
+            "refined_objective_delta",
+        ] {
+            assert_eq!(take_number(&mut pose, key).unwrap(), num(key), "{key}");
+            assert_eq!(property(key), row[key], "{key}");
+        }
+
+        let pdbqt = fs::read_to_string(dir.join("poses.pdbqt")).unwrap();
+        assert!(!pdbqt.contains("REMARK VINA RESULT:"));
+        assert!(!pdbqt.contains(" SEARCH_OBJ="));
+        let remark = |key: &str| {
+            let prefix = format!("REMARK FERRUMDOCK {key}=");
+            pdbqt
+                .lines()
+                .find(|line| line.starts_with(&prefix))
+                .unwrap()
+        };
+        let search_remark = remark("SEARCH_SCORING_PROFILE");
+        let refine_remark = remark("REFINE_PROFILE_ID");
+        for (line, fields) in [
+            (
+                search_remark,
+                &[
+                    ("SEARCH_SCORING_PROFILE", "search_scoring_profile"),
+                    (
+                        "SEARCH_REPORTED_SCORE_SEARCH_STAGE",
+                        "search_reported_score_search_stage",
+                    ),
+                    (
+                        "SEARCH_OBJECTIVE_SEARCH_STAGE",
+                        "search_objective_search_stage",
+                    ),
+                ][..],
+            ),
+            (
+                refine_remark,
+                &[
+                    ("REFINE_PROFILE_ID", "refine_profile_id"),
+                    ("REFINED_REPORTED_SCORE", "refined_reported_score"),
+                    ("INTER", "intermolecular"),
+                    ("INTRA", "intramolecular"),
+                    ("BOX_PENALTY", "box_penalty"),
+                    ("REFINED_OBJECTIVE", "refined_objective"),
+                ][..],
+            ),
+            (
+                remark("REFINE_OBJECTIVE_AT_SEARCH_POSE"),
+                &[
+                    (
+                        "REFINE_OBJECTIVE_AT_SEARCH_POSE",
+                        "refine_objective_at_search_pose",
+                    ),
+                    ("REFINED_OBJECTIVE_DELTA", "refined_objective_delta"),
+                ][..],
+            ),
+        ] {
+            for (term, key) in fields {
+                let expected = format!("{term}={}", row[*key]);
+                assert!(
+                    line.split_ascii_whitespace().any(|t| t == expected),
+                    "{line}"
+                );
+            }
+        }
+        let stdout = String::from_utf8(result.stdout).unwrap();
+        assert!(stdout.contains(&format!("reported_score_profile_id = {refine_profile}")));
+        if id == "1stp" {
+            assert!(num("refined_objective_delta") < -1e-6);
+            let search_objective = num("search_objective_search_stage");
+            let refined_objective = num("refined_objective");
+            assert!(search_objective.abs() > 1e-6 && refined_objective.abs() > 1e-6);
+            assert!((search_objective - refined_objective).abs() > 1e-6);
+            assert!(num("refinement_rmsd_delta_angstrom") > 0.001);
+            let search_dir = root.join("grid");
+            let original = dock_ferrum(id, &search_dir, &["--seed", seed, "--local-evals", "16"]);
+            assert!(
+                original.status.success(),
+                "{}",
+                String::from_utf8_lossy(&original.stderr)
+            );
+            let search = &tsv_rows(&search_dir)[0];
+            assert_eq!(row["candidate_id"], search["candidate_id"]);
+            assert_eq!(
+                row["search_reported_score_search_stage"],
+                search["reported_score"]
+            );
+            assert_eq!(
+                row["search_objective_search_stage"],
+                search["search_objective"]
+            );
+            let grid_manifest = fs::read_to_string(search_dir.join("manifest.json")).unwrap();
+            let mut grid = into_object(
+                Parser::new(&grid_manifest).parse_document().unwrap(),
+                "grid manifest",
+            )
+            .unwrap();
+            let mut grid_effort =
+                into_object(take(&mut grid, "effort").unwrap(), "grid effort").unwrap();
+            let mut refined_effort =
+                into_object(take(&mut parsed, "effort").unwrap(), "refined effort").unwrap();
+            for field in [
+                "chains_completed",
+                "mc_proposals_completed",
+                "total_evaluations",
+            ] {
+                assert_eq!(
+                    take_number(&mut grid_effort, field).unwrap(),
+                    take_number(&mut refined_effort, field).unwrap()
+                );
+            }
+            let delta = rmsd_heavy(
+                &pdbqt_heavy_models(&search_dir)[0],
+                &pdbqt_heavy_models(&dir)[0],
+            );
+            // Both PDBQT outputs round each Cartesian coordinate to 0.001 angstrom.
+            assert!((num("refinement_rmsd_delta_angstrom") - delta).abs() < 0.002);
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn ferrum_refinement_s2_requires_bound_inputs_and_labels_both_scorers() {
+    const PARAMETERS: &str = include_str!("data/ferrum_s2_synthetic_parameters.json");
+    let root = temp_dir("ferrum-s2-refine");
+    fs::create_dir_all(&root).unwrap();
+    let side = |role: &str, rings: &str| {
+        let molecule = load_prepared_molecule(&complex_file("10gs", role)).unwrap();
+        let identity = fd_chem::ferrum::molecule_identity(&molecule);
+        let input = &molecule.provenance.input_sha256;
+        format!(
+            r#"{{"input_sha256":"{input}","prepared_sha256":"{identity}","hydrophobes":[],"charge_groups":[],"hbond_donors":[],"hbond_acceptors":[],"ring_systems":{rings},"halogen_donors":[]}}"#
+        )
+    };
+    let receptor = side("receptor.fdmol", "[[[358,359,361,362,360]]]");
+    let ligand = side("ligand.fdmol", "[[[30,31,33,35,34,32]]]");
+    let declaration = format!(
+        r#"{{"schema":"fd-ferrum-features-v2","source":"Synthetic docking regression with selected cycles from fixture aromatic bonds","receptor":{receptor},"ligand":{ligand}}}"#
+    );
+    let features = root.join("features.json");
+    let parameters = root.join("parameters.json");
+    fs::write(&parameters, PARAMETERS).unwrap();
+    let dir = root.join("dock");
+    let args = [
+        "--seed",
+        "0",
+        "--scoring",
+        "vinardo",
+        "--local-evals",
+        "16",
+        "--refine-direct",
+        "minimize",
+        "--refine-top-k",
+        "1",
+        "--refine-scoring",
+        "ferrum-s2",
+        "--ferrum-features",
+        features.to_str().unwrap(),
+        "--ferrum-s2-parameters",
+        parameters.to_str().unwrap(),
+    ];
+
+    fs::write(
+        &features,
+        declaration.replace("fd-ferrum-features-v2", "fd-ferrum-features-v1"),
+    )
+    .unwrap();
+    let invalid = dock_ferrum("10gs", &dir, &args);
+    assert_eq!(invalid.status.code(), Some(2));
+    let stderr = String::from_utf8(invalid.stderr).unwrap();
+    assert!(
+        stderr.contains("expected schema fd-ferrum-features-v2"),
+        "{stderr}"
+    );
+    assert!(!dir.exists());
+
+    fs::write(&features, &declaration).unwrap();
+    let result = dock_ferrum("10gs", &dir, &args);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let profile = fd_scoring::ferrum_s2::S2_PROFILE_ID;
+    let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
+    assert_manifest_artifacts_match_disk(&dir, &manifest);
+    let mut parsed =
+        into_object(Parser::new(&manifest).parse_document().unwrap(), "manifest").unwrap();
+    let mut objective = into_object(take(&mut parsed, "objective").unwrap(), "objective").unwrap();
+    for (key, expected) in [
+        ("search_scoring_profile", "vinardo"),
+        ("refine_scoring", "ferrum-s2"),
+        ("refine_profile_id", profile),
+        ("evaluated_refine_profile_id", profile),
+        ("refine_backend", "cpu"),
+        ("refine_precision", "fp64"),
+        ("features_sha256", &sha256_hex(declaration.as_bytes())),
+        (
+            "refine_parameters_sha256",
+            &sha256_hex(PARAMETERS.as_bytes()),
+        ),
+    ] {
+        assert_eq!(take_string(&mut objective, key).unwrap(), expected, "{key}");
+    }
+    let Value::Array(mut poses) = take(&mut parsed, "poses").unwrap() else {
+        panic!("expected poses array");
+    };
+    let rows = tsv_rows(&dir);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(poses.len(), 1);
+    let mut pose = into_object(poses.pop().unwrap(), "pose").unwrap();
+    let sdf = fs::read_to_string(dir.join("poses.sdf")).unwrap();
+    let pdbqt = fs::read_to_string(dir.join("poses.pdbqt")).unwrap();
+    for (key, expected) in [
+        ("search_scoring_profile", "vinardo"),
+        ("refine_profile_id", profile),
+    ] {
+        assert_eq!(rows[0][key], expected, "{key}");
+        assert_eq!(take_string(&mut pose, key).unwrap(), expected, "{key}");
+        let label = key.to_ascii_uppercase();
+        assert!(sdf.contains(&format!(">  <FERRUMDOCK_{label}>\n{expected}\n")));
+        assert!(pdbqt.contains(&format!("REMARK FERRUMDOCK {label}={expected} ")));
+    }
+    assert_eq!(rows[0]["reported_score"], rows[0]["refined_reported_score"]);
+    assert!(!pdbqt.contains("REMARK VINA RESULT:"));
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    assert!(stdout.contains(&format!("reported_score_profile_id = {profile}")));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn ferrum_refinement_multiseed_rescore_counts_each_call_and_keeps_physical_energy() {
+    let dir = temp_dir("ferrum-s0-multiseed");
+    let output = dock_ferrum(
+        "1stp",
+        &dir,
+        &[
+            "--seeds",
+            "0,42",
+            "--local-evals",
+            "16",
+            "--refine-top-k",
+            "1",
+            "--refine-direct",
+            "rescore",
+            "--refine-scoring",
+            "ferrum-s0",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for seed in ["0", "42"] {
+        let part = dir.join("seeds").join(format!("seed_{seed}"));
+        let manifest = fs::read_to_string(part.join("manifest.json")).unwrap();
+        assert!(manifest.contains(r#""direct_refine_evaluations": 1"#));
+        let rows = tsv_rows(&part);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["refinement_rmsd_delta_angstrom"], "0.000000");
+        assert_eq!(
+            rows[0]["refine_objective_at_search_pose"],
+            rows[0]["refined_objective"]
+        );
+    }
+    let manifest = fs::read_to_string(dir.join("multi_seed_manifest.json")).unwrap();
+    assert!(manifest.contains(r#""direct_refine_evaluations": 2"#));
+    let profile = fd_scoring::ferrum::PROFILE_ID;
+    assert!(manifest.contains(&format!(r#""reported_score_profile_id": "{profile}""#)));
+    let tsv = fs::read_to_string(dir.join("multi_seed_summary.tsv")).unwrap();
+    assert!(tsv
+        .lines()
+        .next()
+        .unwrap()
+        .contains("\treported_score_profile_id\t"));
+    assert!(tsv
+        .lines()
+        .skip(1)
+        .all(|row| row.split('\t').nth(8) == Some(profile)));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains(&format!("reported_score_profile_id = {profile}")));
+    let rows: Vec<_> = manifest
+        .lines()
+        .filter(|l| l.contains("pooled_reported_score"))
+        .collect();
+    assert!(!rows.is_empty());
+    for row in rows {
+        let number = |field: &str| {
+            row.split(&format!(r#""{field}": "#))
+                .nth(1)
+                .unwrap()
+                .split(',')
+                .next()
+                .unwrap()
+                .parse::<f64>()
+                .unwrap()
+        };
+        assert_eq!(
+            number("pooled_reported_score"),
+            number("seed_reported_score")
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn ferrum_refinement_rejects_unresolved_profiles_features_and_datasets() {
+    let dir = temp_dir("ferrum-reject");
+    for (args, why) in [
+        (
+            &["--refine-scoring", "ferrum-s0"][..],
+            "requires --refine-direct",
+        ),
+        (
+            &[
+                "--refine-direct",
+                "rescore",
+                "--refine-scoring",
+                "ferrum-s1",
+            ],
+            "requires --ferrum-features",
+        ),
+        (
+            &[
+                "--refine-direct",
+                "rescore",
+                "--refine-scoring",
+                "ferrum-s0",
+                "--ferrum-features",
+                "unused",
+            ],
+            "does not accept",
+        ),
+        (
+            &[
+                "--refine-direct",
+                "rescore",
+                "--refine-scoring",
+                "ferrum-s2",
+                "--ferrum-features",
+                "unused",
+            ],
+            "requires --ferrum-features and --ferrum-s2-parameters",
+        ),
+        (
+            &[
+                "--refine-direct",
+                "rescore",
+                "--refine-scoring",
+                "ferrum-s2",
+                "--ferrum-s2-parameters",
+                "unused",
+            ],
+            "requires --ferrum-features and --ferrum-s2-parameters",
+        ),
+        (
+            &[
+                "--refine-direct",
+                "rescore",
+                "--refine-scoring",
+                "ferrum-s0",
+                "--parquet-dir",
+                "unused",
+            ],
+            "cannot use --parquet-dir",
+        ),
+    ] {
+        let o = dock_ferrum("1stp", &dir, args);
+        assert_eq!(o.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&o.stderr).contains(why),
+            "{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        assert!(!dir.exists());
+    }
 }
