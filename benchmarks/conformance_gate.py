@@ -61,6 +61,14 @@ COMPONENT_REFERENCES = {
         "inter_steric_barrier": 0.5461676677213787, "intra_lj_repulsive": 0.024086089843726694,
         "intra_lj_attractive": -0.061834846380884344, "ferrum_physical_score": 10.94108612294625,
     },
+    "score-ferrum-s1-components": {
+        "inter_lj_repulsive": 13.797327598469732, "inter_lj_attractive": -3.4699510920555476,
+        "inter_steric_barrier": 0.5461676677213787, "intra_lj_repulsive": 0.024086089843726666,
+        "intra_lj_attractive": -0.06183484638088431, "ferrum_physical_score": 10.835795417598405,
+        "interaction_hydrophobic": -0.11097120245287849, "interaction_hydrogen_bond": -0.10360085408871701,
+        "interaction_screened_formal_charge": -1.146556903988812,
+        "ferrum_interaction_score": -1.3611289605304076, "ferrum_s1_score": 9.474666457067997,
+    },
     "score-ad4-imported-maps": {
         "affinity": 11.7075, "signed_charge": 0.15, "absolute_charge": 4.15,
         "combined": 16.0075, "reported_score": 16.3058,
@@ -69,19 +77,28 @@ COMPONENT_REFERENCES = {
 CASES.update({
     "score-ad4-components": Case("score-complex", "ad4", "direct", "cpu", "none", 1e-9),
     "score-ferrum-s0-components": Case("score-complex", "ferrum-s0", "direct", "cpu", "none", 1e-9),
+    "score-ferrum-s1-components": Case("score-complex", "ferrum-s1", "direct", "cpu", "none", 1e-9),
+    "gradient-ferrum-s1-direct": Case("score-gradient", "ferrum-s1", "direct", "cpu", "fixed-chart", 1e-6),
     "score-ad4-imported-maps": Case("score-complex", "ad4", "imported-autogrid4", "cpu", "none", 1e-9),
 })
 CASES.update({
     f"minimize-{profile}-{mode}": Case("minimize", profile, mode, "cpu", "opt00", 1e-9)
     for profile, modes in (("vina", ("direct", "grid")), ("vinardo", ("direct", "grid")),
-                           ("ad4", ("direct",)), ("ferrum-s0", ("direct",)))
+                           ("ad4", ("direct",)), ("ferrum-s0", ("direct",)), ("ferrum-s1", ("direct",)))
     for mode in modes
 })
 S0_TERMS = COMPONENT_REFERENCES["score-ferrum-s0-components"].keys() - {"ferrum_physical_score"}
 COMMON_SCORE_FIELDS = {"reported_score", "box_penalty", "search_objective"}
 AD4_SCORE_FIELDS = {"intermolecular", "intramolecular", "torsdof", "torsional_penalty",
                     "inter_plus_torsion"}
-S0_FEATURES = {"hydrophobic", "hydrogen_bond", "screened_formal_charge"}
+FERRUM_FEATURES = {"hydrophobic", "hydrogen_bond", "screened_formal_charge"}
+S1_PROVENANCE = {
+    "profile_id": "ferrum-s1-eff-ff-2.2-int-1.6-partial-v1",
+    "profile_id_sha256": "3ace76daa1d4f0134bde79717cd5e31fd5d363baa9ea07de03f8606c422ffa56",
+    "features_sha256": "f0b6a92e5da2841f54e7776135925e1049372250a854d1286cde64dd6b97e42e",
+}
+S1_GRADIENT_CHART = [0.02, -0.03, 0.04, 0.02, -0.04, 0.05, -0.06]
+S1_GRADIENT_STEP = 1e-6
 VINA_SCORE_FIELDS = {"intermolecular", "intramolecular", "intramolecular_reference",
                      "constraint_penalty", "conformational_divisor"}
 MINIMIZE_BUDGET = 16
@@ -166,27 +183,50 @@ def component_errors(row, case, reference):
     return errors
 
 
+def s1_gradient_errors(row, absolute):
+    gradient = row.get("gradient")
+    if (not isinstance(gradient, dict) or gradient.get("chart") != S1_GRADIENT_CHART
+            or gradient.get("step") != S1_GRADIENT_STEP):
+        return ["S1 gradient chart or step differs from the case policy"]
+    keys = ("interaction", "interaction_fd", "objective", "objective_fd")
+    dof = len(S1_GRADIENT_CHART)
+    if any(not isinstance(gradient.get(key), list) or len(gradient[key]) != dof
+           or not all(finite_number(value) for value in gradient[key]) for key in keys):
+        return ["missing or invalid S1 gradient vectors"]
+    if max(map(abs, gradient["interaction_fd"])) <= absolute:
+        return ["S1 gradient lacks an informative interaction derivative"]
+    maximum = max(abs(a - b) for key in ("interaction", "objective")
+                  for a, b in zip(gradient[key], gradient[f"{key}_fd"]))
+    if maximum > absolute or row["observed_error"] != maximum:
+        return ["S1 gradient differs from the central finite differences"]
+    return []
+
+
 def minimum_semantics(score, profile, absolute):
     score = {key: float(value) for key, value in score.items()}
     if score["box_penalty"] < 0:
         return False
     if profile == "ad4":
-        physical = score["intermolecular"] + score["intramolecular"]
+        objective_energy = score["intermolecular"] + score["intramolecular"]
         reported = score["intermolecular"] + 0.2983
         checks = ((score["torsdof"], 1), (score["torsional_penalty"], 0.2983),
                   (score["inter_plus_torsion"], reported))
-    elif profile == "ferrum-s0":
-        physical = sum(score[key] for key in sorted(S0_TERMS))
-        reported = physical
-        checks = [(score[key], 0) for key in S0_FEATURES]
+    elif profile in ("ferrum-s0", "ferrum-s1"):
+        objective_energy = sum(score[key] for key in sorted(S0_TERMS))
+        if profile == "ferrum-s1":
+            objective_energy += sum(score[key] for key in sorted(FERRUM_FEATURES))
+            checks = []
+        else:
+            checks = [(score[key], 0) for key in FERRUM_FEATURES]
+        reported = objective_energy
     else:
         if score["conformational_divisor"] < 1 or score["constraint_penalty"] != 0:
             return False
-        physical = score["intermolecular"] + score["intramolecular"]
+        objective_energy = score["intermolecular"] + score["intramolecular"]
         reported = score["intermolecular"] / score["conformational_divisor"]
         checks = ((score["intramolecular_reference"], score["intramolecular"]),)
     checks = [*checks, (score["reported_score"], reported),
-              (score["search_objective"], physical + score["box_penalty"])]
+              (score["search_objective"], objective_energy + score["box_penalty"])]
     return all(abs(left - right) <= absolute for left, right in checks)
 
 
@@ -198,7 +238,7 @@ def minimum_errors(row, case):
     analytic = profile in ("vina", "vinardo")
     absolute = case.absolute
     fields = COMMON_SCORE_FIELDS | (VINA_SCORE_FIELDS if analytic else AD4_SCORE_FIELDS
-                                  if profile == "ad4" else S0_TERMS | S0_FEATURES)
+                                  if profile == "ad4" else S0_TERMS | FERRUM_FEATURES)
     stages = ("initial", "initial_replay", "final", "replay")
     if not all(numeric_fields(minimum.get(stage), fields) for stage in stages):
         return ["missing or invalid minimize score fields"]
@@ -224,6 +264,16 @@ def minimum_errors(row, case):
         reference = COMPONENT_REFERENCES["score-ferrum-s0-components"]
         if any(abs(initial[key] - reference[key]) > absolute for key in S0_TERMS):
             errors.append("minimize S0 start differs from the independent component reference")
+    if profile == "ferrum-s1":
+        reference = COMPONENT_REFERENCES["score-ferrum-s1-components"]
+        start_terms = {key: reference[key] for key in S0_TERMS}
+        start_terms.update({key: reference[f"interaction_{key}"] for key in FERRUM_FEATURES})
+        start_terms["reported_score"] = reference["ferrum_s1_score"]
+        if any(abs(initial[key] - value) > absolute for key, value in start_terms.items()):
+            errors.append("minimize S1 start differs from the independent component reference")
+        moved = row.get("max_atom_displacement_angstrom")
+        if not finite_number(moved) or moved <= 0.001:
+            errors.append("minimize S1 replay lacks a moved ligand")
 
     expected = {
         "schema_version": "fd-minimize-v1" if analytic else "fd-minimize-direct-v1",
@@ -303,6 +353,11 @@ def row_errors(row, artifact, ptx, gpu_available, cpu_only):
             errors.extend(component_errors(row, case, reference))
         if case.operation == "minimize":
             errors.extend(minimum_errors(row, case))
+        if case.profile == "ferrum-s1":
+            if any(row.get(key) != value for key, value in S1_PROVENANCE.items()):
+                errors.append("S1 profile or declared feature provenance differs from the case policy")
+            if case.operation == "score-gradient":
+                errors.extend(s1_gradient_errors(row, case.absolute))
     return errors
 
 
