@@ -2,7 +2,7 @@
 //! and PDB record readers, an explicit [`ChemicalState`], preparation-policy
 //! enforcement and a bounded external chemistry-adapter *contract*.
 //!
-//! Status: foundation contracts only, not a preparation pipeline. Nothing here
+//! [`ValidatedChemicalState`] admits a narrow native 3D SDF subset. Nothing here
 //! adds or removes hydrogens, assigns protonation or charges, perceives bonds,
 //! bond orders, aromaticity or stereochemistry, or generates coordinates. A
 //! [`ChemicalState`] is a validated view of declared source records, not a
@@ -31,7 +31,9 @@
 //!   [`PdbDialect::PdbqtCoordinatesOnly`] dialect, which reads columns 1-66 and
 //!   never interprets the PDBQT partial-charge or AD-type columns.
 
+mod native_ligand;
 mod rings;
+pub use native_ligand::{NativeLigandError, NativeLigandRejection, ValidatedChemicalState};
 pub use rings::SdfRingTopology;
 
 use crate::{sha256_hex, MoleculeRole};
@@ -802,6 +804,16 @@ impl SdfDocument {
                 records: records.len(),
             }),
         }
+    }
+
+    fn record(&self, ordinal: usize) -> Result<&SdfRecord, StateError> {
+        ordinal
+            .checked_sub(1)
+            .and_then(|index| self.records.get(index))
+            .ok_or(StateError::RecordOutOfRange {
+                ordinal,
+                records: self.records.len(),
+            })
     }
 }
 
@@ -3586,13 +3598,7 @@ fn raw_state_id(source_sha256: &str, reader: SourceReader, selection: SourceSele
 impl ChemicalState {
     /// Builds the state of one explicitly selected SDF record (1-based).
     pub fn from_sdf_record(document: &SdfDocument, ordinal: usize) -> Result<Self, StateError> {
-        let record = ordinal
-            .checked_sub(1)
-            .and_then(|index| document.records.get(index))
-            .ok_or(StateError::RecordOutOfRange {
-                ordinal,
-                records: document.records.len(),
-            })?;
+        let record = document.record(ordinal)?;
         let atoms = record
             .atoms
             .iter()
