@@ -191,6 +191,34 @@ const TABLE: &[Row] = &[
     },
 ];
 
+/// Enumerate resolver rows advertised by this build for the requested operations.
+/// CUDA rows are omitted when this binary was compiled without CUDA support;
+/// these rows do not assert device availability or scientific qualification.
+pub fn build_admission_rows(operations: &[Operation]) -> impl Iterator<Item = Resolved> + '_ {
+    operations.iter().flat_map(|&operation| {
+        TABLE
+            .iter()
+            .filter(move |row| {
+                row.operations.contains(&operation) && build_backend_supported(row.backend)
+            })
+            .flat_map(move |row| {
+                row.profiles.iter().map(move |&profile| Resolved {
+                    request: Request {
+                        operation,
+                        mode: row.mode,
+                        backend: row.backend,
+                        profile,
+                    },
+                    scope: row.scope,
+                })
+            })
+    })
+}
+
+fn build_backend_supported(backend: Backend) -> bool {
+    backend != Cuda || fd_cuda::status().implemented
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Resolved {
     pub request: Request,
@@ -240,15 +268,13 @@ pub fn resolve(request: Request) -> Result<Resolved, Unsupported> {
 pub fn descriptions(operations: &[Operation]) -> impl Iterator<Item = String> + '_ {
     operations.iter().flat_map(|&operation| {
         TABLE.iter().filter_map(move |row| {
-            if !row.operations.contains(&operation)
-                || (row.backend == Cuda && !fd_cuda::status().implemented)
-            {
+            if !row.operations.contains(&operation) || !build_backend_supported(row.backend) {
                 return None;
             }
             let profiles = row
                 .profiles
                 .iter()
-                .map(|p| p.label())
+                .map(|profile| profile.label())
                 .collect::<Vec<_>>()
                 .join(", ");
             let details = match row.scope {
