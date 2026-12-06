@@ -14,7 +14,7 @@ use fd_optim::rmsd::{
     compute_rmsd, rmsd_is_below, validate_pose_geometry, GeometryCheckConfig, PoseGeometryReport,
     RmsdMetric, DEFAULT_RMSD_CUTOFF_ANGSTROM,
 };
-use fd_scoring::{EnergyBreakdown, EvaluationMode, ReportedScore};
+use fd_scoring::{CpuThreadBudget, EnergyBreakdown, EvaluationMode, ReportedScore};
 
 use crate::ensemble_policy::{AdaptiveQuotas, BroadRank, PairDecision, Stage};
 use crate::manifest::json_escape;
@@ -101,6 +101,7 @@ pub(crate) struct RunProvenance {
     pub(crate) adaptive: Option<AdaptiveQuotas>,
     pub(crate) pairs: Vec<PairDecision>,
     pub(crate) backend: String,
+    pub(crate) cpu_budget: Option<CpuThreadBudget>,
     pub(crate) resident_mc: bool,
     pub(crate) seed: u64,
     pub(crate) spacing: f64,
@@ -1180,6 +1181,15 @@ pub(crate) fn publish(
     let mut out = BufWriter::new(file);
     let (config, request_id) = request_identity(receptors, ligands, run, metric);
     writeln!(out, "{{\n  \"schema\": \"{SCHEMA}\",\n  \"request_id\": \"{request_id}\",\n  \"work_ledger\": \"{WORK_LEDGER}\",\n  \"config\": {config},").map_err(io)?;
+    if let Some(budget) = run.cpu_budget {
+        writeln!(
+            out,
+            r#"  "cpu_thread_budget":{{"threads":{},"source":"{}"}},"#,
+            budget.threads,
+            budget.source.as_str()
+        )
+        .map_err(io)?;
+    }
     writeln!(out, concat!(r#"  "frame":{},"search_box":{{"center_angstrom":[{},{},{}],"size_angstrom":[{},{},{}],"penalty_stiffness":{}}},"#,
         "\n", r#"  "rank_policy":{{"backend":"cpu","scoring_profile":"vina","stage":"{}","quantity":"direct_intermolecular_plus_intramolecular","units":"kcal/mol","direction":"lower-is-better","intra_reference":"none","includes_search_penalties":false,"includes_receptor_conformational_energy":false,"caveat":"Empirical receptor-ligand interaction plus ligand strain (raw intramolecular energy) under the Vina profile. Estimating binding free energy requires additional terms, including the omitted receptor conformational energy."}},"#,
         "\n", r#"  "clustering":{{"metric":{},"exact":true,"frame":"receptor","cutoff_angstrom":{},"assignment":"first-basin-strictly-below-cutoff","retention":"best-per-receptor-per-basin"}},"#,
@@ -1442,6 +1452,7 @@ mod tests {
                 pairs: Vec::new(),
                 resident_mc: false,
                 backend: "cpu-f64".into(),
+                cpu_budget: None,
                 seed: 42,
                 spacing: 0.375,
                 mc_steps: 4,

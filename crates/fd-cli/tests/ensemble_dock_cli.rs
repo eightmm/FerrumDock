@@ -1828,17 +1828,32 @@ fn cpu_ensemble_workers_preserve_pose_bytes_and_accounting_across_ligands_and_st
     create_members(&dir);
     let (receptors, ligands) = write_full_ensembles(&dir, false);
     let mut snapshots = Vec::new();
-    for (threads, workers) in [("3", Some("1")), ("3", Some("3")), ("3", None), ("8", None)] {
+    for (threads, workers) in [
+        (Some("3"), Some("1")),
+        (Some("3"), Some("3")),
+        (Some("3"), None),
+        (Some("8"), None),
+        (None, None),
+    ] {
         let out = dir.path(&format!(
-            "cpu-{threads}-workers-{}",
+            "cpu-{}-workers-{}",
+            threads.unwrap_or("auto"),
             workers.unwrap_or("auto")
         ));
         let mut args = ensemble_args("cpu", &receptors, &ligands, &out, 12);
-        args.extend(["--ensemble-starts", "3", "--cpu-threads", threads].map(str::to_owned));
+        args.extend(["--ensemble-starts", "3"].map(str::to_owned));
+        if let Some(threads) = threads {
+            args.extend(["--cpu-threads", threads].map(str::to_owned));
+        }
         if let Some(workers) = workers {
             args.extend(["--ensemble-workers", workers].map(str::to_owned));
         }
-        let result = bin(&args);
+        let result = Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
+            .env("SLURM_CPUS_PER_TASK", "1")
+            .env_remove("SLURM_CPUS_ON_NODE")
+            .args(&args)
+            .output()
+            .unwrap();
         assert!(
             out.join("manifest.json").is_file(),
             "{}",
@@ -1847,6 +1862,24 @@ fn cpu_ensemble_workers_preserve_pose_bytes_and_accounting_across_ligands_and_st
         read_checked_ledger(&out, 12);
         let mut snapshot = snapshot_outputs(&out);
         snapshot.remove(Path::new("work-ledger.jsonl"));
+        let json = read_manifest(&out);
+        let budget = field(&json, "cpu_thread_budget");
+        let (expected_threads, expected_source) = threads
+            .map_or((1, "slurm-cpus-per-task"), |count| {
+                (count.parse().unwrap(), "explicit")
+            });
+        assert_eq!(
+            number(field(budget, "threads")),
+            f64::from(expected_threads)
+        );
+        assert_eq!(string(field(budget, "source")), expected_source);
+        let manifest = snapshot.get_mut(Path::new("manifest.json")).unwrap();
+        let manifest_text = std::str::from_utf8(manifest).unwrap();
+        let provenance_line = format!(
+            "  \"cpu_thread_budget\":{{\"threads\":{expected_threads},\"source\":\"{expected_source}\"}},\n"
+        );
+        assert_eq!(manifest_text.matches(&provenance_line).count(), 1);
+        *manifest = manifest_text.replacen(&provenance_line, "", 1).into_bytes();
         snapshots.push((result.status.code(), snapshot));
     }
     for snapshot in &snapshots[1..] {
