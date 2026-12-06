@@ -32,8 +32,10 @@
 //!   never interprets the PDBQT partial-charge or AD-type columns.
 
 mod native_ligand;
+mod native_torsions;
 mod rings;
 pub use native_ligand::{NativeLigandError, NativeLigandRejection, ValidatedChemicalState};
+pub use native_torsions::{NativeTorsionError, NativeTorsions, NATIVE_TORSION_POLICY_ID};
 pub use rings::SdfRingTopology;
 
 use crate::{sha256_hex, MoleculeRole};

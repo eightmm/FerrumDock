@@ -102,6 +102,40 @@ prepared validator; compare energies/gradients for identical geometry.
 Conformer sampling must not change graph/state/charge/profile namespace.
 Macrocycle closure and arbitrary graph repair unsupported initially.
 
+### Implemented A04 geometry slice
+
+`fd_chem::gateway::NativeTorsions::from_state` builds the in-memory
+`fd-native-torsions-v1` artifact from an admitted state. It selects declared
+single heavy-atom bonds that are bridges in the covalent graph and have
+at least one other heavy neighbor at each endpoint. The admission-time
+ring classification keeps every cycle edge rigid. The policy also freezes
+a single C–N link when that carbon has a declared double bond to O or S.
+It conservatively freezes a single bridge when both endpoints also have
+an incident declared double or triple bond. Unspecified bond orders cannot
+enter the policy. These rules use the source declarations. Aromaticity,
+other resonance patterns and other restricted-bond families remain A03
+work.
+
+The root is the rigid fragment containing the smallest heavy `AtomId`.
+Depth-first traversal visits neighbors in ascending atom ID and emits
+parent joints before their children. Each moving set is the component on
+the child side of its cut bond, including that child and its explicit
+hydrogens. The root pivot uses the existing unweighted heavy-atom centroid
+convention. The artifact binds the source state ID and retains atom IDs,
+order and exact FP64 reference coordinates. Construction accepts up to
+4,096 atoms, 64 active joints and 65,536 total moving-atom entries before
+allocating moving lists. The core kinematics validator checks axis length
+and moving-set nesting.
+
+The artifact reports active geometric joints. PDBQT `TORSDOF` and
+scorer-effective torsions are unavailable. The
+[geometry tests](../../crates/fd-chem/tests/native_torsions.rs) exercise
+terminal and charged groups, declared amides/thioamides, bridges flanked
+by multiple bonds, an admitted ring, root and nesting invariants, and the
+stereo admission boundary for selected fused, bridged and spiro rings.
+Scorer-owned pair exclusions, parameterization, runtime integration and
+independent preparation comparison in A05 remain pending.
+
 ## A05: Acceptance
 Independent pinned RDKit/Meeko reference (tools/prepare_input.py) with
 representative public fixtures: neutral/charged, aromatic fused rings,
