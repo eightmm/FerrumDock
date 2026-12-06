@@ -64,3 +64,11 @@ smoke only on authorized selected GPU and reported separately.
 No root privileges, driver resets or GPU job submission. WS30-D
 packaging and E qualification reuse these checks. No code or tests
 executed by this specification.
+
+`crates/fd-cli/tests/ws30c_cpu_no_cuda_probe.rs` adds the Linux/glibc
+`LD_DEBUG=libs` acceptance probe for `--help`, `--version`, `status`, and real
+CPU `score-complex`, `minimize`, `dock`, and `screen` calls. A separate
+`ctypes.CDLL("libcuda.so.1")` positive control verifies that the loader trace
+would expose a lookup even when no driver library is installed. The test reports
+the capability absent when Linux/glibc or the helper is unavailable; it runs no
+CUDA compute or device discovery by the application.
