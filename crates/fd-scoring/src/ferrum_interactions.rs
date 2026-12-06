@@ -1,7 +1,7 @@
 //! EFF-Interaction-inspired S1 building blocks. Feature membership is explicit,
 //! not inferred from XS labels. Enabled here: hydrophobic saturation, screened
 //! formal-charge groups and heavy-atom hydrogen-bond cones. Aromatic stacking,
-//! cation-pi, halogen and metal terms are not implemented. Constants are the
+//! cation-pi and halogen are evaluated separately by `ferrum_s2`. Constants are the
 //! EFF-Interaction 1.6.0 defaults (pinned in `docs/ferrumscore-effdock.md`).
 use crate::custom::QuinticSwitch;
 use crate::ferrum::FerrumAtom;
@@ -326,7 +326,7 @@ fn validate_hbond(atom_count: usize, features: &HbondFeatures) -> Result<(), Eva
 }
 
 /// `Q5(x)` and its derivative: the clamped quintic rise 10x^3 - 15x^4 + 6x^5.
-fn q5(x: f64) -> (f64, f64) {
+pub(crate) fn q5(x: f64) -> (f64, f64) {
     if x <= 0.0 {
         (0.0, 0.0)
     } else if x >= 1.0 {
@@ -341,7 +341,7 @@ fn q5(x: f64) -> (f64, f64) {
 
 /// C2 gate around an idealized missing-valence cone: 1 at the target cosine,
 /// compactly zero outside the angular half-width. Returns `(gate, d gate/d cos)`.
-fn cone_gate(cosine: f64, target: f64, half_width_deg: f64) -> (f64, f64) {
+pub(crate) fn cone_gate(cosine: f64, target: f64, half_width_deg: f64) -> (f64, f64) {
     let c = cosine.clamp(-1.0, 1.0);
     let clamped = (-1.0..=1.0).contains(&cosine);
     let target = target.clamp(-1.0, 1.0);
@@ -376,16 +376,16 @@ fn cone_gate(cosine: f64, target: f64, half_width_deg: f64) -> (f64, f64) {
 }
 
 /// Cone axis and quality of one site, with what the gradient needs.
-struct SiteFrame {
-    direction: Vec3,
-    quality: f64,
+pub(crate) struct SiteFrame {
+    pub(crate) direction: Vec3,
+    pub(crate) quality: f64,
     valid: bool,
     /// Per neighbor: `(atom, bond unit vector u, length, q, dq/dlength)`.
     bonds: Vec<(usize, Vec3, f64, f64, f64)>,
     norm: f64,
 }
 
-fn site_frame(positions: &[Vec3], site: &HbondSite) -> SiteFrame {
+pub(crate) fn site_frame(positions: &[Vec3], site: &HbondSite) -> SiteFrame {
     let p = positions[site.atom];
     let mut sum = Vec3::ZERO;
     let mut bonds = Vec::with_capacity(site.neighbors.len());
@@ -424,7 +424,7 @@ fn site_frame(positions: &[Vec3], site: &HbondSite) -> SiteFrame {
 
 /// Back-propagate `d E / d direction` and `d E / d quality` through the frame
 /// onto the site and its neighbors.
-fn frame_backprop(
+pub(crate) fn frame_backprop(
     site: usize,
     frame: &SiteFrame,
     g_direction: Vec3,

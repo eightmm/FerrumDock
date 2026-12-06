@@ -24,8 +24,8 @@ candidate generation, parent selection and the search ledger.
 | `inspect-prepared PATH` | Imports an `fdmol-v1` manifest and its PDBQT, validating the declared graph, torsion tree and provenance. | Molecule and atom-map diagnostics with assigned XS types on stdout. |
 | `inspect-input PATH` | Inspects PDB, PDBQT, SDF (V2000/V3000), mmCIF (`_atom_site`) or single-frame XYZ. Applies the selected inspection policy where applicable. | Text or `--json` diagnostics on stdout. |
 | `prepare-input` | Runs an explicitly selected external adapter and validates its prepared output for the requested receptor or ligand role. | `molecule.fdmol` (`fdmol-v1`) and its referenced PDBQT in `--out-dir`. Text or `--json` provenance and cache key on stdout. |
-| `score-complex` | Scores a prepared input pose. Vina and Vinardo support direct and grid evaluation on CPU and CUDA. AD4 supports CPU direct, CPU grid (including imported AutoGrid maps), and CUDA direct. Experimental FerrumScore supports S0 on CPU and CUDA direct, and partial S1 on CPU direct with declared features. | Score components and scoring metadata on stdout. |
-| `minimize` | Locally optimizes the input pose using Vina or Vinardo on CPU direct/grid or CUDA grid with opt00–opt03. CPU direct also supports AD4 and experimental FerrumScore S0/S1 with opt00. | `poses.pdbqt`, `poses.sdf` and `manifest.json` (`fd-minimize-v1` for Vina/Vinardo or `fd-minimize-direct-v1` for AD4/FerrumScore) in a new run directory. |
+| `score-complex` | Scores a prepared input pose. Vina and Vinardo support direct and grid evaluation on CPU and CUDA. AD4 supports CPU direct, CPU grid (including imported AutoGrid maps), and CUDA direct. Experimental FerrumScore supports S0 on CPU and CUDA direct, and partial S1 on CPU direct with declared features. S2 adds CPU direct stacking, cation–π and halogen bonding with declared features and a supplied parameter file. | Score components and scoring metadata on stdout. |
+| `minimize` | Locally optimizes the input pose using Vina or Vinardo on CPU direct/grid or CUDA grid with opt00–opt03. CPU direct also supports AD4 and experimental FerrumScore S0/S1/S2 with opt00. | `poses.pdbqt`, `poses.sdf` and `manifest.json` (`fd-minimize-v1` for Vina/Vinardo or `fd-minimize-direct-v1` for AD4/FerrumScore) in a new run directory. |
 | `plan` | Validates a design-only docking configuration as a dry run. | Plan on stdout. |
 | `score-pair` | Evaluates one CPU reference pair using manual radii/features, explicit XS types, or explicit AD4 types with `--ad4`. | Pair energy and derivatives on stdout. |
 | `demo` | Runs CPU BFGS on a synthetic quadratic. | Solution, evaluation counts and termination on stdout. |
@@ -206,6 +206,29 @@ atom order and graph. The run directory must be new. Each file is published
 atomically and the manifest appears last, with artifact hashes, both scores,
 final pose and work accounting. [Operation details](workstreams/21-native-cuda-operations.md#wave-o23-implementation)
 
+#### CPU direct FerrumScore S2
+
+The experimental `ferrum-s2` profile evaluates S1 plus aromatic stacking,
+cation–π and C–halogen···acceptor interactions on a prepared pose. Supply a
+versioned feature declaration and a fixed parameter file on every invocation.
+
+```sh
+ferrumdock score-complex --receptor receptor.fdmol --ligand ligand.fdmol \
+  --mode direct --backend cpu --scoring ferrum-s2 --ferrum-features features.json \
+  --ferrum-s2-parameters parameters.json
+ferrumdock minimize --receptor receptor.fdmol --ligand ligand.fdmol \
+  --mode direct --backend cpu --scoring ferrum-s2 --ferrum-features features.json \
+  --ferrum-s2-parameters parameters.json --out-dir minimized
+```
+
+`score-complex` emits one JSON object by default. `--format tsv` emits a
+header and one row. Both carry the prepared input hashes, full molecule identities and exact-byte SHA-256
+of each supplied file, profile ID, S1 subtotal, component energies and total.
+Minimization records each component at the initial and final poses in its
+manifest. Output units are empirical kcal/mol and lower is better. The
+profile has no built-in production parameter set. See the [S2 file contracts,
+formulas and parameter provenance](ferrumscore-effdock.md#declared-s2-cpu-reference).
+
 #### Direct AD4 and FerrumScore minimization
 
 `ferrumdock minimize --scoring ad4 --receptor receptor.fdmol --ligand ligand.fdmol --out-dir minimized`
@@ -219,7 +242,7 @@ The output includes `poses.pdbqt`, `poses.sdf` and `manifest.json` with
 schema `fd-minimize-direct-v1`. The manifest distinguishes the optimized
 search objective (with a box penalty) from AD4 intermolecular plus torsional
 energy or the Ferrum physical/interaction score. It records the profile's own
-terms, the initial and final score, the feature-file digest for S1, work
+terms, the initial and final score, the feature-file digest for S1/S2, the parameter-file digest for S2, work
 counts and output hashes. The PDBQT header and SDF tags identify the profile.
 The equivalent in-memory Rust operation is `fd_cli::research_api::minimize_direct`.
 

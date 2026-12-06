@@ -9,15 +9,17 @@ scales. The device uses FP32 with one block per ligand atom. The host sums
 the returned component values in FP64. The live numerical test covers mixed
 elements, the barrier and cutoff, both intra scales, all gradient components
 and coincident-atom rejection. A passing physical-device run is still needed.
-S1 CUDA, FerrumScore search and native local optimization remain open.
+S1/S2 CUDA scoring, CUDA FerrumScore minimization and FerrumScore search remain open.
 
 
-Status: F01-F03 CPU FP64 reference implemented in Wave O22 (see
-[implementation status](#implementation-status)); F02b/F03b CUDA, F04, F05 and
-the S2 terms remain open. Originally a proposed contract, based on main 6d4ee052. Extends
-#28 WS09, #39 and the existing docs/ferrumscore-effdock.md, not a second
-FerrumScore. #40 empirical calibration stays deferred; no training corpus,
-bulk decoys, parameter fitting, neural inference, external score adapter.
+Wave O22 implemented the F01–F03 CPU FP64 reference. The current routes
+include CUDA direct S0 scoring and CPU direct S0/S1/S2 scoring and opt00
+minimization. This contract originated on main 6d4ee052 and extends #28 WS09,
+#39 and the existing FerrumScore work. [Implementation status](#implementation-status),
+[FerrumScore specification](../ferrumscore-effdock.md)
+
+Empirical calibration, training corpora, bulk decoys, parameter fitting, neural
+inference and external score adapters remain deferred under #40.
 Pinned EFF-Dock bc77b3c1, EFF-FF 2.2.0 and interaction 1.6.0 are starting
 reference definitions. Retain independently testable CPU FP64 math; all
 admitted native CUDA operations compute their actual objective on GPU.
@@ -25,20 +27,26 @@ Do not promise a single parameter set adequate for all biomolecules.
 
 ## Implementation status
 
-Wave O22 (library only; no CLI, CUDA or solver wiring). Mathematical notes and
-verification: [FerrumScore pose evaluation](../ferrumscore-effdock.md#pose-dependent-evaluation-and-the-feature-plan).
+Wave O22 introduced the library reference. The table includes later CLI and
+CUDA work. [FerrumScore pose evaluation and verification](../ferrumscore-effdock.md#pose-dependent-evaluation-and-the-feature-plan)
 
 | Item | State |
 | --- | --- |
 | F01 prepared feature contract | `fd_chem::ferrum::FerrumFeaturePlan`: canonical, bounded, graph-checked, `Unknown` kept apart from confirmed absence, bound to the heavy-atom map, hashed. A validated SMARTS/receptor-template producer is not implemented. |
 | F02 S0 pose evaluator | `fd_scoring::ferrum_pose::FerrumPoseEvaluator` with `PreparedPhysical`; heavy-atom scatter, projection through `MolecularKinematics`/`LocalChart`; separate box penalty. |
 | F03 S1 pose evaluator | Hydrophobic, screened formal-charge and H-bond cone terms over actual pose coordinates (`PreparedInteractions`), with Cartesian, tangent and chart gradients finite-difference verified (worst 3.5e-8). Old partial-S1 identity is preserved: `evaluate_s0`/`evaluate_s1` are bit-identical on random complexes. |
-| F02b/F03b CUDA entries | open |
+| F02b/F03b CUDA entries | S0 direct scoring is implemented. Live S0 numerical qualification and S1 CUDA scoring remain open. |
 | F04 solvent profile, nucleic acids | open |
-| F05 search/minimize/dock integration | open: the CLI still scores directly, and `dock`/`screen`/CUDA reject Ferrum. |
-| S2 terms (pi stacking, cation-pi, halogen, torsion strain) | open |
+| F05 search/minimize/dock integration | CPU direct opt00 minimization supports S0/S1/S2. CUDA minimization and FerrumScore docking and screening remain open. |
+| S2 J10–J12 | CPU FP64 direct score and opt00 minimize with declared features and parameters. CUDA, validated default parameters and the independent J05 torsion term remain open. [Equations and parameter provenance](../ferrumscore-effdock.md#declared-s2-cpu-reference) |
 | Independent EFF reference values | open: no EFF fixture values exist, so parity is unverified. |
 | #40 | deferred |
+
+On 2026-12-07 the CPU S2 reference passed central finite differences on
+ligand coordinates and a nonzero SE(3)/torsion chart, fused-ring saturation,
+and directed cation–π/halogen symmetry checks. On four checked-in complexes,
+three completed score and minimize with test parameters and one (3PTB)
+rejected its retained calcium. This evidence covers CPU execution.
 
 ## F00 — Baseline and product identities
 
@@ -47,8 +55,8 @@ ferrum_interactions.rs, fd-chem/ferrum.rs PreparedFerrum, and CLI
 ferrum_cmd/ferrum_features. S0 heavy-atom soft-core LJ, intermolecular
 steric barrier and variable intra pair LJ/1-4 scaling; partial S1 adds
 hydrophobic ligand-row saturation, screened formal charge groups and
-directional heavy-neighbor H-bond cones. CLI requires declared feature
-file for S1; CPU direct score-only, not local solver/search/CUDA.
+directional heavy-neighbor H-bond cones. The CLI requires a declared feature
+file for CPU direct S1 score and opt00 minimize. S1 search and CUDA remain open.
 Analytic finite differences are not independent EFF Python parity.
 Current element subset rejects metals; no silent feature omission or
 XS fallback. Preserve old S0 and partial-S1 scientific identity and
@@ -208,6 +216,7 @@ CPU FP64 scoring remains a reference.
   kernel/geometry, #24/#25 dispatch and leases, #29 solver, #31
   verification. F01-F03 now have a CPU FP64 reference implementation with
   finite-difference verification (see implementation status); it has no
-  parameter fitting and no independent EFF reference values. CUDA F02b/F03b,
-  F04, F05 and the S2 terms remain specification only.
+  parameter fitting and no independent EFF reference values. J10–J12 have
+  a caller-parameterized CPU implementation. S0 CUDA qualification, S1/S2
+  CUDA scoring, F04 and the remaining F05 integration are open.
   No external AI adapter; #40 remains deferred.

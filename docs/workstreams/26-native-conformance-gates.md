@@ -34,6 +34,12 @@ The default validation lane requires live GPU evidence. The JSON input uses `sch
 
 The CPU matrix has 20 required rows. Seven minimize rows exercise Vina and Vinardo in direct and grid modes, plus analytic AD4, FerrumScore S0 and partial FerrumScore S1 in direct mode. Four component rows cover analytic AD4, FerrumScore S0 and S1, and imported AD4 maps. One fixed-chart gradient row covers partial S1. Older reports lack these required rows and need a fresh run. The existing three CUDA rows retain their lane policy.
 
+The separate capability report tests verify S2 admission and CPU-only doctor
+output. The CLI admits S2 only for CPU direct score and opt00 minimize with
+declared features and parameters. The three CUDA gate rows exercise Vina and
+are recorded as `not_run` in the CPU-only lane. [Capability report tests](../../crates/fd-cli/tests/ws26_capability_report.rs),
+[S2 fixture and derivative evidence](23-native-ferrumscore-cuda.md#implementation-status)
+
 Each minimize case uses CPU FP64 opt00 with a 16-call solver budget. The start is the prepared identity in a box with a nonzero penalty. The Rust test compares the initial score to a separate `score-complex` invocation and evaluates both poses with the original test-selected objective, box and scoring reference. The replay reconstructs the full-precision manifest pose by subtracting the prepared pivot from the stored world translation and applying the stored quaternion and torsions. The test checks the reported score, objective and term values to an absolute tolerance of `1e-9` kcal/mol, projected gradient finiteness, box feasibility, PDBQT atom order, coordinate rounding for PDBQT and SDF, and both structure artifact hashes.
 
 The seven cases terminate at `maximum-evaluations` after one accepted iteration. The Vina and Vinardo cases record seven molecular joint evaluations in the local solver and one separate joint evaluation for the initial report. The other nine solver trials are rejected at the chart boundary before scoring. Native AD4 and FerrumScore S0/S1 record 16 joint evaluations including their initial call. The gate checks the fixture-specific termination and counts again when validating the JSON. Vina and Vinardo report the same-pose intramolecular reference and rotor divisor, AD4 reports weighted inter plus the separately accounted torsional penalty, S0 reports the five physical terms, and S1 reports the physical and interaction terms. Their search objectives use their respective energy totals plus the box penalty. The S1 replay requires more than `0.001` Å of displacement for at least one atom. The JSON `minimum` object retains the measured and replayed terms, score-only report, work accounting and SHA-256 of the minimized manifest and structures. The Rust runner verifies those hashes against the published files. Imported evidence assumes a trusted runner.
@@ -60,7 +66,7 @@ On base `2f0ff59` with these checks, the Rust 1.85.1 release CPU collection pass
 ## Existing evidence and gaps
 
 - O18 release checklist records 660 CPU release tests, 52 ignored, and real one-device Blackwell tests (118 CUDA, 9 real-PDB dock, 4 screen, 1 ensemble). The 2-device test was skipped. Main reference CI has a successful run; broader post-Rust-cutover numerical and hardware gates are still open.
-- main.rs advertises CPU AD4 direct/grid score and partial S0/S1 direct score, while dock/screen only accept Vina/Vinardo; CUDA final direct refinement currently runs on CPU. README and older plans lag actual CLI/source. Do not infer support from a module name, parser flag, library-only kernel or skipped test.
+- The CLI advertises CPU AD4 direct/grid scoring and CPU direct FerrumScore S0, partial S1 and declared S2 scoring and minimization. Dock and screen accept Vina and Vinardo. Final direct refinement after CUDA search runs on CPU. Use the resolver and operation tests to verify current admission.
 - #21 numerical parity and #42/#25 lifetime safety, #22/#46 common capability/API, #23/#49 accounting, #26/#47 AD4, #28/#48 FerrumScore, #36 finalization, #44 ensemble and #31 representative science each own implementation. WS26 owns executable cross-operation acceptance rows and release eligibility records, not their internals.
 
 ## C26-01 — Machine-readable conformance cases

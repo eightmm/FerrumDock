@@ -23,12 +23,13 @@ const OPERATIONS: [Operation; 6] = [
 ];
 const MODES: [ObjectiveMode; 2] = [ObjectiveMode::Direct, ObjectiveMode::Grid];
 const BACKENDS: [Backend; 2] = [Backend::Cpu, Backend::Cuda];
-const PROFILES: [Profile; 5] = [
+const PROFILES: [Profile; 6] = [
     Profile::Vina,
     Profile::Vinardo,
     Profile::Ad4,
     Profile::FerrumS0,
     Profile::FerrumS1,
+    Profile::FerrumS2,
 ];
 
 #[test]
@@ -49,8 +50,24 @@ fn admission_rows_are_unique_and_match_every_resolver_combination() {
                         backend,
                         profile,
                     };
+                    let resolved = capability::resolve(request);
+                    if profile == Profile::FerrumS2 {
+                        let expected = matches!(
+                            (operation, mode, backend),
+                            (
+                                Operation::Score | Operation::Minimize,
+                                ObjectiveMode::Direct,
+                                Backend::Cpu
+                            )
+                        )
+                        .then_some(Resolved {
+                            request,
+                            scope: Scope::Full,
+                        });
+                        assert_eq!(resolved.ok(), expected, "{request:?}");
+                    }
                     if backend == Backend::Cpu || cuda_compiled {
-                        if let Ok(resolved) = capability::resolve(request) {
+                        if let Ok(resolved) = resolved {
                             expected_build_rows.push(resolved);
                         }
                     }
@@ -103,7 +120,11 @@ fn doctor_cpu_json_projects_build_rows_and_unprobed_states_exactly() {
     );
 
     // Preserve the grouped string projection and the special ensemble scope text.
-    assert!(actual.contains(&"score-complex cpu direct — vina, vinardo, ad4, ferrum-s0, ferrum-s1"));
+    assert!(actual.contains(
+        &"score-complex cpu direct — vina, vinardo, ad4, ferrum-s0, ferrum-s1, ferrum-s2"
+    ));
+    assert!(actual
+        .contains(&"minimize cpu direct — vina, vinardo, ad4, ferrum-s0, ferrum-s1, ferrum-s2"));
     assert!(
         actual.contains(&"ensemble cpu grid — vina (grid search with declared CPU direct ranking)")
     );

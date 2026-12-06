@@ -54,12 +54,12 @@ USAGE:
   ferrumdock export DATASET_DIR --out NEW_PATH [--top-k N]
   ferrumdock atom-types
   ferrumdock inspect-pdbqt PATH
-  ferrumdock inspect-prepared PATH
+  ferrumdock inspect-prepared PATH [--ferrum-identity]
   ferrumdock inspect-input PATH [--format pdb|pdbqt|sdf|mmcif|xyz] [--policy strict|auto]
                         [--model N] [--chains A,B] [--json]
   ferrumdock score-complex --receptor PATH --ligand PATH [--mode direct|grid]
-                        [--scoring vina|vinardo|ad4|ferrum-s0|ferrum-s1]
-                        [--backend cpu|cuda] [--device-ordinal N] [--ferrum-features PATH]
+                        [--scoring vina|vinardo|ad4|ferrum-s0|ferrum-s1|ferrum-s2]
+                        [--backend cpu|cuda] [--device-ordinal N] [--ferrum-features PATH] [--ferrum-s2-parameters PATH]
                         [--spacing ANGSTROM] [--center X,Y,Z] [--size X,Y,Z]
   ferrumdock score-complex --ad4-maps PREFIX --ligand PATH
   ferrumdock minimize --receptor PATH --ligand PATH --out-dir DIR
@@ -78,8 +78,8 @@ USAGE:
 ";
 
 const MINIMIZE_USAGE: &str = "  ferrumdock minimize --receptor PATH --ligand PATH --out-dir DIR
-                        [--mode direct|grid] [--scoring vina|vinardo|ad4|ferrum-s0|ferrum-s1] [--backend cpu|cuda]
-                        [--ferrum-features PATH] [--device-ordinal N] [--optimizer opt00|opt01|opt02|opt03] [--local-evals N]
+                        [--mode direct|grid] [--scoring vina|vinardo|ad4|ferrum-s0|ferrum-s1|ferrum-s2] [--backend cpu|cuda]
+                        [--ferrum-features PATH] [--ferrum-s2-parameters PATH] [--device-ordinal N] [--optimizer opt00|opt01|opt02|opt03] [--local-evals N]
                         [--spacing ANGSTROM] [--box-json PATH | --center X,Y,Z --size X,Y,Z]
 ";
 
@@ -148,7 +148,7 @@ inspect-pdbqt  Inspect atom records only; does not validate molecular topology.
 inspect-prepared  Import a .fdmol manifest with its PDBQT: validate the declared
             graph, torsion tree and provenance, and report assigned Vina XS types.
 score-complex  Score the identity pose (input coordinates) of a prepared receptor
-            and ligand (.fdmol paths) under vina, vinardo, ad4, ferrum-s0 or ferrum-s1. Default mode is
+            and ligand (.fdmol paths) under vina, vinardo, ad4, ferrum-s0, ferrum-s1 or ferrum-s2. Default mode is
             direct. --spacing applies to grid mode only (default 0.375). Default
             box: centered on the ligand scoring-atom bounding box, with 4 angstrom
             margin on each side. Box penalty stiffness is 1000 kcal/(mol angstrom^2)
@@ -156,7 +156,8 @@ score-complex  Score the identity pose (input coordinates) of a prepared recepto
             rejects any evaluated pair of coincident atom centers. AD4 reports
             intermolecular + torsional entropy only and is not available in
             dock/screen. Direct CUDA supports AD4 and experimental FerrumScore
-            S0. FerrumScore direct scoring accepts no grid or box options. ferrum-s1 adds hydrophobic,
+            S0. FerrumScore S2 runs on CPU with --ferrum-features PATH (v2) and --ferrum-s2-parameters PATH.
+            S2 score-complex writes JSON by default or --format tsv. FerrumScore direct scoring accepts no grid or box options. ferrum-s1 adds hydrophobic,
             heavy-atom H-bond cone and screened formal-charge terms and requires
             --ferrum-features PATH (fd-ferrum-features-v1): every feature is declared by
             PDBQT serial, none is perceived, and pi stacking, cation-pi, halogen, metal
@@ -542,13 +543,17 @@ fn inspect_pdbqt(args: &[String]) -> Result<(), CliError> {
 }
 
 fn inspect_prepared(args: &[String]) -> Result<(), CliError> {
-    if args.len() != 1 || args[0].starts_with('-') {
-        return Err(CliError::usage(
-            "inspect-prepared requires one .fdmol manifest PATH",
-        ));
-    }
-    let path = &args[0];
-    // Everything is validated before the first line of output.
+    let path = match args {
+        [path] if !path.starts_with('-') => path,
+        [path, flag] if !path.starts_with('-') && flag == "--ferrum-identity" => {
+            let molecule = load_molecule(path)?;
+            println!("{}", fd_chem::ferrum::molecule_identity(&molecule));
+            return Ok(());
+        }
+        _ => return Err(CliError::usage(
+            "inspect-prepared requires one .fdmol manifest PATH and optionally --ferrum-identity",
+        )),
+    };
     let molecule = load_molecule(path)?;
     let round_trip =
         molecule.serial_to_index.len() == molecule.atoms.len()
@@ -648,6 +653,8 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
             "--center",
             "--size",
             "--ferrum-features",
+            "--ferrum-s2-parameters",
+            "--format",
         ],
         &[],
     )?;
@@ -672,14 +679,30 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
     let scoring = options.choice(
         "--scoring",
         "vina",
-        &["vina", "vinardo", "ad4", "ferrum-s0", "ferrum-s1"],
+        &[
+            "vina",
+            "vinardo",
+            "ad4",
+            "ferrum-s0",
+            "ferrum-s1",
+            "ferrum-s2",
+        ],
     )?;
     let profile: Profile = scoring.parse().map_err(CliError::usage)?;
     let (resolved, ordinal) = resolve_pose_operation(&options, Operation::Score, profile)?;
     let features = options.values.get("--ferrum-features");
-    if features.is_some() && scoring != "ferrum-s1" {
+    if features.is_some() && !matches!(scoring, "ferrum-s1" | "ferrum-s2") {
         return Err(CliError::usage(
-            "--ferrum-features applies only to --scoring ferrum-s1",
+            "--ferrum-features applies only to --scoring ferrum-s1 or ferrum-s2",
+        ));
+    }
+    if scoring != "ferrum-s2"
+        && ["--format", "--ferrum-s2-parameters"]
+            .iter()
+            .any(|k| options.values.contains_key(*k))
+    {
+        return Err(CliError::usage(
+            "--format and --ferrum-s2-parameters apply only to ferrum-s2",
         ));
     }
     if let Some(prefix) = options.values.get("--ad4-maps") {
@@ -702,6 +725,26 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
         );
     }
     let receptor_path = path("--receptor")?;
+    if scoring == "ferrum-s2" {
+        if ["--center", "--size", "--spacing"]
+            .iter()
+            .any(|k| options.values.contains_key(*k))
+        {
+            return Err(CliError::usage(
+                "ferrum-s2 direct scoring accepts no box or grid options",
+            ));
+        }
+        let features = path("--ferrum-features")?;
+        let parameters = path("--ferrum-s2-parameters")?;
+        let format = options.choice("--format", "json", &["json", "tsv"])?;
+        return ferrum_cmd::score_s2(
+            &load_molecule(receptor_path)?,
+            &load_molecule(ligand_path)?,
+            features,
+            parameters,
+            format,
+        );
+    }
     if scoring == "ferrum-s1" {
         if ["--spacing", "--center", "--size"]
             .iter()

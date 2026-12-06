@@ -18,6 +18,8 @@
 //!             "hbond_acceptors": []}}
 //! ```
 
+pub(crate) mod s2;
+
 use fd_chem::ferrum::PreparedFerrum;
 use fd_chem::{sha256_hex, PreparedMolecule};
 use fd_scoring::ferrum_interactions::{ChargeGroup, HbondFeatures, HbondSite, InteractionFeatures};

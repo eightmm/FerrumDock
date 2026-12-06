@@ -50,10 +50,19 @@ fn score_json(score: DirectScore) -> String {
         ),
         DirectScore::Ferrum(e) => {
             let p = e.terms.physical;
+            let extra = e
+                .s2_terms
+                .map(|t| {
+                    format!(
+                        r#","pi_stacking":{},"cation_pi":{},"halogen_bond":{}"#,
+                        t.pi_stacking, t.cation_pi, t.halogen_bond
+                    )
+                })
+                .unwrap_or_default();
             format!(
                 concat!(
                     r#"{{"reported_score":{},"profile_id":{},"box_penalty":{},"search_objective":{},"inter_lj_repulsive":{},"inter_lj_attractive":{},"#,
-                    r#""inter_steric_barrier":{},"intra_lj_repulsive":{},"intra_lj_attractive":{},"hydrophobic":{},"hydrogen_bond":{},"screened_formal_charge":{}}}"#
+                    r#""inter_steric_barrier":{},"intra_lj_repulsive":{},"intra_lj_attractive":{},"hydrophobic":{},"hydrogen_bond":{},"screened_formal_charge":{}{}}}"#
                 ),
                 reported(score),
                 json_escape(e.profile),
@@ -66,7 +75,8 @@ fn score_json(score: DirectScore) -> String {
                 p.intra_lj_attractive,
                 e.terms.hydrophobic,
                 e.terms.hydrogen_bond,
-                e.terms.screened_formal_charge
+                e.terms.screened_formal_charge,
+                extra
             )
         }
     }
@@ -77,47 +87,65 @@ pub(super) fn minimize(
     receptor: &PreparedMolecule,
     ligand: &PreparedMolecule,
     profile: Profile,
-    features_path: Option<&str>,
+    paths: (Option<&str>, Option<&str>),
     search_box: SearchBox,
     budget: usize,
 ) -> Result<(), CliError> {
-    let declared = if let Some(path) = features_path {
-        let source = load_features_file(path).map_err(CliError::usage)?;
-        let prepared = PreparedFerrum::new(receptor, ligand).map_err(CliError::execution)?;
-        let features = source
-            .resolve(&prepared, receptor, ligand)
-            .map_err(CliError::usage)?;
-        let plan = FerrumFeaturePlan::new(
-            &prepared,
+    let start = Pose::identity(ligand.active_torsion_count);
+    let (result, feature_sha, parameter_sha) = if let (
+        Profile::FerrumS2,
+        Some(features),
+        Some(parameters),
+    ) = (profile, paths.0, paths.1)
+    {
+        let (evaluator, f, p) =
+            crate::ferrum_cmd::load_s2_evaluator(receptor, ligand, features, parameters)?;
+        let evaluator = evaluator
+            .with_search_box(search_box)
+            .map_err(CliError::execution)?;
+        let result = fd_cli::research_api::minimize_ferrum_evaluator(&evaluator, &start, budget)
+            .map_err(CliError::execution)?;
+        (result, Some(f), Some(p))
+    } else {
+        let declared = if let Some(path) = paths.0 {
+            let source = load_features_file(path).map_err(CliError::usage)?;
+            let prepared = PreparedFerrum::new(receptor, ligand).map_err(CliError::execution)?;
+            let features = source
+                .resolve(&prepared, receptor, ligand)
+                .map_err(CliError::usage)?;
+            let plan = FerrumFeaturePlan::new(
+                &prepared,
+                receptor,
+                ligand,
+                SideFeatures::confirmed(&features.receptor),
+                SideFeatures::confirmed(&features.ligand),
+            )
+            .map_err(|e| CliError::usage(e.to_string()))?;
+            Some((plan, source.sha256))
+        } else {
+            None
+        };
+        let scorer = match (profile, &declared) {
+            (Profile::Ad4, None) => DirectMinimizeProfile::Ad4,
+            (Profile::FerrumS0, None) => DirectMinimizeProfile::FerrumS0,
+            (Profile::FerrumS1, Some((plan, _))) => DirectMinimizeProfile::FerrumS1(plan),
+            _ => {
+                return Err(CliError::usage(
+                    "invalid declared features for direct minimize profile",
+                ))
+            }
+        };
+        let result = minimize_direct(
             receptor,
             ligand,
-            SideFeatures::confirmed(&features.receptor),
-            SideFeatures::confirmed(&features.ligand),
+            scorer,
+            search_box,
+            &Pose::identity(ligand.active_torsion_count),
+            budget,
         )
-        .map_err(|e| CliError::usage(e.to_string()))?;
-        Some((plan, source.sha256))
-    } else {
-        None
+        .map_err(CliError::execution)?;
+        (result, declared.map(|(_, sha)| sha), None)
     };
-    let scorer = match (profile, &declared) {
-        (Profile::Ad4, None) => DirectMinimizeProfile::Ad4,
-        (Profile::FerrumS0, None) => DirectMinimizeProfile::FerrumS0,
-        (Profile::FerrumS1, Some((plan, _))) => DirectMinimizeProfile::FerrumS1(plan),
-        _ => {
-            return Err(CliError::usage(
-                "invalid declared features for direct minimize profile",
-            ))
-        }
-    };
-    let result = minimize_direct(
-        receptor,
-        ligand,
-        scorer,
-        search_box,
-        &Pose::identity(ligand.active_torsion_count),
-        budget,
-    )
-    .map_err(CliError::execution)?;
     let label = profile.label();
     let (pdbqt, sdf) = minimized_structures(
         ligand,
@@ -126,9 +154,13 @@ pub(super) fn minimize(
         reported(result.final_score),
     )
     .map_err(CliError::execution)?;
-    let features_sha = declared
-        .as_ref()
-        .map_or_else(|| "null".to_owned(), |(_, sha)| json_escape(sha));
+    let features_sha = feature_sha
+        .as_deref()
+        .map_or_else(|| "null".to_owned(), json_escape);
+    let s2_provenance=parameter_sha.map(|sha|format!(r#","parameters_sha256":{},"receptor_prepared_sha256":{},"ligand_prepared_sha256":{}"#,
+        json_escape(&sha),
+        json_escape(&fd_chem::ferrum::molecule_identity(receptor)),
+        json_escape(&fd_chem::ferrum::molecule_identity(ligand)))).unwrap_or_default();
     let f3 = |v: Vec3| format!("[{},{},{}]", v.x, v.y, v.z);
     let q = result.pose.orientation;
     let world = result.pose.translation
@@ -149,7 +181,7 @@ pub(super) fn minimize(
                 "{{\n",
                 r#""schema_version":"fd-minimize-direct-v1","operation":"minimize","backend":"cpu","precision":"fp64","scoring":{},"evaluation_mode":"direct","optimizer":"opt00","energy_unit":"kcal/mol","score_direction":"lower-is-better","#,
                 "\n",
-                r#""receptor_sha256":{},"ligand_sha256":{},"features_sha256":{},"box":{{"center_angstrom":{},"size_angstrom":{},"penalty_stiffness":{}}},"#,
+                r#""receptor_sha256":{},"ligand_sha256":{},"features_sha256":{}{},"box":{{"center_angstrom":{},"size_angstrom":{},"penalty_stiffness":{}}},"#,
                 "\n",
                 r#""initial_score":{},"final_score":{},"final_pose":{{"world_translation_angstrom":{},"quaternion_wxyz":[{},{},{},{}],"torsions_radians":{:?},"max_box_violation_angstrom":{},"feasible":{}}},"#,
                 "\n",
@@ -160,6 +192,7 @@ pub(super) fn minimize(
             json_escape(&receptor.provenance.input_sha256),
             json_escape(&ligand.provenance.input_sha256),
             features_sha,
+            s2_provenance,
             f3(search_box.center),
             f3(search_box.size),
             search_box.penalty_stiffness,

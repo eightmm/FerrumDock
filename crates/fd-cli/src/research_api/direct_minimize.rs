@@ -9,7 +9,7 @@ use fd_core::{EvalError, LocalChart, MolecularKinematics, Objective, Pose, Vec3}
 use fd_optim::{minimize, BfgsOptions, OptimizeError, Termination};
 use fd_scoring::ad4::Ad4Profile;
 use fd_scoring::ad4_pose::{Ad4PoseEvaluation, Ad4Scratch};
-use fd_scoring::ferrum_pose::{FerrumPoseEvaluation, FerrumScratch};
+use fd_scoring::ferrum_pose::{FerrumPoseEvaluation, FerrumPoseEvaluator, FerrumScratch};
 use fd_scoring::SearchBox;
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -102,10 +102,10 @@ pub fn minimize_direct(
             EvalError::InvalidInput("start torsion count differs from prepared ligand").into(),
         );
     }
-    let chart = LocalChart::new(start.clone())?;
-    let mut score_gradient = vec![0.; chart.dimension()];
     match profile {
         DirectMinimizeProfile::Ad4 => {
+            let chart = LocalChart::new(start.clone())?;
+            let mut score_gradient = vec![0.; chart.dimension()];
             let prepared = PreparedAd4::new(receptor, ligand)?;
             let eval = prepared.direct_evaluator(ligand, Ad4Profile::default(), search_box)?;
             let mut scratch = Ad4Scratch::new();
@@ -127,19 +127,42 @@ pub fn minimize_direct(
                 prepared.pose_evaluator_s0(ligand)?
             }
             .with_search_box(search_box)?;
-            let mut scratch = FerrumScratch::new();
-            run(
-                &chart,
-                evaluator.kinematics(),
-                max_evaluations,
-                |chart, point, gradient| {
-                    evaluator
-                        .evaluate_chart(chart, point, &mut scratch, &mut score_gradient, gradient)
-                        .map(DirectScore::Ferrum)
-                },
-            )
+            minimize_ferrum_evaluator(&evaluator, start, max_evaluations)
         }
     }
+}
+
+/// Minimize the supplied Ferrum evaluator with the same bounded opt00
+/// controller used by the prepared AD4/S0/S1 entry point. The evaluator owns
+/// the ligand kinematics and optional box. Coordinates are in prepared order.
+pub fn minimize_ferrum_evaluator(
+    evaluator: &FerrumPoseEvaluator,
+    start: &Pose,
+    max_evaluations: usize,
+) -> Result<DirectMinimum, OptimizeError> {
+    if max_evaluations == 0 {
+        return Err(OptimizeError::InvalidOptions(
+            "evaluation budget must be positive",
+        ));
+    }
+    if start.dof() != evaluator.dof() {
+        return Err(
+            EvalError::InvalidInput("start torsion count differs from prepared ligand").into(),
+        );
+    }
+    let chart = LocalChart::new(start.clone())?;
+    let mut score_gradient = vec![0.; chart.dimension()];
+    let mut scratch = FerrumScratch::new();
+    run(
+        &chart,
+        evaluator.kinematics(),
+        max_evaluations,
+        |chart, point, gradient| {
+            evaluator
+                .evaluate_chart(chart, point, &mut scratch, &mut score_gradient, gradient)
+                .map(DirectScore::Ferrum)
+        },
+    )
 }
 
 fn run(

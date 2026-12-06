@@ -195,3 +195,100 @@ Tests added: analytical UFF minimum, cutoff/steric behavior, finite difference,
 rigid transformation, intra 1-4 scaling, rejection cases, hydrophobic
 saturation, screened charge signs/gradient and a real prepared CLI fixture.
 They require execution on Rust CI; no GPU or docking-quality claim.
+
+## Declared S2 CPU reference
+
+`ferrum-s2-declared-v1` adds J10 stacking, J11 cation–π and J12 halogen
+bonding to the implemented partial S1 baseline. J05 torsion strain, metals
+and water bridges remain outside this profile. The fixed pose and opt00
+objectives use the same evaluated energy and analytic ligand gradient.
+
+### Feature input
+
+The strict JSON document uses `schema: "fd-ferrum-features-v2"`, a nonempty
+`source` describing the feature producer and required `receptor` and
+`ligand` objects. Each side requires its prepared PDBQT `input_sha256`
+and `prepared_sha256`, followed by all four S1 categories in their existing v1
+syntax. Obtain `prepared_sha256` with `ferrumdock inspect-prepared PATH --ferrum-identity`
+for each side using the scoring build. This identity covers the prepared covalent
+graph, charges, atom mapping and torsion state and is build-local. The evaluator
+uses the canonical feature order from the validated S1 plan. Add two arrays.
+
+| Key | Values in prepared PDBQT serials |
+| --- | --- |
+| `ring_systems` | Array of systems, each an array of cycles. A cycle lists its distinct heavy-atom serials once, in bonded order, with implicit closure. All edges must be authoritative, aromatic and fixed. Rings sharing an edge form a single connected system. Repeated cycles, disconnected systems and fused edges split across systems reject. |
+| `halogen_donors` | Array of objects with `carbon` and `halogen` serials. Each X is a unique Cl, Br or I with exactly one single bond to its carbon and no declared formal charge other than zero. Free halides reject even when omitted. Covalent C–F is outside the donor subset. J12 accepts only declared N/O/S acceptors without a positive formal charge with S1 covalently verified heavy-neighbor geometry. |
+
+Empty arrays explicitly select zero sites in that category. The producer is
+responsible for the identities and completeness of the selected feature model.
+Missing keys, unknown keys, mismatched input hash and missing authoritative
+graph reject. Feature sites are resolved against the actual heavy-atom map.
+When all member formal charges are present their sum must agree with the declared group. The CLI reads bounded UTF-8 JSON and records the exact file digest. The CPU sparse
+reference admits at most 1,048,576 work units: sum the squared cycle sizes and
+squared cycles per system on both sides, then the cross-side member-count products for
+ring–ring, cation–ring and donor–acceptor categories in their respective directions.
+Counts use two members per C–X and the acceptor atom plus its neighbors.
+An over-limit declaration rejects before evaluation. Distant contacts are skipped
+before allocating their derivative maps.
+
+### Fixed parameter input and rights
+
+Every file requires `schema: "fd-ferrum-s2-parameters-v1"`, nonempty
+`source` (identify the version, origin and units) and `rights` (describe
+the right to use the values). Preserve the file alongside its output hash.
+The following are the exact numerical keys and checks.
+
+| Key | Required content |
+| --- | --- |
+| `parallel`, `edge`, `cation` | Each object contains `preferred_angstrom`, `half_width_angstrom` and `offset_limit_angstrom`. The half-width is positive and at most the preferred distance, and the offset limit is positive. |
+| `pi_depth_kcal_mol`, `cation_depth_kcal_mol` | Positive favorable depths; the two alternative stacking geometries share one capacity and depth. |
+| `ring_full_double_area_angstrom2`, `donor_full_length_angstrom` | Positive widths over which the validity gate rises from zero to one for a ring normal and halogen donor bond. |
+| `ring_plane_rms_limit_angstrom` | Positive RMS deviation from the mean ring plane at which a cycle no longer contributes. |
+| `Cl`, `Br`, `I` | Each row contains `preferred_angstrom`, `half_width_angstrom`, `depth_kcal_mol`, `donor_half_width_deg` and `acceptor_half_width_deg`. Same radial and depth checks. Both angular half-widths must be in (0, 180] degrees with `1−cos(half_width) ≥ f64::EPSILON` so the FP64 cone gate resolves its pole. |
+
+These numerical parameters all come from the supplied file. No S2 weight,
+target distance, width or threshold is bundled for production. The pinned
+EFF-Dock reference above and PLIP interaction classifications in WS09 describe
+the geometric motivation. Their classifications alone do not define these
+smooth energies. This repository has no admitted complete parameter mapping,
+independent numerical oracle or distribution-rights review for those S2 values.
+A caller's source/rights declaration records provenance and does not independently
+establish licensing or calibration. The [test parameter file](../crates/fd-cli/tests/data/ferrum_s2_synthetic_parameters.json)
+contains arbitrary synthetic numerical inputs for software tests only.
+
+### Analytic definition
+
+Let Q(x) be the clamped quintic smoothstep on [0,1]. Use the radial
+occupancy R(d) = Q(1 − |d − preferred| / half_width). Ring centers are
+arithmetic means. The normal is the normalized sum of cross products of
+successive centered cycle positions, with a validity factor
+Q(double_area / full_double_area). Multiply by 1 − Q(mean squared perpendicular distance from the centroid plane / ring_plane_rms_limit²) to suppress distorted cycles. The face factor for displacement Δ and
+unit normal n is F = 1 − Q(|Δ × n| / offset_limit). A collapsed frame
+has zero occupancy and zero first derivative. Both normal signs and cycle
+origins describe the same geometry.
+
+- J10 uses u = (n₁·n₂)². The parallel contribution is u R_parallel F₁F₂.
+  The edge contribution is (1−u) R_edge [F₁(1−F₂)+F₂(1−F₁)], using the
+  separate edge offset limit. Multiply their sum by both ring validity factors.
+  Accumulate occupancies within each pair of fused systems using the bounded
+  union q₁ + (1−q₁)q₂, then multiply by minus the stacking depth.
+- J11 takes each declared positive unit charge group's S1 weighted center and an
+  opposite-side ring. Its occupancy is R_cation F × ring validity, unioned per
+  cation and opposite fused system, in both directions. Skip a ring with any
+  declared charged member (J09 precedence), and skip a pair when both the group
+  and the ring have a declared hydrophobe (J06 precedence). These membership
+  rules preserve the exact underlying S1 terms.
+- J12 multiplies R_element by the donor and acceptor cone gates and both frame
+  validities. The donor axis points from C toward X, with ideal X-to-acceptor
+  cosine +1 and validity Q(bond length / full_length). The acceptor uses its
+  declared S1 cone target, heavy-neighbor axis and the existing S1 frame
+  validity constants. X-to-acceptor and acceptor-to-X are opposite vectors.
+  Sum the directed C–X···A pairs from both sides with negative element depth.
+
+All geometry is evaluated at the current pose. The sparse first-order chain
+rule differentiates ring centers, normals, directions, overlap/saturation
+and all contributing ligand atoms. The existing pose/chart projector then
+maps the Cartesian derivative into translation, rotation and torsions. Tests
+cover both geometries and both cation/halogen directions, finite differences
+at ordinary and boundary coordinates, nonzero chart rotation and torsion,
+and exact S1-plus-S2 additivity.

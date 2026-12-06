@@ -41,6 +41,21 @@ WS11 owns prepared graph/feature export; agree immutable atom ID, atomic number,
 
 First compare existing F0/F1 as reference, then one cumulative S0 (J01–05 physical), S1 (S0 + J06–09), S2 (S1 + J10–12); keep at most three new cumulative profiles, add J13/14 as separately supported special chemistry follow-ups. No per-term Cartesian-product sweep. Separate constraint/feasibility and empirical ranking; declare research score units, MC temperature, penalty and strain reference explicitly; not kcal/mol binding affinity unless justified. Record per-term diagnostics and active terms. Steric, LJ, hydrophobic, charge and H-bond overlaps require ablation; no assumption physically independent.
 
+### 2026-12-07 CPU reference update
+
+The cumulative `ferrum-s2-declared-v1` evaluator implements J10–J12 on top
+of the existing partial S1 score. The CPU direct score/minimize commands
+require caller-supplied feature and parameter files. The independent J05
+torsion strain term, calibrated parameters and CUDA S2 remain open. The
+[profile contract and numerical tests](../ferrumscore-effdock.md#declared-s2-cpu-reference)
+define the two stacking geometries, fused saturation, overlap rules and graph checks.
+The six CPU numerical tests passed under Rust 1.85.1. The CLI fixture test
+scored and minimized 10GS, 1HSG and 1STP with source-declared aromatic
+subsets and test-only parameters. Both commands rejected calcium-containing
+3PTB. Ligand biotin in 1STP has no declared aromatic ring in this test,
+so the new terms are zero there. These are execution checks on four fixtures,
+not evidence for ranking accuracy or parameter transferability.
+
 ## Execution
 
 CPU FP64 first: extend fd-scoring/src/custom.rs or a small dedicated custom molecular module, reuse existing objective/pose projection and stable graph; independent derivative and component fixtures. Fixed pose pool ranking first, local minimization second, global docking third. No new optimizer/geometry engine. WS03 integrates only supported profile capabilities; WS11 supplies atom/ring/group geometry and source identity. CPU direct/sparse reference before GPU. Port validated radial pair-additive terms to element/channel scalar grid when exact; direct sparse neighbor evaluation for directional/group/saturated terms. Saturation is nonadditive, so do not naively sum its energy in scalar grid; if factorable, precompute appropriate occupancy components and differentiate actual field. Fused CUDA Rust evaluation after 02/05 with checked ragged site indices, derivative propagation through normals/centers and immutable receptor features, shared search/workspace and artifact provenance. Compare each GPU term to FP64 reference. Keep new profile opt-in and separate cache identity. 08 owns generic scoring acceleration.
