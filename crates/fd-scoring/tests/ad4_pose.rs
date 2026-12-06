@@ -2,9 +2,10 @@
 use fd_core::{
     EvalError, LocalChart, MolecularKinematics, Pose, TorsionJoint, UnitQuaternion, Vec3,
 };
-use fd_scoring::ad4::{Ad4AtomType as T, Ad4Profile, Ad4Site};
+use fd_scoring::ad4::{Ad4AtomType as T, Ad4Profile, Ad4Site, Ad4Terms};
 use fd_scoring::ad4_pose::{
-    Ad4DirectPoseEvaluator, Ad4EvaluationMode, Ad4GridPoseEvaluator, Ad4LigandModel, Ad4Scratch,
+    Ad4DirectPoseEvaluator, Ad4EvaluationMode, Ad4GridPoseEvaluator, Ad4LigandModel,
+    Ad4PoseEvaluation, Ad4Scratch,
 };
 use fd_scoring::{Ad4ReceptorGrid, SearchBox};
 
@@ -664,6 +665,212 @@ fn scratch_reuse_leaves_no_stale_state() {
     assert_eq!(reused.energy_gradient(), fresh.energy_gradient());
     assert_eq!(reused.objective_gradient(), fresh.objective_gradient());
     assert_eq!(reused.atom_gradients(), fresh.atom_gradients());
+}
+
+fn single_atom_model(profile: Ad4Profile) -> Ad4LigandModel {
+    Ad4LigandModel::new(
+        MolecularKinematics::new(vec![Vec3::ZERO], Vec3::ZERO, vec![]).unwrap(),
+        vec![site([0.0; 3], T::HD, 0.19)],
+        vec![],
+        0,
+        profile,
+        search_box(),
+    )
+    .unwrap()
+}
+
+fn evaluation_bits(eval: Ad4PoseEvaluation) -> [u64; 12] {
+    let Ad4Terms {
+        vdw,
+        hbond,
+        elec,
+        desolv,
+    } = eval.inter_terms.unwrap();
+    [
+        eval.inter,
+        vdw,
+        hbond,
+        elec,
+        desolv,
+        eval.intra,
+        eval.intra_terms.vdw,
+        eval.intra_terms.hbond,
+        eval.intra_terms.elec,
+        eval.intra_terms.desolv,
+        eval.box_penalty,
+        eval.torsional_penalty,
+    ]
+    .map(f64::to_bits)
+}
+
+fn assert_gradient_bits(left: &[f64], right: &[f64]) {
+    assert_eq!(left.len(), right.len());
+    for (&a, &b) in left.iter().zip(right) {
+        assert_eq!(a.to_bits(), b.to_bits(), "{a} vs {b}");
+    }
+}
+
+#[test]
+fn direct_pruning_matches_dense_inter_sum_and_gradients_bit_for_bit() {
+    let profile = Ad4Profile::default();
+    let mut receptor = receptor_sites();
+    // Interleave distinct cells in input order. These contacts include mixed
+    // charges and types, with both retained and rejected pairs on chart moves.
+    receptor.splice(
+        2..2,
+        [
+            site([-17.0, -2.0, 4.0], T::HD, 0.19),
+            site([2.3, 4.7, 5.7], T::OA, -0.38),
+            site([9.4, 0.5, 0.1], T::C, 0.0),
+            site([-1.1, 1.3, -3.4], T::A, -0.25),
+        ],
+    );
+    let model = model(profile, search_box());
+    let pruned = Ad4DirectPoseEvaluator::new(model.clone(), receptor.clone()).unwrap();
+    // The distant site's geometry is valid, and its positive-zero pair is
+    // inert. Its unindexable cell forces the original dense traversal.
+    receptor.push(site([1e140, 0.0, 0.0], T::C, 0.0));
+    let dense = Ad4DirectPoseEvaluator::new(model, receptor).unwrap();
+    let chart = LocalChart::new(Jitter(6524).pose(3)).unwrap();
+    let mut pruned_scratch = Ad4Scratch::new();
+    let mut dense_scratch = Ad4Scratch::new();
+    let z = [0.05, -0.04, 0.06, 0.7, -0.6, 0.5, 0.1, -0.15, 0.12];
+    let translated = |distance| {
+        let mut p = z;
+        p[..3].fill(distance);
+        p
+    };
+    // A finite no-contact query clears the buffer. The large negative
+    // translation exercises the dense per-probe fallback.
+    for coords in [z, translated(40.0), [0.0; 9], translated(-1e15), z] {
+        let (mut actual_score, mut actual_objective) = ([0.0; 9], [0.0; 9]);
+        let (mut expected_score, mut expected_objective) = ([0.0; 9], [0.0; 9]);
+        let actual = pruned
+            .evaluate_chart(
+                &chart,
+                &coords,
+                &mut pruned_scratch,
+                &mut actual_score,
+                &mut actual_objective,
+            )
+            .unwrap();
+        let expected = dense
+            .evaluate_chart(
+                &chart,
+                &coords,
+                &mut dense_scratch,
+                &mut expected_score,
+                &mut expected_objective,
+            )
+            .unwrap();
+        assert_eq!(actual, expected);
+        assert_eq!(evaluation_bits(actual), evaluation_bits(expected));
+        for (a, b) in pruned_scratch
+            .atom_gradients()
+            .iter()
+            .zip(dense_scratch.atom_gradients())
+        {
+            assert_gradient_bits(&[a.x, a.y, a.z], &[b.x, b.y, b.z]);
+        }
+        assert_gradient_bits(&actual_score, &expected_score);
+        assert_gradient_bits(&actual_objective, &expected_objective);
+    }
+
+    let mut domain_edge = z;
+    domain_edge[3..6].copy_from_slice(&[std::f64::consts::PI, 0.0, 0.0]);
+    assert!(matches!(
+        pruned.evaluate_chart(
+            &chart,
+            &domain_edge,
+            &mut pruned_scratch,
+            &mut [0.0; 9],
+            &mut [0.0; 9],
+        ),
+        Err(EvalError::OutOfDomain(_))
+    ));
+}
+
+#[test]
+fn direct_pruning_preserves_cutoff_and_pre_cutoff_geometry_errors() {
+    let profile = Ad4Profile::default();
+    let cutoff = profile.cutoff_angstrom();
+    let ligand = site([0.0; 3], T::HD, 0.19);
+    let mut scratch = Ad4Scratch::new();
+    for distance in [
+        f64::from_bits(cutoff.to_bits() - 1),
+        cutoff,
+        f64::from_bits(cutoff.to_bits() + 1),
+        1e-50,
+        f64::from_bits(1),
+        -0.0,
+    ] {
+        let receptor = site([distance, 0.0, 0.0], T::OA, -0.27);
+        // Place the list origin beyond the ligand so this can also exercise
+        // different cells on the two sides of the radial cutoff.
+        let outlier = site([-16.0, 0.0, 0.0], T::C, 0.0);
+        let direct =
+            Ad4DirectPoseEvaluator::new(single_atom_model(profile), vec![outlier, receptor])
+                .unwrap();
+        let result = direct.evaluate(&Pose::identity(0), &mut scratch);
+        match profile.evaluate(&ligand, &receptor) {
+            Ok(pair) => {
+                assert_eq!(result.unwrap().inter.to_bits(), pair.energy.to_bits());
+                let g = scratch.atom_gradients()[0];
+                assert_gradient_bits(
+                    &[g.x, g.y, g.z],
+                    &[
+                        0.0 + pair.gradient_left.x,
+                        0.0 + pair.gradient_left.y,
+                        0.0 + pair.gradient_left.z,
+                    ],
+                );
+            }
+            Err(error) => assert_eq!(result.unwrap_err(), error),
+        }
+    }
+
+    // Both individual positions can be finite while their pair norm or
+    // the displacement itself overflows before the cutoff check.
+    for (position, translation) in [
+        ([f64::MAX; 3], Vec3::ZERO),
+        ([0.0; 3], Vec3::new(f64::MAX, f64::MAX, 0.0)),
+        ([-f64::MAX, 0.0, 0.0], Vec3::new(f64::MAX, 0.0, 0.0)),
+        ([-f64::MAX, 0.0, 0.0], Vec3::new(1.0, 0.0, 0.0)),
+    ] {
+        let receptor = site(position, T::OA, -0.27);
+        let direct =
+            Ad4DirectPoseEvaluator::new(single_atom_model(profile), vec![receptor]).unwrap();
+        let mut pose = Pose::identity(0);
+        pose.translation = translation;
+        let expected = profile
+            .evaluate(
+                &Ad4Site {
+                    position: translation,
+                    ..ligand
+                },
+                &receptor,
+            )
+            .map(|pair| pair.energy.to_bits());
+        let result = direct
+            .evaluate(&pose, &mut scratch)
+            .map(|eval| eval.inter.to_bits());
+        assert_eq!(result, expected);
+    }
+
+    for cutoff in [f64::from_bits(1), f64::MAX] {
+        let extreme = Ad4Profile::new(Default::default(), cutoff).unwrap();
+        for receptor in [site([3.0, 0.0, 0.0], T::OA, -0.27), ligand] {
+            let direct =
+                Ad4DirectPoseEvaluator::new(single_atom_model(extreme), vec![receptor]).unwrap();
+            let expected = extreme
+                .evaluate(&ligand, &receptor)
+                .map(|pair| pair.energy.to_bits());
+            let result = direct
+                .evaluate(&Pose::identity(0), &mut scratch)
+                .map(|eval| eval.inter.to_bits());
+            assert_eq!(result, expected);
+        }
+    }
 }
 
 fn imported_map(scale: f64) -> fd_scoring::ad4_map::Ad4GridMap {

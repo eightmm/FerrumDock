@@ -55,6 +55,51 @@ profile/identity; never assert they are equivalent until measured.
 Freeze the CPU molecular value/gradient reference and same fixed starts.
 Use shared pose chart, not new geometry/search implementation.
 
+### A01 direct CPU pruning (2026-12-06)
+
+The direct evaluator builds a receptor cell list once and reuses its
+candidate buffer across ligand atoms and poses. It accumulates candidate
+pairs in receptor input order and applies the original FP64 geometry checks
+and hard cutoff. Bounds on coordinates, cutoff and bin indices protect
+pruned queries from skipping pair-geometry errors or losing cutoff-edge
+contacts to cell-index rounding. Inputs outside those bounds and failed
+index construction or queries use the dense traversal.
+
+The AD4 pose tests compare component and gradient bits against dense
+evaluation across chart steps with contacts, without contacts and with an
+unindexable probe. They also cover adjacent FP64 distances at the cutoff,
+extreme valid cutoffs, overlap, and finite coordinates that overflow pair
+geometry.
+
+On the prepared `fixtures/pdb_complexes/3ptb` fixture (2,010 receptor atoms,
+12 ligand atoms), compare the dense `160d941` build with the A01 change.
+Both binaries used Rust 1.85.1 and
+`cargo build --release --locked --offline -p fd-cli -j2`. The command ran
+from the prepared pose on logical CPU 11 of a shared Ryzen 9 5900X host.
+
+```sh
+taskset -c 11 "$binary" minimize \
+  --receptor fixtures/pdb_complexes/3ptb/receptor.fdmol \
+  --ligand fixtures/pdb_complexes/3ptb/ligand.fdmol \
+  --box-json fixtures/pdb_complexes/3ptb/box.json \
+  --scoring ad4 --mode direct --backend cpu \
+  --optimizer opt00 --local-evals 100 --out-dir "$fresh_dir"
+```
+
+After one warm-up per binary, 20 runs per binary alternated with fresh
+processes and output directories. Child user plus system CPU time and
+wall time include input loading, evaluation and output writes.
+
+| Metric | Dense median (min–max) | Cell list median (min–max) |
+| --- | ---: | ---: |
+| CPU time | 194.6 ms (138.4–220.0) | 64.6 ms (41.2–70.7) |
+| Wall time | 783.8 ms (318.3–993.1) | 212.5 ms (99.9–303.8) |
+
+CPU time fell to one-third on this fixture. Shared-host wall time varied widely.
+Every run reached the 100-joint-evaluation limit after 16 iterations.
+The full manifest and both pose files were byte-identical across all runs,
+including the final reported score of −4.578423319756361 kcal/mol.
+
 ## A02 — Typed device representation and fixed-pose kernels
 
 Use a distinct repr(C) AD4 ABI with checked type IDs, coordinates/charge,

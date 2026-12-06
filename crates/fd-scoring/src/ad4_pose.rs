@@ -17,6 +17,7 @@
 //! components: its maps are pre-weighted sums.
 use crate::ad4::{Ad4AtomType, Ad4Profile, Ad4Site, Ad4Terms, Ad4Weights};
 use crate::ad4_map::Ad4MapSet;
+use crate::grid_binning::ReceptorCellList;
 use crate::{Ad4ReceptorGrid, SearchBox};
 use fd_core::{EvalError, LocalChart, MolecularKinematics, Pose, Vec3};
 use std::collections::BTreeSet;
@@ -133,6 +134,7 @@ impl Ad4LigandModel {
 pub struct Ad4Scratch {
     coords: Vec<Vec3>,
     posed: Vec<Ad4Site>,
+    receptor_neighbors: Vec<u32>,
     atom_gradients: Vec<Vec3>,
     box_gradients: Vec<Vec3>,
     box_param_gradient: Vec<f64>,
@@ -222,7 +224,11 @@ fn evaluate_pose(
     mode: Ad4EvaluationMode,
     pose: &Pose,
     scratch: &mut Ad4Scratch,
-    inter: impl FnOnce(&[Ad4Site], &mut [Vec3]) -> Result<(f64, Option<Ad4Terms>), EvalError>,
+    inter: impl FnOnce(
+        &[Ad4Site],
+        &mut [Vec3],
+        &mut Vec<u32>,
+    ) -> Result<(f64, Option<Ad4Terms>), EvalError>,
 ) -> Result<Ad4PoseEvaluation, EvalError> {
     let n = model.sites.len();
     scratch.coords.resize(n, Vec3::ZERO);
@@ -237,7 +243,11 @@ fn evaluate_pose(
     );
     scratch.atom_gradients.clear();
     scratch.atom_gradients.resize(n, Vec3::ZERO);
-    let (inter_energy, inter_terms) = inter(&scratch.posed, &mut scratch.atom_gradients)?;
+    let (inter_energy, inter_terms) = inter(
+        &scratch.posed,
+        &mut scratch.atom_gradients,
+        &mut scratch.receptor_neighbors,
+    )?;
 
     let weights = model.profile.weights();
     let mut intra = 0.0;
@@ -321,16 +331,48 @@ fn evaluate_chart(
 }
 
 /// Receptor-ligand pair sum over explicit receptor sites.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Ad4DirectPoseEvaluator {
     model: Ad4LigandModel,
     receptor: Vec<Ad4Site>,
+    receptor_cells: Option<ReceptorCellList>,
+}
+
+impl PartialEq for Ad4DirectPoseEvaluator {
+    fn eq(&self, other: &Self) -> bool {
+        self.model == other.model && self.receptor == other.receptor
+    }
+}
+
+// For two bounded positions, subtraction and the chained hypots in AD4 pair
+// geometry cannot overflow. Coincident centers are always cell-list candidates.
+fn safe_to_prune(position: Vec3) -> bool {
+    let bound = f64::MAX / 8.0;
+    position.x.abs() <= bound && position.y.abs() <= bound && position.z.abs() <= bound
 }
 
 impl Ad4DirectPoseEvaluator {
     pub fn new(model: Ad4LigandModel, receptor: Vec<Ad4Site>) -> Result<Self, EvalError> {
         validate_sites(&receptor)?;
-        Ok(Self { model, receptor })
+        let cutoff = model.profile.cutoff_angstrom();
+        // Keep the binning squared cutoff finite and normal. With normalized
+        // cell coordinates below 2^40, the rounding error from subtraction
+        // and division is below 0.0005 cell across two points. Widen by 0.1% to
+        // cover both that error and rounding in the squared-distance filter.
+        let squared_cutoff_range = f64::MIN_POSITIVE.sqrt()..=f64::MAX.sqrt() / 2.0;
+        let receptor_cells = if squared_cutoff_range.contains(&cutoff)
+            && receptor.iter().all(|site| safe_to_prune(site.position))
+        {
+            let positions: Vec<_> = receptor.iter().map(|site| site.position).collect();
+            ReceptorCellList::new(&positions, cutoff * 1.001).ok()
+        } else {
+            None
+        };
+        Ok(Self {
+            model,
+            receptor,
+            receptor_cells,
+        })
     }
 
     pub fn model(&self) -> &Ad4LigandModel {
@@ -348,15 +390,31 @@ impl Ad4DirectPoseEvaluator {
             Ad4EvaluationMode::Direct,
             pose,
             scratch,
-            |posed, gradients| {
+            |posed, gradients, neighbors| {
                 let mut energy = 0.0;
                 let mut terms = Ad4Terms::default();
-                for (i, ligand) in posed.iter().enumerate() {
-                    for receptor in &self.receptor {
+                for (ligand, gradient) in posed.iter().zip(gradients) {
+                    let mut accumulate = |receptor| {
                         let pair = self.model.profile.evaluate(ligand, receptor)?;
                         energy += pair.energy;
                         add_terms(&mut terms, weighted(pair.terms, weights));
-                        gradients[i] = gradients[i] + pair.gradient_left;
+                        *gradient = *gradient + pair.gradient_left;
+                        Ok::<(), EvalError>(())
+                    };
+                    // Skipped pairs return the default positive zeros. The
+                    // sums start at positive zero, so adding these values
+                    // cannot change any bits, including the sign of zero.
+                    if self.receptor_cells.as_ref().is_some_and(|cells| {
+                        safe_to_prune(ligand.position)
+                            && cells.neighbors_into(ligand.position, neighbors).is_ok()
+                    }) {
+                        for &index in neighbors.iter() {
+                            accumulate(&self.receptor[index as usize])?;
+                        }
+                    } else {
+                        for receptor in &self.receptor {
+                            accumulate(receptor)?;
+                        }
                     }
                 }
                 Ok((energy, Some(terms)))
@@ -477,7 +535,7 @@ fn evaluate_grid_pose(
     scratch: &mut Ad4Scratch,
     sample: impl Fn(&Ad4Site) -> Result<(f64, Vec3), EvalError>,
 ) -> Result<Ad4PoseEvaluation, EvalError> {
-    evaluate_pose(model, mode, pose, scratch, |posed, gradients| {
+    evaluate_pose(model, mode, pose, scratch, |posed, gradients, _| {
         let mut energy = 0.0;
         for (site, gradient) in posed.iter().zip(gradients) {
             let (e, g) = sample(site)?;
