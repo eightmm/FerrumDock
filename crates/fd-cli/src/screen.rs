@@ -43,8 +43,7 @@ use crate::dock::{
     validate_search_strategy_options, BackendKind, BoxSpec, BudgetValue, CudaMappingKind, DockArgs,
     DockGrid, GridCharge, HomogeneousBatchKey, PreparedDock, RefineDirectMode, RefinementSpend,
     ResidentGroupInput, RmsdMetricKind, ScoringKind, SearchFailure, SearchOptIns, SearchRun,
-    SearchStrategyKind, TotalClock, CUDA_KERNELS, CUDA_PTX_SOURCE, DEFAULT_EXHAUSTIVENESS,
-    DEFAULT_NUM_MODES, DEFAULT_SEED, DEFAULT_SPACING, MAX_CONCURRENT_RESIDENT_STREAMS,
+    SearchStrategyKind, TotalClock, CUDA_KERNELS, CUDA_PTX_SOURCE, MAX_CONCURRENT_RESIDENT_STREAMS,
     REFINE_RMSD_CUTOFF_ANGSTROM,
 };
 use crate::manifest::{
@@ -324,10 +323,46 @@ pub(crate) fn parse_json(text: &str) -> Result<Json, String> {
 
 // --------------------------------------------------------------- arguments
 
+const LEGACY_PRESET_ID: &str = "legacy@1";
+
+struct ScreenScientificDefaults {
+    backend: BackendKind,
+    optimizer: OptimizerVariant,
+    search_strategy: SearchStrategyKind,
+    rmsd_metric: RmsdMetricKind,
+    scoring: ScoringKind,
+    seed: u64,
+    exhaustiveness: usize,
+    num_modes: usize,
+    mc_steps: BudgetValue,
+    local_evals: BudgetValue,
+    spacing: f64,
+    refine_direct: RefineDirectMode,
+}
+
+const LEGACY_V1_SCIENCE: ScreenScientificDefaults = ScreenScientificDefaults {
+    backend: BackendKind::Cpu,
+    optimizer: OptimizerVariant::Opt00Bfgs,
+    search_strategy: SearchStrategyKind::Mc,
+    rmsd_metric: RmsdMetricKind::Direct,
+    scoring: ScoringKind::Vina,
+    seed: 0,
+    exhaustiveness: 8,
+    num_modes: 9,
+    mc_steps: BudgetValue::Auto,
+    local_evals: BudgetValue::Auto,
+    spacing: 0.375,
+    refine_direct: RefineDirectMode::None,
+};
+
+// Future implicit defaults can evolve independently of the versioned recipe.
+const DEFAULT_SCREEN_SCIENCE: &ScreenScientificDefaults = &LEGACY_V1_SCIENCE;
+
 #[derive(Clone)]
 struct ScreenArgs {
     manifest: String,
     out_dir: String,
+    preset: Option<&'static str>,
     backend: BackendKind,
     cuda_mapping: CudaMappingKind,
     resident_mc: bool,
@@ -409,6 +444,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
     let valued = [
         "--manifest",
         "--out-dir",
+        "--preset",
         "--backend",
         "--cuda-mapping",
         "--search-strategy",
@@ -475,10 +511,22 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             return Err(usage_err(format!("unknown option '{key}'; use --help")));
         }
     }
-    let backend = match values.get("--backend").map(String::as_str).unwrap_or("cpu") {
-        "cpu" => BackendKind::Cpu,
-        "cuda" => BackendKind::Cuda,
-        other => {
+    // Keep defaults separate from flags so optimizer and CUDA mapping
+    // selection can distinguish omitted options from explicit overrides.
+    let (preset, defaults) = match values.get("--preset").map(String::as_str) {
+        None => (None, DEFAULT_SCREEN_SCIENCE),
+        Some(LEGACY_PRESET_ID) => (Some(LEGACY_PRESET_ID), &LEGACY_V1_SCIENCE),
+        Some(other) => {
+            return Err(usage_err(format!(
+                "unsupported --preset '{other}'; choose {LEGACY_PRESET_ID}"
+            )))
+        }
+    };
+    let backend = match values.get("--backend").map(String::as_str) {
+        None => defaults.backend,
+        Some("cpu") => BackendKind::Cpu,
+        Some("cuda") => BackendKind::Cuda,
+        Some(other) => {
             return Err(usage_err(format!(
                 "unsupported --backend '{other}'; choose cpu, cuda"
             )))
@@ -525,16 +573,13 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         Some(_) => return Err(usage_err("--device-schedule requires static or dynamic")),
     };
     let device_ordinal = devices[0];
-    let optimizer = match values
-        .get("--optimizer")
-        .map(String::as_str)
-        .unwrap_or("opt00")
-    {
-        "opt00" => OptimizerVariant::Opt00Bfgs,
-        "opt01" => OptimizerVariant::Opt01Lbfgs,
-        "opt02" => OptimizerVariant::Opt02CautiousLbfgs,
-        "opt03" => OptimizerVariant::Opt03Adadelta,
-        other => {
+    let optimizer = match values.get("--optimizer").map(String::as_str) {
+        None => defaults.optimizer,
+        Some("opt00") => OptimizerVariant::Opt00Bfgs,
+        Some("opt01") => OptimizerVariant::Opt01Lbfgs,
+        Some("opt02") => OptimizerVariant::Opt02CautiousLbfgs,
+        Some("opt03") => OptimizerVariant::Opt03Adadelta,
+        Some(other) => {
             return Err(usage_err(format!(
                 "unsupported --optimizer '{other}'; choose opt00, opt01, opt02, opt03"
             )))
@@ -550,7 +595,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         values
             .get("--search-strategy")
             .map(String::as_str)
-            .unwrap_or("mc"),
+            .unwrap_or(defaults.search_strategy.as_str()),
     )?;
     validate_search_strategy_options(search_strategy, resident_mc)?;
     if ragged_mc
@@ -566,7 +611,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         values
             .get("--rmsd-metric")
             .map(String::as_str)
-            .unwrap_or("direct"),
+            .unwrap_or(defaults.rmsd_metric.as_str()),
     )?;
     crate::dock::validate_device_diversity(
         device_diversity,
@@ -575,11 +620,11 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         rmsd_metric,
     )?;
     let mc_steps =
-        BudgetValue::parse_cli(values.get("--mc-steps"), "--mc-steps", BudgetValue::Auto)?;
+        BudgetValue::parse_cli(values.get("--mc-steps"), "--mc-steps", defaults.mc_steps)?;
     let local_evals = BudgetValue::parse_cli(
         values.get("--local-evals"),
         "--local-evals",
-        BudgetValue::Auto,
+        defaults.local_evals,
     )?;
     let cpu_threads = match (values.get("--cpu-threads"), values.get("--cpu")) {
         (Some(_), Some(_)) => {
@@ -596,7 +641,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         values
             .get("--scoring")
             .map(String::as_str)
-            .unwrap_or("vina"),
+            .unwrap_or(defaults.scoring.as_str()),
         fd_cli::capability::Operation::Screen,
         backend,
     )?;
@@ -604,7 +649,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         values
             .get("--refine-direct")
             .map(String::as_str)
-            .unwrap_or("none"),
+            .unwrap_or(defaults.refine_direct.as_str()),
     )?;
     crate::dock::resolve_search_capability(
         fd_cli::capability::Operation::Screen,
@@ -631,7 +676,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         Some(raw) => raw
             .parse::<u64>()
             .map_err(|_| usage_err("--seed requires an unsigned integer"))?,
-        None => DEFAULT_SEED,
+        None => defaults.seed,
     };
     let spacing = match values.get("--spacing") {
         Some(raw) => raw
@@ -639,7 +684,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             .ok()
             .filter(|s| s.is_finite() && *s > 0.0)
             .ok_or_else(|| usage_err("--spacing must be finite and positive"))?,
-        None => DEFAULT_SPACING,
+        None => defaults.spacing,
     };
     let budget = |flag: &str, default: u64| -> Result<u64, (u8, String)> {
         match values.get(flag) {
@@ -661,6 +706,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             .get("--out-dir")
             .cloned()
             .ok_or_else(|| usage_err("screen requires --out-dir DIR"))?,
+        preset,
         backend,
         cuda_mapping,
         resident_mc,
@@ -686,9 +732,9 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         exhaustiveness: parse_pos_usize(
             values.get("--exhaustiveness"),
             "--exhaustiveness",
-            DEFAULT_EXHAUSTIVENESS,
+            defaults.exhaustiveness,
         )?,
-        num_modes: parse_pos_usize(values.get("--num-modes"), "--num-modes", DEFAULT_NUM_MODES)?,
+        num_modes: parse_pos_usize(values.get("--num-modes"), "--num-modes", defaults.num_modes)?,
         mc_steps,
         local_evals,
         cpu_threads,
@@ -3155,6 +3201,9 @@ fn format_batch_json(
     );
     let _ = writeln!(out, "  \"configuration\": {{");
     let _ = writeln!(out, "    \"manifest\": {},", json_escape(&cfg.manifest));
+    if let Some(preset) = cfg.preset {
+        let _ = writeln!(out, "    \"preset\": {},", json_escape(preset));
+    }
     let _ = writeln!(
         out,
         "    \"backend\": {},",

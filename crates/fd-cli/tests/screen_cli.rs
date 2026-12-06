@@ -118,6 +118,186 @@ fn assert_task_artifacts(out_dir: &Path, id: &str) {
 }
 
 #[test]
+fn screen_legacy_preset_preserves_default_science_and_pose_artifacts() {
+    let dir = scratch("legacy-preset");
+    // Keep the CPU fixture grid small while exercising all scientific defaults.
+    let sample = format!(
+        r#"{{"task_id": "sample", "receptor": "{}", "ligand": "{}",
+             "box": {{"center": [-1.8555, 14.366, 16.748], "size": [8, 8, 8]}}}}"#,
+        complex_file("3ptb", "receptor.fdmol"),
+        complex_file("3ptb", "ligand.fdmol"),
+    );
+    let manifest = write_manifest(&dir, &[sample]);
+    let default_dir = dir.join("default");
+    let preset_dir = dir.join("preset");
+    for (out_dir, options) in [
+        (&default_dir, &["--cpu-threads", "1"][..]),
+        (&preset_dir, &["--cpu-threads", "1", "--preset", "legacy@1"]),
+    ] {
+        let output = screen(&manifest, out_dir, options);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(stdout_count(&output, "tasks_completed"), 1);
+        assert_task_artifacts(out_dir, "sample");
+
+        let report = fs::read_to_string(out_dir.join("batch_manifest.json")).unwrap();
+        assert_eq!(
+            report.contains("\"preset\": \"legacy@1\""),
+            out_dir == &preset_dir
+        );
+        let manifest = fs::read_to_string(out_dir.join("tasks/sample/manifest.json")).unwrap();
+        assert!(report.contains("\"refine_direct\": \"none\","));
+        for entry in [
+            "\"backend\": \"cpu\",",
+            "\"seed\": 0,",
+            "\"scoring_profile\": \"vina\",",
+            "\"grid_spacing_angstrom\": 0.375000,",
+            "\"search_execution\": \"host-mc\",",
+            "\"search_strategy\": \"mc-chains@1\",",
+            "\"optimizer\": \"opt00\",",
+            "\"rng_policy\": \"pcg64-host-v1\",",
+            "\"rmsd_metric\": \"direct\",",
+            "\"chains_requested\": 8,",
+            "\"mc_proposals_requested\": 360,",
+            "\"local_max_evaluations\": 128,",
+            "\"num_modes_requested\": 9,",
+        ] {
+            assert!(manifest.contains(entry), "missing {entry} in {manifest}");
+        }
+    }
+    for artifact in ["poses.pdbqt", "poses.sdf", "scores.tsv"] {
+        let path = Path::new("tasks/sample").join(artifact);
+        assert_eq!(
+            fs::read(default_dir.join(&path)).unwrap(),
+            fs::read(preset_dir.join(&path)).unwrap(),
+            "{artifact}"
+        );
+    }
+    let identity = |dir: &Path| {
+        let manifest = fs::read_to_string(dir.join("tasks/sample/manifest.json")).unwrap();
+        manifest
+            .lines()
+            .filter(|line| line.contains("\"run_id\":") || line.contains("\"config_sha256\":"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let default_identity = identity(&default_dir);
+    assert_eq!(default_identity.len(), 2);
+    assert_eq!(default_identity, identity(&preset_dir));
+    let mut default_rows = summary_rows(&default_dir);
+    let mut preset_rows = summary_rows(&preset_dir);
+    default_rows[0].remove("total_ms");
+    preset_rows[0].remove("total_ms");
+    assert_eq!(default_rows, preset_rows);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn screen_legacy_preset_respects_cli_and_task_overrides() {
+    let dir = scratch("legacy-preset-overrides");
+    let manifest = write_manifest(
+        &dir,
+        &[
+            task("inherited", "3ptb", ""),
+            task(
+                "overridden",
+                "3ptb",
+                r#", "seed": 29, "mc_steps": 2, "local_evals": 24, "num_modes": 1"#,
+            ),
+        ],
+    );
+    let out_dir = dir.join("out");
+    let output = screen(
+        &manifest,
+        &out_dir,
+        &[
+            &FAST[..],
+            &[
+                "--preset",
+                "legacy@1",
+                "--seed",
+                "17",
+                "--optimizer",
+                "opt01",
+                "--scoring",
+                "vinardo",
+            ],
+        ]
+        .concat(),
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout_count(&output, "tasks_completed"), 2);
+    let report = fs::read_to_string(out_dir.join("batch_manifest.json")).unwrap();
+    assert!(report.contains("\"optimizer\": \"opt01\""));
+    assert!(report.contains("\"scoring_profile\": \"vinardo\""));
+    for (id, seed, proposals, evaluations, modes) in
+        [("inherited", 17, 6, 32, 3), ("overridden", 29, 4, 24, 1)]
+    {
+        assert_task_artifacts(&out_dir, id);
+        let manifest =
+            fs::read_to_string(out_dir.join("tasks").join(id).join("manifest.json")).unwrap();
+        for entry in [
+            format!("\"seed\": {seed},"),
+            "\"chains_requested\": 2,".to_owned(),
+            format!("\"mc_proposals_requested\": {proposals},"),
+            format!("\"local_max_evaluations\": {evaluations},"),
+            format!("\"num_modes_requested\": {modes},"),
+        ] {
+            assert!(
+                manifest.contains(&entry),
+                "task {id} missing {entry} in {manifest}"
+            );
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn screen_rejects_invalid_preset_requests_before_opening_manifest() {
+    let dir = scratch("invalid-preset");
+    let manifest = dir.join("missing.json");
+    let out_dir = dir.join("out");
+    for (options, diagnostic) in [
+        (
+            &["--preset", "legacy@2"][..],
+            "unsupported --preset 'legacy@2'",
+        ),
+        (&["--preset", "legacy"], "unsupported --preset 'legacy'"),
+        (
+            &["--preset", "legacy@1", "--preset", "legacy@1"],
+            "duplicate option '--preset'",
+        ),
+        (&["--preset", "legacy@1", "--scoring", "gnina"], "gnina"),
+        (
+            &[
+                "--preset",
+                "legacy@1",
+                "--backend",
+                "cuda",
+                "--resident-mc",
+                "--optimizer",
+                "opt02",
+            ],
+            "opt00",
+        ),
+    ] {
+        let output = screen(manifest.to_str().unwrap(), &out_dir, options);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{options:?}: {stderr}");
+        assert!(stderr.contains(diagnostic), "{options:?}: {stderr}");
+        assert!(!out_dir.exists());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn cpu_screen_builds_each_receptor_grid_once_and_isolates_task_outputs() {
     let dir = scratch("reuse");
     let manifest = write_manifest(
