@@ -138,8 +138,13 @@ pub struct DeviceLaunchProfile {
     pub sm_count: u32,
     pub max_threads_per_sm: u32,
     pub max_blocks_per_sm: u32,
+    /// Effective limit for a one-dimensional block.
     pub max_threads_per_block: u32,
+    pub max_grid_x: u32,
+    /// Per-block shared memory limit without a kernel opt-in.
+    pub shared_mem_per_block_bytes: u32,
     pub shared_mem_per_sm_bytes: u32,
+    pub registers_per_block: u32,
     pub registers_per_sm: u32,
 }
 
@@ -151,7 +156,10 @@ impl Default for DeviceLaunchProfile {
             max_threads_per_sm: 1536,
             max_blocks_per_sm: 16,
             max_threads_per_block: 1024,
+            max_grid_x: i32::MAX as u32,
+            shared_mem_per_block_bytes: 49_152,
             shared_mem_per_sm_bytes: 65_536,
+            registers_per_block: 65_536,
             registers_per_sm: 65_536,
         }
     }
@@ -164,7 +172,10 @@ impl DeviceLaunchProfile {
             || self.max_blocks_per_sm == 0
             || self.max_threads_per_block < CUDA_WARP_SIZE
             || self.max_threads_per_block > self.max_threads_per_sm
+            || self.max_grid_x == 0
+            || self.shared_mem_per_block_bytes == 0
             || self.shared_mem_per_sm_bytes == 0
+            || self.registers_per_block == 0
             || self.registers_per_sm < CUDA_WARP_SIZE
         {
             return Err(CudaError::InvalidInput("invalid device launch profile"));
@@ -212,8 +223,10 @@ pub struct MappingCandidateMetrics {
     pub block_dim_x: u32,
     pub grid_dim_x: u32,
     pub poses_per_block: u32,
+    /// Estimated scratch bytes per block, saturated at `u32::MAX` for display.
     pub dynamic_shared_bytes: u32,
     pub estimated_regs_per_thread: u32,
+    /// Zero indicates the proposed candidate fails the host launch model.
     pub estimated_active_warps_per_sm: u32,
     pub estimated_occupancy: f32,
     pub sm_saturation: f32,
@@ -232,7 +245,10 @@ pub struct CoopDispatchPlan {
     pub per_pose_aux_floats: u64,
 }
 
-/// Deterministically select [`ExecutionMapping`] and launch parameters for a workload.
+/// Rank launch shapes that fit the host resource model for this workload.
+///
+/// Scratch and register estimates describe the proposed shapes. The actual
+/// JIT-compiled kernel and submitted geometry have their own resource checks.
 pub fn select_execution_mapping(
     workload: CoopWorkloadSpec,
     device: DeviceLaunchProfile,
@@ -247,15 +263,18 @@ pub fn select_execution_mapping(
         evaluate_candidate(ExecutionMapping::BlockPerPose, &workload, &device),
     ];
 
-    // Stable argmax across the 3 mappings; ties break Thread -> Warp -> Block.
-    let mut best_idx = 0usize;
-    for idx in 1..candidates.len() {
-        if candidates[idx].score > candidates[best_idx].score {
-            best_idx = idx;
+    // Strict comparison keeps ties in Thread -> Warp -> Block order.
+    let mut best: Option<MappingCandidateMetrics> = None;
+    for candidate in candidates {
+        if candidate.estimated_active_warps_per_sm > 0
+            && best.is_none_or(|current| candidate.score > current.score)
+        {
+            best = Some(candidate);
         }
     }
-
-    let selected_metrics = candidates[best_idx];
+    let selected_metrics = best.ok_or(CudaError::LaunchLimit(
+        "no cooperative dispatch candidate fits the device launch profile",
+    ))?;
     let selected = selected_metrics.mapping;
     let reason = classify_reason(&workload, &device, selected);
 
@@ -276,7 +295,9 @@ fn evaluate_candidate(
 ) -> MappingCandidateMetrics {
     let work_units = w.parallel_work_units();
 
-    let (block_dim_x, poses_per_block, dynamic_shared_bytes) = match mapping {
+    let cooperative_block_limit = d.max_threads_per_block / CUDA_WARP_SIZE * CUDA_WARP_SIZE;
+    let opt_dim = u64::from(w.opt_dim);
+    let (block_dim_x, poses_per_block, shared_bytes) = match mapping {
         ExecutionMapping::ThreadPerPose => {
             let block = 128u32.min(d.max_threads_per_block);
             (block, block, 0)
@@ -285,13 +306,13 @@ fn evaluate_candidate(
             let block = if w.pose_batch_size <= d.sm_count {
                 CUDA_WARP_SIZE
             } else if w.pose_batch_size <= d.sm_count.saturating_mul(4) {
-                (CUDA_WARP_SIZE * 2).min(d.max_threads_per_block)
+                (CUDA_WARP_SIZE * 2).min(cooperative_block_limit)
             } else {
-                128u32.min(d.max_threads_per_block)
+                128u32.min(cooperative_block_limit)
             };
-            let poses = (block / CUDA_WARP_SIZE).max(1);
+            let poses = block / CUDA_WARP_SIZE;
             // Only small per-warp scratch for parameter-gradient/dot reductions.
-            let shared = poses * w.opt_dim.saturating_add(8) * 4;
+            let shared = u64::from(poses) * (opt_dim + 8) * 4;
             (block, poses, shared)
         }
         ExecutionMapping::BlockPerPose => {
@@ -302,33 +323,35 @@ fn evaluate_candidate(
             } else {
                 64u32
             };
-            let block = raw_block.min(d.max_threads_per_block);
-            let warps = (block / CUDA_WARP_SIZE).max(1);
+            let block = raw_block.min(cooperative_block_limit);
+            let warps = u64::from(block / CUDA_WARP_SIZE);
             // Shared storage for warp tree reductions, atom coords cache, and parameter gradients.
-            let shared = (warps * 8 + w.opt_dim * 2 + w.atom_count.min(256) * 4) * 4;
+            let shared = (warps * 8 + opt_dim * 2 + u64::from(w.atom_count.min(256)) * 4) * 4;
             (block, 1, shared)
         }
     };
 
-    let grid_dim_x = w.pose_batch_size.div_ceil(poses_per_block).max(1);
+    let grid_dim_x = w.pose_batch_size.div_ceil(poses_per_block);
     let regs_per_thread = estimate_registers_per_thread(mapping, w);
 
     let max_warps_per_sm = d.max_threads_per_sm / CUDA_WARP_SIZE;
-    let warps_per_block = (block_dim_x / CUDA_WARP_SIZE).max(1);
-    let blocks_by_threads = d.max_threads_per_sm / block_dim_x;
-    let blocks_by_regs = d.registers_per_sm / (regs_per_thread * block_dim_x).max(1);
-    let blocks_by_smem = if dynamic_shared_bytes == 0 {
-        d.max_blocks_per_sm
+    let warps_per_block = block_dim_x.div_ceil(CUDA_WARP_SIZE);
+    let regs_per_block = regs_per_thread * warps_per_block * CUDA_WARP_SIZE;
+    let blocks_by_smem = u64::from(d.shared_mem_per_sm_bytes)
+        .checked_div(shared_bytes)
+        .map_or(d.max_blocks_per_sm, |blocks| blocks as u32);
+    let active_blocks_per_sm = if grid_dim_x > d.max_grid_x
+        || shared_bytes > u64::from(d.shared_mem_per_block_bytes)
+        || regs_per_block > d.registers_per_block
+    {
+        0
     } else {
-        d.shared_mem_per_sm_bytes / dynamic_shared_bytes
+        d.max_blocks_per_sm
+            .min(max_warps_per_sm / warps_per_block)
+            .min(d.registers_per_sm / regs_per_block)
+            .min(blocks_by_smem)
     };
-    let active_blocks_per_sm = d
-        .max_blocks_per_sm
-        .min(blocks_by_threads)
-        .min(blocks_by_regs)
-        .min(blocks_by_smem)
-        .max(1);
-    let active_warps_per_sm = (active_blocks_per_sm * warps_per_block).min(max_warps_per_sm);
+    let active_warps_per_sm = active_blocks_per_sm * warps_per_block;
     let sm_occupancy = (active_warps_per_sm as f32 / max_warps_per_sm as f32).clamp(0.0, 1.0);
     let grid_coverage = (grid_dim_x as f32 / d.sm_count as f32).clamp(0.0, 1.0);
     let estimated_occupancy = sm_occupancy * grid_coverage;
@@ -442,7 +465,7 @@ fn evaluate_candidate(
         block_dim_x,
         grid_dim_x,
         poses_per_block,
-        dynamic_shared_bytes,
+        dynamic_shared_bytes: u32::try_from(shared_bytes).unwrap_or(u32::MAX),
         estimated_regs_per_thread: regs_per_thread,
         estimated_active_warps_per_sm: active_warps_per_sm,
         estimated_occupancy,
@@ -460,11 +483,11 @@ fn estimate_registers_per_thread(mapping: ExecutionMapping, w: &CoopWorkloadSpec
         CudaLocalOptimizerVariant::Opt03Adadelta => 38,
     };
     let dim_extra = match mapping {
-        ExecutionMapping::ThreadPerPose => w.opt_dim * 3,
+        ExecutionMapping::ThreadPerPose => w.opt_dim.saturating_mul(3),
         ExecutionMapping::WarpPerPose => w.opt_dim,
         ExecutionMapping::BlockPerPose => (w.opt_dim / 2).max(4),
     };
-    (base + dim_extra).min(255)
+    dim_extra.saturating_add(base).min(255)
 }
 
 fn classify_reason(

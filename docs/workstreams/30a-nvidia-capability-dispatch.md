@@ -1,16 +1,18 @@
 # WS30-A [P0] — NVIDIA capabilities and portable dispatch
 
-Parent [#68](https://github.com/eightmm/FerrumDock/pull/68), P30-01. Baseline
-95e197fa. Documentation-only implementation contract. Owner scope: Linux
-x86_64 CPU and NVIDIA CUDA only. AMD/HIP, Apple Metal, Intel/OpenCL/Vulkan,
+Parent [#68](https://github.com/eightmm/FerrumDock/pull/68), P30-01.
+Original contract baseline 95e197fa. The A02 section records host selection
+evidence for the increment based on 160d941. The owner scope is Linux
+x86_64 CPU and NVIDIA CUDA. AMD/HIP, Apple Metal, Intel/OpenCL/Vulkan,
 Windows/macOS release targets and alternative GPU vendors are explicitly
 out of current scope; do not open implementation lanes for them.
 
 ## Source observations and ownership
-driver.rs CudaDeviceInfo currently reports ordinal/name/total memory/CC/SM
-count/driver API version. devices() probes without context, whereas session
-creates an owner context. dock.rs resolve_cuda_local_opt_mapping uses
-per-task shape, optimizer and SM count, with DeviceLaunchProfile defaults.
+`CudaDeviceInfo` reports ordinal, name, total memory, CC, SM count, driver
+API version and launch limits. `devices()` probes without a context.
+`CudaSession` creates an owner context and exposes the observed launch profile.
+`resolve_cuda_local_opt_mapping` in `dock.rs` uses that profile with the
+per-task shape and optimizer.
 The per-task resolution intentionally preserves solo/packed parity; do not
 replace it with arrival/chunk-dependent scientific selection. Existing
 #25/#53 own runtime/worker resources, #22/#50 resolved requests/policies,
@@ -55,6 +57,25 @@ kernel artifact digest, capability and reason under common result
 user kernel tuning flags. Heterogeneous device workers resolve per device;
 route only eligible tasks, preserve work and failure accounting.
 
+The host selector rejects a proposed shape if its grid exceeds the observed
+X limit, its estimates exceed the per-block shared memory or register caps, or
+its modeled SM resources cannot fit one block. It ranks the remaining shapes in
+the existing Thread → Warp → Block tie order. When none fits it returns
+`CudaError::LaunchLimit`. Driver discovery populates the profile from the
+[CUDA device attributes](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__TYPES.html).
+The selector estimates shared scratch and register use from the workload.
+CUDA submission independently validates the actual dimensions and requested
+dynamic shared memory against device limits. Loaded-function register
+allocation and static shared memory remain subject to the CUDA driver.
+
+The existing CLI mapping policy converts an automatic block recommendation to
+warp and uses thread mapping if planning returns an error. Propagating a
+no-fit result through the CLI and resolving against actual JIT function
+resources remain open. The existing `CudaContext::create` checks the bundled
+sm_75 target before retaining a context. Host fixtures cover that typed
+target check before context creation, exact resource boundaries and no-fit
+selection. GPU qualification remains in WS30-E.
+
 ## A03: Acceptance
 Mock capability fixtures for CC 7.5/8.x/9.0/10.x/12.x, lower target, absent
 attributes, low resource limits, invalid values, invisible ordinal,
@@ -64,4 +85,3 @@ with pinned mapping must preserve established parity; cross-device
 numerical equivalence uses declared tolerance, not assumed bitwise parity.
 Check lease safety/cancellation, failed launches and mixed visible devices
 using #25/#53 tests. Live matrix in WS30-E; no support claim from mocks.
-No kernel rewrite, dependency addition or actual tests in this document.
