@@ -19,7 +19,14 @@ pub(crate) struct FdDirectConfig {
 }
 const _: () = {
     assert!(core::mem::size_of::<FdDirectConfig>() == 44);
+    assert!(core::mem::align_of::<FdDirectConfig>() == 4);
+    assert!(core::mem::offset_of!(FdDirectConfig, low) == 0);
+    assert!(core::mem::offset_of!(FdDirectConfig, high) == 12);
+    assert!(core::mem::offset_of!(FdDirectConfig, stiffness) == 24);
     assert!(core::mem::offset_of!(FdDirectConfig, receptors) == 28);
+    assert!(core::mem::offset_of!(FdDirectConfig, atoms) == 32);
+    assert!(core::mem::offset_of!(FdDirectConfig, pairs) == 36);
+    assert!(core::mem::offset_of!(FdDirectConfig, profile) == 40);
 };
 
 /// Receptor sites must carry the radii and donor/acceptor flags of `profile`.
