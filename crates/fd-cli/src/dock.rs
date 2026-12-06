@@ -29,13 +29,14 @@ use fd_cuda::{
     LocalOptOptions, LocalOptPoseF32, LocalOptTermination, LocalOptVariantParams, McChunkOptions,
     PairBatchTiming, PendingMcChunk,
 };
-use fd_optim::csa::CsaConfig;
-use fd_optim::lga::LgaConfig;
+use fd_optim::csa::{run_csa_search_counted, CsaConfig};
+use fd_optim::lga::{run_lga_search_counted, LgaConfig};
 use fd_optim::mc_search::{
-    derive_stream_rng, optimize_pose_local, run_mc_search, run_mc_search_batch_with_evals,
-    CandidatePose, CountedLocalOptResult, LocalOptConfig, LocalOptOutcome, LocalTermination,
-    McSearchResult, OptimizerVariant, PoseEnergy, PoseEvaluation, PoseSearchEvaluator, RngPhase,
-    SearchAccounting, SearchBoxBounds, SearchConfig, SearchError, SearchStopReason,
+    derive_stream_rng, optimize_pose_local, run_mc_search, run_mc_search_batch_counted,
+    run_mc_search_batch_with_evals, CandidatePose, CountedLocalOptResult, LocalOptConfig,
+    LocalOptOutcome, LocalOptWork, LocalTermination, McSearchResult, OptimizerVariant, PoseEnergy,
+    PoseEvaluation, PoseSearchEvaluator, RngPhase, SearchAccounting, SearchBoxBounds, SearchConfig,
+    SearchError, SearchStopReason,
 };
 use fd_optim::rmsd::{
     cluster_top_k, compute_rmsd, direct_rmsd, validate_pose_geometry, AutomorphismGroup,
@@ -2966,6 +2967,83 @@ fn per_task_batch_failures(
         .collect()
 }
 
+fn cpu_search_failure(
+    exit_code: u8,
+    message: String,
+    work: LocalOptWork,
+    unresolved: usize,
+    observed_evaluations: usize,
+    search_ms: f64,
+) -> SearchFailure {
+    let total = work
+        .joint_evaluations
+        .checked_add(work.energy_only_evaluations)
+        .and_then(|total| total.checked_add(work.other_evaluations));
+    SearchFailure {
+        resident_proposals: None,
+        evaluations_complete: unresolved == 0
+            && total.is_some_and(|total| observed_evaluations <= total),
+        exit_code,
+        message,
+        total_evaluations: total.unwrap_or(usize::MAX).max(observed_evaluations),
+        search_ms,
+        cuda_kernel_ms: 0.0,
+        cuda_htod_ms: 0.0,
+        cuda_dtoh_ms: 0.0,
+    }
+}
+
+fn search_cpu_mc_batch<E: PoseSearchEvaluator>(
+    evaluator: &E,
+    configs: &[SearchConfig],
+    first_charge: GridCharge,
+) -> (Vec<Result<SearchRun, SearchFailure>>, usize) {
+    let start = Instant::now();
+    let results = run_mc_search_batch_counted(evaluator, configs, None);
+    let search_ms = start.elapsed().as_secs_f64() * 1000.0 * (1.0 / configs.len() as f64);
+    match results {
+        Ok(results) => {
+            let runs = results
+                .into_iter()
+                .enumerate()
+                .map(|(i, counted)| {
+                    Ok(SearchRun {
+                        search: counted.result,
+                        failed_energy_only_evaluations: 0,
+                        search_ms,
+                        cuda: None,
+                        charge: if i == 0 {
+                            first_charge
+                        } else {
+                            GridCharge::default()
+                        },
+                    })
+                })
+                .collect();
+            (runs, 1)
+        }
+        Err(batch_err) => {
+            let (exit_code, message) = exec_err(format!("MC search failed: {}", batch_err.error));
+            let failures = batch_err
+                .task_work
+                .into_iter()
+                .zip(batch_err.task_unresolved_evaluations)
+                .map(|(work, unresolved)| {
+                    Err(cpu_search_failure(
+                        exit_code,
+                        message.clone(),
+                        work,
+                        unresolved,
+                        0,
+                        search_ms,
+                    ))
+                })
+                .collect();
+            (failures, 0)
+        }
+    }
+}
+
 /// Number of start poses the strategy's initialization consumes.
 fn strategy_initial_pose_count(
     strategy: SearchStrategyKind,
@@ -4147,55 +4225,12 @@ impl PreparedDock {
         };
         if lead.cfg.search_strategy == SearchStrategyKind::Mc {
             let cfgs: Vec<SearchConfig> = tasks.iter().map(|t| t.search_cfg.clone()).collect();
-            let start = Instant::now();
-            let inv = 1.0 / (tasks.len() as f64);
-            let results = match run_mc_search_batch_with_evals(&evaluator, &cfgs, None) {
-                Ok(results) => results,
-                Err(batch_err) => {
-                    let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
-                    let (exit_code, message) =
-                        exec_err(format!("MC search failed: {}", batch_err.error));
-                    return (
-                        per_task_batch_failures(
-                            exit_code,
-                            message,
-                            batch_err.task_evaluations,
-                            wall_ms * inv,
-                            0.0,
-                            0.0,
-                            0.0,
-                        ),
-                        0,
-                    );
-                }
-            };
-            let wall_ms = start.elapsed().as_secs_f64() * 1000.0;
-            let runs = results
-                .into_iter()
-                .enumerate()
-                .map(|(i, search)| {
-                    Ok(SearchRun {
-                        search,
-                        failed_energy_only_evaluations: 0,
-                        search_ms: wall_ms * inv,
-                        cuda: None,
-                        charge: if i == 0 {
-                            first_charge
-                        } else {
-                            GridCharge::default()
-                        },
-                    })
-                })
-                .collect();
-            return (runs, 1);
+            return search_cpu_mc_batch(&evaluator, &cfgs, first_charge);
         }
 
         let mut runs = Vec::with_capacity(tasks.len());
         for (i, task) in tasks.iter().enumerate() {
             let eval_before = evaluator.observed_evaluations.load(Ordering::Relaxed);
-            let failed_en_before = evaluator
-                .failed_energy_only_evaluations
-                .load(Ordering::Relaxed);
             let task_start = Instant::now();
             let strategy_cfg = strategy_config_for(
                 task.cfg.search_strategy,
@@ -4207,37 +4242,45 @@ impl PreparedDock {
             } else {
                 GridCharge::default()
             };
-            match run_strategy(&evaluator, &task.search_cfg, &strategy_cfg, None) {
-                Ok(search) => {
-                    let failed_en_after = evaluator
-                        .failed_energy_only_evaluations
-                        .load(Ordering::Relaxed);
-                    runs.push(Ok(SearchRun {
-                        search,
-                        failed_energy_only_evaluations: failed_en_after
-                            .saturating_sub(failed_en_before),
-                        search_ms: task_start.elapsed().as_secs_f64() * 1000.0,
-                        cuda: None,
-                        charge,
-                    }));
+            let result = match strategy_cfg {
+                StrategyConfig::Csa(cfg) => {
+                    run_csa_search_counted(&evaluator, &task.search_cfg, &cfg, None)
                 }
-                Err(err) => {
-                    let eval_after = evaluator.observed_evaluations.load(Ordering::Relaxed);
+                StrategyConfig::Lga(cfg) => {
+                    run_lga_search_counted(&evaluator, &task.search_cfg, &cfg, None)
+                }
+                StrategyConfig::McChains => unreachable!("homogeneous MC handled above"),
+            };
+            match result {
+                Ok(counted) => runs.push(Ok(SearchRun {
+                    search: counted.result,
+                    // The counted controllers already exclude energy-only failures
+                    // from the local-failure count.
+                    failed_energy_only_evaluations: 0,
+                    search_ms: task_start.elapsed().as_secs_f64() * 1000.0,
+                    cuda: None,
+                    charge,
+                })),
+                Err(failure) => {
+                    // The evaluator is exclusive to this task until all its workers
+                    // join, so its counter can include work from an interrupted solve.
+                    let observed = evaluator
+                        .observed_evaluations
+                        .load(Ordering::Relaxed)
+                        .saturating_sub(eval_before);
                     let (exit_code, message) = exec_err(format!(
-                        "{} search failed: {err}",
-                        task.cfg.search_strategy.as_str().to_uppercase()
+                        "{} search failed: {}",
+                        task.cfg.search_strategy.as_str().to_uppercase(),
+                        failure.error,
                     ));
-                    runs.push(Err(SearchFailure {
-                        resident_proposals: None,
-                        evaluations_complete: true,
+                    runs.push(Err(cpu_search_failure(
                         exit_code,
                         message,
-                        total_evaluations: eval_after.saturating_sub(eval_before),
-                        search_ms: task_start.elapsed().as_secs_f64() * 1000.0,
-                        cuda_kernel_ms: 0.0,
-                        cuda_htod_ms: 0.0,
-                        cuda_dtoh_ms: 0.0,
-                    }));
+                        failure.task_work[0],
+                        failure.task_unresolved_evaluations[0],
+                        observed,
+                        task_start.elapsed().as_secs_f64() * 1000.0,
+                    )));
                 }
             }
         }
@@ -7538,6 +7581,136 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../fixtures")
             .join(rel)
+    }
+
+    #[test]
+    fn cpu_mc_batch_reports_indeterminate_evaluations_only_for_the_affected_task() {
+        use fd_optim::mc_search::{optimize_pose_local_counted, LocalOptWork};
+
+        #[derive(Default)]
+        struct InterruptedBatch {
+            joint_calls: Cell<usize>,
+        }
+
+        impl PoseSearchEvaluator for InterruptedBatch {
+            fn active_torsions(&self) -> usize {
+                0
+            }
+
+            fn heavy_atom_indices(&self) -> &[usize] {
+                &[0]
+            }
+
+            fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+                self.joint_calls.set(self.joint_calls.get() + 1);
+                Ok(PoseEvaluation {
+                    energy: PoseEnergy::default(),
+                    atom_coords: vec![pose.translation],
+                    param_gradient: vec![0.0; 6],
+                })
+            }
+
+            fn optimize_batch_counted(
+                &self,
+                starts: &[Pose],
+                config: &LocalOptConfig,
+                budgets: &[usize],
+            ) -> Result<Vec<CountedLocalOptResult>, SearchError> {
+                assert_eq!(starts.len(), 3);
+                assert_eq!(budgets, [4, 4, 4]);
+                let completed = optimize_pose_local_counted(self, &starts[0], config, budgets[0]);
+                assert!(completed.result.is_ok());
+
+                self.evaluate_pose(&starts[1]).unwrap();
+                let error = SearchError::InvalidConfig("CPU search worker thread panicked");
+                Ok(vec![
+                    completed,
+                    CountedLocalOptResult::indeterminate(
+                        error.clone(),
+                        LocalOptWork {
+                            energy_only_evaluations: 1,
+                            joint_evaluations: 1,
+                            other_evaluations: 1,
+                        },
+                    ),
+                    CountedLocalOptResult::complete(Err(error), LocalOptWork::default()),
+                ])
+            }
+        }
+
+        let mut config = SearchConfig::new(
+            SearchBoxBounds::new(Vec3::ZERO, Vec3::new(40.0, 40.0, 40.0)).unwrap(),
+        );
+        config.num_chains = 1;
+        config.max_init_retries_per_chain = 0;
+        config.initial_poses = Some(vec![Pose::identity(0)]);
+        config.local_opt.max_evaluations = 4;
+        let mut configs = vec![config; 3];
+
+        let evaluator = InterruptedBatch::default();
+        let (runs, launches) = search_cpu_mc_batch(&evaluator, &configs, GridCharge::default());
+        assert_eq!(launches, 0);
+        assert_eq!(runs.len(), configs.len());
+        for (run, (expected_total, expected_complete)) in
+            runs.into_iter().zip([(1, true), (3, false), (0, true)])
+        {
+            let failure = run.err().expect("the interrupted batch fails");
+            assert!(
+                failure
+                    .message
+                    .contains("CPU search worker thread panicked"),
+                "{}",
+                failure.message
+            );
+            assert_eq!(failure.total_evaluations, expected_total);
+            assert_eq!(failure.evaluations_complete, expected_complete);
+        }
+        assert_eq!(evaluator.joint_calls.get(), 2);
+
+        configs[1].local_opt.max_evaluations = 3;
+        let (runs, launches) = search_cpu_mc_batch(&evaluator, &configs, GridCharge::default());
+        assert_eq!(launches, 0);
+        assert_eq!(runs.len(), configs.len());
+        assert_eq!(evaluator.joint_calls.get(), 2);
+        for run in runs {
+            let failure = run.err().expect("the mismatched batch fails validation");
+            assert!(failure.message.contains("matching local_opt configuration"));
+            assert_eq!(failure.total_evaluations, 0);
+            assert!(failure.evaluations_complete);
+        }
+    }
+
+    #[test]
+    fn cpu_search_failure_keeps_observed_work_and_marks_overflow_incomplete() {
+        for (unresolved, observed, total, complete) in
+            [(2, 4, 4, false), (0, 4, 4, false), (0, 3, 3, true)]
+        {
+            let failure = cpu_search_failure(
+                1,
+                String::new(),
+                LocalOptWork::joint(3),
+                unresolved,
+                observed,
+                0.0,
+            );
+            assert_eq!(failure.total_evaluations, total);
+            assert_eq!(failure.evaluations_complete, complete);
+        }
+
+        let overflow = cpu_search_failure(
+            1,
+            String::new(),
+            LocalOptWork {
+                joint_evaluations: usize::MAX,
+                energy_only_evaluations: 1,
+                other_evaluations: 0,
+            },
+            0,
+            0,
+            0.0,
+        );
+        assert_eq!(overflow.total_evaluations, usize::MAX);
+        assert!(!overflow.evaluations_complete);
     }
 
     #[test]

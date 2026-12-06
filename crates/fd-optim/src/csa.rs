@@ -20,8 +20,10 @@
 //! identity, so they never coincide with `mc-chains` streams.
 
 use crate::mc_search::{
-    derive_stream_rng, CandidatePose, McSearchResult, Pcg64, PoseSearchEvaluator, RngPhase,
-    SearchAccounting, SearchBoxBounds, SearchConfig, SearchError, SearchStopReason,
+    derive_stream_rng, CandidatePose, CountedBatchSearchError, CountedLocalOptResult,
+    CountedMcSearchResult, LocalOptOutcome, LocalOptWork, McSearchResult, Pcg64,
+    PoseSearchEvaluator, RngPhase, SearchAccounting, SearchBoxBounds, SearchConfig, SearchError,
+    SearchStopReason,
 };
 use crate::rmsd::{
     cluster_top_k, compute_rmsd, ClusteringConfig, DiversePoseCandidate, RmsdMetric,
@@ -424,6 +426,138 @@ fn heavy_coords(atom_coords: &[Vec3], heavy: &[usize]) -> Option<Vec<Vec3>> {
         .collect()
 }
 
+pub(crate) struct PopulationWork {
+    remaining: usize,
+    unresolved: usize,
+    known: LocalOptWork,
+}
+
+impl PopulationWork {
+    pub(crate) fn new(config: &SearchConfig) -> Self {
+        Self {
+            remaining: config.max_total_evaluations.unwrap_or(usize::MAX),
+            unresolved: 0,
+            known: LocalOptWork::default(),
+        }
+    }
+
+    pub(crate) fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    pub(crate) fn reserve(&mut self, evaluations: usize) -> Result<(), SearchError> {
+        self.remaining =
+            self.remaining
+                .checked_sub(evaluations)
+                .ok_or(SearchError::EvaluatorMismatch(
+                    "population batch exceeds the evaluation budget",
+                ))?;
+        self.unresolved += evaluations;
+        Ok(())
+    }
+
+    fn charge(&mut self, work: LocalOptWork) {
+        self.known.joint_evaluations = self
+            .known
+            .joint_evaluations
+            .saturating_add(work.joint_evaluations);
+        self.known.energy_only_evaluations = self
+            .known
+            .energy_only_evaluations
+            .saturating_add(work.energy_only_evaluations);
+        self.known.other_evaluations = self
+            .known
+            .other_evaluations
+            .saturating_add(work.other_evaluations);
+    }
+
+    pub(crate) fn settle(
+        &mut self,
+        budget: usize,
+        work: LocalOptWork,
+        indeterminate: bool,
+    ) -> Result<(), SearchError> {
+        self.charge(work);
+        let spent = work
+            .joint_evaluations
+            .checked_add(work.energy_only_evaluations)
+            .and_then(|total| total.checked_add(work.other_evaluations));
+        match spent {
+            Some(spent) if spent <= budget && indeterminate => {
+                self.unresolved -= spent;
+            }
+            Some(spent) if spent <= budget => {
+                self.unresolved -= budget;
+                self.remaining += budget - spent;
+            }
+            _ => {
+                self.unresolved -= budget;
+                return Err(SearchError::EvaluatorMismatch(
+                    "local solve exceeded its evaluation reservation",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn optimize_batch(
+        &mut self,
+        budgets: &[usize],
+        optimize: impl FnOnce() -> Result<Vec<CountedLocalOptResult>, SearchError>,
+    ) -> Result<Vec<Result<LocalOptOutcome, SearchError>>, SearchError> {
+        self.reserve(budgets.iter().sum())?;
+        let receipts = optimize()?;
+        let mut error = None;
+        // A failed batch can still contain completed work. Settle the reported
+        // starts in order; missing receipts leave their reservations unresolved.
+        for (&budget, receipt) in budgets.iter().zip(&receipts) {
+            if let Err(mismatch) = self.settle(budget, receipt.work, receipt.is_indeterminate()) {
+                error.get_or_insert(mismatch);
+            } else if receipt.is_indeterminate() {
+                error.get_or_insert_with(|| {
+                    receipt
+                        .result
+                        .as_ref()
+                        .err()
+                        .cloned()
+                        .unwrap_or(SearchError::EvaluatorMismatch("indeterminate local solve"))
+                });
+            }
+        }
+        if receipts.len() != budgets.len() {
+            error.get_or_insert(SearchError::EvaluatorMismatch(
+                "optimize_batch returned mismatched result count",
+            ));
+        }
+        match error {
+            Some(error) => Err(error),
+            None => Ok(receipts.into_iter().map(|receipt| receipt.result).collect()),
+        }
+    }
+
+    pub(crate) fn finish(
+        self,
+        result: Result<McSearchResult, SearchError>,
+    ) -> Result<CountedMcSearchResult, CountedBatchSearchError> {
+        match result {
+            Ok(mut result) => {
+                result.accounting.total_joint_evaluations = self.known.joint_evaluations;
+                result.accounting.total_energy_only_evaluations =
+                    self.known.energy_only_evaluations;
+                Ok(CountedMcSearchResult {
+                    result,
+                    work: self.known,
+                })
+            }
+            Err(error) => Err(CountedBatchSearchError {
+                error,
+                task_work: vec![self.known],
+                task_unresolved_evaluations: vec![self.unresolved],
+            }),
+        }
+    }
+}
+
 /// Run CSA with the evaluator's batched local minimization.
 ///
 /// `search.max_total_evaluations` is one shared pool: each local run gets
@@ -437,6 +571,34 @@ pub fn run_csa_search<E: PoseSearchEvaluator + ?Sized>(
     csa: &CsaConfig,
     cancel: Option<&AtomicBool>,
 ) -> Result<McSearchResult, SearchError> {
+    run_csa_search_counted(evaluator, search, csa, cancel)
+        .map(|counted| counted.result)
+        .map_err(|failure| failure.error)
+}
+
+/// Run CSA while retaining reported work on success or failure. Exact counts
+/// require receipts from [`PoseSearchEvaluator::optimize_batch_counted`].
+/// A fatal error returns a ledger for one task. Cancellation is checked before
+/// dispatch. A guard denial in the final local batch can reduce the work
+/// reported by the evaluator without changing the stop reason.
+pub fn run_csa_search_counted<E: PoseSearchEvaluator + ?Sized>(
+    evaluator: &E,
+    search: &SearchConfig,
+    csa: &CsaConfig,
+    cancel: Option<&AtomicBool>,
+) -> Result<CountedMcSearchResult, CountedBatchSearchError> {
+    let mut work = PopulationWork::new(search);
+    let result = run_csa(evaluator, search, csa, cancel, &mut work);
+    work.finish(result)
+}
+
+fn run_csa<E: PoseSearchEvaluator + ?Sized>(
+    evaluator: &E,
+    search: &SearchConfig,
+    csa: &CsaConfig,
+    cancel: Option<&AtomicBool>,
+    work: &mut PopulationWork,
+) -> Result<McSearchResult, SearchError> {
     search.validate()?;
     csa.validate()?;
     let torsions = evaluator.active_torsions();
@@ -449,7 +611,6 @@ pub fn run_csa_search<E: PoseSearchEvaluator + ?Sized>(
     }
     let id_hash = search.ligand_identity_hash ^ CSA_STREAM_DOMAIN;
     let is_cancelled = || cancel.is_some_and(|f| f.load(Ordering::Relaxed));
-    let mut remaining = search.max_total_evaluations.unwrap_or(usize::MAX);
     let mut acct = SearchAccounting {
         chains_requested: csa.bank_size,
         ..SearchAccounting::default()
@@ -468,11 +629,11 @@ pub fn run_csa_search<E: PoseSearchEvaluator + ?Sized>(
     let run_batch = |starts: Vec<Pose>,
                      slots: &[usize],
                      proposal_index: usize,
-                     remaining: &mut usize,
+                     work: &mut PopulationWork,
                      acct: &mut SearchAccounting,
                      next_id: &mut u64|
      -> Result<(Vec<CandidatePose>, usize), SearchError> {
-        let mut plan = *remaining;
+        let mut plan = work.remaining();
         let mut budgets = Vec::with_capacity(starts.len());
         for _ in &starts {
             let b = search.local_opt.max_evaluations.min(plan);
@@ -484,19 +645,14 @@ pub fn run_csa_search<E: PoseSearchEvaluator + ?Sized>(
         if run == 0 {
             return Ok((Vec::new(), 0));
         }
-        let outcomes = evaluator.optimize_batch(starts, &search.local_opt, budgets)?;
-        if outcomes.len() != starts.len() {
-            return Err(SearchError::EvaluatorMismatch(
-                "optimize_batch returned mismatched result count",
-            ));
-        }
+        let outcomes = work.optimize_batch(budgets, || {
+            evaluator.optimize_batch_counted(starts, &search.local_opt, budgets)
+        })?;
         let mut out = Vec::new();
         for (slot, res) in slots.iter().zip(outcomes) {
             match res {
                 Ok(o) => {
-                    acct.total_joint_evaluations += o.evaluations;
                     acct.total_local_iterations += o.iterations;
-                    *remaining = remaining.saturating_sub(o.evaluations);
                     let Some(hc) = heavy_coords(&o.atom_coords, heavy) else {
                         acct.proposals_rejected_local_failure += 1;
                         continue;
@@ -528,9 +684,6 @@ pub fn run_csa_search<E: PoseSearchEvaluator + ?Sized>(
                     *next_id += 1;
                 }
                 Err(_) => {
-                    let charged = 1.min(*remaining);
-                    acct.total_joint_evaluations += charged;
-                    *remaining -= charged;
                     acct.proposals_rejected_local_failure += 1;
                 }
             }
@@ -551,7 +704,7 @@ pub fn run_csa_search<E: PoseSearchEvaluator + ?Sized>(
             break;
         }
         let needed = csa.bank_size.saturating_sub(bank.len());
-        if needed == 0 || remaining == 0 {
+        if needed == 0 || work.remaining() == 0 {
             break;
         }
         let mut starts = Vec::new();
@@ -571,7 +724,7 @@ pub fn run_csa_search<E: PoseSearchEvaluator + ?Sized>(
             });
             slots.push(slot);
         }
-        let (cands, ran) = run_batch(starts, &slots, 0, &mut remaining, &mut acct, &mut next_id)?;
+        let (cands, ran) = run_batch(starts, &slots, 0, work, &mut acct, &mut next_id)?;
         acct.init_attempts += ran;
         let offers = cands
             .into_iter()
@@ -613,7 +766,7 @@ pub fn run_csa_search<E: PoseSearchEvaluator + ?Sized>(
             cancelled = true;
             break;
         }
-        if remaining == 0 {
+        if work.remaining() == 0 {
             budget_exhausted = true;
             break;
         }
@@ -656,14 +809,7 @@ pub fn run_csa_search<E: PoseSearchEvaluator + ?Sized>(
                 slots.push(p);
             }
         }
-        let (cands, ran) = run_batch(
-            starts,
-            &slots,
-            round,
-            &mut remaining,
-            &mut acct,
-            &mut next_id,
-        )?;
+        let (cands, ran) = run_batch(starts, &slots, round, work, &mut acct, &mut next_id)?;
         acct.proposals_attempted += ran;
         let offers: Vec<_> = cands
             .into_iter()
@@ -680,7 +826,7 @@ pub fn run_csa_search<E: PoseSearchEvaluator + ?Sized>(
         acct.proposals_accepted_mc += accepted;
         acct.proposals_rejected_mc += offered - accepted;
     }
-    if search.max_total_evaluations.is_some() && remaining == 0 {
+    if search.max_total_evaluations.is_some() && work.remaining() == 0 {
         budget_exhausted = true;
     }
 

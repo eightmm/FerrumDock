@@ -14,14 +14,18 @@
 //! genotype; it is not a reproduction of AutoDock's LGA and its defaults are
 //! untuned. `search.num_chains`, `proposals_per_chain` and the MC Metropolis
 //! fields are unused. `proposals_accepted_mc` / `proposals_rejected_mc` count
-//! feasible / infeasible offspring (infeasible or failed offspring keep an
-//! eligible parent in that population slot), and failed local solves deduct
-//! their planned local budget so `max_total_evaluations` is strictly enforced.
+//! feasible / infeasible offspring. The counted API also records unsuccessful
+//! value-only offspring as rejections. Infeasible and failed offspring keep
+//! an eligible parent in that population slot. The counted API charges failed
+//! local solves the work reported by the evaluator. The legacy API charges
+//! their planned local budget.
 //! Random streams mix an LGA-specific domain into the ligand identity, so they
 //! never coincide with `mc-chains` or `csa` streams.
 
+use crate::csa::PopulationWork;
 use crate::mc_search::{
-    derive_stream_rng, CandidatePose, LocalTermination, McSearchResult, Pcg64, PopulationMode,
+    derive_stream_rng, CandidatePose, CountedBatchSearchError, CountedLocalOptResult,
+    CountedMcSearchResult, LocalOptWork, LocalTermination, McSearchResult, Pcg64, PopulationMode,
     PoseEnergy, PoseSearchEvaluator, RngPhase, SearchAccounting, SearchBoxBounds, SearchConfig,
     SearchError, SearchStopReason,
 };
@@ -278,7 +282,9 @@ struct Runner<'a, E: PoseSearchEvaluator + ?Sized> {
     evaluator: &'a E,
     search: &'a SearchConfig,
     heavy: &'a [usize],
-    remaining: usize,
+    work: &'a mut PopulationWork,
+    legacy_batch: bool,
+    raw_evaluation_denied: bool,
     acct: SearchAccounting,
     next_id: u64,
 }
@@ -296,7 +302,7 @@ impl<E: PoseSearchEvaluator + ?Sized> Runner<'_, E> {
         slots: &[usize],
         proposal_index: usize,
     ) -> Result<(Vec<Option<CandidatePose>>, usize), SearchError> {
-        let mut plan = self.remaining;
+        let mut plan = self.work.remaining();
         let mut budgets = Vec::with_capacity(starts.len());
         for &l in local {
             let b = if l {
@@ -317,51 +323,73 @@ impl<E: PoseSearchEvaluator + ?Sized> Runner<'_, E> {
         if !loc_idx.is_empty() {
             let s: Vec<Pose> = loc_idx.iter().map(|&i| starts[i].clone()).collect();
             let b: Vec<usize> = loc_idx.iter().map(|&i| budgets[i]).collect();
-            let outs = self
-                .evaluator
-                .optimize_batch(&s, &self.search.local_opt, &b)?;
-            if outs.len() != s.len() {
-                return Err(SearchError::EvaluatorMismatch(
-                    "optimize_batch returned mismatched result count",
-                ));
-            }
+            let outs = self.work.optimize_batch(&b, || {
+                if !self.legacy_batch {
+                    return self
+                        .evaluator
+                        .optimize_batch_counted(&s, &self.search.local_opt, &b);
+                }
+                // Legacy per-start errors have no verified count. Keep the
+                // historical full reservation charge to enforce the search cap.
+                let outcomes = self
+                    .evaluator
+                    .optimize_batch(&s, &self.search.local_opt, &b)?;
+                Ok(outcomes
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, result)| {
+                        let evaluations = result.as_ref().map_or_else(
+                            |_| b.get(i).copied().unwrap_or(0),
+                            |outcome| outcome.evaluations,
+                        );
+                        CountedLocalOptResult::complete(result, LocalOptWork::joint(evaluations))
+                    })
+                    .collect())
+            })?;
             for (&i, res) in loc_idx.iter().zip(outs) {
-                match res {
-                    Ok(o) => {
-                        self.acct.total_joint_evaluations += o.evaluations;
-                        self.acct.total_local_iterations += o.iterations;
-                        self.remaining = self.remaining.saturating_sub(o.evaluations);
-                        if o.termination.is_eligible() && o.energy.is_finite() {
-                            raw[i] = Some(Raw {
-                                pose: o.pose,
-                                energy: o.energy,
-                                atom_coords: o.atom_coords,
-                                term: o.termination,
-                                evals: o.evaluations,
-                                iters: o.iterations,
-                            });
-                        }
-                    }
-                    Err(_) => {
-                        // A failing local solve may have spent up to its planned local budget.
-                        let charged = budgets[i].min(self.remaining);
-                        self.acct.total_joint_evaluations += charged;
-                        self.remaining -= charged;
+                if let Ok(o) = res {
+                    self.acct.total_local_iterations += o.iterations;
+                    if o.termination.is_eligible() && o.energy.is_finite() {
+                        raw[i] = Some(Raw {
+                            pose: o.pose,
+                            energy: o.energy,
+                            atom_coords: o.atom_coords,
+                            term: o.termination,
+                            evals: o.evaluations,
+                            iters: o.iterations,
+                        });
                     }
                 }
             }
         }
         if !en_idx.is_empty() {
             let s: Vec<Pose> = en_idx.iter().map(|&i| starts[i].clone()).collect();
-            let outs = self.evaluator.evaluate_batch(&s);
-            if outs.len() != s.len() {
-                return Err(SearchError::EvaluatorMismatch(
-                    "evaluate_batch returned mismatched result count",
-                ));
-            }
-            for (&i, res) in en_idx.iter().zip(outs) {
-                self.acct.total_energy_only_evaluations += 1;
-                self.remaining = self.remaining.saturating_sub(1);
+            self.work.reserve(s.len())?;
+            let outs: Vec<_> = if self.legacy_batch {
+                self.evaluator
+                    .evaluate_batch(&s)
+                    .into_iter()
+                    .map(|result| (result, true))
+                    .collect()
+            } else {
+                s.iter()
+                    .map(|pose| self.evaluator.evaluate_pose_counted(pose))
+                    .collect()
+            };
+            let returned = outs.len();
+            for (&i, (res, started)) in en_idx.iter().zip(outs) {
+                self.work.settle(
+                    1,
+                    LocalOptWork {
+                        energy_only_evaluations: usize::from(started),
+                        ..LocalOptWork::default()
+                    },
+                    false,
+                )?;
+                if !started {
+                    self.raw_evaluation_denied = true;
+                    continue;
+                }
                 if let Ok(e) = res {
                     if e.energy.is_finite() {
                         raw[i] = Some(Raw {
@@ -375,6 +403,11 @@ impl<E: PoseSearchEvaluator + ?Sized> Runner<'_, E> {
                     }
                 }
             }
+            if returned != s.len() {
+                return Err(SearchError::EvaluatorMismatch(
+                    "evaluate_batch returned mismatched result count",
+                ));
+            }
         }
         let mut out = Vec::with_capacity(run);
         for (i, r) in raw.into_iter().enumerate() {
@@ -387,12 +420,16 @@ impl<E: PoseSearchEvaluator + ?Sized> Runner<'_, E> {
                 iters,
             }) = r
             else {
-                self.acct.proposals_rejected_local_failure += 1;
+                if self.legacy_batch || local[i] {
+                    self.acct.proposals_rejected_local_failure += 1;
+                }
                 out.push(None);
                 continue;
             };
             let Some(hc) = heavy_coords(&atom_coords, self.heavy) else {
-                self.acct.proposals_rejected_local_failure += 1;
+                if self.legacy_batch || local[i] {
+                    self.acct.proposals_rejected_local_failure += 1;
+                }
                 out.push(None);
                 continue;
             };
@@ -421,12 +458,53 @@ impl<E: PoseSearchEvaluator + ?Sized> Runner<'_, E> {
     }
 }
 
-/// Run the LGA-inspired search. See the module documentation for semantics.
+/// Run LGA with legacy batch dispatch and conservative local failure charges.
+/// Use [`run_lga_search_counted`] with an evaluator that supplies work receipts.
 pub fn run_lga_search<E: PoseSearchEvaluator + ?Sized>(
     evaluator: &E,
     search: &SearchConfig,
     config: &LgaConfig,
     cancel: Option<&AtomicBool>,
+) -> Result<McSearchResult, SearchError> {
+    run_lga_search_with(evaluator, search, config, cancel, true)
+        .map(|counted| counted.result)
+        .map_err(|failure| failure.error)
+}
+
+/// Run LGA with counted local batches and scalar guarded value evaluations.
+/// Exact local counts require receipts from
+/// [`PoseSearchEvaluator::optimize_batch_counted`]. A fatal error returns a
+/// ledger for one task. Cancellation is checked before dispatch and after a
+/// reported value-evaluation denial. A denial in the final local batch can
+/// reduce reported work without changing the stop reason.
+pub fn run_lga_search_counted<E: PoseSearchEvaluator + ?Sized>(
+    evaluator: &E,
+    search: &SearchConfig,
+    config: &LgaConfig,
+    cancel: Option<&AtomicBool>,
+) -> Result<CountedMcSearchResult, CountedBatchSearchError> {
+    run_lga_search_with(evaluator, search, config, cancel, false)
+}
+
+fn run_lga_search_with<E: PoseSearchEvaluator + ?Sized>(
+    evaluator: &E,
+    search: &SearchConfig,
+    config: &LgaConfig,
+    cancel: Option<&AtomicBool>,
+    legacy_batch: bool,
+) -> Result<CountedMcSearchResult, CountedBatchSearchError> {
+    let mut work = PopulationWork::new(search);
+    let result = run_lga(evaluator, search, config, cancel, &mut work, legacy_batch);
+    work.finish(result)
+}
+
+fn run_lga<E: PoseSearchEvaluator + ?Sized>(
+    evaluator: &E,
+    search: &SearchConfig,
+    config: &LgaConfig,
+    cancel: Option<&AtomicBool>,
+    work: &mut PopulationWork,
+    legacy_batch: bool,
 ) -> Result<McSearchResult, SearchError> {
     search.validate()?;
     config.validate()?;
@@ -444,7 +522,9 @@ pub fn run_lga_search<E: PoseSearchEvaluator + ?Sized>(
         evaluator,
         search,
         heavy,
-        remaining: search.max_total_evaluations.unwrap_or(usize::MAX),
+        work,
+        legacy_batch,
+        raw_evaluation_denied: false,
         acct: SearchAccounting {
             chains_requested: config.population_size,
             ..SearchAccounting::default()
@@ -489,7 +569,7 @@ pub fn run_lga_search<E: PoseSearchEvaluator + ?Sized>(
             break;
         }
         let needed = config.population_size.saturating_sub(pop.len());
-        if needed == 0 || run.remaining == 0 {
+        if needed == 0 || run.work.remaining() == 0 {
             break;
         }
         let mut starts = Vec::with_capacity(needed);
@@ -528,6 +608,7 @@ pub fn run_lga_search<E: PoseSearchEvaluator + ?Sized>(
     run.acct.chains_failed_initialization = config.population_size.saturating_sub(pop.len());
 
     if pop.is_empty() {
+        cancelled |= run.raw_evaluation_denied && is_cancelled();
         run.acct.cancelled = cancelled;
         return Ok(McSearchResult {
             candidates: Vec::new(),
@@ -546,7 +627,7 @@ pub fn run_lga_search<E: PoseSearchEvaluator + ?Sized>(
             cancelled = true;
             break;
         }
-        if run.remaining == 0 {
+        if run.work.remaining() == 0 {
             budget_exhausted = true;
             break;
         }
@@ -619,7 +700,9 @@ pub fn run_lga_search<E: PoseSearchEvaluator + ?Sized>(
                     }
                 }
                 Some(None) => {
-                    // Local failure or invalid coords: keep eligible parent in slot.
+                    if !run.legacy_batch && !local[k] {
+                        run.acct.proposals_rejected_mc += 1;
+                    }
                     next.push(retained_parent());
                 }
                 None => {
@@ -635,7 +718,7 @@ pub fn run_lga_search<E: PoseSearchEvaluator + ?Sized>(
         }
         pop = next;
     }
-    if search.max_total_evaluations.is_some() && run.remaining == 0 {
+    if search.max_total_evaluations.is_some() && run.work.remaining() == 0 {
         budget_exhausted = true;
     }
 
@@ -646,6 +729,7 @@ pub fn run_lga_search<E: PoseSearchEvaluator + ?Sized>(
         metric: search.rmsd_metric.clone(),
     };
     let candidates = cluster_archive(evaluator, &archive, &final_cfg)?;
+    cancelled |= run.raw_evaluation_denied && is_cancelled();
     run.acct.cancelled = cancelled;
     let stop_reason = if cancelled {
         SearchStopReason::Cancelled
