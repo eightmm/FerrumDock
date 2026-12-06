@@ -1,26 +1,28 @@
 # WS28-C [P0] — Explicit export and interoperable reading
 
 Work package O28-03 for [#54](https://github.com/eightmm/FerrumDock/pull/54).
-Documentation-only, main 6d4ee052. Depends on A schema and B validated reader;
-D supplies committed-file list/journal, #30 owns authoritative graph/mapping.
+The current preview covers single-seed `dock` datasets. The broader contract
+below depends on the WS28-A schema and WS28-B validated reader. WS28-D supplies
+the committed file list and journal. #30 owns authoritative graph and mapping.
 Reuse current writer.rs and roundtrip/stereo primitives. No Python dependency
 in FerrumDock, external AI, or extra canonical format.
 
 ## C01: User contract
 
-Target CLI (not implemented):
-- ferrumdock inspect-results RESULT_DIR: compact counts/schema/operation/rank
-  scopes and validation level; metadata inspection must not claim full check.
-- ferrumdock validate-results RESULT_DIR: full bounded verification of
-  committed manifest/journal/files and scientific invariants.
-- ferrumdock export RESULT_DIR --out poses.sdf [--task ID] [--top-k K]
-- ferrumdock export RESULT_DIR --out scores.tsv
-- ferrumdock export RESULT_DIR --out poses.pdbqt --task ID
+The preview supports the following commands for a committed single-seed dataset.
 
-Infer supported output from suffix; no implicit output format/profile knobs.
-Use explicit task/pose and rank scope selection only when needed. Default
-export final retained results in deterministic task ordinal and rank order,
-not physical arrival order. Top-k is per task's declared final ranking scope,
+- `ferrumdock inspect-results DATASET_DIR` inspects the dataset metadata.
+- `ferrumdock validate-results DATASET_DIR` checks the committed preview dataset.
+- `ferrumdock export DATASET_DIR --out NEW_PATH [--top-k N]` selects SDF, PDBQT
+  or TSV from the `.sdf`, `.pdbqt` or `.tsv` suffix. A positive `N` writes up
+  to that many retained rows in the preview's `0/final` scope and preserves
+  their recorded ranks. Export still validates the complete retained pose
+  table, including rows beyond `N`. The default exports all retained rows.
+
+The broader contract adds explicit task and pose selection as needed. Infer
+supported output from suffix and keep output format and scoring profile distinct.
+Default export uses final retained results in deterministic task ordinal and
+rank order. Top-k is per task's declared final ranking scope,
 never cross-ligand/scorer; reject unranked top-k or incompatible scopes.
 Score-only evaluated structures can export without fabricated rank. For
 library-wide filtering/ranking, provide read-only analysis examples and
@@ -31,9 +33,9 @@ summary may include counts/skipped failures, not a second canonical result.
 
 ## C02: SDF fidelity and metadata
 
-Current format_poses_sdf uses V2000, requires AuthoritativeGraph and caps
-999 atoms/bonds; records prepared atom serial mapping, charge/isotope and
-some Vina-form scores. It cannot be assumed to recover source H/stereo.
+The SDF writer uses V2000 and requires `AuthoritativeGraph`. It supports up to
+999 atoms and 999 bonds and records the prepared atom serial mapping, formal
+charges, isotopes and scores. It cannot be assumed to recover source H/stereo.
 Export reconstructed graph from validated typed rows and stored matching
 template/provenance, actual final ligand xyz and exact mapping. Preserve
 formal charge, isotope, known tetrahedral/E-Z stereo, aromatic/bond order
@@ -63,40 +65,65 @@ Do not claim SDF retains every arbitrary nested structure or exact coordinates.
 ### Dataset SDF implementation slice (2026-12-06)
 
 The dataset-backed `.sdf` export now writes the stored score components and
-reporting context as `FERRUMDOCK_` properties. Finite score metadata uses
-Rust's shortest round-trip decimal representation, including signed zero;
-coordinates remain V2000 rounded and are not canonical. Properties include
-the stored rank/scope/role, run/task/attempt/pose IDs, receptor and ligand
+reporting context as `FERRUMDOCK_` properties. Finite Float64 metadata uses
+Rust's shortest round-trip decimal digits, including signed zero. A fixed-point
+representation that exceeds 200 characters is written in scientific notation.
+V2000 coordinates are rounded to four decimal places in angstroms. Properties
+include the stored rank/scope/role, run/task/attempt/pose IDs, receptor and ligand
 conformer IDs, ligand prepared ID, frame, profile, direction, unit, evaluation
-mode, candidate identity, torsion/reporting values, feasibility and box metrics. Null torsdof
-is `unavailable`, never `0`.
+mode, candidate identity, torsion/reporting values, feasibility and box metrics.
+A null `reported_torsdof` is written as `unavailable`.
 
 When refinement was requested, its stored fields are written in a separate
 `FERRUMDOCK_HISTORICAL_` namespace; null fields are marked `unavailable`.
 Unrefined rows emit no refinement properties. The stored `direct_post_score`
 is associated with the written pose, while `search_score` and
 `direct_pre_score` describe the starting search pose; the export does not
-recompute or collapse these values. Legacy docking/minimization SDF formatting
-is unchanged. Dataset SDF export rejects control characters, Unicode line
-separators, SDF record delimiters and property-header-shaped text in untrusted string
-values before publishing the staged file.
+recompute or collapse these values. The legacy docking and minimization writers
+use their existing formatting.
 
-Focused acceptance coverage is in `crates/fd-cli/tests/ws28c_sdf_export.rs`
-and the `dataset_sdf_rejects_control_and_property_header_injection` writer
-unit test. It checks exported identifiers and score bits against the committed
-Parquet rows, top-k ordering, source-file deletion and no-clobber behavior.
+Dataset SDF preserves accepted identifiers verbatim in properties. Dataset SDF
+and PDBQT reject metadata containing control characters, Unicode line or paragraph
+separators, or Unicode 16.0 format characters (General Category `Cf`), including
+zero-width non-joiner and zero-width joiner. SDF also rejects blank values,
+record delimiters and lines that begin with `>` after leading whitespace.
+`FERRUMDOCK_EXECUTION` rejects backend or optimizer values that could introduce
+an additional whitespace-separated `key=value` field. Validation errors prevent
+publication of the staged export.
+
+`dataset_sdf_roundtrips_parquet_metadata_without_source_files` compares identifiers
+and Float64 score bits with committed Parquet rows, deletes source inputs before
+export, verifies `--top-k 1` omits the second retained pose without renumbering,
+and verifies no-clobber behavior. [CLI integration test](../../crates/fd-cli/tests/ws28c_sdf_export.rs)
+
+The writer tests `dataset_sdf_rejects_unsafe_property_values`,
+`dataset_structure_exports_preserve_or_reject_identifiers`,
+`dataset_sdf_execution_values_reject_extra_fields`, and
+`dataset_sdf_numbers_roundtrip_bits_within_data_line_limit` cover the text checks,
+identifier behavior, compound-field checks, and Float64 edge cases. [Writer tests](../../crates/fd-cli/src/writer.rs)
+
 Stereo reconstruction, V3000 support and independent RDKit parity remain open.
 
 ## C03: PDBQT and matched receptor/complex output
 
 Use verified prepared template and atom serial mapping, charges, AD types,
 ROOT/BRANCH hierarchy, original torsion topology and actual pose coordinates.
-Current writer duplicates rmsd_from_best into both REMARK VINA RESULT RMSD
-slots. Do not emit those as Vina lower/upper unless computed with exact
-compatible semantics; use FerrumDock native metadata otherwise. Never label
-AD4/FerrumScore as Vina affinity. Check fixed-column coordinate range and
+The legacy docking writer duplicates `rmsd_from_best` into both `REMARK VINA RESULT`
+RMSD slots. The dataset writer uses FerrumDock metadata for pose identity, rank
+scope and RMSD. Emit Vina lower and upper RMSD only when computed with exactly
+compatible semantics. Reserve Vina affinity labels for Vina. Check fixed-column
+coordinate range and
 round-trip tolerance. Reject unknown template/mapping or mixed chemical states
 in multi-model PDBQT; no silent truncation or type invention.
+
+Dataset PDBQT requires ASCII metadata, so a valid Unicode molecule ID can export
+verbatim in SDF and fail PDBQT export. PDBQT rejects values that can inject a
+whitespace-separated `key=value` field in a generated remark. For archived source
+remarks, it strips `Cf` characters, validates the ASCII `REMARK` record, and
+omits stale scoring remarks. The writer tests
+`dataset_structure_exports_preserve_or_reject_identifiers` and
+`dataset_pdbqt_checks_metadata_and_sanitizes_emitted_remarks` cover these rules.
+[Writer tests](../../crates/fd-cli/src/writer.rs)
 
 Ensemble pose always resolves actual receptor conformer (including realized
 joint refinement once supported), not just reference protein. Provide explicit
@@ -121,6 +148,9 @@ common score components and validity; optional component-long export only
 when a concrete need is established. Escaping prevents tabs/newlines and
 spreadsheet formula injection from untrusted identifiers; numeric fields
 remain numeric. Define missing values and reversible quoting.
+
+The preview stages each export, syncs its contents and publishes with an atomic
+no-clobber hard link outside the dataset directory.
 
 Stream bounded record batches and one molecule/conformer catalog per chunk,
 apply selection without loading complete dataset. For deterministic logical

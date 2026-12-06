@@ -261,7 +261,7 @@ fn format_pdbqt(
             &meta.backend,
             &meta.optimizer,
         ]
-        .map(|value| Cow::Borrowed(value.as_str()))
+        .map(String::as_str)
     };
 
     for pose in poses {
@@ -307,8 +307,17 @@ fn format_pdbqt(
         );
         for remark in &ligand.remarks {
             if dataset.is_some() {
-                let remark = dataset_text_line(remark, "PDBQT REMARK")?;
-                let remark = remark.trim_start_matches(' ');
+                let remark = if remark.chars().any(is_unicode_format) {
+                    Cow::Owned(
+                        remark
+                            .chars()
+                            .filter(|&ch| !is_unicode_format(ch))
+                            .collect(),
+                    )
+                } else {
+                    Cow::Borrowed(remark.as_str())
+                };
+                let remark = dataset_text_line(&remark, "PDBQT REMARK")?.trim_start_matches(' ');
                 // Parsed templates carry ASCII REMARK lines. Check the record again
                 // at emission because PreparedMolecule also exposes mutable remarks.
                 if !remark.is_ascii() || remark.split_ascii_whitespace().next() != Some("REMARK") {
@@ -531,22 +540,17 @@ fn unsafe_dataset_text(field: &str) -> WriterError {
     WriterError::InvalidPose(format!("dataset {field} contains unsafe text"))
 }
 
-fn dataset_text_line<'a>(value: &'a str, field: &str) -> Result<Cow<'a, str>, WriterError> {
-    let value = if value.chars().any(is_unicode_format) {
-        Cow::Owned(value.chars().filter(|&ch| !is_unicode_format(ch)).collect())
-    } else {
-        Cow::Borrowed(value)
-    };
+fn dataset_text_line<'a>(value: &'a str, field: &str) -> Result<&'a str, WriterError> {
     if value
         .chars()
-        .any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
+        .any(|ch| ch.is_control() || is_unicode_format(ch) || matches!(ch, '\u{2028}' | '\u{2029}'))
     {
         return Err(unsafe_dataset_text(field));
     }
     Ok(value)
 }
 
-fn dataset_sdf_value(value: &str) -> Result<Cow<'_, str>, WriterError> {
+fn dataset_sdf_value(value: &str) -> Result<&str, WriterError> {
     let value = dataset_text_line(value, "SDF metadata")?;
     let trimmed = value.trim_start();
     if trimmed.is_empty() || trimmed.starts_with('>') || value.contains("$$$$") {
@@ -555,16 +559,25 @@ fn dataset_sdf_value(value: &str) -> Result<Cow<'_, str>, WriterError> {
     Ok(value)
 }
 
-fn dataset_pdbqt_value(value: &str) -> Result<Cow<'_, str>, WriterError> {
+fn contains_extra_dataset_field(value: &str) -> bool {
+    // Spaces can occur within a value, but a following key=value would
+    // introduce another field in the generated metadata line.
+    value
+        .split_once(char::is_whitespace)
+        .is_some_and(|(_, tail)| tail.split_whitespace().any(|word| word.contains('=')))
+}
+
+fn dataset_sdf_execution_value(value: &str) -> Result<&str, WriterError> {
+    let value = dataset_sdf_value(value)?;
+    if contains_extra_dataset_field(value) {
+        return Err(unsafe_dataset_text("SDF execution metadata"));
+    }
+    Ok(value)
+}
+
+fn dataset_pdbqt_value(value: &str) -> Result<&str, WriterError> {
     let value = dataset_text_line(value, "PDBQT metadata")?;
-    // Space is valid within a molecule name, but another key=value can spoof
-    // the fields in the generated FerrumDock REMARK.
-    if !value.is_ascii()
-        || value.trim().is_empty()
-        || value
-            .split_once(' ')
-            .is_some_and(|(_, tail)| tail.split_ascii_whitespace().any(|word| word.contains('=')))
-    {
+    if !value.is_ascii() || value.trim().is_empty() || contains_extra_dataset_field(value) {
         return Err(unsafe_dataset_text("PDBQT metadata"));
     }
     Ok(value)
@@ -619,12 +632,11 @@ fn format_sdf(
     let [molecule_id, backend, optimizer] = if dataset.is_some() {
         [
             dataset_sdf_value(&meta.molecule_id)?,
-            dataset_sdf_value(&meta.backend)?,
-            dataset_sdf_value(&meta.optimizer)?,
+            dataset_sdf_execution_value(&meta.backend)?,
+            dataset_sdf_execution_value(&meta.optimizer)?,
         ]
     } else {
-        [&meta.molecule_id, &meta.backend, &meta.optimizer]
-            .map(|value| Cow::Borrowed(value.as_str()))
+        [&meta.molecule_id, &meta.backend, &meta.optimizer].map(String::as_str)
     };
 
     let mut out = String::new();
@@ -1127,7 +1139,7 @@ mod tests {
     }
 
     #[test]
-    fn dataset_sdf_normalizes_format_characters_and_rejects_unsafe_metadata() {
+    fn dataset_sdf_rejects_unsafe_property_values() {
         let ligand = load_prepared_molecule(&fixture("pdb_complexes/3ptb/ligand.fdmol")).unwrap();
         let pose = dataset_pose(&ligand);
         let mut metadata = meta(&ligand);
@@ -1151,23 +1163,92 @@ mod tests {
             };
             assert!(format_dataset_sdf(&ligand, &pose, &meta(&ligand), unsafe_tag).is_err());
         }
+    }
 
-        metadata.molecule_id = "liga\u{202e}nd<Aé".to_owned();
-        metadata.backend = "c\u{2060}pu".to_owned();
-        metadata.optimizer = "opt\u{feff}00".to_owned();
-        let tag = DatasetSdfTag {
-            pose_id: "p\u{1343f}ose\u{e007f}-1",
-            ..tag
+    #[test]
+    fn dataset_structure_exports_preserve_or_reject_identifiers() {
+        let mut ligand =
+            load_prepared_molecule(&fixture("pdb_complexes/3ptb/ligand.fdmol")).unwrap();
+        let pose = dataset_pose(&ligand);
+        let mut metadata = meta(&ligand);
+        let sdf_tag = dataset_sdf_tag();
+        let pdbqt_tag = DatasetPoseTag {
+            pose_id: sdf_tag.pose_id,
+            metric: sdf_tag.metric,
         };
-        let sdf = format_dataset_sdf(&ligand, &pose, &metadata, tag).unwrap();
+
+        for unsafe_id in [
+            "liga\u{200c}nd",
+            "liga\u{200d}nd",
+            "liga\u{202e}nd",
+            "liga\tnd",
+        ] {
+            metadata.molecule_id = unsafe_id.to_owned();
+            assert!(format_dataset_sdf(&ligand, &pose, &metadata, sdf_tag).is_err());
+            assert!(format_dataset_pdbqt(&ligand, &pose, &metadata, pdbqt_tag).is_err());
+            assert!(format_dataset_sdf(
+                &ligand,
+                &pose,
+                &meta(&ligand),
+                DatasetSdfTag {
+                    pose_id: unsafe_id,
+                    ..sdf_tag
+                },
+            )
+            .is_err());
+            assert!(format_dataset_pdbqt(
+                &ligand,
+                &pose,
+                &meta(&ligand),
+                DatasetPoseTag {
+                    pose_id: unsafe_id,
+                    ..pdbqt_tag
+                },
+            )
+            .is_err());
+        }
+
+        ligand.provenance.molecule_id = "ligand<Aé".to_owned();
+        let metadata = meta(&ligand);
+        let sdf = format_dataset_sdf(&ligand, &pose, &metadata, sdf_tag).unwrap();
         assert!(sdf.starts_with("ligand<Aé_mode_1\n"));
         assert_eq!(sdf_property(&sdf, "MOLECULE_ID"), "ligand<Aé");
-        assert_eq!(sdf_property(&sdf, "POSE_ID"), "pose-1");
+        assert_eq!(sdf_property(&sdf, "POSE_ID"), sdf_tag.pose_id);
+        assert!(!sdf.contains("FERRUMDOCK_HISTORICAL_"));
+        assert!(format_dataset_pdbqt(&ligand, &pose, &metadata, pdbqt_tag).is_err());
+    }
+
+    #[test]
+    fn dataset_sdf_execution_values_reject_extra_fields() {
+        let ligand = load_prepared_molecule(&fixture("pdb_complexes/3ptb/ligand.fdmol")).unwrap();
+        let pose = dataset_pose(&ligand);
+        let tag = dataset_sdf_tag();
+
+        for metadata in [
+            OutputMetadata {
+                backend: "cpu optimizer=spoofed".to_owned(),
+                ..meta(&ligand)
+            },
+            OutputMetadata {
+                optimizer: "opt00 seed=1".to_owned(),
+                ..meta(&ligand)
+            },
+            OutputMetadata {
+                optimizer: "opt00\u{a0}seed=1".to_owned(),
+                ..meta(&ligand)
+            },
+        ] {
+            assert_eq!(
+                format_dataset_sdf(&ligand, &pose, &metadata, tag),
+                Err(unsafe_dataset_text("SDF execution metadata")),
+            );
+        }
+
+        let sdf = format_dataset_sdf(&ligand, &pose, &meta(&ligand), tag).unwrap();
         assert_eq!(
             sdf_property(&sdf, "EXECUTION"),
             "backend=cpu optimizer=opt00 seed=0"
         );
-        assert!(!sdf.contains("FERRUMDOCK_HISTORICAL_"));
     }
 
     #[test]
@@ -1238,19 +1319,19 @@ mod tests {
     }
 
     #[test]
-    fn dataset_pdbqt_normalizes_metadata_and_checks_emitted_remarks() {
+    fn dataset_pdbqt_checks_metadata_and_sanitizes_emitted_remarks() {
         let mut ligand =
             load_prepared_molecule(&fixture("pdb_complexes/3ptb/ligand.fdmol")).unwrap();
         let pose = dataset_pose(&ligand);
         let mut metadata = meta(&ligand);
         let tag = DatasetPoseTag {
-            pose_id: "po\u{e007f}se-1",
-            metric: "heavy\u{202e}-atom-rmsd",
+            pose_id: "pose-1",
+            metric: "heavy-atom-rmsd",
         };
-        metadata.molecule_id = "ben\u{200d}zamidine ligand".to_owned();
-        metadata.typing_policy = "vina\u{ad}-xs".to_owned();
-        metadata.backend = "c\u{feff}pu".to_owned();
-        metadata.optimizer = "opt\u{2060}00".to_owned();
+        metadata.molecule_id = "benzamidine ligand".to_owned();
+        metadata.typing_policy = "vina-xs".to_owned();
+        metadata.backend = "cpu".to_owned();
+        metadata.optimizer = "opt00".to_owned();
         ligand.remarks.extend([
             " REMARK preparation\u{202e} trace".to_owned(),
             "REMARK VI\u{200b}NA RESULT: -123.0".to_owned(),
@@ -1274,6 +1355,7 @@ mod tests {
             "value\u{85}ROOT",
             "value\u{2029}ROOT",
             "value SEED\u{200b}=9",
+            "value SEED=9",
         ] {
             let unsafe_tag = DatasetPoseTag {
                 metric: unsafe_value,
