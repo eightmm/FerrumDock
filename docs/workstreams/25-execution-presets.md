@@ -1,7 +1,7 @@
 # WS25 — Versioned execution presets and evidence-gated policy selection
 
 Baseline: [6d4ee052](https://github.com/eightmm/FerrumDock/commit/6d4ee0527a40e3cee54745dfa48d3e7897ee0dfd), 2026-12-04.
-Status: Draft implementation contract; not implemented or benchmarked.
+Status: Initial S25-01 CLI integration for `screen`. Shared resolution, replay, and benchmark qualification remain open.
 Owner goal: expose a small number of scientifically useful execution configurations rather than force users to choose the Cartesian product of profile, search policy, optimizer, backend, budget, grid and refinement.
 This is the policy/product layer above #22/#46, not a new runtime or search family.
 
@@ -31,6 +31,33 @@ ResolvedExecution { preset_identity?, explicit_overrides, scientific_config,
 - A run records complete resolved parameters, digest of preset definition, backend/kernel identity, explicit overrides and scientific vs operational work. Replaying a manifest requires the same version and semantics or an explicit migration; no mutable alias for historical runs.
 - Keep operational autotuning (batch width, grid affinity, device placement) separate from scientific settings (starts, proposals, evaluation cap, precision, search, ranking). Only the former may vary without changing the scientific request.
 
+### Initial screen integration
+
+Use `ferrumdock screen --manifest PATH --out-dir DIR --preset legacy@1` to select
+the frozen screen scientific defaults. The screen resolver accepts the full
+versioned ID and rejects unsupported IDs before reading the manifest. Existing
+task fields take precedence over inherited CLI settings, and explicit CLI
+settings take precedence over the recipe. With no preset, the resolver currently
+selects the same definition through the implicit default policy. Explicit CUDA
+and resident MC requests still use the existing validation, and operational
+tuning such as CPU thread count and CUDA mapping keeps its normal selection
+rules.
+
+An explicit selection adds `configuration.preset` to `batch_manifest.json`.
+Per-task run IDs, configuration digests and seed derivation use the same
+scientific settings in either invocation. CPU CLI tests compare retained pose
+and score files byte for byte, check task identity and resolved work, and
+exercise override precedence and pre-I/O rejection. The CPU golden test pins
+Vina scoring, 0.375 Å grid spacing, host MC with `opt00`, direct RMSD, seed
+zero, eight chains, nine requested modes, DOF-scaled budgets and no direct
+refinement on a prepared `3ptb` ligand.
+
+The definition fixes the screen request defaults, including the choice of
+DOF-scaled automatic budgets. The runtime still resolves those budgets and
+the optimizer for each ligand using the existing policies. Replay validation,
+a preset definition digest, per-field provenance, shared resolution with
+`dock` and the research API, and live CUDA preset equivalence remain open.
+
 ## S25-02 — Select candidate recipes without a factorial explosion
 
 Use the existing benchmark engine and frozen protocol in #31. First select local solver L* at equal actual work and time (#29); compare MC/LGA/CSA with shared starts and that solver (#23/#43/#49); then at most one initialization/staged-effort ablation (#38). Only after native CPU/CUDA score and minimization closure test scorer-specific recipes with fixed declared parameters. Do not sweep every combination or treat S0/S1/AD4/Vina objective values as comparable.
@@ -44,10 +71,10 @@ Use the existing benchmark engine and frozen protocol in #31. First select local
 
 Proposed interface, only after resolver integration: preset list/inspect via existing status/plan facilities; optional --preset NAME@VERSION on dock/screen; structured resolved-request output consumable by research API. No duplicate CLI dispatch layer. Screen task manifests inherit shared policy through one resolver; per-task overrides and identical settings must resolve identically. A documented manual explicit configuration remains available for research and reproducibility.
 
-## Acceptance
+## Full workstream acceptance
 
 - Golden tests prove no-preset and legacy recipe equality of resolved science and retained output; fixed starts/chunks/seed identity, defaults and old manifests preserved.
 - Parser/typed tests cover precedence, version mismatch, unsupported resident opt02/03, unsupported profile/mode, conflicting flags, operation-specific knobs, and explicit CUDA unavailable. Rejection precedes launch or artifact publication. No CPU fallback.
 - Same resolved identity through CLI, screen and research API; packed/split operations preserve configured work and logical results where supported. Explicit overrides reflected in artifact digest. No hidden adaptive reduction of scientific work.
 - Publish actual paired quality/time report and supported recipe capability matrix; list candidate failures and nonpromotions. Historical four-complex CPU results are pilot only.
-- Coordinate with #20 on shared-file ownership. #31 owns evidence, #46 capabilities, #29/#38 scientific optimization, WS25 only preset resolution and recommendation. No code, tests or default change claimed by this plan.
+- Coordinate with #20 on shared-file ownership. #31 owns evidence, #46 capabilities, #29/#38 scientific optimization, and WS25 preset resolution and recommendation.
