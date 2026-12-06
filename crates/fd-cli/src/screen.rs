@@ -417,7 +417,7 @@ impl ScreenArgs {
     }
 }
 
-/// Parse and structurally validate `--device-ordinals` with the multi-GPU
+/// Parse and structurally validate `--devices` with the multi-GPU
 /// pool rules (non-empty, non-negative, unique). The result is a usage error
 /// before any file is touched. Visibility is checked after manifest validation.
 pub(crate) fn parse_device_ordinals(raw: &str, cuda: bool) -> Result<Vec<i32>, (u8, String)> {
@@ -425,18 +425,16 @@ pub(crate) fn parse_device_ordinals(raw: &str, cuda: bool) -> Result<Vec<i32>, (
     for part in raw.split(',') {
         let ordinal = part.trim().parse::<i32>().map_err(|_| {
             usage_err(format!(
-                "--device-ordinals requires comma-separated integers, got '{part}'"
+                "--devices requires comma-separated integers, got '{part}'"
             ))
         })?;
         ordinals.push(ordinal);
     }
     MultiGpuConfig::new(ordinals.clone(), 1)
         .validate()
-        .map_err(|error| usage_err(format!("invalid --device-ordinals: {error}")))?;
+        .map_err(|error| usage_err(format!("invalid --devices: {error}")))?;
     if !cuda {
-        return Err(usage_err(
-            "--device-ordinals applies only to --backend cuda",
-        ));
+        return Err(usage_err("--devices applies only to --backend cuda"));
     }
     Ok(ordinals)
 }
@@ -458,10 +456,8 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         "--mc-steps",
         "--local-evals",
         "--cpu-threads",
-        "--cpu",
         "--spacing",
         "--device-ordinal",
-        "--device-ordinals",
         "--devices",
         "--device-schedule",
         "--max-inflight",
@@ -509,7 +505,13 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
                 .ok_or_else(|| usage_err(format!("missing value for '{key}'")))?;
             values.insert(key.clone(), value.clone());
         } else {
-            return Err(usage_err(format!("unknown option '{key}'; use --help")));
+            return Err(usage_err(crate::unknown_option(
+                key,
+                &[
+                    ("--cpu", "--cpu-threads"),
+                    ("--device-ordinals", "--devices"),
+                ],
+            )));
         }
     }
     // Keep defaults separate from flags so optimizer and CUDA mapping
@@ -533,21 +535,12 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             )))
         }
     };
-    let list_flags = ["--device-ordinals", "--devices"]
-        .into_iter()
-        .filter(|flag| values.contains_key(*flag))
-        .collect::<Vec<_>>();
-    if list_flags.len() > 1 {
-        return Err(usage_err(
-            "--device-ordinals and --devices are aliases; pass only one",
-        ));
-    }
-    if !list_flags.is_empty() && values.contains_key("--device-ordinal") {
-        return Err(usage_err(
-            "--device-ordinals and --device-ordinal are mutually exclusive",
-        ));
-    }
-    let devices = match list_flags.first().and_then(|flag| values.get(*flag)) {
+    let devices = match values.get("--devices") {
+        Some(_) if values.contains_key("--device-ordinal") => {
+            return Err(usage_err(
+                "--device-ordinal and --devices are mutually exclusive",
+            ))
+        }
         Some(raw) => parse_device_ordinals(raw, backend == BackendKind::Cuda)?,
         None => match values.get("--device-ordinal") {
             Some(raw) => {
@@ -627,7 +620,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         "--local-evals",
         defaults.local_evals,
     )?;
-    let cpu_budget = parse_cpu_thread_budget(values.get("--cpu-threads"), values.get("--cpu"))?;
+    let cpu_budget = parse_cpu_thread_budget(values.get("--cpu-threads"))?;
     validate_resident_budget_value(resident_mc, mc_steps, local_evals)?;
     let scoring = ScoringKind::parse(
         values
@@ -4291,19 +4284,19 @@ mod tests {
     fn auto_output_worker_respects_available_cores_and_admission() {
         let base = ["--manifest", "m", "--out-dir", "o"];
         for (options, tasks, cores, expected) in [
-            (&["--backend", "cuda", "--cpu", "2"][..], 2, 2, true),
-            (&["--backend", "cuda", "--cpu", "1"], 2, 8, false),
-            (&["--backend", "cuda", "--cpu", "2"], 2, 1, false),
+            (&["--backend", "cuda", "--cpu-threads", "2"][..], 2, 2, true),
+            (&["--backend", "cuda", "--cpu-threads", "1"], 2, 8, false),
+            (&["--backend", "cuda", "--cpu-threads", "2"], 2, 1, false),
             (&["--backend", "cuda"], 1, 8, false),
             (&["--backend", "cuda", "--max-inflight", "1"], 2, 8, false),
             (&["--backend", "cuda", "--devices", "0,1"], 2, 8, false),
             (
-                &["--backend", "cuda", "--cpu", "2", "--prep-prefetch"],
+                &["--backend", "cuda", "--cpu-threads", "2", "--prep-prefetch"],
                 2,
                 8,
                 false,
             ),
-            (&["--backend", "cpu", "--cpu", "1"], 2, 8, false),
+            (&["--backend", "cpu", "--cpu-threads", "1"], 2, 8, false),
             (&["--output-worker"], 1, 1, true),
         ] {
             let args = base

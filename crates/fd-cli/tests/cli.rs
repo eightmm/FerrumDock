@@ -42,16 +42,92 @@ fn pair_reference_matches_a_contact_fixture() {
 }
 
 #[test]
-fn unavailable_docking_cannot_create_an_output_or_report_success() {
+fn removed_options_report_replacements_before_validation_or_io() {
     let directory =
         std::env::temp_dir().join(format!("ferrumdock-cli-test-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
-    let output_path = directory.join("poses.sdf");
-    assert!(!output_path.exists());
-    let output = run(&["dock", "--out", output_path.to_str().unwrap()]);
-    assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("not implemented"));
-    assert!(!output_path.exists());
+    let out_dir = directory.join("output");
+    let single_file = directory.join("poses.sdf");
+    let missing = directory.join("missing");
+    let out_dir_arg = out_dir.to_str().unwrap();
+    let missing_arg = missing.to_str().unwrap();
+    let dock = [
+        "dock",
+        "--receptor",
+        missing_arg,
+        "--ligand",
+        missing_arg,
+        "--out-dir",
+        out_dir_arg,
+        "--cpu-threads",
+        "1",
+        "--restraints-json",
+        missing_arg,
+    ];
+    let ensemble = [
+        "dock",
+        "--receptor-ensemble",
+        missing_arg,
+        "--ligand-ensemble",
+        missing_arg,
+        "--out-dir",
+        out_dir_arg,
+        "--cpu-threads",
+        "1",
+    ];
+    let screen = [
+        "screen",
+        "--manifest",
+        missing_arg,
+        "--out-dir",
+        out_dir_arg,
+        "--backend",
+        "cuda",
+        "--devices",
+        "0,999",
+        "--cpu-threads",
+        "1",
+    ];
+
+    // Removed spellings are intentional. Exercise both an absent and a supplied
+    // value, including calls that already supply the canonical option.
+    for (base, removed, replacement, value) in [
+        (&dock[..], "--cpu", "--cpu-threads", "2"),
+        (&ensemble[..], "--cpu", "--cpu-threads", "2"),
+        (&screen[..], "--cpu", "--cpu-threads", "2"),
+        (&screen[..], "--device-ordinals", "--devices", "0,0"),
+        (
+            &dock[..],
+            "--out",
+            "--out-dir",
+            single_file.to_str().unwrap(),
+        ),
+        (
+            &ensemble[..],
+            "--out",
+            "--out-dir",
+            single_file.to_str().unwrap(),
+        ),
+    ] {
+        let first_line_prefix = if base == ensemble {
+            "error: ensemble dock: "
+        } else {
+            "error: "
+        };
+        let expected = format!(
+            "{first_line_prefix}unknown option '{removed}'; use --help\nHint: use {replacement} instead.\n"
+        );
+        let mut args = base.to_vec();
+        args.push(removed);
+        for trailing in [&[][..], &[value][..]] {
+            let output = run(&[args.as_slice(), trailing].concat());
+            assert_eq!(output.status.code(), Some(2), "{args:?}");
+            assert!(output.stdout.is_empty(), "{args:?}");
+            assert_eq!(String::from_utf8_lossy(&output.stderr), expected);
+            assert!(!out_dir.exists());
+            assert!(!single_file.exists());
+        }
+    }
     std::fs::remove_dir(directory).unwrap();
 }
 

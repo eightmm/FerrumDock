@@ -33,7 +33,7 @@ fn run_dock(root: &Path, source: &Path, dataset: &Path) -> Output {
         "48",
         "--spacing",
         "1",
-        "--cpu",
+        "--cpu-threads",
         "1",
         "--num-modes",
         "2",

@@ -36,7 +36,7 @@ fn dock(root: &Path, size: &str, preview: &Path) -> Output {
         "48",
         "--spacing",
         "1",
-        "--cpu",
+        "--cpu-threads",
         "1",
         "--num-modes",
         "2",

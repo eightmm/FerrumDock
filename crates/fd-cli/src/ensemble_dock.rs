@@ -20,6 +20,7 @@ use crate::dock::{
     exec_err, grid_node_counts, parse_bounded_threads, parse_pos_usize, usage_err, BackendKind,
     BoxSpec, BudgetValue, DockArgs, DockGrid, PreparedDock, RmsdMetricKind, ScoringKind,
     SearchStrategyKind, DEFAULT_NUM_MODES, DEFAULT_SEED, DEFAULT_SPACING, ENSEMBLE_CUDA_BYTES,
+    REMOVED_DOCK_OPTIONS,
 };
 use crate::ensemble_output::{
     self, PairCandidate, RunProvenance, SearchEvaluations, StartRecord, WorkLedger,
@@ -86,15 +87,15 @@ impl EnsembleArgs {
             "--device-ordinal",
             "--devices",
             "--cpu-threads",
-            "--cpu",
             "--spacing",
             "--seed",
             "--num-modes",
             "--mc-steps",
             "--local-evals",
         ]);
-        let options = Options::parse(args, &valued, &["--resident-mc"])
-            .map_err(|e| usage_err(format!("ensemble dock: {}", e.message)))?;
+        let options =
+            Options::parse_with_removed(args, &valued, &["--resident-mc"], REMOVED_DOCK_OPTIONS)
+                .map_err(|e| usage_err(format!("ensemble dock: {}", e.message)))?;
         let resident_mc = options.switches.contains("--resident-mc");
         let required = |flag| {
             options
@@ -138,33 +139,19 @@ impl EnsembleArgs {
                 .ok_or_else(|| usage_err("--device-ordinal requires a non-negative integer"))?,
             Some(_) => return Err(usage_err("--device-ordinal applies only to --backend cuda")),
         };
-        let explicit_threads = |raw: &str, flag| {
-            parse_bounded_threads(raw, flag).map(|threads| CpuThreadBudget {
-                threads,
-                source: CpuThreadSource::Explicit,
-            })
-        };
-        let cpu_budget = match (
-            options.values.get("--cpu-threads"),
-            options.values.get("--cpu"),
-        ) {
-            (Some(_), Some(_)) => {
-                return Err(usage_err(
-                    "--cpu-threads and --cpu are aliases; pass only one",
-                ))
+        let cpu_budget = match options.values.get("--cpu-threads") {
+            Some(raw) => {
+                let threads = parse_bounded_threads(raw, "--cpu-threads")?;
+                if backend == BackendKind::Cuda {
+                    return Err(usage_err("--cpu-threads applies to ensemble CPU docking"));
+                }
+                CpuThreadBudget {
+                    threads,
+                    source: CpuThreadSource::Explicit,
+                }
             }
-            (Some(raw), None) => explicit_threads(raw, "--cpu-threads")?,
-            (None, Some(raw)) => explicit_threads(raw, "--cpu")?,
-            (None, None) => default_cpu_thread_budget(),
+            None => default_cpu_thread_budget(),
         };
-        if backend == BackendKind::Cuda
-            && (options.values.contains_key("--cpu-threads")
-                || options.values.contains_key("--cpu"))
-        {
-            return Err(usage_err(
-                "--cpu-threads and --cpu apply to ensemble CPU docking",
-            ));
-        }
         let devices = match options.values.get("--devices") {
             None => vec![device_ordinal],
             Some(_) if options.values.contains_key("--device-ordinal") => {
@@ -1079,8 +1066,8 @@ mod tests {
             vec!["--scoring", "vinardo"],
             vec!["--optimizer", "opt01"],
             vec!["--center", "0,0,0"],
-            vec!["--backend", "cuda", "--cpu", "1"],
-            vec!["--cpu-threads", "1", "--cpu", "1"],
+            vec!["--backend", "cuda", "--cpu-threads", "1"],
+            vec!["--cpu-threads", "1", "--cpu-threads", "1"],
         ] {
             let mut args = cli();
             args.extend(extra.into_iter().map(str::to_owned));
@@ -1091,7 +1078,7 @@ mod tests {
     #[test]
     fn cpu_search_uses_the_thread_budget_by_default() {
         let mut flags = cli();
-        flags.extend(["--cpu", "4"].map(str::to_owned));
+        flags.extend(["--cpu-threads", "4"].map(str::to_owned));
         assert_eq!(EnsembleArgs::parse(&flags).unwrap().search_workers, 4);
         flags.extend(["--ensemble-workers", "2"].map(str::to_owned));
         assert_eq!(EnsembleArgs::parse(&flags).unwrap().search_workers, 2);

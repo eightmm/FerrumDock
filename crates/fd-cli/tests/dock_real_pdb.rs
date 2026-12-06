@@ -1594,7 +1594,7 @@ fn dock_3ptb_multiseed_matches_solo_cpu() {
         (&dir_ms, vec!["--seeds", "42,43"]),
         (
             &dir_num,
-            vec!["--seed", "42", "--num-seeds", "2", "--cpu", "2"],
+            vec!["--seed", "42", "--num-seeds", "2", "--cpu-threads", "2"],
         ),
     ] {
         let mut args = common(out);
