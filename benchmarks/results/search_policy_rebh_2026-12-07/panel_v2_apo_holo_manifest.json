@@ -1,0 +1,172 @@
+{
+  "schema": "fd-panel-v2-apo-holo-1",
+  "rights_default": "RCSB PDB / wwPDB CC0 1.0 Public Domain Dedication (https://www.rcsb.org/pages/usage-policy)",
+  "count_admissible": 3,
+  "count_excluded": 14,
+  "pairs": [
+    {
+      "pair_id": "apo_2ptn_3ptb",
+      "apo_pdb_id": "2PTN",
+      "apo_url": "https://files.rcsb.org/download/2PTN.pdb",
+      "apo_raw_pdb_sha256": "aa8551e6c6396a9cba3c677a95b18fd098b860d9f7eb1c355be726cfc2049cec",
+      "apo_downloaded_utc": "2026-12-06T16:29:22Z",
+      "apo_resolution_angstrom": 1.55,
+      "holo_target_id": "3ptb",
+      "holo_split": "dev",
+      "rights": "RCSB PDB / wwPDB CC0 1.0 Public Domain Dedication (https://www.rcsb.org/pages/usage-policy)",
+      "notes": "Apo bovine trypsin -> holo 3ptb (benzamidine)",
+      "ca_pairs_aligned": 223,
+      "ca_alignment_rmsd_angstrom": 0.0961,
+      "chain_map": {
+        "A": "A"
+      },
+      "apo_crystal_ligand_scores": {
+        "vina": {
+          "intermolecular": -4.746024629194,
+          "intramolecular": -0.043508805299,
+          "search_objective": -4.789533434493,
+          "reported_score": -4.483896065221
+        },
+        "vinardo": {
+          "intermolecular": -4.796392290774,
+          "intramolecular": -0.087813825969,
+          "search_objective": -4.884206116743,
+          "reported_score": -4.53148186117
+        }
+      }
+    },
+    {
+      "pair_id": "apo_1ca2_1if7",
+      "apo_pdb_id": "1CA2",
+      "apo_url": "https://files.rcsb.org/download/1CA2.pdb",
+      "apo_raw_pdb_sha256": "b2bcf8ff9c56d33f5285af13f34a011840b953b2d184af6b6222d532d3f60b17",
+      "apo_downloaded_utc": "2026-12-07T10:09:18Z",
+      "apo_resolution_angstrom": 2.0,
+      "holo_target_id": "1if7",
+      "holo_split": "dev",
+      "rights": "RCSB PDB / wwPDB CC0 1.0 Public Domain Dedication (https://www.rcsb.org/pages/usage-policy)",
+      "notes": "Apo carbonic anhydrase II -> holo 1if7",
+      "ca_pairs_aligned": 256,
+      "ca_alignment_rmsd_angstrom": 0.2208,
+      "chain_map": {
+        "A": "A"
+      },
+      "apo_crystal_ligand_scores": {
+        "vina": {
+          "intermolecular": -8.060349618363,
+          "intramolecular": -0.047098992877,
+          "search_objective": -8.10744861124,
+          "reported_score": -5.840875381969
+        },
+        "vinardo": {
+          "intermolecular": -6.113377881213,
+          "intramolecular": 0.119236503375,
+          "search_objective": -5.994141377837,
+          "reported_score": -4.430016073459
+        }
+      }
+    },
+    {
+      "pair_id": "apo_1lvy_1elb",
+      "apo_pdb_id": "1LVY",
+      "apo_url": "https://files.rcsb.org/download/1LVY.pdb",
+      "apo_raw_pdb_sha256": "c4be5f8edc2932b57497a73b34a27455e71019adf73aa5d9e28c1b81957bc813",
+      "apo_downloaded_utc": "2026-12-07T10:09:19Z",
+      "apo_resolution_angstrom": 1.87,
+      "holo_target_id": "1elb",
+      "holo_split": "dev",
+      "rights": "RCSB PDB / wwPDB CC0 1.0 Public Domain Dedication (https://www.rcsb.org/pages/usage-policy)",
+      "notes": "Apo elastase -> holo 1elb",
+      "ca_pairs_aligned": 240,
+      "ca_alignment_rmsd_angstrom": 0.1983,
+      "chain_map": {
+        "A": "A"
+      },
+      "apo_crystal_ligand_scores": {
+        "vina": {
+          "intermolecular": -4.586763637353,
+          "intramolecular": -1.016511569982,
+          "search_objective": -5.603275207335,
+          "reported_score": -2.563569193864
+        },
+        "vinardo": {
+          "intermolecular": -1.386893333949,
+          "intramolecular": -1.845888949469,
+          "search_objective": -3.232782283419,
+          "reported_score": -0.775142847374
+        }
+      }
+    }
+  ],
+  "exclusions": [
+    {
+      "pair_id": "apo_1s0q_3ptb",
+      "apo_pdb": "1S0Q",
+      "reason": "apo contains 84 altloc records"
+    },
+    {
+      "pair_id": "apo_1swa_1stp",
+      "apo_pdb": "1SWA",
+      "reason": "CA alignment RMSD 17.86 > 2.5 A"
+    },
+    {
+      "pair_id": "apo_3ry1_1stp",
+      "apo_pdb": "3RY1",
+      "reason": "CA alignment RMSD 17.99 > 2.5 A"
+    },
+    {
+      "pair_id": "apo_1hcl_1h1p",
+      "apo_pdb": "1HCL",
+      "reason": "CA alignment RMSD 4.39 > 2.5 A"
+    },
+    {
+      "pair_id": "apo_1pw2_1h1q",
+      "apo_pdb": "1PW2",
+      "reason": "CA alignment RMSD 4.37 > 2.5 A"
+    },
+    {
+      "pair_id": "apo_2hnp_1c83",
+      "apo_pdb": "2HNP",
+      "reason": "resolution 2.85 > 2.50 A"
+    },
+    {
+      "pair_id": "apo_1t48_1c86",
+      "apo_pdb": "1T48",
+      "reason": "CA alignment RMSD 3.07 > 2.5 A"
+    },
+    {
+      "pair_id": "apo_2cba_1g52",
+      "apo_pdb": "2CBA",
+      "reason": "apo contains 40 altloc records"
+    },
+    {
+      "pair_id": "apo_1l3f_1tlp",
+      "apo_pdb": "1L3F",
+      "reason": "prep/cli failed: "
+    },
+    {
+      "pair_id": "apo_1hsi_1hsg",
+      "apo_pdb": "1HSI",
+      "reason": "CA alignment RMSD 6.89 > 2.5 A"
+    },
+    {
+      "pair_id": "apo_2hb4_1hpx",
+      "apo_pdb": "2HB4",
+      "reason": "insufficient CA alignment pairs (97, chains=1/2)"
+    },
+    {
+      "pair_id": "apo_1d1g_1drj",
+      "apo_pdb": "1D1G",
+      "reason": "insufficient CA alignment pairs (0, chains=0/1)"
+    },
+    {
+      "pair_id": "apo_1yes_1uy6",
+      "reason": "holo 1uy6 not in panel_v2"
+    },
+    {
+      "pair_id": "apo_1l6j_1pph",
+      "apo_pdb": "1L6J",
+      "reason": "insufficient CA alignment pairs (0, chains=0/1)"
+    }
+  ]
+}

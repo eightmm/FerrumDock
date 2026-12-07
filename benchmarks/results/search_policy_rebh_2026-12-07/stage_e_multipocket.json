@@ -1,0 +1,338 @@
+{
+  "title": "Stage E: Multi-Pocket Selection Benchmark (10 Targets x 3 Poses-Budget Arms x 20 Seeds)",
+  "arm_stats": {
+    "multipocket_3x6_18starts": {
+      "n_targets": 10,
+      "total_runs": 200,
+      "total_failures": 0,
+      "mean_direct_top1": 0.16,
+      "direct_top1_boot_ci95": [
+        0.05,
+        0.28
+      ],
+      "mean_primary_pocket_rate": 0.975,
+      "mean_evaluations": 29523.355,
+      "mean_wall_s": 3.816378750540025
+    },
+    "single_pocket_18starts": {
+      "n_targets": 10,
+      "total_runs": 200,
+      "total_failures": 0,
+      "mean_direct_top1": 0.35000000000000003,
+      "direct_top1_boot_ci95": [
+        0.16999999999999998,
+        0.5549999999999999
+      ],
+      "mean_primary_pocket_rate": 1.0,
+      "mean_evaluations": 28782.329999999998,
+      "mean_wall_s": 2.2830158390683932
+    },
+    "single_pocket_6starts": {
+      "n_targets": 10,
+      "total_runs": 200,
+      "total_failures": 0,
+      "mean_direct_top1": 0.18500000000000003,
+      "direct_top1_boot_ci95": [
+        0.05500000000000001,
+        0.34
+      ],
+      "mean_primary_pocket_rate": 1.0,
+      "mean_evaluations": 9626.52,
+      "mean_wall_s": 1.8013866729455188
+    }
+  },
+  "paired_contrasts": {
+    "multipocket_3x6_vs_single_18": {
+      "n": 10,
+      "mean_diff": -0.19,
+      "median_diff": -0.15000000000000002,
+      "bootstrap_ci95": [
+        -0.275,
+        -0.11499999999999999
+      ],
+      "wins": 0,
+      "ties": 1,
+      "losses": 9,
+      "sign_p": 0.00390625,
+      "wilcoxon_p": 0.00390625,
+      "wilcoxon_pratt_p": 0.00390625
+    },
+    "multipocket_3x6_vs_single_6": {
+      "n": 10,
+      "mean_diff": -0.025,
+      "median_diff": 0.0,
+      "bootstrap_ci95": [
+        -0.07499999999999998,
+        0.02
+      ],
+      "wins": 2,
+      "ties": 4,
+      "losses": 4,
+      "sign_p": 0.6875,
+      "wilcoxon_p": 0.3125,
+      "wilcoxon_pratt_p": 0.34375
+    }
+  },
+  "per_target": {
+    "10gs": {
+      "multipocket_3x6_18starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.0,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 29263.6,
+        "mean_wall_s": 4.385475308902096
+      },
+      "single_pocket_18starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.0,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 29318.9,
+        "mean_wall_s": 2.535031714712386
+      },
+      "single_pocket_6starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.0,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 9788.85,
+        "mean_wall_s": 1.9440406969486503
+      }
+    },
+    "1hsg": {
+      "multipocket_3x6_18starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.0,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 27409.05,
+        "mean_wall_s": 4.146163480851101
+      },
+      "single_pocket_18starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.15,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 24630.7,
+        "mean_wall_s": 2.8181132017605703
+      },
+      "single_pocket_6starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.0,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 8260.35,
+        "mean_wall_s": 2.02730914685817
+      }
+    },
+    "1hpx": {
+      "multipocket_3x6_18starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.0,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 27260.2,
+        "mean_wall_s": 4.425517112994567
+      },
+      "single_pocket_18starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.05,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 26150.5,
+        "mean_wall_s": 3.0317713488504525
+      },
+      "single_pocket_6starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.05,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 8802.05,
+        "mean_wall_s": 2.108072984503815
+      }
+    },
+    "1jla": {
+      "multipocket_3x6_18starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.45,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 29387.55,
+        "mean_wall_s": 3.3513152957486456
+      },
+      "single_pocket_18starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.9,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 27461.4,
+        "mean_wall_s": 2.0527552950050447
+      },
+      "single_pocket_6starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.6,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 9265.75,
+        "mean_wall_s": 1.6838474293501349
+      }
+    },
+    "1stp": {
+      "multipocket_3x6_18starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.5,
+        "primary_pocket_rate": 0.9,
+        "mean_evaluations": 30694.2,
+        "mean_wall_s": 3.322062133051804
+      },
+      "single_pocket_18starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.85,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 29317.55,
+        "mean_wall_s": 1.8834154947486241
+      },
+      "single_pocket_6starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.65,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 9782.9,
+        "mean_wall_s": 1.7613125814445083
+      }
+    },
+    "1c83": {
+      "multipocket_3x6_18starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.05,
+        "primary_pocket_rate": 0.9,
+        "mean_evaluations": 32153.75,
+        "mean_wall_s": 3.2149625282530905
+      },
+      "single_pocket_18starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.15,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 31899.15,
+        "mean_wall_s": 1.7107171047508019
+      },
+      "single_pocket_6starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.05,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 10682.65,
+        "mean_wall_s": 1.5399430754012429
+      }
+    },
+    "1etr": {
+      "multipocket_3x6_18starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.0,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 28645.3,
+        "mean_wall_s": 4.282059985448723
+      },
+      "single_pocket_18starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.15,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 29527.9,
+        "mean_wall_s": 2.6777969603572274
+      },
+      "single_pocket_6starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.05,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 9810.7,
+        "mean_wall_s": 2.0479324427520624
+      }
+    },
+    "2p16": {
+      "multipocket_3x6_18starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.25,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 30522.55,
+        "mean_wall_s": 3.4846123124996664
+      },
+      "single_pocket_18starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.45,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 30141.15,
+        "mean_wall_s": 2.015850969357416
+      },
+      "single_pocket_6starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.15,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 10034.15,
+        "mean_wall_s": 1.581763620552374
+      }
+    },
+    "1az8": {
+      "multipocket_3x6_18starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.3,
+        "primary_pocket_rate": 0.95,
+        "mean_evaluations": 29526.3,
+        "mean_wall_s": 3.7419678955484414
+      },
+      "single_pocket_18starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.6,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 29035.9,
+        "mean_wall_s": 1.913056659940048
+      },
+      "single_pocket_6starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.25,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 9746.85,
+        "mean_wall_s": 1.557031044541509
+      }
+    },
+    "1v0p": {
+      "multipocket_3x6_18starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.05,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 30371.05,
+        "mean_wall_s": 3.8096514521021163
+      },
+      "single_pocket_18starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.2,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 30340.15,
+        "mean_wall_s": 2.1916496412013657
+      },
+      "single_pocket_6starts": {
+        "n_seeds": 20,
+        "failures": 0,
+        "direct_top1_rate": 0.05,
+        "primary_pocket_rate": 1.0,
+        "mean_evaluations": 10090.95,
+        "mean_wall_s": 1.7626137071027188
+      }
+    }
+  }
+}

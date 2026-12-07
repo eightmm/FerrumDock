@@ -1,0 +1,260 @@
+{
+  "title": "Stage E: Apo/Holo Aligned Cross-Docking Stratum",
+  "count_admissible": 3,
+  "count_excluded": 14,
+  "pairs": [
+    {
+      "pair_id": "apo_2ptn_3ptb",
+      "apo_pdb_id": "2PTN",
+      "holo_target_id": "3ptb",
+      "ca_pairs_aligned": 223,
+      "ca_alignment_rmsd_angstrom": 0.0961,
+      "arms": {
+        "mc-chains-v1": {
+          "apo_direct_top1": 1.0,
+          "holo_direct_top1": 0.9333333333333333,
+          "delta_apo_minus_holo_top1": 0.06666666666666665,
+          "apo_direct_top9": 1.0,
+          "holo_direct_top9": 0.9333333333333333,
+          "apo_failures": 0,
+          "holo_failures": 0
+        },
+        "lga-v1": {
+          "apo_direct_top1": 0.8666666666666667,
+          "holo_direct_top1": 0.9666666666666667,
+          "delta_apo_minus_holo_top1": -0.09999999999999998,
+          "apo_direct_top9": 0.8666666666666667,
+          "holo_direct_top9": 1.0,
+          "apo_failures": 0,
+          "holo_failures": 0
+        },
+        "csa-v1": {
+          "apo_direct_top1": 1.0,
+          "holo_direct_top1": 0.9666666666666667,
+          "delta_apo_minus_holo_top1": 0.033333333333333326,
+          "apo_direct_top9": 1.0,
+          "holo_direct_top9": 0.9666666666666667,
+          "apo_failures": 0,
+          "holo_failures": 0
+        },
+        "rebh_noswap": {
+          "apo_direct_top1": 1.0,
+          "holo_direct_top1": 0.9333333333333333,
+          "delta_apo_minus_holo_top1": 0.06666666666666665,
+          "apo_direct_top9": 1.0,
+          "holo_direct_top9": 0.9333333333333333,
+          "apo_failures": 0,
+          "holo_failures": 0
+        },
+        "rebh_swap": {
+          "apo_direct_top1": 0.9666666666666667,
+          "holo_direct_top1": 0.9666666666666667,
+          "delta_apo_minus_holo_top1": 0.0,
+          "apo_direct_top9": 0.9666666666666667,
+          "holo_direct_top9": 0.9666666666666667,
+          "apo_failures": 0,
+          "holo_failures": 0
+        }
+      }
+    },
+    {
+      "pair_id": "apo_1ca2_1if7",
+      "apo_pdb_id": "1CA2",
+      "holo_target_id": "1if7",
+      "ca_pairs_aligned": 256,
+      "ca_alignment_rmsd_angstrom": 0.2208,
+      "arms": {
+        "mc-chains-v1": {
+          "apo_direct_top1": 0.0,
+          "holo_direct_top1": 0.1,
+          "delta_apo_minus_holo_top1": -0.1,
+          "apo_direct_top9": 0.23333333333333334,
+          "holo_direct_top9": 0.23333333333333334,
+          "apo_failures": 0,
+          "holo_failures": 0
+        },
+        "lga-v1": {
+          "apo_direct_top1": 0.0,
+          "holo_direct_top1": 0.0,
+          "delta_apo_minus_holo_top1": 0.0,
+          "apo_direct_top9": 0.36666666666666664,
+          "holo_direct_top9": 0.5,
+          "apo_failures": 0,
+          "holo_failures": 0
+        },
+        "csa-v1": {
+          "apo_direct_top1": 0.0,
+          "holo_direct_top1": 0.03333333333333333,
+          "delta_apo_minus_holo_top1": -0.03333333333333333,
+          "apo_direct_top9": 0.2,
+          "holo_direct_top9": 0.5666666666666667,
+          "apo_failures": 0,
+          "holo_failures": 0
+        },
+        "rebh_noswap": {
+          "apo_direct_top1": 0.0,
+          "holo_direct_top1": 0.1,
+          "delta_apo_minus_holo_top1": -0.1,
+          "apo_direct_top9": 0.13333333333333333,
+          "holo_direct_top9": 0.3,
+          "apo_failures": 0,
+          "holo_failures": 0
+        },
+        "rebh_swap": {
+          "apo_direct_top1": 0.0,
+          "holo_direct_top1": 0.1,
+          "delta_apo_minus_holo_top1": -0.1,
+          "apo_direct_top9": 0.06666666666666667,
+          "holo_direct_top9": 0.3333333333333333,
+          "apo_failures": 0,
+          "holo_failures": 0
+        }
+      }
+    },
+    {
+      "pair_id": "apo_1lvy_1elb",
+      "apo_pdb_id": "1LVY",
+      "holo_target_id": "1elb",
+      "ca_pairs_aligned": 240,
+      "ca_alignment_rmsd_angstrom": 0.1983,
+      "arms": {
+        "mc-chains-v1": {
+          "apo_direct_top1": 0.0,
+          "holo_direct_top1": 0.0,
+          "delta_apo_minus_holo_top1": 0.0,
+          "apo_direct_top9": 0.0,
+          "holo_direct_top9": 0.0,
+          "apo_failures": 0,
+          "holo_failures": 0
+        },
+        "lga-v1": {
+          "apo_direct_top1": 0.0,
+          "holo_direct_top1": 0.0,
+          "delta_apo_minus_holo_top1": 0.0,
+          "apo_direct_top9": 0.0,
+          "holo_direct_top9": 0.0,
+          "apo_failures": 0,
+          "holo_failures": 0
+        },
+        "csa-v1": {
+          "apo_direct_top1": 0.0,
+          "holo_direct_top1": 0.0,
+          "delta_apo_minus_holo_top1": 0.0,
+          "apo_direct_top9": 0.0,
+          "holo_direct_top9": 0.0,
+          "apo_failures": 0,
+          "holo_failures": 0
+        },
+        "rebh_noswap": {
+          "apo_direct_top1": 0.0,
+          "holo_direct_top1": 0.0,
+          "delta_apo_minus_holo_top1": 0.0,
+          "apo_direct_top9": 0.0,
+          "holo_direct_top9": 0.0,
+          "apo_failures": 0,
+          "holo_failures": 0
+        },
+        "rebh_swap": {
+          "apo_direct_top1": 0.0,
+          "holo_direct_top1": 0.0,
+          "delta_apo_minus_holo_top1": 0.0,
+          "apo_direct_top9": 0.0,
+          "holo_direct_top9": 0.0,
+          "apo_failures": 0,
+          "holo_failures": 0
+        }
+      }
+    }
+  ],
+  "cuda_mc_pairs": [
+    {
+      "pair_id": "apo_2ptn_3ptb",
+      "holo_target_id": "3ptb",
+      "apo_cuda_mc_top1": 0.9,
+      "holo_cuda_mc_top1": 0.8666666666666667
+    },
+    {
+      "pair_id": "apo_1ca2_1if7",
+      "holo_target_id": "1if7",
+      "apo_cuda_mc_top1": 0.0,
+      "holo_cuda_mc_top1": 0.06666666666666667
+    },
+    {
+      "pair_id": "apo_1lvy_1elb",
+      "holo_target_id": "1elb",
+      "apo_cuda_mc_top1": 0.0,
+      "holo_cuda_mc_top1": 0.0
+    }
+  ],
+  "exclusions": [
+    {
+      "pair_id": "apo_1s0q_3ptb",
+      "apo_pdb": "1S0Q",
+      "reason": "apo contains 84 altloc records"
+    },
+    {
+      "pair_id": "apo_1swa_1stp",
+      "apo_pdb": "1SWA",
+      "reason": "CA alignment RMSD 17.86 > 2.5 A"
+    },
+    {
+      "pair_id": "apo_3ry1_1stp",
+      "apo_pdb": "3RY1",
+      "reason": "CA alignment RMSD 17.99 > 2.5 A"
+    },
+    {
+      "pair_id": "apo_1hcl_1h1p",
+      "apo_pdb": "1HCL",
+      "reason": "CA alignment RMSD 4.39 > 2.5 A"
+    },
+    {
+      "pair_id": "apo_1pw2_1h1q",
+      "apo_pdb": "1PW2",
+      "reason": "CA alignment RMSD 4.37 > 2.5 A"
+    },
+    {
+      "pair_id": "apo_2hnp_1c83",
+      "apo_pdb": "2HNP",
+      "reason": "resolution 2.85 > 2.50 A"
+    },
+    {
+      "pair_id": "apo_1t48_1c86",
+      "apo_pdb": "1T48",
+      "reason": "CA alignment RMSD 3.07 > 2.5 A"
+    },
+    {
+      "pair_id": "apo_2cba_1g52",
+      "apo_pdb": "2CBA",
+      "reason": "apo contains 40 altloc records"
+    },
+    {
+      "pair_id": "apo_1l3f_1tlp",
+      "apo_pdb": "1L3F",
+      "reason": "prep/cli failed: "
+    },
+    {
+      "pair_id": "apo_1hsi_1hsg",
+      "apo_pdb": "1HSI",
+      "reason": "CA alignment RMSD 6.89 > 2.5 A"
+    },
+    {
+      "pair_id": "apo_2hb4_1hpx",
+      "apo_pdb": "2HB4",
+      "reason": "insufficient CA alignment pairs (97, chains=1/2)"
+    },
+    {
+      "pair_id": "apo_1d1g_1drj",
+      "apo_pdb": "1D1G",
+      "reason": "insufficient CA alignment pairs (0, chains=0/1)"
+    },
+    {
+      "pair_id": "apo_1yes_1uy6",
+      "reason": "holo 1uy6 not in panel_v2"
+    },
+    {
+      "pair_id": "apo_1l6j_1pph",
+      "apo_pdb": "1L6J",
+      "reason": "insufficient CA alignment pairs (0, chains=0/1)"
+    }
+  ]
+}
