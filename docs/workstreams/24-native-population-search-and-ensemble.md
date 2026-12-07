@@ -1,7 +1,9 @@
 # WS24 — Native CUDA population search and end-to-end batching
 
-Status: implementation contract, baseline 6d4ee052. Owner wants all
-classical native computational paths through FerrumScore on cuda-oxide.
+G03 introduced opt-in resident CSA. The G04 candidate adds opt-in resident
+LGA for prepared-pair docking on 64-bit Linux. The evidence below describes
+the tested builds and workloads. The original implementation contract started
+at `6d4ee052`.
 Build on #23 WS04, #24 WS05, #25 WS06, #44 WS20, #29, #32, #34, #36,
 #38 and existing main, not a second scheduler or search engine.
 No C++ return, external AI adapter or CAL-01..08 data/fitting. Host
@@ -10,12 +12,12 @@ CPU energy/gradient/optimizer execution.
 
 ## Evidence and concrete gaps
 
-- main has CLI dock/screen mc/lga/csa through run_strategy; CUDA LGA and
-  CSA currently host controllers dispatch local optimizer batches and LGA
-  energy-only offspring evaluation. LGA default local-search rate 0.25.
-  --resident-mc supports only MC opt00/01. It rejects explicit starts;
-  CUDA explicit-start ensemble uses host MC opt00, serial pair/start
-  orchestration. CPU Halton/precondition/restraints are opt-in only.
+- `dock` and `screen` retain host-controlled MC, CSA and LGA paths. For
+  prepared pairs, `dock --resident-csa` or `dock --resident-lga` selects native
+  CUDA search with Vina or Vinardo grids, thread-per-pose `opt00`, direct RMSD
+  and seeded Halton starts. Each seed has independent population state and
+  shares the receptor grid. CUDA MC retains its existing `--resident-mc` path.
+  [CLI options and artifacts](../cli-and-artifacts.md#population-diversity-on-cuda)
 - FD009 auto strategy report: historical 84-run Blackwell pilot, CSA
   host+GPU BFGS Top-1 9/12, Top-9 12/12, mean wall 7.69 s vs host MC
   8/12, 10/12, 14.36 s; nearly equal total evals 4.35M/4.38M.
@@ -193,6 +195,74 @@ No hidden fallback from resident to host if explicitly requested.
 Port opt00 first, opt01 only where supported and measured; not every
 optimizer/profile combination as a recommended default.
 
+### G04 verification (2026-12-07)
+
+Native LGA ran slower than host-controlled CUDA LGA on both measured devices
+and remains opt-in. The next G04 optimization targets the population and
+archive update kernel, which accounted for 84–93% of native search-kernel
+time in the matched 1STP traces.
+
+- `dock --resident-lga` uses the 0.25 local-search rate and runs ordered
+  cohort preparation, local or value-only evaluation, settlement, accepted
+  pose replay and the population/archive update on the CUDA owner stream.
+  It reserves a logical cohort before dispatch and records actual joint and
+  value-only work separately. Failure records keep any verified work and
+  identify incomplete totals as lower bounds. The manifest records
+  `resident-lga`, the device PCG64 policy and thread-per-pose mapping. It emits
+  `null` for unavailable convergence and truncation classifications.
+  [CLI contract](../cli-and-artifacts.md#population-diversity-on-cuda)
+- The pinned cuda-oxide build and `ptxas` accepted all six G04 entries in the
+  tested PTX 7.0 bundle targeting `sm_75`. The measured bundle manifest records
+  device-source SHA-256 `fa02c0ef44dcbf1d07aa3562d98c2d8d345b29aff8fb258c34f6e44ea3f72e79`
+  and PTX SHA-256 `717a66754b7c617d25962e663eabe3de38ad04ef43abfdba732650a17f469995`.
+  The generated PTX differs from the job 2624 bundle only by trailing blanks
+  on 21 instruction lines. Both forms assemble to byte-identical cubins at
+  `sm_75`, `sm_89` and `sm_120`.
+  Jobs 2635 and 2636 passed five live and provenance tests each on the final
+  bundle.
+  [Bundle manifest](../../kernels/rust-ptx/manifest.json)
+- Jobs 2625 and 2626 each passed 12 selected native and CUDA regression tests
+  and four Vina CPU/native LGA fixture pairs on the RTX 5070 Ti (CC 12.0)
+  and RTX 4070 Ti SUPER (CC 8.9) with driver 595.99.02. Both also completed driver occupancy queries and Nsight Systems
+  traces. The mixed-work live test verifies ordered explicit starts,
+  local and value-only budgets and chunk invariance. The job exit code 1
+  comes from the legacy host CLI arms, which rejected Halton in that mode.
+  Corrected random-start host CLI smoke jobs 2630 and 2631 passed all four
+  fixtures each. [Live LGA test](../../crates/fd-cuda/tests/native_lga_live.rs)
+- Jobs 2628 and 2629 completed the matched-start 1STP pilot at rate 0.25.
+  CPU, host-controlled CUDA and native CUDA each completed two measured
+  seeds at 32,768 actual joint-plus-value evaluations and one 2,048-evaluation
+  warm-up per device. The measured runs shared cohort digests and reported
+  exact effort. Median paired prepared search plus selection took about
+  13× as long on native CUDA as on hosted CUDA on the 5070 Ti and about 5×
+  as long on the 4070 Ti SUPER in this two-seed pilot.
+- Full-panel jobs 2632 and 2633 lost access to the original fixture directory
+  after loading 10GS. Jobs 2637 and 2638 reran missing cohorts against a
+  snapshot with all 144 hashes matched to the frozen fixtures. Audit job
+  2649 verified 24 targets and all 480 paired cohorts per arm and device.
+  CPU used the exact 32,768-call cap in 479 cohorts. Host and native CUDA
+  each reached the cap in 478. The remaining cohorts stopped with exact
+  receipts after failing to initialize a feasible population. All planned
+  cohorts counted toward quality. Within each arm, the two devices produced
+  identical serialized candidate and quality records for all 480 cohorts.
+  At direct receptor-frame RMSD ≤ 2 Å, top-1 and top-9 successes were 149 and
+  177 for CPU, 148 and 177 for host CUDA, and 139 and 165 for native CUDA.
+  The paired top-1 difference for native versus host CUDA
+  was −1.88 percentage points (pointwise 95% CI [−4.79, +0.63]).
+- Across 478 paired exact-work rows per device, the median ratio of native to
+  host CUDA time was 3.24× on the RTX 4070 Ti SUPER and 7.48× on the RTX 5070 Ti.
+  Relative to CPU, it was 9.70× and 30.16×, respectively. Timing covers warm
+  prepared search and final candidate selection when present. Matched 1STP
+  seed 42 traces (jobs 2651 and 2652) attributed 93.1% on the 5070 Ti and
+  84.1% on the 4070 Ti SUPER to the population and archive update. The paired
+  panel holds the logical evaluation cap and local-search rate fixed. The
+  host CUDA and CPU value-evaluation routes compute derivatives internally.
+  [Matched panel example](../../crates/fd-cli/examples/search_policy_bench.rs)
+- On the historical combined candidate, pinned Rust 1.85.1 formatting and
+  strict workspace Clippy passed. The workspace test command passed 957
+  tests with 76 ignored across 87 suites. FD-009 example checks, CLI help/status and the 69 Python
+  benchmark policy tests passed.
+
 ## G05 — Real heterogeneous docking and ensemble integration
 
 Connect RaggedLocalOptWorkspace to the existing StreamingPipeline/
@@ -250,5 +320,6 @@ reconcile actual files and tests rather than merge stale plans wholesale.
 Order G01 -> G02 -> G03 -> G04 -> G05 -> G06, while independent
 profile/CPU oracle tests proceed. Coordinate device ABI with WS21/AD4/
 FerrumScore; shared native scorer kernels must support declared profiles
-without separate search algorithm copies. This RFC is not an implemented
-resident CSA/LGA or measured ensemble acceleration.
+without separate search algorithm copies. The evidence above covers
+resident prepared pairs. G05 and G06 retain the heterogeneous search,
+ensemble and scaling qualification gates.

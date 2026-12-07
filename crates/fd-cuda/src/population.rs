@@ -5,6 +5,15 @@ use crate::{CudaError, GpuReceptorGrid, PairBatchTiming};
 pub(crate) mod resident_abi;
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub(crate) mod lga;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub use lga::{
+    estimate_resident_lga_device_bytes, run_resident_lga, ResidentLgaAccounting,
+    ResidentLgaCandidate, ResidentLgaFailure, ResidentLgaOptions, ResidentLgaResult,
+    ResidentLgaStop, ResidentLgaTiming, ResidentLgaWork,
+};
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 mod resident_csa;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 mod resident_layout;

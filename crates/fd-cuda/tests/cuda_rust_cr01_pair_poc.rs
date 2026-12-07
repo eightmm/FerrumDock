@@ -61,6 +61,12 @@ fn rust_ptx_and_manifest_provenance() {
         "fd_population_csa_prepare_accepted_f64",
         "fd_population_csa_prepare_round_f32",
         "fd_population_csa_settle_opt00",
+        "fd_population_lga_materialize_value_f32",
+        "fd_population_lga_prepare_generation_f32",
+        "fd_population_lga_replay_accepted_f32",
+        "fd_population_lga_settle_opt00",
+        "fd_population_lga_update_opt00",
+        "fd_vina_population_lga_value_thread_f32",
     ] {
         assert!(
             ptx_text.contains(&format!(".visible .entry {entry}(")),
@@ -143,6 +149,32 @@ fn rust_ptx_and_manifest_provenance() {
             6,
             &[".u32", ".u64", ".u64"][..],
         ),
+        (
+            "fd_population_lga_materialize_value_f32",
+            11,
+            &[".u32", ".u32", ".u32"][..],
+        ),
+        (
+            "fd_population_lga_prepare_generation_f32",
+            23,
+            &[".u32", ".u32", ".u32", ".u64"][..],
+        ),
+        (
+            "fd_population_lga_replay_accepted_f32",
+            23,
+            &[".u32", ".u32", ".u32", ".u32", ".u64"][..],
+        ),
+        (
+            "fd_population_lga_settle_opt00",
+            8,
+            &[".u32", ".u64", ".u64"][..],
+        ),
+        ("fd_population_lga_update_opt00", 22, &[".u64", ".u64"][..]),
+        (
+            "fd_vina_population_lga_value_thread_f32",
+            10,
+            &[".u32", ".u32", ".u32", ".u32"][..],
+        ),
     ] {
         let parameters = ptx_text
             .split_once(&format!(".visible .entry {entry}("))
@@ -188,6 +220,14 @@ fn rust_ptx_and_manifest_provenance() {
         "src/population_bank_device.rs",
         "src/population_csa.rs",
         "src/population_csa_moves.rs",
+        "src/population_lga.rs",
+        "src/population_lga_geometry.rs",
+        "src/population_lga_moves.rs",
+        "src/population_lga_prepare.rs",
+        "src/population_lga_settle.rs",
+        "src/population_lga_update.rs",
+        "src/population_lga_update_device.rs",
+        "src/population_lga_value.rs",
         "src/population_prepare.rs",
         "src/population_rng.rs",
         "src/population_settle.rs",
@@ -239,6 +279,9 @@ fn rust_ptx_fp64_is_limited_to_grid_build_population_policy_and_cold_angles() {
                 || entry.starts_with("fd_population_csa_bank_update_f64(")
                 || entry.starts_with("fd_population_csa_prepare_accepted_f64(")
                 || entry.starts_with("fd_population_csa_prepare_round_f32(")
+                || entry.starts_with("fd_population_lga_prepare_generation_f32(")
+                || entry.starts_with("fd_population_lga_replay_accepted_f32(")
+                || entry.starts_with("fd_population_lga_update_opt00(")
                 || entry.starts_with("fd_vina_build_grid_f32(")
                 || entry.starts_with("fd_vina_build_grid_checked_f32(");
         } else if line.starts_with(".func ") {
@@ -248,7 +291,10 @@ fn rust_ptx_fp64_is_limited_to_grid_build_population_policy_and_cold_angles() {
                 || line.contains(" fd_cuda_kernels__population_csa__bank_offer(")
                 || line
                     .contains(" fd_cuda_kernels__population_csa_moves__CsaStreams__plan_parents(")
-                || line.contains(" fd_cuda_kernels__population_prepare__apply_move(");
+                || line.contains(" fd_cuda_kernels__population_prepare__apply_move(")
+                || line.contains(" fd_cuda_kernels__population_lga_prepare__Inputs__")
+                || line.contains("fd_cuda_kernels21population_lga_update")
+                || line.contains("fd_cuda_kernels28population_lga_update_device");
         } else if line == "}" {
             allow_fp64 = false;
         }

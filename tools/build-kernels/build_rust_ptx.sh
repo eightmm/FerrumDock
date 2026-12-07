@@ -75,42 +75,50 @@ grep -q "^\.target ${TARGET_ARCH}$" "${GENERATED_PTX}" || {
     echo "error: generated PTX missing .target ${TARGET_ARCH}" >&2
     exit 1
 }
-for entry in \
-    fd_vina_pair_batch_f32 \
-    fd_direct_pose_energy_f32 \
-    fd_ad4_direct_atoms_f32 \
-    fd_ferrum_s0_atoms_f32 \
-    fd_vina_grid_pose_thread_f32 \
-    fd_vina_grid_pose_block_f32 \
-    fd_vina_grid_pose_warp_f32 \
-    fd_vina_build_grid_f32 \
-    fd_vina_build_grid_checked_f32 \
-    fd_vina_local_opt_bfgs_thread_f32 \
-    fd_population_diversity_f64 \
-    fd_vina_local_opt_ragged_f32 \
-    fd_vina_local_opt_lbfgs_thread_f32 \
-    fd_vina_local_opt_cautious_lbfgs_thread_f32 \
-    fd_vina_local_opt_adadelta_thread_f32 \
-    fd_vina_local_opt_bfgs_block_f32 \
-    fd_vina_local_opt_bfgs_warp_f32 \
-    fd_vina_local_opt_lbfgs_block_f32 \
-    fd_vina_local_opt_lbfgs_warp_f32 \
-    fd_vina_mc_chunk_ragged_f32 \
-    fd_vina_mc_chunk_f32 \
-    fd_vina_mc_chunk_warp_f32 \
-    fd_vina_population_solve_bfgs_thread_f32 \
-    fd_population_csa_bank_update_f64 \
-    fd_population_csa_prepare_accepted_f64 \
-    fd_population_csa_prepare_round_f32 \
-    fd_population_csa_settle_opt00
-do
+ENTRY_POINTS=(
+    "fd_vina_pair_batch_f32"
+    "fd_direct_pose_energy_f32"
+    "fd_ad4_direct_atoms_f32"
+    "fd_ferrum_s0_atoms_f32"
+    "fd_vina_grid_pose_thread_f32"
+    "fd_vina_grid_pose_block_f32"
+    "fd_vina_grid_pose_warp_f32"
+    "fd_vina_build_grid_f32"
+    "fd_vina_build_grid_checked_f32"
+    "fd_vina_local_opt_bfgs_thread_f32"
+    "fd_population_diversity_f64"
+    "fd_vina_local_opt_ragged_f32"
+    "fd_vina_local_opt_lbfgs_thread_f32"
+    "fd_vina_local_opt_cautious_lbfgs_thread_f32"
+    "fd_vina_local_opt_adadelta_thread_f32"
+    "fd_vina_local_opt_bfgs_block_f32"
+    "fd_vina_local_opt_bfgs_warp_f32"
+    "fd_vina_local_opt_lbfgs_block_f32"
+    "fd_vina_local_opt_lbfgs_warp_f32"
+    "fd_vina_mc_chunk_ragged_f32"
+    "fd_vina_mc_chunk_f32"
+    "fd_vina_mc_chunk_warp_f32"
+    "fd_vina_population_solve_bfgs_thread_f32"
+    "fd_population_csa_bank_update_f64"
+    "fd_population_csa_prepare_accepted_f64"
+    "fd_population_csa_prepare_round_f32"
+    "fd_population_csa_settle_opt00"
+    "fd_population_lga_materialize_value_f32"
+    "fd_population_lga_prepare_generation_f32"
+    "fd_population_lga_replay_accepted_f32"
+    "fd_population_lga_settle_opt00"
+    "fd_population_lga_update_opt00"
+    "fd_vina_population_lga_value_thread_f32"
+)
+for entry in "${ENTRY_POINTS[@]}"; do
     grep -q "\.entry ${entry}(" "${GENERATED_PTX}" || {
         echo "error: generated PTX missing .entry ${entry}" >&2
         exit 1
     }
 done
 
-cp "${GENERATED_PTX}" "${PTX_OUT}"
+# cuda-oxide may preserve trailing blanks in device-library assembly.
+sed 's/[[:blank:]]*$//' "${GENERATED_PTX}" > "${PTX_OUT}"
 PTX_SHA256="$(sha256sum "${PTX_OUT}" | awk '{print $1}')"
 
 SOURCE_FILES=(
@@ -129,6 +137,14 @@ SOURCE_FILES=(
     "src/population_bank_device.rs"
     "src/population_csa.rs"
     "src/population_csa_moves.rs"
+    "src/population_lga.rs"
+    "src/population_lga_geometry.rs"
+    "src/population_lga_moves.rs"
+    "src/population_lga_prepare.rs"
+    "src/population_lga_settle.rs"
+    "src/population_lga_update.rs"
+    "src/population_lga_update_device.rs"
+    "src/population_lga_value.rs"
     "src/population_prepare.rs"
     "src/population_rng.rs"
     "src/population_settle.rs"
@@ -140,12 +156,15 @@ SOURCE_SHA256="$(
     cd "${KERNEL_CRATE_DIR}"
     sha256sum "${SOURCE_FILES[@]}" | sha256sum | awk '{print $1}'
 )"
-SHA_CARGO_CONFIG="$(sha256sum "${KERNEL_CRATE_DIR}/.cargo/config.toml" | awk '{print $1}')"
-SHA_CARGO_LOCK="$(sha256sum "${KERNEL_CRATE_DIR}/Cargo.lock" | awk '{print $1}')"
-SHA_CARGO_TOML="$(sha256sum "${KERNEL_CRATE_DIR}/Cargo.toml" | awk '{print $1}')"
-SHA_TOOLCHAIN="$(sha256sum "${KERNEL_CRATE_DIR}/rust-toolchain.toml" | awk '{print $1}')"
-SHA_ABI_RS="$(sha256sum "${KERNEL_CRATE_DIR}/src/abi.rs" | awk '{print $1}')"
-SHA_LIB_RS="$(sha256sum "${KERNEL_CRATE_DIR}/src/lib.rs" | awk '{print $1}')"
+ENTRY_POINT_JSON="$(printf '    "%s",\n' "${ENTRY_POINTS[@]}")"
+ENTRY_POINT_JSON="${ENTRY_POINT_JSON%,}"
+SOURCE_FILE_JSON="$(
+    cd "${KERNEL_CRATE_DIR}"
+    sha256sum "${SOURCE_FILES[@]}" | while read -r digest file; do
+        printf '    "%s": "%s",\n' "$file" "$digest"
+    done
+)"
+SOURCE_FILE_JSON="${SOURCE_FILE_JSON%,}"
 
 cat > "${MANIFEST_OUT}" <<EOF
 {
@@ -157,59 +176,14 @@ cat > "${MANIFEST_OUT}" <<EOF
   "ptx_version": "7.0",
   "target": "${TARGET_ARCH}",
   "entry_points": [
-    "fd_vina_pair_batch_f32",
-    "fd_direct_pose_energy_f32",
-    "fd_ad4_direct_atoms_f32",
-    "fd_ferrum_s0_atoms_f32",
-    "fd_vina_grid_pose_thread_f32",
-    "fd_vina_grid_pose_block_f32",
-    "fd_vina_grid_pose_warp_f32",
-    "fd_vina_build_grid_f32",
-    "fd_vina_build_grid_checked_f32",
-    "fd_vina_local_opt_bfgs_thread_f32",
-    "fd_vina_local_opt_ragged_f32",
-    "fd_population_diversity_f64",
-    "fd_vina_local_opt_lbfgs_thread_f32",
-    "fd_vina_local_opt_cautious_lbfgs_thread_f32",
-    "fd_vina_local_opt_adadelta_thread_f32",
-    "fd_vina_local_opt_bfgs_block_f32",
-    "fd_vina_local_opt_bfgs_warp_f32",
-    "fd_vina_local_opt_lbfgs_block_f32",
-    "fd_vina_local_opt_lbfgs_warp_f32",
-    "fd_vina_mc_chunk_ragged_f32",
-    "fd_vina_mc_chunk_f32",
-    "fd_vina_mc_chunk_warp_f32",
-    "fd_vina_population_solve_bfgs_thread_f32",
-    "fd_population_csa_bank_update_f64",
-    "fd_population_csa_prepare_accepted_f64",
-    "fd_population_csa_prepare_round_f32",
-    "fd_population_csa_settle_opt00"
+${ENTRY_POINT_JSON}
   ],
   "cuda_rust_commit": "${CUDA_RUST_COMMIT}",
   "rustc_version": "${RUSTC_VERSION}",
   "rustup_toolchain": "${PINNED_TOOLCHAIN}",
   "source_sha256": "${SOURCE_SHA256}",
   "source_files": {
-    ".cargo/config.toml": "${SHA_CARGO_CONFIG}",
-    "Cargo.lock": "${SHA_CARGO_LOCK}",
-    "Cargo.toml": "${SHA_CARGO_TOML}",
-    "rust-toolchain.toml": "${SHA_TOOLCHAIN}",
-    "src/abi.rs": "${SHA_ABI_RS}",
-    "src/ad4.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/ad4.rs" | cut -d' ' -f1)",
-    "src/ad4_abi.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/ad4_abi.rs" | cut -d' ' -f1)",
-    "src/ferrum.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/ferrum.rs" | cut -d' ' -f1)",
-    "src/ferrum_abi.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/ferrum_abi.rs" | cut -d' ' -f1)",
-    "src/lib.rs": "${SHA_LIB_RS}",
-    "src/population.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/population.rs" | cut -d' ' -f1)",
-    "src/population_accepted.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/population_accepted.rs" | cut -d' ' -f1)",
-    "src/population_bank_device.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/population_bank_device.rs" | cut -d' ' -f1)",
-    "src/population_csa.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/population_csa.rs" | cut -d' ' -f1)",
-    "src/population_csa_moves.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/population_csa_moves.rs" | cut -d' ' -f1)",
-    "src/population_prepare.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/population_prepare.rs" | cut -d' ' -f1)",
-    "src/population_rng.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/population_rng.rs" | cut -d' ' -f1)",
-    "src/population_settle.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/population_settle.rs" | cut -d' ' -f1)",
-    "src/population_solve.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/population_solve.rs" | cut -d' ' -f1)",
-    "src/population_work.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/population_work.rs" | cut -d' ' -f1)"
+${SOURCE_FILE_JSON}
   }
 }
 EOF

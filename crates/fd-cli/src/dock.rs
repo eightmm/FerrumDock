@@ -6,6 +6,7 @@ mod ferrum_refine;
 mod pockets;
 mod population;
 mod ragged_mc;
+mod resident_lga;
 pub(crate) use population::validate_device_diversity;
 
 use std::cell::{Cell, RefCell};
@@ -1962,6 +1963,7 @@ pub(crate) struct SearchOptIns {
     pub(crate) restraints: Option<std::sync::Arc<RestraintsFile>>,
     pub(crate) device_diversity: bool,
     pub(crate) resident_csa: bool,
+    pub(crate) resident_lga: bool,
     pub(crate) init_sampler: InitSamplerKind,
     pub(crate) precondition: PreconditionKind,
 }
@@ -2152,7 +2154,7 @@ pub(crate) fn resolve_cuda_local_opt_mapping(
 /// a failure before device execution). Uses resolved kernel-mapping labels
 /// whenever deterministic from CLI flags alone.
 fn fallback_cuda_mapping_label(cfg: &DockArgs) -> &'static str {
-    if cfg.opt_ins.resident_csa {
+    if cfg.resident_population() {
         return "thread-per-pose";
     }
     if cfg.resident_mc {
@@ -2309,13 +2311,29 @@ pub(crate) struct DockArgs {
 }
 
 impl DockArgs {
+    fn resident_population(&self) -> bool {
+        self.opt_ins.resident_csa || self.opt_ins.resident_lga
+    }
+
     fn search_execution(&self) -> &'static str {
-        if self.opt_ins.resident_csa {
+        if self.opt_ins.resident_lga {
+            resident_lga::EXECUTION
+        } else if self.opt_ins.resident_csa {
             "resident-csa"
         } else if self.resident_mc {
             "resident-mc"
         } else {
             "host-mc"
+        }
+    }
+
+    fn rng_policy(&self) -> &'static str {
+        if self.resident_population() {
+            "pcg64-device-splitmix-v1"
+        } else if self.resident_mc {
+            "pcg32-device-splitmix-v1"
+        } else {
+            "pcg64-host-v1"
         }
     }
 
@@ -2326,9 +2344,10 @@ impl DockArgs {
         if !opt00_dof_exceeds_limit(self.optimizer, active_torsions) {
             return Ok(self.optimizer);
         }
-        if self.opt_ins.resident_csa {
+        if self.resident_population() {
             return Err(usage_err(format!(
-                "--resident-csa requires ligand DOF at most {MAX_BFGS_DIMENSION} for opt00"
+                "--{} requires ligand DOF at most {MAX_BFGS_DIMENSION} for opt00",
+                self.search_execution()
             )));
         }
         if self.auto_optimizer {
@@ -2939,7 +2958,7 @@ pub(crate) struct HomogeneousBatchKey {
     scoring: &'static str,
     optimizer: &'static str,
     cuda_mapping: &'static str,
-    resident_mc: bool,
+    search_execution: &'static str,
     explicit_starts: bool,
     device_diversity: bool,
     search_strategy: &'static str,
@@ -3713,6 +3732,17 @@ impl PreparedDock {
         );
         search_cfg.rmsd_metric = rmsd_info.metric.clone();
         configure_local_opt(&mut search_cfg, cfg.optimizer, resolved_local_evals);
+        if cfg.opt_ins.resident_lga {
+            resident_lga::validate_layout(
+                &cfg,
+                &search_cfg,
+                &ligand,
+                &system,
+                heavy_indices.len(),
+                resolved_mc_steps,
+                resolved_local_evals,
+            )?;
+        }
         apply_init_sampler(&mut search_cfg, &cfg, ligand.active_torsion_count)?;
 
         Ok(Self {
@@ -4498,10 +4528,14 @@ impl PreparedDock {
         charge: GridCharge,
         device_budget_bytes: u64,
     ) -> Result<SearchRun, SearchFailure> {
-        if self.cfg.opt_ins.resident_csa
+        if self.cfg.resident_population()
             && !matches!((&grid.data, session), (GridData::Gpu(_), Some(_)))
         {
-            return Err(exec_err("--resident-csa requires a CUDA grid and session").into());
+            return Err(exec_err(format!(
+                "--{} requires a CUDA grid and session",
+                self.cfg.search_execution()
+            ))
+            .into());
         }
         match (&grid.data, session) {
             (GridData::Cpu(cpu_grid), None) => {
@@ -4550,7 +4584,7 @@ impl PreparedDock {
             scoring: self.cfg.scoring.as_str(),
             optimizer: self.cfg.optimizer.as_str(),
             cuda_mapping: self.cfg.cuda_mapping.as_str(),
-            resident_mc: self.cfg.resident_mc,
+            search_execution: self.cfg.search_execution(),
             explicit_starts: self.search_cfg.initial_poses.is_some(),
             device_diversity: self.cfg.opt_ins.device_diversity,
             search_strategy: self.cfg.search_strategy.strategy_id_str(),
@@ -4572,7 +4606,21 @@ impl PreparedDock {
         if tasks.is_empty() {
             return (Vec::new(), 0);
         }
-        if tasks.iter().any(|task| task.cfg.opt_ins.resident_csa) {
+        if let Some(native) = tasks.iter().find(|task| task.cfg.resident_population()) {
+            let execution = native.cfg.search_execution();
+            if tasks
+                .iter()
+                .any(|task| task.cfg.search_execution() != execution)
+            {
+                return (
+                    zero_eval_batch_failures(
+                        tasks.len(),
+                        1,
+                        "mixed resident population execution modes in CUDA batch".to_owned(),
+                    ),
+                    0,
+                );
+            }
             let runs = tasks
                 .iter()
                 .enumerate()
@@ -4582,10 +4630,11 @@ impl PreparedDock {
                     } else {
                         GridCharge::default()
                     };
-                    if !task.cfg.opt_ins.resident_csa {
-                        return Err(exec_err("mixed resident CSA and host CUDA batch").into());
+                    if task.cfg.opt_ins.resident_lga {
+                        task.search_resident_lga(gpu_grid, session, charge, device_budget_bytes)
+                    } else {
+                        task.search_resident_csa(gpu_grid, session, charge, device_budget_bytes)
                     }
-                    task.search_resident_csa(gpu_grid, session, charge, device_budget_bytes)
                 })
                 .collect();
             return (runs, 0);
@@ -5866,8 +5915,13 @@ impl PreparedDock {
                 .saturating_sub(failed_energy_only_evaluations),
         };
         let truncated_local_solves = acc.proposals_truncated_local;
-        let converged_local_solves =
-            total_local_solves.saturating_sub(truncated_local_solves + failed_local_solves);
+        let converged_local_solves = if cfg.opt_ins.resident_lga {
+            // The native receipt does not classify every nonfailed solver
+            // termination. Its manifest renders the two unavailable counts as null.
+            0
+        } else {
+            total_local_solves.saturating_sub(truncated_local_solves + failed_local_solves)
+        };
 
         let manifest_input =
             |status: RunStatus,
@@ -5911,14 +5965,7 @@ impl PreparedDock {
                 rmsd_metric_exact: self.rmsd_info.exact,
                 rmsd_automorphism_count: self.rmsd_info.automorphism_count,
                 rmsd_symmetry_fallback: self.rmsd_info.symmetry_fallback.map(str::to_owned),
-                rng_policy: if cfg.opt_ins.resident_csa {
-                    "pcg64-device-splitmix-v1"
-                } else if cfg.resident_mc {
-                    "pcg32-device-splitmix-v1"
-                } else {
-                    "pcg64-host-v1"
-                }
-                .to_owned(),
+                rng_policy: cfg.rng_policy().to_owned(),
                 optimizer: cfg.optimizer.as_str().to_owned(),
                 scoring_profile: cfg.scoring.as_str().to_owned(),
                 refine_direct: refine_direct.as_str().to_owned(),
@@ -6145,12 +6192,17 @@ impl PreparedDock {
             .map_err(exec_err)?;
         let write_ms = write_start.elapsed().as_secs_f64() * 1000.0;
 
-        let feasible_observed = match cfg.search_strategy {
-            SearchStrategyKind::Mc => {
-                total_attempts.saturating_sub(failed_local_solves + acc.proposals_infeasible)
+        let feasible_observed = if cfg.opt_ins.resident_lga {
+            acc.chains_initialized + acc.proposals_accepted_mc
+        } else {
+            match cfg.search_strategy {
+                SearchStrategyKind::Mc => {
+                    total_attempts.saturating_sub(failed_local_solves + acc.proposals_infeasible)
+                }
+                SearchStrategyKind::Lga | SearchStrategyKind::Csa => total_attempts.saturating_sub(
+                    acc.proposals_rejected_local_failure + acc.proposals_infeasible,
+                ),
             }
-            SearchStrategyKind::Lga | SearchStrategyKind::Csa => total_attempts
-                .saturating_sub(acc.proposals_rejected_local_failure + acc.proposals_infeasible),
         };
         let effort = EffortSummary {
             chains_requested: acc.chains_requested,
@@ -6771,12 +6823,15 @@ impl DockGrid {
 
 /// Entry point for `ferrumdock dock`.
 pub fn run(args: &[String]) -> Result<(), (u8, String)> {
-    if args.iter().any(|arg| arg == "--resident-csa")
-        && (args.iter().any(|arg| arg == "--pocket-set") || crate::ensemble_dock::requested(args))
+    if let Some(mode) = args
+        .iter()
+        .find(|arg| matches!(arg.as_str(), "--resident-csa" | "--resident-lga"))
     {
-        return Err(usage_err(
-            "--resident-csa requires one prepared receptor and ligand",
-        ));
+        if args.iter().any(|arg| arg == "--pocket-set") || crate::ensemble_dock::requested(args) {
+            return Err(usage_err(format!(
+                "{mode} requires one prepared receptor and ligand"
+            )));
+        }
     }
     if args.iter().any(|arg| arg == "--pocket-set") {
         return pockets::run(args);
@@ -7160,7 +7215,7 @@ fn run_multiseed_dock(
         ));
     }
     let cuda_mapping_str = if cfg.backend == BackendKind::Cuda {
-        if cfg.opt_ins.resident_csa {
+        if cfg.resident_population() {
             "thread-per-pose"
         } else if cfg.resident_mc {
             "warp-per-chain"
@@ -7195,6 +7250,12 @@ fn run_multiseed_dock(
                 json.push_str(&format!("  \"{name}\": {},\n", json_escape(hash)));
             }
         }
+    }
+    if cfg.opt_ins.resident_lga {
+        json.push_str(&format!(
+            "  \"rng_policy\": {},\n",
+            json_escape(cfg.rng_policy())
+        ));
     }
     let rmsd_info = &prepared_seeds[0].rmsd_info;
     json.push_str(&format!(
@@ -7259,7 +7320,7 @@ fn run_multiseed_dock(
     ));
     json.push_str(&format!("  \"gpu_kernel_ms\": {gpu_kernel_ms:.3},\n"));
     json.push_str(&format!("  \"total_evaluations\": {total_evals},\n"));
-    if cfg.opt_ins.resident_csa {
+    if cfg.resident_population() {
         let complete = outcomes.iter().all(|outcome| {
             !matches!(
                 outcome,
@@ -7340,14 +7401,21 @@ fn run_multiseed_dock(
         let seed_rel = format!("seeds/seed_{seed}");
         let comma = if i + 1 < seeds.len() { "," } else { "" };
         match outcome {
-            SeedRunOutcome::Completed(summary) => json.push_str(&format!(
-                "    {{\"seed\": {seed}, \"status\": \"completed\", \"best_reported_score\": {:.6}, \"modes_written\": {}, \"total_evaluations\": {}, \"total_ms\": {:.3}, \"out_dir\": {}}}{comma}\n",
-                summary.best_reported_score,
-                summary.modes_written,
-                summary.total_evaluations,
-                summary.total_ms,
-                json_escape(&seed_rel),
-            )),
+            SeedRunOutcome::Completed(summary) => {
+                let completeness = if cfg.opt_ins.resident_lga {
+                    ", \"evaluations_complete\": true"
+                } else {
+                    ""
+                };
+                json.push_str(&format!(
+                    "    {{\"seed\": {seed}, \"status\": \"completed\", \"best_reported_score\": {:.6}, \"modes_written\": {}, \"total_evaluations\": {}{completeness}, \"total_ms\": {:.3}, \"out_dir\": {}}}{comma}\n",
+                    summary.best_reported_score,
+                    summary.modes_written,
+                    summary.total_evaluations,
+                    summary.total_ms,
+                    json_escape(&seed_rel),
+                ));
+            }
             SeedRunOutcome::Failed {
                 message,
                 total_evaluations,
@@ -7355,7 +7423,7 @@ fn run_multiseed_dock(
                 total_ms,
                 ..
             } => {
-                let completeness = if cfg.opt_ins.resident_csa {
+                let completeness = if cfg.resident_population() {
                     format!(", \"evaluations_complete\": {evaluations_complete}")
                 } else {
                     String::new()
@@ -7519,6 +7587,7 @@ fn parse_search_opt_ins(
         parquet_dir: None,
         device_diversity: false,
         resident_csa: false,
+        resident_lga: false,
         restraints,
         init_sampler,
         precondition,
@@ -7573,6 +7642,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         "--overwrite",
         "--resident-mc",
         "--resident-csa",
+        "--resident-lga",
         "--device-diversity",
     ];
     let mut values: BTreeMap<String, String> = BTreeMap::new();
@@ -7652,8 +7722,16 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
     // CUDA MC consumes explicit Halton starts on the resident path. Random
     // starts retain the host PCG64 stream unless resident MC is explicitly requested.
     let resident_csa = flag_set.contains("--resident-csa");
-    let cuda_halton =
-        backend == BackendKind::Cuda && init_sampler == InitSamplerKind::Halton && !resident_csa;
+    let resident_lga = flag_set.contains("--resident-lga");
+    if resident_lga && (resident_csa || flag_set.contains("--resident-mc")) {
+        return Err(usage_err(
+            "--resident-lga cannot be combined with another resident search",
+        ));
+    }
+    let cuda_halton = backend == BackendKind::Cuda
+        && init_sampler == InitSamplerKind::Halton
+        && !resident_csa
+        && !resident_lga;
     if cuda_halton
         && (search_strategy != SearchStrategyKind::Mc
             || !matches!(
@@ -7711,6 +7789,38 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
             ));
         }
     }
+    if resident_lga {
+        if backend != BackendKind::Cuda {
+            return Err(usage_err("--resident-lga requires --backend cuda"));
+        }
+        if search_strategy != SearchStrategyKind::Lga {
+            return Err(usage_err("--resident-lga requires --search-strategy lga"));
+        }
+        if optimizer != OptimizerVariant::Opt00Bfgs {
+            return Err(usage_err("--resident-lga requires --optimizer opt00"));
+        }
+        if !matches!(
+            cuda_mapping,
+            CudaMappingKind::Auto | CudaMappingKind::Thread
+        ) {
+            return Err(usage_err(
+                "--resident-lga requires --cuda-mapping auto or thread",
+            ));
+        }
+        if rmsd_metric != RmsdMetricKind::Direct {
+            return Err(usage_err("--resident-lga requires --rmsd-metric direct"));
+        }
+        if init_sampler != InitSamplerKind::Halton {
+            return Err(usage_err(
+                "--resident-lga requires explicit starts from --init-sampler halton",
+            ));
+        }
+        if flag_set.contains("--device-diversity") {
+            return Err(usage_err(
+                "--resident-lga already owns its device archive; omit --device-diversity",
+            ));
+        }
+    }
     let scoring = ScoringKind::parse(
         values
             .get("--scoring")
@@ -7748,6 +7858,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
 
     let mut opt_ins = parse_search_opt_ins(&values, backend, optimizer, init_sampler)?;
     opt_ins.resident_csa = resident_csa;
+    opt_ins.resident_lga = resident_lga;
     opt_ins.device_diversity = validate_device_diversity(
         flag_set.contains("--device-diversity"),
         backend,
@@ -7868,6 +7979,9 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
     }
     if resident_csa {
         validate_resident_csa_budget(exhaustiveness, check_steps, check_evals)?;
+    }
+    if resident_lga {
+        resident_lga::validate_budget(exhaustiveness, check_steps, check_evals)?;
     }
     Ok((
         DockArgs {
