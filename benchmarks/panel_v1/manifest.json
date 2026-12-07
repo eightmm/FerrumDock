@@ -1,0 +1,6670 @@
+{
+  "schema": "fd-benchmark-panel-v1",
+  "generated_utc": "2026-12-06T16:30:55Z",
+  "seed": "ferrumdock-panel-v1-2026-12-07",
+  "selection_rules": {
+    "max_resolution_angstrom": 2.5,
+    "anchor_resolution_exception": "anchors retained regardless of resolution (1stp is 2.60 A)",
+    "multi_model": "rejected",
+    "altlocs": "rejected_on_kept_chains_ligand_and_pocket_hetatms",
+    "covalent_ligand": "rejected_via_link_or_contact_lt_2A",
+    "missing_pocket_residues": "rejected_via_remark_465_470_within_8A_or_pm2_seq",
+    "unsupported_cofactor_or_metal": "passed_to_meeko_fdchem_without_silent_stripping",
+    "blind_selection": "seeded_sha256_rank_without_docking_runs",
+    "per_stratum_cap": 10,
+    "total_cap": 36
+  },
+  "tools": {
+    "rdkit": "2026.9.3",
+    "meeko": "0.8.0",
+    "scipy": "1.18.1",
+    "gemmi": "0.7.5",
+    "vina": "1.2.7",
+    "numpy": "2.5.5"
+  },
+  "python": "3.12.16",
+  "ferrumdock_cli_sha256": "512696a69c3f1d628e39ea9b5561efa1890dbbcc92dbce10151bad0681aa29e4",
+  "summary": {
+    "total_candidates": 270,
+    "total_admissible": 75,
+    "total_selected": 35,
+    "total_excluded": 235,
+    "torsion_strata": {
+      "0-2": 5,
+      "13+": 10,
+      "3-6": 10,
+      "7-12": 10
+    },
+    "rigid_0_to_1_torsions": 5,
+    "pocket_types": {
+      "buried": 21,
+      "interface": 5,
+      "open": 9
+    },
+    "splits": {
+      "dev": 24,
+      "held_out": 11
+    },
+    "charged_ligands": 5,
+    "multi_chain_receptors": 6,
+    "metal_adjacent_sites": 4,
+    "retained_ion_targets": 5
+  },
+  "candidates": [
+    {
+      "pdb_id": "10GS",
+      "source_set": "anchor"
+    },
+    {
+      "pdb_id": "3PTB",
+      "source_set": "anchor"
+    },
+    {
+      "pdb_id": "1STP",
+      "source_set": "anchor"
+    },
+    {
+      "pdb_id": "1HSG",
+      "source_set": "anchor"
+    },
+    {
+      "pdb_id": "1XOZ",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1FPU",
+      "source_set": "CASF-2016"
+    },
+    {
+      "pdb_id": "1GPK",
+      "source_set": "CASF-2016 / Astex"
+    },
+    {
+      "pdb_id": "1GPN",
+      "source_set": "CASF-2016"
+    },
+    {
+      "pdb_id": "1OQ5",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1SQN",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1M2Z",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1G9V",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1HNN",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1HQ2",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1L2S",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1N2J",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1OF1",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1P2Y",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1S3V",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "181L",
+      "source_set": "CASF-2016 / T4 lysozyme rigid"
+    },
+    {
+      "pdb_id": "182L",
+      "source_set": "T4 lysozyme rigid"
+    },
+    {
+      "pdb_id": "183L",
+      "source_set": "T4 lysozyme rigid"
+    },
+    {
+      "pdb_id": "184L",
+      "source_set": "T4 lysozyme rigid"
+    },
+    {
+      "pdb_id": "187L",
+      "source_set": "T4 lysozyme rigid"
+    },
+    {
+      "pdb_id": "188L",
+      "source_set": "T4 lysozyme rigid"
+    },
+    {
+      "pdb_id": "1A52",
+      "source_set": "CASF-2016 / ER alpha"
+    },
+    {
+      "pdb_id": "1ERE",
+      "source_set": "CASF-2016 / ER alpha"
+    },
+    {
+      "pdb_id": "2AM9",
+      "source_set": "CASF-2016 / androgen receptor"
+    },
+    {
+      "pdb_id": "2AMA",
+      "source_set": "CASF-2016 / androgen receptor"
+    },
+    {
+      "pdb_id": "1ULB",
+      "source_set": "CASF-2016 / PNP"
+    },
+    {
+      "pdb_id": "1B8N",
+      "source_set": "CASF-2016 / PNP"
+    },
+    {
+      "pdb_id": "1ADD",
+      "source_set": "CASF-2016 / ADA"
+    },
+    {
+      "pdb_id": "2ADA",
+      "source_set": "CASF-2016 / ADA"
+    },
+    {
+      "pdb_id": "1DI8",
+      "source_set": "Astex / CDK2"
+    },
+    {
+      "pdb_id": "1FVT",
+      "source_set": "CASF-2016 / CDK2"
+    },
+    {
+      "pdb_id": "1H01",
+      "source_set": "CDK2"
+    },
+    {
+      "pdb_id": "1H07",
+      "source_set": "CDK2"
+    },
+    {
+      "pdb_id": "1H08",
+      "source_set": "CDK2"
+    },
+    {
+      "pdb_id": "1H1P",
+      "source_set": "CDK2"
+    },
+    {
+      "pdb_id": "1C1B",
+      "source_set": "CASF-2016 / thrombin"
+    },
+    {
+      "pdb_id": "1C1E",
+      "source_set": "CASF-2016 / thrombin"
+    },
+    {
+      "pdb_id": "1C5N",
+      "source_set": "trypsin"
+    },
+    {
+      "pdb_id": "1C5O",
+      "source_set": "trypsin"
+    },
+    {
+      "pdb_id": "1C5P",
+      "source_set": "trypsin"
+    },
+    {
+      "pdb_id": "1C5Q",
+      "source_set": "trypsin"
+    },
+    {
+      "pdb_id": "1C5S",
+      "source_set": "CASF-2016 / uPA"
+    },
+    {
+      "pdb_id": "1C5X",
+      "source_set": "CASF-2016 / uPA"
+    },
+    {
+      "pdb_id": "1C5Z",
+      "source_set": "CASF-2016 / uPA"
+    },
+    {
+      "pdb_id": "1TNG",
+      "source_set": "CASF-2016 / trypsin"
+    },
+    {
+      "pdb_id": "1TNI",
+      "source_set": "CASF-2016 / trypsin"
+    },
+    {
+      "pdb_id": "1PPH",
+      "source_set": "trypsin"
+    },
+    {
+      "pdb_id": "1PPC",
+      "source_set": "trypsin"
+    },
+    {
+      "pdb_id": "1AZM",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1CIL",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1CIM",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1CIN",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1G45",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1G46",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1G48",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1G4J",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1G52",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1G53",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1G54",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1IF7",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1IF8",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1S3W",
+      "source_set": "DHFR"
+    },
+    {
+      "pdb_id": "1DRJ",
+      "source_set": "DHFR"
+    },
+    {
+      "pdb_id": "1DM2",
+      "source_set": "CASF-2016 / CDK2"
+    },
+    {
+      "pdb_id": "1GZ8",
+      "source_set": "CDK2"
+    },
+    {
+      "pdb_id": "1OI9",
+      "source_set": "CDK2"
+    },
+    {
+      "pdb_id": "1OIT",
+      "source_set": "CDK2"
+    },
+    {
+      "pdb_id": "1OIU",
+      "source_set": "CDK2"
+    },
+    {
+      "pdb_id": "1OIY",
+      "source_set": "CDK2"
+    },
+    {
+      "pdb_id": "1P2A",
+      "source_set": "CDK2"
+    },
+    {
+      "pdb_id": "1V1K",
+      "source_set": "CDK2"
+    },
+    {
+      "pdb_id": "1H1Q",
+      "source_set": "CDK2"
+    },
+    {
+      "pdb_id": "1H1R",
+      "source_set": "CDK2"
+    },
+    {
+      "pdb_id": "1H1S",
+      "source_set": "CDK2"
+    },
+    {
+      "pdb_id": "1UY6",
+      "source_set": "CASF-2016 / HSP90"
+    },
+    {
+      "pdb_id": "1UY7",
+      "source_set": "CASF-2016 / HSP90"
+    },
+    {
+      "pdb_id": "1UY8",
+      "source_set": "CASF-2016 / HSP90"
+    },
+    {
+      "pdb_id": "1UY9",
+      "source_set": "CASF-2016 / HSP90"
+    },
+    {
+      "pdb_id": "1UYD",
+      "source_set": "HSP90"
+    },
+    {
+      "pdb_id": "1UYF",
+      "source_set": "HSP90"
+    },
+    {
+      "pdb_id": "1UYG",
+      "source_set": "HSP90"
+    },
+    {
+      "pdb_id": "1UYH",
+      "source_set": "HSP90"
+    },
+    {
+      "pdb_id": "1UYI",
+      "source_set": "HSP90"
+    },
+    {
+      "pdb_id": "1UYL",
+      "source_set": "HSP90"
+    },
+    {
+      "pdb_id": "1E3K",
+      "source_set": "androgen receptor"
+    },
+    {
+      "pdb_id": "1XOW",
+      "source_set": "androgen receptor"
+    },
+    {
+      "pdb_id": "1T5Z",
+      "source_set": "androgen receptor"
+    },
+    {
+      "pdb_id": "1GS4",
+      "source_set": "androgen receptor"
+    },
+    {
+      "pdb_id": "1LHU",
+      "source_set": "ER"
+    },
+    {
+      "pdb_id": "1S9P",
+      "source_set": "ER"
+    },
+    {
+      "pdb_id": "1QKM",
+      "source_set": "ER"
+    },
+    {
+      "pdb_id": "1QKN",
+      "source_set": "ER"
+    },
+    {
+      "pdb_id": "1X7B",
+      "source_set": "ER"
+    },
+    {
+      "pdb_id": "1X7E",
+      "source_set": "ER"
+    },
+    {
+      "pdb_id": "1X7J",
+      "source_set": "ER"
+    },
+    {
+      "pdb_id": "1X7R",
+      "source_set": "ER"
+    },
+    {
+      "pdb_id": "1L2I",
+      "source_set": "ER"
+    },
+    {
+      "pdb_id": "1RBP",
+      "source_set": "retinol-binding protein"
+    },
+    {
+      "pdb_id": "1FEL",
+      "source_set": "retinol-binding protein"
+    },
+    {
+      "pdb_id": "1FEM",
+      "source_set": "retinol-binding protein"
+    },
+    {
+      "pdb_id": "1FEN",
+      "source_set": "retinol-binding protein"
+    },
+    {
+      "pdb_id": "1BM7",
+      "source_set": "retinol-binding protein"
+    },
+    {
+      "pdb_id": "1A42",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1AM6",
+      "source_set": "carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1PTB",
+      "source_set": "trypsin"
+    },
+    {
+      "pdb_id": "1J8A",
+      "source_set": "trypsin"
+    },
+    {
+      "pdb_id": "1CE5",
+      "source_set": "trypsin"
+    },
+    {
+      "pdb_id": "1S0Q",
+      "source_set": "trypsin"
+    },
+    {
+      "pdb_id": "1S0R",
+      "source_set": "trypsin"
+    },
+    {
+      "pdb_id": "1K1I",
+      "source_set": "trypsin"
+    },
+    {
+      "pdb_id": "1K1L",
+      "source_set": "trypsin"
+    },
+    {
+      "pdb_id": "1K1M",
+      "source_set": "trypsin"
+    },
+    {
+      "pdb_id": "1K1N",
+      "source_set": "trypsin"
+    },
+    {
+      "pdb_id": "1AVD",
+      "source_set": "avidin"
+    },
+    {
+      "pdb_id": "1SWE",
+      "source_set": "streptavidin"
+    },
+    {
+      "pdb_id": "1KIM",
+      "source_set": "thymidine kinase"
+    },
+    {
+      "pdb_id": "1KI2",
+      "source_set": "thymidine kinase"
+    },
+    {
+      "pdb_id": "1KI3",
+      "source_set": "thymidine kinase"
+    },
+    {
+      "pdb_id": "1KI6",
+      "source_set": "thymidine kinase"
+    },
+    {
+      "pdb_id": "1KI8",
+      "source_set": "thymidine kinase"
+    },
+    {
+      "pdb_id": "1DY4",
+      "source_set": "DHFR"
+    },
+    {
+      "pdb_id": "1DF8",
+      "source_set": "DHFR"
+    },
+    {
+      "pdb_id": "2PTN",
+      "source_set": "trypsin"
+    },
+    {
+      "pdb_id": "3PTN",
+      "source_set": "trypsin"
+    },
+    {
+      "pdb_id": "1TPO",
+      "source_set": "trypsin"
+    },
+    {
+      "pdb_id": "1BTY",
+      "source_set": "CASF-2016 / trypsin"
+    },
+    {
+      "pdb_id": "1BTZ",
+      "source_set": "trypsin"
+    },
+    {
+      "pdb_id": "1MTS",
+      "source_set": "trypsin"
+    },
+    {
+      "pdb_id": "1MTU",
+      "source_set": "trypsin"
+    },
+    {
+      "pdb_id": "1MTV",
+      "source_set": "trypsin"
+    },
+    {
+      "pdb_id": "1AZ8",
+      "source_set": "trypsin"
+    },
+    {
+      "pdb_id": "1G36",
+      "source_set": "trypsin"
+    },
+    {
+      "pdb_id": "2AYW",
+      "source_set": "trypsin"
+    },
+    {
+      "pdb_id": "2BZA",
+      "source_set": "trypsin"
+    },
+    {
+      "pdb_id": "1FKI",
+      "source_set": "FKBP12"
+    },
+    {
+      "pdb_id": "1FKF",
+      "source_set": "FKBP12"
+    },
+    {
+      "pdb_id": "1PBN",
+      "source_set": "PNP"
+    },
+    {
+      "pdb_id": "1A9P",
+      "source_set": "PNP"
+    },
+    {
+      "pdb_id": "1A9S",
+      "source_set": "PNP"
+    },
+    {
+      "pdb_id": "1A9T",
+      "source_set": "PNP"
+    },
+    {
+      "pdb_id": "1YDT",
+      "source_set": "cAMP-dependent protein kinase"
+    },
+    {
+      "pdb_id": "1Y6B",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "2BR1",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1JLA",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1EVE",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1K3U",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1Q4G",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1TNH",
+      "source_set": "CASF-2016 / trypsin"
+    },
+    {
+      "pdb_id": "1TNJ",
+      "source_set": "CASF-2016 / trypsin"
+    },
+    {
+      "pdb_id": "1TNK",
+      "source_set": "CASF-2016 / trypsin"
+    },
+    {
+      "pdb_id": "1TNL",
+      "source_set": "CASF-2016 / trypsin"
+    },
+    {
+      "pdb_id": "1BN1",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1BN3",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1BN4",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1BNM",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1BNN",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1BNQ",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1BNT",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1BNU",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1BNV",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1BNW",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1CNW",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1CNX",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1CNY",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1O0H",
+      "source_set": "CASF-2016 / carbonic anhydrase II"
+    },
+    {
+      "pdb_id": "1A28",
+      "source_set": "CASF-2016 / progesterone receptor"
+    },
+    {
+      "pdb_id": "1E3G",
+      "source_set": "CASF-2016 / androgen receptor"
+    },
+    {
+      "pdb_id": "1FDS",
+      "source_set": "CASF-2016 / 17beta-HSD1"
+    },
+    {
+      "pdb_id": "1D3D",
+      "source_set": "CASF-2016 / thrombin"
+    },
+    {
+      "pdb_id": "1D3P",
+      "source_set": "CASF-2016 / thrombin"
+    },
+    {
+      "pdb_id": "1ETR",
+      "source_set": "CASF-2016 / thrombin"
+    },
+    {
+      "pdb_id": "1ETS",
+      "source_set": "CASF-2016 / thrombin"
+    },
+    {
+      "pdb_id": "1ETT",
+      "source_set": "CASF-2016 / thrombin"
+    },
+    {
+      "pdb_id": "1O2G",
+      "source_set": "CASF-2016 / urokinase"
+    },
+    {
+      "pdb_id": "1O2H",
+      "source_set": "CASF-2016 / urokinase"
+    },
+    {
+      "pdb_id": "1O2I",
+      "source_set": "CASF-2016 / urokinase"
+    },
+    {
+      "pdb_id": "1O2J",
+      "source_set": "CASF-2016 / urokinase"
+    },
+    {
+      "pdb_id": "1O2K",
+      "source_set": "CASF-2016 / urokinase"
+    },
+    {
+      "pdb_id": "1O3P",
+      "source_set": "CASF-2016 / urokinase"
+    },
+    {
+      "pdb_id": "1C83",
+      "source_set": "CASF-2016 / PTP1B"
+    },
+    {
+      "pdb_id": "1C84",
+      "source_set": "CASF-2016 / PTP1B"
+    },
+    {
+      "pdb_id": "1C86",
+      "source_set": "CASF-2016 / PTP1B"
+    },
+    {
+      "pdb_id": "1C87",
+      "source_set": "CASF-2016 / PTP1B"
+    },
+    {
+      "pdb_id": "1C88",
+      "source_set": "CASF-2016 / PTP1B"
+    },
+    {
+      "pdb_id": "1PTY",
+      "source_set": "CASF-2016 / PTP1B"
+    },
+    {
+      "pdb_id": "1BZC",
+      "source_set": "CASF-2016 / PTP1B"
+    },
+    {
+      "pdb_id": "1ECV",
+      "source_set": "CASF-2016 / PTP1B"
+    },
+    {
+      "pdb_id": "1TT1",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1UML",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1Z95",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1X8D",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1N2V",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1T40",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1TOW",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1UNL",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1V0P",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1VCJ",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1U1C",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1V4S",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1X8X",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1Y6R",
+      "source_set": "CASF-2016"
+    },
+    {
+      "pdb_id": "1HP0",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1HVY",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1IG3",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1OPK",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1R1H",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1R9O",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1XM6",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1BJU",
+      "source_set": "CASF-2016 / trypsin"
+    },
+    {
+      "pdb_id": "1BJV",
+      "source_set": "CASF-2016 / trypsin"
+    },
+    {
+      "pdb_id": "1YGC",
+      "source_set": "Astex Diverse"
+    },
+    {
+      "pdb_id": "1HVR",
+      "source_set": "CASF-2016 / HIV-1 protease"
+    },
+    {
+      "pdb_id": "1AJX",
+      "source_set": "CASF-2016 / HIV-1 protease"
+    },
+    {
+      "pdb_id": "1B6J",
+      "source_set": "HIV-1 protease"
+    },
+    {
+      "pdb_id": "1B6K",
+      "source_set": "HIV-1 protease"
+    },
+    {
+      "pdb_id": "1EBW",
+      "source_set": "HIV-1 protease"
+    },
+    {
+      "pdb_id": "1EBY",
+      "source_set": "HIV-1 protease"
+    },
+    {
+      "pdb_id": "1HXB",
+      "source_set": "HIV-1 protease"
+    },
+    {
+      "pdb_id": "1HXW",
+      "source_set": "CASF-2016 / HIV-1 protease"
+    },
+    {
+      "pdb_id": "1HPX",
+      "source_set": "CASF-2016 / HIV-1 protease"
+    },
+    {
+      "pdb_id": "1DMP",
+      "source_set": "CASF-2016 / HIV-1 protease"
+    },
+    {
+      "pdb_id": "1PRO",
+      "source_set": "CASF-2016 / HIV-1 protease"
+    },
+    {
+      "pdb_id": "1MES",
+      "source_set": "HIV-1 protease"
+    },
+    {
+      "pdb_id": "1MET",
+      "source_set": "HIV-1 protease"
+    },
+    {
+      "pdb_id": "1ODW",
+      "source_set": "HIV-1 protease"
+    },
+    {
+      "pdb_id": "1ODX",
+      "source_set": "HIV-1 protease"
+    },
+    {
+      "pdb_id": "1ODY",
+      "source_set": "HIV-1 protease"
+    },
+    {
+      "pdb_id": "1QBS",
+      "source_set": "HIV-1 protease"
+    },
+    {
+      "pdb_id": "1QBT",
+      "source_set": "HIV-1 protease"
+    },
+    {
+      "pdb_id": "1QBU",
+      "source_set": "HIV-1 protease"
+    },
+    {
+      "pdb_id": "1HW9",
+      "source_set": "CASF-2016 / HMG-CoA reductase"
+    },
+    {
+      "pdb_id": "1HWK",
+      "source_set": "CASF-2016 / HMG-CoA reductase"
+    },
+    {
+      "pdb_id": "1HWL",
+      "source_set": "CASF-2016 / HMG-CoA reductase"
+    },
+    {
+      "pdb_id": "1KVO",
+      "source_set": "Astex Diverse / phospholipase A2"
+    },
+    {
+      "pdb_id": "1LPZ",
+      "source_set": "Astex Diverse / Factor Xa"
+    },
+    {
+      "pdb_id": "1F0R",
+      "source_set": "Factor Xa"
+    },
+    {
+      "pdb_id": "1F0S",
+      "source_set": "Factor Xa"
+    },
+    {
+      "pdb_id": "2P16",
+      "source_set": "CASF-2016 / Factor Xa"
+    },
+    {
+      "pdb_id": "1MEU",
+      "source_set": "thermolysin"
+    },
+    {
+      "pdb_id": "1TMN",
+      "source_set": "CASF-2016 / thermolysin"
+    },
+    {
+      "pdb_id": "1TLP",
+      "source_set": "thermolysin"
+    },
+    {
+      "pdb_id": "1QF1",
+      "source_set": "thermolysin"
+    },
+    {
+      "pdb_id": "1DWC",
+      "source_set": "thrombin"
+    },
+    {
+      "pdb_id": "1PPK",
+      "source_set": "penicillopepsin"
+    },
+    {
+      "pdb_id": "1PPL",
+      "source_set": "penicillopepsin"
+    },
+    {
+      "pdb_id": "1PPM",
+      "source_set": "penicillopepsin"
+    },
+    {
+      "pdb_id": "1ELB",
+      "source_set": "elastase"
+    },
+    {
+      "pdb_id": "1ELC",
+      "source_set": "elastase"
+    },
+    {
+      "pdb_id": "4ER1",
+      "source_set": "CASF-2016 / endothiapepsin"
+    },
+    {
+      "pdb_id": "4ER2",
+      "source_set": "CASF-2016 / endothiapepsin"
+    },
+    {
+      "pdb_id": "4ER4",
+      "source_set": "CASF-2016 / endothiapepsin"
+    },
+    {
+      "pdb_id": "5ER1",
+      "source_set": "CASF-2016 / endothiapepsin"
+    },
+    {
+      "pdb_id": "5ER2",
+      "source_set": "CASF-2016 / endothiapepsin"
+    },
+    {
+      "pdb_id": "2ER6",
+      "source_set": "CASF-2016 / endothiapepsin"
+    },
+    {
+      "pdb_id": "2ER7",
+      "source_set": "CASF-2016 / endothiapepsin"
+    },
+    {
+      "pdb_id": "2ER9",
+      "source_set": "CASF-2016 / endothiapepsin"
+    },
+    {
+      "pdb_id": "3ER3",
+      "source_set": "CASF-2016 / endothiapepsin"
+    },
+    {
+      "pdb_id": "3ER5",
+      "source_set": "CASF-2016 / endothiapepsin"
+    },
+    {
+      "pdb_id": "1EPO",
+      "source_set": "CASF-2016 / endothiapepsin"
+    },
+    {
+      "pdb_id": "1EPP",
+      "source_set": "CASF-2016 / endothiapepsin"
+    },
+    {
+      "pdb_id": "1EPQ",
+      "source_set": "CASF-2016 / endothiapepsin"
+    },
+    {
+      "pdb_id": "1EPR",
+      "source_set": "CASF-2016 / endothiapepsin"
+    },
+    {
+      "pdb_id": "1LYB",
+      "source_set": "cathepsin D"
+    },
+    {
+      "pdb_id": "1RNE",
+      "source_set": "renin"
+    },
+    {
+      "pdb_id": "1SMR",
+      "source_set": "renin"
+    },
+    {
+      "pdb_id": "2CET",
+      "source_set": "CASF-2016 / BACE1"
+    }
+  ],
+  "targets": {
+    "10gs": {
+      "target_id": "10gs",
+      "pdb_id": "10GS",
+      "source_set": "anchor",
+      "anchor": true,
+      "url": "https://files.rcsb.org/download/10GS.pdb",
+      "downloaded_utc": "2026-12-06T15:58:55Z",
+      "raw_pdb_sha256": "e2d345885651fbfd908d26c936242cc7ffc1defb69ebfcd8072158ea1df62d03",
+      "ccd_url": "https://files.rcsb.org/ligands/download/VWW.cif",
+      "ccd_sha256": "8a783adbc5fa73c302c25a609ca08ad5765311c0d5e95a5bb6f1c5a806b5b071",
+      "resolution_angstrom": 2.2,
+      "seeded_rank": "2d19624dbf806b79d9b64c1e1d0426f694c0591f124a5192bc05116d55d7d5e1",
+      "ligand": {
+        "resname": "VWW",
+        "chain": "A",
+        "resseq": 210,
+        "heavy_atoms": 33,
+        "pdbqt_atoms": 39,
+        "active_torsions": 16,
+        "torsion_stratum": "13+",
+        "formal_charge": 0,
+        "stereocenters": {
+          "CA": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "CA1": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          },
+          "CA2": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "A",
+          "B"
+        ],
+        "chain_count": 2,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 3972,
+        "residues": 416,
+        "formal_charge": -8,
+        "non_default_residue_templates": {
+          "A:71": "HIE",
+          "A:162": "HIE",
+          "A:209": "CGLN",
+          "B:71": "HIE",
+          "B:162": "HIE",
+          "B:209": "CGLN"
+        },
+        "disulfide_bonds": [],
+        "inter_residue_bonds": 414
+      },
+      "pocket": {
+        "pocket_type": "interface",
+        "pocket_chains_5A": [
+          "A",
+          "B"
+        ],
+        "burial_fraction_6A": 0.788
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -12.330716355712,
+          "intramolecular": -1.563179653601,
+          "search_objective": -13.893896009313,
+          "reported_score": -6.673657284965
+        },
+        "vinardo": {
+          "intermolecular": -11.015584301444,
+          "intramolecular": -1.839258211643,
+          "search_objective": -12.854842513087,
+          "reported_score": -5.961878637118
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "6d7e42f79f9aa01edb3f7a3551d01fbfc1c096d8220fb1b9a2fbf0af302f798d",
+          "bytes": 181
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "5ba563e735b9077b434df87b98eee9076c5727ea2fd6cd22c7760fe8bc19d909",
+          "bytes": 4333
+        },
+        "ligand.fdmol": {
+          "sha256": "638bb18ac31903e4a5e32e6d16f112a3b190aa505061ded325f931642879bd00",
+          "bytes": 2680
+        },
+        "ligand.pdbqt": {
+          "sha256": "6028cf676a7fe37e14cee8af5df0cec2e37e8c6aa78ce9de2da9803077107ff2",
+          "bytes": 4058
+        },
+        "receptor.fdmol": {
+          "sha256": "1f52f3ab2d456911bcd83c2fc8a68e9b823803529f021d40e0b3c331370858b4",
+          "bytes": 234348
+        },
+        "receptor.pdbqt": {
+          "sha256": "86d6c3be226b77154e558e65a680bbd5add89a0baae9ae33d8cb24d38ef0a697",
+          "bytes": 317760
+        }
+      },
+      "split": "dev"
+    },
+    "1az8": {
+      "target_id": "1az8",
+      "pdb_id": "1AZ8",
+      "source_set": "trypsin",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1AZ8.pdb",
+      "downloaded_utc": "2026-12-06T16:29:29Z",
+      "raw_pdb_sha256": "8a30e98f0c799d84c460ee7b8effce05dbf5908812947f9e13d55779c7aaf2a7",
+      "ccd_url": "https://files.rcsb.org/ligands/download/IN4.cif",
+      "ccd_sha256": "da5a36c13dc767811a9030829830f188163dab87365e624543f13d3bc7ac3468",
+      "resolution_angstrom": 1.8,
+      "seeded_rank": "6a464befb9ab769fcc6b46f4150141d818a5984beb30d45450b7f55878a70a39",
+      "ligand": {
+        "resname": "IN4",
+        "chain": "A",
+        "resseq": 1,
+        "heavy_atoms": 26,
+        "pdbqt_atoms": 32,
+        "active_torsions": 9,
+        "torsion_stratum": "7-12",
+        "formal_charge": 0,
+        "stereocenters": {
+          "C10": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "A"
+        ],
+        "chain_count": 1,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 2009,
+        "residues": 223,
+        "formal_charge": 5,
+        "non_default_residue_templates": {
+          "A:22": "CYX",
+          "A:40": "HIE",
+          "A:42": "CYX",
+          "A:57": "HIE",
+          "A:58": "CYX",
+          "A:91": "HIE",
+          "A:128": "CYX",
+          "A:136": "CYX",
+          "A:157": "CYX",
+          "A:168": "CYX",
+          "A:182": "CYX",
+          "A:191": "CYX",
+          "A:201": "CYX",
+          "A:220": "CYX",
+          "A:232": "CYX",
+          "A:245": "CASN"
+        },
+        "disulfide_bonds": [
+          "A:128-A:232",
+          "A:136-A:201",
+          "A:168-A:182",
+          "A:191-A:220",
+          "A:22-A:157",
+          "A:42-A:58"
+        ],
+        "inter_residue_bonds": 228
+      },
+      "pocket": {
+        "pocket_type": "buried",
+        "pocket_chains_5A": [
+          "A"
+        ],
+        "burial_fraction_6A": 0.923
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -11.268784371272,
+          "intramolecular": -0.755483967537,
+          "search_objective": -12.02426833881,
+          "reported_score": -7.383847072531
+        },
+        "vinardo": {
+          "intermolecular": -9.913563654531,
+          "intramolecular": -0.916595091224,
+          "search_objective": -10.830158745755,
+          "reported_score": -6.495841570584
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "ecda48d10ed9d2efb842f05236d3dd95b80a74640fe0bbc61c06002fea2d1069",
+          "bytes": 183
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "aba96f5e9b283eaa00edd48f266a2c0ab27a60082e9ffdf3da60f7e26446d8db",
+          "bytes": 3449
+        },
+        "ligand.fdmol": {
+          "sha256": "887d0833945bcc951a50350a77a6786a364999625e4df870babc0c71ce71b606",
+          "bytes": 2345
+        },
+        "ligand.pdbqt": {
+          "sha256": "1e15cbcc3de28e7b2e15fab96acffeb08a387fcc2d314794ece16d0be561141c",
+          "bytes": 3197
+        },
+        "receptor.fdmol": {
+          "sha256": "180fa9b330dc6adfb2457da4a6a6e5868867ffdc78af7b6b432dd39bff572e96",
+          "bytes": 118279
+        },
+        "receptor.pdbqt": {
+          "sha256": "2bf24df8a106ffd9f0f8aea7c214a805db641e5e3ca84f5ef074f45ca7abaa42",
+          "bytes": 160720
+        }
+      },
+      "split": "dev"
+    },
+    "1c83": {
+      "target_id": "1c83",
+      "pdb_id": "1C83",
+      "source_set": "CASF-2016 / PTP1B",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1C83.pdb",
+      "downloaded_utc": "2026-12-06T16:05:32Z",
+      "raw_pdb_sha256": "3168dbbde707c4c4f6c8e12c2298ae0bfcadc675e68205013f880f4f0b263c3a",
+      "ccd_url": "https://files.rcsb.org/ligands/download/OAI.cif",
+      "ccd_sha256": "84eb130e6df3312732f84b0ccb1b0f82c57322a7ccb8d1e21b4d02bd3dd4cbb3",
+      "resolution_angstrom": 1.8,
+      "seeded_rank": "16463570dde287048de892c974ea6d4a50c439853b21b11d5bd0e36b858f14d7",
+      "ligand": {
+        "resname": "OAI",
+        "chain": "A",
+        "resseq": 301,
+        "heavy_atoms": 18,
+        "pdbqt_atoms": 22,
+        "active_torsions": 5,
+        "torsion_stratum": "3-6",
+        "formal_charge": 0,
+        "stereocenters": {}
+      },
+      "receptor": {
+        "kept_chains": [
+          "A"
+        ],
+        "chain_count": 1,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 2978,
+        "residues": 297,
+        "formal_charge": -7,
+        "non_default_residue_templates": {
+          "A:25": "HIE",
+          "A:54": "HIE",
+          "A:60": "HIE",
+          "A:94": "HIE",
+          "A:173": "HIE",
+          "A:175": "HIE",
+          "A:208": "HIE",
+          "A:214": "HIE",
+          "A:296": "HIE",
+          "A:298": "CASP"
+        },
+        "disulfide_bonds": [],
+        "inter_residue_bonds": 296
+      },
+      "pocket": {
+        "pocket_type": "buried",
+        "pocket_chains_5A": [
+          "A"
+        ],
+        "burial_fraction_6A": 1.0
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -8.92724411045,
+          "intramolecular": 0.095102498402,
+          "search_objective": -8.832141612049,
+          "reported_score": -7.235333682204
+        },
+        "vinardo": {
+          "intermolecular": -6.85379925386,
+          "intramolecular": -0.354857317122,
+          "search_objective": -7.208656570982,
+          "reported_score": -5.554852536682
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "e3a9f145954004281a473434b91f3fdbb6fc5bc56a2ed83f3faa2ab537297f86",
+          "bytes": 179
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "bc33b71ea8c9fe11c03668c69ca3f318010f9c457a4b6147717a4841a4725832",
+          "bytes": 2373
+        },
+        "ligand.fdmol": {
+          "sha256": "0f8822b60af470d73f0a3fee5321f821eaef74874c13be08d7d9e76491c5d10a",
+          "bytes": 1802
+        },
+        "ligand.pdbqt": {
+          "sha256": "adf894328f5875ecc8bfc643c23d3d228b5b09eddb2d1126e9279173b929507a",
+          "bytes": 2161
+        },
+        "receptor.fdmol": {
+          "sha256": "8630e7545526c6889ab2a4911163b44123d53ef9b189e4758aa2428e455abfbd",
+          "bytes": 175992
+        },
+        "receptor.pdbqt": {
+          "sha256": "ebcfae54b4c5a31eb96022e8e3dba7b9e2f0ea429c020c30f0eb70adddf56721",
+          "bytes": 238240
+        }
+      },
+      "split": "dev"
+    },
+    "1c86": {
+      "target_id": "1c86",
+      "pdb_id": "1C86",
+      "source_set": "CASF-2016 / PTP1B",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1C86.pdb",
+      "downloaded_utc": "2026-12-06T16:05:37Z",
+      "raw_pdb_sha256": "081fc32c4f7c3f589c50f65a129ae0dde2c930c5b969a23d31d644200400e97e",
+      "ccd_url": "https://files.rcsb.org/ligands/download/OPA.cif",
+      "ccd_sha256": "ee222ba1381ae4f697f211a6dd157407bc81ae157c2e15d1f15b8667296a5d2f",
+      "resolution_angstrom": 2.3,
+      "seeded_rank": "2d1a50e91e211df5e30dadbc3f5a305879e627e3546fd364dfb7f28c19e0b030",
+      "ligand": {
+        "resname": "OPA",
+        "chain": "A",
+        "resseq": 301,
+        "heavy_atoms": 18,
+        "pdbqt_atoms": 21,
+        "active_torsions": 5,
+        "torsion_stratum": "3-6",
+        "formal_charge": 0,
+        "stereocenters": {}
+      },
+      "receptor": {
+        "kept_chains": [
+          "A"
+        ],
+        "chain_count": 1,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 2961,
+        "residues": 296,
+        "formal_charge": -6,
+        "non_default_residue_templates": {
+          "A:25": "HIE",
+          "A:54": "HIE",
+          "A:60": "HIE",
+          "A:94": "HIE",
+          "A:173": "HIE",
+          "A:175": "HIE",
+          "A:208": "HIE",
+          "A:214": "HIE",
+          "A:296": "HIE",
+          "A:298": "CASP"
+        },
+        "disulfide_bonds": [],
+        "inter_residue_bonds": 295
+      },
+      "pocket": {
+        "pocket_type": "buried",
+        "pocket_chains_5A": [
+          "A"
+        ],
+        "burial_fraction_6A": 1.0
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -7.969397714734,
+          "intramolecular": 0.296854926004,
+          "search_objective": -7.67254278873,
+          "reported_score": -6.459020387355
+        },
+        "vinardo": {
+          "intermolecular": -6.806304793613,
+          "intramolecular": -0.188358241678,
+          "search_objective": -6.994663035291,
+          "reported_score": -5.516359328287
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "1c9392cc3d04e47c3de5cc650872c23d10ca5615373a7de56622cf63a42d1a7f",
+          "bytes": 179
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "8df6d3de82cdd8adfdb490a5df396142a09d93441f1029cb257acf1c787acce1",
+          "bytes": 2386
+        },
+        "ligand.fdmol": {
+          "sha256": "78ce200d2c1862874c5cd4327438a5d4091fad8d0a11a006b4a0a1408e517681",
+          "bytes": 1723
+        },
+        "ligand.pdbqt": {
+          "sha256": "5ef33e2ac5895ad0dd39fe6604f4d087d61b0585e695844238d121052e32cced",
+          "bytes": 2074
+        },
+        "receptor.fdmol": {
+          "sha256": "6d2a00ddb12ef973bc8e40018e4ce5e17a0cf6c9a160a9c7646d23753e2f5798",
+          "bytes": 174968
+        },
+        "receptor.pdbqt": {
+          "sha256": "29c4392f77708cdfc9ad9f62b166be010d8beee9ee1b9636a82aefe3f015db8d",
+          "bytes": 236880
+        }
+      },
+      "split": "dev"
+    },
+    "1drj": {
+      "target_id": "1drj",
+      "pdb_id": "1DRJ",
+      "source_set": "DHFR",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1DRJ.pdb",
+      "downloaded_utc": "2026-12-06T16:09:28Z",
+      "raw_pdb_sha256": "a301795141b2d67fdeb05e9de8eab1085ffe693070b5266e4a9125b36245af5b",
+      "ccd_url": "https://files.rcsb.org/ligands/download/RIP.cif",
+      "ccd_sha256": "fc96781e7a05a3a938176a017f8681b214f91d556ebb9825ad86ed5a69cd35df",
+      "resolution_angstrom": 2.5,
+      "seeded_rank": "1208ca2fa0cc02d8f3936ab44653dd02781f40e40ba299bca561c4ea39a851e3",
+      "ligand": {
+        "resname": "RIP",
+        "chain": "A",
+        "resseq": 272,
+        "heavy_atoms": 10,
+        "pdbqt_atoms": 14,
+        "active_torsions": 4,
+        "torsion_stratum": "3-6",
+        "formal_charge": 0,
+        "stereocenters": {
+          "C1": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          },
+          "C2": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          },
+          "C3": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          },
+          "C4": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "A"
+        ],
+        "chain_count": 1,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 2477,
+        "residues": 271,
+        "formal_charge": 2,
+        "non_default_residue_templates": {
+          "A:1": "NLYS",
+          "A:100": "HIP",
+          "A:152": "HIP",
+          "A:180": "HIP",
+          "A:271": "CGLN"
+        },
+        "disulfide_bonds": [],
+        "inter_residue_bonds": 270
+      },
+      "pocket": {
+        "pocket_type": "buried",
+        "pocket_chains_5A": [
+          "A"
+        ],
+        "burial_fraction_6A": 1.0
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -7.664175577798,
+          "intramolecular": 0.0,
+          "search_objective": -7.664175577798,
+          "reported_score": -6.861884089996
+        },
+        "vinardo": {
+          "intermolecular": -6.61397043686,
+          "intramolecular": 0.0,
+          "search_objective": -6.61397043686,
+          "reported_score": -5.921615188966
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "d4a886eb42a5562dea7432a987c591f798a993d71c10ed3a08f30af3c872da24",
+          "bytes": 180
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "5dc25d25a9a2eb2b5326e8c18b21c0c609aa3f2e432a6db469d878425ded3430",
+          "bytes": 1323
+        },
+        "ligand.fdmol": {
+          "sha256": "2ac05e476d5e8beab0865b8ee6a1b8180ea354d15cec9ffb1fc8f4c50d68814e",
+          "bytes": 1352
+        },
+        "ligand.pdbqt": {
+          "sha256": "4de1629df0bacc7c3248382e3acc7ba7b780a318ef69ec4b8ebd90b29f23e845",
+          "bytes": 1420
+        },
+        "receptor.fdmol": {
+          "sha256": "715ebc494a4231f98d394985845af2fef1958edbfad55a6db267354bf7e774ba",
+          "bytes": 144910
+        },
+        "receptor.pdbqt": {
+          "sha256": "3feea8d9822c9e61c755ac03b73d600caf4777970a9a92911a1018f8d035e24d",
+          "bytes": 198160
+        }
+      },
+      "split": "held_out"
+    },
+    "1e3g": {
+      "target_id": "1e3g",
+      "pdb_id": "1E3G",
+      "source_set": "CASF-2016 / androgen receptor",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1E3G.pdb",
+      "downloaded_utc": "2026-12-06T16:05:17Z",
+      "raw_pdb_sha256": "dc86fcdbd01b4b16336a77fbe3f6e697e3cf6676dd37684f6d255956c068a931",
+      "ccd_url": "https://files.rcsb.org/ligands/download/R18.cif",
+      "ccd_sha256": "48321a7c2c9b1343a9a98c0840605ce5c587fd115f123a383bb3a63276e4e37b",
+      "resolution_angstrom": 2.4,
+      "seeded_rank": "2e10a0d4cc8f96432b14094cfc8590044ecbda67601277121e279e751107b5ba",
+      "ligand": {
+        "resname": "R18",
+        "chain": "A",
+        "resseq": 1000,
+        "heavy_atoms": 21,
+        "pdbqt_atoms": 22,
+        "active_torsions": 1,
+        "torsion_stratum": "0-2",
+        "formal_charge": 0,
+        "stereocenters": {
+          "C8": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "C13": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "C14": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "C17": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "A"
+        ],
+        "chain_count": 1,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 2491,
+        "residues": 250,
+        "formal_charge": 6,
+        "non_default_residue_templates": {
+          "A:669": "NCYX",
+          "A:689": "HIE",
+          "A:714": "HIE",
+          "A:729": "HIE",
+          "A:776": "HIE",
+          "A:789": "HIE",
+          "A:844": "CYX",
+          "A:874": "HIE",
+          "A:885": "HIE",
+          "A:917": "HIE"
+        },
+        "disulfide_bonds": [
+          "A:669-A:844"
+        ],
+        "inter_residue_bonds": 250
+      },
+      "pocket": {
+        "pocket_type": "buried",
+        "pocket_chains_5A": [
+          "A"
+        ],
+        "burial_fraction_6A": 1.0
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -11.448465740133,
+          "intramolecular": 0.0,
+          "search_objective": -11.448465740133,
+          "reported_score": -11.123330781392
+        },
+        "vinardo": {
+          "intermolecular": -9.687424385504,
+          "intramolecular": 0.0,
+          "search_objective": -9.687424385504,
+          "reported_score": -9.412302775379
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "5c051841202e59169acb24b637f3c5e8e488cbaf809e8619e83459679b9be5f8",
+          "bytes": 179
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "5fdbe99fd9b455da0f59ae37d1f2eacf43ed88897a30cd533011ced6006ddd1e",
+          "bytes": 2757
+        },
+        "ligand.fdmol": {
+          "sha256": "a0c5744ec22a1663be376a250fe8406c60e7c7a98e33461a2dbc12dc6a2c6d2e",
+          "bytes": 1815
+        },
+        "ligand.pdbqt": {
+          "sha256": "da9732da7d40c1166553b4ed26274602b68985a23332ea04ebf604a06d71037f",
+          "bytes": 2049
+        },
+        "receptor.fdmol": {
+          "sha256": "ce1ec620439af35d1122e7d7bf34b9b2366004ba29375c8ea10c0245d1d7a642",
+          "bytes": 146838
+        },
+        "receptor.pdbqt": {
+          "sha256": "698b7ebba3ed1166ceb5be4a786dc1d73187666d6a5d9585e352c6cb4afb8ae6",
+          "bytes": 199280
+        }
+      },
+      "split": "held_out"
+    },
+    "1elb": {
+      "target_id": "1elb",
+      "pdb_id": "1ELB",
+      "source_set": "elastase",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1ELB.pdb",
+      "downloaded_utc": "2026-12-06T16:07:00Z",
+      "raw_pdb_sha256": "a1c8e853b0fdbd0be8ea1b982b75a3f20d7274b8249937ace6fc9bf7aa3b0e55",
+      "ccd_url": "https://files.rcsb.org/ligands/download/0Z4.cif",
+      "ccd_sha256": "08c1c881554f591e4f51900a381e5780f13733fee96bd91674a79aef01236846",
+      "resolution_angstrom": 2.1,
+      "seeded_rank": "523fb9ff28b17e088f163444d4d11110fa661d0e976204187cb46dbc929b0bda",
+      "ligand": {
+        "resname": "0Z4",
+        "chain": "A",
+        "resseq": 256,
+        "heavy_atoms": 33,
+        "pdbqt_atoms": 39,
+        "active_torsions": 14,
+        "torsion_stratum": "13+",
+        "formal_charge": 1,
+        "stereocenters": {
+          "CA": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "CA1": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "A"
+        ],
+        "chain_count": 1,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 2253,
+        "residues": 240,
+        "formal_charge": 3,
+        "non_default_residue_templates": {
+          "A:43": "HIE",
+          "A:45": "CYX",
+          "A:60": "HIE",
+          "A:61": "CYX",
+          "A:75": "HIE",
+          "A:95": "HIE",
+          "A:142": "CYX",
+          "A:173": "CYX",
+          "A:189": "CYX",
+          "A:199": "CYX",
+          "A:208": "HIE",
+          "A:209": "CYX",
+          "A:218": "HIE",
+          "A:229": "CYX",
+          "A:255": "CASN"
+        },
+        "disulfide_bonds": [
+          "A:142-A:209",
+          "A:173-A:189",
+          "A:199-A:229",
+          "A:45-A:61"
+        ],
+        "inter_residue_bonds": 243
+      },
+      "pocket": {
+        "pocket_type": "open",
+        "pocket_chains_5A": [
+          "A"
+        ],
+        "burial_fraction_6A": 0.606
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -7.884116578057,
+          "intramolecular": -1.016511569982,
+          "search_objective": -8.90062814804,
+          "reported_score": -4.406479160108
+        },
+        "vinardo": {
+          "intermolecular": -4.738946621828,
+          "intramolecular": -1.845888949469,
+          "search_objective": -6.584835571297,
+          "reported_score": -2.648625159611
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "ea23312eb73dde59dbcb2cd5d6c587645395c6aaf2d31e388c1658d51267d4db",
+          "bytes": 179
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "3c04cc17162871df6e9ae8fd25402480509040942a40c722673f44eae8f4cbde",
+          "bytes": 4383
+        },
+        "ligand.fdmol": {
+          "sha256": "24d58ae2ebe1f61e4084a225103639ce0d51c63ecd3b19595d1c874804fcd5fc",
+          "bytes": 2631
+        },
+        "ligand.pdbqt": {
+          "sha256": "85fdad8c5daa28c8f2cb2599952ec3c978330ead6fc5e4609775e6be80200f14",
+          "bytes": 3995
+        },
+        "receptor.fdmol": {
+          "sha256": "1b9e68ab9cf643717db172e2af63f36400c424d2b82bc7d3826e2eff98dc5849",
+          "bytes": 133196
+        },
+        "receptor.pdbqt": {
+          "sha256": "1949f7f1a1ed170634c4a8f6bdd78f3363350ab22c74c2e99da7f294b376b0e6",
+          "bytes": 180240
+        }
+      },
+      "split": "dev"
+    },
+    "1elc": {
+      "target_id": "1elc",
+      "pdb_id": "1ELC",
+      "source_set": "elastase",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1ELC.pdb",
+      "downloaded_utc": "2026-12-06T16:07:01Z",
+      "raw_pdb_sha256": "7dde607efc94cd2b4f87853bcc80ff91c5a2178ff0018873cf0b09f013c7b13f",
+      "ccd_url": "https://files.rcsb.org/ligands/download/0Z3.cif",
+      "ccd_sha256": "2ac784920e0487f5436f268be4f16f4dfa9657ae26065464af73cfc8d047b924",
+      "resolution_angstrom": 1.75,
+      "seeded_rank": "274adfc97d20914b913308e95db1d0e1a7989e4c0dc1ef73843c496c68c42e10",
+      "ligand": {
+        "resname": "0Z3",
+        "chain": "A",
+        "resseq": 256,
+        "heavy_atoms": 36,
+        "pdbqt_atoms": 42,
+        "active_torsions": 14,
+        "torsion_stratum": "13+",
+        "formal_charge": 1,
+        "stereocenters": {
+          "CA": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "CA1": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "A"
+        ],
+        "chain_count": 1,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 2253,
+        "residues": 240,
+        "formal_charge": 3,
+        "non_default_residue_templates": {
+          "A:43": "HIE",
+          "A:45": "CYX",
+          "A:60": "HIE",
+          "A:61": "CYX",
+          "A:75": "HIE",
+          "A:95": "HIE",
+          "A:142": "CYX",
+          "A:173": "CYX",
+          "A:189": "CYX",
+          "A:199": "CYX",
+          "A:208": "HIE",
+          "A:209": "CYX",
+          "A:218": "HIE",
+          "A:229": "CYX",
+          "A:255": "CASN"
+        },
+        "disulfide_bonds": [
+          "A:142-A:209",
+          "A:173-A:189",
+          "A:199-A:229",
+          "A:45-A:61"
+        ],
+        "inter_residue_bonds": 243
+      },
+      "pocket": {
+        "pocket_type": "buried",
+        "pocket_chains_5A": [
+          "A"
+        ],
+        "burial_fraction_6A": 0.889
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -4.632062813615,
+          "intramolecular": -1.957962599912,
+          "search_objective": -6.590025413527,
+          "reported_score": -2.5888871701
+        },
+        "vinardo": {
+          "intermolecular": -0.80643857029,
+          "intramolecular": -2.313588706379,
+          "search_objective": -3.120027276669,
+          "reported_score": -0.450723263502
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "9774b8e1ec7f370692412345285b5163de51b8a9e736bdcdbc3922076fb935ff",
+          "bytes": 184
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "bece3b4c58e1285b432cd0efb8787bfbc549c6826573db9f648b6160fd2eb7a6",
+          "bytes": 4787
+        },
+        "ligand.fdmol": {
+          "sha256": "6fabb2a3895c0b55fae619414cefc10ad1900227853f965d607f3c32ed581313",
+          "bytes": 2833
+        },
+        "ligand.pdbqt": {
+          "sha256": "2cc0129bbe8f4292dd06c598c2d8c3f5e812624559e8eeb2c210d9592a408244",
+          "bytes": 4256
+        },
+        "receptor.fdmol": {
+          "sha256": "8d5affa24a6184526d0036f40f841698ea016b0192ae3f5f924763da621a6d36",
+          "bytes": 133196
+        },
+        "receptor.pdbqt": {
+          "sha256": "4b3e736b26d766badb6788b24f64df302bba26e2f735072c5f91100b0ddc43de",
+          "bytes": 180240
+        }
+      },
+      "split": "held_out"
+    },
+    "1epr": {
+      "target_id": "1epr",
+      "pdb_id": "1EPR",
+      "source_set": "CASF-2016 / endothiapepsin",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1EPR.pdb",
+      "downloaded_utc": "2026-12-06T16:07:22Z",
+      "raw_pdb_sha256": "8f0416635525daa9ef65a30c4d585e1f71332bb2237438ca47e74c0e67bb0a26",
+      "ccd_url": "https://files.rcsb.org/ligands/download/0QS.cif",
+      "ccd_sha256": "d5dfe1823f4e17dbb209fed3b08e84e0279f61a3b7359072e181a6fefbc57ba9",
+      "resolution_angstrom": 2.3,
+      "seeded_rank": "635ee2be44a330802883a8670095cd85ea49381475cec90ca2fe555362086e77",
+      "ligand": {
+        "resname": "0QS",
+        "chain": "E",
+        "resseq": 331,
+        "heavy_atoms": 54,
+        "pdbqt_atoms": 62,
+        "active_torsions": 21,
+        "torsion_stratum": "13+",
+        "formal_charge": 1,
+        "stereocenters": {
+          "CA": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "CA1": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "CA2": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "E"
+        ],
+        "chain_count": 1,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 2877,
+        "residues": 329,
+        "formal_charge": -15,
+        "non_default_residue_templates": {
+          "E:158": "HIE",
+          "E:250": "CYX",
+          "E:283": "CYX",
+          "E:326": "CLYS"
+        },
+        "disulfide_bonds": [
+          "E:250-E:283"
+        ],
+        "inter_residue_bonds": 328
+      },
+      "pocket": {
+        "pocket_type": "open",
+        "pocket_chains_5A": [
+          "E"
+        ],
+        "burial_fraction_6A": 0.759
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -17.496233466081,
+          "intramolecular": -2.42789998092,
+          "search_objective": -19.924133447001,
+          "reported_score": -8.065753948959
+        },
+        "vinardo": {
+          "intermolecular": -12.241436742705,
+          "intramolecular": -3.07191527557,
+          "search_objective": -15.313352018275,
+          "reported_score": -5.643295566432
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "faf584de5078b990e889331ee7363b28bf10a957f1355b480be271289cc613bd",
+          "bytes": 182
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "da70f89c1699fd1997e5343f0c86134b36c6abc71b08460988269ca891da858a",
+          "bytes": 7135
+        },
+        "ligand.fdmol": {
+          "sha256": "25e68d44d71277439889a144991f22245264f42745fc6c8fb97b3ad7ffb6eb07",
+          "bytes": 3954
+        },
+        "ligand.pdbqt": {
+          "sha256": "de2290bd96418b837470bf02ab61d121b9d6c2f983ff6f7d004aaafcf72411e5",
+          "bytes": 6286
+        },
+        "receptor.fdmol": {
+          "sha256": "91e4337b29c99981be3cdc74b6c99c3791a9f08902f2ec74de167c6950ff913e",
+          "bytes": 169055
+        },
+        "receptor.pdbqt": {
+          "sha256": "802e470861979cc9dbc87eaad53b2619b459e02f8cf13c0a2d50468184c6b157",
+          "bytes": 230160
+        }
+      },
+      "split": "dev"
+    },
+    "1etr": {
+      "target_id": "1etr",
+      "pdb_id": "1ETR",
+      "source_set": "CASF-2016 / thrombin",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1ETR.pdb",
+      "downloaded_utc": "2026-12-06T16:05:21Z",
+      "raw_pdb_sha256": "0ed1afb12d5783760acbc15b15502c67bd095cca095d334b35e56e9f100662a1",
+      "ccd_url": "https://files.rcsb.org/ligands/download/MIT.cif",
+      "ccd_sha256": "c9812672a8874fe16454b5337dba79ec87e6c616f9ad7f85ddac7ac74e48ff0f",
+      "resolution_angstrom": 2.2,
+      "seeded_rank": "4b48895470b95138e753be8a3e93911bc265e2ee074c69c4f5e00bb5fca80934",
+      "ligand": {
+        "resname": "MIT",
+        "chain": "H",
+        "resseq": 1,
+        "heavy_atoms": 35,
+        "pdbqt_atoms": 43,
+        "active_torsions": 11,
+        "torsion_stratum": "7-12",
+        "formal_charge": 1,
+        "stereocenters": {
+          "C2": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          },
+          "CA": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "C11": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          },
+          "C31": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "H"
+        ],
+        "chain_count": 1,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 2584,
+        "residues": 259,
+        "formal_charge": 11,
+        "non_default_residue_templates": {
+          "H:16": "NILE",
+          "H:42": "CYX",
+          "H:57": "HID",
+          "H:58": "CYX",
+          "H:71": "HIE",
+          "H:91": "HIE",
+          "H:119": "HIE",
+          "H:122": "CYX-",
+          "H:131": "HIP",
+          "H:168": "CYX",
+          "H:182": "CYX",
+          "H:191": "CYX",
+          "H:220": "CYX",
+          "H:230": "HIE",
+          "H:247": "CSER"
+        },
+        "disulfide_bonds": [
+          "H:168-H:182",
+          "H:191-H:220",
+          "H:42-H:58"
+        ],
+        "inter_residue_bonds": 261
+      },
+      "pocket": {
+        "pocket_type": "open",
+        "pocket_chains_5A": [
+          "H"
+        ],
+        "burial_fraction_6A": 0.657
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -13.509632386992,
+          "intramolecular": -2.838558420791,
+          "search_objective": -16.348190807784,
+          "reported_score": -8.371162010244
+        },
+        "vinardo": {
+          "intermolecular": -10.788842619354,
+          "intramolecular": -3.180653274903,
+          "search_objective": -13.969495894257,
+          "reported_score": -6.685241084472
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "d2d4ed4ea707bc227f36c8256e7dc8bea3c3c554a4f793ebfb6a6747cd6c4ba9",
+          "bytes": 181
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "85e2da56f0611398c5c146a7e7132d54185d48e51503368e22a4f36c1388936c",
+          "bytes": 4718
+        },
+        "ligand.fdmol": {
+          "sha256": "c23f6a622d252d4eab49879e7a6dd864c6f00405fd90466573b2c9a1c1439c26",
+          "bytes": 2979
+        },
+        "ligand.pdbqt": {
+          "sha256": "2fca148909dd494e8f2dafe39853430389cafd78b5d12fa041803bd3ebbbf581",
+          "bytes": 4257
+        },
+        "receptor.fdmol": {
+          "sha256": "9a452abcb9cc962c3599e1a72c6f04c685a27dd0c3cda09f7dbeb09300303d63",
+          "bytes": 153304
+        },
+        "receptor.pdbqt": {
+          "sha256": "c4b61dbd2154cc8e714c81344f2b2d027cf91fa99bf0638564e0bf25725be1c4",
+          "bytes": 206720
+        }
+      },
+      "split": "dev"
+    },
+    "1ets": {
+      "target_id": "1ets",
+      "pdb_id": "1ETS",
+      "source_set": "CASF-2016 / thrombin",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1ETS.pdb",
+      "downloaded_utc": "2026-12-06T16:05:24Z",
+      "raw_pdb_sha256": "62c3d825c876d3d4d7bad8e9927ad74396fe41916c29b0b48abc0b2716ce74e8",
+      "ccd_url": "https://files.rcsb.org/ligands/download/MID.cif",
+      "ccd_sha256": "889658c8b8bf84c0cf12707c992be59e48e5cec02f6cb7f82654f61a287f82e7",
+      "resolution_angstrom": 2.3,
+      "seeded_rank": "11c8dd422c4b8001bccaff039df45fb5b5458c3087339d41164dd3c3a500b637",
+      "ligand": {
+        "resname": "MID",
+        "chain": "H",
+        "resseq": 1,
+        "heavy_atoms": 37,
+        "pdbqt_atoms": 42,
+        "active_torsions": 9,
+        "torsion_stratum": "7-12",
+        "formal_charge": 0,
+        "stereocenters": {
+          "CA1": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "H"
+        ],
+        "chain_count": 1,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 2584,
+        "residues": 259,
+        "formal_charge": 11,
+        "non_default_residue_templates": {
+          "H:16": "NILE",
+          "H:42": "CYX",
+          "H:57": "HID",
+          "H:58": "CYX",
+          "H:71": "HIE",
+          "H:91": "HIE",
+          "H:119": "HIE",
+          "H:122": "CYX-",
+          "H:131": "HIP",
+          "H:168": "CYX",
+          "H:182": "CYX",
+          "H:191": "CYX",
+          "H:220": "CYX",
+          "H:230": "HIE",
+          "H:247": "CSER"
+        },
+        "disulfide_bonds": [
+          "H:168-H:182",
+          "H:191-H:220",
+          "H:42-H:58"
+        ],
+        "inter_residue_bonds": 261
+      },
+      "pocket": {
+        "pocket_type": "buried",
+        "pocket_chains_5A": [
+          "H"
+        ],
+        "burial_fraction_6A": 0.865
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -15.183028777821,
+          "intramolecular": -1.72957244737,
+          "search_objective": -16.912601225191,
+          "reported_score": -9.948647422792
+        },
+        "vinardo": {
+          "intermolecular": -11.901007926918,
+          "intramolecular": -1.062271481755,
+          "search_objective": -12.963279408673,
+          "reported_score": -7.798110217226
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "abbd8d3e0bb5424be0ec3461d951e346c0579578dd325c5c363ac16e5281be49",
+          "bytes": 183
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "414b43f84928510b8fe120a6bac72bc61ca35406934692edd1df078447b9ab8b",
+          "bytes": 4992
+        },
+        "ligand.fdmol": {
+          "sha256": "f48150bc4db8c714bf3a4c36be3be61b9cc99b3e62d6de7f6d882429049c6aad",
+          "bytes": 2911
+        },
+        "ligand.pdbqt": {
+          "sha256": "1aa7c14ac91ead35777ca0f9c2e77c43e76292c61810026e0648482e98c304b2",
+          "bytes": 4089
+        },
+        "receptor.fdmol": {
+          "sha256": "7cb706437b75e96da34799878f914ed0e5ccfcc8c1bf715bd44045d250cd1ea0",
+          "bytes": 153304
+        },
+        "receptor.pdbqt": {
+          "sha256": "63605756539d8b0150601ff6f3a9863c34d01e35181d355feb6e597daff14161",
+          "bytes": 206720
+        }
+      },
+      "split": "held_out"
+    },
+    "1f0s": {
+      "target_id": "1f0s",
+      "pdb_id": "1F0S",
+      "source_set": "Factor Xa",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1F0S.pdb",
+      "downloaded_utc": "2026-12-06T16:06:46Z",
+      "raw_pdb_sha256": "8b909caaf027802df6f86dc70b09d8c5a85a353013ae2183110a3113945b32dc",
+      "ccd_url": "https://files.rcsb.org/ligands/download/PR2.cif",
+      "ccd_sha256": "2ce9951dfe599193bbff87053181fe0088e0183f8232961985e943aad580fbde",
+      "resolution_angstrom": 2.1,
+      "seeded_rank": "099ce6d187fbd6d5f55dfe0167dec0c31cb8c2eb7e56229941bcbdaf96f79da9",
+      "ligand": {
+        "resname": "PR2",
+        "chain": "A",
+        "resseq": 401,
+        "heavy_atoms": 29,
+        "pdbqt_atoms": 31,
+        "active_torsions": 5,
+        "torsion_stratum": "3-6",
+        "formal_charge": 0,
+        "stereocenters": {
+          "C30": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "A"
+        ],
+        "chain_count": 1,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 2282,
+        "residues": 234,
+        "formal_charge": 1,
+        "non_default_residue_templates": {
+          "A:22": "CYX",
+          "A:27": "CYX",
+          "A:42": "CYX",
+          "A:57": "HIE",
+          "A:58": "CYX",
+          "A:83": "HIE",
+          "A:91": "HIE",
+          "A:145": "HIE",
+          "A:168": "CYX",
+          "A:182": "CYX",
+          "A:191": "CYX",
+          "A:199": "HIE",
+          "A:220": "CYX"
+        },
+        "disulfide_bonds": [
+          "A:168-A:182",
+          "A:191-A:220",
+          "A:22-A:27",
+          "A:42-A:58"
+        ],
+        "inter_residue_bonds": 237
+      },
+      "pocket": {
+        "pocket_type": "open",
+        "pocket_chains_5A": [
+          "A"
+        ],
+        "burial_fraction_6A": 0.793
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -10.426842055515,
+          "intramolecular": -0.756483306914,
+          "search_objective": -11.183325362429,
+          "reported_score": -8.06843771223
+        },
+        "vinardo": {
+          "intermolecular": -7.431052005225,
+          "intramolecular": -0.581497431399,
+          "search_objective": -8.012549436624,
+          "reported_score": -5.750253041263
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "180394f78fb504d5afd1ac87b99906c1455cfd395f1084ddcb8f28cdb3577fb7",
+          "bytes": 180
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "b7159be3a47bb85da68a2b6796a363cbe1506e3b0ebdde2fecdb6df613eac425",
+          "bytes": 3814
+        },
+        "ligand.fdmol": {
+          "sha256": "f980cbc8723381253600e687072cdee9cd96830d88e1cb4a80a7bb3b5380cb50",
+          "bytes": 2346
+        },
+        "ligand.pdbqt": {
+          "sha256": "dcd3cdeebc287020c92cfbc55a75d49f3ce1e6c6c9c4841afabc2036f539a89b",
+          "bytes": 2976
+        },
+        "receptor.fdmol": {
+          "sha256": "ea778a7449972593af099f9eeab3045a74e11ba3d6247270763bc68be93c0fa1",
+          "bytes": 134633
+        },
+        "receptor.pdbqt": {
+          "sha256": "f0b8978326c422fc0e2e50e470e0874ec48aa83e7b66d3769c803dcb89ed0a67",
+          "bytes": 182560
+        }
+      },
+      "split": "held_out"
+    },
+    "1h1p": {
+      "target_id": "1h1p",
+      "pdb_id": "1H1P",
+      "source_set": "CDK2",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1H1P.pdb",
+      "downloaded_utc": "2026-12-06T16:08:51Z",
+      "raw_pdb_sha256": "b1528a03a96cf291c9c489d0e243b788ba6fe2cfb9642c917eef55f6e5521637",
+      "ccd_url": "https://files.rcsb.org/ligands/download/CMG.cif",
+      "ccd_sha256": "f565804b003fc9d7ee95bdeb4da1aa5952649457e437f642ed38219ce9459a60",
+      "resolution_angstrom": 2.1,
+      "seeded_rank": "1a61ec44412175e2b798c1c73608f51494632a9b9a66a0eb26634add009a5eb6",
+      "ligand": {
+        "resname": "CMG",
+        "chain": "A",
+        "resseq": 1298,
+        "heavy_atoms": 18,
+        "pdbqt_atoms": 21,
+        "active_torsions": 4,
+        "torsion_stratum": "3-6",
+        "formal_charge": 0,
+        "stereocenters": {}
+      },
+      "receptor": {
+        "kept_chains": [
+          "A"
+        ],
+        "chain_count": 1,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 2896,
+        "residues": 297,
+        "formal_charge": 1,
+        "non_default_residue_templates": {
+          "A:60": "HIE",
+          "A:71": "HIE",
+          "A:84": "HIE",
+          "A:119": "HIE",
+          "A:121": "HIE",
+          "A:125": "HIE",
+          "A:161": "HIE",
+          "A:268": "HIE",
+          "A:283": "HIE",
+          "A:295": "HIE"
+        },
+        "disulfide_bonds": [],
+        "inter_residue_bonds": 296
+      },
+      "pocket": {
+        "pocket_type": "buried",
+        "pocket_chains_5A": [
+          "A"
+        ],
+        "burial_fraction_6A": 1.0
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -8.672025214573,
+          "intramolecular": -0.261986486164,
+          "search_objective": -8.934011700737,
+          "reported_score": -7.19903139985
+        },
+        "vinardo": {
+          "intermolecular": -6.04350996366,
+          "intramolecular": -0.220122975951,
+          "search_objective": -6.263632939611,
+          "reported_score": -5.016984720084
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "fc8189fb353247edcd58364658f1a099e20c84969f5bf5bd89cf6f883f53aa5e",
+          "bytes": 181
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "52f7a67c87f66fac9c9fbd8e82180d4725307ed492405cc4495a60342dde4772",
+          "bytes": 2386
+        },
+        "ligand.fdmol": {
+          "sha256": "4162d1c5c848c3b59412093972fc0744ad097987e65fdac5181e3fdef364610c",
+          "bytes": 1776
+        },
+        "ligand.pdbqt": {
+          "sha256": "5fdb31d526f1751d923e4b4fe1f2b9d1eefbef28152248fbb9dff76332849a2a",
+          "bytes": 2037
+        },
+        "receptor.fdmol": {
+          "sha256": "c1eda8543ce2312ab49dac3b737ef5cca477994060ed8b4630b6d8181d26b356",
+          "bytes": 170718
+        },
+        "receptor.pdbqt": {
+          "sha256": "c20b4e726ada77ed3f5bec7ae125ddb9c254186ffc4bfde9458ee1b36479617f",
+          "bytes": 231680
+        }
+      },
+      "split": "dev"
+    },
+    "1h1q": {
+      "target_id": "1h1q",
+      "pdb_id": "1H1Q",
+      "source_set": "CDK2",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1H1Q.pdb",
+      "downloaded_utc": "2026-12-06T16:11:57Z",
+      "raw_pdb_sha256": "21dc4df2252e8ffbd572e906d05603fb50a2ccd338c366123984d1c099e66586",
+      "ccd_url": "https://files.rcsb.org/ligands/download/2A6.cif",
+      "ccd_sha256": "d414c634517e2b34be5ca06d13a5c1bbc7b7876d4e06c93fa03d7c0c7288479d",
+      "resolution_angstrom": 2.5,
+      "seeded_rank": "253c65d7f754d5c053fc61d9234c57b4425770c9b011fd141428731741358829",
+      "ligand": {
+        "resname": "2A6",
+        "chain": "A",
+        "resseq": 1298,
+        "heavy_atoms": 24,
+        "pdbqt_atoms": 26,
+        "active_torsions": 5,
+        "torsion_stratum": "3-6",
+        "formal_charge": 0,
+        "stereocenters": {}
+      },
+      "receptor": {
+        "kept_chains": [
+          "A"
+        ],
+        "chain_count": 1,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 2896,
+        "residues": 297,
+        "formal_charge": 1,
+        "non_default_residue_templates": {
+          "A:60": "HIE",
+          "A:71": "HIE",
+          "A:84": "HIE",
+          "A:119": "HIE",
+          "A:121": "HIE",
+          "A:125": "HIE",
+          "A:161": "HIE",
+          "A:268": "HIE",
+          "A:283": "HIE",
+          "A:295": "HIE"
+        },
+        "disulfide_bonds": [],
+        "inter_residue_bonds": 296
+      },
+      "pocket": {
+        "pocket_type": "buried",
+        "pocket_chains_5A": [
+          "A"
+        ],
+        "burial_fraction_6A": 0.958
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -8.030889397909,
+          "intramolecular": -0.268037486743,
+          "search_objective": -8.298926884652,
+          "reported_score": -6.214415691332
+        },
+        "vinardo": {
+          "intermolecular": -4.487100514334,
+          "intramolecular": -0.340650211568,
+          "search_objective": -4.827750725902,
+          "reported_score": -3.472181780031
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "acbe61eb3197a7902dd1ceaabcc5478aab5d8ccd8b0e9e6758bdb8151f94e8ef",
+          "bytes": 179
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "bb6d9a154e76ba50d2bf32f9a8383d8decf153c094b5a417d60fa60599e78f43",
+          "bytes": 3171
+        },
+        "ligand.fdmol": {
+          "sha256": "8685217fe945d68af67a093c7ebc150306a91bedc908d179fd9f1c3c8ba58075",
+          "bytes": 2048
+        },
+        "ligand.pdbqt": {
+          "sha256": "4026438c44b26ca413b9c53eb8af178784e75b07676b36366e7f83bb1ea34946",
+          "bytes": 2529
+        },
+        "receptor.fdmol": {
+          "sha256": "36bdb6a94784a1ab80f59761fa4aa42fd966499d83a9c3e9c49e86817764e3c1",
+          "bytes": 170718
+        },
+        "receptor.pdbqt": {
+          "sha256": "598e0687e44be6cacf8c5a99d1a3534353246e433cc6215d23bde2e544c92853",
+          "bytes": 231680
+        }
+      },
+      "split": "dev"
+    },
+    "1hpx": {
+      "target_id": "1hpx",
+      "pdb_id": "1HPX",
+      "source_set": "CASF-2016 / HIV-1 protease",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1HPX.pdb",
+      "downloaded_utc": "2026-12-06T16:06:20Z",
+      "raw_pdb_sha256": "301f439f1214df73203029db44681203a936c212838724f6ab9b5824437c04bf",
+      "ccd_url": "https://files.rcsb.org/ligands/download/KNI.cif",
+      "ccd_sha256": "cac6adf700a75ed9209ce60dec66f445970c2344b06276073acf2b44070ef58c",
+      "resolution_angstrom": 2.0,
+      "seeded_rank": "463f153ca4a355a2639c50dc5d735eb2cd75d96fd55185f61b581afc75ae88cd",
+      "ligand": {
+        "resname": "KNI",
+        "chain": "B",
+        "resseq": 900,
+        "heavy_atoms": 46,
+        "pdbqt_atoms": 50,
+        "active_torsions": 16,
+        "torsion_stratum": "13+",
+        "formal_charge": 0,
+        "stereocenters": {
+          "C26": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          },
+          "C15": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "C14": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "C18": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "A",
+          "B"
+        ],
+        "chain_count": 2,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 1844,
+        "residues": 198,
+        "formal_charge": 2,
+        "non_default_residue_templates": {
+          "A:69": "HIE",
+          "A:99": "CPHE",
+          "B:69": "HIE",
+          "B:99": "CPHE"
+        },
+        "disulfide_bonds": [],
+        "inter_residue_bonds": 196
+      },
+      "pocket": {
+        "pocket_type": "interface",
+        "pocket_chains_5A": [
+          "A",
+          "B"
+        ],
+        "burial_fraction_6A": 0.826
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -15.798379429584,
+          "intramolecular": -2.026286772029,
+          "search_objective": -17.824666201612,
+          "reported_score": -8.288196203608
+        },
+        "vinardo": {
+          "intermolecular": -10.487390106251,
+          "intramolecular": -2.558527304724,
+          "search_objective": -13.045917410975,
+          "reported_score": -5.501928045963
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "207a668ed7d7e97374e396adac8ecd9d1cccfaff20fdeb6ce812bbdccedd5413",
+          "bytes": 177
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "236e9ae81b44fcacd1223e5a3d57238b5eb7d424e3346dfe3281079a13edecc5",
+          "bytes": 6040
+        },
+        "ligand.fdmol": {
+          "sha256": "e6fb5a696130cc180e59afd81a8d5d5038fcc346ebefc30516d205669d6de873",
+          "bytes": 3268
+        },
+        "ligand.pdbqt": {
+          "sha256": "886f99f2aab53ff018279af0479478c74fecbbb04f49449bf24acf2a4e694d08",
+          "bytes": 5047
+        },
+        "receptor.fdmol": {
+          "sha256": "e7d257d31a269ee7ae67a89f6316b42b6cff4f80ed210c8e71ab2e5519ebe93e",
+          "bytes": 107310
+        },
+        "receptor.pdbqt": {
+          "sha256": "05cdaf3d0040ba463b92bc1277fffe381a68feb99d6db9e2c397ddd63469a0ed",
+          "bytes": 147520
+        }
+      },
+      "split": "dev"
+    },
+    "1hsg": {
+      "target_id": "1hsg",
+      "pdb_id": "1HSG",
+      "source_set": "anchor",
+      "anchor": true,
+      "url": "https://files.rcsb.org/download/1HSG.pdb",
+      "downloaded_utc": "2026-12-06T15:59:23Z",
+      "raw_pdb_sha256": "d430675c358060808ef614002cfdcfcfa824714d89f1240adf5749d2ba60fed2",
+      "ccd_url": "https://files.rcsb.org/ligands/download/MK1.cif",
+      "ccd_sha256": "c1d46b02c24a3f7e6c089762a365c094078d9a00aee824131d75768d2805141a",
+      "resolution_angstrom": 2.0,
+      "seeded_rank": "d50b3572a91ecf56af60448adc0f96d91f4c534419bc99a90ebe6ac02345043f",
+      "ligand": {
+        "resname": "MK1",
+        "chain": "B",
+        "resseq": 902,
+        "heavy_atoms": 45,
+        "pdbqt_atoms": 49,
+        "active_torsions": 14,
+        "torsion_stratum": "13+",
+        "formal_charge": 0,
+        "stereocenters": {
+          "C2": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "C11": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "C13": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          },
+          "C22": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "C23": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "A",
+          "B"
+        ],
+        "chain_count": 2,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 1842,
+        "residues": 198,
+        "formal_charge": 4,
+        "non_default_residue_templates": {
+          "A:69": "HIE",
+          "B:69": "HIE"
+        },
+        "disulfide_bonds": [],
+        "inter_residue_bonds": 196
+      },
+      "pocket": {
+        "pocket_type": "interface",
+        "pocket_chains_5A": [
+          "A",
+          "B"
+        ],
+        "burial_fraction_6A": 0.956
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -19.281465318939,
+          "intramolecular": -1.674749249481,
+          "search_objective": -20.95621456842,
+          "reported_score": -10.955502516471
+        },
+        "vinardo": {
+          "intermolecular": -14.138037390645,
+          "intramolecular": -1.70654576003,
+          "search_objective": -15.844583150675,
+          "reported_score": -8.033067074992
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "9d28c632cf7898bd03331962fc9580f56b4216095a10b3ebc40d2032580504aa",
+          "bytes": 180
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "aca9f5c71bf215df0c4b6bea9467c373a2ba6de9e2eb0a8ab9a18469b4674e39",
+          "bytes": 5934
+        },
+        "ligand.fdmol": {
+          "sha256": "cb5cf8c8fe575d6f6375dc500d352dd63f9e888788025ed3ff19644d74ad9ca3",
+          "bytes": 3273
+        },
+        "ligand.pdbqt": {
+          "sha256": "74b9793863cb9a34c51f8e642c21aab0c3f7a47be74335228a3cc57512f95508",
+          "bytes": 4896
+        },
+        "receptor.fdmol": {
+          "sha256": "de081cba97945f1c862ddca3cca1b64bc025626d8ceb757a92cc5d0cdc5ee5d1",
+          "bytes": 107202
+        },
+        "receptor.pdbqt": {
+          "sha256": "13125c72942cf3ae4d2ad71ac0571a72ac54ee04eb5f01f4b2dfa2f1e3c37d4d",
+          "bytes": 147360
+        }
+      },
+      "split": "dev"
+    },
+    "1if7": {
+      "target_id": "1if7",
+      "pdb_id": "1IF7",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1IF7.pdb",
+      "downloaded_utc": "2026-12-06T16:09:24Z",
+      "raw_pdb_sha256": "cc96c2d72fcbcd0904151647af0918c7c0f25a5d5d599e7289b2ece3bb149e1f",
+      "ccd_url": "https://files.rcsb.org/ligands/download/SBR.cif",
+      "ccd_sha256": "d8848767008b12e5e29f47ac862005f83bc9e0ddb8594814964a6ac0c595f7b7",
+      "resolution_angstrom": 1.98,
+      "seeded_rank": "620ee0bce9d412da21235f1384bfb100ede6a98f199dc3c2e5c212398051c6b1",
+      "ligand": {
+        "resname": "SBR",
+        "chain": "A",
+        "resseq": 555,
+        "heavy_atoms": 26,
+        "pdbqt_atoms": 29,
+        "active_torsions": 7,
+        "torsion_stratum": "7-12",
+        "formal_charge": 0,
+        "stereocenters": {
+          "C02": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "A"
+        ],
+        "chain_count": 1,
+        "retained_ions": [
+          "ZN"
+        ],
+        "metal_adjacent": true,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 2506,
+        "residues": 259,
+        "formal_charge": 1,
+        "non_default_residue_templates": {
+          "A:3": "HIE",
+          "A:4": "HIE",
+          "A:10": "HIE",
+          "A:15": "HIE",
+          "A:17": "HIE",
+          "A:36": "HIE",
+          "A:64": "HIE",
+          "A:94": "HIE",
+          "A:96": "HIE",
+          "A:107": "HIE",
+          "A:119": "HIE",
+          "A:122": "HIE"
+        },
+        "disulfide_bonds": [],
+        "inter_residue_bonds": 257
+      },
+      "pocket": {
+        "pocket_type": "open",
+        "pocket_chains_5A": [
+          "A"
+        ],
+        "burial_fraction_6A": 0.423
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -8.369508199368,
+          "intramolecular": -0.047098992877,
+          "search_objective": -8.416607192245,
+          "reported_score": -6.064904962621
+        },
+        "vinardo": {
+          "intermolecular": -6.362453541242,
+          "intramolecular": 0.119236503375,
+          "search_objective": -6.243217037867,
+          "reported_score": -4.610506990081
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "53ce84aa9b96b4d1305b3f3fc1e51168aad305154c410a6d66be34d350629219",
+          "bytes": 181
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "cf316b39430cb120ccdfe22fdebdd174735ff4b7f92e3c66fd67f2f938c9befe",
+          "bytes": 3450
+        },
+        "ligand.fdmol": {
+          "sha256": "fdeb7944f26ffc0c118ea5476e8312c4ff3590932446ca6dbaf336b6f0c339ab",
+          "bytes": 2174
+        },
+        "ligand.pdbqt": {
+          "sha256": "e66e4986c3ade8b73cd2624c45ba0f29cf54ba25d20648c8f72fa1361a46a305",
+          "bytes": 2863
+        },
+        "receptor.fdmol": {
+          "sha256": "71c9e5fd67ac4ac4c9f068878c205eff1dd919b0d4e9b71bbd9bab87bd876fd3",
+          "bytes": 148068
+        },
+        "receptor.pdbqt": {
+          "sha256": "b4cd92f4b0ebbdf8243d28f4bced5d2d95691d43128be2016d9d173b7bd8e39a",
+          "bytes": 200480
+        }
+      },
+      "split": "dev"
+    },
+    "1jla": {
+      "target_id": "1jla",
+      "pdb_id": "1JLA",
+      "source_set": "Astex Diverse",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1JLA.pdb",
+      "downloaded_utc": "2026-12-06T16:00:30Z",
+      "raw_pdb_sha256": "6494f15adbc24337ee26396442fe10dd07abb5da06a4e5431aeefcd560143d05",
+      "ccd_url": "https://files.rcsb.org/ligands/download/TNK.cif",
+      "ccd_sha256": "609293a130fc67aaf412bf47736aba11a0c2cd6066c6b080c0f1f0a0d0bec33b",
+      "resolution_angstrom": 2.5,
+      "seeded_rank": "22bdc61e6dd0ca6c8aaab275f2e394f0c2c6a1571ca032824aadf812fd9b1e70",
+      "ligand": {
+        "resname": "TNK",
+        "chain": "A",
+        "resseq": 999,
+        "heavy_atoms": 27,
+        "pdbqt_atoms": 28,
+        "active_torsions": 7,
+        "torsion_stratum": "7-12",
+        "formal_charge": 0,
+        "stereocenters": {}
+      },
+      "receptor": {
+        "kept_chains": [
+          "A",
+          "B"
+        ],
+        "chain_count": 2,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 9540,
+        "residues": 955,
+        "formal_charge": 4,
+        "non_default_residue_templates": {
+          "A:96": "HIE",
+          "A:198": "HIE",
+          "A:208": "HIE",
+          "A:221": "HIE",
+          "A:235": "HIE",
+          "A:315": "HIE",
+          "A:361": "HIE",
+          "A:539": "HIE",
+          "B:96": "HIE",
+          "B:198": "HIE",
+          "B:208": "HIE",
+          "B:235": "HIE",
+          "B:315": "HIE",
+          "B:361": "HIE",
+          "B:440": "CPHE"
+        },
+        "disulfide_bonds": [],
+        "inter_residue_bonds": 949
+      },
+      "pocket": {
+        "pocket_type": "buried",
+        "pocket_chains_5A": [
+          "A"
+        ],
+        "burial_fraction_6A": 0.963
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -15.284432023033,
+          "intramolecular": -0.719025599946,
+          "search_objective": -16.00345762298,
+          "reported_score": -10.846022638788
+        },
+        "vinardo": {
+          "intermolecular": -13.333395425362,
+          "intramolecular": -0.58586353011,
+          "search_objective": -13.919258955472,
+          "reported_score": -9.461542857298
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "c7f785791d38691db55bd6c0c8a5d3f6ef08394845608b5aa4325ed736b3d5e2",
+          "bytes": 181
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "dd6ebb5eb51a58ad6f01bd2c9cc1cfd4f3e86bd676a804c3d7bd47ba6543d984",
+          "bytes": 3619
+        },
+        "ligand.fdmol": {
+          "sha256": "2b7128598a2aa74339bd2a8fee848659505688d788d7822322bcf51959da7810",
+          "bytes": 2071
+        },
+        "ligand.pdbqt": {
+          "sha256": "cf3c29400901b67d44d36fbeb98b27c7c1a395206ff95aee9c7631f4b34cc4c7",
+          "bytes": 2775
+        },
+        "receptor.fdmol": {
+          "sha256": "8b2b06c7635f771cedb266f83372d2021bcccb531d4a396d93dbb29b62565ac1",
+          "bytes": 568490
+        },
+        "receptor.pdbqt": {
+          "sha256": "ec94199d6f615875dc35a186d09fd2a26a4da1053814aa914b84190fc5f5fe28",
+          "bytes": 763200
+        }
+      },
+      "split": "dev"
+    },
+    "1k1i": {
+      "target_id": "1k1i",
+      "pdb_id": "1K1I",
+      "source_set": "trypsin",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1K1I.pdb",
+      "downloaded_utc": "2026-12-06T16:12:34Z",
+      "raw_pdb_sha256": "f43437315c3f7aa021c389df39fdf2d1fc15504cbfd676a865ba00946eef9ec2",
+      "ccd_url": "https://files.rcsb.org/ligands/download/FD1.cif",
+      "ccd_sha256": "3354d707eb94b23a3bd274df463e7e3113ac496b59e73f1ddc5028302acad37c",
+      "resolution_angstrom": 2.2,
+      "seeded_rank": "260c3a82f4bf5216488619729edc2a1866b385f624376c63151ae7d1232e332d",
+      "ligand": {
+        "resname": "FD1",
+        "chain": "A",
+        "resseq": 999,
+        "heavy_atoms": 36,
+        "pdbqt_atoms": 41,
+        "active_torsions": 10,
+        "torsion_stratum": "7-12",
+        "formal_charge": 0,
+        "stereocenters": {
+          "C31": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "C71": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "A"
+        ],
+        "chain_count": 1,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 2009,
+        "residues": 223,
+        "formal_charge": 5,
+        "non_default_residue_templates": {
+          "A:22": "CYX",
+          "A:40": "HIE",
+          "A:42": "CYX",
+          "A:57": "HIE",
+          "A:58": "CYX",
+          "A:91": "HIE",
+          "A:128": "CYX",
+          "A:136": "CYX",
+          "A:157": "CYX",
+          "A:168": "CYX",
+          "A:182": "CYX",
+          "A:191": "CYX",
+          "A:201": "CYX",
+          "A:220": "CYX",
+          "A:232": "CYX",
+          "A:245": "CASN"
+        },
+        "disulfide_bonds": [
+          "A:128-A:232",
+          "A:136-A:201",
+          "A:168-A:182",
+          "A:191-A:220",
+          "A:22-A:157",
+          "A:42-A:58"
+        ],
+        "inter_residue_bonds": 228
+      },
+      "pocket": {
+        "pocket_type": "open",
+        "pocket_chains_5A": [
+          "A"
+        ],
+        "burial_fraction_6A": 0.583
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -11.39861616072,
+          "intramolecular": -1.618202126024,
+          "search_objective": -13.016818286743,
+          "reported_score": -7.328556009644
+        },
+        "vinardo": {
+          "intermolecular": -9.289960930418,
+          "intramolecular": -1.933288230348,
+          "search_objective": -11.223249160766,
+          "reported_score": -5.972830214301
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "73df5d31f70e87f3aacdc8bb7ae05abcede24ce593643aeae21f26b13220e537",
+          "bytes": 180
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "322098a375e77249f5130c3146ea3c8f530cbcdbd97879d9312877f5aaf226bb",
+          "bytes": 4781
+        },
+        "ligand.fdmol": {
+          "sha256": "df8c72927fc0866ebca0d2890eeee35431a52a3364e4082f10945977ac0b6b0f",
+          "bytes": 2863
+        },
+        "ligand.pdbqt": {
+          "sha256": "652b0b71ab4f647568f102e3fdb32f224fa7528cadba7b74bc0f9d30dac73890",
+          "bytes": 4040
+        },
+        "receptor.fdmol": {
+          "sha256": "c5e35a647fd3c1b90ac68b032a46470e19d7d2c4d355a40cf737bdf884529498",
+          "bytes": 118279
+        },
+        "receptor.pdbqt": {
+          "sha256": "cca4b91479e209e5c21791cecfb702b9f248cd2fb91ac0b49b7171631943ec4e",
+          "bytes": 160720
+        }
+      },
+      "split": "dev"
+    },
+    "1odx": {
+      "target_id": "1odx",
+      "pdb_id": "1ODX",
+      "source_set": "HIV-1 protease",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1ODX.pdb",
+      "downloaded_utc": "2026-12-06T16:06:32Z",
+      "raw_pdb_sha256": "fd6f02a4c3598c38e4d85f123e4e5928f1b0daeed0bc98316d5c26e5ce0610eb",
+      "ccd_url": "https://files.rcsb.org/ligands/download/0E8.cif",
+      "ccd_sha256": "6622ed849a0ad258ae6a4dc03ea66f18a2ea3ab069d2e26af05a617bcf945041",
+      "resolution_angstrom": 2.0,
+      "seeded_rank": "2552de42f74555112fb8a35430d2578cd30f5767b09dc0df9babb625e85903fe",
+      "ligand": {
+        "resname": "0E8",
+        "chain": "A",
+        "resseq": 201,
+        "heavy_atoms": 39,
+        "pdbqt_atoms": 44,
+        "active_torsions": 18,
+        "torsion_stratum": "13+",
+        "formal_charge": 0,
+        "stereocenters": {
+          "C4": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          },
+          "CA": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "C5": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          },
+          "CA1": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "A",
+          "B"
+        ],
+        "chain_count": 2,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 1846,
+        "residues": 198,
+        "formal_charge": 2,
+        "non_default_residue_templates": {
+          "A:69": "HIE",
+          "A:99": "CPHE",
+          "B:69": "HIE",
+          "B:99": "CPHE"
+        },
+        "disulfide_bonds": [],
+        "inter_residue_bonds": 196
+      },
+      "pocket": {
+        "pocket_type": "interface",
+        "pocket_chains_5A": [
+          "A",
+          "B"
+        ],
+        "burial_fraction_6A": 0.897
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -14.538967674064,
+          "intramolecular": 0.423249941779,
+          "search_objective": -14.115717732286,
+          "reported_score": -7.292016166988
+        },
+        "vinardo": {
+          "intermolecular": -10.523882702093,
+          "intramolecular": 0.624450452552,
+          "search_objective": -9.89943224954,
+          "reported_score": -5.278251147091
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "2a4c3e8c1b59294e1a6b25363c15871a147ed814e3387ddddc48b7586e768b7a",
+          "bytes": 182
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "b7cfcd602597fa42228f8283ec012275c754acb46065a499d22f90314d882870",
+          "bytes": 5213
+        },
+        "ligand.fdmol": {
+          "sha256": "abbb5ae11899494d7973fba2500c12b868c133c257bb76f23d0158525cbfa0f2",
+          "bytes": 2896
+        },
+        "ligand.pdbqt": {
+          "sha256": "00aef2834100058e35e12c7ae4a7ce9dc6495b0f6c2afe198723fbf8faca701e",
+          "bytes": 4569
+        },
+        "receptor.fdmol": {
+          "sha256": "d7e639f0155abab72d476ab45747f4aea5015cf89da661ae6b06a6d9a46cfb98",
+          "bytes": 107477
+        },
+        "receptor.pdbqt": {
+          "sha256": "bf3164cb4493cc19ea87a9a21d0934b93121393f4711281e6434f03bb6e101b7",
+          "bytes": 147680
+        }
+      },
+      "split": "held_out"
+    },
+    "1ppc": {
+      "target_id": "1ppc",
+      "pdb_id": "1PPC",
+      "source_set": "trypsin",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1PPC.pdb",
+      "downloaded_utc": "2026-12-06T16:09:10Z",
+      "raw_pdb_sha256": "f40192bd88f72093ef3b18218d15b34eea59b2135a1f1f57ad8ba52f2f140942",
+      "ccd_url": "https://files.rcsb.org/ligands/download/MID.cif",
+      "ccd_sha256": "889658c8b8bf84c0cf12707c992be59e48e5cec02f6cb7f82654f61a287f82e7",
+      "resolution_angstrom": 1.8,
+      "seeded_rank": "2d80c1bf2cff3a92c69df1953709501b2526c7c3a6821d5a7a2812ebcd8afc89",
+      "ligand": {
+        "resname": "MID",
+        "chain": "E",
+        "resseq": 5,
+        "heavy_atoms": 37,
+        "pdbqt_atoms": 42,
+        "active_torsions": 9,
+        "torsion_stratum": "7-12",
+        "formal_charge": 0,
+        "stereocenters": {
+          "CA1": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "E"
+        ],
+        "chain_count": 1,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 2009,
+        "residues": 223,
+        "formal_charge": 5,
+        "non_default_residue_templates": {
+          "E:22": "CYX",
+          "E:40": "HIE",
+          "E:42": "CYX",
+          "E:57": "HIE",
+          "E:58": "CYX",
+          "E:91": "HIE",
+          "E:128": "CYX",
+          "E:136": "CYX",
+          "E:157": "CYX",
+          "E:168": "CYX",
+          "E:182": "CYX",
+          "E:191": "CYX",
+          "E:201": "CYX",
+          "E:220": "CYX",
+          "E:232": "CYX",
+          "E:245": "CASN"
+        },
+        "disulfide_bonds": [
+          "E:128-E:232",
+          "E:136-E:201",
+          "E:168-E:182",
+          "E:191-E:220",
+          "E:22-E:157",
+          "E:42-E:58"
+        ],
+        "inter_residue_bonds": 228
+      },
+      "pocket": {
+        "pocket_type": "open",
+        "pocket_chains_5A": [
+          "E"
+        ],
+        "burial_fraction_6A": 0.568
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -12.650396549325,
+          "intramolecular": -2.106908395484,
+          "search_objective": -14.757304944809,
+          "reported_score": -8.28914552356
+        },
+        "vinardo": {
+          "intermolecular": -10.177022235976,
+          "intramolecular": -1.763482436663,
+          "search_objective": -11.940504672639,
+          "reported_score": -6.668472247615
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "ac6d66ead5713865616ebf57f21f6d43c73e4c2d491813d6e4d8afb7344d25b6",
+          "bytes": 178
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "68bf857e643a0668b7f0bcc0a0f2dc084d96b01efa026d891722bf83c08d5c52",
+          "bytes": 4873
+        },
+        "ligand.fdmol": {
+          "sha256": "a5a7e4b492c0b0cecb6e3a2dc70c237ae90e55b9f49664bd52595806c649fff5",
+          "bytes": 2911
+        },
+        "ligand.pdbqt": {
+          "sha256": "466a9ea29163cf9af7a082bc07d9038ec12b84daa89afd22b0be104dae3d02f9",
+          "bytes": 4089
+        },
+        "receptor.fdmol": {
+          "sha256": "b58702f1653f659706dbda8bd13cc5ff4db99326882669fd56ab63a0b9f159c9",
+          "bytes": 118279
+        },
+        "receptor.pdbqt": {
+          "sha256": "c768130f66ddbc069df41a9ae7c070244fc50bf013b025ac1a290a657a8e3ac8",
+          "bytes": 160720
+        }
+      },
+      "split": "dev"
+    },
+    "1ppm": {
+      "target_id": "1ppm",
+      "pdb_id": "1PPM",
+      "source_set": "penicillopepsin",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1PPM.pdb",
+      "downloaded_utc": "2026-12-06T16:06:58Z",
+      "raw_pdb_sha256": "3e130885a7f2c5ce2524e30d74d8928819f69f3ad186c58f1e5ee73b5d16ef3c",
+      "ccd_url": "https://files.rcsb.org/ligands/download/0P1.cif",
+      "ccd_sha256": "4f9a5918da67ee0a4e948f3099a2f56bc8453d82902637f8512c23896741f8ac",
+      "resolution_angstrom": 1.7,
+      "seeded_rank": "268bc75fb451ccebbaf1e633e06b35777db5051f626d5e29992e22e34fd547f9",
+      "ligand": {
+        "resname": "0P1",
+        "chain": "E",
+        "resseq": 324,
+        "heavy_atoms": 42,
+        "pdbqt_atoms": 46,
+        "active_torsions": 18,
+        "torsion_stratum": "13+",
+        "formal_charge": 0,
+        "stereocenters": {
+          "CA": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "CA1": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "CA2": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          },
+          "CA3": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "E"
+        ],
+        "chain_count": 1,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 2868,
+        "residues": 323,
+        "formal_charge": -23,
+        "non_default_residue_templates": {
+          "E:54": "HIE",
+          "E:98": "HIE",
+          "E:159": "HIE",
+          "E:249": "CYX",
+          "E:283": "CYX",
+          "E:323": "CALA"
+        },
+        "disulfide_bonds": [
+          "E:249-E:283"
+        ],
+        "inter_residue_bonds": 323
+      },
+      "pocket": {
+        "pocket_type": "buried",
+        "pocket_chains_5A": [
+          "E"
+        ],
+        "burial_fraction_6A": 0.905
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -17.096768789045,
+          "intramolecular": -1.739882522106,
+          "search_objective": -18.836651311151,
+          "reported_score": -8.450986771975
+        },
+        "vinardo": {
+          "intermolecular": -14.431312042054,
+          "intramolecular": -2.026463317069,
+          "search_objective": -16.457775359122,
+          "reported_score": -7.133443089421
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "6ec2a049a5ceeabe5d14cd11fe5843693b5a461959a669a8e7680d2a9d75a2d1",
+          "bytes": 184
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "b17e246905a76de1f9b524727daa7ff9be41f6ee882708e036c97558ea4e01d5",
+          "bytes": 5556
+        },
+        "ligand.fdmol": {
+          "sha256": "f2e430c83697e7bf66a986b0e43210249f1119dd31097ecbac6b7fa214749c6e",
+          "bytes": 2969
+        },
+        "ligand.pdbqt": {
+          "sha256": "d9ff0c27a89c1124e11b96ddb63f21052c4180d6a9a68a121dff91796f5d9efc",
+          "bytes": 4751
+        },
+        "receptor.fdmol": {
+          "sha256": "eb57011041e97abedc7e02bf35dd2965a50e6dfd9369276fc08882c1f40a8a5e",
+          "bytes": 168667
+        },
+        "receptor.pdbqt": {
+          "sha256": "71256e02a0e34afc3bc01a5e5f4aaa20d36f8ae648222b1722b67639a2689f95",
+          "bytes": 229440
+        }
+      },
+      "split": "held_out"
+    },
+    "1stp": {
+      "target_id": "1stp",
+      "pdb_id": "1STP",
+      "source_set": "anchor",
+      "anchor": true,
+      "url": "https://files.rcsb.org/download/1STP.pdb",
+      "downloaded_utc": "2026-12-06T15:59:18Z",
+      "raw_pdb_sha256": "6fbb3d5c324e717fe7284703426e74ea58191431720daab1b2faa0bbb6430f30",
+      "ccd_url": "https://files.rcsb.org/ligands/download/BTN.cif",
+      "ccd_sha256": "9fff069dc9e0387d49c3ef62cab0867a10dae56274931a779fb87f377b9c11ea",
+      "resolution_angstrom": 2.6,
+      "seeded_rank": "230b7eebb4bb2ae29858e7ce912e545b7b87e83a9b112efec9491a8bfddc9689",
+      "ligand": {
+        "resname": "BTN",
+        "chain": "A",
+        "resseq": 300,
+        "heavy_atoms": 16,
+        "pdbqt_atoms": 19,
+        "active_torsions": 6,
+        "torsion_stratum": "3-6",
+        "formal_charge": 0,
+        "stereocenters": {
+          "C2": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "C5": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          },
+          "C4": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "A",
+          "B"
+        ],
+        "chain_count": 2,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 2224,
+        "residues": 242,
+        "formal_charge": -4,
+        "non_default_residue_templates": {
+          "A:87": "HIE",
+          "A:127": "HIE",
+          "B:87": "HIE",
+          "B:127": "HIE"
+        },
+        "disulfide_bonds": [],
+        "inter_residue_bonds": 240
+      },
+      "pocket": {
+        "pocket_type": "interface",
+        "pocket_chains_5A": [
+          "A",
+          "B"
+        ],
+        "burial_fraction_6A": 1.0
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -9.749304196191,
+          "intramolecular": -0.186418633831,
+          "search_objective": -9.935722830022,
+          "reported_score": -7.377285567631
+        },
+        "vinardo": {
+          "intermolecular": -7.825592153813,
+          "intramolecular": -0.169400869548,
+          "search_objective": -7.994993023361,
+          "reported_score": -5.921615214042
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "2ce4d569a7bb5982d850b1054a9bdb977c0b2469f531c159c6449dc9d85334ad",
+          "bytes": 181
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "607fcb2b9cf36dcbb0235da19347c948e2ced72042d5ddfc76210b558006099c",
+          "bytes": 2120
+        },
+        "ligand.fdmol": {
+          "sha256": "7e4409d6abff967ab8e48c272247bd68bd9c0e4ccf471864a7b92dcd0b3aefe7",
+          "bytes": 1621
+        },
+        "ligand.pdbqt": {
+          "sha256": "4cabeede73bb53b0b1547791ab520a6ecefe0a8db658c5d3b72b8b2fdd5d07a1",
+          "bytes": 1944
+        },
+        "receptor.fdmol": {
+          "sha256": "4b4d176057b3e25d61c3fb2000d62f8b4285060a83990b4ef34a8c2139385851",
+          "bytes": 131433
+        },
+        "receptor.pdbqt": {
+          "sha256": "9245f3fcb45cb29a8b7c53ab5fcc50fdd7ea99bb9f66a0fbcae3d70617575a10",
+          "bytes": 177920
+        }
+      },
+      "split": "dev"
+    },
+    "1t5z": {
+      "target_id": "1t5z",
+      "pdb_id": "1T5Z",
+      "source_set": "androgen receptor",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1T5Z.pdb",
+      "downloaded_utc": "2026-12-06T16:12:11Z",
+      "raw_pdb_sha256": "a4929b8578dbf7b44b6e8fe3810440f7ba93f2fcd36378c52d5bfb757a3383a5",
+      "ccd_url": "https://files.rcsb.org/ligands/download/DHT.cif",
+      "ccd_sha256": "d840a6799b40acb5b4dbf1c49c3b093ddfbff71832510ccd441c1f21fb2ab172",
+      "resolution_angstrom": 2.3,
+      "seeded_rank": "aa6c46504dbf0b13397e855022cb3708cc518de8e7e9735e014ed312e3b7e176",
+      "ligand": {
+        "resname": "DHT",
+        "chain": "A",
+        "resseq": 931,
+        "heavy_atoms": 21,
+        "pdbqt_atoms": 22,
+        "active_torsions": 1,
+        "torsion_stratum": "0-2",
+        "formal_charge": 0,
+        "stereocenters": {
+          "C5": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "C8": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          },
+          "C9": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "C10": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "C13": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "C14": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "C17": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "A"
+        ],
+        "chain_count": 1,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 2491,
+        "residues": 250,
+        "formal_charge": 5,
+        "non_default_residue_templates": {
+          "A:689": "HIE",
+          "A:714": "HIE",
+          "A:729": "HIE",
+          "A:776": "HIE",
+          "A:789": "HIE",
+          "A:874": "HIE",
+          "A:885": "HIE",
+          "A:917": "HIE"
+        },
+        "disulfide_bonds": [],
+        "inter_residue_bonds": 249
+      },
+      "pocket": {
+        "pocket_type": "buried",
+        "pocket_chains_5A": [
+          "A"
+        ],
+        "burial_fraction_6A": 1.0
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -11.413304572823,
+          "intramolecular": 0.0,
+          "search_objective": -11.413304572823,
+          "reported_score": -11.089168186725
+        },
+        "vinardo": {
+          "intermolecular": -9.525743218791,
+          "intramolecular": 0.0,
+          "search_objective": -9.525743218791,
+          "reported_score": -9.255213333066
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "3b81cda971072995e4718f30ad2c4e622c9143ef520200f884f6e27e47af03d5",
+          "bytes": 179
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "c96d1453b743044c6b4fc1583fd3d698bf030868dab92ecd48b7faf573dd7140",
+          "bytes": 2763
+        },
+        "ligand.fdmol": {
+          "sha256": "672010226b6e1ec6263a4aa2add13b1d1648a11ce63ddf8919837736f7283acc",
+          "bytes": 1817
+        },
+        "ligand.pdbqt": {
+          "sha256": "8c8f58e5b9f5ec1b5981fa75795019663945569c07e205116695510aa2143ce6",
+          "bytes": 2064
+        },
+        "receptor.fdmol": {
+          "sha256": "50f1ec3243750285b290b424378fcd90a5de1379caf913c67586719fae1c8972",
+          "bytes": 146790
+        },
+        "receptor.pdbqt": {
+          "sha256": "0eaa99c4f42d761d6f4c7bf496ef998d65cbc476ddc7ad017e41323adb71b506",
+          "bytes": 199280
+        }
+      },
+      "split": "dev"
+    },
+    "1tlp": {
+      "target_id": "1tlp",
+      "pdb_id": "1TLP",
+      "source_set": "thermolysin",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1TLP.pdb",
+      "downloaded_utc": "2026-12-06T16:06:53Z",
+      "raw_pdb_sha256": "cb14c3e9b3b42589cafe5c3f33c1cf1e8cb6125cb3fefbb19804617cdcf7d258",
+      "ccd_url": "https://files.rcsb.org/ligands/download/RDF.cif",
+      "ccd_sha256": "8a99c75cdfa1759b11daca4eb82c1644c3d09c189b7c2b74228821c0797e349c",
+      "resolution_angstrom": 2.3,
+      "seeded_rank": "2ee48bbe7fcda8345a8de9048a177e944f80c5726b920a2f3acf36a58a9241f3",
+      "ligand": {
+        "resname": "RDF",
+        "chain": "E",
+        "resseq": 317,
+        "heavy_atoms": 37,
+        "pdbqt_atoms": 45,
+        "active_torsions": 16,
+        "torsion_stratum": "13+",
+        "formal_charge": 0,
+        "stereocenters": {
+          "C1": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "C2": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          },
+          "C3": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          },
+          "C4": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          },
+          "C5": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "P": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "CA": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "CA1": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "E"
+        ],
+        "chain_count": 1,
+        "retained_ions": [
+          "ZN"
+        ],
+        "metal_adjacent": true,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 2978,
+        "residues": 317,
+        "formal_charge": -11,
+        "non_default_residue_templates": {
+          "E:74": "HIE",
+          "E:88": "HIE",
+          "E:105": "HIE",
+          "E:142": "HIE",
+          "E:146": "HIE",
+          "E:216": "HIE",
+          "E:231": "HIE",
+          "E:250": "HIE",
+          "E:316": "CLYS"
+        },
+        "disulfide_bonds": [],
+        "inter_residue_bonds": 315
+      },
+      "pocket": {
+        "pocket_type": "open",
+        "pocket_chains_5A": [
+          "E"
+        ],
+        "burial_fraction_6A": 0.595
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -10.156688541756,
+          "intramolecular": -0.990219559141,
+          "search_objective": -11.146908100898,
+          "reported_score": -5.67663300661
+        },
+        "vinardo": {
+          "intermolecular": -6.111517251527,
+          "intramolecular": -1.055452092439,
+          "search_objective": -7.166969343965,
+          "reported_score": -3.415762963278
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "64180fe33850baeb85436d87bbf0b7b97e85e1ef56c6708d267dc7ca1e39ae25",
+          "bytes": 178
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "75959589e494f6f06a5a8525f3d2236502c1d992e568066d0ae632307e6db8cc",
+          "bytes": 4924
+        },
+        "ligand.fdmol": {
+          "sha256": "d00599b079b713f57631b00873f6cfd5834d2ac538487dad38efe400289d484f",
+          "bytes": 3075
+        },
+        "ligand.pdbqt": {
+          "sha256": "001984fbd4bdf16bc2d945abcec27664aa693ef5c4eb74635ef1a9bbcb6d9fdf",
+          "bytes": 4609
+        },
+        "receptor.fdmol": {
+          "sha256": "6ef090eef30e23f07c62cbe9772f04c2365a9afdd214f187c6347f2d9d68e91f",
+          "bytes": 176012
+        },
+        "receptor.pdbqt": {
+          "sha256": "519565f4e1ce6caa58c15563a0fb0d06ede526efcc4e3bddf911e7e9588867e6",
+          "bytes": 238240
+        }
+      },
+      "split": "dev"
+    },
+    "1uml": {
+      "target_id": "1uml",
+      "pdb_id": "1UML",
+      "source_set": "Astex Diverse",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1UML.pdb",
+      "downloaded_utc": "2026-12-06T16:00:06Z",
+      "raw_pdb_sha256": "d5d28f4be75188c0c1fb4b9cd1cad0fff66d5ff1a11858d9d520f9b1136b4c05",
+      "ccd_url": "https://files.rcsb.org/ligands/download/FR4.cif",
+      "ccd_sha256": "ba5c58564dfc08f1a76be9bc4895f0cffcabb40c8e9f2debaf518a4d24bbe936",
+      "resolution_angstrom": 2.5,
+      "seeded_rank": "0fb943aab215b8a8a540db1e71d8b7cf49df11b1a797f6e88328d41b785d44de",
+      "ligand": {
+        "resname": "FR4",
+        "chain": "A",
+        "resseq": 1001,
+        "heavy_atoms": 33,
+        "pdbqt_atoms": 37,
+        "active_torsions": 11,
+        "torsion_stratum": "7-12",
+        "formal_charge": 0,
+        "stereocenters": {
+          "C13": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "A"
+        ],
+        "chain_count": 1,
+        "retained_ions": [
+          "ZN"
+        ],
+        "metal_adjacent": true,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 3396,
+        "residues": 350,
+        "formal_charge": -11,
+        "non_default_residue_templates": {
+          "A:15": "HIE",
+          "A:17": "HIE",
+          "A:105": "HIE",
+          "A:157": "HIE",
+          "A:197": "HIE",
+          "A:210": "HIE",
+          "A:214": "HIE",
+          "A:238": "HIE",
+          "A:241": "HIE",
+          "A:258": "HIE",
+          "A:278": "HIE"
+        },
+        "disulfide_bonds": [],
+        "inter_residue_bonds": 348
+      },
+      "pocket": {
+        "pocket_type": "buried",
+        "pocket_chains_5A": [
+          "A"
+        ],
+        "burial_fraction_6A": 1.0
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -14.428454857982,
+          "intramolecular": -1.007603462237,
+          "search_objective": -15.436058320219,
+          "reported_score": -8.940504797892
+        },
+        "vinardo": {
+          "intermolecular": -10.767245531956,
+          "intramolecular": -0.894390145416,
+          "search_objective": -11.661635677372,
+          "reported_score": -6.671858579873
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "cc6df594b877badb8a20da05d4600150629981426c45b59222f719ac10e32184",
+          "bytes": 182
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "8c2e27700f04d89fdbb036d568b9b2c10c0850347565843b741d7d1c895ccf90",
+          "bytes": 4392
+        },
+        "ligand.fdmol": {
+          "sha256": "012c49ca9fa95e3ff1692f69e108d90f4f390bf7b510b45267f4ef2f86ea5ffe",
+          "bytes": 2642
+        },
+        "ligand.pdbqt": {
+          "sha256": "908367acfbb1b55ea69620b357d7da1387c8d8828b3c8da3511ee6c7ad35f0e0",
+          "bytes": 3691
+        },
+        "receptor.fdmol": {
+          "sha256": "93f84999cd547de14f4d7d82995893355beee046857945681a293a2c2df7ff55",
+          "bytes": 200331
+        },
+        "receptor.pdbqt": {
+          "sha256": "38fb0b0060b4b40cb874f3a383b9dec101af72b5084b9f40af511636a5b1ae5b",
+          "bytes": 271680
+        }
+      },
+      "split": "held_out"
+    },
+    "1v0p": {
+      "target_id": "1v0p",
+      "pdb_id": "1V0P",
+      "source_set": "Astex Diverse",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1V0P.pdb",
+      "downloaded_utc": "2026-12-06T16:01:38Z",
+      "raw_pdb_sha256": "0033ad3cf276a96e472ed0106633359481317ff061ebb90b2ec57b15b24a0f16",
+      "ccd_url": "https://files.rcsb.org/ligands/download/PVB.cif",
+      "ccd_sha256": "ea00c5fb3f58370685d05183e6f963e3f33b3ebab767569bc037188c4bdc6779",
+      "resolution_angstrom": 2.0,
+      "seeded_rank": "5429de513d438989900ea3d09422c00a0b3072a1d66ea466f782c9f087517b9a",
+      "ligand": {
+        "resname": "PVB",
+        "chain": "A",
+        "resseq": 1287,
+        "heavy_atoms": 30,
+        "pdbqt_atoms": 34,
+        "active_torsions": 10,
+        "torsion_stratum": "7-12",
+        "formal_charge": 0,
+        "stereocenters": {
+          "C12": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "A"
+        ],
+        "chain_count": 1,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 2722,
+        "residues": 277,
+        "formal_charge": 0,
+        "non_default_residue_templates": {
+          "A:5": "HIE",
+          "A:59": "HIE",
+          "A:70": "HIE",
+          "A:81": "HIE",
+          "A:117": "HIE",
+          "A:123": "HIE",
+          "A:281": "HIE"
+        },
+        "disulfide_bonds": [],
+        "inter_residue_bonds": 275
+      },
+      "pocket": {
+        "pocket_type": "buried",
+        "pocket_chains_5A": [
+          "A"
+        ],
+        "burial_fraction_6A": 0.8
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -11.956806214813,
+          "intramolecular": -0.187996255731,
+          "search_objective": -12.144802470543,
+          "reported_score": -7.834671927092
+        },
+        "vinardo": {
+          "intermolecular": -8.076575522543,
+          "intramolecular": -0.397553235163,
+          "search_objective": -8.474128757707,
+          "reported_score": -5.292158991012
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "fe8372ce3dd19f16e263f629681bb94ef13e5ccfc6548dc3fed7fc9ff8cc60e5",
+          "bytes": 181
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "129dfa3dfa19310d73934193206014e8de11a05f0d11c538f76b21a4023aae5e",
+          "bytes": 3984
+        },
+        "ligand.fdmol": {
+          "sha256": "964fcabd948bb36538da7c3f9511340cd6b52cd765448782af09ba1739c7d4c8",
+          "bytes": 2441
+        },
+        "ligand.pdbqt": {
+          "sha256": "0154ce7731f938c6e77782088960b4108c8cda82f7d37b2b8023c565193c3fb6",
+          "bytes": 3401
+        },
+        "receptor.fdmol": {
+          "sha256": "0716cde013c3f3d8fb74e00419bed4b2d627a2120ad716b361766287c3f6ef02",
+          "bytes": 160097
+        },
+        "receptor.pdbqt": {
+          "sha256": "651c109eeb5743e45ff1cd8016ce4a845176a937c9ba0dd3917fa89dce8127ae",
+          "bytes": 217760
+        }
+      },
+      "split": "dev"
+    },
+    "1vcj": {
+      "target_id": "1vcj",
+      "pdb_id": "1VCJ",
+      "source_set": "Astex Diverse",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1VCJ.pdb",
+      "downloaded_utc": "2026-12-06T16:01:48Z",
+      "raw_pdb_sha256": "a687d8f955a2452068631249a4e3e5faf6d02b3d0732b181fdcc0e948de34008",
+      "ccd_url": "https://files.rcsb.org/ligands/download/IBA.cif",
+      "ccd_sha256": "74eaa8a5e10483e911793185a123206e720d795a3ad6038606db48c43568adb6",
+      "resolution_angstrom": 2.4,
+      "seeded_rank": "0ae76e357790197f9813c3772b0faecb2a8e6f81eebde0b1f23691292740b078",
+      "ligand": {
+        "resname": "IBA",
+        "chain": "A",
+        "resseq": 1,
+        "heavy_atoms": 25,
+        "pdbqt_atoms": 30,
+        "active_torsions": 11,
+        "torsion_stratum": "7-12",
+        "formal_charge": 0,
+        "stereocenters": {
+          "C13": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "A"
+        ],
+        "chain_count": 1,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 3714,
+        "residues": 389,
+        "formal_charge": -1,
+        "non_default_residue_templates": {
+          "A:87": "CYX",
+          "A:101": "HIE",
+          "A:122": "CYX",
+          "A:127": "CYX",
+          "A:129": "HIE",
+          "A:134": "HIE",
+          "A:155": "HIE",
+          "A:173": "HIE",
+          "A:182": "CYX",
+          "A:183": "HIE",
+          "A:215": "HIE",
+          "A:219": "HIE",
+          "A:229": "CYX",
+          "A:231": "CYX",
+          "A:236": "CYX",
+          "A:273": "HIE",
+          "A:277": "CYX",
+          "A:279": "CYX",
+          "A:289": "CYX",
+          "A:291": "CYX",
+          "A:318": "CYX",
+          "A:337": "CYX",
+          "A:354": "HIE",
+          "A:420": "CYX",
+          "A:424": "CYX",
+          "A:431": "HIE",
+          "A:439": "HIE",
+          "A:447": "CYX",
+          "A:466": "CLEU"
+        },
+        "disulfide_bonds": [
+          "A:122-A:127",
+          "A:182-A:229",
+          "A:231-A:236",
+          "A:277-A:291",
+          "A:279-A:289",
+          "A:318-A:337",
+          "A:424-A:447",
+          "A:87-A:420"
+        ],
+        "inter_residue_bonds": 396
+      },
+      "pocket": {
+        "pocket_type": "buried",
+        "pocket_chains_5A": [
+          "A"
+        ],
+        "burial_fraction_6A": 0.88
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -10.384428343192,
+          "intramolecular": -1.029408541074,
+          "search_objective": -11.413836884266,
+          "reported_score": -6.676500346022
+        },
+        "vinardo": {
+          "intermolecular": -8.123830237175,
+          "intramolecular": -1.432639355984,
+          "search_objective": -9.556469593159,
+          "reported_score": -5.223085334792
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "49509108d92b5006831df7ac7770b812f44c5d2b526d10d8a84bbf5e0619daf5",
+          "bytes": 182
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "f4ae1f10d90d85485313f4f57469f30a7c2a13c9f3fa1e1a6371586b9783f216",
+          "bytes": 3334
+        },
+        "ligand.fdmol": {
+          "sha256": "66f942b9a01895c39d053c9986ee567d632e747be0a60018c6cd84182178d5df",
+          "bytes": 2210
+        },
+        "ligand.pdbqt": {
+          "sha256": "4d928956e8c4b16fd494a14e77b2d3db4e02bfaaecd54cce3cf0a70d3faa4f7c",
+          "bytes": 3078
+        },
+        "receptor.fdmol": {
+          "sha256": "f9f639ec14b3219b76acd05fdf0abed36f26716edfa862de8e366dfe294734ed",
+          "bytes": 220581
+        },
+        "receptor.pdbqt": {
+          "sha256": "87cd793c6676352e143424b9ece9237287faf130aa34afd05a256fb6e4377b14",
+          "bytes": 297120
+        }
+      },
+      "split": "held_out"
+    },
+    "1x7j": {
+      "target_id": "1x7j",
+      "pdb_id": "1X7J",
+      "source_set": "ER",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1X7J.pdb",
+      "downloaded_utc": "2026-12-06T16:12:20Z",
+      "raw_pdb_sha256": "5b855fcc02284a5478124bd2319b9e1d8f60cd5cb46afce1289e69d05c6f5fce",
+      "ccd_url": "https://files.rcsb.org/ligands/download/GEN.cif",
+      "ccd_sha256": "d00155ce9514b57e84aca007529c6b745f6b08b7d6df7c272cce67bf4ba427eb",
+      "resolution_angstrom": 2.3,
+      "seeded_rank": "30214da1205d51ef661fe1534f743266ecb5a52b0326ebffa764ccd06e666cb6",
+      "ligand": {
+        "resname": "GEN",
+        "chain": "A",
+        "resseq": 201,
+        "heavy_atoms": 20,
+        "pdbqt_atoms": 23,
+        "active_torsions": 4,
+        "torsion_stratum": "3-6",
+        "formal_charge": 0,
+        "stereocenters": {}
+      },
+      "receptor": {
+        "kept_chains": [
+          "A"
+        ],
+        "chain_count": 1,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 2149,
+        "residues": 225,
+        "formal_charge": -2,
+        "non_default_residue_templates": {
+          "A:279": "HIE",
+          "A:308": "HIE",
+          "A:350": "HIE",
+          "A:394": "HIE",
+          "A:428": "HIE",
+          "A:464": "HIE",
+          "A:467": "HIE",
+          "A:475": "HIE"
+        },
+        "disulfide_bonds": [],
+        "inter_residue_bonds": 223
+      },
+      "pocket": {
+        "pocket_type": "buried",
+        "pocket_chains_5A": [
+          "A"
+        ],
+        "burial_fraction_6A": 1.0
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -10.547280025579,
+          "intramolecular": 0.002095583236,
+          "search_objective": -10.545184442344,
+          "reported_score": -9.202355734921
+        },
+        "vinardo": {
+          "intermolecular": -8.416127768203,
+          "intramolecular": -0.045981721042,
+          "search_objective": -8.462109489246,
+          "reported_score": -7.342954908348
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "8a5b0fcd4e74b16a1ab389246c84d23937c19b41be2fbf10024d241535e72a50",
+          "bytes": 178
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "7e0dea21327ad0c7e18184465a4986467f38dba7f11db2cc1fdaa14223886001",
+          "bytes": 2658
+        },
+        "ligand.fdmol": {
+          "sha256": "eb3c13fef16b35ca1e3475260cf07f3073609efd4d4dfc17b15df3a8af1f43bd",
+          "bytes": 1883
+        },
+        "ligand.pdbqt": {
+          "sha256": "a578be3f63121b4deebca9924a51a7db5bf66d2fb21b42a4a37634f66cc72b64",
+          "bytes": 2217
+        },
+        "receptor.fdmol": {
+          "sha256": "1d9b110e70cf99cb420ffc98c5a94e291b008e25c8687c40ba0ff7269b2cceda",
+          "bytes": 125217
+        },
+        "receptor.pdbqt": {
+          "sha256": "b2e8abb2329d0b2f5e736284f2fc974a9361479b16cc205e1fe7dc9a93196851",
+          "bytes": 171920
+        }
+      },
+      "split": "dev"
+    },
+    "1xow": {
+      "target_id": "1xow",
+      "pdb_id": "1XOW",
+      "source_set": "androgen receptor",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1XOW.pdb",
+      "downloaded_utc": "2026-12-06T16:12:09Z",
+      "raw_pdb_sha256": "528b7d7b707be9095f756e61cd05a08eb7319e345c371f4586c9885783a88e5f",
+      "ccd_url": "https://files.rcsb.org/ligands/download/R18.cif",
+      "ccd_sha256": "48321a7c2c9b1343a9a98c0840605ce5c587fd115f123a383bb3a63276e4e37b",
+      "resolution_angstrom": 1.8,
+      "seeded_rank": "b91c7c21fe2331d0f4c16083ba5a005505c3a6bbfb56ea249017037722d97848",
+      "ligand": {
+        "resname": "R18",
+        "chain": "A",
+        "resseq": 1001,
+        "heavy_atoms": 21,
+        "pdbqt_atoms": 22,
+        "active_torsions": 1,
+        "torsion_stratum": "0-2",
+        "formal_charge": 0,
+        "stereocenters": {
+          "C8": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "C13": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "C14": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "C17": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "A"
+        ],
+        "chain_count": 1,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 2415,
+        "residues": 243,
+        "formal_charge": 1,
+        "non_default_residue_templates": {
+          "A:689": "HIE",
+          "A:714": "HIE",
+          "A:729": "HIE",
+          "A:776": "HIE",
+          "A:789": "HIE",
+          "A:874": "HIE",
+          "A:885": "HIE",
+          "A:917": "HIE",
+          "A:919": "CGLN"
+        },
+        "disulfide_bonds": [],
+        "inter_residue_bonds": 241
+      },
+      "pocket": {
+        "pocket_type": "buried",
+        "pocket_chains_5A": [
+          "A"
+        ],
+        "burial_fraction_6A": 1.0
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -11.692213341512,
+          "intramolecular": 0.0,
+          "search_objective": -11.692213341512,
+          "reported_score": -11.360155982154
+        },
+        "vinardo": {
+          "intermolecular": -10.042731944249,
+          "intramolecular": 0.0,
+          "search_objective": -10.042731944249,
+          "reported_score": -9.757519645025
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "edae32b57f8a41240c47f21a5d4eca8dbc8392df44750e773c2b91c1ae54e1f4",
+          "bytes": 177
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "d5ce7620b03f9bd79044ab800b93fefdce75fc4d8542e9291c1954ccbfafbaeb",
+          "bytes": 2756
+        },
+        "ligand.fdmol": {
+          "sha256": "0213e7c5853f6c710ca689696444d45b9b57aae5fd344bf5082dbbe3abc580d6",
+          "bytes": 1815
+        },
+        "ligand.pdbqt": {
+          "sha256": "d1db984003d24676f3e091d6fdc061ac1ee5292ed337b4ab4b2bdedba81608d3",
+          "bytes": 2049
+        },
+        "receptor.fdmol": {
+          "sha256": "daadc91e1179fbabd26b318f3b05638af0873aaec312d7af6872e2ca03fc24f2",
+          "bytes": 142011
+        },
+        "receptor.pdbqt": {
+          "sha256": "cbddd2004b08713827d32d39905af372759fad4965b364bc1a88093706aeca7b",
+          "bytes": 193200
+        }
+      },
+      "split": "dev"
+    },
+    "1xoz": {
+      "target_id": "1xoz",
+      "pdb_id": "1XOZ",
+      "source_set": "Astex Diverse",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/1XOZ.pdb",
+      "downloaded_utc": "2026-12-06T15:59:33Z",
+      "raw_pdb_sha256": "f35f4d8d3bda9da1ed00ac4f38855fe84564311cd45abbcb54877499320021ea",
+      "ccd_url": "https://files.rcsb.org/ligands/download/CIA.cif",
+      "ccd_sha256": "98230ec580f8c17d5a97b774dfa6fe7f6b84ae0e98e544bc3e67ab9d83b541f3",
+      "resolution_angstrom": 1.37,
+      "seeded_rank": "a076e98eca8f12982a6990f5e42d8f8a6caced314cd778e1574a7f7a328caf40",
+      "ligand": {
+        "resname": "CIA",
+        "chain": "A",
+        "resseq": 501,
+        "heavy_atoms": 29,
+        "pdbqt_atoms": 30,
+        "active_torsions": 1,
+        "torsion_stratum": "0-2",
+        "formal_charge": 0,
+        "stereocenters": {
+          "C13": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          },
+          "C11": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "A"
+        ],
+        "chain_count": 1,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 3224,
+        "residues": 326,
+        "formal_charge": -9,
+        "non_default_residue_templates": {
+          "A:592": "HIE",
+          "A:613": "HIE",
+          "A:617": "HIE",
+          "A:653": "HIE",
+          "A:657": "HIE",
+          "A:683": "HIE",
+          "A:684": "HIE",
+          "A:685": "HIE",
+          "A:750": "HIE",
+          "A:834": "HIE"
+        },
+        "disulfide_bonds": [],
+        "inter_residue_bonds": 325
+      },
+      "pocket": {
+        "pocket_type": "buried",
+        "pocket_chains_5A": [
+          "A"
+        ],
+        "burial_fraction_6A": 0.931
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -13.127851225868,
+          "intramolecular": -0.579403803765,
+          "search_objective": -13.707255029633,
+          "reported_score": -12.402784447091
+        },
+        "vinardo": {
+          "intermolecular": -9.833985633233,
+          "intramolecular": -0.35419337763,
+          "search_objective": -10.188179010862,
+          "reported_score": -9.290842954134
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "b6bf735ef2b9d3f048442aac8c1a99127263c0e27fcd64df22261eef04967ad7",
+          "bytes": 180
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "0d783fc4f0dcdd1c472df787bd95b10c3bc4e07eb7d219f9ae4eb4bbad1c4015",
+          "bytes": 3853
+        },
+        "ligand.fdmol": {
+          "sha256": "b7fdf2d6b0c35ad5f6843295e30ec8b11ae32bf24e60481414ec41704342523f",
+          "bytes": 2319
+        },
+        "ligand.pdbqt": {
+          "sha256": "b4ebd9f3052b2e7bc991a5b829acf3eb360b009596afc6007db3bb972891deb1",
+          "bytes": 2764
+        },
+        "receptor.fdmol": {
+          "sha256": "e78fe4b9be15c152afda0d77773fe914a1f19b0346ca1c003b7f7e41d77a16ed",
+          "bytes": 189817
+        },
+        "receptor.pdbqt": {
+          "sha256": "0160b3095639968664accf1e0cf119d912df153de9679aab0e31a2ce2800b21c",
+          "bytes": 257920
+        }
+      },
+      "split": "held_out"
+    },
+    "2ada": {
+      "target_id": "2ada",
+      "pdb_id": "2ADA",
+      "source_set": "CASF-2016 / ADA",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/2ADA.pdb",
+      "downloaded_utc": "2026-12-06T16:08:44Z",
+      "raw_pdb_sha256": "d0ffcdb9a18c0bc6e1c211597f99adc88f7926d4d497338345c205259b0393d5",
+      "ccd_url": "https://files.rcsb.org/ligands/download/HPR.cif",
+      "ccd_sha256": "2bad367b8388a01f5f883bc0fa5e8a87c7211051a73274e9097beec1afbc93b8",
+      "resolution_angstrom": 2.4,
+      "seeded_rank": "057d62365cd6fb392a90c52bbd6f6e4bd92a305bd528f0c2803d558e79c8a317",
+      "ligand": {
+        "resname": "HPR",
+        "chain": "A",
+        "resseq": 353,
+        "heavy_atoms": 19,
+        "pdbqt_atoms": 24,
+        "active_torsions": 6,
+        "torsion_stratum": "3-6",
+        "formal_charge": 0,
+        "stereocenters": {
+          "C1'": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          },
+          "C2'": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          },
+          "C3'": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "C4'": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "A"
+        ],
+        "chain_count": 1,
+        "retained_ions": [
+          "ZN"
+        ],
+        "metal_adjacent": true,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 3395,
+        "residues": 350,
+        "formal_charge": -11,
+        "non_default_residue_templates": {
+          "A:15": "HIE",
+          "A:17": "HIE",
+          "A:105": "HIE",
+          "A:157": "HIE",
+          "A:197": "HIE",
+          "A:210": "HIE",
+          "A:214": "HIE",
+          "A:238": "HIE",
+          "A:241": "HIE",
+          "A:258": "HIE",
+          "A:278": "HIE",
+          "A:352": "CGLN"
+        },
+        "disulfide_bonds": [],
+        "inter_residue_bonds": 348
+      },
+      "pocket": {
+        "pocket_type": "buried",
+        "pocket_chains_5A": [
+          "A"
+        ],
+        "burial_fraction_6A": 1.0
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -10.058808469377,
+          "intramolecular": -0.42407382748,
+          "search_objective": -10.482882296857,
+          "reported_score": -8.152441539727
+        },
+        "vinardo": {
+          "intermolecular": -7.322559913029,
+          "intramolecular": -0.396374198296,
+          "search_objective": -7.718934111324,
+          "reported_score": -5.93477267152
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "792efe82f2db2f8d7ddf9c54944d9a06c3fd60556ced9634b1b9c0307cbd0a4a",
+          "bytes": 178
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "2b9a1b7fc92f6b04f922e11c7fd97595c1d540b9ed8474fa0d9f22f1ea5c5eec",
+          "bytes": 2505
+        },
+        "ligand.fdmol": {
+          "sha256": "7497b445f24a448587d87056cdf857b5965a6cbc2f7a9b0e56044335556a19e2",
+          "bytes": 1971
+        },
+        "ligand.pdbqt": {
+          "sha256": "327796791f5ed2106426413cc9864fbdd71fabaefbcdeec164cf5cece3ed686c",
+          "bytes": 2381
+        },
+        "receptor.fdmol": {
+          "sha256": "52cfda677e8ff44f8e463fc2d08b845acf6db9451b514edad2e9ebb32b9a32f5",
+          "bytes": 200148
+        },
+        "receptor.pdbqt": {
+          "sha256": "56bab6e44bd9626395362fbaa609c18fa0879132a45ded50d0f88f0095dcad86",
+          "bytes": 271600
+        }
+      },
+      "split": "held_out"
+    },
+    "2p16": {
+      "target_id": "2p16",
+      "pdb_id": "2P16",
+      "source_set": "CASF-2016 / Factor Xa",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/2P16.pdb",
+      "downloaded_utc": "2026-12-06T16:06:48Z",
+      "raw_pdb_sha256": "00ee06bbd8635d732edc7a5acd3ba255d8489976a8a382fd51cf295cdb229905",
+      "ccd_url": "https://files.rcsb.org/ligands/download/GG2.cif",
+      "ccd_sha256": "419075bf26f245fff436c36ed6f29e299742dc801c9201aba673d2ea85c65852",
+      "resolution_angstrom": 2.3,
+      "seeded_rank": "1888c5b3af1fe1dbe410c3f02c6f439951a6bb77c5e3597714c0a13dcb7b9f29",
+      "ligand": {
+        "resname": "GG2",
+        "chain": "A",
+        "resseq": 298,
+        "heavy_atoms": 34,
+        "pdbqt_atoms": 36,
+        "active_torsions": 5,
+        "torsion_stratum": "3-6",
+        "formal_charge": 0,
+        "stereocenters": {}
+      },
+      "receptor": {
+        "kept_chains": [
+          "A"
+        ],
+        "chain_count": 1,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 2291,
+        "residues": 234,
+        "formal_charge": 0,
+        "non_default_residue_templates": {
+          "A:57": "HIE",
+          "A:83": "HIE",
+          "A:91": "HIE",
+          "A:145": "HIE",
+          "A:199": "HIE",
+          "A:244": "CTHR"
+        },
+        "disulfide_bonds": [],
+        "inter_residue_bonds": 233
+      },
+      "pocket": {
+        "pocket_type": "buried",
+        "pocket_chains_5A": [
+          "A"
+        ],
+        "burial_fraction_6A": 0.912
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -12.993022405104,
+          "intramolecular": -0.691123797376,
+          "search_objective": -13.68414620248,
+          "reported_score": -10.054184326475
+        },
+        "vinardo": {
+          "intermolecular": -10.18298197983,
+          "intramolecular": -1.068644146752,
+          "search_objective": -11.251626126583,
+          "reported_score": -7.87973533996
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "e94f1f775b80355bb25a5eb4a3fc7181303994ea982087b38c3e587c63fe20cf",
+          "bytes": 178
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "b236f6fa79f5d77380073f9de494ffc5dd6b7ea8a8ba2042285086accc1f01bb",
+          "bytes": 4495
+        },
+        "ligand.fdmol": {
+          "sha256": "4401c9e5d1408ff559a54430de44406bd349a56d8f980dc0dd0a35b2a1274cb4",
+          "bytes": 2589
+        },
+        "ligand.pdbqt": {
+          "sha256": "1a6addac51c7fdcf31fe914982ac54a58b271b9fc4b9c8a5d4599642b09315b7",
+          "bytes": 3429
+        },
+        "receptor.fdmol": {
+          "sha256": "44538c3ddc474e5b76fd24b2f78106d199658499f73e02d42e8f6aa800497576",
+          "bytes": 135140
+        },
+        "receptor.pdbqt": {
+          "sha256": "e3d3d2e3630302f4b31997d3f41946d681fdee2fb5783a2c666d31e0b8706c22",
+          "bytes": 183280
+        }
+      },
+      "split": "dev"
+    },
+    "3ptb": {
+      "target_id": "3ptb",
+      "pdb_id": "3PTB",
+      "source_set": "anchor",
+      "anchor": true,
+      "url": "https://files.rcsb.org/download/3PTB.pdb",
+      "downloaded_utc": "2026-12-06T15:59:11Z",
+      "raw_pdb_sha256": "288f7954d4d013fa8eab3808e1037e2958e2dcd12c9eca65a3f1014404a9f9a2",
+      "ccd_url": "https://files.rcsb.org/ligands/download/BEN.cif",
+      "ccd_sha256": "a7ce813cbbac599168d4772f635ae23d7c6edb4d83a9891ebabcbe9e8bb66849",
+      "resolution_angstrom": 1.7,
+      "seeded_rank": "87b483cd3471276680066d66de8845a2f0c692c3f2c9442fa386ebc77e444ce7",
+      "ligand": {
+        "resname": "BEN",
+        "chain": "A",
+        "resseq": 1,
+        "heavy_atoms": 9,
+        "pdbqt_atoms": 12,
+        "active_torsions": 1,
+        "torsion_stratum": "0-2",
+        "formal_charge": 0,
+        "stereocenters": {}
+      },
+      "receptor": {
+        "kept_chains": [
+          "A"
+        ],
+        "chain_count": 1,
+        "retained_ions": [
+          "CA"
+        ],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 2010,
+        "residues": 224,
+        "formal_charge": 7,
+        "non_default_residue_templates": {
+          "A:22": "CYX",
+          "A:40": "HIE",
+          "A:42": "CYX",
+          "A:57": "HIE",
+          "A:58": "CYX",
+          "A:91": "HIE",
+          "A:128": "CYX",
+          "A:136": "CYX",
+          "A:157": "CYX",
+          "A:168": "CYX",
+          "A:182": "CYX",
+          "A:191": "CYX",
+          "A:201": "CYX",
+          "A:220": "CYX",
+          "A:232": "CYX",
+          "A:245": "CASN"
+        },
+        "disulfide_bonds": [
+          "A:128-A:232",
+          "A:136-A:201",
+          "A:168-A:182",
+          "A:191-A:220",
+          "A:22-A:157",
+          "A:42-A:58"
+        ],
+        "inter_residue_bonds": 228
+      },
+      "pocket": {
+        "pocket_type": "buried",
+        "pocket_chains_5A": [
+          "A"
+        ],
+        "burial_fraction_6A": 1.0
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -6.145862639771,
+          "intramolecular": -0.043508805299,
+          "search_objective": -6.189371445071,
+          "reported_score": -5.806419363766
+        },
+        "vinardo": {
+          "intermolecular": -5.829526509095,
+          "intramolecular": -0.087813825969,
+          "search_objective": -5.917340335064,
+          "reported_score": -5.507554852422
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "651902b6cfa523b112b740b491f8c9e4f5aa81a56c57e595e45daa2ab49cc0fb",
+          "bytes": 180
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "ba5a97aae427954fa782598cda26b66f0d757525b74a36129872b05bb6b56617",
+          "bytes": 1193
+        },
+        "ligand.fdmol": {
+          "sha256": "5287e52c89fc71ab88f82dcd7148027e8673cc181b0cdce44697fdb8e35b4add",
+          "bytes": 1236
+        },
+        "ligand.pdbqt": {
+          "sha256": "f267a051be815192071562817bb3e49659f96d3fed12a1be05e0b7601b7a91de",
+          "bytes": 1136
+        },
+        "receptor.fdmol": {
+          "sha256": "4fee6ff7cafb0602a39fc8699f384162ba40c3eff2af3d936fd67aac38f27fd8",
+          "bytes": 118279
+        },
+        "receptor.pdbqt": {
+          "sha256": "b9d4a18532748c5bf061fb6d01a33a10ece8416636f31a9df0b669d246f1b297",
+          "bytes": 160800
+        }
+      },
+      "split": "dev"
+    },
+    "4er1": {
+      "target_id": "4er1",
+      "pdb_id": "4ER1",
+      "source_set": "CASF-2016 / endothiapepsin",
+      "anchor": false,
+      "url": "https://files.rcsb.org/download/4ER1.pdb",
+      "downloaded_utc": "2026-12-06T16:07:03Z",
+      "raw_pdb_sha256": "6a9ad89bba8a074d0166d54db2502cdb397ae01ed9385e5cb177b32af612ea33",
+      "ccd_url": "https://files.rcsb.org/ligands/download/0ZP.cif",
+      "ccd_sha256": "68e6df4d397ae3111a2a26038f5ce93ae92e609cca87a8a126ec1e4409e534b8",
+      "resolution_angstrom": 2.0,
+      "seeded_rank": "4be76059eeca42c441265caed34e57a790e7933e950cba4c724efff870d6c1e6",
+      "ligand": {
+        "resname": "0ZP",
+        "chain": "E",
+        "resseq": 327,
+        "heavy_atoms": 60,
+        "pdbqt_atoms": 66,
+        "active_torsions": 22,
+        "torsion_stratum": "13+",
+        "formal_charge": 1,
+        "stereocenters": {
+          "CA1": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "CA2": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "CH": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          },
+          "CA21": {
+            "ccd": "R",
+            "from_crystal_3d": "R"
+          },
+          "CB4": {
+            "ccd": "S",
+            "from_crystal_3d": "S"
+          }
+        }
+      },
+      "receptor": {
+        "kept_chains": [
+          "E"
+        ],
+        "chain_count": 1,
+        "retained_ions": [],
+        "metal_adjacent": false,
+        "cofactors_in_receptor": [],
+        "pdbqt_atoms": 2889,
+        "residues": 330,
+        "formal_charge": -15,
+        "non_default_residue_templates": {
+          "E:158": "HIE",
+          "E:250": "CYX",
+          "E:283": "CYX",
+          "E:326": "CLYS"
+        },
+        "disulfide_bonds": [
+          "E:250-E:283"
+        ],
+        "inter_residue_bonds": 330
+      },
+      "pocket": {
+        "pocket_type": "open",
+        "pocket_chains_5A": [
+          "E"
+        ],
+        "burial_fraction_6A": 0.733
+      },
+      "crystal_cli_scores": {
+        "vina": {
+          "intermolecular": -20.795109895987,
+          "intramolecular": -3.612154772135,
+          "search_objective": -24.407264668123,
+          "reported_score": -9.214055579132
+        },
+        "vinardo": {
+          "intermolecular": -15.687730584063,
+          "intramolecular": -3.599020074477,
+          "search_objective": -19.28675065854,
+          "reported_score": -6.951039077697
+        }
+      },
+      "files": {
+        "box.json": {
+          "sha256": "e4803fdfb928f323ff702184bde502017ce777272763be2c83ae8548cb323ce3",
+          "bytes": 183
+        },
+        "crystal_ligand_heavy.json": {
+          "sha256": "8bf388dd93e07b0bcfb77e2edc39a9f4d7ddadd26d52ecb7265a837e04048434",
+          "bytes": 7950
+        },
+        "ligand.fdmol": {
+          "sha256": "070f4423629947231c5dd28a66b6da2cacb92e83999d067ae2005c0e8bcc9d71",
+          "bytes": 4206
+        },
+        "ligand.pdbqt": {
+          "sha256": "978a5d38ff8935c15d5a85c30e4ced2883ed2f3b95bdf0886720e3cd33d4f3d3",
+          "bytes": 6668
+        },
+        "receptor.fdmol": {
+          "sha256": "dde0f7188ad46fa6537fe884c6274a0468d0b823ab05fc494fa095e669d71c36",
+          "bytes": 169837
+        },
+        "receptor.pdbqt": {
+          "sha256": "84c9ed4d0af3570ff5b5c95e8a341a4438a7c1ea59eedc94d6ab6e43a5309b13",
+          "bytes": 231120
+        }
+      },
+      "split": "dev"
+    }
+  },
+  "exclusions": [
+    {
+      "target_id": "1fpu",
+      "pdb_id": "1FPU",
+      "source_set": "CASF-2016",
+      "stage": "pocket_check",
+      "reason": "missing heavy atoms in pocket residue A:285"
+    },
+    {
+      "target_id": "1gpk",
+      "pdb_id": "1GPK",
+      "source_set": "CASF-2016 / Astex",
+      "stage": "ligand_select",
+      "reason": "multiple distinct organic ligands: ['HUP', 'NAG']"
+    },
+    {
+      "target_id": "1gpn",
+      "pdb_id": "1GPN",
+      "source_set": "CASF-2016",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (126)"
+    },
+    {
+      "target_id": "1oq5",
+      "pdb_id": "1OQ5",
+      "source_set": "Astex Diverse",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (18)"
+    },
+    {
+      "target_id": "1sqn",
+      "pdb_id": "1SQN",
+      "source_set": "Astex Diverse",
+      "stage": "pocket_check",
+      "reason": "missing heavy atoms in pocket residue A:886"
+    },
+    {
+      "target_id": "1g9v",
+      "pdb_id": "1G9V",
+      "source_set": "Astex Diverse",
+      "stage": "ligand_select",
+      "reason": "second ligand copy ('RQ3', 'C', 802) within 8.57 A"
+    },
+    {
+      "target_id": "1hnn",
+      "pdb_id": "1HNN",
+      "source_set": "Astex Diverse",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (96)"
+    },
+    {
+      "target_id": "1hq2",
+      "pdb_id": "1HQ2",
+      "source_set": "Astex Diverse",
+      "stage": "ligand_select",
+      "reason": "multiple distinct organic ligands: ['APC', 'PH2']"
+    },
+    {
+      "target_id": "1l2s",
+      "pdb_id": "1L2S",
+      "source_set": "Astex Diverse",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:291"
+    },
+    {
+      "target_id": "1n2j",
+      "pdb_id": "1N2J",
+      "source_set": "Astex Diverse",
+      "stage": "ligand_select",
+      "reason": "multiple distinct organic ligands: ['BAL', 'PAF']"
+    },
+    {
+      "target_id": "1of1",
+      "pdb_id": "1OF1",
+      "source_set": "Astex Diverse",
+      "stage": "prep_receptor",
+      "reason": "meeko Polymer.from_pdb_string failed: Error: Creation of data structure for receptor failed."
+    },
+    {
+      "target_id": "1p2y",
+      "pdb_id": "1P2Y",
+      "source_set": "Astex Diverse",
+      "stage": "covalent_check",
+      "reason": "covalent LINK record involving ('NCT', 'A', 440) -> ('HEM', 'A', 430)"
+    },
+    {
+      "target_id": "1s3v",
+      "pdb_id": "1S3V",
+      "source_set": "Astex Diverse",
+      "stage": "prep_ligand",
+      "reason": "stereocenter mismatch C6D: CCD S, crystal R"
+    },
+    {
+      "target_id": "181l",
+      "pdb_id": "181L",
+      "source_set": "CASF-2016 / T4 lysozyme rigid",
+      "stage": "ligand_select",
+      "reason": "multiple distinct organic ligands: ['BNZ', 'HED']"
+    },
+    {
+      "target_id": "182l",
+      "pdb_id": "182L",
+      "source_set": "T4 lysozyme rigid",
+      "stage": "ligand_select",
+      "reason": "multiple distinct organic ligands: ['BZF', 'HED']"
+    },
+    {
+      "target_id": "183l",
+      "pdb_id": "183L",
+      "source_set": "T4 lysozyme rigid",
+      "stage": "ligand_select",
+      "reason": "multiple distinct organic ligands: ['DEN', 'HED']"
+    },
+    {
+      "target_id": "184l",
+      "pdb_id": "184L",
+      "source_set": "T4 lysozyme rigid",
+      "stage": "ligand_select",
+      "reason": "multiple distinct organic ligands: ['HED', 'I4B']"
+    },
+    {
+      "target_id": "187l",
+      "pdb_id": "187L",
+      "source_set": "T4 lysozyme rigid",
+      "stage": "ligand_select",
+      "reason": "multiple distinct organic ligands: ['HED', 'PXY']"
+    },
+    {
+      "target_id": "188l",
+      "pdb_id": "188L",
+      "source_set": "T4 lysozyme rigid",
+      "stage": "ligand_select",
+      "reason": "multiple distinct organic ligands: ['HED', 'OXE']"
+    },
+    {
+      "target_id": "1a52",
+      "pdb_id": "1A52",
+      "source_set": "CASF-2016 / ER alpha",
+      "stage": "structure_filter",
+      "reason": "resolution 2.8 > 2.5 A"
+    },
+    {
+      "target_id": "1ere",
+      "pdb_id": "1ERE",
+      "source_set": "CASF-2016 / ER alpha",
+      "stage": "structure_filter",
+      "reason": "resolution 3.1 > 2.5 A"
+    },
+    {
+      "target_id": "2am9",
+      "pdb_id": "2AM9",
+      "source_set": "CASF-2016 / androgen receptor",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (216)"
+    },
+    {
+      "target_id": "2ama",
+      "pdb_id": "2AMA",
+      "source_set": "CASF-2016 / androgen receptor",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (52)"
+    },
+    {
+      "target_id": "1ulb",
+      "pdb_id": "1ULB",
+      "source_set": "CASF-2016 / PNP",
+      "stage": "structure_filter",
+      "reason": "resolution 2.75 > 2.5 A"
+    },
+    {
+      "target_id": "1b8n",
+      "pdb_id": "1B8N",
+      "source_set": "CASF-2016 / PNP",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (4)"
+    },
+    {
+      "target_id": "1di8",
+      "pdb_id": "1DI8",
+      "source_set": "Astex / CDK2",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:37"
+    },
+    {
+      "target_id": "1fvt",
+      "pdb_id": "1FVT",
+      "source_set": "CASF-2016 / CDK2",
+      "stage": "prep_receptor",
+      "reason": "meeko Polymer.from_pdb_string failed: Error: Creation of data structure for receptor failed."
+    },
+    {
+      "target_id": "1h01",
+      "pdb_id": "1H01",
+      "source_set": "CDK2",
+      "stage": "ligand_select",
+      "reason": "multiple distinct organic ligands: ['FAL', 'FBL']"
+    },
+    {
+      "target_id": "1h07",
+      "pdb_id": "1H07",
+      "source_set": "CDK2",
+      "stage": "ligand_select",
+      "reason": "multiple distinct organic ligands: ['MFP', 'MFQ']"
+    },
+    {
+      "target_id": "1h08",
+      "pdb_id": "1H08",
+      "source_set": "CDK2",
+      "stage": "ligand_select",
+      "reason": "multiple distinct organic ligands: ['BWP', 'BYP']"
+    },
+    {
+      "target_id": "1c1e",
+      "pdb_id": "1C1E",
+      "source_set": "CASF-2016 / thrombin",
+      "stage": "ligand_select",
+      "reason": "multiple distinct organic ligands: ['ENH', 'MLT']"
+    },
+    {
+      "target_id": "1c5n",
+      "pdb_id": "1C5N",
+      "source_set": "trypsin",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (84)"
+    },
+    {
+      "target_id": "1c5o",
+      "pdb_id": "1C5O",
+      "source_set": "trypsin",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (36)"
+    },
+    {
+      "target_id": "1c5p",
+      "pdb_id": "1C5P",
+      "source_set": "trypsin",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (178)"
+    },
+    {
+      "target_id": "1c5q",
+      "pdb_id": "1C5Q",
+      "source_set": "trypsin",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (292)"
+    },
+    {
+      "target_id": "1c5s",
+      "pdb_id": "1C5S",
+      "source_set": "CASF-2016 / uPA",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (100)"
+    },
+    {
+      "target_id": "1c5x",
+      "pdb_id": "1C5X",
+      "source_set": "CASF-2016 / uPA",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (331)"
+    },
+    {
+      "target_id": "1c5z",
+      "pdb_id": "1C5Z",
+      "source_set": "CASF-2016 / uPA",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (220)"
+    },
+    {
+      "target_id": "1tng",
+      "pdb_id": "1TNG",
+      "source_set": "CASF-2016 / trypsin",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:15"
+    },
+    {
+      "target_id": "1tni",
+      "pdb_id": "1TNI",
+      "source_set": "CASF-2016 / trypsin",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:15"
+    },
+    {
+      "target_id": "1azm",
+      "pdb_id": "1AZM",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "prep_receptor",
+      "reason": "meeko Polymer.from_pdb_string failed: Error: Creation of data structure for receptor failed."
+    },
+    {
+      "target_id": "1cil",
+      "pdb_id": "1CIL",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:3"
+    },
+    {
+      "target_id": "1cim",
+      "pdb_id": "1CIM",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:3"
+    },
+    {
+      "target_id": "1cin",
+      "pdb_id": "1CIN",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:3"
+    },
+    {
+      "target_id": "1g45",
+      "pdb_id": "1G45",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:2"
+    },
+    {
+      "target_id": "1g4j",
+      "pdb_id": "1G4J",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "ligand_select",
+      "reason": "second ligand copy ('FFB', 'A', 666) within 2.82 A"
+    },
+    {
+      "target_id": "1g53",
+      "pdb_id": "1G53",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:2"
+    },
+    {
+      "target_id": "1if8",
+      "pdb_id": "1IF8",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:2"
+    },
+    {
+      "target_id": "1s3w",
+      "pdb_id": "1S3W",
+      "source_set": "DHFR",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (40)"
+    },
+    {
+      "target_id": "1dm2",
+      "pdb_id": "1DM2",
+      "source_set": "CASF-2016 / CDK2",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (30)"
+    },
+    {
+      "target_id": "1gz8",
+      "pdb_id": "1GZ8",
+      "source_set": "CDK2",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (54)"
+    },
+    {
+      "target_id": "1oi9",
+      "pdb_id": "1OI9",
+      "source_set": "CDK2",
+      "stage": "ligand_select",
+      "reason": "multiple distinct organic ligands: ['N20', 'SGM']"
+    },
+    {
+      "target_id": "1oit",
+      "pdb_id": "1OIT",
+      "source_set": "CDK2",
+      "stage": "pocket_check",
+      "reason": "missing heavy atoms in pocket residue A:9"
+    },
+    {
+      "target_id": "1oiu",
+      "pdb_id": "1OIU",
+      "source_set": "CDK2",
+      "stage": "ligand_select",
+      "reason": "multiple distinct organic ligands: ['N76', 'SGM']"
+    },
+    {
+      "target_id": "1oiy",
+      "pdb_id": "1OIY",
+      "source_set": "CDK2",
+      "stage": "ligand_select",
+      "reason": "multiple distinct organic ligands: ['N41', 'SGM']"
+    },
+    {
+      "target_id": "1p2a",
+      "pdb_id": "1P2A",
+      "source_set": "CDK2",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:13"
+    },
+    {
+      "target_id": "1v1k",
+      "pdb_id": "1V1K",
+      "source_set": "CDK2",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (18)"
+    },
+    {
+      "target_id": "1h1r",
+      "pdb_id": "1H1R",
+      "source_set": "CDK2",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (50)"
+    },
+    {
+      "target_id": "1uy6",
+      "pdb_id": "1UY6",
+      "source_set": "CASF-2016 / HSP90",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (28)"
+    },
+    {
+      "target_id": "1uy7",
+      "pdb_id": "1UY7",
+      "source_set": "CASF-2016 / HSP90",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (14)"
+    },
+    {
+      "target_id": "1uy8",
+      "pdb_id": "1UY8",
+      "source_set": "CASF-2016 / HSP90",
+      "stage": "prep_receptor",
+      "reason": "meeko Polymer.from_pdb_string failed: Error: Creation of data structure for receptor failed."
+    },
+    {
+      "target_id": "1uy9",
+      "pdb_id": "1UY9",
+      "source_set": "CASF-2016 / HSP90",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (6)"
+    },
+    {
+      "target_id": "1uyd",
+      "pdb_id": "1UYD",
+      "source_set": "HSP90",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (2)"
+    },
+    {
+      "target_id": "1uyf",
+      "pdb_id": "1UYF",
+      "source_set": "HSP90",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (2)"
+    },
+    {
+      "target_id": "1uyg",
+      "pdb_id": "1UYG",
+      "source_set": "HSP90",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (2)"
+    },
+    {
+      "target_id": "1uyh",
+      "pdb_id": "1UYH",
+      "source_set": "HSP90",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (2)"
+    },
+    {
+      "target_id": "1uyi",
+      "pdb_id": "1UYI",
+      "source_set": "HSP90",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (6)"
+    },
+    {
+      "target_id": "1uyl",
+      "pdb_id": "1UYL",
+      "source_set": "HSP90",
+      "stage": "ligand_select",
+      "reason": "no non-cofactor organic ligand >= 6 heavy atoms"
+    },
+    {
+      "target_id": "1e3k",
+      "pdb_id": "1E3K",
+      "source_set": "androgen receptor",
+      "stage": "structure_filter",
+      "reason": "resolution 2.8 > 2.5 A"
+    },
+    {
+      "target_id": "1gs4",
+      "pdb_id": "1GS4",
+      "source_set": "androgen receptor",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (10)"
+    },
+    {
+      "target_id": "1lhu",
+      "pdb_id": "1LHU",
+      "source_set": "ER",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (56)"
+    },
+    {
+      "target_id": "1s9p",
+      "pdb_id": "1S9P",
+      "source_set": "ER",
+      "stage": "pocket_check",
+      "reason": "missing heavy atoms in pocket residue A:443"
+    },
+    {
+      "target_id": "1qkm",
+      "pdb_id": "1QKM",
+      "source_set": "ER",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (102)"
+    },
+    {
+      "target_id": "1qkn",
+      "pdb_id": "1QKN",
+      "source_set": "ER",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (46)"
+    },
+    {
+      "target_id": "1x7e",
+      "pdb_id": "1X7E",
+      "source_set": "ER",
+      "stage": "structure_filter",
+      "reason": "resolution 2.8 > 2.5 A"
+    },
+    {
+      "target_id": "1l2i",
+      "pdb_id": "1L2I",
+      "source_set": "ER",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (58)"
+    },
+    {
+      "target_id": "1rbp",
+      "pdb_id": "1RBP",
+      "source_set": "retinol-binding protein",
+      "stage": "prep_receptor",
+      "reason": "meeko Polymer.from_pdb_string failed: Error: Creation of data structure for receptor failed."
+    },
+    {
+      "target_id": "1fel",
+      "pdb_id": "1FEL",
+      "source_set": "retinol-binding protein",
+      "stage": "prep_receptor",
+      "reason": "meeko Polymer.from_pdb_string failed: Error: Creation of data structure for receptor failed."
+    },
+    {
+      "target_id": "1fem",
+      "pdb_id": "1FEM",
+      "source_set": "retinol-binding protein",
+      "stage": "prep_receptor",
+      "reason": "meeko Polymer.from_pdb_string failed: Error: Creation of data structure for receptor failed."
+    },
+    {
+      "target_id": "1fen",
+      "pdb_id": "1FEN",
+      "source_set": "retinol-binding protein",
+      "stage": "prep_receptor",
+      "reason": "meeko Polymer.from_pdb_string failed: Error: Creation of data structure for receptor failed."
+    },
+    {
+      "target_id": "1bm7",
+      "pdb_id": "1BM7",
+      "source_set": "retinol-binding protein",
+      "stage": "ligand_select",
+      "reason": "second ligand copy ('FLF', 'B', 502) within 9.31 A"
+    },
+    {
+      "target_id": "1a42",
+      "pdb_id": "1A42",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:3"
+    },
+    {
+      "target_id": "1am6",
+      "pdb_id": "1AM6",
+      "source_set": "carbonic anhydrase II",
+      "stage": "ligand_select",
+      "reason": "no non-cofactor organic ligand >= 6 heavy atoms"
+    },
+    {
+      "target_id": "1ptb",
+      "pdb_id": "1PTB",
+      "source_set": "trypsin",
+      "stage": "structure_filter",
+      "reason": "resolution None > 2.5 A"
+    },
+    {
+      "target_id": "1j8a",
+      "pdb_id": "1J8A",
+      "source_set": "trypsin",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (160)"
+    },
+    {
+      "target_id": "1ce5",
+      "pdb_id": "1CE5",
+      "source_set": "trypsin",
+      "stage": "pocket_check",
+      "reason": "crystallization additive SO4 in pocket (3.54 A)"
+    },
+    {
+      "target_id": "1s0q",
+      "pdb_id": "1S0Q",
+      "source_set": "trypsin",
+      "stage": "ligand_select",
+      "reason": "no non-cofactor organic ligand >= 6 heavy atoms"
+    },
+    {
+      "target_id": "1s0r",
+      "pdb_id": "1S0R",
+      "source_set": "trypsin",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (52)"
+    },
+    {
+      "target_id": "1k1l",
+      "pdb_id": "1K1L",
+      "source_set": "trypsin",
+      "stage": "pocket_check",
+      "reason": "crystallization additive SO4 in pocket (3.58 A)"
+    },
+    {
+      "target_id": "1k1m",
+      "pdb_id": "1K1M",
+      "source_set": "trypsin",
+      "stage": "pocket_check",
+      "reason": "crystallization additive SO4 in pocket (3.89 A)"
+    },
+    {
+      "target_id": "1avd",
+      "pdb_id": "1AVD",
+      "source_set": "avidin",
+      "stage": "structure_filter",
+      "reason": "resolution 2.7 > 2.5 A"
+    },
+    {
+      "target_id": "1kim",
+      "pdb_id": "1KIM",
+      "source_set": "thymidine kinase",
+      "stage": "prep_receptor",
+      "reason": "meeko Polymer.from_pdb_string failed: Error: Creation of data structure for receptor failed."
+    },
+    {
+      "target_id": "1ki2",
+      "pdb_id": "1KI2",
+      "source_set": "thymidine kinase",
+      "stage": "prep_receptor",
+      "reason": "meeko Polymer.from_pdb_string failed: Error: Creation of data structure for receptor failed."
+    },
+    {
+      "target_id": "1ki3",
+      "pdb_id": "1KI3",
+      "source_set": "thymidine kinase",
+      "stage": "pocket_check",
+      "reason": "crystallization additive SO4 in pocket (3.84 A)"
+    },
+    {
+      "target_id": "1ki6",
+      "pdb_id": "1KI6",
+      "source_set": "thymidine kinase",
+      "stage": "prep_receptor",
+      "reason": "meeko Polymer.from_pdb_string failed: Error: Creation of data structure for receptor failed."
+    },
+    {
+      "target_id": "1ki8",
+      "pdb_id": "1KI8",
+      "source_set": "thymidine kinase",
+      "stage": "prep_receptor",
+      "reason": "meeko Polymer.from_pdb_string failed: Error: Creation of data structure for receptor failed."
+    },
+    {
+      "target_id": "1dy4",
+      "pdb_id": "1DY4",
+      "source_set": "DHFR",
+      "stage": "prep_receptor",
+      "reason": "meeko Polymer.from_pdb_string failed: Error: Creation of data structure for receptor failed."
+    },
+    {
+      "target_id": "1df8",
+      "pdb_id": "1DF8",
+      "source_set": "DHFR",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (48)"
+    },
+    {
+      "target_id": "2ptn",
+      "pdb_id": "2PTN",
+      "source_set": "trypsin",
+      "stage": "ligand_select",
+      "reason": "no non-cofactor organic ligand >= 6 heavy atoms"
+    },
+    {
+      "target_id": "3ptn",
+      "pdb_id": "3PTN",
+      "source_set": "trypsin",
+      "stage": "ligand_select",
+      "reason": "no non-cofactor organic ligand >= 6 heavy atoms"
+    },
+    {
+      "target_id": "1tpo",
+      "pdb_id": "1TPO",
+      "source_set": "trypsin",
+      "stage": "ligand_select",
+      "reason": "no non-cofactor organic ligand >= 6 heavy atoms"
+    },
+    {
+      "target_id": "1bty",
+      "pdb_id": "1BTY",
+      "source_set": "CASF-2016 / trypsin",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (411)"
+    },
+    {
+      "target_id": "1btz",
+      "pdb_id": "1BTZ",
+      "source_set": "trypsin",
+      "stage": "ligand_select",
+      "reason": "no non-cofactor organic ligand >= 6 heavy atoms"
+    },
+    {
+      "target_id": "1mtu",
+      "pdb_id": "1MTU",
+      "source_set": "trypsin",
+      "stage": "prep_ligand",
+      "reason": "stereocenter mismatch C15: CCD S, crystal R"
+    },
+    {
+      "target_id": "1g36",
+      "pdb_id": "1G36",
+      "source_set": "trypsin",
+      "stage": "pocket_check",
+      "reason": "crystallization additive SO4 in pocket (3.52 A)"
+    },
+    {
+      "target_id": "2ayw",
+      "pdb_id": "2AYW",
+      "source_set": "trypsin",
+      "stage": "ligand_select",
+      "reason": "multiple distinct organic ligands: ['1NJ', 'BEN']"
+    },
+    {
+      "target_id": "2bza",
+      "pdb_id": "2BZA",
+      "source_set": "trypsin",
+      "stage": "pocket_check",
+      "reason": "crystallization additive SO4 in pocket (3.42 A)"
+    },
+    {
+      "target_id": "1fki",
+      "pdb_id": "1FKI",
+      "source_set": "FKBP12",
+      "stage": "prep_ligand",
+      "reason": "meeko ligand setup emitted auxiliary/pseudoatom indices (e.g. flexible ring closure)"
+    },
+    {
+      "target_id": "1fkf",
+      "pdb_id": "1FKF",
+      "source_set": "FKBP12",
+      "stage": "prep_ligand",
+      "reason": "meeko ligand setup emitted auxiliary/pseudoatom indices (e.g. flexible ring closure)"
+    },
+    {
+      "target_id": "1pbn",
+      "pdb_id": "1PBN",
+      "source_set": "PNP",
+      "stage": "ligand_select",
+      "reason": "no non-cofactor organic ligand >= 6 heavy atoms"
+    },
+    {
+      "target_id": "1a9p",
+      "pdb_id": "1A9P",
+      "source_set": "PNP",
+      "stage": "pocket_check",
+      "reason": "crystallization additive PO4 in pocket (3.66 A)"
+    },
+    {
+      "target_id": "1a9s",
+      "pdb_id": "1A9S",
+      "source_set": "PNP",
+      "stage": "pocket_check",
+      "reason": "crystallization additive SO4 in pocket (3.78 A)"
+    },
+    {
+      "target_id": "1a9t",
+      "pdb_id": "1A9T",
+      "source_set": "PNP",
+      "stage": "ligand_select",
+      "reason": "multiple distinct organic ligands: ['HPA', 'R1P']"
+    },
+    {
+      "target_id": "1y6b",
+      "pdb_id": "1Y6B",
+      "source_set": "Astex Diverse",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:842"
+    },
+    {
+      "target_id": "2br1",
+      "pdb_id": "2BR1",
+      "source_set": "Astex Diverse",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (18)"
+    },
+    {
+      "target_id": "1eve",
+      "pdb_id": "1EVE",
+      "source_set": "Astex Diverse",
+      "stage": "ligand_select",
+      "reason": "multiple distinct organic ligands: ['E20', 'NAG']"
+    },
+    {
+      "target_id": "1k3u",
+      "pdb_id": "1K3U",
+      "source_set": "Astex Diverse",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (80)"
+    },
+    {
+      "target_id": "1q4g",
+      "pdb_id": "1Q4G",
+      "source_set": "Astex Diverse",
+      "stage": "ligand_select",
+      "reason": "multiple distinct organic ligands: ['BFL', 'BMA', 'MAN', 'NAG', 'NDG']"
+    },
+    {
+      "target_id": "1tnh",
+      "pdb_id": "1TNH",
+      "source_set": "CASF-2016 / trypsin",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:15"
+    },
+    {
+      "target_id": "1tnj",
+      "pdb_id": "1TNJ",
+      "source_set": "CASF-2016 / trypsin",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:15"
+    },
+    {
+      "target_id": "1tnk",
+      "pdb_id": "1TNK",
+      "source_set": "CASF-2016 / trypsin",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:15"
+    },
+    {
+      "target_id": "1tnl",
+      "pdb_id": "1TNL",
+      "source_set": "CASF-2016 / trypsin",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:15"
+    },
+    {
+      "target_id": "1bn1",
+      "pdb_id": "1BN1",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:3"
+    },
+    {
+      "target_id": "1bn3",
+      "pdb_id": "1BN3",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:3"
+    },
+    {
+      "target_id": "1bn4",
+      "pdb_id": "1BN4",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:3"
+    },
+    {
+      "target_id": "1bnm",
+      "pdb_id": "1BNM",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "structure_filter",
+      "reason": "resolution 2.6 > 2.5 A"
+    },
+    {
+      "target_id": "1bnn",
+      "pdb_id": "1BNN",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:3"
+    },
+    {
+      "target_id": "1bnq",
+      "pdb_id": "1BNQ",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:3"
+    },
+    {
+      "target_id": "1bnt",
+      "pdb_id": "1BNT",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:3"
+    },
+    {
+      "target_id": "1bnu",
+      "pdb_id": "1BNU",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:3"
+    },
+    {
+      "target_id": "1bnv",
+      "pdb_id": "1BNV",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:3"
+    },
+    {
+      "target_id": "1bnw",
+      "pdb_id": "1BNW",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:3"
+    },
+    {
+      "target_id": "1cnw",
+      "pdb_id": "1CNW",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:3"
+    },
+    {
+      "target_id": "1cnx",
+      "pdb_id": "1CNX",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:3"
+    },
+    {
+      "target_id": "1cny",
+      "pdb_id": "1CNY",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:3"
+    },
+    {
+      "target_id": "1o0h",
+      "pdb_id": "1O0H",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "ligand_select",
+      "reason": "no non-cofactor organic ligand >= 6 heavy atoms"
+    },
+    {
+      "target_id": "1a28",
+      "pdb_id": "1A28",
+      "source_set": "CASF-2016 / progesterone receptor",
+      "stage": "prep_receptor",
+      "reason": "meeko Polymer.from_pdb_string failed: Error: Creation of data structure for receptor failed."
+    },
+    {
+      "target_id": "1fds",
+      "pdb_id": "1FDS",
+      "source_set": "CASF-2016 / 17beta-HSD1",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (58)"
+    },
+    {
+      "target_id": "1d3d",
+      "pdb_id": "1D3D",
+      "source_set": "CASF-2016 / thrombin",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket B:184"
+    },
+    {
+      "target_id": "1d3p",
+      "pdb_id": "1D3P",
+      "source_set": "CASF-2016 / thrombin",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket B:184"
+    },
+    {
+      "target_id": "1o2g",
+      "pdb_id": "1O2G",
+      "source_set": "CASF-2016 / urokinase",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (98)"
+    },
+    {
+      "target_id": "1o2h",
+      "pdb_id": "1O2H",
+      "source_set": "CASF-2016 / urokinase",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (236)"
+    },
+    {
+      "target_id": "1o2i",
+      "pdb_id": "1O2I",
+      "source_set": "CASF-2016 / urokinase",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (266)"
+    },
+    {
+      "target_id": "1o2j",
+      "pdb_id": "1O2J",
+      "source_set": "CASF-2016 / urokinase",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (278)"
+    },
+    {
+      "target_id": "1o2k",
+      "pdb_id": "1O2K",
+      "source_set": "CASF-2016 / urokinase",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (236)"
+    },
+    {
+      "target_id": "1o3p",
+      "pdb_id": "1O3P",
+      "source_set": "CASF-2016 / urokinase",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (184)"
+    },
+    {
+      "target_id": "1c88",
+      "pdb_id": "1C88",
+      "source_set": "CASF-2016 / PTP1B",
+      "stage": "prep_receptor",
+      "reason": "meeko Polymer.from_pdb_string failed: Error: Creation of data structure for receptor failed."
+    },
+    {
+      "target_id": "1pty",
+      "pdb_id": "1PTY",
+      "source_set": "CASF-2016 / PTP1B",
+      "stage": "ligand_select",
+      "reason": "no non-cofactor organic ligand >= 6 heavy atoms"
+    },
+    {
+      "target_id": "1u1c",
+      "pdb_id": "1U1C",
+      "source_set": "Astex Diverse",
+      "stage": "pocket_check",
+      "reason": "crystallization additive PO4 in pocket (3.88 A)"
+    },
+    {
+      "target_id": "1v4s",
+      "pdb_id": "1V4S",
+      "source_set": "Astex Diverse",
+      "stage": "ligand_select",
+      "reason": "multiple distinct organic ligands: ['GLC', 'MRK']"
+    },
+    {
+      "target_id": "1x8x",
+      "pdb_id": "1X8X",
+      "source_set": "Astex Diverse",
+      "stage": "ligand_select",
+      "reason": "no non-cofactor organic ligand >= 6 heavy atoms"
+    },
+    {
+      "target_id": "1y6r",
+      "pdb_id": "1Y6R",
+      "source_set": "CASF-2016",
+      "stage": "prep_ligand",
+      "reason": "stereocenter mismatch C6: CCD R, crystal S"
+    },
+    {
+      "target_id": "1hp0",
+      "pdb_id": "1HP0",
+      "source_set": "Astex Diverse",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (22)"
+    },
+    {
+      "target_id": "1hvy",
+      "pdb_id": "1HVY",
+      "source_set": "Astex Diverse",
+      "stage": "prep_receptor",
+      "reason": "meeko Polymer.from_pdb_string failed: Error: Creation of data structure for receptor failed."
+    },
+    {
+      "target_id": "1ig3",
+      "pdb_id": "1IG3",
+      "source_set": "Astex Diverse",
+      "stage": "pocket_check",
+      "reason": "crystallization additive SO4 in pocket (3.83 A)"
+    },
+    {
+      "target_id": "1opk",
+      "pdb_id": "1OPK",
+      "source_set": "Astex Diverse",
+      "stage": "ligand_select",
+      "reason": "multiple distinct organic ligands: ['MYR', 'P16']"
+    },
+    {
+      "target_id": "1r9o",
+      "pdb_id": "1R9O",
+      "source_set": "Astex Diverse",
+      "stage": "pocket_check",
+      "reason": "crystallization additive GOL in pocket (3.93 A)"
+    },
+    {
+      "target_id": "1xm6",
+      "pdb_id": "1XM6",
+      "source_set": "Astex Diverse",
+      "stage": "prep_receptor",
+      "reason": "meeko Polymer.from_pdb_string failed: interrupted residues in PDB: {'A:432'}"
+    },
+    {
+      "target_id": "1bju",
+      "pdb_id": "1BJU",
+      "source_set": "CASF-2016 / trypsin",
+      "stage": "pocket_check",
+      "reason": "crystallization additive SO4 in pocket (3.32 A)"
+    },
+    {
+      "target_id": "1bjv",
+      "pdb_id": "1BJV",
+      "source_set": "CASF-2016 / trypsin",
+      "stage": "pocket_check",
+      "reason": "crystallization additive SO4 in pocket (3.26 A)"
+    },
+    {
+      "target_id": "1hvr",
+      "pdb_id": "1HVR",
+      "source_set": "CASF-2016 / HIV-1 protease",
+      "stage": "prep_ligand",
+      "reason": "meeko ligand setup emitted auxiliary/pseudoatom indices (e.g. flexible ring closure)"
+    },
+    {
+      "target_id": "1ajx",
+      "pdb_id": "1AJX",
+      "source_set": "CASF-2016 / HIV-1 protease",
+      "stage": "prep_ligand",
+      "reason": "meeko ligand setup emitted auxiliary/pseudoatom indices (e.g. flexible ring closure)"
+    },
+    {
+      "target_id": "1b6j",
+      "pdb_id": "1B6J",
+      "source_set": "HIV-1 protease",
+      "stage": "ligand_select",
+      "reason": "no non-cofactor organic ligand >= 6 heavy atoms"
+    },
+    {
+      "target_id": "1b6k",
+      "pdb_id": "1B6K",
+      "source_set": "HIV-1 protease",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (75)"
+    },
+    {
+      "target_id": "1ebw",
+      "pdb_id": "1EBW",
+      "source_set": "HIV-1 protease",
+      "stage": "prep_receptor",
+      "reason": "meeko Polymer.from_pdb_string failed: Error: Creation of data structure for receptor failed."
+    },
+    {
+      "target_id": "1hxb",
+      "pdb_id": "1HXB",
+      "source_set": "HIV-1 protease",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (98)"
+    },
+    {
+      "target_id": "1dmp",
+      "pdb_id": "1DMP",
+      "source_set": "CASF-2016 / HIV-1 protease",
+      "stage": "prep_ligand",
+      "reason": "meeko ligand setup emitted auxiliary/pseudoatom indices (e.g. flexible ring closure)"
+    },
+    {
+      "target_id": "1pro",
+      "pdb_id": "1PRO",
+      "source_set": "CASF-2016 / HIV-1 protease",
+      "stage": "prep_ligand",
+      "reason": "meeko ligand setup emitted auxiliary/pseudoatom indices (e.g. flexible ring closure)"
+    },
+    {
+      "target_id": "1mes",
+      "pdb_id": "1MES",
+      "source_set": "HIV-1 protease",
+      "stage": "prep_ligand",
+      "reason": "meeko ligand setup emitted auxiliary/pseudoatom indices (e.g. flexible ring closure)"
+    },
+    {
+      "target_id": "1met",
+      "pdb_id": "1MET",
+      "source_set": "HIV-1 protease",
+      "stage": "prep_ligand",
+      "reason": "meeko ligand setup emitted auxiliary/pseudoatom indices (e.g. flexible ring closure)"
+    },
+    {
+      "target_id": "1ody",
+      "pdb_id": "1ODY",
+      "source_set": "HIV-1 protease",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (16)"
+    },
+    {
+      "target_id": "1qbs",
+      "pdb_id": "1QBS",
+      "source_set": "HIV-1 protease",
+      "stage": "prep_ligand",
+      "reason": "meeko ligand setup emitted auxiliary/pseudoatom indices (e.g. flexible ring closure)"
+    },
+    {
+      "target_id": "1qbt",
+      "pdb_id": "1QBT",
+      "source_set": "HIV-1 protease",
+      "stage": "prep_ligand",
+      "reason": "meeko ligand setup emitted auxiliary/pseudoatom indices (e.g. flexible ring closure)"
+    },
+    {
+      "target_id": "1qbu",
+      "pdb_id": "1QBU",
+      "source_set": "HIV-1 protease",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (86)"
+    },
+    {
+      "target_id": "1hw9",
+      "pdb_id": "1HW9",
+      "source_set": "CASF-2016 / HMG-CoA reductase",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket A:861"
+    },
+    {
+      "target_id": "1hwk",
+      "pdb_id": "1HWK",
+      "source_set": "CASF-2016 / HMG-CoA reductase",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket B:861"
+    },
+    {
+      "target_id": "1hwl",
+      "pdb_id": "1HWL",
+      "source_set": "CASF-2016 / HMG-CoA reductase",
+      "stage": "pocket_check",
+      "reason": "REMARK 465 missing residue near pocket B:861"
+    },
+    {
+      "target_id": "1kvo",
+      "pdb_id": "1KVO",
+      "source_set": "Astex Diverse / phospholipase A2",
+      "stage": "prep_receptor",
+      "reason": "meeko Polymer.from_pdb_string failed: Error: Creation of data structure for receptor failed."
+    },
+    {
+      "target_id": "1meu",
+      "pdb_id": "1MEU",
+      "source_set": "thermolysin",
+      "stage": "prep_ligand",
+      "reason": "meeko ligand setup emitted auxiliary/pseudoatom indices (e.g. flexible ring closure)"
+    },
+    {
+      "target_id": "1qf1",
+      "pdb_id": "1QF1",
+      "source_set": "thermolysin",
+      "stage": "pocket_check",
+      "reason": "crystallization additive DMS in pocket (3.95 A)"
+    },
+    {
+      "target_id": "1dwc",
+      "pdb_id": "1DWC",
+      "source_set": "thrombin",
+      "stage": "structure_filter",
+      "reason": "resolution 3.0 > 2.5 A"
+    },
+    {
+      "target_id": "1ppl",
+      "pdb_id": "1PPL",
+      "source_set": "penicillopepsin",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (8)"
+    },
+    {
+      "target_id": "4er2",
+      "pdb_id": "4ER2",
+      "source_set": "CASF-2016 / endothiapepsin",
+      "stage": "ligand_select",
+      "reason": "no non-cofactor organic ligand >= 6 heavy atoms"
+    },
+    {
+      "target_id": "4er4",
+      "pdb_id": "4ER4",
+      "source_set": "CASF-2016 / endothiapepsin",
+      "stage": "ligand_select",
+      "reason": "no non-cofactor organic ligand >= 6 heavy atoms"
+    },
+    {
+      "target_id": "5er2",
+      "pdb_id": "5ER2",
+      "source_set": "CASF-2016 / endothiapepsin",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (12)"
+    },
+    {
+      "target_id": "2er6",
+      "pdb_id": "2ER6",
+      "source_set": "CASF-2016 / endothiapepsin",
+      "stage": "ligand_select",
+      "reason": "no non-cofactor organic ligand >= 6 heavy atoms"
+    },
+    {
+      "target_id": "2er7",
+      "pdb_id": "2ER7",
+      "source_set": "CASF-2016 / endothiapepsin",
+      "stage": "ligand_select",
+      "reason": "no non-cofactor organic ligand >= 6 heavy atoms"
+    },
+    {
+      "target_id": "2er9",
+      "pdb_id": "2ER9",
+      "source_set": "CASF-2016 / endothiapepsin",
+      "stage": "ligand_select",
+      "reason": "no non-cofactor organic ligand >= 6 heavy atoms"
+    },
+    {
+      "target_id": "3er3",
+      "pdb_id": "3ER3",
+      "source_set": "CASF-2016 / endothiapepsin",
+      "stage": "prep_ligand",
+      "reason": "PDB/CCD heavy-atom names differ: ['C8', 'CA4', 'CB4', 'CD12', 'CD23', 'CE13', 'CE22', 'CG4']"
+    },
+    {
+      "target_id": "3er5",
+      "pdb_id": "3ER5",
+      "source_set": "CASF-2016 / endothiapepsin",
+      "stage": "ligand_select",
+      "reason": "no non-cofactor organic ligand >= 6 heavy atoms"
+    },
+    {
+      "target_id": "1epq",
+      "pdb_id": "1EPQ",
+      "source_set": "CASF-2016 / endothiapepsin",
+      "stage": "prep_ligand",
+      "reason": "PDB/CCD heavy-atom names differ: ['C2', 'C3', 'C5', 'C6', 'N4', 'O1']"
+    },
+    {
+      "target_id": "1lyb",
+      "pdb_id": "1LYB",
+      "source_set": "cathepsin D",
+      "stage": "ligand_select",
+      "reason": "multiple distinct organic ligands: ['BMA', 'MAN', 'NAG']"
+    },
+    {
+      "target_id": "1rne",
+      "pdb_id": "1RNE",
+      "source_set": "renin",
+      "stage": "prep_receptor",
+      "reason": "meeko Polymer.from_pdb_string failed: Error: Creation of data structure for receptor failed."
+    },
+    {
+      "target_id": "1smr",
+      "pdb_id": "1SMR",
+      "source_set": "renin",
+      "stage": "ligand_select",
+      "reason": "no non-cofactor organic ligand >= 6 heavy atoms"
+    },
+    {
+      "target_id": "2cet",
+      "pdb_id": "2CET",
+      "source_set": "CASF-2016 / BACE1",
+      "stage": "structure_filter",
+      "reason": "altloc records present in kept chains/ligand (190)"
+    },
+    {
+      "target_id": "1swe",
+      "pdb_id": "1SWE",
+      "source_set": "streptavidin",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1f0r",
+      "pdb_id": "1F0R",
+      "source_set": "Factor Xa",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1c84",
+      "pdb_id": "1C84",
+      "source_set": "CASF-2016 / PTP1B",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1tow",
+      "pdb_id": "1TOW",
+      "source_set": "Astex Diverse",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1g52",
+      "pdb_id": "1G52",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1g46",
+      "pdb_id": "1G46",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1c1b",
+      "pdb_id": "1C1B",
+      "source_set": "CASF-2016 / thrombin",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1lpz",
+      "pdb_id": "1LPZ",
+      "source_set": "Astex Diverse / Factor Xa",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1x7b",
+      "pdb_id": "1X7B",
+      "source_set": "ER",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1g48",
+      "pdb_id": "1G48",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1m2z",
+      "pdb_id": "1M2Z",
+      "source_set": "Astex Diverse",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1c87",
+      "pdb_id": "1C87",
+      "source_set": "CASF-2016 / PTP1B",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1add",
+      "pdb_id": "1ADD",
+      "source_set": "CASF-2016 / ADA",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1tt1",
+      "pdb_id": "1TT1",
+      "source_set": "Astex Diverse",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1ecv",
+      "pdb_id": "1ECV",
+      "source_set": "CASF-2016 / PTP1B",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1x7r",
+      "pdb_id": "1X7R",
+      "source_set": "ER",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1g54",
+      "pdb_id": "1G54",
+      "source_set": "CASF-2016 / carbonic anhydrase II",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1n2v",
+      "pdb_id": "1N2V",
+      "source_set": "Astex Diverse",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1z95",
+      "pdb_id": "1Z95",
+      "source_set": "Astex Diverse",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1h1s",
+      "pdb_id": "1H1S",
+      "source_set": "CDK2",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1t40",
+      "pdb_id": "1T40",
+      "source_set": "Astex Diverse",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1r1h",
+      "pdb_id": "1R1H",
+      "source_set": "Astex Diverse",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1ydt",
+      "pdb_id": "1YDT",
+      "source_set": "cAMP-dependent protein kinase",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1mtv",
+      "pdb_id": "1MTV",
+      "source_set": "trypsin",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1ett",
+      "pdb_id": "1ETT",
+      "source_set": "CASF-2016 / thrombin",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1unl",
+      "pdb_id": "1UNL",
+      "source_set": "Astex Diverse",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1pph",
+      "pdb_id": "1PPH",
+      "source_set": "trypsin",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1bzc",
+      "pdb_id": "1BZC",
+      "source_set": "CASF-2016 / PTP1B",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1mts",
+      "pdb_id": "1MTS",
+      "source_set": "trypsin",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1x8d",
+      "pdb_id": "1X8D",
+      "source_set": "Astex Diverse",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1odw",
+      "pdb_id": "1ODW",
+      "source_set": "HIV-1 protease",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1epo",
+      "pdb_id": "1EPO",
+      "source_set": "CASF-2016 / endothiapepsin",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1ppk",
+      "pdb_id": "1PPK",
+      "source_set": "penicillopepsin",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1epp",
+      "pdb_id": "1EPP",
+      "source_set": "CASF-2016 / endothiapepsin",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1ygc",
+      "pdb_id": "1YGC",
+      "source_set": "Astex Diverse",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1k1n",
+      "pdb_id": "1K1N",
+      "source_set": "trypsin",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1hxw",
+      "pdb_id": "1HXW",
+      "source_set": "CASF-2016 / HIV-1 protease",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "5er1",
+      "pdb_id": "5ER1",
+      "source_set": "CASF-2016 / endothiapepsin",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1tmn",
+      "pdb_id": "1TMN",
+      "source_set": "CASF-2016 / thermolysin",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    },
+    {
+      "target_id": "1eby",
+      "pdb_id": "1EBY",
+      "source_set": "HIV-1 protease",
+      "stage": "selection_quota",
+      "reason": "stratum_quota_full_after_seeded_rank"
+    }
+  ]
+}
