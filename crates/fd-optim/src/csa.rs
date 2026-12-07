@@ -171,7 +171,7 @@ pub struct CsaBank {
     metric: RmsdMetric,
 }
 
-fn energy_order(a: &CandidatePose, b: &CandidatePose) -> std::cmp::Ordering {
+pub(crate) fn energy_order(a: &CandidatePose, b: &CandidatePose) -> std::cmp::Ordering {
     (a.energy.search_objective + 0.0)
         .total_cmp(&(b.energy.search_objective + 0.0))
         .then_with(|| a.tie_break_key().cmp(&b.tie_break_key()))

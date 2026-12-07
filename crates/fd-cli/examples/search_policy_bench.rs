@@ -29,6 +29,7 @@ use fd_cuda::{
 };
 use fd_optim::csa::CsaConfig;
 use fd_optim::lga::LgaConfig;
+use fd_optim::mc_search::restart::{run_checkpoint_mc, CheckpointDiagnostics, CheckpointPolicy};
 use fd_optim::mc_search::{
     derive_stream_rng, optimize_pose_local_counted, CandidatePose, CountedLocalOptResult,
     LocalOptConfig, LocalOptOutcome, LocalOptWork, OptimizerVariant, PoseEnergy, PoseEvaluation,
@@ -70,6 +71,7 @@ const NATIVE_CSA_CHUNK_ROUNDS: usize = 8;
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Arm {
     Mc,
+    Checkpoint(CheckpointPolicy),
     Lga,
     Csa,
     NativeCsa,
@@ -85,6 +87,10 @@ impl Arm {
     fn from_arg(value: &str) -> AnyResult<Self> {
         match value {
             "mc" => Ok(Self::Mc),
+            "mc_checkpoint_continue" => Ok(Self::Checkpoint(CheckpointPolicy::Continue)),
+            "mc_checkpoint_fresh" => Ok(Self::Checkpoint(CheckpointPolicy::Fresh)),
+            "mc_checkpoint_energy" => Ok(Self::Checkpoint(CheckpointPolicy::Energy)),
+            "mc_checkpoint_csa" => Ok(Self::Checkpoint(CheckpointPolicy::Csa)),
             "lga" => Ok(Self::Lga),
             "csa" => Ok(Self::Csa),
             "native_csa" => Ok(Self::NativeCsa),
@@ -99,6 +105,10 @@ impl Arm {
     fn name(self) -> &'static str {
         match self {
             Self::Mc => "mc-chains-v1",
+            Self::Checkpoint(CheckpointPolicy::Continue) => "mc_checkpoint_continue",
+            Self::Checkpoint(CheckpointPolicy::Fresh) => "mc_checkpoint_fresh",
+            Self::Checkpoint(CheckpointPolicy::Energy) => "mc_checkpoint_energy",
+            Self::Checkpoint(CheckpointPolicy::Csa) => "mc_checkpoint_csa",
             Self::Lga => "lga-v1",
             Self::Csa => "csa-v1",
             Self::NativeCsa => "csa-native-cuda-v1",
@@ -176,6 +186,8 @@ impl Options {
                      --source-revision COMMIT\n\
                      Default arms: mc,lga,csa. Replica comparison:\n\
                      --arms mc,lga,csa,rebh_noswap,rebh_swap,rebh_r2_noswap,rebh_r2_swap\n\
+                     CPU MC checkpoint comparison (evaluation or search-time budgets):\n\
+                     --arms mc_checkpoint_continue,mc_checkpoint_fresh,mc_checkpoint_energy,mc_checkpoint_csa\n\
                      Native CUDA CSA, fixed evaluation budgets only:\n\
                      --arms native_csa --cuda-device-ordinal 0\n\
                      Matched LGA (CPU, host CUDA, native CUDA):\n\
@@ -267,6 +279,10 @@ impl Options {
             }
         } else if o.cuda_device_ordinal.is_some() {
             return Err("--cuda-device-ordinal requires --arms native_csa or --matched-lga".into());
+        } else if o.has_checkpoint_arms() {
+            if !o.arms.iter().all(|arm| matches!(arm, Arm::Checkpoint(_))) {
+                return Err("checkpoint MC arms use a standalone CPU panel".into());
+            }
         } else if !o.has_replica_arms() {
             if arms != BTreeSet::from(LEGACY_ARMS) {
                 return Err(
@@ -336,6 +352,12 @@ impl Options {
 
     fn has_replica_arms(&self) -> bool {
         self.arms.iter().any(|arm| arm.exchange_enabled().is_some())
+    }
+
+    fn has_checkpoint_arms(&self) -> bool {
+        self.arms
+            .iter()
+            .any(|arm| matches!(arm, Arm::Checkpoint(_)))
     }
 
     fn has_steric_arms(&self) -> bool {
@@ -653,6 +675,10 @@ impl Fixture {
     }
 
     fn cohort_digest(&self, poses: &[Pose]) -> String {
+        self.ordered_poses_digest(poses.iter())
+    }
+
+    fn ordered_poses_digest<'a>(&self, poses: impl ExactSizeIterator<Item = &'a Pose>) -> String {
         // Typed/length-delimited little-endian numeric bytes, with canonical +0.
         // Input content hashes bind graph, atom order, reference frame and box.
         let mut bytes = b"fd-search-cohort-v1\0".to_vec();
@@ -1314,7 +1340,11 @@ fn legacy_strategy(arm: Arm, budget: usize) -> Option<StrategyConfig> {
             rounds: budget,
             ..Default::default()
         })),
-        Arm::RebhNoSwap | Arm::RebhSwap | Arm::RebhR2NoSwap | Arm::RebhR2Swap => None,
+        Arm::Checkpoint(_)
+        | Arm::RebhNoSwap
+        | Arm::RebhSwap
+        | Arm::RebhR2NoSwap
+        | Arm::RebhR2Swap => None,
     }
 }
 
@@ -1508,6 +1538,89 @@ struct ReplicaReceipt {
     indeterminate: bool,
     before_fatal_error: bool,
     diagnostics: ReplicaDiagnostics,
+}
+
+/// Captured at the controller boundary, before any restarted slot runs. Hash
+/// the observed pose prefix after search so fingerprinting consumes no deadline.
+#[derive(Clone, Copy)]
+struct CheckpointObservation {
+    elapsed_ms: f64,
+    joint_calls: usize,
+    pool_len: usize,
+}
+
+struct CheckpointReceipt {
+    diagnostics: CheckpointDiagnostics,
+    observed: Option<CheckpointObservation>,
+    work: LocalOptWork,
+    unresolved: usize,
+    indeterminate: bool,
+}
+
+impl CheckpointReceipt {
+    fn counters_match(&self, calls: usize) -> bool {
+        self.work == LocalOptWork::joint(calls)
+            && self.unresolved == 0
+            && !self.indeterminate
+            && self.diagnostics.work_at_checkpoint
+                == self.observed.map(|o| LocalOptWork::joint(o.joint_calls))
+    }
+
+    fn json(&self, eval: &MeasuredEvaluator<'_>) -> String {
+        let d = &self.diagnostics;
+        let mut j = Json::new();
+        let at = d.work_at_checkpoint.map(|w| w.joint_evaluations);
+        for (key, value) in [
+            ("checkpoint_before_proposal", d.checkpoint_before_proposal),
+            ("joint_evaluations_at_checkpoint", at),
+            (
+                "measured_joint_evaluations_at_checkpoint",
+                self.observed.map(|o| o.joint_calls),
+            ),
+            (
+                "joint_evaluations_after_checkpoint",
+                self.observed.map(|o| eval.calls.get() - o.joint_calls),
+            ),
+            (
+                "observer_candidates_at_checkpoint",
+                self.observed.map(|o| o.pool_len),
+            ),
+        ] {
+            j.raw(key, value.map_or_else(|| "null".into(), |v| v.to_string()));
+        }
+        j.optional_float(
+            "elapsed_ms_at_checkpoint",
+            self.observed.map(|o| o.elapsed_ms),
+        );
+        let prefix_hash = self.observed.map(|o| {
+            let pool = eval.pool.borrow();
+            let poses = pool[..o.pool_len].iter().map(|c| &c.pose);
+            quote(&eval.fixture.ordered_poses_digest(poses))
+        });
+        j.raw(
+            "observer_prefix_sha256",
+            prefix_hash.unwrap_or_else(|| "null".into()),
+        );
+        j.number("eligible_candidates", d.eligible_candidates);
+        j.number("bank_size", d.bank_size);
+        j.raw(
+            "parent_ids",
+            array(d.parent_ids.iter().map(ToString::to_string)),
+        );
+        j.number("fresh_attempts", d.fresh_attempts);
+        j.number("fresh_installed", d.fresh_installed);
+        j.number("bank_installed", d.bank_installed);
+        j.number("skipped_slots", d.skipped_slots);
+        j.number("known_joint_evaluations", self.work.joint_evaluations);
+        j.number(
+            "known_energy_only_evaluations",
+            self.work.energy_only_evaluations,
+        );
+        j.number("known_other_evaluations", self.work.other_evaluations);
+        j.number("unresolved_evaluations", self.unresolved);
+        j.boolean("indeterminate", self.indeterminate);
+        j.finish()
+    }
 }
 
 fn refine_hard_controls(
@@ -1875,20 +1988,68 @@ fn run_one(
     );
     let cancel = AtomicBool::new(false);
     let mut eval = MeasuredEvaluator::new(f, spec.budget, &cancel)?;
-    eval.refined_protocol = options.has_steric_arms();
+    eval.refined_protocol = options.has_steric_arms() || options.has_checkpoint_arms();
     if spec.arm.is_steric() {
         eval.steric = Some(PreparedStericGridEvaluator::new(
             eval.prepared,
             f.repulsion_grid.as_ref().ok_or("missing steric grid")?,
         )?);
     }
-    if options.has_replica_arms() {
+    if options.has_replica_arms() || options.has_checkpoint_arms() {
         eval.reference_progress = Some(RefCell::default());
     }
     let start = Instant::now();
     eval.begin_search(start, spec.time_budget_ms)?;
+    let mut checkpoint = None;
     let (mut result, mut replica) = if let Some(policy) = &policy {
         (run_strategy(&eval, &cfg, policy, Some(&cancel)), None)
+    } else if let Arm::Checkpoint(mode) = spec.arm {
+        let observed = Cell::new(None);
+        let due = |work: LocalOptWork| {
+            let elapsed = elapsed_ms(start);
+            let reached = match spec.time_budget_ms {
+                Some(ms) => elapsed >= ms * (2.0 / 3.0),
+                // ceil(2 * cap / 3) without integer overflow
+                None => work.joint_evaluations >= spec.budget - spec.budget / 3,
+            };
+            if reached {
+                observed.set(Some(CheckpointObservation {
+                    elapsed_ms: elapsed,
+                    joint_calls: eval.calls.get(),
+                    pool_len: eval.pool.borrow().len(),
+                }));
+            }
+            reached
+        };
+        let (run, diagnostics) = run_checkpoint_mc(
+            &eval,
+            &cfg,
+            mode,
+            &due,
+            &|c| fixture_geometry_valid(f, &c.pose, &c.atom_coords),
+            Some(&cancel),
+        );
+        let (result, work, unresolved, indeterminate) = match run {
+            Ok(counted) => (Ok(counted.result), counted.work, 0, false),
+            Err(failure) => {
+                let ([work], [unresolved], [indeterminate]) = (
+                    failure.task_work.as_slice(),
+                    failure.task_unresolved_evaluations.as_slice(),
+                    failure.task_indeterminate_evaluations.as_slice(),
+                ) else {
+                    return Err("checkpoint MC returned an invalid single-task receipt".into());
+                };
+                (Err(failure.error), *work, *unresolved, *indeterminate)
+            }
+        };
+        checkpoint = Some(CheckpointReceipt {
+            diagnostics,
+            observed: observed.get(),
+            work,
+            unresolved,
+            indeterminate,
+        });
+        (result, None)
     } else {
         let exchange_enabled = spec.arm.exchange_enabled().ok_or("missing replica arm")?;
         let run = if spec.arm.is_steric() {
@@ -1993,6 +2154,7 @@ fn run_one(
         .map(|progress| reference_diagnostics(&eval, &progress.borrow(), &clustering, search_ms))
         .transpose()?;
     let replica_json = replica.as_ref().map(replica_diagnostics);
+    let checkpoint_json = checkpoint.as_ref().map(|r| r.json(&eval));
     let metric_ms = elapsed_ms(metric_start);
     let observed = eval.initial_observed.borrow();
     let starts_match = observed.as_slice() == spec.cohort;
@@ -2143,6 +2305,8 @@ fn run_one(
     j.string("timing_scope", "CPU search includes initialization, native selection and capture; common selection separate; prepared totals are stage-sum estimates excluding raw preparation, process startup, cohort/config construction and output IO");
     if let Some(policy) = &policy {
         j.string("resolved_native_policy", &format!("{policy:?}"));
+    } else if let Arm::Checkpoint(_) = spec.arm {
+        j.string("resolved_native_policy", spec.arm.name());
     } else if let Some(r) = &replica {
         j.string(
             "resolved_native_policy",
@@ -2163,6 +2327,9 @@ fn run_one(
     if let Some(replica_json) = replica_json {
         j.raw("replica_bh", replica_json);
     }
+    if let Some(checkpoint_json) = checkpoint_json {
+        j.raw("checkpoint_mc", checkpoint_json);
+    }
     j.raw("common_output", common_quality.summary);
     j.raw("native_output", native_quality.summary);
     match &result {
@@ -2172,9 +2339,12 @@ fn run_one(
             let replica_mismatch = replica.as_ref().is_some_and(|receipt| {
                 !controller_matches || receipt.work != LocalOptWork::joint(eval.calls.get())
             });
+            let checkpoint_mismatch = checkpoint.as_ref().is_some_and(|receipt| {
+                !controller_matches || !receipt.counters_match(eval.calls.get())
+            });
             j.string(
                 "status",
-                if replica_mismatch {
+                if replica_mismatch || checkpoint_mismatch {
                     "search_error"
                 } else if eval.initial_deadline_interrupted.get() {
                     "initialization_deadline_exhausted"
@@ -2188,6 +2358,12 @@ fn run_one(
                 j.string(
                     "error",
                     "replica controller work differs from independent evaluation counts",
+                );
+            }
+            if checkpoint_mismatch {
+                j.string(
+                    "error",
+                    "checkpoint MC controller work differs from independent evaluation counts",
                 );
             }
             j.string("stop_reason", &format!("{:?}", r.stop_reason));
@@ -2283,6 +2459,8 @@ fn run(options: Options) -> AnyResult<()> {
         "schema",
         if cuda.is_some() {
             "fd-search-policy-native-csa-v1"
+        } else if options.has_checkpoint_arms() {
+            "fd-search-policy-cpu-checkpoint-v1"
         } else if options.has_steric_arms() {
             "fd-search-policy-cpu-v3"
         } else if options.has_replica_arms() {
@@ -2385,8 +2563,8 @@ fn run(options: Options) -> AnyResult<()> {
         header.string("initial_slot_accounting_scope", "raw CPU cohort and packed FP32 start fingerprints name the submitted inputs; initial_attempts counts admitted rows and initial_slots_initialized is seed-bank occupancy");
         header.string("timing_design", "CUDA session and shared fixture grid build precede search; each repeat packs starts and allocates a fresh workspace; search includes upload, all resident rounds and final device readback; final host reconstruction, clustering, metrics and JSONL output are outside search");
     } else {
-        header.string("common_output_policy", if options.has_steric_arms() { "geometry-checked hard local outcomes and qualified hard promotions; objective-sorted greedy retained-graph 2A clustering, K=9, no energy window; never feeds back" } else { "all eligible finite feasible local minima, including native-rejected proposals; objective-sorted greedy retained-graph 2A clustering, K=9, no energy window, no pool truncation; never feeds back" });
-        header.string("native_policy_scope", "complete untuned policies; MC chain quotas, LGA population with local rate 1, CSA bank and default cutoff schedule differ; native retention remains different");
+        header.string("common_output_policy", if options.has_checkpoint_arms() { "geometry-checked hard local outcomes, including Metropolis-rejected proposals; objective-sorted retained-graph 2A clustering, K=9, no energy window; separate from restart banks" } else if options.has_steric_arms() { "geometry-checked hard local outcomes and qualified hard promotions; objective-sorted greedy retained-graph 2A clustering, K=9, no energy window; never feeds back" } else { "all eligible finite feasible local minima, including native-rejected proposals; objective-sorted greedy retained-graph 2A clustering, K=9, no energy window, no pool truncation; never feeds back" });
+        header.string("native_policy_scope", if options.has_checkpoint_arms() { "16 hard-objective MC chains with native output retention; fixed restart slots and per-slot evaluation quotas" } else { "complete untuned policies; MC chain quotas, LGA population with local rate 1, CSA bank and default cutoff schedule differ; native retention remains different" });
         header.string("counter_scope", "independent attempted backend energy+gradient calls including failures; hard cap prevents excess calls; no unmeasured evaluator work");
         header.string("initial_slot_accounting_scope", "controller-native initialized/failed slot counts; CSA duplicate minima can reduce accepted bank slots without local-solve errors; observed raw starts and local_errors are recorded independently");
         header.string("timing_design", "rotate arm order across seed/budget/repeat; reused prepared grid; repeats are timing replicates, not independent quality seeds; timed repetitions can stop at different search states; no timed warmup omitted");
@@ -2406,6 +2584,16 @@ fn run(options: Options) -> AnyResult<()> {
     );
     if cuda.is_none() {
         header.string("mc_config", "temperature=1.2 kcal/mol; translation_step=2A; rotation_step=1rad; torsion_step=pi; mutation probabilities=0.35/0.35/0.30; horizon=global cap per chain; native archive=64");
+    }
+    if options.has_checkpoint_arms() {
+        header.raw(
+            "arms",
+            array(options.arms.iter().map(|arm| quote(arm.name()))),
+        );
+        header.string("checkpoint_rule", "first whole-batch proposal boundary at or beyond two thirds of the evaluation cap or search-time budget; initialization included; nullable receipt when the search ends earlier");
+        header.string("restart_bank", "hard geometry-qualified stage-one minima, including rejected proposals; energy-only or fixed 2A retained-graph receptor-frame RMSD bank of 16; two lowest-energy available parents installed without repeat minimization");
+        header.string("restart_slots", "zero-based 0-11 continue; 12-15 continue in control or draw fresh in fresh arm; energy and CSA install parents into 12-13 and draw fresh in 14-15; fresh solves consume slot quota");
+        header.string("observer_prefix_sha256_scope", "ordered geometry-qualified hard poses captured before restart, hashed with the same fixture-bound encoding as the initial cohort; excludes energies, native lineage, and time");
     }
     if options.has_replica_arms() {
         header.raw(
@@ -2732,6 +2920,75 @@ mod tests {
         assert_eq!(eval.backend_errors.get(), 2);
         assert_eq!(eval.prevented_calls.get(), 1);
         assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn fixed_evaluation_checkpoint_arms_record_the_same_hard_pose_prefix() {
+        let fixture = tiny_fixture();
+        let cohort = fixture.cohort(42).unwrap();
+        let digest = fixture.cohort_digest(&cohort);
+        let selectors = [
+            "mc_checkpoint_continue",
+            "mc_checkpoint_fresh",
+            "mc_checkpoint_energy",
+            "mc_checkpoint_csa",
+        ];
+        let arms = selectors
+            .iter()
+            .map(|s| Arm::from_arg(s).unwrap())
+            .collect();
+        let options = Options {
+            fixtures: PathBuf::new(),
+            complexes: vec![fixture.name.clone()],
+            seeds: vec![42],
+            budgets: vec![2048],
+            time_budgets_ms: vec![],
+            time_evaluation_cap: 0,
+            local_evals: 8,
+            repeats: 1,
+            arms,
+            grid_threads: 1,
+            cuda_device_ordinal: None,
+            matched_lga: false,
+            output: None,
+            source_revision: "test".into(),
+        };
+        let mut prefixes = BTreeSet::new();
+        for (&arm, selector) in options.arms.iter().zip(selectors) {
+            let mut bytes = Vec::new();
+            run_one(
+                &mut bytes,
+                &options,
+                &fixture,
+                RunSpec {
+                    seed: 42,
+                    budget: 2048,
+                    time_budget_ms: None,
+                    repeat: 0,
+                    order: 0,
+                    arm,
+                    cohort: &cohort,
+                    cohort_digest: &digest,
+                },
+            )
+            .unwrap();
+            let text = String::from_utf8(bytes).unwrap();
+            let run = text.lines().next().unwrap();
+            assert!(run.contains(&format!(r#""strategy":"{selector}""#)));
+            assert!(run.contains(r#""status":"ok""#));
+            assert!(run.contains(r#""controller_matches_measured":true"#));
+            assert!(run.contains(r#""initial_starts_match":true"#));
+            let hash = json_value(run, "observer_prefix_sha256")
+                .unwrap()
+                .strip_prefix('"')
+                .unwrap()
+                .split_once('"')
+                .unwrap()
+                .0;
+            assert_eq!(hash.len(), 64);
+            prefixes.insert(hash.to_owned());
+        }
+        assert_eq!(prefixes.len(), 1);
     }
 
     #[test]
