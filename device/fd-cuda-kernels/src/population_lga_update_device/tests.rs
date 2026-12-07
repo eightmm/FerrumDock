@@ -357,3 +357,62 @@ fn malformed_replay_leaves_committed_metadata_and_noop_preserves_payload_owners(
         (seeded.batch_id, seeded.best, seeded.next_candidate_id)
     );
 }
+
+#[test]
+fn cohort_certificate_matches_each_reference_offer_and_rollback() {
+    let policy = LgaArchivePolicy {
+        rmsd_cutoff: 1.0,
+        energy_window: Some(2.0),
+    };
+    let empty = LgaCandidate::default();
+    let (mut archive, mut scratch) = ([empty; 3], [empty; 4]);
+    let (mut baseline, mut temp) = (archive, scratch);
+    let mut fast = LgaSearchRecords::new(&mut archive, &mut scratch, 0, None, policy).unwrap();
+    let mut reference = LgaSearchRecords::new(&mut baseline, &mut temp, 0, None, policy).unwrap();
+    let mut certificate = 0;
+    // Equal objectives and exact RMSD/window boundaries, then a new best
+    // shrinks the archive. Appends before the next prune lack a certificate.
+    let energies = [0., 0., 2., 1., 1., -2., -1., -1., -1.5];
+    let positions = [0_f64, 1., 2., 3., 4., 0.5, 8., 9., 10.];
+    for (i, objective) in energies.into_iter().enumerate() {
+        let candidate = LgaCandidate {
+            scored: LgaScoredRow {
+                row: i as u32,
+                objective,
+                feasible: true,
+            },
+            slot: i,
+            generation: 0,
+            id: i as u64 + 1,
+        };
+        let distance = |a: u32, b: u32| {
+            (a != 8 && b != 8).then(|| (positions[a as usize] - positions[b as usize]).abs())
+        };
+        let before = (fast.archive().to_vec(), fast.best(), certificate);
+        let (mut calls, mut reference_calls) = (0, 0);
+        let got = fast.observe_with_certificate(candidate, &mut certificate, |a, b| {
+            calls += 1;
+            distance(a, b)
+        });
+        let expected = reference.observe(candidate, |a, b| {
+            reference_calls += 1;
+            distance(a, b)
+        });
+        assert_eq!(got, expected);
+        assert_eq!(fast.archive(), reference.archive());
+        assert_eq!(fast.best(), reference.best());
+        if i == 4 {
+            assert_eq!(calls, 0);
+            assert_eq!(reference_calls, 3);
+        }
+        if i == 5 {
+            assert_eq!(fast.archive().len(), 1);
+        }
+        if i == 8 {
+            assert_eq!(got, Err(LgaUpdateError::Distance));
+            assert_eq!(fast.archive(), before.0);
+            assert_eq!(fast.best(), before.1);
+            assert_eq!(certificate, before.2);
+        }
+    }
+}

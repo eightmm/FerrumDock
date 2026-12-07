@@ -478,7 +478,9 @@ fn apply_cohort(
         config.policy()?,
     )
     .map_err(rank_error)?;
-    let mut observe = |child| records.observe(child, &mut direct_rmsd);
+    let mut certified_through = 0;
+    let mut observe =
+        |child| records.observe_with_certificate(child, &mut certified_through, &mut direct_rmsd);
     let (population_len, next_candidate_id) = if seed {
         let end_id = next_id
             .checked_add(u64::from(scored_count))
