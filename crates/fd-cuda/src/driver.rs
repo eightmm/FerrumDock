@@ -142,6 +142,12 @@ impl McChunkMode {
 #[allow(clippy::arc_with_non_send_sync)] // Arc is required for resource ownership; handles remain thread-affine.
 mod linux {
     use super::*;
+    use crate::population::resident_abi::{
+        CsaAcceptedBoxF64, CsaAcceptedBuffers, CsaAcceptedPlan, CsaAcceptedReceipt, CsaBankState,
+        CsaBankUpdateBuffers, CsaBankUpdatePlan, CsaBankUpdateReceipt, CsaPrepareBuffers,
+        CsaPreparePlan, CsaPrepareReceipt, CsaRank, CsaRoundConfigF64, CsaSettleBuffers,
+        CsaSettlePlan, CsaSettleReceipt, CSA_WORK_SLOT_WORDS, CSA_WORK_WORDS,
+    };
     use std::{
         cell::{Cell, OnceCell, RefCell},
         marker::PhantomData,
@@ -980,6 +986,678 @@ mod linux {
         }
 
         #[test]
+        fn population_solve_requires_owned_caps_and_thread_mapping() {
+            use crate::GridKernelMapping::{ThreadPerPose, WarpPerPose};
+
+            fn buffer<T: CudaValue>(context: &Arc<CudaContext>, len: usize) -> CudaBuffer<T> {
+                CudaBuffer {
+                    context: Arc::clone(context),
+                    ptr: 1,
+                    len,
+                    uses: ResourceUses::default(),
+                    _type: PhantomData,
+                }
+            }
+
+            TEST_DRAIN_CODE.set(0);
+            let driver = failing_dma_driver();
+            let context = mock_context(Arc::clone(&driver));
+            let other = mock_context(driver);
+            context.module.get_or_init(|| CudaModule {
+                handle: std::ptr::null_mut(),
+                uses: ResourceUses::default(),
+            });
+            let stream = CudaStream {
+                context: Arc::clone(&context),
+                handle: std::ptr::null_mut(),
+                progress: Rc::default(),
+            };
+            let function = |name: &str| CudaFunction {
+                context: Arc::clone(&context),
+                handle: std::ptr::null_mut(),
+                name: name.to_owned(),
+            };
+            let legacy = function("fd_vina_local_opt_bfgs_thread_f32");
+            let capped = function(CudaFunction::POPULATION_SOLVE_ENTRY);
+            let caps = buffer(&context, 1);
+            let empty_caps = buffer(&context, 0);
+            let oversized_caps = buffer(&context, 2);
+            let foreign_caps = buffer(&other, 1);
+            let launch = |function: &CudaFunction, mapping, caps| {
+                function.launch_local_opt(
+                    &stream,
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 1),
+                    &buffer(&context, 48),
+                    &buffer(&context, 98),
+                    1,
+                    0,
+                    0,
+                    1,
+                    0,
+                    mapping,
+                    caps,
+                )
+            };
+            for (function, mapping, caps) in [
+                (&legacy, ThreadPerPose, Some(&caps)),
+                (&capped, ThreadPerPose, None),
+                (&capped, WarpPerPose, Some(&caps)),
+                (&capped, ThreadPerPose, Some(&empty_caps)),
+                (&capped, ThreadPerPose, Some(&oversized_caps)),
+                (&capped, ThreadPerPose, Some(&foreign_caps)),
+            ] {
+                assert!(matches!(
+                    launch(function, mapping, caps),
+                    Err(CudaError::InvalidInput(_))
+                ));
+            }
+            assert_eq!(stream.progress.submitted.get(), 0);
+
+            let mock_launch = Err(CudaError::DriverCallFailed {
+                fn_name: "cuLaunchKernel",
+                code: -1,
+            });
+            assert_eq!(launch(&legacy, ThreadPerPose, None), mock_launch);
+            assert_eq!(launch(&capped, ThreadPerPose, Some(&caps)), mock_launch);
+            assert!(!caps.uses.is_complete(context.drain_epoch.get()));
+            stream.synchronize().unwrap();
+            assert!(caps.uses.is_complete(context.drain_epoch.get()));
+        }
+
+        #[test]
+        fn csa_bank_launch_checks_spans_and_submits_the_typed_abi() {
+            use crate::population::resident_abi::CsaBankPoseBuffers;
+
+            unsafe extern "C" fn check_args(
+                _: *mut c_void,
+                grid_x: u32,
+                grid_y: u32,
+                grid_z: u32,
+                block_x: u32,
+                block_y: u32,
+                block_z: u32,
+                shared: u32,
+                _: *mut c_void,
+                args: *mut *mut c_void,
+                _: *mut *mut c_void,
+            ) -> c_int {
+                if [grid_x, grid_y, grid_z, block_x, block_y, block_z, shared]
+                    != [1, 1, 1, 1, 1, 1, 0]
+                {
+                    return -1;
+                }
+                // SAFETY: This mock receives the bank launch's 24-entry argument array.
+                let args = unsafe { std::slice::from_raw_parts(args, 24) };
+                for (i, arg) in args[..19].iter().enumerate() {
+                    // SAFETY: Device addresses in the driver ABI are u64.
+                    if unsafe { arg.cast::<u64>().read() } != 4096 * (i as u64 + 1) {
+                        return -2;
+                    }
+                }
+                for (arg, expected) in args[19..23].iter().zip([2u32, 3, 7, 3]) {
+                    // SAFETY: The four dimensions in the bank ABI are u32.
+                    if unsafe { arg.cast::<u32>().read() } != expected {
+                        return -3;
+                    }
+                }
+                // SAFETY: The final bank ABI argument is the f64 cutoff.
+                if unsafe { args[23].cast::<f64>().read() } != 1.5 {
+                    return -4;
+                }
+                0
+            }
+
+            TEST_DRAIN_CODE.set(0);
+            let mut driver = failing_dma_driver();
+            Arc::get_mut(&mut driver).unwrap().launch = check_args;
+            let context = mock_context(Arc::clone(&driver));
+            let other = mock_context(driver);
+            context.module.get_or_init(|| CudaModule {
+                handle: std::ptr::null_mut(),
+                uses: ResourceUses::default(),
+            });
+            let stream = CudaStream {
+                context: Arc::clone(&context),
+                handle: std::ptr::null_mut(),
+                progress: Rc::default(),
+            };
+            let mut function = CudaFunction {
+                context: Arc::clone(&context),
+                handle: std::ptr::null_mut(),
+                name: CudaFunction::CSA_BANK_UPDATE_ENTRY.to_owned(),
+            };
+            let mut address = 0;
+            macro_rules! buffer {
+                ($len:expr) => {{
+                    address += 4096;
+                    CudaBuffer {
+                        context: Arc::clone(&context),
+                        ptr: address,
+                        len: $len,
+                        uses: ResourceUses::default(),
+                        _type: PhantomData,
+                    }
+                }};
+            }
+            let mut buffers = CsaBankUpdateBuffers {
+                round: CsaBankPoseBuffers {
+                    trans: &buffer!(2),
+                    quat: &buffer!(2),
+                    torsions: &buffer!(6),
+                    summary: &buffer!(2),
+                    rank: &buffer!(2),
+                    violation: &buffer!(2),
+                },
+                dispositions: &buffer!(2),
+                accepted: &buffer!(1),
+                resident: CsaBankPoseBuffers {
+                    trans: &buffer!(4),
+                    quat: &buffer!(4),
+                    torsions: &buffer!(12),
+                    summary: &buffer!(4),
+                    rank: &buffer!(4),
+                    violation: &buffer!(4),
+                },
+                xyz: &buffer!(105),
+                used: &buffer!(3),
+                distances: &buffer!(3),
+                state: &buffer!(1),
+                receipt: &buffer!(1),
+            };
+            let plan = CsaBankUpdatePlan {
+                round_rows: 2,
+                capacity: 3,
+                heavy_atoms: 7,
+                torsions: 3,
+                cutoff: 1.5,
+            };
+            for plan in [
+                CsaBankUpdatePlan {
+                    round_rows: 3,
+                    ..plan
+                },
+                CsaBankUpdatePlan {
+                    capacity: u32::MAX,
+                    ..plan
+                },
+                CsaBankUpdatePlan {
+                    heavy_atoms: u32::MAX,
+                    ..plan
+                },
+                CsaBankUpdatePlan {
+                    heavy_atoms: u32::MAX / 3,
+                    ..plan
+                },
+                CsaBankUpdatePlan {
+                    torsions: u32::MAX,
+                    ..plan
+                },
+                CsaBankUpdatePlan {
+                    cutoff: f64::NAN,
+                    ..plan
+                },
+            ] {
+                assert!(function
+                    .launch_csa_bank_update(&stream, &buffers, plan)
+                    .is_err());
+            }
+
+            let distances = buffers.distances;
+            buffers.distances = buffers.xyz;
+            assert!(function
+                .launch_csa_bank_update(&stream, &buffers, plan)
+                .is_err());
+            buffers.distances = distances;
+
+            let xyz = buffers.xyz;
+            let overflowing_xyz = CudaBuffer {
+                context: Arc::clone(&context),
+                ptr: u64::MAX - 7,
+                len: xyz.len(),
+                uses: ResourceUses::default(),
+                _type: PhantomData,
+            };
+            buffers.xyz = &overflowing_xyz;
+            assert!(function
+                .launch_csa_bank_update(&stream, &buffers, plan)
+                .is_err());
+            buffers.xyz = xyz;
+
+            let used = buffers.used;
+            let foreign_used = CudaBuffer {
+                context: other,
+                ptr: 1 << 20,
+                len: 3,
+                uses: ResourceUses::default(),
+                _type: PhantomData,
+            };
+            buffers.used = &foreign_used;
+            assert!(function
+                .launch_csa_bank_update(&stream, &buffers, plan)
+                .is_err());
+            buffers.used = used;
+
+            let bank_entry = mem::replace(&mut function.name, "fd_population_diversity_f64".into());
+            assert!(function
+                .launch_csa_bank_update(&stream, &buffers, plan)
+                .is_err());
+            function.name = bank_entry;
+            assert_eq!(stream.progress.submitted.get(), 0);
+
+            function
+                .launch_csa_bank_update(&stream, &buffers, plan)
+                .unwrap();
+            let epoch = context.drain_epoch.get();
+            for uses in [
+                function.module_uses(),
+                &buffers.round.rank.uses,
+                &buffers.xyz.uses,
+                &buffers.receipt.uses,
+            ] {
+                assert!(!uses.is_complete(epoch));
+            }
+            stream.synchronize().unwrap();
+            assert!(buffers.receipt.uses.is_complete(epoch));
+        }
+
+        #[test]
+        fn csa_prepare_accepted_launch_uses_the_checked_xyz_suffix() {
+            use crate::population::resident_abi::CsaBankPoseBuffers;
+
+            const PROPOSAL_INDEX: u64 = 0x0102_0304_0506_0708;
+            unsafe extern "C" fn check_args(
+                _: *mut c_void,
+                grid_x: u32,
+                grid_y: u32,
+                grid_z: u32,
+                block_x: u32,
+                block_y: u32,
+                block_z: u32,
+                shared: u32,
+                _: *mut c_void,
+                args: *mut *mut c_void,
+                _: *mut *mut c_void,
+            ) -> c_int {
+                if [grid_x, grid_y, grid_z, block_x, block_y, block_z, shared]
+                    != [1, 1, 1, 1, 1, 1, 0]
+                {
+                    return -1;
+                }
+                // SAFETY: The accepted-pose launch passes a 26-entry argument array.
+                let args = unsafe { std::slice::from_raw_parts(args, 26) };
+                for (i, arg) in args[..20].iter().enumerate() {
+                    let base = 4096 * (i as u64 + 1);
+                    let expected = if i == 14 { base + 3 * 5 * 3 * 8 } else { base };
+                    // SAFETY: The first twenty parameters are u64 device pointers.
+                    if unsafe { arg.cast::<u64>().read() } != expected {
+                        return -2;
+                    }
+                }
+                for (arg, expected) in args[20..25].iter().zip([7u32, 2, 5, 5, 2]) {
+                    // SAFETY: The five dimensions are u32.
+                    if unsafe { arg.cast::<u32>().read() } != expected {
+                        return -3;
+                    }
+                }
+                // SAFETY: The last argument is the u64 proposal index.
+                if unsafe { args[25].cast::<u64>().read() } != PROPOSAL_INDEX {
+                    return -4;
+                }
+                0
+            }
+
+            TEST_DRAIN_CODE.set(0);
+            let mut driver = failing_dma_driver();
+            Arc::get_mut(&mut driver).unwrap().launch = check_args;
+            let context = mock_context(Arc::clone(&driver));
+            let other = mock_context(driver);
+            context.module.get_or_init(|| CudaModule {
+                handle: std::ptr::null_mut(),
+                uses: ResourceUses::default(),
+            });
+            let stream = CudaStream {
+                context: Arc::clone(&context),
+                handle: std::ptr::null_mut(),
+                progress: Rc::default(),
+            };
+            let mut function = CudaFunction {
+                context: Arc::clone(&context),
+                handle: std::ptr::null_mut(),
+                name: CudaFunction::CSA_PREPARE_ACCEPTED_ENTRY.to_owned(),
+            };
+            macro_rules! buffer {
+                ($index:expr, $len:expr) => {
+                    CudaBuffer {
+                        context: Arc::clone(&context),
+                        ptr: 4096 * ($index + 1),
+                        len: $len,
+                        uses: ResourceUses::default(),
+                        _type: PhantomData,
+                    }
+                };
+            }
+            let mut buffers = CsaAcceptedBuffers {
+                atoms: &buffer!(0, 7),
+                joints: &buffer!(1, 2),
+                moving_atoms: &buffer!(2, 5),
+                heavy_indices: &buffer!(3, 5),
+                pivot: &buffer!(4, 1),
+                search_box: &buffer!(5, 1),
+                evaluation_caps: &buffer!(6, 2),
+                chain_ids: &buffer!(7, 2),
+                settled: &buffer!(8, 1),
+                round: CsaBankPoseBuffers {
+                    trans: &buffer!(9, 2),
+                    quat: &buffer!(10, 2),
+                    torsions: &buffer!(11, 4),
+                    summary: &buffer!(12, 2),
+                    rank: &buffer!(15, 2),
+                    violation: &buffer!(16, 2),
+                },
+                coords: &buffer!(13, 7),
+                xyz: &buffer!(14, 75),
+                dispositions: &buffer!(17, 2),
+                next_candidate_id: &buffer!(18, 1),
+                receipt: &buffer!(19, 1),
+            };
+            let plan = CsaAcceptedPlan {
+                num_atoms: 7,
+                num_torsions: 2,
+                num_moving_atoms: 5,
+                num_heavy_atoms: 5,
+                round_rows: 2,
+                proposal_index: PROPOSAL_INDEX,
+                bank_capacity: 3,
+            };
+            for plan in [
+                CsaAcceptedPlan {
+                    num_heavy_atoms: 8,
+                    ..plan
+                },
+                CsaAcceptedPlan {
+                    round_rows: 3,
+                    ..plan
+                },
+                CsaAcceptedPlan {
+                    bank_capacity: u32::MAX,
+                    ..plan
+                },
+            ] {
+                assert!(function
+                    .launch_csa_prepare_accepted(&stream, &buffers, plan)
+                    .is_err());
+            }
+            let xyz = buffers.xyz;
+            let short_xyz = buffer!(20, 74);
+            buffers.xyz = &short_xyz;
+            assert!(function
+                .launch_csa_prepare_accepted(&stream, &buffers, plan)
+                .is_err());
+            buffers.xyz = xyz;
+
+            let violation = buffers.round.violation;
+            let overlapping_violation = CudaBuffer {
+                context: Arc::clone(&context),
+                ptr: xyz.ptr + 3 * 5 * 3 * 8,
+                len: 2,
+                uses: ResourceUses::default(),
+                _type: PhantomData,
+            };
+            buffers.round.violation = &overlapping_violation;
+            assert_eq!(
+                function.launch_csa_prepare_accepted(&stream, &buffers, plan),
+                Err(CudaError::InvalidInput("overlapping CSA launch spans"))
+            );
+            buffers.round.violation = violation;
+
+            let dispositions = buffers.dispositions;
+            buffers.dispositions = buffers.evaluation_caps;
+            assert_eq!(
+                function.launch_csa_prepare_accepted(&stream, &buffers, plan),
+                Err(CudaError::InvalidInput("overlapping CSA launch spans"))
+            );
+            buffers.dispositions = dispositions;
+
+            let caps = buffers.evaluation_caps;
+            let foreign_caps = CudaBuffer {
+                context: other,
+                ptr: 1 << 20,
+                len: 2,
+                uses: ResourceUses::default(),
+                _type: PhantomData,
+            };
+            buffers.evaluation_caps = &foreign_caps;
+            assert_eq!(
+                function.launch_csa_prepare_accepted(&stream, &buffers, plan),
+                Err(CudaError::InvalidInput("different CSA launch contexts"))
+            );
+            buffers.evaluation_caps = caps;
+
+            let entry = mem::replace(
+                &mut function.name,
+                CudaFunction::CSA_BANK_UPDATE_ENTRY.into(),
+            );
+            assert!(function
+                .launch_csa_prepare_accepted(&stream, &buffers, plan)
+                .is_err());
+            function.name = entry;
+            assert_eq!(stream.progress.submitted.get(), 0);
+
+            function
+                .launch_csa_prepare_accepted(&stream, &buffers, plan)
+                .unwrap();
+            let epoch = context.drain_epoch.get();
+            for uses in [function.module_uses(), &xyz.uses, &buffers.receipt.uses] {
+                assert!(!uses.is_complete(epoch));
+            }
+            stream.synchronize().unwrap();
+            assert!(xyz.uses.is_complete(epoch));
+        }
+
+        #[test]
+        fn csa_prepare_and_settle_submit_the_device_abi_and_lease_storage() {
+            use crate::population::resident_abi::CsaBankPoseBuffers;
+
+            const ROUND: u64 = 0x0102_0304_0506_0708;
+            const TASK: u64 = 0x0102_0304_0506_0709;
+            const ATTEMPT: u64 = 0x0102_0304_0506_0710;
+            unsafe extern "C" fn check_args(
+                handle: *mut c_void,
+                grid_x: u32,
+                grid_y: u32,
+                grid_z: u32,
+                block_x: u32,
+                block_y: u32,
+                block_z: u32,
+                shared: u32,
+                _: *mut c_void,
+                args: *mut *mut c_void,
+                _: *mut *mut c_void,
+            ) -> c_int {
+                if [grid_x, grid_y, grid_z, block_x, block_y, block_z, shared]
+                    != [1, 1, 1, 1, 1, 1, 0]
+                {
+                    return -1;
+                }
+                // SAFETY: The mock handle distinguishes the two launches. Each
+                // launch supplies the checked pointer and scalar parameter array.
+                unsafe {
+                    if handle.is_null() {
+                        let args = std::slice::from_raw_parts(args, 25);
+                        for (i, arg) in args[..21].iter().enumerate() {
+                            if arg.cast::<u64>().read() != 4096 * (i as u64 + 1) {
+                                return -2;
+                            }
+                        }
+                        for (arg, expected) in args[21..24].iter().zip([5u32, 3, 2]) {
+                            if arg.cast::<u32>().read() != expected {
+                                return -3;
+                            }
+                        }
+                        if args[24].cast::<u64>().read() != ROUND {
+                            return -4;
+                        }
+                    } else {
+                        let args = std::slice::from_raw_parts(args, 9);
+                        for (arg, index) in args[..6].iter().zip([8u64, 9, 21, 18, 20, 12]) {
+                            if arg.cast::<u64>().read() != 4096 * index {
+                                return -5;
+                            }
+                        }
+                        if args[6].cast::<u32>().read() != 5
+                            || args[7].cast::<u64>().read() != TASK
+                            || args[8].cast::<u64>().read() != ATTEMPT
+                        {
+                            return -6;
+                        }
+                    }
+                }
+                0
+            }
+
+            TEST_DRAIN_CODE.set(0);
+            let mut driver = failing_dma_driver();
+            Arc::get_mut(&mut driver).unwrap().launch = check_args;
+            let context = mock_context(driver);
+            context.module.get_or_init(|| CudaModule {
+                handle: std::ptr::null_mut(),
+                uses: ResourceUses::default(),
+            });
+            let stream = CudaStream {
+                context: Arc::clone(&context),
+                handle: std::ptr::null_mut(),
+                progress: Rc::default(),
+            };
+            let prepare = CudaFunction {
+                context: Arc::clone(&context),
+                handle: std::ptr::null_mut(),
+                name: CudaFunction::CSA_PREPARE_ROUND_ENTRY.to_owned(),
+            };
+            let settle = CudaFunction {
+                context: Arc::clone(&context),
+                handle: std::ptr::dangling_mut::<u8>().cast(),
+                name: CudaFunction::CSA_SETTLE_OPT00_ENTRY.to_owned(),
+            };
+            macro_rules! buffer {
+                ($index:expr, $len:expr) => {
+                    CudaBuffer {
+                        context: Arc::clone(&context),
+                        ptr: 4096 * ($index + 1),
+                        len: $len,
+                        uses: ResourceUses::default(),
+                        _type: PhantomData,
+                    }
+                };
+            }
+            let mut buffers = CsaPrepareBuffers {
+                resident: CsaBankPoseBuffers {
+                    trans: &buffer!(0, 4),
+                    quat: &buffer!(1, 4),
+                    torsions: &buffer!(2, 8),
+                    rank: &buffer!(3, 4),
+                    summary: &buffer!(21, 4),
+                    violation: &buffer!(22, 4),
+                },
+                used: &buffer!(4, 3),
+                state: &buffer!(5, 1),
+                config: &buffer!(6, 1),
+                work_storage: &buffer!(7, 9),
+                slots_storage: &buffer!(8, 30),
+                kinds_storage: &buffer!(9, 5),
+                parents: &buffer!(10, 3),
+                settled: &buffer!(11, 1),
+                accepted: &buffer!(12, 1),
+                bank_update: &buffer!(13, 1),
+                in_trans: &buffer!(14, 5),
+                in_quat: &buffer!(15, 5),
+                in_torsions: &buffer!(16, 10),
+                evaluation_caps: &buffer!(17, 5),
+                chain_ids: &buffer!(18, 5),
+                solver_summary: &buffer!(19, 5),
+                receipt: &buffer!(20, 1),
+            };
+            let prep_plan = CsaPreparePlan {
+                round_rows: 5,
+                capacity: 3,
+                torsions: 2,
+                round: ROUND,
+            };
+            let parents = buffers.parents;
+            let short_parents = buffer!(23, 2);
+            buffers.parents = &short_parents;
+            assert!(prepare
+                .launch_csa_prepare_round(&stream, &buffers, prep_plan)
+                .is_err());
+            buffers.parents = parents;
+            let used = buffers.used;
+            buffers.used = buffers.kinds_storage;
+            assert_eq!(
+                prepare.launch_csa_prepare_round(&stream, &buffers, prep_plan),
+                Err(CudaError::InvalidInput("overlapping CSA launch spans"))
+            );
+            buffers.used = used;
+
+            let mut settle_buffers = CsaSettleBuffers {
+                work_storage: buffers.work_storage,
+                slots_storage: buffers.slots_storage,
+                prepared: buffers.receipt,
+                evaluation_caps: buffers.evaluation_caps,
+                summaries: buffers.solver_summary,
+                receipt: buffers.settled,
+            };
+            let settle_plan = CsaSettlePlan {
+                round_rows: 5,
+                task_id: TASK,
+                attempt_id: ATTEMPT,
+            };
+            let invalid_receipts = buffer!(23, 2);
+            settle_buffers.prepared = &invalid_receipts;
+            assert!(settle
+                .launch_csa_settle_opt00(&stream, &settle_buffers, settle_plan)
+                .is_err());
+            settle_buffers.prepared = buffers.receipt;
+            assert!(settle
+                .launch_csa_settle_opt00(
+                    &stream,
+                    &settle_buffers,
+                    CsaSettlePlan {
+                        round_rows: u32::MAX,
+                        ..settle_plan
+                    },
+                )
+                .is_err());
+            assert_eq!(stream.progress.submitted.get(), 0);
+            prepare
+                .launch_csa_prepare_round(&stream, &buffers, prep_plan)
+                .unwrap();
+            settle
+                .launch_csa_settle_opt00(&stream, &settle_buffers, settle_plan)
+                .unwrap();
+            let epoch = context.drain_epoch.get();
+            assert!(!buffers.work_storage.uses.is_complete(epoch));
+            assert!(!buffers.settled.uses.is_complete(epoch));
+            stream.synchronize().unwrap();
+            assert!(buffers.work_storage.uses.is_complete(epoch));
+            assert!(buffers.settled.uses.is_complete(epoch));
+        }
+
+        #[test]
         fn bundled_module_loads_once_per_owner_and_retires_after_completion() {
             unsafe extern "C" fn load_module(
                 out: *mut *mut c_void,
@@ -1254,6 +1932,9 @@ mod linux {
         name: String,
     }
     impl CudaFunction {
+        pub(crate) const POPULATION_SOLVE_ENTRY: &'static str =
+            "fd_vina_population_solve_bfgs_thread_f32";
+
         fn module_uses(&self) -> &ResourceUses {
             // Function creation requires the module, and retains its owner until drop.
             &self
@@ -1281,7 +1962,17 @@ mod linux {
     cuda_values!(
         f64,
         f32,
+        u8,
         u32,
+        u64,
+        CsaAcceptedBoxF64,
+        CsaAcceptedReceipt,
+        CsaPrepareReceipt,
+        CsaRoundConfigF64,
+        CsaSettleReceipt,
+        CsaRank,
+        CsaBankState,
+        CsaBankUpdateReceipt,
         crate::direct::FdDirectConfig,
         crate::ad4::abi::Site,
         crate::ad4::abi::Params,
@@ -1597,7 +2288,415 @@ mod linux {
                 .retire(&mut self.uses, Allocation::Device(self.ptr));
         }
     }
+    #[derive(Clone, Copy)]
+    struct CheckedKernelArgument<'a> {
+        start: u64,
+        end: u64,
+        owner: &'a Arc<CudaContext>,
+        uses: &'a ResourceUses,
+    }
+
+    impl CheckedKernelArgument<'_> {
+        fn overlaps(self, other: Self) -> bool {
+            self.start != self.end
+                && other.start != other.end
+                && self.start < other.end
+                && other.start < self.end
+        }
+    }
+
     impl CudaFunction {
+        #[allow(dead_code, reason = "used by the upcoming resident CSA caller")]
+        pub(crate) const CSA_BANK_UPDATE_ENTRY: &'static str = "fd_population_csa_bank_update_f64";
+
+        #[allow(dead_code, reason = "used by the upcoming resident CSA caller")]
+        pub(crate) const CSA_PREPARE_ROUND_ENTRY: &'static str =
+            "fd_population_csa_prepare_round_f32";
+
+        #[allow(dead_code, reason = "used by the upcoming resident CSA caller")]
+        pub(crate) const CSA_SETTLE_OPT00_ENTRY: &'static str = "fd_population_csa_settle_opt00";
+
+        /// Admit uploaded seeds in round zero or generate one round of children.
+        /// The caller initializes and orders the stage receipts and preserves
+        /// their identity through solve and settlement.
+        #[allow(dead_code, reason = "used by the upcoming resident CSA caller")]
+        pub(crate) fn launch_csa_prepare_round(
+            &self,
+            stream: &CudaStream,
+            buffers: &CsaPrepareBuffers<'_>,
+            mut plan: CsaPreparePlan,
+        ) -> Result<(), CudaError> {
+            const SHAPE_ERROR: CudaError = CudaError::InvalidInput("invalid CSA round shape");
+            if self.name != Self::CSA_PREPARE_ROUND_ENTRY {
+                return Err(CudaError::InvalidInput(
+                    "invalid CSA round preparation entry",
+                ));
+            }
+            if plan.capacity == 0
+                || (plan.round == 0 && plan.capacity > plan.round_rows)
+                || buffers.state.len() != 1
+                || buffers.config.len() != 1
+                || buffers.work_storage.len() != CSA_WORK_WORDS as usize
+                || buffers.settled.len() != 1
+                || buffers.accepted.len() != 1
+                || buffers.bank_update.len() != 1
+                || buffers.receipt.len() != 1
+            {
+                return Err(SHAPE_ERROR);
+            }
+
+            let resident_rows = plan.capacity.checked_add(1).ok_or(SHAPE_ERROR)?;
+            let resident_torsions = resident_rows
+                .checked_mul(plan.torsions)
+                .ok_or(SHAPE_ERROR)?;
+            let in_torsions = plan
+                .round_rows
+                .checked_mul(plan.torsions)
+                .ok_or(SHAPE_ERROR)?;
+            let slots = plan
+                .round_rows
+                .checked_mul(CSA_WORK_SLOT_WORDS)
+                .ok_or(SHAPE_ERROR)?;
+            const DEVICE_ARGS: usize = 21;
+            let resident = &buffers.resident;
+            let device_args: [_; DEVICE_ARGS] = [
+                resident.trans.checked_kernel_argument(resident_rows)?,
+                resident.quat.checked_kernel_argument(resident_rows)?,
+                resident
+                    .torsions
+                    .checked_kernel_argument(resident_torsions)?,
+                resident.rank.checked_kernel_argument(resident_rows)?,
+                buffers.used.checked_kernel_argument(plan.capacity)?,
+                buffers.state.checked_kernel_argument(1)?,
+                buffers.config.checked_kernel_argument(1)?,
+                buffers
+                    .work_storage
+                    .checked_kernel_argument(CSA_WORK_WORDS)?,
+                buffers.slots_storage.checked_kernel_argument(slots)?,
+                buffers
+                    .kinds_storage
+                    .checked_kernel_argument(plan.round_rows)?,
+                // The device policy may select up to capacity parents.
+                buffers.parents.checked_kernel_argument(plan.capacity)?,
+                buffers.settled.checked_kernel_argument(1)?,
+                buffers.accepted.checked_kernel_argument(1)?,
+                buffers.bank_update.checked_kernel_argument(1)?,
+                buffers.in_trans.checked_kernel_argument(plan.round_rows)?,
+                buffers.in_quat.checked_kernel_argument(plan.round_rows)?,
+                buffers.in_torsions.checked_kernel_argument(in_torsions)?,
+                buffers
+                    .evaluation_caps
+                    .checked_kernel_argument(plan.round_rows)?,
+                buffers.chain_ids.checked_kernel_argument(plan.round_rows)?,
+                buffers
+                    .solver_summary
+                    .checked_kernel_argument(plan.round_rows)?,
+                buffers.receipt.checked_kernel_argument(1)?,
+            ];
+            let mut args = [std::ptr::null_mut(); DEVICE_ARGS + 4];
+            args[DEVICE_ARGS..].copy_from_slice(&[
+                (&mut plan.round_rows as *mut u32).cast(),
+                (&mut plan.capacity as *mut u32).cast(),
+                (&mut plan.torsions as *mut u32).cast(),
+                (&mut plan.round as *mut u64).cast(),
+            ]);
+            self.launch_csa_serial(
+                stream,
+                device_args,
+                [4].into_iter().chain(7..11).chain(14..DEVICE_ARGS),
+                &mut args,
+                "cuLaunchKernel(CSA prepare round)",
+            )
+        }
+
+        /// Settle the original slots and caps after OPT-00 completes.
+        /// The caller preserves the initialized work and receipts from preparation.
+        #[allow(dead_code, reason = "used by the upcoming resident CSA caller")]
+        pub(crate) fn launch_csa_settle_opt00(
+            &self,
+            stream: &CudaStream,
+            buffers: &CsaSettleBuffers<'_>,
+            mut plan: CsaSettlePlan,
+        ) -> Result<(), CudaError> {
+            const SHAPE_ERROR: CudaError = CudaError::InvalidInput("invalid CSA settlement shape");
+            if self.name != Self::CSA_SETTLE_OPT00_ENTRY {
+                return Err(CudaError::InvalidInput("invalid CSA settlement entry"));
+            }
+            if buffers.work_storage.len() != CSA_WORK_WORDS as usize
+                || buffers.prepared.len() != 1
+                || buffers.receipt.len() != 1
+            {
+                return Err(SHAPE_ERROR);
+            }
+            let slots = plan
+                .round_rows
+                .checked_mul(CSA_WORK_SLOT_WORDS)
+                .ok_or(SHAPE_ERROR)?;
+            const DEVICE_ARGS: usize = 6;
+            let device_args: [_; DEVICE_ARGS] = [
+                buffers
+                    .work_storage
+                    .checked_kernel_argument(CSA_WORK_WORDS)?,
+                buffers.slots_storage.checked_kernel_argument(slots)?,
+                buffers.prepared.checked_kernel_argument(1)?,
+                buffers
+                    .evaluation_caps
+                    .checked_kernel_argument(plan.round_rows)?,
+                buffers.summaries.checked_kernel_argument(plan.round_rows)?,
+                buffers.receipt.checked_kernel_argument(1)?,
+            ];
+            let mut args = [std::ptr::null_mut(); DEVICE_ARGS + 3];
+            args[DEVICE_ARGS..].copy_from_slice(&[
+                (&mut plan.round_rows as *mut u32).cast(),
+                (&mut plan.task_id as *mut u64).cast(),
+                (&mut plan.attempt_id as *mut u64).cast(),
+            ]);
+            self.launch_csa_serial(
+                stream,
+                device_args,
+                [0, 1, 5],
+                &mut args,
+                "cuLaunchKernel(CSA settle OPT-00)",
+            )
+        }
+
+        #[allow(dead_code, reason = "used by the upcoming resident CSA caller")]
+        pub(crate) const CSA_PREPARE_ACCEPTED_ENTRY: &'static str =
+            "fd_population_csa_prepare_accepted_f64";
+
+        /// Materialize accepted geometry and rank into the bank's round rows.
+        /// The caller validates topology, orders producers and consumers, and
+        /// stops the task on any nonzero receipt status.
+        #[allow(dead_code, reason = "used by the upcoming resident CSA caller")]
+        pub(crate) fn launch_csa_prepare_accepted(
+            &self,
+            stream: &CudaStream,
+            buffers: &CsaAcceptedBuffers<'_>,
+            mut plan: CsaAcceptedPlan,
+        ) -> Result<(), CudaError> {
+            const SHAPE_ERROR: CudaError =
+                CudaError::InvalidInput("invalid CSA accepted-pose shape");
+            if self.name != Self::CSA_PREPARE_ACCEPTED_ENTRY {
+                return Err(CudaError::InvalidInput("invalid CSA accepted-pose entry"));
+            }
+            if plan.num_heavy_atoms == 0
+                || plan.num_heavy_atoms > plan.num_atoms
+                || plan.bank_capacity == 0
+                || buffers.pivot.len() != 1
+                || buffers.search_box.len() != 1
+                || buffers.settled.len() != 1
+                || buffers.next_candidate_id.len() != 1
+                || buffers.receipt.len() != 1
+            {
+                return Err(SHAPE_ERROR);
+            }
+
+            let out_torsions = plan
+                .round_rows
+                .checked_mul(plan.num_torsions)
+                .ok_or(SHAPE_ERROR)?;
+            let xyz_stride = plan.num_heavy_atoms.checked_mul(3).ok_or(SHAPE_ERROR)?;
+            let xyz_offset = plan
+                .bank_capacity
+                .checked_mul(xyz_stride)
+                .ok_or(SHAPE_ERROR)?;
+            let xyz_count = plan.round_rows.checked_mul(xyz_stride).ok_or(SHAPE_ERROR)?;
+
+            const DEVICE_ARGS: usize = 20;
+            const READ_ONLY_ARGS: usize = 13;
+            let round = &buffers.round;
+            let device_args: [_; DEVICE_ARGS] = [
+                buffers.atoms.checked_kernel_argument(plan.num_atoms)?,
+                buffers.joints.checked_kernel_argument(plan.num_torsions)?,
+                buffers
+                    .moving_atoms
+                    .checked_kernel_argument(plan.num_moving_atoms)?,
+                buffers
+                    .heavy_indices
+                    .checked_kernel_argument(plan.num_heavy_atoms)?,
+                buffers.pivot.checked_kernel_argument(1)?,
+                buffers.search_box.checked_kernel_argument(1)?,
+                buffers
+                    .evaluation_caps
+                    .checked_kernel_argument(plan.round_rows)?,
+                buffers.chain_ids.checked_kernel_argument(plan.round_rows)?,
+                buffers.settled.checked_kernel_argument(1)?,
+                round.trans.checked_kernel_argument(plan.round_rows)?,
+                round.quat.checked_kernel_argument(plan.round_rows)?,
+                round.torsions.checked_kernel_argument(out_torsions)?,
+                round.summary.checked_kernel_argument(plan.round_rows)?,
+                buffers.coords.checked_kernel_argument(plan.num_atoms)?,
+                buffers
+                    .xyz
+                    .checked_kernel_argument_at(xyz_offset, xyz_count)?,
+                round.rank.checked_kernel_argument(plan.round_rows)?,
+                round.violation.checked_kernel_argument(plan.round_rows)?,
+                buffers
+                    .dispositions
+                    .checked_kernel_argument(plan.round_rows)?,
+                buffers.next_candidate_id.checked_kernel_argument(1)?,
+                buffers.receipt.checked_kernel_argument(1)?,
+            ];
+            let mut args = [std::ptr::null_mut(); DEVICE_ARGS + 6];
+            args[DEVICE_ARGS..].copy_from_slice(&[
+                (&mut plan.num_atoms as *mut u32).cast(),
+                (&mut plan.num_torsions as *mut u32).cast(),
+                (&mut plan.num_moving_atoms as *mut u32).cast(),
+                (&mut plan.num_heavy_atoms as *mut u32).cast(),
+                (&mut plan.round_rows as *mut u32).cast(),
+                (&mut plan.proposal_index as *mut u64).cast(),
+            ]);
+            self.launch_csa_serial(
+                stream,
+                device_args,
+                READ_ONLY_ARGS..DEVICE_ARGS,
+                &mut args,
+                "cuLaunchKernel(CSA accepted poses)",
+            )
+        }
+
+        /// Apply the ordered candidate rows to one bank. The caller orders
+        /// producers and consumers, preserves atom order and state across
+        /// rounds, and stops the task on any nonzero receipt status.
+        #[allow(dead_code, reason = "used by the upcoming resident CSA caller")]
+        pub(crate) fn launch_csa_bank_update(
+            &self,
+            stream: &CudaStream,
+            buffers: &CsaBankUpdateBuffers<'_>,
+            mut plan: CsaBankUpdatePlan,
+        ) -> Result<(), CudaError> {
+            const SHAPE_ERROR: CudaError = CudaError::InvalidInput("invalid CSA bank update shape");
+            if self.name != Self::CSA_BANK_UPDATE_ENTRY {
+                return Err(CudaError::InvalidInput("invalid CSA bank update entry"));
+            }
+            if plan.capacity == 0
+                || plan.heavy_atoms == 0
+                || !plan.cutoff.is_finite()
+                || plan.cutoff <= 0.0
+                || buffers.accepted.len() != 1
+                || buffers.state.len() != 1
+                || buffers.receipt.len() != 1
+            {
+                return Err(SHAPE_ERROR);
+            }
+
+            let round_torsions = plan
+                .round_rows
+                .checked_mul(plan.torsions)
+                .ok_or(SHAPE_ERROR)?;
+            let resident_rows = plan.capacity.checked_add(1).ok_or(SHAPE_ERROR)?;
+            let resident_torsions = resident_rows
+                .checked_mul(plan.torsions)
+                .ok_or(SHAPE_ERROR)?;
+            let xyz_stride = plan.heavy_atoms.checked_mul(3).ok_or(SHAPE_ERROR)?;
+            let xyz_count = plan
+                .capacity
+                .checked_add(plan.round_rows)
+                .and_then(|n| n.checked_mul(xyz_stride))
+                .ok_or(SHAPE_ERROR)?;
+
+            const DEVICE_ARGS: usize = 19;
+            const READ_ONLY_ARGS: usize = 8;
+            let round = &buffers.round;
+            let resident = &buffers.resident;
+            let device_args: [_; DEVICE_ARGS] = [
+                round.trans.checked_kernel_argument(plan.round_rows)?,
+                round.quat.checked_kernel_argument(plan.round_rows)?,
+                round.torsions.checked_kernel_argument(round_torsions)?,
+                round.summary.checked_kernel_argument(plan.round_rows)?,
+                round.rank.checked_kernel_argument(plan.round_rows)?,
+                round.violation.checked_kernel_argument(plan.round_rows)?,
+                buffers
+                    .dispositions
+                    .checked_kernel_argument(plan.round_rows)?,
+                buffers.accepted.checked_kernel_argument(1)?,
+                resident.trans.checked_kernel_argument(resident_rows)?,
+                resident.quat.checked_kernel_argument(resident_rows)?,
+                resident
+                    .torsions
+                    .checked_kernel_argument(resident_torsions)?,
+                resident.summary.checked_kernel_argument(resident_rows)?,
+                resident.rank.checked_kernel_argument(resident_rows)?,
+                resident.violation.checked_kernel_argument(resident_rows)?,
+                buffers.xyz.checked_kernel_argument(xyz_count)?,
+                buffers.used.checked_kernel_argument(plan.capacity)?,
+                buffers.distances.checked_kernel_argument(plan.capacity)?,
+                buffers.state.checked_kernel_argument(1)?,
+                buffers.receipt.checked_kernel_argument(1)?,
+            ];
+            let mut args = [std::ptr::null_mut(); DEVICE_ARGS + 5];
+            args[DEVICE_ARGS..].copy_from_slice(&[
+                (&mut plan.round_rows as *mut u32).cast(),
+                (&mut plan.capacity as *mut u32).cast(),
+                (&mut plan.heavy_atoms as *mut u32).cast(),
+                (&mut plan.torsions as *mut u32).cast(),
+                (&mut plan.cutoff as *mut f64).cast(),
+            ]);
+            self.launch_csa_serial(
+                stream,
+                device_args,
+                READ_ONLY_ARGS..DEVICE_ARGS,
+                &mut args,
+                "cuLaunchKernel(CSA bank update)",
+            )
+        }
+
+        /// Callers check the entry identity and supply the scalar tail in its ABI order.
+        fn launch_csa_serial<const N: usize>(
+            &self,
+            stream: &CudaStream,
+            device_args: [CheckedKernelArgument<'_>; N],
+            writable: impl IntoIterator<Item = usize>,
+            args: &mut [*mut c_void],
+            operation: &'static str,
+        ) -> Result<(), CudaError> {
+            let context = &self.context;
+            if !Arc::ptr_eq(context, &stream.context)
+                || device_args
+                    .iter()
+                    .any(|arg| !Arc::ptr_eq(context, arg.owner))
+            {
+                return Err(CudaError::InvalidInput("different CSA launch contexts"));
+            }
+            if writable.into_iter().any(|index| {
+                device_args
+                    .iter()
+                    .enumerate()
+                    .any(|(other, arg)| other != index && device_args[index].overlaps(*arg))
+            }) {
+                return Err(CudaError::InvalidInput("overlapping CSA launch spans"));
+            }
+
+            let mut addresses = device_args.map(|arg| arg.start);
+            for (arg, ptr) in args[..N].iter_mut().zip(&mut addresses) {
+                *arg = (ptr as *mut u64).cast();
+            }
+            context.launch_limits.check(1, 1, 1, 0)?;
+            context.set_current()?;
+            let lease = stream.track_submission(&[self.module_uses()])?;
+            for arg in device_args {
+                arg.uses.track(&lease);
+            }
+            // SAFETY: The checked entry takes these device arguments in order.
+            // Typed spans, disjoint writes, contexts and lifetimes are validated.
+            // One thread owns the updates. The caller orders access on the device.
+            check(operation, unsafe {
+                (context.driver.launch)(
+                    self.handle,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    1,
+                    0,
+                    stream.handle,
+                    args.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                )
+            })
+        }
+
         #[allow(clippy::too_many_arguments)]
         pub(crate) fn launch_population_diversity(
             &self,
@@ -1975,6 +3074,8 @@ mod linux {
                 )
             })
         }
+        /// The population caller must order cap and pose writes before launch
+        /// and check row admission before consuming solver outputs.
         #[allow(clippy::too_many_arguments)]
         pub(crate) fn launch_local_opt(
             &self,
@@ -2004,8 +3105,21 @@ mod linux {
             num_poses: u32,
             total_moving: usize,
             mapping: crate::GridKernelMapping,
+            evaluation_caps: Option<&CudaBuffer<u32>>,
         ) -> Result<(), CudaError> {
             let context = &self.context;
+            if (self.name == Self::POPULATION_SOLVE_ENTRY) != evaluation_caps.is_some()
+                || evaluation_caps.is_some_and(|caps| {
+                    mapping != crate::GridKernelMapping::ThreadPerPose
+                        || caps.len == 0
+                        || caps.len != num_poses as usize
+                        || !Arc::ptr_eq(context, &caps.context)
+                })
+            {
+                return Err(CudaError::InvalidInput(
+                    "invalid population solve entry, mapping or evaluation caps",
+                ));
+            }
             let dim = 6usize
                 .checked_add(num_torsions as usize)
                 .ok_or(CudaError::InvalidInput("local opt dimension overflow"))?;
@@ -2115,7 +3229,8 @@ mod linux {
             );
             let (mut na, mut nt, mut np, mut nposes) =
                 (num_atoms, num_torsions, num_pairs, num_poses);
-            let mut args = [
+            const LEGACY_ARG_COUNT: usize = 23;
+            let mut args: [*mut c_void; LEGACY_ARG_COUNT + 1] = [
                 (&mut p_grid as *mut u64).cast(),
                 (&mut p_hdr as *mut u64).cast(),
                 (&mut p_atoms as *mut u64).cast(),
@@ -2139,6 +3254,7 @@ mod linux {
                 (&mut nt as *mut u32).cast(),
                 (&mut np as *mut u32).cast(),
                 (&mut nposes as *mut u32).cast(),
+                std::ptr::null_mut(),
             ];
             let block_size = 128u32;
             let per_block = match mapping {
@@ -2148,7 +3264,7 @@ mod linux {
             };
             let blocks = num_poses.div_ceil(per_block);
             context.launch_limits.check(blocks, 1, block_size, 0)?;
-            stream.track_submission(&[
+            let lease = stream.track_submission(&[
                 self.module_uses(),
                 &grid.uses,
                 &header.uses,
@@ -2170,11 +3286,20 @@ mod linux {
                 &work_vecs.uses,
                 &work_hessian.uses,
             ])?;
-            // SAFETY: Parameters match the shared ABI of every fd_vina_local_opt_*_thread_f32
-            // entry point (this function handle is one of them). Every buffer belongs to the
-            // active context and has the checked length, including work_hessian sized with the
-            // kernel's FD_LOCAL_OPT_AUX_STRIDE rule; the caller keeps all buffers alive until
-            // stream synchronization completes. Variant fields of the config were validated.
+            let mut p_caps;
+            let args = if let Some(caps) = evaluation_caps {
+                caps.uses.track(&lease);
+                p_caps = caps.ptr;
+                args[LEGACY_ARG_COUNT] = (&mut p_caps as *mut u64).cast();
+                &mut args[..]
+            } else {
+                &mut args[..LEGACY_ARG_COUNT]
+            };
+            // SAFETY: The local opt entries share the first 23 parameters. Only the checked
+            // population solve entry receives the appended per-pose cap array. Every buffer
+            // belongs to the active context and has the checked length, including work_hessian
+            // sized by FD_LOCAL_OPT_AUX_STRIDE. All uses are tracked through stream completion.
+            // The caller validated the optimizer config for the selected variant.
             check("cuLaunchKernel", unsafe {
                 (context.driver.launch)(
                     self.handle,
@@ -2196,6 +3321,39 @@ mod linux {
     impl<T: CudaValue> CudaBuffer<T> {
         fn kernel_argument(&self) -> (u64, &Arc<CudaContext>, &ResourceUses) {
             (self.ptr, &self.context, &self.uses)
+        }
+
+        fn checked_kernel_argument(
+            &self,
+            count: u32,
+        ) -> Result<CheckedKernelArgument<'_>, CudaError> {
+            self.checked_kernel_argument_at(0, count)
+        }
+
+        fn checked_kernel_argument_at(
+            &self,
+            offset: u32,
+            count: u32,
+        ) -> Result<CheckedKernelArgument<'_>, CudaError> {
+            const SPAN_ERROR: CudaError =
+                CudaError::InvalidInput("invalid kernel argument buffer span");
+            let end = offset.checked_add(count).ok_or(SPAN_ERROR)? as usize;
+            let end_bytes = end
+                .checked_mul(mem::size_of::<T>())
+                .filter(|&bytes| bytes <= isize::MAX as usize)
+                .ok_or(SPAN_ERROR)?;
+            if self.len < end || self.ptr == 0 || self.ptr % mem::align_of::<T>() as u64 != 0 {
+                return Err(SPAN_ERROR);
+            }
+            let end = self.ptr.checked_add(end_bytes as u64).ok_or(SPAN_ERROR)?;
+            // The checked end address also bounds this offset.
+            let start = self.ptr + (offset as usize * mem::size_of::<T>()) as u64;
+            Ok(CheckedKernelArgument {
+                start,
+                end,
+                owner: &self.context,
+                uses: &self.uses,
+            })
         }
     }
 

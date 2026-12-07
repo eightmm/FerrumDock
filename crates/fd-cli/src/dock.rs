@@ -1953,7 +1953,7 @@ impl PreconditionKind {
     }
 }
 
-/// Opt-in CPU search features. The default is every feature off, which leaves
+/// Opt-in search features. The default is every feature off, which leaves
 /// manifests, `config_sha256` and results identical to a run without them.
 #[derive(Clone, Default)]
 pub(crate) struct SearchOptIns {
@@ -1961,6 +1961,7 @@ pub(crate) struct SearchOptIns {
     pub(crate) parquet_dir: Option<PathBuf>,
     pub(crate) restraints: Option<std::sync::Arc<RestraintsFile>>,
     pub(crate) device_diversity: bool,
+    pub(crate) resident_csa: bool,
     pub(crate) init_sampler: InitSamplerKind,
     pub(crate) precondition: PreconditionKind,
 }
@@ -2151,6 +2152,9 @@ pub(crate) fn resolve_cuda_local_opt_mapping(
 /// a failure before device execution). Uses resolved kernel-mapping labels
 /// whenever deterministic from CLI flags alone.
 fn fallback_cuda_mapping_label(cfg: &DockArgs) -> &'static str {
+    if cfg.opt_ins.resident_csa {
+        return "thread-per-pose";
+    }
     if cfg.resident_mc {
         return "warp-per-chain";
     }
@@ -2169,6 +2173,20 @@ fn fallback_cuda_mapping_label(cfg: &DockArgs) -> &'static str {
             }
         }
     }
+}
+
+fn validate_resident_csa_budget(
+    exhaustiveness: usize,
+    steps: usize,
+    local_evals: usize,
+) -> Result<(), (u8, String)> {
+    let poses = strategy_workspace_poses(SearchStrategyKind::Csa, exhaustiveness, steps);
+    if u32::try_from(poses).is_err() || u32::try_from(local_evals).is_err() {
+        return Err(usage_err(
+            "--resident-csa bank, round width, or local evaluation cap exceeds the u32 device limit",
+        ));
+    }
+    Ok(())
 }
 
 /// Pinned pair-potential profile selected by `--scoring`.
@@ -2291,12 +2309,27 @@ pub(crate) struct DockArgs {
 }
 
 impl DockArgs {
+    fn search_execution(&self) -> &'static str {
+        if self.opt_ins.resident_csa {
+            "resident-csa"
+        } else if self.resident_mc {
+            "resident-mc"
+        } else {
+            "host-mc"
+        }
+    }
+
     fn optimizer_for_ligand(
         &self,
         active_torsions: usize,
     ) -> Result<OptimizerVariant, (u8, String)> {
         if !opt00_dof_exceeds_limit(self.optimizer, active_torsions) {
             return Ok(self.optimizer);
+        }
+        if self.opt_ins.resident_csa {
+            return Err(usage_err(format!(
+                "--resident-csa requires ligand DOF at most {MAX_BFGS_DIMENSION} for opt00"
+            )));
         }
         if self.auto_optimizer {
             return Ok(OptimizerVariant::Opt01Lbfgs);
@@ -2859,8 +2892,7 @@ pub(crate) struct SearchFailure {
     pub(crate) exit_code: u8,
     pub(crate) message: String,
     pub(crate) total_evaluations: usize,
-    /// For resident search, None means a submitted chunk could not be read
-    /// back and total_evaluations is a lower bound.
+    /// Verified proposal count when available after a resident failure.
     resident_proposals: Option<usize>,
     pub(crate) evaluations_complete: bool,
     pub(crate) search_ms: f64,
@@ -3004,6 +3036,96 @@ fn cpu_search_failure(
         cuda_htod_ms: 0.0,
         cuda_dtoh_ms: 0.0,
     }
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn resident_csa_failure(
+    exit_code: u8,
+    message: String,
+    work: fd_cuda::population::ResidentCsaWork,
+    started: Instant,
+) -> SearchFailure {
+    let total = work
+        .joint_evaluations
+        .checked_add(work.energy_only_evaluations)
+        .and_then(|n| n.checked_add(work.other_evaluations));
+    let evaluations_complete = !work.indeterminate && work.unresolved == 0 && total.is_some();
+    let total_evaluations = total.unwrap_or(u64::MAX) as usize;
+    let qualifier = if evaluations_complete {
+        "exact"
+    } else {
+        "lower_bound"
+    };
+    SearchFailure {
+        exit_code,
+        message: format!(
+            "CUDA resident CSA search failed (evaluations={total_evaluations}, accounting={qualifier}, unresolved_reservation={}): {message}",
+            work.unresolved
+        ),
+        total_evaluations,
+        resident_proposals: None,
+        evaluations_complete,
+        search_ms: started.elapsed().as_secs_f64() * 1000.0,
+        cuda_kernel_ms: 0.0,
+        cuda_htod_ms: 0.0,
+        cuda_dtoh_ms: 0.0,
+    }
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn resident_csa_candidate(
+    candidate: fd_cuda::population::ResidentCsaCandidate,
+    feasible: bool,
+    system: &MolecularSystem,
+    heavy_indices: &[usize],
+) -> Result<CandidatePose, SearchError> {
+    let summary = candidate.summary;
+    let termination = match summary.status {
+        0 => LocalOptTermination::GradientConverged,
+        1 => LocalOptTermination::MaximumIterations,
+        2 => LocalOptTermination::MaximumEvaluations,
+        5 => LocalOptTermination::BestStateNotConverged,
+        _ => {
+            return Err(SearchError::EvaluatorMismatch(
+                "resident CSA bank returned an ineligible pose",
+            ));
+        }
+    };
+    let outcome = cuda_opt_outcome(
+        fd_cuda::LocalOptPoseResult {
+            pose: candidate.pose,
+            inter_energy: summary.inter_energy,
+            intra_energy: summary.intra_energy,
+            box_penalty: summary.box_penalty,
+            total_energy: summary.total_energy,
+            gradient_norm: summary.gradient_norm,
+            max_box_violation: summary.max_box_violation,
+            iterations: summary.iterations,
+            evaluations: summary.evaluations,
+            line_search_steps: summary.line_search_steps,
+            termination,
+        },
+        system,
+    )?;
+    let heavy_coords = heavy_indices
+        .iter()
+        .map(|&i| outcome.atom_coords[i])
+        .collect();
+    Ok(CandidatePose {
+        candidate_id: candidate.candidate_id,
+        chain_id: candidate.chain_id as usize,
+        proposal_index: candidate.proposal_index as usize,
+        pose: outcome.pose,
+        energy: outcome.energy,
+        heavy_coords,
+        atom_coords: outcome.atom_coords,
+        local_termination: outcome.termination,
+        local_truncated: outcome.termination.is_truncated(),
+        local_evaluations: outcome.evaluations,
+        local_iterations: outcome.iterations,
+        max_box_violation_angstrom: candidate.box_violation,
+        feasible,
+    })
 }
 
 fn search_cpu_mc_batch<E: PoseSearchEvaluator>(
@@ -3545,6 +3667,39 @@ impl PreparedDock {
             let explicit_starts = matches!(box_source, PreparedBoxSource::Ensemble)
                 || cfg.opt_ins.init_sampler == InitSamplerKind::Halton;
             validate_resident_budget(resolved_mc_steps, resolved_local_evals, explicit_starts)?;
+        }
+        if cfg.opt_ins.resident_csa {
+            validate_resident_csa_budget(
+                cfg.exhaustiveness,
+                resolved_mc_steps,
+                resolved_local_evals,
+            )?;
+            let rows = strategy_workspace_poses(
+                cfg.search_strategy,
+                cfg.exhaustiveness,
+                resolved_mc_steps,
+            );
+            let moving = system
+                .kinematics
+                .joints()
+                .iter()
+                .try_fold(0usize, |total, joint| {
+                    total.checked_add(joint.moving_atoms.len())
+                })
+                .ok_or_else(|| usage_err("--resident-csa ligand moving-atom span overflows"))?;
+            if GpuLocalOptWorkspace::estimate_workspace_device_bytes(
+                rows,
+                ligand.atoms.len(),
+                ligand.active_torsion_count,
+                moving,
+                system.intra_pairs.len(),
+            )
+            .is_none_or(|bytes| bytes > MULTISEED_DEVICE_BUDGET_BYTES)
+            {
+                return Err(usage_err(
+                    "--resident-csa workspace exceeds the device byte limit",
+                ));
+            }
         }
 
         let rmsd_info = build_rmsd_metric(&ligand, &heavy_indices, cfg.rmsd_metric)?;
@@ -4343,6 +4498,11 @@ impl PreparedDock {
         charge: GridCharge,
         device_budget_bytes: u64,
     ) -> Result<SearchRun, SearchFailure> {
+        if self.cfg.opt_ins.resident_csa
+            && !matches!((&grid.data, session), (GridData::Gpu(_), Some(_)))
+        {
+            return Err(exec_err("--resident-csa requires a CUDA grid and session").into());
+        }
         match (&grid.data, session) {
             (GridData::Cpu(cpu_grid), None) => {
                 let (mut runs, _) = Self::search_homogeneous_batch_cpu(&[self], cpu_grid, charge);
@@ -4412,6 +4572,24 @@ impl PreparedDock {
         if tasks.is_empty() {
             return (Vec::new(), 0);
         }
+        if tasks.iter().any(|task| task.cfg.opt_ins.resident_csa) {
+            let runs = tasks
+                .iter()
+                .enumerate()
+                .map(|(i, task)| {
+                    let charge = if i == 0 {
+                        first_charge
+                    } else {
+                        GridCharge::default()
+                    };
+                    if !task.cfg.opt_ins.resident_csa {
+                        return Err(exec_err("mixed resident CSA and host CUDA batch").into());
+                    }
+                    task.search_resident_csa(gpu_grid, session, charge, device_budget_bytes)
+                })
+                .collect();
+            return (runs, 0);
+        }
         if tasks[0].cfg.resident_mc {
             let group = ResidentGroupInput {
                 tasks: tasks.iter().copied().map(ResidentTask::from).collect(),
@@ -4431,6 +4609,226 @@ impl PreparedDock {
                 device_budget_bytes,
             )
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    fn search_resident_csa(
+        &self,
+        grid: &GpuReceptorGrid,
+        session: &CudaSession,
+        charge: GridCharge,
+        max_device_bytes: u64,
+    ) -> Result<SearchRun, SearchFailure> {
+        use fd_cuda::population::{
+            run_resident_csa, ResidentCsaOptions, ResidentCsaParentSelection, ResidentCsaStop,
+        };
+
+        let started = Instant::now();
+        let cfg = &self.search_cfg;
+        let StrategyConfig::Csa(csa) = strategy_config_for(
+            self.cfg.search_strategy,
+            self.cfg.exhaustiveness,
+            self.resolved_mc_steps,
+        ) else {
+            return Err(usage_err("--resident-csa requires --search-strategy csa").into());
+        };
+        cfg.validate()
+            .map_err(|error| usage_err(error.to_string()))?;
+        let starts = cfg
+            .initial_poses
+            .as_deref()
+            .filter(|starts| starts.len() == csa.bank_size && cfg.max_init_retries_per_chain == 0)
+            .ok_or_else(|| {
+                usage_err(
+                    "--resident-csa requires one explicit start per bank slot and zero retries",
+                )
+            })?;
+        let starts = starts
+            .iter()
+            .map(|pose| cuda_opt_start(pose, &self.system))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| usage_err(error.to_string()))?;
+        let ligand =
+            build_cuda_ligand_desc(&self.ligand, &self.system, self.cfg.scoring.profile())?;
+        let heavy = self
+            .heavy_indices
+            .iter()
+            .copied()
+            .map(u32::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| {
+                usage_err("--resident-csa heavy-atom index exceeds the u32 device limit")
+            })?;
+        let local_opt = cuda_opt_options(&cfg.local_opt, self.resolved_local_evals)
+            .map_err(|error| usage_err(error.to_string()))?;
+        let lo = cfg.search_box.min_corner();
+        let hi = cfg.search_box.max_corner();
+        let options = ResidentCsaOptions {
+            // A dock run has one task per unique seed. Its ledger is isolated.
+            task_id: cfg.seed,
+            attempt_id: 0,
+            seed: cfg.seed,
+            ligand_identity_hash: cfg.ligand_identity_hash,
+            local_opt,
+            total_evaluations: cfg.max_total_evaluations.map_or(u64::MAX, |cap| cap as u64),
+            max_device_bytes,
+            chunk_rounds: 8,
+            search_min: [lo.x, lo.y, lo.z],
+            search_max: [hi.x, hi.y, hi.z],
+            feasibility_tolerance: cfg.search_box.feasibility_tolerance_angstrom,
+            rounds: csa.rounds,
+            initial_cutoff: csa.initial_cutoff_angstrom,
+            cutoff_for_round: &|round| csa.cutoff_for_round(round),
+            seeds_per_round: csa.seeds_per_round,
+            children_per_seed: csa.children_per_seed,
+            parent_selection: match csa.parent_selection {
+                fd_optim::csa::ParentSelection::LowestEnergyUnused => {
+                    ResidentCsaParentSelection::LowestEnergyUnused
+                }
+                fd_optim::csa::ParentSelection::RandomUnused => {
+                    ResidentCsaParentSelection::RandomUnused
+                }
+            },
+            mutation_weight: csa.operator_weights.mutation,
+            crossover_weight: csa.operator_weights.crossover,
+            translation_probability: cfg.mutation_probs.translation,
+            rotation_probability: cfg.mutation_probs.rotation,
+            torsion_probability: cfg.mutation_probs.torsion,
+            translation_step_angstrom: cfg.translation_step_angstrom,
+            rotation_step_rad: cfg.rotation_step_rad,
+            torsion_step_rad: cfg.torsion_step_rad,
+        };
+        let device = run_resident_csa(
+            grid,
+            &ligand,
+            self.cfg.scoring.cuda().default_weights(),
+            &starts,
+            &heavy,
+            &options,
+            None,
+        )
+        .map_err(|failure| {
+            let exit_code = if matches!(&failure.error, CudaError::LaunchLimit(_))
+                || (matches!(&failure.error, CudaError::InvalidInput(_))
+                    && failure.stage_status.is_none()
+                    && failure.work.remaining == options.total_evaluations
+                    && !failure.work.indeterminate)
+            {
+                2
+            } else {
+                1
+            };
+            resident_csa_failure(exit_code, failure.to_string(), failure.work, started)
+        })?;
+        let completed_failure = |message: String| {
+            let mut failure = resident_csa_failure(1, message, device.work, started);
+            failure.resident_proposals = Some(device.accounting.proposals_attempted as usize);
+            failure.cuda_kernel_ms = device.timing.kernel_ms;
+            failure.cuda_htod_ms = device.timing.htod_ms;
+            failure.cuda_dtoh_ms = device.timing.dtoh_ms;
+            failure
+        };
+        if device.work.indeterminate
+            || device.work.unresolved != 0
+            || device.work.other_evaluations != 0
+            || device.work.energy_only_evaluations != 0
+        {
+            return Err(completed_failure("invalid OPT-00 work receipt".to_owned()));
+        }
+        let best_search_pose = device
+            .best
+            .map(|candidate| {
+                resident_csa_candidate(
+                    candidate,
+                    device.best_feasible,
+                    &self.system,
+                    &self.heavy_indices,
+                )
+            })
+            .transpose()
+            .map_err(|error| completed_failure(error.to_string()))?;
+        let bank = device
+            .bank
+            .into_iter()
+            .map(|candidate| {
+                resident_csa_candidate(candidate, true, &self.system, &self.heavy_indices)
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| completed_failure(error.to_string()))?;
+        let candidates = cluster_top_k(
+            &bank,
+            &ClusteringConfig {
+                rmsd_cutoff: cfg.archive_rmsd_cutoff,
+                max_modes: cfg.num_modes,
+                energy_window: cfg.energy_window,
+                metric: cfg.rmsd_metric.clone(),
+            },
+        )
+        .map_err(|error| completed_failure(error.to_string()))?;
+        let stop_reason = match device.stop {
+            ResidentCsaStop::Cancelled => SearchStopReason::Cancelled,
+            ResidentCsaStop::EmptyFeasibleBank => SearchStopReason::AllChainsFailedInitialization,
+            ResidentCsaStop::EvaluationBudgetExhausted => {
+                SearchStopReason::EvaluationBudgetExhausted
+            }
+            ResidentCsaStop::Completed => SearchStopReason::Completed,
+        };
+        let counts = device.accounting;
+        let initialized = counts.chains_initialized as usize;
+        let accounting = SearchAccounting {
+            chains_requested: csa.bank_size,
+            chains_initialized: initialized,
+            chains_failed_initialization: csa.bank_size.saturating_sub(initialized),
+            init_attempts: counts.init_attempts as usize,
+            proposals_attempted: counts.proposals_attempted as usize,
+            proposals_accepted_mc: counts.accepted as usize,
+            proposals_rejected_mc: counts.rejected as usize,
+            proposals_rejected_local_failure: counts.local_failures as usize,
+            proposals_truncated_local: counts.truncated as usize,
+            proposals_infeasible: counts.infeasible as usize,
+            total_joint_evaluations: device.work.joint_evaluations as usize,
+            cancelled: stop_reason == SearchStopReason::Cancelled,
+            ..SearchAccounting::default()
+        };
+        let info = session.device_info();
+        let cuda = CudaExecutionSummary {
+            device_ordinal: self.cfg.device_ordinal,
+            device_name: info.name.clone(),
+            driver_version: info.driver_version,
+            compute_capability: (info.compute_major, info.compute_minor),
+            ptx_source: device.ptx_source.to_owned(),
+            kernel_mapping: "thread-per-pose".to_owned(),
+            batches_executed: device.batches_executed,
+            grid_upload_ms: charge.htod_ms,
+            grid_kernel_ms: charge.kernel_ms,
+            grid_validate_dtoh_ms: charge.dtoh_ms,
+            htod_ms: device.timing.htod_ms,
+            kernel_ms: device.timing.kernel_ms,
+            dtoh_ms: device.timing.dtoh_ms,
+        };
+        Ok(SearchRun {
+            search: McSearchResult {
+                candidates,
+                best_search_pose,
+                stop_reason,
+                accounting,
+            },
+            failed_energy_only_evaluations: 0,
+            search_ms: started.elapsed().as_secs_f64() * 1000.0,
+            cuda: Some(cuda),
+            charge,
+        })
+    }
+
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+    fn search_resident_csa(
+        &self,
+        _grid: &GpuReceptorGrid,
+        _session: &CudaSession,
+        _charge: GridCharge,
+        _max_device_bytes: u64,
+    ) -> Result<SearchRun, SearchFailure> {
+        Err(exec_err("--resident-csa requires the Linux 64-bit CUDA runtime").into())
     }
 
     fn search_homogeneous_batch_cuda_host(
@@ -5501,12 +5899,7 @@ impl PreparedDock {
                         (cfg.backend == BackendKind::Cuda)
                             .then(|| fallback_cuda_mapping_label(cfg).to_owned())
                     }),
-                search_execution: if cfg.resident_mc {
-                    "resident-mc"
-                } else {
-                    "host-mc"
-                }
-                .to_owned(),
+                search_execution: cfg.search_execution().to_owned(),
                 search_strategy: cfg.search_strategy.strategy_id_str().to_owned(),
                 search_strategy_budget: strategy_budget_for(
                     cfg.search_strategy,
@@ -5518,7 +5911,9 @@ impl PreparedDock {
                 rmsd_metric_exact: self.rmsd_info.exact,
                 rmsd_automorphism_count: self.rmsd_info.automorphism_count,
                 rmsd_symmetry_fallback: self.rmsd_info.symmetry_fallback.map(str::to_owned),
-                rng_policy: if cfg.resident_mc {
+                rng_policy: if cfg.opt_ins.resident_csa {
+                    "pcg64-device-splitmix-v1"
+                } else if cfg.resident_mc {
                     "pcg32-device-splitmix-v1"
                 } else {
                     "pcg64-host-v1"
@@ -6376,6 +6771,13 @@ impl DockGrid {
 
 /// Entry point for `ferrumdock dock`.
 pub fn run(args: &[String]) -> Result<(), (u8, String)> {
+    if args.iter().any(|arg| arg == "--resident-csa")
+        && (args.iter().any(|arg| arg == "--pocket-set") || crate::ensemble_dock::requested(args))
+    {
+        return Err(usage_err(
+            "--resident-csa requires one prepared receptor and ligand",
+        ));
+    }
     if args.iter().any(|arg| arg == "--pocket-set") {
         return pockets::run(args);
     }
@@ -6583,6 +6985,7 @@ fn run_multiseed_dock(
             message: String,
             total_evaluations: usize,
             direct_evaluations: usize,
+            evaluations_complete: bool,
             total_ms: f64,
             cuda_kernel_ms: f64,
         },
@@ -6616,6 +7019,7 @@ fn run_multiseed_dock(
                         message,
                         total_evaluations: fallback_evals,
                         direct_evaluations: spend.direct_evaluations,
+                        evaluations_complete: true,
                         total_ms: fallback_ms,
                         cuda_kernel_ms: fallback_kernel_ms,
                     },
@@ -6627,6 +7031,7 @@ fn run_multiseed_dock(
                     message: failure.message,
                     total_evaluations: failure.total_evaluations,
                     direct_evaluations: 0,
+                    evaluations_complete: failure.evaluations_complete,
                     total_ms: prepared.prepare_ms() + charge_ms + failure.search_ms,
                     cuda_kernel_ms: failure.cuda_kernel_ms,
                 }
@@ -6755,7 +7160,9 @@ fn run_multiseed_dock(
         ));
     }
     let cuda_mapping_str = if cfg.backend == BackendKind::Cuda {
-        if cfg.resident_mc {
+        if cfg.opt_ins.resident_csa {
+            "thread-per-pose"
+        } else if cfg.resident_mc {
             "warp-per-chain"
         } else {
             cfg.cuda_mapping.as_str()
@@ -6769,11 +7176,7 @@ fn run_multiseed_dock(
     ));
     json.push_str(&format!(
         "  \"search_execution\": {},\n",
-        json_escape(if cfg.resident_mc {
-            "resident-mc"
-        } else {
-            "host-mc"
-        })
+        json_escape(cfg.search_execution())
     ));
     json.push_str(&format!(
         "  \"search_strategy\": {},\n",
@@ -6856,6 +7259,18 @@ fn run_multiseed_dock(
     ));
     json.push_str(&format!("  \"gpu_kernel_ms\": {gpu_kernel_ms:.3},\n"));
     json.push_str(&format!("  \"total_evaluations\": {total_evals},\n"));
+    if cfg.opt_ins.resident_csa {
+        let complete = outcomes.iter().all(|outcome| {
+            !matches!(
+                outcome,
+                SeedRunOutcome::Failed {
+                    evaluations_complete: false,
+                    ..
+                }
+            )
+        });
+        json.push_str(&format!("  \"evaluations_complete\": {complete},\n"));
+    }
     json.push_str(&format!("  \"total_ms\": {total_wall_ms:.3},\n"));
     // WS13: pooled top-K across completed seeds, greedily diverse under the
     // run's RMSD metric. Ranked on the seed-independent interaction energy
@@ -6936,13 +7351,21 @@ fn run_multiseed_dock(
             SeedRunOutcome::Failed {
                 message,
                 total_evaluations,
+                evaluations_complete,
                 total_ms,
                 ..
-            } => json.push_str(&format!(
-                "    {{\"seed\": {seed}, \"status\": \"failed\", \"best_reported_score\": null, \"modes_written\": 0, \"total_evaluations\": {total_evaluations}, \"total_ms\": {total_ms:.3}, \"out_dir\": {}, \"error\": {}}}{comma}\n",
-                json_escape(&seed_rel),
-                json_escape(message),
-            )),
+            } => {
+                let completeness = if cfg.opt_ins.resident_csa {
+                    format!(", \"evaluations_complete\": {evaluations_complete}")
+                } else {
+                    String::new()
+                };
+                json.push_str(&format!(
+                    "    {{\"seed\": {seed}, \"status\": \"failed\", \"best_reported_score\": null, \"modes_written\": 0, \"total_evaluations\": {total_evaluations}{completeness}, \"total_ms\": {total_ms:.3}, \"out_dir\": {}, \"error\": {}}}{comma}\n",
+                    json_escape(&seed_rel),
+                    json_escape(message),
+                ));
+            }
         }
     }
     json.push_str("  ]\n}\n");
@@ -7095,6 +7518,7 @@ fn parse_search_opt_ins(
         ferrum_refine: None,
         parquet_dir: None,
         device_diversity: false,
+        resident_csa: false,
         restraints,
         init_sampler,
         precondition,
@@ -7145,7 +7569,12 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         "--device-ordinal",
         "--spacing",
     ];
-    let switches = ["--overwrite", "--resident-mc", "--device-diversity"];
+    let switches = [
+        "--overwrite",
+        "--resident-mc",
+        "--resident-csa",
+        "--device-diversity",
+    ];
     let mut values: BTreeMap<String, String> = BTreeMap::new();
     let mut flag_set: BTreeSet<String> = BTreeSet::new();
 
@@ -7222,7 +7651,9 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
     )?;
     // CUDA MC consumes explicit Halton starts on the resident path. Random
     // starts retain the host PCG64 stream unless resident MC is explicitly requested.
-    let cuda_halton = backend == BackendKind::Cuda && init_sampler == InitSamplerKind::Halton;
+    let resident_csa = flag_set.contains("--resident-csa");
+    let cuda_halton =
+        backend == BackendKind::Cuda && init_sampler == InitSamplerKind::Halton && !resident_csa;
     if cuda_halton
         && (search_strategy != SearchStrategyKind::Mc
             || !matches!(
@@ -7248,6 +7679,38 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
             .map(String::as_str)
             .unwrap_or("direct"),
     )?;
+    if resident_csa {
+        if backend != BackendKind::Cuda {
+            return Err(usage_err("--resident-csa requires --backend cuda"));
+        }
+        if search_strategy != SearchStrategyKind::Csa {
+            return Err(usage_err("--resident-csa requires --search-strategy csa"));
+        }
+        if optimizer != OptimizerVariant::Opt00Bfgs {
+            return Err(usage_err("--resident-csa requires --optimizer opt00"));
+        }
+        if !matches!(
+            cuda_mapping,
+            CudaMappingKind::Auto | CudaMappingKind::Thread
+        ) {
+            return Err(usage_err(
+                "--resident-csa requires --cuda-mapping auto or thread",
+            ));
+        }
+        if rmsd_metric != RmsdMetricKind::Direct {
+            return Err(usage_err("--resident-csa requires --rmsd-metric direct"));
+        }
+        if init_sampler != InitSamplerKind::Halton {
+            return Err(usage_err(
+                "--resident-csa requires explicit starts from --init-sampler halton",
+            ));
+        }
+        if flag_set.contains("--device-diversity") {
+            return Err(usage_err(
+                "--resident-csa already owns its device bank; omit --device-diversity",
+            ));
+        }
+    }
     let scoring = ScoringKind::parse(
         values
             .get("--scoring")
@@ -7284,6 +7747,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
     };
 
     let mut opt_ins = parse_search_opt_ins(&values, backend, optimizer, init_sampler)?;
+    opt_ins.resident_csa = resident_csa;
     opt_ins.device_diversity = validate_device_diversity(
         flag_set.contains("--device-diversity"),
         backend,
@@ -7401,6 +7865,9 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
             check_evals,
             init_sampler == InitSamplerKind::Halton,
         )?;
+    }
+    if resident_csa {
+        validate_resident_csa_budget(exhaustiveness, check_steps, check_evals)?;
     }
     Ok((
         DockArgs {
@@ -8465,6 +8932,120 @@ mod tests {
         // may spend four, so only Halton fits this per-chain device budget.
         assert!(validate_resident_budget(1, u32::MAX as usize / 2, true).is_ok());
         assert!(validate_resident_budget(1, u32::MAX as usize / 2, false).is_err());
+    }
+
+    #[test]
+    fn resident_csa_accepts_only_the_explicit_native_configuration() {
+        let flags = [
+            "--backend",
+            "cuda",
+            "--search-strategy",
+            "csa",
+            "--init-sampler",
+            "halton",
+            "--resident-csa",
+        ];
+        let native = parse_dock_args(&base_args(&flags)).unwrap();
+        assert_eq!(native.search_execution(), "resident-csa");
+        assert_eq!(fallback_cuda_mapping_label(&native), "thread-per-pose");
+        assert!(!native.resident_mc);
+        let host = parse_dock_args(&base_args(&flags[..4])).unwrap();
+        assert_eq!(host.search_execution(), "host-mc");
+
+        for (extras, expected) in [
+            (&["--optimizer", "opt01"][..], "--optimizer opt00"),
+            (
+                &["--cuda-mapping", "warp"][..],
+                "--cuda-mapping auto or thread",
+            ),
+            (&["--rmsd-metric", "symmetry"][..], "--rmsd-metric direct"),
+            (&["--device-diversity"][..], "omit --device-diversity"),
+            (&["--scoring", "ad4"][..], "ad4"),
+        ] {
+            let mut options = flags.to_vec();
+            options.extend(extras);
+            let error = parse_dock_args(&base_args(&options)).err().unwrap();
+            assert_eq!(error.0, 2, "{options:?}");
+            assert!(error.1.contains(expected), "{}", error.1);
+        }
+        for (index, value, expected) in [
+            (1, "cpu", "--backend cuda"),
+            (3, "lga", "--search-strategy csa"),
+            (5, "random", "--init-sampler halton"),
+        ] {
+            let mut options = flags;
+            options[index] = value;
+            let error = parse_dock_args(&base_args(&options)).err().unwrap();
+            assert_eq!(error.0, 2, "{options:?}");
+            assert!(error.1.contains(expected), "{}", error.1);
+        }
+        assert!(native.optimizer_for_ligand(MAX_BFGS_DIMENSION - 5).is_err());
+    }
+
+    #[test]
+    fn resident_csa_keeps_the_cpu_halton_cohort_and_seed_order() {
+        let fixture_config = |backend: &str, resident| {
+            let mut flags = vec![
+                "--backend",
+                backend,
+                "--search-strategy",
+                "csa",
+                "--init-sampler",
+                "halton",
+                "--seed",
+                "41",
+                "--exhaustiveness",
+                "3",
+            ];
+            if resident {
+                flags.push("--resident-csa");
+            }
+            let mut cfg = parse_dock_args(&base_args(&flags)).unwrap();
+            cfg.receptor_path = fixture("pdb_complexes/3ptb/receptor.fdmol")
+                .display()
+                .to_string();
+            cfg.ligand_path = fixture("pdb_complexes/3ptb/ligand.fdmol")
+                .display()
+                .to_string();
+            cfg.box_spec =
+                BoxSpec::JsonFile(fixture("pdb_complexes/3ptb/box.json").display().to_string());
+            PreparedDock::prepare(&cfg).unwrap()
+        };
+        let reference = fixture_config("cpu", false);
+        let actual = fixture_config("cuda", true);
+        let starts = actual.search_cfg.initial_poses.as_ref().unwrap();
+        assert_eq!(starts.len(), 6);
+        assert_eq!(Some(starts), reference.search_cfg.initial_poses.as_ref());
+        assert_eq!(actual.search_cfg.max_init_retries_per_chain, 0);
+        for seed in [42, 43] {
+            let actual = actual.clone_for_seed(seed, "out".to_owned());
+            let reference = reference.clone_for_seed(seed, "out".to_owned());
+            assert_eq!(
+                actual.search_cfg.initial_poses,
+                reference.search_cfg.initial_poses
+            );
+            assert_ne!(actual.search_cfg.initial_poses.as_ref().unwrap(), starts);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn resident_csa_failure_keeps_exact_and_unresolved_work_distinct() {
+        for (unresolved, expected) in [(0, "exact"), (12, "lower_bound")] {
+            let failure = resident_csa_failure(
+                1,
+                "incomplete GPU request".to_owned(),
+                fd_cuda::population::ResidentCsaWork {
+                    joint_evaluations: 7,
+                    unresolved,
+                    ..fd_cuda::population::ResidentCsaWork::default()
+                },
+                Instant::now(),
+            );
+            assert_eq!(failure.total_evaluations, 7);
+            assert_eq!(failure.evaluations_complete, unresolved == 0);
+            assert!(failure.message.contains(&format!("accounting={expected}")));
+        }
     }
 
     #[test]

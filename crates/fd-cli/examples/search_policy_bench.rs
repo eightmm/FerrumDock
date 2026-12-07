@@ -1,17 +1,32 @@
-//! Reproducible CPU comparison of MC/LGA/CSA and opt-in replica basin hopping.
+//! Frozen search-policy comparison with an opt-in resident CUDA CSA arm.
 //!
 //! Run with `cargo run --release --locked --offline -p fd-cli --example
 //! search_policy_bench -- --output results.jsonl`. Use `--help` for a smoke run.
 //! This compares complete native policies, with a shared raw-start cohort and a
 //! common output-only selection over every eligible local minimum. Selection
 //! never feeds back into the native chain, population, or bank. These prepared
-//! four-complex measurements are not raw-input end-to-end or GPU benchmarks.
+//! four-complex CPU measurements cover prepared inputs. The resident CUDA arm
+//! reports its final bank and best separately from the CPU observer pool.
 
 use fd_chem::{
     build_molecular_system_with_profile, load_prepared_molecule, sha256_hex, BondOrder, Element,
     PreparedMolecule,
 };
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+use fd_cli::cuda_runtime::{
+    build_cuda_grid, build_cuda_ligand_desc, cuda_opt_options, cuda_opt_outcome, cuda_opt_start,
+};
 use fd_core::{EvalError, Pose, Vec3};
+use fd_cuda::CudaSession;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+use fd_cuda::{
+    population::{
+        run_resident_csa, ResidentCsaCandidate, ResidentCsaOptions, ResidentCsaParentSelection,
+        ResidentCsaWork,
+    },
+    GpuReceptorGrid, LocalOptLigandDesc, LocalOptPoseF32, LocalOptPoseResult, LocalOptTermination,
+    PairBatchTiming,
+};
 use fd_optim::csa::CsaConfig;
 use fd_optim::lga::LgaConfig;
 use fd_optim::mc_search::{
@@ -50,12 +65,14 @@ const GRID_SPACING: f64 = 0.375;
 const BOX_TOLERANCE: f64 = 1e-3;
 const CLUSTER_CUTOFF: f64 = 2.0;
 const SUCCESS_RMSD: f64 = 2.0;
+const NATIVE_CSA_CHUNK_ROUNDS: usize = 8;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Arm {
     Mc,
     Lga,
     Csa,
+    NativeCsa,
     RebhNoSwap,
     RebhSwap,
     RebhR2NoSwap,
@@ -70,6 +87,7 @@ impl Arm {
             "mc" => Ok(Self::Mc),
             "lga" => Ok(Self::Lga),
             "csa" => Ok(Self::Csa),
+            "native_csa" => Ok(Self::NativeCsa),
             "rebh_noswap" => Ok(Self::RebhNoSwap),
             "rebh_swap" => Ok(Self::RebhSwap),
             "rebh_r2_noswap" => Ok(Self::RebhR2NoSwap),
@@ -83,6 +101,7 @@ impl Arm {
             Self::Mc => "mc-chains-v1",
             Self::Lga => "lga-v1",
             Self::Csa => "csa-v1",
+            Self::NativeCsa => "csa-native-cuda-v1",
             Self::RebhNoSwap => "rebh_noswap",
             Self::RebhSwap => "rebh_swap",
             Self::RebhR2NoSwap => "rebh_r2_noswap",
@@ -114,6 +133,7 @@ struct Options {
     repeats: usize,
     arms: Vec<Arm>,
     grid_threads: usize,
+    cuda_device_ordinal: Option<i32>,
     output: Option<PathBuf>,
     source_revision: String,
 }
@@ -135,6 +155,7 @@ impl Options {
             repeats: 3,
             arms: LEGACY_ARMS.to_vec(),
             grid_threads: 1,
+            cuda_device_ordinal: None,
             output: None,
             source_revision: "unspecified".into(),
         };
@@ -144,7 +165,7 @@ impl Options {
         while let Some(key) = args.next() {
             if key == "--help" || key == "-h" {
                 println!(
-                    "CPU search-policy benchmark, JSONL output\n\
+                    "Search-policy benchmark, JSONL output\n\
                      --complexes 3ptb,1stp,1hsg,10gs --seeds 42,43,44\n\
                      --budgets 8192,32768 --local-evals 128 --repeats 3\n\
                      OR --time-budgets-ms 500,2000 --time-eval-cap 4194304\n\
@@ -152,6 +173,8 @@ impl Options {
                      --source-revision COMMIT\n\
                      Default arms: mc,lga,csa. Replica comparison:\n\
                      --arms mc,lga,csa,rebh_noswap,rebh_swap,rebh_r2_noswap,rebh_r2_swap\n\
+                     Native CUDA CSA, fixed evaluation budgets only:\n\
+                     --arms native_csa --cuda-device-ordinal 0\n\
                      Smoke: --complexes 3ptb --seeds 42 --budgets 2048 \
                      --local-evals 32 --repeats 1\n\
                      Evaluation caps must be >= 16 * local-evals. --budgets and\n\
@@ -190,6 +213,7 @@ impl Options {
                         .collect::<AnyResult<_>>()?;
                 }
                 "--grid-threads" => o.grid_threads = value.parse()?,
+                "--cuda-device-ordinal" => o.cuda_device_ordinal = Some(value.parse()?),
                 "--output" => o.output = Some(value.into()),
                 "--source-revision" => o.source_revision = value,
                 _ => return Err(format!("unknown argument {key}").into()),
@@ -205,7 +229,16 @@ impl Options {
         if arms.len() != o.arms.len() {
             return Err("duplicate search arm".into());
         }
-        if !o.has_replica_arms() {
+        if arms.contains(&Arm::NativeCsa) {
+            if arms.len() != 1 || !o.time_budgets_ms.is_empty() {
+                return Err("native_csa requires a standalone fixed-evaluation panel".into());
+            }
+            if !cfg!(all(target_os = "linux", target_pointer_width = "64")) {
+                return Err("native_csa requires 64-bit Linux with NVIDIA CUDA".into());
+            }
+        } else if o.cuda_device_ordinal.is_some() {
+            return Err("--cuda-device-ordinal requires --arms native_csa".into());
+        } else if !o.has_replica_arms() {
             if arms != BTreeSet::from(LEGACY_ARMS) {
                 return Err(
                     "the legacy panel uses mc,lga,csa. A custom panel must include a replica arm."
@@ -278,6 +311,10 @@ impl Options {
 
     fn has_steric_arms(&self) -> bool {
         self.arms.iter().any(|arm| arm.is_steric())
+    }
+
+    fn native_csa(&self) -> bool {
+        self.arms.as_slice() == [Arm::NativeCsa]
     }
 
     fn conditions(&self) -> Vec<(usize, Option<f64>)> {
@@ -417,7 +454,7 @@ struct Fixture {
     all_reference: Vec<Vec3>,
     graph: AutomorphismGroup,
     system: MolecularSystem,
-    grid: ReceptorGrid,
+    grid: FixtureGrid,
     repulsion_grid: Option<RepulsionGrid>,
     repulsion_grid_ms: f64,
     bounds: SearchBoxBounds,
@@ -428,8 +465,22 @@ struct Fixture {
     setup_ms: f64,
 }
 
+enum FixtureGrid {
+    Cpu(Box<ReceptorGrid>),
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    Native(Box<NativeFixture>),
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+struct NativeFixture {
+    grid: GpuReceptorGrid,
+    ligand: LocalOptLigandDesc,
+    heavy: Vec<u32>,
+    grid_timing: PairBatchTiming,
+}
+
 impl Fixture {
-    fn load(options: &Options, name: &str) -> AnyResult<Self> {
+    fn load(options: &Options, name: &str, cuda: Option<&CudaSession>) -> AnyResult<Self> {
         let start = Instant::now();
         let dir = options.fixtures.join(name);
         let receptor = load_prepared_molecule(&dir.join("receptor.fdmol"))?;
@@ -473,25 +524,62 @@ impl Fixture {
         }
         let load_ms = elapsed_ms(start);
         let grid_start = Instant::now();
-        let grid = ReceptorGrid::build_for_ligand_types(
-            &system,
-            &receptor.provenance.input_sha256,
-            &receptor.provenance.typing_policy,
-            GRID_SPACING,
-            ScoringProfileId::Vina,
-            options.grid_threads,
-        )?;
-        let grid_ms = elapsed_ms(grid_start);
-        PreparedGridEvaluator::new(&system, &grid)?;
-        let repulsion_start = Instant::now();
-        let repulsion_grid = options
-            .has_steric_arms()
-            .then(|| RepulsionGrid::build(&system, &grid, options.grid_threads))
-            .transpose()?;
-        let repulsion_grid_ms = if repulsion_grid.is_some() {
-            elapsed_ms(repulsion_start)
-        } else {
-            0.0
+        let (grid, grid_ms, repulsion_grid, repulsion_grid_ms) = match cuda {
+            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            Some(session) => {
+                let (grid, _, grid_timing) =
+                    build_cuda_grid(session, &system, GRID_SPACING, ScoringProfileId::Vina)
+                        .map_err(|(_, message)| message)?;
+                let grid_ms = elapsed_ms(grid_start);
+                let desc = build_cuda_ligand_desc(&ligand, &system, ScoringProfileId::Vina)
+                    .map_err(|(_, message)| message)?;
+                let indices = heavy
+                    .iter()
+                    .copied()
+                    .map(u32::try_from)
+                    .collect::<Result<_, _>>()?;
+                (
+                    FixtureGrid::Native(Box::new(NativeFixture {
+                        grid,
+                        ligand: desc,
+                        heavy: indices,
+                        grid_timing,
+                    })),
+                    grid_ms,
+                    None,
+                    0.0,
+                )
+            }
+            #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+            Some(_) => return Err("native_csa requires 64-bit Linux with NVIDIA CUDA".into()),
+            None => {
+                let grid = ReceptorGrid::build_for_ligand_types(
+                    &system,
+                    &receptor.provenance.input_sha256,
+                    &receptor.provenance.typing_policy,
+                    GRID_SPACING,
+                    ScoringProfileId::Vina,
+                    options.grid_threads,
+                )?;
+                let grid_ms = elapsed_ms(grid_start);
+                PreparedGridEvaluator::new(&system, &grid)?;
+                let repulsion_start = Instant::now();
+                let repulsion_grid = options
+                    .has_steric_arms()
+                    .then(|| RepulsionGrid::build(&system, &grid, options.grid_threads))
+                    .transpose()?;
+                let repulsion_grid_ms = if repulsion_grid.is_some() {
+                    elapsed_ms(repulsion_start)
+                } else {
+                    0.0
+                };
+                (
+                    FixtureGrid::Cpu(Box::new(grid)),
+                    grid_ms,
+                    repulsion_grid,
+                    repulsion_grid_ms,
+                )
+            }
         };
         Ok(Self {
             name: name.into(),
@@ -659,9 +747,14 @@ struct MeasuredEvaluator<'a> {
 
 impl<'a> MeasuredEvaluator<'a> {
     fn new(fixture: &'a Fixture, cap: usize, cancel: &'a AtomicBool) -> AnyResult<Self> {
+        let grid = match &fixture.grid {
+            FixtureGrid::Cpu(grid) => grid,
+            #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+            FixtureGrid::Native(_) => return Err("CPU evaluator requires a CPU grid".into()),
+        };
         Ok(Self {
             fixture,
-            prepared: PreparedGridEvaluator::new(&fixture.system, &fixture.grid)?,
+            prepared: PreparedGridEvaluator::new(&fixture.system, grid)?,
             steric: None,
             refined_protocol: false,
             local_batches: Cell::new(0),
@@ -1020,7 +1113,7 @@ struct Quality {
     candidates: Vec<String>,
 }
 
-fn quality(f: &Fixture, candidates: &[CandidatePose]) -> AnyResult<Quality> {
+fn quality(f: &Fixture, candidates: &[CandidatePose], metric: &RmsdMetric) -> AnyResult<Quality> {
     let mut candidate_records = Vec::new();
     let mut direct = Vec::new();
     let mut symmetry = Vec::new();
@@ -1116,13 +1209,17 @@ fn quality(f: &Fixture, candidates: &[CandidatePose]) -> AnyResult<Quality> {
         "topk_best_retained_graph_rmsd_angstrom",
         symmetry.iter().copied().reduce(f64::min),
     );
+    let success_rmsd = match metric {
+        RmsdMetric::DirectAtomOrder => &direct,
+        RmsdMetric::SymmetryAware(_) => &symmetry,
+    };
     j.boolean(
         "top1_success_2a",
-        symmetry.first().is_some_and(|&s| s <= SUCCESS_RMSD),
+        success_rmsd.first().is_some_and(|&s| s <= SUCCESS_RMSD),
     );
     j.boolean(
         "topk_success_2a",
-        symmetry.iter().any(|&s| s <= SUCCESS_RMSD),
+        success_rmsd.iter().any(|&s| s <= SUCCESS_RMSD),
     );
     j.boolean(
         "top1_geometry_valid",
@@ -1131,11 +1228,11 @@ fn quality(f: &Fixture, candidates: &[CandidatePose]) -> AnyResult<Quality> {
     j.boolean(
         "top1_valid_success_2a",
         valid.first().copied().unwrap_or(false)
-            && symmetry.first().is_some_and(|&s| s <= SUCCESS_RMSD),
+            && success_rmsd.first().is_some_and(|&s| s <= SUCCESS_RMSD),
     );
     j.boolean(
         "topk_valid_success_2a",
-        symmetry
+        success_rmsd
             .iter()
             .zip(&valid)
             .any(|(&s, &v)| v && s <= SUCCESS_RMSD),
@@ -1183,7 +1280,7 @@ fn legacy_strategy(arm: Arm, budget: usize) -> Option<StrategyConfig> {
             local_search_rate: 1.0,
             ..Default::default()
         })),
-        Arm::Csa => Some(StrategyConfig::Csa(CsaConfig {
+        Arm::Csa | Arm::NativeCsa => Some(StrategyConfig::Csa(CsaConfig {
             bank_size: STARTS,
             rounds: budget,
             ..Default::default()
@@ -1420,12 +1517,307 @@ fn refine_hard_controls(
     Ok(eval.calls.get() - before)
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn packed_cohort_digest(raw_digest: &str, starts: &[LocalOptPoseF32]) -> String {
+    let mut bytes = b"fd-search-cuda-cohort-v1\0".to_vec();
+    bytes.extend(raw_digest.as_bytes());
+    bytes.extend((starts.len() as u64).to_le_bytes());
+    for start in starts {
+        bytes.extend((start.torsions.len() as u64).to_le_bytes());
+        for value in start
+            .translation
+            .into_iter()
+            .chain(start.orientation)
+            .chain(start.torsions.iter().copied())
+        {
+            bytes.extend(value.to_bits().to_le_bytes());
+        }
+    }
+    sha256_hex(&bytes)
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn native_candidate(
+    f: &Fixture,
+    candidate: ResidentCsaCandidate,
+    feasible: bool,
+) -> AnyResult<CandidatePose> {
+    let s = candidate.summary;
+    let termination = match s.status {
+        0 => LocalOptTermination::GradientConverged,
+        1 => LocalOptTermination::MaximumIterations,
+        2 => LocalOptTermination::MaximumEvaluations,
+        5 => LocalOptTermination::BestStateNotConverged,
+        _ => return Err("native CSA returned ineligible termination".into()),
+    };
+    let outcome = cuda_opt_outcome(
+        LocalOptPoseResult {
+            pose: candidate.pose,
+            inter_energy: s.inter_energy,
+            intra_energy: s.intra_energy,
+            box_penalty: s.box_penalty,
+            total_energy: s.total_energy,
+            gradient_norm: s.gradient_norm,
+            max_box_violation: s.max_box_violation,
+            iterations: s.iterations,
+            evaluations: s.evaluations,
+            line_search_steps: s.line_search_steps,
+            termination,
+        },
+        &f.system,
+    )?;
+    Ok(CandidatePose {
+        candidate_id: candidate.candidate_id,
+        chain_id: usize::try_from(candidate.chain_id)?,
+        proposal_index: usize::try_from(candidate.proposal_index)?,
+        pose: outcome.pose,
+        energy: outcome.energy,
+        heavy_coords: f.heavy.iter().map(|&i| outcome.atom_coords[i]).collect(),
+        atom_coords: outcome.atom_coords,
+        local_termination: outcome.termination,
+        local_truncated: outcome.termination.is_truncated(),
+        local_evaluations: outcome.evaluations,
+        local_iterations: outcome.iterations,
+        max_box_violation_angstrom: candidate.box_violation,
+        feasible,
+    })
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn native_member_json(candidate: &CandidatePose) -> String {
+    let mut j = Json::new();
+    j.number("candidate_id", candidate.candidate_id);
+    j.number("chain_id", candidate.chain_id);
+    j.number("proposal_index", candidate.proposal_index);
+    j.float(
+        "search_objective_kcal_mol",
+        candidate.energy.search_objective,
+    );
+    j.float(
+        "box_violation_angstrom",
+        candidate.max_box_violation_angstrom,
+    );
+    j.boolean("feasible", candidate.feasible);
+    j.raw("pose", pose_json(&candidate.pose));
+    j.finish()
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn native_work_json(j: &mut Json, work: ResidentCsaWork) {
+    j.number("measured_joint_evaluations", work.joint_evaluations);
+    j.number(
+        "measured_energy_only_evaluations",
+        work.energy_only_evaluations,
+    );
+    j.number("measured_other_evaluations", work.other_evaluations);
+    j.number("remaining_evaluation_cap", work.remaining);
+    j.number("unresolved_evaluation_reservation", work.unresolved);
+    j.boolean(
+        "evaluations_complete",
+        !work.indeterminate && work.unresolved == 0,
+    );
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn run_native_csa(
+    out: &mut dyn Write,
+    options: &Options,
+    f: &Fixture,
+    native: &NativeFixture,
+    spec: RunSpec<'_>,
+) -> AnyResult<()> {
+    let pack_start = Instant::now();
+    let Some(StrategyConfig::Csa(policy)) = legacy_strategy(spec.arm, spec.budget) else {
+        return Err("missing native CSA policy".into());
+    };
+    let cfg = config(f, spec.cohort, spec.seed, spec.budget, options.local_evals);
+    let starts = spec
+        .cohort
+        .iter()
+        .map(|pose| cuda_opt_start(pose, &f.system))
+        .collect::<Result<Vec<_>, _>>()?;
+    let packed_digest = packed_cohort_digest(spec.cohort_digest, &starts);
+    let xyz = |v: Vec3| [v.x, v.y, v.z];
+    let cutoff = |round| policy.cutoff_for_round(round);
+    let resident = ResidentCsaOptions {
+        task_id: spec.seed,
+        attempt_id: u64::try_from(spec.repeat)?,
+        seed: spec.seed,
+        ligand_identity_hash: f.identity,
+        local_opt: cuda_opt_options(&cfg.local_opt, options.local_evals)?,
+        total_evaluations: u64::try_from(spec.budget)?,
+        max_device_bytes: u64::MAX,
+        chunk_rounds: NATIVE_CSA_CHUNK_ROUNDS,
+        search_min: xyz(f.bounds.min_corner()),
+        search_max: xyz(f.bounds.max_corner()),
+        feasibility_tolerance: BOX_TOLERANCE,
+        rounds: policy.rounds,
+        initial_cutoff: policy.initial_cutoff_angstrom,
+        cutoff_for_round: &cutoff,
+        seeds_per_round: policy.seeds_per_round,
+        children_per_seed: policy.children_per_seed,
+        parent_selection: match policy.parent_selection {
+            fd_optim::csa::ParentSelection::LowestEnergyUnused => {
+                ResidentCsaParentSelection::LowestEnergyUnused
+            }
+            fd_optim::csa::ParentSelection::RandomUnused => {
+                ResidentCsaParentSelection::RandomUnused
+            }
+        },
+        mutation_weight: policy.operator_weights.mutation,
+        crossover_weight: policy.operator_weights.crossover,
+        translation_probability: cfg.mutation_probs.translation,
+        rotation_probability: cfg.mutation_probs.rotation,
+        torsion_probability: cfg.mutation_probs.torsion,
+        translation_step_angstrom: cfg.translation_step_angstrom,
+        rotation_step_rad: cfg.rotation_step_rad,
+        torsion_step_rad: cfg.torsion_step_rad,
+    };
+    let pack_ms = elapsed_ms(pack_start);
+    let search_start = Instant::now();
+    let result = run_resident_csa(
+        &native.grid,
+        &native.ligand,
+        native.grid.profile().default_weights(),
+        &starts,
+        &native.heavy,
+        &resident,
+        None,
+    );
+    let search_ms = elapsed_ms(search_start);
+    let name = spec.arm.name();
+    let run_id = format!(
+        "{}-{}-{}-{}-{name}",
+        f.name, spec.seed, spec.budget, spec.repeat
+    );
+    let mut j = Json::new();
+    j.string("record", "run");
+    j.string("run_id", &run_id);
+    j.string("complex", &f.name);
+    j.string("strategy", name);
+    j.string("scoring_profile", "vina");
+    j.string(
+        "bank_rmsd_metric",
+        RmsdMetric::DirectAtomOrder.metric_name(),
+    );
+    j.string("success_metric", RmsdMetric::DirectAtomOrder.metric_name());
+    j.string("cuda_local_optimizer_mapping", "thread-per-pose");
+    j.number("seed", spec.seed);
+    j.number("repeat", spec.repeat);
+    j.number("execution_order", spec.order);
+    j.string("budget_mode", options.budget_mode());
+    j.number("evaluation_cap", spec.budget);
+    j.string("cohort_sha256", spec.cohort_digest);
+    j.string("packed_initial_cohort_sha256", &packed_digest);
+    j.number("initial_starts_submitted", starts.len());
+    j.string("resolved_native_policy", &format!("{policy:?}"));
+    j.float("pack_cohort_and_config_ms", pack_ms);
+    j.float("search_ms", search_ms);
+    j.float("shared_fixture_setup_ms", f.setup_ms);
+    let device = match result {
+        Ok(device) => device,
+        Err(failure) => {
+            j.string("status", "search_error");
+            j.string("error", &failure.to_string());
+            if let Some(status) = failure.stage_status {
+                j.number("native_stage_status", status);
+            }
+            native_work_json(&mut j, failure.work);
+            writeln!(out, "{}", j.finish())?;
+            out.flush()?;
+            return Ok(());
+        }
+    };
+    native_work_json(&mut j, device.work);
+    j.string("stop_reason", &format!("{:?}", device.stop));
+    j.number("native_rounds_completed", device.rounds_completed);
+    j.number("native_batches_executed", device.batches_executed);
+    j.number("native_device_bytes", device.device_bytes);
+    j.number("initial_attempts", device.accounting.init_attempts);
+    j.number(
+        "initial_slots_initialized",
+        device.accounting.chains_initialized,
+    );
+    j.number("proposals_attempted", device.accounting.proposals_attempted);
+    j.number("native_local_failures", device.accounting.local_failures);
+    j.number("native_truncated", device.accounting.truncated);
+    j.number("native_infeasible", device.accounting.infeasible);
+    j.number("native_accepted_children", device.accounting.accepted);
+    j.number("native_rejected_children", device.accounting.rejected);
+    j.float("cuda_start_upload_ms", device.timing.htod_ms);
+    j.float("cuda_round_kernel_intervals_ms", device.timing.kernel_ms);
+    j.float("cuda_receipt_and_final_readback_ms", device.timing.dtoh_ms);
+
+    let selection_start = Instant::now();
+    let bank = device
+        .bank
+        .into_iter()
+        .map(|candidate| native_candidate(f, candidate, true))
+        .collect::<AnyResult<Vec<_>>>()?;
+    let best = device
+        .best
+        .map(|candidate| native_candidate(f, candidate, device.best_feasible))
+        .transpose()?;
+    let clustering = ClusteringConfig {
+        rmsd_cutoff: CLUSTER_CUTOFF,
+        max_modes: MODES,
+        energy_window: None,
+        metric: RmsdMetric::DirectAtomOrder,
+    };
+    let selected = cluster_top_k(&bank, &clustering)?;
+    j.float(
+        "final_bank_reconstruction_and_selection_ms",
+        elapsed_ms(selection_start),
+    );
+    let metric_start = Instant::now();
+    let top = quality(f, &selected, &clustering.metric)?;
+    j.raw("native_bank", array(bank.iter().map(native_member_json)));
+    j.raw(
+        "native_best",
+        best.as_ref()
+            .map_or_else(|| "null".into(), native_member_json),
+    );
+    j.raw("native_output", top.summary);
+    j.float("metric_and_bank_serialization_ms", elapsed_ms(metric_start));
+    j.string(
+        "status",
+        if selected.is_empty() {
+            "no_native_candidate"
+        } else {
+            "ok"
+        },
+    );
+    writeln!(out, "{}", j.finish())?;
+    for candidate in top.candidates {
+        let mut j = Json::new();
+        j.string("record", "candidate");
+        j.string("run_id", &run_id);
+        j.string("selection", "native_bank_top_k");
+        j.string("identity_scope", "native_strategy_candidate_lineage");
+        j.raw("candidate", candidate);
+        writeln!(out, "{}", j.finish())?;
+    }
+    out.flush()?;
+    Ok(())
+}
+
 fn run_one(
     out: &mut dyn Write,
     options: &Options,
     f: &Fixture,
     spec: RunSpec<'_>,
 ) -> AnyResult<()> {
+    if spec.arm == Arm::NativeCsa {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            let FixtureGrid::Native(native) = &f.grid else {
+                return Err("native_csa requires a CUDA fixture".into());
+            };
+            return run_native_csa(out, options, f, native, spec);
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        return Err("native_csa requires 64-bit Linux with NVIDIA CUDA".into());
+    }
     let name = spec.arm.name();
     let reserve = if options.has_steric_arms() {
         reference_reserve_v2(spec.budget)
@@ -1557,13 +1949,14 @@ fn run_one(
     let common = cluster_top_k(&eval.pool.borrow(), &clustering)?;
     let selection_ms = elapsed_ms(selection_start);
     let metric_start = Instant::now();
-    let common_quality = quality(f, &common)?;
+    let common_quality = quality(f, &common, &clustering.metric)?;
     let native_quality = quality(
         f,
         result
             .as_ref()
             .map(|r| r.candidates.as_slice())
             .unwrap_or(&[]),
+        &clustering.metric,
     )?;
     let reference = eval
         .reference_progress
@@ -1839,6 +2232,13 @@ fn run_one(
 }
 
 fn run(options: Options) -> AnyResult<()> {
+    let cuda = if options.native_csa() {
+        let start = Instant::now();
+        let session = CudaSession::new(options.cuda_device_ordinal.unwrap_or(0))?;
+        Some((session, elapsed_ms(start)))
+    } else {
+        None
+    };
     let writer: Box<dyn Write> = match &options.output {
         Some(path) => Box::new(File::options().write(true).create_new(true).open(path)?),
         None => Box::new(std::io::stdout()),
@@ -1848,7 +2248,9 @@ fn run(options: Options) -> AnyResult<()> {
     header.string("record", "protocol");
     header.string(
         "schema",
-        if options.has_steric_arms() {
+        if cuda.is_some() {
+            "fd-search-policy-native-csa-v1"
+        } else if options.has_steric_arms() {
             "fd-search-policy-cpu-v3"
         } else if options.has_replica_arms() {
             "fd-search-policy-cpu-v2"
@@ -1862,13 +2264,39 @@ fn run(options: Options) -> AnyResult<()> {
         "harness_source_sha256",
         &sha256_hex(include_bytes!("search_policy_bench.rs")),
     );
-    header.string("backend", "single_thread_cpu_fp64_vina_grid");
+    if let Some((session, creation_ms)) = &cuda {
+        let device = session.device_info();
+        header.string("backend", "native_cuda_csa_fp32_vina_grid");
+        header.raw("arms", array([quote(Arm::NativeCsa.name())]));
+        header.number("cuda_device_ordinal", device.ordinal);
+        header.string("cuda_device_name", &device.name);
+        header.raw(
+            "cuda_compute_capability",
+            array([device.compute_major, device.compute_minor].map(|n| n.to_string())),
+        );
+        header.number("cuda_driver_version", device.driver_version);
+        header.float("cuda_session_creation_ms", *creation_ms);
+        header.string("cuda_ptx_source", "rust-bundled");
+        header.string("cuda_ptx_sha256", &fd_cuda::grid_ptx_sha256());
+        header.string("cuda_grid_kernel", "fd_vina_build_grid_checked_f32");
+        header.string(
+            "cuda_local_optimizer_kernel",
+            "fd_vina_population_solve_bfgs_thread_f32",
+        );
+        header.string("scoring_profile", "vina");
+        header.string("cuda_local_optimizer_mapping", "thread-per-pose");
+        header.number("native_chunk_rounds", NATIVE_CSA_CHUNK_ROUNDS);
+    } else {
+        header.string("backend", "single_thread_cpu_fp64_vina_grid");
+    }
     header.string("optimizer", "opt00_bfgs_armijo_frozen_exploratory_baseline");
     header.number("starts", STARTS);
     header.number("local_evaluations", options.local_evals);
     header.number("local_max_iterations", options.local_evals);
     header.number("repeats", options.repeats);
-    header.number("grid_threads", options.grid_threads);
+    if cuda.is_none() {
+        header.number("grid_threads", options.grid_threads);
+    }
     header.float("grid_spacing_angstrom", GRID_SPACING);
     header.number("top_k", MODES);
     header.float("cluster_cutoff_angstrom", CLUSTER_CUTOFF);
@@ -1916,13 +2344,22 @@ fn run(options: Options) -> AnyResult<()> {
         "unknown: fdmol-v1 does not provide complete stereo metadata",
     );
     header.string("geometry_scope", "finite pose, unit quaternion, retained all-atom bond drift <=1e-4 A, nonbonded separation >=0.5 A and all-atom box tolerance 1e-3 A; not PoseBusters");
-    header.string("common_output_policy", if options.has_steric_arms() { "geometry-checked hard local outcomes and qualified hard promotions; objective-sorted greedy retained-graph 2A clustering, K=9, no energy window; never feeds back" } else { "all eligible finite feasible local minima, including native-rejected proposals; objective-sorted greedy retained-graph 2A clustering, K=9, no energy window, no pool truncation; never feeds back" });
-    header.string("native_policy_scope", "complete untuned policies; MC chain quotas, LGA population with local rate 1, CSA bank and default cutoff schedule differ; native retention remains different");
-    header.string("counter_scope", "independent attempted backend energy+gradient calls including failures; hard cap prevents excess calls; no unmeasured evaluator work");
-    header.string("initial_slot_accounting_scope", "controller-native initialized/failed slot counts; CSA duplicate minima can reduce accepted bank slots without local-solve errors; observed raw starts and local_errors are recorded independently");
-    header.string("timing_design", "rotate arm order across seed/budget/repeat; reused prepared grid; repeats are timing replicates, not independent quality seeds; timed repetitions can stop at different search states; no timed warmup omitted");
-    header.string("deadline_scope", "optional monotonic deadline begins immediately before run_strategy and is checked before backend calls; initialization is charged, no grace period; in-flight calls and native finalization may overshoot; common output selection is outside deadline; cancelled local solves are discarded with spent work recorded; no watchdog thread");
-    header.string("initial_deadline_scope", "observed raw inputs can include guard-denied solves; real-work, completed-solve and initial-local-error counts are separate; initialization_interrupted_by_deadline sets failure status even if partial candidates exist; native early-empty stop reason may remain AllChainsFailedInitialization");
+    if cuda.is_some() {
+        header.string("native_policy_scope", "frozen CPU CSA proposal and cutoff settings on the exact uploaded cohort; native direct-RMSD bank, fixed global evaluation cap, zero retries");
+        header.string("native_output_policy", "direct receptor-frame RMSD 2A clustering, K=9, no energy window, using only the final native bank; the device best is recorded separately");
+        header.string("success_metric", "direct-atom-order-rmsd");
+        header.string("counter_scope", "device-settled calls include failed solver work; prelaunch caps reserve work and receive unused credits back; a failure can leave unresolved reservations");
+        header.string("initial_slot_accounting_scope", "raw CPU cohort and packed FP32 start fingerprints name the submitted inputs; initial_attempts counts admitted rows and initial_slots_initialized is seed-bank occupancy");
+        header.string("timing_design", "CUDA session and shared fixture grid build precede search; each repeat packs starts and allocates a fresh workspace; search includes upload, all resident rounds and final device readback; final host reconstruction, clustering, metrics and JSONL output are outside search");
+    } else {
+        header.string("common_output_policy", if options.has_steric_arms() { "geometry-checked hard local outcomes and qualified hard promotions; objective-sorted greedy retained-graph 2A clustering, K=9, no energy window; never feeds back" } else { "all eligible finite feasible local minima, including native-rejected proposals; objective-sorted greedy retained-graph 2A clustering, K=9, no energy window, no pool truncation; never feeds back" });
+        header.string("native_policy_scope", "complete untuned policies; MC chain quotas, LGA population with local rate 1, CSA bank and default cutoff schedule differ; native retention remains different");
+        header.string("counter_scope", "independent attempted backend energy+gradient calls including failures; hard cap prevents excess calls; no unmeasured evaluator work");
+        header.string("initial_slot_accounting_scope", "controller-native initialized/failed slot counts; CSA duplicate minima can reduce accepted bank slots without local-solve errors; observed raw starts and local_errors are recorded independently");
+        header.string("timing_design", "rotate arm order across seed/budget/repeat; reused prepared grid; repeats are timing replicates, not independent quality seeds; timed repetitions can stop at different search states; no timed warmup omitted");
+        header.string("deadline_scope", "optional monotonic deadline begins immediately before run_strategy and is checked before backend calls; initialization is charged, no grace period; in-flight calls and native finalization may overshoot; common output selection is outside deadline; cancelled local solves are discarded with spent work recorded; no watchdog thread");
+        header.string("initial_deadline_scope", "observed raw inputs can include guard-denied solves; real-work, completed-solve and initial-local-error counts are separate; initialization_interrupted_by_deadline sets failure status even if partial candidates exist; native early-empty stop reason may remain AllChainsFailedInitialization");
+    }
     header.string(
         "local_config",
         &format!(
@@ -1934,7 +2371,9 @@ fn run(options: Options) -> AnyResult<()> {
             }
         ),
     );
-    header.string("mc_config", "temperature=1.2 kcal/mol; translation_step=2A; rotation_step=1rad; torsion_step=pi; mutation probabilities=0.35/0.35/0.30; horizon=global cap per chain; native archive=64");
+    if cuda.is_none() {
+        header.string("mc_config", "temperature=1.2 kcal/mol; translation_step=2A; rotation_step=1rad; torsion_step=pi; mutation probabilities=0.35/0.35/0.30; horizon=global cap per chain; native archive=64");
+    }
     if options.has_replica_arms() {
         header.raw(
             "arms",
@@ -1966,7 +2405,7 @@ fn run(options: Options) -> AnyResult<()> {
     out.flush()?;
     for complex in &options.complexes {
         eprintln!("preparing {complex}");
-        let f = Fixture::load(&options, complex)?;
+        let f = Fixture::load(&options, complex, cuda.as_ref().map(|(session, _)| session))?;
         let mut record = Json::new();
         record.string("record", "fixture");
         record.string("complex", complex);
@@ -2009,6 +2448,12 @@ fn run(options: Options) -> AnyResult<()> {
             record.number("repulsion_grid_bytes", grid.bytes());
         }
         record.float("total_shared_setup_ms", f.setup_ms);
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        if let FixtureGrid::Native(native) = &f.grid {
+            record.float("cuda_grid_upload_ms", native.grid_timing.htod_ms);
+            record.float("cuda_grid_kernel_ms", native.grid_timing.kernel_ms);
+            record.float("cuda_grid_readback_ms", native.grid_timing.dtoh_ms);
+        }
         writeln!(out, "{}", record.finish())?;
         out.flush()?;
         for (seed_index, &seed) in options.seeds.iter().enumerate() {
@@ -2205,7 +2650,7 @@ mod tests {
             all_reference,
             graph,
             system,
-            grid,
+            grid: FixtureGrid::Cpu(Box::new(grid)),
             repulsion_grid: None,
             repulsion_grid_ms: 0.0,
             bounds,
@@ -2215,6 +2660,27 @@ mod tests {
             grid_ms: 0.0,
             setup_ms: 0.0,
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[test]
+    fn packed_cohort_fingerprint_binds_uploaded_bits_and_order() {
+        let f = tiny_fixture();
+        let cohort = f.cohort(42).unwrap();
+        let digest = f.cohort_digest(&cohort);
+        let mut packed = cohort
+            .iter()
+            .map(|pose| cuda_opt_start(pose, &f.system).unwrap())
+            .collect::<Vec<_>>();
+        packed[0].translation[0] = 0.0;
+        let fingerprint = packed_cohort_digest(&digest, &packed);
+        packed[0].translation[0] = -0.0;
+        assert_ne!(packed_cohort_digest(&digest, &packed), fingerprint);
+        packed[0].translation[0] = 0.0;
+        packed.swap(0, 1);
+        assert_ne!(packed_cohort_digest(&digest, &packed), fingerprint);
+        packed.swap(0, 1);
+        assert_eq!(packed_cohort_digest(&digest, &packed), fingerprint);
     }
 
     #[test]

@@ -690,6 +690,37 @@ pub(crate) fn validate_poses(
     Ok(())
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn device_config(
+    pivot_ref: [f32; 3],
+    profile: CudaScoringProfile,
+    options: LocalOptOptions,
+    params: LocalOptVariantParams,
+) -> FdLocalOptConfigF32 {
+    FdLocalOptConfigF32 {
+        pivot_x: pivot_ref[0],
+        pivot_y: pivot_ref[1],
+        pivot_z: pivot_ref[2],
+        gradient_tolerance: options.gradient_tolerance,
+        initial_step: options.initial_step,
+        min_step: options.min_step,
+        armijo_c1: options.armijo_c1,
+        backtrack_factor: options.backtrack_factor,
+        max_chart_rotation_rad: options.max_chart_rotation_rad,
+        max_iterations: options.max_iterations,
+        max_evaluations: options.max_evaluations,
+        max_line_search_steps: options.max_line_search_steps,
+        lbfgs_history: params.lbfgs_history,
+        profile_id: profile as u32,
+        cautious_eps: params.cautious_eps,
+        curvature_c2: params.curvature_c2,
+        max_step: params.max_step,
+        adadelta_rho: params.adadelta_rho,
+        adadelta_eps: params.adadelta_eps,
+        adadelta_max_step_norm: params.adadelta_max_step_norm,
+    }
+}
+
 /// Reusable GPU device workspace for batched local optimization of one prepared
 /// ligand against a [`GpuReceptorGrid`].
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -707,31 +738,31 @@ pub struct GpuLocalOptWorkspace {
 }
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-struct LocalOptCudaResources {
+pub(crate) struct LocalOptCudaResources {
     /// Indexed like [`CudaLocalOptimizerVariant::ALL`].
     functions: [crate::CudaFunction; 4],
     /// Cooperative warp kernels (`opt00`, `opt01`).
     warp_functions: [crate::CudaFunction; 2],
     block_functions: [crate::CudaFunction; 2],
-    stream: crate::CudaStream,
+    pub(crate) stream: crate::CudaStream,
     upload_begin: crate::CudaEvent,
     begin: crate::CudaEvent,
     end: crate::CudaEvent,
     download_end: crate::CudaEvent,
-    atoms: crate::CudaBuffer<FdLocalOptAtomF32>,
-    joints: crate::CudaBuffer<FdTorsionJointU32>,
-    moving_atoms: crate::CudaBuffer<u32>,
+    pub(crate) atoms: crate::CudaBuffer<FdLocalOptAtomF32>,
+    pub(crate) joints: crate::CudaBuffer<FdTorsionJointU32>,
+    pub(crate) moving_atoms: crate::CudaBuffer<u32>,
     pairs: crate::CudaBuffer<FdIntraPairU32>,
     weights: crate::CudaBuffer<FdVinaWeightsF32>,
     config: crate::CudaBuffer<FdLocalOptConfigF32>,
-    in_trans: crate::CudaBuffer<FdVec3F32>,
-    in_quat: crate::CudaBuffer<FdVec4F32>,
-    in_torsions: crate::CudaBuffer<f32>,
-    out_trans: crate::CudaBuffer<FdVec3F32>,
-    out_quat: crate::CudaBuffer<FdVec4F32>,
-    out_torsions: crate::CudaBuffer<f32>,
-    out_summary: crate::CudaBuffer<FdLocalOptSummaryF32>,
-    work_coords: crate::CudaBuffer<FdVec3F32>,
+    pub(crate) in_trans: crate::CudaBuffer<FdVec3F32>,
+    pub(crate) in_quat: crate::CudaBuffer<FdVec4F32>,
+    pub(crate) in_torsions: crate::CudaBuffer<f32>,
+    pub(crate) out_trans: crate::CudaBuffer<FdVec3F32>,
+    pub(crate) out_quat: crate::CudaBuffer<FdVec4F32>,
+    pub(crate) out_torsions: crate::CudaBuffer<f32>,
+    pub(crate) out_summary: crate::CudaBuffer<FdLocalOptSummaryF32>,
+    pub(crate) work_coords: crate::CudaBuffer<FdVec3F32>,
     work_atom_grads: crate::CudaBuffer<FdVec3F32>,
     work_vecs: crate::CudaBuffer<f32>,
     work_hessian: crate::CudaBuffer<f32>,
@@ -1033,6 +1064,90 @@ impl GpuLocalOptWorkspace {
         }
     }
 
+    /// Initialize OPT-00 parameters once before a resident population run.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    pub(crate) fn prepare_population(
+        &self,
+        grid: &GpuReceptorGrid,
+        options: LocalOptOptions,
+        starts: &[LocalOptPoseF32],
+    ) -> Result<&LocalOptCudaResources, CudaError> {
+        let params = LocalOptVariantParams::default();
+        options.validate()?;
+        params.validate(CudaLocalOptimizerVariant::Opt00Bfgs, &options)?;
+        if !std::sync::Arc::ptr_eq(&self.context, grid.context())
+            || self.profile != grid.profile()
+            || grid
+                .build_weights()
+                .is_some_and(|weights| weights != self.weights_host)
+            || starts.len() > self.max_batch_size
+        {
+            return Err(CudaError::InvalidInput(
+                "incompatible resident population workspace",
+            ));
+        }
+        validate_poses(starts, self.num_torsions as usize, self.num_atoms as usize)?;
+        self.context.ensure_submissions()?;
+        let cuda = self.cuda.as_ref().expect("workspace owns CUDA resources");
+        if cuda.grid_in_flight.is_some() {
+            return Err(CudaError::InvalidInput("local opt workspace is poisoned"));
+        }
+        cuda.config.copy_from_slice(&[device_config(
+            self.pivot_ref,
+            self.profile,
+            options,
+            params,
+        )])?;
+        Ok(cuda)
+    }
+
+    /// Enqueue the capped solver on the workspace's stream. The checked
+    /// launch retains the module, grid, caps and solver buffers until completion.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    pub(crate) fn enqueue_population_solve(
+        &self,
+        function: &crate::CudaFunction,
+        grid: &GpuReceptorGrid,
+        rows: u32,
+        caps: &crate::CudaBuffer<u32>,
+    ) -> Result<(), CudaError> {
+        if rows == 0 || rows as usize > self.max_batch_size {
+            return Err(CudaError::InvalidInput(
+                "invalid resident population row count",
+            ));
+        }
+        let cuda = self.cuda.as_ref().expect("workspace owns CUDA resources");
+        function.launch_local_opt(
+            &cuda.stream,
+            grid.values(),
+            grid.header(),
+            &cuda.atoms,
+            &cuda.joints,
+            &cuda.moving_atoms,
+            &cuda.pairs,
+            &cuda.weights,
+            &cuda.config,
+            &cuda.in_trans,
+            &cuda.in_quat,
+            &cuda.in_torsions,
+            &cuda.out_trans,
+            &cuda.out_quat,
+            &cuda.out_torsions,
+            &cuda.out_summary,
+            &cuda.work_coords,
+            &cuda.work_atom_grads,
+            &cuda.work_vecs,
+            &cuda.work_hessian,
+            self.num_atoms,
+            self.num_torsions,
+            self.num_pairs,
+            rows,
+            self.total_moving,
+            crate::GridKernelMapping::ThreadPerPose,
+            Some(caps),
+        )
+    }
+
     /// Minimize a batch of starting poses against `grid` with OPT-00 BFGS,
     /// reusing device buffers, pinned staging and timing events.
     pub fn minimize_batch(
@@ -1150,28 +1265,8 @@ impl GpuLocalOptWorkspace {
                 host_in_quat[i] = FdVec4F32 { w, x, y, z };
                 host_in_torsions[i * nt..(i + 1) * nt].copy_from_slice(&pose.torsions);
             }
-            cuda.pinned_config.as_mut_slice()?[0] = FdLocalOptConfigF32 {
-                pivot_x: self.pivot_ref[0],
-                pivot_y: self.pivot_ref[1],
-                pivot_z: self.pivot_ref[2],
-                gradient_tolerance: options.gradient_tolerance,
-                initial_step: options.initial_step,
-                min_step: options.min_step,
-                armijo_c1: options.armijo_c1,
-                backtrack_factor: options.backtrack_factor,
-                max_chart_rotation_rad: options.max_chart_rotation_rad,
-                max_iterations: options.max_iterations,
-                max_evaluations: options.max_evaluations,
-                max_line_search_steps: options.max_line_search_steps,
-                lbfgs_history: params.lbfgs_history,
-                profile_id: self.profile as u32,
-                cautious_eps: params.cautious_eps,
-                curvature_c2: params.curvature_c2,
-                max_step: params.max_step,
-                adadelta_rho: params.adadelta_rho,
-                adadelta_eps: params.adadelta_eps,
-                adadelta_max_step_norm: params.adadelta_max_step_norm,
-            };
+            cuda.pinned_config.as_mut_slice()?[0] =
+                device_config(self.pivot_ref, self.profile, options, params);
 
             // Arm before the first enqueue. A driver error can follow earlier
             // successful enqueues. The grid must remain alive even if the caller
@@ -1222,6 +1317,7 @@ impl GpuLocalOptWorkspace {
                 n as u32,
                 self.total_moving,
                 mapping,
+                None,
             )?;
             cuda.end.record(&cuda.stream)?;
 
