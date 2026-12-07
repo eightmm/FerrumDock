@@ -210,6 +210,16 @@ pub fn select_feasible_archive(
     rows: &mut [LgaCandidate],
     max_modes: usize,
     policy: LgaArchivePolicy,
+    direct_rmsd: impl FnMut(u32, u32) -> Option<f64>,
+) -> Result<usize, LgaUpdateError> {
+    select_with_certificate(rows, max_modes, policy, 0, direct_rmsd)
+}
+
+fn select_with_certificate(
+    rows: &mut [LgaCandidate],
+    max_modes: usize,
+    policy: LgaArchivePolicy,
+    certified_through: u64,
     mut direct_rmsd: impl FnMut(u32, u32) -> Option<f64>,
 ) -> Result<usize, LgaUpdateError> {
     if max_modes == 0 || !policy.valid() {
@@ -232,6 +242,9 @@ pub fn select_feasible_archive(
         }
         let mut distinct = true;
         for incumbent in &rows[..retained] {
+            if offer.id <= certified_through && incumbent.id <= certified_through {
+                continue;
+            }
             let distance = direct_rmsd(offer.scored.row, incumbent.scored.row)
                 .filter(|distance| distance.is_finite() && *distance >= 0.0)
                 .ok_or(LgaUpdateError::Distance)?;
@@ -313,6 +326,18 @@ impl<'a> LgaSearchRecords<'a> {
         candidate: LgaCandidate,
         direct_rmsd: impl FnMut(u32, u32) -> Option<f64>,
     ) -> Result<(), LgaUpdateError> {
+        self.observe_with_certificate(candidate, &mut 0, direct_rmsd)
+    }
+
+    /// With immutable payloads and increasing offer IDs above every restored
+    /// ID, a successful prune certifies all surviving pairs as distinct.
+    /// Start at zero on restore and retain the certificate only for this cohort.
+    pub(crate) fn observe_with_certificate(
+        &mut self,
+        candidate: LgaCandidate,
+        certified_through: &mut u64,
+        direct_rmsd: impl FnMut(u32, u32) -> Option<f64>,
+    ) -> Result<(), LgaUpdateError> {
         if !candidate.valid() {
             return Err(LgaUpdateError::InvalidCandidate);
         }
@@ -325,7 +350,14 @@ impl<'a> LgaSearchRecords<'a> {
                 let offered = &mut self.scratch[..=capacity];
                 offered[..capacity].copy_from_slice(self.archive);
                 offered[capacity] = candidate;
-                let len = select_feasible_archive(offered, capacity, self.policy, direct_rmsd)?;
+                let len = select_with_certificate(
+                    offered,
+                    capacity,
+                    self.policy,
+                    *certified_through,
+                    direct_rmsd,
+                )?;
+                *certified_through = candidate.id;
                 self.archive[..len].copy_from_slice(&offered[..len]);
                 self.len = len;
             }

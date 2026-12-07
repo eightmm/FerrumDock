@@ -197,10 +197,9 @@ optimizer/profile combination as a recommended default.
 
 ### G04 verification (2026-12-07)
 
-Native LGA ran slower than host-controlled CUDA LGA on both measured devices
-and remains opt-in. The next G04 optimization targets the population and
-archive update kernel, which accounted for 84–93% of native search-kernel
-time in the matched 1STP traces.
+The original 24-target G04 panel used the bundle and workloads recorded
+below. A December 8 pilot measured the current bundle on four targets.
+[Archive-update pilot](#g04-archive-update-pilot-2026-12-08)
 
 - `dock --resident-lga` uses the 0.25 local-search rate and runs ordered
   cohort preparation, local or value-only evaluation, settlement, accepted
@@ -212,7 +211,7 @@ time in the matched 1STP traces.
   `null` for unavailable convergence and truncation classifications.
   [CLI contract](../cli-and-artifacts.md#population-diversity-on-cuda)
 - The pinned cuda-oxide build and `ptxas` accepted all six G04 entries in the
-  tested PTX 7.0 bundle targeting `sm_75`. The measured bundle manifest records
+  historical PTX 7.0 bundle targeting `sm_75`. Its manifest recorded
   device-source SHA-256 `fa02c0ef44dcbf1d07aa3562d98c2d8d345b29aff8fb258c34f6e44ea3f72e79`
   and PTX SHA-256 `717a66754b7c617d25962e663eabe3de38ad04ef43abfdba732650a17f469995`.
   The generated PTX differs from the job 2624 bundle only by trailing blanks
@@ -220,7 +219,6 @@ time in the matched 1STP traces.
   `sm_75`, `sm_89` and `sm_120`.
   Jobs 2635 and 2636 passed five live and provenance tests each on the final
   bundle.
-  [Bundle manifest](../../kernels/rust-ptx/manifest.json)
 - Jobs 2625 and 2626 each passed 12 selected native and CUDA regression tests
   and four Vina CPU/native LGA fixture pairs on the RTX 5070 Ti (CC 12.0)
   and RTX 4070 Ti SUPER (CC 8.9) with driver 595.99.02. Both also completed driver occupancy queries and Nsight Systems
@@ -262,6 +260,50 @@ time in the matched 1STP traces.
   strict workspace Clippy passed. The workspace test command passed 957
   tests with 76 ignored across 87 suites. FD-009 example checks, CLI help/status and the 69 Python
   benchmark policy tests passed.
+
+### G04 archive-update pilot (2026-12-08)
+
+The archive update reuses pairwise RMSD comparisons established by a successful
+prune within the same update. Jobs 2669 and 2670 compared patched and prior
+native builds on the same `eb5ffea` base with frozen fixtures, 16 shared
+starts, two allocated CPU cores per GPU, a 32,768-evaluation cap and
+local-search rate 0.25. Each run used one warm-up per target and arm with a
+2,048-evaluation cap.
+
+The measured PTX 7.0 bundle targets `sm_75`. Its device-source SHA-256 is
+`aa6647076dc0682498ab4a4926e60c9d901e4150358ae214472037bcca0d1efd` and its PTX
+SHA-256 is `6fbc42f7956326d2ff1dbbc2b4cbdd1f14183ffcafb501c88d57189a9fa769eb`.
+The manifest SHA-256 is
+`6e507c709df76480e9f2d9e4b76e65ab24ce1c4ba3efe60b46de1f1749b085a7`.
+The device build used pinned cuda-oxide with Rust 1.99.1 and passed offline
+assembly for `sm_75` with CUDA Toolkit `ptxas` 13.1.115. The benchmark binaries
+used host Rust 1.85.1. Both live jobs used NVIDIA driver 595.99.02 and
+reported CUDA Driver API 13.2 (13020).
+[Bundle manifest](../../kernels/rust-ptx/manifest.json)
+
+| Job | GPU | Prior native / updated native time | Updated native / host CUDA time | Prior / updated archive-kernel time |
+| --- | --- | ---: | ---: | ---: |
+| 2669 | NVIDIA GeForce RTX 4070 Ti SUPER (CC 8.9) | 2.95× | 1.31× | 7.49× |
+| 2670 | NVIDIA GeForce RTX 5070 Ti (CC 12.0) | 4.98× | 1.88× | 9.86× |
+
+Each GPU audit included eight full-budget timing pairs and four counted
+early-stop pairs across two timing trials. The medians use full-budget
+pairs and cover warm prepared search plus final candidate selection,
+excluding grid construction, packing, warm-up and quality evaluation.
+Archive-kernel ratios come from separate 1STP seed 42 traces.
+
+All six untimed pairs per GPU matched complete ordered archive and
+best-candidate fingerprints between the native builds. The native timing
+arms performed the same measured work. The host comparison shared starts,
+cap and local-search rate and could follow a different search trajectory.
+The four-target pilot measured timing and archive parity. Host-controlled
+CUDA LGA remained faster over the measured search and selection interval
+on both GPUs. Native LGA remains opt-in.
+
+Local evidence is under `target/lga-archive-update/results/` in
+`comparison.md`, `lga-archive-2669/report.json`, and
+`lga-archive-2670/report.json`. Each job directory also contains its timed
+rows and 1STP traces.
 
 ## G05 — Real heterogeneous docking and ensemble integration
 

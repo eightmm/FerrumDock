@@ -29,15 +29,16 @@ The candidate passed live mixed-work and fixture checks on the RTX 4070 Ti
 SUPER and RTX 5070 Ti. It records joint and value-only evaluations separately
 and identifies unresolved effort.
 
-In the 24-target development panel at local-search rate 0.25, native LGA ran
-slower than host-controlled CUDA LGA. Median paired prepared search and
-selection took 3.24× as long on the RTX 4070 Ti SUPER and 7.48× as long on the
-RTX 5070 Ti. The native top-1 delta was −1.88 percentage points (pointwise
-95% CI [−4.79, +0.63]). Native LGA remains opt-in. Optimizing the population
-and archive update kernel is the next G04 performance task. It accounted for
-84–93% of native search-kernel time in matched 1STP traces. G05 retains the
-heterogeneous and ensemble qualification gates.
+In the original 24-target development panel at local-search rate 0.25,
+native LGA ran slower than host-controlled CUDA LGA. Median paired prepared
+search and selection took 3.24× as long on the RTX 4070 Ti SUPER and 7.48×
+as long on the RTX 5070 Ti. The native top-1 delta was −1.88 percentage points (pointwise
+95% CI [−4.79, +0.63]). The December 8 four-target pilot measured the
+archive update optimization. It reduced native search and selection time
+on both GPUs, where host-controlled CUDA LGA remained faster. Native LGA
+remains opt-in. G05 retains the heterogeneous and ensemble qualification gates.
 [G04 verification](workstreams/24-native-population-search-and-ensemble.md#g04-verification-2026-12-07),
+[Archive-update pilot](workstreams/24-native-population-search-and-ensemble.md#g04-archive-update-pilot-2026-12-08),
 [CLI options and artifacts](cli-and-artifacts.md#population-diversity-on-cuda)
 
 ### Recorded status (2026-12-02)
