@@ -15,56 +15,15 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from stage_linux import (  # noqa: E402
     FIXTURE, ROOT, TARGET, archive, check_fixture_score, elf_info, file_digest,
-    json_bytes, kernel_identity, output,
+    kernel_identity, output,
 )
+
+from release.notices import json_bytes, third_party  # noqa: E402
 
 TOOLCHAIN = "1.85.1"
 CARGO = ["cargo", f"+{TOOLCHAIN}"]
 KERNEL_MANIFEST = ROOT / "kernels/rust-ptx/manifest.json"
 NOTICE = Path(__file__).with_name("NOTICE.txt")
-PERMISSIVE_LICENSE_TERMS = {
-    "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "CC0-1.0", "LLVM-exception",
-    "MIT", "Unicode-3.0",
-}
-
-
-def third_party(metadata):
-    members = {}
-    rows = []
-    blockers = []
-    packages = sorted(metadata["packages"], key=lambda p: (p["name"], p["version"]))
-    for pkg in packages:
-        if pkg["id"] in metadata["workspace_members"]:
-            continue
-        label = f'{pkg["name"]}-{pkg["version"]}'
-        license_expression = pkg["license"]
-        # Cargo's legacy slash separator meant a choice of licenses.
-        spdx = license_expression.replace("/", " OR ") if license_expression else None
-        row = {key: pkg[key] for key in ("name", "version", "license", "source")}
-        rows.append({**row, "spdx_expression": spdx})
-        terms = set(re.findall(r"[A-Za-z0-9][A-Za-z0-9.+-]*", spdx or ""))
-        if not terms or terms - PERMISSIVE_LICENSE_TERMS - {"AND", "OR", "WITH"}:
-            blockers.append(f'{label}: review license {pkg["license"] or "unknown"}')
-
-        directory = Path(pkg["manifest_path"]).parent
-        texts = {
-            path for path in directory.rglob("*")
-            if path.is_file() and re.match(
-                r"^(?:LICEN[SC]E|COPYING|COPYRIGHT|NOTICE|UNLICENSE|APACHEL)(?:$|[.-])",
-                path.name, re.IGNORECASE,
-            )
-        }
-        if pkg["license_file"]:
-            texts.add(directory / pkg["license_file"])
-        if not texts:
-            blockers.append(f"{label}: no license or notice text found in cached crate source")
-        for path in sorted(texts):
-            relative = path.resolve().relative_to(directory.resolve()).as_posix()
-            members[f"licenses/{label}/{relative}"] = (path.read_bytes(), 0o644)
-    members["third-party-licenses.json"] = (
-        json_bytes({"target": TARGET, "packages": rows, "fd013_review_blockers": blockers}), 0o644
-    )
-    return members, blockers
 
 
 def build_environment(revision, dirty, epoch, target_dir):
@@ -115,7 +74,7 @@ def build_package(out_dir, target_dir):
                                  "--format-version=1", "--filter-platform", TARGET, env=env))
     version = next(pkg["version"] for pkg in metadata["packages"] if pkg["name"] == "fd-cli")
     filename = f"ferrumdock-{version}-x86_64-linux-gnu.tar.gz"
-    members, blockers = third_party(metadata)
+    members, blockers = third_party(ROOT, TARGET, metadata)
 
     subprocess.run([*CARGO, "build", "--release", "--locked", "--offline", "-p", "fd-cli",
                     "--target", TARGET], cwd=ROOT, env=env, check=True)

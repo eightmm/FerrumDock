@@ -3,6 +3,7 @@ name = "fd-core"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
+license.workspace = true
 publish = false
 description = "Numerical contracts for the FerrumDock bootstrap"
 

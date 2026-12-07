@@ -1,20 +1,10 @@
 FerrumDock internal Linux x86-64 package
 
-The project-wide distribution license is pending D-015/Q-019. Public
-distribution requires an owner decision and the FD-013 review.
+See LICENSE for FerrumDock's license and THIRD_PARTY_NOTICES for attribution
+and terms for included third-party components. The archive carries the locked
+Linux Cargo dependency inventory in third-party-licenses.json and the
+associated upstream license and notice texts in licenses/. Public
+distribution requires the FD-013 review.
 
-The Linux Cargo dependency inventory is generated from locked, offline Cargo
-metadata. See third-party-licenses.json for crate names, versions, declared
-license expressions, sources and items requiring review. The licenses/
-directory preserves license, copyright, and notice texts found in cached
-crate sources. Resolve all review items and verify attribution obligations
-for the linked libraries and bundled data before public distribution.
-
-NVIDIA CUDA driver
-The embedded Rust PTX uses the host's compatible NVIDIA driver for CUDA
-execution. The package does not contain the NVIDIA driver or CUDA Toolkit.
-
-Richardson laboratory rotamer data
-Reserved for the exact upstream source, citation, version, license, and
-change notice if the SC-0 data is integrated into this distribution. This
-package includes no separately staged rotamer data.
+CUDA execution uses the host's compatible NVIDIA driver with the embedded
+Rust PTX. The driver and CUDA Toolkit are supplied separately.

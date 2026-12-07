@@ -22,13 +22,13 @@ one executable for every operating system/CPU architecture.
 Build, kernel-authoring and runtime dependencies are distinct. Keep the
 normal host build pinned/locked/offline, with ordinary native linker;
 kernel source regeneration is a maintainer workflow, never an install
-step. Current root Cargo.lock contains six internal crates and zero external
-Cargo packages; separate device workspace is not dependency-free.
-#54–59 Parquet/Arrow/ZSTD and #60–67 native chemistry may introduce
-justified build-time dependencies. Minimize their features and transitive
-tree, audit version/MSRV/license/security/maintenance, bundle necessary
-libraries where legally and technically possible; no extra runtime setup
-or hidden downloads. Do not handwrite standard codecs or unsafe loaders
+step. The root workspace lockfile covers the host dependency resolution
+across targets. The Linux x86_64 CLI build graph includes Arrow, Parquet and
+Zstandard. The isolated device workspace has its own lockfile. Minimize
+dependency features and transitive dependencies. Audit versions, minimum
+supported Rust versions, licenses, security and maintenance. Bundle required
+libraries where legally and technically possible to avoid extra runtime setup
+and hidden downloads. Do not handwrite standard codecs or unsafe loaders
 merely to achieve a zero-crate count. Scientific parameter/rotamer tables
 must be licensed for redistribution, versioned and hashed, embedded when
 reasonable; explicitly provided verified local data for unbundled features.
@@ -36,9 +36,9 @@ Never substitute fake parameters to preserve a one-file claim.
 
 ## 2. What already exists
 
-- Root Rust 1.85.1 workspace, zero external Cargo packages at inspected
-  revision. Host release builds consume checked-in PTX; build.rs only tracks
-  artifact changes. A normal CPU build does not need the CUDA Toolkit.
+- The host workspace builds offline with Rust 1.85.1 after provisioning its
+  locked dependencies. Host release builds use checked-in PTX. A normal CPU
+  build requires no CUDA Toolkit.
 - fd-cuda/src/lib.rs embeds Rust-authored PTX; driver.rs loads libcuda.so.1
   with dlopen on 64-bit Linux. CUDA Driver API JIT compiles the embedded
   module for the device, not via a user-installed compiler.
@@ -182,9 +182,10 @@ promise fully-static musl CUDA without clean live validation. Avoid
 bundling proprietary driver, installing toolkit, external dynamic runtime
 libs, or forcing containers. Optional Apptainer/Docker release only if
 useful for clusters, same verified binary and host driver passthrough,
-not mandatory. Respect license D-015/Q-019: no public binary distribution
-or license selection until owner/release gate; staged artifacts for
-authorized internal validation only.
+not mandatory. D-015/Q-019 adopts Apache-2.0 for FerrumDock-owned code.
+Staged artifacts are for authorized internal validation pending FD-013
+qualification and third-party notice and asset-rights review.
+[Decision record](../open-decisions.md#d-015--q-019-resolution)
 
 Integrate existing #31 FD-013 build/release pipeline; don't create
 competing CI release systems. Pin host/device artifacts and build

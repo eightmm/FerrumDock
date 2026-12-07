@@ -80,7 +80,7 @@ All paths marked *planned* are proposed destinations, not existing implementatio
 | FD-011 | Receptor heterogeneity and multi-GPU | FD-010 | `fd-cuda::multi_gpu`, `fd-cli` (`screen`) | Pool implemented with live single-GPU and simulated 2/4-device tests. `screen --devices` validates selected ordinals before dispatching static CUDA shards. Live validation on 2+ physical GPUs, dynamic scheduling and scaling measurements remain open. [Runtime](multi-device-runtime.md) |
 | FD-012 | External rescoring adapter (retired) | FD-008 | Removed in PR `#45` | Historical `ferrumdock rescore` subprocess command retired in PR `#45`; classical empirical docking and native `--refine-direct` retained |
 | CR-00..CR-08 | Gated CUDA Rust migration workstream cross-cutting FD-004/006/007/009/010/011/013 | FD-004, FD-006 | [`cuda-rust-migration.md`](cuda-rust-migration.md) | **Wave O17 uses bundled Rust PTX as the sole CUDA backend.** Multi-complex FD-009 scale profiling and remaining CR-08 validation are open. [Q-023](open-decisions.md) |
-| FD-013 | Initial supported release, environment matrix and packaging | FD-008, toolchain work begins with FD-004 | `docs/release-checklist.md`, CI | Checklist current. License (`D-015`/`Q-019`) and packaging remain open |
+| FD-013 | Initial supported release, environment matrix and packaging | FD-008, toolchain work begins with FD-004 | `docs/release-checklist.md`, CI | FerrumDock adopted Apache-2.0 for its own code on 2026-12-07. FD-013 release gates remain open. [D-015](open-decisions.md#d-015--q-019-resolution) · [Release checklist](release-checklist.md) |
 | FD-014 | Additional empirical scorer profiles and native extension mechanism | FD-008, separately prioritized | `fd-scoring`, profile typing and CUDA variants | Vinardo on CPU/CUDA and CLI. FD-014.03/.04 add `score-pair --ad4` for CPU AD4.2 pair scoring and seven composable CPU terms in the library. AD4 GPU grids and docking remain unimplemented |
 | Raw-input gateway and preparation | Raw structure inspection and external preparation | FD-001 | `fd_chem::gateway`, `fd_chem::prep_adapter`, `fd-cli` | `inspect-input` covers PDB, PDBQT, SDF V2000/V3000, mmCIF and XYZ. `prepare-input` validates external preparation output. [CLI handoff](cli-handoff.md#현재-cli와-산출물) |
 
@@ -349,8 +349,8 @@ Blackwell Max-Q (CC 12.0, driver 580.178.04), and bundled PTX. The
   PR `#45` (`fd_scoring::rescore` / `rescore_cmd` removed; classical empirical
   docking/scoring and native `--refine-direct rescore|minimize` retained).
 - **FD-013**: the release checklist records the verified environment and
-  open gates. Project license (`D-015`/`Q-019`) and packaging are open, with
-  `publish = false`. [Release checklist](release-checklist.md)
+  open release gates. FerrumDock adopted Apache-2.0 for its own code on
+  2026-12-07 and the workspace sets `publish = false`. [D-015](open-decisions.md#d-015--q-019-resolution) · [Release checklist](release-checklist.md)
 - **FD-014 / raw inputs**: Vinardo has CPU and CUDA profiles and CLI selection.
   FD-014.03/.04 (`075dc3a`) add AD4.2 analytic CPU pair energies and Cartesian
   gradients and seven composable CPU pair terms. AD4 GPU grids and docking

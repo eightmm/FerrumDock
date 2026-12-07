@@ -299,9 +299,9 @@ The experiment covers one physical Blackwell GPU and a small set of
 prepared complexes. No new Compute Sanitizer, multi-GPU or cross-generation
 profiling is recorded. The resource queries, clock snapshots and
 wall timings leave attribution to individual changes unresolved. O7's evidence supports the
-measured high-DOF Rust resident-MC path, while host-MC trajectory parity,
-broader device coverage and D-015 licensing remain open. CUDA C++ remains
-the validated default. [CR-08 migration contract](../docs/cuda-rust-migration.md)
+measured high-DOF Rust resident-MC path. Host-MC trajectory parity and
+broader device coverage were still open at Wave O7. D-015 was unresolved at
+that baseline, when CUDA C++ remained the validated default. [CR-08 migration contract](../docs/cuda-rust-migration.md)
 
 ## Reproduction
 
@@ -444,7 +444,7 @@ These runs use the same receptor grid and `17k`-scale evaluation budget but are 
   - `cr05` (`3ptb`, 32 poses): 3-step `Opt00Bfgs` agrees to `max|E_rust-E_cpp|=2.384e-6`, `max_rmsd_cpp=1.458e-6 A`, `cpp_ms=0.897`, `rust_ms=0.474`; 150-iter passes all four variants (`Opt00` `0.1126`, `Opt01` `0.0819`, `Opt02` `0.0679`, `Opt03` `3.071e-4`).
   - `cr06` (`3ptb` & `1hsg`, `batch=16, 256`): all 3-step and full convergence checks pass (`1hsg batch=256 Opt00Bfgs` `6.81x` faster than C++ thread at `mean_thread=-19.3447` vs `mean_warp=-19.3436`; `Opt01Lbfgs` `3.29x` faster at `-20.4456` vs `-20.4604`; `3ptb batch=16/256 Opt01Lbfgs` `2.95x` / `2.75x`).
 - **Colliding random-start trajectory divergence (observed evaluation-cap behavior & hypothesis):** Recorded in `local_evals_probe` of [`cr08_manifest.json`](cr08_manifest.json) (`3ptb,1stp s42`, `vina opt00`, `--local-evals 1,2,4,8,16`), `local_evals=1,2,4,8` showed `local_opt dE = 0.000` on both complexes (`grid_eval dE = 0.000`), while `mc` top-1 scores matched at `le=1,2,4` and diverged at `le=8` on `1stp` (`-3.6106` vs `-3.2056`) and at `le=16` on `3ptb` (`local_opt dE = 7.629e-6`, `top1` `-3.8125` vs `-4.1051`, growing up to `148.29 kcal/mol` on unconstrained 128-eval runs). Because `agreement_check` logs only final energy/pose deltas without intermediate gradients, Armijo decisions, or curvature resets, it remains a **hypothesis** that small FP32 rounding differences on colliding starts cross an Armijo or curvature-reset boundary between `8` and `16` evaluations.
-- **Honest CR-08 verdict:** Wave O6 closes both the FP64 stall and grid-readback regressions: Rust PTX (`--cuda-kernels rust`) now finishes in less wall time than CUDA C++ bundled PTX across all four host-MC sweeps (`1.037x–1.327x` geomean, `1.032x–1.338x` median), ties `19/48` `success@2A`, speeds grid build up `1.38x–2.86x` (`0.011–0.034 ms` atomic readback), and passes `cr01`, `cr02`, `cr05`, `cr06`, `cr07`, and `dock_real_pdb`. Retain CUDA C++ (`cpp`) as the validated default until broader target diversity, Compute Sanitizer checks, and `D-015` licensing are resolved before full CR-08 cutover.
+- **Honest CR-08 verdict:** Wave O6 closes both the FP64 stall and grid-readback regressions: Rust PTX (`--cuda-kernels rust`) now finishes in less wall time than CUDA C++ bundled PTX across all four host-MC sweeps (`1.037x–1.327x` geomean, `1.032x–1.338x` median), ties `19/48` `success@2A`, speeds grid build up `1.38x–2.86x` (`0.011–0.034 ms` atomic readback), and passes `cr01`, `cr02`, `cr05`, `cr06`, `cr07`, and `dock_real_pdb`. Wave O6 recommended retaining CUDA C++ (`cpp`) as the validated default pending broader target diversity, Compute Sanitizer checks, and the then-unresolved D-015 licensing decision.
 
 ## Wave O11 · Rust PTX resource profile and launch-bound experiment
 

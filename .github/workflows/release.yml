@@ -21,8 +21,10 @@ jobs:
         run: |
           rustup toolchain install 1.85.1 --profile minimal
           cargo +1.85.1 fetch --locked --target x86_64-unknown-linux-gnu
-      - name: Check local installer
-        run: python3 -m unittest discover -s tools/release -p test_install.py
+      - name: Check local installer and third-party notices
+        run: |
+          python3 -m unittest discover -s tools/release -p test_install.py
+          python3 -m unittest discover -s tools/release -p test_notices.py
       - name: Build and compare two internal packages
         run: |
           tools/release/package.sh --out-dir "$RUNNER_TEMP/package-a" --target-dir "$RUNNER_TEMP/build-a"

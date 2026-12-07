@@ -15,7 +15,7 @@ EFF-Dock is Apache-2.0; this is an independent Rust implementation of the
 published formulas/constants, not a copy of the Python implementation.
 UFF reference: Rappe et al., JACS 1992, DOI 10.1021/ja00051a040.
 Radius provenance: Bondi/Mantina/RDKit as frozen by EFF-FF.
-FerrumDock's own license decision remains separate (D-015).
+FerrumDock adopted Apache-2.0 for its own code on 2026-12-07. [D-015](open-decisions.md#d-015--q-019-resolution)
 
 ## S0: CPU direct score-complex route
 

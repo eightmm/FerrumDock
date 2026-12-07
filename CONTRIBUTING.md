@@ -8,10 +8,10 @@ behavior. Keep feature proposals tied to that scope.
 
 ## Development environment
 
-Rust 1.85.1, rustfmt, Clippy and a native linker are sufficient for the current
-CPU build. `rust-toolchain.toml` pins the toolchain. The workspace has zero
-external Cargo dependencies. At runtime, the CUDA backend loads the driver
-and bundled PTX.
+The CPU build uses the pinned Rust 1.85.1 toolchain, rustfmt, Clippy, a
+native linker and the dependencies resolved by `Cargo.lock`. The Linux CLI
+build includes Arrow, Parquet and Zstandard dependencies. At runtime, the
+CUDA backend loads the driver and bundled PTX.
 [Verified environments](docs/release-checklist.md)
 
 ```bash
@@ -24,9 +24,9 @@ cargo run -p fd-cli --locked --offline -- status
 cargo run -p fd-cli --locked --offline -- --help
 ```
 
-Cargo's offline flag applies after toolchain installation. The committed
-`Cargo.lock` records workspace resolution. Update it when workspace dependencies
-change.
+Run `cargo fetch --locked` after toolchain installation on a clean checkout
+to provision dependencies for the offline checks. Update the committed
+`Cargo.lock` when workspace dependencies change.
 
 For changes to the optional Python tools, run the policy checks.
 
@@ -67,7 +67,7 @@ research ideas as hypotheses rather than changing defaults without comparison.
 Update the detailed backlog item and relevant component contract with each
 implemented increment. [Implementation backlog](docs/implementation-backlog.md)
 
-The distribution license remains undecided (`D-015`/`Q-019`) and the
-workspace sets `publish = false`. The empirical references are independent
-implementations. Any upstream source or parameter asset import requires a
-recorded source revision, license review and applicable original notices.
+FerrumDock-owned code is licensed under Apache-2.0, and the workspace sets
+`publish = false`. Record the source revision, review redistribution rights and
+preserve applicable notices for any upstream source or parameter asset import.
+[License](LICENSE) · [Decision record](docs/open-decisions.md#d-015--q-019-resolution)

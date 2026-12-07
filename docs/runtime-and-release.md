@@ -106,9 +106,9 @@ profile or subset has passed comparison. Describe unsupported chemistry and
 behavioral differences in release notes with the exact comparison revision.
 
 Before distributing imported code, datasets, weights or binary dependencies,
-record their source, license and preserved notices. The project's distribution
-license remains open (D-015); public repository visibility is not a license
-selection. No license is selected by this document.
+record their source, license and preserved notices. FerrumDock adopted
+Apache-2.0 for its own code on 2026-12-07. FD-013 release gates remain open.
+[D-015](open-decisions.md#d-015--q-019-resolution) · [Release checklist](release-checklist.md)
 
 ## 6. Versioning and maintenance
 

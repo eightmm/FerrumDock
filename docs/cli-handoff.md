@@ -104,8 +104,9 @@ Wave G3–G5에서는 Linux에서 `O_NOFOLLOW | O_NONBLOCK`과
   단일 복합체 latency 비교를 실행한다. pinned chemistry 및 GNINA/Uni-Dock
   실행 검증은 남아 있다. [준비 브리지](raw-preparation-bridge.md),
   [외부 비교 도구](external-benchmark-runner.md)
-- 라이선스 `D-015`/`Q-019`와 배포는 열려 있다. 각 작업에서 실행한
-  명령, 정량 결과, 지원 범위, 미실행 검증과 다음 작업을 기록한다.
+- FerrumDock 자체 코드는 2026-12-07에 Apache-2.0을 채택했다.
+  FD-013 배포 요건은 아직 충족되지 않았다. [D-015](open-decisions.md#d-015--q-019-resolution)
+  각 작업에서 실행한 명령, 정량 결과, 지원 범위, 미실행 검증과 다음 작업을 기록한다.
   CUDA 작업은 source/PTX 일치와 실제 장치 검증을 확인한다.
   [릴리스 기준](release-checklist.md), [작업 우선순위](../PROJECT.md#execution-roadmap)
 

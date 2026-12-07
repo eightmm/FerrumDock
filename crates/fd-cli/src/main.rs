@@ -466,11 +466,9 @@ fn status(args: &[String]) -> Result<(), CliError> {
         println!("{line}");
     }
     println!("CUDA hardware probed by status: {}", cuda.hardware_probed);
+    println!("Project license (D-015): {}", env!("CARGO_PKG_LICENSE"));
     println!(
-        "Live 2+ GPU hardware scaling (unverified), upstream Vina spline tables, AD4 GPU grids/docking, project license (D-015): not implemented / open"
-    );
-    println!(
-        "Open gaps: physical 2+ GPU hardware validation and measured scaling; upstream Vina spline tables; AD4 docking and CUDA AD4 grids; FerrumScore CUDA docking; project license (D-015)"
+        "Open gaps: physical 2+ GPU hardware validation and measured scaling; upstream Vina spline tables; AD4 docking and CUDA AD4 grids; FerrumScore CUDA docking; release qualification (FD-013)"
     );
     println!(
         "Analytic pair potential (not upstream spline tables); full Vina/GNINA parity not claimed"

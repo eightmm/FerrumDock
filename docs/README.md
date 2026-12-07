@@ -96,6 +96,8 @@ inspection, `prepare-input` and AD4 pair scoring. Wave O21 adds internal solver
 and CUDA kernel selection, compatible mixed-ligand CUDA screening and bounded
 workers for equal and adaptive ensemble search. Live multi-GPU execution,
 multi-complex Rust PTX quality and parity, upstream Vina spline tables,
-AD4 GPU grids/docking and the project license (`D-015`/`Q-019`) remain open.
+and AD4 GPU grids/docking remain open. D-015 adopts Apache-2.0 for
+FerrumDock-owned code. FD-013 release gates remain open.
+[D-015 decision](open-decisions.md#d-015--q-019-resolution) · [Third-party notices](third-party-notices.md)
 [CLI and artifact integrity](cli-and-artifacts.md#5-failure-cancellation-and-output-integrity),
 [Release verification](release-checklist.md#3-recorded-verification-2026-12-02)

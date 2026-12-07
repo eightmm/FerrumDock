@@ -77,7 +77,9 @@ Implementation contract: [WS30 — portable single-binary deployment](docs/works
 Coordinate existing FD-013 / #31 release, #50 policy, #51 conformance, #52
 operational qualification, #54–59 canonical Parquet and #60–67 native chemistry
 work; do not create competing runtime or release infrastructure. Public
-distribution remains gated by the unresolved project license decision.
+distribution awaits FD-013 clean-machine and reproducibility checks, final
+bundled PTX and cuda-oxide notices, and confirmation of the repository banner's
+redistribution rights.
 
 ## Product scope
 
@@ -240,9 +242,10 @@ one-GPU host). Live pinned chemistry and external-engine runs are tracked
 separately.
 [Recorded verification](docs/release-checklist.md#3-recorded-verification-2026-12-02)
 
-License and distribution remain open (`D-015`/`Q-019`). The workspace
-sets `publish = false` and has no `LICENSE` file; the CUDA Rust migration does not
-change this. AD4 GPU grids/docking,
+FerrumDock-owned code is Apache-2.0. Third-party material retains its own terms.
+The workspace sets `publish = false`. FD-013 release gates remain open.
+[D-015 decision](docs/open-decisions.md#d-015--q-019-resolution) · [Third-party notices](docs/third-party-notices.md)
+AD4 GPU grids/docking,
 trained ML weights, upstream Vina spline tables, physical 2+ GPU execution,
 single-launch heterogeneous GPU batches, and multi-complex matched-quality parity for
 opt-in `--resident-mc` have separate implementation or validation gates.

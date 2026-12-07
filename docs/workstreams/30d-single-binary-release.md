@@ -8,8 +8,9 @@ dependency provisioning, #59 result cutover, #67 native preparation.
 No competing release pipeline, publish action or license decision.
 
 ## D01: Separate dependency classes
-Current root Cargo.lock six internal crates, zero external Cargo packages;
-device workspace has its own pinned compiler/dependencies. Maintain
+The root Cargo.lock covers six internal crates and pinned external packages,
+including Arrow, Parquet and Zstandard dependencies. The device workspace
+has its own pinned compiler and dependencies. Maintain
 inventory of host build, maintainer-only kernel generation, optional
 reference/benchmark, embedded library/data and actual dynamic runtime
 dependencies. New dependency requires specific benefit, pinned version/
@@ -40,9 +41,11 @@ reuse same binary, driver passthrough and legal notices; not default.
 Pinned CI actions, least privileges, immutable artifacts and verified
 checksum, reproducible build identity, no secrets in logs. Existing
 CI CPU checks retained; staging/package test in existing #31 workflow
-or reviewed extension, public publish explicitly gated by owner
-license D-015/Q-019 and scientific release readiness. No automatic
-tag/release, install or deployment action in design PR.
+or reviewed extension. Public distribution requires owner authorization and
+completion of FD-013 release gates. FerrumDock adopted Apache-2.0 for its own
+code on 2026-12-07. [D-015](../open-decisions.md#d-015--q-019-resolution)
+
+No automatic tag/release, install or deployment action in design PR.
 
 ## D03: Clean-room acceptance
 Build on clean pinned Rust 1.85.1 + ordinary linker, no GPU/Toolkit,

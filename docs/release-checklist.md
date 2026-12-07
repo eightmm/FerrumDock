@@ -132,7 +132,7 @@ cargo test --release --locked --offline -p fd-cli --test ws21_operations -- --ig
 | Rust device compiler | Isolated CUDA Rust toolchain for artifact generation; checked-in PTX used at runtime | Reproducible artifact generation and PTX manifest/hash checks | See CUDA Rust migration; not established by CPU CI |
 | Multi-GPU | 1..N visible CUDA device ordinals | Per-device context/stream isolation, deterministic work partitioning, failure isolation without fabricated success | CLI static sharding is implemented. FD-011 pool tested on one live ordinal and simulated 2/4-device configurations. Physical 2+ GPU validation and scaling remain open |
 | Windows / macOS / non-NVIDIA | Out of initial release scope | Full platform-specific build, runtime, and numerical verification | Not supported; not implied by Rust portability |
-| Binary / container / crate publish | Clean-room artifact | Selected distribution license, preserved notices, reproducible build hashes, `publish = false` removed intentionally | Blocked on project license selection (`D-015`/`Q-019`) |
+| Binary / container / crate publish | Clean-room artifact | Clean-machine qualification, reproducible build hashes, and verified notices and asset rights. Crate publishing requires a deliberate change to `publish = false` | Apache-2.0 adopted for FerrumDock-owned code. Public distribution awaits the remaining FD-013 gates |
 
 ## 3. Recorded verification (2026-12-02)
 
@@ -399,15 +399,31 @@ at fixed wall time and time at matched pose quality against pinned baselines.
 
 ## 5. License, Provenance, and Dependency Notices
 
-- **Workspace dependencies:** At base `b2c0965`, locked offline Cargo
-  metadata for Linux x86-64 resolves 53 external crates, including Arrow,
-  Parquet, and Zstandard dependencies. The package records each name,
-  version, declared license, and source and includes 108 cached license
-  and notice texts. FlatBuffers 25.12.19 declares Apache-2.0 but its cached
-  crate had no standalone license or notice text. Obtain and verify the
-  applicable text before public distribution.
+- **Workspace dependencies.** The root lockfile covers multiple platforms.
+  For the rehearsal based on `b2c0965`, Cargo metadata filtered to Linux
+  x86-64 resolved 53 external crates across the workspace, including Arrow,
+  Parquet and Zstandard dependencies. The package inventory recorded each
+  name, version, declared license and source, and included 108 cached
+  license and notice texts. Derive the notice requirements from the actual
+  target artifact and verify upstream texts when a cached crate omits them,
+  as FlatBuffers 25.12.19 did in that rehearsal.
   [Package notice](../tools/release/NOTICE.txt)
-- **Project license (`D-015`/`Q-019`) remains open.** Distribution depends on the owner selecting a license and recording it. The workspace still sets `publish = false`. [Cargo.toml](../Cargo.toml)
+- **Project license.** FerrumDock-owned code is Apache-2.0. The workspace sets
+  `publish = false`. Verify applicable third-party notices against the exact
+  artifact and its target-specific dependency graph before public distribution.
+  Third-party code and data carry their own terms.
+  [License](../LICENSE) · [D-015 decision record](open-decisions.md#d-015--q-019-resolution)
+- **Bundled PTX.** Finalize the applicable cuda-rust and cuda-oxide notices
+  from the pinned upstream sources for the actual bundled PTX before public
+  distribution. The root Apache-2.0 license covers FerrumDock-owned kernel
+  source. [Third-party notices](third-party-notices.md)
+- **Embedded rotamer data.** The Richardson Lab Top8000 tables retain
+  CC BY 4.0 and are excluded from FerrumDock's Apache-2.0 grant. Carry the
+  attribution, upstream license, upstream README and input checksums in
+  release archives. [Third-party notices](third-party-notices.md)
+- **Artwork.** Confirm authorship and redistribution rights for the repository
+  banner before including it in a public source distribution.
+  [Asset provenance](assets/PROVENANCE.md)
 - **Upstream source provenance:**
   - AutoDock Vina (`bb64e5e26b520569a86360d69248069b5e665b3f`): PDBQT field offsets, XS radii, pair-potential equations, and rotational reporting weight `0.05846` are independently implemented from documented equations and checked against pinned reference values; no upstream docking engine code was copied.
   - GNINA (`0002d8b59bbc62aa1d1ff165cacc79e76b0d4452`) & Uni-Dock (`ebde3b4a22c8b2c7b26e523cc15109aab815be21`): comparator anchors only.
