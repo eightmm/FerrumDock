@@ -1,0 +1,16 @@
+# Execution handoff: native chemistry and conformer generation
+
+Baseline c10ec36. WS29-A has restricted ValidatedChemicalState and NativeTorsions (explicit bond orders and H; conservative stereo/aromaticity); #85/#96 did not wire torsions into docking. Existing conformers CLI samples acyclic torsions from prepared 3D, not full embedding. WS29-A..G are authoritative. No second graph, mandatory Python dependency, silent state repair or misleading ETKDG equivalence.
+
+## C1: narrow complete in-memory path (P0)
+- Reuse fd-chem/src/gateway/{native_ligand,native_torsions,rings}.rs, typing.rs, molecule.rs and fd-core kinematics; produce validated PreparedMolecule directly from admitted 3D state with mapping, active vs scorer-effective torsions, graph exclusions, types/charges per profile and source provenance. Do not synthesize/parse a quantized PDBQT as intermediate. Keep prepared paths unchanged.
+- Extend aromaticity/resonance, explicit and implicit H, stereo and supported charge/element policy incrementally against independent pinned RDKit/Meeko references. Conservative rejected inputs remain rejected until correct; record rejection by chemistry stratum. No implicit protonation/tautomer enumeration, macrocycle flexibility or universal charges.
+- Wire validated receptor input (WS29-D PDB/mmCIF residues, altloc/model/chain and missing atom policy, explicit state/water/metal) and native ligand path into fd-cli/prepare_input.rs and screen_intake.rs via existing typed runtime and bounded worker queues. Admit one complete supported SDF+receptor lane before expanding. Explicit external adapter remains a comparison/opt-in route, not fallback.
+
+## C2: conformer providers (P1)
+- Baseline torsion sampler with stable seeds, aligned proper-rotation symmetry RMSD for isolated conformers, graph/stereo validation and retention; distinguish receptor-frame docking RMSD.
+- Evaluate pinned pure Rust distance geometry/FF candidate under WS29-B/C MSRV/size/license constraints (including sci-form only after audit), versus a narrow native implementation. For 2D/SMILES use shared graph and state, bounds/smoothing/seeded embedding, bounded retries, chirality/planarity/ring closure, actual conformer energy and independent oracle. Avoid labeling soft restraints MMFF/UFF. Ring puckering/strained geometry separately from acyclic torsion.
+- Cache immutable topology/state/conformers and receptor member grids by full dependency hash. Bound O(N²) embedding memory and queues, start docking before intake EOF, flush tail, preserve failed records and task IDs. Native default only after WS29-G qualification. Do not expose optimizer/kernel knobs.
+
+## Acceptance
+Native 3D to score/minimize/dock without Python/toolkit, explicit charges/types/atom order and unrounded coords, negative aromatic/stereo/salt/metal/oversized cases; independent prepared graph and energy/gradient comparison on supported strata; SMILES/2D reproducibility and proper chirality/RMSD; CPU-only offline binary and prepared regressions. Compare conformer quality/cost and docking recovery at matched total evaluation/time budget; report coverage and rejected cases, no claims of general chemistry support. Run existing gateway/native_ligand/native_torsions/ensemble tests and add full CLI/streaming tests.
