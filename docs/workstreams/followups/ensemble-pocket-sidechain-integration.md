@@ -1,0 +1,16 @@
+# Execution handoff: ensemble and pocket integration (P1)
+
+Baseline c10ec36. #101 explicit multi-pocket docking and #105 fixed-backbone receptor-sidechain generation (SC-0, Richardson data) are landed; ensemble_dock.rs and ensemble policy already exist. #98 is the research RFC (stacked on #90); preserve its predefined MP/SC gates and no duplication. Joint side-chain search is not a current production capability.
+
+## E1: integrate existing functionality and measure
+- Reuse fd-cli/src/dock/pockets.rs, ensemble_dock.rs, ensemble_policy.rs, receptor_sidechains.rs, fd-chem/sidechains.rs and existing common ranking/finalization. Explicit pocket boxes; no blind-pocket claim. Create receptor member set once per state/frame/pocket; validate stable atom maps, backbone fixed, rotamer library/version, clashes and deterministic bounded members. Reuse receptor grid/cache and typed task ledger.
+- Compare single holo rigid vs bounded apo/predicted receptor ensemble when locally authorized apo/holo pairs are available; include oracle holo only as distinct upper-bound control, no native ligand coordinates in pocket/rotamer generation. Keep total evaluation and wall budget fixed, account generation/preparation/grid/selection; compare equal pocket/member allocation vs a staged strategy using only reference-compatible scores. Avoid multiplying per-pocket exhaustiveness invisibly.
+- Add same-start 1x1 and 2x2 CPU/GPU parity, member/pocket permutation, grid/membership/seed identity, failed pairs, comparable cross-member scoring and geometry, full denominator; align receptor frame independently where needed. Evaluate correct-pocket recovery and best/top-1 pose RMSD separately. Do not equate raw inter scores across different receptor energies/states; explicit strain/reference contract required.
+
+## E2: gated joint side-chain refinement (SC-1)
+- After SC-0 baseline and #98 gates, start with CPU reference and one mobile side-chain subset, fixed backbone and explicit chi DOFs; ligand SE(3)+torsion plus chi coordinates and chain-rule gradient. Include receptor intra strain/rotamer priors and ligand-receptor interaction exactly once, with fixed state and common reference. Reuse geometry/optimizer rather than full protein flexibility. Report failed/invalid rotamers, no post hoc oracle member choice.
+- Only consider GPU integration after reference/finite-difference/cross-member ranking validated; prefer selected member local refinement to unrestricted combined global search until matched-budget evidence. Do not combine RE-BH/soft steric/side chains in one unidentifiable experiment. Follow #98 staged ablations.
+- Integrate result member lineage and rank groups with Parquet handoff, keep final results comparable and explicit.
+
+## Acceptance
+Tests with deterministic rotamer fixtures, backbone unchanged, chi finite difference, clash/stereo/identity checks, fixed-member reduction to rigid baseline, no receptor-state score conflation, common-reference final replay, and separate prep/search/selection counters. Use existing pocket_dock_cli, ensemble_dock_cli and receptor_sidechains_cli tests; report real device evidence only where available. No unapproved dataset acquisition or new default.
