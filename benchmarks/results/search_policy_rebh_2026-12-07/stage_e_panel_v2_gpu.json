@@ -1,0 +1,1546 @@
+{
+  "title": "Stage E: Panel v2 CUDA GPU Arms (Expanded Dev 82 Targets x 30 Seeds)",
+  "dev_combined": {
+    "environments": [
+      {
+        "hostname": "server3",
+        "slurm_job_id": "2479",
+        "device_ordinal": 0,
+        "nvidia_smi": "0, NVIDIA GeForce RTX 5070 Ti, 595.99.02, 16303 MiB, 12.0",
+        "doctor_smoke": {
+          "schema": "fd-doctor-v1",
+          "version": "0.1.0",
+          "source_revision": null,
+          "os": "linux",
+          "arch": "x86_64",
+          "cpu_threads": 4,
+          "cpu_threads_source": "slurm-cpus-per-task",
+          "cuda_compiled": true,
+          "ptx": {
+            "sha256": "b03b3db684e27435196aa659b7bf74786d2a47c32f57dd4fb72531dc2192a971",
+            "target": "sm_75",
+            "isa": "7.0"
+          },
+          "discovery": "discovered",
+          "devices": [
+            {
+              "ordinal": 0,
+              "name": "NVIDIA GeForce RTX 5070 Ti",
+              "compute_capability": [
+                12,
+                0
+              ],
+              "driver_api_version": 13020,
+              "total_memory_bytes": 16611278848,
+              "multiprocessors": 70,
+              "warp_size": 32,
+              "target_status": "compatible_unqualified",
+              "max_threads_per_block": 1024,
+              "max_block_x": 1024,
+              "max_grid_x": 2147483647,
+              "max_grid_y": 65535,
+              "max_shared_bytes": 49152,
+              "multiprocessor_limits": {
+                "max_threads_per_sm": 1536,
+                "max_blocks_per_sm": 24,
+                "shared_bytes_per_sm": 102400,
+                "registers_per_sm": 65536
+              }
+            }
+          ],
+          "selected_ordinal": 0,
+          "module_load": "loaded",
+          "pair_smoke": "passed",
+          "build_operations": [
+            "score-complex cpu direct \u2014 vina, vinardo, ad4, ferrum-s0, ferrum-s1, ferrum-s2",
+            "score-complex cpu grid \u2014 vina, vinardo, ad4",
+            "score-complex cuda direct \u2014 vina, vinardo, ad4, ferrum-s0",
+            "score-complex cuda grid \u2014 vina, vinardo",
+            "minimize cpu direct \u2014 vina, vinardo, ad4, ferrum-s0, ferrum-s1, ferrum-s2",
+            "minimize cpu grid \u2014 vina, vinardo",
+            "minimize cuda grid \u2014 vina, vinardo",
+            "dock cpu grid \u2014 vina, vinardo",
+            "dock cuda grid \u2014 vina, vinardo",
+            "screen cpu grid \u2014 vina, vinardo",
+            "screen cuda grid \u2014 vina, vinardo",
+            "ensemble cpu grid \u2014 vina (grid search with declared CPU direct ranking)",
+            "ensemble cuda grid \u2014 vina (grid search with declared CPU direct ranking)",
+            "research API cpu grid \u2014 vina, vinardo",
+            "research API cuda grid \u2014 vina, vinardo"
+          ],
+          "problem": null
+        },
+        "cli_sha256": "d790930fc6e55989d99039956ffb3648ae9f1e482d2379878ff27df6820bc6b1",
+        "targets_count": 41,
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51,
+          52,
+          53,
+          54,
+          55,
+          56,
+          57,
+          58,
+          59,
+          60,
+          61,
+          62,
+          63,
+          64,
+          65,
+          66,
+          67,
+          68,
+          69,
+          70,
+          71
+        ]
+      },
+      {
+        "hostname": "server1",
+        "slurm_job_id": "2480",
+        "device_ordinal": 0,
+        "nvidia_smi": "0, NVIDIA GeForce RTX 4070 Ti SUPER, 595.99.02, 16376 MiB, 8.9",
+        "doctor_smoke": {
+          "schema": "fd-doctor-v1",
+          "version": "0.1.0",
+          "source_revision": null,
+          "os": "linux",
+          "arch": "x86_64",
+          "cpu_threads": 4,
+          "cpu_threads_source": "slurm-cpus-per-task",
+          "cuda_compiled": true,
+          "ptx": {
+            "sha256": "b03b3db684e27435196aa659b7bf74786d2a47c32f57dd4fb72531dc2192a971",
+            "target": "sm_75",
+            "isa": "7.0"
+          },
+          "discovery": "discovered",
+          "devices": [
+            {
+              "ordinal": 0,
+              "name": "NVIDIA GeForce RTX 4070 Ti SUPER",
+              "compute_capability": [
+                8,
+                9
+              ],
+              "driver_api_version": 13020,
+              "total_memory_bytes": 16719872000,
+              "multiprocessors": 66,
+              "warp_size": 32,
+              "target_status": "compatible_unqualified",
+              "max_threads_per_block": 1024,
+              "max_block_x": 1024,
+              "max_grid_x": 2147483647,
+              "max_grid_y": 65535,
+              "max_shared_bytes": 49152,
+              "multiprocessor_limits": {
+                "max_threads_per_sm": 1536,
+                "max_blocks_per_sm": 24,
+                "shared_bytes_per_sm": 102400,
+                "registers_per_sm": 65536
+              }
+            }
+          ],
+          "selected_ordinal": 0,
+          "module_load": "loaded",
+          "pair_smoke": "passed",
+          "build_operations": [
+            "score-complex cpu direct \u2014 vina, vinardo, ad4, ferrum-s0, ferrum-s1, ferrum-s2",
+            "score-complex cpu grid \u2014 vina, vinardo, ad4",
+            "score-complex cuda direct \u2014 vina, vinardo, ad4, ferrum-s0",
+            "score-complex cuda grid \u2014 vina, vinardo",
+            "minimize cpu direct \u2014 vina, vinardo, ad4, ferrum-s0, ferrum-s1, ferrum-s2",
+            "minimize cpu grid \u2014 vina, vinardo",
+            "minimize cuda grid \u2014 vina, vinardo",
+            "dock cpu grid \u2014 vina, vinardo",
+            "dock cuda grid \u2014 vina, vinardo",
+            "screen cpu grid \u2014 vina, vinardo",
+            "screen cuda grid \u2014 vina, vinardo",
+            "ensemble cpu grid \u2014 vina (grid search with declared CPU direct ranking)",
+            "ensemble cuda grid \u2014 vina (grid search with declared CPU direct ranking)",
+            "research API cpu grid \u2014 vina, vinardo",
+            "research API cuda grid \u2014 vina, vinardo"
+          ],
+          "problem": null
+        },
+        "cli_sha256": "d790930fc6e55989d99039956ffb3648ae9f1e482d2379878ff27df6820bc6b1",
+        "targets_count": 41,
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51,
+          52,
+          53,
+          54,
+          55,
+          56,
+          57,
+          58,
+          59,
+          60,
+          61,
+          62,
+          63,
+          64,
+          65,
+          66,
+          67,
+          68,
+          69,
+          70,
+          71
+        ]
+      }
+    ],
+    "chosen_lga_mc_steps": [
+      66,
+      66
+    ],
+    "n_targets": 82,
+    "targets": [
+      "10gs",
+      "1add",
+      "1az8",
+      "1bzc",
+      "1c83",
+      "1c84",
+      "1c86",
+      "1ecv",
+      "1elb",
+      "1epp",
+      "1epr",
+      "1etr",
+      "1f0r",
+      "1g48",
+      "1g54",
+      "1h1p",
+      "1h1q",
+      "1h1s",
+      "1hpx",
+      "1hsg",
+      "1if7",
+      "1jla",
+      "1k1i",
+      "1k1n",
+      "1ljt",
+      "1lpz",
+      "1m2q",
+      "1mts",
+      "1mtv",
+      "1n2v",
+      "1odw",
+      "1ppc",
+      "1r1h",
+      "1stp",
+      "1swe",
+      "1t40",
+      "1t5z",
+      "1tlp",
+      "1tmn",
+      "1tow",
+      "1tt1",
+      "1u72",
+      "1v0p",
+      "1x7b",
+      "1x7j",
+      "1x7r",
+      "1xjd",
+      "1xow",
+      "1xur",
+      "1ydt",
+      "1ygc",
+      "1yp6",
+      "1zaj",
+      "1zgy",
+      "2p16",
+      "2p93",
+      "2p98",
+      "2q92",
+      "3cho",
+      "3ckz",
+      "3dpe",
+      "3eqr",
+      "3f8y",
+      "3n9s",
+      "3nhl",
+      "3ptb",
+      "3s0n",
+      "4at5",
+      "4b7p",
+      "4cwn",
+      "4er1",
+      "4hwo",
+      "4hwp",
+      "4iqk",
+      "4oiv",
+      "4qjc",
+      "4rsy",
+      "5auz",
+      "5av3",
+      "5dkc",
+      "5er1",
+      "5eu1"
+    ],
+    "arm_stats": {
+      "cuda_mc_matched_eval": {
+        "cpu_comparator": "mc-chains-v1",
+        "n_targets": 82,
+        "total_runs": 2460,
+        "total_failures": 0,
+        "mean_direct_top1": 0.29918699186991865,
+        "direct_top1_boot_ci95": [
+          0.23048780487804882,
+          0.3699288617886178
+        ],
+        "mean_direct_top9": 0.40162601626016264,
+        "mean_med_reported_vina_kcal": -8.064154207317074,
+        "mean_total_evaluations": 31864.50121951219,
+        "total_batch_wall_s": 76.6200642392505,
+        "mean_amortized_wall_ms": 31.146367576931095,
+        "ligands_per_hour": 115583.30168383359,
+        "retained_poses_per_sec": 288.16211809816645,
+        "first_result_latency_samples": 16,
+        "median_first_result_latency_s": 0.7165517605026253,
+        "mean_first_result_latency_s": 0.7948790973132418,
+        "aggregate_wall_speedup_vs_cpu_search_sel": 10.791664483797469,
+        "aggregate_search_only_speedup": 29.864486076389642,
+        "aggregate_wall_speedup_vs_cpu_prepared": 11.219798725313746,
+        "mean_gpu_search_ms": 11.254878048780487,
+        "median_target_speedup_vs_cpu_search_sel": 8.014678666164679,
+        "paired_direct_top1_vs_cpu": {
+          "n": 82,
+          "mean_diff": -0.029674796747967483,
+          "median_diff": 0.0,
+          "bootstrap_ci95": [
+            -0.048780487804878044,
+            -0.011382113821138209
+          ],
+          "wins": 19,
+          "ties": 25,
+          "losses": 38,
+          "sign_p": 0.016348103897376145,
+          "wilcoxon_p": 0.005744769085918353,
+          "wilcoxon_pratt_p": 0.006057904653047002
+        },
+        "paired_reported_vina_vs_cpu": {
+          "n": 82,
+          "mean_diff": 0.06679588254732335,
+          "median_diff": 0.019614262664168436,
+          "bootstrap_ci95": [
+            0.025657425576291238,
+            0.11516785750189558
+          ],
+          "wins": 27,
+          "ties": 0,
+          "losses": 55,
+          "sign_p": 0.0026424928957725444,
+          "wilcoxon_p": 0.000732668896112488,
+          "wilcoxon_pratt_p": 0.000732668896112488
+        },
+        "cuda_kernels": [
+          "rust"
+        ],
+        "cuda_mappings": [
+          "warp-per-chain"
+        ],
+        "ptx_sha256s": [
+          "b03b3db684e27435196aa659b7bf74786d2a47c32f57dd4fb72531dc2192a971"
+        ]
+      },
+      "cuda_csa_matched_eval": {
+        "cpu_comparator": "csa-v1",
+        "n_targets": 82,
+        "total_runs": 2460,
+        "total_failures": 0,
+        "mean_direct_top1": 0.3471544715447154,
+        "direct_top1_boot_ci95": [
+          0.2719512195121952,
+          0.42520325203252035
+        ],
+        "mean_direct_top9": 0.48008130081300815,
+        "mean_med_reported_vina_kcal": -8.220571756097561,
+        "mean_total_evaluations": 33597.79959349594,
+        "total_batch_wall_s": 889.2047193837934,
+        "mean_amortized_wall_ms": 361.46533308284285,
+        "ligands_per_hour": 9959.461310705914,
+        "retained_poses_per_sec": 21.23358051122836,
+        "first_result_latency_samples": 16,
+        "median_first_result_latency_s": 0.8360148515203036,
+        "mean_first_result_latency_s": 0.948639862373966,
+        "aggregate_wall_speedup_vs_cpu_search_sel": 0.9350092655818998,
+        "aggregate_search_only_speedup": 0.9863042825049401,
+        "aggregate_wall_speedup_vs_cpu_prepared": 0.9664235865510438,
+        "mean_gpu_search_ms": 342.6664991869919,
+        "median_target_speedup_vs_cpu_search_sel": 0.7748253895428718,
+        "paired_direct_top1_vs_cpu": {
+          "n": 82,
+          "mean_diff": 0.011382113821138212,
+          "median_diff": 0.0,
+          "bootstrap_ci95": [
+            -0.01138211382113821,
+            0.03333333333333333
+          ],
+          "wins": 33,
+          "ties": 30,
+          "losses": 19,
+          "sign_p": 0.07039422106706228,
+          "wilcoxon_p": 0.10341901576486319,
+          "wilcoxon_pratt_p": 0.06517382650980028
+        },
+        "paired_reported_vina_vs_cpu": {
+          "n": 82,
+          "mean_diff": -0.05410459996527972,
+          "median_diff": 5.959009578226926e-06,
+          "bootstrap_ci95": [
+            -0.10968773719329265,
+            -0.00397822663600645
+          ],
+          "wins": 39,
+          "ties": 0,
+          "losses": 43,
+          "sign_p": 0.7406528413457826,
+          "wilcoxon_p": 0.41189081250428505,
+          "wilcoxon_pratt_p": 0.41189081250428505
+        },
+        "cuda_kernels": [
+          "rust"
+        ],
+        "cuda_mappings": [
+          "warp-per-pose"
+        ],
+        "ptx_sha256s": [
+          "b03b3db684e27435196aa659b7bf74786d2a47c32f57dd4fb72531dc2192a971"
+        ]
+      },
+      "cuda_lga_matched_eval": {
+        "cpu_comparator": "lga-v1",
+        "n_targets": 82,
+        "total_runs": 2460,
+        "total_failures": 0,
+        "mean_direct_top1": 0.29878048780487804,
+        "direct_top1_boot_ci95": [
+          0.23333333333333334,
+          0.36788617886178865
+        ],
+        "mean_direct_top9": 0.42520325203252035,
+        "mean_med_reported_vina_kcal": -8.057445841463414,
+        "mean_total_evaluations": 30356.484959349593,
+        "total_batch_wall_s": 3134.8111638658447,
+        "mean_amortized_wall_ms": 1274.3134812462783,
+        "ligands_per_hour": 2825.050549162519,
+        "retained_poses_per_sec": 7.062626372906298,
+        "first_result_latency_samples": 16,
+        "median_first_result_latency_s": 1.8070647710119374,
+        "mean_first_result_latency_s": 2.0810999159366474,
+        "aggregate_wall_speedup_vs_cpu_search_sel": 0.4008059760162862,
+        "aggregate_search_only_speedup": 0.40692073370724374,
+        "aggregate_wall_speedup_vs_cpu_prepared": 0.41217674844426316,
+        "mean_gpu_search_ms": 1255.1644983739839,
+        "median_target_speedup_vs_cpu_search_sel": 0.3142643141975778,
+        "paired_direct_top1_vs_cpu": {
+          "n": 82,
+          "mean_diff": -0.018699186991869926,
+          "median_diff": 0.0,
+          "bootstrap_ci95": [
+            -0.043089430894308944,
+            0.0056910569105690974
+          ],
+          "wins": 27,
+          "ties": 22,
+          "losses": 33,
+          "sign_p": 0.5189580031896519,
+          "wilcoxon_p": 0.1934298043852115,
+          "wilcoxon_pratt_p": 0.2572078608695225
+        },
+        "paired_reported_vina_vs_cpu": {
+          "n": 82,
+          "mean_diff": 0.08987415748004386,
+          "median_diff": 0.0012072349142311367,
+          "bootstrap_ci95": [
+            0.012785398351008325,
+            0.17575665072273006
+          ],
+          "wins": 27,
+          "ties": 0,
+          "losses": 55,
+          "sign_p": 0.0026424928957725444,
+          "wilcoxon_p": 0.014006785423894986,
+          "wilcoxon_pratt_p": 0.014006785423894986
+        },
+        "cuda_kernels": [
+          "rust"
+        ],
+        "cuda_mappings": [
+          "warp-per-pose"
+        ],
+        "ptx_sha256s": [
+          "b03b3db684e27435196aa659b7bf74786d2a47c32f57dd4fb72531dc2192a971"
+        ]
+      },
+      "cuda_mc_12x_budget": {
+        "cpu_comparator": "mc-chains-v1",
+        "n_targets": 82,
+        "total_runs": 2460,
+        "total_failures": 0,
+        "mean_direct_top1": 0.5439024390243903,
+        "direct_top1_boot_ci95": [
+          0.4455284552845528,
+          0.6394308943089432
+        ],
+        "mean_direct_top9": 0.7361788617886179,
+        "mean_med_reported_vina_kcal": -8.703175585365855,
+        "mean_total_evaluations": 381023.66626016266,
+        "total_batch_wall_s": 325.5470429371344,
+        "mean_amortized_wall_ms": 132.3361963159083,
+        "ligands_per_hour": 27203.441690330947,
+        "retained_poses_per_sec": 68.00860422582737,
+        "first_result_latency_samples": 0,
+        "median_first_result_latency_s": null,
+        "mean_first_result_latency_s": null,
+        "aggregate_wall_speedup_vs_cpu_search_sel": 2.539903353251077,
+        "aggregate_search_only_speedup": 2.9490100163971,
+        "aggregate_wall_speedup_vs_cpu_prepared": 2.6406681238109333,
+        "mean_gpu_search_ms": 113.97762195121952,
+        "median_target_speedup_vs_cpu_search_sel": 2.0122359450275225,
+        "paired_direct_top1_vs_cpu": {
+          "n": 82,
+          "mean_diff": 0.21504065040650405,
+          "median_diff": 0.08333333333333333,
+          "bootstrap_ci95": [
+            0.15528455284552847,
+            0.27520325203252033
+          ],
+          "wins": 52,
+          "ties": 19,
+          "losses": 11,
+          "sign_p": 1.673499118726163e-07,
+          "wilcoxon_p": 4.3846380582508736e-08,
+          "wilcoxon_pratt_p": 3.132945046669693e-08
+        },
+        "paired_reported_vina_vs_cpu": {
+          "n": 82,
+          "mean_diff": -0.5722254955014571,
+          "median_diff": -0.39909836590694914,
+          "bootstrap_ci95": [
+            -0.7046269299622467,
+            -0.44648818544464897
+          ],
+          "wins": 79,
+          "ties": 0,
+          "losses": 3,
+          "sign_p": 3.803541892641332e-20,
+          "wilcoxon_p": 6.360856709737918e-15,
+          "wilcoxon_pratt_p": 6.360856709737918e-15
+        },
+        "cuda_kernels": [
+          "rust"
+        ],
+        "cuda_mappings": [
+          "warp-per-chain"
+        ],
+        "ptx_sha256s": [
+          "b03b3db684e27435196aa659b7bf74786d2a47c32f57dd4fb72531dc2192a971"
+        ]
+      }
+    },
+    "gpu_vs_gpu_comparisons": {
+      "mc_12x_vs_mc_matched_top1": {
+        "n": 82,
+        "mean_diff": 0.24471544715447155,
+        "median_diff": 0.16666666666666663,
+        "bootstrap_ci95": [
+          0.17886178861788618,
+          0.31056910569105695
+        ],
+        "wins": 50,
+        "ties": 20,
+        "losses": 12,
+        "sign_p": 1.2143807700186297e-06,
+        "wilcoxon_p": 1.3159821539997302e-08,
+        "wilcoxon_pratt_p": 2.9071622909315894e-08
+      },
+      "csa_vs_mc_matched_top1": {
+        "n": 82,
+        "mean_diff": 0.04796747967479674,
+        "median_diff": 0.0,
+        "bootstrap_ci95": [
+          0.017073170731707315,
+          0.08089430894308944
+        ],
+        "wins": 38,
+        "ties": 24,
+        "losses": 20,
+        "sign_p": 0.024746035842440804,
+        "wilcoxon_p": 0.0021260119198617308,
+        "wilcoxon_pratt_p": 0.004103314821051859
+      },
+      "csa_vs_lga_matched_top1": {
+        "n": 82,
+        "mean_diff": 0.0483739837398374,
+        "median_diff": 0.0,
+        "bootstrap_ci95": [
+          0.019512195121951216,
+          0.07968495934959337
+        ],
+        "wins": 35,
+        "ties": 28,
+        "losses": 19,
+        "sign_p": 0.04022356409571669,
+        "wilcoxon_p": 0.0041484725639949725,
+        "wilcoxon_pratt_p": 0.00857853600751585
+      }
+    }
+  },
+  "dev_per_node_shard": [
+    {
+      "source_file": "/home/jaemin/.gemini/antigravity-cli/brain/e45ef61f-f5fc-437e-8816-ef57523cddb7/scratch/search_policy_rebh_2026-12-07/panel_v2_100plus/gpu_dev_half0.json",
+      "summary": {
+        "environments": [
+          {
+            "hostname": "server3",
+            "slurm_job_id": "2479",
+            "device_ordinal": 0,
+            "nvidia_smi": "0, NVIDIA GeForce RTX 5070 Ti, 595.99.02, 16303 MiB, 12.0",
+            "doctor_smoke": {
+              "schema": "fd-doctor-v1",
+              "version": "0.1.0",
+              "source_revision": null,
+              "os": "linux",
+              "arch": "x86_64",
+              "cpu_threads": 4,
+              "cpu_threads_source": "slurm-cpus-per-task",
+              "cuda_compiled": true,
+              "ptx": {
+                "sha256": "b03b3db684e27435196aa659b7bf74786d2a47c32f57dd4fb72531dc2192a971",
+                "target": "sm_75",
+                "isa": "7.0"
+              },
+              "discovery": "discovered",
+              "devices": [
+                {
+                  "ordinal": 0,
+                  "name": "NVIDIA GeForce RTX 5070 Ti",
+                  "compute_capability": [
+                    12,
+                    0
+                  ],
+                  "driver_api_version": 13020,
+                  "total_memory_bytes": 16611278848,
+                  "multiprocessors": 70,
+                  "warp_size": 32,
+                  "target_status": "compatible_unqualified",
+                  "max_threads_per_block": 1024,
+                  "max_block_x": 1024,
+                  "max_grid_x": 2147483647,
+                  "max_grid_y": 65535,
+                  "max_shared_bytes": 49152,
+                  "multiprocessor_limits": {
+                    "max_threads_per_sm": 1536,
+                    "max_blocks_per_sm": 24,
+                    "shared_bytes_per_sm": 102400,
+                    "registers_per_sm": 65536
+                  }
+                }
+              ],
+              "selected_ordinal": 0,
+              "module_load": "loaded",
+              "pair_smoke": "passed",
+              "build_operations": [
+                "score-complex cpu direct \u2014 vina, vinardo, ad4, ferrum-s0, ferrum-s1, ferrum-s2",
+                "score-complex cpu grid \u2014 vina, vinardo, ad4",
+                "score-complex cuda direct \u2014 vina, vinardo, ad4, ferrum-s0",
+                "score-complex cuda grid \u2014 vina, vinardo",
+                "minimize cpu direct \u2014 vina, vinardo, ad4, ferrum-s0, ferrum-s1, ferrum-s2",
+                "minimize cpu grid \u2014 vina, vinardo",
+                "minimize cuda grid \u2014 vina, vinardo",
+                "dock cpu grid \u2014 vina, vinardo",
+                "dock cuda grid \u2014 vina, vinardo",
+                "screen cpu grid \u2014 vina, vinardo",
+                "screen cuda grid \u2014 vina, vinardo",
+                "ensemble cpu grid \u2014 vina (grid search with declared CPU direct ranking)",
+                "ensemble cuda grid \u2014 vina (grid search with declared CPU direct ranking)",
+                "research API cpu grid \u2014 vina, vinardo",
+                "research API cuda grid \u2014 vina, vinardo"
+              ],
+              "problem": null
+            },
+            "cli_sha256": "d790930fc6e55989d99039956ffb3648ae9f1e482d2379878ff27df6820bc6b1",
+            "targets_count": 41,
+            "seeds": [
+              42,
+              43,
+              44,
+              45,
+              46,
+              47,
+              48,
+              49,
+              50,
+              51,
+              52,
+              53,
+              54,
+              55,
+              56,
+              57,
+              58,
+              59,
+              60,
+              61,
+              62,
+              63,
+              64,
+              65,
+              66,
+              67,
+              68,
+              69,
+              70,
+              71
+            ]
+          }
+        ],
+        "chosen_lga_mc_steps": [
+          66
+        ],
+        "n_targets": 41,
+        "targets": [
+          "10gs",
+          "1add",
+          "1az8",
+          "1bzc",
+          "1c84",
+          "1ecv",
+          "1epp",
+          "1epr",
+          "1g54",
+          "1h1p",
+          "1h1s",
+          "1hsg",
+          "1jla",
+          "1k1i",
+          "1ljt",
+          "1lpz",
+          "1mts",
+          "1n2v",
+          "1odw",
+          "1r1h",
+          "1swe",
+          "1tlp",
+          "1u72",
+          "1x7j",
+          "1xjd",
+          "1xow",
+          "1xur",
+          "1ydt",
+          "1zgy",
+          "2p16",
+          "2q92",
+          "3cho",
+          "3ckz",
+          "3eqr",
+          "3n9s",
+          "3nhl",
+          "4cwn",
+          "4hwo",
+          "4iqk",
+          "5auz",
+          "5dkc"
+        ],
+        "arm_stats": {
+          "cuda_mc_matched_eval": {
+            "cpu_comparator": "mc-chains-v1",
+            "n_targets": 41,
+            "total_runs": 1230,
+            "total_failures": 0,
+            "mean_direct_top1": 0.2967479674796748,
+            "direct_top1_boot_ci95": [
+              0.2040650406504065,
+              0.39595528455284523
+            ],
+            "mean_direct_top9": 0.3991869918699187,
+            "mean_med_reported_vina_kcal": -8.23404863414634,
+            "mean_total_evaluations": 31859.751219512196,
+            "total_batch_wall_s": 39.352323451137636,
+            "mean_amortized_wall_ms": 31.993758903363933,
+            "ligands_per_hour": 112521.94563551218,
+            "retained_poses_per_sec": 280.6441661243443,
+            "first_result_latency_samples": 8,
+            "median_first_result_latency_s": 0.7165517605026253,
+            "mean_first_result_latency_s": 0.7766283658856992,
+            "aggregate_wall_speedup_vs_cpu_search_sel": 10.584225295417951,
+            "aggregate_search_only_speedup": 30.267702732722913,
+            "aggregate_wall_speedup_vs_cpu_prepared": 10.997597742312944,
+            "mean_gpu_search_ms": 11.18780487804878,
+            "median_target_speedup_vs_cpu_search_sel": 7.743003060229805,
+            "paired_direct_top1_vs_cpu": {
+              "n": 41,
+              "mean_diff": -0.025203252032520322,
+              "median_diff": 0.0,
+              "bootstrap_ci95": [
+                -0.05284552845528455,
+                -0.0008130081300812932
+              ],
+              "wins": 9,
+              "ties": 17,
+              "losses": 15,
+              "sign_p": 0.30745625495910645,
+              "wilcoxon_p": 0.12540259156184935,
+              "wilcoxon_pratt_p": 0.15891632946101697
+            },
+            "paired_reported_vina_vs_cpu": {
+              "n": 41,
+              "mean_diff": 0.04620768382857473,
+              "median_diff": 0.006104468136381769,
+              "bootstrap_ci95": [
+                -0.004966931952316925,
+                0.11404959152778346
+              ],
+              "wins": 15,
+              "ties": 0,
+              "losses": 26,
+              "sign_p": 0.11727520595741225,
+              "wilcoxon_p": 0.10577401981299772,
+              "wilcoxon_pratt_p": 0.10577401981299772
+            },
+            "cuda_kernels": [
+              "rust"
+            ],
+            "cuda_mappings": [
+              "warp-per-chain"
+            ],
+            "ptx_sha256s": [
+              "b03b3db684e27435196aa659b7bf74786d2a47c32f57dd4fb72531dc2192a971"
+            ]
+          },
+          "cuda_csa_matched_eval": {
+            "cpu_comparator": "csa-v1",
+            "n_targets": 41,
+            "total_runs": 1230,
+            "total_failures": 0,
+            "mean_direct_top1": 0.3341463414634146,
+            "direct_top1_boot_ci95": [
+              0.23658536585365852,
+              0.4414634146341464
+            ],
+            "mean_direct_top9": 0.4626016260162602,
+            "mean_med_reported_vina_kcal": -8.347139280487804,
+            "mean_total_evaluations": 33564.52682926829,
+            "total_batch_wall_s": 443.20775282982504,
+            "mean_amortized_wall_ms": 360.3315063657114,
+            "ligands_per_hour": 9990.799961705958,
+            "retained_poses_per_sec": 20.913442828602648,
+            "first_result_latency_samples": 8,
+            "median_first_result_latency_s": 0.8441574219905306,
+            "mean_first_result_latency_s": 1.0145431063720025,
+            "aggregate_wall_speedup_vs_cpu_search_sel": 0.9529101034186138,
+            "aggregate_search_only_speedup": 1.008789656015355,
+            "aggregate_wall_speedup_vs_cpu_prepared": 0.984874390161223,
+            "mean_gpu_search_ms": 340.3717821138211,
+            "median_target_speedup_vs_cpu_search_sel": 0.7341173526947747,
+            "paired_direct_top1_vs_cpu": {
+              "n": 41,
+              "mean_diff": 0.017886178861788615,
+              "median_diff": 0.0,
+              "bootstrap_ci95": [
+                -0.013008130081300822,
+                0.05121951219512194
+              ],
+              "wins": 16,
+              "ties": 14,
+              "losses": 11,
+              "sign_p": 0.44206833839416504,
+              "wilcoxon_p": 0.24812752278502426,
+              "wilcoxon_pratt_p": 0.27145779853559704
+            },
+            "paired_reported_vina_vs_cpu": {
+              "n": 41,
+              "mean_diff": -0.0732249212317399,
+              "median_diff": -0.0007829859860137844,
+              "bootstrap_ci95": [
+                -0.1531063320398046,
+                -0.00968729718494924
+              ],
+              "wins": 21,
+              "ties": 0,
+              "losses": 20,
+              "sign_p": 1.0,
+              "wilcoxon_p": 0.13050103672776459,
+              "wilcoxon_pratt_p": 0.13050103672776459
+            },
+            "cuda_kernels": [
+              "rust"
+            ],
+            "cuda_mappings": [
+              "warp-per-pose"
+            ],
+            "ptx_sha256s": [
+              "b03b3db684e27435196aa659b7bf74786d2a47c32f57dd4fb72531dc2192a971"
+            ]
+          },
+          "cuda_lga_matched_eval": {
+            "cpu_comparator": "lga-v1",
+            "n_targets": 41,
+            "total_runs": 1230,
+            "total_failures": 0,
+            "mean_direct_top1": 0.2926829268292683,
+            "direct_top1_boot_ci95": [
+              0.20325203252032523,
+              0.3902439024390244
+            ],
+            "mean_direct_top9": 0.42032520325203254,
+            "mean_med_reported_vina_kcal": -8.184833243902439,
+            "mean_total_evaluations": 30382.067479674803,
+            "total_batch_wall_s": 1579.035746950074,
+            "mean_amortized_wall_ms": 1283.7688999594097,
+            "ligands_per_hour": 2804.243037912684,
+            "retained_poses_per_sec": 7.01060759478171,
+            "first_result_latency_samples": 8,
+            "median_first_result_latency_s": 1.837580983992666,
+            "mean_first_result_latency_s": 2.284860628991737,
+            "aggregate_wall_speedup_vs_cpu_search_sel": 0.4312766612772142,
+            "aggregate_search_only_speedup": 0.4382240041014911,
+            "aggregate_wall_speedup_vs_cpu_prepared": 0.443253152167004,
+            "mean_gpu_search_ms": 1263.4167910569106,
+            "median_target_speedup_vs_cpu_search_sel": 0.29144890239185056,
+            "paired_direct_top1_vs_cpu": {
+              "n": 41,
+              "mean_diff": -0.01788617886178862,
+              "median_diff": 0.0,
+              "bootstrap_ci95": [
+                -0.056097560975609764,
+                0.016260162601626008
+              ],
+              "wins": 15,
+              "ties": 11,
+              "losses": 15,
+              "sign_p": 1.0,
+              "wilcoxon_p": 0.6804361457663829,
+              "wilcoxon_pratt_p": 0.7932491950013327
+            },
+            "paired_reported_vina_vs_cpu": {
+              "n": 41,
+              "mean_diff": 0.12694205176530485,
+              "median_diff": 0.014091637558003356,
+              "bootstrap_ci95": [
+                0.020116979211671326,
+                0.2581839109444825
+              ],
+              "wins": 13,
+              "ties": 0,
+              "losses": 28,
+              "sign_p": 0.027533155829587486,
+              "wilcoxon_p": 0.043748469753154495,
+              "wilcoxon_pratt_p": 0.043748469753154495
+            },
+            "cuda_kernels": [
+              "rust"
+            ],
+            "cuda_mappings": [
+              "warp-per-pose"
+            ],
+            "ptx_sha256s": [
+              "b03b3db684e27435196aa659b7bf74786d2a47c32f57dd4fb72531dc2192a971"
+            ]
+          },
+          "cuda_mc_12x_budget": {
+            "cpu_comparator": "mc-chains-v1",
+            "n_targets": 41,
+            "total_runs": 1230,
+            "total_failures": 0,
+            "mean_direct_top1": 0.5422764227642277,
+            "direct_top1_boot_ci95": [
+              0.4056910569105691,
+              0.6764227642276422
+            ],
+            "mean_direct_top9": 0.708130081300813,
+            "mean_med_reported_vina_kcal": -8.834679341463415,
+            "mean_total_evaluations": 380886.56260162604,
+            "total_batch_wall_s": 162.9972639711341,
+            "mean_amortized_wall_ms": 132.51810078953991,
+            "ligands_per_hour": 27166.100167081175,
+            "retained_poses_per_sec": 67.91525041770294,
+            "first_result_latency_samples": 0,
+            "median_first_result_latency_s": null,
+            "mean_first_result_latency_s": null,
+            "aggregate_wall_speedup_vs_cpu_search_sel": 2.5553426306515323,
+            "aggregate_search_only_speedup": 3.004728392808023,
+            "aggregate_wall_speedup_vs_cpu_prepared": 2.655142871708835,
+            "mean_gpu_search_ms": 112.69875609756097,
+            "median_target_speedup_vs_cpu_search_sel": 1.8956210619604834,
+            "paired_direct_top1_vs_cpu": {
+              "n": 41,
+              "mean_diff": 0.22032520325203253,
+              "median_diff": 0.06666666666666667,
+              "bootstrap_ci95": [
+                0.13902439024390245,
+                0.3048983739837396
+              ],
+              "wins": 27,
+              "ties": 10,
+              "losses": 4,
+              "sign_p": 3.39532271027565e-05,
+              "wilcoxon_p": 4.553198238238209e-05,
+              "wilcoxon_pratt_p": 2.438479041516457e-05
+            },
+            "paired_reported_vina_vs_cpu": {
+              "n": 41,
+              "mean_diff": -0.5544230234884985,
+              "median_diff": -0.3393193302176556,
+              "bootstrap_ci95": [
+                -0.7335185550456367,
+                -0.3842612546006
+              ],
+              "wins": 40,
+              "ties": 0,
+              "losses": 1,
+              "sign_p": 3.8198777474462986e-11,
+              "wilcoxon_p": 9.094947017729282e-12,
+              "wilcoxon_pratt_p": 9.094947017729282e-12
+            },
+            "cuda_kernels": [
+              "rust"
+            ],
+            "cuda_mappings": [
+              "warp-per-chain"
+            ],
+            "ptx_sha256s": [
+              "b03b3db684e27435196aa659b7bf74786d2a47c32f57dd4fb72531dc2192a971"
+            ]
+          }
+        },
+        "gpu_vs_gpu_comparisons": {
+          "mc_12x_vs_mc_matched_top1": {
+            "n": 41,
+            "mean_diff": 0.24552845528455283,
+            "median_diff": 0.16666666666666663,
+            "bootstrap_ci95": [
+              0.1585365853658537,
+              0.3357723577235773
+            ],
+            "wins": 25,
+            "ties": 13,
+            "losses": 3,
+            "sign_p": 2.744048833847046e-05,
+            "wilcoxon_p": 3.3831644327758806e-05,
+            "wilcoxon_pratt_p": 1.816361625982679e-05
+          },
+          "csa_vs_mc_matched_top1": {
+            "n": 41,
+            "mean_diff": 0.03739837398373984,
+            "median_diff": 0.0,
+            "bootstrap_ci95": [
+              -0.008130081300813012,
+              0.08699186991869919
+            ],
+            "wins": 19,
+            "ties": 13,
+            "losses": 9,
+            "sign_p": 0.08715855330228806,
+            "wilcoxon_p": 0.06318903700861805,
+            "wilcoxon_pratt_p": 0.05328622347424875
+          },
+          "csa_vs_lga_matched_top1": {
+            "n": 41,
+            "mean_diff": 0.041463414634146344,
+            "median_diff": 0.0,
+            "bootstrap_ci95": [
+              0.0032520325203252054,
+              0.0910569105691057
+            ],
+            "wins": 16,
+            "ties": 15,
+            "losses": 10,
+            "sign_p": 0.32693958282470703,
+            "wilcoxon_p": 0.1731170449976166,
+            "wilcoxon_pratt_p": 0.18955689909456797
+          }
+        }
+      }
+    },
+    {
+      "source_file": "/home/jaemin/.gemini/antigravity-cli/brain/e45ef61f-f5fc-437e-8816-ef57523cddb7/scratch/search_policy_rebh_2026-12-07/panel_v2_100plus/gpu_dev_half1.json",
+      "summary": {
+        "environments": [
+          {
+            "hostname": "server1",
+            "slurm_job_id": "2480",
+            "device_ordinal": 0,
+            "nvidia_smi": "0, NVIDIA GeForce RTX 4070 Ti SUPER, 595.99.02, 16376 MiB, 8.9",
+            "doctor_smoke": {
+              "schema": "fd-doctor-v1",
+              "version": "0.1.0",
+              "source_revision": null,
+              "os": "linux",
+              "arch": "x86_64",
+              "cpu_threads": 4,
+              "cpu_threads_source": "slurm-cpus-per-task",
+              "cuda_compiled": true,
+              "ptx": {
+                "sha256": "b03b3db684e27435196aa659b7bf74786d2a47c32f57dd4fb72531dc2192a971",
+                "target": "sm_75",
+                "isa": "7.0"
+              },
+              "discovery": "discovered",
+              "devices": [
+                {
+                  "ordinal": 0,
+                  "name": "NVIDIA GeForce RTX 4070 Ti SUPER",
+                  "compute_capability": [
+                    8,
+                    9
+                  ],
+                  "driver_api_version": 13020,
+                  "total_memory_bytes": 16719872000,
+                  "multiprocessors": 66,
+                  "warp_size": 32,
+                  "target_status": "compatible_unqualified",
+                  "max_threads_per_block": 1024,
+                  "max_block_x": 1024,
+                  "max_grid_x": 2147483647,
+                  "max_grid_y": 65535,
+                  "max_shared_bytes": 49152,
+                  "multiprocessor_limits": {
+                    "max_threads_per_sm": 1536,
+                    "max_blocks_per_sm": 24,
+                    "shared_bytes_per_sm": 102400,
+                    "registers_per_sm": 65536
+                  }
+                }
+              ],
+              "selected_ordinal": 0,
+              "module_load": "loaded",
+              "pair_smoke": "passed",
+              "build_operations": [
+                "score-complex cpu direct \u2014 vina, vinardo, ad4, ferrum-s0, ferrum-s1, ferrum-s2",
+                "score-complex cpu grid \u2014 vina, vinardo, ad4",
+                "score-complex cuda direct \u2014 vina, vinardo, ad4, ferrum-s0",
+                "score-complex cuda grid \u2014 vina, vinardo",
+                "minimize cpu direct \u2014 vina, vinardo, ad4, ferrum-s0, ferrum-s1, ferrum-s2",
+                "minimize cpu grid \u2014 vina, vinardo",
+                "minimize cuda grid \u2014 vina, vinardo",
+                "dock cpu grid \u2014 vina, vinardo",
+                "dock cuda grid \u2014 vina, vinardo",
+                "screen cpu grid \u2014 vina, vinardo",
+                "screen cuda grid \u2014 vina, vinardo",
+                "ensemble cpu grid \u2014 vina (grid search with declared CPU direct ranking)",
+                "ensemble cuda grid \u2014 vina (grid search with declared CPU direct ranking)",
+                "research API cpu grid \u2014 vina, vinardo",
+                "research API cuda grid \u2014 vina, vinardo"
+              ],
+              "problem": null
+            },
+            "cli_sha256": "d790930fc6e55989d99039956ffb3648ae9f1e482d2379878ff27df6820bc6b1",
+            "targets_count": 41,
+            "seeds": [
+              42,
+              43,
+              44,
+              45,
+              46,
+              47,
+              48,
+              49,
+              50,
+              51,
+              52,
+              53,
+              54,
+              55,
+              56,
+              57,
+              58,
+              59,
+              60,
+              61,
+              62,
+              63,
+              64,
+              65,
+              66,
+              67,
+              68,
+              69,
+              70,
+              71
+            ]
+          }
+        ],
+        "chosen_lga_mc_steps": [
+          66
+        ],
+        "n_targets": 41,
+        "targets": [
+          "1c83",
+          "1c86",
+          "1elb",
+          "1etr",
+          "1f0r",
+          "1g48",
+          "1h1q",
+          "1hpx",
+          "1if7",
+          "1k1n",
+          "1m2q",
+          "1mtv",
+          "1ppc",
+          "1stp",
+          "1t40",
+          "1t5z",
+          "1tmn",
+          "1tow",
+          "1tt1",
+          "1v0p",
+          "1x7b",
+          "1x7r",
+          "1ygc",
+          "1yp6",
+          "1zaj",
+          "2p93",
+          "2p98",
+          "3dpe",
+          "3f8y",
+          "3ptb",
+          "3s0n",
+          "4at5",
+          "4b7p",
+          "4er1",
+          "4hwp",
+          "4oiv",
+          "4qjc",
+          "4rsy",
+          "5av3",
+          "5er1",
+          "5eu1"
+        ],
+        "arm_stats": {
+          "cuda_mc_matched_eval": {
+            "cpu_comparator": "mc-chains-v1",
+            "n_targets": 41,
+            "total_runs": 1230,
+            "total_failures": 0,
+            "mean_direct_top1": 0.3016260162601626,
+            "direct_top1_boot_ci95": [
+              0.2089430894308943,
+              0.4024390243902439
+            ],
+            "mean_direct_top9": 0.4040650406504065,
+            "mean_med_reported_vina_kcal": -7.894259780487805,
+            "mean_total_evaluations": 31869.251219512196,
+            "total_batch_wall_s": 37.26774078811286,
+            "mean_amortized_wall_ms": 30.29897625049826,
+            "ligands_per_hour": 118815.89563412391,
+            "retained_poses_per_sec": 296.100589052068,
+            "first_result_latency_samples": 8,
+            "median_first_result_latency_s": 0.72831851549563,
+            "mean_first_result_latency_s": 0.8131298287407844,
+            "aggregate_wall_speedup_vs_cpu_search_sel": 11.010706847646794,
+            "aggregate_search_only_speedup": 29.466046868591118,
+            "aggregate_wall_speedup_vs_cpu_prepared": 11.454428589354157,
+            "mean_gpu_search_ms": 11.321951219512197,
+            "median_target_speedup_vs_cpu_search_sel": 8.1986728974431,
+            "paired_direct_top1_vs_cpu": {
+              "n": 41,
+              "mean_diff": -0.03414634146341464,
+              "median_diff": -0.033333333333333326,
+              "bootstrap_ci95": [
+                -0.06016260162601626,
+                -0.008943089430894311
+              ],
+              "wins": 10,
+              "ties": 8,
+              "losses": 23,
+              "sign_p": 0.03508203336969018,
+              "wilcoxon_p": 0.016431966192723815,
+              "wilcoxon_pratt_p": 0.015381915757943752
+            },
+            "paired_reported_vina_vs_cpu": {
+              "n": 41,
+              "mean_diff": 0.08738408126607199,
+              "median_diff": 0.026196868278593577,
+              "bootstrap_ci95": [
+                0.027708943962397592,
+                0.1575655882373923
+              ],
+              "wins": 12,
+              "ties": 0,
+              "losses": 29,
+              "sign_p": 0.011507789735333063,
+              "wilcoxon_p": 0.001459773243368545,
+              "wilcoxon_pratt_p": 0.001459773243368545
+            },
+            "cuda_kernels": [
+              "rust"
+            ],
+            "cuda_mappings": [
+              "warp-per-chain"
+            ],
+            "ptx_sha256s": [
+              "b03b3db684e27435196aa659b7bf74786d2a47c32f57dd4fb72531dc2192a971"
+            ]
+          },
+          "cuda_csa_matched_eval": {
+            "cpu_comparator": "csa-v1",
+            "n_targets": 41,
+            "total_runs": 1230,
+            "total_failures": 0,
+            "mean_direct_top1": 0.36016260162601627,
+            "direct_top1_boot_ci95": [
+              0.25609756097560976,
+              0.4691056910569106
+            ],
+            "mean_direct_top9": 0.49756097560975615,
+            "mean_med_reported_vina_kcal": -8.094004231707318,
+            "mean_total_evaluations": 33631.07235772358,
+            "total_batch_wall_s": 445.9969665539684,
+            "mean_amortized_wall_ms": 362.5991597999743,
+            "ligands_per_hour": 9928.318648024224,
+            "retained_poses_per_sec": 21.551716089613556,
+            "first_result_latency_samples": 8,
+            "median_first_result_latency_s": 0.8111992915219162,
+            "mean_first_result_latency_s": 0.8827366183759295,
+            "aggregate_wall_speedup_vs_cpu_search_sel": 0.9172203775258168,
+            "aggregate_search_only_speedup": 0.9641180589746324,
+            "aggregate_wall_speedup_vs_cpu_prepared": 0.9480881721441781,
+            "mean_gpu_search_ms": 344.96121626016264,
+            "median_target_speedup_vs_cpu_search_sel": 0.8371665343709224,
+            "paired_direct_top1_vs_cpu": {
+              "n": 41,
+              "mean_diff": 0.0048780487804878075,
+              "median_diff": 0.0,
+              "bootstrap_ci95": [
+                -0.027642276422764234,
+                0.031707317073170746
+              ],
+              "wins": 17,
+              "ties": 16,
+              "losses": 8,
+              "sign_p": 0.10775214433670044,
+              "wilcoxon_p": 0.20894562465104904,
+              "wilcoxon_pratt_p": 0.11232365313987945
+            },
+            "paired_reported_vina_vs_cpu": {
+              "n": 41,
+              "mean_diff": -0.034984278698819544,
+              "median_diff": 3.437365822378524e-05,
+              "bootstrap_ci95": [
+                -0.11875132894975075,
+                0.03203083547403487
+              ],
+              "wins": 18,
+              "ties": 0,
+              "losses": 23,
+              "sign_p": 0.5327092552361137,
+              "wilcoxon_p": 0.7291827946046396,
+              "wilcoxon_pratt_p": 0.7291827946046396
+            },
+            "cuda_kernels": [
+              "rust"
+            ],
+            "cuda_mappings": [
+              "warp-per-pose"
+            ],
+            "ptx_sha256s": [
+              "b03b3db684e27435196aa659b7bf74786d2a47c32f57dd4fb72531dc2192a971"
+            ]
+          },
+          "cuda_lga_matched_eval": {
+            "cpu_comparator": "lga-v1",
+            "n_targets": 41,
+            "total_runs": 1230,
+            "total_failures": 0,
+            "mean_direct_top1": 0.30487804878048774,
+            "direct_top1_boot_ci95": [
+              0.2130081300813008,
+              0.40325203252032515
+            ],
+            "mean_direct_top9": 0.4300813008130082,
+            "mean_med_reported_vina_kcal": -7.930058439024391,
+            "mean_total_evaluations": 30330.902439024398,
+            "total_batch_wall_s": 1555.7754169157706,
+            "mean_amortized_wall_ms": 1264.858062533147,
+            "ligands_per_hour": 2846.1691526005975,
+            "retained_poses_per_sec": 7.115422881501494,
+            "first_result_latency_samples": 8,
+            "median_first_result_latency_s": 1.6581969230028335,
+            "mean_first_result_latency_s": 1.8773392028815579,
+            "aggregate_wall_speedup_vs_cpu_search_sel": 0.36987972487622534,
+            "aggregate_search_only_speedup": 0.37520312179312504,
+            "aggregate_wall_speedup_vs_cpu_prepared": 0.38063572277222885,
+            "mean_gpu_search_ms": 1246.9122056910567,
+            "median_target_speedup_vs_cpu_search_sel": 0.3203756973589383,
+            "paired_direct_top1_vs_cpu": {
+              "n": 41,
+              "mean_diff": -0.019512195121951223,
+              "median_diff": 0.0,
+              "bootstrap_ci95": [
+                -0.05284552845528456,
+                0.014634146341463412
+              ],
+              "wins": 12,
+              "ties": 11,
+              "losses": 18,
+              "sign_p": 0.36159460805356514,
+              "wilcoxon_p": 0.16133035948577812,
+              "wilcoxon_pratt_p": 0.18561176973935645
+            },
+            "paired_reported_vina_vs_cpu": {
+              "n": 41,
+              "mean_diff": 0.0528062631947829,
+              "median_diff": 0.00017932033608225595,
+              "bootstrap_ci95": [
+                -0.05060135060622958,
+                0.17375942973963546
+              ],
+              "wins": 14,
+              "ties": 0,
+              "losses": 27,
+              "sign_p": 0.05958388801809633,
+              "wilcoxon_p": 0.1713503034607129,
+              "wilcoxon_pratt_p": 0.1713503034607129
+            },
+            "cuda_kernels": [
+              "rust"
+            ],
+            "cuda_mappings": [
+              "warp-per-pose"
+            ],
+            "ptx_sha256s": [
+              "b03b3db684e27435196aa659b7bf74786d2a47c32f57dd4fb72531dc2192a971"
+            ]
+          },
+          "cuda_mc_12x_budget": {
+            "cpu_comparator": "mc-chains-v1",
+            "n_targets": 41,
+            "total_runs": 1230,
+            "total_failures": 0,
+            "mean_direct_top1": 0.5455284552845528,
+            "direct_top1_boot_ci95": [
+              0.4146341463414635,
+              0.6756097560975609
+            ],
+            "mean_direct_top9": 0.7642276422764227,
+            "mean_med_reported_vina_kcal": -8.571671829268292,
+            "mean_total_evaluations": 381160.76991869917,
+            "total_batch_wall_s": 162.5497789660003,
+            "mean_amortized_wall_ms": 132.15429184227668,
+            "ligands_per_hour": 27240.886011454877,
+            "retained_poses_per_sec": 68.10221502863719,
+            "first_result_latency_samples": 0,
+            "median_first_result_latency_s": null,
+            "mean_first_result_latency_s": null,
+            "aggregate_wall_speedup_vs_cpu_search_sel": 2.5244215729006285,
+            "aggregate_search_only_speedup": 2.8945281227277615,
+            "aggregate_wall_speedup_vs_cpu_prepared": 2.6261535282265034,
+            "mean_gpu_search_ms": 115.25648780487806,
+            "median_target_speedup_vs_cpu_search_sel": 2.0634843654820605,
+            "paired_direct_top1_vs_cpu": {
+              "n": 41,
+              "mean_diff": 0.2097560975609756,
+              "median_diff": 0.09999999999999998,
+              "bootstrap_ci95": [
+                0.12439024390243901,
+                0.29756097560975614
+              ],
+              "wins": 25,
+              "ties": 9,
+              "losses": 7,
+              "sign_p": 0.0021024015732109547,
+              "wilcoxon_p": 0.00021242196724914798,
+              "wilcoxon_pratt_p": 0.0002749098654762255
+            },
+            "paired_reported_vina_vs_cpu": {
+              "n": 41,
+              "mean_diff": -0.5900279675144159,
+              "median_diff": -0.4266589550489144,
+              "bootstrap_ci95": [
+                -0.7860478345371068,
+                -0.41025000884657065
+              ],
+              "wins": 39,
+              "ties": 0,
+              "losses": 2,
+              "sign_p": 7.839844329282641e-10,
+              "wilcoxon_p": 4.547473508864641e-12,
+              "wilcoxon_pratt_p": 4.547473508864641e-12
+            },
+            "cuda_kernels": [
+              "rust"
+            ],
+            "cuda_mappings": [
+              "warp-per-chain"
+            ],
+            "ptx_sha256s": [
+              "b03b3db684e27435196aa659b7bf74786d2a47c32f57dd4fb72531dc2192a971"
+            ]
+          }
+        },
+        "gpu_vs_gpu_comparisons": {
+          "mc_12x_vs_mc_matched_top1": {
+            "n": 41,
+            "mean_diff": 0.24390243902439024,
+            "median_diff": 0.16666666666666663,
+            "bootstrap_ci95": [
+              0.15040650406504066,
+              0.34227642276422765
+            ],
+            "wins": 25,
+            "ties": 7,
+            "losses": 9,
+            "sign_p": 0.00904118549078703,
+            "wilcoxon_p": 8.980479139646622e-05,
+            "wilcoxon_pratt_p": 0.0002115122295117137
+          },
+          "csa_vs_mc_matched_top1": {
+            "n": 41,
+            "mean_diff": 0.058536585365853655,
+            "median_diff": 0.0,
+            "bootstrap_ci95": [
+              0.018678861788617898,
+              0.10243902439024391
+            ],
+            "wins": 19,
+            "ties": 11,
+            "losses": 11,
+            "sign_p": 0.20048842206597334,
+            "wilcoxon_p": 0.005800376230595349,
+            "wilcoxon_pratt_p": 0.01967919919686677
+          },
+          "csa_vs_lga_matched_top1": {
+            "n": 41,
+            "mean_diff": 0.055284552845528454,
+            "median_diff": 0.0,
+            "bootstrap_ci95": [
+              0.013008130081300808,
+              0.09756097560975607
+            ],
+            "wins": 19,
+            "ties": 13,
+            "losses": 9,
+            "sign_p": 0.08715855330228806,
+            "wilcoxon_p": 0.01386162291552231,
+            "wilcoxon_pratt_p": 0.022499467135856155
+          }
+        }
+      }
+    }
+  ],
+  "held_out_combined": null
+}

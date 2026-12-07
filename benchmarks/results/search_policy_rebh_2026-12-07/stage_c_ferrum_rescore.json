@@ -1,0 +1,2862 @@
+{
+  "title": "Stage C FerrumScore S0/S1/S2 Diagnostic Rescoring on Panel v1 Dev (Top-K Reranking)",
+  "diagnostic_disclaimers": [
+    "Diagnostic only: scorers (Vina, ferrum-s0, ferrum-s1, ferrum-s2) are on incompatible scales and non-comparable energy units.",
+    "ferrum-s1 and ferrum-s2 are CPU direct only.",
+    "ferrum-s2 uses uncalibrated synthetic regression parameters (crates/fd-cli/tests/data/ferrum_s2_synthetic_parameters.json).",
+    "Targets failing closed on unsupported chemistry/metals remain explicitly in the 24-target denominator (counts reported separately and with unsupported=0 in full-24 rates).",
+    "Candidate coordinates serialized via temporary %8.3f PDBQT (~0.0005 A per-axis coordinate rounding vs raw FP64 JSONL coordinates)."
+  ],
+  "n_dev_targets": 24,
+  "n_supported": 21,
+  "n_unsupported": 3,
+  "supported_targets": [
+    "10gs",
+    "1az8",
+    "1c83",
+    "1c86",
+    "1elb",
+    "1epr",
+    "1etr",
+    "1h1p",
+    "1h1q",
+    "1hpx",
+    "1hsg",
+    "1jla",
+    "1k1i",
+    "1ppc",
+    "1stp",
+    "1t5z",
+    "1v0p",
+    "1x7j",
+    "1xow",
+    "2p16",
+    "4er1"
+  ],
+  "unsupported_targets": {
+    "1if7": {
+      "target": "1if7",
+      "s0_rc": 2,
+      "s1_rc": 2,
+      "s2_rc": 2,
+      "s0_err": "error: FerrumScore S0 unsupported prepared element or metal",
+      "s1_err": "error: FerrumScore S0 unsupported prepared element or metal",
+      "s2_err": "error: FerrumScore S0 unsupported prepared element or metal",
+      "counts": {
+        "rec_rings": 46,
+        "lig_rings": 3,
+        "rec_charges": 63,
+        "lig_charges": 0,
+        "lig_halogens": 0
+      }
+    },
+    "1tlp": {
+      "target": "1tlp",
+      "s0_rc": 2,
+      "s1_rc": 2,
+      "s2_rc": 2,
+      "s0_err": "error: FerrumScore S0 unsupported prepared element or metal",
+      "s1_err": "error: FerrumScore S0 unsupported prepared element or metal",
+      "s2_err": "error: FerrumScore S0 unsupported prepared element or metal",
+      "counts": {
+        "rec_rings": 52,
+        "lig_rings": 2,
+        "rec_charges": 55,
+        "lig_charges": 0,
+        "lig_halogens": 0
+      }
+    },
+    "3ptb": {
+      "target": "3ptb",
+      "s0_rc": 2,
+      "s1_rc": 2,
+      "s2_rc": 2,
+      "s0_err": "error: FerrumScore S0 unsupported prepared element or metal",
+      "s1_err": "error: FerrumScore S0 unsupported prepared element or metal",
+      "s2_err": "error: FerrumScore S0 unsupported prepared element or metal",
+      "counts": {
+        "rec_rings": 24,
+        "lig_rings": 1,
+        "rec_charges": 27,
+        "lig_charges": 0,
+        "lig_halogens": 0
+      }
+    }
+  },
+  "arm_summaries": {
+    "mc-chains-v1": {
+      "supported_direct_top1": {
+        "vina": 0.3380952380952381,
+        "ferrum-s0": 0.2785714285714286,
+        "ferrum-s1": 0.3357142857142857,
+        "ferrum-s2": 0.33095238095238094,
+        "oracle_topk": 0.38333333333333336
+      },
+      "supported_graph_top1": {
+        "vina": 0.34285714285714286,
+        "ferrum-s0": 0.2785714285714286,
+        "ferrum-s1": 0.34047619047619043,
+        "ferrum-s2": 0.3357142857142857,
+        "oracle_topk": 0.39047619047619053
+      },
+      "full24_direct_top1_unsupported_as_0": {
+        "vina": 0.3354166666666667,
+        "ferrum-s0": 0.24375,
+        "ferrum-s1": 0.29375,
+        "ferrum-s2": 0.2895833333333333,
+        "oracle_topk": 0.38125000000000003
+      },
+      "full24_graph_top1_unsupported_as_0": {
+        "vina": 0.33958333333333335,
+        "ferrum-s0": 0.24375,
+        "ferrum-s1": 0.29791666666666666,
+        "ferrum-s2": 0.29375,
+        "oracle_topk": 0.39166666666666666
+      }
+    },
+    "lga-v1": {
+      "supported_direct_top1": {
+        "vina": 0.33095238095238094,
+        "ferrum-s0": 0.30000000000000004,
+        "ferrum-s1": 0.35000000000000003,
+        "ferrum-s2": 0.35000000000000003,
+        "oracle_topk": 0.4071428571428572
+      },
+      "supported_graph_top1": {
+        "vina": 0.3333333333333333,
+        "ferrum-s0": 0.3047619047619048,
+        "ferrum-s1": 0.35476190476190483,
+        "ferrum-s2": 0.35238095238095246,
+        "oracle_topk": 0.4142857142857143
+      },
+      "full24_direct_top1_unsupported_as_0": {
+        "vina": 0.32916666666666666,
+        "ferrum-s0": 0.2625,
+        "ferrum-s1": 0.30624999999999997,
+        "ferrum-s2": 0.30624999999999997,
+        "oracle_topk": 0.425
+      },
+      "full24_graph_top1_unsupported_as_0": {
+        "vina": 0.3333333333333333,
+        "ferrum-s0": 0.26666666666666666,
+        "ferrum-s1": 0.3104166666666667,
+        "ferrum-s2": 0.30833333333333335,
+        "oracle_topk": 0.4312500000000001
+      }
+    },
+    "csa-v1": {
+      "supported_direct_top1": {
+        "vina": 0.3476190476190476,
+        "ferrum-s0": 0.2857142857142857,
+        "ferrum-s1": 0.32142857142857145,
+        "ferrum-s2": 0.33809523809523806,
+        "oracle_topk": 0.39047619047619053
+      },
+      "supported_graph_top1": {
+        "vina": 0.35238095238095235,
+        "ferrum-s0": 0.29047619047619044,
+        "ferrum-s1": 0.33095238095238094,
+        "ferrum-s2": 0.35000000000000003,
+        "oracle_topk": 0.4
+      },
+      "full24_direct_top1_unsupported_as_0": {
+        "vina": 0.3458333333333334,
+        "ferrum-s0": 0.25,
+        "ferrum-s1": 0.28125,
+        "ferrum-s2": 0.29583333333333334,
+        "oracle_topk": 0.41041666666666665
+      },
+      "full24_graph_top1_unsupported_as_0": {
+        "vina": 0.35000000000000003,
+        "ferrum-s0": 0.25416666666666665,
+        "ferrum-s1": 0.2895833333333333,
+        "ferrum-s2": 0.30624999999999997,
+        "oracle_topk": 0.42291666666666666
+      }
+    },
+    "rebh_noswap": {
+      "supported_direct_top1": {
+        "vina": 0.3380952380952381,
+        "ferrum-s0": 0.2738095238095238,
+        "ferrum-s1": 0.33095238095238094,
+        "ferrum-s2": 0.3261904761904762,
+        "oracle_topk": 0.39047619047619053
+      },
+      "supported_graph_top1": {
+        "vina": 0.3380952380952381,
+        "ferrum-s0": 0.27619047619047615,
+        "ferrum-s1": 0.3333333333333333,
+        "ferrum-s2": 0.32857142857142857,
+        "oracle_topk": 0.3976190476190477
+      },
+      "full24_direct_top1_unsupported_as_0": {
+        "vina": 0.3354166666666667,
+        "ferrum-s0": 0.23958333333333334,
+        "ferrum-s1": 0.28958333333333336,
+        "ferrum-s2": 0.2854166666666667,
+        "oracle_topk": 0.39166666666666666
+      },
+      "full24_graph_top1_unsupported_as_0": {
+        "vina": 0.3354166666666667,
+        "ferrum-s0": 0.2416666666666667,
+        "ferrum-s1": 0.2916666666666667,
+        "ferrum-s2": 0.28750000000000003,
+        "oracle_topk": 0.39999999999999997
+      }
+    },
+    "rebh_swap": {
+      "supported_direct_top1": {
+        "vina": 0.32857142857142857,
+        "ferrum-s0": 0.26428571428571435,
+        "ferrum-s1": 0.3238095238095238,
+        "ferrum-s2": 0.3166666666666667,
+        "oracle_topk": 0.3857142857142857
+      },
+      "supported_graph_top1": {
+        "vina": 0.33095238095238094,
+        "ferrum-s0": 0.26428571428571435,
+        "ferrum-s1": 0.3238095238095238,
+        "ferrum-s2": 0.3166666666666667,
+        "oracle_topk": 0.3952380952380953
+      },
+      "full24_direct_top1_unsupported_as_0": {
+        "vina": 0.32916666666666666,
+        "ferrum-s0": 0.23124999999999998,
+        "ferrum-s1": 0.2833333333333333,
+        "ferrum-s2": 0.27708333333333335,
+        "oracle_topk": 0.38958333333333334
+      },
+      "full24_graph_top1_unsupported_as_0": {
+        "vina": 0.33125,
+        "ferrum-s0": 0.23124999999999998,
+        "ferrum-s1": 0.2833333333333333,
+        "ferrum-s2": 0.27708333333333335,
+        "oracle_topk": 0.3979166666666667
+      }
+    }
+  },
+  "paired_comparisons_direct_top1": {
+    "mc-chains-v1": {
+      "supported_subset": {
+        "ferrum-s0 - vina": {
+          "n": 21,
+          "mean_diff": -0.05952380952380952,
+          "bootstrap_ci95": [
+            -0.16666666666666666,
+            0.009523809523809525
+          ],
+          "wins": 1,
+          "ties": 14,
+          "losses": 6,
+          "sign_p": 0.125,
+          "wilcoxon_p": 0.203125,
+          "wilcoxon_pratt_p": 0.07265676221852835
+        },
+        "ferrum-s1 - vina": {
+          "n": 21,
+          "mean_diff": -0.002380952380952383,
+          "bootstrap_ci95": [
+            -0.03095238095238096,
+            0.03571428571428571
+          ],
+          "wins": 1,
+          "ties": 16,
+          "losses": 4,
+          "sign_p": 0.375,
+          "wilcoxon_p": 0.625,
+          "wilcoxon_pratt_p": 0.21348145728928813
+        },
+        "ferrum-s2 - vina": {
+          "n": 21,
+          "mean_diff": -0.0071428571428571435,
+          "bootstrap_ci95": [
+            -0.03809523809523809,
+            0.030952380952380953
+          ],
+          "wins": 1,
+          "ties": 15,
+          "losses": 5,
+          "sign_p": 0.21875,
+          "wilcoxon_p": 0.40625,
+          "wilcoxon_pratt_p": 0.12942027066115258
+        },
+        "ferrum-s2 - ferrum-s1": {
+          "n": 21,
+          "mean_diff": -0.004761904761904759,
+          "bootstrap_ci95": [
+            -0.016666666666666663,
+            0.004761904761904768
+          ],
+          "wins": 1,
+          "ties": 18,
+          "losses": 2,
+          "sign_p": 1.0,
+          "wilcoxon_p": 0.75,
+          "wilcoxon_pratt_p": 0.5640274504644547
+        }
+      },
+      "full24_denominator": {
+        "ferrum-s0 - vina": {
+          "n": 24,
+          "mean_diff": -0.09166666666666667,
+          "bootstrap_ci95": [
+            -0.2104166666666667,
+            -0.0020833333333333333
+          ],
+          "wins": 1,
+          "ties": 15,
+          "losses": 8,
+          "sign_p": 0.0390625,
+          "wilcoxon_p": 0.0703125,
+          "wilcoxon_pratt_p": 0.02453635689894054
+        },
+        "ferrum-s1 - vina": {
+          "n": 24,
+          "mean_diff": -0.04166666666666668,
+          "bootstrap_ci95": [
+            -0.13125,
+            0.01875
+          ],
+          "wins": 1,
+          "ties": 17,
+          "losses": 6,
+          "sign_p": 0.125,
+          "wilcoxon_p": 0.203125,
+          "wilcoxon_pratt_p": 0.07032899153528058
+        },
+        "ferrum-s2 - vina": {
+          "n": 24,
+          "mean_diff": -0.04583333333333334,
+          "bootstrap_ci95": [
+            -0.13541666666666666,
+            0.014583333333333335
+          ],
+          "wins": 1,
+          "ties": 16,
+          "losses": 7,
+          "sign_p": 0.0703125,
+          "wilcoxon_p": 0.140625,
+          "wilcoxon_pratt_p": 0.0430640377798143
+        }
+      }
+    },
+    "lga-v1": {
+      "supported_subset": {
+        "ferrum-s0 - vina": {
+          "n": 21,
+          "mean_diff": -0.030952380952380953,
+          "bootstrap_ci95": [
+            -0.1380952380952381,
+            0.04047619047619047
+          ],
+          "wins": 3,
+          "ties": 15,
+          "losses": 3,
+          "sign_p": 1.0,
+          "wilcoxon_p": 0.875,
+          "wilcoxon_pratt_p": 0.9474144641320441
+        },
+        "ferrum-s1 - vina": {
+          "n": 21,
+          "mean_diff": 0.019047619047619046,
+          "bootstrap_ci95": [
+            -0.004761904761904771,
+            0.05714285714285715
+          ],
+          "wins": 4,
+          "ties": 15,
+          "losses": 2,
+          "sign_p": 0.6875,
+          "wilcoxon_p": 0.6875,
+          "wilcoxon_pratt_p": 0.4415632579697897
+        },
+        "ferrum-s2 - vina": {
+          "n": 21,
+          "mean_diff": 0.019047619047619046,
+          "bootstrap_ci95": [
+            -0.004761904761904771,
+            0.05714285714285715
+          ],
+          "wins": 4,
+          "ties": 15,
+          "losses": 2,
+          "sign_p": 0.6875,
+          "wilcoxon_p": 0.6875,
+          "wilcoxon_pratt_p": 0.4415632579697897
+        },
+        "ferrum-s2 - ferrum-s1": {
+          "n": 21,
+          "mean_diff": 0.0,
+          "bootstrap_ci95": [
+            0.0,
+            0.0
+          ],
+          "wins": 0,
+          "ties": 21,
+          "losses": 0,
+          "sign_p": 1.0,
+          "wilcoxon_p": 1.0,
+          "wilcoxon_pratt_p": 1.0
+        }
+      },
+      "full24_denominator": {
+        "ferrum-s0 - vina": {
+          "n": 24,
+          "mean_diff": -0.06666666666666667,
+          "bootstrap_ci95": [
+            -0.19166666666666665,
+            0.024999999999999998
+          ],
+          "wins": 3,
+          "ties": 17,
+          "losses": 4,
+          "sign_p": 1.0,
+          "wilcoxon_p": 0.421875,
+          "wilcoxon_pratt_p": 0.6284145608671723
+        },
+        "ferrum-s1 - vina": {
+          "n": 24,
+          "mean_diff": -0.02291666666666667,
+          "bootstrap_ci95": [
+            -0.11874999999999998,
+            0.041666666666666664
+          ],
+          "wins": 4,
+          "ties": 17,
+          "losses": 3,
+          "sign_p": 1.0,
+          "wilcoxon_p": 0.921875,
+          "wilcoxon_pratt_p": 0.7880324717868629
+        },
+        "ferrum-s2 - vina": {
+          "n": 24,
+          "mean_diff": -0.02291666666666667,
+          "bootstrap_ci95": [
+            -0.11671874999999997,
+            0.041666666666666664
+          ],
+          "wins": 4,
+          "ties": 17,
+          "losses": 3,
+          "sign_p": 1.0,
+          "wilcoxon_p": 0.921875,
+          "wilcoxon_pratt_p": 0.7880324717868629
+        }
+      }
+    },
+    "csa-v1": {
+      "supported_subset": {
+        "ferrum-s0 - vina": {
+          "n": 21,
+          "mean_diff": -0.06190476190476191,
+          "bootstrap_ci95": [
+            -0.1761904761904762,
+            0.01904761904761905
+          ],
+          "wins": 2,
+          "ties": 13,
+          "losses": 6,
+          "sign_p": 0.2890625,
+          "wilcoxon_p": 0.3125,
+          "wilcoxon_pratt_p": 0.17296819088582882
+        },
+        "ferrum-s1 - vina": {
+          "n": 21,
+          "mean_diff": -0.02619047619047619,
+          "bootstrap_ci95": [
+            -0.0976190476190476,
+            0.02857142857142857
+          ],
+          "wins": 1,
+          "ties": 16,
+          "losses": 4,
+          "sign_p": 0.375,
+          "wilcoxon_p": 0.375,
+          "wilcoxon_pratt_p": 0.1966439350605207
+        },
+        "ferrum-s2 - vina": {
+          "n": 21,
+          "mean_diff": -0.009523809523809525,
+          "bootstrap_ci95": [
+            -0.05714285714285714,
+            0.03571428571428571
+          ],
+          "wins": 2,
+          "ties": 16,
+          "losses": 3,
+          "sign_p": 1.0,
+          "wilcoxon_p": 0.8125,
+          "wilcoxon_pratt_p": 0.6556117648290486
+        },
+        "ferrum-s2 - ferrum-s1": {
+          "n": 21,
+          "mean_diff": 0.016666666666666666,
+          "bootstrap_ci95": [
+            0.0,
+            0.042857142857142864
+          ],
+          "wins": 3,
+          "ties": 18,
+          "losses": 0,
+          "sign_p": 0.25,
+          "wilcoxon_p": 0.25,
+          "wilcoxon_pratt_p": 0.0835214837017376
+        }
+      },
+      "full24_denominator": {
+        "ferrum-s0 - vina": {
+          "n": 24,
+          "mean_diff": -0.09583333333333333,
+          "bootstrap_ci95": [
+            -0.22083333333333335,
+            0.0020833333333333307
+          ],
+          "wins": 2,
+          "ties": 14,
+          "losses": 8,
+          "sign_p": 0.109375,
+          "wilcoxon_p": 0.107421875,
+          "wilcoxon_pratt_p": 0.0626498877591806
+        },
+        "ferrum-s1 - vina": {
+          "n": 24,
+          "mean_diff": -0.06458333333333334,
+          "bootstrap_ci95": [
+            -0.1708333333333333,
+            0.012499999999999999
+          ],
+          "wins": 1,
+          "ties": 17,
+          "losses": 6,
+          "sign_p": 0.125,
+          "wilcoxon_p": 0.140625,
+          "wilcoxon_pratt_p": 0.06494692538908113
+        },
+        "ferrum-s2 - vina": {
+          "n": 24,
+          "mean_diff": -0.05000000000000001,
+          "bootstrap_ci95": [
+            -0.14583333333333334,
+            0.01875
+          ],
+          "wins": 2,
+          "ties": 17,
+          "losses": 5,
+          "sign_p": 0.453125,
+          "wilcoxon_p": 0.328125,
+          "wilcoxon_pratt_p": 0.25146633912751526
+        }
+      }
+    },
+    "rebh_noswap": {
+      "supported_subset": {
+        "ferrum-s0 - vina": {
+          "n": 21,
+          "mean_diff": -0.0642857142857143,
+          "bootstrap_ci95": [
+            -0.17142857142857143,
+            0.0023809523809523803
+          ],
+          "wins": 1,
+          "ties": 14,
+          "losses": 6,
+          "sign_p": 0.125,
+          "wilcoxon_p": 0.09375,
+          "wilcoxon_pratt_p": 0.060289173990602164
+        },
+        "ferrum-s1 - vina": {
+          "n": 21,
+          "mean_diff": -0.0071428571428571435,
+          "bootstrap_ci95": [
+            -0.04285714285714285,
+            0.02857142857142857
+          ],
+          "wins": 1,
+          "ties": 17,
+          "losses": 3,
+          "sign_p": 0.625,
+          "wilcoxon_p": 0.75,
+          "wilcoxon_pratt_p": 0.34347695172708004
+        },
+        "ferrum-s2 - vina": {
+          "n": 21,
+          "mean_diff": -0.011904761904761902,
+          "bootstrap_ci95": [
+            -0.047619047619047616,
+            0.023809523809523808
+          ],
+          "wins": 1,
+          "ties": 16,
+          "losses": 4,
+          "sign_p": 0.375,
+          "wilcoxon_p": 0.625,
+          "wilcoxon_pratt_p": 0.21348145728928813
+        },
+        "ferrum-s2 - ferrum-s1": {
+          "n": 21,
+          "mean_diff": -0.004761904761904761,
+          "bootstrap_ci95": [
+            -0.01666666666666667,
+            0.004761904761904768
+          ],
+          "wins": 1,
+          "ties": 18,
+          "losses": 2,
+          "sign_p": 1.0,
+          "wilcoxon_p": 0.75,
+          "wilcoxon_pratt_p": 0.5640274504644547
+        }
+      },
+      "full24_denominator": {
+        "ferrum-s0 - vina": {
+          "n": 24,
+          "mean_diff": -0.09583333333333334,
+          "bootstrap_ci95": [
+            -0.21458333333333335,
+            -0.008333333333333333
+          ],
+          "wins": 1,
+          "ties": 15,
+          "losses": 8,
+          "sign_p": 0.0390625,
+          "wilcoxon_p": 0.03515625,
+          "wilcoxon_pratt_p": 0.020643334774928263
+        },
+        "ferrum-s1 - vina": {
+          "n": 24,
+          "mean_diff": -0.04583333333333333,
+          "bootstrap_ci95": [
+            -0.13541666666666669,
+            0.014583333333333332
+          ],
+          "wins": 1,
+          "ties": 18,
+          "losses": 5,
+          "sign_p": 0.21875,
+          "wilcoxon_p": 0.25,
+          "wilcoxon_pratt_p": 0.11180085005345512
+        },
+        "ferrum-s2 - vina": {
+          "n": 24,
+          "mean_diff": -0.049999999999999996,
+          "bootstrap_ci95": [
+            -0.13958333333333334,
+            0.010416666666666666
+          ],
+          "wins": 1,
+          "ties": 17,
+          "losses": 6,
+          "sign_p": 0.125,
+          "wilcoxon_p": 0.21875,
+          "wilcoxon_pratt_p": 0.07035152852620573
+        }
+      }
+    },
+    "rebh_swap": {
+      "supported_subset": {
+        "ferrum-s0 - vina": {
+          "n": 21,
+          "mean_diff": -0.0642857142857143,
+          "bootstrap_ci95": [
+            -0.16904761904761903,
+            -1.9742805274213436e-17
+          ],
+          "wins": 2,
+          "ties": 13,
+          "losses": 6,
+          "sign_p": 0.2890625,
+          "wilcoxon_p": 0.046875,
+          "wilcoxon_pratt_p": 0.10464049662164314
+        },
+        "ferrum-s1 - vina": {
+          "n": 21,
+          "mean_diff": -0.004761904761904764,
+          "bootstrap_ci95": [
+            -0.028571428571428564,
+            0.011904761904761899
+          ],
+          "wins": 3,
+          "ties": 16,
+          "losses": 2,
+          "sign_p": 1.0,
+          "wilcoxon_p": 0.875,
+          "wilcoxon_pratt_p": 0.7424111478015871
+        },
+        "ferrum-s2 - vina": {
+          "n": 21,
+          "mean_diff": -0.01190476190476191,
+          "bootstrap_ci95": [
+            -0.03809523809523809,
+            0.009523809523809514
+          ],
+          "wins": 3,
+          "ties": 15,
+          "losses": 3,
+          "sign_p": 1.0,
+          "wilcoxon_p": 0.4375,
+          "wilcoxon_pratt_p": 0.8432278529411558
+        },
+        "ferrum-s2 - ferrum-s1": {
+          "n": 21,
+          "mean_diff": -0.0071428571428571435,
+          "bootstrap_ci95": [
+            -0.019047619047619053,
+            0.0
+          ],
+          "wins": 0,
+          "ties": 19,
+          "losses": 2,
+          "sign_p": 0.5,
+          "wilcoxon_p": 0.5,
+          "wilcoxon_pratt_p": 0.15742265908958053
+        }
+      },
+      "full24_denominator": {
+        "ferrum-s0 - vina": {
+          "n": 24,
+          "mean_diff": -0.09791666666666667,
+          "bootstrap_ci95": [
+            -0.21875,
+            -0.010416666666666666
+          ],
+          "wins": 2,
+          "ties": 14,
+          "losses": 8,
+          "sign_p": 0.109375,
+          "wilcoxon_p": 0.01171875,
+          "wilcoxon_pratt_p": 0.03417161292768629
+        },
+        "ferrum-s1 - vina": {
+          "n": 24,
+          "mean_diff": -0.04583333333333334,
+          "bootstrap_ci95": [
+            -0.13541666666666666,
+            0.006249999999999996
+          ],
+          "wins": 3,
+          "ties": 17,
+          "losses": 4,
+          "sign_p": 1.0,
+          "wilcoxon_p": 0.296875,
+          "wilcoxon_pratt_p": 0.5784756744378974
+        },
+        "ferrum-s2 - vina": {
+          "n": 24,
+          "mean_diff": -0.052083333333333336,
+          "bootstrap_ci95": [
+            -0.14166666666666664,
+            0.002083333333333329
+          ],
+          "wins": 3,
+          "ties": 16,
+          "losses": 5,
+          "sign_p": 0.7265625,
+          "wilcoxon_p": 0.1171875,
+          "wilcoxon_pratt_p": 0.3458051592464282
+        }
+      }
+    }
+  },
+  "s2_term_activity": {
+    "pi_stacking": {
+      "total_poses": 18900,
+      "nonzero_poses": 14924,
+      "nonzero_targets": [
+        "10gs",
+        "1az8",
+        "1c83",
+        "1c86",
+        "1elb",
+        "1epr",
+        "1etr",
+        "1h1p",
+        "1h1q",
+        "1hpx",
+        "1hsg",
+        "1jla",
+        "1k1i",
+        "1ppc",
+        "1v0p",
+        "1x7j",
+        "2p16",
+        "4er1"
+      ],
+      "min_kcal_mol": -8.078462239964217,
+      "mean_nonzero_kcal_mol": -1.4775278367570854
+    },
+    "cation_pi": {
+      "total_poses": 18900,
+      "nonzero_poses": 3112,
+      "nonzero_targets": [
+        "10gs",
+        "1c83",
+        "1c86",
+        "1elb",
+        "1epr",
+        "1etr",
+        "1h1p",
+        "1h1q",
+        "1hpx",
+        "1hsg",
+        "1jla",
+        "1ppc",
+        "1v0p",
+        "2p16",
+        "4er1"
+      ],
+      "min_kcal_mol": -4.461496251468024,
+      "mean_nonzero_kcal_mol": -0.5364934143515014
+    },
+    "halogen_bond": {
+      "total_poses": 18900,
+      "nonzero_poses": 225,
+      "nonzero_targets": [
+        "1v0p"
+      ],
+      "min_kcal_mol": -0.7473818357044102,
+      "mean_nonzero_kcal_mol": -0.09137226685519456
+    }
+  },
+  "per_target_arm": {
+    "10gs": {
+      "supported": true,
+      "arms": {
+        "mc-chains-v1": {
+          "direct": {
+            "vina": 0.05,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.05
+          },
+          "graph": {
+            "vina": 0.1,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.05,
+            "ferrum-s2": 0.05,
+            "oracle_topk": 0.15
+          }
+        },
+        "lga-v1": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.05,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.2
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.05,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.2
+          }
+        },
+        "csa-v1": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.05,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.05,
+            "oracle_topk": 0.05
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.05,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.05,
+            "oracle_topk": 0.05
+          }
+        },
+        "rebh_noswap": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.05
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.05
+          }
+        },
+        "rebh_swap": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.05
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.05
+          }
+        }
+      }
+    },
+    "1az8": {
+      "supported": true,
+      "arms": {
+        "mc-chains-v1": {
+          "direct": {
+            "vina": 0.55,
+            "ferrum-s0": 0.4,
+            "ferrum-s1": 0.5,
+            "ferrum-s2": 0.4,
+            "oracle_topk": 0.55
+          },
+          "graph": {
+            "vina": 0.55,
+            "ferrum-s0": 0.4,
+            "ferrum-s1": 0.5,
+            "ferrum-s2": 0.4,
+            "oracle_topk": 0.55
+          }
+        },
+        "lga-v1": {
+          "direct": {
+            "vina": 0.55,
+            "ferrum-s0": 0.5,
+            "ferrum-s1": 0.5,
+            "ferrum-s2": 0.5,
+            "oracle_topk": 0.6
+          },
+          "graph": {
+            "vina": 0.55,
+            "ferrum-s0": 0.5,
+            "ferrum-s1": 0.5,
+            "ferrum-s2": 0.5,
+            "oracle_topk": 0.6
+          }
+        },
+        "csa-v1": {
+          "direct": {
+            "vina": 0.5,
+            "ferrum-s0": 0.45,
+            "ferrum-s1": 0.45,
+            "ferrum-s2": 0.45,
+            "oracle_topk": 0.5
+          },
+          "graph": {
+            "vina": 0.5,
+            "ferrum-s0": 0.45,
+            "ferrum-s1": 0.45,
+            "ferrum-s2": 0.45,
+            "oracle_topk": 0.5
+          }
+        },
+        "rebh_noswap": {
+          "direct": {
+            "vina": 0.65,
+            "ferrum-s0": 0.5,
+            "ferrum-s1": 0.55,
+            "ferrum-s2": 0.45,
+            "oracle_topk": 0.65
+          },
+          "graph": {
+            "vina": 0.65,
+            "ferrum-s0": 0.5,
+            "ferrum-s1": 0.55,
+            "ferrum-s2": 0.45,
+            "oracle_topk": 0.65
+          }
+        },
+        "rebh_swap": {
+          "direct": {
+            "vina": 0.55,
+            "ferrum-s0": 0.55,
+            "ferrum-s1": 0.55,
+            "ferrum-s2": 0.45,
+            "oracle_topk": 0.65
+          },
+          "graph": {
+            "vina": 0.55,
+            "ferrum-s0": 0.55,
+            "ferrum-s1": 0.55,
+            "ferrum-s2": 0.45,
+            "oracle_topk": 0.65
+          }
+        }
+      }
+    },
+    "1c83": {
+      "supported": true,
+      "arms": {
+        "mc-chains-v1": {
+          "direct": {
+            "vina": 0.1,
+            "ferrum-s0": 0.1,
+            "ferrum-s1": 0.1,
+            "ferrum-s2": 0.1,
+            "oracle_topk": 0.1
+          },
+          "graph": {
+            "vina": 0.1,
+            "ferrum-s0": 0.1,
+            "ferrum-s1": 0.1,
+            "ferrum-s2": 0.1,
+            "oracle_topk": 0.1
+          }
+        },
+        "lga-v1": {
+          "direct": {
+            "vina": 0.35,
+            "ferrum-s0": 0.35,
+            "ferrum-s1": 0.35,
+            "ferrum-s2": 0.35,
+            "oracle_topk": 0.35
+          },
+          "graph": {
+            "vina": 0.35,
+            "ferrum-s0": 0.35,
+            "ferrum-s1": 0.35,
+            "ferrum-s2": 0.35,
+            "oracle_topk": 0.35
+          }
+        },
+        "csa-v1": {
+          "direct": {
+            "vina": 0.15,
+            "ferrum-s0": 0.15,
+            "ferrum-s1": 0.15,
+            "ferrum-s2": 0.15,
+            "oracle_topk": 0.15
+          },
+          "graph": {
+            "vina": 0.15,
+            "ferrum-s0": 0.15,
+            "ferrum-s1": 0.15,
+            "ferrum-s2": 0.15,
+            "oracle_topk": 0.15
+          }
+        },
+        "rebh_noswap": {
+          "direct": {
+            "vina": 0.15,
+            "ferrum-s0": 0.1,
+            "ferrum-s1": 0.15,
+            "ferrum-s2": 0.15,
+            "oracle_topk": 0.15
+          },
+          "graph": {
+            "vina": 0.15,
+            "ferrum-s0": 0.1,
+            "ferrum-s1": 0.15,
+            "ferrum-s2": 0.15,
+            "oracle_topk": 0.15
+          }
+        },
+        "rebh_swap": {
+          "direct": {
+            "vina": 0.2,
+            "ferrum-s0": 0.1,
+            "ferrum-s1": 0.2,
+            "ferrum-s2": 0.2,
+            "oracle_topk": 0.2
+          },
+          "graph": {
+            "vina": 0.2,
+            "ferrum-s0": 0.1,
+            "ferrum-s1": 0.2,
+            "ferrum-s2": 0.2,
+            "oracle_topk": 0.2
+          }
+        }
+      }
+    },
+    "1c86": {
+      "supported": true,
+      "arms": {
+        "mc-chains-v1": {
+          "direct": {
+            "vina": 0.25,
+            "ferrum-s0": 0.25,
+            "ferrum-s1": 0.25,
+            "ferrum-s2": 0.25,
+            "oracle_topk": 0.3
+          },
+          "graph": {
+            "vina": 0.25,
+            "ferrum-s0": 0.25,
+            "ferrum-s1": 0.25,
+            "ferrum-s2": 0.25,
+            "oracle_topk": 0.3
+          }
+        },
+        "lga-v1": {
+          "direct": {
+            "vina": 0.25,
+            "ferrum-s0": 0.25,
+            "ferrum-s1": 0.25,
+            "ferrum-s2": 0.25,
+            "oracle_topk": 0.25
+          },
+          "graph": {
+            "vina": 0.25,
+            "ferrum-s0": 0.25,
+            "ferrum-s1": 0.25,
+            "ferrum-s2": 0.25,
+            "oracle_topk": 0.25
+          }
+        },
+        "csa-v1": {
+          "direct": {
+            "vina": 0.15,
+            "ferrum-s0": 0.15,
+            "ferrum-s1": 0.15,
+            "ferrum-s2": 0.15,
+            "oracle_topk": 0.15
+          },
+          "graph": {
+            "vina": 0.15,
+            "ferrum-s0": 0.15,
+            "ferrum-s1": 0.15,
+            "ferrum-s2": 0.15,
+            "oracle_topk": 0.15
+          }
+        },
+        "rebh_noswap": {
+          "direct": {
+            "vina": 0.25,
+            "ferrum-s0": 0.25,
+            "ferrum-s1": 0.25,
+            "ferrum-s2": 0.25,
+            "oracle_topk": 0.3
+          },
+          "graph": {
+            "vina": 0.25,
+            "ferrum-s0": 0.25,
+            "ferrum-s1": 0.25,
+            "ferrum-s2": 0.25,
+            "oracle_topk": 0.3
+          }
+        },
+        "rebh_swap": {
+          "direct": {
+            "vina": 0.4,
+            "ferrum-s0": 0.4,
+            "ferrum-s1": 0.4,
+            "ferrum-s2": 0.4,
+            "oracle_topk": 0.4
+          },
+          "graph": {
+            "vina": 0.4,
+            "ferrum-s0": 0.4,
+            "ferrum-s1": 0.4,
+            "ferrum-s2": 0.4,
+            "oracle_topk": 0.4
+          }
+        }
+      }
+    },
+    "1elb": {
+      "supported": true,
+      "arms": {
+        "mc-chains-v1": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          }
+        },
+        "lga-v1": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          }
+        },
+        "csa-v1": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          }
+        },
+        "rebh_noswap": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          }
+        },
+        "rebh_swap": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          }
+        }
+      }
+    },
+    "1epr": {
+      "supported": true,
+      "arms": {
+        "mc-chains-v1": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          }
+        },
+        "lga-v1": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.05
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.05
+          }
+        },
+        "csa-v1": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          }
+        },
+        "rebh_noswap": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          }
+        },
+        "rebh_swap": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          }
+        }
+      }
+    },
+    "1etr": {
+      "supported": true,
+      "arms": {
+        "mc-chains-v1": {
+          "direct": {
+            "vina": 0.1,
+            "ferrum-s0": 0.05,
+            "ferrum-s1": 0.1,
+            "ferrum-s2": 0.05,
+            "oracle_topk": 0.1
+          },
+          "graph": {
+            "vina": 0.1,
+            "ferrum-s0": 0.05,
+            "ferrum-s1": 0.1,
+            "ferrum-s2": 0.05,
+            "oracle_topk": 0.1
+          }
+        },
+        "lga-v1": {
+          "direct": {
+            "vina": 0.2,
+            "ferrum-s0": 0.2,
+            "ferrum-s1": 0.25,
+            "ferrum-s2": 0.25,
+            "oracle_topk": 0.25
+          },
+          "graph": {
+            "vina": 0.2,
+            "ferrum-s0": 0.2,
+            "ferrum-s1": 0.25,
+            "ferrum-s2": 0.25,
+            "oracle_topk": 0.25
+          }
+        },
+        "csa-v1": {
+          "direct": {
+            "vina": 0.5,
+            "ferrum-s0": 0.3,
+            "ferrum-s1": 0.35,
+            "ferrum-s2": 0.35,
+            "oracle_topk": 0.5
+          },
+          "graph": {
+            "vina": 0.5,
+            "ferrum-s0": 0.3,
+            "ferrum-s1": 0.35,
+            "ferrum-s2": 0.35,
+            "oracle_topk": 0.5
+          }
+        },
+        "rebh_noswap": {
+          "direct": {
+            "vina": 0.15,
+            "ferrum-s0": 0.1,
+            "ferrum-s1": 0.15,
+            "ferrum-s2": 0.1,
+            "oracle_topk": 0.15
+          },
+          "graph": {
+            "vina": 0.15,
+            "ferrum-s0": 0.1,
+            "ferrum-s1": 0.15,
+            "ferrum-s2": 0.1,
+            "oracle_topk": 0.15
+          }
+        },
+        "rebh_swap": {
+          "direct": {
+            "vina": 0.1,
+            "ferrum-s0": 0.05,
+            "ferrum-s1": 0.05,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.1
+          },
+          "graph": {
+            "vina": 0.1,
+            "ferrum-s0": 0.05,
+            "ferrum-s1": 0.05,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.1
+          }
+        }
+      }
+    },
+    "1h1p": {
+      "supported": true,
+      "arms": {
+        "mc-chains-v1": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.35
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.35
+          }
+        },
+        "lga-v1": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.35
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.35
+          }
+        },
+        "csa-v1": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.2
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.2
+          }
+        },
+        "rebh_noswap": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.4
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.4
+          }
+        },
+        "rebh_swap": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.45
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.45
+          }
+        }
+      }
+    },
+    "1h1q": {
+      "supported": true,
+      "arms": {
+        "mc-chains-v1": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.1
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.1
+          }
+        },
+        "lga-v1": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.05,
+            "ferrum-s1": 0.05,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.1
+          }
+        },
+        "csa-v1": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          }
+        },
+        "rebh_noswap": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.05
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.05
+          }
+        },
+        "rebh_swap": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.1
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.1
+          }
+        }
+      }
+    },
+    "1hpx": {
+      "supported": true,
+      "arms": {
+        "mc-chains-v1": {
+          "direct": {
+            "vina": 0.05,
+            "ferrum-s0": 0.05,
+            "ferrum-s1": 0.05,
+            "ferrum-s2": 0.05,
+            "oracle_topk": 0.05
+          },
+          "graph": {
+            "vina": 0.05,
+            "ferrum-s0": 0.05,
+            "ferrum-s1": 0.05,
+            "ferrum-s2": 0.05,
+            "oracle_topk": 0.05
+          }
+        },
+        "lga-v1": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.25
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.25
+          }
+        },
+        "csa-v1": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.1
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.05,
+            "oracle_topk": 0.1
+          }
+        },
+        "rebh_noswap": {
+          "direct": {
+            "vina": 0.05,
+            "ferrum-s0": 0.05,
+            "ferrum-s1": 0.05,
+            "ferrum-s2": 0.05,
+            "oracle_topk": 0.1
+          },
+          "graph": {
+            "vina": 0.05,
+            "ferrum-s0": 0.05,
+            "ferrum-s1": 0.05,
+            "ferrum-s2": 0.05,
+            "oracle_topk": 0.1
+          }
+        },
+        "rebh_swap": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.05,
+            "ferrum-s2": 0.05,
+            "oracle_topk": 0.1
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.05,
+            "ferrum-s2": 0.05,
+            "oracle_topk": 0.1
+          }
+        }
+      }
+    },
+    "1hsg": {
+      "supported": true,
+      "arms": {
+        "mc-chains-v1": {
+          "direct": {
+            "vina": 0.2,
+            "ferrum-s0": 0.1,
+            "ferrum-s1": 0.1,
+            "ferrum-s2": 0.1,
+            "oracle_topk": 0.25
+          },
+          "graph": {
+            "vina": 0.2,
+            "ferrum-s0": 0.1,
+            "ferrum-s1": 0.1,
+            "ferrum-s2": 0.1,
+            "oracle_topk": 0.25
+          }
+        },
+        "lga-v1": {
+          "direct": {
+            "vina": 0.15,
+            "ferrum-s0": 0.15,
+            "ferrum-s1": 0.15,
+            "ferrum-s2": 0.15,
+            "oracle_topk": 0.25
+          },
+          "graph": {
+            "vina": 0.15,
+            "ferrum-s0": 0.15,
+            "ferrum-s1": 0.15,
+            "ferrum-s2": 0.15,
+            "oracle_topk": 0.25
+          }
+        },
+        "csa-v1": {
+          "direct": {
+            "vina": 0.15,
+            "ferrum-s0": 0.1,
+            "ferrum-s1": 0.1,
+            "ferrum-s2": 0.15,
+            "oracle_topk": 0.3
+          },
+          "graph": {
+            "vina": 0.25,
+            "ferrum-s0": 0.15,
+            "ferrum-s1": 0.25,
+            "ferrum-s2": 0.3,
+            "oracle_topk": 0.45
+          }
+        },
+        "rebh_noswap": {
+          "direct": {
+            "vina": 0.2,
+            "ferrum-s0": 0.1,
+            "ferrum-s1": 0.15,
+            "ferrum-s2": 0.15,
+            "oracle_topk": 0.35
+          },
+          "graph": {
+            "vina": 0.2,
+            "ferrum-s0": 0.1,
+            "ferrum-s1": 0.15,
+            "ferrum-s2": 0.15,
+            "oracle_topk": 0.35
+          }
+        },
+        "rebh_swap": {
+          "direct": {
+            "vina": 0.15,
+            "ferrum-s0": 0.1,
+            "ferrum-s1": 0.15,
+            "ferrum-s2": 0.15,
+            "oracle_topk": 0.35
+          },
+          "graph": {
+            "vina": 0.15,
+            "ferrum-s0": 0.1,
+            "ferrum-s1": 0.15,
+            "ferrum-s2": 0.15,
+            "oracle_topk": 0.35
+          }
+        }
+      }
+    },
+    "1if7": {
+      "supported": false,
+      "arms": {
+        "mc-chains-v1": {
+          "direct": {
+            "vina": 0.05,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.2
+          },
+          "graph": {
+            "vina": 0.05,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.25
+          }
+        },
+        "lga-v1": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.65
+          },
+          "graph": {
+            "vina": 0.05,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.65
+          }
+        },
+        "csa-v1": {
+          "direct": {
+            "vina": 0.05,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.7
+          },
+          "graph": {
+            "vina": 0.05,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.8
+          }
+        },
+        "rebh_noswap": {
+          "direct": {
+            "vina": 0.05,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.3
+          },
+          "graph": {
+            "vina": 0.05,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.35
+          }
+        },
+        "rebh_swap": {
+          "direct": {
+            "vina": 0.05,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.3
+          },
+          "graph": {
+            "vina": 0.05,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.3
+          }
+        }
+      }
+    },
+    "1jla": {
+      "supported": true,
+      "arms": {
+        "mc-chains-v1": {
+          "direct": {
+            "vina": 0.85,
+            "ferrum-s0": 0.75,
+            "ferrum-s1": 0.7,
+            "ferrum-s2": 0.75,
+            "oracle_topk": 0.85
+          },
+          "graph": {
+            "vina": 0.85,
+            "ferrum-s0": 0.75,
+            "ferrum-s1": 0.7,
+            "ferrum-s2": 0.75,
+            "oracle_topk": 0.85
+          }
+        },
+        "lga-v1": {
+          "direct": {
+            "vina": 0.9,
+            "ferrum-s0": 0.85,
+            "ferrum-s1": 0.85,
+            "ferrum-s2": 0.85,
+            "oracle_topk": 0.95
+          },
+          "graph": {
+            "vina": 0.9,
+            "ferrum-s0": 0.85,
+            "ferrum-s1": 0.85,
+            "ferrum-s2": 0.85,
+            "oracle_topk": 0.95
+          }
+        },
+        "csa-v1": {
+          "direct": {
+            "vina": 1.0,
+            "ferrum-s0": 0.7,
+            "ferrum-s1": 0.4,
+            "ferrum-s2": 0.65,
+            "oracle_topk": 1.0
+          },
+          "graph": {
+            "vina": 1.0,
+            "ferrum-s0": 0.7,
+            "ferrum-s1": 0.4,
+            "ferrum-s2": 0.65,
+            "oracle_topk": 1.0
+          }
+        },
+        "rebh_noswap": {
+          "direct": {
+            "vina": 0.85,
+            "ferrum-s0": 0.7,
+            "ferrum-s1": 0.6,
+            "ferrum-s2": 0.65,
+            "oracle_topk": 0.85
+          },
+          "graph": {
+            "vina": 0.85,
+            "ferrum-s0": 0.7,
+            "ferrum-s1": 0.6,
+            "ferrum-s2": 0.65,
+            "oracle_topk": 0.85
+          }
+        },
+        "rebh_swap": {
+          "direct": {
+            "vina": 0.85,
+            "ferrum-s0": 0.65,
+            "ferrum-s1": 0.65,
+            "ferrum-s2": 0.65,
+            "oracle_topk": 0.9
+          },
+          "graph": {
+            "vina": 0.85,
+            "ferrum-s0": 0.65,
+            "ferrum-s1": 0.65,
+            "ferrum-s2": 0.65,
+            "oracle_topk": 0.9
+          }
+        }
+      }
+    },
+    "1k1i": {
+      "supported": true,
+      "arms": {
+        "mc-chains-v1": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          }
+        },
+        "lga-v1": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          }
+        },
+        "csa-v1": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          }
+        },
+        "rebh_noswap": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          }
+        },
+        "rebh_swap": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          }
+        }
+      }
+    },
+    "1ppc": {
+      "supported": true,
+      "arms": {
+        "mc-chains-v1": {
+          "direct": {
+            "vina": 0.2,
+            "ferrum-s0": 0.2,
+            "ferrum-s1": 0.2,
+            "ferrum-s2": 0.2,
+            "oracle_topk": 0.2
+          },
+          "graph": {
+            "vina": 0.25,
+            "ferrum-s0": 0.2,
+            "ferrum-s1": 0.25,
+            "ferrum-s2": 0.25,
+            "oracle_topk": 0.25
+          }
+        },
+        "lga-v1": {
+          "direct": {
+            "vina": 0.25,
+            "ferrum-s0": 0.25,
+            "ferrum-s1": 0.3,
+            "ferrum-s2": 0.3,
+            "oracle_topk": 0.3
+          },
+          "graph": {
+            "vina": 0.3,
+            "ferrum-s0": 0.3,
+            "ferrum-s1": 0.35,
+            "ferrum-s2": 0.35,
+            "oracle_topk": 0.35
+          }
+        },
+        "csa-v1": {
+          "direct": {
+            "vina": 0.45,
+            "ferrum-s0": 0.4,
+            "ferrum-s1": 0.45,
+            "ferrum-s2": 0.45,
+            "oracle_topk": 0.5
+          },
+          "graph": {
+            "vina": 0.45,
+            "ferrum-s0": 0.4,
+            "ferrum-s1": 0.45,
+            "ferrum-s2": 0.45,
+            "oracle_topk": 0.5
+          }
+        },
+        "rebh_noswap": {
+          "direct": {
+            "vina": 0.15,
+            "ferrum-s0": 0.15,
+            "ferrum-s1": 0.15,
+            "ferrum-s2": 0.15,
+            "oracle_topk": 0.15
+          },
+          "graph": {
+            "vina": 0.15,
+            "ferrum-s0": 0.15,
+            "ferrum-s1": 0.15,
+            "ferrum-s2": 0.15,
+            "oracle_topk": 0.15
+          }
+        },
+        "rebh_swap": {
+          "direct": {
+            "vina": 0.1,
+            "ferrum-s0": 0.15,
+            "ferrum-s1": 0.15,
+            "ferrum-s2": 0.15,
+            "oracle_topk": 0.15
+          },
+          "graph": {
+            "vina": 0.1,
+            "ferrum-s0": 0.15,
+            "ferrum-s1": 0.15,
+            "ferrum-s2": 0.15,
+            "oracle_topk": 0.2
+          }
+        }
+      }
+    },
+    "1stp": {
+      "supported": true,
+      "arms": {
+        "mc-chains-v1": {
+          "direct": {
+            "vina": 0.95,
+            "ferrum-s0": 0.95,
+            "ferrum-s1": 0.95,
+            "ferrum-s2": 0.95,
+            "oracle_topk": 0.95
+          },
+          "graph": {
+            "vina": 0.95,
+            "ferrum-s0": 0.95,
+            "ferrum-s1": 0.95,
+            "ferrum-s2": 0.95,
+            "oracle_topk": 0.95
+          }
+        },
+        "lga-v1": {
+          "direct": {
+            "vina": 0.95,
+            "ferrum-s0": 0.95,
+            "ferrum-s1": 0.95,
+            "ferrum-s2": 0.95,
+            "oracle_topk": 0.95
+          },
+          "graph": {
+            "vina": 0.95,
+            "ferrum-s0": 0.95,
+            "ferrum-s1": 0.95,
+            "ferrum-s2": 0.95,
+            "oracle_topk": 0.95
+          }
+        },
+        "csa-v1": {
+          "direct": {
+            "vina": 1.0,
+            "ferrum-s0": 1.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          },
+          "graph": {
+            "vina": 1.0,
+            "ferrum-s0": 1.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          }
+        },
+        "rebh_noswap": {
+          "direct": {
+            "vina": 0.95,
+            "ferrum-s0": 0.95,
+            "ferrum-s1": 0.95,
+            "ferrum-s2": 0.95,
+            "oracle_topk": 0.95
+          },
+          "graph": {
+            "vina": 0.95,
+            "ferrum-s0": 0.95,
+            "ferrum-s1": 0.95,
+            "ferrum-s2": 0.95,
+            "oracle_topk": 0.95
+          }
+        },
+        "rebh_swap": {
+          "direct": {
+            "vina": 0.9,
+            "ferrum-s0": 0.95,
+            "ferrum-s1": 0.95,
+            "ferrum-s2": 0.95,
+            "oracle_topk": 0.95
+          },
+          "graph": {
+            "vina": 0.9,
+            "ferrum-s0": 0.95,
+            "ferrum-s1": 0.95,
+            "ferrum-s2": 0.95,
+            "oracle_topk": 0.95
+          }
+        }
+      }
+    },
+    "1t5z": {
+      "supported": true,
+      "arms": {
+        "mc-chains-v1": {
+          "direct": {
+            "vina": 1.0,
+            "ferrum-s0": 1.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          },
+          "graph": {
+            "vina": 1.0,
+            "ferrum-s0": 1.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          }
+        },
+        "lga-v1": {
+          "direct": {
+            "vina": 1.0,
+            "ferrum-s0": 1.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          },
+          "graph": {
+            "vina": 1.0,
+            "ferrum-s0": 1.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          }
+        },
+        "csa-v1": {
+          "direct": {
+            "vina": 1.0,
+            "ferrum-s0": 1.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          },
+          "graph": {
+            "vina": 1.0,
+            "ferrum-s0": 1.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          }
+        },
+        "rebh_noswap": {
+          "direct": {
+            "vina": 1.0,
+            "ferrum-s0": 1.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          },
+          "graph": {
+            "vina": 1.0,
+            "ferrum-s0": 1.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          }
+        },
+        "rebh_swap": {
+          "direct": {
+            "vina": 1.0,
+            "ferrum-s0": 1.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          },
+          "graph": {
+            "vina": 1.0,
+            "ferrum-s0": 1.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          }
+        }
+      }
+    },
+    "1tlp": {
+      "supported": false,
+      "arms": {
+        "mc-chains-v1": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.0
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.0
+          }
+        },
+        "lga-v1": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.0
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.0
+          }
+        },
+        "csa-v1": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.0
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.0
+          }
+        },
+        "rebh_noswap": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.0
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.0
+          }
+        },
+        "rebh_swap": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.0
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.0
+          }
+        }
+      }
+    },
+    "1v0p": {
+      "supported": true,
+      "arms": {
+        "mc-chains-v1": {
+          "direct": {
+            "vina": 0.2,
+            "ferrum-s0": 0.4,
+            "ferrum-s1": 0.5,
+            "ferrum-s2": 0.5,
+            "oracle_topk": 0.55
+          },
+          "graph": {
+            "vina": 0.2,
+            "ferrum-s0": 0.4,
+            "ferrum-s1": 0.5,
+            "ferrum-s2": 0.5,
+            "oracle_topk": 0.55
+          }
+        },
+        "lga-v1": {
+          "direct": {
+            "vina": 0.05,
+            "ferrum-s0": 0.35,
+            "ferrum-s1": 0.4,
+            "ferrum-s2": 0.4,
+            "oracle_topk": 0.45
+          },
+          "graph": {
+            "vina": 0.05,
+            "ferrum-s0": 0.35,
+            "ferrum-s1": 0.4,
+            "ferrum-s2": 0.4,
+            "oracle_topk": 0.45
+          }
+        },
+        "csa-v1": {
+          "direct": {
+            "vina": 0.05,
+            "ferrum-s0": 0.35,
+            "ferrum-s1": 0.35,
+            "ferrum-s2": 0.35,
+            "oracle_topk": 0.4
+          },
+          "graph": {
+            "vina": 0.05,
+            "ferrum-s0": 0.4,
+            "ferrum-s1": 0.4,
+            "ferrum-s2": 0.4,
+            "oracle_topk": 0.4
+          }
+        },
+        "rebh_noswap": {
+          "direct": {
+            "vina": 0.15,
+            "ferrum-s0": 0.3,
+            "ferrum-s1": 0.4,
+            "ferrum-s2": 0.4,
+            "oracle_topk": 0.45
+          },
+          "graph": {
+            "vina": 0.15,
+            "ferrum-s0": 0.35,
+            "ferrum-s1": 0.45,
+            "ferrum-s2": 0.45,
+            "oracle_topk": 0.6
+          }
+        },
+        "rebh_swap": {
+          "direct": {
+            "vina": 0.2,
+            "ferrum-s0": 0.15,
+            "ferrum-s1": 0.2,
+            "ferrum-s2": 0.2,
+            "oracle_topk": 0.25
+          },
+          "graph": {
+            "vina": 0.25,
+            "ferrum-s0": 0.15,
+            "ferrum-s1": 0.2,
+            "ferrum-s2": 0.2,
+            "oracle_topk": 0.35
+          }
+        }
+      }
+    },
+    "1x7j": {
+      "supported": true,
+      "arms": {
+        "mc-chains-v1": {
+          "direct": {
+            "vina": 1.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          },
+          "graph": {
+            "vina": 1.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          }
+        },
+        "lga-v1": {
+          "direct": {
+            "vina": 0.95,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.95,
+            "ferrum-s2": 0.95,
+            "oracle_topk": 0.95
+          },
+          "graph": {
+            "vina": 0.95,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.95,
+            "ferrum-s2": 0.95,
+            "oracle_topk": 0.95
+          }
+        },
+        "csa-v1": {
+          "direct": {
+            "vina": 1.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          },
+          "graph": {
+            "vina": 1.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          }
+        },
+        "rebh_noswap": {
+          "direct": {
+            "vina": 1.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          },
+          "graph": {
+            "vina": 1.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          }
+        },
+        "rebh_swap": {
+          "direct": {
+            "vina": 1.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          },
+          "graph": {
+            "vina": 1.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          }
+        }
+      }
+    },
+    "1xow": {
+      "supported": true,
+      "arms": {
+        "mc-chains-v1": {
+          "direct": {
+            "vina": 1.0,
+            "ferrum-s0": 1.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          },
+          "graph": {
+            "vina": 1.0,
+            "ferrum-s0": 1.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          }
+        },
+        "lga-v1": {
+          "direct": {
+            "vina": 1.0,
+            "ferrum-s0": 1.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          },
+          "graph": {
+            "vina": 1.0,
+            "ferrum-s0": 1.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          }
+        },
+        "csa-v1": {
+          "direct": {
+            "vina": 1.0,
+            "ferrum-s0": 1.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          },
+          "graph": {
+            "vina": 1.0,
+            "ferrum-s0": 1.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          }
+        },
+        "rebh_noswap": {
+          "direct": {
+            "vina": 1.0,
+            "ferrum-s0": 1.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          },
+          "graph": {
+            "vina": 1.0,
+            "ferrum-s0": 1.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          }
+        },
+        "rebh_swap": {
+          "direct": {
+            "vina": 1.0,
+            "ferrum-s0": 1.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          },
+          "graph": {
+            "vina": 1.0,
+            "ferrum-s0": 1.0,
+            "ferrum-s1": 1.0,
+            "ferrum-s2": 1.0,
+            "oracle_topk": 1.0
+          }
+        }
+      }
+    },
+    "2p16": {
+      "supported": true,
+      "arms": {
+        "mc-chains-v1": {
+          "direct": {
+            "vina": 0.6,
+            "ferrum-s0": 0.6,
+            "ferrum-s1": 0.6,
+            "ferrum-s2": 0.6,
+            "oracle_topk": 0.6
+          },
+          "graph": {
+            "vina": 0.6,
+            "ferrum-s0": 0.6,
+            "ferrum-s1": 0.6,
+            "ferrum-s2": 0.6,
+            "oracle_topk": 0.6
+          }
+        },
+        "lga-v1": {
+          "direct": {
+            "vina": 0.35,
+            "ferrum-s0": 0.4,
+            "ferrum-s1": 0.4,
+            "ferrum-s2": 0.4,
+            "oracle_topk": 0.4
+          },
+          "graph": {
+            "vina": 0.35,
+            "ferrum-s0": 0.4,
+            "ferrum-s1": 0.4,
+            "ferrum-s2": 0.4,
+            "oracle_topk": 0.4
+          }
+        },
+        "csa-v1": {
+          "direct": {
+            "vina": 0.35,
+            "ferrum-s0": 0.35,
+            "ferrum-s1": 0.35,
+            "ferrum-s2": 0.35,
+            "oracle_topk": 0.35
+          },
+          "graph": {
+            "vina": 0.35,
+            "ferrum-s0": 0.35,
+            "ferrum-s1": 0.35,
+            "ferrum-s2": 0.35,
+            "oracle_topk": 0.35
+          }
+        },
+        "rebh_noswap": {
+          "direct": {
+            "vina": 0.55,
+            "ferrum-s0": 0.55,
+            "ferrum-s1": 0.55,
+            "ferrum-s2": 0.55,
+            "oracle_topk": 0.55
+          },
+          "graph": {
+            "vina": 0.55,
+            "ferrum-s0": 0.55,
+            "ferrum-s1": 0.55,
+            "ferrum-s2": 0.55,
+            "oracle_topk": 0.55
+          }
+        },
+        "rebh_swap": {
+          "direct": {
+            "vina": 0.45,
+            "ferrum-s0": 0.45,
+            "ferrum-s1": 0.45,
+            "ferrum-s2": 0.45,
+            "oracle_topk": 0.45
+          },
+          "graph": {
+            "vina": 0.45,
+            "ferrum-s0": 0.45,
+            "ferrum-s1": 0.45,
+            "ferrum-s2": 0.45,
+            "oracle_topk": 0.45
+          }
+        }
+      }
+    },
+    "3ptb": {
+      "supported": false,
+      "arms": {
+        "mc-chains-v1": {
+          "direct": {
+            "vina": 0.9,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.9
+          },
+          "graph": {
+            "vina": 0.9,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.95
+          }
+        },
+        "lga-v1": {
+          "direct": {
+            "vina": 0.95,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 1.0
+          },
+          "graph": {
+            "vina": 0.95,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 1.0
+          }
+        },
+        "csa-v1": {
+          "direct": {
+            "vina": 0.95,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.95
+          },
+          "graph": {
+            "vina": 0.95,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.95
+          }
+        },
+        "rebh_noswap": {
+          "direct": {
+            "vina": 0.9,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.9
+          },
+          "graph": {
+            "vina": 0.9,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.9
+          }
+        },
+        "rebh_swap": {
+          "direct": {
+            "vina": 0.95,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.95
+          },
+          "graph": {
+            "vina": 0.95,
+            "ferrum-s0": null,
+            "ferrum-s1": null,
+            "ferrum-s2": null,
+            "oracle_topk": 0.95
+          }
+        }
+      }
+    },
+    "4er1": {
+      "supported": true,
+      "arms": {
+        "mc-chains-v1": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.05
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.05
+          }
+        },
+        "lga-v1": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          }
+        },
+        "csa-v1": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.05
+          }
+        },
+        "rebh_noswap": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.05
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.05
+          }
+        },
+        "rebh_swap": {
+          "direct": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.0
+          },
+          "graph": {
+            "vina": 0.0,
+            "ferrum-s0": 0.0,
+            "ferrum-s1": 0.0,
+            "ferrum-s2": 0.0,
+            "oracle_topk": 0.05
+          }
+        }
+      }
+    }
+  }
+}

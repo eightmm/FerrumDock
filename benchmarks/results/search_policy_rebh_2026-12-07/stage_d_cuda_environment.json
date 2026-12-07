@@ -1,0 +1,162 @@
+{
+  "stage": "stage_d_cuda_dev",
+  "source_revision": "fd7fed5e0071cce2c9dba4f98e644cae312e28f7",
+  "slurm_jobs": [
+    {
+      "job_id": 2450,
+      "node": "server4",
+      "key": "agy_gpu_dev_server4_v1",
+      "env": {
+        "hostname": "server4",
+        "slurm_job_id": "2450",
+        "device_ordinal": 0,
+        "nvidia_smi": "0, NVIDIA GeForce RTX 5070 Ti, 595.99.02, 16303 MiB, 12.0",
+        "doctor_smoke": {
+          "schema": "fd-doctor-v1",
+          "version": "0.1.0",
+          "source_revision": null,
+          "os": "linux",
+          "arch": "x86_64",
+          "cpu_threads": 4,
+          "cpu_threads_source": "slurm-cpus-per-task",
+          "cuda_compiled": true,
+          "ptx": {
+            "sha256": "b03b3db684e27435196aa659b7bf74786d2a47c32f57dd4fb72531dc2192a971",
+            "target": "sm_75",
+            "isa": "7.0"
+          },
+          "discovery": "discovered",
+          "devices": [
+            {
+              "ordinal": 0,
+              "name": "NVIDIA GeForce RTX 5070 Ti",
+              "compute_capability": [
+                12,
+                0
+              ],
+              "driver_api_version": 13020,
+              "total_memory_bytes": 16611278848,
+              "multiprocessors": 70,
+              "warp_size": 32,
+              "target_status": "compatible_unqualified",
+              "max_threads_per_block": 1024,
+              "max_block_x": 1024,
+              "max_grid_x": 2147483647,
+              "max_grid_y": 65535,
+              "max_shared_bytes": 49152,
+              "multiprocessor_limits": {
+                "max_threads_per_sm": 1536,
+                "max_blocks_per_sm": 24,
+                "shared_bytes_per_sm": 102400,
+                "registers_per_sm": 65536
+              }
+            }
+          ],
+          "selected_ordinal": 0,
+          "module_load": "loaded",
+          "pair_smoke": "passed",
+          "build_operations": [
+            "score-complex cpu direct \u2014 vina, vinardo, ad4, ferrum-s0, ferrum-s1, ferrum-s2",
+            "score-complex cpu grid \u2014 vina, vinardo, ad4",
+            "score-complex cuda direct \u2014 vina, vinardo, ad4, ferrum-s0",
+            "score-complex cuda grid \u2014 vina, vinardo",
+            "minimize cpu direct \u2014 vina, vinardo, ad4, ferrum-s0, ferrum-s1, ferrum-s2",
+            "minimize cpu grid \u2014 vina, vinardo",
+            "minimize cuda grid \u2014 vina, vinardo",
+            "dock cpu grid \u2014 vina, vinardo",
+            "dock cuda grid \u2014 vina, vinardo",
+            "screen cpu grid \u2014 vina, vinardo",
+            "screen cuda grid \u2014 vina, vinardo",
+            "ensemble cpu grid \u2014 vina (grid search with declared CPU direct ranking)",
+            "ensemble cuda grid \u2014 vina (grid search with declared CPU direct ranking)",
+            "research API cpu grid \u2014 vina, vinardo",
+            "research API cuda grid \u2014 vina, vinardo"
+          ],
+          "problem": null
+        },
+        "cli_bin": "/home/jaemin/.cache/oh-my-setting/worktrees/oh-my-setting-scratch.40304fee83d36f41/wt-40304fee83d36f41/target/release/ferrumdock",
+        "cli_sha256": "d790930fc6e55989d99039956ffb3648ae9f1e482d2379878ff27df6820bc6b1"
+      },
+      "raw_results_path": "/home/jaemin/.gemini/antigravity-cli/brain/e45ef61f-f5fc-437e-8816-ef57523cddb7/scratch/search_policy_rebh_2026-12-07/slurm_gpu_dev/results_server4/gpu_dev_results.json",
+      "raw_results_sha256": "ce570551bcfaf3479e872e3ce8c25dab8be552500c904ffbb62636b11d59bc17"
+    },
+    {
+      "job_id": 2451,
+      "node": "server1",
+      "key": "agy_gpu_dev_server1_v1",
+      "env": {
+        "hostname": "server1",
+        "slurm_job_id": "2451",
+        "device_ordinal": 0,
+        "nvidia_smi": "0, NVIDIA GeForce RTX 4070 Ti SUPER, 595.99.02, 16376 MiB, 8.9",
+        "doctor_smoke": {
+          "schema": "fd-doctor-v1",
+          "version": "0.1.0",
+          "source_revision": null,
+          "os": "linux",
+          "arch": "x86_64",
+          "cpu_threads": 4,
+          "cpu_threads_source": "slurm-cpus-per-task",
+          "cuda_compiled": true,
+          "ptx": {
+            "sha256": "b03b3db684e27435196aa659b7bf74786d2a47c32f57dd4fb72531dc2192a971",
+            "target": "sm_75",
+            "isa": "7.0"
+          },
+          "discovery": "discovered",
+          "devices": [
+            {
+              "ordinal": 0,
+              "name": "NVIDIA GeForce RTX 4070 Ti SUPER",
+              "compute_capability": [
+                8,
+                9
+              ],
+              "driver_api_version": 13020,
+              "total_memory_bytes": 16719872000,
+              "multiprocessors": 66,
+              "warp_size": 32,
+              "target_status": "compatible_unqualified",
+              "max_threads_per_block": 1024,
+              "max_block_x": 1024,
+              "max_grid_x": 2147483647,
+              "max_grid_y": 65535,
+              "max_shared_bytes": 49152,
+              "multiprocessor_limits": {
+                "max_threads_per_sm": 1536,
+                "max_blocks_per_sm": 24,
+                "shared_bytes_per_sm": 102400,
+                "registers_per_sm": 65536
+              }
+            }
+          ],
+          "selected_ordinal": 0,
+          "module_load": "loaded",
+          "pair_smoke": "passed",
+          "build_operations": [
+            "score-complex cpu direct \u2014 vina, vinardo, ad4, ferrum-s0, ferrum-s1, ferrum-s2",
+            "score-complex cpu grid \u2014 vina, vinardo, ad4",
+            "score-complex cuda direct \u2014 vina, vinardo, ad4, ferrum-s0",
+            "score-complex cuda grid \u2014 vina, vinardo",
+            "minimize cpu direct \u2014 vina, vinardo, ad4, ferrum-s0, ferrum-s1, ferrum-s2",
+            "minimize cpu grid \u2014 vina, vinardo",
+            "minimize cuda grid \u2014 vina, vinardo",
+            "dock cpu grid \u2014 vina, vinardo",
+            "dock cuda grid \u2014 vina, vinardo",
+            "screen cpu grid \u2014 vina, vinardo",
+            "screen cuda grid \u2014 vina, vinardo",
+            "ensemble cpu grid \u2014 vina (grid search with declared CPU direct ranking)",
+            "ensemble cuda grid \u2014 vina (grid search with declared CPU direct ranking)",
+            "research API cpu grid \u2014 vina, vinardo",
+            "research API cuda grid \u2014 vina, vinardo"
+          ],
+          "problem": null
+        },
+        "cli_bin": "/home/jaemin/.cache/oh-my-setting/worktrees/oh-my-setting-scratch.40304fee83d36f41/wt-40304fee83d36f41/target/release/ferrumdock",
+        "cli_sha256": "d790930fc6e55989d99039956ffb3648ae9f1e482d2379878ff27df6820bc6b1"
+      },
+      "raw_results_path": "/home/jaemin/.gemini/antigravity-cli/brain/e45ef61f-f5fc-437e-8816-ef57523cddb7/scratch/search_policy_rebh_2026-12-07/slurm_gpu_dev/results_server1/gpu_dev_results.json",
+      "raw_results_sha256": "9fdbbd208cf1cf4ad3ae4e4845462d5551e7935e8eda23597fd79d9365f99e22"
+    }
+  ]
+}
