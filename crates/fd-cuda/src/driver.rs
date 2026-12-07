@@ -441,6 +441,7 @@ mod linux {
         handle: *mut c_void,
         device: c_int,
         launch_limits: CudaLaunchLimits,
+        multiprocessor_count: u32,
         submissions_stopped: Cell<bool>,
         drain_epoch: Cell<u64>,
         retired: RefCell<Vec<(ResourceUses, Allocation)>>,
@@ -469,6 +470,7 @@ mod linux {
                 handle,
                 device,
                 launch_limits: info.launch_limits,
+                multiprocessor_count: info.multiprocessor_count as u32,
                 submissions_stopped: Cell::new(false),
                 drain_epoch: Cell::new(0),
                 retired: RefCell::default(),
@@ -983,12 +985,58 @@ mod linux {
                 handle: std::ptr::null_mut(),
                 device: 0,
                 launch_limits: MOCK_LAUNCH_LIMITS,
+                multiprocessor_count: 64,
                 submissions_stopped: Cell::new(false),
                 drain_epoch: Cell::new(0),
                 retired: RefCell::default(),
                 module: OnceCell::new(),
                 _thread: PhantomData,
             })
+        }
+
+        #[test]
+        fn opt02_spreads_small_thread_batches_within_device_limits() {
+            use crate::GridKernelMapping::{BlockPerPose, ThreadPerPose, WarpPerPose};
+
+            let opt02 = crate::CudaLocalOptimizerVariant::Opt02CautiousLbfgs;
+            let shape = |entry, mapping, poses| {
+                local_opt_launch_shape(entry, mapping, poses, 64, MOCK_LAUNCH_LIMITS).unwrap()
+            };
+            assert_eq!(shape(opt02.kernel_name(), ThreadPerPose, 1), (1, 1));
+            assert_eq!(shape(opt02.kernel_name(), ThreadPerPose, 8), (8, 1));
+            assert_eq!(shape(opt02.kernel_name(), ThreadPerPose, 64), (64, 1));
+            assert_eq!(shape(opt02.kernel_name(), ThreadPerPose, 65), (1, 128));
+            assert_eq!(shape(opt02.kernel_name(), ThreadPerPose, 129), (2, 128));
+            assert_eq!(shape(opt02.kernel_name(), WarpPerPose, 8), (2, 128));
+            assert_eq!(shape(opt02.kernel_name(), BlockPerPose, 8), (8, 128));
+            for variant in crate::CudaLocalOptimizerVariant::ALL {
+                if variant != opt02 {
+                    assert_eq!(shape(variant.kernel_name(), ThreadPerPose, 8), (1, 128));
+                }
+            }
+
+            assert_eq!(
+                shape(CudaFunction::POPULATION_SOLVE_ENTRY, ThreadPerPose, 8),
+                (1, 128)
+            );
+
+            let small_grid = CudaLaunchLimits {
+                max_grid_x: 7,
+                ..MOCK_LAUNCH_LIMITS
+            };
+            assert_eq!(
+                local_opt_launch_shape(opt02.kernel_name(), ThreadPerPose, 8, 64, small_grid)
+                    .unwrap(),
+                (1, 128)
+            );
+            let one_block = CudaLaunchLimits {
+                max_grid_x: 1,
+                ..MOCK_LAUNCH_LIMITS
+            };
+            assert!(matches!(
+                local_opt_launch_shape(opt02.kernel_name(), ThreadPerPose, 129, 64, one_block),
+                Err(CudaError::LaunchLimit(_))
+            ));
         }
 
         #[test]
@@ -1932,6 +1980,35 @@ mod linux {
             })
         }
     }
+    fn local_opt_launch_shape(
+        entry: &str,
+        mapping: crate::GridKernelMapping,
+        num_poses: u32,
+        multiprocessor_count: u32,
+        limits: CudaLaunchLimits,
+    ) -> Result<(u32, u32), CudaError> {
+        use crate::GridKernelMapping::{BlockPerPose, ThreadPerPose, WarpPerPose};
+
+        const BLOCK_THREADS: u32 = 128;
+        let (block_threads, poses_per_block) = match mapping {
+            // OPT-02's thread entry uses only per-pose data. Independent CTAs
+            // let small cohorts run across more than one multiprocessor.
+            ThreadPerPose
+                if entry == crate::CudaLocalOptimizerVariant::Opt02CautiousLbfgs.kernel_name()
+                    && num_poses <= multiprocessor_count
+                    && num_poses <= limits.max_grid_x =>
+            {
+                (1, 1)
+            }
+            ThreadPerPose => (BLOCK_THREADS, BLOCK_THREADS),
+            WarpPerPose => (BLOCK_THREADS, 4),
+            BlockPerPose => (BLOCK_THREADS, 1),
+        };
+        let blocks = num_poses.div_ceil(poses_per_block);
+        limits.check(blocks, 1, block_threads, 0)?;
+        Ok((blocks, block_threads))
+    }
+
     pub struct CudaFunction {
         context: Arc<CudaContext>,
         handle: *mut c_void,
@@ -3641,14 +3718,13 @@ mod linux {
                 (&mut nposes as *mut u32).cast(),
                 std::ptr::null_mut(),
             ];
-            let block_size = 128u32;
-            let per_block = match mapping {
-                crate::GridKernelMapping::ThreadPerPose => 128u32,
-                crate::GridKernelMapping::WarpPerPose => 4u32,
-                crate::GridKernelMapping::BlockPerPose => 1,
-            };
-            let blocks = num_poses.div_ceil(per_block);
-            context.launch_limits.check(blocks, 1, block_size, 0)?;
+            let (blocks, block_size) = local_opt_launch_shape(
+                &self.name,
+                mapping,
+                num_poses,
+                context.multiprocessor_count,
+                context.launch_limits,
+            )?;
             let lease = stream.track_submission(&[
                 self.module_uses(),
                 &grid.uses,
