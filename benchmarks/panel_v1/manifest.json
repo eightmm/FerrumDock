@@ -2,6 +2,14 @@
   "schema": "fd-benchmark-panel-v1",
   "generated_utc": "2026-12-06T16:30:55Z",
   "seed": "ferrumdock-panel-v1-2026-12-07",
+  "attribution": "Structures: RCSB Protein Data Bank (https://www.rcsb.org), 270 pre-registered PDB entries and Chemical Component Dictionary (CCD) definitions fetched from files.rcsb.org. PDB archive data are available under CC0 1.0 Public Domain Dedication (https://www.rcsb.org/pages/usage-policy).",
+  "redistribution": "Raw RCSB downloads (data/local/panel_v1/raw/) and generated prepared inputs (data/local/panel_v1/targets/) stay untracked locally and are not redistributed in git; only benchmarks/panel_v1/manifest.json, scripts, and documentation are committed. This attribution does not select a distribution license for the FerrumDock repository (D-015/Q-019 open).",
+  "source_set_versions": {
+    "anchor": "FerrumDock fixtures/pdb_complexes check-in fixtures (10GS, 3PTB, 1STP, 1HSG)",
+    "Astex Diverse": "Hartshorn et al., J. Med. Chem. 2007, 50, 726-741 (85-complex public PDB list)",
+    "CASF-2016": "Su et al., J. Chem. Inf. Model. 2019, 59, 895-913 (PDBbind v2016 core 285-complex public PDB list)",
+    "RCSB target series": "Named public wwPDB entries matching anchor/CASF protein families (cdk2, factor_xa, trypsin, elastase, er, ar, hiv_pr, penicillopepsin, thermolysin)"
+  },
   "selection_rules": {
     "max_resolution_angstrom": 2.5,
     "anchor_resolution_exception": "anchors retained regardless of resolution (1stp is 2.60 A)",
@@ -12,7 +20,8 @@
     "unsupported_cofactor_or_metal": "passed_to_meeko_fdchem_without_silent_stripping",
     "blind_selection": "seeded_sha256_rank_without_docking_runs",
     "per_stratum_cap": 10,
-    "total_cap": 36
+    "total_cap": 36,
+    "anchor_gate_bypass": "4 check-in anchors use fixed ANCHOR_SPECS matching fixtures/pdb_complexes/prepare.py and bypass non-anchor resolution, auto-ligand-selection, altloc, <2A contact, and REMARK 465/470 completeness gates"
   },
   "tools": {
     "rdkit": "2026.9.3",
@@ -1175,6 +1184,7 @@
           "B"
         ],
         "chain_count": 2,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -1199,6 +1209,15 @@
           "B"
         ],
         "burial_fraction_6A": 0.788
+      },
+      "dropped_hetatms": {
+        "water_atoms": 169,
+        "by_resname_chain": {
+          "MES:A": 12,
+          "MES:B": 12,
+          "VWW:B": 33
+        },
+        "dropped_protein_chains": []
       },
       "crystal_cli_scores": {
         "vina": {
@@ -1275,6 +1294,7 @@
           "A"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -1315,6 +1335,11 @@
           "A"
         ],
         "burial_fraction_6A": 0.923
+      },
+      "dropped_hetatms": {
+        "water_atoms": 69,
+        "by_resname_chain": {},
+        "dropped_protein_chains": []
       },
       "crystal_cli_scores": {
         "vina": {
@@ -1386,6 +1411,7 @@
           "A"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -1413,6 +1439,11 @@
           "A"
         ],
         "burial_fraction_6A": 1.0
+      },
+      "dropped_hetatms": {
+        "water_atoms": 248,
+        "by_resname_chain": {},
+        "dropped_protein_chains": []
       },
       "crystal_cli_scores": {
         "vina": {
@@ -1484,6 +1515,7 @@
           "A"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -1511,6 +1543,11 @@
           "A"
         ],
         "burial_fraction_6A": 1.0
+      },
+      "dropped_hetatms": {
+        "water_atoms": 128,
+        "by_resname_chain": {},
+        "dropped_protein_chains": []
       },
       "crystal_cli_scores": {
         "vina": {
@@ -1599,6 +1636,7 @@
           "A"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -1621,6 +1659,11 @@
           "A"
         ],
         "burial_fraction_6A": 1.0
+      },
+      "dropped_hetatms": {
+        "water_atoms": 441,
+        "by_resname_chain": {},
+        "dropped_protein_chains": []
       },
       "crystal_cli_scores": {
         "vina": {
@@ -1709,6 +1752,7 @@
           "A"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -1738,6 +1782,11 @@
           "A"
         ],
         "burial_fraction_6A": 1.0
+      },
+      "dropped_hetatms": {
+        "water_atoms": 26,
+        "by_resname_chain": {},
+        "dropped_protein_chains": []
       },
       "crystal_cli_scores": {
         "vina": {
@@ -1818,6 +1867,7 @@
           "A"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -1855,6 +1905,14 @@
           "A"
         ],
         "burial_fraction_6A": 0.606
+      },
+      "dropped_hetatms": {
+        "water_atoms": 126,
+        "by_resname_chain": {
+          "CA:A": 1,
+          "SO4:A": 5
+        },
+        "dropped_protein_chains": []
       },
       "crystal_cli_scores": {
         "vina": {
@@ -1935,6 +1993,7 @@
           "A"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -1972,6 +2031,13 @@
           "A"
         ],
         "burial_fraction_6A": 0.889
+      },
+      "dropped_hetatms": {
+        "water_atoms": 130,
+        "by_resname_chain": {
+          "CA:A": 1
+        },
+        "dropped_protein_chains": []
       },
       "crystal_cli_scores": {
         "vina": {
@@ -2056,6 +2122,7 @@
           "E"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -2079,6 +2146,13 @@
           "E"
         ],
         "burial_fraction_6A": 0.759
+      },
+      "dropped_hetatms": {
+        "water_atoms": 346,
+        "by_resname_chain": {
+          "DGN:E": 9
+        },
+        "dropped_protein_chains": []
       },
       "crystal_cli_scores": {
         "vina": {
@@ -2167,6 +2241,7 @@
           "H"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -2203,6 +2278,13 @@
           "H"
         ],
         "burial_fraction_6A": 0.657
+      },
+      "dropped_hetatms": {
+        "water_atoms": 456,
+        "by_resname_chain": {},
+        "dropped_protein_chains": [
+          "L"
+        ]
       },
       "crystal_cli_scores": {
         "vina": {
@@ -2279,6 +2361,7 @@
           "H"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -2315,6 +2398,13 @@
           "H"
         ],
         "burial_fraction_6A": 0.865
+      },
+      "dropped_hetatms": {
+        "water_atoms": 684,
+        "by_resname_chain": {},
+        "dropped_protein_chains": [
+          "L"
+        ]
       },
       "crystal_cli_scores": {
         "vina": {
@@ -2391,6 +2481,7 @@
           "A"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -2426,6 +2517,15 @@
           "A"
         ],
         "burial_fraction_6A": 0.793
+      },
+      "dropped_hetatms": {
+        "water_atoms": 147,
+        "by_resname_chain": {
+          "CA:A": 1
+        },
+        "dropped_protein_chains": [
+          "B"
+        ]
       },
       "crystal_cli_scores": {
         "vina": {
@@ -2497,6 +2597,7 @@
           "A"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -2524,6 +2625,18 @@
           "A"
         ],
         "burial_fraction_6A": 1.0
+      },
+      "dropped_hetatms": {
+        "water_atoms": 410,
+        "by_resname_chain": {
+          "CMG:C": 18,
+          "TPO:C": 11
+        },
+        "dropped_protein_chains": [
+          "B",
+          "C",
+          "D"
+        ]
       },
       "crystal_cli_scores": {
         "vina": {
@@ -2595,6 +2708,7 @@
           "A"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -2622,6 +2736,18 @@
           "A"
         ],
         "burial_fraction_6A": 0.958
+      },
+      "dropped_hetatms": {
+        "water_atoms": 335,
+        "by_resname_chain": {
+          "2A6:C": 24,
+          "TPO:C": 11
+        },
+        "dropped_protein_chains": [
+          "B",
+          "C",
+          "D"
+        ]
       },
       "crystal_cli_scores": {
         "vina": {
@@ -2711,6 +2837,7 @@
           "B"
         ],
         "chain_count": 2,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -2733,6 +2860,11 @@
           "B"
         ],
         "burial_fraction_6A": 0.826
+      },
+      "dropped_hetatms": {
+        "water_atoms": 6,
+        "by_resname_chain": {},
+        "dropped_protein_chains": []
       },
       "crystal_cli_scores": {
         "vina": {
@@ -2826,6 +2958,7 @@
           "B"
         ],
         "chain_count": 2,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -2846,6 +2979,11 @@
           "B"
         ],
         "burial_fraction_6A": 0.956
+      },
+      "dropped_hetatms": {
+        "water_atoms": 127,
+        "by_resname_chain": {},
+        "dropped_protein_chains": []
       },
       "crystal_cli_scores": {
         "vina": {
@@ -2922,6 +3060,7 @@
           "A"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [
           "ZN"
         ],
@@ -2953,6 +3092,13 @@
           "A"
         ],
         "burial_fraction_6A": 0.423
+      },
+      "dropped_hetatms": {
+        "water_atoms": 122,
+        "by_resname_chain": {
+          "HG:A": 1
+        },
+        "dropped_protein_chains": []
       },
       "crystal_cli_scores": {
         "vina": {
@@ -3025,6 +3171,7 @@
           "B"
         ],
         "chain_count": 2,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -3057,6 +3204,11 @@
           "A"
         ],
         "burial_fraction_6A": 0.963
+      },
+      "dropped_hetatms": {
+        "water_atoms": 46,
+        "by_resname_chain": {},
+        "dropped_protein_chains": []
       },
       "crystal_cli_scores": {
         "vina": {
@@ -3137,6 +3289,7 @@
           "A"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -3177,6 +3330,13 @@
           "A"
         ],
         "burial_fraction_6A": 0.583
+      },
+      "dropped_hetatms": {
+        "water_atoms": 145,
+        "by_resname_chain": {
+          "CA:A": 1
+        },
+        "dropped_protein_chains": []
       },
       "crystal_cli_scores": {
         "vina": {
@@ -3266,6 +3426,7 @@
           "B"
         ],
         "chain_count": 2,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -3288,6 +3449,11 @@
           "B"
         ],
         "burial_fraction_6A": 0.897
+      },
+      "dropped_hetatms": {
+        "water_atoms": 139,
+        "by_resname_chain": {},
+        "dropped_protein_chains": []
       },
       "crystal_cli_scores": {
         "vina": {
@@ -3364,6 +3530,7 @@
           "E"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -3404,6 +3571,13 @@
           "E"
         ],
         "burial_fraction_6A": 0.568
+      },
+      "dropped_hetatms": {
+        "water_atoms": 147,
+        "by_resname_chain": {
+          "CA:E": 1
+        },
+        "dropped_protein_chains": []
       },
       "crystal_cli_scores": {
         "vina": {
@@ -3492,6 +3666,7 @@
           "E"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -3517,6 +3692,15 @@
           "E"
         ],
         "burial_fraction_6A": 0.905
+      },
+      "dropped_hetatms": {
+        "water_atoms": 306,
+        "by_resname_chain": {
+          "ARA:E": 9,
+          "MAN:E": 11,
+          "SO4:E": 5
+        },
+        "dropped_protein_chains": []
       },
       "crystal_cli_scores": {
         "vina": {
@@ -3602,6 +3786,12 @@
           "B"
         ],
         "chain_count": 2,
+        "symmetry_mates": {
+          "B": {
+            "source_chain": "A",
+            "biomt_operator": 3
+          }
+        },
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -3624,6 +3814,11 @@
           "B"
         ],
         "burial_fraction_6A": 1.0
+      },
+      "dropped_hetatms": {
+        "water_atoms": 84,
+        "by_resname_chain": {},
+        "dropped_protein_chains": []
       },
       "crystal_cli_scores": {
         "vina": {
@@ -3724,6 +3919,7 @@
           "A"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -3749,6 +3945,13 @@
           "A"
         ],
         "burial_fraction_6A": 1.0
+      },
+      "dropped_hetatms": {
+        "water_atoms": 87,
+        "by_resname_chain": {},
+        "dropped_protein_chains": [
+          "B"
+        ]
       },
       "crystal_cli_scores": {
         "vina": {
@@ -3853,6 +4056,7 @@
           "E"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [
           "ZN"
         ],
@@ -3881,6 +4085,13 @@
           "E"
         ],
         "burial_fraction_6A": 0.595
+      },
+      "dropped_hetatms": {
+        "water_atoms": 163,
+        "by_resname_chain": {
+          "CA:E": 4
+        },
+        "dropped_protein_chains": []
       },
       "crystal_cli_scores": {
         "vina": {
@@ -3957,6 +4168,7 @@
           "A"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [
           "ZN"
         ],
@@ -3987,6 +4199,11 @@
           "A"
         ],
         "burial_fraction_6A": 1.0
+      },
+      "dropped_hetatms": {
+        "water_atoms": 129,
+        "by_resname_chain": {},
+        "dropped_protein_chains": []
       },
       "crystal_cli_scores": {
         "vina": {
@@ -4063,6 +4280,7 @@
           "A"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -4087,6 +4305,15 @@
           "A"
         ],
         "burial_fraction_6A": 0.8
+      },
+      "dropped_hetatms": {
+        "water_atoms": 239,
+        "by_resname_chain": {
+          "PVB:B": 30
+        },
+        "dropped_protein_chains": [
+          "B"
+        ]
       },
       "crystal_cli_scores": {
         "vina": {
@@ -4163,6 +4390,7 @@
           "A"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -4218,6 +4446,11 @@
           "A"
         ],
         "burial_fraction_6A": 0.88
+      },
+      "dropped_hetatms": {
+        "water_atoms": 106,
+        "by_resname_chain": {},
+        "dropped_protein_chains": []
       },
       "crystal_cli_scores": {
         "vina": {
@@ -4289,6 +4522,7 @@
           "A"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -4314,6 +4548,17 @@
           "A"
         ],
         "burial_fraction_6A": 1.0
+      },
+      "dropped_hetatms": {
+        "water_atoms": 78,
+        "by_resname_chain": {
+          "GEN:B": 20
+        },
+        "dropped_protein_chains": [
+          "B",
+          "C",
+          "D"
+        ]
       },
       "crystal_cli_scores": {
         "vina": {
@@ -4402,6 +4647,7 @@
           "A"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -4428,6 +4674,13 @@
           "A"
         ],
         "burial_fraction_6A": 1.0
+      },
+      "dropped_hetatms": {
+        "water_atoms": 179,
+        "by_resname_chain": {},
+        "dropped_protein_chains": [
+          "B"
+        ]
       },
       "crystal_cli_scores": {
         "vina": {
@@ -4508,6 +4761,7 @@
           "A"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -4535,6 +4789,14 @@
           "A"
         ],
         "burial_fraction_6A": 0.931
+      },
+      "dropped_hetatms": {
+        "water_atoms": 352,
+        "by_resname_chain": {
+          "MG:A": 1,
+          "ZN:A": 1
+        },
+        "dropped_protein_chains": []
       },
       "crystal_cli_scores": {
         "vina": {
@@ -4623,6 +4885,7 @@
           "A"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [
           "ZN"
         ],
@@ -4654,6 +4917,11 @@
           "A"
         ],
         "burial_fraction_6A": 1.0
+      },
+      "dropped_hetatms": {
+        "water_atoms": 58,
+        "by_resname_chain": {},
+        "dropped_protein_chains": []
       },
       "crystal_cli_scores": {
         "vina": {
@@ -4725,6 +4993,7 @@
           "A"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -4748,6 +5017,15 @@
           "A"
         ],
         "burial_fraction_6A": 0.912
+      },
+      "dropped_hetatms": {
+        "water_atoms": 121,
+        "by_resname_chain": {
+          "CA:A": 1
+        },
+        "dropped_protein_chains": [
+          "L"
+        ]
       },
       "crystal_cli_scores": {
         "vina": {
@@ -4819,6 +5097,7 @@
           "A"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [
           "CA"
         ],
@@ -4861,6 +5140,11 @@
           "A"
         ],
         "burial_fraction_6A": 1.0
+      },
+      "dropped_hetatms": {
+        "water_atoms": 62,
+        "by_resname_chain": {},
+        "dropped_protein_chains": []
       },
       "crystal_cli_scores": {
         "vina": {
@@ -4953,6 +5237,7 @@
           "E"
         ],
         "chain_count": 1,
+        "symmetry_mates": {},
         "retained_ions": [],
         "metal_adjacent": false,
         "cofactors_in_receptor": [],
@@ -4976,6 +5261,11 @@
           "E"
         ],
         "burial_fraction_6A": 0.733
+      },
+      "dropped_hetatms": {
+        "water_atoms": 260,
+        "by_resname_chain": {},
+        "dropped_protein_chains": []
       },
       "crystal_cli_scores": {
         "vina": {

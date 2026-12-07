@@ -40,7 +40,7 @@ See [docs/benchmark-panel.md](../../docs/benchmark-panel.md) for the panel desig
 
 ## 2. Full target table (35 targets)
 
-All values below are taken directly from [`manifest.json`](manifest.json). Crystal-pose scores are `reported_score` values from `ferrumdock score-complex` on the deposited heavy-atom coordinates after preparation (`vina` and `vinardo`). `1stp` (`2.60 A`) is retained via the explicit anchor resolution exception; the other 34 targets satisfy `resolution <= 2.50 A`.
+All values below are taken directly from [`manifest.json`](manifest.json). Crystal-pose scores are `reported_score` values from `ferrumdock score-complex` on the deposited heavy-atom coordinates after preparation (`vina` and `vinardo`). Note that the two protonated (`+1`) 14-torsion elastase peptidomimetics `1elc` (`-2.589` Vina / `-0.451` Vinardo) and `1elb` (`-4.406` Vina / `-2.649` Vinardo) have weak/out-of-range crystal `reported_score` values under unweighted torsions and Gasteiger/CCD typing. `1stp` (`2.60 A`) is retained via the explicit anchor exception (which also applies `REMARK 350` BIOMT operator 3 to generate symmetry mate chain `B` from chain `A`, recorded in `receptor.symmetry_mates`); the other 31 non-anchor targets satisfy `resolution <= 2.50 A` without anchor gate bypasses.
 
 | Target ID | PDB ID | Res. (A) | Source set | Ligand (`resname`) | Active torsions (stratum) | Charge | Kept chains | Pocket type | Retained ions | Split | Crystal Vina | Crystal Vinardo |
 | --- | --- | ---: | --- | --- | --- | ---: | --- | --- | --- | --- | ---: | ---: |
@@ -123,11 +123,17 @@ Selection enforces a per-stratum cap of **10** and a total cap of **36** (produc
 | `selection_quota` | Admissible, excluded by `stratum_quota_full_after_seeded_rank` | 40 |
 | **Total excluded** | (`195` rejected + `40` quota-excluded) | **235** |
 
-## 4. Storage and deterministic regeneration (`> 5 MB` policy)
+## 4. Source, attribution, redistribution, and regeneration
 
-Generated prepared targets in `data/local/panel_v1/targets/` total **13.30 MiB** (`13,950,924` bytes; `~14 MiB` on disk) across 35 targets (`box.json`, `crystal_ligand_heavy.json`, `ligand.fdmol`, `ligand.pdbqt`, `receptor.fdmol`, `receptor.pdbqt`), and cached RCSB downloads in `data/local/panel_v1/raw/` total **99.90 MiB** (`104,754,949` bytes; `~101 MiB` on disk). Because these exceed the repository's `5 MB` generated-artifact threshold, prepared structures stay in untracked `data/local/panel_v1/` (gitignored via `/data/local/` in `.gitignore`), while [`manifest.json`](manifest.json), [`prepare_panel.py`](prepare_panel.py), [`run_matrix.py`](run_matrix.py), and this [`README.md`](README.md) are committed.
+### Source, attribution, and redistribution
 
-### Regenerating in an isolated Python 3.12 environment
+- **Attribution:** All 270 pre-registered candidate structures and Chemical Component Dictionary (CCD) ligand definitions are downloaded directly from the [RCSB Protein Data Bank](https://www.rcsb.org) (`files.rcsb.org`). PDB archive data are available under the [CC0 1.0 Public Domain Dedication](https://www.rcsb.org/pages/usage-policy).
+- **Redistribution decision:** Following [`fixtures/pdb_complexes/README.md`](../../fixtures/pdb_complexes/README.md), raw RCSB downloads (`data/local/panel_v1/raw/`) and locally prepared target inputs (`data/local/panel_v1/targets/`) stay untracked locally and are **not redistributed** in git (`data/local/` is gitignored). Only [`manifest.json`](manifest.json), [`prepare_panel.py`](prepare_panel.py), [`run_matrix.py`](run_matrix.py), and this [`README.md`](README.md) are committed. This attribution does not select a distribution license for the FerrumDock repository (`D-015`/`Q-019` remain open).
+- **Pre-registered source-set versions:** `anchor` (the 4 check-in [`fixtures/pdb_complexes`](../../fixtures/pdb_complexes/README.md) entries `10GS`, `3PTB`, `1STP`, `1HSG`), `Astex Diverse` (Hartshorn et al., *J. Med. Chem.* 2007, 50, 726–741, 85-complex public PDB list), `CASF-2016` (Su et al., *J. Chem. Inf. Model.* 2019, 59, 895–913, PDBbind v2016 core 285-complex public PDB list), and named public wwPDB entries from the matching target series; coordinates are fetched directly from `files.rcsb.org` without redistributing third-party prepared packages.
+
+Generated prepared targets in `data/local/panel_v1/targets/` occupy `13.30 MiB` (`13,950,924` bytes) across 35 targets (`box.json`, `crystal_ligand_heavy.json`, `ligand.fdmol`, `ligand.pdbqt`, `receptor.fdmol`, `receptor.pdbqt`), and cached RCSB downloads in `data/local/panel_v1/raw/` occupy `99.90 MiB` (`104,754,949` bytes). Because these bulk raw and generated inputs remain untracked locally in `data/local/panel_v1/`, they are regenerated and verified against the committed hashes below rather than checked into git.
+
+### Regenerating or dry-checking in an isolated Python 3.12 environment
 
 `manifest.json` records `python 3.12.16` and pinned package versions (`rdkit==2026.9.3`, `meeko==0.8.0`, `scipy==1.18.1`, `gemmi==0.7.5`, `vina==1.2.7`, `numpy==2.5.5`):
 
@@ -137,11 +143,16 @@ uv pip install --python /tmp/fd-panel-v1-venv/bin/python \
   rdkit==2026.9.3 meeko==0.8.0 scipy==1.18.1 gemmi==0.7.5 vina==1.2.7
 
 cargo build --release --locked --offline -p fd-cli
+# Non-destructive check against committed manifest (refuses to overwrite existing manifest.json):
 /tmp/fd-panel-v1-venv/bin/python -I benchmarks/panel_v1/prepare_panel.py \
   --data-dir data/local/panel_v1 \
   --manifest benchmarks/panel_v1/manifest.json \
+  --expected-manifest benchmarks/panel_v1/manifest.json \
+  --dry-run \
   --ferrumdock target/release/ferrumdock
 ```
+
+`prepare_panel.py` verifies downloaded and cached PDB/CCD files against expected `raw_pdb_sha256` / `ccd_sha256` digests, refuses to overwrite an existing frozen manifest without an explicit new `--manifest` path (using exclusive creation), leaves existing `targets/` directories untouched on re-run unless `--prune` is explicitly passed, and records per-target `dropped_hetatms` (`water_atoms`, non-water `by_resname_chain`, and `dropped_protein_chains`).
 
 ### Verifying checksums and manifest integrity
 
@@ -159,18 +170,20 @@ python3 benchmarks/panel_v1/run_matrix.py \
   --manifest benchmarks/panel_v1/manifest.json \
   --data-dir data/local/panel_v1 \
   --split dev \
-  --arms mc,lga,csa,rebh_swap,rebh_noswap \
+  --arms mc,lga,csa \
   --seeds 42,43,44,45,46 \
   --cpu-threads 8 \
   --out /tmp/panel_v1_dev_matrix.json
 ```
 
-`run_matrix.py` enforces `>= 5` distinct seeds, `1..12` CPU threads per run, default budgets (`eval_caps = 8192,32768`; `time_caps_ms = 500,2000`), arm-order rotation across units, and exclusive output creation (no overwrite).
+`run_matrix.py` defaults to the three implemented search arms (`mc`, `lga`, `csa`; proposed/unimplemented `rebh_swap` and `rebh_noswap` slots are rejected unless `--allow-custom-arms` is passed explicitly), enforces `>= 5` distinct seeds, requires `--cpu-threads` in `1..12` (whereas strict pilot timing equivalence pins single-CPU affinity `--cpu-threads 1` and `grid_threads=1`, recorded in `pilot_frozen_settings`), default budgets (`eval_caps = 8192,32768`; `time_caps_ms = 500,2000`), requires `--confirm-held-out` when `--split` is `held_out` or `all` (emitting `includes_held_out` and `held_out_confirmation`), arm-order rotation across units, and exclusive output creation.
 
 ## 5. Known limits
 
+- **Holo self-redocking with native-pocket box only:** Every Panel v1 target is a self-redocking crystal complex evaluated inside its native crystal-ligand bounding box (`box.json`); no apo/holo cross-docking or blind multi-pocket search is included in Panel v1.
 - **Rigid receptors only:** Receptors are prepared as rigid `fdmol-v1`/`pdbqt` structures without sidechain or backbone flexibility.
-- **Excluded structural classes:** Covalent ligands (`LINK` to non-metal partners or `< 2.0 A` protein contact), multi-model ensembles, structures with `altloc` records in kept chains/ligand/pocket HETATMs, and structures with missing pocket residues or heavy atoms are excluded.
+- **Anchor gate bypass:** The four check-in anchors (`10gs`, `3ptb`, `1stp`, `1hsg`) reuse fixed `ANCHOR_SPECS` matching [`fixtures/pdb_complexes/prepare.py`](../../fixtures/pdb_complexes/prepare.py) and bypass non-anchor resolution (`1stp` `2.60 A`, truncated to residues 13–133), auto-ligand-selection, altloc, `< 2.0 A` contact, and `REMARK 465`/`470` completeness gates (`10gs` lacks residue 1); `1stp` includes `REMARK 350` BIOMT 3 mate chain `B` (`receptor.symmetry_mates`).
+- **Weak/out-of-range crystal scores (`1elc`, `1elb`):** The two `+1` 14-torsion elastase complexes yield weak crystal `reported_score` values (`1elc` `-2.589` Vina / `-0.451` Vinardo; `1elb` `-4.406` Vina / `-2.649` Vinardo) under unweighted `TORSDOF` / CCD state assignment.
+- **Excluded structural classes:** Covalent ligands (`LINK` to non-metal partners or `< 2.0 A` protein contact), multi-model ensembles, structures with `altloc` records in kept chains/ligand/pocket HETATMs, and non-anchor structures with missing pocket residues or heavy atoms are excluded.
 - **`fdmol-v1` retained-graph symmetry limits:** As documented in [benchmarks/search_policy_protocol.md](../search_policy_protocol.md), `fdmol-v1` does not encode full stereochemical metadata; symmetry-aware RMSD uses retained-graph automorphisms rather than proving full stereochemical equivalence, and geometry checks (`bond-length drift <= 1e-4 A`, `nonbonded separation >= 0.5 A`, `box tolerance 1e-3 A`) are limited sanity checks rather than PoseBusters validation.
-- **Anchor resolution exception:** `1stp` (`2.60 A`) exceeds the `2.50 A` non-anchor resolution cutoff and is retained explicitly as a FerrumDock anchor.
-- **Cofactor-adjacent structures:** Cofactor-adjacent targets are generally excluded unless Meeko polymer templates handle the cofactor cleanly without silent stripping (`1t40` with `NAP` passed all structural/chemical preparation gates and was admissible, then excluded by the seeded `7-12` torsion-stratum cap).
+- **Cofactor-adjacent structures:** Cofactor-adjacent targets are excluded unless Meeko polymer templates handle the cofactor cleanly without silent stripping (`1t40` with `NAP` passed all structural/chemical preparation gates and was admissible, then excluded by the seeded `7-12` torsion-stratum cap).

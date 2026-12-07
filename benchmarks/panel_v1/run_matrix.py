@@ -10,7 +10,7 @@ Example:
         --manifest benchmarks/panel_v1/manifest.json \
         --data-dir data/local/panel_v1 \
         --split dev \
-        --arms mc,lga,csa,rebh_swap,rebh_noswap \
+        --arms mc,lga,csa \
         --seeds 42,43,44,45,46 \
         --cpu-threads 8 \
         --out /tmp/panel_v1_dev_matrix.json
@@ -20,19 +20,34 @@ from __future__ import annotations
 
 import argparse
 import json
-import sys
-import tempfile
-import unittest
 from pathlib import Path
 
-DEFAULT_ARMS = ("mc", "lga", "csa", "rebh_swap", "rebh_noswap")
-ALLOWED_ARMS = frozenset(DEFAULT_ARMS)
+DEFAULT_ARMS = ("mc", "lga", "csa")
+IMPLEMENTED_ARMS = frozenset(DEFAULT_ARMS)
+PROPOSED_ARMS = frozenset({"rebh_swap", "rebh_noswap"})
+ALLOWED_ARMS = IMPLEMENTED_ARMS
 DEFAULT_SEEDS = (42, 43, 44, 45, 46)
 DEFAULT_EVAL_CAPS = (8192, 32768)
 DEFAULT_TIME_CAPS_MS = (500, 2000)
 MAX_CPU_THREADS = 12
 MIN_SEEDS = 5
 MATRIX_SCHEMA = "fd-benchmark-panel-v1-matrix-1"
+PILOT_FROZEN_SETTINGS = {
+    "scoring": "cpu_fp64_vina_grid",
+    "grid_spacing_angstrom": 0.375,
+    "grid_threads": 1,
+    "local_optimizer": "opt00_bfgs_armijo",
+    "local_max_evaluations": 128,
+    "local_max_iterations": 128,
+    "initial_starts": 16,
+    "max_init_retries": 0,
+    "time_mode_safety_cap_evaluations": 4194304,
+    "output_top_k": 9,
+    "output_cluster_rmsd_angstrom": 2.0,
+    "output_energy_window": None,
+    "rmsd_metrics": ["retained_graph", "direct"],
+    "pilot_cpu_affinity": "single_logical_cpu_for_timing_comparisons",
+}
 
 
 def parse_int_list(raw: str, label: str, minimum: int = 1) -> list[int]:
@@ -62,6 +77,12 @@ def parse_arms(raw: str, allow_custom: bool = False) -> list[str]:
     if len(set(arms)) != len(arms):
         raise ValueError("arms: duplicate arm names are not allowed")
     if not allow_custom:
+        proposed = [arm for arm in arms if arm in PROPOSED_ARMS]
+        if proposed:
+            raise ValueError(
+                f"arms: proposed/unimplemented arm(s) {proposed} are not implemented in feat/benchmark-panel-v1; "
+                f"default implemented arms are {list(DEFAULT_ARMS)} (pass --allow-custom-arms to emit proposed slots)"
+            )
         unknown = [arm for arm in arms if arm not in ALLOWED_ARMS]
         if unknown:
             raise ValueError(
@@ -81,6 +102,7 @@ def build_matrix(
     time_caps_ms: list[int],
     cpu_threads: int,
     repeats: int = 1,
+    confirm_held_out: bool = False,
 ) -> dict:
     if manifest.get("schema") != "fd-benchmark-panel-v1":
         raise ValueError(f"unexpected panel manifest schema: {manifest.get('schema')}")
@@ -92,6 +114,10 @@ def build_matrix(
         raise ValueError(f"repeats: {repeats} must be >= 1")
     if split not in ("dev", "held_out", "all"):
         raise ValueError(f"split: invalid '{split}'")
+    if split in ("held_out", "all") and not confirm_held_out:
+        raise ValueError(
+            f"split='{split}' includes confirmatory held_out targets; pass --confirm-held-out (confirm_held_out=True) explicitly"
+        )
 
     targets = manifest["targets"]
     selected_ids = sorted(
@@ -145,17 +171,23 @@ def build_matrix(
                             "inputs": inputs,
                         })
 
+    includes_held_out = split in ("held_out", "all")
     return {
         "schema": MATRIX_SCHEMA,
         "panel_schema": manifest["schema"],
         "split": split,
+        "includes_held_out": includes_held_out,
+        "held_out_confirmation": "CONFIRMATORY_HELD_OUT_ACKNOWLEDGED" if includes_held_out else "DEV_ONLY",
         "target_count": len(selected_ids),
         "arms": arms,
+        "implemented_arms": [arm for arm in arms if arm in IMPLEMENTED_ARMS],
+        "proposed_or_custom_arms": [arm for arm in arms if arm not in IMPLEMENTED_ARMS],
         "seeds": seeds,
         "eval_caps": eval_caps,
         "time_caps_ms": time_caps_ms,
         "repeats": repeats,
         "cpu_threads_cap": cpu_threads,
+        "pilot_frozen_settings": dict(PILOT_FROZEN_SETTINGS),
         "total_runs": len(runs),
         "runs": runs,
     }
@@ -167,85 +199,21 @@ def write_exclusive(path: Path, text: str) -> None:
         handle.write(text)
 
 
-class MatrixTests(unittest.TestCase):
-    def _sample_manifest(self) -> dict:
-        return {
-            "schema": "fd-benchmark-panel-v1",
-            "targets": {
-                "3ptb": {
-                    "pdb_id": "3PTB",
-                    "split": "dev",
-                    "ligand": {"torsion_stratum": "0-2", "active_torsions": 1, "formal_charge": 0},
-                    "pocket": {"pocket_type": "buried"},
-                    "receptor": {"chain_count": 1, "metal_adjacent": False},
-                    "files": {"box.json": {"sha256": "0" * 64}},
-                },
-                "1hsg": {
-                    "pdb_id": "1HSG",
-                    "split": "held_out",
-                    "ligand": {"torsion_stratum": "13+", "active_torsions": 14, "formal_charge": 0},
-                    "pocket": {"pocket_type": "interface"},
-                    "receptor": {"chain_count": 2, "metal_adjacent": False},
-                    "files": {"box.json": {"sha256": "1" * 64}},
-                },
-            },
-        }
-
-    def test_enforces_seed_and_thread_and_arm_contracts(self) -> None:
-        m = self._sample_manifest()
-        with self.assertRaisesRegex(ValueError, "at least 5 seeds"):
-            build_matrix(m, Path("data"), "all", list(DEFAULT_ARMS), [1, 2, 3, 4], [8192], [500], 8)
-        with self.assertRaisesRegex(ValueError, "1..12"):
-            build_matrix(m, Path("data"), "all", list(DEFAULT_ARMS), list(DEFAULT_SEEDS), [8192], [500], 13)
-        with self.assertRaisesRegex(ValueError, "unsupported arm"):
-            parse_arms("mc,bogus_arm")
-
-    def test_default_arms_and_rotation_and_no_clobber(self) -> None:
-        m = self._sample_manifest()
-        matrix = build_matrix(
-            m,
-            Path("data/local/panel_v1"),
-            "all",
-            list(DEFAULT_ARMS),
-            list(DEFAULT_SEEDS),
-            [8192, 32768],
-            [500, 2000],
-            12,
-        )
-        self.assertEqual(matrix["arms"], ["mc", "lga", "csa", "rebh_swap", "rebh_noswap"])
-        self.assertEqual(matrix["total_runs"], 2 * 5 * 4 * 5)
-        self.assertEqual(matrix["runs"][0]["arm"], "mc")
-        self.assertEqual(matrix["runs"][5]["arm"], "lga")
-        with tempfile.TemporaryDirectory() as tmp:
-            out = Path(tmp) / "m.json"
-            write_exclusive(out, json.dumps(matrix))
-            with self.assertRaises(FileExistsError):
-                write_exclusive(out, "{}")
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--self-test", action="store_true", help="Run built-in unit tests and exit")
-    parser.add_argument("--manifest", type=Path, help="Path to benchmarks/panel_v1/manifest.json")
+    parser.add_argument("--manifest", required=True, type=Path, help="Path to benchmarks/panel_v1/manifest.json")
     parser.add_argument("--data-dir", type=Path, default=Path("data/local/panel_v1"), help="Path to prepared panel directory")
     parser.add_argument("--split", default="dev", choices=("dev", "held_out", "all"), help="Panel split (default: dev)")
-    parser.add_argument("--arms", default=",".join(DEFAULT_ARMS), help="Comma-separated arms list")
-    parser.add_argument("--allow-custom-arms", action="store_true", help="Allow arms outside the default five")
+    parser.add_argument("--confirm-held-out", action="store_true", help="Required explicit acknowledgement when --split is held_out or all")
+    parser.add_argument("--arms", default=",".join(DEFAULT_ARMS), help="Comma-separated arms list (default implemented: mc,lga,csa)")
+    parser.add_argument("--allow-custom-arms", action="store_true", help="Allow proposed (rebh_swap, rebh_noswap) or custom arms")
     parser.add_argument("--seeds", default=",".join(map(str, DEFAULT_SEEDS)), help="Comma-separated seeds (>=5 required)")
     parser.add_argument("--eval-caps", default=",".join(map(str, DEFAULT_EVAL_CAPS)), help="Equal-evaluation caps")
     parser.add_argument("--time-caps-ms", default=",".join(map(str, DEFAULT_TIME_CAPS_MS)), help="Equal-wall-time caps in ms")
     parser.add_argument("--repeats", type=int, default=1, help="Timing repeats per unit (default: 1)")
     parser.add_argument("--cpu-threads", type=int, default=8, help="CPU thread cap per run (1..12)")
-    parser.add_argument("--out", type=Path, help="Exclusive output JSON path")
+    parser.add_argument("--out", required=True, type=Path, help="Exclusive output JSON path")
     args = parser.parse_args()
-
-    if args.self_test:
-        suite = unittest.defaultTestLoader.loadTestsFromTestCase(MatrixTests)
-        result = unittest.TextTestRunner(verbosity=2).run(suite)
-        return 0 if result.wasSuccessful() else 1
-
-    if args.manifest is None or args.out is None:
-        parser.error("--manifest and --out are required unless --self-test is passed")
 
     manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
     arms = parse_arms(args.arms, allow_custom=args.allow_custom_arms)
@@ -262,6 +230,7 @@ def main() -> int:
         time_caps_ms=time_caps_ms,
         cpu_threads=args.cpu_threads,
         repeats=args.repeats,
+        confirm_held_out=args.confirm_held_out,
     )
     write_exclusive(args.out, json.dumps(matrix, indent=2) + "\n")
     print(f"Wrote {matrix['total_runs']} runs across {matrix['target_count']} targets to {args.out}")

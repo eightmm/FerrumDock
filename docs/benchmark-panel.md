@@ -10,9 +10,11 @@ The 4-target pilot established paired accounting and output-clustering rules acr
 
 **The independent statistical unit is the target** ($N = 35$ total; $n = 24$ in `dev`, $n = 11$ in `held_out`). Individual runs, random seeds, and timing repeats are repeated measurements within a target and must never be pooled as independent samples in confidence intervals or hypothesis tests.
 
-## 2. Pre-registered panel and split discipline
+## 2. Pre-registered panel, attribution, and split discipline
 
-Panel v1 was constructed blindly from 270 pre-registered public RCSB PDB candidates in [benchmarks/panel_v1/manifest.json](../benchmarks/panel_v1/manifest.json) without running docking. Applying the written structural and chemical admissibility rules (resolution $\le 2.50\text{ \AA}$ except the anchor `1stp` at $2.60\text{ \AA}$, single model, no altlocs on kept chains/ligand/pocket HETATMs, no covalent ligand linkages or $< 2\text{ \AA}$ contacts, no missing pocket residues within $8\text{ \AA}$ or $\pm 2$ sequence residues, and no silent stripping of unsupported cofactors or metals) yielded 75 admissible complexes, from which 35 targets were selected by seeded SHA-256 rank (`ferrumdock-panel-v1-2026-12-07`, 235 exclusions).
+Panel v1 was constructed blindly from 270 pre-registered public RCSB PDB candidates in [benchmarks/panel_v1/manifest.json](../benchmarks/panel_v1/manifest.json) without running docking, drawing from check-in [`fixtures/pdb_complexes`](../fixtures/pdb_complexes/README.md) anchors (`10GS`, `3PTB`, `1STP`, `1HSG`), `Astex Diverse` (Hartshorn et al., *J. Med. Chem.* 2007, 50, 726–741, 85-complex public PDB list), `CASF-2016` (Su et al., *J. Chem. Inf. Model.* 2019, 59, 895–913, PDBbind v2016 core 285-complex public PDB list), and named public wwPDB series entries. All 270 entries and Chemical Component Dictionary (CCD) definitions are fetched from [RCSB PDB](https://www.rcsb.org) (`files.rcsb.org`, available under CC0 1.0 Public Domain Dedication); per the `fixtures/pdb_complexes` precedent, raw downloads and generated targets remain untracked in `data/local/panel_v1/` and are not redistributed in git, and this attribution does not select a license for FerrumDock (`D-015`/`Q-019` open).
+
+Applying the written structural and chemical admissibility rules (resolution $\le 2.50\text{ \AA}$, single model, no altlocs on kept chains/ligand/pocket HETATMs, no covalent ligand linkages or $< 2\text{ \AA}$ contacts, no missing pocket residues within $8\text{ \AA}$ or $\pm 2$ sequence residues, and no silent stripping of unsupported cofactors or metals; the 4 check-in anchors use fixed `ANCHOR_SPECS` bypassing those non-anchor gates, with `1stp` at $2.60\text{ \AA}$ plus `BIOMT` 3 mate chain `B` recorded in `receptor.symmetry_mates`) yielded 75 admissible complexes, from which 35 holo self-redocking targets (`box.json` native pocket; no apo/holo cross-docking) were selected by seeded SHA-256 rank (`ferrumdock-panel-v1-2026-12-07`, 235 exclusions; per-target stripped records logged under `dropped_hetatms`, and weak/out-of-range crystal scores noted for `1elc` `-0.451` and `1elb` `-2.649` Vinardo).
 
 | Stratification axis | Group | Total ($N=35$) | `dev` ($n=24$) | `held_out` ($n=11$) | Notes |
 | --- | --- | ---: | ---: | ---: | --- |
@@ -32,25 +34,23 @@ Panel v1 was constructed blindly from 270 pre-registered public RCSB PDB candida
 
 ## 3. Experimental arms and run matrix
 
-Panel v1 evaluates five experimental arms under a shared run-matrix contract:
+Panel v1 defaults to the three implemented search arms under a shared run-matrix contract:
 
 - `mc`: native Monte Carlo chains (`mc-chains-v1` baseline)
 - `lga`: Lamarckian Genetic Algorithm (`lga-v1`)
 - `csa`: Conformational Space Annealing (`csa-v1`)
-- `rebh_swap`: replica-exchange basin hopping with replica swaps enabled
-- `rebh_noswap`: matched replica-exchange basin hopping control with swaps disabled
 
-The `rebh_swap` and `rebh_noswap` arms are implemented and evaluated alongside the search-policy comparison using the same run-matrix, start-cohort, and accounting contract.
+Two proposed/unimplemented replica-exchange basin-hopping comparison slots (`rebh_swap`, `rebh_noswap`) are excluded from `DEFAULT_ARMS` on `feat/benchmark-panel-v1` and rejected by `run_matrix.py` unless `--allow-custom-arms` is explicitly supplied (in which case the emitted matrix lists them under `proposed_or_custom_arms`).
 
-Run matrices are generated deterministically via [benchmarks/panel_v1/run_matrix.py](../benchmarks/panel_v1/run_matrix.py) (emitting schema `fd-benchmark-panel-v1-matrix-1` with exclusive file creation so existing matrices are never overwritten):
+Run matrices are generated deterministically via [benchmarks/panel_v1/run_matrix.py](../benchmarks/panel_v1/run_matrix.py) (emitting schema `fd-benchmark-panel-v1-matrix-1` with exclusive file creation so existing matrices are never overwritten, plus pinned `pilot_frozen_settings`):
 
-- `--arms`: subset or full set of `mc,lga,csa,rebh_swap,rebh_noswap`
-- `--split`: `dev`, `held_out`, or `all`
+- `--arms`: subset or full set of `mc,lga,csa` (pass `--allow-custom-arms` for proposed `rebh_swap,rebh_noswap`)
+- `--split`: `dev`, `held_out`, or `all`; passing `held_out` or `all` requires `--confirm-held-out`, and the emitted matrix explicitly sets `includes_held_out` and `held_out_confirmation` (`DEV_ONLY` vs `CONFIRMATORY_HELD_OUT_ACKNOWLEDGED`)
 - `--seeds`: comma-separated integer seeds; **at least 5 seeds per target are required** (default `42,43,44,45,46`)
 - `--eval-caps`: equal-evaluation budgets (default `8192,32768`)
 - `--time-caps-ms`: equal-wall-time budgets in milliseconds (default `500,2000`)
 - `--repeats`: timing repeats per `(target, seed, budget, arm)` unit (default `1`)
-- `--cpu-threads`: CPU thread cap per run (**hard cap `<= 12` CPU threads**, valid range `1..12`, default `8`)
+- `--cpu-threads`: CPU thread cap per run (**hard cap `<= 12` CPU threads**, valid range `1..12`, default `8`; strict pilot timing comparisons pin single-logical-CPU affinity `--cpu-threads 1` and `grid_threads=1` in `pilot_frozen_settings`)
 
 Within each `(target, seed, budget, repeat)` cell, `run_matrix.py` rotates arm execution order deterministically by `shift = (t_idx + s_idx + b_idx + rep) % len(arms)` to prevent systematic host-state bias across arms.
 
@@ -59,7 +59,7 @@ python3 benchmarks/panel_v1/run_matrix.py \
   --manifest benchmarks/panel_v1/manifest.json \
   --data-dir data/local/panel_v1 \
   --split dev \
-  --arms mc,lga,csa,rebh_swap,rebh_noswap \
+  --arms mc,lga,csa \
   --seeds 42,43,44,45,46 \
   --eval-caps 8192,32768 \
   --time-caps-ms 500,2000 \
@@ -100,7 +100,7 @@ Record **first-result latency**, **total wall time**, and **actual energy/gradie
 
 ## 5. Artifact integrity and preparation provenance
 
-Prepared target inputs live in untracked `data/local/panel_v1/` (`targets/` occupies ~14 MiB across the 35 targets; `raw/` caches downloaded RCSB PDB and CCD CIF inputs). Before running any matrix, verify every prepared file against `data/local/panel_v1/SHA256SUMS` and [benchmarks/panel_v1/manifest.json](../benchmarks/panel_v1/manifest.json) using [benchmarks/panel_v1/prepare_panel.py](../benchmarks/panel_v1/prepare_panel.py):
+Prepared target inputs live in untracked `data/local/panel_v1/` (`targets/` occupies ~13.3 MiB across the 35 targets; `raw/` caches downloaded RCSB PDB and CCD CIF inputs ~99.9 MiB). Before running any matrix, verify every prepared file and cached raw PDB/CCD file against `data/local/panel_v1/SHA256SUMS` and [benchmarks/panel_v1/manifest.json](../benchmarks/panel_v1/manifest.json) using [benchmarks/panel_v1/prepare_panel.py](../benchmarks/panel_v1/prepare_panel.py) (which also refuses to overwrite an existing frozen manifest):
 
 ```sh
 python3 benchmarks/panel_v1/prepare_panel.py --verify-only \

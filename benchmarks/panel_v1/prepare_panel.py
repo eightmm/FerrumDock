@@ -27,14 +27,34 @@ import datetime
 import hashlib
 import json
 import math
+import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.request
 from collections import Counter
 from pathlib import Path
 
 SCHEMA = "fd-benchmark-panel-v1"
 PANEL_SEED = "ferrumdock-panel-v1-2026-12-07"
+ATTRIBUTION = (
+    "Structures: RCSB Protein Data Bank (https://www.rcsb.org), 270 pre-registered PDB entries "
+    "and Chemical Component Dictionary (CCD) definitions fetched from files.rcsb.org. "
+    "PDB archive data are available under CC0 1.0 Public Domain Dedication "
+    "(https://www.rcsb.org/pages/usage-policy)."
+)
+REDISTRIBUTION = (
+    "Raw RCSB downloads (data/local/panel_v1/raw/) and generated prepared inputs "
+    "(data/local/panel_v1/targets/) stay untracked locally and are not redistributed in git; "
+    "only benchmarks/panel_v1/manifest.json, scripts, and documentation are committed. "
+    "This attribution does not select a distribution license for the FerrumDock repository (D-015/Q-019 open)."
+)
+SOURCE_SET_VERSIONS = {
+    "anchor": "FerrumDock fixtures/pdb_complexes check-in fixtures (10GS, 3PTB, 1STP, 1HSG)",
+    "Astex Diverse": "Hartshorn et al., J. Med. Chem. 2007, 50, 726-741 (85-complex public PDB list)",
+    "CASF-2016": "Su et al., J. Chem. Inf. Model. 2019, 59, 895-913 (PDBbind v2016 core 285-complex public PDB list)",
+    "RCSB target series": "Named public wwPDB entries matching anchor/CASF protein families (cdk2, factor_xa, trypsin, elastase, er, ar, hiv_pr, penicillopepsin, thermolysin)",
+}
 PADDING = 8.0
 MIN_SIZE = 20.0
 CONTACT_RADIUS = 8.0
@@ -366,6 +386,36 @@ def sha256_file(path: Path) -> str:
     return sha256_bytes(path.read_bytes())
 
 
+def write_exclusive(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("x", encoding="utf-8") as handle:
+        handle.write(text)
+
+
+def compare_against_frozen_manifest(expected: dict, generated: dict) -> None:
+    if expected.get("schema") != generated.get("schema"):
+        raise ValueError(f"schema mismatch: expected {expected.get('schema')}, got {generated.get('schema')}")
+    exp_targets = expected.get("targets", {})
+    gen_targets = generated.get("targets", {})
+    if sorted(exp_targets) != sorted(gen_targets):
+        raise ValueError(
+            f"target selection mismatch vs frozen manifest: "
+            f"missing={sorted(set(exp_targets) - set(gen_targets))}, extra={sorted(set(gen_targets) - set(exp_targets))}"
+        )
+    for tid in sorted(exp_targets):
+        et, gt = exp_targets[tid], gen_targets[tid]
+        if et.get("split") != gt.get("split"):
+            raise ValueError(f"{tid}: split mismatch expected {et.get('split')}, got {gt.get('split')}")
+        if et.get("raw_pdb_sha256") != gt.get("raw_pdb_sha256"):
+            raise ValueError(f"{tid}: raw_pdb_sha256 mismatch")
+        if et.get("ccd_sha256") != gt.get("ccd_sha256"):
+            raise ValueError(f"{tid}: ccd_sha256 mismatch")
+        for fname, fmeta in et.get("files", {}).items():
+            gmeta = gt.get("files", {}).get(fname)
+            if not gmeta or gmeta.get("sha256") != fmeta.get("sha256"):
+                raise ValueError(f"{tid}/{fname}: prepared file sha256 mismatch vs frozen manifest")
+
+
 def seeded_rank_key(pdb_id: str) -> str:
     return hashlib.sha256(f"{PANEL_SEED}:{pdb_id}".encode("ascii")).hexdigest()
 
@@ -380,18 +430,58 @@ def torsion_stratum(active_torsions: int) -> str:
     return "13+"
 
 
-def download_cached(url: str, path: Path) -> tuple[bytes, str]:
+def download_cached(url: str, path: Path, expected_sha256: str | None = None) -> tuple[bytes, str]:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists():
+        data = path.read_bytes()
+        actual = sha256_bytes(data)
+        if expected_sha256 is not None and actual != expected_sha256:
+            raise ValueError(f"cached file SHA-256 mismatch for {path}: expected {expected_sha256}, got {actual}")
         stamp = datetime.datetime.fromtimestamp(
             path.stat().st_mtime, tz=datetime.timezone.utc
         ).strftime("%Y-%m-%dT%H:%M:%SZ")
-        return path.read_bytes(), stamp
+        return data, stamp
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     with urllib.request.urlopen(url, timeout=60) as response:
         data = response.read()
+    actual = sha256_bytes(data)
+    if expected_sha256 is not None and actual != expected_sha256:
+        raise ValueError(f"downloaded SHA-256 mismatch for {url}: expected {expected_sha256}, got {actual}")
     path.write_bytes(data)
     return data, stamp
+
+
+def summarize_dropped_records(
+    records: list[str],
+    kept_chains: list[str],
+    lig_id: tuple[str, str, int],
+    retained_ions: list[str],
+    retained_cofactor_keys: set[tuple[str, str, int]],
+    kept_modres_keys: set[tuple[str, str, int]],
+) -> dict:
+    water_atoms = 0
+    by_resname_chain: Counter = Counter()
+    retained_ion_keys = {(l[17:20].strip(), l[21], int(l[22:26])) for l in retained_ions}
+    kept_set = set(kept_chains)
+    deposited_chains = {l[21] for l in records if l.startswith("ATOM")}
+    dropped_protein_chains = sorted(deposited_chains - kept_set)
+    for l in records:
+        if not l.startswith("HETATM"):
+            continue
+        rname = l[17:20].strip()
+        ch = l[21]
+        key = (rname, ch, int(l[22:26]))
+        if key == lig_id or key in retained_ion_keys or key in retained_cofactor_keys or key in kept_modres_keys:
+            continue
+        if rname in ("HOH", "DOD"):
+            water_atoms += 1
+        else:
+            by_resname_chain[f"{rname}:{ch}"] += 1
+    return {
+        "water_atoms": water_atoms,
+        "by_resname_chain": dict(sorted(by_resname_chain.items())),
+        "dropped_protein_chains": dropped_protein_chains,
+    }
 
 
 def xyz(line: str) -> tuple[float, float, float]:
@@ -560,6 +650,8 @@ def prepare_one(
     raw_dir: Path,
     work_dir: Path,
     ferrumdock_bin: Path,
+    expected_raw_pdb_sha256: str | None = None,
+    expected_ccd_sha256: str | None = None,
 ) -> dict:
     import gemmi
     from importlib.metadata import version
@@ -772,7 +864,7 @@ def prepare_one(
     url = f"https://files.rcsb.org/download/{upper}.pdb"
     raw_pdb_path = raw_dir / f"{upper}.pdb"
     try:
-        raw, downloaded_utc = download_cached(url, raw_pdb_path)
+        raw, downloaded_utc = download_cached(url, raw_pdb_path, expected_sha256=expected_raw_pdb_sha256)
     except OSError as exc:
         raise RejectCandidate(f"download failed: {exc}", "download")
 
@@ -865,9 +957,11 @@ def prepare_one(
         protein = [l for l in protein_all if l[21] in spec["chains"]]
         ions = [l for l in records if l.startswith("HETATM") and l[17:20].strip() in spec["ions"]]
         mates = []
+        symmetry_mates = {}
         for new_chain, (src_chain, op) in spec["mates"].items():
             mat = parse_biomt(lines, op)
             mates += [apply_operator(l, mat, new_chain) for l in protein if l[21] == src_chain]
+            symmetry_mates[new_chain] = {"source_chain": src_chain, "biomt_operator": op}
         kept_chains = sorted({l[21] for l in protein + mates})
         retained_ion_names = sorted({l[17:20].strip() for l in ions})
         cofactors_near_pocket = []
@@ -878,6 +972,7 @@ def prepare_one(
         kept_chains = sorted(chain_contacts.keys())
         protein = [l for l in protein_all if l[21] in kept_chains]
         mates = []
+        symmetry_mates = {}
 
         # Strict zero-altloc rule across all kept receptor chains and selected ligand.
         altlocs_scope = sum(l[16] != " " for l in protein + ligand_lines)
@@ -937,6 +1032,7 @@ def prepare_one(
         retained_ion_names = sorted({l[17:20].strip() for l in ions})
 
     receptor_input = []
+    kept_modres_keys: set[tuple[str, str, int]] = set()
     for chain_id in kept_chains:
         chain_lines = [l for l in protein + mates if l[21] == chain_id]
         # Also include any kept-chain MODRES HETATMs so Meeko never silently skips a modified residue.
@@ -947,15 +1043,19 @@ def prepare_one(
                 and ((l[17:20].strip(), l[21], int(l[22:26])) in modres or l[17:20].strip() in MODIFIED_POLYMER_RESNAMES)
             ]
             if mod_lines:
+                kept_modres_keys.update((l[17:20].strip(), l[21], int(l[22:26])) for l in mod_lines)
                 chain_lines = sorted(chain_lines + mod_lines, key=lambda l: int(l[6:11]))
         receptor_input += chain_lines
         receptor_input.append("TER")
     receptor_input += ions
+    seen_cof: set[tuple[str, str, int]] = set()
     if not is_anchor and cofactors_near_pocket:
         seen_cof = {(rname, rch, rseq) for rname, rch, rseq, _ in cofactors_near_pocket}
         for l in records:
             if l.startswith("HETATM") and (l[17:20].strip(), l[21], int(l[22:26])) in seen_cof:
                 receptor_input.append(l)
+
+    dropped_hetatms = summarize_dropped_records(records, kept_chains, lig_id, ions, seen_cof, kept_modres_keys)
 
     text, bonds, parents, receptor_info = prepare_receptor_lines(receptor_input)
 
@@ -973,7 +1073,7 @@ def prepare_one(
     ccd_url = f"https://files.rcsb.org/ligands/download/{resname}.cif"
     ccd_path = raw_dir / f"{resname}.cif"
     try:
-        ccd_bytes, _ = download_cached(ccd_url, ccd_path)
+        ccd_bytes, _ = download_cached(ccd_url, ccd_path, expected_sha256=expected_ccd_sha256)
     except OSError as exc:
         raise RejectCandidate(f"CCD download failed for {resname}: {exc}", "download")
 
@@ -1083,12 +1183,14 @@ def prepare_one(
         "receptor": {
             "kept_chains": kept_chains,
             "chain_count": len(kept_chains),
+            "symmetry_mates": symmetry_mates,
             "retained_ions": retained_ion_names,
             "metal_adjacent": metal_adjacent,
             "cofactors_in_receptor": sorted({c[0] for c in cofactors_near_pocket}),
             "pdbqt_atoms": len(pdbqt_atoms(text)),
             **receptor_info,
         },
+        "dropped_hetatms": dropped_hetatms,
         "pocket": {
             "pocket_type": pocket_type,
             "pocket_chains_5A": sorted(pocket_chains.keys()),
@@ -1125,6 +1227,9 @@ def verify_existing(data_dir: Path, manifest_path: Path) -> int:
         digest, rel = line.split("  ", 1)
         expected_sums[rel] = digest
 
+    raw_dir = data_dir / "raw"
+    check_raw = raw_dir.is_dir()
+    raw_checked = 0
     checked = 0
     for tid, info in sorted(targets.items()):
         tdir = data_dir / "targets" / tid
@@ -1141,7 +1246,21 @@ def verify_existing(data_dir: Path, manifest_path: Path) -> int:
             if expected_sums.get(rel) != actual:
                 sys.exit(f"SHA256SUMS mismatch for {rel}")
             checked += 1
-    print(f"Verified {len(targets)} targets ({checked} prepared files) against manifest and SHA256SUMS.")
+        if check_raw:
+            pdb_path = raw_dir / f"{info['pdb_id']}.pdb"
+            ccd_path = raw_dir / f"{info['ligand']['resname']}.cif"
+            for rpath, exp_hex, label in (
+                (pdb_path, info["raw_pdb_sha256"], "raw_pdb_sha256"),
+                (ccd_path, info["ccd_sha256"], "ccd_sha256"),
+            ):
+                if not rpath.is_file():
+                    sys.exit(f"missing cached raw file: {rpath}")
+                got_hex = sha256_file(rpath)
+                if got_hex != exp_hex:
+                    sys.exit(f"{label} mismatch for {rpath}: expected {exp_hex}, got {got_hex}")
+                raw_checked += 1
+    raw_note = f", {raw_checked} raw PDB/CCD files" if check_raw else ""
+    print(f"Verified {len(targets)} targets ({checked} prepared files{raw_note}) against manifest and SHA256SUMS.")
     return 0
 
 
@@ -1150,11 +1269,28 @@ def main() -> int:
     parser.add_argument("--data-dir", required=True, type=Path, help="Untracked cache dir for raw and prepared files")
     parser.add_argument("--manifest", required=True, type=Path, help="Output manifest.json path")
     parser.add_argument("--ferrumdock", type=Path, help="Path to ferrumdock binary for inspect-prepared/score-complex checks")
-    parser.add_argument("--verify-only", action="store_true", help="Verify existing data-dir against manifest.json and SHA256SUMS")
+    parser.add_argument("--expected-manifest", type=Path, help="Optional frozen manifest whose raw PDB/CCD hashes and split/files must match")
+    parser.add_argument("--dry-run", action="store_true", help="Run checks in a scratch dir without modifying targets/, SHA256SUMS, or writing --manifest")
+    parser.add_argument("--prune", action="store_true", help="Remove unselected/rejected target dirs inside targets/ instead of leaving existing dirs untouched")
+    parser.add_argument("--verify-only", action="store_true", help="Verify existing data-dir against manifest.json, raw hashes, and SHA256SUMS")
     args = parser.parse_args()
 
     if args.verify_only:
         return verify_existing(args.data_dir.resolve(), args.manifest.resolve())
+
+    manifest_path = args.manifest.resolve()
+    if not args.dry_run and manifest_path.exists():
+        sys.exit(
+            f"refusing to overwrite existing frozen manifest {manifest_path}; "
+            "pass a new --manifest path, --dry-run, or --verify-only"
+        )
+
+    expected_manifest = None
+    expected_ref_path = args.expected_manifest.resolve() if args.expected_manifest else (manifest_path if args.dry_run and manifest_path.exists() else None)
+    if expected_ref_path is not None:
+        expected_manifest = json.loads(expected_ref_path.read_text(encoding="utf-8"))
+        if expected_manifest.get("schema") != SCHEMA:
+            sys.exit(f"unexpected expected-manifest schema: {expected_manifest.get('schema')}")
 
     if args.ferrumdock is None or not args.ferrumdock.is_file():
         sys.exit("--ferrumdock PATH to a built ferrumdock executable is required")
@@ -1165,10 +1301,12 @@ def main() -> int:
     raw_dir = data_dir / "raw"
     targets_dir = data_dir / "targets"
     raw_dir.mkdir(parents=True, exist_ok=True)
-    targets_dir.mkdir(parents=True, exist_ok=True)
+    if not args.dry_run:
+        targets_dir.mkdir(parents=True, exist_ok=True)
     ferrumdock_bin = args.ferrumdock.resolve()
     ferrumdock_sha = sha256_file(ferrumdock_bin)
 
+    expected_targets = expected_manifest.get("targets", {}) if expected_manifest else {}
     dedup_candidates: list[tuple[str, str]] = []
     seen_ids: set[str] = set()
     for p, s in CANDIDATES:
@@ -1179,140 +1317,166 @@ def main() -> int:
 
     admissible: list[dict] = []
     exclusions: list[dict] = []
+    dry_tmp = tempfile.TemporaryDirectory(prefix="fd-panel-v1-dryrun-") if args.dry_run else None
+    work_dir = Path(dry_tmp.name) if dry_tmp is not None else targets_dir
+    try:
+        for pdb_id, source_tag in dedup_candidates:
+            slug = pdb_id.lower()
+            exp_rec = expected_targets.get(slug, {})
+            try:
+                record = prepare_one(
+                    pdb_id,
+                    source_tag,
+                    raw_dir,
+                    work_dir,
+                    ferrumdock_bin,
+                    expected_raw_pdb_sha256=exp_rec.get("raw_pdb_sha256"),
+                    expected_ccd_sha256=exp_rec.get("ccd_sha256"),
+                )
+                admissible.append(record)
+                print(
+                    f"ADMISSIBLE {slug}: torsions={record['ligand']['active_torsions']} "
+                    f"({record['ligand']['torsion_stratum']}), charge={record['ligand']['formal_charge']}, "
+                    f"chains={record['receptor']['chain_count']}, pocket={record['pocket']['pocket_type']}, "
+                    f"ions={record['receptor']['retained_ions']}"
+                )
+            except RejectCandidate as rej:
+                exclusions.append({
+                    "target_id": slug,
+                    "pdb_id": pdb_id,
+                    "source_set": source_tag,
+                    "stage": rej.stage,
+                    "reason": rej.reason,
+                })
+                partial = work_dir / slug
+                if partial.exists() and (args.dry_run or args.prune):
+                    shutil.rmtree(partial)
+                print(f"REJECTED {slug} [{rej.stage}]: {rej.reason}")
 
-    for pdb_id, source_tag in dedup_candidates:
-        slug = pdb_id.lower()
-        try:
-            record = prepare_one(pdb_id, source_tag, raw_dir, targets_dir, ferrumdock_bin)
-            admissible.append(record)
-            print(
-                f"ADMISSIBLE {slug}: torsions={record['ligand']['active_torsions']} "
-                f"({record['ligand']['torsion_stratum']}), charge={record['ligand']['formal_charge']}, "
-                f"chains={record['receptor']['chain_count']}, pocket={record['pocket']['pocket_type']}, "
-                f"ions={record['receptor']['retained_ions']}"
+        by_stratum: dict[str, list[dict]] = {"0-2": [], "3-6": [], "7-12": [], "13+": []}
+        for rec in admissible:
+            by_stratum[rec["ligand"]["torsion_stratum"]].append(rec)
+
+        selected: dict[str, dict] = {}
+        for stratum, items in by_stratum.items():
+            anchors = sorted([r for r in items if r["anchor"]], key=lambda r: r["target_id"])
+            others = sorted([r for r in items if not r["anchor"]], key=lambda r: (r["seeded_rank"], r["target_id"]))
+            ordered = anchors + others
+            keep_n = min(len(ordered), PER_STRATUM_CAP)
+            for rec in ordered[:keep_n]:
+                selected[rec["target_id"]] = rec
+            for rec in ordered[keep_n:]:
+                exclusions.append({
+                    "target_id": rec["target_id"],
+                    "pdb_id": rec["pdb_id"],
+                    "source_set": rec["source_set"],
+                    "stage": "selection_quota",
+                    "reason": "stratum_quota_full_after_seeded_rank",
+                })
+
+        while len(selected) > TARGET_TOTAL_CAP:
+            counts = Counter(r["ligand"]["torsion_stratum"] for r in selected.values())
+            removable = [
+                r for r in selected.values()
+                if not r["anchor"] and counts[r["ligand"]["torsion_stratum"]] > 5
+            ]
+            if not removable:
+                break
+            removable.sort(
+                key=lambda r: (counts[r["ligand"]["torsion_stratum"]], r["seeded_rank"], r["target_id"]),
+                reverse=True,
             )
-        except RejectCandidate as rej:
+            drop = removable[0]
+            del selected[drop["target_id"]]
             exclusions.append({
-                "target_id": slug,
-                "pdb_id": pdb_id,
-                "source_set": source_tag,
-                "stage": rej.stage,
-                "reason": rej.reason,
-            })
-            partial = targets_dir / slug
-            if partial.exists():
-                for child in partial.iterdir():
-                    child.unlink()
-                partial.rmdir()
-            print(f"REJECTED {slug} [{rej.stage}]: {rej.reason}")
-
-    by_stratum: dict[str, list[dict]] = {"0-2": [], "3-6": [], "7-12": [], "13+": []}
-    for rec in admissible:
-        by_stratum[rec["ligand"]["torsion_stratum"]].append(rec)
-
-    selected: dict[str, dict] = {}
-    for stratum, items in by_stratum.items():
-        anchors = sorted([r for r in items if r["anchor"]], key=lambda r: r["target_id"])
-        others = sorted([r for r in items if not r["anchor"]], key=lambda r: (r["seeded_rank"], r["target_id"]))
-        ordered = anchors + others
-        keep_n = min(len(ordered), PER_STRATUM_CAP)
-        for rec in ordered[:keep_n]:
-            selected[rec["target_id"]] = rec
-        for rec in ordered[keep_n:]:
-            exclusions.append({
-                "target_id": rec["target_id"],
-                "pdb_id": rec["pdb_id"],
-                "source_set": rec["source_set"],
+                "target_id": drop["target_id"],
+                "pdb_id": drop["pdb_id"],
+                "source_set": drop["source_set"],
                 "stage": "selection_quota",
-                "reason": "stratum_quota_full_after_seeded_rank",
+                "reason": "panel_total_cap_after_seeded_rank",
             })
 
-    while len(selected) > TARGET_TOTAL_CAP:
-        counts = Counter(r["ligand"]["torsion_stratum"] for r in selected.values())
-        removable = [
-            r for r in selected.values()
-            if not r["anchor"] and counts[r["ligand"]["torsion_stratum"]] > 5
-        ]
-        if not removable:
-            break
-        removable.sort(
-            key=lambda r: (counts[r["ligand"]["torsion_stratum"]], r["seeded_rank"], r["target_id"]),
-            reverse=True,
-        )
-        drop = removable[0]
-        del selected[drop["target_id"]]
-        exclusions.append({
-            "target_id": drop["target_id"],
-            "pdb_id": drop["pdb_id"],
-            "source_set": drop["source_set"],
-            "stage": "selection_quota",
-            "reason": "panel_total_cap_after_seeded_rank",
-        })
+        if not args.dry_run:
+            stale = [c.name for c in targets_dir.iterdir() if c.is_dir() and c.name not in selected]
+            if stale:
+                if args.prune:
+                    for name in sorted(stale):
+                        shutil.rmtree(targets_dir / name)
+                    print(f"Pruned {len(stale)} non-selected target directories (--prune).")
+                else:
+                    print(
+                        f"WARNING: leaving {len(stale)} non-selected directory/directories untouched in "
+                        f"{targets_dir} (pass --prune to remove): {sorted(stale)}"
+                    )
 
-    for child in list(targets_dir.iterdir()):
-        if child.is_dir() and child.name not in selected:
-            for f in child.iterdir():
-                f.unlink()
-            child.rmdir()
+        for stratum in ("0-2", "3-6", "7-12", "13+"):
+            s_items = [r for r in selected.values() if r["ligand"]["torsion_stratum"] == stratum]
+            s_anchors = [r for r in s_items if r["anchor"]]
+            s_non_anchors = sorted([r for r in s_items if not r["anchor"]], key=lambda r: (r["seeded_rank"], r["target_id"]))
+            n_held = min(len(s_non_anchors), max(1, round(len(s_items) / 3))) if s_non_anchors else 0
+            for rec in s_anchors:
+                rec["split"] = "dev"
+            for idx, rec in enumerate(s_non_anchors):
+                rec["split"] = "held_out" if idx < n_held else "dev"
 
-    for stratum in ("0-2", "3-6", "7-12", "13+"):
-        s_items = [r for r in selected.values() if r["ligand"]["torsion_stratum"] == stratum]
-        s_anchors = [r for r in s_items if r["anchor"]]
-        s_non_anchors = sorted([r for r in s_items if not r["anchor"]], key=lambda r: (r["seeded_rank"], r["target_id"]))
-        n_held = min(len(s_non_anchors), max(1, round(len(s_items) / 3))) if s_non_anchors else 0
-        for rec in s_anchors:
-            rec["split"] = "dev"
-        for idx, rec in enumerate(s_non_anchors):
-            rec["split"] = "held_out" if idx < n_held else "dev"
+        strata_counts = dict(sorted(Counter(r["ligand"]["torsion_stratum"] for r in selected.values()).items()))
+        pocket_counts = dict(sorted(Counter(r["pocket"]["pocket_type"] for r in selected.values()).items()))
+        split_counts = dict(sorted(Counter(r["split"] for r in selected.values()).items()))
+        summary = {
+            "total_candidates": len(dedup_candidates),
+            "total_admissible": len(admissible),
+            "total_selected": len(selected),
+            "total_excluded": len(exclusions),
+            "torsion_strata": strata_counts,
+            "rigid_0_to_1_torsions": sum(1 for r in selected.values() if r["ligand"]["active_torsions"] <= 1),
+            "pocket_types": pocket_counts,
+            "splits": split_counts,
+            "charged_ligands": sum(1 for r in selected.values() if r["ligand"]["formal_charge"] != 0),
+            "multi_chain_receptors": sum(1 for r in selected.values() if r["receptor"]["chain_count"] > 1),
+            "metal_adjacent_sites": sum(1 for r in selected.values() if r["receptor"]["metal_adjacent"]),
+            "retained_ion_targets": sum(1 for r in selected.values() if r["receptor"]["retained_ions"]),
+        }
 
-    write_sha256sums(data_dir, list(selected.keys()))
-
-    strata_counts = dict(sorted(Counter(r["ligand"]["torsion_stratum"] for r in selected.values()).items()))
-    pocket_counts = dict(sorted(Counter(r["pocket"]["pocket_type"] for r in selected.values()).items()))
-    split_counts = dict(sorted(Counter(r["split"] for r in selected.values()).items()))
-    summary = {
-        "total_candidates": len(dedup_candidates),
-        "total_admissible": len(admissible),
-        "total_selected": len(selected),
-        "total_excluded": len(exclusions),
-        "torsion_strata": strata_counts,
-        "rigid_0_to_1_torsions": sum(1 for r in selected.values() if r["ligand"]["active_torsions"] <= 1),
-        "pocket_types": pocket_counts,
-        "splits": split_counts,
-        "charged_ligands": sum(1 for r in selected.values() if r["ligand"]["formal_charge"] != 0),
-        "multi_chain_receptors": sum(1 for r in selected.values() if r["receptor"]["chain_count"] > 1),
-        "metal_adjacent_sites": sum(1 for r in selected.values() if r["receptor"]["metal_adjacent"]),
-        "retained_ion_targets": sum(1 for r in selected.values() if r["receptor"]["retained_ions"]),
-    }
-
-    manifest = {
-        "schema": SCHEMA,
-        "generated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "seed": PANEL_SEED,
-        "selection_rules": {
-            "max_resolution_angstrom": MAX_RESOLUTION_ANGSTROM,
-            "anchor_resolution_exception": "anchors retained regardless of resolution (1stp is 2.60 A)",
-            "multi_model": "rejected",
-            "altlocs": "rejected_on_kept_chains_ligand_and_pocket_hetatms",
-            "covalent_ligand": "rejected_via_link_or_contact_lt_2A",
-            "missing_pocket_residues": "rejected_via_remark_465_470_within_8A_or_pm2_seq",
-            "unsupported_cofactor_or_metal": "passed_to_meeko_fdchem_without_silent_stripping",
-            "blind_selection": "seeded_sha256_rank_without_docking_runs",
-            "per_stratum_cap": PER_STRATUM_CAP,
-            "total_cap": TARGET_TOTAL_CAP,
-        },
-        "tools": {p: version(p) for p in ("rdkit", "meeko", "scipy", "gemmi", "vina", "numpy")},
-        "python": sys.version.split()[0],
-        "ferrumdock_cli_sha256": ferrumdock_sha,
-        "summary": summary,
-        "candidates": [{"pdb_id": p, "source_set": s} for p, s in dedup_candidates],
-        "targets": {k: selected[k] for k in sorted(selected)},
-        "exclusions": exclusions,
-    }
-    args.manifest.parent.mkdir(parents=True, exist_ok=True)
-    args.manifest.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    print("\nSUMMARY:", json.dumps(summary, indent=2))
-    return 0
+        manifest = {
+            "schema": SCHEMA,
+            "generated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "seed": PANEL_SEED,
+            "attribution": ATTRIBUTION,
+            "redistribution": REDISTRIBUTION,
+            "source_set_versions": SOURCE_SET_VERSIONS,
+            "selection_rules": {
+                "max_resolution_angstrom": MAX_RESOLUTION_ANGSTROM,
+                "anchor_resolution_exception": "anchors retained regardless of resolution (1stp is 2.60 A)",
+                "anchor_gate_bypass": "4 check-in anchors use fixed ANCHOR_SPECS matching fixtures/pdb_complexes/prepare.py and bypass non-anchor resolution, auto-ligand-selection, altloc, <2A contact, and REMARK 465/470 completeness gates",
+                "multi_model": "rejected",
+                "altlocs": "rejected_on_kept_chains_ligand_and_pocket_hetatms",
+                "covalent_ligand": "rejected_via_link_or_contact_lt_2A",
+                "missing_pocket_residues": "rejected_via_remark_465_470_within_8A_or_pm2_seq",
+                "unsupported_cofactor_or_metal": "passed_to_meeko_fdchem_without_silent_stripping",
+                "blind_selection": "seeded_sha256_rank_without_docking_runs",
+                "per_stratum_cap": PER_STRATUM_CAP,
+                "total_cap": TARGET_TOTAL_CAP,
+            },
+            "tools": {p: version(p) for p in ("rdkit", "meeko", "scipy", "gemmi", "vina", "numpy")},
+            "python": sys.version.split()[0],
+            "ferrumdock_cli_sha256": ferrumdock_sha,
+            "summary": summary,
+            "candidates": [{"pdb_id": p, "source_set": s} for p, s in dedup_candidates],
+            "targets": {k: selected[k] for k in sorted(selected)},
+            "exclusions": exclusions,
+        }
+        if expected_manifest is not None:
+            compare_against_frozen_manifest(expected_manifest, manifest)
+        if args.dry_run:
+            print("DRY-RUN SUMMARY:", json.dumps(summary, indent=2))
+            return 0
+        write_sha256sums(data_dir, list(selected.keys()))
+        write_exclusive(manifest_path, json.dumps(manifest, indent=2) + "\n")
+        print("\nSUMMARY:", json.dumps(summary, indent=2))
+        return 0
+    finally:
+        if dry_tmp is not None:
+            dry_tmp.cleanup()
 
 
 if __name__ == "__main__":
