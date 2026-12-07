@@ -1,0 +1,17 @@
+# Execution handoff: scientific/release qualification
+
+Baseline c10ec36; #108 Apache-2.0 and #100 Linux release packaging landed. #109 implements the 35-target stratified redocking panel/matrix, not measurements. Existing WS12/26/27/29-G/30-E, conformance_gate.py and ops_qualification.py are authority. Do not duplicate #109 runner or reopen licensing. No claim of competitor parity from four fixtures.
+
+## Q1: capability evidence
+- Extend capability.rs and benchmarks/conformance_gate.py via existing operation rows; require exact source/binary/PTX/ABI, device/driver, scorer/parameter/feature identity, request and actual backend, gradient/energy/pose/replay, attempted work and geometry. Distinguish build-admitted from scientifically and hardware-qualified. Track not_run/blocked/unsupported/failed explicitly; latest CI green is not live CUDA proof.
+- Run CPU independent component/finite-difference/CLI invariants and native output replay, then one allocated device for supported Vina/Vinardo/AD4/Ferrum rows as landed, host vs resident vs mixed solo/packed/split. Fault tests for allocation/H2D/launch/event/D2H/writer, unknown work and no CPU fallback. Live required rows must fail qualification if skipped.
+- Use existing release package on clean Linux CPU-only and driver-only host; no CUDA toolkit/compiler/Python needed for qualified prepared workflow, no driver probe for explicit CPU. Record checksums and installation smoke; compiler/driver errors explicit. Cross-generation NVIDIA tests only on actually available allocated hardware; 2/4-GPU qualification remains separate owner-run work, not priority blocker for single-GPU candidate. No AMD/Apple port.
+
+## Q2: representative science and speed
+- Consume frozen #109 dev/held-out panel and search-policy receipts (do not tune held-out). Extend external comparator adapter in benchmarks/compare_engines.py for pinned Vina/Uni-Dock under same graph/box/atom map; no neural rescoring path. Report both equal scientific effort where counts comparable and matched wall-time/E2E including prep, grid, output and explicit export. Do not force equal counts when unavailable: record unsupported comparator budget.
+- Report top-1/top-k symmetry-aware receptor-frame RMSD, geometry validity, failure/coverage, per-target paired confidence intervals, throughput/latency by DOF/size/charge/pocket/metal strata and memory. Separately measure oracle crystal scoring vs search failures. Use a larger approved PLINDER-based time/family/ligand-aware held-out panel only as a separately pinned manifest with license and leakage audit; redocking panel is not apo/cross-docking. No unapproved bulk dataset download or redistribution.
+- For virtual screening, do not infer enrichment from pose RMSD: use an independently justified active/decoy benchmark, target-level EF1%/BEDROC/ROC-AUC and coverage when locally available; no fitting/calibration (#40 deferred).
+- Promotion decisions require written threshold preregistration, independent comparator/held-out evidence, supported chemistry scope, no regression in work and recovery, and owner approval. Keep current defaults until gate.
+
+## Acceptance
+Extend existing CI on CPU, document exact local commands and machine-readable evidence, immutable reports and full failed-row denominator; execute real single-device matrix when hardware available; independent evidence and limitations attached to release candidate. No invented numbers, no automatic hardware jobs, no new release tag without approval.
