@@ -548,6 +548,17 @@ budgets and rounds. The existing `search_execution` records the host controller,
 and `population_diversity=cuda-direct-f64` identifies the optional operation.
 The device workspace estimate includes XYZ, ranks, slot and decision buffers.
 
+For resident CSA on 64-bit Linux, use `dock --backend cuda --search-strategy csa
+--optimizer opt00 --init-sampler halton --rmsd-metric direct --resident-csa`.
+This path accepts Vina and Vinardo. Each seed uses an independent bank and
+shares the receptor grid. The caller can also pass explicit prepared poses
+through the resident CUDA API. The CUDA stream runs
+proposal generation, capped OPT-00, receipt settlement, pose reconstruction
+and the direct-RMSD bank in order. The host checks bounded chunks and records
+`search_execution=resident-csa`, `thread-per-pose` and the effective work
+counters. The final feasible bank and the best search pose are tracked
+separately. An unavailable device or invalid receipt fails the request.
+
 ### Screening device selection
 
 CUDA execution requires a supported build, driver and device. Unavailable CUDA

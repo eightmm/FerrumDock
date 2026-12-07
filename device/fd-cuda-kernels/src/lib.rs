@@ -8,6 +8,15 @@ mod ad4_abi;
 mod ferrum;
 mod ferrum_abi;
 mod population;
+mod population_accepted;
+mod population_bank_device;
+mod population_csa;
+mod population_csa_moves;
+mod population_prepare;
+mod population_rng;
+mod population_settle;
+mod population_solve;
+mod population_work;
 
 use abi::{
     FD_ACCEPTOR, FD_DONOR, FD_GRID_BUILD_TILE, FD_HYDROPHOBIC, FD_PAIR_NONFINITE, FD_PAIR_OK,
@@ -1696,7 +1705,7 @@ mod local_opt {
     }
 
     #[inline(always)]
-    fn wrap_angle_pi_f32(angle: f32) -> f32 {
+    pub(super) fn wrap_angle_pi_f32(angle: f32) -> f32 {
         const PI: f32 = core::f32::consts::PI;
         const TAU: f32 = core::f32::consts::TAU;
         if angle > -PI && angle <= PI {
@@ -1903,7 +1912,7 @@ mod local_opt {
     }
 
     #[inline(always)]
-    fn quat_normalize(q: &mut FdVec4F32) -> bool {
+    pub(super) fn quat_normalize(q: &mut FdVec4F32) -> bool {
         if !q.w.is_finite() || !q.x.is_finite() || !q.y.is_finite() || !q.z.is_finite() {
             return false;
         }
@@ -1945,7 +1954,7 @@ mod local_opt {
     }
 
     #[inline(always)]
-    fn quat_mul(a: FdVec4F32, b: FdVec4F32) -> FdVec4F32 {
+    pub(super) fn quat_mul(a: FdVec4F32, b: FdVec4F32) -> FdVec4F32 {
         FdVec4F32 {
             w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
             x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
@@ -1955,7 +1964,7 @@ mod local_opt {
     }
 
     #[inline(always)]
-    fn quat_exp(px: f32, py: f32, pz: f32) -> Option<FdVec4F32> {
+    pub(super) fn quat_exp(px: f32, py: f32, pz: f32) -> Option<FdVec4F32> {
         if !px.is_finite() || !py.is_finite() || !pz.is_finite() {
             return None;
         }
@@ -2115,17 +2124,20 @@ mod local_opt {
     }
 
     #[inline(always)]
-    unsafe fn eval_chart_pose(c: &OptCtx, z: *const f32, grad_z: *mut f32) -> Option<OptEval> {
-        let na = c.num_atoms as usize;
-        let nt = c.num_torsions as usize;
-        let np = c.num_pairs as usize;
-
-        // 1. Reference coordinates.
+    unsafe fn build_torsioned_coords(
+        atoms: *const FdLocalOptAtomF32,
+        joints: *const FdTorsionJointU32,
+        moving_atoms: *const u32,
+        na: usize,
+        nt: usize,
+        angle_at: impl Fn(usize) -> f32,
+        coords: *mut FdVec3F32,
+    ) -> Option<()> {
         let mut i = 0usize;
         while i < na {
-            let a = unsafe { *c.atoms.add(i) };
+            let a = unsafe { *atoms.add(i) };
             unsafe {
-                *c.coords.add(i) = FdVec3F32 {
+                *coords.add(i) = FdVec3F32 {
                     x: a.ref_x,
                     y: a.ref_y,
                     z: a.ref_z,
@@ -2135,17 +2147,17 @@ mod local_opt {
             i += 1;
         }
 
-        // 2. Torsions in parent-before-child order.
+        // Each joint uses the axis already transformed by its ancestors.
         let mut j = 0usize;
         while j < nt {
-            let jt = unsafe { *c.joints.add(j) };
-            let angle = unsafe { *c.theta0.add(j) + *z.add(6 + j) };
+            let jt = unsafe { *joints.add(j) };
+            let angle = angle_at(j);
             if !angle.is_finite() {
                 return None;
             }
             if angle != 0.0 {
-                let p = unsafe { *c.coords.add(jt.parent_atom as usize) };
-                let ch = unsafe { *c.coords.add(jt.child_atom as usize) };
+                let p = unsafe { *coords.add(jt.parent_atom as usize) };
+                let ch = unsafe { *coords.add(jt.child_atom as usize) };
                 let ax = ch.x - p.x;
                 let ay = ch.y - p.y;
                 let az = ch.z - p.z;
@@ -2160,8 +2172,8 @@ mod local_opt {
                 let mut m = 0usize;
                 while m < jt.moving_len as usize {
                     let a_idx =
-                        unsafe { *c.moving_atoms.add(jt.moving_offset as usize + m) } as usize;
-                    let ca = unsafe { *c.coords.add(a_idx) };
+                        unsafe { *moving_atoms.add(jt.moving_offset as usize + m) } as usize;
+                    let ca = unsafe { *coords.add(a_idx) };
                     let vx = ca.x - ch.x;
                     let vy = ca.y - ch.y;
                     let vz = ca.z - ch.z;
@@ -2170,7 +2182,7 @@ mod local_opt {
                     let cy = uz * vx - ux * vz;
                     let cz = ux * vy - uy * vx;
                     unsafe {
-                        *c.coords.add(a_idx) = FdVec3F32 {
+                        *coords.add(a_idx) = FdVec3F32 {
                             x: ch.x + vx * cc + cx * s + ux * (udotv * omc),
                             y: ch.y + vy * cc + cy * s + uy * (udotv * omc),
                             z: ch.z + vz * cc + cz * s + uz * (udotv * omc),
@@ -2182,6 +2194,103 @@ mod local_opt {
             }
             j += 1;
         }
+        Some(())
+    }
+
+    #[inline(always)]
+    unsafe fn apply_rigid_transform(
+        coords: *mut FdVec3F32,
+        na: usize,
+        pivot: FdVec3F32,
+        translation: FdVec3F32,
+        q: FdVec4F32,
+    ) -> Option<FdVec3F32> {
+        let piv_wx = pivot.x + translation.x;
+        let piv_wy = pivot.y + translation.y;
+        let piv_wz = pivot.z + translation.z;
+        if !piv_wx.is_finite() || !piv_wy.is_finite() || !piv_wz.is_finite() {
+            return None;
+        }
+        let mut i = 0usize;
+        while i < na {
+            let ci = unsafe { *coords.add(i) };
+            let (rx, ry, rz) = rotate_vec(q, ci.x - pivot.x, ci.y - pivot.y, ci.z - pivot.z);
+            let wx = rx + piv_wx;
+            let wy = ry + piv_wy;
+            let wz = rz + piv_wz;
+            if !wx.is_finite() || !wy.is_finite() || !wz.is_finite() {
+                return None;
+            }
+            unsafe {
+                *coords.add(i) = FdVec3F32 {
+                    x: wx,
+                    y: wy,
+                    z: wz,
+                    _pad: 0.0,
+                };
+            }
+            i += 1;
+        }
+        Some(FdVec3F32 {
+            x: piv_wx,
+            y: piv_wy,
+            z: piv_wz,
+            _pad: 0.0,
+        })
+    }
+
+    /// Reconstruct receptor-frame coordinates from the optimizer's returned pose.
+    /// The torsions are already wrapped and the returned quaternion is already
+    /// normalized, so apply both directly. Output may be partial on failure.
+    ///
+    /// # Safety
+    /// `atoms` and `coords` must cover `num_atoms` entries. `joints` and `torsions`
+    /// must cover `num_torsions` entries. Joints must be in parent-before-child
+    /// order with validated atom indices and `moving_atoms` spans. The writable
+    /// coordinate span must be disjoint from all inputs and exclusively owned.
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn accepted_pose_coords(
+        atoms: *const FdLocalOptAtomF32,
+        joints: *const FdTorsionJointU32,
+        moving_atoms: *const u32,
+        num_atoms: u32,
+        num_torsions: u32,
+        pivot: FdVec3F32,
+        translation: FdVec3F32,
+        rotation: FdVec4F32,
+        torsions: *const f32,
+        coords: *mut FdVec3F32,
+    ) -> Option<()> {
+        let na = num_atoms as usize;
+        let nt = num_torsions as usize;
+        let angle_at = |j| unsafe { *torsions.add(j) };
+        unsafe {
+            build_torsioned_coords(atoms, joints, moving_atoms, na, nt, angle_at, coords)?;
+            apply_rigid_transform(coords, na, pivot, translation, rotation)?;
+        }
+        Some(())
+    }
+
+    #[inline(always)]
+    unsafe fn eval_chart_pose(c: &OptCtx, z: *const f32, grad_z: *mut f32) -> Option<OptEval> {
+        let na = c.num_atoms as usize;
+        let nt = c.num_torsions as usize;
+        let np = c.num_pairs as usize;
+
+        // 1–2. Reference coordinates and torsions in parent-before-child order.
+        let angle_at = |j| unsafe { *c.theta0.add(j) + *z.add(6 + j) };
+        unsafe {
+            build_torsioned_coords(
+                c.atoms,
+                c.joints,
+                c.moving_atoms,
+                na,
+                nt,
+                angle_at,
+                c.coords,
+            )
+        }?;
 
         // 3. Global rigid transformation in fixed local chart.
         let q_delta = unsafe { quat_exp(*z.add(3), *z.add(4), *z.add(5)) }?;
@@ -2192,37 +2301,24 @@ mod local_opt {
         let tx = c.t0.x + unsafe { *z };
         let ty = c.t0.y + unsafe { *z.add(1) };
         let tz = c.t0.z + unsafe { *z.add(2) };
-        let piv_wx = c.cfg.pivot_x + tx;
-        let piv_wy = c.cfg.pivot_y + ty;
-        let piv_wz = c.cfg.pivot_z + tz;
-        if !piv_wx.is_finite() || !piv_wy.is_finite() || !piv_wz.is_finite() {
-            return None;
-        }
-        let mut i = 0usize;
-        while i < na {
-            let ci = unsafe { *c.coords.add(i) };
-            let (rx, ry, rz) = rotate_vec(
-                q,
-                ci.x - c.cfg.pivot_x,
-                ci.y - c.cfg.pivot_y,
-                ci.z - c.cfg.pivot_z,
-            );
-            let wx = rx + piv_wx;
-            let wy = ry + piv_wy;
-            let wz = rz + piv_wz;
-            if !wx.is_finite() || !wy.is_finite() || !wz.is_finite() {
-                return None;
-            }
-            unsafe {
-                *c.coords.add(i) = FdVec3F32 {
-                    x: wx,
-                    y: wy,
-                    z: wz,
-                    _pad: 0.0,
-                };
-            }
-            i += 1;
-        }
+        let translation = FdVec3F32 {
+            x: tx,
+            y: ty,
+            z: tz,
+            _pad: 0.0,
+        };
+        let pivot = FdVec3F32 {
+            x: c.cfg.pivot_x,
+            y: c.cfg.pivot_y,
+            z: c.cfg.pivot_z,
+            _pad: 0.0,
+        };
+        let FdVec3F32 {
+            x: piv_wx,
+            y: piv_wy,
+            z: piv_wz,
+            ..
+        } = unsafe { apply_rigid_transform(c.coords, na, pivot, translation, q) }?;
 
         // 4. Grid lookup, box penalty, and intramolecular pairs.
         let mut inter = 0.0_f32;

@@ -94,6 +94,7 @@ const DOCK_USAGE: &str = "  ferrumdock dock --receptor PATH --ligand PATH
                   [--exhaustiveness N] [--num-modes N]
                   [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N]
                   [--search-strategy mc|lga|csa] [--rmsd-metric direct|symmetry]
+                  [--resident-csa]
                   [--device-ordinal N] [--spacing ANGSTROM]
                   [--refine-direct none|rescore|minimize] [--refine-top-k N]
                   [--refine-scoring ferrum-s0|ferrum-s1|ferrum-s2] [--ferrum-features PATH]
@@ -138,6 +139,9 @@ Ferrum refinement uses CPU FP64 and ranks by its physical energy.
 --refine-top-k limits refinement to that many diverse poses.
 --restraints-json adds CPU search restraints. --init-sampler halton uses a
 seeded Halton cohort with one initialization attempt per start.
+--resident-csa runs the native CUDA bank and local solver on 64-bit Linux.
+Use --backend cuda --search-strategy csa --init-sampler halton with direct
+RMSD. This path uses opt00. Each seed has its own bank and shares the grid.
 Double-ensemble docking uses the shared manifest box, Vina scoring, and one
 chain per start. Independent CPU starts share a receptor grid and the available
 CPU thread budget. CUDA --devices assigns whole receptor groups to devices.
@@ -447,6 +451,8 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("Search strategies (--search-strategy mc|lga|csa) and symmetry RMSD (--rmsd-metric symmetry): available");
     println!("CUDA screen: shared-grid batching for compatible mixed ligands");
     println!("CUDA population diversity: direct-RMSD CSA bank and LGA archive decisions with host-controlled rounds");
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    println!("Resident CUDA CSA (dock --resident-csa): experimental Vina/Vinardo opt00 with seeded Halton starts and direct RMSD");
     println!("CPU dock/screen evaluators reuse validated systems and receptor grids (prepared evaluators): available");
     println!("AutoDock 4.2 pair scoring (score-pair --ad4): available (CPU pair reference only)");
     println!(

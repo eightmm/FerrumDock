@@ -97,7 +97,12 @@ for entry in \
     fd_vina_local_opt_lbfgs_warp_f32 \
     fd_vina_mc_chunk_ragged_f32 \
     fd_vina_mc_chunk_f32 \
-    fd_vina_mc_chunk_warp_f32
+    fd_vina_mc_chunk_warp_f32 \
+    fd_vina_population_solve_bfgs_thread_f32 \
+    fd_population_csa_bank_update_f64 \
+    fd_population_csa_prepare_accepted_f64 \
+    fd_population_csa_prepare_round_f32 \
+    fd_population_csa_settle_opt00
 do
     grep -q "\.entry ${entry}(" "${GENERATED_PTX}" || {
         echo "error: generated PTX missing .entry ${entry}" >&2
@@ -120,6 +125,15 @@ SOURCE_FILES=(
     "src/ferrum_abi.rs"
     "src/lib.rs"
     "src/population.rs"
+    "src/population_accepted.rs"
+    "src/population_bank_device.rs"
+    "src/population_csa.rs"
+    "src/population_csa_moves.rs"
+    "src/population_prepare.rs"
+    "src/population_rng.rs"
+    "src/population_settle.rs"
+    "src/population_solve.rs"
+    "src/population_work.rs"
 )
 
 SOURCE_SHA256="$(
@@ -164,7 +178,12 @@ cat > "${MANIFEST_OUT}" <<EOF
     "fd_vina_local_opt_lbfgs_warp_f32",
     "fd_vina_mc_chunk_ragged_f32",
     "fd_vina_mc_chunk_f32",
-    "fd_vina_mc_chunk_warp_f32"
+    "fd_vina_mc_chunk_warp_f32",
+    "fd_vina_population_solve_bfgs_thread_f32",
+    "fd_population_csa_bank_update_f64",
+    "fd_population_csa_prepare_accepted_f64",
+    "fd_population_csa_prepare_round_f32",
+    "fd_population_csa_settle_opt00"
   ],
   "cuda_rust_commit": "${CUDA_RUST_COMMIT}",
   "rustc_version": "${RUSTC_VERSION}",
@@ -181,7 +200,16 @@ cat > "${MANIFEST_OUT}" <<EOF
     "src/ferrum.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/ferrum.rs" | cut -d' ' -f1)",
     "src/ferrum_abi.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/ferrum_abi.rs" | cut -d' ' -f1)",
     "src/lib.rs": "${SHA_LIB_RS}",
-    "src/population.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/population.rs" | cut -d' ' -f1)"
+    "src/population.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/population.rs" | cut -d' ' -f1)",
+    "src/population_accepted.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/population_accepted.rs" | cut -d' ' -f1)",
+    "src/population_bank_device.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/population_bank_device.rs" | cut -d' ' -f1)",
+    "src/population_csa.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/population_csa.rs" | cut -d' ' -f1)",
+    "src/population_csa_moves.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/population_csa_moves.rs" | cut -d' ' -f1)",
+    "src/population_prepare.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/population_prepare.rs" | cut -d' ' -f1)",
+    "src/population_rng.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/population_rng.rs" | cut -d' ' -f1)",
+    "src/population_settle.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/population_settle.rs" | cut -d' ' -f1)",
+    "src/population_solve.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/population_solve.rs" | cut -d' ' -f1)",
+    "src/population_work.rs": "$(sha256sum "${KERNEL_CRATE_DIR}/src/population_work.rs" | cut -d' ' -f1)"
   }
 }
 EOF

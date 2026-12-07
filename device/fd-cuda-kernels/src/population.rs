@@ -1,5 +1,26 @@
 use cuda_device::{float, kernel, thread};
 
+/// Direct receptor-frame RMSD in the caller's shared heavy-atom order.
+///
+/// # Safety
+/// Both pointers must cover `atoms * 3` initialized FP64 scalars, with
+/// `atoms > 0` and every byte offset representable.
+#[inline(always)]
+pub(crate) unsafe fn direct_rmsd_f64(a: *const f64, b: *const f64, atoms: u32) -> f64 {
+    let mut sum = 0.0;
+    let mut atom = 0;
+    while atom < atoms as usize {
+        let i = atom * 3;
+        let x = unsafe { *a.add(i) - *b.add(i) };
+        let y = unsafe { *a.add(i + 1) - *b.add(i + 1) };
+        let z = unsafe { *a.add(i + 2) - *b.add(i + 2) };
+        let xy = float::add_rn_f64(float::mul_rn_f64(x, x), float::mul_rn_f64(y, y));
+        sum = float::add_rn_f64(sum, float::add_rn_f64(xy, float::mul_rn_f64(z, z)));
+        atom += 1;
+    }
+    float::sqrt_rn_f64(float::div_rn_f64(sum, atoms as f64))
+}
+
 /// Process a generation's diversity decisions in offer order. One block owns
 /// the bank. Threads measure different incumbent poses concurrently, keeping
 /// each atom sum in the same FP64 order as the host direct RMSD reference.
@@ -11,6 +32,7 @@ use cuda_device::{float, kernel, thread};
 /// rows[poses], ranks[poses], slots[capacity], distances[capacity],
 /// decisions[poses-initial]. xyz has row_capacity rows. rows translates the
 /// logical offer order to slots in the persistent coordinate allocation.
+/// The checked shape has positive atoms and capacity.
 #[kernel]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn fd_population_diversity_f64(
@@ -67,19 +89,9 @@ pub unsafe fn fd_population_diversity_f64(
                     slot += threads;
                     continue;
                 }
-                let mut sum = 0.0;
-                let mut atom = 0;
-                while atom < count {
-                    let a = (row_a as usize * count + atom) * 3;
-                    let b = (row_b as usize * count + atom) * 3;
-                    let x = unsafe { *xyz.add(a) - *xyz.add(b) };
-                    let y = unsafe { *xyz.add(a + 1) - *xyz.add(b + 1) };
-                    let z = unsafe { *xyz.add(a + 2) - *xyz.add(b + 2) };
-                    let xy = float::add_rn_f64(float::mul_rn_f64(x, x), float::mul_rn_f64(y, y));
-                    sum = float::add_rn_f64(sum, float::add_rn_f64(xy, float::mul_rn_f64(z, z)));
-                    atom += 1;
-                }
-                let rmsd = float::sqrt_rn_f64(float::div_rn_f64(sum, atoms as f64));
+                let a = row_a as usize * count * 3;
+                let b = row_b as usize * count * 3;
+                let rmsd = unsafe { direct_rmsd_f64(xyz.add(a), xyz.add(b), atoms) };
                 unsafe { *distances.add(slot) = rmsd };
             }
             slot += threads;

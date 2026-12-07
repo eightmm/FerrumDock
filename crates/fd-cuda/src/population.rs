@@ -1,6 +1,21 @@
 //! Bounded device-side CSA bank replacement and greedy LGA archive selection.
 use crate::{CudaError, GpuReceptorGrid, PairBatchTiming};
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub(crate) mod resident_abi;
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+mod resident_csa;
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+mod resident_layout;
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub use resident_csa::{
+    run_resident_csa, ResidentCsaAccounting, ResidentCsaCandidate, ResidentCsaFailure,
+    ResidentCsaOptions, ResidentCsaParentSelection, ResidentCsaResult, ResidentCsaStop,
+    ResidentCsaTiming, ResidentCsaWork,
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum DiversityMode {

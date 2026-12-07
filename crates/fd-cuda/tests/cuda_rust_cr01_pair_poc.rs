@@ -56,6 +56,11 @@ fn rust_ptx_and_manifest_provenance() {
         "fd_vina_mc_chunk_f32",
         "fd_vina_mc_chunk_warp_f32",
         "fd_vina_mc_chunk_ragged_f32",
+        "fd_vina_population_solve_bfgs_thread_f32",
+        "fd_population_csa_bank_update_f64",
+        "fd_population_csa_prepare_accepted_f64",
+        "fd_population_csa_prepare_round_f32",
+        "fd_population_csa_settle_opt00",
     ] {
         assert!(
             ptx_text.contains(&format!(".visible .entry {entry}(")),
@@ -112,6 +117,57 @@ fn rust_ptx_and_manifest_provenance() {
         assert!(args[..8].iter().all(|s| s.starts_with(".param .u64 .ptr ")));
         assert!(args[8..].iter().all(|s| s.starts_with(".param .u32 ")));
     }
+    for (entry, pointers, scalars) in [
+        (
+            "fd_vina_population_solve_bfgs_thread_f32",
+            19,
+            &[".u32", ".u32", ".u32", ".u32", ".u64 .ptr"][..],
+        ),
+        (
+            "fd_population_csa_bank_update_f64",
+            19,
+            &[".u32", ".u32", ".u32", ".u32", ".f64"][..],
+        ),
+        (
+            "fd_population_csa_prepare_accepted_f64",
+            20,
+            &[".u32", ".u32", ".u32", ".u32", ".u32", ".u64"][..],
+        ),
+        (
+            "fd_population_csa_prepare_round_f32",
+            21,
+            &[".u32", ".u32", ".u32", ".u64"][..],
+        ),
+        (
+            "fd_population_csa_settle_opt00",
+            6,
+            &[".u32", ".u64", ".u64"][..],
+        ),
+    ] {
+        let parameters = ptx_text
+            .split_once(&format!(".visible .entry {entry}("))
+            .and_then(|(_, body)| body.split_once(')'))
+            .expect("population PTX parameter list")
+            .0;
+        let args: Vec<_> = parameters
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        assert_eq!(args.len(), pointers + scalars.len(), "{entry}");
+        assert!(
+            args[..pointers]
+                .iter()
+                .all(|arg| arg.starts_with(".param .u64 .ptr ")),
+            "{entry}"
+        );
+        for (arg, kind) in args[pointers..].iter().zip(scalars) {
+            assert!(
+                arg.starts_with(&format!(".param {kind} ")),
+                "{entry}: {arg}"
+            );
+        }
+    }
     assert!(ptx_text.contains("sqrt.rn.f32"));
     assert!(ptx_text.contains("ex2.approx.f32"));
 
@@ -128,6 +184,15 @@ fn rust_ptx_and_manifest_provenance() {
         "src/ferrum_abi.rs",
         "src/lib.rs",
         "src/population.rs",
+        "src/population_accepted.rs",
+        "src/population_bank_device.rs",
+        "src/population_csa.rs",
+        "src/population_csa_moves.rs",
+        "src/population_prepare.rs",
+        "src/population_rng.rs",
+        "src/population_settle.rs",
+        "src/population_solve.rs",
+        "src/population_work.rs",
     ];
     let mut sha256sum_lines = String::new();
     let mut file_hashes = Vec::new();
@@ -163,7 +228,7 @@ fn rust_ptx_and_manifest_provenance() {
 }
 
 #[test]
-fn rust_ptx_fp64_is_limited_to_grid_build_and_population_diversity() {
+fn rust_ptx_fp64_is_limited_to_grid_build_population_policy_and_cold_angles() {
     let ptx = fs::read_to_string(repo_root().join("kernels/rust-ptx/fd_cuda_kernels.ptx"))
         .expect("read Rust PTX");
     let mut allow_fp64 = false;
@@ -171,12 +236,19 @@ fn rust_ptx_fp64_is_limited_to_grid_build_and_population_diversity() {
         let line = line.trim_start();
         if let Some(entry) = line.strip_prefix(".visible .entry ") {
             allow_fp64 = entry.starts_with("fd_population_diversity_f64(")
+                || entry.starts_with("fd_population_csa_bank_update_f64(")
+                || entry.starts_with("fd_population_csa_prepare_accepted_f64(")
+                || entry.starts_with("fd_population_csa_prepare_round_f32(")
                 || entry.starts_with("fd_vina_build_grid_f32(")
                 || entry.starts_with("fd_vina_build_grid_checked_f32(");
         } else if line.starts_with(".func ") {
-            // Preserve the two existing out-of-range, cold angle fallbacks.
+            // Out-of-range angle fallbacks and the CPU-reference population math.
             allow_fp64 = line.contains(" fd_cuda_kernels__local_opt__wrap_angle_pi_f32_cold(")
-                || line.contains(" fd_cuda_kernels__local_opt__sincos_f32_cold(");
+                || line.contains(" fd_cuda_kernels__local_opt__sincos_f32_cold(")
+                || line.contains(" fd_cuda_kernels__population_csa__bank_offer(")
+                || line
+                    .contains(" fd_cuda_kernels__population_csa_moves__CsaStreams__plan_parents(")
+                || line.contains(" fd_cuda_kernels__population_prepare__apply_move(");
         } else if line == "}" {
             allow_fp64 = false;
         }
