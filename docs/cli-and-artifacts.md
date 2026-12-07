@@ -30,7 +30,7 @@ candidate generation, parent selection and the search ledger.
 | `score-pair` | Evaluates one CPU reference pair using manual radii/features, explicit XS types, or explicit AD4 types with `--ad4`. | Pair energy and derivatives on stdout. |
 | `demo` | Runs CPU BFGS on a synthetic quadratic. | Solution, evaluation counts and termination on stdout. |
 | `dock` | Runs single- or multi-seed Monte Carlo search (`--seeds`/`--num-seeds`) with local optimization on prepared inputs using the CPU or CUDA backend; experimental external double-ensemble mode accepts receptor and ligand `fdensemble-v1` manifests. | Singleton and multi-seed artifacts as described above, or `manifest.json` (`fd-dock-ensemble-v1`) plus selected ligand poses and matched receptor snapshots for double-ensemble runs. |
-| `screen` | Streams a JSON task manifest (`fd-screen-manifest-v1`) through CPU or CUDA docking with receptor-grid caching and optional CUDA sharding. | Docking artifacts under `--out-dir/tasks/<task_id>/` as available, plus `batch_summary.tsv` and `batch_manifest.json` (`fd-screen-batch-v1`) in `--out-dir`. |
+| `screen` | Streams a JSON task manifest (`fd-screen-manifest-v1`) through CPU or CUDA docking with receptor-grid caching and optional CUDA sharding. `--resume` enables durable task commits. | Docking artifacts under `--out-dir/tasks/<task_id>/` as available, plus `batch_summary.tsv` and `batch_manifest.json` (`fd-screen-batch-v1`) in `--out-dir`. |
 
 ### Inputs, execution and exit codes
 
@@ -811,10 +811,64 @@ partial results; see [cuda-backend-spec.md](cuda-backend-spec.md). A previously
 accepted, validated pose may be saved with its real completed-work counters.
 Do not relabel a rejected trial or unfinished buffer as a final pose.
 
-The initial release can stop without resume. Checkpoint/resume is deferred
-unless profiling demonstrates that restart cost justifies it. A later checkpoint
-must version RNG state, chain state, optimizer state, input/scorer hashes and
-candidate identity; restoring coordinates alone is not an equivalent resume.
+### Resumable screening and independent Slurm shards
+
+Pass `--resume` on the initial `screen` invocation to create a journaled run,
+and repeat the same effective request and output root to recover it. The
+journal binds the running executable, kernel identity and settings when
+using CUDA, task order and IDs, prepared manifest and companion PDBQT bytes,
+box inputs, and effective screen settings. Keep source inputs available and
+stable. A verified, committed terminal task is reused, including an
+unsuccessful task. `--overwrite` applies to legacy runs and cannot replace a
+journaled run. Start a new output root to retry a committed failure.
+
+`journal.jsonl` contains a hash-chained header, task attempt intents,
+observed evaluation counts, sealed terminal records with artifact SHA-256
+digests, commits, and a final batch record. An interrupted task receives a
+new attempt number and restarts from the request's declared seed and effort.
+A prior attempt without observed work has unknown effort. An observation
+after search preserves its count and marks refinement unknown until the
+completed observation is durable. The journal captures task-level restart
+and contains no saved Monte Carlo chain, optimizer or RNG state.
+
+Each task writes to its own staging directory. The coordinator syncs and
+seals the artifact set, atomically publishes the directory without
+replacement, then appends and syncs the commit before acknowledging the
+writer. An uncommitted published directory is verified and moved out of the
+result path before a fresh attempt. The terminal batch manifest is
+published after the batch summary and carries the journal prefix length
+and digest. On exact recovery of an unfinished run, an unterminated tail is
+archived under `.screen-journal` before appending to the verified prefix.
+Complete corrupt records, mismatched artifact digests, and missing committed
+artifacts cause execution failure. Terminal rows remain
+in manifest order. After partial recovery, batch phase totals include all
+terminal rows and wall time and throughput describe the current invocation.
+The attempt journal accounts for known and unknown prior effort separately.
+
+Linux local filesystem support uses an exclusive advisory root lock,
+`renameat2(RENAME_NOREPLACE)`, file sync and directory sync. Process-loss
+tests exercise commit boundaries. Power-loss and production shared
+filesystem behavior remain unqualified.
+
+For an independently launched Slurm array, each process uses the full
+manifest, its own output root, and explicit zero-based numbering
+`--shard-index I --shard-count N`. The index receives ordinals for which
+`ordinal % N == I`. Shard flags enable journaled recovery. Use the same
+effective settings on each shard, including the resolved CPU thread budget.
+
+```sh
+ferrumdock screen --manifest tasks.json --out-dir shard-0 --shard-index 0 --shard-count 2
+ferrumdock screen --manifest tasks.json --out-dir shard-1 --shard-index 1 --shard-count 2
+ferrumdock screen --merge-shards shard-1,shard-0 --out-dir reconciled
+```
+
+The offline merge verifies finalized journals, artifact hashes, compatible
+parent requests, exact partition membership and unique task IDs. It publishes
+`task_ledger.jsonl` atomically into an empty destination in original manifest
+order. Each row includes its source run and shard, attempt history and artifact
+hashes. Artifacts remain at their shard roots. The merge accepts shard paths in
+any order and returns exit 1 after publishing a complete ledger containing
+unsuccessful tasks.
 
 The current 0/1/2 allocation uses exit 1 for a screening result with any
 unsuccessful task. A distinct partial-result exit code remains a design option.

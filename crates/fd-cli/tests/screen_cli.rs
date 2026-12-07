@@ -2108,3 +2108,167 @@ fn live_population_diversity_matches_host_for_both_strategies() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(target_os = "linux")]
+struct PinnedScreen(fs::File);
+
+#[cfg(target_os = "linux")]
+impl PinnedScreen {
+    fn new() -> Self {
+        Self(fs::File::open(env!("CARGO_BIN_EXE_ferrumdock")).unwrap())
+    }
+
+    fn command(&self, args: &[&str]) -> Output {
+        use std::os::fd::AsRawFd;
+        // Resume requires the same executable bytes. Cargo can replace the
+        // binary path while another worktree builds into a shared target.
+        let binary = format!("/proc/{}/fd/{}", std::process::id(), self.0.as_raw_fd());
+        Command::new(binary).args(args).output().unwrap()
+    }
+
+    fn run(&self, manifest: &str, output: &Path, options: &[&str]) -> Output {
+        let args = [
+            "screen",
+            "--manifest",
+            manifest,
+            "--out-dir",
+            output.to_str().unwrap(),
+        ];
+        self.command(&[&args[..], options].concat())
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn resumable_screen_verifies_request_and_keeps_terminal_failures_immutable() {
+    let ferrumdock = PinnedScreen::new();
+    let dir = scratch("resume-request");
+    let out = dir.join("out");
+    let tasks = [
+        task("done", "3ptb", r#", "seed": 17"#),
+        task("bad", "unknown-resume-fixture", ""),
+    ];
+    let manifest = write_manifest(&dir, &tasks);
+    let args = [&FAST[..], &["--resume", "--cpu-threads", "1"]].concat();
+    let first = ferrumdock.run(&manifest, &out, &args);
+    assert_eq!(first.status.code(), Some(1), "{first:?}");
+    assert!(out.join("batch_manifest.json").exists(), "{first:?}");
+    let initial = fs::read(out.join("journal.jsonl")).unwrap();
+    let summary = fs::read(out.join("batch_summary.tsv")).unwrap();
+    let artifact = fs::read(out.join("tasks/done/poses.pdbqt")).unwrap();
+    assert_eq!(summary_rows(&out)[1]["failure_kind"], "preparation");
+
+    // Formatting the input JSON differently leaves the effective request intact.
+    fs::write(&manifest, format!("[ {} ]\n", tasks.join(", "))).unwrap();
+    let second = ferrumdock.run(&manifest, &out, &args);
+    assert_eq!(second.status.code(), Some(1), "{second:?}");
+    assert!(
+        String::from_utf8_lossy(&second.stdout).contains("Verified finalized"),
+        "{second:?}"
+    );
+    assert_eq!(fs::read(out.join("journal.jsonl")).unwrap(), initial);
+    assert_eq!(fs::read(out.join("batch_summary.tsv")).unwrap(), summary);
+
+    let changed = ferrumdock.run(&manifest, &out, &[&args[..], &["--seed", "33"]].concat());
+    assert_eq!(changed.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&changed.stderr).contains("request or shard digest mismatch"));
+    let overwrite = ferrumdock.run(&manifest, &out, &["--overwrite"]);
+    assert_eq!(overwrite.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&overwrite.stderr).contains("cannot be overwritten"));
+    assert_eq!(
+        fs::read(out.join("tasks/done/poses.pdbqt")).unwrap(),
+        artifact
+    );
+    assert_eq!(fs::read(out.join("journal.jsonl")).unwrap(), initial);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn verified_slurm_shards_reconcile_in_original_order_with_single_screen_results() {
+    let ferrumdock = PinnedScreen::new();
+    let dir = scratch("journal-shards");
+    let single = dir.join("single");
+    let left = dir.join("left");
+    let right = dir.join("right");
+    let out = dir.join("reconciled");
+    let manifest = write_manifest(
+        &dir,
+        &[
+            task("zeta", "3ptb", r#", "seed": 17"#),
+            task("alpha", "3ptb", r#", "seed": 19"#),
+            task("mu", "3ptb", r#", "seed": 23"#),
+        ],
+    );
+    let shared = [&FAST[..], &["--cpu-threads", "1"]].concat();
+    let single_run = ferrumdock.run(&manifest, &single, &[&shared[..], &["--resume"]].concat());
+    assert!(single_run.status.success(), "{single_run:?}");
+    for (path, index) in [(&left, "0"), (&right, "1")] {
+        let run = ferrumdock.run(
+            &manifest,
+            path,
+            &[&shared[..], &["--shard-index", index, "--shard-count", "2"]].concat(),
+        );
+        assert!(run.status.success(), "{run:?}");
+    }
+    let sources = format!("{},{}", right.display(), left.display());
+    let merge = |sources: &str, path: &Path| {
+        ferrumdock.command(&[
+            "screen",
+            "--merge-shards",
+            sources,
+            "--out-dir",
+            path.to_str().unwrap(),
+        ])
+    };
+    let reconciled = merge(&sources, &out);
+    assert!(reconciled.status.success(), "{reconciled:?}");
+    let ledger = fs::read_to_string(out.join("task_ledger.jsonl")).unwrap();
+    let rows: Vec<_> = ledger.lines().skip(1).collect();
+    assert_eq!(rows.len(), 3);
+    let single_rows = summary_rows(&single);
+    for (index, (row, expected)) in rows.iter().zip(single_rows).enumerate() {
+        let id = &expected["task_id"];
+        assert!(
+            row.contains(&format!(
+                r#""ordinal":{index},"task_id":"{id}","attempt":1"#
+            )),
+            "{row}"
+        );
+        assert!(row.contains(r#""status":"completed""#), "{row}");
+        assert!(
+            row.contains(&format!(
+                r#""total_evaluations":{}"#,
+                expected["total_evaluations"]
+            )),
+            "{row}"
+        );
+        let shard = if index % 2 == 0 { &left } else { &right };
+        for leaf in ["poses.pdbqt", "scores.tsv"] {
+            let relative = Path::new("tasks").join(id).join(leaf);
+            let bytes = fs::read(single.join(&relative)).unwrap();
+            assert_eq!(bytes, fs::read(shard.join(relative)).unwrap());
+            let digest = fd_chem::sha256_hex(&bytes);
+            assert!(row.contains(&digest), "{row}");
+        }
+    }
+    for invalid in [
+        left.display().to_string(),
+        format!("{0},{0}", left.display()),
+    ] {
+        let target = dir.join("incomplete");
+        assert_eq!(merge(&invalid, &target).status.code(), Some(1));
+        assert!(!target.exists());
+    }
+    let nested = left.join("nested").join("duplicate-results");
+    let nested_merge = merge(&sources, &nested);
+    assert_eq!(nested_merge.status.code(), Some(1), "{nested_merge:?}");
+    assert!(!left.join("nested").exists());
+    fs::write(right.join("tasks/alpha/poses.pdbqt"), b"corrupt").unwrap();
+    let target = dir.join("corrupt");
+    let corrupt = merge(&sources, &target);
+    assert_eq!(corrupt.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&corrupt.stderr).contains("SHA-256 mismatch"));
+    assert!(!target.exists());
+    fs::remove_dir_all(dir).unwrap();
+}

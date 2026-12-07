@@ -207,6 +207,20 @@ pub fn sha256(data: &[u8]) -> Digest256 {
     s.finish()
 }
 
+/// SHA-256 of the bytes read to EOF, using fixed-size scratch.
+pub fn sha256_reader(mut reader: impl Read) -> io::Result<Digest256> {
+    let mut digest = Sha256::new();
+    let mut bytes = [0; 64 * 1024];
+    loop {
+        match reader.read(&mut bytes) {
+            Ok(0) => return Ok(digest.finish()),
+            Ok(count) => digest.update(&bytes[..count]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 // ------------------------------------------------------------------ errors
 
 #[derive(Debug)]
