@@ -1,20 +1,54 @@
 # FerrumDock project charter and execution roadmap
 
-Updated 2026-12-03 (baseline `53b663e`: Waves E–N, multi-seed `dock`,
-homogeneous GPU batch packing, parallel active-type CPU grids/search, and
-`dof-scaled-v1` `auto` search budgets). Wave O12 adds the integration noted
-below; the 2026-12-03 baseline text is otherwise unchanged.
-This revision integrates Waves E–N and the owner-authorized O17 Rust PTX cutover,
-with host-controlled MC and `opt00` (BFGS+Armijo) as defaults while exposing opt-in `--resident-mc`
-in `dock` and `screen` and default `--mc-steps auto` / `--local-evals auto`.
-Wave O21 integrates PR #53 on the O19 and PR #45 baseline. It adds
-compatible mixed-ligand CUDA MC, block-parallel local solvers and bounded
-ensemble workers for equal and adaptive searches. Live CUDA qualification is
-pending. [Runtime details](docs/implementation-backlog.md#parallel-execution-update-2026-12-04)
+Updated 2026-12-08 against merged `main` at `b34c58d`. FerrumDock remains
+experimental for prepared-input CPU and NVIDIA CUDA docking and screening.
+The December 3 CPU/CUDA verification below describes the earlier `53b663e`
+baseline. Wave O17 made Rust-authored bundled PTX the sole kernel backend, and
+Wave O21 integrated compatible mixed-ligand CUDA MC, block-parallel local
+solvers and bounded ensemble workers.
+[CUDA migration](docs/cuda-rust-migration.md) ·
+[Runtime details](docs/implementation-backlog.md#parallel-execution-update-2026-12-04)
 
 Read the repository rules and check the current revision before using this
 snapshot. [AGENTS.md](AGENTS.md), [Implementation plan](docs/implementation-plan.md),
 [Detailed backlog](docs/implementation-backlog.md), [Decision register](docs/open-decisions.md)
+
+## Verified state — 2026-12-08
+
+- For prepared inputs, `dock --pocket-set` accepts explicit boxes with common
+  reference ranking (MP-1), and `receptor-sidechains` generates fixed-backbone
+  side-chain members (SC-0). `screen --resume` starts or recovers a matching
+  Linux task journal. `doctor` reports device and binary diagnostics.
+  `--backend` selects CPU or CUDA, `--device-ordinal` selects a single device,
+  and `screen --devices` accepts a device list. [CLI help and dispatch](crates/fd-cli/src/main.rs) ·
+  [Pocket ranking](crates/fd-cli/src/dock/pockets.rs) ·
+  [Side-chain generation](crates/fd-cli/src/receptor_sidechains.rs) ·
+  [Screen journal](crates/fd-cli/src/screen_journal.rs)
+- Experimental CPU direct FerrumScore S2 adds π stacking, cation–π and
+  halogen bonding with declared features and explicit parameters. Prepared
+  single-complex `dock --refine-scoring` selects S0, S1 or S2 for CPU FP64
+  direct rescoring or minimization after Vina/Vinardo search.
+  [S2 contract](docs/ferrumscore-effdock.md#declared-s2-cpu-reference) ·
+  [Refinement](crates/fd-cli/src/dock/ferrum_refine.rs)
+- Host-controlled MC remains the ordinary default. RE-BH R2 adds steric
+  Hamiltonian exchange arms to the benchmark and library. Native CUDA
+  `dock --resident-csa` and `--resident-lga` are opt-in for prepared Vina/Vinardo
+  pairs on 64-bit Linux with `opt00`, seeded Halton starts and direct RMSD.
+  The recorded G04 workload ran slower with resident LGA than with
+  host-controlled CUDA LGA. [RE-BH benchmark protocol](benchmarks/search_policy_protocol.md) ·
+  [Native population search and evidence](docs/workstreams/24-native-population-search-and-ensemble.md)
+- The merged panel report measures the earlier `fd7fed5` runtime. Panel v2
+  used 82 development and 39 held-out targets for CPU equal-evaluation search.
+  The CUDA comparison covers the 82 development targets. Resident MC recorded
+  indicative 10.79× batch and 29.86× search timing ratios under concurrent node
+  load with four host CPUs per GPU job versus one CPU per baseline task.
+  Actual affinity and the impact of shared-node contention were unrecorded.
+  Direct Top-1 was 2.97 percentage points lower in the matched-evaluation arm.
+  The panel compares FerrumDock search arms. Representative external-engine
+  comparisons remain a qualification gate. Historical upstream Vina fixture
+  checks retain their original scope.
+  [Panel report and limitations](benchmarks/results/search_policy_rebh_2026-12-07/RESULTS_SUMMARY.md) ·
+  [Historical Vina comparison](benchmarks/fd008_upstream_comparison.md)
 
 ## Mission
 
@@ -64,7 +98,7 @@ backend behavior remains unchanged.
 Release gates: clean-machine CPU execution with no driver or compilers;
 GPU execution from the same packaged binary with driver only; reproducible
 build identity and checksums, measured OS/CPU/driver/compute-capability
-support matrix, clear install and diagnostic guidance (planned doctor),
+support matrix, clear installation guidance and qualified `doctor` diagnostics,
 license and dependency notices. Current historical hardware evidence does
 not qualify every GPU generation. Current release scope is Linux x86_64 CPU and NVIDIA CUDA only. AMD/HIP,
 Apple Metal, Intel/OpenCL/Vulkan and other GPU backends, as well as other
@@ -76,10 +110,22 @@ No universal GPU/driver compatibility or fully static binary claim.
 Implementation contract: [WS30 — portable single-binary deployment](docs/workstreams/30-portable-deployment.md).
 Coordinate existing FD-013 / #31 release, #50 policy, #51 conformance, #52
 operational qualification, #54–59 canonical Parquet and #60–67 native chemistry
-work; do not create competing runtime or release infrastructure. Public
-distribution awaits FD-013 clean-machine and reproducibility checks, final
-bundled PTX and cuda-oxide notices, and confirmation of the repository banner's
-redistribution rights.
+work through the existing runtime and release infrastructure. The Linux x86_64
+package and user-level installer are implemented. The packaging workflow
+checks reproducibility and limits internal artifact upload to private
+repository runs.
+[Release workflow](.github/workflows/release.yml) · [Installer](tools/release/install.sh)
+
+D-015 resolved project licensing on 2026-12-07 in PR #108. FerrumDock-owned
+code uses Apache-2.0, third-party terms apply to their respective material,
+and the workspace sets `publish = false`. Public distribution still requires
+FD-013 clean-machine and reproducibility evidence, final bundled PTX and
+cuda-oxide notices, confirmation of banner redistribution rights, and verification
+that archives carry the applicable CC BY 4.0 Richardson Top8000 attribution,
+license, upstream README and input checksums.
+[License](LICENSE) · [D-015 decision](docs/open-decisions.md#d-015--q-019-resolution) ·
+[Third-party notices](THIRD_PARTY_NOTICES) ·
+[Release checklist](docs/release-checklist.md#5-license-provenance-and-dependency-notices)
 
 ## Product scope
 
@@ -112,8 +158,11 @@ flowchart TD
     I --> J[Reproducible benchmark evidence]
 ```
 
-The current CPU controller owns MC initialization, mutation and acceptance.
-CUDA builds receptor grids and performs batched local solves per ligand.
+Random-start MC defaults to host control for initialization, mutation and
+acceptance. CUDA supports grid construction and batched local solves per ligand.
+CUDA Monte Carlo with Halton starts automatically selects the resident
+controller. Resident search keeps its state and supported search steps on the
+device.
 `screen` supports optional prepared-input prefetch and bounded CPU output
 writers. With a multi-ordinal list, it uses deterministic static shards and
 each nonempty shard owns its CUDA session, grid cache and workspaces on its
@@ -123,8 +172,8 @@ Rust-authored bundled PTX is the sole current CUDA kernel backend and provenance
 (`rust-bundled`); the seven-file CUDA C++ implementation and its PTX were removed
 by the authorized O17 cutover. Historical CR-08 parity/performance evidence remains
 in its report and does not establish wider validation. O17 does not claim
-Compute Sanitizer or broader CUDA validation. `--cuda-mapping` remains available
-and `--resident-mc` remains opt-in. [CUDA Rust migration](docs/cuda-rust-migration.md)
+Compute Sanitizer or broader CUDA validation. The CLI also supports explicit
+`--resident-mc` selection. [CUDA Rust migration](docs/cuda-rust-migration.md)
 [Architecture](docs/architecture.md), [CUDA contract](docs/cuda-backend-spec.md),
 [Scoring extensions](docs/scoring-extension-spec.md)
 
@@ -138,7 +187,10 @@ execution loads the driver and JITs bundled PTX.
 [Workspace](Cargo.toml), [Lockfile](Cargo.lock), [Toolchain](rust-toolchain.toml),
 [CUDA crate](crates/fd-cuda/src/lib.rs), [Driver](crates/fd-cuda/src/driver.rs)
 
-| Component | Current implementation |
+The table records the earlier December integration evidence.
+The 2026-12-08 entry above records later adoption.
+
+| Component | Integration evidence |
 | --- | --- |
 | `fd-core` | Pose, torsion kinematics and fixed chart; `apply_pose`/`project_gradient` use a stack-only fragment-tree pass (`apply_pose_reference`/`project_gradient_reference` remain the oracle and the fallback for non-finite intermediates or more than 64 torsions). PR #13 adds `geometry_metric` and a scaled-objective CPU reference. Molecular and CUDA optimizer integration remain open. [Geometry experiment](docs/geometry-aware-optimizer.md) |
 | `fd-chem` | Strict `fdmol-v1` + PDBQT import, contextual typing, provenance and `prep_adapter`. The inspection gateway accepts PDB, PDBQT, SDF V2000/V3000, mmCIF `_atom_site` and single-frame XYZ. XYZ reports `inspected-only`. [Input contract](docs/prepared-input-spec.md), [Adapter runner](crates/fd-chem/src/prep_adapter.rs) |
@@ -242,14 +294,10 @@ one-GPU host). Live pinned chemistry and external-engine runs are tracked
 separately.
 [Recorded verification](docs/release-checklist.md#3-recorded-verification-2026-12-02)
 
-FerrumDock-owned code is Apache-2.0. Third-party material retains its own terms.
-The workspace sets `publish = false`. FD-013 release gates remain open.
-[D-015 decision](docs/open-decisions.md#d-015--q-019-resolution) · [Third-party notices](docs/third-party-notices.md)
-AD4 GPU grids/docking,
-trained ML weights, upstream Vina spline tables, physical 2+ GPU execution,
-single-launch heterogeneous GPU batches, and multi-complex matched-quality parity for
-opt-in `--resident-mc` have separate implementation or validation gates.
-[Open decisions](docs/open-decisions.md), [Release checklist](docs/release-checklist.md)
+Separate validation gates remain for trained ML weights, upstream Vina spline
+tables, physical multi-GPU execution, and representative mixed-ligand and
+matched-quality resident search. [Open decisions](docs/open-decisions.md) ·
+[Release checklist](docs/release-checklist.md)
 
 ## Execution roadmap
 
@@ -266,6 +314,19 @@ detailed backlog and preserve revision-specific benchmark reports.
 | CR-08 CUDA Rust cutover (with FD-004/006/007/009/010/011/013) | Owner-authorized O17 selected Rust PTX as the sole backend despite unresolved historical Rust-vs-C++ trajectory and quality differences in the Wave L 48-run [CR-08 report](benchmarks/cr08_rust_vs_cpp_report.md). This is a backend cutover decision, not evidence that the broader parity gates passed. | Historical gate evidence and current scope in [CUDA Rust migration](docs/cuda-rust-migration.md); `rust-bundled` is the sole provenance. Compute Sanitizer is unavailable on the O17 host; broader CUDA validation remains open. |
 | FD-009 optimizer | Expand the L-BFGS budget study and integrate the geometry metric into the CPU molecular reference for an isolated ablation | Fixed-chart derivatives and budgets, matched-start and matched-quality comparisons before default changes |
 | FD-014/013 | Validate additional scorer/device combinations, package an approved subset and complete native empirical profiles | Profile-specific typing and derivatives, reproducible installation, license and notices, validated score IDs/units/direction; CUDA support matrix |
+
+Open documentation drafts track the following gates against the merged baseline.
+
+| Draft | Next gate |
+| --- | --- |
+| [#110](https://github.com/eightmm/FerrumDock/pull/110) | Complete the matched R2 exchange ablation with charged cross-objective evaluations and held-out evidence before search-policy promotion. |
+| [#111](https://github.com/eightmm/FerrumDock/pull/111) | Close the CUDA S0 pose-gradient, minimization and docking slice against CPU FP64, then qualify S1 and S2. |
+| [#112](https://github.com/eightmm/FerrumDock/pull/112) | Add AD4 CUDA grid pose gradients and opt00 minimization before docking, and extend pinned upstream classical scorer parity. |
+| [#113](https://github.com/eightmm/FerrumDock/pull/113) | Profile registers, occupancy and data movement under matched work, then qualify resident mixed-ligand dispatch and bounded completion. |
+| [#114](https://github.com/eightmm/FerrumDock/pull/114) | Preserve mixed-profile scientific identities, then extend the canonical Parquet sink and recovery to screen and ensemble outputs. |
+| [#115](https://github.com/eightmm/FerrumDock/pull/115) | Wire admitted native chemistry into docking with preserved atom identity, then qualify conformer generation and the path without an external bridge. |
+| [#116](https://github.com/eightmm/FerrumDock/pull/116) | Compare pocket and ensemble allocation at fixed budgets before joint side-chain refinement, starting with the CPU gradient and common ranking reference. |
+| [#117](https://github.com/eightmm/FerrumDock/pull/117) | Qualify representative docking, pinned external comparisons, capability evidence and clean-machine portable release gates. |
 
 ## Acceptance metrics and promotion
 
