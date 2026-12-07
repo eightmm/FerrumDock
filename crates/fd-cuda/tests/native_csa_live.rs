@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 #![cfg(all(target_os = "linux", target_pointer_width = "64"))]
 
 mod cr_support;

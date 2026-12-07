@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 #[allow(dead_code)]
 #[path = "../../../device/fd-cuda-kernels/src/abi.rs"]
 mod abi;

@@ -1,36 +1,39 @@
 #![cfg(target_pointer_width = "64")]
+#![deny(unsafe_code)]
 
 extern crate self as cuda_device;
 
 #[allow(dead_code)]
-#[path = "../../../device/fd-cuda-kernels/src/abi.rs"]
+#[path = "../src/abi.rs"]
 mod abi;
 #[allow(dead_code)]
-#[path = "../../../device/fd-cuda-kernels/src/population_csa.rs"]
+#[path = "../src/population_csa.rs"]
 mod population_csa;
-#[path = "../../../device/fd-cuda-kernels/src/population_csa_moves.rs"]
+#[path = "../src/population_csa_moves.rs"]
 mod population_csa_moves;
-#[path = "../../../device/fd-cuda-kernels/src/population_prepare.rs"]
+#[allow(unsafe_code, reason = "Compile the raw device ABI in the host harness")]
+#[path = "../src/population_prepare.rs"]
 mod population_prepare;
 #[allow(dead_code)]
-#[path = "../../../device/fd-cuda-kernels/src/population_rng.rs"]
+#[path = "../src/population_rng.rs"]
 mod population_rng;
-#[path = "../../../device/fd-cuda-kernels/src/population_settle.rs"]
+#[allow(unsafe_code, reason = "Compile the raw device ABI in the host harness")]
+#[path = "../src/population_settle.rs"]
 mod population_settle;
 #[allow(dead_code)]
-#[path = "../../../device/fd-cuda-kernels/src/population_work.rs"]
+#[path = "../src/population_work.rs"]
 mod population_work;
 
-use abi::{FdLocalOptSummaryF32, FdVec3F32, FdVec4F32, FD_OPT_CONVERGED};
+use abi::{FD_OPT_CONVERGED, FdLocalOptSummaryF32, FdVec3F32, FdVec4F32};
 use population_accepted::CsaAcceptedReceipt;
 use population_bank_device::{CsaBankState, CsaBankUpdateReceipt};
 use population_csa::CsaRank;
 use population_prepare::{
-    fd_population_csa_prepare_round_f32, CsaPrepareReceipt, CsaRoundConfigF64,
-    FD_CSA_PREPARE_ADMISSION_FAILED, FD_CSA_PREPARE_INVALID_PROPOSAL,
-    FD_CSA_PREPARE_LOWEST_ENERGY_UNUSED, FD_CSA_UNWRITTEN_SOLVER_SUMMARY,
+    CsaPrepareReceipt, CsaRoundConfigF64, FD_CSA_PREPARE_ADMISSION_FAILED,
+    FD_CSA_PREPARE_INVALID_PROPOSAL, FD_CSA_PREPARE_LOWEST_ENERGY_UNUSED,
+    FD_CSA_UNWRITTEN_SOLVER_SUMMARY, fd_population_csa_prepare_round_f32,
 };
-use population_settle::{settle_round, CsaSettleReceipt, SettleRound};
+use population_settle::{CsaSettleReceipt, SettleRound, settle_round};
 use population_work::{PopulationWork, WorkOwner, WorkSlot};
 
 // Execute the single owner lane of prepare without a CUDA runtime. Only
@@ -168,6 +171,10 @@ impl Fixture {
         }
     }
 
+    #[allow(
+        unsafe_code,
+        reason = "Exercise the prepare ABI with fixture-owned buffers"
+    )]
     fn prepare(&mut self, round: u64) {
         let bank_trans = [3.0, 5.0, 0.0].map(|x| FdVec3F32 {
             x,
@@ -220,6 +227,10 @@ impl Fixture {
         }));
     }
 
+    #[allow(
+        unsafe_code,
+        reason = "Read the initialized ledger and slot prefix through their device ABI types"
+    )]
     fn settle(&mut self, evaluations: [u32; ROWS]) {
         for (summary, count) in self.summaries.iter_mut().zip(evaluations) {
             if count != 0 {
@@ -328,6 +339,19 @@ fn previous_bank_failure_closes_next_round() {
     task.prepare(0);
     task.settle([1, 1, 0, 0]);
     task.bank_update.status = 1;
+    task.prepare(1);
+    assert_eq!(task.receipt.status, FD_CSA_PREPARE_ADMISSION_FAILED);
+    assert_eq!(task.receipt.batch_id, 0);
+    assert_eq!(task.caps, [0; ROWS]);
+    assert_eq!(task.input_torsions, [0.25, 1.25, 0.0, 0.0]);
+}
+
+#[test]
+fn previous_acceptance_failure_closes_next_round() {
+    let mut task = Fixture::new();
+    task.prepare(0);
+    task.settle([1, 1, 0, 0]);
+    task.accepted.status = 1;
     task.prepare(1);
     assert_eq!(task.receipt.status, FD_CSA_PREPARE_ADMISSION_FAILED);
     assert_eq!(task.receipt.batch_id, 0);

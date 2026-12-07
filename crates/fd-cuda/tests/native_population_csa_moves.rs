@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 #[allow(dead_code)]
 #[path = "../../../device/fd-cuda-kernels/src/population_csa.rs"]
 mod population_csa;

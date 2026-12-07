@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 #[path = "../../../device/fd-cuda-kernels/src/population_rng.rs"]
 mod population_rng;
 
