@@ -16,11 +16,17 @@ records=[json.loads(l) for l in args.input.open() if l.strip()]
 protocol=next(r for r in records if r['record']=='protocol')
 runs={r['run_id']:r for r in records if r['record']=='run'}
 fixtures={r['complex']:r for r in records if r['record']=='fixture'}
-assert len(runs)==protocol['expected_runs']
+assert len(runs)==protocol['expected_runs']==sum(r['record']=='run' for r in records)
+native_csa=protocol['schema']=='fd-search-policy-native-csa-v1'
+if native_csa:
+ assert protocol['arms']==['csa-native-cuda-v1'] and protocol['success_metric']=='direct-atom-order-rmsd'
+selections={'native_bank_top_k':'native_output'} if native_csa else {'common':'common_output','native':'native_output'}
 assert records[-1]['record']=='completion' and records[-1]['completed']
 groups=defaultdict(list)
 for r in records:
- if r['record']=='candidate': groups[(r['run_id'],r['selection'])].append(r['candidate'])
+ if r['record']=='candidate':
+  assert r['run_id'] in runs and r['selection'] in selections,('unknown candidate owner or selection',r['run_id'],r['selection'])
+  groups[(r['run_id'],r['selection'])].append(r['candidate'])
 fixture_data={}
 fixture_certificates={}
 for name,f in fixtures.items():
@@ -97,7 +103,16 @@ def same(got,want,label):
  else: assert got==want,(label,got,want)
 for rid,run in runs.items():
  heavy,ref,perms,rawcoords,bonds,center,size=fixture_data[run['complex']]
- for selection in ['common','native']:
+ if native_csa:
+  assert run['strategy']=='csa-native-cuda-v1'
+  assert run['success_metric']==run['bank_rmsd_metric']=='direct-atom-order-rmsd'
+  if run['status']=='search_error':
+   assert 'native_output' not in run and not groups.get((rid,'native_bank_top_k'))
+   continue
+  assert run['status'] in ('ok','no_native_candidate')
+  bank={c['candidate_id']:c for c in run['native_bank']}
+  assert len(bank)==len(run['native_bank'])
+ for selection,summary_key in selections.items():
   cs=sorted(groups[(rid,selection)],key=lambda c:c['rank'])
   assert [c['rank'] for c in cs]==list(range(1,len(cs)+1))
   assert len(cs)<=protocol['top_k']
@@ -105,6 +120,12 @@ for rid,run in runs.items():
   assert all(a['search_objective_kcal_mol']<=b['search_objective_kcal_mol'] for a,b in zip(cs,cs[1:]))
   direct=[]; sym=[]; valid=[]; coordinates=[]
   for c in cs:
+   if native_csa:
+    assert c['candidate_id'] in bank, (rid, 'selected candidate absent from final bank', c['candidate_id'])
+    member = bank[c['candidate_id']]
+    assert member['feasible'], (rid, 'selected infeasible bank member')
+    for field in ('chain_id', 'proposal_index', 'pose', 'search_objective_kcal_mol'):
+     assert member[field] == c[field], (rid, c['candidate_id'], field)
    fullcoords=np.array(c['atom_coords_angstrom']); x=fullcoords[heavy]
    assert fullcoords.shape==rawcoords.shape and np.isfinite(fullcoords).all()
    d=float(np.sqrt(np.sum((x-ref)**2)/len(heavy)))
@@ -126,10 +147,17 @@ for rid,run in runs.items():
    direct.append(d); sym.append(s); valid.append(ok); coordinates.append(x); checked+=1; invalid+=int(not ok)
   for i,x in enumerate(coordinates):
    for y in coordinates[i+1:]:
-    dist=min(float(np.sqrt(np.sum((x-y[list(p)])**2)/len(heavy))) for p in perms)
+    if native_csa:
+     dist=float(np.sqrt(np.sum((x-y)**2)/len(heavy)))
+    else:
+     dist=min(float(np.sqrt(np.sum((x-y[list(p)])**2)/len(heavy))) for p in perms)
     assert dist>=protocol['cluster_cutoff_angstrom']-1e-10
     clustering_checks+=1
-  summary=run[selection+'_output']
+  summary=run[summary_key]
+  success_rmsd=direct if native_csa else sym
+  if native_csa:
+   assert bool(cs) == bool(bank), (rid, 'bank and selected candidate emptiness disagree')
+   assert (run['status'] == 'ok') == bool(cs), (rid, 'status disagrees with selected output')
   expected={
    'returned_count':len(cs),
    'top1_objective_kcal_mol':cs[0]['search_objective_kcal_mol'] if cs else None,
@@ -138,16 +166,16 @@ for rid,run in runs.items():
    'top1_retained_graph_rmsd_angstrom':sym[0] if cs else None,
    'topk_best_direct_rmsd_angstrom':min(direct) if cs else None,
    'topk_best_retained_graph_rmsd_angstrom':min(sym) if cs else None,
-   'top1_success_2a':bool(cs) and sym[0]<=2,
-   'topk_success_2a':any(s<=2 for s in sym),
+   'top1_success_2a':bool(cs) and success_rmsd[0]<=2,
+   'topk_success_2a':any(s<=2 for s in success_rmsd),
    'top1_geometry_valid':bool(cs) and valid[0],
-   'top1_valid_success_2a':bool(cs) and valid[0] and sym[0]<=2,
-   'topk_valid_success_2a':any(v and s<=2 for v,s in zip(valid,sym)),
+   'top1_valid_success_2a':bool(cs) and valid[0] and success_rmsd[0]<=2,
+   'topk_valid_success_2a':any(v and s<=2 for v,s in zip(valid,success_rmsd)),
    'geometry_valid_count':sum(valid)
   }
   assert set(expected)==set(summary)
   for key,want in expected.items():same(summary[key],want,(rid,selection,key))
-  print('verified',rid,selection,'K',len(cs),'RMSD1',round(sym[0],9) if cs else None,'RMSD9',round(min(sym),9) if cs else None,'valid',sum(valid))
+  print('verified',rid,selection,'K',len(cs),'RMSD1',round(success_rmsd[0],9) if cs else None,'RMSD9',round(min(success_rmsd),9) if cs else None,'valid',sum(valid))
 certificate={
  'schema':'fd-search-policy-rmsd-audit-v1',
  'status':'pass',
@@ -159,15 +187,17 @@ certificate={
  'harness_source_sha256':protocol['harness_source_sha256'],
  'python_version':platform.python_version(),
  'numpy_version':np.__version__,
+ 'input_schema':protocol['schema'],'run_status_counts':dict(Counter(r['status'] for r in runs.values())),
  'runs':len(runs),'candidates':checked,'invalid_geometry':invalid,
  'summary_field_checks':summary_checks,'cluster_pair_checks':clustering_checks,
  'max_direct_rmsd_error_A':max_direct,'max_graph_rmsd_error_A':max_sym,
  'max_geometry_numeric_error_A':max_geometry,'comparison_tolerance_A':1e-10,
  'completion':True,'fixtures':fixture_certificates,
  'rmsd_scope':'Independent scalar/numpy receptor-frame RMSD against checked-in crystal atom serials, no centering or alignment; exact retained-heavy graph automorphisms independently enumerated from sidecar topology and PDBQT labels.',
- 'summary_scope':'Top1 and topK recomputed from each separately labeled common/native returned candidate list; output objective order, unique candidate IDs, consecutive ranks and pairwise clustering separation verified.',
+ 'selection_metrics':{'success_and_clustering':'direct' if native_csa else 'retained_graph','candidate_rmsd':['direct','retained_graph']},
+ 'summary_scope':'Top1 and TopK recomputed for each returned list. Objective order, candidate IDs, consecutive ranks and pairwise clustering checked.',
  'geometry_scope':'Finite coordinates/pose, unit quaternion, retained all-atom bond drift <=1e-4 A, nonbonded separation >=0.5 A and box violation <=1e-3 A independently checked.',
- 'limitations':['Retained graph symmetry is not a complete stereochemical equivalence guarantee.','Full observer pool is not serialized: greedy selection against every discarded pool candidate is source-reviewed, not independently reconstructed from output.','Reported Vina energies are not recomputed; summary energy fields are checked against selected candidate fields.']
+ 'limitations':['Retained graph symmetry is not a complete stereochemical equivalence guarantee.',('Coordinates are checked for selected final-bank members. Pre-bank local outcomes are unavailable.' if native_csa else 'Full observer pool is not serialized: greedy selection against every discarded pool candidate is source-reviewed, not independently reconstructed from output.'),'Reported Vina energies are not recomputed; summary energy fields are checked against selected candidate fields.']
 }
 if args.output:
  with args.output.open('x') as out: json.dump(certificate,out,indent=2); out.write('\n')
