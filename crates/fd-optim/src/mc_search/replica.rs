@@ -1,11 +1,16 @@
-//! Host reference for the fixed temperature-only replica-bh@1 experiment.
+//! Counted host reference for temperature and steric replica exchange.
+
+mod steric;
+pub use steric::{
+    reference_reserve_v2, run_replica_bh_v2, StericReplicaDiagnostics, REPLICA_LAMBDAS_V2,
+};
 
 use super::{
     derive_domain_rng, derive_stream_rng, run_mc_search_mixed_batch_counted,
     CountedBatchSearchError, CountedMcSearchResult, LocalOptOutcome, McTaskLayout,
     PoseSearchEvaluator, RngPhase, SearchConfig, SearchError, TaskSearchState,
 };
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const REPLICA_TEMPERATURES_V1: [f64; 4] = [0.6, 1.2, 2.4, 4.8];
 pub const REPLICA_LADDERS_V1: usize = 4;
@@ -27,6 +32,8 @@ pub struct ReplicaDiagnostics {
     pub skipped_failed: usize,
     pub skipped_exhausted: usize,
     pub skipped_invalid: usize,
+    /// Present only for the steric Hamiltonian experiment.
+    pub steric: Option<Box<StericReplicaDiagnostics>>,
 }
 
 /// Work known at failure and diagnostics from exchange epochs already settled.
@@ -139,15 +146,16 @@ enum Passage {
     ReachedHot,
 }
 
-pub(super) struct ReplicaController {
+pub(super) struct ReplicaController<'a> {
     temperatures: [f64; WIDTH],
     enabled: bool,
     round: [RoundStatus; SLOTS],
     passage: [Passage; SLOTS],
     diagnostics: ReplicaDiagnostics,
+    steric: Option<steric::StericController<'a>>,
 }
 
-impl ReplicaController {
+impl ReplicaController<'_> {
     fn new(enabled: bool) -> Self {
         Self {
             temperatures: REPLICA_TEMPERATURES_V1,
@@ -161,6 +169,7 @@ impl ReplicaController {
                 }
             }),
             diagnostics: ReplicaDiagnostics::default(),
+            steric: None,
         }
     }
 
@@ -209,7 +218,17 @@ impl ReplicaController {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn exchange(&mut self, task: &mut TaskSearchState<'_>, round: usize) {
+        self.exchange_with_cancel(task, round, None)
+    }
+
+    pub(super) fn exchange_with_cancel(
+        &mut self,
+        task: &mut TaskSearchState<'_>,
+        round: usize,
+        cancel: Option<&AtomicBool>,
+    ) {
         if !self.enabled || round % REPLICA_EXCHANGE_INTERVAL_V1 != 0 {
             return;
         }
@@ -230,6 +249,9 @@ impl ReplicaController {
                 let b = &mut right[0];
                 // Skip precedence: task interruption, incomplete ladder, failed
                 // slot/local solve, spent quota, invalid cached state/arithmetic.
+                if self.steric.is_some() {
+                    task.cancelled |= cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+                }
                 if task.cancelled {
                     self.diagnostics.skipped_cancelled += 1;
                 } else if partial {
@@ -244,6 +266,35 @@ impl ReplicaController {
                     self.diagnostics.skipped_exhausted += 1;
                 } else if !a.walker.feasible || !b.walker.feasible {
                     self.diagnostics.skipped_invalid += 1;
+                } else if self.steric.is_some() {
+                    let steric = self.steric.as_mut().expect("checked above");
+                    let exchange = steric.try_exchange(
+                        task.config,
+                        a,
+                        b,
+                        ladder,
+                        edge,
+                        epoch,
+                        cancel,
+                        &mut task.work,
+                        &mut task.next_candidate_id,
+                    );
+                    match exchange {
+                        steric::ExchangeOutcome::Accepted => {
+                            self.diagnostics.edge_attempts[ladder][edge] += 1;
+                            self.diagnostics.edge_accepts[ladder][edge] += 1;
+                            self.visit(a.walker.id, edge);
+                            self.visit(b.walker.id, edge + 1);
+                        }
+                        steric::ExchangeOutcome::Rejected => {
+                            self.diagnostics.edge_attempts[ladder][edge] += 1
+                        }
+                        steric::ExchangeOutcome::Invalid => self.diagnostics.skipped_invalid += 1,
+                        steric::ExchangeOutcome::Cancelled => {
+                            task.cancelled = true;
+                            self.diagnostics.skipped_cancelled += 1;
+                        }
+                    }
                 } else if let Some(alpha) = exchange_log_alpha(
                     self.temperatures[edge],
                     self.temperatures[edge + 1],

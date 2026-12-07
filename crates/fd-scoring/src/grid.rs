@@ -140,6 +140,53 @@ pub struct ReceptorGrid {
     values: Vec<f64>,
 }
 
+/// Separate FP64 grid for the weighted intermolecular repulsion of a
+/// reference receptor grid. It uses the reference grid's exact lattice and
+/// type mask. It does not include the box penalty.
+#[derive(Clone, Debug)]
+pub struct RepulsionGrid(ReceptorGrid);
+
+impl RepulsionGrid {
+    pub fn build(
+        system: &MolecularSystem,
+        reference: &ReceptorGrid,
+        num_threads: usize,
+    ) -> Result<Self, EvalError> {
+        reference.check_matches(system)?;
+        system.validate_repulsion_weight()?;
+        let key = reference.key();
+        ReceptorGrid::build_impl::<true>(
+            system,
+            &key.receptor_sha256,
+            &key.typing_policy,
+            key.spacing_angstrom,
+            key.scoring_profile,
+            reference.populated_type_mask,
+            num_threads,
+        )
+        .map(Self)
+    }
+
+    pub fn evaluate_point(&self, xs_type_id: u8, pos: Vec3) -> Result<(f64, Vec3), EvalError> {
+        let value = self.0.sample_impl::<false>(xs_type_id, pos)?;
+        Ok((value.intermolecular, value.gradient))
+    }
+
+    pub(crate) fn check_matches(&self, reference: &ReceptorGrid) -> Result<(), EvalError> {
+        if self.0.key() != reference.key() {
+            return Err(EvalError::InvalidInput(
+                "repulsion and reference grid identity differ",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Resident value storage, including reserved space for inactive types.
+    pub fn bytes(&self) -> usize {
+        self.0.values.len() * std::mem::size_of::<f64>()
+    }
+}
+
 impl ReceptorGrid {
     /// Upper bound on stored `f64` values (512 MiB), over all probe types.
     pub const MAX_VALUES: usize = 1 << 26;
@@ -213,6 +260,26 @@ impl ReceptorGrid {
     /// Build the exact receptor grid for the XS probe types selected in
     /// `active_type_mask`, parallelized across `num_threads` contiguous node slabs.
     pub fn build_with_profile_and_types(
+        system: &MolecularSystem,
+        receptor_sha256: &str,
+        typing_policy: &str,
+        spacing_angstrom: f64,
+        scoring_profile: ScoringProfileId,
+        active_type_mask: u32,
+        num_threads: usize,
+    ) -> Result<Self, EvalError> {
+        Self::build_impl::<false>(
+            system,
+            receptor_sha256,
+            typing_policy,
+            spacing_angstrom,
+            scoring_profile,
+            active_type_mask,
+            num_threads,
+        )
+    }
+
+    fn build_impl<const REPULSION_ONLY: bool>(
         system: &MolecularSystem,
         receptor_sha256: &str,
         typing_policy: &str,
@@ -310,11 +377,11 @@ impl ReceptorGrid {
             cutoff2_pad: f64,
         }
 
-        fn eval_range_with<F: FnMut(usize, usize, f64)>(
+        fn eval_range_with<const REPULSION_ONLY: bool>(
             ctx: &GridEvalCtx<'_>,
             start: usize,
             end: usize,
-            mut add: F,
+            mut add: impl FnMut(usize, usize, f64),
         ) -> Result<(), EvalError> {
             let [nx, ny, _] = ctx.nodes;
             let mut near = Vec::new();
@@ -350,14 +417,19 @@ impl ReceptorGrid {
                     }
                     for group in &ctx.groups[rec.xs_type_id as usize] {
                         let (hydrophobic, hbond) = group.features;
-                        let e = ctx.scorer.evaluate_profile_energy_unchecked(
-                            ctx.shapes,
-                            r,
-                            group.radius,
-                            rec.radius_angstrom,
-                            hydrophobic,
-                            hbond,
-                        );
+                        let e = if REPULSION_ONLY {
+                            let d = r - group.radius - rec.radius_angstrom;
+                            crate::repulsion_terms(ctx.shapes, d).0 * ctx.scorer.weights.repulsion
+                        } else {
+                            ctx.scorer.evaluate_profile_energy_unchecked(
+                                ctx.shapes,
+                                r,
+                                group.radius,
+                                rec.radius_angstrom,
+                                hydrophobic,
+                                hbond,
+                            )
+                        };
                         let mut indices = group.active_indices;
                         while indices != 0 {
                             add(indices.trailing_zeros() as usize, local_node, e);
@@ -384,7 +456,7 @@ impl ReceptorGrid {
         let eval_slab = |start: usize, end: usize| -> Result<Vec<f64>, EvalError> {
             let len = end - start;
             let mut slab = vec![0.0_f64; n_active * len];
-            eval_range_with(&ctx, start, end, |a_idx, local_node, e| {
+            eval_range_with::<REPULSION_ONLY>(&ctx, start, end, |a_idx, local_node, e| {
                 slab[a_idx * len + local_node] += e;
             })?;
             Ok(slab)
@@ -392,7 +464,7 @@ impl ReceptorGrid {
 
         let threads = num_threads.clamp(1, MAX_CPU_THREADS).min(node_count.max(1));
         if threads <= 1 || node_count <= 1 {
-            eval_range_with(&ctx, 0, node_count, |a_idx, node, e| {
+            eval_range_with::<REPULSION_ONLY>(&ctx, 0, node_count, |a_idx, node, e| {
                 let type_id = active_type_ids[a_idx];
                 values[type_id * node_count + node] += e;
             })?;
@@ -570,6 +642,14 @@ impl ReceptorGrid {
     }
 
     pub(crate) fn sample(&self, xs_type_id: u8, pos: Vec3) -> Result<SiteEnergy, EvalError> {
+        self.sample_impl::<true>(xs_type_id, pos)
+    }
+
+    fn sample_impl<const INCLUDE_BOX: bool>(
+        &self,
+        xs_type_id: u8,
+        pos: Vec3,
+    ) -> Result<SiteEnergy, EvalError> {
         if usize::from(xs_type_id) >= XS_TYPE_COUNT {
             return Err(EvalError::InvalidInput("unknown XS type ID"));
         }
@@ -616,7 +696,11 @@ impl ReceptorGrid {
                 }
             }
         }
-        let (box_penalty, box_gradient) = self.search_box.penalty(pos);
+        let (box_penalty, box_gradient) = if INCLUDE_BOX {
+            self.search_box.penalty(pos)
+        } else {
+            (0.0, Vec3::ZERO)
+        };
         // Clamped-axis chain rule: d clamp(x) / dx is zero outside the box.
         let axis_gradient = |interpolated: f64, boundary: f64, raw: f64, held: f64| {
             if raw != held {

@@ -36,12 +36,12 @@ pub use cpu_budget::{
     default_cpu_thread_budget, default_cpu_threads, CpuThreadBudget, CpuThreadSource,
     MAX_CPU_THREADS,
 };
-pub use grid::{ligand_xs_type_mask, GridCacheKey, ReceptorGrid, ALL_XS_TYPES_MASK};
+pub use grid::{ligand_xs_type_mask, GridCacheKey, ReceptorGrid, RepulsionGrid, ALL_XS_TYPES_MASK};
 pub use molecular::{
     probe_parameters_for_profile, xs_probe_radius, EnergyBreakdown, EvaluationMode,
     FixedChartObjective, GridEvalScratch, MolecularEvaluation, MolecularSystem, PoseEvalView,
-    PoseObjective, PreparedDirectEvaluator, PreparedGridEvaluator, SearchBox, XsSiteTemplate,
-    XS_PROBE_PARAMETERS, XS_TYPE_COUNT,
+    PoseObjective, PreparedDirectEvaluator, PreparedGridEvaluator, PreparedStericGridEvaluator,
+    RepulsionEvaluation, SearchBox, XsSiteTemplate, XS_PROBE_PARAMETERS, XS_TYPE_COUNT,
 };
 pub use profiles::{
     profile_for, ProfileWeights, ScorerProfile, ScorerProfileId, ScorerSiteType, TermShapes,
@@ -366,8 +366,7 @@ fn pair_energy_terms_at_surface_distance(
     };
     let gauss1 = gaussian(shapes.gauss1);
     let gauss2 = shapes.gauss2.map_or(0.0, gaussian);
-    let x = d - shapes.repulsion_offset;
-    let repulsion = if x < 0.0 { x * x } else { 0.0 };
+    let (repulsion, _) = repulsion_terms(shapes, d);
     let hydrophobic_val = if hydrophobic {
         descending_ramp(d, shapes.hydrophobic.full, shapes.hydrophobic.zero).0
     } else {
@@ -387,6 +386,17 @@ fn pair_energy_terms_at_surface_distance(
     }
 }
 
+/// Squared overlap and its radial derivative, both zero at the contact kink.
+#[inline]
+fn repulsion_terms(shapes: &TermShapes, d: f64) -> (f64, f64) {
+    let x = d - shapes.repulsion_offset;
+    if x < 0.0 {
+        (x * x, 2.0 * x)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
 /// Unweighted terms and their `d`-derivatives at surface distance `d`.
 fn pair_terms(
     shapes: &TermShapes,
@@ -401,12 +411,7 @@ fn pair_terms(
     };
     let (gauss1, gauss1_grad) = gaussian(shapes.gauss1);
     let (gauss2, gauss2_grad) = shapes.gauss2.map_or((0.0, 0.0), gaussian);
-    let x = d - shapes.repulsion_offset;
-    let (repulsion, repulsion_grad) = if x < 0.0 {
-        (x * x, 2.0 * x)
-    } else {
-        (0.0, 0.0)
-    };
+    let (repulsion, repulsion_grad) = repulsion_terms(shapes, d);
     let (hydrophobic, hydrophobic_grad) = if left.hydrophobic && right.hydrophobic {
         descending_ramp(d, shapes.hydrophobic.full, shapes.hydrophobic.zero)
     } else {

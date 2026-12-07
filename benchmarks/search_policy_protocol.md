@@ -207,3 +207,53 @@ taskset -c 0 target/release/examples/search_policy_bench \
 The runner refuses to overwrite an existing output file. The comparison
 script accepts plain or gzip-compressed JSONL. The measured report records
 the exact validation/aggregation invocation and artifacts.
+
+
+## Matched steric replica-exchange comparison
+
+Selecting `rebh_r2_noswap` or `rebh_r2_swap` opts into the v3 protocol.
+Both use four ladders with conditions λ = [1.0, 0.8, 0.6, 0.4] at a shared
+temperature of 1.2 kcal/mol. The search objective adds
+`(lambda - 1) * weighted_intermolecular_repulsion` to the reference result.
+The repulsion grid uses the reference lattice and clamped interpolation.
+The box penalty and every intramolecular term stay at their reference
+values. Direct and grid scoring support Vina and Vinardo. This harness uses
+the prepared Vina grid. On the smooth synthetic fixture at 0.125 Å spacing,
+the test bounds direct/grid differences by 0.03 kcal/mol in energy and
+0.3 per pose-gradient component. Each analytic gradient also agrees with
+centered differences of its own objective within 1e-6 in the fixed chart.
+The direct path rejects coincident centers. The grid's interpolant has
+finite energy there and uses the existing cell-face and box-face rules.
+
+The swap arm evaluates both destinations at the original poses and pays
+for those joint calls out of the two slot quotas. Pair acceptance uses
+the four energies, with its own deterministic RNG stream. Failed and denied
+cross calls leave the original walkers and energies in place. Successful
+swaps move search states. A hard local solve with a counted reference call
+and the common geometry check qualifies soft output candidates.
+
+All selected arms reserve floor(15% of the total cap) for the reference
+stage. Soft candidates are deduplicated in the receptor frame and capped
+at two per slot per eight-round epoch. They enter promotion in deterministic
+slot round-robin order, ranked within each slot by soft energy and candidate
+ID. Other arms select up to two geometrically eligible and distinct
+reference candidates from each local-solve cohort, then refine in
+round-robin cohort order. The same local solver and local cap apply.
+The optional wall-clock deadline includes both stages. Report achieved
+work, search and reference timings, and unused reserve.
+
+```sh
+cargo run --release --locked --offline -p fd-cli --example search_policy_bench -- \
+  --arms mc,lga,csa,rebh_noswap,rebh_swap,rebh_r2_noswap,rebh_r2_swap \
+  --complexes 3ptb --seeds 42 --budgets 4096 --local-evals 16 --repeats 2 \
+  --output r2-smoke.jsonl
+python3 benchmarks/search_policy_comparison.py r2-smoke.jsonl --markdown r2-smoke.md
+```
+
+For the temperature ladder, a cold-start walker needs at least 56 proposal
+rounds for a cold→hot→cold passage with the alternating pair schedule.
+A one-seed replay of the four fixtures at cap 32,768 and local cap 128
+recorded accepted swaps with zero round trips. Extending 3ptb to cap
+262,144 at the same seed and local cap yielded one round trip. Use edge
+attempts, skips and accepts alongside round trips when comparing short
+runs.

@@ -33,9 +33,21 @@ ARMS = ("mc-chains-v1", "lga-v1", "csa-v1")
 ARM_NAMES = dict(zip(ARMS, ("MC", "LGA", "CSA")))
 REPLICA_ARMS = ("rebh_noswap", "rebh_swap")
 ARM_NAMES.update(zip(REPLICA_ARMS, ("RE-BH no swap", "RE-BH swap")))
+STERIC_ARMS = ("rebh_r2_noswap", "rebh_r2_swap")
+ALL_REPLICA_ARMS = REPLICA_ARMS + STERIC_ARMS
+ARM_NAMES.update(zip(STERIC_ARMS, ("Steric RE-BH no swap", "Steric RE-BH swap")))
 SELECTIONS = ("common", "native")
 SCHEMA = "fd-search-policy-cpu-v1"
 REPLICA_SCHEMA = "fd-search-policy-cpu-v2"
+STERIC_SCHEMA = "fd-search-policy-cpu-v3"
+STERIC_CONFIG = {
+    "strategy_id": "replica-bh@2",
+    "temperature_kcal_mol": 1.2,
+    "lambdas": [1.0, 0.8, 0.6, 0.4],
+    "promotion_reserve_percent": 15,
+    "promotion_candidates_per_slot_epoch": 2,
+    "walkers": "reference_to_softest_to_reference",
+}
 REPLICA_CONFIG = {
     "schema": "fd-replica-bh-diagnostics-v1",
     "strategy_id": "replica-bh@1",
@@ -334,8 +346,10 @@ def validate_replica_diagnostics(run):
     d = run.get("replica_bh")
     require(isinstance(d, dict), label + ": missing replica diagnostics")
     enabled = boolean(d.get("exchange_enabled"), label + ".exchange_enabled")
-    require(enabled == (run["strategy"] == "rebh_swap"), label + ": exchange setting disagrees with arm")
-    require(run.get("resolved_native_policy") == f"replica-bh@1 exchange_enabled={str(enabled).lower()}",
+    require(enabled == (run["strategy"] in (REPLICA_ARMS[1], STERIC_ARMS[1])),
+            label + ": exchange setting disagrees with arm")
+    version = 2 if run["strategy"] in STERIC_ARMS else 1
+    require(run.get("resolved_native_policy") == f"replica-bh@{version} exchange_enabled={str(enabled).lower()}",
             label + ": resolved strategy ID disagrees with the configured controller")
     work = d.get("work")
     require(isinstance(work, dict), label + ": missing counted work receipt")
@@ -386,6 +400,38 @@ def validate_replica_diagnostics(run):
     require(enabled or not (any(map(sum, exchange["edge_attempts"])) or any(trips) or any(skipped.values())),
             label + ": no-swap control reports exchange activity")
 
+    if version == 2 and "steric" not in d and run["status"] == "search_error":
+        return
+    if version == 2:
+        s = d.get("steric")
+        require(isinstance(s, dict), label + ": missing steric work receipt")
+        dlabel = label + ".steric"
+        for key in ("cross_joint_evaluations", "cross_invalid_outcomes", "promotion_budget",
+                    "promotion_joint_evaluations", "promotion_unresolved_evaluations",
+                    "soft_queued", "soft_infeasible"):
+            integer(s.get(key), dlabel + "." + key)
+        cross = s["cross_joint_evaluations"]
+        require(2 * sum(map(sum, exchange["edge_attempts"])) <= cross
+                <= run["reference_stage"]["search_joint_evaluations"],
+                dlabel + ": cross-work differs from the actual search calls")
+        require(s["cross_invalid_outcomes"] <= cross and (enabled or cross == 0),
+                dlabel + ": inconsistent failed cross-work or no-swap receipt")
+        require(s["promotion_budget"] == run["reference_stage"]["reference_evaluation_reserve"]
+                and s["promotion_joint_evaluations"] == run["reference_stage"]["reference_joint_evaluations"]
+                and s["promotion_joint_evaluations"] + s["promotion_unresolved_evaluations"] <= s["promotion_budget"],
+                dlabel + ": promotion work differs from actual or reserved work")
+        for key in ("promotion_attempts_by_slot", "promotion_accepts_by_slot", "promotion_joint_work_by_slot"):
+            values = s.get(key)
+            require(isinstance(values, list) and len(values) == ladders * slots, dlabel + ": wrong slot count")
+            for slot, count in enumerate(values):
+                require(integer(count, dlabel + "." + key) == 0 or slot % slots != 0,
+                        dlabel + ": reference slot cannot supply a soft candidate")
+        require(all(accepted <= attempted for accepted, attempted in zip(s["promotion_accepts_by_slot"], s["promotion_attempts_by_slot"]))
+                and sum(s["promotion_attempts_by_slot"]) <= s["soft_queued"]
+                and sum(s["promotion_joint_work_by_slot"]) == s["promotion_joint_evaluations"],
+                dlabel + ": promotion slot receipts are inconsistent")
+
+
 
 def outcome_signature(run, selections):
     # Times and execution order can differ; accounting, poses and quality cannot
@@ -398,6 +444,8 @@ def outcome_signature(run, selections):
         "proposals_infeasible", "common_output", "native_output", "resolved_native_policy",
     )
     signature = {"run": {k: run.get(k) for k in fields}, "candidates": selections}
+    if "reference_stage" in run:
+        signature["reference_stage"] = {k: v for k, v in run["reference_stage"].items() if not k.endswith("_ms")}
     if "replica_bh" in run:
         signature["replica_bh"] = run["replica_bh"]
     if "reference_diagnostics" in run:
@@ -422,15 +470,22 @@ def validate_records(records):
     require(set(counts) <= {"protocol", "fixture", "cohort", "run", "candidate", "completion"}, "unknown record type")
     require(counts["protocol"] == counts["completion"] == 1, "duplicate protocol or completion")
     p = records[0]
-    require(p.get("schema") in (SCHEMA, REPLICA_SCHEMA), "unsupported schema")
-    replica_protocol = p["schema"] == REPLICA_SCHEMA
+    require(p.get("schema") in (SCHEMA, REPLICA_SCHEMA, STERIC_SCHEMA), "unsupported schema")
+    replica_protocol = p["schema"] != SCHEMA
+    steric_protocol = p["schema"] == STERIC_SCHEMA
     arms = ARMS
     if replica_protocol:
         arms = tuple(unique(p.get("arms"), "protocol.arms"))
-        require(all(arm in ARMS + REPLICA_ARMS for arm in arms) and any(arm in REPLICA_ARMS for arm in arms),
+        selectable = ALL_REPLICA_ARMS if steric_protocol else REPLICA_ARMS
+        require(all(arm in ARMS + selectable for arm in arms) and any(arm in selectable for arm in arms),
                 "replica protocol requires at least one declared replica arm")
+        require(any(arm in STERIC_ARMS for arm in arms) == steric_protocol,
+                "steric protocol requires at least one declared steric arm")
         require(p.get("replica_bh") == REPLICA_CONFIG, "unsupported replica controller configuration")
-        require(p.get("reference_refinement") == "none_search_only_smoke", "unsupported reference refinement protocol")
+        refinement = "floor_15_percent_of_total_joint_cap_hard_refinement" if steric_protocol else "none_search_only_smoke"
+        require(p.get("reference_refinement") == refinement, "unsupported reference refinement protocol")
+        if steric_protocol:
+            require(p.get("steric_exchange") == STERIC_CONFIG, "unsupported steric controller configuration")
     require(isinstance(p.get("source_revision"), str) and p["source_revision"], "missing source revision")
     digest(p.get("harness_source_sha256"), "protocol.harness_source_sha256")
     complexes = unique(p.get("complexes"), "protocol.complexes")
@@ -466,6 +521,9 @@ def validate_records(records):
             name = record.get("complex")
             require(name in complexes and name not in fixtures, "unexpected or duplicate fixture")
             validate_fixture(record)
+            if steric_protocol:
+                number(record.get("repulsion_grid_build_ms"), name + ".repulsion_grid_build_ms", 0)
+                integer(record.get("repulsion_grid_bytes"), name + ".repulsion_grid_bytes", 1)
             fixtures[name] = record
         elif kind == "cohort":
             key = (record.get("complex"), record.get("seed"))
@@ -601,9 +659,26 @@ def validate_records(records):
         require(run["common_output"]["returned_count"] <= run["common_pool_count"], run_id + ": output exceeds captured pool")
         if run["status"] in COMPLETE_STATUSES:
             require((run["status"] == "ok") == (run["common_output"]["returned_count"] > 0), run_id + ": incorrect output status")
+        if steric_protocol:
+            stage = run.get("reference_stage")
+            label = run_id + ".reference_stage"
+            require(isinstance(stage, dict), label + ": missing stage receipt")
+            reserve = integer(stage.get("reference_evaluation_reserve"), label + ".reference_evaluation_reserve")
+            promotion = integer(stage.get("reference_joint_evaluations"), label + ".reference_joint_evaluations")
+            search = integer(stage.get("search_joint_evaluations"), label + ".search_joint_evaluations")
+            require(reserve == cap * 15 // 100 and promotion <= reserve
+                    and search <= cap - reserve and search + promotion == calls,
+                    label + ": work exceeds reserved stage cap or disagrees with actual calls")
+            for field in ("reference_local_stage_ms", "search_and_controller_ms", "repulsion_grid_setup_ms"):
+                number(stage.get(field), label + "." + field, 0)
+            close(stage["reference_local_stage_ms"] + stage["search_and_controller_ms"],
+                  run["search_ms"], label + ".total_search_and_reference")
+            close(stage["repulsion_grid_setup_ms"],
+                  fixtures[name]["repulsion_grid_build_ms"] if arm in STERIC_ARMS else 0,
+                  label + ".grid_setup")
         if replica_protocol:
             validate_reference_diagnostics(run, p)
-            if arm in REPLICA_ARMS:
+            if arm in ALL_REPLICA_ARMS:
                 validate_replica_diagnostics(run)
             else:
                 require("replica_bh" not in run, run_id + ": unexpected replica diagnostics on a legacy arm")
@@ -733,7 +808,7 @@ def summarize_replica(runs):
 def aggregate(audit):
     p, mode = audit["protocol"], audit["mode"]
     arms = audit["arms"]
-    replica_protocol = p["schema"] == REPLICA_SCHEMA
+    replica_protocol = p["schema"] != SCHEMA
     unit_records, groups = [], []
     for (name, seed, budget, arm), repeats in sorted(audit["units"].items()):
         observations = repeats[:1] if mode == "evaluations" else repeats
@@ -748,7 +823,7 @@ def aggregate(audit):
         })
         if replica_protocol:
             unit_records[-1]["reference_diagnostics"] = summarize_reference(repeats)
-            if arm in REPLICA_ARMS:
+            if arm in ALL_REPLICA_ARMS:
                 unit_records[-1]["replica_bh"] = summarize_replica(observations)
     for budget in audit["budgets"]:
         for arm in arms:
@@ -775,8 +850,20 @@ def aggregate(audit):
             }
             if replica_protocol:
                 group["reference_diagnostics"] = summarize_reference(all_runs)
-                if arm in REPLICA_ARMS:
+                if arm in ALL_REPLICA_ARMS:
                     group["replica_bh"] = summarize_replica(observations)
+            if p["schema"] == STERIC_SCHEMA:
+                group["reference_stage"] = {
+                    key: stats(r["reference_stage"][key] for r in all_runs)
+                    for key in ("search_joint_evaluations", "reference_joint_evaluations",
+                                "reference_local_stage_ms", "search_and_controller_ms", "repulsion_grid_setup_ms")
+                }
+                if arm in STERIC_ARMS:
+                    steric_receipts = [r["replica_bh"].get("steric", {}) for r in observations]
+                    group["reference_stage"]["cross_joint_evaluations"] = stats(
+                        r.get("cross_joint_evaluations", 0) for r in steric_receipts)
+                    group["reference_stage"]["qualified_promotions"] = sum(
+                        sum(r.get("promotion_accepts_by_slot", ())) for r in steric_receipts)
             if mode == "search_time":
                 group["deadline"] = {
                     "overshoot_ms": stats(r["deadline_overshoot_ms"] for r in all_runs),
@@ -792,8 +879,9 @@ def aggregate(audit):
     paired = []
     index = {(u["complex"], u["seed"], u["budget_value"], u["strategy"]): u for u in unit_records}
     references = [(arm, ARMS[0]) for arm in arms if arm != ARMS[0]] if ARMS[0] in arms else []
-    if all(arm in arms for arm in REPLICA_ARMS):
-        references.append(("rebh_swap", "rebh_noswap"))
+    for no_swap, swap in (REPLICA_ARMS, STERIC_ARMS):
+        if no_swap in arms and swap in arms:
+            references.append((swap, no_swap))
     for budget in audit["budgets"]:
         for arm, reference in references:
             pairs = [(index[c, s, budget, reference], index[c, s, budget, arm])
@@ -812,8 +900,13 @@ def aggregate(audit):
             })
     limitations = LIMITATIONS
     if replica_protocol:
+        refinement_scope = (
+            "The steric comparison reserves 15% of the joint-call cap for hard refinement on every arm. The optional time deadline covers both stages and can leave reserved work unused."
+            if p["schema"] == STERIC_SCHEMA else
+            "The replica comparison is search-only. The proposed common final reference-refinement reserve is absent."
+        )
         limitations = LIMITATIONS + [
-            "The replica comparison is search-only. The proposed common final reference-refinement reserve is absent.",
+            refinement_scope,
             "Basin counts use objective-ordered greedy clustering over the entire captured pool and depend on the retained-graph RMSD threshold. The audit checks count bounds against the saved common output.",
             "Reference diagnostics describe observed progress, including partial runs. Times and basin summaries include timing repeats. Exchange totals use the quality observations for each budget mode.",
             "Exchange counters collected before a fatal error remain available in a separate subtotal. The failed run remains in the quality denominator.",
@@ -841,7 +934,7 @@ def format_rate(value):
 def markdown(summary):
     p = summary["protocol"]
     mode = p.get("budget_mode", "evaluations")
-    replica_protocol = p["schema"] == REPLICA_SCHEMA
+    replica_protocol = p["schema"] != SCHEMA
     title = " / ".join(ARM_NAMES[arm] for arm in p["arms"]) if replica_protocol else "MC / LGA / CSA"
     lines = [f"# {title} CPU search comparison", "",
              f"Validated **{p['expected_runs']} / {p['expected_runs']} planned runs**, "
@@ -901,6 +994,16 @@ def markdown(summary):
                 lines.append(f"| {ARM_NAMES[group['strategy']]} | {d['unique_reference_basins']['median']:g} | "
                              f"{first['n']}/{d['observations']} | {first_ms} | "
                              f"{stagnation if stagnation is not None else '—'} | {pairs} | {trips} | {prior_pairs} |")
+        if p["schema"] == STERIC_SCHEMA:
+            lines += ["", "| Arm | Mean search calls | Mean cross calls | Mean reference calls | Qualified soft promotions | Median search/controller ms | Median reference stage ms |",
+                      "| --- | ---: | ---: | ---: | ---: | ---: | ---: |"]
+            for group in selected:
+                d = group["reference_stage"]
+                cross = d.get("cross_joint_evaluations", {}).get("mean", 0)
+                lines.append(f"| {ARM_NAMES[group['strategy']]} | {d['search_joint_evaluations']['mean']:.1f} | "
+                             f"{cross:.1f} | {d['reference_joint_evaluations']['mean']:.1f} | "
+                             f"{d.get('qualified_promotions', 0)} | {d['search_and_controller_ms']['median']:.3f} | "
+                             f"{d['reference_local_stage_ms']['median']:.3f} |")
         lines.append("")
     lines += ["## Interpretation limits", ""] + [f"- {note}" for note in summary["limitations"]]
     return "\n".join(lines) + "\n"

@@ -222,6 +222,12 @@ and [CUDA backend](cuda-backend-spec.md).
 | FD-007.04 | .03 | Candidate retention, diversity and stable ranking | Heavy-atom mapping and symmetry policy are explicit; no independent ligand alignment hides positional errors; valid diverse Top-k output |
 | FD-007.05 | .03, .04 | Whole-search budgets, cancellation and terminal task accounting | Completed effort, partial state, no-valid-pose and failures are distinct; no unbounded loop or per-step Python callback |
 
+The CPU reference for steric replica exchange adds an explicit Vina/Vinardo
+repulsion component and opt-in F/G arms to the existing search comparison.
+The reference local-solve stage uses part of the fixed cap. Qualification
+on representative inputs and speed or quality comparisons remain open.
+[Benchmark arms and receipts](cli-and-artifacts.md#steric-replica-exchange-benchmark)
+
 ### FD-008 — First end-to-end docking command
 
 Specification: [CLI and artifacts](cli-and-artifacts.md) and
