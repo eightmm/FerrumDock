@@ -82,6 +82,27 @@ candidate generation, parent selection and the search ledger.
   default `none` uses grid scoring for the final results. The optional stage
   records grid and direct scores (`direct_refine_evaluations`, `refine_direct_ms`)
   separately in `manifest.json`.
+  Prepared-complex `dock` accepts `--refine-scoring ferrum-s0|ferrum-s1|ferrum-s2`
+  with `--refine-direct rescore` or `minimize`. All three use CPU FP64 direct
+  evaluation on the retained search poses. S0 uses its fixed physical terms.
+  S1 requires `--ferrum-features PATH` with a `fd-ferrum-features-v1` declaration.
+  S2 requires graph-bound `fd-ferrum-features-v2` features and an explicit
+  `--ferrum-s2-parameters PATH` file. The search scorer remains Vina or Vinardo.
+  [S2 feature and parameter contracts](ferrumscore-effdock.md#declared-s2-cpu-reference)
+  Feasible refined poses rank by their Ferrum physical energy
+  (`intermolecular + intramolecular`). The direct optimization objective
+  adds the box penalty. Ferrum reporting applies no torsional divisor or
+  intraligand reference subtraction.
+  [Ferrum refinement artifact fields](#ferrum-refinement-artifacts)
+  `search_rank` and `search_rmsd_from_search_best_angstrom` describe the search
+  archive, and `rank` and `rmsd_from_best` describe the written refined poses.
+  Both use the requested receptor-frame heavy-atom RMSD metric.
+  `refinement_rmsd_delta_angstrom` measures the same pose before and after
+  refinement in direct atom order. All direct evaluations, including failed
+  trials and the final pose check, count toward `direct_refine_evaluations`.
+  Multi-seed docking pools the same Ferrum energy across seeds and records both
+  profile identities. Double-ensemble ranking and Parquet export require their
+  existing single-profile contracts. Metal-containing inputs are unsupported.
   [Direct refinement](open-decisions.md#q-007-resolution)
   CPU `dock` and `screen` evaluate through prepared evaluators that validate
   the system, grid and receptor fingerprint once (byte-identical artifacts).
@@ -665,6 +686,37 @@ Record all meaningful score components separately: receptor–ligand interaction
 ligand internal contribution, internal reference, box/constraint penalties,
 conformational correction and reported score. Ranking direction and units travel
 with each score.
+
+### Ferrum refinement artifacts
+
+With `dock --refine-scoring ferrum-s0|ferrum-s1|ferrum-s2`, each pose in
+`manifest.json` and `scores.tsv` records the `search_scoring_profile`
+(`vina` or `vinardo`) and the canonical Ferrum `refine_profile_id`.
+The manifest's run-level `objective` metadata describes the grid search and
+also records the requested and evaluated refinement profiles, the exact-byte
+SHA-256 of supplied features (`features_sha256`) and, for S2, supplied
+parameters (`refine_parameters_sha256`).
+Both digests contribute to the scientific configuration hash when supplied.
+Pose energy fields use kcal/mol.
+
+| Fields | Scorer and pose |
+| --- | --- |
+| `search_objective_search_stage`, `search_reported_score_search_stage`, `search_intermolecular_search_stage`, `search_intramolecular_search_stage` | Vina or Vinardo grid evaluation at the original search pose. The reported score uses the grid reporting correction. |
+| `refine_objective_at_search_pose` | CPU direct Ferrum optimization objective evaluated at the original search pose. |
+| `refined_reported_score`, `refined_intermolecular`, `refined_intramolecular` | CPU direct Ferrum evaluation of the written pose. The reported score is the sum of the two components. The generic `reported_score`, `intermolecular` and `intramolecular` fields carry these same values. |
+| `refined_objective`, `box_penalty`, `intramolecular_reference`, `constraint_penalty` | The written pose's Ferrum objective is its physical score plus its box penalty. The Ferrum intramolecular reference and constraint penalty are zero. |
+| `refined_objective_delta` | `refined_objective - refine_objective_at_search_pose`, using Ferrum at both poses. |
+
+PDBQT writes separate search and refinement remarks, with
+`SEARCH_OBJECTIVE_SEARCH_STAGE` on the `SEARCH_SCORING_PROFILE` line and
+`REFINED_REPORTED_SCORE`, `INTER`, `INTRA`, `BOX_PENALTY` and
+`REFINED_OBJECTIVE` on the `REFINE_PROFILE_ID` line. SDF uses the score table's
+field names for the phase-specific energies, scorer IDs and
+`refinement_rmsd_delta_angstrom`, uppercased and prefixed with `FERRUMDOCK_`.
+Stdout and multi-seed aggregate files give the profile for their
+best and pooled reported scores as `reported_score_profile_id`.
+The `search_objective`, `SEARCH_OBJ` and `FERRUMDOCK_SEARCH_OBJECTIVE`
+names belong to the existing path without `--refine-scoring`.
 
 ### Mixed-ligand CUDA screening
 
