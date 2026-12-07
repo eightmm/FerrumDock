@@ -1,6 +1,7 @@
 //! Per-task evaluation accounting for resident population search.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub(crate) enum EvaluationKind {
     Local,
     Value,
@@ -82,6 +83,10 @@ impl WorkSlot {
         self.route
     }
 
+    pub(crate) fn kind(&self) -> EvaluationKind {
+        self.kind
+    }
+
     pub(crate) fn budget(&self) -> u64 {
         self.budget
     }
@@ -123,6 +128,27 @@ pub(crate) struct PopulationWork {
 }
 
 impl PopulationWork {
+    /// Match the completed round before generating the next cohort.
+    pub(crate) fn check_admission(
+        &self,
+        owner: WorkOwner,
+        previous_batch_id: u64,
+    ) -> Result<(), WorkError> {
+        if owner != self.owner {
+            return Err(WorkError::WrongOwner);
+        }
+        if previous_batch_id != self.batch_id {
+            return Err(WorkError::WrongBatch);
+        }
+        if self.active {
+            return Err(WorkError::BatchInFlight);
+        }
+        if self.indeterminate || self.fault.is_some() || self.unresolved != 0 {
+            return Err(WorkError::AdmissionClosed);
+        }
+        Ok(())
+    }
+
     /// An uncapped task uses `u64::MAX` as its representable limit.
     pub(crate) fn new(owner: WorkOwner, total_cap: u64) -> Self {
         Self {

@@ -12,6 +12,14 @@ mod population_accepted;
 mod population_bank_device;
 mod population_csa;
 mod population_csa_moves;
+mod population_lga;
+mod population_lga_geometry;
+mod population_lga_moves;
+mod population_lga_prepare;
+mod population_lga_settle;
+mod population_lga_update;
+mod population_lga_update_device;
+mod population_lga_value;
 mod population_prepare;
 mod population_rng;
 mod population_settle;
@@ -30,21 +38,41 @@ use cuda_device::atomic::{AtomicOrdering, DeviceAtomicF32, DeviceAtomicU32};
 use cuda_device::shared::{DynamicSharedArray, SharedArray};
 use cuda_device::{float, kernel, thread, warp};
 
+#[cfg(not(test))]
+use cuda_device::float as scoring_float;
+
+// CUDA intrinsics cannot execute in host tests. These equivalents exercise
+// the shared scoring formula without asserting PTX transcendental bit parity.
+#[cfg(test)]
+mod scoring_float {
+    pub fn fma_rn_f32(a: f32, b: f32, c: f32) -> f32 {
+        a.mul_add(b, c)
+    }
+
+    pub fn sqrt_rn_f32(value: f32) -> f32 {
+        value.sqrt()
+    }
+
+    pub fn ex2_approx_f32(value: f32) -> f32 {
+        value.exp2()
+    }
+}
+
 #[inline(always)]
 fn exp_f32_ptx(x: f32) -> f32 {
     const LOG2_E_HI: f32 = f32::from_bits(0x3fb8_aa3b);
     const LOG2_E_LO: f32 = f32::from_bits(0x32a5_7060);
     const ROUND_BIAS: f32 = 12_582_912.0_f32;
-    let kf_raw = float::fma_rn_f32(x, LOG2_E_HI, ROUND_BIAS) - ROUND_BIAS;
+    let kf_raw = scoring_float::fma_rn_f32(x, LOG2_E_HI, ROUND_BIAS) - ROUND_BIAS;
     let kf_lo = if kf_raw > -126.0_f32 {
         kf_raw
     } else {
         -126.0_f32
     };
     let kf = if kf_lo < 127.0_f32 { kf_lo } else { 127.0_f32 };
-    let hi_rem = float::fma_rn_f32(x, LOG2_E_HI, -kf);
-    let frac = float::fma_rn_f32(x, LOG2_E_LO, hi_rem);
-    let m = float::ex2_approx_f32(frac);
+    let hi_rem = scoring_float::fma_rn_f32(x, LOG2_E_HI, -kf);
+    let frac = scoring_float::fma_rn_f32(x, LOG2_E_LO, hi_rem);
+    let m = scoring_float::ex2_approx_f32(frac);
     let scale = f32::from_bits(((127 + kf as i32) as u32) << 23);
     let res = m * scale;
     if x.is_nan() { x } else { res }
@@ -62,7 +90,7 @@ fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
 }
 
 #[inline(always)]
-fn vinardo_energy_derivative(
+fn vinardo_energy_derivative<const GRADIENT: bool>(
     d: f32,
     d2: f32,
     hydrophobic: bool,
@@ -71,17 +99,25 @@ fn vinardo_energy_derivative(
 ) -> (f32, f32) {
     let g1 = exp_f32_ptx(-1.5625 * d2);
     let mut e = w.gauss1 * g1;
-    let mut deriv = w.gauss1 * (-3.125 * d * g1);
+    let mut deriv = if GRADIENT {
+        w.gauss1 * (-3.125 * d * g1)
+    } else {
+        0.0
+    };
     if d < 0.0 {
         e += w.repulsion * d2;
-        deriv += w.repulsion * 2.0 * d;
+        if GRADIENT {
+            deriv += w.repulsion * 2.0 * d;
+        }
     }
     if hydrophobic {
         if d <= 0.0 {
             e += w.hydrophobic;
         } else if d < 2.5 {
             e += w.hydrophobic * ((2.5 - d) / 2.5);
-            deriv -= w.hydrophobic / 2.5;
+            if GRADIENT {
+                deriv -= w.hydrophobic / 2.5;
+            }
         }
     }
     if hbond {
@@ -89,7 +125,9 @@ fn vinardo_energy_derivative(
             e += w.hydrogen_bond;
         } else if d < 0.0 {
             e += w.hydrogen_bond * (-d / 0.6);
-            deriv -= w.hydrogen_bond / 0.6;
+            if GRADIENT {
+                deriv -= w.hydrogen_bond / 0.6;
+            }
         }
     }
     (e, deriv)
@@ -144,7 +182,7 @@ fn eval_pair_core(
     let hbond = ((flags_a & FD_DONOR) != 0 && (flags_b & FD_ACCEPTOR) != 0)
         || ((flags_b & FD_DONOR) != 0 && (flags_a & FD_ACCEPTOR) != 0);
     let (energy, derivative) = if profile_id == FD_PROFILE_VINARDO {
-        vinardo_energy_derivative(d, d_sq, hydrophobic, hbond, w)
+        vinardo_energy_derivative::<true>(d, d_sq, hydrophobic, hbond, w)
     } else {
         let g1 = exp_f32_ptx(-4.0 * d_sq);
         let g2 = exp_f32_ptx(-0.25 * q_sq);
@@ -338,10 +376,10 @@ pub unsafe fn fd_direct_pose_energy_f32(
 
 /// Cell selection retains the interior one-sided derivative at both endpoints.
 #[inline(always)]
-fn grid_axis(x: f32, origin: f32, h: f32, n: u32) -> (u32, f32, f32) {
+fn grid_axis<const GRADIENT: bool>(x: f32, origin: f32, h: f32, n: u32) -> (u32, f32, f32) {
     let top = (n - 1) as f32;
-    let upper = float::fma_rn_f32(h, top, origin);
-    let scale = if x < origin || x > upper {
+    let upper = scoring_float::fma_rn_f32(h, top, origin);
+    let scale = if !GRADIENT || x < origin || x > upper {
         0.0
     } else {
         1.0 / h
@@ -363,9 +401,9 @@ unsafe fn atom_grid_eval(
     a: FdLigandAtomTemplateF32,
     p: FdVec3F32,
 ) -> (f32, f32, FdVec3F32) {
-    let (ix, x, sx) = grid_axis(p.x, h.origin_x, h.spacing, h.nx);
-    let (iy, y, sy) = grid_axis(p.y, h.origin_y, h.spacing, h.ny);
-    let (iz, z, sz) = grid_axis(p.z, h.origin_z, h.spacing, h.nz);
+    let (ix, x, sx) = grid_axis::<true>(p.x, h.origin_x, h.spacing, h.nx);
+    let (iy, y, sy) = grid_axis::<true>(p.y, h.origin_y, h.spacing, h.ny);
+    let (iz, z, sz) = grid_axis::<true>(p.z, h.origin_z, h.spacing, h.nz);
 
     let mut e = 0.0_f32;
     let mut gx = 0.0_f32;
@@ -1588,8 +1626,15 @@ mod local_opt {
         FdLocalOptConfigF32, FdLocalOptSummaryF32, FdMcChainStateF32, FdMcConfigF32,
         FdPairEvalOutF32, FdTorsionJointU32, FdVec3F32, FdVec4F32, FdVinaWeightsF32,
     };
-    use super::{atomic_add_vec3, clamp_f32, exp_f32_ptx, grid_axis, vinardo_energy_derivative};
-    use cuda_device::{float, warp};
+    #[cfg(test)]
+    use super::scoring_float as float;
+    use super::{
+        atomic_add_vec3, clamp_f32, exp_f32_ptx, grid_axis, scoring_float,
+        vinardo_energy_derivative,
+    };
+    #[cfg(not(test))]
+    use cuda_device::float;
+    use cuda_device::warp;
 
     #[inline(always)]
     fn abs_f32(x: f32) -> f32 {
@@ -1740,15 +1785,15 @@ mod local_opt {
     }
 
     #[inline(always)]
-    unsafe fn atom_eval(
+    pub(crate) unsafe fn atom_eval<const GRADIENT: bool>(
         grid: *const f32,
         h: FdGridHeaderF32,
         a: FdLocalOptAtomF32,
         p: FdVec3F32,
     ) -> (f32, f32, f32, FdVec3F32) {
-        let (ix, x, sx) = grid_axis(p.x, h.origin_x, h.spacing, h.nx);
-        let (iy, y, sy) = grid_axis(p.y, h.origin_y, h.spacing, h.ny);
-        let (iz, z, sz) = grid_axis(p.z, h.origin_z, h.spacing, h.nz);
+        let (ix, x, sx) = grid_axis::<GRADIENT>(p.x, h.origin_x, h.spacing, h.nx);
+        let (iy, y, sy) = grid_axis::<GRADIENT>(p.y, h.origin_y, h.spacing, h.ny);
+        let (iz, z, sz) = grid_axis::<GRADIENT>(p.z, h.origin_z, h.spacing, h.nz);
 
         let mut e = 0.0_f32;
         let mut gx = 0.0_f32;
@@ -1775,9 +1820,11 @@ mod local_opt {
                     let wx = if dx != 0 { x } else { 1.0 - x };
                     let d_x = if dx != 0 { 1.0 } else { -1.0 };
                     e += value * wx * wy * wz;
-                    gx += value * d_x * wy * wz * sx;
-                    gy += value * wx * d_y * wz * sy;
-                    gz += value * wx * wy * d_z * sz;
+                    if GRADIENT {
+                        gx += value * d_x * wy * wz * sx;
+                        gy += value * wx * d_y * wz * sy;
+                        gz += value * wx * wy * d_z * sz;
+                    }
                     dx += 1;
                 }
                 dy += 1;
@@ -1796,17 +1843,17 @@ mod local_opt {
             let py = k * by;
             let pz = k * bz;
             let penalty = 0.5 * (px * bx + py * by + pz * bz);
-            (
-                e,
-                penalty,
-                max_viol,
+            let gradient = if GRADIENT {
                 FdVec3F32 {
                     x: gx + px,
                     y: gy + py,
                     z: gz + pz,
                     _pad: 0.0,
-                },
-            )
+                }
+            } else {
+                FdVec3F32::default()
+            };
+            (e, penalty, max_viol, gradient)
         } else {
             (
                 e,
@@ -1823,7 +1870,7 @@ mod local_opt {
     }
 
     #[inline(always)]
-    fn pair_eval_profile(
+    pub(crate) fn pair_eval_profile<const GRADIENT: bool>(
         a: FdLocalOptAtomF32,
         b: FdLocalOptAtomF32,
         pa: FdVec3F32,
@@ -1847,7 +1894,7 @@ mod local_opt {
             result.status = FD_PAIR_NONFINITE;
             return result;
         }
-        let r = float::sqrt_rn_f32(r2);
+        let r = scoring_float::sqrt_rn_f32(r2);
         if !r.is_finite() {
             result.status = FD_PAIR_NONFINITE;
             return result;
@@ -1867,8 +1914,8 @@ mod local_opt {
             let hbond = ((a.flags & FD_DONOR) != 0 && (b.flags & FD_ACCEPTOR) != 0)
                 || ((b.flags & FD_DONOR) != 0 && (a.flags & FD_ACCEPTOR) != 0);
 
-            let (mut e, mut deriv) = if profile_id == FD_PROFILE_VINARDO {
-                vinardo_energy_derivative(d, d2, hydrophobic, hbond, w)
+            let (e, deriv) = if profile_id == FD_PROFILE_VINARDO {
+                vinardo_energy_derivative::<GRADIENT>(d, d2, hydrophobic, hbond, w)
             } else {
                 let q = d - 3.0;
                 let q2 = q * q;
@@ -1879,17 +1926,25 @@ mod local_opt {
                 let g1 = exp_f32_ptx(-4.0 * d2);
                 let g2 = exp_f32_ptx(-0.25 * q2);
                 let mut e = w.gauss1 * g1 + w.gauss2 * g2;
-                let mut deriv = w.gauss1 * (-8.0 * d * g1) + w.gauss2 * (-0.5 * q * g2);
+                let mut deriv = if GRADIENT {
+                    w.gauss1 * (-8.0 * d * g1) + w.gauss2 * (-0.5 * q * g2)
+                } else {
+                    0.0
+                };
                 if d < 0.0 {
                     e += w.repulsion * d2;
-                    deriv += w.repulsion * 2.0 * d;
+                    if GRADIENT {
+                        deriv += w.repulsion * 2.0 * d;
+                    }
                 }
                 if hydrophobic {
                     if d <= 0.5 {
                         e += w.hydrophobic;
                     } else if d < 1.5 {
                         e += w.hydrophobic * (1.5 - d);
-                        deriv -= w.hydrophobic;
+                        if GRADIENT {
+                            deriv -= w.hydrophobic;
+                        }
                     }
                 }
                 if hbond {
@@ -1897,22 +1952,25 @@ mod local_opt {
                         e += w.hydrogen_bond;
                     } else if d < 0.0 {
                         e += w.hydrogen_bond * (-d / 0.7);
-                        deriv -= w.hydrogen_bond / 0.7;
+                        if GRADIENT {
+                            deriv -= w.hydrogen_bond / 0.7;
+                        }
                     }
                 }
                 (e, deriv)
             };
-            let _ = (&mut e, &mut deriv);
             result.energy = e;
-            result.grad_x = (x / r) * deriv;
-            result.grad_y = (y / r) * deriv;
-            result.grad_z = (z / r) * deriv;
+            if GRADIENT {
+                result.grad_x = (x / r) * deriv;
+                result.grad_y = (y / r) * deriv;
+                result.grad_z = (z / r) * deriv;
+            }
         }
         result
     }
 
     #[inline(always)]
-    pub(super) fn quat_normalize(q: &mut FdVec4F32) -> bool {
+    pub(crate) fn quat_normalize(q: &mut FdVec4F32) -> bool {
         if !q.w.is_finite() || !q.x.is_finite() || !q.y.is_finite() || !q.z.is_finite() {
             return false;
         }
@@ -2332,7 +2390,7 @@ mod local_opt {
                 unsafe { *c.atom_grads.add(i) = FdVec3F32::default() };
             } else {
                 let coord = unsafe { *c.coords.add(i) };
-                let (e, p, viol, g) = unsafe { atom_eval(c.grid, c.hdr, a, coord) };
+                let (e, p, viol, g) = unsafe { atom_eval::<true>(c.grid, c.hdr, a, coord) };
                 if !e.is_finite()
                     || !p.is_finite()
                     || !viol.is_finite()
@@ -2357,7 +2415,7 @@ mod local_opt {
             let a_idx = pair.atom_a as usize;
             let b_idx = pair.atom_b as usize;
             let v = unsafe {
-                pair_eval_profile(
+                pair_eval_profile::<true>(
                     *c.atoms.add(a_idx),
                     *c.atoms.add(b_idx),
                     *c.coords.add(a_idx),
@@ -3798,7 +3856,7 @@ mod local_opt {
                 unsafe { *c.atom_grads.add(i) = FdVec3F32::default() };
             } else {
                 let coord = unsafe { *c.coords.add(i) };
-                let (e, p, viol, g) = unsafe { atom_eval(c.grid, c.hdr, a, coord) };
+                let (e, p, viol, g) = unsafe { atom_eval::<true>(c.grid, c.hdr, a, coord) };
                 if !e.is_finite()
                     || !p.is_finite()
                     || !viol.is_finite()
@@ -3830,7 +3888,7 @@ mod local_opt {
             let a_idx = pair.atom_a as usize;
             let b_idx = pair.atom_b as usize;
             let v = unsafe {
-                pair_eval_profile(
+                pair_eval_profile::<true>(
                     *c.atoms.add(a_idx),
                     *c.atoms.add(b_idx),
                     *c.coords.add(a_idx),

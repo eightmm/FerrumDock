@@ -559,6 +559,30 @@ and the direct-RMSD bank in order. The host checks bounded chunks and records
 counters. The final feasible bank and the best search pose are tracked
 separately. An unavailable device or invalid receipt fails the request.
 
+For resident CUDA LGA on 64-bit Linux, use
+`dock --backend cuda --search-strategy lga --optimizer opt00
+--init-sampler halton --rmsd-metric direct --resident-lga`.
+This path accepts Vina or Vinardo grid search for one prepared receptor and
+ligand. The optimizer defaults to opt00. For multiple seeds, each seed owns
+its Halton starts, population, archive, and work ledger. Seeds share the
+receptor grid. Local search is selected with probability 0.25 and the other
+poses get one value-only evaluation on the device. Search uses direct
+receptor-frame RMSD and the existing optional CPU direct refinement stage.
+
+The manifest records `search_execution=resident-lga`,
+`rng_policy=pcg64-device-splitmix-v1`, the resolved thread-per-pose mapping,
+and the count of search evaluations including a separate energy-only count.
+The convergence and truncation counts in `effort` are `null` because the
+resident receipt does not classify all local terminations. Failed multi-seed
+rows keep the known effort and report whether it is exact or a lower bound.
+A missing CUDA entry or invalid device receipt fails the selected path.
+
+Resident LGA is experimental and opt-in. CUDA LGA uses the host controller
+by default. In the 24-target development panel, resident LGA ran slower than
+host-controlled CUDA LGA. Median paired prepared search
+and selection took 3.24× as long on the RTX 4070 Ti SUPER and 7.48× as long on
+the RTX 5070 Ti. [G04 measurements](workstreams/24-native-population-search-and-ensemble.md#g04-verification-2026-12-07)
+
 ### Screening device selection
 
 CUDA execution requires a supported build, driver and device. Unavailable CUDA

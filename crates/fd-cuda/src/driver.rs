@@ -142,6 +142,12 @@ impl McChunkMode {
 #[allow(clippy::arc_with_non_send_sync)] // Arc is required for resource ownership; handles remain thread-affine.
 mod linux {
     use super::*;
+
+    use crate::population::lga::{
+        LgaAcceptedDetails, LgaCandidateRef, LgaPrepareConfigF64, LgaPreparePopulation,
+        LgaPrepareReceipt, LgaStageBuffers, LgaStagePlan, LgaUpdateAttestation, LgaUpdateChild,
+        LgaUpdateConfig, LgaUpdateReceipt, LgaValueReceiptF32,
+    };
     use crate::population::resident_abi::{
         CsaAcceptedBoxF64, CsaAcceptedBuffers, CsaAcceptedPlan, CsaAcceptedReceipt, CsaBankState,
         CsaBankUpdateBuffers, CsaBankUpdatePlan, CsaBankUpdateReceipt, CsaPrepareBuffers,
@@ -1973,6 +1979,16 @@ mod linux {
         CsaRank,
         CsaBankState,
         CsaBankUpdateReceipt,
+        LgaAcceptedDetails,
+        LgaCandidateRef,
+        LgaPrepareConfigF64,
+        LgaPreparePopulation,
+        LgaPrepareReceipt,
+        LgaUpdateAttestation,
+        LgaUpdateChild,
+        LgaUpdateConfig,
+        LgaUpdateReceipt,
+        LgaValueReceiptF32,
         crate::direct::FdDirectConfig,
         crate::ad4::abi::Site,
         crate::ad4::abi::Params,
@@ -2205,15 +2221,31 @@ mod linux {
             })
         }
         pub fn copy_to_slice(&self, values: &mut [T]) -> Result<(), CudaError> {
-            if values.len() > self.len {
+            self.copy_to_slice_at(0, values)
+        }
+        pub(crate) fn copy_to_slice_at(
+            &self,
+            offset: usize,
+            values: &mut [T],
+        ) -> Result<(), CudaError> {
+            if offset
+                .checked_add(values.len())
+                .is_none_or(|end| end > self.len)
+            {
                 return Err(CudaError::InvalidInput("copy exceeds buffer"));
             }
+            let source = offset
+                .checked_mul(mem::size_of::<T>())
+                .and_then(|bytes| u64::try_from(bytes).ok())
+                .and_then(|bytes| self.ptr.checked_add(bytes))
+                .ok_or(CudaError::InvalidInput("device copy offset overflow"))?;
             self.context.set_current()?;
-            // SAFETY: all bit patterns of the sealed record types are valid, and size is bounded.
+            // SAFETY: All bit patterns of the sealed record types are valid
+            // and the checked source and destination lie within their allocations.
             check("cuMemcpyDtoH_v2", unsafe {
                 (self.context.driver.dtoh)(
                     values.as_mut_ptr().cast(),
-                    self.ptr,
+                    source,
                     mem::size_of_val(values),
                 )
             })
@@ -2302,6 +2334,330 @@ mod linux {
                 && other.start != other.end
                 && self.start < other.end
                 && other.start < self.end
+        }
+    }
+
+    const LGA_SPAN_ERROR: CudaError = CudaError::InvalidInput("invalid resident LGA kernel span");
+
+    fn lga_span(rows: u32, stride: u32) -> Result<u32, CudaError> {
+        rows.checked_mul(stride).ok_or(LGA_SPAN_ERROR)
+    }
+
+    impl CudaFunction {
+        pub(crate) const LGA_PREPARE_ENTRY: &'static str =
+            "fd_population_lga_prepare_generation_f32";
+        pub(crate) const LGA_MATERIALIZE_ENTRY: &'static str =
+            "fd_population_lga_materialize_value_f32";
+        pub(crate) const LGA_VALUE_ENTRY: &'static str = "fd_vina_population_lga_value_thread_f32";
+        pub(crate) const LGA_SETTLE_ENTRY: &'static str = "fd_population_lga_settle_opt00";
+        pub(crate) const LGA_REPLAY_ENTRY: &'static str = "fd_population_lga_replay_accepted_f32";
+        pub(crate) const LGA_UPDATE_ENTRY: &'static str = "fd_population_lga_update_opt00";
+
+        pub(crate) fn launch_lga_prepare(
+            &self,
+            stream: &CudaStream,
+            b: &LgaStageBuffers<'_>,
+            mut p: LgaStagePlan,
+        ) -> Result<(), CudaError> {
+            if self.name != Self::LGA_PREPARE_ENTRY || p.rows == 0 || p.atoms == 0 {
+                return Err(CudaError::InvalidInput(
+                    "invalid resident LGA prepare launch",
+                ));
+            }
+            let local = b.local;
+            let round_torsions = lga_span(p.rows, p.torsions)?;
+            let resident_torsions = lga_span(p.resident_rows, p.torsions)?;
+            let rank_words = lga_span(p.rows, 5)?;
+            let root_words = lga_span(p.rows, 7)?;
+            let slot_words = lga_span(p.rows, CSA_WORK_SLOT_WORDS)?;
+            const N: usize = 23;
+            let device_args: [_; N] = [
+                b.resident_ranks.checked_kernel_argument(rank_words)?,
+                b.resident_trans.checked_kernel_argument(p.resident_rows)?,
+                b.resident_quat.checked_kernel_argument(p.resident_rows)?,
+                b.resident_torsions
+                    .checked_kernel_argument(resident_torsions)?,
+                b.state.checked_kernel_argument(1)?,
+                b.config.checked_kernel_argument(1)?,
+                b.settled.checked_kernel_argument(1)?,
+                b.work_storage.checked_kernel_argument(CSA_WORK_WORDS)?,
+                b.slots_storage.checked_kernel_argument(slot_words)?,
+                b.kinds.checked_kernel_argument(p.rows)?,
+                b.sorted_parents.checked_kernel_argument(rank_words)?,
+                b.snapshot_roots.checked_kernel_argument(root_words)?,
+                b.snapshot_torsions
+                    .checked_kernel_argument(round_torsions)?,
+                b.trial_torsions.checked_kernel_argument(p.torsions)?,
+                local.in_trans.checked_kernel_argument(p.rows)?,
+                local.in_quat.checked_kernel_argument(p.rows)?,
+                local.in_torsions.checked_kernel_argument(round_torsions)?,
+                b.combined_caps.checked_kernel_argument(p.rows)?,
+                b.local_caps.checked_kernel_argument(p.rows)?,
+                b.chain_ids.checked_kernel_argument(p.rows)?,
+                local.out_summary.checked_kernel_argument(p.rows)?,
+                b.value_receipts.checked_kernel_argument(p.rows)?,
+                b.prepared.checked_kernel_argument(1)?,
+            ];
+            let mut args = [std::ptr::null_mut(); N + 4];
+            args[N..].copy_from_slice(&[
+                (&mut p.rows as *mut u32).cast(),
+                (&mut p.resident_rows as *mut u32).cast(),
+                (&mut p.torsions as *mut u32).cast(),
+                (&mut p.generation as *mut u64).cast(),
+            ]);
+            self.launch_checked_population::<N, true>(
+                stream,
+                device_args,
+                7..N,
+                &mut args,
+                (1, 1),
+                "cuLaunchKernel(LGA prepare)",
+            )
+        }
+
+        pub(crate) fn launch_lga_materialize(
+            &self,
+            stream: &CudaStream,
+            b: &LgaStageBuffers<'_>,
+            mut p: LgaStagePlan,
+        ) -> Result<(), CudaError> {
+            if self.name != Self::LGA_MATERIALIZE_ENTRY || p.rows == 0 || p.atoms == 0 {
+                return Err(CudaError::InvalidInput(
+                    "invalid resident LGA materialize launch",
+                ));
+            }
+            let local = b.local;
+            let torsions = lga_span(p.rows, p.torsions)?;
+            let coords = lga_span(p.rows, p.atoms)?;
+            const N: usize = 11;
+            let device_args: [_; N] = [
+                local.atoms.checked_kernel_argument(p.atoms)?,
+                local.joints.checked_kernel_argument(p.torsions)?,
+                local.moving_atoms.checked_kernel_argument(p.moving_atoms)?,
+                b.pivot.checked_kernel_argument(1)?,
+                b.kinds.checked_kernel_argument(p.rows)?,
+                b.combined_caps.checked_kernel_argument(p.rows)?,
+                local.in_trans.checked_kernel_argument(p.rows)?,
+                local.in_quat.checked_kernel_argument(p.rows)?,
+                local.in_torsions.checked_kernel_argument(torsions)?,
+                local.work_coords.checked_kernel_argument(coords)?,
+                b.geometry_ready.checked_kernel_argument(p.rows)?,
+            ];
+            let mut args = [std::ptr::null_mut(); N + 3];
+            args[N..].copy_from_slice(&[
+                (&mut p.atoms as *mut u32).cast(),
+                (&mut p.torsions as *mut u32).cast(),
+                (&mut p.rows as *mut u32).cast(),
+            ]);
+            self.launch_checked_population::<N, true>(
+                stream,
+                device_args,
+                [7, 9, 10],
+                &mut args,
+                (p.rows.div_ceil(128), 128),
+                "cuLaunchKernel(LGA materialize)",
+            )
+        }
+
+        pub(crate) fn launch_lga_value(
+            &self,
+            stream: &CudaStream,
+            b: &LgaStageBuffers<'_>,
+            mut p: LgaStagePlan,
+        ) -> Result<(), CudaError> {
+            if self.name != Self::LGA_VALUE_ENTRY || p.rows == 0 || p.atoms == 0 {
+                return Err(CudaError::InvalidInput("invalid resident LGA value launch"));
+            }
+            let local = b.local;
+            let coords = lga_span(p.rows, p.atoms)?;
+            let grid_values = u32::try_from(b.grid.values().len()).map_err(|_| LGA_SPAN_ERROR)?;
+            let mut profile = b.grid.profile() as u32;
+            const N: usize = 10;
+            let device_args: [_; N] = [
+                b.grid.values().checked_kernel_argument(grid_values)?,
+                b.grid.header().checked_kernel_argument(1)?,
+                local.atoms.checked_kernel_argument(p.atoms)?,
+                local.pairs.checked_kernel_argument(p.pairs)?,
+                local.weights.checked_kernel_argument(1)?,
+                local.work_coords.checked_kernel_argument(coords)?,
+                b.kinds.checked_kernel_argument(p.rows)?,
+                b.combined_caps.checked_kernel_argument(p.rows)?,
+                b.geometry_ready.checked_kernel_argument(p.rows)?,
+                b.value_receipts.checked_kernel_argument(p.rows)?,
+            ];
+            let mut args = [std::ptr::null_mut(); N + 4];
+            args[N..].copy_from_slice(&[
+                (&mut p.atoms as *mut u32).cast(),
+                (&mut p.pairs as *mut u32).cast(),
+                (&mut p.rows as *mut u32).cast(),
+                (&mut profile as *mut u32).cast(),
+            ]);
+            self.launch_checked_population::<N, true>(
+                stream,
+                device_args,
+                9..N,
+                &mut args,
+                (p.rows.div_ceil(128), 128),
+                "cuLaunchKernel(LGA value)",
+            )
+        }
+
+        pub(crate) fn launch_lga_settle(
+            &self,
+            stream: &CudaStream,
+            b: &LgaStageBuffers<'_>,
+            mut p: LgaStagePlan,
+        ) -> Result<(), CudaError> {
+            if self.name != Self::LGA_SETTLE_ENTRY || p.rows == 0 || p.atoms == 0 {
+                return Err(CudaError::InvalidInput(
+                    "invalid resident LGA settle launch",
+                ));
+            }
+            let slots = lga_span(p.rows, CSA_WORK_SLOT_WORDS)?;
+            const N: usize = 8;
+            let device_args: [_; N] = [
+                b.work_storage.checked_kernel_argument(CSA_WORK_WORDS)?,
+                b.slots_storage.checked_kernel_argument(slots)?,
+                b.prepared.checked_kernel_argument(1)?,
+                b.combined_caps.checked_kernel_argument(p.rows)?,
+                b.kinds.checked_kernel_argument(p.rows)?,
+                b.local.out_summary.checked_kernel_argument(p.rows)?,
+                b.value_receipts.checked_kernel_argument(p.rows)?,
+                b.settled.checked_kernel_argument(1)?,
+            ];
+            let mut args = [std::ptr::null_mut(); N + 3];
+            args[N..].copy_from_slice(&[
+                (&mut p.rows as *mut u32).cast(),
+                (&mut p.task_id as *mut u64).cast(),
+                (&mut p.attempt_id as *mut u64).cast(),
+            ]);
+            self.launch_checked_population::<N, true>(
+                stream,
+                device_args,
+                [0, 1, 7],
+                &mut args,
+                (1, 1),
+                "cuLaunchKernel(LGA settle)",
+            )
+        }
+
+        pub(crate) fn launch_lga_replay(
+            &self,
+            stream: &CudaStream,
+            b: &LgaStageBuffers<'_>,
+            mut p: LgaStagePlan,
+        ) -> Result<(), CudaError> {
+            if self.name != Self::LGA_REPLAY_ENTRY || p.rows == 0 || p.atoms == 0 {
+                return Err(CudaError::InvalidInput(
+                    "invalid resident LGA replay launch",
+                ));
+            }
+            let local = b.local;
+            let torsions = lga_span(p.rows, p.torsions)?;
+            let coords = lga_span(p.rows, p.atoms)?;
+            let heavy = lga_span(p.rows, p.heavy_atoms)?;
+            const N: usize = 23;
+            let device_args: [_; N] = [
+                local.atoms.checked_kernel_argument(p.atoms)?,
+                local.joints.checked_kernel_argument(p.torsions)?,
+                local.moving_atoms.checked_kernel_argument(p.moving_atoms)?,
+                b.heavy_indices.checked_kernel_argument(p.heavy_atoms)?,
+                b.pivot.checked_kernel_argument(1)?,
+                b.bounds.checked_kernel_argument(1)?,
+                b.kinds.checked_kernel_argument(p.rows)?,
+                b.combined_caps.checked_kernel_argument(p.rows)?,
+                b.chain_ids.checked_kernel_argument(p.rows)?,
+                b.settled.checked_kernel_argument(1)?,
+                local.in_trans.checked_kernel_argument(p.rows)?,
+                local.in_quat.checked_kernel_argument(p.rows)?,
+                local.in_torsions.checked_kernel_argument(torsions)?,
+                local.out_trans.checked_kernel_argument(p.rows)?,
+                local.out_quat.checked_kernel_argument(p.rows)?,
+                local.out_torsions.checked_kernel_argument(torsions)?,
+                local.out_summary.checked_kernel_argument(p.rows)?,
+                b.value_receipts.checked_kernel_argument(p.rows)?,
+                local.work_coords.checked_kernel_argument(coords)?,
+                b.round_heavy.checked_kernel_argument(heavy)?,
+                b.round_details.checked_kernel_argument(p.rows)?,
+                b.ranked.checked_kernel_argument(p.rows)?,
+                b.replayed.checked_kernel_argument(1)?,
+            ];
+            let mut args = [std::ptr::null_mut(); N + 5];
+            args[N..].copy_from_slice(&[
+                (&mut p.atoms as *mut u32).cast(),
+                (&mut p.torsions as *mut u32).cast(),
+                (&mut p.heavy_atoms as *mut u32).cast(),
+                (&mut p.rows as *mut u32).cast(),
+                (&mut p.generation as *mut u64).cast(),
+            ]);
+            self.launch_checked_population::<N, true>(
+                stream,
+                device_args,
+                (13..16).chain(18..N),
+                &mut args,
+                (1, 1),
+                "cuLaunchKernel(LGA replay)",
+            )
+        }
+
+        pub(crate) fn launch_lga_update(
+            &self,
+            stream: &CudaStream,
+            b: &LgaStageBuffers<'_>,
+            mut p: LgaStagePlan,
+        ) -> Result<(), CudaError> {
+            if self.name != Self::LGA_UPDATE_ENTRY || p.rows == 0 || p.atoms == 0 {
+                return Err(CudaError::InvalidInput(
+                    "invalid resident LGA update launch",
+                ));
+            }
+            let local = b.local;
+            let round_torsions = lga_span(p.rows, p.torsions)?;
+            let resident_torsions = lga_span(p.resident_rows, p.torsions)?;
+            let round_heavy = lga_span(p.rows, p.heavy_atoms)?;
+            let resident_heavy = lga_span(p.resident_rows, p.heavy_atoms)?;
+            let rank_words = lga_span(p.rows, 5)?;
+            let scratch_words = u32::try_from(p.scratch_words).map_err(|_| LGA_SPAN_ERROR)?;
+            const N: usize = 22;
+            let device_args: [_; N] = [
+                b.config.checked_kernel_argument(1)?,
+                b.update_config.checked_kernel_argument(1)?,
+                b.prepared.checked_kernel_argument(1)?,
+                b.settled.checked_kernel_argument(1)?,
+                b.replayed.checked_kernel_argument(1)?,
+                b.ranked.checked_kernel_argument(p.rows)?,
+                local.out_trans.checked_kernel_argument(p.rows)?,
+                local.out_quat.checked_kernel_argument(p.rows)?,
+                local.out_torsions.checked_kernel_argument(round_torsions)?,
+                b.round_heavy.checked_kernel_argument(round_heavy)?,
+                b.round_details.checked_kernel_argument(p.rows)?,
+                b.resident_trans.checked_kernel_argument(p.resident_rows)?,
+                b.resident_quat.checked_kernel_argument(p.resident_rows)?,
+                b.resident_torsions
+                    .checked_kernel_argument(resident_torsions)?,
+                b.resident_heavy.checked_kernel_argument(resident_heavy)?,
+                b.resident_details
+                    .checked_kernel_argument(p.resident_rows)?,
+                b.sorted_parents.checked_kernel_argument(rank_words)?,
+                b.resident_ranks.checked_kernel_argument(rank_words)?,
+                b.archive.checked_kernel_argument(p.archive_capacity)?,
+                b.update_scratch.checked_kernel_argument(scratch_words)?,
+                b.state.checked_kernel_argument(1)?,
+                b.updated.checked_kernel_argument(1)?,
+            ];
+            let mut args = [std::ptr::null_mut(); N + 2];
+            args[N..].copy_from_slice(&[
+                (&mut p.scratch_words as *mut u64).cast(),
+                (&mut p.generation as *mut u64).cast(),
+            ]);
+            self.launch_checked_population::<N, true>(
+                stream,
+                device_args,
+                (11..16).chain(17..N),
+                &mut args,
+                (1, 1),
+                "cuLaunchKernel(LGA update)",
+            )
         }
     }
 
@@ -2650,13 +3006,36 @@ mod linux {
             args: &mut [*mut c_void],
             operation: &'static str,
         ) -> Result<(), CudaError> {
+            self.launch_checked_population::<N, false>(
+                stream,
+                device_args,
+                writable,
+                args,
+                (1, 1),
+                operation,
+            )
+        }
+
+        fn launch_checked_population<const N: usize, const LGA: bool>(
+            &self,
+            stream: &CudaStream,
+            device_args: [CheckedKernelArgument<'_>; N],
+            writable: impl IntoIterator<Item = usize>,
+            args: &mut [*mut c_void],
+            shape: (u32, u32),
+            operation: &'static str,
+        ) -> Result<(), CudaError> {
             let context = &self.context;
             if !Arc::ptr_eq(context, &stream.context)
                 || device_args
                     .iter()
                     .any(|arg| !Arc::ptr_eq(context, arg.owner))
             {
-                return Err(CudaError::InvalidInput("different CSA launch contexts"));
+                return Err(CudaError::InvalidInput(if LGA {
+                    "different LGA launch contexts"
+                } else {
+                    "different CSA launch contexts"
+                }));
             }
             if writable.into_iter().any(|index| {
                 device_args
@@ -2664,14 +3043,19 @@ mod linux {
                     .enumerate()
                     .any(|(other, arg)| other != index && device_args[index].overlaps(*arg))
             }) {
-                return Err(CudaError::InvalidInput("overlapping CSA launch spans"));
+                return Err(CudaError::InvalidInput(if LGA {
+                    "overlapping LGA launch spans"
+                } else {
+                    "overlapping CSA launch spans"
+                }));
             }
 
             let mut addresses = device_args.map(|arg| arg.start);
             for (arg, ptr) in args[..N].iter_mut().zip(&mut addresses) {
                 *arg = (ptr as *mut u64).cast();
             }
-            context.launch_limits.check(1, 1, 1, 0)?;
+            let (grid_x, threads) = shape;
+            context.launch_limits.check(grid_x, 1, threads, 0)?;
             context.set_current()?;
             let lease = stream.track_submission(&[self.module_uses()])?;
             for arg in device_args {
@@ -2679,14 +3063,15 @@ mod linux {
             }
             // SAFETY: The checked entry takes these device arguments in order.
             // Typed spans, disjoint writes, contexts and lifetimes are validated.
-            // One thread owns the updates. The caller orders access on the device.
+            // Each writer owns its row or the single controller block. The caller
+            // orders access on the device.
             check(operation, unsafe {
                 (context.driver.launch)(
                     self.handle,
+                    grid_x,
                     1,
                     1,
-                    1,
-                    1,
+                    threads,
                     1,
                     1,
                     0,

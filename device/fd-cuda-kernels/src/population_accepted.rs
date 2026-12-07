@@ -307,7 +307,7 @@ pub unsafe fn fd_population_csa_prepare_accepted_f64(
     }
 }
 
-fn valid_summary(summary: FdLocalOptSummaryF32) -> bool {
+pub(crate) fn valid_summary(summary: FdLocalOptSummaryF32) -> bool {
     [
         summary.inter_energy,
         summary.intra_energy,
@@ -320,7 +320,7 @@ fn valid_summary(summary: FdLocalOptSummaryF32) -> bool {
     .all(f32::is_finite)
 }
 
-fn valid_pose(translation: FdVec3F32, rotation: FdVec4F32) -> bool {
+pub(crate) fn valid_pose(translation: FdVec3F32, rotation: FdVec4F32) -> bool {
     let q = [rotation.w, rotation.x, rotation.y, rotation.z];
     [translation.x, translation.y, translation.z]
         .into_iter()
@@ -335,7 +335,7 @@ fn widen(coord: FdVec3F32) -> [f64; 3] {
 
 // Preserve the reference's pairwise Euclidean grouping without squaring
 // unscaled distances to the original box.
-fn hypot_f64(a: f64, b: f64) -> f64 {
+pub(crate) fn hypot_f64(a: f64, b: f64) -> f64 {
     let hi = a.abs().max(b.abs());
     let lo = a.abs().min(b.abs());
     if lo == 0.0 || !hi.is_finite() {

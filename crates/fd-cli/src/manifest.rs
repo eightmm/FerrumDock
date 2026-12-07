@@ -1043,16 +1043,21 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         e.energy_only_evaluations
     );
     let _ = writeln!(out, "    \"total_local_solves\": {},", e.total_local_solves);
-    let _ = writeln!(
-        out,
-        "    \"converged_local_solves\": {},",
-        e.converged_local_solves
-    );
-    let _ = writeln!(
-        out,
-        "    \"truncated_local_solves\": {},",
-        e.truncated_local_solves
-    );
+    if input.search_execution == "resident-lga" {
+        let _ = writeln!(out, "    \"converged_local_solves\": null,");
+        let _ = writeln!(out, "    \"truncated_local_solves\": null,");
+    } else {
+        let _ = writeln!(
+            out,
+            "    \"converged_local_solves\": {},",
+            e.converged_local_solves
+        );
+        let _ = writeln!(
+            out,
+            "    \"truncated_local_solves\": {},",
+            e.truncated_local_solves
+        );
+    }
     let _ = writeln!(
         out,
         "    \"failed_local_solves\": {},",
@@ -1597,6 +1602,19 @@ mod tests {
         let res_json = format_manifest_json(&base).unwrap();
         assert!(res_json.contains("\"search_execution\": \"resident-mc\""));
         assert!(res_json.contains("\"rng_policy\": \"pcg32-device-splitmix-v1\""));
+
+        let lga_json = {
+            let mut lga = base.clone();
+            lga.search_execution = "resident-lga".to_owned();
+            lga.rng_policy = "pcg64-device-splitmix-v1".to_owned();
+            lga.effort.energy_only_evaluations = 3;
+            format_manifest_json(&lga).unwrap()
+        };
+        assert!(lga_json.contains(r#""converged_local_solves": null"#));
+        assert!(lga_json.contains(r#""truncated_local_solves": null"#));
+        assert!(lga_json.contains(r#""energy_only_evaluations": 3"#));
+        assert!(res_json.contains(r#""converged_local_solves": 18"#));
+        assert!(res_json.contains(r#""truncated_local_solves": 2"#));
 
         let extract = |txt: &str, field: &str| {
             txt.lines()

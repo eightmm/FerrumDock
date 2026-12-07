@@ -21,6 +21,25 @@ The historical starting point is the [bootstrap](bootstrap-validation.md).
 
 [AD4 molecular evidence](ad4-scoring-parity.md), [CLI contracts](cli-and-artifacts.md), [Release gates](release-checklist.md)
 
+### Resident CUDA LGA (2026-12-07 candidate)
+
+G04 adds opt-in `dock --resident-lga` for Vina/Vinardo prepared-pair docking
+on 64-bit Linux with CUDA `opt00`, direct RMSD and seeded Halton starts.
+The candidate passed live mixed-work and fixture checks on the RTX 4070 Ti
+SUPER and RTX 5070 Ti. It records joint and value-only evaluations separately
+and identifies unresolved effort.
+
+In the 24-target development panel at local-search rate 0.25, native LGA ran
+slower than host-controlled CUDA LGA. Median paired prepared search and
+selection took 3.24× as long on the RTX 4070 Ti SUPER and 7.48× as long on the
+RTX 5070 Ti. The native top-1 delta was −1.88 percentage points (pointwise
+95% CI [−4.79, +0.63]). Native LGA remains opt-in. Optimizing the population
+and archive update kernel is the next G04 performance task. It accounted for
+84–93% of native search-kernel time in matched 1STP traces. G05 retains the
+heterogeneous and ensemble qualification gates.
+[G04 verification](workstreams/24-native-population-search-and-ensemble.md#g04-verification-2026-12-07),
+[CLI options and artifacts](cli-and-artifacts.md#population-diversity-on-cuda)
+
 ### Recorded status (2026-12-02)
 
 | Items | Status | Evidence and limits |

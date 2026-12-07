@@ -59,13 +59,13 @@ pub(crate) struct SettleRound {
 }
 
 impl CsaSettleReceipt {
-    fn fault(&mut self, status: u32) {
+    pub(crate) fn fault(&mut self, status: u32) {
         if self.status == 0 {
             self.status = status;
         }
     }
 
-    fn record_error(&mut self, error: WorkError) {
+    pub(crate) fn record_error(&mut self, error: WorkError) {
         match error {
             WorkError::OverBudget => self.fault(FD_CSA_SETTLE_OVER_BUDGET),
             WorkError::CounterOverflow => self.fault(FD_CSA_SETTLE_COUNTER_OVERFLOW),
@@ -78,7 +78,7 @@ impl CsaSettleReceipt {
     }
 }
 
-fn is_terminal(status: u32) -> bool {
+pub(crate) fn is_terminal(status: u32) -> bool {
     matches!(
         status,
         FD_OPT_CONVERGED
@@ -90,7 +90,7 @@ fn is_terminal(status: u32) -> bool {
     )
 }
 
-fn valid_work(summary: abi::FdLocalOptSummaryF32, cap: u32) -> bool {
+pub(crate) fn valid_work(summary: abi::FdLocalOptSummaryF32, cap: u32) -> bool {
     match summary.status {
         FD_OPT_MAX_EVALUATIONS => summary.evaluations == cap,
         FD_OPT_LINE_SEARCH_FAILED => summary.evaluations > 0 && summary.evaluations < cap,

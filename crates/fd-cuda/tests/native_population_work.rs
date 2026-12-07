@@ -48,8 +48,13 @@ fn reserves_mixed_candidates_in_logical_order_before_dispatch() {
             let reserved = cpu_prefix.min(u128::from(total_cap)) as u64;
 
             let mut work = PopulationWork::new(OWNER, total_cap);
+            assert_eq!(work.check_admission(OWNER, 0), Ok(()));
             let mut slots = [const { WorkSlot::EMPTY }; 5];
             let batch = work.reserve_batch(local_cap, &kinds, &mut slots).unwrap();
+            assert_eq!(
+                work.check_admission(OWNER, batch),
+                Err(WorkError::BatchInFlight)
+            );
             assert_eq!(slots.each_ref().map(WorkSlot::budget), expected);
             assert_eq!(
                 work.snapshot(),
@@ -62,6 +67,7 @@ fn reserves_mixed_candidates_in_logical_order_before_dispatch() {
             );
             for (index, budget) in expected.into_iter().enumerate() {
                 if budget != 0 {
+                    assert_eq!(slots[index].kind(), kinds[index]);
                     work.settle(
                         slots[index].route(),
                         &mut slots,
@@ -71,6 +77,11 @@ fn reserves_mixed_candidates_in_logical_order_before_dispatch() {
                 }
             }
             work.finish_batch(batch).unwrap();
+            assert_eq!(work.check_admission(OWNER, batch), Ok(()));
+            assert_eq!(
+                work.check_admission(OWNER, batch - 1),
+                Err(WorkError::WrongBatch)
+            );
             assert_eq!(work.snapshot().remaining, total_cap);
         }
     }
