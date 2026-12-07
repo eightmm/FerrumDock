@@ -1,10 +1,10 @@
 # WS12 [P2] — Build representative scientific benchmark and reproducible supported release
 
-Status: Draft implementation plan; no implementation or new test execution. Baseline: [209ee5d6](https://github.com/eightmm/FerrumDock/commit/209ee5d68b2d9070f3c08c3178e1e1556114f59d), inspected 2026-12-02. Scope: O01–O08 / P01–P10. Dependencies: 01 baseline; reusable benchmark protocol now, measured gates depend on each implemented capability in 02–11; owner decision for license/default/release.
+Status: Draft implementation plan; no implementation or new test execution. Baseline: [209ee5d6](https://github.com/eightmm/FerrumDock/commit/209ee5d68b2d9070f3c08c3178e1e1556114f59d), inspected 2026-12-02. Scope: O01–O08 / P01–P10. Dependencies: 01 baseline; reusable benchmark protocol now, measured gates depend on each implemented capability in 02–11; owner decisions for defaults and release.
 
 ## Existing evidence
 
-benchmarks/fd008_upstream_comparison.md: 86 runs on four prepared complexes incl PyPI vina 1.2.7. fd009_optimizer_report.md: four complexes, three seeds, retained-graph symmetry RMSD/history sweep; no optimizer promotion. fd010_screening_report.md: 12-task workload and cache data. cr08_rust_vs_cpp_report.md: 48 paired host-MC configurations and supplementary unmatched resident timings, parity not yet closed. Wave N 5-task resident screen timing is single seed. compare_engines.py already orchestrates prepared latency runs; pareto_protocol.py summarizes recorded paired comparisons, does not execute engines. Actual broad GNINA/Uni-Dock/AutoDock-GPU/Vina-GPU comparisons and physical multi-GPU scaling remain open. No project LICENSE committed; D-015/Q-019 decision outstanding; publish=false. Do not repeat four-case runs as a new independent result or claim benchmark plans are measured.
+benchmarks/fd008_upstream_comparison.md: 86 runs on four prepared complexes incl PyPI vina 1.2.7. fd009_optimizer_report.md: four complexes, three seeds, retained-graph symmetry RMSD/history sweep; no optimizer promotion. fd010_screening_report.md: 12-task workload and cache data. cr08_rust_vs_cpp_report.md: 48 paired host-MC configurations and supplementary unmatched resident timings, parity not yet closed. Wave N 5-task resident screen timing is single seed. compare_engines.py already orchestrates prepared latency runs; pareto_protocol.py summarizes recorded paired comparisons, does not execute engines. Actual broad GNINA/Uni-Dock/AutoDock-GPU/Vina-GPU comparisons and physical multi-GPU scaling remain open. At the 2026-12-02 baseline, no project LICENSE had been committed, D-015/Q-019 was outstanding, and `publish = false`. FerrumDock adopted Apache-2.0 for its own code on 2026-12-07. [D-015](../open-decisions.md#d-015--q-019-resolution) Do not repeat four-case runs as a new independent result or claim benchmark plans are measured.
 
 ## O — Benchmark implementation
 
@@ -29,7 +29,7 @@ Compare (1) fixed actual evaluation budget when comparable, (2) fixed wall-time 
 
 | Task | Increment |
 | --- | --- |
-| P01 | Owner selects project license after upstream and cuda-oxide dependency/source, parameter table, fixture and data notice audit. Do not choose or add license without owner decision. Preserve publish=false until approved. |
+| P01 | FerrumDock adopted Apache-2.0 for its own code on 2026-12-07. Complete the remaining FD-013 release gates and preserve `publish = false` until approved. [D-015](../open-decisions.md#d-015--q-019-resolution) · [Release checklist](../release-checklist.md) |
 | P02 | Reproducible Rust PTX build: pinned isolated toolchain/source/dependencies and flags, generated artifact hashes, checked ABI, exact loaded module identity, clean build instructions. Root offline CPU build independent; no hand-edited PTX or unverifiable kernel. Keep C++ fallback explicit until CR-08 approval. |
 | P03 | Supported GPU/driver/PTX ISA/platform matrix from actual tested configurations, capability/version checks and explicit unsupported errors. Avoid implicit driver upgrade; distinguish recorded Blackwell hardware from wider unverified support. |
 | P04 | Reproducible Linux CLI binary/archive, checksums, source/notice and clean install/smoke on CPU-only and supported GPU environments without CUDA toolkit when using bundled PTX; no implicit dependency install. |
@@ -46,7 +46,7 @@ Ownership: benchmarks/, existing example harnesses and benchmark-policy workflow
 
 - Comparator policy tests validate missing/malformed/mismatched units, duplicate IDs, unsupported profiles, exact source digest, symmetry approximation and all failure denominators. Run actual pinned engines before citing results; executable and version/argv logs included, no success from stub adapter.
 - Paired frozen workload and complete raw artifacts plus summary; representative quality/time Pareto results and uncertainty, independent validity and exact hardware/precision/effort provenance. No claimed external or multi-GPU superiority from historical four-complex/one-device data.
-- CPU full CI and actual device validation for every advertised supported combination, reproducible artifact hashes and clean installation. License decision/notice and source redistribution verified, no automatic publication or default change. Blocked requirements explicitly reported; optional research remains labeled experimental/deferred.
+- CPU full CI and actual device validation for every advertised supported combination, reproducible artifact hashes and clean installation. Applicable notices and source redistribution verified, no automatic publication or default change. Blocked requirements explicitly reported; optional research remains labeled experimental/deferred.
 
 ## Review rule
 

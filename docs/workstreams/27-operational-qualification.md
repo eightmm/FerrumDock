@@ -73,7 +73,9 @@ Reuse #30 journal and #25 worker failure contract. Separate prepared input failu
 
 Produce a compact qualification report with actual hardware/driver/visibility, source and loaded PTX hashes, command, workload and scientific identity, 1/2/4 scaling tables, sustained memory chart, restart/failure results, unsupported cases and blockers. CPU CI checks script argument validation and artifact/report schema without pretending it is live GPU evidence. Live hardware lane is explicit, user-authorized and must not pass if required devices unavailable. Preserve ordinary CPU-only workflow.
 
-#31 decides supported release scope/license and packaging (D-015 unresolved; no license or publication decision here). WS26 consumes hardware evidence for capability gates. WS27 owns deployment/qualification glue and runbook, not scientific policy or compute implementation. No default change before measured evidence.
+#31 covers supported release scope and packaging. FerrumDock adopted Apache-2.0 for its own code on 2026-12-07. [D-015](../open-decisions.md#d-015--q-019-resolution)
+
+WS26 consumes hardware evidence for capability gates. WS27 owns deployment/qualification glue and runbook, not scientific policy or compute implementation. No default change before measured evidence.
 
 ## Acceptance
 

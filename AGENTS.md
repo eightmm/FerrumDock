@@ -113,9 +113,9 @@ Minimize external build/runtime dependencies; justify and pin new crates,
 audit transitive licenses and parameter-data rights, and preserve
 locked/offline provisioning. Do not trade correctness or safe standard
 libraries for an artificial zero-dependency count. Distinguish current support
-from release targets; public packaging requires the existing FD-013 license,
-clean-machine and reproducibility gates. Extend the existing #31/#50–52
-workstreams instead of creating duplicate release or scheduler infrastructure.
+from release targets. Public packaging requires the remaining FD-013 release
+gates below. Extend the existing #31/#50–52 workstreams instead of creating
+duplicate release or scheduler infrastructure.
 
 ## Scientific and chemistry invariants
 
@@ -248,5 +248,14 @@ with matched-quality docking speedup.
 Use [PROJECT.md](PROJECT.md) for milestone gates and current priorities. Update
 `PROJECT.md` only for meaningful changes in direction, priorities or verified
 state, with dated evidence. Record work-item details in the existing backlog.
-Project licensing (D-015) is unresolved. Publication and upstream source or
-parameter imports require license and provenance review and applicable notices.
+FerrumDock adopted Apache-2.0 for its own code on 2026-12-07.
+[D-015](docs/open-decisions.md#d-015--q-019-resolution)
+FD-013 still requires a clean-machine rehearsal on a second host,
+reproducibility CI evidence, final bundled PTX/cuda-oxide notices,
+and confirmation of the banner rights in `docs/assets`. The embedded
+Richardson Top8000 rotamer data retain CC BY 4.0 and are excluded from the
+Apache-2.0 grant. Preserve the attribution and accompanying license, upstream
+README and checksums in release archives. [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)
+[Release checklist](docs/release-checklist.md)
+Publication and upstream source or parameter imports require license and
+provenance review and applicable notices.

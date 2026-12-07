@@ -22,7 +22,7 @@ contracts do not automatically become accepted or implemented decisions.
 | D-012 | Implement AI models and adapters later | Deferred | They are not required to validate docking acceleration |
 | D-013 | Treat correctness and useful performance as joint release requirements | Accepted | Faster invalid or scientifically incomparable results do not meet the goal |
 | D-014 | Delay heterogeneous receptors and multi-GPU scheduling until a useful single-GPU path exists | Initial order | Prevent early scheduling work from obscuring the primary compute question |
-| D-015 | Do not adopt a license or copy upstream implementation code implicitly | Open licensing decision | Repository ownership, upstream code, dependencies, model weights, and datasets have distinct licensing requirements |
+| D-015 | License FerrumDock-owned code under Apache-2.0 | Accepted 2026-12-07 ([resolution](open-decisions.md#d-015--q-019-resolution)) | Upstream code, dependencies and data retain their applicable terms. FD-013 release gates remain open |
 | D-016 | Separate raw parsing, prepared topology, and scorer-specific typing | Accepted | PDBQT atom labels alone cannot resolve topology-dependent XS types; unknown chemistry must not be silently defaulted |
 | D-017 | Start chemistry support with strict raw PDBQT records and explicit AD4/XS registries | Implemented subset | FD-001 adds `fdmol-v1` prepared import with declared graph, hydrogen/topology validation and AD4-to-XS assignment; chemical perception stays external |
 | D-018 | Separate the search objective from reported affinity/reference corrections | Accepted | Vina's torsional normalization and internal reference are not additive raw pair terms; torsion counts have distinct meanings |

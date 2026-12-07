@@ -1,6 +1,6 @@
 # Open decisions and implementation risks
 
-Status: implementation decision register, updated 2026-12-02. Accepted scope is
+Status: implementation decision register, updated 2026-12-07. Accepted scope is
 recorded in [decisions.md](decisions.md). The register records working defaults,
 decisions with implementation evidence and open validation questions.
 
@@ -124,11 +124,29 @@ end-to-end search questions.
 | Q-016 | Molecular command flags, config format and output schema | Use the responsibilities and precedence in [CLI/artifacts](cli-and-artifacts.md); version manifests; one explicit result row for every task | **Resolved for single-complex & streaming CLI** ([record](#q-016-resolution)) |
 | Q-017 | Exact error codes and batch process exit policy | `screen` exits 0 on all complete, 1 on task failure with batch artifacts, and 2 on usage errors | Two or more visible ordinals use the sharded runtime. Invalid arguments, malformed manifest content and output conflicts exit 2 before discovery. CUDA discovery failures and invisible ordinals exit 1. [Q-016](#q-016-resolution), [CLI tests](../crates/fd-cli/tests/screen_cli.rs) |
 | Q-018 | Initial dataset, comparator builds, seed count and tolerances | Four prepared complexes. Pin PyPI `vina 1.2.7` and record matched inputs, seeds and the different search/reporting settings | FD-008.04 recorded 86 runs, and FD-003.04 measured Vinardo release grid convergence. Wider datasets, detailed upstream per-term/gradient comparisons and generalized tolerances remain open. [Docking comparison](../benchmarks/fd008_upstream_comparison.md), [scoring comparison](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison) |
-| Q-019 | Project license and distribution contents | Preserve independent implementation and upstream notices; record a deliberate owner license decision before a supported distribution | **Open (`D-015`):** no distribution license selected or `LICENSE` file committed yet (`publish = false` in `Cargo.toml`) |
+| Q-019 | Project license and distribution contents | Apply Apache-2.0 to FerrumDock-owned code and preserve applicable upstream terms and notices | **Resolved for project licensing** ([D-015 record](#d-015--q-019-resolution)). FD-013 release gates remain open |
 | Q-020 | Additional empirical scorer order and extension mechanism | Vina/Vinardo molecular scoring plus CPU AD4.2 typed pair energies/gradients and seven composable custom CPU terms | FD-014.03/.04 pair scope implemented. `score-pair --ad4 --ad4-a TYPE --ad4-b TYPE --distance ANGSTROM` uses `fd_scoring::ad4`. AD4 GPU grids/docking remain unimplemented. [AD4](../crates/fd-scoring/src/ad4.rs), [custom terms](../crates/fd-scoring/src/custom.rs) |
 | Q-021 | External AI rescoring interface (retired) | Classical native CPU/CUDA empirical docking, scoring, minimization and FerrumScore only | Superseded in PR `#45`: external AI `ferrumdock rescore` subprocess command and `fd_scoring::rescore` were removed; native `--refine-direct rescore|minimize` remains supported |
 | Q-022 | Checkpointing, flexible chemistry and other deferred features | Revisit only with a concrete workload and separate geometry/state contract | [Deferred backlog](implementation-backlog.md#5-deferred-topics-retained-without-making-them-release-gates): no first-release dependency created here |
-| Q-023 | CUDA kernel source language and Rust CUDA migration | Bundle PTX generated from Rust with the isolated `cuda-oxide` toolchain. Keep the root Rust 1.85.1 workspace independent of the device toolchain. Preserve explicit CUDA errors. | **Owner-authorized cutover in Wave O17.** Multi-complex quality and throughput validation and the `D-015`/`Q-019` license decision remain open. [Migration RFC](cuda-rust-migration.md) |
+| Q-023 | CUDA kernel source language and Rust CUDA migration | Bundle PTX generated from Rust with the isolated `cuda-oxide` toolchain. Keep the root Rust 1.85.1 workspace independent of the device toolchain. Preserve explicit CUDA errors. | **Owner-authorized cutover in Wave O17.** Multi-complex quality and throughput validation remain open. PTX distribution requires the applicable upstream notices. See the [D-015 decision](#d-015--q-019-resolution). [Migration RFC](cuda-rust-migration.md) |
+
+### D-015 / Q-019 resolution
+
+On 2026-12-07, Main adopted Apache-2.0 for FerrumDock-owned code under
+authority delegated by the owner, following council review and the
+conditional-go provenance audit of `b2c0965`. The license covers FerrumDock-owned
+code in source and binary form. The workspace retains `publish = false`.
+[License](../LICENSE) · [Workspace manifest](../Cargo.toml)
+
+Third-party code, including code embedded in the bundled PTX, and third-party
+data retain their applicable terms. Before public distribution, complete the
+FD-013 clean-machine and reproducibility gates, confirm the banner's authorship
+and redistribution rights, and finalize notices against the actual release
+contents. FerrumDock executables embed 18 unmodified Richardson Top8000
+rotamer tables. The tables retain CC BY 4.0 and are excluded from the
+Apache-2.0 grant. Release archives carry the canonical attribution, upstream
+license, upstream README and input checksums. [THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES)
+[Release checklist](release-checklist.md#5-license-provenance-and-dependency-notices) · [Asset provenance](assets/PROVENANCE.md)
 
 ### Q-016 resolution
 

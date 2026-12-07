@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = ROOT / "fixtures/pdb_complexes/3ptb"
 sys.path.insert(0, str(ROOT / "benchmarks"))
 from ops_qualification import file_digest, kernel_identity  # noqa: E402
+from release.notices import json_bytes, third_party  # noqa: E402
 
 TARGET = "x86_64-unknown-linux-gnu"
 # Baseline GNU system libraries only. In particular, a driver/toolkit or
@@ -47,10 +48,6 @@ def elf_info(binary):
     if not glibc:
         raise ValueError("could not measure the linked GLIBC symbol versions")
     return {"needed": needed, "glibc_symbol_versions": glibc}
-
-
-def json_bytes(value):
-    return (json.dumps(value, indent=2, sort_keys=True, ensure_ascii=True) + "\n").encode()
 
 
 def check_fixture_score(text):
@@ -92,6 +89,7 @@ def stage(path):
     env.pop("CARGO_ENCODED_RUSTFLAGS", None)
     metadata = json.loads(output("cargo", "metadata", "--locked", "--offline",
                                  "--format-version=1", "--filter-platform", TARGET, env=env))
+    members, blockers = third_party(ROOT, TARGET, metadata)
     subprocess.run(["cargo", "build", "--release", "--locked", "--offline", "-p", "fd-cli"],
                    cwd=ROOT, env=env, check=True)
     binary = Path(metadata["target_directory"]) / "release/ferrumdock"
@@ -108,10 +106,12 @@ def stage(path):
                         "--receptor", FIXTURE / "receptor.fdmol",
                         "--ligand", FIXTURE / "ligand.fdmol", env=runtime, cwd=scratch)
         check_fixture_score(scored)
-    members = {"ferrumdock": (binary.read_bytes(), 0o755),
-               "support-matrix.md": ((ROOT / "docs/release-checklist.md").read_bytes(), 0o644),
-               "kernel-manifest.json": ((ROOT / "kernels/rust-ptx/manifest.json").read_bytes(), 0o644),
-               "Cargo.lock": ((ROOT / "Cargo.lock").read_bytes(), 0o644)}
+    members.update({
+        "ferrumdock": (binary.read_bytes(), 0o755),
+        "support-matrix.md": ((ROOT / "docs/release-checklist.md").read_bytes(), 0o644),
+        "kernel-manifest.json": ((ROOT / "kernels/rust-ptx/manifest.json").read_bytes(), 0o644),
+        "Cargo.lock": ((ROOT / "Cargo.lock").read_bytes(), 0o644),
+    })
     packages = [{key: p[key] for key in ("name", "version", "license", "source")}
                 for p in metadata["packages"]]
     manifest = {"schema": "fd-linux-internal-stage-v1", "scope": "internal_validation_only",
@@ -125,12 +125,14 @@ def stage(path):
                               b"Verify with sha256sum -c SHA256SUMS in the extracted directory.\n"
                               b"Run ./ferrumdock doctor --backend cpu or ./ferrumdock --help.\n"
                               b"On an assigned NVIDIA device: ./ferrumdock doctor --backend cuda --smoke.\n"
-                              b"See support-matrix.md for evidence. Public release awaits license review.\n", 0o644)
+                              b"See support-matrix.md for evidence. Public distribution requires FD-013 review.\n", 0o644)
     sums = "".join(f"{hashlib.sha256(data).hexdigest()}  {name}\n"
                    for name, (data, _) in sorted(members.items()))
     members["SHA256SUMS"] = (sums.encode(), 0o644)
     archive(path, members, int(output("git", "show", "-s", "--format=%ct", revision)))
     print(f"{file_digest(path)}  {path}")
+    for blocker in blockers:
+        print(f"FD-013 review: {blocker}", file=sys.stderr)
 
 
 if __name__ == "__main__":

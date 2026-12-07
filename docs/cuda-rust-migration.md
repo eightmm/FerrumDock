@@ -380,6 +380,7 @@ cutover timing. Wave K added `dock --cuda-kernels cpp|rust` and a
 paired CUDA harness. O17 keeps the [example path](../crates/fd-cuda/examples/cr08_rust_vs_cpp_bench.rs)
 for a Rust CUDA and CPU FP64 benchmark.
 Wave L measured all 48 paired host-MC runs (`3ptb`, `1stp`, `1hsg`, `10gs` × seeds `42..44` × `{vina, vinardo}` × `{opt00, opt01}`) on one live RTX PRO 6000 Blackwell GPU ([CR-08 report](../benchmarks/cr08_rust_vs_cpp_report.md), [manifest](../benchmarks/cr08_manifest.json)): Vina 24-run pose-grid evaluation agreed (`<= 1.221e-4`; Vinardo `grid_eval` not enabled in the harness), host-MC geomean wall ratio (`cpp/rust`) was `1.229x–1.265x` (`opt00`) and `0.962x–0.987x` (`opt01`), and supplementary unmatched `GpuMcWorkspace::new_rust` (`WarpPerPose`, no host archive/RMSD) recorded `2.410x–2.733x` median wall ratios over Rust host-MC (`ThreadPerPose`). Matched box-random `local_opt` endpoints differed by up to `197.13` kcal/mol (working hypothesis: FP32 lowering differences such as `ex2.approx.f32`, software `sincos_f32`, and FMA vs CUDA libdevice; intermediate steps/gradients are unlogged; `opt00` `success@2A` `3/12` vs `5/12` Vina, `1/12` vs `4/12` Vinardo; `opt01` `4/12` vs `6/12` Vina, `7/12` vs `4/12` Vinardo). These historical measurements do not establish multi-complex parity. O17 selects
-Rust PTX despite that gap and removes the former C++ sources and PTX. Review
-Apache-2.0 dependency notices and FerrumDock's unresolved distribution-license
-decision before distributing new artifacts.
+Rust PTX despite that gap and removes the former C++ sources and PTX. FerrumDock
+adopted Apache-2.0 for its own code on 2026-12-07. Finalize notices for bundled
+PTX and cuda-oxide before distributing new artifacts.
+[D-015](open-decisions.md#d-015--q-019-resolution) · [Release checklist](release-checklist.md#5-license-provenance-and-dependency-notices)

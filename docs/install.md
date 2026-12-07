@@ -4,8 +4,8 @@ FerrumDock's versioned Linux package is currently for internal validation.
 Obtain the tarball and its SHA-256 from your authorized build or workflow
 run. The workflow uploads artifacts only for a private repository.
 Public repository runs perform the build and reproducibility checks and
-skip upload. Public distribution depends on the project license and
-the FD-013 qualification gates. [Release checklist](release-checklist.md)
+skip upload. Public distribution awaits the remaining FD-013 qualification
+gates. [Release checklist](release-checklist.md)
 
 ## Install from a local archive
 

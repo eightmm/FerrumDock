@@ -138,8 +138,9 @@ Wave I–N also add scoring, chemistry, optimization and research library
 modules plus a standalone Pareto benchmark protocol; these are not additional
 CLI commands. [Integrated module inventory](PROJECT.md#workspace-and-implementation-evidence)
 
-Project licensing remains open (D-015 / Q-019). The workspace sets
-`publish = false`. [Open decisions](docs/open-decisions.md)
+FerrumDock-owned code is Apache-2.0. Third-party material retains its own terms.
+The workspace sets `publish = false`. FD-013 release gates remain open.
+[License](LICENSE) · [Third-party notices](docs/third-party-notices.md) · [D-015 decision](docs/open-decisions.md#d-015--q-019-resolution)
 
 ## Measured on one GPU
 

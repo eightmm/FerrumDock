@@ -1,0 +1,101 @@
+FerrumDock third-party notices
+=============================
+
+The root LICENSE gives the Apache License, Version 2.0 terms for FerrumDock.
+Third-party components retain their own licenses and copyright notices.
+
+Linux Cargo dependencies
+------------------------
+
+Both Linux archive builders generate third-party-licenses.json from locked
+Cargo metadata for x86_64-unknown-linux-gnu. It records dependency names,
+versions, sources, upstream repositories and original license expressions.
+The licenses/ directory in each archive preserves the corresponding upstream
+copyright, license and notice texts from the pinned package sources. Where
+the SPDX expression offers Apache-2.0 as an alternative, FerrumDock uses that
+option and retains any additional terms joined by AND.
+
+Apache Arrow and Parquet (arrow-* and parquet 59.3.3)
+Use the Apache Arrow NOTICE.txt and LICENSE.txt from the pinned crates. The
+arrow-array package carries the chronoutil MIT copyright, credited to Oliver
+Margetts (2020–2022), in NOTICE.txt and its full permission terms in LICENSE-MIT.
+https://github.com/apache/arrow-rs
+https://github.com/olliemath/chronoutil
+
+FlatBuffers Rust runtime (flatbuffers 25.12.19, Apache-2.0)
+Copyright 2018 Google Inc. All rights reserved.
+Copyright 2020 Google Inc. All rights reserved.
+Copyright 2021 Google Inc. All rights reserved.
+The crate's source headers carry these notices. Its registry package omits
+LICENSE. The official repository's LICENSE at v25.12.19 and at the crate's
+recorded source revision 7e163021e59cca4f8e1e35a7c828b5c6b7915953 matches
+FerrumDock's root LICENSE byte for byte. The pinned source has no separate
+NOTICE at the repository root or under rust/flatbuffers.
+https://github.com/google/flatbuffers/blob/7e163021e59cca4f8e1e35a7c828b5c6b7915953/LICENSE
+https://github.com/google/flatbuffers/blob/7e163021e59cca4f8e1e35a7c828b5c6b7915953/rust/flatbuffers/src/lib.rs
+
+Zstandard (zstd 0.13.6, zstd-safe 7.4.2, zstd-sys 2.2.0+zstd.1.6.0)
+Both BSD-3-Clause and BSD-2-Clause apply to zstd-sys. The archives include
+both sets of terms, the Rust wrapper texts, and the bundled libzstd terms
+and Meta Platforms copyright in licenses/.
+https://github.com/gyscos/zstd-rs
+https://github.com/facebook/zstd
+
+MIT and Unicode license texts
+The archives include the pinned MIT texts for bytes, crunchy, libm and
+twox-hash. libm's LICENSE.txt also records its musl libc and CORE-MATH
+provenance. unicode-ident's license files include the Unicode License V3
+copyright and permission notice in addition to the MIT and Apache-2.0 texts.
+
+Bundled Rust PTX
+----------------
+
+The bundled kernels use cuda-device and cuda-repr 0.5.0 from NVIDIA/cuda-rust,
+licensed under Apache-2.0, at revision 32b93c104dc6e6445a9884f8e16f4862f2da951f.
+The isolated device lockfile also pins bytemuck 1.25.2 (Zlib OR Apache-2.0 OR MIT).
+https://github.com/NVIDIA/cuda-rust/tree/32b93c104dc6e6445a9884f8e16f4862f2da951f
+
+TODO (FD-013). Review and reproduce applicable upstream copyright and notice
+texts from the exact pinned NVIDIA checkout for the bundled PTX, including
+cuda-oxide notices where they apply. The pinned checkout was absent at notice
+assembly. Verify the isolated device dependency notices as part of that review.
+
+Scoring and fixture provenance
+------------------------------
+
+AutoDock Vina, The Scripps Research Institute and Forli Lab (Apache-2.0).
+FerrumDock references the mathematical scoring forms, XS/AD4 types and
+parameters at revision bb64e5e26b520569a86360d69248069b5e665b3f.
+https://github.com/forlilab/AutoDock-Vina/tree/bb64e5e26b520569a86360d69248069b5e665b3f
+
+EFF-Dock (Apache-2.0). FerrumScore S0/S1 adapts empirical equations and
+constants from revision bc77b3c126b1d383263bf5e5037ab99e0a3dbf87. The project
+references describe the literature sources for the other parameters.
+https://github.com/eightmm/EFF-Dock/tree/bc77b3c126b1d383263bf5e5037ab99e0a3dbf87
+
+RCSB Protein Data Bank, Worldwide Protein Data Bank and Chemical Component
+Dictionary (CC0 1.0). Prepared benchmark fixtures derive from entries 10GS,
+3PTB, 1STP and 1HSG and components VWW, BEN, BTN and MK1.
+https://www.rcsb.org/pages/policies
+https://creativecommons.org/publicdomain/zero/1.0/
+
+Richardson Lab Top8000 rotamer central values
+--------------------------------------------
+
+FerrumDock executables embed 18 byte-for-byte copies of the Top8000
+rotamer central-value CSV files from the Richardson Lab at Duke University.
+Copyright (c) 2016–2026 David C. Richardson, Jane S. Richardson, and
+contributors. These tables retain the Creative Commons Attribution 4.0
+International license (CC BY 4.0) and are excluded from FerrumDock's
+Apache-2.0 grant. FerrumDock selected and embedded the CSV files without
+editing their contents. Use of these data does not imply endorsement.
+
+Hintze BJ, Lewis SM, Richardson JS, Richardson DC (2016). MolProbity's
+ultimate rotamer-library distributions for model validation. Proteins
+84(9):1177–1189. https://doi.org/10.1002/prot.25039
+https://creativecommons.org/licenses/by/4.0/
+https://github.com/rlabduke/reference_data/tree/7b0c33dd2885380f44c49ede639d84d5e87abad9/Top8000/Top8000_rotamer_central_values
+
+The upstream attribution, license text and per-file hashes of the embedded
+CSV inputs are available in the source tree and release archives at:
+crates/fd-chem/data/rotamers/richardson-top8000-7b0c33dd/

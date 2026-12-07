@@ -576,8 +576,8 @@ are CPU pair references. The standalone latency runner compares prepared
 single complexes, and the FD-010 report uses the single-device per-ligand path.
 The geometry metric is a library reference. Mixed-ligand CUDA MC is available in screen.
 Model selection, trained weights, multi-complex matched-quality parity for
-opt-in `--resident-mc` and mixed-ligand search, project license
-and release packaging remain open. [External latency runner](external-benchmark-runner.md),
+opt-in `--resident-mc` and mixed-ligand search, and FD-013 release
+qualification remain open. [External latency runner](external-benchmark-runner.md),
 [Heterogeneous packing](device-resident-search-next.md),
 [Geometry reference](geometry-aware-optimizer.md), [Verified environments](release-checklist.md)
 

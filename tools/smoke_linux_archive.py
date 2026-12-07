@@ -18,21 +18,26 @@ from stage_linux import FIXTURE, SYSTEM_LIBS, check_fixture_score, file_digest
 def prepare(archive, root):
     binary = root / "ferrumdock"
     with tarfile.open(archive, "r:gz") as src:
-        # Extract only expected regular-file bytes, never archive paths or links.
-        for name in ("ferrumdock", "provenance.json", "SHA256SUMS"):
-            if not src.getmember(name).isfile():
-                raise ValueError(f"missing regular file {name}")
-        binary.write_bytes(src.extractfile("ferrumdock").read())
-        manifest = json.load(src.extractfile("provenance.json"))
-        checksums = src.extractfile("SHA256SUMS").read().decode().splitlines()
-        for member in src.getmembers():
+        # Read expected regular-file bytes, never archive paths or links.
+        entries = src.getmembers()
+        names = {member.name for member in entries}
+        if len(names) != len(entries) or any(not member.isfile() for member in entries):
+            raise ValueError("archive must contain unique regular-file members")
+        required = {"ferrumdock", "provenance.json", "SHA256SUMS", "LICENSE",
+                    "THIRD_PARTY_NOTICES", "third-party-licenses.json"}
+        if required - names:
+            raise ValueError(f"missing archive members: {', '.join(sorted(required - names))}")
+        checksums = src.extractfile("SHA256SUMS").read().decode("ascii").splitlines()
+        expected = []
+        for member in entries:
             if member.name == "SHA256SUMS":
                 continue
-            if not member.isfile():
-                raise ValueError(f"unexpected non-file member {member.name}")
             digest = hashlib.sha256(src.extractfile(member).read()).hexdigest()
-            if f"{digest}  {member.name}" not in checksums:
-                raise ValueError(f"checksum mismatch for {member.name}")
+            expected.append(f"{digest}  {member.name}")
+        if sorted(checksums) != sorted(expected):
+            raise ValueError("archive members differ from SHA256SUMS")
+        binary.write_bytes(src.extractfile("ferrumdock").read())
+        manifest = json.load(src.extractfile("provenance.json"))
     if manifest["binary_sha256"] != file_digest(binary):
         raise ValueError("binary differs from staging provenance")
     binary.chmod(0o555)
