@@ -14,6 +14,11 @@
 //! `batch_manifest.json` are written even when tasks fail; the exit code is 0
 //! only if every task completed, else 1.
 
+#[path = "journal.rs"]
+mod journal;
+#[path = "screen_journal.rs"]
+mod screen_journal;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::fs;
@@ -69,7 +74,7 @@ const MANIFEST_SCHEMA: &str = "fd-screen-manifest-v1";
 pub(crate) enum Json {
     Null,
     /// Accepted by the parser; no manifest field takes a boolean.
-    Bool,
+    Bool(bool),
     /// Integer token that fits `u64`, kept exact (no `f64` rounding).
     Uint(u64),
     Num(f64),
@@ -163,8 +168,8 @@ impl JsonParser<'_> {
                 }
             }
             Some(b'"') => Ok(Json::Str(self.string()?)),
-            Some(b't') => self.literal("true", Json::Bool),
-            Some(b'f') => self.literal("false", Json::Bool),
+            Some(b't') => self.literal("true", Json::Bool(true)),
+            Some(b'f') => self.literal("false", Json::Bool(false)),
             Some(b'n') => self.literal("null", Json::Null),
             Some(b'-' | b'0'..=b'9') => {
                 let start = self.pos;
@@ -394,6 +399,10 @@ struct ScreenArgs {
     host_budget_bytes: u64,
     device_budget_bytes: u64,
     overwrite: bool,
+    resume: bool,
+    shard_index: usize,
+    shard_count: usize,
+    journal: Option<screen_journal::Shared>,
 }
 
 impl ScreenArgs {
@@ -442,6 +451,8 @@ pub(crate) fn parse_device_ordinals(raw: &str, cuda: bool) -> Result<Vec<i32>, (
 fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
     let valued = [
         "--manifest",
+        "--shard-index",
+        "--shard-count",
         "--out-dir",
         "--preset",
         "--backend",
@@ -472,6 +483,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
     let mut resident_mc = false;
     let mut ragged_mc = false;
     let mut overwrite = false;
+    let mut resume = false;
     let mut prep_prefetch = false;
     let mut output_worker = false;
     let mut items = args.iter();
@@ -481,6 +493,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             || (key == "--ragged-mc" && ragged_mc)
             || values.contains_key(key)
             || (key == "--overwrite" && overwrite)
+            || (key == "--resume" && resume)
             || (key == "--prep-prefetch" && prep_prefetch)
             || (key == "--output-worker" && output_worker)
         {
@@ -494,6 +507,8 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             ragged_mc = true;
         } else if key == "--overwrite" {
             overwrite = true;
+        } else if key == "--resume" {
+            resume = true;
         } else if key == "--prep-prefetch" {
             prep_prefetch = true;
         } else if key == "--output-worker" {
@@ -682,6 +697,35 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
                 .ok_or_else(|| usage_err(format!("{flag} requires positive MiB without overflow"))),
         }
     };
+    let (shard_index, shard_count) =
+        match (values.get("--shard-index"), values.get("--shard-count")) {
+            (None, None) => (0, 1),
+            (Some(index), Some(count)) => {
+                let index: usize = index
+                    .parse()
+                    .map_err(|_| usage_err("--shard-index requires a nonnegative integer"))?;
+                let count: usize = count
+                    .parse()
+                    .map_err(|_| usage_err("--shard-count requires a positive integer"))?;
+                if index >= count || count > MAX_TASKS {
+                    return Err(usage_err(format!(
+                        "shard requires 0 <= index < count <= {MAX_TASKS}"
+                    )));
+                }
+                resume = true;
+                (index, count)
+            }
+            _ => {
+                return Err(usage_err(
+                    "--shard-index and --shard-count must be specified together",
+                ))
+            }
+        };
+    if overwrite && resume {
+        return Err(usage_err(
+            "--overwrite and resumable screening are mutually exclusive",
+        ));
+    }
     Ok(ScreenArgs {
         manifest: values
             .get("--manifest")
@@ -741,6 +785,10 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         host_budget_bytes: budget("--host-budget-mib", HOST_BUDGET_BYTES)?,
         device_budget_bytes: budget("--device-budget-mib", DEVICE_BUDGET_BYTES)?,
         overwrite,
+        resume,
+        shard_index,
+        shard_count,
+        journal: None,
     })
 }
 
@@ -749,6 +797,9 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
 #[derive(Clone)]
 struct TaskDef {
     id: String,
+    ordinal: usize,
+    journal_attempt: usize,
+    input_identity: Option<fd_optim::cache::Digest256>,
     dock: DockArgs,
 }
 
@@ -1035,7 +1086,13 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
         };
         checked_effort_for_backend(dock.backend, dock.exhaustiveness, check_steps, check_evals)
             .map_err(|(code, message)| (code, format!("task '{id}': {message}")))?;
-        tasks.push(TaskDef { id, dock });
+        tasks.push(TaskDef {
+            id,
+            dock,
+            ordinal: index,
+            journal_attempt: 0,
+            input_identity: None,
+        });
     }
     Ok(tasks)
 }
@@ -1419,6 +1476,17 @@ fn prepare_one(index: usize, def: &TaskDef, ragged: bool) -> PreparedInput {
     (result, start.elapsed().as_secs_f64() * 1000.0)
 }
 
+fn prepare_checked(
+    index: usize,
+    def: &TaskDef,
+    ragged: bool,
+) -> Result<PreparedInput, (u8, String)> {
+    screen_journal::verify_inputs(def)?;
+    let prepared = prepare_one(index, def, ragged);
+    screen_journal::verify_inputs(def)?;
+    Ok(prepared)
+}
+
 fn drive(
     cfg: &ScreenArgs,
     tasks: &[TaskDef],
@@ -1445,7 +1513,7 @@ fn drive_cached(
 ) -> Result<Outcome, (u8, String)> {
     if !cfg.prep_prefetch {
         return drive_with_preparer(cfg, tasks, session, cache, |index, _| {
-            Ok(Some(prepare_one(index, &tasks[index], cfg.ragged_mc)))
+            prepare_checked(index, &tasks[index], cfg.ragged_mc).map(Some)
         });
     }
 
@@ -1453,11 +1521,11 @@ fn drive_cached(
     // The producer never owns a CUDA context or a device buffer. Drop the
     // receiver before joining so an early runtime error cannot strand send().
     std::thread::scope(|scope| {
-        let (sender, receiver) = sync_channel::<(usize, PreparedInput)>(0);
+        let (sender, receiver) = sync_channel::<(usize, Result<PreparedInput, (u8, String)>)>(0);
         let worker = scope.spawn(move || {
             for (index, task) in tasks.iter().enumerate() {
                 if sender
-                    .send((index, prepare_one(index, task, cfg.ragged_mc)))
+                    .send((index, prepare_checked(index, task, cfg.ragged_mc)))
                     .is_err()
                 {
                     return;
@@ -1483,7 +1551,7 @@ fn drive_cached(
                     "preparation worker returned an unexpected task ID",
                 ));
             }
-            Ok(Some(next.1))
+            next.1.map(Some)
         });
         drop(receiver);
         worker
@@ -1677,6 +1745,7 @@ impl OutputQueue {
         &mut self,
         pipeline: &mut StreamingPipeline,
         records: &mut [Option<TaskRecord>],
+        context: (&ScreenArgs, &[TaskDef]),
         wait: bool,
     ) -> Result<bool, (u8, String)> {
         let mut progressed = false;
@@ -1707,10 +1776,13 @@ impl OutputQueue {
             {
                 return Err(exec_err("stale or duplicate output acknowledgement"));
             }
+            let (cfg, tasks) = context;
+            let record =
+                screen_journal::commit(cfg, &tasks[index], ack.record, journal_device(cfg))?;
             pipeline
                 .finish_write(ack.attempt.id, ack.attempt.attempt, ack.status)
                 .map_err(|e| exec_err(format!("streaming pipeline finish_write: {e}")))?;
-            records[index] = Some(ack.record);
+            records[index] = Some(record);
             progressed = true;
         }
         Ok(progressed)
@@ -1754,6 +1826,10 @@ fn drive_with_preparer(
             .map_err(|_| exec_err("output worker panicked"))?;
         result
     })
+}
+
+fn journal_device(cfg: &ScreenArgs) -> Option<i32> {
+    (cfg.backend == BackendKind::Cuda).then_some(cfg.device_ordinal)
 }
 
 fn drive_loop(
@@ -1824,7 +1900,7 @@ fn drive_loop(
     let mut idle_rounds = 0;
 
     loop {
-        let mut progress = writer.drain(&mut pipeline, &mut records, false)?;
+        let mut progress = writer.drain(&mut pipeline, &mut records, (cfg, tasks), false)?;
 
         // A. Admit and prepare tasks while credits remain. At most
         // `max_inflight` prepared payloads are ever held.
@@ -1834,6 +1910,7 @@ fn drive_loop(
             };
             // Do not wait for the next preparation when admitted work can
             // already make progress. Keep the same manifest/task order.
+            screen_journal::intent(cfg, &tasks[index])?;
             let prepared = match deferred.take() {
                 Some(prepared) => prepared,
                 None => match prepare_next(index, live.is_empty())? {
@@ -1867,7 +1944,12 @@ fn drive_loop(
                         TaskRecord::failed(&def.id, "preparation", message, Cache::None);
                     record.prepare_ms = prep_elapsed_ms;
                     record.total_ms = prep_elapsed_ms;
-                    records[index] = Some(record);
+                    records[index] = Some(screen_journal::commit(
+                        cfg,
+                        &tasks[index],
+                        record,
+                        journal_device(cfg),
+                    )?);
                 }
                 Ok((prepared, key, grid_bytes, spec)) => {
                     let ligand_atoms = prepared.ligand_atom_count();
@@ -1904,7 +1986,12 @@ fn drive_loop(
                                 record.ligand_bucket = ligand_bucket;
                                 record.prepare_ms = prepare_ms;
                                 record.total_ms = prepare_ms;
-                                records[index] = Some(record);
+                                records[index] = Some(screen_journal::commit(
+                                    cfg,
+                                    &tasks[index],
+                                    record,
+                                    journal_device(cfg),
+                                )?);
                             } else {
                                 deferred =
                                     Some((Ok((prepared, key, grid_bytes, spec)), prep_elapsed_ms));
@@ -1945,7 +2032,12 @@ fn drive_loop(
                     record.status = "cancelled";
                     record.failure_kind = "cancelled";
                 }
-                records[index] = Some(record);
+                records[index] = Some(screen_journal::commit(
+                    cfg,
+                    &tasks[index],
+                    record,
+                    journal_device(cfg),
+                )?);
             }
         }
 
@@ -2139,17 +2231,22 @@ fn drive_loop(
                                     let entry = &live[&index];
                                     let search_ms =
                                         failure.search_ms.max(wave_elapsed_ms * wave_inv);
-                                    records[index] = Some(make_failed_record(
-                                        &tasks[index].id,
-                                        entry.ligand_atoms,
-                                        entry.torsions,
-                                        &entry.ligand_bucket,
-                                        entry.prepared.prepare_ms(),
-                                        cache,
-                                        task_charge,
-                                        search_ms,
-                                        &failure,
-                                    ));
+                                    records[index] = Some(screen_journal::commit(
+                                        cfg,
+                                        &tasks[index],
+                                        make_failed_record(
+                                            &tasks[index].id,
+                                            entry.ligand_atoms,
+                                            entry.torsions,
+                                            &entry.ligand_bucket,
+                                            entry.prepared.prepare_ms(),
+                                            cache,
+                                            task_charge,
+                                            search_ms,
+                                            &failure,
+                                        ),
+                                        journal_device(cfg),
+                                    )?);
                                     per_ticket_acks[g.ticket_pos].push((
                                         attempt.id,
                                         attempt.attempt,
@@ -2194,17 +2291,22 @@ fn drive_loop(
                                     let search_ms = failure
                                         .search_ms
                                         .max(search_start.elapsed().as_secs_f64() * 1000.0);
-                                    records[index] = Some(make_failed_record(
-                                        &tasks[index].id,
-                                        entry.ligand_atoms,
-                                        entry.torsions,
-                                        &entry.ligand_bucket,
-                                        entry.prepared.prepare_ms(),
-                                        cache,
-                                        charge,
-                                        search_ms,
-                                        &failure,
-                                    ));
+                                    records[index] = Some(screen_journal::commit(
+                                        cfg,
+                                        &tasks[index],
+                                        make_failed_record(
+                                            &tasks[index].id,
+                                            entry.ligand_atoms,
+                                            entry.torsions,
+                                            &entry.ligand_bucket,
+                                            entry.prepared.prepare_ms(),
+                                            cache,
+                                            charge,
+                                            search_ms,
+                                            &failure,
+                                        ),
+                                        journal_device(cfg),
+                                    )?);
                                     per_ticket_acks[g.ticket_pos].push((
                                         attempt.id,
                                         attempt.attempt,
@@ -2304,17 +2406,22 @@ fn drive_loop(
                                     }
                                     Err(failure) => {
                                         let entry = &live[&index];
-                                        records[index] = Some(make_failed_record(
-                                            &tasks[index].id,
-                                            entry.ligand_atoms,
-                                            entry.torsions,
-                                            &entry.ligand_bucket,
-                                            entry.prepared.prepare_ms(),
-                                            cache,
-                                            task_charge,
-                                            failure.search_ms.max(search_ms * inv),
-                                            &failure,
-                                        ));
+                                        records[index] = Some(screen_journal::commit(
+                                            cfg,
+                                            &tasks[index],
+                                            make_failed_record(
+                                                &tasks[index].id,
+                                                entry.ligand_atoms,
+                                                entry.torsions,
+                                                &entry.ligand_bucket,
+                                                entry.prepared.prepare_ms(),
+                                                cache,
+                                                task_charge,
+                                                failure.search_ms.max(search_ms * inv),
+                                                &failure,
+                                            ),
+                                            journal_device(cfg),
+                                        )?);
                                         per_ticket_acks[ticket_pos].push((
                                             attempt.id,
                                             attempt.attempt,
@@ -2359,17 +2466,22 @@ fn drive_loop(
                                 let search_ms = failure
                                     .search_ms
                                     .max(search_start.elapsed().as_secs_f64() * 1000.0);
-                                records[index] = Some(make_failed_record(
-                                    &tasks[index].id,
-                                    entry.ligand_atoms,
-                                    entry.torsions,
-                                    &entry.ligand_bucket,
-                                    entry.prepared.prepare_ms(),
-                                    cache,
-                                    charge,
-                                    search_ms,
-                                    &failure,
-                                ));
+                                records[index] = Some(screen_journal::commit(
+                                    cfg,
+                                    &tasks[index],
+                                    make_failed_record(
+                                        &tasks[index].id,
+                                        entry.ligand_atoms,
+                                        entry.torsions,
+                                        &entry.ligand_bucket,
+                                        entry.prepared.prepare_ms(),
+                                        cache,
+                                        charge,
+                                        search_ms,
+                                        &failure,
+                                    ),
+                                    journal_device(cfg),
+                                )?);
                                 per_ticket_acks[ticket_pos].push((
                                     attempt.id,
                                     attempt.attempt,
@@ -2396,6 +2508,7 @@ fn drive_loop(
                     let entry = live
                         .remove(&index)
                         .ok_or_else(|| exec_err("missing prepared payload for output ticket"))?;
+                    screen_journal::observe(cfg, &tasks[index], run.total_evaluations())?;
                     writer.submit(WriteJob {
                         attempt,
                         id: tasks[index].id.clone(),
@@ -2411,7 +2524,7 @@ fn drive_loop(
                         refine_selection: cfg.refine_selection,
                     })?;
                 }
-                progress |= writer.drain(&mut pipeline, &mut records, false)?;
+                progress |= writer.drain(&mut pipeline, &mut records, (cfg, tasks), false)?;
                 let done: Vec<usize> = live
                     .keys()
                     .copied()
@@ -2525,7 +2638,7 @@ fn drive_loop(
         }
         // A slow writer is backpressure, not a scheduler stall.
         if !progress && writer.len() > 0 {
-            progress |= writer.drain(&mut pipeline, &mut records, true)?;
+            progress |= writer.drain(&mut pipeline, &mut records, (cfg, tasks), true)?;
         }
         if progress {
             idle_rounds = 0;
@@ -2535,13 +2648,19 @@ fn drive_loop(
                 pipeline.cancel();
                 for (index, record) in records.iter_mut().enumerate() {
                     if record.is_none() {
-                        *record = Some(TaskRecord {
+                        let cancelled = TaskRecord {
                             status: "cancelled",
                             failure_kind: "cancelled",
                             message: "scheduler made no progress and cancelled the batch"
                                 .to_owned(),
                             ..TaskRecord::failed(&tasks[index].id, "cancelled", "", Cache::None)
-                        });
+                        };
+                        *record = Some(screen_journal::commit(
+                            cfg,
+                            &tasks[index],
+                            cancelled,
+                            journal_device(cfg),
+                        )?);
                     }
                 }
                 live.clear();
@@ -3538,8 +3657,48 @@ fn read_manifest_bounded<R: std::io::Read>(
         .map_err(|e| usage_err(format!("cannot read {label} as UTF-8 text: {e}")))
 }
 
+fn check_legacy_output(
+    cfg: &ScreenArgs,
+    root: &Path,
+    tasks: &[TaskDef],
+) -> Result<(), (u8, String)> {
+    if journal::is_journal_root(root).map_err(exec_err)? {
+        return Err(usage_err(
+            "screen journal root requires --resume and cannot be overwritten",
+        ));
+    }
+    check_output_dir_writable(
+        root,
+        &["batch_summary.tsv", "batch_manifest.json"],
+        cfg.overwrite,
+    )
+    .map_err(|e| usage_err(e.to_string()))?;
+    for task in tasks {
+        check_output_dir_writable(
+            Path::new(&task.dock.out_dir),
+            &TASK_ARTIFACTS,
+            cfg.overwrite,
+        )
+        .map_err(|e| usage_err(e.to_string()))?;
+    }
+    Ok(())
+}
+
+fn recovered_result(failed: usize, total: usize) -> Result<(), (u8, String)> {
+    println!("Verified finalized screen journal for {total} tasks");
+    if failed > 0 {
+        return Err(exec_err(format!(
+            "{failed} of {total} tasks did not complete; see batch_summary.tsv"
+        )));
+    }
+    Ok(())
+}
+
 pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     let started = Instant::now();
+    if args.iter().any(|arg| arg == "--merge-shards") {
+        return screen_journal::merge_args(args);
+    }
     let mut cfg = parse_args(args)?;
     let manifest_path = PathBuf::from(&cfg.manifest);
     let file = fs::File::open(&manifest_path)
@@ -3557,31 +3716,71 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
-    let tasks = parse_manifest(&text, &base, &cfg)?;
+    let mut tasks = parse_manifest(&text, &base, &cfg)?;
     cfg.configure_output_worker(
         tasks.len(),
         std::thread::available_parallelism().map_or(1, usize::from),
     );
 
-    // Overwrite protection for every artifact before any task runs.
-    let out_dir = Path::new(&cfg.out_dir);
-    check_output_dir_writable(
-        out_dir,
-        &["batch_summary.tsv", "batch_manifest.json"],
-        cfg.overwrite,
-    )
-    .map_err(|e| usage_err(e.to_string()))?;
-    for def in &tasks {
-        check_output_dir_writable(Path::new(&def.dock.out_dir), &TASK_ARTIFACTS, cfg.overwrite)
-            .map_err(|e| usage_err(e.to_string()))?;
+    if cfg.devices.len() > 1 && cfg.host_budget_bytes / (cfg.devices.len() as u64) < 1024 * 1024 {
+        return Err(usage_err(
+            "host budget must provide at least one MiB per selected device",
+        ));
     }
 
-    if cfg.backend == BackendKind::Cuda && cfg.devices.len() > 1 {
-        if cfg.host_budget_bytes / (cfg.devices.len() as u64) < 1024 * 1024 {
-            return Err(usage_err(
-                "host budget must provide at least one MiB per selected device",
-            ));
+    let out_dir = PathBuf::from(&cfg.out_dir);
+    let mut restored = BTreeMap::new();
+    let pending = if cfg.resume {
+        let plan = screen_journal::plan(&cfg, &mut tasks)?;
+        let mut indices =
+            fd_optim::slurm_shard::shard_indices(tasks.len(), cfg.shard_count, cfg.shard_index)
+                .map_err(|e| usage_err(e.to_string()))?
+                .peekable();
+        tasks.retain(|task| {
+            if indices.peek() != Some(&task.ordinal) {
+                return false;
+            }
+            indices.next();
+            true
+        });
+        let expected: Vec<_> = tasks
+            .iter()
+            .map(|task| (task.ordinal, task.id.as_str()))
+            .collect();
+        let journal = journal::Journal::open(&out_dir, &plan, &expected).map_err(exec_err)?;
+        if let Some(failed) = journal.recover_batch().map_err(exec_err)? {
+            return recovered_result(failed, tasks.len());
         }
+        let mut pending = Vec::new();
+        for task in &tasks {
+            if let Some(terminal) = journal.terminal(task.ordinal) {
+                restored.insert(
+                    task.ordinal,
+                    screen_journal::decode(terminal).map_err(exec_err)?,
+                );
+            } else {
+                let mut task = task.clone();
+                task.journal_attempt = journal.next_attempt(task.ordinal);
+                task.dock.out_dir = journal
+                    .stage_path(task.ordinal, task.journal_attempt)
+                    .to_string_lossy()
+                    .into_owned();
+                pending.push(task);
+            }
+        }
+        cfg.journal = Some(std::sync::Arc::new(std::sync::Mutex::new(journal)));
+        pending
+    } else {
+        check_legacy_output(&cfg, &out_dir, &tasks)?;
+        Vec::new()
+    };
+    let pending = if cfg.resume {
+        pending.as_slice()
+    } else {
+        tasks.as_slice()
+    };
+
+    if !pending.is_empty() && cfg.backend == BackendKind::Cuda && cfg.devices.len() > 1 {
         let visible = probe_cuda_devices()
             .map_err(|error| exec_err(format!("CUDA device discovery failed: {error}")))?;
         for &ordinal in &cfg.devices {
@@ -3591,6 +3790,7 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         }
     }
     let session = match cfg.backend {
+        _ if pending.is_empty() => None,
         BackendKind::Cpu => None,
         BackendKind::Cuda if cfg.devices.len() > 1 => None,
         BackendKind::Cuda => Some(CudaSession::new(cfg.device_ordinal).map_err(|err| {
@@ -3601,35 +3801,113 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         })?),
     };
 
-    // Only now (writable checks and CUDA init passed) invalidate prior-run
-    // artifacts, so a failed or no-pose task cannot leave a stale completion.
+    // A legacy run shares the same root exclusion as a journaled run. The
+    // first check above preserves usage-error precedence over CUDA discovery.
+    let _legacy_run = if cfg.resume {
+        None
+    } else {
+        let guard = journal::lock_legacy(&out_dir).map_err(exec_err)?;
+        check_legacy_output(&cfg, &out_dir, &tasks)?;
+        guard
+    };
+
+    // A failed or no-pose task must never leave a stale completion.
     if cfg.overwrite {
-        remove_stale_artifacts(out_dir, &["batch_manifest.json", "batch_summary.tsv"])?;
+        remove_stale_artifacts(&out_dir, &["batch_manifest.json", "batch_summary.tsv"])?;
         for def in &tasks {
             remove_stale_artifacts(Path::new(&def.dock.out_dir), &TASK_ARTIFACTS)?;
         }
     }
 
-    let outcome = if cfg.devices.len() > 1 {
+    let mut outcome = if pending.is_empty() {
+        Outcome {
+            records: Vec::new(),
+            assigned_devices: Vec::new(),
+            stats: Stats::default(),
+            credits_released: true,
+            drained: true,
+        }
+    } else if cfg.devices.len() > 1 {
         match cfg.partition {
-            PartitionMode::Static => drive_multi(&cfg, &tasks)?,
-            PartitionMode::WorkQueue => drive_dynamic(&cfg, &tasks, |ordinal| {
+            PartitionMode::Static => drive_multi(&cfg, pending)?,
+            PartitionMode::WorkQueue => drive_dynamic(&cfg, pending, |ordinal| {
                 CudaSession::new(ordinal)
                     .map(Some)
                     .map_err(|e| e.to_string())
             })?,
         }
     } else {
-        drive(&cfg, &tasks, session.as_ref())?
+        drive(&cfg, pending, session.as_ref())?
     };
+    let reused = restored.len();
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
-    let telemetry = summarize_telemetry(&outcome, total_ms);
+    let invocation_rates = (reused > 0).then(|| {
+        let completed = outcome
+            .records
+            .iter()
+            .filter(|r| r.status == "completed")
+            .count();
+        let evaluations = outcome
+            .records
+            .iter()
+            .map(|r| r.total_evaluations)
+            .sum::<usize>();
+        let accounted_ms = outcome
+            .records
+            .iter()
+            .map(|r| finite(r.total_ms))
+            .sum::<f64>()
+            + finite(outcome.stats.grid_build_failed_ms);
+        (completed, evaluations, accounted_ms)
+    });
+    if cfg.resume {
+        for ((def, record), device) in pending
+            .iter()
+            .zip(outcome.records.drain(..))
+            .zip(outcome.assigned_devices.drain(..))
+        {
+            let record = screen_journal::commit(&cfg, def, record, device)?;
+            restored.insert(def.ordinal, (record, device));
+        }
+        if restored.len() != tasks.len() {
+            return Err(exec_err(
+                "journal outcome does not cover the expected task plan",
+            ));
+        }
+        (outcome.records, outcome.assigned_devices) = restored.into_values().unzip();
+    }
+    let mut telemetry = summarize_telemetry(&outcome, total_ms);
+    if let Some((completed, evaluations, accounted_ms)) = invocation_rates {
+        let elapsed_seconds = total_ms / 1000.0;
+        telemetry.throughput_tasks_per_sec = completed as f64 / elapsed_seconds;
+        telemetry.throughput_evaluations_per_sec = evaluations as f64 / elapsed_seconds;
+        telemetry.pipeline_overhead_ms = (total_ms - accounted_ms).max(0.0);
+    }
     let summary = format_summary_tsv(&tasks, &outcome.records);
-    let batch = format_batch_json(&cfg, &tasks, &outcome, &telemetry, total_ms);
-    write_atomic_artifact(out_dir, "batch_summary.tsv", "tsv", summary.as_bytes())
-        .map_err(exec_err)?;
-    write_atomic_artifact(out_dir, "batch_manifest.json", "json", batch.as_bytes())
-        .map_err(exec_err)?;
+    let mut batch = format_batch_json(&cfg, &tasks, &outcome, &telemetry, total_ms);
+    if let Some(shared) = &cfg.journal {
+        let mut journal = shared
+            .lock()
+            .map_err(|_| exec_err("screen journal coordinator failed"))?;
+        let failed = outcome
+            .records
+            .iter()
+            .filter(|r| r.status != "completed")
+            .count();
+        batch.insert_str(
+            2,
+            &format!(
+                "  \"journal\": {},\n  \"verified_tasks_reused\": {reused},\n",
+                journal.batch_binding()
+            ),
+        );
+        journal.finish(&summary, &batch, failed).map_err(exec_err)?;
+    } else {
+        write_atomic_artifact(&out_dir, "batch_summary.tsv", "tsv", summary.as_bytes())
+            .map_err(exec_err)?;
+        write_atomic_artifact(&out_dir, "batch_manifest.json", "json", batch.as_bytes())
+            .map_err(exec_err)?;
+    }
 
     let completed = outcome
         .records
@@ -3730,6 +4008,70 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
 mod tests {
     use super::*;
     use crate::dock::checked_effort;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interrupted_screen_reuses_a_durable_commit_and_retries_an_uncommitted_task() {
+        let dir =
+            std::env::temp_dir().join(format!("fd-screen-journal-replay-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let fixture = format!(
+            "{}/../../fixtures/pdb_complexes/3ptb",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let manifest = dir.join("request.json");
+        let entries = ["first", "second"].map(|id| format!(
+            r#"{{"task_id":"{id}","receptor":"{fixture}/receptor.fdmol","ligand":"{fixture}/ligand.fdmol","box_json":"{fixture}/box.json"}}"#
+        ));
+        fs::write(&manifest, format!("[{}]", entries.join(","))).unwrap();
+        let output = dir.join("out");
+        let args = [
+            "--manifest",
+            manifest.to_str().unwrap(),
+            "--out-dir",
+            output.to_str().unwrap(),
+            "--resume",
+            "--output-worker",
+            "--exhaustiveness",
+            "2",
+            "--mc-steps",
+            "3",
+            "--local-evals",
+            "32",
+            "--spacing",
+            "1",
+            "--cpu-threads",
+            "1",
+            "--num-modes",
+            "1",
+        ]
+        .map(str::to_owned);
+        journal::FAIL_AT.with(|point| point.set(Some("after_commit")));
+        let failure = run(&args).unwrap_err();
+        assert!(failure.1.contains("after_commit"), "{failure:?}");
+        assert!(!output.join("batch_manifest.json").exists());
+        let committed_poses = fs::read(output.join("tasks/first/poses.pdbqt")).unwrap();
+        let prefix = fs::read(output.join("journal.jsonl")).unwrap();
+        run(&args).unwrap();
+        let ledger = fs::read(output.join("journal.jsonl")).unwrap();
+        assert!(ledger.starts_with(&prefix));
+        assert_eq!(
+            fs::read(output.join("tasks/first/poses.pdbqt")).unwrap(),
+            committed_poses
+        );
+        let summary = fs::read_to_string(output.join("batch_summary.tsv")).unwrap();
+        let ids: Vec<_> = summary
+            .lines()
+            .skip(1)
+            .map(|line| line.split('\t').next().unwrap())
+            .collect();
+        assert_eq!(ids, ["first", "second"]);
+        let events = String::from_utf8(ledger).unwrap();
+        assert_eq!(events.matches(r#""kind":"committed""#).count(), 2);
+        let report = fs::read_to_string(output.join("batch_manifest.json")).unwrap();
+        assert!(report.contains(r#""verified_tasks_reused": 1"#));
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn dynamic_windows_keep_manifest_identity_and_worker_cache_after_device_init_failure() {

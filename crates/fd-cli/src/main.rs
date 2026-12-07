@@ -119,7 +119,9 @@ const SCREEN_USAGE: &str = "  ferrumdock screen --manifest PATH --out-dir DIR [-
                   [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N]
                   [--spacing ANGSTROM] [--refine-direct none|rescore|minimize] [--refine-top-k N]
                   [--device-ordinal N | --devices N[,N...]]
-                  [--host-budget-mib N] [--device-budget-mib N] [--overwrite]
+                  [--host-budget-mib N] [--device-budget-mib N]
+                  [--shard-index N --shard-count N] [--resume | --overwrite]
+  ferrumdock screen --merge-shards ROOT[,ROOT...] --out-dir DIR
 ";
 
 const DOCK_DESCRIPTION: &str =
@@ -150,7 +152,9 @@ const SCREEN_DESCRIPTION: &str =
 grids. CUDA groups compatible tasks within the available workspace. Per-task
 manifests record the actual execution path. Memory budgets are nominal MiB.
 Find per-task outputs under tasks/<task_id>/ and batch results in
-batch_summary.tsv and batch_manifest.json. Exit 0 means all tasks completed,
+batch_summary.tsv and batch_manifest.json. On Linux, use --resume to start a
+journaled run or recover a matching run. --merge-shards combines completed
+journaled shards in manifest order. Exit 0 means all tasks completed,
 exit 1 indicates an execution failure and exit 2 indicates a usage error.
 ";
 

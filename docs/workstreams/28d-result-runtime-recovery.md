@@ -122,3 +122,30 @@ global catalog, database service or multi-node scheduler.
 WS28-D coordinates #25/#30/#53 and does not replace them. No default output
 cutover until E acceptance; implementation PRs should stack on landed
 dependencies. No GPU job submission or production filesystem tests here.
+
+
+## Evidence on the screening task journal
+
+The task/chunk slice uses the existing screen scheduler and legacy task artifacts.
+Opt-in `screen --resume` binds the effective request, executable, kernel and
+prepared input digests. One root coordinator records a hash-chained intent and
+observed effort per attempt, seals the terminal row and immutable artifact
+digests, publishes without replacement, and syncs the commit before output
+acknowledgement. A verified committed terminal record is never run again in
+the same root. Explicit recovery of interrupted work creates a fresh attempt
+and preserves known observations and unknown effort.
+
+The Linux CPU regression lane exercises subprocess termination before and after
+intent, search observation, staging, seal, task publication and commit, and
+around batch finalization and publication. It verifies one terminal row per
+task, recovery of prior commits, an incomplete trailing record, mismatched
+requests, corrupt artifacts and no-clobber behavior. Independent modulo
+shards use `fd_optim::slurm_shard`; offline reconciliation checks scoped task
+coverage and produces one original-order ledger with origin run lineage.
+The CLI tests compare reconciled task scores and pose bytes with a single CPU run.
+
+Remaining gates include canonical Parquet sink integration and credit accounting
+for its staged groups, bounded reconciliation for million-task and larger
+workloads, production filesystem and live GPU/Slurm recovery qualification.
+Task restart saves no mid-search state.
+[Screen recovery and shard merge](../cli-and-artifacts.md#resumable-screening-and-independent-slurm-shards)

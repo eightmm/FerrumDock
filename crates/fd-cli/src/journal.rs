@@ -1,0 +1,1411 @@
+//! Coordinator for task commits and recoverable batch publication.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use fd_optim::cache::{sha256, sha256_reader, Digest256};
+use fd_optim::slurm_shard::{merge_shards, ShardOutput, ShardRow};
+
+use super::{json_escape, parse_json, valid_task_id, Json, MAX_TASKS, TASK_ARTIFACTS};
+
+const JOURNAL: &str = "journal.jsonl";
+const PRIVATE: &str = ".screen-journal";
+const SCHEMA: &str = "fd-screen-journal-v1";
+const ZERO: Digest256 = Digest256::from_bytes([0; 32]);
+const LIMIT: u64 = 1024 * 1024;
+const BATCH_FILES: [&str; 2] = ["batch_summary.tsv", "batch_manifest.json"];
+
+type Result<T> = std::result::Result<T, String>;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_AT: std::cell::Cell<Option<&'static str>> = const {
+        std::cell::Cell::new(None)
+    };
+}
+
+fn boundary(_name: &str) -> Result<()> {
+    #[cfg(all(test, target_os = "linux"))]
+    if std::env::var_os("FD_TEST_SCREEN_JOURNAL_CRASH").is_some_and(|point| point == _name) {
+        std::process::exit(91);
+    }
+    #[cfg(test)]
+    if FAIL_AT.with(|point| point.get() == Some(_name)) {
+        FAIL_AT.with(|point| point.set(None));
+        return Err(format!("interrupted at {_name}"));
+    }
+    Ok(())
+}
+
+fn fs_error(path: &Path, e: impl std::fmt::Display) -> String {
+    format!("{}: {e}", path.display())
+}
+
+#[cfg(target_os = "linux")]
+fn open_regular(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+    use rustix::fs::OFlags;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = options
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_regular(path: &Path, options: &mut OpenOptions) -> io::Result<File> {
+    options.open(path)
+}
+
+pub(super) fn exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(fs_error(path, e)),
+    }
+}
+
+pub(super) fn is_journal_root(root: &Path) -> Result<bool> {
+    Ok(exists(&root.join(JOURNAL))? || exists(&root.join(PRIVATE))?)
+}
+
+pub(super) fn read_input(path: &Path, cap: u64) -> Result<Option<Vec<u8>>> {
+    let file = match open_regular(path, OpenOptions::new().read(true)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(fs_error(path, e)),
+    };
+    let mut bytes = Vec::new();
+    file.take(cap + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| fs_error(path, e))?;
+    if bytes.len() as u64 > cap {
+        return Err(fs_error(path, format!("exceeds the {cap}-byte limit")));
+    }
+    Ok(Some(bytes))
+}
+
+pub(super) fn regular_digest(path: &Path) -> Result<Digest256> {
+    hash_file(path, false)
+}
+
+fn hash_file(path: &Path, sync: bool) -> Result<Digest256> {
+    let file = open_regular(path, OpenOptions::new().read(true)).map_err(|e| fs_error(path, e))?;
+    if sync {
+        file.sync_all().map_err(|e| fs_error(path, e))?;
+    }
+    sha256_reader(file).map_err(|e| fs_error(path, e))
+}
+
+fn require_dir(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path).map_err(|e| fs_error(path, e))?;
+    if !meta.is_dir() {
+        return Err(fs_error(path, "expected a real directory"));
+    }
+    Ok(())
+}
+
+fn sync_dir(path: &Path) -> Result<()> {
+    File::open(path)
+        .and_then(|file| file.sync_all())
+        .map_err(|e| fs_error(path, e))
+}
+
+fn ensure_dir(path: &Path) -> Result<()> {
+    match fs::create_dir(path) {
+        Ok(()) => sync_dir(path.parent().expect("journal child directory")),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => require_dir(path),
+        Err(e) => Err(fs_error(path, e)),
+    }
+}
+
+fn write_new(path: &Path, content: &[u8]) -> Result<()> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| fs_error(path, e))?;
+    file.write_all(content)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| fs_error(path, e))
+}
+
+fn nonce() -> String {
+    let time = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    format!("{}-{time}", std::process::id())
+}
+
+fn rename_new(from: &Path, to: &Path) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{renameat_with, RenameFlags, CWD};
+        renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(|e| fs_error(to, e))?;
+        sync_dir(to.parent().expect("publication destination"))?;
+        sync_dir(from.parent().expect("publication source"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err(format!(
+        "journal directory publication requires Linux: {} -> {}",
+        from.display(),
+        to.display()
+    ))
+}
+
+fn lock(root: &Path, exclusive: bool) -> Result<File> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{flock, FlockOperation};
+        require_dir(root)?;
+        let file = File::open(root).map_err(|e| fs_error(root, e))?;
+        let mode = if exclusive {
+            FlockOperation::NonBlockingLockExclusive
+        } else {
+            FlockOperation::NonBlockingLockShared
+        };
+        flock(&file, mode).map_err(|e| fs_error(root, format!("cannot lock journal root: {e}")))?;
+        Ok(file)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = exclusive;
+        Err(fs_error(root, "screen journal requires Linux"))
+    }
+}
+
+pub(super) fn lock_legacy(root: &Path) -> Result<Option<File>> {
+    #[cfg(target_os = "linux")]
+    {
+        fs::create_dir_all(root).map_err(|e| fs_error(root, e))?;
+        let canonical = fs::canonicalize(root).map_err(|e| fs_error(root, e))?;
+        lock(&canonical, true).map(Some)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = root;
+        Ok(None)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Plan {
+    pub digest: Digest256,
+    pub build: Digest256,
+    pub kernel: Option<Digest256>,
+    pub total: usize,
+    pub index: usize,
+    pub count: usize,
+}
+
+impl Plan {
+    fn owns(&self, ordinal: usize) -> bool {
+        ordinal < self.total && ordinal % self.count == self.index
+    }
+
+    fn len(&self) -> usize {
+        (self.index..self.total).step_by(self.count).len()
+    }
+
+    fn encode(&self) -> String {
+        format!(
+            r#"{{"kind":"header","schema":"{SCHEMA}","run_id":"{}","request_sha256":"{}","build_sha256":"{}","kernel_sha256":{},"tasks":{},"shard_index":{},"shard_count":{}}}"#,
+            nonce(),
+            self.digest,
+            self.build,
+            self.kernel
+                .map_or_else(|| "null".into(), |digest| json_escape(&digest.to_string())),
+            self.total,
+            self.index,
+            self.count
+        )
+    }
+
+    fn decode(event: &Object) -> Result<Self> {
+        if event.string("schema")? != SCHEMA || event.string("kind")? != "header" {
+            return Err("invalid screen journal header".into());
+        }
+        let plan = Self {
+            digest: event.digest("request_sha256")?,
+            build: event.digest("build_sha256")?,
+            kernel: match event.get("kernel_sha256")? {
+                Json::Null => None,
+                _ => Some(event.digest("kernel_sha256")?),
+            },
+            total: event.usize("tasks")?,
+            index: event.usize("shard_index")?,
+            count: event.usize("shard_count")?,
+        };
+        if plan.total == 0
+            || plan.total > MAX_TASKS
+            || plan.count == 0
+            || plan.count > MAX_TASKS
+            || plan.index >= plan.count
+        {
+            return Err("invalid journal shard plan".into());
+        }
+        Ok(plan)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Work {
+    pub search_evaluations: usize,
+    pub search_complete: bool,
+    pub refinement_evaluations: usize,
+    pub refinement_complete: bool,
+}
+
+impl Work {
+    fn encode(self) -> String {
+        format!(
+            r#"{{"search_evaluations":{},"search_complete":{},"refinement_evaluations":{},"refinement_complete":{}}}"#,
+            self.search_evaluations,
+            self.search_complete,
+            self.refinement_evaluations,
+            self.refinement_complete
+        )
+    }
+
+    fn decode(obj: &Object) -> Result<Self> {
+        Ok(Self {
+            search_evaluations: obj.usize("search_evaluations")?,
+            search_complete: obj.boolean("search_complete")?,
+            refinement_evaluations: obj.usize("refinement_evaluations")?,
+            refinement_complete: obj.boolean("refinement_complete")?,
+        })
+    }
+
+    fn follows(self, previous: Self) -> bool {
+        self.search_evaluations >= previous.search_evaluations
+            && (!previous.search_complete
+                || (self.search_complete && self.search_evaluations == previous.search_evaluations))
+            && self.refinement_evaluations >= previous.refinement_evaluations
+            && (!previous.refinement_complete
+                || (self.refinement_complete
+                    && self.refinement_evaluations == previous.refinement_evaluations))
+    }
+}
+
+#[derive(Clone)]
+struct Artifact {
+    name: String,
+    digest: Digest256,
+}
+
+impl Artifact {
+    fn encode(&self) -> String {
+        format!(
+            r#"{{"name":{},"sha256":"{}"}}"#,
+            json_escape(&self.name),
+            self.digest
+        )
+    }
+
+    fn collect(dir: &Path, names: &[&str], sync: bool) -> Result<Vec<Self>> {
+        require_dir(dir)?;
+        let files = names
+            .iter()
+            .map(|name| {
+                let digest = hash_file(&dir.join(name), sync)?;
+                Ok(Self {
+                    name: (*name).to_owned(),
+                    digest,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if sync {
+            sync_dir(dir)?;
+        }
+        Ok(files)
+    }
+
+    fn verify(&self, dir: &Path) -> Result<()> {
+        let path = dir.join(&self.name);
+        if hash_file(&path, false)? != self.digest {
+            return Err(fs_error(&path, "artifact SHA-256 mismatch"));
+        }
+        Ok(())
+    }
+
+    fn encode_list(files: &[Self]) -> String {
+        files.iter().map(Self::encode).collect::<Vec<_>>().join(",")
+    }
+
+    fn decode_list(event: &Object, names: &[&str]) -> Result<Vec<Self>> {
+        let array = event.array("artifacts")?;
+        if array.len() != names.len() {
+            return Err("wrong number of journal artifacts".into());
+        }
+        names
+            .iter()
+            .zip(array)
+            .map(|(name, item)| {
+                let obj = Object::from_json(item.clone())?;
+                if obj.string("name")? != *name {
+                    return Err("unexpected journal artifact name".into());
+                }
+                Ok(Self {
+                    name: (*name).to_owned(),
+                    digest: obj.digest("sha256")?,
+                })
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Terminal {
+    pub ordinal: usize,
+    pub id: String,
+    pub attempt: usize,
+    pub record: Object,
+    seal_digest: Digest256,
+    artifacts: Vec<Artifact>,
+}
+
+impl Terminal {
+    fn names(record: &Object) -> Result<&'static [&'static str]> {
+        match (record.string("status")?, record.string("failure_kind")?) {
+            ("completed", "") => Ok(&TASK_ARTIFACTS),
+            ("failed", "no_valid_pose") => Ok(&["manifest.json", "scores.tsv"]),
+            ("failed", kind) if !kind.is_empty() => Ok(&[]),
+            ("cancelled", "cancelled") => Ok(&[]),
+            _ => Err("invalid journal terminal task status".into()),
+        }
+    }
+
+    fn verify(&self, path: &Path) -> Result<()> {
+        if self.artifacts.is_empty() {
+            if exists(path)? {
+                return Err(fs_error(
+                    path,
+                    "unexpected artifact directory for terminal failure",
+                ));
+            }
+        } else {
+            require_dir(path)?;
+            for file in &self.artifacts {
+                file.verify(path)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct Entry {
+    id: String,
+    attempts: Vec<Option<Work>>,
+    sealed: Option<Terminal>,
+    committed: bool,
+}
+
+struct Finalized {
+    stage: String,
+    artifacts: Vec<Artifact>,
+    failed: usize,
+}
+
+struct State {
+    plan: Plan,
+    run_id: String,
+    entries: BTreeMap<usize, Entry>,
+    finalized: Option<Finalized>,
+}
+
+impl State {
+    fn new(header: &Object) -> Result<Self> {
+        let run_id = header.string("run_id")?.to_owned();
+        if !valid_task_id(&run_id) {
+            return Err("invalid journal run_id".into());
+        }
+        Ok(Self {
+            plan: Plan::decode(header)?,
+            run_id,
+            entries: BTreeMap::new(),
+            finalized: None,
+        })
+    }
+
+    fn apply(&mut self, event: Object, event_digest: Digest256) -> Result<()> {
+        if self.finalized.is_some() {
+            return Err("event follows finalized journal".into());
+        }
+        let kind = event.string("kind")?;
+        if kind == "finalized" {
+            let stage = event.string("stage")?.to_owned();
+            if !stage.starts_with("batch-") || !valid_task_id(&stage) {
+                return Err("invalid journal batch staging path".into());
+            }
+            let failed = event.usize("failed")?;
+            let mut expected_failed = 0;
+            for entry in self.entries.values() {
+                let terminal = entry
+                    .sealed
+                    .as_ref()
+                    .filter(|_| entry.committed)
+                    .ok_or_else(|| "finalized journal has uncommitted tasks".to_owned())?;
+                expected_failed += usize::from(terminal.record.string("status")? != "completed");
+            }
+            if self.entries.len() != self.plan.len() || expected_failed != failed {
+                return Err("finalized journal task totals disagree with the shard plan".into());
+            }
+            self.finalized = Some(Finalized {
+                stage,
+                failed,
+                artifacts: Artifact::decode_list(&event, &BATCH_FILES)?,
+            });
+            return Ok(());
+        }
+        let ordinal = event.usize("ordinal")?;
+        let attempt = event.usize("attempt")?;
+        let id = event.string("task_id")?;
+        if !self.plan.owns(ordinal) || !valid_task_id(id) {
+            return Err("journal task lies outside its shard plan or has an invalid ID".into());
+        }
+        let entry = self.entries.entry(ordinal).or_insert_with(|| Entry {
+            id: id.to_owned(),
+            ..Entry::default()
+        });
+        if entry.id != id || attempt == 0 || entry.committed {
+            return Err("journal task ID or terminal transition mismatch".into());
+        }
+        if kind == "intent" {
+            if attempt != entry.attempts.len() + 1 {
+                return Err("journal attempt sequence mismatch".into());
+            }
+            entry.attempts.push(None);
+            entry.sealed = None;
+            return Ok(());
+        }
+        if attempt != entry.attempts.len() {
+            return Err("journal event has no matching attempt intent".into());
+        }
+        let observed = &mut entry.attempts[attempt - 1];
+        match kind {
+            "observed" | "sealed" if entry.sealed.is_none() => {
+                let work = Work::decode(&event.object("work")?)?;
+                if observed.is_some_and(|previous| !work.follows(previous)) {
+                    return Err("journal attempt work regressed".into());
+                }
+                *observed = Some(work);
+                if kind == "sealed" {
+                    let record = event.object("record")?;
+                    if record.string("task_id")? != id {
+                        return Err("journal terminal task ID disagrees with the attempt".into());
+                    }
+                    let names = Terminal::names(&record)?;
+                    entry.sealed = Some(Terminal {
+                        ordinal,
+                        id: id.to_owned(),
+                        attempt,
+                        record,
+                        seal_digest: event_digest,
+                        artifacts: Artifact::decode_list(&event, names)?,
+                    });
+                }
+            }
+            "committed" => {
+                let sealed = entry
+                    .sealed
+                    .as_ref()
+                    .ok_or_else(|| "task commit has no seal".to_owned())?;
+                if event.digest("seal_sha256")? != sealed.seal_digest {
+                    return Err("task commit references the wrong seal digest".into());
+                }
+                entry.committed = true;
+            }
+            _ => return Err("invalid journal attempt transition".into()),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct Object(Vec<(String, Json)>);
+
+impl Object {
+    fn from_json(value: Json) -> Result<Self> {
+        match value {
+            Json::Obj(fields) => Ok(Self(fields)),
+            _ => Err("expected a journal JSON object".into()),
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self> {
+        Self::from_json(parse_json(raw)?)
+    }
+
+    pub(super) fn get(&self, key: &str) -> Result<&Json> {
+        self.0
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, value)| value)
+            .ok_or_else(|| format!("missing journal field {key}"))
+    }
+
+    pub(super) fn string(&self, key: &str) -> Result<&str> {
+        match self.get(key)? {
+            Json::Str(value) => Ok(value),
+            _ => Err(format!("invalid journal string {key}")),
+        }
+    }
+
+    pub(super) fn usize(&self, key: &str) -> Result<usize> {
+        match self.get(key)? {
+            Json::Uint(n) => usize::try_from(*n).map_err(|e| e.to_string()),
+            _ => Err(format!("invalid journal integer {key}")),
+        }
+    }
+
+    pub(super) fn boolean(&self, key: &str) -> Result<bool> {
+        match self.get(key)? {
+            Json::Bool(value) => Ok(*value),
+            _ => Err(format!("invalid journal boolean {key}")),
+        }
+    }
+
+    fn digest(&self, key: &str) -> Result<Digest256> {
+        Digest256::from_hex(self.string(key)?)
+            .ok_or_else(|| format!("invalid journal digest {key}"))
+    }
+
+    fn object(&self, key: &str) -> Result<Self> {
+        Self::from_json(self.get(key)?.clone())
+    }
+
+    fn array(&self, key: &str) -> Result<&[Json]> {
+        match self.get(key)? {
+            Json::Arr(items) => Ok(items),
+            _ => Err(format!("invalid journal array {key}")),
+        }
+    }
+}
+
+fn parse_event(line: &str, sequence: u64, previous: Digest256) -> Result<(Object, Digest256)> {
+    let (_, raw) = line
+        .split_once(",\"event\":")
+        .ok_or_else(|| "malformed screen journal line".to_owned())?;
+    let raw = raw
+        .strip_suffix("}\n")
+        .ok_or_else(|| "malformed screen journal terminator".to_owned())?;
+    let (expected, digest) = frame(raw, sequence, previous);
+    if line != expected {
+        return Err(format!(
+            "journal digest or sequence mismatch at event {sequence}"
+        ));
+    }
+    Ok((Object::parse(raw)?, digest))
+}
+
+fn frame(event: &str, sequence: u64, previous: Digest256) -> (String, Digest256) {
+    let digest = sha256(format!("{previous}:{sequence}:{event}").as_bytes());
+    (format!(
+        "{{\"previous_sha256\":\"{previous}\",\"sequence\":{sequence},\"sha256\":\"{digest}\",\"event\":{event}}}\n"
+    ), digest)
+}
+
+pub(super) struct Journal {
+    root: PathBuf,
+    _lock: File,
+    file: File,
+    head: Digest256,
+    sequence: u64,
+    bytes: u64,
+    state: State,
+    broken: bool,
+    torn_tail: Option<Vec<u8>>,
+}
+
+impl Journal {
+    fn load(root: &Path, lock: File, writable: bool) -> Result<Self> {
+        let path = root.join(JOURNAL);
+        let file =
+            open_regular(&path, OpenOptions::new().read(true)).map_err(|e| fs_error(&path, e))?;
+        let mut reader = BufReader::new(&file);
+        let mut raw = Vec::new();
+        let mut state = None::<State>;
+        let mut sequence = 0;
+        let mut head = ZERO;
+        let mut bytes = 0_u64;
+        let torn_tail = loop {
+            raw.clear();
+            let len = reader
+                .by_ref()
+                .take(LIMIT + 1)
+                .read_until(b'\n', &mut raw)
+                .map_err(|e| fs_error(&path, e))? as u64;
+            if len == 0 {
+                break None;
+            }
+            if len > LIMIT {
+                return Err(fs_error(&path, "journal event exceeds size limit"));
+            }
+            if !raw.ends_with(b"\n") {
+                if !writable || state.as_ref().is_some_and(|s| s.finalized.is_some()) {
+                    return Err(fs_error(&path, "unexpected incomplete journal tail"));
+                }
+                break Some(raw);
+            }
+            let text = std::str::from_utf8(&raw).map_err(|e| fs_error(&path, e))?;
+            let (event, digest) =
+                parse_event(text, sequence, head).map_err(|e| fs_error(&path, e))?;
+            if let Some(state) = &mut state {
+                state.apply(event, digest).map_err(|e| fs_error(&path, e))?;
+            } else {
+                state = Some(State::new(&event).map_err(|e| fs_error(&path, e))?);
+            }
+            bytes += len;
+            sequence += 1;
+            head = digest;
+        };
+        Ok(Self {
+            root: root.to_owned(),
+            _lock: lock,
+            file,
+            head,
+            sequence,
+            bytes,
+            state: state.ok_or_else(|| fs_error(&path, "missing journal header"))?,
+            broken: false,
+            torn_tail,
+        })
+    }
+
+    pub(super) fn open(root: &Path, plan: &Plan, tasks: &[(usize, &str)]) -> Result<Self> {
+        fs::create_dir_all(root).map_err(|e| fs_error(root, e))?;
+        if let Some(parent) = root.parent().filter(|path| !path.as_os_str().is_empty()) {
+            sync_dir(parent)?;
+        }
+        let lock = lock(root, true)?;
+        let path = root.join(JOURNAL);
+        let private = root.join(PRIVATE);
+        if !exists(&path)? {
+            for name in BATCH_FILES {
+                if exists(&root.join(name))? {
+                    return Err(fs_error(
+                        &root.join(name),
+                        "existing batch artifact has no journal",
+                    ));
+                }
+            }
+            for &(_, id) in tasks {
+                if exists(&root.join("tasks").join(id))? {
+                    return Err(fs_error(
+                        &root.join("tasks").join(id),
+                        "existing task directory has no journal",
+                    ));
+                }
+            }
+            ensure_dir(&private)?;
+            let (line, _) = frame(&plan.encode(), 0, ZERO);
+            let staged = private.join(format!("header-{}", nonce()));
+            write_new(&staged, line.as_bytes())?;
+            boundary("before_header")?;
+            rename_new(&staged, &path)?;
+            boundary("after_header")?;
+        }
+        let mut journal = Self::load(root, lock, true)?;
+        if &journal.state.plan != plan {
+            return Err(fs_error(
+                &path,
+                "screen resume request or shard digest mismatch",
+            ));
+        }
+        require_dir(&private)?;
+        if journal.state.finalized.is_some() {
+            require_dir(&root.join("tasks"))?;
+        } else {
+            ensure_dir(&root.join("tasks"))?;
+        }
+        for &(ordinal, id) in tasks {
+            let entry = journal.state.entries.get(&ordinal);
+            if entry.is_some_and(|entry| entry.id != id) {
+                return Err(format!(
+                    "journal ordinal {ordinal} does not match task {id}"
+                ));
+            }
+            journal.verify_task(ordinal, id)?;
+        }
+        journal.verify_batch(false)?;
+        if journal.state.finalized.is_some() {
+            return Ok(journal);
+        }
+        journal.file = open_regular(&path, OpenOptions::new().read(true).write(true))
+            .map_err(|e| fs_error(&path, e))?;
+        if let Some(tail) = journal.torn_tail.take() {
+            let archive = private.join(format!("torn-tail-{}", nonce()));
+            write_new(&archive, &tail)?;
+            sync_dir(&private)?;
+            journal
+                .file
+                .set_len(journal.bytes)
+                .and_then(|()| journal.file.sync_all())
+                .map_err(|e| fs_error(&path, e))?;
+        }
+        journal
+            .file
+            .seek(SeekFrom::Start(journal.bytes))
+            .map_err(|e| fs_error(&path, e))?;
+        Ok(journal)
+    }
+
+    fn verify_task(&self, ordinal: usize, id: &str) -> Result<()> {
+        let task_dir = self.task_dir(id);
+        let public_exists = exists(&task_dir)?;
+        let Some(entry) = self.state.entries.get(&ordinal) else {
+            return if public_exists {
+                Err(fs_error(
+                    &task_dir,
+                    "task artifact has no matching journal intent",
+                ))
+            } else {
+                Ok(())
+            };
+        };
+        let Some(sealed) = &entry.sealed else {
+            return if public_exists {
+                Err(fs_error(
+                    &task_dir,
+                    "task artifact has no matching journal seal",
+                ))
+            } else {
+                Ok(())
+            };
+        };
+        if entry.committed || sealed.artifacts.is_empty() {
+            return sealed.verify(&task_dir);
+        }
+        let stage = self.stage_path(ordinal, sealed.attempt);
+        let orphan = self.orphan_path(ordinal, sealed.attempt);
+        let mut copies = Vec::new();
+        for path in [&task_dir, &stage, &orphan] {
+            if exists(path)? {
+                copies.push(path);
+            }
+        }
+        let [path] = copies.as_slice() else {
+            return Err(fs_error(
+                &task_dir,
+                "uncommitted journal seal has missing or conflicting copies",
+            ));
+        };
+        sealed.verify(path)
+    }
+
+    fn orphan_path(&self, ordinal: usize, attempt: usize) -> PathBuf {
+        self.root
+            .join(PRIVATE)
+            .join(format!("orphan-{ordinal}-{attempt}"))
+    }
+
+    pub(super) fn terminal(&self, ordinal: usize) -> Option<&Terminal> {
+        self.state
+            .entries
+            .get(&ordinal)
+            .and_then(|entry| entry.sealed.as_ref().filter(|_| entry.committed))
+    }
+
+    pub(super) fn next_attempt(&self, ordinal: usize) -> usize {
+        self.state
+            .entries
+            .get(&ordinal)
+            .map_or(1, |entry| entry.attempts.len() + 1)
+    }
+
+    pub(super) fn stage_path(&self, ordinal: usize, attempt: usize) -> PathBuf {
+        self.root
+            .join(PRIVATE)
+            .join(format!("task-{ordinal}-{attempt}"))
+    }
+
+    fn task_dir(&self, id: &str) -> PathBuf {
+        self.root.join("tasks").join(id)
+    }
+
+    fn event(&mut self, raw: String) -> Result<()> {
+        if self.broken {
+            return Err("screen journal failed before acknowledgement".into());
+        }
+        self.broken = true;
+        let (line, digest) = frame(&raw, self.sequence, self.head);
+        if line.len() as u64 > LIMIT {
+            return Err("screen journal event exceeds size limit".into());
+        }
+        self.state.apply(Object::parse(&raw)?, digest)?;
+        self.file
+            .write_all(line.as_bytes())
+            .and_then(|()| self.file.sync_all())
+            .map_err(|e| fs_error(&self.root.join(JOURNAL), e))?;
+        self.bytes += line.len() as u64;
+        self.sequence += 1;
+        self.head = digest;
+        self.broken = false;
+        Ok(())
+    }
+
+    fn task_event(
+        &mut self,
+        kind: &str,
+        ordinal: usize,
+        id: &str,
+        attempt: usize,
+        fields: &str,
+    ) -> Result<()> {
+        self.event(format!(
+            "{{\"kind\":\"{kind}\",\"ordinal\":{ordinal},\"task_id\":{},\"attempt\":{attempt}{fields}}}",
+            json_escape(id)
+        ))
+    }
+
+    pub(super) fn intent(&mut self, ordinal: usize, id: &str, attempt: usize) -> Result<()> {
+        if self.broken {
+            return Err("screen journal failed before acknowledgement".into());
+        }
+        if let Some(entry) = self.state.entries.get(&ordinal) {
+            if entry.attempts.len() == attempt && !entry.committed {
+                return Ok(());
+            }
+        }
+        let public = self.task_dir(id);
+        if exists(&public)? {
+            self.verify_task(ordinal, id)?;
+            let orphan = self.orphan_path(ordinal, attempt - 1);
+            rename_new(&public, &orphan)?;
+            boundary("after_quarantine")?;
+        }
+        boundary("before_intent")?;
+        self.task_event("intent", ordinal, id, attempt, "")?;
+        boundary("after_intent")
+    }
+
+    pub(super) fn observe(
+        &mut self,
+        ordinal: usize,
+        id: &str,
+        attempt: usize,
+        work: Work,
+    ) -> Result<()> {
+        boundary("before_observed")?;
+        self.task_event(
+            "observed",
+            ordinal,
+            id,
+            attempt,
+            &format!(",\"work\":{}", work.encode()),
+        )?;
+        boundary("after_observed")?;
+        // The writer gets a fresh attempt directory. Tasks retired before
+        // output need no on-disk staging directory.
+        let stage = self.stage_path(ordinal, attempt);
+        fs::create_dir(&stage).map_err(|e| fs_error(&stage, e))?;
+        sync_dir(&self.root.join(PRIVATE))
+    }
+
+    pub(super) fn commit(
+        &mut self,
+        ordinal: usize,
+        id: &str,
+        attempt: usize,
+        record: &str,
+        work: Work,
+    ) -> Result<()> {
+        let stage = self.stage_path(ordinal, attempt);
+        let names = Terminal::names(&Object::parse(record)?)?;
+        boundary("before_seal")?;
+        let artifacts = if names.is_empty() {
+            Vec::new()
+        } else {
+            Artifact::collect(&stage, names, true)?
+        };
+        let files = Artifact::encode_list(&artifacts);
+        self.task_event(
+            "sealed",
+            ordinal,
+            id,
+            attempt,
+            &format!(
+                ",\"work\":{},\"record\":{record},\"artifacts\":[{files}]",
+                work.encode()
+            ),
+        )?;
+        let seal = self.head;
+        boundary("after_seal")?;
+        if !artifacts.is_empty() {
+            rename_new(&stage, &self.task_dir(id))?;
+        }
+        boundary("after_task_publication")?;
+        self.task_event(
+            "committed",
+            ordinal,
+            id,
+            attempt,
+            &format!(",\"seal_sha256\":\"{seal}\""),
+        )?;
+        boundary("after_commit")
+    }
+
+    pub(super) fn batch_binding(&self) -> String {
+        format!(
+            r#"{{"schema":"{SCHEMA}","run_id":"{}","request_sha256":"{}","prefix_bytes":{},"prefix_head_sha256":"{}","shard_index":{},"shard_count":{},"parent_tasks":{}}}"#,
+            self.state.run_id,
+            self.state.plan.digest,
+            self.bytes,
+            self.head,
+            self.state.plan.index,
+            self.state.plan.count,
+            self.state.plan.total
+        )
+    }
+
+    fn verify_batch(&self, complete: bool) -> Result<()> {
+        if let Some(finalized) = &self.state.finalized {
+            let stage = self.root.join(PRIVATE).join(&finalized.stage);
+            for artifact in &finalized.artifacts {
+                let public = self.root.join(&artifact.name);
+                if complete || exists(&public)? {
+                    artifact.verify(&self.root)?;
+                } else {
+                    require_dir(&stage)?;
+                    artifact.verify(&stage)?;
+                }
+            }
+        } else {
+            for name in BATCH_FILES {
+                if exists(&self.root.join(name))? {
+                    return Err(fs_error(
+                        &self.root.join(name),
+                        "batch artifact has no final journal record",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn publish_batch(&self) -> Result<()> {
+        let finalized = self.state.finalized.as_ref().expect("final journal record");
+        let stage = self.root.join(PRIVATE).join(&finalized.stage);
+        for artifact in &finalized.artifacts {
+            let destination = self.root.join(&artifact.name);
+            if !exists(&destination)? {
+                rename_new(&stage.join(&artifact.name), &destination)?;
+                boundary(if artifact.name == BATCH_FILES[0] {
+                    "after_summary"
+                } else {
+                    "after_manifest"
+                })?;
+            }
+        }
+        self.verify_batch(true)
+    }
+
+    pub(super) fn recover_batch(&self) -> Result<Option<usize>> {
+        let Some(finalized) = &self.state.finalized else {
+            return Ok(None);
+        };
+        self.publish_batch()?;
+        Ok(Some(finalized.failed))
+    }
+
+    pub(super) fn finish(&mut self, summary: &str, manifest: &str, failed: usize) -> Result<()> {
+        let stage_name = format!("batch-{}", nonce());
+        let stage = self.root.join(PRIVATE).join(&stage_name);
+        fs::create_dir(&stage).map_err(|e| fs_error(&stage, e))?;
+        for (name, content) in BATCH_FILES.into_iter().zip([summary, manifest]) {
+            write_new(&stage.join(name), content.as_bytes())?;
+        }
+        let artifacts = Artifact::collect(&stage, &BATCH_FILES, false)?;
+        sync_dir(&stage)?;
+        sync_dir(&self.root.join(PRIVATE))?;
+        boundary("before_finalized")?;
+        self.event(format!(
+            "{{\"kind\":\"finalized\",\"stage\":\"{stage_name}\",\"failed\":{failed},\"artifacts\":[{}]}}",
+            Artifact::encode_list(&artifacts)
+        ))?;
+        boundary("after_finalized")?;
+        self.publish_batch()
+    }
+}
+
+fn json(value: &Json) -> String {
+    match value {
+        Json::Obj(fields) => {
+            let pairs = fields
+                .iter()
+                .map(|(key, value)| format!("{}:{}", json_escape(key), json(value)))
+                .collect::<Vec<_>>();
+            format!("{{{}}}", pairs.join(","))
+        }
+        Json::Arr(items) => format!("[{}]", items.iter().map(json).collect::<Vec<_>>().join(",")),
+        Json::Str(value) => json_escape(value),
+        Json::Uint(n) => n.to_string(),
+        Json::Num(n) => n.to_string(),
+        Json::Null => "null".into(),
+        Json::Bool(value) => value.to_string(),
+    }
+}
+
+pub(super) fn merge(roots: &[PathBuf], destination: &Path) -> Result<usize> {
+    let mut sources = Vec::with_capacity(roots.len());
+    for root in roots {
+        let source = Journal::load(root, lock(root, false)?, false)?;
+        if source.state.finalized.is_none() {
+            return Err(fs_error(root, "shard journal is not finalized"));
+        }
+        source.verify_batch(true)?;
+        sources.push(source);
+    }
+    let first = sources
+        .first()
+        .ok_or_else(|| "no shard roots supplied".to_owned())?;
+    let plan = &first.state.plan;
+    if sources.len() != plan.count {
+        return Err(format!(
+            "expected {} shard roots, received {}",
+            plan.count,
+            sources.len()
+        ));
+    }
+    let mut outputs = Vec::with_capacity(sources.len());
+    for (source_index, source) in sources.iter().enumerate() {
+        let local = &source.state.plan;
+        if local.total != plan.total || local.build != plan.build || local.kernel != plan.kernel {
+            return Err(fs_error(
+                &source.root,
+                "foreign parent task count, build or kernel",
+            ));
+        }
+        let mut rows = Vec::with_capacity(source.state.entries.len());
+        for (&ordinal, entry) in &source.state.entries {
+            let terminal = source
+                .terminal(ordinal)
+                .expect("verified finalized coverage");
+            terminal.verify(&source.task_dir(&terminal.id))?;
+            rows.push(ShardRow {
+                manifest_index: ordinal,
+                task_id: entry.id.clone(),
+                payload: source_index,
+            });
+        }
+        outputs.push(ShardOutput {
+            shard_index: local.index,
+            num_shards: local.count,
+            manifest_sha256: *local.digest.as_bytes(),
+            rows,
+        });
+    }
+    let rows = merge_shards(plan.digest.as_bytes(), plan.total, plan.count, outputs)
+        .map_err(|e| format!("shard reconciliation failed: {e}"))?;
+    let mut existing = destination;
+    while !exists(existing)? {
+        existing = existing
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+    }
+    let existing = fs::canonicalize(existing).map_err(|e| fs_error(existing, e))?;
+    for source in &sources {
+        let source_root = fs::canonicalize(&source.root).map_err(|e| fs_error(&source.root, e))?;
+        if existing.starts_with(&source_root) {
+            return Err(fs_error(
+                destination,
+                "shard merge destination lies inside an input root",
+            ));
+        }
+    }
+    fs::create_dir_all(destination).map_err(|e| fs_error(destination, e))?;
+    let _lock = lock(destination, true)?;
+    if fs::read_dir(destination)
+        .map_err(|e| fs_error(destination, e))?
+        .next()
+        .is_some()
+    {
+        return Err(fs_error(
+            destination,
+            "shard merge destination must be empty",
+        ));
+    }
+    let staged = destination.join(format!(".ledger-{}", nonce()));
+    let outfile = destination.join("task_ledger.jsonl");
+    let outcome = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&staged)
+            .map_err(|e| fs_error(&staged, e))?;
+        writeln!(
+            file, "{{\"schema\":\"fd-screen-shard-ledger-v1\",\"request_sha256\":\"{}\",\"tasks\":{},\"shards\":{}}}",
+            plan.digest, plan.total, plan.count
+        ).map_err(|e| fs_error(&staged, e))?;
+        let mut failed = 0;
+        for row in rows {
+            let source = &sources[row.payload];
+            let entry = &source.state.entries[&row.manifest_index];
+            let terminal = entry.sealed.as_ref().expect("verified terminal row");
+            failed += usize::from(terminal.record.string("status")? != "completed");
+            let work = entry
+                .attempts
+                .iter()
+                .map(|work| work.map_or_else(|| "null".to_owned(), Work::encode))
+                .collect::<Vec<_>>()
+                .join(",");
+            writeln!(
+                file, "{{\"ordinal\":{},\"task_id\":{},\"attempt\":{},\"origin_run_id\":{},\"origin_shard_index\":{},\"origin_journal_head_sha256\":\"{}\",\"attempt_work\":[{work}],\"record\":{},\"artifacts\":[{}]}}",
+                terminal.ordinal, json_escape(&terminal.id), terminal.attempt,
+                json_escape(&source.state.run_id), source.state.plan.index, source.head,
+                json(&Json::Obj(terminal.record.0.clone())), Artifact::encode_list(&terminal.artifacts)
+            ).map_err(|e| fs_error(&staged, e))?;
+        }
+        file.sync_all().map_err(|e| fs_error(&staged, e))?;
+        rename_new(&staged, &outfile)?;
+        Ok(failed)
+    })();
+    if outcome.is_err() {
+        let _ = fs::remove_file(staged);
+    }
+    outcome
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    const TASKS: [(usize, &str); 2] = [(0, "a"), (1, "b")];
+    const CRASH_CODE: i32 = 91;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new() -> Self {
+            let root = std::env::temp_dir().join(format!("fd-task-journal-{}", nonce()));
+            fs::create_dir(&root).unwrap();
+            Self(root)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    fn plan() -> Plan {
+        Plan {
+            digest: sha256(b"exact request"),
+            build: sha256(b"test executable"),
+            kernel: None,
+            total: TASKS.len(),
+            index: 0,
+            count: 1,
+        }
+    }
+
+    fn fixture(root: &Path) -> Result<()> {
+        let mut journal = Journal::open(root, &plan(), &TASKS)?;
+        if journal.recover_batch()?.is_some() {
+            return Ok(());
+        }
+        for (ordinal, id) in TASKS {
+            if journal.terminal(ordinal).is_some() {
+                continue;
+            }
+            let attempt = journal.next_attempt(ordinal);
+            journal.intent(ordinal, id, attempt)?;
+            let search = Work {
+                search_evaluations: 4,
+                search_complete: true,
+                refinement_evaluations: 0,
+                refinement_complete: false,
+            };
+            journal.observe(ordinal, id, attempt, search)?;
+            let stage = journal.stage_path(ordinal, attempt);
+            for name in TASK_ARTIFACTS {
+                write_new(
+                    &stage.join(name),
+                    format!("{id}, attempt {attempt}, {name}").as_bytes(),
+                )?;
+                boundary("during_task_staging")?;
+            }
+            let record =
+                format!("{{\"task_id\":\"{id}\",\"status\":\"completed\",\"failure_kind\":\"\"}}");
+            journal.commit(
+                ordinal,
+                id,
+                attempt,
+                &record,
+                Work {
+                    refinement_evaluations: 2,
+                    refinement_complete: true,
+                    ..search
+                },
+            )?;
+        }
+        let binding = journal.batch_binding();
+        journal.finish("a\nb\n", &binding, 0)
+    }
+
+    #[test]
+    fn journal_crash_subprocess() {
+        if let Some(path) = std::env::var_os("FD_TEST_SCREEN_JOURNAL_ROOT") {
+            fixture(Path::new(&path)).unwrap();
+        }
+    }
+
+    fn crash_at(root: &Path, point: &str) {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "screen::journal::tests::journal_crash_subprocess",
+            ])
+            .env("FD_TEST_SCREEN_JOURNAL_ROOT", root)
+            .env("FD_TEST_SCREEN_JOURNAL_CRASH", point)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(CRASH_CODE),
+            "{point}: {output:?}"
+        );
+    }
+
+    #[test]
+    fn journal_survives_process_exit_at_each_commit_boundary() {
+        let scratch = Scratch::new();
+        let points = [
+            ("before_header", 1, None),
+            ("after_header", 1, None),
+            ("before_intent", 1, None),
+            ("after_intent", 2, None),
+            ("before_observed", 2, None),
+            ("after_observed", 2, Some(false)),
+            ("during_task_staging", 2, Some(false)),
+            ("before_seal", 2, Some(false)),
+            ("after_seal", 2, Some(true)),
+            ("after_task_publication", 2, Some(true)),
+            ("after_commit", 1, None),
+            ("before_finalized", 1, None),
+            ("after_finalized", 1, None),
+            ("after_summary", 1, None),
+            ("after_manifest", 1, None),
+        ];
+        for (point, attempts, refinement_known) in points {
+            let root = scratch.0.join(point);
+            crash_at(&root, point);
+            if point == "after_task_publication" {
+                crash_at(&root, "after_quarantine");
+            }
+            fixture(&root).unwrap_or_else(|e| panic!("{point}: {e}"));
+            let before = fs::read(root.join(JOURNAL)).unwrap();
+            let journal = Journal::open(&root, &plan(), &TASKS).unwrap();
+            assert_eq!(journal.recover_batch().unwrap(), Some(0), "{point}");
+            assert_eq!(journal.state.entries.len(), 2, "{point}");
+            let entry = &journal.state.entries[&0];
+            assert!(entry.committed, "{point}");
+            assert_eq!(entry.attempts.len(), attempts, "{point}");
+            if attempts == 2 {
+                assert_eq!(
+                    entry.attempts[0].map(|work| work.refinement_complete),
+                    refinement_known,
+                    "{point}"
+                );
+                if let Some(work) = entry.attempts[0] {
+                    assert_eq!(work.search_evaluations, 4, "{point}");
+                }
+            }
+            assert_eq!(journal.state.entries[&1].attempts.len(), 1, "{point}");
+            assert_eq!(before, fs::read(root.join(JOURNAL)).unwrap(), "{point}");
+        }
+    }
+
+    #[test]
+    fn journal_rejects_complete_corruption_and_repairs_only_an_unterminated_tail() {
+        let scratch = Scratch::new();
+        let root = scratch.0.join("tail");
+        crash_at(&root, "after_intent");
+        OpenOptions::new()
+            .append(true)
+            .open(root.join(JOURNAL))
+            .unwrap()
+            .write_all(&[b'{', b'"', 0xe2, 0x82])
+            .unwrap();
+        let foreign = Plan {
+            digest: sha256(b"changed request"),
+            ..plan()
+        };
+        let saved = fs::read(root.join(JOURNAL)).unwrap();
+        assert!(Journal::open(&root, &foreign, &TASKS)
+            .err()
+            .unwrap()
+            .contains("digest mismatch"));
+        assert_eq!(saved, fs::read(root.join(JOURNAL)).unwrap());
+        fixture(&root).unwrap();
+        let finalized = fs::read(root.join(JOURNAL)).unwrap();
+        assert!(!finalized.windows(2).any(|window| window == [0xe2, 0x82]));
+        OpenOptions::new()
+            .append(true)
+            .open(root.join(JOURNAL))
+            .unwrap()
+            .write_all(b"{\"extra\":1}\n")
+            .unwrap();
+        assert!(Journal::open(&root, &plan(), &TASKS)
+            .err()
+            .unwrap()
+            .contains("journal"));
+        fs::write(root.join(JOURNAL), &finalized).unwrap();
+        fs::write(root.join("tasks/a/scores.tsv"), b"corrupt").unwrap();
+        assert!(Journal::open(&root, &plan(), &TASKS)
+            .err()
+            .unwrap()
+            .contains("SHA-256 mismatch"));
+    }
+
+    #[test]
+    fn journal_publication_preserves_existing_destinations_and_rejects_missing_final_artifacts() {
+        let scratch = Scratch::new();
+        let root = scratch.0.join("clobber");
+        crash_at(&root, "after_seal");
+        fs::create_dir(root.join("tasks/a")).unwrap();
+        fs::write(
+            root.join("tasks/a/manifest.json"),
+            b"other owner's artifact",
+        )
+        .unwrap();
+        let journal = fs::read(root.join(JOURNAL)).unwrap();
+        assert!(fixture(&root).is_err());
+        assert_eq!(fs::read(root.join(JOURNAL)).unwrap(), journal);
+        assert_eq!(
+            fs::read(root.join("tasks/a/manifest.json")).unwrap(),
+            b"other owner's artifact"
+        );
+
+        let root = scratch.0.join("batch");
+        fixture(&root).unwrap();
+        fs::remove_file(root.join("batch_manifest.json")).unwrap();
+        assert!(fixture(&root).is_err());
+        assert!(!root.join("batch_manifest.json").exists());
+    }
+
+    #[test]
+    fn journal_excludes_a_concurrent_coordinator() {
+        let scratch = Scratch::new();
+        let root = scratch.0.join("locked");
+        let journal = Journal::open(&root, &plan(), &TASKS).unwrap();
+        assert!(Journal::open(&root, &plan(), &TASKS)
+            .err()
+            .unwrap()
+            .contains("cannot lock"));
+        drop(journal);
+        assert!(Journal::open(&root, &plan(), &TASKS).is_ok());
+    }
+}
