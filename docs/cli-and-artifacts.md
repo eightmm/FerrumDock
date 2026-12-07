@@ -568,6 +568,32 @@ task failed. A fatal worker or batch-level error can exit 1 before the batch
 manifest is written. Physical 2+ GPU execution and scaling remain unverified.
 [Multi-device runtime](multi-device-runtime.md), [Screening tests](../crates/fd-cli/tests/screen_cli.rs)
 
+### Steric replica-exchange benchmark
+
+The CPU FP64 `search_policy_bench` example accepts `rebh_r2_noswap`
+and `rebh_r2_swap`. Both use four independent four-slot ladders at
+1.2 kcal/mol and steric weights [1.0, 0.8, 0.6, 0.4].
+The swap arm tries alternating adjacent pairs after every eight complete
+proposal rounds. It charges each destination evaluation as one joint call
+to the destination slot and commits both walkers only after both evaluations
+succeed and the pair is accepted.
+
+Selecting either R2 arm uses JSONL schema `fd-search-policy-cpu-v3` and
+reserves 15% of every selected arm's evaluation cap for reference local
+solves. The remaining quota belongs to search. The common collector ranks
+geometry-checked hard local outcomes and hard promotions. Soft candidates
+are retained in per-slot queues of up to two distinct poses per exchange
+epoch. Promotion visits slots round-robin and orders each slot's queue by
+soft objective and candidate ID. Control arms refine from their existing
+local-solve cohorts using the same reserve and local solver. The optional
+time limit covers both stages and may leave the reference reserve unused.
+
+The fixture records extra grid build time and storage. Run diagnostics
+record search, cross-evaluation and promotion work, including source-slot
+promotion counts, unused quota and skip reasons. The analyzer accepts this
+schema alongside the existing CPU benchmark schemas.
+[Search comparison protocol](../benchmarks/search_policy_protocol.md)
+
 ### Support boundaries
 
 Docking uses analytic pair terms. Upstream Vina spline tables and full

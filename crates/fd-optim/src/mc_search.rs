@@ -1647,7 +1647,7 @@ fn run_mc_search_mixed_batch_counted(
     configs: &[SearchConfig],
     layouts: &[McTaskLayout<'_>],
     cancel: Option<&AtomicBool>,
-    mut replica: Option<&mut replica::ReplicaController>,
+    mut replica: Option<&mut replica::ReplicaController<'_>>,
     mut optimize: impl FnMut(
         &[(usize, usize)],
         &[Pose],
@@ -1896,10 +1896,17 @@ fn run_mc_search_mixed_batch_counted(
                         feasible,
                     };
                     task.next_candidate_id += 1;
-                    update_best_pose(&mut task.best_search_pose, &candidate);
-                    if feasible {
-                        task.archive_pool.push(candidate);
-                    } else {
+                    let retain = match replica.as_deref_mut() {
+                        Some(controller) => controller.retain(task.config, &candidate)?,
+                        None => true,
+                    };
+                    if retain {
+                        update_best_pose(&mut task.best_search_pose, &candidate);
+                        if feasible {
+                            task.archive_pool.push(candidate);
+                        }
+                    }
+                    if !feasible {
                         task.accounting.proposals_infeasible += 1;
                     }
                     chain.initialized = true;
@@ -2061,10 +2068,17 @@ fn run_mc_search_mixed_batch_counted(
                                 feasible,
                             };
                             task.next_candidate_id += 1;
-                            update_best_pose(&mut task.best_search_pose, &candidate);
-                            if feasible {
-                                task.archive_pool.push(candidate);
-                            } else {
+                            let retain = match replica.as_deref_mut() {
+                                Some(controller) => controller.retain(task.config, &candidate)?,
+                                None => true,
+                            };
+                            if retain {
+                                update_best_pose(&mut task.best_search_pose, &candidate);
+                                if feasible {
+                                    task.archive_pool.push(candidate);
+                                }
+                            }
+                            if !feasible {
                                 task.accounting.proposals_infeasible += 1;
                             }
 
@@ -2115,7 +2129,7 @@ fn run_mc_search_mixed_batch_counted(
                     let task = &mut tasks[task_idx];
                     if let Some(controller) = replica.as_deref_mut() {
                         task.cancelled |= is_cancelled();
-                        controller.exchange(task, proposal_idx);
+                        controller.exchange_with_cancel(task, proposal_idx, cancel);
                     }
                     if task.archive_pool.len() > task.config.archive_capacity.saturating_mul(4) {
                         let prune_cfg = ClusteringConfig {
@@ -2131,6 +2145,9 @@ fn run_mc_search_mixed_batch_counted(
 
             let mut results = Vec::with_capacity(tasks.len());
             for task in tasks.iter_mut() {
+                if let Some(controller) = replica.as_deref_mut() {
+                    controller.promote(task, cancel)?;
+                }
                 task.accounting.cancelled = task.cancelled;
                 task.accounting.total_joint_evaluations = task.work.joint_evaluations;
                 task.accounting.total_energy_only_evaluations = task.work.energy_only_evaluations;

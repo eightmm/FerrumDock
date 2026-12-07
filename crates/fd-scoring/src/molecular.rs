@@ -19,6 +19,10 @@ use fd_core::{
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 
+#[path = "molecular_steric.rs"]
+mod steric;
+pub use steric::{PreparedStericGridEvaluator, RepulsionEvaluation};
+
 /// Number of ordinary Vina XS probe types.
 pub const XS_TYPE_COUNT: usize = 19;
 
@@ -560,6 +564,7 @@ pub struct GridEvalScratch {
     atom_gradients: Vec<Vec3>,
     param_gradient: Vec<f64>,
     neighbors: Vec<u32>,
+    repulsion: RepulsionEvaluation,
 }
 
 impl GridEvalScratch {
@@ -1145,6 +1150,190 @@ mod tests {
         for (x, y) in a.param_gradient.iter().zip(b.param_gradient) {
             assert_eq!(bits(*x), bits(*y));
         }
+    }
+
+    #[test]
+    fn steric_gradients_follow_the_fixed_chart_for_both_profiles() {
+        for profile in [ScoringProfileId::Vina, ScoringProfileId::Vinardo] {
+            let mut system = lattice_system();
+            let site = |i, t| XsSiteTemplate::from_type_id_with_profile(i, t, profile).unwrap();
+            system.search_box = SearchBox::new(Vec3::ZERO, Vec3::new(6.0, 6.0, 5.0)).unwrap();
+            system.scorer = VinaPairScorer::for_profile(profile);
+            system.receptor_sites = vec![(Vec3::new(0.34, 2.13, 0.97), site(0, 8))];
+            for ligand in &mut system.ligand_sites {
+                *ligand = site(ligand.atom_index, ligand.xs_type_id);
+            }
+            let grid =
+                ReceptorGrid::build_for_ligand_types(&system, "hash", "policy", 0.125, profile, 1)
+                    .unwrap();
+            let repulsion_grid = crate::RepulsionGrid::build(&system, &grid, 2).unwrap();
+            let restraint = RestraintSet::new(vec![restraint(
+                3,
+                RestraintTarget::Point(Vec3::new(-1.0, -1.0, 1.0)),
+                0.6,
+                2.0,
+                0.0,
+            )]);
+            let reference = PreparedGridEvaluator::new(&system, &grid)
+                .unwrap()
+                .with_restraints(&restraint)
+                .unwrap();
+            let steric = PreparedStericGridEvaluator::new(reference, &repulsion_grid).unwrap();
+            let chart = LocalChart::new(Pose::identity(1)).unwrap();
+            let point = [-0.711, 0.333, -0.187, 0.157, -0.174, 0.227, 0.312];
+            let pose = chart.pose_at(&point).unwrap();
+            let direct_baseline = system
+                .evaluate_direct_restrained(Some(&restraint), &pose)
+                .unwrap();
+            let grid_baseline = reference.evaluate_pose(&pose).unwrap();
+            let direct_rep = system.evaluate_direct_repulsion(&pose).unwrap();
+            let grid_rep = steric.evaluate_repulsion(&pose).unwrap();
+            assert!(direct_rep.energy > 0.0);
+            assert!(direct_baseline
+                .atom_coords
+                .iter()
+                .all(|&p| system.search_box.clamp(p) == p));
+            assert!(
+                (direct_rep.energy - grid_rep.energy).abs() < 0.02,
+                "{profile:?}: {} vs {}",
+                direct_rep.energy,
+                grid_rep.energy
+            );
+            for lambda in [1.0, 0.8, 0.6, 0.4] {
+                for grid_mode in [false, true] {
+                    let baseline = if grid_mode {
+                        &grid_baseline
+                    } else {
+                        &direct_baseline
+                    };
+                    let rep = if grid_mode { &grid_rep } else { &direct_rep };
+                    let evaluate = |point: &[f64]| {
+                        let pose = chart.pose_at(point).unwrap();
+                        if grid_mode {
+                            let mut scratch = GridEvalScratch::new();
+                            let view = steric
+                                .evaluate_pose_with_scratch(&pose, lambda, &mut scratch)
+                                .unwrap();
+                            (view.breakdown, view.param_gradient.to_vec())
+                        } else {
+                            let result = system
+                                .evaluate_direct_steric(Some(&restraint), &pose, lambda)
+                                .unwrap();
+                            (result.breakdown, result.param_gradient)
+                        }
+                    };
+                    let (energy, tangent) = evaluate(&point);
+                    let factor = lambda - 1.0;
+                    assert_eq!(
+                        energy.intramolecular.to_bits(),
+                        baseline.breakdown.intramolecular.to_bits()
+                    );
+                    assert_eq!(
+                        energy.constraint_penalty.to_bits(),
+                        baseline.breakdown.constraint_penalty.to_bits()
+                    );
+                    assert_eq!(
+                        energy.box_penalty.to_bits(),
+                        baseline.breakdown.box_penalty.to_bits()
+                    );
+                    let expected = if lambda == 1.0 {
+                        baseline.breakdown.search_objective
+                    } else {
+                        baseline.breakdown.search_objective + factor * rep.energy
+                    };
+                    assert_eq!(energy.search_objective.to_bits(), expected.to_bits());
+                    let mut pulled = [0.0; 7];
+                    chart
+                        .pullback_gradient(&point, &tangent, &mut pulled)
+                        .unwrap();
+                    for i in 0..point.len() {
+                        let expected = if lambda == 1.0 {
+                            baseline.param_gradient[i]
+                        } else {
+                            baseline.param_gradient[i] + factor * rep.param_gradient[i]
+                        };
+                        assert_eq!(tangent[i].to_bits(), expected.to_bits());
+                        let mut plus = point;
+                        let mut minus = point;
+                        plus[i] += 1e-6;
+                        minus[i] -= 1e-6;
+                        let numerical = (evaluate(&plus).0.search_objective
+                            - evaluate(&minus).0.search_objective)
+                            / 2e-6;
+                        assert!((pulled[i] - numerical).abs() < 1e-6,
+                            "{profile:?}, grid={grid_mode}, lambda={lambda}, dof={i}: {} vs {numerical}", pulled[i]);
+                    }
+                }
+                let direct = system
+                    .evaluate_direct_steric(Some(&restraint), &pose, lambda)
+                    .unwrap();
+                let mut scratch = GridEvalScratch::new();
+                let interpolated = steric
+                    .evaluate_pose_with_scratch(&pose, lambda, &mut scratch)
+                    .unwrap();
+                if lambda == 1.0 {
+                    assert_bit_equal(&grid_baseline, interpolated);
+                    let direct_view = PoseEvalView {
+                        breakdown: direct.breakdown,
+                        atom_coords: &direct.atom_coords,
+                        atom_gradients: &direct.atom_gradients,
+                        param_gradient: &direct.param_gradient,
+                    };
+                    assert_bit_equal(&direct_baseline, direct_view);
+                }
+                assert!(
+                    (direct.breakdown.search_objective - interpolated.breakdown.search_objective)
+                        .abs()
+                        < 0.03
+                );
+                for (&a, &b) in direct
+                    .param_gradient
+                    .iter()
+                    .zip(interpolated.param_gradient)
+                {
+                    assert!(
+                        (a - b).abs() < 0.3,
+                        "{profile:?}, lambda={lambda}: {a} vs {b}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn steric_clamping_and_checked_component_identity() {
+        let mut system = system();
+        system.receptor_sites[0].0 = Vec3::ZERO;
+        let grid = ReceptorGrid::build(&system, "hash", "policy", 0.5).unwrap();
+        let rep = crate::RepulsionGrid::build(&system, &grid, 1).unwrap();
+        let (edge, _) = rep.evaluate_point(0, Vec3::new(2.0, 0.3, 0.2)).unwrap();
+        let (held, gradient) = rep.evaluate_point(0, Vec3::new(2.2, 0.3, 0.2)).unwrap();
+        assert!(edge > 0.0);
+        assert_eq!(edge.to_bits(), held.to_bits());
+        assert_eq!(gradient.x, 0.0);
+        let other = ReceptorGrid::build(&system, "hash", "policy", 0.4).unwrap();
+        assert!(PreparedStericGridEvaluator::new(
+            PreparedGridEvaluator::new(&system, &other).unwrap(),
+            &rep
+        )
+        .is_err());
+        let singular = Pose::identity(0);
+        assert!(matches!(
+            system.evaluate_direct_repulsion(&singular),
+            Err(EvalError::SingularGeometry(_))
+        ));
+        assert!(rep.evaluate_point(0, Vec3::ZERO).unwrap().0 > 0.0);
+        for lambda in [f64::NAN, f64::INFINITY, -0.1, 1.1] {
+            assert!(matches!(
+                system.evaluate_direct_steric(None, &singular, lambda),
+                Err(EvalError::InvalidInput(_))
+            ));
+        }
+        system.scorer.weights.repulsion = -1.0;
+        assert!(matches!(
+            system.evaluate_direct_repulsion(&singular),
+            Err(EvalError::InvalidInput(_))
+        ));
     }
 
     #[test]

@@ -8,8 +8,9 @@
 //! weights are explicit errors, never a fallback to another strategy.
 
 pub use crate::mc_search::replica::{
-    run_replica_bh_v1, ReplicaDiagnostics, ReplicaSearchFailure, REPLICA_EXCHANGE_INTERVAL_V1,
-    REPLICA_LADDERS_V1, REPLICA_TEMPERATURES_V1,
+    reference_reserve_v2, run_replica_bh_v1, run_replica_bh_v2, ReplicaDiagnostics,
+    ReplicaSearchFailure, StericReplicaDiagnostics, REPLICA_EXCHANGE_INTERVAL_V1,
+    REPLICA_LADDERS_V1, REPLICA_LAMBDAS_V2, REPLICA_TEMPERATURES_V1,
 };
 
 use crate::csa::{run_csa_search, CsaConfig};
@@ -30,6 +31,12 @@ pub struct StrategyId {
 pub const REPLICA_BH_V1: StrategyId = StrategyId {
     name: "replica-bh",
     version: 1,
+};
+
+/// Experimental steric Hamiltonian research entry point [`run_replica_bh_v2`].
+pub const REPLICA_BH_V2: StrategyId = StrategyId {
+    name: "replica-bh",
+    version: 2,
 };
 
 pub const MC_CHAINS_V1: StrategyId = StrategyId {

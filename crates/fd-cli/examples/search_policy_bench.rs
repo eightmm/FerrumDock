@@ -24,13 +24,14 @@ use fd_optim::rmsd::{
     ClusteringConfig, DiversePoseCandidate, GeometryCheckConfig, GraphNodeLabel, RmsdMetric,
 };
 use fd_optim::search_strategy::{
-    run_replica_bh_v1, run_strategy, ReplicaDiagnostics, StrategyConfig, REPLICA_BH_V1,
-    REPLICA_EXCHANGE_INTERVAL_V1, REPLICA_LADDERS_V1, REPLICA_TEMPERATURES_V1,
+    reference_reserve_v2, run_replica_bh_v1, run_replica_bh_v2, run_strategy, ReplicaDiagnostics,
+    StrategyConfig, REPLICA_BH_V1, REPLICA_BH_V2, REPLICA_EXCHANGE_INTERVAL_V1, REPLICA_LADDERS_V1,
+    REPLICA_LAMBDAS_V2, REPLICA_TEMPERATURES_V1,
 };
 use fd_scoring::{
     profile_for, report_score, EnergyBreakdown, EvaluationMode, GridEvalScratch, MolecularSystem,
-    PreparedGridEvaluator, ReceptorGrid, ReportingMode, ScoringProfileId, SearchBox,
-    TorsionAccounting, VinaPairScorer,
+    PreparedGridEvaluator, PreparedStericGridEvaluator, ReceptorGrid, ReportingMode, RepulsionGrid,
+    ScoringProfileId, SearchBox, TorsionAccounting, VinaPairScorer,
 };
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
@@ -57,6 +58,8 @@ enum Arm {
     Csa,
     RebhNoSwap,
     RebhSwap,
+    RebhR2NoSwap,
+    RebhR2Swap,
 }
 
 const LEGACY_ARMS: [Arm; 3] = [Arm::Mc, Arm::Lga, Arm::Csa];
@@ -69,6 +72,8 @@ impl Arm {
             "csa" => Ok(Self::Csa),
             "rebh_noswap" => Ok(Self::RebhNoSwap),
             "rebh_swap" => Ok(Self::RebhSwap),
+            "rebh_r2_noswap" => Ok(Self::RebhR2NoSwap),
+            "rebh_r2_swap" => Ok(Self::RebhR2Swap),
             _ => Err(format!("unknown search arm {value:?}").into()),
         }
     }
@@ -80,15 +85,21 @@ impl Arm {
             Self::Csa => "csa-v1",
             Self::RebhNoSwap => "rebh_noswap",
             Self::RebhSwap => "rebh_swap",
+            Self::RebhR2NoSwap => "rebh_r2_noswap",
+            Self::RebhR2Swap => "rebh_r2_swap",
         }
     }
 
     fn exchange_enabled(self) -> Option<bool> {
         match self {
-            Self::RebhNoSwap => Some(false),
-            Self::RebhSwap => Some(true),
+            Self::RebhNoSwap | Self::RebhR2NoSwap => Some(false),
+            Self::RebhSwap | Self::RebhR2Swap => Some(true),
             _ => None,
         }
+    }
+
+    fn is_steric(self) -> bool {
+        matches!(self, Self::RebhR2NoSwap | Self::RebhR2Swap)
     }
 }
 
@@ -140,7 +151,7 @@ impl Options {
                      --fixtures PATH --grid-threads 1 --output FILE\n\
                      --source-revision COMMIT\n\
                      Default arms: mc,lga,csa. Replica comparison:\n\
-                     --arms mc,lga,csa,rebh_noswap,rebh_swap\n\
+                     --arms mc,lga,csa,rebh_noswap,rebh_swap,rebh_r2_noswap,rebh_r2_swap\n\
                      Smoke: --complexes 3ptb --seeds 42 --budgets 2048 \
                      --local-evals 32 --repeats 1\n\
                      Evaluation caps must be >= 16 * local-evals. --budgets and\n\
@@ -263,6 +274,10 @@ impl Options {
 
     fn has_replica_arms(&self) -> bool {
         self.arms.iter().any(|arm| arm.exchange_enabled().is_some())
+    }
+
+    fn has_steric_arms(&self) -> bool {
+        self.arms.iter().any(|arm| arm.is_steric())
     }
 
     fn conditions(&self) -> Vec<(usize, Option<f64>)> {
@@ -403,6 +418,8 @@ struct Fixture {
     graph: AutomorphismGroup,
     system: MolecularSystem,
     grid: ReceptorGrid,
+    repulsion_grid: Option<RepulsionGrid>,
+    repulsion_grid_ms: f64,
     bounds: SearchBoxBounds,
     identity: u64,
     input_hashes: String,
@@ -466,6 +483,16 @@ impl Fixture {
         )?;
         let grid_ms = elapsed_ms(grid_start);
         PreparedGridEvaluator::new(&system, &grid)?;
+        let repulsion_start = Instant::now();
+        let repulsion_grid = options
+            .has_steric_arms()
+            .then(|| RepulsionGrid::build(&system, &grid, options.grid_threads))
+            .transpose()?;
+        let repulsion_grid_ms = if repulsion_grid.is_some() {
+            elapsed_ms(repulsion_start)
+        } else {
+            0.0
+        };
         Ok(Self {
             name: name.into(),
             ligand,
@@ -475,12 +502,14 @@ impl Fixture {
             graph,
             system,
             grid,
+            repulsion_grid,
+            repulsion_grid_ms,
             bounds,
             identity,
             input_hashes: hashes.finish(),
             load_ms,
             grid_ms,
-            setup_ms: elapsed_ms(start),
+            setup_ms: elapsed_ms(start) - repulsion_grid_ms,
         })
     }
 
@@ -597,6 +626,11 @@ impl ReferenceProgress {
 struct MeasuredEvaluator<'a> {
     fixture: &'a Fixture,
     prepared: PreparedGridEvaluator<'a>,
+    steric: Option<PreparedStericGridEvaluator<'a>>,
+    refined_protocol: bool,
+    local_batches: Cell<usize>,
+    promotion_started: Cell<Option<Instant>>,
+    promotion_ms: Cell<f64>,
     scratch: RefCell<GridEvalScratch>,
     calls: Cell<usize>,
     backend_errors: Cell<usize>,
@@ -628,6 +662,11 @@ impl<'a> MeasuredEvaluator<'a> {
         Ok(Self {
             fixture,
             prepared: PreparedGridEvaluator::new(&fixture.system, &fixture.grid)?,
+            steric: None,
+            refined_protocol: false,
+            local_batches: Cell::new(0),
+            promotion_started: Cell::new(None),
+            promotion_ms: Cell::new(0.0),
             scratch: RefCell::new(GridEvalScratch::new()),
             calls: Cell::new(0),
             backend_errors: Cell::new(0),
@@ -696,13 +735,18 @@ impl<'a> MeasuredEvaluator<'a> {
         Ok(())
     }
 
-    fn evaluate_backend(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+    fn evaluate_backend(&self, pose: &Pose, lambda: f64) -> Result<PoseEvaluation, EvalError> {
         self.calls.set(self.calls.get() + 1);
         let shifted = shifted_pose(pose, &self.fixture.system);
         let mut scratch = self.scratch.borrow_mut();
-        let result = self
-            .prepared
-            .evaluate_pose_with_scratch(&shifted, &mut scratch);
+        let result = if lambda == 1.0 {
+            self.prepared
+                .evaluate_pose_with_scratch(&shifted, &mut scratch)
+        } else {
+            self.steric
+                .ok_or(EvalError::InvalidInput("missing benchmark repulsion grid"))?
+                .evaluate_pose_with_scratch(&shifted, lambda, &mut scratch)
+        };
         match result {
             Ok(view) => {
                 let b = view.breakdown;
@@ -741,7 +785,7 @@ impl PoseSearchEvaluator for MeasuredEvaluator<'_> {
 
     fn evaluate_pose_counted(&self, pose: &Pose) -> (Result<PoseEvaluation, EvalError>, bool) {
         match self.guard_evaluation() {
-            Ok(()) => (self.evaluate_backend(pose), true),
+            Ok(()) => (self.evaluate_backend(pose, 1.0), true),
             Err(error) => (Err(error), false),
         }
     }
@@ -765,20 +809,85 @@ impl PoseSearchEvaluator for MeasuredEvaluator<'_> {
         config: &LocalOptConfig,
         budgets: &[usize],
     ) -> Result<Vec<CountedLocalOptResult>, SearchError> {
+        self.measured_local_batch(starts, config, budgets, 1.0, false)
+    }
+}
+
+struct ConditionEvaluator<'a, 'f> {
+    measured: &'a MeasuredEvaluator<'f>,
+    lambda: f64,
+    promotion: bool,
+}
+
+impl PoseSearchEvaluator for ConditionEvaluator<'_, '_> {
+    fn active_torsions(&self) -> usize {
+        self.measured.active_torsions()
+    }
+
+    fn heavy_atom_indices(&self) -> &[usize] {
+        self.measured.heavy_atom_indices()
+    }
+
+    fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+        self.evaluate_pose_counted(pose).0
+    }
+
+    fn evaluate_pose_counted(&self, pose: &Pose) -> (Result<PoseEvaluation, EvalError>, bool) {
+        match self.measured.guard_evaluation() {
+            Ok(()) => (self.measured.evaluate_backend(pose, self.lambda), true),
+            Err(e) => (Err(e), false),
+        }
+    }
+
+    fn optimize_batch_counted(
+        &self,
+        starts: &[Pose],
+        config: &LocalOptConfig,
+        budgets: &[usize],
+    ) -> Result<Vec<CountedLocalOptResult>, SearchError> {
+        self.measured
+            .measured_local_batch(starts, config, budgets, self.lambda, self.promotion)
+    }
+}
+
+impl MeasuredEvaluator<'_> {
+    fn measured_local_batch(
+        &self,
+        starts: &[Pose],
+        config: &LocalOptConfig,
+        budgets: &[usize],
+        lambda: f64,
+        promotion: bool,
+    ) -> Result<Vec<CountedLocalOptResult>, SearchError> {
         if starts.len() != budgets.len() {
             return Err(SearchError::InvalidConfig("local batch length mismatch"));
         }
+        let batch = self.local_batches.get();
+        self.local_batches.set(batch + 1);
+        let condition = ConditionEvaluator {
+            measured: self,
+            lambda,
+            promotion,
+        };
         let mut results = Vec::with_capacity(starts.len());
+        if promotion && self.promotion_started.get().is_none() {
+            self.promotion_started.set(Some(Instant::now()));
+        }
         for (pose, &budget) in starts.iter().zip(budgets) {
             let local_id = self.local_calls.get();
-            if local_id < STARTS {
+            if !promotion && local_id < STARTS {
                 self.initial_observed.borrow_mut().push(pose.clone());
             }
             self.local_calls.set(local_id + 1);
             let before = self.calls.get();
             let deadline_before = self.prevented_deadline_calls.get();
+            let cap_before = self.prevented_calls.get();
             let start = Instant::now();
-            let counted = optimize_pose_local_counted(self, pose, config, budget);
+            let counted = if lambda == 1.0 {
+                optimize_pose_local_counted(self, pose, config, budget)
+            } else {
+                optimize_pose_local_counted(&condition, pose, config, budget)
+            };
             let result = &counted.result;
             self.local_ms.set(self.local_ms.get() + elapsed_ms(start));
             let interrupted = self.prevented_deadline_calls.get() > deadline_before;
@@ -786,7 +895,7 @@ impl PoseSearchEvaluator for MeasuredEvaluator<'_> {
                 self.deadline_interrupted_solves
                     .set(self.deadline_interrupted_solves.get() + 1);
             }
-            if local_id < STARTS {
+            if !promotion && local_id < STARTS {
                 if self.calls.get() > before {
                     self.initial_with_work.set(self.initial_with_work.get() + 1);
                 }
@@ -820,7 +929,17 @@ impl PoseSearchEvaluator for MeasuredEvaluator<'_> {
                         .map(|&i| outcome.atom_coords[i])
                         .collect();
                     let violation = self.fixture.bounds.max_violation(&heavy);
-                    if outcome.termination.is_eligible()
+                    if lambda == 1.0
+                        && (!self.refined_protocol
+                            || (!interrupted
+                                && self.prevented_calls.get() == cap_before
+                                && (!promotion || counted.work.joint_evaluations > 0)
+                                && fixture_geometry_valid(
+                                    self.fixture,
+                                    &outcome.pose,
+                                    &outcome.atom_coords,
+                                )))
+                        && outcome.termination.is_eligible()
                         && outcome.energy.is_finite()
                         && outcome.atom_coords.iter().all(|c| c.is_finite())
                         && violation <= BOX_TOLERANCE
@@ -837,7 +956,7 @@ impl PoseSearchEvaluator for MeasuredEvaluator<'_> {
                         }
                         self.pool.borrow_mut().push(CandidatePose {
                             candidate_id: local_id as u64,
-                            chain_id: 0,
+                            chain_id: if self.refined_protocol { batch } else { 0 },
                             proposal_index: local_id,
                             pose: outcome.pose.clone(),
                             energy: outcome.energy,
@@ -860,8 +979,40 @@ impl PoseSearchEvaluator for MeasuredEvaluator<'_> {
             }
             results.push(counted);
         }
+        if let Some(start) = self.promotion_started.get().filter(|_| promotion) {
+            self.promotion_ms.set(elapsed_ms(start));
+        }
         Ok(results)
     }
+}
+
+fn candidate_geometry(
+    f: &Fixture,
+    pose: &Pose,
+    coords: &[Vec3],
+) -> Result<fd_optim::rmsd::PoseGeometryReport, fd_optim::rmsd::RmsdError> {
+    let bonds: Vec<_> = f
+        .ligand
+        .bonds
+        .iter()
+        .map(|b| (b.atom_a, b.atom_b))
+        .collect();
+    validate_pose_geometry(
+        Some(pose),
+        coords,
+        Some(&f.all_reference),
+        &bonds,
+        Some((f.bounds.center, f.bounds.size)),
+        &GeometryCheckConfig {
+            min_interatomic_distance: Some(0.5),
+            bond_length_tolerance: 1e-4,
+            box_feasibility_tolerance: BOX_TOLERANCE,
+        },
+    )
+}
+
+fn fixture_geometry_valid(f: &Fixture, pose: &Pose, coords: &[Vec3]) -> bool {
+    candidate_geometry(f, pose, coords).is_ok_and(|g| g.valid)
 }
 
 struct Quality {
@@ -870,12 +1021,6 @@ struct Quality {
 }
 
 fn quality(f: &Fixture, candidates: &[CandidatePose]) -> AnyResult<Quality> {
-    let bonds: Vec<_> = f
-        .ligand
-        .bonds
-        .iter()
-        .map(|b| (b.atom_a, b.atom_b))
-        .collect();
     let mut candidate_records = Vec::new();
     let mut direct = Vec::new();
     let mut symmetry = Vec::new();
@@ -891,18 +1036,7 @@ fn quality(f: &Fixture, candidates: &[CandidatePose]) -> AnyResult<Quality> {
         let s = automorphism_rmsd(&c.heavy_coords, &f.crystal, &f.graph.permutations)?;
         // This library checker receives all retained atoms: its clash threshold
         // therefore covers those atoms, despite the report's legacy field name.
-        let geometry = validate_pose_geometry(
-            Some(&c.pose),
-            &c.atom_coords,
-            Some(&f.all_reference),
-            &bonds,
-            Some((f.bounds.center, f.bounds.size)),
-            &GeometryCheckConfig {
-                min_interatomic_distance: Some(0.5),
-                bond_length_tolerance: 1e-4,
-                box_feasibility_tolerance: BOX_TOLERANCE,
-            },
-        )?;
+        let geometry = candidate_geometry(f, &c.pose, &c.atom_coords)?;
         let score = report_score(
             &EnergyBreakdown {
                 intermolecular: c.energy.intermolecular,
@@ -1054,7 +1188,7 @@ fn legacy_strategy(arm: Arm, budget: usize) -> Option<StrategyConfig> {
             rounds: budget,
             ..Default::default()
         })),
-        Arm::RebhNoSwap | Arm::RebhSwap => None,
+        Arm::RebhNoSwap | Arm::RebhSwap | Arm::RebhR2NoSwap | Arm::RebhR2Swap => None,
     }
 }
 
@@ -1206,6 +1340,27 @@ fn replica_diagnostics(replica: &ReplicaReceipt) -> String {
     }
     exchange.raw("skipped_pairs", skipped.finish());
     j.raw("exchange", exchange.finish());
+    if let Some(s) = &d.steric {
+        let mut steric = Json::new();
+        steric.number("cross_joint_evaluations", s.cross_joint_evaluations);
+        steric.number("cross_invalid_outcomes", s.cross_invalid_outcomes);
+        steric.number("promotion_budget", s.promotion_budget);
+        steric.number(
+            "promotion_joint_evaluations",
+            s.promotion_work.joint_evaluations,
+        );
+        steric.number("promotion_unresolved_evaluations", s.promotion_unresolved);
+        steric.number("soft_queued", s.soft_queued);
+        steric.number("soft_infeasible", s.soft_infeasible);
+        for (label, counts) in [
+            ("promotion_attempts_by_slot", s.promotion_attempts),
+            ("promotion_accepts_by_slot", s.promotion_accepts),
+            ("promotion_joint_work_by_slot", s.promotion_slot_work),
+        ] {
+            steric.raw(label, array(counts.into_iter().map(|v| v.to_string())));
+        }
+        j.raw("steric", steric.finish());
+    }
     j.finish()
 }
 
@@ -1229,6 +1384,42 @@ struct ReplicaReceipt {
     diagnostics: ReplicaDiagnostics,
 }
 
+fn refine_hard_controls(
+    eval: &MeasuredEvaluator<'_>,
+    cfg: &SearchConfig,
+    reserve: usize,
+) -> AnyResult<usize> {
+    let clustering = ClusteringConfig {
+        rmsd_cutoff: CLUSTER_CUTOFF,
+        max_modes: 2,
+        energy_window: None,
+        metric: cfg.rmsd_metric.clone(),
+    };
+    let before = eval.calls.get();
+    let mut cohorts: Vec<_> = eval
+        .pool
+        .borrow()
+        .chunk_by(|a, b| a.chain_id == b.chain_id)
+        .map(|cohort| cluster_top_k(cohort, &clustering))
+        .collect::<Result<_, _>>()?;
+    for cohort in &mut cohorts {
+        cohort.reverse();
+    }
+    for _ in 0..clustering.max_modes {
+        for cohort in &mut cohorts {
+            if eval.calls.get() - before == reserve || eval.cancel.load(Ordering::Relaxed) {
+                return Ok(eval.calls.get() - before);
+            }
+            if let Some(candidate) = cohort.pop() {
+                let quota =
+                    (reserve - (eval.calls.get() - before)).min(cfg.local_opt.max_evaluations);
+                eval.measured_local_batch(&[candidate.pose], &cfg.local_opt, &[quota], 1.0, true)?;
+            }
+        }
+    }
+    Ok(eval.calls.get() - before)
+}
+
 fn run_one(
     out: &mut dyn Write,
     options: &Options,
@@ -1236,8 +1427,23 @@ fn run_one(
     spec: RunSpec<'_>,
 ) -> AnyResult<()> {
     let name = spec.arm.name();
-    let policy = legacy_strategy(spec.arm, spec.budget);
-    let cfg = config(f, spec.cohort, spec.seed, spec.budget, options.local_evals);
+    let reserve = if options.has_steric_arms() {
+        reference_reserve_v2(spec.budget)
+    } else {
+        0
+    };
+    let policy = legacy_strategy(spec.arm, spec.budget - reserve);
+    let cfg = config(
+        f,
+        spec.cohort,
+        spec.seed,
+        if spec.arm.is_steric() {
+            spec.budget
+        } else {
+            spec.budget - reserve
+        },
+        options.local_evals,
+    );
     let budget_label = spec
         .time_budget_ms
         .map(|ms| format!("time{ms}ms"))
@@ -1248,16 +1454,46 @@ fn run_one(
     );
     let cancel = AtomicBool::new(false);
     let mut eval = MeasuredEvaluator::new(f, spec.budget, &cancel)?;
+    eval.refined_protocol = options.has_steric_arms();
+    if spec.arm.is_steric() {
+        eval.steric = Some(PreparedStericGridEvaluator::new(
+            eval.prepared,
+            f.repulsion_grid.as_ref().ok_or("missing steric grid")?,
+        )?);
+    }
     if options.has_replica_arms() {
         eval.reference_progress = Some(RefCell::default());
     }
     let start = Instant::now();
     eval.begin_search(start, spec.time_budget_ms)?;
-    let (result, replica) = if let Some(policy) = &policy {
+    let (mut result, mut replica) = if let Some(policy) = &policy {
         (run_strategy(&eval, &cfg, policy, Some(&cancel)), None)
     } else {
         let exchange_enabled = spec.arm.exchange_enabled().ok_or("missing replica arm")?;
-        match run_replica_bh_v1(&eval, &cfg, exchange_enabled, Some(&cancel)) {
+        let run = if spec.arm.is_steric() {
+            let conditions = REPLICA_LAMBDAS_V2.map(|lambda| ConditionEvaluator {
+                measured: &eval,
+                lambda,
+                promotion: false,
+            });
+            let handles = std::array::from_fn(|i| &conditions[i] as &dyn PoseSearchEvaluator);
+            let promotion = ConditionEvaluator {
+                measured: &eval,
+                lambda: 1.0,
+                promotion: true,
+            };
+            run_replica_bh_v2(
+                handles,
+                &promotion,
+                &cfg,
+                exchange_enabled,
+                &|c| fixture_geometry_valid(f, &c.pose, &c.atom_coords),
+                Some(&cancel),
+            )
+        } else {
+            run_replica_bh_v1(&eval, &cfg, exchange_enabled, Some(&cancel))
+        };
+        match run {
             Ok((counted, diagnostics)) => (
                 Ok(counted.result),
                 Some(ReplicaReceipt {
@@ -1292,7 +1528,25 @@ fn run_one(
             }
         }
     };
+    let mut promotion_used = replica
+        .as_ref()
+        .and_then(|r| r.diagnostics.steric.as_ref())
+        .map_or(0, |r| r.promotion_work.joint_evaluations);
+    if !spec.arm.is_steric() && reserve > 0 {
+        if let Ok(r) = &mut result {
+            promotion_used = refine_hard_controls(&eval, &cfg, reserve)?;
+            r.accounting.total_joint_evaluations += promotion_used;
+            if let Some(replica) = &mut replica {
+                replica.work.joint_evaluations += promotion_used;
+            }
+        }
+    }
     let search_ms = elapsed_ms(start);
+    let extra_grid_ms = if spec.arm.is_steric() {
+        f.repulsion_grid_ms
+    } else {
+        0.0
+    };
     let selection_start = Instant::now();
     let clustering = ClusteringConfig {
         rmsd_cutoff: CLUSTER_CUTOFF,
@@ -1357,6 +1611,22 @@ fn run_one(
             .unwrap_or_else(|| "null".into()),
     );
     j.number("measured_joint_evaluations", eval.calls.get());
+    if options.has_steric_arms() {
+        let mut stage = Json::new();
+        stage.number("reference_evaluation_reserve", reserve);
+        stage.number("reference_joint_evaluations", promotion_used);
+        stage.number(
+            "search_joint_evaluations",
+            eval.calls.get() - promotion_used,
+        );
+        stage.float("reference_local_stage_ms", eval.promotion_ms.get());
+        stage.float(
+            "search_and_controller_ms",
+            search_ms - eval.promotion_ms.get(),
+        );
+        stage.float("repulsion_grid_setup_ms", extra_grid_ms);
+        j.raw("reference_stage", stage.finish());
+    }
     j.number(
         "unused_evaluation_cap",
         spec.budget.saturating_sub(eval.calls.get()),
@@ -1429,11 +1699,24 @@ fn run_one(
         options.seeds.len() * options.conditions().len() * options.repeats * options.arms.len();
     j.float(
         "amortized_prepared_task_ms",
-        f.setup_ms / sharing_runs as f64 + search_ms + selection_ms + metric_ms,
+        f.setup_ms / sharing_runs as f64
+            + extra_grid_ms
+                / if spec.arm.is_steric() {
+                    (options.seeds.len()
+                        * options.conditions().len()
+                        * options.repeats
+                        * options.arms.iter().filter(|arm| arm.is_steric()).count())
+                        as f64
+                } else {
+                    1.0
+                }
+            + search_ms
+            + selection_ms
+            + metric_ms,
     );
     j.float(
         "standalone_prepared_task_estimate_ms",
-        f.setup_ms + search_ms + selection_ms + metric_ms,
+        f.setup_ms + extra_grid_ms + search_ms + selection_ms + metric_ms,
     );
     j.string("timing_scope", "CPU search includes initialization, native selection and capture; common selection separate; prepared totals are stage-sum estimates excluding raw preparation, process startup, cohort/config construction and output IO");
     if let Some(policy) = &policy {
@@ -1441,7 +1724,15 @@ fn run_one(
     } else if let Some(r) = &replica {
         j.string(
             "resolved_native_policy",
-            &format!("{} exchange_enabled={}", REPLICA_BH_V1, r.exchange_enabled),
+            &format!(
+                "{} exchange_enabled={}",
+                if spec.arm.is_steric() {
+                    REPLICA_BH_V2
+                } else {
+                    REPLICA_BH_V1
+                },
+                r.exchange_enabled
+            ),
         );
     }
     if let Some(reference) = reference {
@@ -1557,7 +1848,9 @@ fn run(options: Options) -> AnyResult<()> {
     header.string("record", "protocol");
     header.string(
         "schema",
-        if options.has_replica_arms() {
+        if options.has_steric_arms() {
+            "fd-search-policy-cpu-v3"
+        } else if options.has_replica_arms() {
             "fd-search-policy-cpu-v2"
         } else {
             "fd-search-policy-cpu-v1"
@@ -1623,7 +1916,7 @@ fn run(options: Options) -> AnyResult<()> {
         "unknown: fdmol-v1 does not provide complete stereo metadata",
     );
     header.string("geometry_scope", "finite pose, unit quaternion, retained all-atom bond drift <=1e-4 A, nonbonded separation >=0.5 A and all-atom box tolerance 1e-3 A; not PoseBusters");
-    header.string("common_output_policy", "all eligible finite feasible local minima, including native-rejected proposals; objective-sorted greedy retained-graph 2A clustering, K=9, no energy window, no pool truncation; never feeds back");
+    header.string("common_output_policy", if options.has_steric_arms() { "geometry-checked hard local outcomes and qualified hard promotions; objective-sorted greedy retained-graph 2A clustering, K=9, no energy window; never feeds back" } else { "all eligible finite feasible local minima, including native-rejected proposals; objective-sorted greedy retained-graph 2A clustering, K=9, no energy window, no pool truncation; never feeds back" });
     header.string("native_policy_scope", "complete untuned policies; MC chain quotas, LGA population with local rate 1, CSA bank and default cutoff schedule differ; native retention remains different");
     header.string("counter_scope", "independent attempted backend energy+gradient calls including failures; hard cap prevents excess calls; no unmeasured evaluator work");
     header.string("initial_slot_accounting_scope", "controller-native initialized/failed slot counts; CSA duplicate minima can reduce accepted bank slots without local-solve errors; observed raw starts and local_errors are recorded independently");
@@ -1648,7 +1941,24 @@ fn run(options: Options) -> AnyResult<()> {
             array(options.arms.iter().map(|arm| quote(arm.name()))),
         );
         header.raw("replica_bh", replica_config());
-        header.string("reference_refinement", "none_search_only_smoke");
+        header.string(
+            "reference_refinement",
+            if options.has_steric_arms() {
+                "floor_15_percent_of_total_joint_cap_hard_refinement"
+            } else {
+                "none_search_only_smoke"
+            },
+        );
+        if options.has_steric_arms() {
+            let mut r2 = Json::new();
+            r2.string("strategy_id", &REPLICA_BH_V2.to_string());
+            r2.float("temperature_kcal_mol", 1.2);
+            r2.raw("lambdas", array(REPLICA_LAMBDAS_V2.into_iter().map(number)));
+            r2.number("promotion_reserve_percent", 15);
+            r2.number("promotion_candidates_per_slot_epoch", 2);
+            r2.string("walkers", "reference_to_softest_to_reference");
+            header.raw("steric_exchange", r2.finish());
+        }
         header.string("reference_diagnostics_scope", "The complete captured pool is clustered by objective and retained-graph receptor-frame RMSD at the common output cutoff. Best progress is strict improvement over eligible initialization. Final stagnation is elapsed search and actual joint calls since the most recent improvement or the end of initialization.");
         header.string("reference_diagnostics_timing", "New-best timestamps include capture during search. Full-pool basin counting is outside search and common Top-K selection and included in metric time.");
     }
@@ -1694,6 +2004,10 @@ fn run(options: Options) -> AnyResult<()> {
         record.string("graph_label_scope", "element, formal charge, isotope, aromatic bond context, XS type, retained attached H count; no complete stereo proof");
         record.float("load_graph_and_reference_ms", f.load_ms);
         record.float("grid_build_ms", f.grid_ms);
+        if let Some(grid) = &f.repulsion_grid {
+            record.float("repulsion_grid_build_ms", f.repulsion_grid_ms);
+            record.number("repulsion_grid_bytes", grid.bytes());
+        }
         record.float("total_shared_setup_ms", f.setup_ms);
         writeln!(out, "{}", record.finish())?;
         out.flush()?;
@@ -1892,6 +2206,8 @@ mod tests {
             graph,
             system,
             grid,
+            repulsion_grid: None,
+            repulsion_grid_ms: 0.0,
             bounds,
             identity: 7,
             input_hashes: "test".into(),
