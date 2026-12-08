@@ -1,0 +1,2778 @@
+{
+  "benchmark_revision": "37038ac22bd5f70d631d548bc671d948c93c78e6",
+  "build": {
+    "allocated_cpus": 1,
+    "allocated_gpus": 0,
+    "allocated_memory": "8G",
+    "cargo": "cargo 1.85.1 (d73d2caf9 2024-12-31)",
+    "elapsed_seconds": 193,
+    "exit_code": "0:0",
+    "ferrumdock_sha256": "2b71512a5902149cdffec285dca64eb37f1dc53f433a36e36eb0755a7c3be5b5",
+    "historical_ferrumdock_sha256": "849a55d2d2c43525afd8877b63867ba2345b2418f3d3937dcc07dfe2de962a7f",
+    "job_id": "2850",
+    "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+    "runtime_revision": "e1854f4a6d9ddb5cd04c962f205b298aba2012f7",
+    "rustc": "rustc 1.85.1 (4eb161250 2025-03-15)\nbinary: rustc\ncommit-hash: 4eb161250e340c8f48f66e2b929ef4a5bed7c181\ncommit-date: 2025-03-15\nhost: x86_64-unknown-linux-gnu\nrelease: 1.85.1\nLLVM version: 19.1.7",
+    "slurm_job_id": "2850",
+    "state": "COMPLETED"
+  },
+  "frozen_panel_v1_manifest_sha256": "1f40f4a923a8418e9337ab2abbcdd90924e592ce460b5fe0b0564187b2777c88",
+  "frozen_panel_v2_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+  "placement": {
+    "cpu_bind": "threads",
+    "historical_logical_cpu_ids_compared": false,
+    "same_node_as_original": true,
+    "threads_per_worker": 1
+  },
+  "private_evidence_bundle": {
+    "bytes": 5522900,
+    "name": "receipts-and-poses.tar.xz",
+    "sha256": "8da0056020237e98215afb8d45961944c07094e034544f92643905f6edc652f2"
+  },
+  "schema": "fd-full-search-versus-scoring-environment-v1",
+  "stage_source_sha256": {
+    "dock": {
+      "benchmarks/compare_engines.py": "f9f53309f013b82eb1963ae5fcac98fb23598642812e437f4a4a169b678a4daf",
+      "benchmarks/panel_v1/manifest.json": "1f40f4a923a8418e9337ab2abbcdd90924e592ce460b5fe0b0564187b2777c88",
+      "benchmarks/results/external_comparator_2026-12-08/collect_stage1.py": "19ba36cf0bb90ac69aa810955a229738866d0bb9c6c0c873319e2112267054ef",
+      "benchmarks/results/external_comparator_2026-12-08/measure-cpu/runs.jsonl.xz": "80788a0d54b360b19327e7273037eb94a2e28db2766d1ce140174ccd2ef947a7",
+      "benchmarks/results/external_comparator_2026-12-08/measure-cuda/runs.jsonl.xz": "91d691d072dfe6bcca61dda89538571187175d24c8844758952b04a074cf269a",
+      "benchmarks/results/external_comparator_2026-12-08/run_stage1.py": "303eb5747315cf4efc4661968454ec2108326b61ae791ab28c4ae0c352b34d1d",
+      "benchmarks/results/external_comparator_2026-12-08/targets.txt": "7df18916d31d05795b48e96efff536e79ba7d9f5a8ffdfabda445f442f377edf",
+      "benchmarks/results/search_vs_scoring_diagnostic_2026-12-09/measure.py": "9c41d43c65dbbc8f21d96dd56ca0f09121fa33a2dd291f404412d45a67a783db",
+      "benchmarks/results/search_vs_scoring_full_2026-12-09/dock.sbatch": "234cfde876d7af81c976fbb04efb5a1231255cc570844522f9ca7f43d2e16709",
+      "benchmarks/results/search_vs_scoring_full_2026-12-09/measure.py": "139bd035e0b3c8a9fae2b0ee49cf47ab6d6478f4ab7852ce171db8a1ac339c2e",
+      "benchmarks/results/search_vs_scoring_full_2026-12-09/plan.py": "b04c2b54df7fc0f0252d816e487ebf138ecc982439e35c325c98f66af745b9c0",
+      "benchmarks/results/search_vs_scoring_full_2026-12-09/worker_environment.py": "9e489e1fe1739979422dfb6f9cc786ba7d79341c2365e474bf064d648a5a25ae",
+      "target/search-vs-scoring-full/raw/vina-shards.txt": "0a22aa8c7be9b39b48bf260d7d866c21c177c5a7d4228dad6981ede9e4ba737c"
+    },
+    "four": {
+      "benchmarks/compare_engines.py": "f9f53309f013b82eb1963ae5fcac98fb23598642812e437f4a4a169b678a4daf",
+      "benchmarks/panel_v1/manifest.json": "1f40f4a923a8418e9337ab2abbcdd90924e592ce460b5fe0b0564187b2777c88",
+      "benchmarks/results/external_comparator_2026-12-08/collect_stage1.py": "19ba36cf0bb90ac69aa810955a229738866d0bb9c6c0c873319e2112267054ef",
+      "benchmarks/results/external_comparator_2026-12-08/measure-cpu/runs.jsonl.xz": "80788a0d54b360b19327e7273037eb94a2e28db2766d1ce140174ccd2ef947a7",
+      "benchmarks/results/external_comparator_2026-12-08/measure-cuda/runs.jsonl.xz": "91d691d072dfe6bcca61dda89538571187175d24c8844758952b04a074cf269a",
+      "benchmarks/results/external_comparator_2026-12-08/run_stage1.py": "303eb5747315cf4efc4661968454ec2108326b61ae791ab28c4ae0c352b34d1d",
+      "benchmarks/results/external_comparator_2026-12-08/targets.txt": "7df18916d31d05795b48e96efff536e79ba7d9f5a8ffdfabda445f442f377edf",
+      "benchmarks/results/search_vs_scoring_diagnostic_2026-12-09/measure.py": "9c41d43c65dbbc8f21d96dd56ca0f09121fa33a2dd291f404412d45a67a783db",
+      "benchmarks/results/search_vs_scoring_full_2026-12-09/companion.sbatch": "e09be687dad64b29f149aad841f7cdfdbe2f89bd0aa864a949055b955cac4633",
+      "benchmarks/results/search_vs_scoring_full_2026-12-09/dock.sbatch": "234cfde876d7af81c976fbb04efb5a1231255cc570844522f9ca7f43d2e16709",
+      "benchmarks/results/search_vs_scoring_full_2026-12-09/measure.py": "139bd035e0b3c8a9fae2b0ee49cf47ab6d6478f4ab7852ce171db8a1ac339c2e",
+      "benchmarks/results/search_vs_scoring_full_2026-12-09/measure_four.py": "937c50f010d0e7a9bc6a76c9dd79d40a654cb14c64418f10e1ca30fa339fe463",
+      "benchmarks/results/search_vs_scoring_full_2026-12-09/plan.py": "b04c2b54df7fc0f0252d816e487ebf138ecc982439e35c325c98f66af745b9c0",
+      "benchmarks/results/search_vs_scoring_full_2026-12-09/worker_environment.py": "9e489e1fe1739979422dfb6f9cc786ba7d79341c2365e474bf064d648a5a25ae",
+      "target/search-vs-scoring-full/raw/vina-shards.txt": "0a22aa8c7be9b39b48bf260d7d866c21c177c5a7d4228dad6981ede9e4ba737c"
+    },
+    "probe": {
+      "benchmarks/compare_engines.py": "f9f53309f013b82eb1963ae5fcac98fb23598642812e437f4a4a169b678a4daf",
+      "benchmarks/panel_v1/manifest.json": "1f40f4a923a8418e9337ab2abbcdd90924e592ce460b5fe0b0564187b2777c88",
+      "benchmarks/results/external_comparator_2026-12-08/collect_stage1.py": "19ba36cf0bb90ac69aa810955a229738866d0bb9c6c0c873319e2112267054ef",
+      "benchmarks/results/external_comparator_2026-12-08/measure-cpu/runs.jsonl.xz": "80788a0d54b360b19327e7273037eb94a2e28db2766d1ce140174ccd2ef947a7",
+      "benchmarks/results/external_comparator_2026-12-08/measure-cuda/runs.jsonl.xz": "91d691d072dfe6bcca61dda89538571187175d24c8844758952b04a074cf269a",
+      "benchmarks/results/external_comparator_2026-12-08/run_stage1.py": "303eb5747315cf4efc4661968454ec2108326b61ae791ab28c4ae0c352b34d1d",
+      "benchmarks/results/external_comparator_2026-12-08/targets.txt": "7df18916d31d05795b48e96efff536e79ba7d9f5a8ffdfabda445f442f377edf",
+      "benchmarks/results/search_vs_scoring_diagnostic_2026-12-09/measure.py": "9c41d43c65dbbc8f21d96dd56ca0f09121fa33a2dd291f404412d45a67a783db",
+      "benchmarks/results/search_vs_scoring_full_2026-12-09/dock.sbatch": "234cfde876d7af81c976fbb04efb5a1231255cc570844522f9ca7f43d2e16709",
+      "benchmarks/results/search_vs_scoring_full_2026-12-09/measure.py": "139bd035e0b3c8a9fae2b0ee49cf47ab6d6478f4ab7852ce171db8a1ac339c2e",
+      "benchmarks/results/search_vs_scoring_full_2026-12-09/plan.py": "b04c2b54df7fc0f0252d816e487ebf138ecc982439e35c325c98f66af745b9c0",
+      "benchmarks/results/search_vs_scoring_full_2026-12-09/probe.sbatch": "39b1d652466b511ccb408727cdf3877ae762699078b36bc9c9d97de5b5466380",
+      "benchmarks/results/search_vs_scoring_full_2026-12-09/worker_environment.py": "9e489e1fe1739979422dfb6f9cc786ba7d79341c2365e474bf064d648a5a25ae",
+      "target/search-vs-scoring-full/raw/vina-shards.txt": "0a22aa8c7be9b39b48bf260d7d866c21c177c5a7d4228dad6981ede9e4ba737c"
+    },
+    "recovery": {
+      "recovery-sources.sha256": {
+        "benchmarks/compare_engines.py": "f9f53309f013b82eb1963ae5fcac98fb23598642812e437f4a4a169b678a4daf",
+        "benchmarks/panel_v1/manifest.json": "1f40f4a923a8418e9337ab2abbcdd90924e592ce460b5fe0b0564187b2777c88",
+        "benchmarks/results/external_comparator_2026-12-08/collect_stage1.py": "19ba36cf0bb90ac69aa810955a229738866d0bb9c6c0c873319e2112267054ef",
+        "benchmarks/results/external_comparator_2026-12-08/measure-cpu/runs.jsonl.xz": "80788a0d54b360b19327e7273037eb94a2e28db2766d1ce140174ccd2ef947a7",
+        "benchmarks/results/external_comparator_2026-12-08/measure-cuda/runs.jsonl.xz": "91d691d072dfe6bcca61dda89538571187175d24c8844758952b04a074cf269a",
+        "benchmarks/results/external_comparator_2026-12-08/run_stage1.py": "303eb5747315cf4efc4661968454ec2108326b61ae791ab28c4ae0c352b34d1d",
+        "benchmarks/results/external_comparator_2026-12-08/targets.txt": "7df18916d31d05795b48e96efff536e79ba7d9f5a8ffdfabda445f442f377edf",
+        "benchmarks/results/search_vs_scoring_diagnostic_2026-12-09/measure.py": "9c41d43c65dbbc8f21d96dd56ca0f09121fa33a2dd291f404412d45a67a783db",
+        "benchmarks/results/search_vs_scoring_full_2026-12-09/dock.sbatch": "234cfde876d7af81c976fbb04efb5a1231255cc570844522f9ca7f43d2e16709",
+        "benchmarks/results/search_vs_scoring_full_2026-12-09/measure.py": "139bd035e0b3c8a9fae2b0ee49cf47ab6d6478f4ab7852ce171db8a1ac339c2e",
+        "benchmarks/results/search_vs_scoring_full_2026-12-09/measure_vina_recovery.py": "67351b77b1b9ec22feb0d95d169e78ece8833979a5a1cca2790c265914437e2a",
+        "benchmarks/results/search_vs_scoring_full_2026-12-09/plan.py": "b04c2b54df7fc0f0252d816e487ebf138ecc982439e35c325c98f66af745b9c0",
+        "benchmarks/results/search_vs_scoring_full_2026-12-09/recover-vina.sbatch": "3ee75b4a306d6b3a8d12c8f66be090e522c1e6d2e0866fe9ccfadbb4f9d79bd1",
+        "benchmarks/results/search_vs_scoring_full_2026-12-09/worker_environment.py": "9e489e1fe1739979422dfb6f9cc786ba7d79341c2365e474bf064d648a5a25ae",
+        "target/search-vs-scoring-full/raw-vina-recovery/recovery-targets.txt": "6a51f36c5c6ee44ca4057e1f80df1462a48eeae264709c59fc3e60e176707957",
+        "target/search-vs-scoring-full/raw/vina-shards.txt": "0a22aa8c7be9b39b48bf260d7d866c21c177c5a7d4228dad6981ede9e4ba737c"
+      }
+    },
+    "recovery_retry": {
+      "benchmarks/compare_engines.py": "f9f53309f013b82eb1963ae5fcac98fb23598642812e437f4a4a169b678a4daf",
+      "benchmarks/panel_v1/manifest.json": "1f40f4a923a8418e9337ab2abbcdd90924e592ce460b5fe0b0564187b2777c88",
+      "benchmarks/results/external_comparator_2026-12-08/collect_stage1.py": "19ba36cf0bb90ac69aa810955a229738866d0bb9c6c0c873319e2112267054ef",
+      "benchmarks/results/external_comparator_2026-12-08/measure-cpu/runs.jsonl.xz": "80788a0d54b360b19327e7273037eb94a2e28db2766d1ce140174ccd2ef947a7",
+      "benchmarks/results/external_comparator_2026-12-08/measure-cuda/runs.jsonl.xz": "91d691d072dfe6bcca61dda89538571187175d24c8844758952b04a074cf269a",
+      "benchmarks/results/external_comparator_2026-12-08/run_stage1.py": "303eb5747315cf4efc4661968454ec2108326b61ae791ab28c4ae0c352b34d1d",
+      "benchmarks/results/external_comparator_2026-12-08/targets.txt": "7df18916d31d05795b48e96efff536e79ba7d9f5a8ffdfabda445f442f377edf",
+      "benchmarks/results/search_vs_scoring_diagnostic_2026-12-09/measure.py": "9c41d43c65dbbc8f21d96dd56ca0f09121fa33a2dd291f404412d45a67a783db",
+      "benchmarks/results/search_vs_scoring_full_2026-12-09/dock.sbatch": "234cfde876d7af81c976fbb04efb5a1231255cc570844522f9ca7f43d2e16709",
+      "benchmarks/results/search_vs_scoring_full_2026-12-09/measure.py": "139bd035e0b3c8a9fae2b0ee49cf47ab6d6478f4ab7852ce171db8a1ac339c2e",
+      "benchmarks/results/search_vs_scoring_full_2026-12-09/measure_vina_recovery.py": "67351b77b1b9ec22feb0d95d169e78ece8833979a5a1cca2790c265914437e2a",
+      "benchmarks/results/search_vs_scoring_full_2026-12-09/plan.py": "b04c2b54df7fc0f0252d816e487ebf138ecc982439e35c325c98f66af745b9c0",
+      "benchmarks/results/search_vs_scoring_full_2026-12-09/recover-vina.sbatch": "3ee75b4a306d6b3a8d12c8f66be090e522c1e6d2e0866fe9ccfadbb4f9d79bd1",
+      "benchmarks/results/search_vs_scoring_full_2026-12-09/worker_environment.py": "9e489e1fe1739979422dfb6f9cc786ba7d79341c2365e474bf064d648a5a25ae",
+      "target/search-vs-scoring-full/raw-vina-retry/recovery-targets.txt": "4c40f36d4a2895cb9069e50219ee891b52be885598a01ddb8766a28f459b7781",
+      "target/search-vs-scoring-full/raw/vina-shards.txt": "0a22aa8c7be9b39b48bf260d7d866c21c177c5a7d4228dad6981ede9e4ba737c"
+    }
+  },
+  "stages": {
+    "fd-cpu": {
+      "array_job_id": "2852",
+      "environments": {
+        "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4": {
+          "cpu_models": [
+            "Intel(R) Core(TM) Ultra 7 265KF"
+          ],
+          "ferrumdock_sha256": "2b71512a5902149cdffec285dca64eb37f1dc53f433a36e36eb0755a7c3be5b5",
+          "logical_cpus": 1,
+          "phase": "fd-cpu",
+          "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+          "python": "3.14.4",
+          "slurm_partition": "cpu",
+          "vina_sha256": "f31f774f723bba7bbe6e9d1c47577020eea9a8da16424284c043d22593570644"
+        }
+      },
+      "shards": [
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 0,
+          "elapsed_seconds": 10,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2852_0",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 1,
+          "elapsed_seconds": 18,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2852_1",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 2,
+          "elapsed_seconds": 14,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2852_2",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 3,
+          "elapsed_seconds": 12,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2852_3",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 4,
+          "elapsed_seconds": 13,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2852_4",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 5,
+          "elapsed_seconds": 17,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2852_5",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 6,
+          "elapsed_seconds": 29,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2852_6",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 7,
+          "elapsed_seconds": 19,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2852_7",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 8,
+          "elapsed_seconds": 12,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2852_8",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 9,
+          "elapsed_seconds": 14,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2852_9",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 10,
+          "elapsed_seconds": 22,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2852_10",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 11,
+          "elapsed_seconds": 20,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2852_11",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 12,
+          "elapsed_seconds": 16,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2852_12",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 13,
+          "elapsed_seconds": 15,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2852_13",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 14,
+          "elapsed_seconds": 17,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2852_14",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 15,
+          "elapsed_seconds": 16,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2852_15",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 16,
+          "elapsed_seconds": 13,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2852_16",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 17,
+          "elapsed_seconds": 12,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2852_17",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 18,
+          "elapsed_seconds": 19,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2852_18",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 19,
+          "elapsed_seconds": 15,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2852_19",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 20,
+          "elapsed_seconds": 13,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2852_20",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 21,
+          "elapsed_seconds": 12,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2852_21",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 22,
+          "elapsed_seconds": 15,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2852_22",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 23,
+          "elapsed_seconds": 27,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2852_23",
+          "state": "COMPLETED"
+        }
+      ]
+    },
+    "fd-cuda": {
+      "array_job_id": "2853",
+      "environments": {
+        "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330": {
+          "cpu_models": [
+            "Intel(R) Core(TM) Ultra 7 265KF"
+          ],
+          "ferrumdock_sha256": "2b71512a5902149cdffec285dca64eb37f1dc53f433a36e36eb0755a7c3be5b5",
+          "gpu": {
+            "compute_capability": "12.0",
+            "driver": "595.99.02",
+            "memory_mib": 16303,
+            "name": "NVIDIA GeForce RTX 5070 Ti"
+          },
+          "logical_cpus": 1,
+          "phase": "fd-cuda",
+          "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+          "python": "3.14.4",
+          "slurm_partition": "gpu",
+          "vina_sha256": "f31f774f723bba7bbe6e9d1c47577020eea9a8da16424284c043d22593570644"
+        }
+      },
+      "shards": [
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 0,
+          "elapsed_seconds": 21,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2853_0",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 1,
+          "elapsed_seconds": 23,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2853_1",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 2,
+          "elapsed_seconds": 21,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2853_2",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 3,
+          "elapsed_seconds": 21,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2853_3",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 4,
+          "elapsed_seconds": 22,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2853_4",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 5,
+          "elapsed_seconds": 22,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2853_5",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 6,
+          "elapsed_seconds": 26,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2853_6",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 7,
+          "elapsed_seconds": 23,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2853_7",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 8,
+          "elapsed_seconds": 21,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2853_8",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 9,
+          "elapsed_seconds": 22,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2853_9",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 10,
+          "elapsed_seconds": 23,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2853_10",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 11,
+          "elapsed_seconds": 24,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2853_11",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 12,
+          "elapsed_seconds": 23,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2853_12",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 13,
+          "elapsed_seconds": 23,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2853_13",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 14,
+          "elapsed_seconds": 22,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2853_14",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 15,
+          "elapsed_seconds": 22,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2853_15",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 16,
+          "elapsed_seconds": 21,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2853_16",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 17,
+          "elapsed_seconds": 21,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2853_17",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 18,
+          "elapsed_seconds": 23,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2853_18",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 19,
+          "elapsed_seconds": 21,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2853_19",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 20,
+          "elapsed_seconds": 21,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2853_20",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 21,
+          "elapsed_seconds": 21,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2853_21",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 22,
+          "elapsed_seconds": 23,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2853_22",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 23,
+          "elapsed_seconds": 33,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2853_23",
+          "state": "COMPLETED"
+        }
+      ]
+    },
+    "four-fd-cpu": {
+      "array_job_id": "2945",
+      "environments": {
+        "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4": {
+          "cpu_models": [
+            "Intel(R) Core(TM) Ultra 7 265KF"
+          ],
+          "ferrumdock_sha256": "2b71512a5902149cdffec285dca64eb37f1dc53f433a36e36eb0755a7c3be5b5",
+          "logical_cpus": 1,
+          "phase": "fd-cpu",
+          "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+          "python": "3.14.4",
+          "slurm_partition": "cpu",
+          "vina_sha256": "f31f774f723bba7bbe6e9d1c47577020eea9a8da16424284c043d22593570644"
+        }
+      },
+      "shards": [
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 0,
+          "elapsed_seconds": 10,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2945_0",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 1,
+          "elapsed_seconds": 14,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2945_1",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 2,
+          "elapsed_seconds": 11,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2945_2",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 3,
+          "elapsed_seconds": 11,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2945_3",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 4,
+          "elapsed_seconds": 13,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2945_4",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 5,
+          "elapsed_seconds": 12,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2945_5",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 6,
+          "elapsed_seconds": 19,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2945_6",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 7,
+          "elapsed_seconds": 14,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2945_7",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 8,
+          "elapsed_seconds": 11,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2945_8",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 9,
+          "elapsed_seconds": 12,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2945_9",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 10,
+          "elapsed_seconds": 15,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2945_10",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 11,
+          "elapsed_seconds": 14,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2945_11",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 12,
+          "elapsed_seconds": 14,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2945_12",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 13,
+          "elapsed_seconds": 12,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2945_13",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 14,
+          "elapsed_seconds": 13,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2945_14",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 15,
+          "elapsed_seconds": 12,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2945_15",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 16,
+          "elapsed_seconds": 12,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2945_16",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 17,
+          "elapsed_seconds": 11,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2945_17",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 18,
+          "elapsed_seconds": 14,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2945_18",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 19,
+          "elapsed_seconds": 12,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2945_19",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 20,
+          "elapsed_seconds": 12,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2945_20",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 21,
+          "elapsed_seconds": 11,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2945_21",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 22,
+          "elapsed_seconds": 11,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2945_22",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 23,
+          "elapsed_seconds": 17,
+          "environment_sha256": "f3a8bc2cc62a1be4447dde48aa89f540b5c2704500fc80f78497aa015ebb46f4",
+          "exit_code": "0:0",
+          "job_id": "2945_23",
+          "state": "COMPLETED"
+        }
+      ]
+    },
+    "four-fd-cuda": {
+      "array_job_id": "2946",
+      "environments": {
+        "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330": {
+          "cpu_models": [
+            "Intel(R) Core(TM) Ultra 7 265KF"
+          ],
+          "ferrumdock_sha256": "2b71512a5902149cdffec285dca64eb37f1dc53f433a36e36eb0755a7c3be5b5",
+          "gpu": {
+            "compute_capability": "12.0",
+            "driver": "595.99.02",
+            "memory_mib": 16303,
+            "name": "NVIDIA GeForce RTX 5070 Ti"
+          },
+          "logical_cpus": 1,
+          "phase": "fd-cuda",
+          "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+          "python": "3.14.4",
+          "slurm_partition": "gpu",
+          "vina_sha256": "f31f774f723bba7bbe6e9d1c47577020eea9a8da16424284c043d22593570644"
+        }
+      },
+      "shards": [
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 0,
+          "elapsed_seconds": 21,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2946_0",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 1,
+          "elapsed_seconds": 22,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2946_1",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 2,
+          "elapsed_seconds": 21,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2946_2",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 3,
+          "elapsed_seconds": 21,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2946_3",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 4,
+          "elapsed_seconds": 21,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2946_4",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 5,
+          "elapsed_seconds": 22,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2946_5",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 6,
+          "elapsed_seconds": 26,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2946_6",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 7,
+          "elapsed_seconds": 22,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2946_7",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 8,
+          "elapsed_seconds": 22,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2946_8",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 9,
+          "elapsed_seconds": 22,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2946_9",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 10,
+          "elapsed_seconds": 23,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2946_10",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 11,
+          "elapsed_seconds": 22,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2946_11",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 12,
+          "elapsed_seconds": 22,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2946_12",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 13,
+          "elapsed_seconds": 22,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2946_13",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 14,
+          "elapsed_seconds": 21,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2946_14",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 15,
+          "elapsed_seconds": 21,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2946_15",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 16,
+          "elapsed_seconds": 19,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2946_16",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 17,
+          "elapsed_seconds": 18,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2946_17",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 18,
+          "elapsed_seconds": 21,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2946_18",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 19,
+          "elapsed_seconds": 19,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2946_19",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 20,
+          "elapsed_seconds": 19,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2946_20",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 21,
+          "elapsed_seconds": 17,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2946_21",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 22,
+          "elapsed_seconds": 21,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2946_22",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 1,
+          "allocated_memory": "4G",
+          "array_index": 23,
+          "elapsed_seconds": 29,
+          "environment_sha256": "07f305a7deaed6f0be657c021dae2519b948f3759d760e56aa42bc71395b2330",
+          "exit_code": "0:0",
+          "job_id": "2946_23",
+          "state": "COMPLETED"
+        }
+      ]
+    },
+    "probe-ferrum": {
+      "array_job_id": "2854",
+      "environments": {
+        "eb4d6172bff1b215df162023ea1e1dfea875e72d420cd529659eaf65b1ade85c": {
+          "cpu_models": [
+            "Intel(R) Core(TM) Ultra 7 265KF"
+          ],
+          "ferrumdock_sha256": "2b71512a5902149cdffec285dca64eb37f1dc53f433a36e36eb0755a7c3be5b5",
+          "logical_cpus": 1,
+          "phase": "probe-ferrum",
+          "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+          "python": "3.14.4",
+          "slurm_partition": "cpu",
+          "vina_sha256": "f31f774f723bba7bbe6e9d1c47577020eea9a8da16424284c043d22593570644"
+        }
+      },
+      "shards": [
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 0,
+          "elapsed_seconds": 3,
+          "environment_sha256": "eb4d6172bff1b215df162023ea1e1dfea875e72d420cd529659eaf65b1ade85c",
+          "exit_code": "0:0",
+          "job_id": "2854_0",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 1,
+          "elapsed_seconds": 10,
+          "environment_sha256": "eb4d6172bff1b215df162023ea1e1dfea875e72d420cd529659eaf65b1ade85c",
+          "exit_code": "0:0",
+          "job_id": "2854_1",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 2,
+          "elapsed_seconds": 4,
+          "environment_sha256": "eb4d6172bff1b215df162023ea1e1dfea875e72d420cd529659eaf65b1ade85c",
+          "exit_code": "0:0",
+          "job_id": "2854_2",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 3,
+          "elapsed_seconds": 6,
+          "environment_sha256": "eb4d6172bff1b215df162023ea1e1dfea875e72d420cd529659eaf65b1ade85c",
+          "exit_code": "0:0",
+          "job_id": "2854_3",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 4,
+          "elapsed_seconds": 5,
+          "environment_sha256": "eb4d6172bff1b215df162023ea1e1dfea875e72d420cd529659eaf65b1ade85c",
+          "exit_code": "0:0",
+          "job_id": "2854_4",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 5,
+          "elapsed_seconds": 8,
+          "environment_sha256": "eb4d6172bff1b215df162023ea1e1dfea875e72d420cd529659eaf65b1ade85c",
+          "exit_code": "0:0",
+          "job_id": "2854_5",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 6,
+          "elapsed_seconds": 12,
+          "environment_sha256": "eb4d6172bff1b215df162023ea1e1dfea875e72d420cd529659eaf65b1ade85c",
+          "exit_code": "0:0",
+          "job_id": "2854_6",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 7,
+          "elapsed_seconds": 9,
+          "environment_sha256": "eb4d6172bff1b215df162023ea1e1dfea875e72d420cd529659eaf65b1ade85c",
+          "exit_code": "0:0",
+          "job_id": "2854_7",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 8,
+          "elapsed_seconds": 8,
+          "environment_sha256": "eb4d6172bff1b215df162023ea1e1dfea875e72d420cd529659eaf65b1ade85c",
+          "exit_code": "0:0",
+          "job_id": "2854_8",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 9,
+          "elapsed_seconds": 9,
+          "environment_sha256": "eb4d6172bff1b215df162023ea1e1dfea875e72d420cd529659eaf65b1ade85c",
+          "exit_code": "0:0",
+          "job_id": "2854_9",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 10,
+          "elapsed_seconds": 10,
+          "environment_sha256": "eb4d6172bff1b215df162023ea1e1dfea875e72d420cd529659eaf65b1ade85c",
+          "exit_code": "0:0",
+          "job_id": "2854_10",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 11,
+          "elapsed_seconds": 8,
+          "environment_sha256": "eb4d6172bff1b215df162023ea1e1dfea875e72d420cd529659eaf65b1ade85c",
+          "exit_code": "0:0",
+          "job_id": "2854_11",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 12,
+          "elapsed_seconds": 7,
+          "environment_sha256": "eb4d6172bff1b215df162023ea1e1dfea875e72d420cd529659eaf65b1ade85c",
+          "exit_code": "0:0",
+          "job_id": "2854_12",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 13,
+          "elapsed_seconds": 5,
+          "environment_sha256": "eb4d6172bff1b215df162023ea1e1dfea875e72d420cd529659eaf65b1ade85c",
+          "exit_code": "0:0",
+          "job_id": "2854_13",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 14,
+          "elapsed_seconds": 7,
+          "environment_sha256": "eb4d6172bff1b215df162023ea1e1dfea875e72d420cd529659eaf65b1ade85c",
+          "exit_code": "0:0",
+          "job_id": "2854_14",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 15,
+          "elapsed_seconds": 7,
+          "environment_sha256": "eb4d6172bff1b215df162023ea1e1dfea875e72d420cd529659eaf65b1ade85c",
+          "exit_code": "0:0",
+          "job_id": "2854_15",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 16,
+          "elapsed_seconds": 2,
+          "environment_sha256": "eb4d6172bff1b215df162023ea1e1dfea875e72d420cd529659eaf65b1ade85c",
+          "exit_code": "0:0",
+          "job_id": "2854_16",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 17,
+          "elapsed_seconds": 2,
+          "environment_sha256": "eb4d6172bff1b215df162023ea1e1dfea875e72d420cd529659eaf65b1ade85c",
+          "exit_code": "0:0",
+          "job_id": "2854_17",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 18,
+          "elapsed_seconds": 10,
+          "environment_sha256": "eb4d6172bff1b215df162023ea1e1dfea875e72d420cd529659eaf65b1ade85c",
+          "exit_code": "0:0",
+          "job_id": "2854_18",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 19,
+          "elapsed_seconds": 9,
+          "environment_sha256": "eb4d6172bff1b215df162023ea1e1dfea875e72d420cd529659eaf65b1ade85c",
+          "exit_code": "0:0",
+          "job_id": "2854_19",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 20,
+          "elapsed_seconds": 2,
+          "environment_sha256": "eb4d6172bff1b215df162023ea1e1dfea875e72d420cd529659eaf65b1ade85c",
+          "exit_code": "0:0",
+          "job_id": "2854_20",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 21,
+          "elapsed_seconds": 2,
+          "environment_sha256": "eb4d6172bff1b215df162023ea1e1dfea875e72d420cd529659eaf65b1ade85c",
+          "exit_code": "0:0",
+          "job_id": "2854_21",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 22,
+          "elapsed_seconds": 5,
+          "environment_sha256": "eb4d6172bff1b215df162023ea1e1dfea875e72d420cd529659eaf65b1ade85c",
+          "exit_code": "0:0",
+          "job_id": "2854_22",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 23,
+          "elapsed_seconds": 13,
+          "environment_sha256": "eb4d6172bff1b215df162023ea1e1dfea875e72d420cd529659eaf65b1ade85c",
+          "exit_code": "0:0",
+          "job_id": "2854_23",
+          "state": "COMPLETED"
+        }
+      ]
+    },
+    "probe-four": {
+      "array_job_id": "2950",
+      "environments": {
+        "fd07bdd80230e1f6af2effb9a5984fd8a4a15e6ca099a738b8aa0cf21219d9c3": {
+          "cpu_models": [
+            "Intel(R) Core(TM) Ultra 7 265KF"
+          ],
+          "ferrumdock_sha256": "2b71512a5902149cdffec285dca64eb37f1dc53f433a36e36eb0755a7c3be5b5",
+          "logical_cpus": 1,
+          "phase": "probe-four",
+          "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+          "python": "3.14.4",
+          "slurm_partition": "cpu",
+          "vina_sha256": "f31f774f723bba7bbe6e9d1c47577020eea9a8da16424284c043d22593570644"
+        }
+      },
+      "shards": [
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 0,
+          "elapsed_seconds": 4,
+          "environment_sha256": "fd07bdd80230e1f6af2effb9a5984fd8a4a15e6ca099a738b8aa0cf21219d9c3",
+          "exit_code": "0:0",
+          "job_id": "2950_0",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 1,
+          "elapsed_seconds": 8,
+          "environment_sha256": "fd07bdd80230e1f6af2effb9a5984fd8a4a15e6ca099a738b8aa0cf21219d9c3",
+          "exit_code": "0:0",
+          "job_id": "2950_1",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 2,
+          "elapsed_seconds": 5,
+          "environment_sha256": "fd07bdd80230e1f6af2effb9a5984fd8a4a15e6ca099a738b8aa0cf21219d9c3",
+          "exit_code": "0:0",
+          "job_id": "2950_2",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 3,
+          "elapsed_seconds": 6,
+          "environment_sha256": "fd07bdd80230e1f6af2effb9a5984fd8a4a15e6ca099a738b8aa0cf21219d9c3",
+          "exit_code": "0:0",
+          "job_id": "2950_3",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 4,
+          "elapsed_seconds": 5,
+          "environment_sha256": "fd07bdd80230e1f6af2effb9a5984fd8a4a15e6ca099a738b8aa0cf21219d9c3",
+          "exit_code": "0:0",
+          "job_id": "2950_4",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 5,
+          "elapsed_seconds": 7,
+          "environment_sha256": "fd07bdd80230e1f6af2effb9a5984fd8a4a15e6ca099a738b8aa0cf21219d9c3",
+          "exit_code": "0:0",
+          "job_id": "2950_5",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 6,
+          "elapsed_seconds": 10,
+          "environment_sha256": "fd07bdd80230e1f6af2effb9a5984fd8a4a15e6ca099a738b8aa0cf21219d9c3",
+          "exit_code": "0:0",
+          "job_id": "2950_6",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 7,
+          "elapsed_seconds": 8,
+          "environment_sha256": "fd07bdd80230e1f6af2effb9a5984fd8a4a15e6ca099a738b8aa0cf21219d9c3",
+          "exit_code": "0:0",
+          "job_id": "2950_7",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 8,
+          "elapsed_seconds": 6,
+          "environment_sha256": "fd07bdd80230e1f6af2effb9a5984fd8a4a15e6ca099a738b8aa0cf21219d9c3",
+          "exit_code": "0:0",
+          "job_id": "2950_8",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 9,
+          "elapsed_seconds": 7,
+          "environment_sha256": "fd07bdd80230e1f6af2effb9a5984fd8a4a15e6ca099a738b8aa0cf21219d9c3",
+          "exit_code": "0:0",
+          "job_id": "2950_9",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 10,
+          "elapsed_seconds": 7,
+          "environment_sha256": "fd07bdd80230e1f6af2effb9a5984fd8a4a15e6ca099a738b8aa0cf21219d9c3",
+          "exit_code": "0:0",
+          "job_id": "2950_10",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 11,
+          "elapsed_seconds": 8,
+          "environment_sha256": "fd07bdd80230e1f6af2effb9a5984fd8a4a15e6ca099a738b8aa0cf21219d9c3",
+          "exit_code": "0:0",
+          "job_id": "2950_11",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 12,
+          "elapsed_seconds": 6,
+          "environment_sha256": "fd07bdd80230e1f6af2effb9a5984fd8a4a15e6ca099a738b8aa0cf21219d9c3",
+          "exit_code": "0:0",
+          "job_id": "2950_12",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 13,
+          "elapsed_seconds": 8,
+          "environment_sha256": "fd07bdd80230e1f6af2effb9a5984fd8a4a15e6ca099a738b8aa0cf21219d9c3",
+          "exit_code": "0:0",
+          "job_id": "2950_13",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 14,
+          "elapsed_seconds": 7,
+          "environment_sha256": "fd07bdd80230e1f6af2effb9a5984fd8a4a15e6ca099a738b8aa0cf21219d9c3",
+          "exit_code": "0:0",
+          "job_id": "2950_14",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 15,
+          "elapsed_seconds": 6,
+          "environment_sha256": "fd07bdd80230e1f6af2effb9a5984fd8a4a15e6ca099a738b8aa0cf21219d9c3",
+          "exit_code": "0:0",
+          "job_id": "2950_15",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 16,
+          "elapsed_seconds": 3,
+          "environment_sha256": "fd07bdd80230e1f6af2effb9a5984fd8a4a15e6ca099a738b8aa0cf21219d9c3",
+          "exit_code": "0:0",
+          "job_id": "2950_16",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 17,
+          "elapsed_seconds": 2,
+          "environment_sha256": "fd07bdd80230e1f6af2effb9a5984fd8a4a15e6ca099a738b8aa0cf21219d9c3",
+          "exit_code": "0:0",
+          "job_id": "2950_17",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 18,
+          "elapsed_seconds": 8,
+          "environment_sha256": "fd07bdd80230e1f6af2effb9a5984fd8a4a15e6ca099a738b8aa0cf21219d9c3",
+          "exit_code": "0:0",
+          "job_id": "2950_18",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 19,
+          "elapsed_seconds": 7,
+          "environment_sha256": "fd07bdd80230e1f6af2effb9a5984fd8a4a15e6ca099a738b8aa0cf21219d9c3",
+          "exit_code": "0:0",
+          "job_id": "2950_19",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 20,
+          "elapsed_seconds": 3,
+          "environment_sha256": "fd07bdd80230e1f6af2effb9a5984fd8a4a15e6ca099a738b8aa0cf21219d9c3",
+          "exit_code": "0:0",
+          "job_id": "2950_20",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 21,
+          "elapsed_seconds": 3,
+          "environment_sha256": "fd07bdd80230e1f6af2effb9a5984fd8a4a15e6ca099a738b8aa0cf21219d9c3",
+          "exit_code": "0:0",
+          "job_id": "2950_21",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 22,
+          "elapsed_seconds": 5,
+          "environment_sha256": "fd07bdd80230e1f6af2effb9a5984fd8a4a15e6ca099a738b8aa0cf21219d9c3",
+          "exit_code": "0:0",
+          "job_id": "2950_22",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 23,
+          "elapsed_seconds": 10,
+          "environment_sha256": "fd07bdd80230e1f6af2effb9a5984fd8a4a15e6ca099a738b8aa0cf21219d9c3",
+          "exit_code": "0:0",
+          "job_id": "2950_23",
+          "state": "COMPLETED"
+        }
+      ]
+    },
+    "probe-vina": {
+      "array_job_id": "2855",
+      "environments": {
+        "2313ed2adee15424bf943b2660f52d732c22cf41c4e748849532ce5eea267f27": {
+          "cpu_models": [
+            "Intel(R) Core(TM) Ultra 7 265KF"
+          ],
+          "ferrumdock_sha256": "2b71512a5902149cdffec285dca64eb37f1dc53f433a36e36eb0755a7c3be5b5",
+          "logical_cpus": 1,
+          "phase": "probe-vina",
+          "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+          "python": "3.14.4",
+          "slurm_partition": "cpu",
+          "vina_sha256": "f31f774f723bba7bbe6e9d1c47577020eea9a8da16424284c043d22593570644"
+        }
+      },
+      "shards": [
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 0,
+          "elapsed_seconds": 1,
+          "environment_sha256": "2313ed2adee15424bf943b2660f52d732c22cf41c4e748849532ce5eea267f27",
+          "exit_code": "0:0",
+          "job_id": "2855_0",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 1,
+          "elapsed_seconds": 4,
+          "environment_sha256": "2313ed2adee15424bf943b2660f52d732c22cf41c4e748849532ce5eea267f27",
+          "exit_code": "0:0",
+          "job_id": "2855_1",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 2,
+          "elapsed_seconds": 1,
+          "environment_sha256": "2313ed2adee15424bf943b2660f52d732c22cf41c4e748849532ce5eea267f27",
+          "exit_code": "0:0",
+          "job_id": "2855_2",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 3,
+          "elapsed_seconds": 1,
+          "environment_sha256": "2313ed2adee15424bf943b2660f52d732c22cf41c4e748849532ce5eea267f27",
+          "exit_code": "0:0",
+          "job_id": "2855_3",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 4,
+          "elapsed_seconds": 2,
+          "environment_sha256": "2313ed2adee15424bf943b2660f52d732c22cf41c4e748849532ce5eea267f27",
+          "exit_code": "0:0",
+          "job_id": "2855_4",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 5,
+          "elapsed_seconds": 4,
+          "environment_sha256": "2313ed2adee15424bf943b2660f52d732c22cf41c4e748849532ce5eea267f27",
+          "exit_code": "0:0",
+          "job_id": "2855_5",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 6,
+          "elapsed_seconds": 0,
+          "environment_sha256": "2313ed2adee15424bf943b2660f52d732c22cf41c4e748849532ce5eea267f27",
+          "exit_code": "0:0",
+          "job_id": "2855_6",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 7,
+          "elapsed_seconds": 1,
+          "environment_sha256": "2313ed2adee15424bf943b2660f52d732c22cf41c4e748849532ce5eea267f27",
+          "exit_code": "0:0",
+          "job_id": "2855_7",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 8,
+          "elapsed_seconds": 4,
+          "environment_sha256": "2313ed2adee15424bf943b2660f52d732c22cf41c4e748849532ce5eea267f27",
+          "exit_code": "0:0",
+          "job_id": "2855_8",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 9,
+          "elapsed_seconds": 3,
+          "environment_sha256": "2313ed2adee15424bf943b2660f52d732c22cf41c4e748849532ce5eea267f27",
+          "exit_code": "0:0",
+          "job_id": "2855_9",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 10,
+          "elapsed_seconds": 2,
+          "environment_sha256": "2313ed2adee15424bf943b2660f52d732c22cf41c4e748849532ce5eea267f27",
+          "exit_code": "0:0",
+          "job_id": "2855_10",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 11,
+          "elapsed_seconds": 2,
+          "environment_sha256": "2313ed2adee15424bf943b2660f52d732c22cf41c4e748849532ce5eea267f27",
+          "exit_code": "0:0",
+          "job_id": "2855_11",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 12,
+          "elapsed_seconds": 3,
+          "environment_sha256": "2313ed2adee15424bf943b2660f52d732c22cf41c4e748849532ce5eea267f27",
+          "exit_code": "0:0",
+          "job_id": "2855_12",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 13,
+          "elapsed_seconds": 1,
+          "environment_sha256": "2313ed2adee15424bf943b2660f52d732c22cf41c4e748849532ce5eea267f27",
+          "exit_code": "0:0",
+          "job_id": "2855_13",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 14,
+          "elapsed_seconds": 4,
+          "environment_sha256": "2313ed2adee15424bf943b2660f52d732c22cf41c4e748849532ce5eea267f27",
+          "exit_code": "0:0",
+          "job_id": "2855_14",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 15,
+          "elapsed_seconds": 1,
+          "environment_sha256": "2313ed2adee15424bf943b2660f52d732c22cf41c4e748849532ce5eea267f27",
+          "exit_code": "0:0",
+          "job_id": "2855_15",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 16,
+          "elapsed_seconds": 1,
+          "environment_sha256": "2313ed2adee15424bf943b2660f52d732c22cf41c4e748849532ce5eea267f27",
+          "exit_code": "0:0",
+          "job_id": "2855_16",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 17,
+          "elapsed_seconds": 1,
+          "environment_sha256": "2313ed2adee15424bf943b2660f52d732c22cf41c4e748849532ce5eea267f27",
+          "exit_code": "0:0",
+          "job_id": "2855_17",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 18,
+          "elapsed_seconds": 5,
+          "environment_sha256": "2313ed2adee15424bf943b2660f52d732c22cf41c4e748849532ce5eea267f27",
+          "exit_code": "0:0",
+          "job_id": "2855_18",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 19,
+          "elapsed_seconds": 4,
+          "environment_sha256": "2313ed2adee15424bf943b2660f52d732c22cf41c4e748849532ce5eea267f27",
+          "exit_code": "0:0",
+          "job_id": "2855_19",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 20,
+          "elapsed_seconds": 1,
+          "environment_sha256": "2313ed2adee15424bf943b2660f52d732c22cf41c4e748849532ce5eea267f27",
+          "exit_code": "0:0",
+          "job_id": "2855_20",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 21,
+          "elapsed_seconds": 1,
+          "environment_sha256": "2313ed2adee15424bf943b2660f52d732c22cf41c4e748849532ce5eea267f27",
+          "exit_code": "0:0",
+          "job_id": "2855_21",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 22,
+          "elapsed_seconds": 2,
+          "environment_sha256": "2313ed2adee15424bf943b2660f52d732c22cf41c4e748849532ce5eea267f27",
+          "exit_code": "0:0",
+          "job_id": "2855_22",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 23,
+          "elapsed_seconds": 1,
+          "environment_sha256": "2313ed2adee15424bf943b2660f52d732c22cf41c4e748849532ce5eea267f27",
+          "exit_code": "0:0",
+          "job_id": "2855_23",
+          "state": "COMPLETED"
+        }
+      ]
+    },
+    "recover-vina": {
+      "array_job_id": "2971",
+      "environments": {
+        "ca3b3b92b0831cd590af1b9b7e5632373045b3d1eec6f9238396dad5e2ac3a9e": {
+          "cpu_models": [
+            "Intel(R) Core(TM) Ultra 7 265KF"
+          ],
+          "ferrumdock_sha256": "2b71512a5902149cdffec285dca64eb37f1dc53f433a36e36eb0755a7c3be5b5",
+          "logical_cpus": 1,
+          "phase": "recover-vina",
+          "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+          "python": "3.14.4",
+          "slurm_partition": "cpu",
+          "vina_sha256": "f31f774f723bba7bbe6e9d1c47577020eea9a8da16424284c043d22593570644"
+        }
+      },
+      "shards": [
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 0,
+          "elapsed_seconds": 198,
+          "environment_sha256": "ca3b3b92b0831cd590af1b9b7e5632373045b3d1eec6f9238396dad5e2ac3a9e",
+          "exit_code": "0:0",
+          "job_id": "2971_0",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 1,
+          "elapsed_seconds": 211,
+          "environment_sha256": "ca3b3b92b0831cd590af1b9b7e5632373045b3d1eec6f9238396dad5e2ac3a9e",
+          "exit_code": "0:0",
+          "job_id": "2971_1",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 2,
+          "elapsed_seconds": 190,
+          "environment_sha256": "ca3b3b92b0831cd590af1b9b7e5632373045b3d1eec6f9238396dad5e2ac3a9e",
+          "exit_code": "0:0",
+          "job_id": "2971_2",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 3,
+          "elapsed_seconds": 183,
+          "environment_sha256": "ca3b3b92b0831cd590af1b9b7e5632373045b3d1eec6f9238396dad5e2ac3a9e",
+          "exit_code": "0:0",
+          "job_id": "2971_3",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 4,
+          "elapsed_seconds": 133,
+          "environment_sha256": "ca3b3b92b0831cd590af1b9b7e5632373045b3d1eec6f9238396dad5e2ac3a9e",
+          "exit_code": "0:0",
+          "job_id": "2971_4",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 5,
+          "elapsed_seconds": 117,
+          "environment_sha256": "ca3b3b92b0831cd590af1b9b7e5632373045b3d1eec6f9238396dad5e2ac3a9e",
+          "exit_code": "0:0",
+          "job_id": "2971_5",
+          "state": "COMPLETED"
+        }
+      ]
+    },
+    "recover-vina@retry": {
+      "array_job_id": "3050",
+      "environments": {
+        "ca3b3b92b0831cd590af1b9b7e5632373045b3d1eec6f9238396dad5e2ac3a9e": {
+          "cpu_models": [
+            "Intel(R) Core(TM) Ultra 7 265KF"
+          ],
+          "ferrumdock_sha256": "2b71512a5902149cdffec285dca64eb37f1dc53f433a36e36eb0755a7c3be5b5",
+          "logical_cpus": 1,
+          "phase": "recover-vina",
+          "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+          "python": "3.14.4",
+          "slurm_partition": "cpu",
+          "vina_sha256": "f31f774f723bba7bbe6e9d1c47577020eea9a8da16424284c043d22593570644"
+        }
+      },
+      "shards": [
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 0,
+          "elapsed_seconds": 130,
+          "environment_sha256": "ca3b3b92b0831cd590af1b9b7e5632373045b3d1eec6f9238396dad5e2ac3a9e",
+          "exit_code": "0:0",
+          "job_id": "3050_0",
+          "state": "COMPLETED"
+        }
+      ]
+    },
+    "vina": {
+      "array_job_id": "2851",
+      "environments": {
+        "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a": {
+          "cpu_models": [
+            "Intel(R) Core(TM) Ultra 7 265KF"
+          ],
+          "ferrumdock_sha256": "2b71512a5902149cdffec285dca64eb37f1dc53f433a36e36eb0755a7c3be5b5",
+          "logical_cpus": 1,
+          "phase": "vina",
+          "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+          "python": "3.14.4",
+          "slurm_partition": "cpu",
+          "vina_sha256": "f31f774f723bba7bbe6e9d1c47577020eea9a8da16424284c043d22593570644"
+        }
+      },
+      "shards": [
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 0,
+          "elapsed_seconds": 751,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_0",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 1,
+          "elapsed_seconds": 751,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_1",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 2,
+          "elapsed_seconds": 751,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_2",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 3,
+          "elapsed_seconds": 751,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_3",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 4,
+          "elapsed_seconds": 735,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_4",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 5,
+          "elapsed_seconds": 724,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_5",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 6,
+          "elapsed_seconds": 670,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_6",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 7,
+          "elapsed_seconds": 638,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_7",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 8,
+          "elapsed_seconds": 712,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_8",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 9,
+          "elapsed_seconds": 710,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_9",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 10,
+          "elapsed_seconds": 344,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_10",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 11,
+          "elapsed_seconds": 345,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_11",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 12,
+          "elapsed_seconds": 460,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_12",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 13,
+          "elapsed_seconds": 453,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_13",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 14,
+          "elapsed_seconds": 297,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_14",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 15,
+          "elapsed_seconds": 313,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_15",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 16,
+          "elapsed_seconds": 304,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_16",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 17,
+          "elapsed_seconds": 293,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_17",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 18,
+          "elapsed_seconds": 267,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_18",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 19,
+          "elapsed_seconds": 267,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_19",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 20,
+          "elapsed_seconds": 135,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_20",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 21,
+          "elapsed_seconds": 129,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_21",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 22,
+          "elapsed_seconds": 116,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_22",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 23,
+          "elapsed_seconds": 116,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_23",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 24,
+          "elapsed_seconds": 96,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_24",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 25,
+          "elapsed_seconds": 92,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_25",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 26,
+          "elapsed_seconds": 87,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_26",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 27,
+          "elapsed_seconds": 85,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_27",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 28,
+          "elapsed_seconds": 84,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_28",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 29,
+          "elapsed_seconds": 82,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_29",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 30,
+          "elapsed_seconds": 49,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_30",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 31,
+          "elapsed_seconds": 49,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_31",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 32,
+          "elapsed_seconds": 39,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_32",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 33,
+          "elapsed_seconds": 39,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_33",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 34,
+          "elapsed_seconds": 36,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_34",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 35,
+          "elapsed_seconds": 35,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_35",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 36,
+          "elapsed_seconds": 47,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_36",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 37,
+          "elapsed_seconds": 47,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_37",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 38,
+          "elapsed_seconds": 33,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_38",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 39,
+          "elapsed_seconds": 33,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_39",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 40,
+          "elapsed_seconds": 26,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_40",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 41,
+          "elapsed_seconds": 26,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_41",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 42,
+          "elapsed_seconds": 24,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_42",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 43,
+          "elapsed_seconds": 23,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_43",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 44,
+          "elapsed_seconds": 22,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_44",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 45,
+          "elapsed_seconds": 21,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_45",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 46,
+          "elapsed_seconds": 8,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_46",
+          "state": "COMPLETED"
+        },
+        {
+          "allocated_cpus": 1,
+          "allocated_gpus": 0,
+          "allocated_memory": "4G",
+          "array_index": 47,
+          "elapsed_seconds": 9,
+          "environment_sha256": "2ed3dbeb48f7a2e15ca9c4b93af4148d55588f7376c49f693952d051a703452a",
+          "exit_code": "0:0",
+          "job_id": "2851_47",
+          "state": "COMPLETED"
+        }
+      ]
+    }
+  }
+}
