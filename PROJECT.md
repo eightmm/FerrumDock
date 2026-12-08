@@ -1,7 +1,6 @@
 # FerrumDock project charter and execution roadmap
 
-Updated 2026-12-08 against checkout `8969cd7` and the pocket audit merged
-on `main` at `ba2e11b`. FerrumDock remains
+Updated 2026-12-09 against merged `main` at `4ac67bb`. FerrumDock remains
 experimental for prepared-input CPU and NVIDIA CUDA docking and screening.
 The December 3 CPU/CUDA verification below describes the earlier `53b663e`
 baseline. Wave O17 made Rust-authored bundled PTX the sole kernel backend, and
@@ -14,7 +13,7 @@ Read the repository rules and check the current revision before using this
 snapshot. [AGENTS.md](AGENTS.md), [Implementation plan](docs/implementation-plan.md),
 [Detailed backlog](docs/implementation-backlog.md), [Decision register](docs/open-decisions.md)
 
-## Verified state — 2026-12-08
+## Verified state — 2026-12-09
 
 - OPT02 uses an SM-count-based small-cohort block geometry. Paired CLI tests
   reported exact output parity and 1.71–1.86× and 1.82–1.83× speedups on the
@@ -48,6 +47,14 @@ snapshot. [AGENTS.md](AGENTS.md), [Implementation plan](docs/implementation-plan
   starts to the primary pocket. The panel-wide contribution remains unmeasured.
   [Native preparation](docs/workstreams/29f-native-preparation-pipeline.md#c1-cpu-direct-prototype) ·
   [Merged pocket audit](https://github.com/eightmm/FerrumDock/pull/141)
+- Multi-pocket CPU docking defaults to equal starts. The opt-in
+  `--pocket-start-allocation primary-weighted:ID` prioritizes a named pocket
+  within the same reserved budget. Across all 20 replay seeds on 1STP,
+  weighting recovered 12/20 top-1 hits within 2 Å versus 10/20 for equal
+  allocation. One target with a crystal-derived primary pocket and unequal
+  realized work makes this inconclusive for a default change.
+  [Pocket allocation contract](docs/cli-and-artifacts.md#multi-pocket-dock-on-prepared-inputs) ·
+  [Paired replay](benchmarks/results/pocket_start_allocation_2026-12-09/README.md)
 - The release capability matrix for candidate `d92e7c3` merged with 147 rows.
   It records 19 passed,
   one passed with the `mc_steps_per_chain` manifest defect, 64 blocked,
@@ -55,6 +62,12 @@ snapshot. [AGENTS.md](AGENTS.md), [Implementation plan](docs/implementation-plan
   [Release matrix](benchmarks/results/release-capability-evidence-d92e7c3.md) ·
   [Release checklist](docs/release-checklist.md#release-capability-evidence) ·
   [Consolidated results](docs/results-summary-2026-12-08.md)
+- The dock manifest now records requested MC steps per chain. A separate
+  Linux test fix synchronizes child-spawning and journal-lock tests to avoid
+  pre-exec descriptor inheritance. The synchronization is confined to
+  tests and production journal behavior is unchanged.
+  [Manifest fix and smoke](docs/release-checklist.md#release-capability-evidence) ·
+  [Journal test fix](https://github.com/eightmm/FerrumDock/pull/145)
 - The pinned Rust 1.85.1 build at `8969cd7` ran `status` and command help.
   The capability rows list CUDA AD4 grid minimization and direct S0 docking.
   The trailing `status` gaps text still lists both implementations as open.
@@ -93,6 +106,14 @@ snapshot. [AGENTS.md](AGENTS.md), [Implementation plan](docs/implementation-plan
   checks retain their original scope.
   [Panel report and limitations](benchmarks/results/search_policy_rebh_2026-12-07/RESULTS_SUMMARY.md) ·
   [Historical Vina comparison](benchmarks/fd008_upstream_comparison.md)
+- Separate comparator stages measured Vina 1.2.7, FerrumDock CPU/CUDA and
+  AutoDock-GPU 1.6 on the same 24 development targets and ten seeds.
+  AutoDock-GPU reused the earlier arms and used covering AD4 grids with
+  separate map preparation timing. The different budgets leave matched-effort
+  speedup against Vina or AutoDock-GPU unestablished. GNINA and Uni-Dock
+  were not installed in the benchmark environment and were not compared.
+  [Vina and FerrumDock results](benchmarks/results/external_comparator_2026-12-08/RESULTS.md) ·
+  [AutoDock-GPU results](benchmarks/results/autodock_gpu_comparator_2026-12-08/RESULTS.md)
 
 ## Mission
 
@@ -232,7 +253,7 @@ execution loads the driver and JITs bundled PTX.
 [CUDA crate](crates/fd-cuda/src/lib.rs), [Driver](crates/fd-cuda/src/driver.rs)
 
 The table records the earlier December integration evidence and historical performance figures.
-The 2026-12-08 entry above records later adoption.
+The verified state above records later adoption.
 
 | Component | Integration evidence |
 | --- | --- |
@@ -242,7 +263,7 @@ The 2026-12-08 entry above records later adoption.
 | `fd-optim` | CPU optimizer reference, host-controlled MC (`run_mc_search` and exact-parity batched `run_mc_search_batch`), experimental library `csa` and Wave N `lga` (`LgaConfig`, `run_lga_search`, `StrategyConfig::Lga`), candidate diversity, scheduling and streaming. FD-009 covers four complexes, seeds 42–44 and L-BFGS histories 3/5/7. BFGS+Armijo (`opt00`) remains the default. Opt-in library additions not wired into the CLI: `stratified_init` (Halton start poses), `geom_precond` (`minimize_preconditioned_bfgs`/`_lbfgs`, zero-allocation scaled objective) and an early-exit symmetry RMSD in `cluster_top_k` (`automorphism_rmsd_below`, identical greedy result). [Optimizer comparison](benchmarks/fd009_optimizer_report.md) |
 | `fd-cuda` and `kernels/` | Rust PTX CUDA driver, device grid build, `opt00`–`opt03` local solvers, shared-grid `cross_ligand` solver with identical-ligand packing, and `multi_gpu` library coverage with one live GPU and simulated 2/4-device tests. PR #12 `heterogeneous` adds checked host ranges for different ligands. Waves H–N+ add `coop_dispatch`, `resident_mc`, `mc` (`GpuMcWorkspace::init_chains_with_specs` + `ChainInitSpec` and `estimate_workspace_device_bytes`), `GridKey` kernel/PTX SHA-256 provenance (`grid_ptx_sha256`), host-only `hetero_dispatch` planning, `resource_mgr`, `async_exec`, and the historical 48-run CR-08 comparison ([report](benchmarks/cr08_rust_vs_cpp_report.md)); Wave O21 adds compatible same-grid launches spanning distinct ligand layouts. [Kernel notes](kernels/README.md), [Device search increment](docs/device-resident-search-next.md) |
 | `fd-cli` | Includes multi-threaded CPU/CUDA `dock` (default `dof-scaled-v1` `--mc-steps auto` / `--local-evals auto`, `--cpu-threads`, `--seeds`/`--num-seeds` with `fd-dock-multiseed-v1` and homogeneous GPU packing) and `screen` (compatible homogeneous and mixed-ligand GPU packing), `dock`/`screen --refine-direct` / `--refine-top-k`, prepared CPU evaluators in `dock`/`screen` (byte-identical outputs; whole-process CPU `dock` 3.5–15.7× faster on the four pinned complexes, [addendum](benchmarks/unidock_comparison_report.md)), manifest `pose_geometry`, multi-seed `ensemble_poses`, `score-complex --scoring ferrum-s0`, CUDA with sole Rust PTX and `rust-bundled` provenance, internal solver/kernel selection, equal and adaptive ensemble search with bounded CPU and multi-device CUDA workers, and automatic resident MC for CUDA Halton docking, explicit manifest provenance (`cuda_kernels`, `search_execution`, `rng_policy`), `prepare-input` and `score-pair --ad4`. PRs #7/#9/#11 introduced `--prep-prefetch`, scheduler memory budgets, `--devices` and `--output-worker`. FD-008.04 records 86 CUDA and PyPI `vina 1.2.7` runs. FD-010 measurements cover the single-device per-ligand path. [CLI inventory](docs/cli-and-artifacts.md#1-current-command-surface), [Docking comparison](benchmarks/fd008_upstream_comparison.md), [Screening report](benchmarks/fd010_screening_report.md) |
-| Optional Python tools | PR #8 `tools/prepare_input.py` uses pinned RDKit/Meeko for selected PDB, SDF and SMILES. Its standalone CLI differs from the Rust adapter protocol. PR #10 `benchmarks/compare_engines.py` records prepared single-complex latency against local FerrumDock and optional GNINA/Uni-Dock binaries. Policy tests run without external packages. Live pinned bridge and external comparator runs remain pending. [Preparation bridge](docs/raw-preparation-bridge.md), [Benchmark runner](docs/external-benchmark-runner.md) |
+| Optional Python tools | PR #8 `tools/prepare_input.py` uses pinned RDKit/Meeko for selected PDB, SDF and SMILES. Its standalone CLI differs from the Rust adapter protocol. PR #10 `benchmarks/compare_engines.py` records prepared single-complex latency against local FerrumDock and optional GNINA/Uni-Dock binaries. Policy tests run without external packages. Live pinned bridge and representative external comparator qualification remain pending. [Preparation bridge](docs/raw-preparation-bridge.md), [Benchmark runner](docs/external-benchmark-runner.md) |
 
 Wave H–N also integrate tested library and tool components at this revision;
 their presence does not add CLI subcommands or imply end-to-end validation:
@@ -354,7 +375,7 @@ detailed backlog and preserve revision-specific benchmark reports.
 | FD-007/010 GPU throughput | Qualify mixed-ligand CUDA dispatch, block-parallel solvers and resident MC on live devices | Matching CUDA source and PTX, mixed-size per-ligand parity, stable RNG and effort accounting, live device tests |
 | FD-010/011 runtime | Validate the integrated prefetch, sharding and output stack. Measure capacity/latency and evaluate dynamic routing | Slow producer/writer and drain tests, bounded actual memory, per-task ledgers, 1/2/4-GPU workload evidence |
 | FD-001/003 and preparation proposals | Validate the standalone bridge with pinned backends and widen the typing oracle | Exact graph, charge/H and atom-map checks, explicit rejection of ambiguous inputs, independent per-term comparison |
-| FD-008/009/010 comparison | Run pinned external comparators, then add real screening and paired-batch workloads | All seeds and failures, validated RMSD, matched quality/time curves and end-to-end stage timing |
+| FD-008/009/010 comparison | Extend the development baselines with matched-quality external comparisons, then add real screening and paired-batch workloads | All seeds and failures, validated RMSD, matched quality/time curves and end-to-end stage timing |
 | CR-08 CUDA Rust cutover (with FD-004/006/007/009/010/011/013) | Owner-authorized O17 selected Rust PTX as the sole backend despite unresolved historical Rust-vs-C++ trajectory and quality differences in the Wave L 48-run [CR-08 report](benchmarks/cr08_rust_vs_cpp_report.md). This is a backend cutover decision, not evidence that the broader parity gates passed. | Historical gate evidence and current scope in [CUDA Rust migration](docs/cuda-rust-migration.md); `rust-bundled` is the sole provenance. Compute Sanitizer is unavailable on the O17 host; broader CUDA validation remains open. |
 | FD-009 optimizer | Expand the L-BFGS budget study and integrate the geometry metric into the CPU molecular reference for an isolated ablation | Fixed-chart derivatives and budgets, matched-start and matched-quality comparisons before default changes |
 | FD-014/013 | Validate additional scorer/device combinations, package an approved subset and complete native empirical profiles | Profile-specific typing and derivatives, reproducible installation, license and notices, validated score IDs/units/direction; CUDA support matrix |
@@ -369,7 +390,7 @@ Documentation drafts track the following gates against the merged baseline.
 | [#113](https://github.com/eightmm/FerrumDock/pull/113) | Profile registers, occupancy and data movement under matched work, then qualify resident mixed-ligand dispatch and bounded completion. |
 | [#114](https://github.com/eightmm/FerrumDock/pull/114) | Extend mixed-profile Parquet beyond the CPU S0 rescore preview to screen and ensemble outputs and recovery. |
 | [#115](https://github.com/eightmm/FerrumDock/pull/115) | Broaden the restricted raw scoring prototype and qualify native conformer generation and docking with preserved atom identity. |
-| [#116](https://github.com/eightmm/FerrumDock/pull/116) | The [1STP CPU replay](benchmarks/results/pocket_start_allocation_2026-12-09/README.md) recovered 12/20 weighted and 10/20 equal top-1 hits under the same reserved effort. Qualify pocket allocation on additional targets and benchmark bounded ensemble allocation with common-reference ranking before joint side-chain refinement. |
+| [#116](https://github.com/eightmm/FerrumDock/pull/116) | Qualify pocket allocation beyond the single-target replay and benchmark bounded ensemble allocation with common-reference ranking before joint side-chain refinement. |
 | [#117](https://github.com/eightmm/FerrumDock/pull/117) | Qualify representative docking, pinned external comparisons, capability evidence and clean-machine portable release gates. |
 
 ## Acceptance metrics and promotion

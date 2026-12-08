@@ -1,4 +1,6 @@
-# FerrumDock results through December 8, 2026
+# FerrumDock results through December 9, 2026
+
+The December 9 follow-up records the merged primary-weighted allocation pilot.
 
 ## Implemented on main
 
@@ -83,13 +85,19 @@ evaluations per run. In the measured covering-grid cohort, medians of that
 reported floor mean were 11,712 for four runs and 12,091.5 for sixteen
 runs. [Smoke and measured distributions](../benchmarks/results/autodock_gpu_comparator_2026-12-08/RESULTS.md#autodock-gpu-timing-and-failures) · [Analysis JSON](../benchmarks/results/autodock_gpu_comparator_2026-12-08/analysis.json)
 
-## MC manifest accounting fix
+## Merged fixes and December 9 follow-up
+
+### MC manifest accounting fix (#144)
 
 The `d92e7c3` CPU smoke recorded six total proposals in the effort ledger and incorrectly reported six per chain. The fixed release executable from `9a29dce` plus the MC manifest patch passed the same prepared 3PTB CPU smoke with `configuration.mc_steps_per_chain` equal to three and six total requested and completed proposals in the effort ledger. Both pose files and the score table matched the historical checksums. The prepared CPU smoke row is `passed` for the fixed executable. [Smoke receipts](release-checklist.md#release-capability-evidence)
 
-## Open defects
+### Linux journal test guard (#145)
 
-- **Intermittent journal-lock test.** The gate review for PR #134 recorded an intermittent failure in `journal_excludes_a_concurrent_coordinator` when the test dropped the first handle and immediately reopened the journal. The test passed on rerun. The suspected test-process lock race remains unconfirmed, and production impact is unverified. A separate NFS journal-header publication failure returned `EINVAL` on `renameat2(RENAME_NOREPLACE)`. [Journal test](https://github.com/eightmm/FerrumDock/blob/d92e7c385c710e1f1d38f4c9d021dbf23894b025/crates/fd-cli/src/journal.rs#L1400-L1410) · [PR gate](https://github.com/eightmm/FerrumDock/pull/134) · [NFS and node-local observations](output-worker.md)
+The PR #134 gate recorded an intermittent failure when the journal-lock test dropped one handle and immediately reopened the journal. PR #145 added a shared Linux test-only mutex around the affected journal and screen tests. A spawned child could retain another test's file lock until exec closed the inherited descriptors. The guard serializes the tests that could interfere. The PR reports four failures in 50 parallel runs before the fix and zero in 50 after it. The separate NFS journal-header publication failure still applies to the recorded checks. That filesystem returned `EINVAL` on `renameat2(RENAME_NOREPLACE)`. [Test guard](https://github.com/eightmm/FerrumDock/pull/145) · [Historical PR gate](https://github.com/eightmm/FerrumDock/pull/134) · [NFS and node-local observations](output-worker.md)
+
+### Primary-weighted multi-pocket starts (#148)
+
+The `--pocket-start-allocation primary-weighted:ID` policy is opt-in and equal allocation remains the default. On one prepared 1STP development target with a crystal-known primary pocket and 20 shared seeds, primary-weighted allocation recovered 12/20 direct top-1 poses within 2 Å, compared with 10/20 for equal allocation. Both arms reserved 18 starts under the same caps, with starts distributed 11/4/3 and 6/6/6 across the three pockets, respectively. Realized initialization and proposal evaluations differed. This single-target replay is inconclusive about panel-wide benefit. [Paired replay and realized work](../benchmarks/results/pocket_start_allocation_2026-12-09/README.md) · [Allocation CLI](cli-and-artifacts.md#multi-pocket-dock-on-prepared-inputs) · [PR #148](https://github.com/eightmm/FerrumDock/pull/148)
 
 ## Unmeasured work and next gates
 
@@ -108,7 +116,7 @@ The draft workstreams below describe remaining gates. The implemented slices and
 
 ## Release and comparator gates
 
-FerrumDock's own code is Apache-2.0. FD-013 still requires a second-host clean-machine rehearsal, reproducibility CI evidence, candidate-matched GPU qualification, final bundled PTX/cuda-oxide notices and verified banner provenance. Preserve the Richardson Top8000 data's separate CC-BY-4.0 attribution and notices. Representative matched-quality Vina runs, GNINA with CNN disabled and Uni-Dock batch mode remain open. GNINA and Uni-Dock were unavailable for stage one. The AutoDock-GPU AD4 baseline covers development-set pose RMSD and command latency with separately timed AutoGrid preprocessing. [Stage-one protocol](../benchmarks/results/external_comparator_2026-12-08/PROTOCOL.md) · [Release checklist](release-checklist.md) · [Third-party notices](third-party-notices.md) · [Banner provenance](assets/PROVENANCE.md) · [Comparator protocol](external-benchmark-runner.md)
+FerrumDock's own code is Apache-2.0. FD-013 still requires a second-host clean-machine rehearsal, reproducibility CI evidence, candidate-matched GPU qualification, final bundled PTX/cuda-oxide notices and verified banner provenance. Preserve the Richardson Top8000 data's separate CC-BY-4.0 attribution and notices. Representative matched-quality Vina runs, GNINA with CNN disabled and Uni-Dock batch mode remain open. GNINA and Uni-Dock were absent from the benchmark environment’s command path and shared installation, so neither was compared. The reported Vina and AutoDock-GPU results establish no matched-effort speedup. The AutoDock-GPU AD4 baseline covers development-set pose RMSD and command latency with separately timed AutoGrid preprocessing. [Stage-one protocol](../benchmarks/results/external_comparator_2026-12-08/PROTOCOL.md) · [Release checklist](release-checklist.md) · [Third-party notices](third-party-notices.md) · [Banner provenance](assets/PROVENANCE.md) · [Comparator protocol](external-benchmark-runner.md)
 
 [panel]: ../benchmarks/results/search_policy_rebh_2026-12-07/RESULTS_SUMMARY.md
 [dev]: ../benchmarks/results/search_policy_rebh_2026-12-07/stage_e_panel_v2_dev_analysis.md
