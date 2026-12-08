@@ -160,7 +160,7 @@ const TABLE: &[Row] = &[
         operations: &[Minimize],
         mode: Grid,
         backend: Cuda,
-        profiles: ANALYTIC,
+        profiles: &[Vina, Vinardo, Ad4],
         scope: Full,
     },
     Row {

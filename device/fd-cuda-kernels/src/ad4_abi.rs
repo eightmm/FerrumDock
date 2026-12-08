@@ -33,3 +33,38 @@ const _: () = {
     assert!(core::mem::size_of::<Params>() == 24);
     assert!(core::mem::size_of::<AtomResult>() == 48);
 };
+
+/// Channel-major lattice. Positions are relative to the box minimum.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GridParams {
+    pub pair: Params,
+    pub nodes: [u32; 3],
+    pub types: u32,
+    pub spacing: f32,
+}
+const _: () = assert!(core::mem::size_of::<GridParams>() == 44);
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GridAtom {
+    pub site: Site,
+    pub channel: u32,
+    pub heavy: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PoseGrid {
+    pub grid: GridParams,
+    pub origin: [f32; 3],
+    pub lattice_max: [f32; 3],
+    pub box_min: [f32; 3],
+    pub box_max: [f32; 3],
+    pub stiffness: f32,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<GridAtom>() == 52);
+    assert!(core::mem::size_of::<PoseGrid>() == 96);
+};

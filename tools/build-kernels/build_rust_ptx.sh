@@ -78,6 +78,9 @@ grep -q "^\.target ${TARGET_ARCH}$" "${GENERATED_PTX}" || {
 ENTRY_POINTS=(
     "fd_vina_pair_batch_f32"
     "fd_direct_pose_energy_f32"
+    "fd_ad4_analytic_grid_f32"
+    "fd_ad4_grid_opt00_f32"
+    "fd_ad4_grid_pose_f32"
     "fd_ad4_direct_atoms_f32"
     "fd_ferrum_s0_opt00_f32"
     "fd_ferrum_s0_opt00_batch_f32"
@@ -137,6 +140,7 @@ SOURCE_FILES=(
     "src/ad4_abi.rs"
     "src/ferrum.rs"
     "src/ferrum_abi.rs"
+    "src/neighbor_abi.rs"
     "src/lib.rs"
     "src/population.rs"
     "src/population_accepted.rs"

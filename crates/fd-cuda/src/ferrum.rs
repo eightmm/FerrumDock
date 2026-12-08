@@ -1,5 +1,6 @@
 //! Fixed-pose FerrumScore S0 CUDA energy components and ligand gradients.
 use crate::atom_rows::local_position;
+use crate::local_opt::{opt_workspace, pack_base};
 use crate::{CudaError, CudaSession};
 use fd_core::Vec3;
 use fd_scoring::ferrum::{FerrumAtom, IntraPair, IntraScale, PhysicalEvaluation, PhysicalTerms};
@@ -419,20 +420,6 @@ pub(crate) struct PackedOpt {
     pub(crate) hessian: usize,
 }
 
-fn opt_workspace(nt: usize) -> Result<(usize, usize), CudaError> {
-    let dim = u32::try_from(nt)
-        .map_err(|_| CudaError::InvalidInput("S0 torsion count exceeds u32"))?
-        .checked_add(6)
-        .ok_or(CudaError::InvalidInput("S0 dimension overflow"))? as usize;
-    let vectors = dim
-        .checked_mul(8)
-        .ok_or(CudaError::InvalidInput("S0 vector span overflow"))?;
-    let hessian = crate::local_opt::local_opt_aux_stride(dim)
-        .filter(|&n| n <= isize::MAX as usize / 4)
-        .ok_or(CudaError::InvalidInput("S0 Hessian span overflow"))?;
-    Ok((vectors, hessian))
-}
-
 pub(crate) fn pack_opt(r: &S0Opt00Request<'_>) -> Result<PackedOpt, CudaError> {
     let invalid = CudaError::InvalidInput("invalid S0 optimization dimensions");
     let count =
@@ -484,38 +471,8 @@ pub(crate) fn pack_opt(r: &S0Opt00Request<'_>) -> Result<PackedOpt, CudaError> {
         },
         r.pose.translation,
     )?;
-    let atoms = reference
-        .iter()
-        .map(|&p| {
-            let [ref_x, ref_y, ref_z] = local_position(p, origin)?;
-            Ok(crate::FdLocalOptAtomF32 {
-                ref_x,
-                ref_y,
-                ref_z,
-                ..Default::default()
-            })
-        })
-        .collect::<Result<_, CudaError>>()?;
-    let mut moving = Vec::new();
-    let mut joints = Vec::with_capacity(nt);
-    for j in r.kinematics.joints() {
-        let moving_offset = count(moving.len())?;
-        let moving_len = count(j.moving_atoms.len())?;
-        moving_offset
-            .checked_add(moving_len)
-            .ok_or(CudaError::InvalidInput("S0 moving span overflow"))?;
-        moving.extend(j.moving_atoms.iter().map(|&i| i as u32));
-        joints.push(crate::FdTorsionJointU32 {
-            parent_atom: count(j.parent_atom)?,
-            child_atom: count(j.child_atom)?,
-            moving_offset,
-            moving_len,
-        });
-    }
-    let config = crate::local_opt::chart_config(
-        local_position(r.kinematics.pivot_ref(), origin)?,
-        r.options,
-    );
+    let (atoms, joints, moving, config) =
+        crate::local_opt::pack_chart(r.kinematics, origin, r.options)?;
     let translation = crate::FdVec3F32::default();
     let (orientation, torsions) = pack_base(r.pose)?;
     Ok(PackedOpt {
@@ -531,26 +488,6 @@ pub(crate) fn pack_opt(r: &S0Opt00Request<'_>) -> Result<PackedOpt, CudaError> {
         vectors,
         hessian,
     })
-}
-
-pub(crate) fn pack_base(pose: &fd_core::Pose) -> Result<(crate::FdVec4F32, Vec<f32>), CudaError> {
-    let q = pose.orientation;
-    let orientation = crate::FdVec4F32 {
-        w: q.w() as f32,
-        x: q.x() as f32,
-        y: q.y() as f32,
-        z: q.z() as f32,
-    };
-    let torsions = pose
-        .torsions
-        .iter()
-        .map(|&a| {
-            fd_core::wrap_angle_pi(a)
-                .map(|angle| angle as f32)
-                .map_err(|_| CudaError::InvalidInput("invalid S0 base torsion"))
-        })
-        .collect::<Result<_, _>>()?;
-    Ok((orientation, torsions))
 }
 
 /// Run scalar BFGS/Armijo on device and replay the emitted pose once when

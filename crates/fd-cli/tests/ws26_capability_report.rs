@@ -58,6 +58,17 @@ fn admission_rows_are_unique_and_match_every_resolver_combination() {
                                 .then_some(Scope::HostMcOpt00)
                         );
                     }
+                    if operation == Operation::Minimize && profile == Profile::Ad4 {
+                        assert_eq!(
+                            resolved.is_ok(),
+                            matches!(
+                                (backend, mode),
+                                (Backend::Cpu, ObjectiveMode::Direct)
+                                    | (Backend::Cuda, ObjectiveMode::Grid)
+                            ),
+                            "{request:?}",
+                        );
+                    }
                     if profile == Profile::FerrumS2 {
                         let expected = matches!(
                             (operation, mode, backend),
@@ -139,6 +150,9 @@ fn doctor_cpu_json_projects_build_rows_and_unprobed_states_exactly() {
         .iter()
         .any(|line| line.starts_with("research API cpu grid — ")));
 
+    if fd_cuda::status().implemented {
+        assert!(actual.contains(&"minimize cuda grid — vina, vinardo, ad4"));
+    }
     assert_eq!(string(&report, "discovery"), "not_probed");
     assert_eq!(string(&report, "module_load"), "not_probed");
     assert_eq!(string(&report, "pair_smoke"), "not_run");

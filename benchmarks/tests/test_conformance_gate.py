@@ -28,7 +28,9 @@ def matrix(cpu_only=False):
                          device_evaluated=gpu and not unrun))
         if key in gate.COMPONENT_REFERENCES:
             rows[-1].update(components=dict(gate.COMPONENT_REFERENCES[key]), observed_error=0)
-        if case.operation == "minimize":
+        if key == "cuda-ad4-grid-minimize" and not unrun:
+            rows[-1].update(ad4_grid_work=dict(gate.AD4_GRID_WORK), observed_error=0)
+        elif case.operation == "minimize" and not unrun:
             rows[-1].update(minimum=minimum_fixture(case.profile), observed_error=0)
         if case.profile == "ferrum-s1":
             rows[-1].update(gate.S1_PROVENANCE)
@@ -102,12 +104,17 @@ class ConformanceTests(unittest.TestCase):
         self.assertEqual(report["qualification"], "rejected")
         self.assertIn(reason, "\n".join(report["errors"]))
 
+    def test_ad4_grid_work_distinguishes_solver_budget_from_device_replay(self):
+        data = matrix()
+        row(data, "cuda-ad4-grid-minimize")["ad4_grid_work"]["total_evaluations"] = 1
+        self.rejected(data, "CUDA AD4 grid minimization work or source differs")
+
     def test_live_complete_matrix_including_absolute_limits(self):
         report = validate(matrix())
         self.assertEqual(report["qualification"], "live_gpu_qualified")
         self.assertEqual(report["errors"], [])
         self.assertEqual(report["expected_ptx_sha256"], PTX)
-        self.assertEqual(len(report["rows"]), 23)
+        self.assertEqual(len(report["rows"]), 24)
 
     def test_required_components_reject_swaps_with_unchanged_total(self):
         for key, a, b in (
@@ -388,7 +395,7 @@ class ConformanceTests(unittest.TestCase):
                     data = gate.collect(artifact, PTX, cpu)
                     self.assertEqual("--include-ignored" in runner.call_args.args[0], not cpu)
                     self.assertEqual(runner.call_args.kwargs["env"]["FD_WS26_ARTIFACT"], str(artifact.resolve()))
-                    self.assertEqual(len(data["rows"]), 3 if cpu else 0)
+                    self.assertEqual(len(data["rows"]), 4 if cpu else 0)
                     self.assertTrue(all(r["status"] == "not_run" for r in data["rows"]))
                     self.assertIn("missing row ID status", gate.validate(data, gate.sha256(artifact), PTX, cpu)["errors"])
 

@@ -1,11 +1,11 @@
 use super::abi::{FD_PAIR_NONFINITE, FD_PAIR_SINGULAR};
 use super::ad4_abi::{AtomResult, Params, Site};
-use super::ferrum_abi::Neighbor;
+use super::neighbor_abi::Neighbor;
 use super::{exp_f32_ptx, local_opt};
 use cuda_device::{float, kernel, thread};
 
 #[inline(always)]
-fn accumulate_pair<const INTER: bool>(
+fn accumulate_pair<const INTER: bool, const GRAD: bool>(
     a: Site,
     b: Site,
     params: Params,
@@ -84,9 +84,11 @@ fn accumulate_pair<const INTER: bool>(
         terms[2] += elec;
         terms[3] += sol;
     }
-    row.gradient[0] += dx * (deriv / r);
-    row.gradient[1] += dy * (deriv / r);
-    row.gradient[2] += dz * (deriv / r);
+    if GRAD {
+        row.gradient[0] += dx * (deriv / r);
+        row.gradient[1] += dy * (deriv / r);
+        row.gradient[2] += dz * (deriv / r);
+    }
 }
 
 /// One block accumulates terms and the weighted Cartesian derivative on one
@@ -120,14 +122,14 @@ pub unsafe fn fd_ad4_direct_atoms_f32(
     };
     let mut j = lane;
     while j < p.receptor_count as usize {
-        accumulate_pair::<true>(a, unsafe { *receptor.add(j) }, p, true, &mut row);
+        accumulate_pair::<true, true>(a, unsafe { *receptor.add(j) }, p, true, &mut row);
         j += 128;
     }
     let end = unsafe { *offsets.add(i + 1) } as usize;
     j = unsafe { *offsets.add(i) } as usize + lane;
     while j < end {
         let other = unsafe { (*neighbors.add(j)).atom } as usize;
-        accumulate_pair::<false>(a, unsafe { *ligand.add(other) }, p, i < other, &mut row);
+        accumulate_pair::<false, true>(a, unsafe { *ligand.add(other) }, p, i < other, &mut row);
         j += 128;
     }
     let mut k = 0;
@@ -146,5 +148,228 @@ pub unsafe fn fd_ad4_direct_atoms_f32(
     row.status = u32::from(singular) * FD_PAIR_SINGULAR | u32::from(nonfinite) * FD_PAIR_NONFINITE;
     if lane == 0 {
         unsafe { *out.add(i) = row };
+    }
+}
+
+/// Build the unsmoothed radial AD4 affinity, electrostatic and desolvation maps.
+///
+/// # Safety
+/// Host validates channel and lattice products and all buffer lengths. One
+/// thread writes each channel sample, with x varying fastest within a map.
+#[kernel]
+pub unsafe fn fd_ad4_analytic_grid_f32(
+    receptor: *const Site,
+    probes: *const Site,
+    config: *const super::ad4_abi::GridParams,
+    values: *mut f32,
+    count: u32,
+) {
+    let index = thread::blockIdx_x() * 128 + thread::threadIdx_x();
+    if index >= count {
+        return;
+    }
+    let cfg = unsafe { *config };
+    let [nx, ny, nz] = cfg.nodes;
+    let channel = index / (nx * ny * nz);
+    let neutral_type = if channel < cfg.types { channel } else { 0 };
+    let mut a = unsafe { *probes.add(neutral_type as usize) };
+    a.position = [
+        (index % nx) as f32 * cfg.spacing,
+        ((index / nx) % ny) as f32 * cfg.spacing,
+        ((index / nx / ny) % nz) as f32 * cfg.spacing,
+    ];
+    let mut sum = 0.;
+    let mut j = 0;
+    let w = cfg.pair.weights;
+    while j < cfg.pair.receptor_count {
+        let b = unsafe { *receptor.add(j as usize) };
+        let mut row = AtomResult {
+            inter: [0.; 4],
+            intra: [0.; 4],
+            gradient: [0.; 3],
+            status: 0,
+        };
+        a.charge = if channel == cfg.types { 1. } else { 0. };
+        accumulate_pair::<true, false>(a, b, cfg.pair, true, &mut row);
+        if row.status != 0 {
+            sum = f32::NAN;
+            break;
+        }
+        if channel < cfg.types {
+            sum += w[0] * row.inter[0] + w[1] * row.inter[1] + w[3] * row.inter[3];
+        } else if channel == cfg.types {
+            sum += w[2] * row.inter[2];
+        } else {
+            let neutral = row.inter[3];
+            row.inter[3] = 0.;
+            a.charge = 1.;
+            accumulate_pair::<true, false>(a, b, cfg.pair, true, &mut row);
+            sum += w[3] * (row.inter[3] - neutral);
+        }
+        j += 1;
+    }
+    unsafe { *values.add(index as usize) = sum };
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct GridScorer {
+    pub maps: *const f32,
+    pub ligand: *const super::ad4_abi::GridAtom,
+    pub offsets: *const u32,
+    pub neighbors: *const Neighbor,
+    pub cfg: super::ad4_abi::PoseGrid,
+}
+
+impl GridScorer {
+    #[inline(always)]
+    unsafe fn posed(&self, coords: *const super::abi::FdVec3F32, i: usize) -> Site {
+        let c = unsafe { *coords.add(i) };
+        Site {
+            position: [c.x, c.y, c.z],
+            ..unsafe { (*self.ligand.add(i)).site }
+        }
+    }
+
+    #[inline(always)]
+    pub unsafe fn evaluate<const GRAD: bool>(
+        &self,
+        coords: *const super::abi::FdVec3F32,
+        gradients: *mut super::abi::FdVec3F32,
+        atoms: usize,
+    ) -> Option<(f32, f32, f32, f32)> {
+        let grid = self.cfg.grid;
+        let [nx, ny, nz] = grid.nodes;
+        let stride = nx * ny * nz;
+        let (mut inter, mut intra, mut penalty) = (0., 0., 0.);
+        let mut max_violation = 0.0_f32;
+        for i in 0..atoms {
+            let a = unsafe { self.posed(coords, i) };
+            let template = unsafe { *self.ligand.add(i) };
+            let mut cell = [0u32; 3];
+            let mut frac = [0.; 3];
+            let mut g = [0.; 3];
+            for axis in 0..3 {
+                let x = a.position[axis];
+                let low = self.cfg.origin[axis];
+                let high = self.cfg.lattice_max[axis];
+                if !x.is_finite() || x < low || x > high {
+                    return None;
+                }
+                let last = (grid.nodes[axis] - 1) as f32;
+                // Compare coordinates against the actual represented endpoints
+                // before division. A decimal spacing can round an upper-face
+                // fraction slightly above the final integer lattice index.
+                let local = if x == high {
+                    last
+                } else {
+                    ((x - low) / grid.spacing).clamp(0., last)
+                };
+                cell[axis] = (local as u32).min(grid.nodes[axis] - 2);
+                frac[axis] = local - cell[axis] as f32;
+                if template.heavy != 0 {
+                    let x = a.position[axis];
+                    let delta = x - x.clamp(self.cfg.box_min[axis], self.cfg.box_max[axis]);
+                    max_violation = max_violation.max(delta.abs());
+                    g[axis] = self.cfg.stiffness * delta;
+                    penalty += 0.5 * g[axis] * delta;
+                }
+            }
+            for corner in 0..8 {
+                let mut basis = [0.; 3];
+                let mut slope = [0.; 3];
+                let mut node = cell;
+                for axis in 0..3 {
+                    let upper = (corner >> axis) & 1;
+                    node[axis] += upper;
+                    basis[axis] = if upper == 1 {
+                        frac[axis]
+                    } else {
+                        1. - frac[axis]
+                    };
+                    slope[axis] = if upper == 1 { 1. } else { -1. };
+                }
+                let idx = node[0] + nx * (node[1] + ny * node[2]);
+                let read = |channel| unsafe { *self.maps.add((idx + channel * stride) as usize) };
+                let value = read(template.channel)
+                    + a.charge * read(grid.types)
+                    + a.charge.abs() * read(grid.types + 1);
+                inter += basis[0] * basis[1] * basis[2] * value;
+                if GRAD {
+                    for axis in 0..3 {
+                        g[axis] +=
+                            slope[axis] * basis[(axis + 1) % 3] * basis[(axis + 2) % 3] * value
+                                / grid.spacing;
+                    }
+                }
+            }
+            let mut row = AtomResult::default();
+            for j in unsafe { *self.offsets.add(i)..*self.offsets.add(i + 1) } {
+                let other = unsafe { (*self.neighbors.add(j as usize)).atom as usize };
+                accumulate_pair::<false, GRAD>(
+                    a,
+                    unsafe { self.posed(coords, other) },
+                    grid.pair,
+                    i < other,
+                    &mut row,
+                );
+            }
+            if row.status != 0 {
+                return None;
+            }
+            for k in 0..4 {
+                intra += row.intra[k] * grid.pair.weights[k];
+            }
+            if GRAD {
+                unsafe {
+                    *gradients.add(i) = super::abi::FdVec3F32 {
+                        x: g[0] + row.gradient[0],
+                        y: g[1] + row.gradient[1],
+                        z: g[2] + row.gradient[2],
+                        _pad: 0.,
+                    }
+                };
+            }
+        }
+        Some((inter, intra, penalty, max_violation))
+    }
+}
+
+/// Evaluate one posed ligand with validated channel-major maps and intra CSR.
+/// # Safety
+/// The host owns all buffers through completion and checks every typed span.
+#[kernel]
+pub unsafe fn fd_ad4_grid_pose_f32(
+    maps: *const f32,
+    ligand: *const super::ad4_abi::GridAtom,
+    offsets: *const u32,
+    neighbors: *const Neighbor,
+    config: *const super::ad4_abi::PoseGrid,
+    coords: *const super::abi::FdVec3F32,
+    grads: *mut super::abi::FdVec3F32,
+    dims: *const u32,
+    result: *mut f32,
+    count: u32,
+) {
+    if count != 1 || thread::blockIdx_x() != 0 || thread::threadIdx_x() != 0 {
+        return;
+    }
+    unsafe {
+        let scorer = GridScorer {
+            maps,
+            ligand,
+            offsets,
+            neighbors,
+            cfg: *config,
+        };
+        let atoms = *dims as usize;
+        let values = if *dims.add(1) != 0 {
+            scorer.evaluate::<true>(coords, grads, atoms)
+        } else {
+            scorer.evaluate::<false>(coords, grads, atoms)
+        };
+        let (inter, intra, penalty, _) = values.unwrap_or((f32::NAN, f32::NAN, f32::NAN, f32::NAN));
+        *result = inter;
+        *result.add(1) = intra;
+        *result.add(2) = penalty;
     }
 }

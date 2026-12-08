@@ -36,6 +36,9 @@ fn rust_ptx_and_manifest_provenance() {
     for entry in [
         "fd_vina_pair_batch_f32",
         "fd_direct_pose_energy_f32",
+        "fd_ad4_analytic_grid_f32",
+        "fd_ad4_grid_opt00_f32",
+        "fd_ad4_grid_pose_f32",
         "fd_ad4_direct_atoms_f32",
         "fd_ferrum_s0_atoms_f32",
         "fd_vina_grid_pose_thread_f32",
@@ -79,6 +82,9 @@ fn rust_ptx_and_manifest_provenance() {
     }
     for (entry, pointers) in [
         ("fd_direct_pose_energy_f32", 7),
+        ("fd_ad4_analytic_grid_f32", 4),
+        ("fd_ad4_grid_opt00_f32", 21),
+        ("fd_ad4_grid_pose_f32", 9),
         ("fd_ad4_direct_atoms_f32", 6),
         ("fd_ferrum_s0_atoms_f32", 6),
         ("fd_vina_local_opt_ragged_f32", 20),
@@ -214,6 +220,7 @@ fn rust_ptx_and_manifest_provenance() {
         "src/ad4_abi.rs",
         "src/ferrum.rs",
         "src/ferrum_abi.rs",
+        "src/neighbor_abi.rs",
         "src/lib.rs",
         "src/population.rs",
         "src/population_accepted.rs",

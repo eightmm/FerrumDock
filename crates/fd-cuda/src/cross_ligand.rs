@@ -35,7 +35,7 @@ use crate::{
 #[cfg(any(test, all(target_os = "linux", target_pointer_width = "64")))]
 use crate::{
     heterogeneous::{pack_ragged, LigandTask, RaggedPacking},
-    FdLocalOptConfigF32, FdLocalOptSummaryF32, FdVec3F32, FdVec4F32, LocalOptTermination,
+    FdLocalOptConfigF32, FdLocalOptSummaryF32, FdVec3F32, FdVec4F32,
 };
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 use std::sync::Arc;
@@ -595,44 +595,15 @@ fn decode_ragged_pose(
 ) -> Result<LocalOptPoseResult, CudaError> {
     let translation = [t.x, t.y, t.z];
     let orientation = [q.w, q.x, q.y, q.z];
-    if ![
-        s.inter_energy,
-        s.intra_energy,
-        s.box_penalty,
-        s.total_energy,
-        s.gradient_norm,
-        s.max_box_violation,
-    ]
-    .iter()
-    .chain(&translation)
-    .chain(&orientation)
-    .chain(torsions)
-    .all(|v| v.is_finite())
+    if !translation
+        .iter()
+        .chain(&orientation)
+        .chain(torsions)
+        .all(|v| v.is_finite())
     {
         return Err(CudaError::InvalidInput("nonfinite ragged local opt output"));
     }
-    let line_search_limit =
-        (u64::from(s.iterations) + 1) * u64::from(options.max_line_search_steps);
-    if s.evaluations > options.max_evaluations
-        || s.iterations > options.max_iterations
-        || u64::from(s.line_search_steps) > line_search_limit
-    {
-        return Err(CudaError::InvalidInput(
-            "ragged local opt exceeded the per-pose budget",
-        ));
-    }
-    let termination = match s.status {
-        0 => LocalOptTermination::GradientConverged,
-        1 => LocalOptTermination::MaximumIterations,
-        2 => LocalOptTermination::MaximumEvaluations,
-        3 => LocalOptTermination::LineSearchFailed,
-        4 => LocalOptTermination::NumericalFailure,
-        _ => {
-            return Err(CudaError::InvalidInput(
-                "unknown ragged BFGS termination status",
-            ))
-        }
-    };
+    let termination = s.validate_bfgs(options)?;
     Ok(LocalOptPoseResult {
         pose: LocalOptPoseF32 {
             translation,

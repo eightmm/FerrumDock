@@ -1,4 +1,4 @@
-use super::{ferrum::abi::Neighbor, CudaError};
+use super::{neighbor_abi::Neighbor, CudaError};
 use fd_core::Vec3;
 use std::collections::HashSet;
 

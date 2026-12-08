@@ -661,6 +661,8 @@ mod atom_rows;
 pub mod direct;
 pub mod ferrum;
 mod grid;
+#[path = "../../../device/fd-cuda-kernels/src/neighbor_abi.rs"]
+mod neighbor_abi;
 pub use grid::{
     evaluate_pose_grid_energies_gpu, evaluate_poses_grid_gpu, evaluate_poses_grid_rust,
     CudaScoringProfile, FdGridHeaderF32, FdIntraPairU32, FdLigandAtomTemplateF32,

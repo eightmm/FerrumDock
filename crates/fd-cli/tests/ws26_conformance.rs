@@ -1660,6 +1660,14 @@ fn advertised_capabilities_match_dispatch() {
             .count(),
         usize::from(capability.implemented)
     );
+    let ad4_minimize_row = "minimize cuda grid — vina, vinardo, ad4";
+    assert_eq!(
+        status
+            .lines()
+            .filter(|line| line.trim() == ad4_minimize_row)
+            .count(),
+        usize::from(capability.implemented)
+    );
     for line in status.lines() {
         let lower = line.to_lowercase();
         if lower.contains("rescore") {
@@ -1673,7 +1681,7 @@ fn advertised_capabilities_match_dispatch() {
             words.as_slice(),
             ["minimize" | "dock" | "screen" | "ensemble", "cuda", ..]
                 | ["research", "api", "cuda", ..]
-        ) && line.trim() != s0_dock_row
+        ) && ![s0_dock_row, ad4_minimize_row].contains(&line.trim())
         {
             assert!(
                 !lower.contains("ad4") && !lower.contains("ferrum"),
@@ -1831,4 +1839,107 @@ fn live_ensemble_executes_resident_work() {
         assert!(grid.split('|').any(|part| part == flag));
     }
     evidence("cuda-ensemble", 0.0, Some(&sha));
+}
+
+#[test]
+#[ignore = "requires one visible NVIDIA GPU"]
+fn live_ad4_grid_minimize_matches_fp64_pose_replay() {
+    let dir = Scratch::new();
+    let receptor_path = component_receptor(&dir.0, false);
+    let ligand_path = fixture("one_torsion_ligand");
+    let out = dir.0.join("ad4-minimum");
+    run(
+        0,
+        &[
+            "minimize",
+            "--backend",
+            "cuda",
+            "--scoring",
+            "ad4",
+            "--mode",
+            "grid",
+            "--receptor",
+            receptor_path.to_str().unwrap(),
+            "--ligand",
+            &ligand_path,
+            "--out-dir",
+            out.to_str().unwrap(),
+            "--center",
+            "2.125,1.125,0.125",
+            "--size",
+            "8,8,8",
+            "--spacing",
+            "0.5",
+            "--local-evals",
+            "1",
+        ],
+    );
+    let manifest = json(&out.join("manifest.json"));
+    assert_eq!(string(&manifest, "backend"), "cuda");
+    assert_eq!(string(&manifest, "precision"), "fp32");
+    assert_eq!(string(&manifest, "optimizer"), "opt00");
+    assert_eq!(
+        string(field(&manifest, "grid"), "source"),
+        "native-analytic"
+    );
+    let sha = bundled_sha();
+    assert_eq!(string(field(&manifest, "cuda"), "ptx_sha256"), sha);
+    for (field, value) in [
+        ("local_evaluation_limit", 1.0),
+        ("local_joint_evaluations", 1.0),
+        ("local_iterations", 0.0),
+        ("initial_energy_only_evaluations", 1.0),
+        ("final_energy_only_evaluations", 1.0),
+        ("total_evaluations", 3.0),
+    ] {
+        assert_eq!(num(&manifest, field), value);
+    }
+
+    let receptor = load_prepared_molecule(&receptor_path).unwrap();
+    let ligand = load_prepared_molecule(Path::new(&ligand_path)).unwrap();
+    let prepared = PreparedAd4::new(&receptor, &ligand).unwrap();
+    let bounds = SearchBox::new(Vec3::new(2.125, 1.125, 0.125), Vec3::new(8.0, 8.0, 8.0)).unwrap();
+    let profile = Ad4Profile::default();
+    let types: Vec<_> = ["C", "OA", "HD"].map(|ty| ty.parse().unwrap()).into();
+    let grid =
+        fd_scoring::Ad4ReceptorGrid::new(&prepared.receptor_sites, &bounds, 0.5, &profile, &types)
+            .unwrap();
+    let evaluator = prepared.grid_evaluator(&ligand, grid, bounds).unwrap();
+    let kine = ligand.to_kinematics().unwrap();
+    let initial_pose = Pose::identity(ligand.active_torsion_count);
+    let final_pose = replay_pose(&manifest, kine.pivot_ref(), ligand.active_torsion_count);
+    assert_eq!(initial_pose, final_pose);
+    let mut error: f64 = 0.0;
+    for (field_name, pose) in [
+        ("initial_score", &initial_pose),
+        ("final_score", &final_pose),
+    ] {
+        let replay = evaluator.evaluate(pose, &mut Ad4Scratch::new()).unwrap();
+        let observed = field(&manifest, field_name);
+        for (field, value) in [
+            ("intermolecular", replay.inter),
+            ("intramolecular", replay.intra),
+            ("box_penalty", replay.box_penalty),
+            ("search_objective", replay.search_objective()),
+            ("reported_score", replay.inter_plus_torsion()),
+            ("torsional_penalty", replay.torsional_penalty),
+        ] {
+            error = error.max(delta(num(observed, field), value, 1e-3));
+        }
+    }
+    check_minimized_artifacts(
+        &out,
+        &manifest,
+        &kine,
+        &ligand,
+        &final_pose,
+        bounds,
+        &heavy_atom_indices(&ligand),
+    );
+    detailed_evidence(
+        "cuda-ad4-grid-minimize",
+        error,
+        Some(&sha),
+        r#","ad4_grid_work":{"source":"native-analytic","local_joint_evaluations":1,"initial_energy_only_evaluations":1,"final_energy_only_evaluations":1,"total_evaluations":3}"#,
+    );
 }

@@ -1,8 +1,8 @@
 # WS22 — AD4 end-to-end CUDA support
 
-Status: A01 CPU molecular evaluators implemented in Wave O24 (see
-[implementation status](#implementation-status)); A01 map import in a pose
-evaluator, A02-A05 (CUDA, dispatch, map generation, acceptance) are open.
+A01 CPU evaluators, imported maps, CUDA direct scoring, and a first A02–A04
+CUDA grid/opt00 slice are implemented. Global search, screening and the
+remaining qualification work are open.
 Originally a proposed contract. Baseline 6d4ee052. Extend the
 existing #26 / FD-014.03 and docs/ad4-scoring-parity.md, not a competing
 force field. #45 retires external AI rescoring. Use the common native
@@ -11,7 +11,7 @@ Fixed upstream/reference parameters only; no data fitting.
 
 ## Implementation status
 
-CPU FP64 prepared-pose evaluation and fixed-pose CUDA direct scoring are implemented. The CPU grid path accepts imported AutoGrid maps through `score-complex --ad4-maps PREFIX`.
+CPU FP64 prepared-pose evaluation includes imported AutoGrid maps through `score-complex --ad4-maps PREFIX`. The CUDA CLI supports fixed-pose direct scoring and native analytic-grid minimization.
 
 | Item | State |
 | --- | --- |
@@ -20,8 +20,63 @@ CPU FP64 prepared-pose evaluation and fixed-pose CUDA direct scoring are impleme
 | Grid pose evaluator | `Ad4GridPoseEvaluator`: trilinear `Ad4ReceptorGrid` maps plus the same analytic intra pairs. The grid must have a map for every ligand type, carry the model's profile (`Ad4ReceptorGrid::profile`) and cover the search box; a site outside the lattice is `OutOfDomain`. Maps are pre-weighted sums, so no per-term inter split exists in this mode. |
 | Verification | central finite differences over every Cartesian coordinate, every pose-tangent component (three torsions, two nested) and `LocalChart` coordinates with a rotation of norm about 1: worst absolute error 6.8e-9 (direct), 4.0e-9 (grid), bound 1e-6. Grid-vs-direct at 0.375, 0.25 and 0.1875 A: max inter-energy error 1.2e-2, 6.2e-3, 3.3e-3; RMS gradient error 5.1e-2, 1.7e-2, 1.7e-2 (first-order, so it can plateau between neighbors and reaches 6.3e-3 at 0.09375). Rigid motion, exclusion, singular-overlap, shape, type, charge, profile and box rejections are tested. |
 | Imported AutoGrid maps | Affinity, electrostatic and desolvation maps with validated lattice geometry, trilinear gradients and channel digests. |
-| A02/A03 direct CUDA | Separate AD4 ABI with analytic inter/intra terms, gradients and direct CLI dispatch. CUDA grids, map generation, docking and physical-device acceptance remain open. |
+| A02/A03 CUDA | Separate AD4 ABI for direct scoring, typed grid scoring and scalar opt00. The fixed-coordinate CUDA API supports value-only and joint Cartesian evaluation. The optimizer projects gradients through the fixed pose chart and runs BFGS/Armijo on the device. |
+| A04 native grid | CUDA generates unsmoothed radial affinity, signed-charge electrostatic and absolute-charge desolvation channels. Native samples use the CPU analytic-grid convention. Imported AutoGrid maps enter through a separate validated library constructor retaining raw channel digests. |
 | Reference comparison | Classic AutoDock imported-map pose checks cover the mapped convention. The unsmoothed direct potential has a separate numerical contract. |
+
+## P1 CUDA grid and opt00, 2026-12-08
+
+Use `minimize --scoring ad4 --mode grid --backend cuda --optimizer opt00`
+with the prepared receptor, ligand, search box, output directory and an
+explicit evaluation budget. The manifest records map channels, grid spacing,
+parameter weights, device, PTX identity and the separate initial and final
+value-only evaluations. During a solve, the device keeps the maps, coordinates,
+gradients, optimizer vectors and Hessian through the final stream completion.
+The constructor reads the maps back for finite checks. Each subsequent API
+operation uploads the validated maps again. Cross-operation reuse, AD4 docking
+and AD4 screening remain open.
+
+The native constructor uses the analytic radial model without AutoGrid smoothing
+or directional hydrogen-bond processing. The flexible-ligand fixture checks
+the neutral-affinity and two charge channels, variable intra pairs, Cartesian
+gradients, base-chart gradient norm and the objective replayed at the emitted
+pose against CPU FP64. A single carbon pair at 4 Å gives independent channel
+anchors of −0.0252009111, +0.1570420672 and +0.0252927186, respectively.
+
+The separate classical oracle checks a rigid 40-atom 1IEP ligand on the eight
+pinned upstream maps. The independent AutoDock 4.2.6 `epdb` values concern
+intermolecular energy. The CPU map evaluator supplies the gradient comparison.
+Across the three offsets, 358 gradient components have smooth derivatives and
+two normal components lie on cell faces. The latter accept either adjacent
+one-sided slope, with the same absolute bound of 0.0001 kcal/(mol Å).
+The map and ligand pins and source commands are in
+[AD4 scoring parity](../ad4-scoring-parity.md).
+
+| 1IEP translation (Å) | AutoDock 4.2.6 inter (kcal/mol) | CUDA FP32 inter (kcal/mol), job 2759 |
+| --- | ---: | ---: |
+| −0.571, +0.110, −0.307 | −11.7581 | −11.75808716 |
+| 0, 0, 0 | −16.4600 | −16.46004295 |
+| +0.311, −0.137, +0.479 | −14.0842 | −14.08419704 |
+
+Slurm job 2759 passed on an RTX 5070 Ti (compute capability 12.0, driver
+595.99.02). Its 20 checks covered native AD4 channels and a flexible solve,
+closed decimal lattice faces and outside rejection, imported maps, CLI output,
+WS26 dispatch, and the existing FerrumScore and Vina optimizers. The largest
+absolute difference from the three classical inter energies was
+4.30 × 10⁻⁵ kcal/mol. With CUDA devices hidden, an explicit CUDA request
+exited 1 at driver initialization and created no output directory.
+
+The bundled PTX 7.0 targets SM75. Regeneration was byte-identical and
+`ptxas` assembled it for SM75 and SM120. The combined source SHA-256 is
+`cbfd6e902e7d22d1e9c6c9447195e81c73b2c53446d2a34dd3910373b8fe37fd`
+and the PTX SHA-256 is
+`6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5`.
+The job's Nsight Systems trace of the four-atom fixture recorded a 1.856 μs
+analytic-grid launch for 2,187 FP32 samples (8,748 bytes) and a 109.153 μs
+opt00 launch with a 20-evaluation cap. Grid, pose and opt00 kernels used
+44, 90 and 210 registers per thread. These are individual kernel durations
+on the fixture. End-to-end throughput, achieved occupancy and DRAM throughput
+remain unmeasured.
 
 ## Current code and gap
 
