@@ -204,10 +204,31 @@ reduced native LGA time on both tested GPUs. Host-controlled CUDA LGA
 remained faster. Matched-quality validation remains a promotion gate.
 [G04 verification](docs/workstreams/24-native-population-search-and-ensemble.md#g04-verification-2026-12-07) · [Archive-update pilot](docs/workstreams/24-native-population-search-and-ensemble.md#g04-archive-update-pilot-2026-12-08)
 
-Panel v2 compares FerrumDock search arms. Representative comparisons with
-GNINA, Vina, and Uni-Dock remain a qualification gate. A separate historical
-Vina comparison covers four complexes.
-[Panel v2 scope](benchmarks/results/search_policy_rebh_2026-12-07/RESULTS_SUMMARY.md#6-explicit-scope-gaps--caveats) · [Historical Vina comparison](benchmarks/fd008_upstream_comparison.md)
+### External Vina development baseline
+
+A separate run used the same prepared structures and receptor-frame boxes
+across engines on 24 frozen development targets, with ten shared seeds per
+target and setting. A hit is direct receptor-frame heavy-atom RMSD ≤ 2 Å
+for the first pose or any of up to nine returned poses. Median end-to-end
+time covers each prepared-input command from launch to exit.
+
+| Engine | Setting | Top-1 hits | Top-9 hits | Failures | Median command time |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Vina 1.2.7 CPU | Exhaustiveness 2 | 113/240 | 140/240 | 0 | 6.1241 s |
+| Vina 1.2.7 CPU | Exhaustiveness 8 | 124/240 | 160/240 | 21 | 22.7740 s |
+| FerrumDock CPU MC | 4 chains | 46/240 | 55/240 | 0 | 0.8659 s |
+| FerrumDock CPU MC | 16 chains | 79/240 | 94/240 | 0 | 1.1165 s |
+| FerrumDock CUDA resident MC | 4 chains | 43/240 | 43/240 | 0 | 0.7713 s |
+| FerrumDock CUDA resident MC | 16 chains | 78/240 | 86/240 | 0 | 0.7239 s |
+
+Every attempt counts toward the hit-rate denominator, including 21
+150-second timeouts at Vina exhaustiveness 8. Vina used one CPU thread.
+FerrumDock used one pinned host CPU per command and one GPU for each CUDA
+task. The engines used different search budgets, and the observed Vina
+settings had higher recovery and longer latency than all measured FerrumDock
+settings. The run does not establish a matched-time or matched-quality advantage over
+Vina. Broader external qualification remains open.
+[External benchmark results and protocol](benchmarks/results/external_comparator_2026-12-08/RESULTS.md) · [Historical four-complex Vina comparison](benchmarks/fd008_upstream_comparison.md)
 
 ## Architecture
 
