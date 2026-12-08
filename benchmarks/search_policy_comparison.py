@@ -14,6 +14,7 @@ repetitions can differ and remain explicitly labelled repeated observations.
 from __future__ import annotations
 
 import argparse
+from array import array
 import collections
 import copy
 import gzip
@@ -24,6 +25,7 @@ import lzma
 import math
 import random
 from pathlib import Path
+from operator import itemgetter
 import statistics
 import struct
 import sys
@@ -522,24 +524,39 @@ def validate_checkpoint(run):
     digest(d["observer_prefix_sha256"], label + ".prefix")
 
 
-def checkpoint_target_differences(pairs):
-    """Average paired seed differences within target, then resample whole targets."""
-    effects = {}
-    for metric in ("direct_top1_success", "direct_topk_success", "graph_top1_success", "graph_topk_success"):
-        by_target = collections.defaultdict(list)
-        for control, treatment in pairs:
-            a = control["quality"]["common"]["success"][metric]["rate"]
-            b = treatment["quality"]["common"]["success"][metric]["rate"]
-            by_target[control["complex"]].append(b - a)
-        targets = {key: statistics.mean(values) for key, values in sorted(by_target.items())}
-        values = list(targets.values())
-        interval = None
-        if len(values) > 1:
-            rng = random.Random(42)
-            samples = sorted(sum(rng.choices(values, k=len(values))) / len(values) for _ in range(10000))
-            interval = [samples[249], samples[9749]]
-        effects[metric] = {"by_target": targets, "mean": statistics.mean(values), "ci95": interval}
-    return effects
+def checkpoint_target_differences(contrasts):
+    """Average within targets and use the same paired resamples for every contrast."""
+    metrics = ("direct_top1_success", "direct_topk_success", "graph_top1_success", "graph_topk_success")
+    results = []
+    columns = []
+    for pairs in contrasts:
+        effects = {}
+        for metric in metrics:
+            by_target = collections.defaultdict(list)
+            for control, treatment in pairs:
+                a = control["quality"]["common"]["success"][metric]["rate"]
+                b = treatment["quality"]["common"]["success"][metric]["rate"]
+                by_target[control["complex"]].append(b - a)
+            targets = {key: statistics.mean(values) for key, values in sorted(by_target.items())}
+            values = list(targets.values())
+            effect = {"by_target": targets, "mean": statistics.mean(values), "ci95": None}
+            effects[metric] = effect
+            if len(values) > 1:
+                columns.append((values, array("d"), effect))
+        results.append(effects)
+    if columns:
+        # All contrasts belong to one validated budget and identical ordered targets.
+        count = len(columns[0][0])
+        population = range(count)
+        rng = random.Random(42)
+        for _ in range(10000):
+            draw = itemgetter(*rng.choices(population, k=count))
+            for values, samples, _effect in columns:
+                samples.append(sum(draw(values)))
+        for _values, samples, effect in columns:
+            ordered = sorted(samples)
+            effect["ci95"] = [ordered[249] / count, ordered[9749] / count]
+    return results
 
 
 def validate_records(records):
@@ -1000,9 +1017,11 @@ def aggregate(audit):
         a, b, c, d = CHECKPOINT_ARMS
         references = [(x, y) for x, y in ((b, a), (c, b), (d, a), (d, b), (d, c)) if x in arms and y in arms]
     for budget in audit["budgets"]:
-        for arm, reference in references:
-            pairs = [(index[c, s, budget, reference], index[c, s, budget, arm])
-                     for c in p["complexes"] for s in p["seeds"]]
+        contrasts = [[(index[c, s, budget, reference], index[c, s, budget, arm])
+                      for c in p["complexes"] for s in p["seeds"]]
+                     for arm, reference in references]
+        effects = checkpoint_target_differences(contrasts) if p["schema"] == CHECKPOINT_SCHEMA else None
+        for i, ((arm, reference), pairs) in enumerate(zip(references, contrasts)):
             ratios = [b["time_ms"]["search_plus_selection_ms"]["median"] / a["time_ms"]["search_plus_selection_ms"]["median"]
                       for a, b in pairs if a["time_ms"]["search_plus_selection_ms"]["median"] > 0]
             ratio_key = "search_plus_selection_time_ratio_to_mc" if reference == ARMS[0] else "search_plus_selection_time_ratio"
@@ -1015,8 +1034,8 @@ def aggregate(audit):
                 "pairs_with_any_noncomplete_quality_observation": sum(
                     any(status not in COMPLETE_STATUSES for u in (a, b) for status in u["status_counts"]) for a, b in pairs),
             })
-            if p["schema"] == CHECKPOINT_SCHEMA:
-                paired[-1]["target_paired_common_success"] = checkpoint_target_differences(pairs)
+            if effects is not None:
+                paired[-1]["target_paired_common_success"] = effects[i]
     limitations = LIMITATIONS
     if p["schema"] == CHECKPOINT_SCHEMA:
         limitations = [note for note in LIMITATIONS if not note.startswith("Common selection uses")]
@@ -1247,11 +1266,36 @@ def self_test():
                 return {"complex": target, "quality": {"common": {"success": rates}}}
             win = observation("x", 0), observation("x", 1)
             loss = observation("y", 1), observation("y", 0)
-            metric = checkpoint_target_differences([win, win, loss])["direct_top1_success"]
+            metric = checkpoint_target_differences([[win, win, loss]])[0]["direct_top1_success"]
             self.assertEqual(metric["by_target"], {"x": 1, "y": -1})
             self.assertEqual(metric["mean"], 0)
             self.assertEqual(metric["ci95"], [-1, 1])
-            self.assertIsNone(checkpoint_target_differences([win])["direct_top1_success"]["ci95"])
+            self.assertIsNone(checkpoint_target_differences([[win]])[0]["direct_top1_success"]["ci95"])
+
+        def test_shared_bootstrap_matches_seeded_scalar_draws(self):
+            rng = random.Random(71)
+            metrics = ("direct_top1_success", "direct_topk_success", "graph_top1_success", "graph_topk_success")
+            def observation(target):
+                success = {metric: {"rate": rng.randrange(4) / 3} for metric in metrics}
+                return {"complex": target, "quality": {"common": {"success": success}}}
+            # Vary seed counts and target order, and make the two contrasts distinct.
+            contrasts = [[(observation(target), observation(target))
+                          for target in (3, 0, 6, 2, 5, 4, 1) for _ in range(1 + target % 3)]
+                         for _ in range(2)]
+            for pairs, result in zip(contrasts, checkpoint_target_differences(contrasts)):
+                for metric in metrics:
+                    differences = collections.defaultdict(list)
+                    for a, b in pairs:
+                        differences[a["complex"]].append(b["quality"]["common"]["success"][metric]["rate"]
+                                                        - a["quality"]["common"]["success"][metric]["rate"])
+                    means = {key: statistics.mean(differences[key]) for key in sorted(differences)}
+                    values = list(means.values())
+                    draws = random.Random(42)
+                    samples = sorted(sum(draws.choices(values, k=len(values))) / len(values)
+                                     for _ in range(10000))
+                    self.assertEqual(result[metric], {"by_target": means, "mean": statistics.mean(values),
+                                                      "ci95": [samples[249], samples[9749]]})
+            self.assertEqual(checkpoint_target_differences([]), [])
 
         def test_all_failures_remain_in_denominator(self):
             summary = aggregate(validate_records(self.rows))

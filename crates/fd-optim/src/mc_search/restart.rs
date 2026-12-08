@@ -66,11 +66,16 @@ pub fn run_checkpoint_mc<E: PoseSearchEvaluator + ?Sized>(
         );
     }
     let mut controller = RestartController {
-        policy,
+        rule: match policy {
+            CheckpointPolicy::Continue => RestartRule::Continue,
+            CheckpointPolicy::Fresh => RestartRule::Fresh,
+            CheckpointPolicy::Energy => RestartRule::Energy(Vec::with_capacity(BANK_SIZE)),
+            CheckpointPolicy::Csa => RestartRule::Csa(
+                CsaBank::new(BANK_SIZE, config.rmsd_metric.clone()).expect("positive capacity"),
+            ),
+        },
         checkpoint_due,
         geometry_valid,
-        elite: Vec::new(),
-        diverse: CsaBank::new(BANK_SIZE, config.rmsd_metric.clone()).expect("positive capacity"),
         fresh_slots: [false; SLOTS],
         diagnostics: CheckpointDiagnostics::default(),
     };
@@ -94,12 +99,17 @@ pub fn run_checkpoint_mc<E: PoseSearchEvaluator + ?Sized>(
     (run, controller.diagnostics)
 }
 
+enum RestartRule {
+    Continue,
+    Fresh,
+    Energy(Vec<CandidatePose>),
+    Csa(CsaBank),
+}
+
 pub(super) struct RestartController<'a> {
-    policy: CheckpointPolicy,
+    rule: RestartRule,
     checkpoint_due: &'a dyn Fn(LocalOptWork) -> bool,
     geometry_valid: &'a dyn Fn(&CandidatePose) -> bool,
-    elite: Vec<CandidatePose>,
-    diverse: CsaBank,
     fresh_slots: [bool; SLOTS],
     diagnostics: CheckpointDiagnostics,
 }
@@ -110,22 +120,20 @@ impl RestartController<'_> {
             return Ok(());
         }
         self.diagnostics.eligible_candidates += 1;
-        match self.policy {
-            CheckpointPolicy::Energy => {
-                let rank = self
-                    .elite
-                    .partition_point(|c| energy_order(c, candidate).is_le());
+        match &mut self.rule {
+            RestartRule::Energy(elite) => {
+                let rank = elite.partition_point(|c| energy_order(c, candidate).is_le());
                 if rank < BANK_SIZE {
-                    if self.elite.len() == BANK_SIZE {
-                        self.elite.pop();
+                    if elite.len() == BANK_SIZE {
+                        elite.pop();
                     }
-                    self.elite.insert(rank, candidate.clone());
+                    elite.insert(rank, candidate.clone());
                 }
             }
-            CheckpointPolicy::Csa => {
-                self.diverse.offer(candidate.clone(), BANK_CUTOFF)?;
+            RestartRule::Csa(bank) => {
+                bank.offer_borrowed(candidate, BANK_CUTOFF)?;
             }
-            CheckpointPolicy::Fresh | CheckpointPolicy::Continue => {}
+            RestartRule::Fresh | RestartRule::Continue => {}
         }
         Ok(())
     }
@@ -142,12 +150,12 @@ impl RestartController<'_> {
         }
         self.diagnostics.checkpoint_before_proposal = Some(next_round);
         self.diagnostics.work_at_checkpoint = Some(task.work);
-        if self.policy == CheckpointPolicy::Continue {
+        if matches!(self.rule, RestartRule::Continue) {
             return;
         }
-        let mut parents: Vec<_> = match self.policy {
-            CheckpointPolicy::Csa => self.diverse.members().iter().collect(),
-            CheckpointPolicy::Energy => self.elite.iter().collect(),
+        let mut parents: Vec<_> = match &self.rule {
+            RestartRule::Csa(bank) => bank.members().iter().collect(),
+            RestartRule::Energy(elite) => elite.iter().collect(),
             _ => Vec::new(),
         };
         self.diagnostics.bank_size = parents.len();
@@ -156,7 +164,7 @@ impl RestartController<'_> {
         for (slot, chain) in task.chains.iter_mut().enumerate().skip(FIRST_RESTART) {
             if !chain.initialized || chain.remaining_quota == 0 {
                 self.diagnostics.skipped_slots += 1;
-            } else if self.policy == CheckpointPolicy::Fresh || slot >= FIRST_FRESH {
+            } else if matches!(self.rule, RestartRule::Fresh) || slot >= FIRST_FRESH {
                 self.fresh_slots[slot] = true;
             } else if let Some(parent) = parents.next() {
                 chain.walker.pose = parent.pose.clone();

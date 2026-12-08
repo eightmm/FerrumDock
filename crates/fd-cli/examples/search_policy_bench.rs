@@ -64,6 +64,12 @@ const STARTS: usize = 16;
 const MODES: usize = 9;
 const GRID_SPACING: f64 = 0.375;
 const BOX_TOLERANCE: f64 = 1e-3;
+const CLASH_CUTOFF: f64 = 0.5;
+const GEOMETRY: GeometryCheckConfig = GeometryCheckConfig {
+    min_interatomic_distance: Some(CLASH_CUTOFF),
+    bond_length_tolerance: 1e-4,
+    box_feasibility_tolerance: BOX_TOLERANCE,
+};
 const CLUSTER_CUTOFF: f64 = 2.0;
 const SUCCESS_RMSD: f64 = 2.0;
 const NATIVE_CSA_CHUNK_ROUNDS: usize = 8;
@@ -503,6 +509,7 @@ struct Fixture {
     heavy: Vec<usize>,
     crystal: Vec<Vec3>,
     all_reference: Vec<Vec3>,
+    geometry: LigandGeometry,
     graph: AutomorphismGroup,
     system: MolecularSystem,
     grid: FixtureGrid,
@@ -514,6 +521,25 @@ struct Fixture {
     load_ms: f64,
     grid_ms: f64,
     setup_ms: f64,
+}
+
+struct LigandGeometry {
+    bonds: Vec<(usize, usize)>,
+    reference_lengths: Vec<f64>,
+}
+
+impl LigandGeometry {
+    fn new(ligand: &PreparedMolecule, reference: &[Vec3]) -> Self {
+        let bonds: Vec<_> = ligand.bonds.iter().map(|b| (b.atom_a, b.atom_b)).collect();
+        let reference_lengths = bonds
+            .iter()
+            .map(|&(a, b)| (reference[a] - reference[b]).norm())
+            .collect();
+        Self {
+            bonds,
+            reference_lengths,
+        }
+    }
 }
 
 enum FixtureGrid {
@@ -548,12 +574,13 @@ impl Fixture {
             .filter_map(|(i, a)| (a.element != Element::H).then_some(i))
             .collect();
         let crystal = crystal_reference(&dir.join("crystal_ligand_heavy.json"), &ligand, &heavy)?;
-        let all_reference = ligand
+        let all_reference: Vec<_> = ligand
             .atoms
             .iter()
             .map(|a| a.raw.position_angstrom)
             .collect();
         let graph = heavy_graph(&ligand, &heavy)?;
+        let geometry = LigandGeometry::new(&ligand, &all_reference);
         let system = build_molecular_system_with_profile(
             &receptor,
             &ligand,
@@ -638,6 +665,7 @@ impl Fixture {
             heavy,
             crystal,
             all_reference,
+            geometry,
             graph,
             system,
             grid,
@@ -771,10 +799,11 @@ struct MeasuredEvaluator<'a> {
     prepared: PreparedGridEvaluator<'a>,
     steric: Option<PreparedStericGridEvaluator<'a>>,
     refined_protocol: bool,
+    checkpoint_geometry: RefCell<Option<BatchGeometry>>,
     local_batches: Cell<usize>,
     promotion_started: Cell<Option<Instant>>,
     promotion_ms: Cell<f64>,
-    scratch: RefCell<GridEvalScratch>,
+    scratch: RefCell<BenchmarkScratch>,
     calls: Cell<usize>,
     backend_errors: Cell<usize>,
     prevented_calls: Cell<usize>,
@@ -800,6 +829,42 @@ struct MeasuredEvaluator<'a> {
     cancel: &'a AtomicBool,
 }
 
+struct BenchmarkScratch {
+    grid: GridEvalScratch,
+    shifted: Pose,
+}
+
+/// A checkpoint controller receives the local solves after the observer has
+/// seen them. Reuse the geometry verdict only for the same pose and complete
+/// coordinate array. The cache is bounded by the batch and independent of
+/// output retention, candidate IDs and the order in which rows are inspected.
+#[derive(Default)]
+struct BatchGeometry {
+    rows: Vec<(Pose, Vec<Vec3>, bool)>,
+    used: usize,
+}
+
+impl BatchGeometry {
+    fn record(&mut self, pose: &Pose, coords: &[Vec3], valid: bool) {
+        if let Some(row) = self.rows.get_mut(self.used) {
+            row.0.clone_from(pose);
+            row.1.clear();
+            row.1.extend_from_slice(coords);
+            row.2 = valid;
+        } else {
+            self.rows.push((pose.clone(), coords.to_vec(), valid));
+        }
+        self.used += 1;
+    }
+
+    fn verdict(&self, candidate: &CandidatePose) -> Option<bool> {
+        self.rows[..self.used]
+            .iter()
+            .find(|(pose, coords, _)| pose == &candidate.pose && coords == &candidate.atom_coords)
+            .map(|(_, _, valid)| *valid)
+    }
+}
+
 impl<'a> MeasuredEvaluator<'a> {
     fn new(fixture: &'a Fixture, cap: usize, cancel: &'a AtomicBool) -> AnyResult<Self> {
         let grid = match &fixture.grid {
@@ -812,10 +877,14 @@ impl<'a> MeasuredEvaluator<'a> {
             prepared: PreparedGridEvaluator::new(&fixture.system, grid)?,
             steric: None,
             refined_protocol: false,
+            checkpoint_geometry: RefCell::new(None),
             local_batches: Cell::new(0),
             promotion_started: Cell::new(None),
             promotion_ms: Cell::new(0.0),
-            scratch: RefCell::new(GridEvalScratch::new()),
+            scratch: RefCell::new(BenchmarkScratch {
+                grid: GridEvalScratch::new(),
+                shifted: Pose::identity(0),
+            }),
             calls: Cell::new(0),
             backend_errors: Cell::new(0),
             prevented_calls: Cell::new(0),
@@ -883,38 +952,69 @@ impl<'a> MeasuredEvaluator<'a> {
         Ok(())
     }
 
-    fn evaluate_backend(&self, pose: &Pose, lambda: f64) -> Result<PoseEvaluation, EvalError> {
+    fn evaluate_into(
+        &self,
+        pose: &Pose,
+        lambda: f64,
+        coords: &mut Vec<Vec3>,
+        gradient: &mut Vec<f64>,
+    ) -> (Result<PoseEnergy, EvalError>, bool) {
+        if let Err(error) = self.guard_evaluation() {
+            return (Err(error), false);
+        }
         self.calls.set(self.calls.get() + 1);
-        let shifted = shifted_pose(pose, &self.fixture.system);
         let mut scratch = self.scratch.borrow_mut();
+        let BenchmarkScratch { grid, shifted } = &mut *scratch;
+        shifted.translation = pose.translation - self.fixture.system.kinematics.pivot_ref();
+        shifted.orientation = pose.orientation;
+        shifted.torsions.clone_from(&pose.torsions);
         let result = if lambda == 1.0 {
-            self.prepared
-                .evaluate_pose_with_scratch(&shifted, &mut scratch)
+            self.prepared.evaluate_pose_with_scratch(shifted, grid)
         } else {
             self.steric
-                .ok_or(EvalError::InvalidInput("missing benchmark repulsion grid"))?
-                .evaluate_pose_with_scratch(&shifted, lambda, &mut scratch)
+                .ok_or(EvalError::InvalidInput("missing benchmark repulsion grid"))
+                .and_then(|s| s.evaluate_pose_with_scratch(shifted, lambda, grid))
         };
-        match result {
+        let energy = match result {
             Ok(view) => {
                 let b = view.breakdown;
-                Ok(PoseEvaluation {
-                    energy: PoseEnergy {
-                        intermolecular: b.intermolecular,
-                        intramolecular: b.intramolecular,
-                        box_penalty: b.box_penalty,
-                        constraint_penalty: b.constraint_penalty,
-                        search_objective: b.search_objective,
-                    },
-                    atom_coords: view.atom_coords.to_vec(),
-                    param_gradient: view.param_gradient.to_vec(),
+                coords.clear();
+                coords.extend_from_slice(view.atom_coords);
+                gradient.clear();
+                gradient.extend_from_slice(view.param_gradient);
+                Ok(PoseEnergy {
+                    intermolecular: b.intermolecular,
+                    intramolecular: b.intramolecular,
+                    box_penalty: b.box_penalty,
+                    constraint_penalty: b.constraint_penalty,
+                    search_objective: b.search_objective,
                 })
             }
             Err(error) => {
                 self.backend_errors.set(self.backend_errors.get() + 1);
                 Err(error)
             }
-        }
+        };
+        (energy, true)
+    }
+
+    fn evaluate_owned(
+        &self,
+        pose: &Pose,
+        lambda: f64,
+    ) -> (Result<PoseEvaluation, EvalError>, bool) {
+        let mut atom_coords = Vec::new();
+        let mut param_gradient = Vec::new();
+        let (result, counted) =
+            self.evaluate_into(pose, lambda, &mut atom_coords, &mut param_gradient);
+        (
+            result.map(|energy| PoseEvaluation {
+                energy,
+                atom_coords,
+                param_gradient,
+            }),
+            counted,
+        )
     }
 }
 
@@ -932,10 +1032,16 @@ impl PoseSearchEvaluator for MeasuredEvaluator<'_> {
     }
 
     fn evaluate_pose_counted(&self, pose: &Pose) -> (Result<PoseEvaluation, EvalError>, bool) {
-        match self.guard_evaluation() {
-            Ok(()) => (self.evaluate_backend(pose, 1.0), true),
-            Err(error) => (Err(error), false),
-        }
+        self.evaluate_owned(pose, 1.0)
+    }
+
+    fn evaluate_pose_into_counted(
+        &self,
+        pose: &Pose,
+        coords: &mut Vec<Vec3>,
+        gradient: &mut Vec<f64>,
+    ) -> (Result<PoseEnergy, EvalError>, bool) {
+        self.evaluate_into(pose, 1.0, coords, gradient)
     }
 
     fn optimize_batch(
@@ -981,10 +1087,17 @@ impl PoseSearchEvaluator for ConditionEvaluator<'_, '_> {
     }
 
     fn evaluate_pose_counted(&self, pose: &Pose) -> (Result<PoseEvaluation, EvalError>, bool) {
-        match self.measured.guard_evaluation() {
-            Ok(()) => (self.measured.evaluate_backend(pose, self.lambda), true),
-            Err(e) => (Err(e), false),
-        }
+        self.measured.evaluate_owned(pose, self.lambda)
+    }
+
+    fn evaluate_pose_into_counted(
+        &self,
+        pose: &Pose,
+        coords: &mut Vec<Vec3>,
+        gradient: &mut Vec<f64>,
+    ) -> (Result<PoseEnergy, EvalError>, bool) {
+        self.measured
+            .evaluate_into(pose, self.lambda, coords, gradient)
     }
 
     fn optimize_batch_counted(
@@ -999,6 +1112,24 @@ impl PoseSearchEvaluator for ConditionEvaluator<'_, '_> {
 }
 
 impl MeasuredEvaluator<'_> {
+    fn observe_geometry(&self, pose: &Pose, coords: &[Vec3]) -> bool {
+        let valid = fixture_geometry_valid(self.fixture, pose, coords);
+        if let Some(cache) = self.checkpoint_geometry.borrow_mut().as_mut() {
+            cache.record(pose, coords, valid);
+        }
+        valid
+    }
+
+    fn checkpoint_candidate_valid(&self, candidate: &CandidatePose) -> bool {
+        self.checkpoint_geometry
+            .borrow()
+            .as_ref()
+            .and_then(|cache| cache.verdict(candidate))
+            .unwrap_or_else(|| {
+                fixture_geometry_valid(self.fixture, &candidate.pose, &candidate.atom_coords)
+            })
+    }
+
     fn measured_local_batch(
         &self,
         starts: &[Pose],
@@ -1011,6 +1142,9 @@ impl MeasuredEvaluator<'_> {
             return Err(SearchError::InvalidConfig("local batch length mismatch"));
         }
         let batch = self.local_batches.get();
+        if let Some(cache) = self.checkpoint_geometry.borrow_mut().as_mut() {
+            cache.used = 0;
+        }
         self.local_batches.set(batch + 1);
         let condition = ConditionEvaluator {
             measured: self,
@@ -1078,19 +1212,15 @@ impl MeasuredEvaluator<'_> {
                         .collect();
                     let violation = self.fixture.bounds.max_violation(&heavy);
                     if lambda == 1.0
-                        && (!self.refined_protocol
-                            || (!interrupted
-                                && self.prevented_calls.get() == cap_before
-                                && (!promotion || counted.work.joint_evaluations > 0)
-                                && fixture_geometry_valid(
-                                    self.fixture,
-                                    &outcome.pose,
-                                    &outcome.atom_coords,
-                                )))
                         && outcome.termination.is_eligible()
                         && outcome.energy.is_finite()
                         && outcome.atom_coords.iter().all(|c| c.is_finite())
                         && violation <= BOX_TOLERANCE
+                        && (!self.refined_protocol
+                            || (!interrupted
+                                && self.prevented_calls.get() == cap_before
+                                && (!promotion || counted.work.joint_evaluations > 0)
+                                && self.observe_geometry(&outcome.pose, &outcome.atom_coords)))
                     {
                         if let (Some(progress), Some(start)) =
                             (&self.reference_progress, self.search_started.get())
@@ -1139,28 +1269,70 @@ fn candidate_geometry(
     pose: &Pose,
     coords: &[Vec3],
 ) -> Result<fd_optim::rmsd::PoseGeometryReport, fd_optim::rmsd::RmsdError> {
-    let bonds: Vec<_> = f
-        .ligand
-        .bonds
-        .iter()
-        .map(|b| (b.atom_a, b.atom_b))
-        .collect();
     validate_pose_geometry(
         Some(pose),
         coords,
         Some(&f.all_reference),
-        &bonds,
+        &f.geometry.bonds,
         Some((f.bounds.center, f.bounds.size)),
-        &GeometryCheckConfig {
-            min_interatomic_distance: Some(0.5),
-            bond_length_tolerance: 1e-4,
-            box_feasibility_tolerance: BOX_TOLERANCE,
-        },
+        &GEOMETRY,
     )
 }
 
 fn fixture_geometry_valid(f: &Fixture, pose: &Pose, coords: &[Vec3]) -> bool {
-    candidate_geometry(f, pose, coords).is_ok_and(|g| g.valid)
+    // Preserve the report's error handling for malformed inputs. Normal grid
+    // outcomes always carry one finite coordinate per retained atom.
+    if coords.len() != f.all_reference.len() || coords.is_empty() || !pose.translation.is_finite() {
+        return candidate_geometry(f, pose, coords).is_ok_and(|g| g.valid);
+    }
+    let q = pose.orientation;
+    let norm = q.w().hypot(q.x()).hypot(q.y()).hypot(q.z());
+    if !norm.is_finite()
+        || (norm - 1.0).abs() > 1e-12
+        || pose.torsions.iter().any(|t| !t.is_finite())
+    {
+        return false;
+    }
+    let lo = f.bounds.min_corner();
+    let hi = f.bounds.max_corner();
+    for &p in coords {
+        if !p.is_finite() {
+            return false;
+        }
+        let clamped = Vec3::new(
+            p.x.max(lo.x).min(hi.x),
+            p.y.max(lo.y).min(hi.y),
+            p.z.max(lo.z).min(hi.z),
+        );
+        if p != clamped && (p - clamped).norm() > GEOMETRY.box_feasibility_tolerance {
+            return false;
+        }
+    }
+    for (&(a, b), &reference) in f.geometry.bonds.iter().zip(&f.geometry.reference_lengths) {
+        if ((coords[a] - coords[b]).norm() - reference).abs() > GEOMETRY.bond_length_tolerance {
+            return false;
+        }
+    }
+    // A single component at the strict cutoff proves the pair cannot clash.
+    // For the survivors use the same chained hypot as the detailed report.
+    for (i, a) in coords.iter().enumerate() {
+        for (j, b) in coords.iter().enumerate().skip(i + 1) {
+            let delta = *a - *b;
+            if delta.x.abs() < CLASH_CUTOFF
+                && delta.y.abs() < CLASH_CUTOFF
+                && delta.z.abs() < CLASH_CUTOFF
+                && delta.norm() < CLASH_CUTOFF
+                && !f
+                    .geometry
+                    .bonds
+                    .iter()
+                    .any(|&pair| pair == (i, j) || pair == (j, i))
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 struct Quality {
@@ -1989,6 +2161,10 @@ fn run_one(
     let cancel = AtomicBool::new(false);
     let mut eval = MeasuredEvaluator::new(f, spec.budget, &cancel)?;
     eval.refined_protocol = options.has_steric_arms() || options.has_checkpoint_arms();
+    if options.has_checkpoint_arms() {
+        eval.checkpoint_geometry
+            .replace(Some(BatchGeometry::default()));
+    }
     if spec.arm.is_steric() {
         eval.steric = Some(PreparedStericGridEvaluator::new(
             eval.prepared,
@@ -2013,6 +2189,9 @@ fn run_one(
                 None => work.joint_evaluations >= spec.budget - spec.budget / 3,
             };
             if reached {
+                // The bank is frozen. Only fresh restart slots still need a
+                // geometry check, so stop retaining rows for reuse.
+                eval.checkpoint_geometry.replace(None);
                 observed.set(Some(CheckpointObservation {
                     elapsed_ms: elapsed,
                     joint_calls: eval.calls.get(),
@@ -2026,7 +2205,7 @@ fn run_one(
             &cfg,
             mode,
             &due,
-            &|c| fixture_geometry_valid(f, &c.pose, &c.atom_coords),
+            &|c| eval.checkpoint_candidate_valid(c),
             Some(&cancel),
         );
         let (result, work, unresolved, indeterminate) = match run {
@@ -2863,12 +3042,14 @@ mod tests {
             1,
         )
         .unwrap();
+        let geometry = LigandGeometry::new(&ligand, &all_reference);
         Fixture {
             name: "synthetic-test".into(),
             ligand,
             heavy,
             crystal,
             all_reference,
+            geometry,
             graph,
             system,
             grid: FixtureGrid::Cpu(Box::new(grid)),
@@ -2920,6 +3101,112 @@ mod tests {
         assert_eq!(eval.backend_errors.get(), 2);
         assert_eq!(eval.prevented_calls.get(), 1);
         assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn geometry_filter_matches_detailed_report_at_clash_bond_and_box_boundaries() {
+        let mut f = tiny_fixture();
+        f.all_reference = vec![Vec3::ZERO, Vec3::new(1.0, 0.0, 0.0)];
+        f.geometry = LigandGeometry {
+            bonds: vec![],
+            reference_lengths: vec![],
+        };
+        let pose = Pose::identity(0);
+        let compare = |f: &Fixture, p: &Pose, xs: &[Vec3]| {
+            assert_eq!(
+                fixture_geometry_valid(f, p, xs),
+                candidate_geometry(f, p, xs).is_ok_and(|report| report.valid),
+                "{xs:?}"
+            );
+        };
+        for bits in CLASH_CUTOFF.to_bits() - 1..=CLASH_CUTOFF.to_bits() + 1 {
+            let d = f64::from_bits(bits);
+            compare(&f, &pose, &[Vec3::ZERO, Vec3::new(d, 0.0, 0.0)]);
+            compare(&f, &pose, &[Vec3::ZERO, Vec3::new(d * 0.6, d * 0.8, 0.0)]);
+        }
+        let boundary = f.bounds.max_corner().x + BOX_TOLERANCE;
+        for bits in boundary.to_bits() - 1..=boundary.to_bits() + 1 {
+            compare(
+                &f,
+                &pose,
+                &[Vec3::ZERO, Vec3::new(f64::from_bits(bits), 0.0, 0.0)],
+            );
+        }
+        compare(&f, &pose, &[Vec3::ZERO, Vec3::new(f64::NAN, 0.0, 0.0)]);
+        compare(
+            &f,
+            &Pose {
+                translation: Vec3::new(f64::NAN, 0.0, 0.0),
+                ..pose.clone()
+            },
+            &f.all_reference,
+        );
+        f.geometry = LigandGeometry {
+            bonds: vec![(0, 1)],
+            reference_lengths: vec![1.0],
+        };
+        let boundary = 1.0 + GEOMETRY.bond_length_tolerance;
+        for bits in boundary.to_bits() - 1..=boundary.to_bits() + 1 {
+            compare(
+                &f,
+                &pose,
+                &[Vec3::ZERO, Vec3::new(f64::from_bits(bits), 0.0, 0.0)],
+            );
+        }
+        f.all_reference[1].x = 0.35;
+        f.geometry.reference_lengths[0] = 0.35;
+        compare(&f, &pose, &f.all_reference);
+    }
+
+    #[test]
+    fn trial_buffers_match_prepared_grid_views_and_count_denied_calls() {
+        let mut f = tiny_fixture();
+        let FixtureGrid::Cpu(grid) = &f.grid else {
+            unreachable!()
+        };
+        f.repulsion_grid = Some(RepulsionGrid::build(&f.system, grid, 1).unwrap());
+        let cancel = AtomicBool::new(false);
+        let mut eval = MeasuredEvaluator::new(&f, 2, &cancel).unwrap();
+        let steric =
+            PreparedStericGridEvaluator::new(eval.prepared, f.repulsion_grid.as_ref().unwrap())
+                .unwrap();
+        eval.steric = Some(steric);
+        let mut coords = vec![Vec3::ZERO; 128];
+        let mut gradient = vec![0.0; 128];
+        let addresses = (coords.as_ptr(), gradient.as_ptr());
+        let pose = f.cohort(42).unwrap().remove(0);
+        let shifted = shifted_pose(&pose, &f.system);
+        let mut scratch = GridEvalScratch::new();
+        for lambda in [1.0, 0.4] {
+            let condition = ConditionEvaluator {
+                measured: &eval,
+                lambda,
+                promotion: false,
+            };
+            let (energy, counted) =
+                condition.evaluate_pose_into_counted(&pose, &mut coords, &mut gradient);
+            let oracle = if lambda == 1.0 {
+                eval.prepared
+                    .evaluate_pose_with_scratch(&shifted, &mut scratch)
+                    .unwrap()
+            } else {
+                steric
+                    .evaluate_pose_with_scratch(&shifted, lambda, &mut scratch)
+                    .unwrap()
+            };
+            assert!(counted);
+            assert_eq!(
+                energy.unwrap().search_objective,
+                oracle.breakdown.search_objective
+            );
+            assert_eq!(coords, oracle.atom_coords);
+            assert_eq!(gradient, oracle.param_gradient);
+            assert_eq!(addresses, (coords.as_ptr(), gradient.as_ptr()));
+        }
+        let (denied, counted) = eval.evaluate_pose_into_counted(&pose, &mut coords, &mut gradient);
+        assert!(denied.is_err());
+        assert!(!counted);
+        assert_eq!(eval.calls.get(), 2);
     }
 
     #[test]
