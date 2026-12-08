@@ -139,8 +139,8 @@ the four-arm process took **4.35 s before and 4.14 s after**. The old and new
 binaries agree in all 60 paired runs on the auditor's deterministic outcome
 signature, including work and every common/native selected candidate.
 
-The optimized Linux launcher completed the 16-run panel in **17.66 s with one
-worker and 8.28 s with four** (three repeats, shared four-CPU affinity). All six
+The optimized Linux launcher completed the 16-run panel in **18.33 s with one
+worker and 8.24 s with four** (three repeats, shared four-CPU affinity). All six
 merged artifacts passed the scientific audit and matched the serial signature.
 A target keeps one worker for the duration of its search. Wall time therefore
 depends on the longest target as well as the number of workers. For equal-time

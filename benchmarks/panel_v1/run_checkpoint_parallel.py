@@ -12,6 +12,87 @@ from tempfile import TemporaryDirectory
 ARMS = tuple(f"mc_checkpoint_{policy}" for policy in ("continue", "fresh", "energy", "csa"))
 
 
+def validate_shard_plan(header, target):
+    seeds = header.get("seeds")
+    caps = header.get("evaluation_caps")
+    repeats = header.get("repeats")
+    for values, minimum in ((seeds, 0), (caps, 1)):
+        if (not isinstance(values, list) or not values or
+                any(type(value) is not int or value < minimum for value in values) or
+                len(set(values)) != len(values)):
+            raise ValueError(f"{target}: invalid seeds or evaluation caps")
+    if type(repeats) is not int or repeats < 1:
+        raise ValueError(f"{target}: invalid repeat count")
+    expected = len(seeds) * len(caps) * repeats * len(ARMS)
+    if type(header.get("expected_runs")) is not int or header["expected_runs"] != expected:
+        raise ValueError(f"{target}: declared run count differs from scientific plan")
+    return set(seeds), set(caps), repeats
+
+
+def copy_shard(src, dest, target, seeds, caps, repeats):
+    fixture_seen = False
+    cohorts = set()
+    runs = {}
+    complete = False
+    for line in src:
+        record = json.loads(line)
+        kind = record["record"]
+        if complete:
+            raise ValueError(f"{target}: trailing data after completion")
+        if kind == "completion":
+            complete = record.get("completed") is True
+            if not complete:
+                raise ValueError(f"{target}: unsuccessful completion")
+            continue
+        if kind in ("fixture", "cohort", "run") and record.get("complex") != target:
+            raise ValueError(f"{target}: unexpected target in {kind}")
+        if kind == "fixture":
+            if fixture_seen:
+                raise ValueError(f"{target}: duplicate fixture")
+            fixture_seen = True
+        elif kind == "cohort":
+            seed = record.get("seed")
+            if type(seed) is not int or seed not in seeds or seed in cohorts:
+                raise ValueError(f"{target}: unexpected or duplicate cohort")
+            cohorts.add(seed)
+        elif kind == "run":
+            seed, cap, repeat = (record.get(k) for k in ("seed", "evaluation_cap", "repeat"))
+            arm = record.get("strategy")
+            run_id = record.get("run_id")
+            if (type(seed) is not int or seed not in seeds or type(cap) is not int or cap not in caps or
+                    type(repeat) is not int or not 0 <= repeat < repeats or arm not in ARMS or
+                    run_id != f"{target}-{seed}-{cap}-{repeat}-{arm}" or run_id in runs):
+                raise ValueError(f"{target}: duplicate or unplanned run {run_id}")
+            counts = {}
+            for selection in ("common", "native"):
+                summary = record.get(selection + "_output")
+                count = summary.get("returned_count") if isinstance(summary, dict) else None
+                if type(count) is not int or count < 0:
+                    raise ValueError(f"{run_id}: invalid {selection} output count")
+                counts[selection] = (0, count)
+            runs[run_id] = counts
+        elif kind == "candidate":
+            run_id = record.get("run_id")
+            selection = record.get("selection")
+            counts = runs.get(run_id) if isinstance(run_id, str) else None
+            if counts is None or selection not in ("common", "native"):
+                raise ValueError(f"{target}: unexpected candidate for {run_id}/{selection}")
+            seen, expected = counts[selection]
+            candidate = record.get("candidate")
+            rank = candidate.get("rank") if isinstance(candidate, dict) else None
+            if seen >= expected or type(rank) is not int or rank != seen + 1:
+                raise ValueError(f"{run_id}: excess or out-of-order {selection} candidate")
+            counts[selection] = (rank, expected)
+        else:
+            raise ValueError(f"{target}: unexpected record {kind}")
+        dest.write(line)
+    expected = len(seeds) * len(caps) * repeats * len(ARMS)
+    if not complete or not fixture_seen or cohorts != seeds or len(runs) != expected:
+        raise ValueError(f"{target}: incomplete shard ({len(runs)}/{expected} runs)")
+    if any(seen != count for counts in runs.values() for seen, count in counts.values()):
+        raise ValueError(f"{target}: missing candidate rows")
+
+
 def merge_outputs(shards, output, workers):
     """Stream target results in request order and publish one complete JSONL."""
     temporary = shards[0][1].parent / "combined.jsonl"
@@ -24,6 +105,7 @@ def merge_outputs(shards, output, workers):
                         or header.get("schema") != "fd-search-policy-cpu-checkpoint-v1"
                         or header.get("budget_mode") != "evaluations" or header.get("arms") != list(ARMS)):
                     raise ValueError(f"{target}: unexpected benchmark protocol")
+                seeds, caps, repeats = validate_shard_plan(header, target)
                 del header["complexes"]
                 expected = header.pop("expected_runs")
                 if common is None:
@@ -36,27 +118,7 @@ def merge_outputs(shards, output, workers):
 
                 # Candidate coordinates stay in their original byte representation.
                 # The full scientific auditor independently checks the merged artifact.
-                runs = 0
-                complete = False
-                for line in src:
-                    record = json.loads(line)
-                    kind = record["record"]
-                    if complete:
-                        raise ValueError(f"{target}: trailing data after completion")
-                    if kind == "completion":
-                        complete = record.get("completed") is True
-                        if not complete:
-                            raise ValueError(f"{target}: unsuccessful completion")
-                        continue
-                    if kind in ("run", "fixture", "cohort"):
-                        if record.get("complex") != target:
-                            raise ValueError(f"{target}: unexpected target in {kind}")
-                        runs += kind == "run"
-                    elif kind != "candidate":
-                        raise ValueError(f"{target}: unexpected record {kind}")
-                    dest.write(line)
-                if not complete or runs != expected:
-                    raise ValueError(f"{target}: incomplete shard ({runs}/{expected} runs)")
+                copy_shard(src, dest, target, seeds, caps, repeats)
         dest.write(b'{"record":"completion","completed":true}\n')
     # Both paths share a filesystem. A competing run cannot replace an existing result.
     os.link(temporary, output)
