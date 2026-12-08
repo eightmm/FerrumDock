@@ -363,11 +363,21 @@ pocket alternate 26,17,16.5 12,12,14
 
 IDs have 1–64 ASCII characters, begin with a letter, digit or underscore,
 and may also contain dots or hyphens after the first character. IDs and
-resolved boxes must each be unique. Closed boxes may intersect. Sorted
-case-sensitive IDs divide the explicit total starts equally, with one
-additional start for the first IDs until the remainder is exhausted.
-The example grants four starts to `alternate` and three to `primary`.
-At least one start per pocket is required, with a maximum of 4096 starts.
+resolved boxes must each be unique. Closed boxes may intersect.
+`--exhaustiveness` sets the total starts across all pockets, with at
+least one per pocket and at most 4096 overall. `--pocket-start-allocation equal`
+is the default and grants four starts to `alternate` and three to `primary`
+in the example above.
+
+To prioritize a known pocket, pass `--pocket-start-allocation primary-weighted:ID`
+with its exact, case-sensitive ID from the file. Both policies reserve one
+start per pocket first. Weighted allocation apportions the remaining starts
+with weight four for the named pocket and weight one for each other pocket.
+It rounds down each share, then assigns leftover starts by largest remainder,
+breaking ties by ascending pocket ID. Equal allocation uses weight one for
+every pocket and the same tie rule. The opt-in policy keeps the total
+starts and per-start caps fixed.
+
 Each start has an independent seed derived from the master seed, its
 length-prefixed ID and its zero-based local ordinal. Reordering rows
 preserves the plan's streams and changes the raw file digest.
@@ -412,7 +422,8 @@ Representatives record their originating and contributing pocket IDs.
 
 - `plan.json` records immutable inputs and grid digests, sorted quotas,
   overlap pairs, per-start RNG seeds, work and output reservations. The
-  output reservation includes preserved source atom records and remarks.
+  `start_allocation` object identifies the policy and primary ID, if set.
+  The output reservation includes preserved source atom records and remarks.
   The writer charges the exact bytes before each ledger or artifact write.
 - `work-ledger.jsonl` records reservation, dispatch and terminal receipts.
   Each terminal is identified by pocket, start ordinal and attempt. Rows
@@ -424,7 +435,8 @@ Representatives record their originating and contributing pocket IDs.
   and the common rank energy in a `REMARK FERRUMDOCK` line. The Vina remark
   retains the originating search report.
 - `manifest.json` publishes last with artifact digests, terminal status,
-  pooled ranks, per-pocket scores, timings, grid counts and memory fields.
+  `start_allocation`, pooled ranks, per-pocket scores,
+  timings, grid counts and memory fields.
   The plan and final manifest record the resolved budget in `cpu_threads`
   and its provenance in `cpu_threads_source`.
   Grid value bytes describe the array payload. Linux RSS samples describe
