@@ -1,0 +1,545 @@
+{
+  "schema": "fd-cpu-grid-probe-groups-benchmark-v1",
+  "date": "2026-12-08",
+  "environment": {
+    "cpu": "AMD EPYC 9V74 80-Core Processor, shared host",
+    "kernel": "Linux 6.18.64 x86_64",
+    "libc": "glibc 2.41",
+    "rust": "1.85.1 (4eb161250)",
+    "build": "release, thin LTO, one codegen unit",
+    "inputs": {
+      "3ptb": {
+        "path": "fixtures/pdb_complexes/3ptb",
+        "file_sha256": {
+          "receptor.fdmol": "77a9a716ac5dec41c9d2bb6ba29c422c6188b33d282b1c3ee7afcf2cdb249a6b",
+          "receptor.pdbqt": "b9d4a18532748c5bf061fb6d01a33a10ece8416636f31a9df0b669d246f1b297",
+          "ligand.fdmol": "31f336a8d3458bc766e9d9b3e1a75fcbbe079f101c6022dd471ba308d1c53d86",
+          "ligand.pdbqt": "f267a051be815192071562817bb3e49659f96d3fed12a1be05e0b7601b7a91de",
+          "box.json": "651902b6cfa523b112b740b491f8c9e4f5aa81a56c57e595e45daa2ab49cc0fb"
+        },
+        "center_A": [-1.8555, 14.366, 16.748],
+        "size_A": [20.0, 20.0, 20.0],
+        "ligand_active_torsions": 1
+      },
+      "1hsg": {
+        "path": "fixtures/pdb_complexes/1hsg",
+        "file_sha256": {
+          "receptor.fdmol": "2c3365eb2994e018827cbb43e68624902f48468f8a10bc152a612d9d8b7c56b0",
+          "receptor.pdbqt": "13125c72942cf3ae4d2ad71ac0571a72ac54ee04eb5f01f4b2dfa2f1e3c37d4d",
+          "ligand.fdmol": "a1540b00ea367904769460b421c18274583dc6c91a44ab9caac440418161e6b8",
+          "ligand.pdbqt": "74b9793863cb9a34c51f8e642c21aab0c3f7a47be74335228a3cc57512f95508",
+          "box.json": "9d28c632cf7898bd03331962fc9580f56b4216095a10b3ebc40d2032580504aa"
+        },
+        "center_A": [11.634, 22.47, 5.8585],
+        "size_A": [22.854, 20.0, 20.0],
+        "ligand_active_torsions": 14
+      }
+    }
+  },
+  "isolated_grid_build": {
+    "before_revision": "e29f20b27e95ab73d8203cb573c9cc749f410a39",
+    "after_revision": "same base plus the grid probe-group patch in this PR",
+    "binary_sha256": {
+      "before": "c66e7430a7c1b39605c6e0b213dd71d61e86b0c363282a320fd0ac46d93ee928",
+      "after": "ed314a067d973555c04c1df2882da79628c51ed87cab603a8003a123129e8146"
+    },
+    "procedure": "Load fdmol files, build a molecular system with the named profile and pinned weights. A standalone release Rust runner records Instant elapsed around ReceptorGrid::build_with_profile_and_types, then around RepulsionGrid::build using that hard grid. All inputs prepared before timed calls. Each process builds fresh grids. Samples are ordered by repeat; within each pair before runs first on even zero-based repeats.",
+    "cpu_affinity": {
+      "one_thread": [
+        8
+      ],
+      "four_threads": [5, 6, 7, 8]
+    },
+    "digest_scope": "After timing, visit every nominal lattice node in z/y/x order (including the final overshooting plane at a nonintegral spacing) through both public evaluate_point APIs in ascending active XS type order. For hard then repulsion feed energy, gx, gy, gz f64 bit patterns to a 64-bit xor/multiply hash, start cbf29ce484222325, multiplier 100000001b3. All repeats of both versions share the listed digest. A separate raw-node Rust test covers stored values directly.",
+    "configurations": [
+      {
+        "fixture": "3ptb",
+        "profile": "vina",
+        "threads": 1,
+        "mask": "ligand",
+        "spacing_A": 0.375,
+        "repeats": 5,
+        "samples": {
+          "before": {
+            "hard_ms": [1208.204, 1162.388, 1159.104, 1218.832, 1176.86],
+            "repulsion_ms": [583.398, 626.841, 554.126, 563.564, 573.526]
+          },
+          "after": {
+            "hard_ms": [1109.598, 1082.648, 1184.059, 1179.587, 1060.422],
+            "repulsion_ms": [580.078, 657.953, 591.641, 594.778, 644.772]
+          }
+        },
+        "hard": {
+          "before_median_ms": 1176.86,
+          "after_median_ms": 1109.598,
+          "median_paired_before_over_after": 1.07365,
+          "faster_pairs": 4
+        },
+        "repulsion": {
+          "before_median_ms": 573.526,
+          "after_median_ms": 594.778,
+          "median_paired_before_over_after": 0.94752,
+          "faster_pairs": 1
+        },
+        "digest64": "774a66688430cc24"
+      },
+      {
+        "fixture": "1hsg",
+        "profile": "vina",
+        "threads": 1,
+        "mask": "ligand",
+        "spacing_A": 0.375,
+        "repeats": 3,
+        "samples": {
+          "before": {
+            "hard_ms": [1389.459, 1468.068, 1442.865],
+            "repulsion_ms": [680.529, 617.39, 694.726]
+          },
+          "after": {
+            "hard_ms": [1235.794, 1293.206, 1276.546],
+            "repulsion_ms": [624.789, 614.68, 632.385]
+          }
+        },
+        "hard": {
+          "before_median_ms": 1442.865,
+          "after_median_ms": 1276.546,
+          "median_paired_before_over_after": 1.13029,
+          "faster_pairs": 3
+        },
+        "repulsion": {
+          "before_median_ms": 680.529,
+          "after_median_ms": 624.789,
+          "median_paired_before_over_after": 1.08921,
+          "faster_pairs": 3
+        },
+        "digest64": "6bc383e688a9d4ed"
+      },
+      {
+        "fixture": "3ptb",
+        "profile": "vinardo",
+        "threads": 1,
+        "mask": "ligand",
+        "spacing_A": 0.375,
+        "repeats": 3,
+        "samples": {
+          "before": {
+            "hard_ms": [1023.41, 923.467, 993.745],
+            "repulsion_ms": [583.161, 551.148, 574.614]
+          },
+          "after": {
+            "hard_ms": [949.422, 896.973, 890.635],
+            "repulsion_ms": [582.193, 594.118, 580.861]
+          }
+        },
+        "hard": {
+          "before_median_ms": 993.745,
+          "after_median_ms": 896.973,
+          "median_paired_before_over_after": 1.07793,
+          "faster_pairs": 3
+        },
+        "repulsion": {
+          "before_median_ms": 574.614,
+          "after_median_ms": 582.193,
+          "median_paired_before_over_after": 0.98925,
+          "faster_pairs": 1
+        },
+        "digest64": "8d9d46f563f89cca"
+      },
+      {
+        "fixture": "3ptb",
+        "profile": "vina",
+        "threads": 4,
+        "mask": "ligand",
+        "spacing_A": 0.375,
+        "repeats": 3,
+        "samples": {
+          "before": {
+            "hard_ms": [421.454, 464.591, 322.428],
+            "repulsion_ms": [220.915, 157.846, 155.328]
+          },
+          "after": {
+            "hard_ms": [302.802, 305.79, 327.901],
+            "repulsion_ms": [176.601, 164.01, 298.949]
+          }
+        },
+        "hard": {
+          "before_median_ms": 421.454,
+          "after_median_ms": 305.79,
+          "median_paired_before_over_after": 1.39185,
+          "faster_pairs": 2
+        },
+        "repulsion": {
+          "before_median_ms": 157.846,
+          "after_median_ms": 176.601,
+          "median_paired_before_over_after": 0.96242,
+          "faster_pairs": 1
+        },
+        "digest64": "774a66688430cc24"
+      },
+      {
+        "fixture": "1hsg",
+        "profile": "vinardo",
+        "threads": 4,
+        "mask": "all_19",
+        "spacing_A": 0.75,
+        "repeats": 3,
+        "samples": {
+          "before": {
+            "hard_ms": [85.473, 81.267, 82.929],
+            "repulsion_ms": [53.226, 46.349, 45.566]
+          },
+          "after": {
+            "hard_ms": [85.57, 82.142, 101.008],
+            "repulsion_ms": [43.512, 46.488, 47.91]
+          }
+        },
+        "hard": {
+          "before_median_ms": 82.929,
+          "after_median_ms": 85.57,
+          "median_paired_before_over_after": 0.98935,
+          "faster_pairs": 0
+        },
+        "repulsion": {
+          "before_median_ms": 46.349,
+          "after_median_ms": 46.488,
+          "median_paired_before_over_after": 0.99701,
+          "faster_pairs": 1
+        },
+        "digest64": "c84e94cfaf7af7a0"
+      },
+      {
+        "fixture": "3ptb",
+        "profile": "vina",
+        "threads": 1,
+        "mask": "all_19",
+        "spacing_A": 0.75,
+        "repeats": 3,
+        "samples": {
+          "before": {
+            "hard_ms": [353.064, 378.507, 412.436],
+            "repulsion_ms": [142.041, 138.399, 145.532]
+          },
+          "after": {
+            "hard_ms": [362.943, 356.647, 312.167],
+            "repulsion_ms": [139.288, 133.033, 135.944]
+          }
+        },
+        "hard": {
+          "before_median_ms": 378.507,
+          "after_median_ms": 356.647,
+          "median_paired_before_over_after": 1.06129,
+          "faster_pairs": 2
+        },
+        "repulsion": {
+          "before_median_ms": 142.041,
+          "after_median_ms": 135.944,
+          "median_paired_before_over_after": 1.04034,
+          "faster_pairs": 3
+        },
+        "digest64": "2a7ae32882caff0b"
+      }
+    ]
+  },
+  "production_cli": {
+    "strategy": "CPU Vina, opt00, symmetry RMSD, CSA",
+    "arguments": [
+      "dock",
+      "--backend",
+      "cpu",
+      "--cpu-threads",
+      "1",
+      "--receptor",
+      "{fixture}/receptor.fdmol",
+      "--ligand",
+      "{fixture}/ligand.fdmol",
+      "--box-json",
+      "{fixture}/box.json",
+      "--seed",
+      "42",
+      "--mc-steps",
+      "32",
+      "--exhaustiveness",
+      "8",
+      "--local-evals",
+      "128",
+      "--search-strategy",
+      "csa",
+      "--rmsd-metric",
+      "symmetry",
+      "--out-dir",
+      "{fresh_directory}"
+    ],
+    "cpu_affinity": [
+      6
+    ],
+    "binaries": {
+      "before": {
+        "revision": "bfea5e9853643ba33374bad9975637c1e10cddc3",
+        "sha256": "b3a43cf97f3e7b8519c13d4e0ca69aa3e09c03b5edbfa5d578fc52213cb7b67d"
+      },
+      "after": {
+        "revision": "62d8d2cf7d8b2dda766f69ff92d7a435119ae605",
+        "sha256": "b10b9e4f6624f1aaa44fb175d6e0ee78f35776cbb6da3bda8639422065f5b824"
+      },
+      "combined": {
+        "revision": "62d8d2cf7d8b2dda766f69ff92d7a435119ae605 plus the grid probe-group patch",
+        "sha256": "d28cf8e979043b73299226e1e284cd623cee8bd398d788c595aebd7c26f2cd53"
+      }
+    },
+    "timing": "Each measurement starts a fresh CLI process. process_wall_ms brackets subprocess.run including taskset, startup and output; remaining fields come from manifest.timing_ms. Baseline runs first on even zero-based repeats and second on odd repeats. Shared host; filesystem caches were not flushed.",
+    "output_check": "Compared three output files byte-for-byte and every manifest field except top-level timing_ms across both versions and all repeats. Manifest SHA-256 uses UTF-8 JSON with sorted keys, compact separators, Python ensure_ascii=True. Manifests contain absolute input paths.",
+    "primary_same_search_revision": {
+      "versions": [
+        "after",
+        "combined"
+      ],
+      "fixtures": [
+        {
+          "fixture": "3ptb",
+          "repeats": 5,
+          "evaluations_per_run": 31988,
+          "samples": {
+            "after": {
+              "grid_build_ms": [1237.247, 1252.303, 1165.132, 1145.862, 1213.81],
+              "search_ms": [59.808, 60.892, 98.698, 57.891, 58.607],
+              "write_ms": [1.142, 3.299, 1.789, 0.732, 2.007],
+              "total_ms": [1310.66, 1322.587, 1271.052, 1210.717, 1280.825],
+              "process_wall_ms": [1325.621643, 1333.527931, 1276.441586, 1216.417308, 1293.648308]
+            },
+            "combined": {
+              "grid_build_ms": [1094.98, 1065.774, 1070.398, 1119.653, 1054.987],
+              "search_ms": [59.265, 58.148, 58.978, 58.784, 58.743],
+              "write_ms": [0.804, 0.676, 0.743, 0.972, 1.374],
+              "total_ms": [1160.935, 1129.535, 1135.581, 1184.489, 1120.987],
+              "process_wall_ms": [1165.030293, 1133.805632, 1140.121669, 1191.778111, 1128.095208]
+            }
+          },
+          "median": {
+            "grid_build_ms": {
+              "before_median_ms": 1213.81,
+              "after_median_ms": 1070.398,
+              "median_paired_before_over_after": 1.12993,
+              "faster_pairs": 5
+            },
+            "search_ms": {
+              "before_median_ms": 59.808,
+              "after_median_ms": 58.784,
+              "median_paired_before_over_after": 1.00916,
+              "faster_pairs": 3
+            },
+            "write_ms": {
+              "before_median_ms": 1.789,
+              "after_median_ms": 0.804,
+              "median_paired_before_over_after": 1.4607,
+              "faster_pairs": 4
+            },
+            "total_ms": {
+              "before_median_ms": 1280.825,
+              "after_median_ms": 1135.581,
+              "median_paired_before_over_after": 1.12897,
+              "faster_pairs": 5
+            },
+            "process_wall_ms": {
+              "before_median_ms": 1293.648,
+              "after_median_ms": 1140.122,
+              "median_paired_before_over_after": 1.13784,
+              "faster_pairs": 5
+            }
+          },
+          "identical_output_sha256": {
+            "poses.sdf": "deae8644d04909dd35a1e3123f054b7de0aa78f3ad9bc6d9ed398260dda5e485",
+            "poses.pdbqt": "bc8755a439cef7709cdf1f70880dddb102e6ebc67f9581af15e3564d3acdcba3",
+            "scores.tsv": "fe392a335767acf4db7a8c5d5f2479c542e87263631e21a80b2af4f2cbb56f0a",
+            "manifest_excluding_timing_ms": "c283b901252afcd0fd6ff3b37edc81363dea04087d5d47876670813a56f022e4"
+          }
+        },
+        {
+          "fixture": "1hsg",
+          "repeats": 5,
+          "evaluations_per_run": 24796,
+          "samples": {
+            "after": {
+              "grid_build_ms": [1424.375, 1521.916, 1444.462, 1445.74, 1382.758],
+              "search_ms": [1205.249, 1289.622, 1226.398, 1188.976, 1285.728],
+              "write_ms": [2.083, 1.777, 1.775, 3.51, 2.689],
+              "total_ms": [2637.158, 2819.44, 2678.121, 2644.434, 2677.621],
+              "process_wall_ms": [2641.365102, 2825.905869, 2683.080723, 2653.380273, 2685.358575]
+            },
+            "combined": {
+              "grid_build_ms": [1244.006, 1249.715, 1284.836, 1283.591, 1218.119],
+              "search_ms": [1216.375, 1303.689, 1218.837, 1201.943, 1253.281],
+              "write_ms": [1.677, 1.867, 2.069, 1.787, 1.736],
+              "total_ms": [2467.097, 2561.726, 2511.165, 2492.385, 2478.537],
+              "process_wall_ms": [2472.154524, 2570.876273, 2517.075136, 2496.931608, 2484.456074]
+            }
+          },
+          "median": {
+            "grid_build_ms": {
+              "before_median_ms": 1444.462,
+              "after_median_ms": 1249.715,
+              "median_paired_before_over_after": 1.13516,
+              "faster_pairs": 5
+            },
+            "search_ms": {
+              "before_median_ms": 1226.398,
+              "after_median_ms": 1218.837,
+              "median_paired_before_over_after": 0.99085,
+              "faster_pairs": 2
+            },
+            "write_ms": {
+              "before_median_ms": 2.083,
+              "after_median_ms": 1.787,
+              "median_paired_before_over_after": 1.2421,
+              "faster_pairs": 3
+            },
+            "total_ms": {
+              "before_median_ms": 2677.621,
+              "after_median_ms": 2492.385,
+              "median_paired_before_over_after": 1.06893,
+              "faster_pairs": 5
+            },
+            "process_wall_ms": {
+              "before_median_ms": 2683.081,
+              "after_median_ms": 2496.932,
+              "median_paired_before_over_after": 1.06845,
+              "faster_pairs": 5
+            }
+          },
+          "identical_output_sha256": {
+            "poses.sdf": "bf61057df448d147950e446cbbe7f3390a8c01f299e49491ec9f1a82a4381a4b",
+            "poses.pdbqt": "1dcb50bf60acf0b6f8d54153374b4d555e912e1655322e1b73b930b355aeb15d",
+            "scores.tsv": "7bc9d7daffd78f7ee792f67e17eb4789c3453fc2ba02727a0a096349034636ca",
+            "manifest_excluding_timing_ms": "82c7aff9fd7a2eaf9b3e84b4770c119f74fce5ed530d4a7e5db7bdde83164f2a"
+          }
+        }
+      ]
+    },
+    "secondary_search_and_grid_changes": {
+      "versions": [
+        "before",
+        "combined"
+      ],
+      "fixtures": [
+        {
+          "fixture": "3ptb",
+          "repeats": 3,
+          "evaluations_per_run": 31988,
+          "samples": {
+            "before": {
+              "grid_build_ms": [1170.052, 1214.029, 1290.35],
+              "search_ms": [61.49, 77.97, 58.693],
+              "write_ms": [0.607, 1.619, 0.581],
+              "total_ms": [1244.746, 1299.596, 1354.747],
+              "process_wall_ms": [1257.767933, 1308.681141, 1359.767284]
+            },
+            "combined": {
+              "grid_build_ms": [1135.855, 1113.185, 1114.132],
+              "search_ms": [58.464, 60.775, 58.699],
+              "write_ms": [0.809, 0.76, 0.683],
+              "total_ms": [1200.678, 1179.718, 1178.607],
+              "process_wall_ms": [1204.570033, 1187.485991, 1182.194635]
+            }
+          },
+          "median": {
+            "grid_build_ms": {
+              "before_median_ms": 1214.029,
+              "after_median_ms": 1114.132,
+              "median_paired_before_over_after": 1.09059,
+              "faster_pairs": 3
+            },
+            "search_ms": {
+              "before_median_ms": 61.49,
+              "after_median_ms": 58.699,
+              "median_paired_before_over_after": 1.05176,
+              "faster_pairs": 2
+            },
+            "write_ms": {
+              "before_median_ms": 0.607,
+              "after_median_ms": 0.76,
+              "median_paired_before_over_after": 0.85066,
+              "faster_pairs": 1
+            },
+            "total_ms": {
+              "before_median_ms": 1299.596,
+              "after_median_ms": 1179.718,
+              "median_paired_before_over_after": 1.10162,
+              "faster_pairs": 3
+            },
+            "process_wall_ms": {
+              "before_median_ms": 1308.681,
+              "after_median_ms": 1187.486,
+              "median_paired_before_over_after": 1.10206,
+              "faster_pairs": 3
+            }
+          },
+          "identical_output_sha256": {
+            "poses.sdf": "deae8644d04909dd35a1e3123f054b7de0aa78f3ad9bc6d9ed398260dda5e485",
+            "poses.pdbqt": "bc8755a439cef7709cdf1f70880dddb102e6ebc67f9581af15e3564d3acdcba3",
+            "scores.tsv": "fe392a335767acf4db7a8c5d5f2479c542e87263631e21a80b2af4f2cbb56f0a",
+            "manifest_excluding_timing_ms": "c283b901252afcd0fd6ff3b37edc81363dea04087d5d47876670813a56f022e4"
+          }
+        },
+        {
+          "fixture": "1hsg",
+          "repeats": 3,
+          "evaluations_per_run": 24796,
+          "samples": {
+            "before": {
+              "grid_build_ms": [1407.31, 1651.826, 1468.163],
+              "search_ms": [1292.107, 1364.265, 1335.741],
+              "write_ms": [1.396, 1.805, 3.603],
+              "total_ms": [2705.862, 3023.44, 2812.79],
+              "process_wall_ms": [2711.522509, 3031.069916, 2819.407278]
+            },
+            "combined": {
+              "grid_build_ms": [1389.944, 1401.535, 1262.926],
+              "search_ms": [1573.432, 1413.848, 1350.559],
+              "write_ms": [1.395, 2.609, 1.834],
+              "total_ms": [2970.104, 2823.885, 2620.418],
+              "process_wall_ms": [2978.229857, 2832.724736, 2624.821005]
+            }
+          },
+          "median": {
+            "grid_build_ms": {
+              "before_median_ms": 1468.163,
+              "after_median_ms": 1389.944,
+              "median_paired_before_over_after": 1.16251,
+              "faster_pairs": 3
+            },
+            "search_ms": {
+              "before_median_ms": 1335.741,
+              "after_median_ms": 1413.848,
+              "median_paired_before_over_after": 0.96493,
+              "faster_pairs": 0
+            },
+            "write_ms": {
+              "before_median_ms": 1.805,
+              "after_median_ms": 1.834,
+              "median_paired_before_over_after": 1.00072,
+              "faster_pairs": 2
+            },
+            "total_ms": {
+              "before_median_ms": 2812.79,
+              "after_median_ms": 2823.885,
+              "median_paired_before_over_after": 1.07067,
+              "faster_pairs": 2
+            },
+            "process_wall_ms": {
+              "before_median_ms": 2819.407,
+              "after_median_ms": 2832.725,
+              "median_paired_before_over_after": 1.07002,
+              "faster_pairs": 2
+            }
+          },
+          "identical_output_sha256": {
+            "poses.sdf": "bf61057df448d147950e446cbbe7f3390a8c01f299e49491ec9f1a82a4381a4b",
+            "poses.pdbqt": "1dcb50bf60acf0b6f8d54153374b4d555e912e1655322e1b73b930b355aeb15d",
+            "scores.tsv": "7bc9d7daffd78f7ee792f67e17eb4789c3453fc2ba02727a0a096349034636ca",
+            "manifest_excluding_timing_ms": "82c7aff9fd7a2eaf9b3e84b4770c119f74fce5ed530d4a7e5db7bdde83164f2a"
+          }
+        }
+      ]
+    }
+  },
+  "interpretation": "The primary CLI comparison isolates the grid patch. The secondary comparison also includes a counted-search change. Overall timing includes search, writing and startup. Results describe the named small CPU workloads; isolated repulsion and all-type timings vary by fixture."
+}

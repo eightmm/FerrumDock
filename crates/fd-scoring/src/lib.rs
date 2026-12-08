@@ -100,10 +100,14 @@ pub struct PairTerms {
 }
 
 impl PairTerms {
-    fn weighted_sum(self, weights: VinaWeights) -> f64 {
+    fn radial_weighted_sum(self, weights: VinaWeights) -> f64 {
         self.gauss1 * weights.gauss1
             + self.gauss2 * weights.gauss2
             + self.repulsion * weights.repulsion
+    }
+
+    fn weighted_sum(self, weights: VinaWeights) -> f64 {
+        self.radial_weighted_sum(weights)
             + self.hydrophobic * weights.hydrophobic
             + self.hydrogen_bond * weights.hydrogen_bond
     }
@@ -316,24 +320,6 @@ impl VinaPairScorer {
             return Err(EvalError::NonFinite("pair energy"));
         }
         Ok(energy)
-    }
-
-    /// Pre-validated energy-only pair evaluation used by hot grid-build loops.
-    /// Computes the exact same `f64` sum as [`Self::evaluate_profile_energy_at_distance`]
-    /// without redundant validation or unused derivative terms.
-    #[inline]
-    pub(crate) fn evaluate_profile_energy_unchecked(
-        &self,
-        shapes: &TermShapes,
-        r: f64,
-        left_radius: f64,
-        right_radius: f64,
-        hydrophobic: bool,
-        hbond: bool,
-    ) -> f64 {
-        let d = r - left_radius - right_radius;
-        pair_energy_terms_at_surface_distance(shapes, d, hydrophobic, hbond)
-            .weighted_sum(self.weights)
     }
 
     pub(crate) fn validate_weights(&self) -> Result<(), EvalError> {
