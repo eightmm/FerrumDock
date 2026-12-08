@@ -20,6 +20,10 @@ const BATCH_FILES: [&str; 2] = ["batch_summary.tsv", "batch_manifest.json"];
 
 type Result<T> = std::result::Result<T, String>;
 
+// A spawned child can retain another test's flock until exec closes inherited descriptors.
+#[cfg(all(test, target_os = "linux"))]
+pub(super) static JOURNAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 thread_local! {
     pub(super) static FAIL_AT: std::cell::Cell<Option<&'static str>> = const {
@@ -1281,6 +1285,7 @@ mod tests {
 
     #[test]
     fn journal_survives_process_exit_at_each_commit_boundary() {
+        let _guard = JOURNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let scratch = Scratch::new();
         let points = [
             ("before_header", 1, None),
@@ -1330,6 +1335,7 @@ mod tests {
 
     #[test]
     fn journal_rejects_complete_corruption_and_repairs_only_an_unterminated_tail() {
+        let _guard = JOURNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let scratch = Scratch::new();
         let root = scratch.0.join("tail");
         crash_at(&root, "after_intent");
@@ -1372,6 +1378,7 @@ mod tests {
 
     #[test]
     fn journal_publication_preserves_existing_destinations_and_rejects_missing_final_artifacts() {
+        let _guard = JOURNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let scratch = Scratch::new();
         let root = scratch.0.join("clobber");
         crash_at(&root, "after_seal");
@@ -1398,6 +1405,7 @@ mod tests {
 
     #[test]
     fn journal_excludes_a_concurrent_coordinator() {
+        let _guard = JOURNAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let scratch = Scratch::new();
         let root = scratch.0.join("locked");
         let journal = Journal::open(&root, &plan(), &TASKS).unwrap();

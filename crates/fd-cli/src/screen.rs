@@ -4203,6 +4203,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn interrupted_screen_reuses_a_durable_commit_and_retries_an_uncommitted_task() {
+        let _guard = journal::JOURNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir =
             std::env::temp_dir().join(format!("fd-screen-journal-replay-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
