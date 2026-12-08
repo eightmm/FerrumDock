@@ -509,6 +509,9 @@ def main(argv=None):
                         help="trusted ferrumdock executable to exercise and hash (default target/release/ferrumdock)")
     parser.add_argument("--test-runner", type=Path,
                         help="prebuilt ws26_conformance test executable for a host without Cargo; use with --run --artifact")
+    parser.add_argument("--release-matrix", action="store_true",
+                        help="include all advertised operations and their scoped qualification gaps")
+    parser.add_argument("--cuda-blocker", help="record why CUDA cases were unavailable in the CPU release matrix")
     parser.add_argument("--out", type=Path, help=".md or .json report (default JSON to stdout)")
     args = parser.parse_args(argv)
     pin_artifact = args.artifact is not None
@@ -523,6 +526,15 @@ def main(argv=None):
             parser.error("--out requires a .json or .md filename")
         if args.out.resolve() in {p.resolve() for p in (args.input, args.artifact, args.test_runner, BUNDLE) if p}:
             parser.error("--out must be distinct from evidence inputs")
+    if args.cuda_blocker and not (args.release_matrix and args.allow_gpu_not_run):
+        parser.error("--cuda-blocker requires --release-matrix --allow-gpu-not-run")
+    if args.release_matrix:
+        import release_matrix
+        from ops_qualification import kernel_identity
+
+        if args.out and args.out.resolve() == release_matrix.EVIDENCE.resolve():
+            parser.error("--out must be distinct from evidence inputs")
+
     try:
         manifest_data = read_json(BUNDLE)
         ptx_file = bundle_ptx_path(manifest_data)
@@ -531,15 +543,26 @@ def main(argv=None):
         ptx = bundle_sha()
         data = collect(args.artifact, ptx, args.allow_gpu_not_run, args.test_runner, pin_artifact) if args.run else read_json(args.input)
         report = validate(data, sha256(args.artifact), ptx, args.allow_gpu_not_run)
-    except (OSError, ValueError, TypeError, RecursionError, KeyError) as exc:
-        report = dict(schema_version=SCHEMA, qualification="rejected", errors=[str(exc)], rows=[])
-    output = (markdown(report) if args.out and args.out.suffix.lower() == ".md"
+        if args.release_matrix:
+            if kernel_identity(ROOT) != (manifest_data["source_sha256"], ptx):
+                raise ValueError("kernel identity changed while gathering capability evidence")
+            report = release_matrix.collect(args.artifact.resolve(), ROOT, report, manifest_data,
+                                            read_json, CASES, args.cuda_blocker)
+            if sha256(args.artifact) != report["identity"]["artifact_sha256"]:
+                raise ValueError("trusted executable changed while gathering capability evidence")
+    except (OSError, ValueError, TypeError, RecursionError, KeyError, subprocess.CalledProcessError) as exc:
+        schema = release_matrix.SCHEMA if args.release_matrix else SCHEMA
+        report = dict(schema_version=schema, qualification="rejected", errors=[str(exc)], rows=[])
+    renderer = release_matrix.markdown if args.release_matrix else markdown
+    output = (renderer(report) if args.out and args.out.suffix.lower() == ".md"
               else json.dumps(report, indent=2, allow_nan=False) + "\n")
     if args.out:
         args.out.write_text(output, encoding="utf-8")
     else:
         sys.stdout.write(output)
-    return int(bool(report["errors"]))
+    return int(bool(report.get("errors", report.get("conformance", {}).get("errors", [])))
+               or (args.release_matrix and not args.allow_gpu_not_run
+                   and report["qualification"] != "complete"))
 
 
 if __name__ == "__main__":

@@ -13,6 +13,10 @@ SPEC = importlib.util.spec_from_file_location(
     "conformance_gate", Path(__file__).resolve().parents[1] / "conformance_gate.py")
 gate = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(gate)
+RELEASE_SPEC = importlib.util.spec_from_file_location(
+    "release_matrix", Path(__file__).resolve().parents[1] / "release_matrix.py")
+release_matrix = importlib.util.module_from_spec(RELEASE_SPEC)
+RELEASE_SPEC.loader.exec_module(release_matrix)
 ARTIFACT = "a" * 64
 PTX = "b" * 64
 
@@ -399,6 +403,144 @@ class ConformanceTests(unittest.TestCase):
                     self.assertTrue(all(r["status"] == "not_run" for r in data["rows"]))
                     self.assertIn("missing row ID status", gate.validate(data, gate.sha256(artifact), PTX, cpu)["errors"])
 
+
+
+class ReleaseMatrixTests(unittest.TestCase):
+    doctor = dict(
+        schema="fd-doctor-v1", discovery="not_probed", module_load="not_probed",
+        pair_smoke="not_run", cuda_compiled=True, ptx=dict(sha256=PTX),
+        build_operations=[
+            "score-complex cpu direct — vina, vinardo, ferrum-s2",
+            "minimize cuda grid — ad4",
+            "dock cuda direct — ferrum-s0 (single-seed host MC with opt00)",
+            "ensemble cpu grid — vina (grid search with declared CPU direct ranking)",
+            "research API cuda grid — vinardo",
+        ],
+    )
+    help_text = "  ferrumdock status\n  ferrumdock score-complex INPUT\n  ferrumdock export DATASET\n"
+    bundle = dict(source_sha256="c" * 64, source_files={"src/abi.rs": "d" * 64})
+
+    def project(self, report, doctor=None, cuda_blocker=None):
+        return release_matrix.project(doctor or self.doctor, self.help_text, report,
+                                      "revision", self.bundle,
+                                      {"historical": [], "executable_smoke": []}, gate.CASES, cuda_blocker)
+
+    def test_release_projection_preserves_scope_and_does_not_upgrade_related_rows(self):
+        payload = self.project(validate(matrix(cpu_only=True), cpu=True),
+                               cuda_blocker="no assigned device")
+        rows = {release_matrix.identity(row): row for row in payload["rows"]}
+
+        def lookup(operation, scope, backend, mode, profile):
+            return rows[(operation, scope, backend, mode, profile)]
+
+        self.assertEqual(payload["qualification"], "incomplete")
+        self.assertEqual(lookup("score-complex", "prepared", "cpu", "direct", "vina")
+                         ["current_case_status"], "passed")
+        self.assertEqual(lookup("score-complex", "prepared", "cpu", "direct", "ferrum-s2")
+                         ["current_case_status"], "not_run")
+        self.assertEqual(lookup("score-complex", "native", "cpu", "direct", "vina")
+                         ["current_case_status"], "not_run")
+        self.assertEqual(lookup("minimize", "prepared", "cuda", "grid", "ad4")
+                         ["current_case_status"], "blocked")
+        self.assertIsNone(lookup("dock", "host-mc-opt00", "cuda", "direct", "ferrum-s0")
+                          ["actual_backend"])
+        self.assertEqual(lookup("dock", "prepared", "cuda", "grid", "ad4")
+                         ["current_case_status"], "unsupported")
+        self.assertIn(("export", "command", None, None, None), rows)
+
+    def test_release_projection_rejects_a_different_binary_ptx(self):
+        doc = dict(self.doctor, ptx=dict(sha256="e" * 64))
+        with self.assertRaisesRegex(ValueError, "executable doctor PTX differs"):
+            self.project(validate(matrix(cpu_only=True), cpu=True), doctor=doc)
+
+    def test_suite_rejection_does_not_erase_individual_case_results(self):
+        evidence = validate(matrix(cpu_only=True), cpu=True)
+        evidence["errors"].append("test execution failed")
+        result = self.project(evidence)
+        vina = next(row for row in result["rows"] if row["operation"] == "score-complex"
+                    and row["scope"] == "prepared" and row["profile"] == "vina")
+        self.assertEqual(result["qualification"], "rejected")
+        self.assertEqual(vina["current_case_status"], "passed")
+        self.assertEqual(vina["ws26_cases"], ["score-vina-direct"])
+
+    def test_explicit_failed_ws26_case_retains_failed_status(self):
+        evidence = matrix(cpu_only=True)
+        row = next(row for row in evidence["rows"] if row["row_id"] == "score-vina-direct")
+        row["status"] = "failed"
+        result = self.project(validate(evidence, cpu=True))
+        vina = next(row for row in result["rows"] if row["operation"] == "score-complex"
+                    and row["scope"] == "prepared" and row["profile"] == "vina")
+        self.assertEqual(vina["current_case_status"], "failed")
+        self.assertIsNone(vina["actual_backend"])
+
+    def test_required_skip_rejects_gate_and_retains_skip_execution_status(self):
+        evidence = matrix()
+        row = next(row for row in evidence["rows"] if row["row_id"] == "cuda-ad4-grid-minimize")
+        row.update(status="skipped", device_evaluated=False, observed_error=None)
+        payload = self.project(validate(evidence))
+        candidate = next(row for row in payload["rows"] if row["operation"] == "minimize")
+        self.assertEqual(candidate["current_case_status"], "skipped")
+        self.assertEqual(payload["qualification"], "rejected")
+
+    def test_exact_smoke_preserves_open_defect_across_tool_checkout_revisions(self):
+        defect = dict(id="test-defect", status="open", source="manifest.rs:1",
+                      field="configuration.mc_steps_per_chain", detail="Incorrect field")
+        catalog = {"historical": [], "executable_smoke": [{
+            "id": "vina-smoke", "status": "passed-with-defect", "source_revision": "source",
+            "scope": "Verified output excludes configuration.mc_steps_per_chain",
+            "identity": ["score-complex", "native", "cpu", "direct", "vina"],
+            "executable_sha256": ARTIFACT, "ptx_sha256": PTX, "defect": defect,
+        }]}
+        ws26 = validate(matrix(cpu_only=True), cpu=True)
+        matching = release_matrix.project(self.doctor, self.help_text, ws26, "tool-checkout",
+                                          self.bundle, catalog, gate.CASES)
+        row = next(item for item in matching["rows"] if item.get("executable_smoke_case"))
+        self.assertEqual(row["current_case_status"], "passed-with-defect")
+        self.assertEqual(row["actual_backend"], "cpu")
+        self.assertEqual(row["open_defect_id"], "test-defect")
+        self.assertEqual(matching["executable_smoke"][0]["defect"], defect)
+        self.assertEqual(matching["identity"]["candidate_source_revision"], "source")
+        self.assertEqual(matching["identity"]["checkout_revision"], "tool-checkout")
+        self.assertEqual(matching["qualification"], "incomplete")
+        rendered = release_matrix.markdown(matching)
+        self.assertIn("passed-with-defect", rendered)
+        self.assertIn("test-defect", rendered)
+        self.assertNotIn("tool-checkout", rendered)
+
+        different = release_matrix.project(
+            self.doctor, self.help_text, dict(ws26, expected_artifact_digest="c" * 64),
+            "tool-checkout", self.bundle, catalog, gate.CASES,
+        )
+        self.assertEqual(different["executable_smoke"], [])
+        self.assertIsNone(different["identity"]["candidate_source_revision"])
+
+    def test_executable_source_mismatch_rejects_even_with_matching_ptx(self):
+        doc = dict(self.doctor, source_revision="different")
+        with self.assertRaisesRegex(ValueError, "executable source revision differs"):
+            self.project(validate(matrix(cpu_only=True), cpu=True), doctor=doc)
+
+    def test_optional_observation_cannot_qualify_a_new_operation(self):
+        ws26 = validate(matrix(cpu_only=True), cpu=True)
+        ws26["rows"].append(dict(
+            row_id="optional-s2", operation="score-complex", objective_mode="direct",
+            profile="ferrum-s2", backend="cpu", status="passed",
+        ))
+        report = self.project(ws26)
+        candidate = next(row for row in report["rows"] if row["profile"] == "ferrum-s2"
+                         and row["build_admission"] == "advertised")
+        self.assertEqual(candidate["current_case_status"], "not_run")
+        self.assertIn("optional-s2", [row["row_id"] for row in report["conformance"]["rows"]])
+
+    def test_rejected_case_with_wrong_scope_does_not_mark_another_operation_failed(self):
+        evidence = matrix(cpu_only=True)
+        case = next(row for row in evidence["rows"] if row["row_id"] == "score-vina-direct")
+        case["profile"] = "ferrum-s2"
+        report = self.project(validate(evidence, cpu=True))
+        rows = {release_matrix.identity(row): row for row in report["rows"]}
+        self.assertEqual(rows[("score-complex", "prepared", "cpu", "direct", "vina")]
+                         ["current_case_status"], "failed")
+        self.assertEqual(rows[("score-complex", "prepared", "cpu", "direct", "ferrum-s2")]
+                         ["current_case_status"], "not_run")
 
 if __name__ == "__main__":
     unittest.main()
