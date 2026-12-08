@@ -1,0 +1,121 @@
+{
+  "benchmark_baseline_revision": "05f9afb961bc6d854dec448d38aa69b62079a850",
+  "measurement_launches": {
+    "2843": {
+      "bound_logical_cpus_per_worker": 1,
+      "cpu_models": [
+        "Intel(R) Core(TM) Ultra 7 265KF"
+      ],
+      "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+      "python": "3.14.4 (main, Aug 20 2026, 10:41:58) [GCC 15.2.0]",
+      "successful_worker_indices": [
+        0,
+        1,
+        2
+      ]
+    },
+    "2848": {
+      "bound_logical_cpus_per_worker": 1,
+      "cpu_models": [
+        "Intel(R) Core(TM) Ultra 7 265KF"
+      ],
+      "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+      "python": "3.14.4 (main, Aug 20 2026, 10:41:58) [GCC 15.2.0]",
+      "successful_worker_indices": [
+        3,
+        4
+      ]
+    }
+  },
+  "original_ferrumdock_binary_sha256": "849a55d2d2c43525afd8877b63867ba2345b2418f3d3937dcc07dfe2de962a7f",
+  "original_result_archives": {
+    "cpu": "80788a0d54b360b19327e7273037eb94a2e28db2766d1ce140174ccd2ef947a7",
+    "cuda": "91d691d072dfe6bcca61dda89538571187175d24c8844758952b04a074cf269a"
+  },
+  "panel_v1_manifest_sha256": "1f40f4a923a8418e9337ab2abbcdd90924e592ce460b5fe0b0564187b2777c88",
+  "panel_v2_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+  "replay_cohort_tsv_sha256": "34d2572c224da5d64f71915e1113355268aed2103a132c2f6ace3d5df171500d",
+  "schema": "fd-search-vs-scoring-environment-v1",
+  "slurm_jobs": [
+    {
+      "allocated_cpus": 1,
+      "allocated_gpus": 0,
+      "elapsed_seconds": 193,
+      "exit_code": "0:0",
+      "job_id": "2842",
+      "state": "COMPLETED"
+    },
+    {
+      "allocated_cpus": 1,
+      "allocated_gpus": 0,
+      "elapsed_seconds": 50,
+      "exit_code": "0:0",
+      "job_id": "2843_0",
+      "state": "COMPLETED"
+    },
+    {
+      "allocated_cpus": 1,
+      "allocated_gpus": 0,
+      "elapsed_seconds": 74,
+      "exit_code": "0:0",
+      "job_id": "2843_1",
+      "state": "COMPLETED"
+    },
+    {
+      "allocated_cpus": 1,
+      "allocated_gpus": 0,
+      "elapsed_seconds": 55,
+      "exit_code": "0:0",
+      "job_id": "2843_2",
+      "state": "COMPLETED"
+    },
+    {
+      "allocated_cpus": 1,
+      "allocated_gpus": 0,
+      "elapsed_seconds": 0,
+      "exit_code": "1:0",
+      "job_id": "2843_3",
+      "state": "FAILED"
+    },
+    {
+      "allocated_cpus": 1,
+      "allocated_gpus": 0,
+      "elapsed_seconds": 1,
+      "exit_code": "1:0",
+      "job_id": "2843_4",
+      "state": "FAILED"
+    },
+    {
+      "allocated_cpus": 1,
+      "allocated_gpus": 0,
+      "elapsed_seconds": 43,
+      "exit_code": "0:0",
+      "job_id": "2848_3",
+      "state": "COMPLETED"
+    },
+    {
+      "allocated_cpus": 1,
+      "allocated_gpus": 0,
+      "elapsed_seconds": 8,
+      "exit_code": "0:0",
+      "job_id": "2848_4",
+      "state": "COMPLETED"
+    }
+  ],
+  "slurm_worker_notes": "Array 2843 indices 3 and 4 exited before docking while reading an in-progress analyzer edit. Array 2848 ran only those two indices using frozen cohort TSV input.",
+  "source_build": {
+    "cargo": "cargo 1.85.1 (d73d2caf9 2024-12-31)",
+    "ferrumdock_sha256": "1b4da22f2d71365f6eded597c1d8837eead1e67fb43c8c915659fb052445ccd4",
+    "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+    "runtime_revision": "e1854f4a6d9ddb5cd04c962f205b298aba2012f7",
+    "rustc": "rustc 1.85.1 (4eb161250 2025-03-15)\nbinary: rustc\ncommit-hash: 4eb161250e340c8f48f66e2b929ef4a5bed7c181\ncommit-date: 2025-03-15\nhost: x86_64-unknown-linux-gnu\nrelease: 1.85.1\nLLVM version: 19.1.7",
+    "slurm_job_id": "2842"
+  },
+  "sources_sha256": {
+    "build.sbatch": "a27913861b6e61294428fb4c0a66a03f86a3ccbb76d39163a75dc64a35be2ecd",
+    "measure.py": "9c41d43c65dbbc8f21d96dd56ca0f09121fa33a2dd291f404412d45a67a783db",
+    "measure.sbatch at initial submit": "4636cff307be7e8f5a14c69d71e936044046991754b99c0ddb253e19d2c99f74",
+    "measure.sbatch at retry": "9014fd12fbc1c8e091e5e9be4da84767fef877b1f427dc965ed0dbc3c4980a0a"
+  },
+  "vina_1_2_7_binary_sha256": "f31f774f723bba7bbe6e9d1c47577020eea9a8da16424284c043d22593570644"
+}
