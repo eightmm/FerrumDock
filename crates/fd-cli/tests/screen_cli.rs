@@ -1939,6 +1939,378 @@ fn live_gpu_screen_ragged_mc_matches_solo_thread_bfgs() {
 
 #[test]
 #[ignore = "requires live NVIDIA GPU ordinal 0"]
+fn live_gpu_screen_resident_ragged_matches_solo_and_homogeneous_with_tail() {
+    let dir = scratch("gpu-resident-ragged-tail");
+    let ids = ["short", "short-alias", "long"];
+    let seeds = [41, 43, 42];
+    let tasks = [
+        task(
+            ids[0],
+            "3ptb",
+            r#", "seed": 41, "mc_steps": 2, "local_evals": 32"#,
+        ),
+        task(
+            ids[1],
+            "3ptb",
+            r#", "seed": 43, "mc_steps": 2, "local_evals": 32"#,
+        ),
+        task(
+            ids[2],
+            "1stp",
+            r#", "seed": 42, "exhaustiveness": 5, "mc_steps": 5, "local_evals": 64"#,
+        )
+        .replace(
+            &complex_file("1stp", "receptor.fdmol"),
+            &complex_file("3ptb", "receptor.fdmol"),
+        )
+        .replace(
+            &complex_file("1stp", "box.json"),
+            &complex_file("3ptb", "box.json"),
+        ),
+    ];
+    let baseline = dir.join("solo");
+    for (label, order, width, ragged) in [
+        ("solo", [0, 1, 2], "1", false),
+        ("homogeneous", [0, 1, 2], "2", false),
+        ("ragged", [0, 2, 1], "2", true),
+    ] {
+        let manifest = write_manifest(&dir, &order.map(|i| tasks[i].clone()));
+        let out_dir = dir.join(label);
+        let mut flags = vec![
+            "--backend",
+            "cuda",
+            "--resident-mc",
+            "--optimizer",
+            "opt00",
+            "--cuda-mapping",
+            "warp",
+            "--exhaustiveness",
+            "3",
+            "--num-modes",
+            "3",
+            "--spacing",
+            "0.5",
+            "--max-inflight",
+            width,
+        ];
+        if ragged {
+            flags.push("--ragged-mc");
+        }
+        let output = screen(&manifest, &out_dir, &flags);
+        assert!(
+            output.status.success(),
+            "{label}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(stdout_count(&output, "grid_cache_misses"), 1, "{label}");
+        assert_eq!(
+            stdout_count(&output, "batches_dispatched"),
+            if width == "1" { 3 } else { 2 },
+            "{label}"
+        );
+        let packed = stdout_count(&output, "packed_launches");
+        assert_eq!(packed > 0, width == "2", "{label}");
+        if ragged {
+            assert_eq!(stdout_count(&output, "packed_tasks"), 2);
+        }
+
+        let batch = fs::read_to_string(out_dir.join("batch_manifest.json")).unwrap();
+        let batch_stats = batch
+            .lines()
+            .find(|line| line.trim_start().starts_with(r#""batches":"#))
+            .unwrap();
+        assert!(batch_stats.contains(&format!(r#""max_tasks": {width},"#)));
+        assert!(batch_stats.contains(&format!(
+            r#""ragged_packed_launches": {} }}"#,
+            if ragged { packed } else { 0 }
+        )));
+        let receipts: Vec<_> = batch
+            .lines()
+            .filter(|line| line.trim_start().starts_with(r#"{ "task_id":"#))
+            .collect();
+        let rows = summary_rows(&out_dir);
+        let baseline_rows = (label != "solo").then(|| summary_rows(&baseline));
+        assert_eq!(rows.len(), ids.len(), "{label}");
+        assert_eq!(receipts.len(), ids.len(), "{label}");
+        for (position, i) in order.into_iter().enumerate() {
+            let id = ids[i];
+            let row = &rows[position];
+            let receipt = receipts[position];
+            assert_eq!(row["task_id"], id, "{label}");
+            assert_eq!(row["status"], "completed", "{label}/{id}");
+            for field in [
+                format!(r#""task_id": "{id}","#),
+                format!(r#""seed": {},"#, seeds[i]),
+                r#""status": "completed","#.to_owned(),
+                r#""attempts": 1,"#.to_owned(),
+                r#""evaluations_complete": true,"#.to_owned(),
+            ] {
+                assert!(receipt.contains(&field), "{label}/{id}: {field}");
+            }
+            let task_path = Path::new("tasks").join(id);
+            let task_dir = out_dir.join(&task_path);
+            let manifest = fs::read_to_string(task_dir.join("manifest.json")).unwrap();
+            let mapping = if ragged {
+                "ragged-warp-per-chain"
+            } else {
+                "warp-per-chain"
+            };
+            assert!(
+                manifest.contains(&format!(r#""kernel_mapping": "{mapping}""#)),
+                "{label}/{id}"
+            );
+            let Some(baseline_rows) = &baseline_rows else {
+                continue;
+            };
+            assert_resident_screen_task_parity(
+                &baseline.join(task_path),
+                &task_dir,
+                &baseline_rows[i],
+                row,
+                label,
+            );
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn assert_resident_screen_task_parity(
+    solo: &Path,
+    batched: &Path,
+    solo_row: &std::collections::BTreeMap<String, String>,
+    row: &std::collections::BTreeMap<String, String>,
+    label: &str,
+) {
+    let id = &row["task_id"];
+    for field in [
+        "status",
+        "failure_kind",
+        "best_reported_score",
+        "total_evaluations",
+        "modes_written",
+    ] {
+        assert_eq!(row[field], solo_row[field], "{label}/{id}: {field}");
+    }
+    fn effort(manifest: &str) -> &str {
+        manifest
+            .split_once(r#""effort": {"#)
+            .unwrap()
+            .1
+            .split_once('}')
+            .unwrap()
+            .0
+    }
+    let solo_manifest = fs::read_to_string(solo.join("manifest.json")).unwrap();
+    let batch_manifest = fs::read_to_string(batched.join("manifest.json")).unwrap();
+    assert_eq!(
+        effort(&batch_manifest),
+        effort(&solo_manifest),
+        "{label}/{id}"
+    );
+    for artifact in ["scores.tsv", "poses.sdf", "poses.pdbqt"] {
+        assert_eq!(
+            fs::read(batched.join(artifact)).unwrap(),
+            fs::read(solo.join(artifact)).unwrap(),
+            "{label}/{id}: {artifact}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU ordinal 0"]
+fn live_gpu_screen_resident_ragged_widths_preserve_terminal_ledger() {
+    // Reuse two prepared ligand layouts and small search budgets. A common
+    // 257-task manifest leaves work after a full window at each mixed width.
+    const TASKS: usize = 257;
+    let dir = scratch("gpu-resident-ragged-widths");
+    let ids: Vec<_> = (0..TASKS).map(|i| format!("task-{i:03}")).collect();
+    let tasks: Vec<_> = ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| {
+            if i % 2 == 0 {
+                task(
+                    id,
+                    "3ptb",
+                    r#", "seed": 41, "mc_steps": 2, "local_evals": 32"#,
+                )
+            } else {
+                task(
+                    id,
+                    "1stp",
+                    r#", "seed": 42, "exhaustiveness": 5, "mc_steps": 5, "local_evals": 64"#,
+                )
+                .replace(
+                    &complex_file("1stp", "receptor.fdmol"),
+                    &complex_file("3ptb", "receptor.fdmol"),
+                )
+                .replace(
+                    &complex_file("1stp", "box.json"),
+                    &complex_file("3ptb", "box.json"),
+                )
+            }
+        })
+        .collect();
+    let solo = dir.join("solo");
+    let mut baseline_rows = Vec::new();
+    for (label, width, split) in [
+        ("solo", 1, false),
+        ("mixed-16", 16, false),
+        ("mixed-64", 64, false),
+        ("mixed-256", 256, false),
+        ("mixed-256-device-split", 256, true),
+    ] {
+        let mut order: Vec<_> = (0..TASKS).collect();
+        if split {
+            order.reverse();
+        }
+        let ordered_tasks: Vec<_> = order.iter().map(|&i| tasks[i].clone()).collect();
+        let manifest = write_manifest(&dir, &ordered_tasks);
+        let out_dir = dir.join(label);
+        let width_arg = width.to_string();
+        let mut flags = vec![
+            "--backend",
+            "cuda",
+            "--devices",
+            "0",
+            "--resident-mc",
+            "--optimizer",
+            "opt00",
+            "--cuda-mapping",
+            "warp",
+            "--exhaustiveness",
+            "3",
+            "--num-modes",
+            "3",
+            "--spacing",
+            "0.5",
+            "--max-inflight",
+            &width_arg,
+        ];
+        if width > 1 {
+            flags.push("--ragged-mc");
+        }
+        if split {
+            // Nominal admission charges at least 1 MiB per task in addition
+            // to the shared grid, so a ticket cannot hold 128 tasks here.
+            flags.extend(["--device-budget-mib", "128"]);
+        }
+        let output = screen(&manifest, &out_dir, &flags);
+        assert!(
+            output.status.success(),
+            "{label}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(stdout_count(&output, "tasks_failed"), 0, "{label}");
+        assert_eq!(stdout_count(&output, "grid_cache_misses"), 1, "{label}");
+        assert_eq!(
+            stdout_count(&output, "grid_cache_hits"),
+            TASKS - 1,
+            "{label}"
+        );
+
+        let batches = stdout_count(&output, "batches_dispatched");
+        let packed_launches = stdout_count(&output, "packed_launches");
+        let packed_tasks = stdout_count(&output, "packed_tasks");
+        let batch = fs::read_to_string(out_dir.join("batch_manifest.json")).unwrap();
+        let batch_stats = batch
+            .lines()
+            .find(|line| line.trim_start().starts_with(r#""batches":"#))
+            .unwrap();
+        let max_tasks: usize = batch_stats
+            .split_once(r#""max_tasks": "#)
+            .unwrap()
+            .1
+            .split_once(',')
+            .unwrap()
+            .0
+            .parse()
+            .unwrap();
+        eprintln!("{label}: batches={batches}, max_ticket_tasks={max_tasks}, packed_launches={packed_launches}, packed_tasks={packed_tasks}");
+        assert!((1..=width).contains(&max_tasks), "{label}: {batch_stats}");
+        assert!(
+            batches >= TASKS.div_ceil(max_tasks),
+            "{label}: {batch_stats}"
+        );
+        if width == 1 {
+            assert_eq!((batches, packed_launches, packed_tasks), (TASKS, 0, 0));
+        } else {
+            assert!(
+                (2..=TASKS).contains(&packed_tasks),
+                "{label}: {batch_stats}"
+            );
+            assert!(packed_launches > 0, "{label}: {batch_stats}");
+            assert!(batch_stats.contains(&format!(
+                r#""ragged_packed_launches": {packed_launches} }}"#
+            )));
+        }
+        if split {
+            assert!(max_tasks < 128, "{label}: {batch_stats}");
+            assert!(batches > TASKS.div_ceil(width), "{label}: {batch_stats}");
+        }
+
+        let rows = summary_rows(&out_dir);
+        assert_eq!(rows.len(), TASKS, "{label}");
+        let receipts: Vec<_> = batch
+            .lines()
+            .filter(|line| line.trim_start().starts_with(r#"{ "task_id":"#))
+            .collect();
+        assert_eq!(receipts.len(), TASKS, "{label}");
+        if width == 1 {
+            for key in [r#""ligand_atoms": "#, r#""torsions": "#] {
+                let values: Vec<_> = receipts[..2]
+                    .iter()
+                    .map(|receipt| {
+                        receipt
+                            .split_once(key)
+                            .unwrap()
+                            .1
+                            .split_once(',')
+                            .unwrap()
+                            .0
+                            .parse::<usize>()
+                            .unwrap()
+                    })
+                    .collect();
+                assert_ne!(values[0], values[1], "{key}");
+            }
+        }
+        for ((row, receipt), i) in rows.iter().zip(receipts).zip(order) {
+            let id = &ids[i];
+            assert_eq!(row["task_id"], *id, "{label}");
+            assert_eq!(row["status"], "completed", "{label}/{id}");
+            let seed = 41 + i % 2;
+            for field in [
+                format!(r#""task_id": "{id}","#),
+                format!(r#""seed": {seed},"#),
+                format!(r#""total_evaluations": {},"#, row["total_evaluations"]),
+                r#""status": "completed","#.to_owned(),
+                r#""attempts": 1,"#.to_owned(),
+                r#""device_ordinal": 0,"#.to_owned(),
+                r#""evaluations_complete": true,"#.to_owned(),
+            ] {
+                assert!(receipt.contains(&field), "{label}/{id}: {field}");
+            }
+            if width > 1 {
+                let task_path = Path::new("tasks").join(id);
+                assert_resident_screen_task_parity(
+                    &solo.join(&task_path),
+                    &out_dir.join(task_path),
+                    &baseline_rows[i],
+                    row,
+                    label,
+                );
+            }
+        }
+        if width == 1 {
+            baseline_rows = rows;
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU ordinal 0"]
 fn live_auto_mixed_screen_preserves_solo_identity_and_outputs() {
     let dir = scratch("gpu-auto-mixed");
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
