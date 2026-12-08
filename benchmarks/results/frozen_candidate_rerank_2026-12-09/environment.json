@@ -1,0 +1,543 @@
+{
+  "build": {
+    "allocated_cpus": 1,
+    "allocated_gpus": 0,
+    "allocated_memory": "8G",
+    "cargo": "cargo 1.85.1 (d73d2caf9 2024-12-31)",
+    "elapsed_seconds": 194,
+    "exit_code": "0:0",
+    "ferrumdock_sha256": "f592853396906455f69caf8fbed82c0e298848ce0f7ce20a88095dea34aceb57",
+    "job_id": "3267",
+    "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+    "runtime_revision": "e1854f4a6d9ddb5cd04c962f205b298aba2012f7",
+    "rustc": "rustc 1.85.1 (4eb161250 2025-03-15)\nbinary: rustc\ncommit-hash: 4eb161250e340c8f48f66e2b929ef4a5bed7c181\ncommit-date: 2025-03-15\nhost: x86_64-unknown-linux-gnu\nrelease: 1.85.1\nLLVM version: 19.1.7",
+    "slurm_job_id": "3267",
+    "state": "COMPLETED"
+  },
+  "frozen_panel_v2_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+  "minimization": {
+    "backend": "cpu",
+    "local_evals": 128,
+    "mode": "direct",
+    "optimizer": "opt00",
+    "precision": "fp64",
+    "ranking_energy": "final_score.intermolecular",
+    "scoring": "vina"
+  },
+  "probe": {
+    "cpu_bind": "threads",
+    "placement_matches_build": true,
+    "shards": [
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "bound_logical_cpus": 1,
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 17,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "f592853396906455f69caf8fbed82c0e298848ce0f7ce20a88095dea34aceb57",
+        "job_id": "3268_0",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3268",
+        "slurm_array_task_id": "0",
+        "slurm_partition": "cpu",
+        "state": "COMPLETED",
+        "target": "3ptb"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "bound_logical_cpus": 1,
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 10,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "f592853396906455f69caf8fbed82c0e298848ce0f7ce20a88095dea34aceb57",
+        "job_id": "3268_1",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3268",
+        "slurm_array_task_id": "1",
+        "slurm_partition": "cpu",
+        "state": "COMPLETED",
+        "target": "10gs"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "bound_logical_cpus": 1,
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 23,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "f592853396906455f69caf8fbed82c0e298848ce0f7ce20a88095dea34aceb57",
+        "job_id": "3268_2",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3268",
+        "slurm_array_task_id": "2",
+        "slurm_partition": "cpu",
+        "state": "COMPLETED",
+        "target": "1az8"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "bound_logical_cpus": 1,
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 15,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "f592853396906455f69caf8fbed82c0e298848ce0f7ce20a88095dea34aceb57",
+        "job_id": "3268_3",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3268",
+        "slurm_array_task_id": "3",
+        "slurm_partition": "cpu",
+        "state": "COMPLETED",
+        "target": "1c83"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "bound_logical_cpus": 1,
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 15,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "f592853396906455f69caf8fbed82c0e298848ce0f7ce20a88095dea34aceb57",
+        "job_id": "3268_4",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3268",
+        "slurm_array_task_id": "4",
+        "slurm_partition": "cpu",
+        "state": "COMPLETED",
+        "target": "1c86"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "bound_logical_cpus": 1,
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 7,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "f592853396906455f69caf8fbed82c0e298848ce0f7ce20a88095dea34aceb57",
+        "job_id": "3268_5",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3268",
+        "slurm_array_task_id": "5",
+        "slurm_partition": "cpu",
+        "state": "COMPLETED",
+        "target": "1elb"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "bound_logical_cpus": 1,
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 5,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "f592853396906455f69caf8fbed82c0e298848ce0f7ce20a88095dea34aceb57",
+        "job_id": "3268_6",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3268",
+        "slurm_array_task_id": "6",
+        "slurm_partition": "cpu",
+        "state": "COMPLETED",
+        "target": "1epr"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "bound_logical_cpus": 1,
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 12,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "f592853396906455f69caf8fbed82c0e298848ce0f7ce20a88095dea34aceb57",
+        "job_id": "3268_7",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3268",
+        "slurm_array_task_id": "7",
+        "slurm_partition": "cpu",
+        "state": "COMPLETED",
+        "target": "1etr"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "bound_logical_cpus": 1,
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 7,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "f592853396906455f69caf8fbed82c0e298848ce0f7ce20a88095dea34aceb57",
+        "job_id": "3268_8",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3268",
+        "slurm_array_task_id": "8",
+        "slurm_partition": "cpu",
+        "state": "COMPLETED",
+        "target": "1h1p"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "bound_logical_cpus": 1,
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 6,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "f592853396906455f69caf8fbed82c0e298848ce0f7ce20a88095dea34aceb57",
+        "job_id": "3268_9",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3268",
+        "slurm_array_task_id": "9",
+        "slurm_partition": "cpu",
+        "state": "COMPLETED",
+        "target": "1h1q"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "bound_logical_cpus": 1,
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 9,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "f592853396906455f69caf8fbed82c0e298848ce0f7ce20a88095dea34aceb57",
+        "job_id": "3268_10",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3268",
+        "slurm_array_task_id": "10",
+        "slurm_partition": "cpu",
+        "state": "COMPLETED",
+        "target": "1hpx"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "bound_logical_cpus": 1,
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 21,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "f592853396906455f69caf8fbed82c0e298848ce0f7ce20a88095dea34aceb57",
+        "job_id": "3268_11",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3268",
+        "slurm_array_task_id": "11",
+        "slurm_partition": "cpu",
+        "state": "COMPLETED",
+        "target": "1hsg"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "bound_logical_cpus": 1,
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 7,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "f592853396906455f69caf8fbed82c0e298848ce0f7ce20a88095dea34aceb57",
+        "job_id": "3268_12",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3268",
+        "slurm_array_task_id": "12",
+        "slurm_partition": "cpu",
+        "state": "COMPLETED",
+        "target": "1if7"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "bound_logical_cpus": 1,
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 42,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "f592853396906455f69caf8fbed82c0e298848ce0f7ce20a88095dea34aceb57",
+        "job_id": "3268_13",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3268",
+        "slurm_array_task_id": "13",
+        "slurm_partition": "cpu",
+        "state": "COMPLETED",
+        "target": "1jla"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "bound_logical_cpus": 1,
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 7,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "f592853396906455f69caf8fbed82c0e298848ce0f7ce20a88095dea34aceb57",
+        "job_id": "3268_14",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3268",
+        "slurm_array_task_id": "14",
+        "slurm_partition": "cpu",
+        "state": "COMPLETED",
+        "target": "1k1i"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "bound_logical_cpus": 1,
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 17,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "f592853396906455f69caf8fbed82c0e298848ce0f7ce20a88095dea34aceb57",
+        "job_id": "3268_15",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3268",
+        "slurm_array_task_id": "15",
+        "slurm_partition": "cpu",
+        "state": "COMPLETED",
+        "target": "1ppc"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "bound_logical_cpus": 1,
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 22,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "f592853396906455f69caf8fbed82c0e298848ce0f7ce20a88095dea34aceb57",
+        "job_id": "3268_16",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3268",
+        "slurm_array_task_id": "16",
+        "slurm_partition": "cpu",
+        "state": "COMPLETED",
+        "target": "1stp"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "bound_logical_cpus": 1,
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 26,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "f592853396906455f69caf8fbed82c0e298848ce0f7ce20a88095dea34aceb57",
+        "job_id": "3268_17",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3268",
+        "slurm_array_task_id": "17",
+        "slurm_partition": "cpu",
+        "state": "COMPLETED",
+        "target": "1t5z"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "bound_logical_cpus": 1,
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 7,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "f592853396906455f69caf8fbed82c0e298848ce0f7ce20a88095dea34aceb57",
+        "job_id": "3268_18",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3268",
+        "slurm_array_task_id": "18",
+        "slurm_partition": "cpu",
+        "state": "COMPLETED",
+        "target": "1tlp"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "bound_logical_cpus": 1,
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 7,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "f592853396906455f69caf8fbed82c0e298848ce0f7ce20a88095dea34aceb57",
+        "job_id": "3268_19",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3268",
+        "slurm_array_task_id": "19",
+        "slurm_partition": "cpu",
+        "state": "COMPLETED",
+        "target": "1v0p"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "bound_logical_cpus": 1,
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 23,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "f592853396906455f69caf8fbed82c0e298848ce0f7ce20a88095dea34aceb57",
+        "job_id": "3268_20",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3268",
+        "slurm_array_task_id": "20",
+        "slurm_partition": "cpu",
+        "state": "COMPLETED",
+        "target": "1x7j"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "bound_logical_cpus": 1,
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 23,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "f592853396906455f69caf8fbed82c0e298848ce0f7ce20a88095dea34aceb57",
+        "job_id": "3268_21",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3268",
+        "slurm_array_task_id": "21",
+        "slurm_partition": "cpu",
+        "state": "COMPLETED",
+        "target": "1xow"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "bound_logical_cpus": 1,
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 21,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "f592853396906455f69caf8fbed82c0e298848ce0f7ce20a88095dea34aceb57",
+        "job_id": "3268_22",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3268",
+        "slurm_array_task_id": "22",
+        "slurm_partition": "cpu",
+        "state": "COMPLETED",
+        "target": "2p16"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "bound_logical_cpus": 1,
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 5,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "f592853396906455f69caf8fbed82c0e298848ce0f7ce20a88095dea34aceb57",
+        "job_id": "3268_23",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3268",
+        "slurm_array_task_id": "23",
+        "slurm_partition": "cpu",
+        "state": "COMPLETED",
+        "target": "4er1"
+      }
+    ],
+    "slurm_array_job_id": "3268",
+    "workers_at_once_limit": 6
+  },
+  "schema": "fd-frozen-rerank-environment-v1",
+  "source_private_candidate_bundles": {
+    "full": {
+      "bytes": 5522900,
+      "name": "receipts-and-poses.tar.xz",
+      "sha256": "8da0056020237e98215afb8d45961944c07094e034544f92643905f6edc652f2"
+    },
+    "sweep": {
+      "bytes": 4491352,
+      "name": "receipts-and-poses.tar.xz",
+      "sha256": "f0e40c73a9a60c53c2eec395a7401e0b3d5a23e15ff6b3e92bae2101eb79c376"
+    }
+  },
+  "submit_source_sha256": {
+    "benchmarks/compare_engines.py": "f9f53309f013b82eb1963ae5fcac98fb23598642812e437f4a4a169b678a4daf",
+    "benchmarks/panel_v1/manifest.json": "1f40f4a923a8418e9337ab2abbcdd90924e592ce460b5fe0b0564187b2777c88",
+    "benchmarks/results/cuda_budget_sweep_2026-12-09/environment-c128-s30.json": "808f9b60b11608f4a4fa7f76738a791f02cd999bc20605e8e6df969745873a25",
+    "benchmarks/results/external_comparator_2026-12-08/collect_stage1.py": "19ba36cf0bb90ac69aa810955a229738866d0bb9c6c0c873319e2112267054ef",
+    "benchmarks/results/external_comparator_2026-12-08/run_stage1.py": "303eb5747315cf4efc4661968454ec2108326b61ae791ab28c4ae0c352b34d1d",
+    "benchmarks/results/external_comparator_2026-12-08/targets.txt": "7df18916d31d05795b48e96efff536e79ba7d9f5a8ffdfabda445f442f377edf",
+    "benchmarks/results/frozen_candidate_rerank_2026-12-09/prepare_bundles.py": "1e5422037dcc02d5e178836ac9ba06b1bb462e16fa89eddfd93d27b4c54690fa",
+    "benchmarks/results/frozen_candidate_rerank_2026-12-09/rerank.sbatch": "d97e1af289573bd80a846227c2c55f5144c2fb8d9026e57367c1a94b08c01c4e",
+    "benchmarks/results/frozen_candidate_rerank_2026-12-09/rerank_worker.py": "78a162178162cce0a907fb5830f632e4ef213dd6e900212c773f531e3e2daf57",
+    "benchmarks/results/frozen_candidate_rerank_2026-12-09/worker_environment.py": "5d197326344f9138062a2a28d0b5b907d7ff74c5f990e39e701e44a0d1a4a06e",
+    "benchmarks/results/search_vs_scoring_diagnostic_2026-12-09/measure.py": "9c41d43c65dbbc8f21d96dd56ca0f09121fa33a2dd291f404412d45a67a783db",
+    "benchmarks/results/search_vs_scoring_full_2026-12-09/environment.json": "a9173252f112e99f7dabff263bc0a298b24bf82ce3b8dab65b3760eb395fe8c9",
+    "benchmarks/results/search_vs_scoring_full_2026-12-09/measure.py": "139bd035e0b3c8a9fae2b0ee49cf47ab6d6478f4ab7852ce171db8a1ac339c2e"
+  }
+}
