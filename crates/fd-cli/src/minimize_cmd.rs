@@ -1,3 +1,4 @@
+mod ad4_cuda;
 mod native;
 
 use std::path::Path;
@@ -89,7 +90,13 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
         .map_err(|error: fd_optim::mc_search::SearchError| CliError::usage(error.to_string()))?;
     if requested_profile.analytic().is_none() && optimizer != OptimizerVariant::Opt00Bfgs {
         return Err(CliError::usage(
-            "AD4 and FerrumScore direct minimization currently supports --optimizer opt00",
+            "AD4 and FerrumScore minimization currently supports --optimizer opt00",
+        ));
+    }
+    let cuda_ad4 = requested_profile == Profile::Ad4 && request.backend == Backend::Cuda;
+    if cuda_ad4 && !options.values.contains_key("--local-evals") {
+        return Err(CliError::usage(
+            "CUDA AD4 grid minimization requires an explicit --local-evals cap",
         ));
     }
     let budget =
@@ -124,6 +131,17 @@ pub(crate) fn run(args: &[String]) -> Result<(), CliError> {
     }
     let Some(profile) = requested_profile.analytic() else {
         let search_box = crate::ligand_search_box(&ligand, center, size)?;
+        if cuda_ad4 {
+            return ad4_cuda::minimize(
+                out_dir,
+                &receptor,
+                &ligand,
+                &search_box,
+                spacing,
+                ordinal,
+                budget,
+            );
+        }
         return native::minimize(
             out_dir,
             &receptor,

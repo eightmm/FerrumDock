@@ -11,12 +11,7 @@ pub struct Site {
     pub radius: f32,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Neighbor {
-    pub atom: u32,
-    pub scale: f32,
-}
+pub use crate::neighbor_abi::Neighbor;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]

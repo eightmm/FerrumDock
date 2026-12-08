@@ -55,6 +55,20 @@ Each component row publishes the named observed values in `components`. The Pyth
 
 On base `2f0ff59` with these checks, the Rust 1.85.1 release CPU collection passed 20 rows and recorded three CUDA rows as `not_run`. Partial S1's maximum component and minimize replay errors were `4.53e-13` and `5.33e-15` kcal/mol. The gradient error was at most `1.31e-7` kcal/mol per Å or radian. The largest atom displacement was 2.873 Å and the penalty fell from 110.45 to 0 kcal/mol after one accepted iteration with 16 joint evaluations.
 
+### Experimental CUDA AD4 grid minimization row
+
+`cuda-ad4-grid-minimize` uses the synthetic AD4 component receptor and
+prepared one-torsion ligand in a native analytic grid at 0.5 Å spacing.
+A one-call opt00 budget must retain the original full-precision pose.
+The gate checks two separately counted device value-only calls, the
+native map source, the PTX digest, artifact identity, and the initial
+and final score against independent execution of the CPU FP64 grid
+reference at the same pose. The prospective absolute tolerance is
+`1e-3` kcal/mol for this fixture, including for the separated
+intermolecular, intramolecular, box and torsional values. The CPU-only
+lane records this row as `not_run`. The imported maps and independent
+AutoDock scorer evidence remain distinct.
+
 ### Numerical scope and outstanding work
 
 - Identity-pose rows use the prepared `3ptb` inputs with a 4 Å box and 0.5 Å grid spacing. The absolute energy bound is `1e-10` kcal/mol for the CLI's 12-decimal output. The fixed-chart analytic gradients agree within `1e-10` and are independently checked by central differences at `±1e-6` in each chart coordinate, with an absolute bound of `1e-5` kcal/mol per Å or radian.

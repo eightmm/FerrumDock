@@ -297,6 +297,26 @@ terms, the initial and final score, the feature-file digest for S1/S2, the param
 counts and output hashes. The PDBQT header and SDF tags identify the profile.
 The equivalent in-memory Rust operation is `fd_cli::research_api::minimize_direct`.
 
+#### Experimental CUDA AD4 grid minimization
+
+```sh
+ferrumdock minimize --receptor receptor.fdmol --ligand ligand.fdmol \
+  --scoring ad4 --mode grid --backend cuda --optimizer opt00 \
+  --local-evals 128 --out-dir minimized
+```
+
+This combination uses the native radial AD4 receptor grid with FP32
+device evaluation. It requires an explicit positive `--local-evals`
+cap. The solver minimizes the grid intermolecular energy plus variable
+intramolecular energy and the box penalty. The reported score is the
+grid intermolecular energy plus the torsional penalty.
+
+The manifest records native grid provenance, the affinity and charge
+channels, CUDA/PTX identity, and actual local joint evaluations. Initial
+and final device value-only evaluations appear separately from the solver
+cap. This experimental path requires CUDA and terminates with an error
+before artifact publication if the device or evaluation fails.
+
 #### Prepared ligand conformers
 
 `ferrumdock conformers --ligand-ensemble reference.fdensemble --out-dir generated`

@@ -307,7 +307,7 @@ fn print_help(command: Option<&str>) {
             &[Score]
         }
         Some("minimize") => {
-            print!("{MINIMIZE_USAGE}\nMinimize the supplied prepared pose. Defaults are CPU direct mode, opt00 and 128 local evaluations.\n");
+            print!("{MINIMIZE_USAGE}\nMinimize the supplied prepared pose. Defaults are CPU direct mode, opt00 and 128 local evaluations.\nExperimental CUDA AD4 requires --mode grid, opt00 and an explicit --local-evals cap.\n");
             &[Minimize]
         }
         _ => {

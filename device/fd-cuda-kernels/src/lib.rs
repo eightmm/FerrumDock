@@ -7,6 +7,7 @@ mod ad4;
 mod ad4_abi;
 mod ferrum;
 mod ferrum_abi;
+mod neighbor_abi;
 mod population;
 mod population_accepted;
 mod population_bank_device;
@@ -3013,11 +3014,9 @@ mod local_opt {
         hessian: *mut f32,
         dimensions: *const u32,
     ) {
-        let (num_atoms, num_torsions) = unsafe { (*dimensions, *dimensions.add(1)) };
-        let dim = 6 + num_torsions;
         unsafe {
-            let mut c = OptCtx {
-                scorer: crate::ferrum::ScalarScorer {
+            run_scalar_opt00_lane(
+                crate::ferrum::ScalarScorer {
                     receptor,
                     ligand,
                     heavy,
@@ -3025,6 +3024,125 @@ mod local_opt {
                     neighbors,
                     config: *score_config,
                 },
+                atoms,
+                joints,
+                moving_atoms,
+                config,
+                trans,
+                quat,
+                torsions,
+                out_trans,
+                out_quat,
+                out_torsions,
+                out_summary,
+                coords,
+                atom_grads,
+                vecs,
+                hessian,
+                dimensions,
+                |s, coords, g, n| {
+                    s.evaluate::<true>(coords, g, n)
+                        .ok()
+                        .map(|(i, j, p)| (i, j, p, 0.))
+                },
+                crate::ferrum_abi::INVALID_INITIAL,
+            )
+        }
+    }
+
+    /// Single prepared AD4 grid and fixed-chart BFGS/Armijo solve.
+    /// # Safety
+    /// All device spans are checked by the host before this single-thread launch.
+    #[cuda_device::kernel]
+    pub unsafe fn fd_ad4_grid_opt00_f32(
+        maps: *const f32,
+        ligand: *const crate::ad4_abi::GridAtom,
+        offsets: *const u32,
+        neighbors: *const crate::neighbor_abi::Neighbor,
+        score_config: *const crate::ad4_abi::PoseGrid,
+        atoms: *const FdLocalOptAtomF32,
+        joints: *const FdTorsionJointU32,
+        moving_atoms: *const u32,
+        config: *const FdLocalOptConfigF32,
+        trans: *const FdVec3F32,
+        quat: *const FdVec4F32,
+        torsions: *const f32,
+        out_trans: *mut FdVec3F32,
+        out_quat: *mut FdVec4F32,
+        out_torsions: *mut f32,
+        out_summary: *mut FdLocalOptSummaryF32,
+        coords: *mut FdVec3F32,
+        atom_grads: *mut FdVec3F32,
+        vecs: *mut f32,
+        hessian: *mut f32,
+        dimensions: *const u32,
+        count: u32,
+    ) {
+        if count != 1
+            || cuda_device::thread::blockIdx_x() != 0
+            || cuda_device::thread::threadIdx_x() != 0
+        {
+            return;
+        }
+        unsafe {
+            let scorer = crate::ad4::GridScorer {
+                maps,
+                ligand,
+                offsets,
+                neighbors,
+                cfg: *score_config,
+            };
+            run_scalar_opt00_lane(
+                scorer,
+                atoms,
+                joints,
+                moving_atoms,
+                config,
+                trans,
+                quat,
+                torsions,
+                out_trans,
+                out_quat,
+                out_torsions,
+                out_summary,
+                coords,
+                atom_grads,
+                vecs,
+                hessian,
+                dimensions,
+                |s, coords, g, n| s.evaluate::<true>(coords, g, n),
+                FD_OPT_NUMERICAL_FAILURE,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_scalar_opt00_lane<S: Copy>(
+        scorer: S,
+        atoms: *const FdLocalOptAtomF32,
+        joints: *const FdTorsionJointU32,
+        moving_atoms: *const u32,
+        config: *const FdLocalOptConfigF32,
+        trans: *const FdVec3F32,
+        quat: *const FdVec4F32,
+        torsions: *const f32,
+        out_trans: *mut FdVec3F32,
+        out_quat: *mut FdVec4F32,
+        out_torsions: *mut f32,
+        out_summary: *mut FdLocalOptSummaryF32,
+        coords: *mut FdVec3F32,
+        atom_grads: *mut FdVec3F32,
+        vecs: *mut f32,
+        hessian: *mut f32,
+        dimensions: *const u32,
+        score: impl Fn(&S, *const FdVec3F32, *mut FdVec3F32, usize) -> Option<(f32, f32, f32, f32)>,
+        invalid_status: u32,
+    ) {
+        let (num_atoms, num_torsions) = unsafe { (*dimensions, *dimensions.add(1)) };
+        let dim = 6 + num_torsions;
+        unsafe {
+            let mut c = OptCtx {
+                scorer,
                 atoms,
                 joints,
                 moving_atoms,
@@ -3051,15 +3169,13 @@ mod local_opt {
                     out_torsions,
                     out_summary,
                 );
-                (*out_summary).status = crate::ferrum_abi::INVALID_INITIAL;
+                (*out_summary).status = invalid_status;
                 return;
             }
-            let evaluate = |c: &OptCtx<crate::ferrum::ScalarScorer>, z, g| {
+            let evaluate = |c: &OptCtx<S>, z, g| {
                 eval_chart(c, z, g, |c| {
-                    let (inter, intra, box_pen) = c
-                        .scorer
-                        .evaluate::<true>(c.coords, c.atom_grads, c.num_atoms as usize)
-                        .ok()?;
+                    let (inter, intra, box_pen, viol) =
+                        score(&c.scorer, c.coords, c.atom_grads, c.num_atoms as usize)?;
                     let total = inter + intra + box_pen;
                     if !total.is_finite() {
                         return None;
@@ -3069,7 +3185,7 @@ mod local_opt {
                         intra,
                         box_pen,
                         total,
-                        viol: 0.0,
+                        viol,
                     })
                 })
             };
@@ -3088,7 +3204,7 @@ mod local_opt {
                     out_torsions,
                     out_summary,
                 );
-                (*out_summary).status = crate::ferrum_abi::INVALID_INITIAL;
+                (*out_summary).status = invalid_status;
                 return;
             };
             solve_bfgs(

@@ -166,6 +166,11 @@ impl Ad4GridMap {
         &self.metadata
     }
 
+    /// Validated map samples, in x-fastest lattice order.
+    pub fn values(&self) -> &[f64] {
+        &self.values
+    }
+
     /// FNV-1a 64-bit digest of the raw input text (cache identity, not security).
     pub fn digest(&self) -> u64 {
         self.digest
@@ -337,6 +342,15 @@ impl Ad4MapSet {
 
     pub fn bounds(&self) -> (Vec3, Vec3) {
         (self.elec.min_corner(), self.elec.max_corner())
+    }
+
+    /// Validated affinity channels followed separately by signed-charge and absolute-charge maps.
+    pub fn affinity_maps(&self) -> impl Iterator<Item = (Ad4AtomType, &Ad4GridMap)> {
+        self.affinity.iter().map(|(k, map)| (k.0, map))
+    }
+
+    pub fn charge_maps(&self) -> [&Ad4GridMap; 2] {
+        [&self.elec, &self.desolv]
     }
 
     pub fn has_affinity(&self, atom_type: Ad4AtomType) -> bool {

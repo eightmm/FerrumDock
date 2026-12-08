@@ -463,7 +463,7 @@ impl Ad4GridPoseEvaluator {
                 "AD4 grid was built with a different profile than the ligand model",
             ));
         }
-        validate_box_coverage(&model, grid.bounds())?;
+        validate_box_coverage(model.search_box(), grid.bounds())?;
         Ok(Self { model, grid })
     }
 
@@ -507,19 +507,27 @@ impl Ad4GridPoseEvaluator {
     }
 }
 
-fn validate_box_coverage(
-    model: &Ad4LigandModel,
+/// Require a validated search box to fit the lattice up to FP64 corner roundoff.
+pub fn validate_box_coverage(
+    search_box: &SearchBox,
     (low, high): (Vec3, Vec3),
 ) -> Result<(), EvalError> {
-    let (box_low, box_high) = (model.search_box.min_corner(), model.search_box.max_corner());
-    // Tolerate rounding of the lattice corner arithmetic only.
-    let slack = 1e-9 * (1.0 + high.norm());
-    let covers = low.x <= box_low.x + slack
-        && low.y <= box_low.y + slack
-        && low.z <= box_low.z + slack
-        && high.x >= box_high.x - slack
-        && high.y >= box_high.y - slack
-        && high.z >= box_high.z - slack;
+    let (box_low, box_high) = (search_box.min_corner(), search_box.max_corner());
+    // Bound corner construction roundoff independently on each axis. A large
+    // translation on one axis must not hide an uncovered interval on another.
+    let covers = low.is_finite()
+        && high.is_finite()
+        && [
+            (low.x, high.x, box_low.x, box_high.x),
+            (low.y, high.y, box_low.y, box_high.y),
+            (low.z, high.z, box_low.z, box_high.z),
+        ]
+        .into_iter()
+        .all(|(lo, hi, blo, bhi)| {
+            let scale = lo.abs().max(hi.abs()).max(blo.abs()).max(bhi.abs()).max(1.);
+            let slack = 4. * f64::EPSILON * scale;
+            lo - blo <= slack && bhi - hi <= slack
+        });
     if !covers {
         return Err(EvalError::InvalidInput(
             "AD4 grid does not cover the search box",
@@ -561,7 +569,7 @@ impl Ad4ImportedMapPoseEvaluator {
                 "imported AutoGrid set lacks a ligand affinity channel",
             ));
         }
-        validate_box_coverage(&model, maps.bounds())?;
+        validate_box_coverage(model.search_box(), maps.bounds())?;
         Ok(Self { model, maps })
     }
 

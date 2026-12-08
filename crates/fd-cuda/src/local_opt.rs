@@ -121,6 +121,45 @@ pub struct FdLocalOptSummaryF32 {
     pub status: u32,
 }
 
+impl FdLocalOptSummaryF32 {
+    /// Check the shared BFGS output fields before accepting a device receipt.
+    pub(crate) fn validate_bfgs(
+        &self,
+        options: LocalOptOptions,
+    ) -> Result<LocalOptTermination, CudaError> {
+        if ![
+            self.inter_energy,
+            self.intra_energy,
+            self.box_penalty,
+            self.total_energy,
+            self.gradient_norm,
+            self.max_box_violation,
+        ]
+        .iter()
+        .all(|v| v.is_finite())
+        {
+            return Err(CudaError::InvalidInput("nonfinite BFGS local opt output"));
+        }
+        let search_bound =
+            (u64::from(self.iterations) + 1) * u64::from(options.max_line_search_steps);
+        if self.evaluations > options.max_evaluations
+            || self.iterations > options.max_iterations
+            || u64::from(self.line_search_steps) > search_bound
+        {
+            return Err(CudaError::InvalidInput(
+                "BFGS local opt exceeded the per-pose budget",
+            ));
+        }
+        let termination = LocalOptTermination::from_status(self.status)?;
+        if termination == LocalOptTermination::BestStateNotConverged {
+            return Err(CudaError::InvalidInput(
+                "unexpected BFGS termination status",
+            ));
+        }
+        Ok(termination)
+    }
+}
+
 /// Termination reason for one device local minimization solve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalOptTermination {
@@ -1436,6 +1475,91 @@ pub fn minimize_poses_grid_gpu(
     validate_poses(poses, ligand.joints.len(), ligand.atoms.len())?;
     let mut workspace = GpuLocalOptWorkspace::new(grid, ligand, weights, poses.len())?;
     workspace.minimize_batch(grid, poses, options)
+}
+
+pub(crate) fn opt_workspace(nt: usize) -> Result<(usize, usize), CudaError> {
+    let dim = u32::try_from(nt)
+        .map_err(|_| CudaError::InvalidInput("chart torsion count exceeds u32"))?
+        .checked_add(6)
+        .ok_or(CudaError::InvalidInput("chart dimension overflow"))? as usize;
+    let vectors = dim
+        .checked_mul(8)
+        .ok_or(CudaError::InvalidInput("chart vector span overflow"))?;
+    let hessian = crate::local_opt::local_opt_aux_stride(dim)
+        .filter(|&n| n <= isize::MAX as usize / 4)
+        .ok_or(CudaError::InvalidInput("chart Hessian span overflow"))?;
+    Ok((vectors, hessian))
+}
+
+pub(crate) fn pack_base(pose: &fd_core::Pose) -> Result<(crate::FdVec4F32, Vec<f32>), CudaError> {
+    let q = pose.orientation;
+    let orientation = crate::FdVec4F32 {
+        w: q.w() as f32,
+        x: q.x() as f32,
+        y: q.y() as f32,
+        z: q.z() as f32,
+    };
+    let torsions = pose
+        .torsions
+        .iter()
+        .map(|&a| {
+            fd_core::wrap_angle_pi(a)
+                .map(|angle| angle as f32)
+                .map_err(|_| CudaError::InvalidInput("invalid chart base torsion"))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((orientation, torsions))
+}
+
+pub(crate) type ChartGeometry = (
+    Vec<crate::FdLocalOptAtomF32>,
+    Vec<crate::FdTorsionJointU32>,
+    Vec<u32>,
+    crate::FdLocalOptConfigF32,
+);
+
+pub(crate) fn pack_chart(
+    kinematics: &fd_core::MolecularKinematics,
+    origin: fd_core::Vec3,
+    options: LocalOptOptions,
+) -> Result<ChartGeometry, CudaError> {
+    use crate::atom_rows::local_position;
+    let reference = kinematics.reference_coords();
+    let nt = kinematics.joints().len();
+    let count =
+        |n| u32::try_from(n).map_err(|_| CudaError::InvalidInput("chart dimension exceeds u32"));
+    count(reference.len())?;
+    let atoms = reference
+        .iter()
+        .map(|&p| {
+            let [ref_x, ref_y, ref_z] = local_position(p, origin)?;
+            Ok(crate::FdLocalOptAtomF32 {
+                ref_x,
+                ref_y,
+                ref_z,
+                ..Default::default()
+            })
+        })
+        .collect::<Result<_, CudaError>>()?;
+    let mut moving = Vec::new();
+    let mut joints = Vec::with_capacity(nt);
+    for j in kinematics.joints() {
+        let moving_offset = count(moving.len())?;
+        let moving_len = count(j.moving_atoms.len())?;
+        moving_offset
+            .checked_add(moving_len)
+            .ok_or(CudaError::InvalidInput("chart moving span overflow"))?;
+        moving.extend(j.moving_atoms.iter().map(|&i| i as u32));
+        joints.push(crate::FdTorsionJointU32 {
+            parent_atom: count(j.parent_atom)?,
+            child_atom: count(j.child_atom)?,
+            moving_offset,
+            moving_len,
+        });
+    }
+    let config =
+        crate::local_opt::chart_config(local_position(kinematics.pivot_ref(), origin)?, options);
+    Ok((atoms, joints, moving, config))
 }
 
 #[cfg(test)]

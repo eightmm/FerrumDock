@@ -2171,9 +2171,12 @@ mod linux {
         crate::direct::FdDirectConfig,
         crate::ad4::abi::Site,
         crate::ad4::abi::Params,
+        crate::ad4::abi::GridParams,
+        crate::ad4::abi::GridAtom,
+        crate::ad4::abi::PoseGrid,
         crate::ad4::abi::AtomResult,
         crate::ferrum::abi::Site,
-        crate::ferrum::abi::Neighbor,
+        crate::neighbor_abi::Neighbor,
         crate::ferrum::abi::AtomResult,
         crate::ferrum::abi::PoseConfig,
         crate::ferrum::abi::PoseRow,
@@ -2220,7 +2223,7 @@ mod linux {
         receptor: &[S],
         ligand: &[S],
         offsets: &[u32],
-        edges: &[crate::ferrum::abi::Neighbor],
+        edges: &[crate::neighbor_abi::Neighbor],
         params: S::Parameters,
     ) -> Result<Vec<S::Row>, CudaError> {
         if receptor.is_empty() || S::receptor_count(params) != receptor.len() {
@@ -2238,17 +2241,178 @@ mod linux {
         )
     }
 
-    pub(crate) type FerrumSolveOutput = (
+    pub(crate) fn build_ad4_grid(
+        session: &crate::CudaSession,
+        receptor: &[crate::ad4::abi::Site],
+        probes: &[crate::ad4::abi::Site],
+        cfg: crate::ad4::abi::GridParams,
+        count: u32,
+    ) -> Result<Vec<f32>, CudaError> {
+        let ctx = &session.context;
+        ctx.launch_limits.check(count.div_ceil(128), 1, 128, 0)?;
+        let stream = CudaStream::create(ctx.clone())?;
+        let kernel = ctx.function("fd_ad4_analytic_grid_f32")?;
+        let rec = CudaBuffer::from_slice(ctx, receptor)?;
+        let types = CudaBuffer::from_slice(ctx, probes)?;
+        let config = CudaBuffer::from_slice(ctx, &[cfg])?;
+        let output = CudaBuffer::<f32>::alloc(ctx.clone(), count as usize)?;
+        kernel.launch_pose_count(
+            &stream,
+            [
+                rec.kernel_argument(),
+                types.kernel_argument(),
+                config.kernel_argument(),
+                output.kernel_argument(),
+            ],
+            count,
+            128,
+        )?;
+        stream.synchronize()?;
+        let mut values = vec![0.; count as usize];
+        output.copy_to_slice(&mut values)?;
+        if values.iter().any(|v| !v.is_finite()) {
+            return Err(CudaError::InvalidInput(
+                "singular or nonfinite AD4 grid node",
+            ));
+        }
+        Ok(values)
+    }
+
+    pub(crate) type ScalarSolveOutput = (
         crate::FdLocalOptSummaryF32,
         crate::FdVec3F32,
         crate::FdVec4F32,
         Vec<f32>,
     );
 
+    pub(crate) fn ad4_grid_pose(
+        session: &crate::CudaSession,
+        maps: &[f32],
+        p: &crate::ad4::PackedGridOpt,
+        coords: &[crate::FdVec3F32],
+        joint: bool,
+    ) -> Result<([f32; 3], Vec<crate::FdVec3F32>), CudaError> {
+        let ctx = &session.context;
+        let stream = CudaStream::create(ctx.clone())?;
+        let kernel = ctx.function("fd_ad4_grid_pose_f32")?;
+        let maps = CudaBuffer::from_slice(ctx, maps)?;
+        let lig = CudaBuffer::from_slice(ctx, &p.ligand)?;
+        let offsets = CudaBuffer::from_slice(ctx, &p.offsets)?;
+        let edges = CudaBuffer::from_slice(ctx, &p.edges)?;
+        let score = CudaBuffer::from_slice(ctx, &[p.score])?;
+        let len = coords.len();
+        let coords = CudaBuffer::from_slice(ctx, coords)?;
+        let dims = CudaBuffer::from_slice(ctx, &[len as u32, u32::from(joint)])?;
+        let grads =
+            CudaBuffer::<crate::FdVec3F32>::alloc(ctx.clone(), if joint { len } else { 1 })?;
+        let output = CudaBuffer::<f32>::alloc(ctx.clone(), 3)?;
+        kernel.launch_counted(
+            &stream,
+            [
+                maps.kernel_argument(),
+                lig.kernel_argument(),
+                offsets.kernel_argument(),
+                edges.kernel_argument(),
+                score.kernel_argument(),
+                coords.kernel_argument(),
+                grads.kernel_argument(),
+                dims.kernel_argument(),
+                output.kernel_argument(),
+            ],
+            1,
+            1,
+            1,
+        )?;
+        stream.synchronize()?;
+        let mut values = [0.; 3];
+        output.copy_to_slice(&mut values)?;
+        let mut gradients = Vec::new();
+        if joint {
+            gradients.resize(len, crate::FdVec3F32::default());
+            grads.copy_to_slice(&mut gradients)?;
+        }
+        Ok((values, gradients))
+    }
+
+    pub(crate) fn ad4_grid_opt00(
+        session: &crate::CudaSession,
+        maps: &[f32],
+        p: &crate::ad4::PackedGridOpt,
+    ) -> Result<ScalarSolveOutput, CudaError> {
+        let ctx = &session.context;
+        let stream = CudaStream::create(ctx.clone())?;
+        let kernel = ctx.function("fd_ad4_grid_opt00_f32")?;
+        let maps = CudaBuffer::from_slice(ctx, maps)?;
+        let lig = CudaBuffer::from_slice(ctx, &p.ligand)?;
+        let offsets = CudaBuffer::from_slice(ctx, &p.offsets)?;
+        let edges = CudaBuffer::from_slice(ctx, &p.edges)?;
+        let score = CudaBuffer::from_slice(ctx, &[p.score])?;
+        let (atoms, joints, moving, config) = &p.chart;
+        let na = atoms.len();
+        let nt = joints.len();
+        let dims = CudaBuffer::from_slice(ctx, &[na as u32, nt as u32])?;
+        let atoms = CudaBuffer::from_slice(ctx, atoms)?;
+        let joints = CudaBuffer::from_slice(ctx, joints)?;
+        let moving = CudaBuffer::from_slice(ctx, moving)?;
+        let config = CudaBuffer::from_slice(ctx, &[*config])?;
+        let trans = CudaBuffer::from_slice(ctx, &[crate::FdVec3F32::default()])?;
+        let quat = CudaBuffer::from_slice(ctx, &[p.quat])?;
+        let theta = CudaBuffer::from_slice(ctx, &p.torsions)?;
+        let ot = CudaBuffer::<crate::FdVec3F32>::alloc(ctx.clone(), 1)?;
+        let oq = CudaBuffer::<crate::FdVec4F32>::alloc(ctx.clone(), 1)?;
+        let oa = CudaBuffer::<f32>::alloc(ctx.clone(), nt.max(1))?;
+        let result = CudaBuffer::<crate::FdLocalOptSummaryF32>::alloc(ctx.clone(), 1)?;
+        let coords = CudaBuffer::<crate::FdVec3F32>::alloc(ctx.clone(), na)?;
+        let grads = CudaBuffer::<crate::FdVec3F32>::alloc(ctx.clone(), na)?;
+        let vectors = CudaBuffer::<f32>::alloc(ctx.clone(), p.vectors)?;
+        let hessian = CudaBuffer::<f32>::alloc(ctx.clone(), p.hessian)?;
+        kernel.launch_counted(
+            &stream,
+            [
+                maps.kernel_argument(),
+                lig.kernel_argument(),
+                offsets.kernel_argument(),
+                edges.kernel_argument(),
+                score.kernel_argument(),
+                atoms.kernel_argument(),
+                joints.kernel_argument(),
+                moving.kernel_argument(),
+                config.kernel_argument(),
+                trans.kernel_argument(),
+                quat.kernel_argument(),
+                theta.kernel_argument(),
+                ot.kernel_argument(),
+                oq.kernel_argument(),
+                oa.kernel_argument(),
+                result.kernel_argument(),
+                coords.kernel_argument(),
+                grads.kernel_argument(),
+                vectors.kernel_argument(),
+                hessian.kernel_argument(),
+                dims.kernel_argument(),
+            ],
+            1,
+            1,
+            1,
+        )?;
+        stream.synchronize()?;
+        let mut summary = [crate::FdLocalOptSummaryF32::default()];
+        let mut t = [crate::FdVec3F32::default()];
+        let mut q = [crate::FdVec4F32::default()];
+        let mut angles = vec![0.; nt];
+        result.copy_to_slice(&mut summary)?;
+        ot.copy_to_slice(&mut t)?;
+        oq.copy_to_slice(&mut q)?;
+        if nt != 0 {
+            oa.copy_to_slice(&mut angles)?;
+        }
+        Ok((summary[0], t[0], q[0], angles))
+    }
+
     pub(crate) fn ferrum_opt00(
         session: &crate::CudaSession,
         p: &crate::ferrum::PackedOpt,
-    ) -> Result<FerrumSolveOutput, CudaError> {
+    ) -> Result<ScalarSolveOutput, CudaError> {
         ferrum_solve(session, p, None)?
             .pop()
             .ok_or(CudaError::InvalidInput("missing S0 solve output"))
@@ -2258,7 +2422,7 @@ mod linux {
         session: &crate::CudaSession,
         p: &crate::ferrum::PackedOpt,
         batch: &crate::ferrum::S0Opt00BatchRequest<'_>,
-    ) -> Result<Vec<FerrumSolveOutput>, CudaError> {
+    ) -> Result<Vec<ScalarSolveOutput>, CudaError> {
         ferrum_solve(session, p, Some(batch))
     }
 
@@ -2273,7 +2437,7 @@ mod linux {
         session: &crate::CudaSession,
         p: &crate::ferrum::PackedOpt,
         batch: Option<&crate::ferrum::S0Opt00BatchRequest<'_>>,
-    ) -> Result<Vec<FerrumSolveOutput>, CudaError> {
+    ) -> Result<Vec<ScalarSolveOutput>, CudaError> {
         use crate::ferrum::abi::{PoseConfig, Site};
         let ctx = &session.context;
         let b = &p.batch;
@@ -2315,7 +2479,7 @@ mod linux {
                     batch.search_box,
                     origin + pose.translation,
                 )?;
-                let (q, theta) = crate::ferrum::pack_base(pose)?;
+                let (q, theta) = crate::local_opt::pack_base(pose)?;
                 recs.extend(receptor);
                 configs.push(config);
                 orientations.push(q);
@@ -2403,7 +2567,7 @@ mod linux {
         receptor: &[crate::ferrum::abi::Site],
         ligand: &[crate::ferrum::abi::Site],
         offsets: &[u32],
-        edges: &[crate::ferrum::abi::Neighbor],
+        edges: &[crate::neighbor_abi::Neighbor],
         params: crate::ferrum::abi::PoseConfig,
         gradients: bool,
     ) -> Result<Vec<crate::ferrum::abi::PoseRow>, CudaError> {
@@ -2433,7 +2597,7 @@ mod linux {
         receptor: &[S],
         ligand: &[S],
         offsets: &[u32],
-        edges: &[crate::ferrum::abi::Neighbor],
+        edges: &[crate::neighbor_abi::Neighbor],
         params: P,
         atoms: usize,
         entry: &str,
@@ -4746,8 +4910,9 @@ mod linux {
 pub use linux::CudaContext;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub(crate) use linux::{
-    evaluate_atom_rows, ferrum_opt00, ferrum_opt00_batch, ferrum_pose_rows, CudaBuffer, CudaDriver,
-    CudaEvent, CudaFunction, CudaHostPinned, CudaMcKernel, CudaStream, S0PopulationWorkspace,
+    ad4_grid_opt00, ad4_grid_pose, build_ad4_grid, evaluate_atom_rows, ferrum_opt00,
+    ferrum_opt00_batch, ferrum_pose_rows, CudaBuffer, CudaDriver, CudaEvent, CudaFunction,
+    CudaHostPinned, CudaMcKernel, CudaStream, S0PopulationWorkspace,
 };
 
 /// Explicitly load the driver, initialize it and enumerate hardware.

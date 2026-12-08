@@ -43,6 +43,7 @@ CASES.update({
     "screen-width": Case("screen", "vina", "grid", "cpu", "mc/opt00", 0),
     "failure-integrity": Case("failure-handling", "mixed", "validation", "cpu", "none", 0),
     "status": Case("status", "mixed", "capability", "cpu", "none", 0),
+    "cuda-ad4-grid-minimize": Case("minimize", "ad4", "grid", "cuda", "opt00", 1e-3),
     "cuda-dock": Case("dock", "vina", "grid", "cuda", "mc/opt00", 0.02),
     "cuda-screen": Case("screen", "vina", "grid", "cuda", "mc/opt00", 0),
     "cuda-ensemble": Case("ensemble", "vina", "grid+direct-rescore", "cuda", "resident-mc/opt00", 0),
@@ -102,6 +103,13 @@ S1_GRADIENT_STEP = 1e-6
 VINA_SCORE_FIELDS = {"intermolecular", "intramolecular", "intramolecular_reference",
                      "constraint_penalty", "conformational_divisor"}
 MINIMIZE_BUDGET = 16
+AD4_GRID_WORK = {
+    "source": "native-analytic",
+    "local_joint_evaluations": 1,
+    "initial_energy_only_evaluations": 1,
+    "final_energy_only_evaluations": 1,
+    "total_evaluations": 3,
+}
 FIELDS = set(CASES["status"].policy()) | {
     "row_id", "status", "artifact_digest", "ptx_sha256", "observed_error", "device_evaluated"
 }
@@ -351,7 +359,13 @@ def row_errors(row, artifact, ptx, gpu_available, cpu_only):
         reference = COMPONENT_REFERENCES.get(row["row_id"])
         if reference is not None:
             errors.extend(component_errors(row, case, reference))
-        if case.operation == "minimize":
+        if row["row_id"] == "cuda-ad4-grid-minimize":
+            work = row.get("ad4_grid_work")
+            if (not isinstance(work, dict) or work.keys() != AD4_GRID_WORK.keys()
+                    or any(type(work[key]) is not type(value) or work[key] != value
+                           for key, value in AD4_GRID_WORK.items())):
+                errors.append("CUDA AD4 grid minimization work or source differs from the case policy")
+        elif case.operation == "minimize":
             errors.extend(minimum_errors(row, case))
         if case.profile == "ferrum-s1":
             if any(row.get(key) != value for key, value in S1_PROVENANCE.items()):
