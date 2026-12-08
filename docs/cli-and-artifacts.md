@@ -24,7 +24,7 @@ candidate generation, parent selection and the search ledger.
 | `inspect-prepared PATH` | Imports an `fdmol-v1` manifest and its PDBQT, validating the declared graph, torsion tree and provenance. | Molecule and atom-map diagnostics with assigned XS types on stdout. |
 | `inspect-input PATH` | Inspects PDB, PDBQT, SDF (V2000/V3000), mmCIF (`_atom_site`) or single-frame XYZ. Applies the selected inspection policy where applicable. | Text or `--json` diagnostics on stdout. |
 | `prepare-input` | Runs an explicitly selected external adapter and validates its prepared output for the requested receptor or ligand role. | `molecule.fdmol` (`fdmol-v1`) and its referenced PDBQT in `--out-dir`. Text or `--json` provenance and cache key on stdout. |
-| `score-complex` | Scores a prepared input pose. Vina and Vinardo support direct and grid evaluation on CPU and CUDA. AD4 supports CPU direct, CPU grid (including imported AutoGrid maps), and CUDA direct. Experimental FerrumScore supports S0 on CPU and CUDA direct, and partial S1 on CPU direct with declared features. S2 adds CPU direct stacking, cation–π and halogen bonding with declared features and a supplied parameter file. | Score components and scoring metadata on stdout. |
+| `score-complex` | Scores a prepared input pose. [`--native`](workstreams/29f-native-preparation-pipeline.md#c1-cpu-direct-prototype) exposes the narrow native chemistry prototype. Vina and Vinardo support direct and grid evaluation on CPU and CUDA. AD4 supports CPU direct, CPU grid (including imported AutoGrid maps), and CUDA direct. Experimental FerrumScore supports S0 on CPU and CUDA direct, and partial S1 on CPU direct with declared features. S2 adds CPU direct stacking, cation–π and halogen bonding with declared features and a supplied parameter file. | Score components and scoring metadata on stdout. |
 | `minimize` | Locally optimizes the input pose using Vina or Vinardo on CPU direct/grid or CUDA grid with opt00–opt03. CPU direct also supports AD4 and experimental FerrumScore S0/S1/S2 with opt00. | `poses.pdbqt`, `poses.sdf` and `manifest.json` (`fd-minimize-v1` for Vina/Vinardo or `fd-minimize-direct-v1` for AD4/FerrumScore) in a new run directory. |
 | `plan` | Validates a design-only docking configuration as a dry run. | Plan on stdout. |
 | `score-pair` | Evaluates one CPU reference pair using manual radii/features, explicit XS types, or explicit AD4 types with `--ad4`. | Pair energy and derivatives on stdout. |
@@ -44,6 +44,13 @@ candidate generation, parent selection and the search ledger.
   chemistry decisions.
   The standalone `tools/prepare_input.py` takes a different CLI and validates
   its results with `inspect-prepared`. [Standalone bridge](raw-preparation-bridge.md)
+- `score-complex --native --receptor GLYCINE.pdb --ligand LIGAND.sdf`
+  opts into fixed-pose CPU direct Vina/Vinardo scoring. It accepts an
+  explicit-H zwitterionic glycine PDB and a single neutral, acyclic
+  explicit-H 3D SDF record with only C, O and H and single bonds.
+  The result includes the source digests and preparation and torsion policy IDs.
+  An unsupported source or scoring request exits 2.
+  [Native prototype scope](workstreams/29f-native-preparation-pipeline.md#c1-cpu-direct-prototype)
 - `dock` takes prepared receptor and ligand `.fdmol` paths and an explicit box
   supplied with `--box-json` or with `--center` and `--size`.
   For grid docking, optional `--seeds S1,S2,...` (unique list, mutually exclusive with `--seed`

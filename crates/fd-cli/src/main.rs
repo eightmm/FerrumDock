@@ -28,7 +28,8 @@ use std::process::ExitCode;
 
 use fd_chem::{
     build_molecular_system_with_profile, load_prepared_molecule, parse_atom_record, AdAtomType,
-    BondSource, HydrogenPolicy, MoleculeRole, PrepareError, PreparedMolecule, XsAtomType,
+    BondSource, HydrogenPolicy, MoleculeRole, PrepareError, PreparedAtomCoordinates,
+    PreparedMolecule, XsAtomType,
 };
 use fd_cli::capability::{self, Backend, ObjectiveMode, Operation, Profile};
 use fd_cli::cuda_runtime::{build_cuda_grid, score_grid_poses};
@@ -62,6 +63,8 @@ USAGE:
                         [--scoring vina|vinardo|ad4|ferrum-s0|ferrum-s1|ferrum-s2]
                         [--backend cpu|cuda] [--device-ordinal N] [--ferrum-features PATH] [--ferrum-s2-parameters PATH]
                         [--spacing ANGSTROM] [--center X,Y,Z] [--size X,Y,Z]
+  ferrumdock score-complex --native --receptor GLYCINE.pdb --ligand LIGAND.sdf
+                        [--scoring vina|vinardo] [--center X,Y,Z] [--size X,Y,Z]
   ferrumdock score-complex --ad4-maps PREFIX --ligand PATH
   ferrumdock minimize --receptor PATH --ligand PATH --out-dir DIR
   ferrumdock plan [--backend cpu|cuda] [--scoring vina|vinardo]
@@ -200,6 +203,9 @@ score-complex  Score the identity pose (input coordinates) of a prepared recepto
             --ferrum-features PATH (fd-ferrum-features-v1): every feature is declared by
             PDBQT serial, none is perceived, and pi stacking, cation-pi, halogen, metal
             and torsion-strain terms are not included.
+            --native opts into prototype CPU direct vina/vinardo scoring for an
+            explicit-H zwitterionic glycine PDB and a neutral acyclic 3D SDF with
+            explicit H, C/O/H elements, and single bonds (alcohol/ether oxygens).
 minimize    Minimize the input pose without searching. Default objective is direct
             and default optimizer/budget is opt00 with 128 local evaluations.
             Uses the same default box and grid spacing as score-complex.
@@ -464,6 +470,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
         "Input gateway formats (inspect-input): PDB, PDBQT, SDF V2000/V3000, mmCIF atom_site, XYZ"
     );
     println!("External preparation adapter runner (prepare-input): available (no bundled adapter)");
+    println!("Native preparation prototype (score-complex --native): restricted explicit-H GLY PDB and 3D SDF, CPU direct Vina/Vinardo");
     println!("Native prepared receptor side-chain members (receptor-sidechains): experimental CPU generation");
     println!("Direct-sum pose refinement (dock/screen --refine-direct none|rescore|minimize [--refine-top-k N]): available");
     println!("Dock initialization: random or seeded Halton (CPU and CUDA MC); CPU search supports distance restraints and diagonal preconditioning");
@@ -706,7 +713,7 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
             "--ferrum-s2-parameters",
             "--format",
         ],
-        &[],
+        &["--native"],
     )?;
     if options.values.contains_key("--ad4-maps") {
         options
@@ -738,6 +745,17 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
             "ferrum-s2",
         ],
     )?;
+    let native = options.switches.contains("--native");
+    if native
+        && (!matches!(scoring, "vina" | "vinardo")
+            || mode != "direct"
+            || options.value("--backend", "cpu") != "cpu"
+            || options.values.contains_key("--ad4-maps"))
+    {
+        return Err(CliError::usage(
+            "--native requires CPU direct vina or vinardo scoring",
+        ));
+    }
     let profile: Profile = scoring.parse().map_err(CliError::usage)?;
     let (resolved, ordinal) = resolve_pose_operation(&options, Operation::Score, profile)?;
     let features = options.values.get("--ferrum-features");
@@ -837,6 +855,16 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
     let center = options.triple("--center")?;
     let size = options.triple("--size")?;
 
+    let geometry = ScoreGeometry {
+        spacing,
+        center,
+        size,
+    };
+    if native {
+        let (receptor, ligand) = prepare_input::load_native_score_pair(receptor_path, ligand_path)
+            .map_err(|(code, message)| CliError { code, message })?;
+        return score_analytic(&receptor, &ligand, resolved, ordinal, geometry, true);
+    }
     let receptor = load_molecule(receptor_path)?;
     let ligand = load_molecule(ligand_path)?;
     if scoring == "ad4" {
@@ -850,8 +878,36 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
             (resolved.request.backend == Backend::Cuda).then_some(ordinal),
         );
     }
-    let profile = profile.analytic().expect("remaining profiles are analytic");
-    let system = build_pose_system(&receptor, &ligand, profile, center, size)?;
+    score_analytic(&receptor, &ligand, resolved, ordinal, geometry, false)
+}
+
+struct ScoreGeometry {
+    spacing: f64,
+    center: Option<Vec3>,
+    size: Option<Vec3>,
+}
+
+fn score_analytic(
+    receptor: &PreparedMolecule<impl PreparedAtomCoordinates>,
+    ligand: &PreparedMolecule<impl PreparedAtomCoordinates>,
+    resolved: capability::Resolved,
+    ordinal: i32,
+    geometry: ScoreGeometry,
+    native: bool,
+) -> Result<(), CliError> {
+    let scoring = resolved.request.profile.label();
+    let mode = resolved.request.mode.label();
+    let profile = resolved
+        .request
+        .profile
+        .analytic()
+        .expect("scoring mode is analytic");
+    let ScoreGeometry {
+        spacing,
+        center,
+        size,
+    } = geometry;
+    let system = build_pose_system(receptor, ligand, profile, center, size)?;
     let search_box = system.search_box;
     let pose = Pose::identity(ligand.active_torsion_count);
     let mut grid_nodes = None;
@@ -863,7 +919,7 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
                 .breakdown
         }
         (Backend::Cpu, ObjectiveMode::Grid) => {
-            let grid = build_cpu_pose_grid(&system, &receptor, spacing)?;
+            let grid = build_cpu_pose_grid(&system, receptor, spacing)?;
             grid_nodes = Some(grid.node_counts());
             system
                 .evaluate_grid(&grid, &pose)
@@ -891,7 +947,7 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
     let score = report_score(
         &breakdown,
         ReportingMode::ScoreOnly,
-        torsion_accounting(&ligand),
+        torsion_accounting(ligand),
         profile_for(profile).rotor_weight(),
     )
     .map_err(CliError::execution)?;
@@ -916,6 +972,23 @@ fn score_complex(args: &[String]) -> Result<(), CliError> {
         println!("local_optimizer_iterations = 0");
     } else {
         println!("CPU molecular scoring reference — not docking or an established Vina affinity");
+    }
+    if native {
+        println!("preparation = {}", receptor.provenance.preparation_version);
+        println!(
+            "receptor_preparation_policy = {}",
+            receptor.provenance.preparation_options
+        );
+        println!(
+            "ligand_torsion_policy = {}",
+            ligand.provenance.preparation_options
+        );
+        println!(
+            "receptor_source_sha256 = {}",
+            receptor.provenance.input_sha256
+        );
+        println!("ligand_source_sha256 = {}", ligand.provenance.input_sha256);
+        println!("partial_charges = unavailable");
     }
     println!("scoring = {scoring}");
     println!("evaluation_mode = {mode}");
@@ -1004,8 +1077,8 @@ fn resolve_pose_operation(
 }
 
 fn build_pose_system(
-    receptor: &PreparedMolecule,
-    ligand: &PreparedMolecule,
+    receptor: &PreparedMolecule<impl PreparedAtomCoordinates>,
+    ligand: &PreparedMolecule<impl PreparedAtomCoordinates>,
     profile: ScoringProfileId,
     center: Option<Vec3>,
     size: Option<Vec3>,
@@ -1022,14 +1095,14 @@ fn build_pose_system(
 }
 
 fn ligand_search_box(
-    ligand: &PreparedMolecule,
+    ligand: &PreparedMolecule<impl PreparedAtomCoordinates>,
     center: Option<Vec3>,
     size: Option<Vec3>,
 ) -> Result<SearchBox, CliError> {
     let (low, high) = ligand
         .to_scoring_sites()
         .iter()
-        .map(|&(index, _)| ligand.atoms[index].raw.position_angstrom)
+        .map(|&(index, _)| ligand.atoms[index].raw.position_angstrom())
         .fold(
             (
                 Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY),
@@ -1052,7 +1125,7 @@ fn ligand_search_box(
 
 fn build_cpu_pose_grid(
     system: &MolecularSystem,
-    receptor: &PreparedMolecule,
+    receptor: &PreparedMolecule<impl PreparedAtomCoordinates>,
     spacing: f64,
 ) -> Result<ReceptorGrid, CliError> {
     ReceptorGrid::build_with_profile(
@@ -1065,7 +1138,9 @@ fn build_cpu_pose_grid(
     .map_err(CliError::execution)
 }
 
-fn torsion_accounting(ligand: &PreparedMolecule) -> TorsionAccounting {
+fn torsion_accounting(
+    ligand: &PreparedMolecule<impl PreparedAtomCoordinates>,
+) -> TorsionAccounting {
     TorsionAccounting {
         vina_effective_torsions: ligand.vina_effective_torsions,
         active_torsion_count: ligand.active_torsion_count,

@@ -44,8 +44,9 @@ pub struct PreparationProvenance {
     pub typing_policy: String,
     pub hydrogen_policy: HydrogenPolicy,
     pub bond_source: BondSource,
-    /// SHA-256 of the raw PDBQT bytes. In a parsed [`Manifest`] this is empty;
-    /// preparation always computes and stores it.
+    /// SHA-256 of the source bytes used to construct the prepared molecule.
+    /// For PDBQT import this is the raw PDBQT digest, filled during preparation
+    /// rather than by `fdmol-v1` manifest parsing.
     pub input_sha256: String,
 }
 

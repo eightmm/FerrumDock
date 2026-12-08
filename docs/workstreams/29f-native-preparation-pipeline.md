@@ -1,6 +1,7 @@
 # WS29-F [P1] — Integrated native preparation and conformer cache
 
-Parent [#60](https://github.com/eightmm/FerrumDock/pull/60); design-only.
+Parent [#60](https://github.com/eightmm/FerrumDock/pull/60). C1 has a
+restricted CPU direct prototype. The wider pipeline below is design-only.
 Baseline 1b5f07a9. Extends #30 M01–M04, #22/#46 typed runtime,
 #25/#53 worker/credit scheduling, #44 ensemble and #54–59 Parquet.
 A/D native preparation, B/C/E providers qualify separately. No new
@@ -20,6 +21,47 @@ not silent external tool/CPU fallback, chemical state repair or
 discard. Keep user interface minimal, no algorithm/codec/thread knobs;
 internal versioned choices #50, scientific budget/seed/ensemble intent
 separate from hardware policies.
+
+### C1 CPU direct prototype
+
+`ferrumdock score-complex --native --receptor GLYCINE.pdb --ligand LIGAND.sdf`
+admits a synthetic-reference-sized raw input pair. The path uses the shared
+`PreparedMolecule`, pose kinematics, pair exclusions and analytic Vina or
+Vinardo CPU FP64 objective. It keeps native source records, atom order,
+parsed FP64 coordinates, formal state and hydrogen parents in memory. The
+inputs must be regular files and are each capped at 256 KiB. There is no external preparation process,
+intermediate file or PDBQT export. Native atom records carry no partial charges
+or AutoDock labels. The CLI rejects AD4, FerrumScore, grid and CUDA requests
+before opening the inputs. Prepared input remains the default.
+
+- The ligand must be one declared 3D V2000 or V3000 record with up to 256
+  explicit atoms and an authoritative, neutral, acyclic, single-bonded C/O/H
+  graph containing carbon. Oxygen is restricted to alcohol and ether contexts. The existing
+  native SDF state gate checks closed-shell valence and conservatively rejects
+  unresolved stereochemistry. It rejects nondefault isotopes, ions, mixtures,
+  radicals, aromaticity and unsupported elements. Oxygen is an XS acceptor and
+  O-bound H marks a donor. The existing native policy makes only eligible
+  acyclic bridges active. Terminal polar-hydrogen rotation is frozen and the
+  XS scorer derives effective reporting torsions from the active graph.
+  PDBQT `TORSDOF` is unavailable.
+- The receptor must be one complete, rigid `GLY` ATOM residue with full
+  occupancy, ten explicit atoms (`N CA C O OXT H1 H2 H3 HA2 HA3`), one residue
+  identity, no model blocks, alternate locations, CONECT, HETATM or chemistry
+  declarations, and at most one trailing TER. Source `N` must declare `1+`
+  and `OXT` must declare `1-`. The exact match selects the versioned
+  zwitterionic template. It supplies the single or double bonds and formal
+  neutral state at other template positions, preserving blank source charge
+  fields separately. The ammonium N is an XS donor and both carboxylate
+  oxygens are acceptors. No hydrogen placement or protonation inference runs.
+
+A synthetic 1-butanol/GLY fixture verifies atom mapping, torsions, exclusions
+and exact reference geometry. Its intermolecular and intramolecular
+energies and Cartesian gradients are compared with manually assigned XS
+sites and selected atom pairs. The CLI verifies scalar reference scores
+for both supported profiles with a cleared environment. The prototype does
+not establish toolkit typing parity, receptor polymer or mmCIF preparation,
+conformer generation, native minimization/docking/screening, cache integration
+or release qualification.
 
 ## F02: Shared immutable state and cache
 Reuse #30 DiskCache/CacheKeyBuilder and bounded memory cache.

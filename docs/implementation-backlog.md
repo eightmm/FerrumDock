@@ -41,6 +41,14 @@ remains opt-in. G05 retains the heterogeneous and ensemble qualification gates.
 [Archive-update pilot](workstreams/24-native-population-search-and-ensemble.md#g04-archive-update-pilot-2026-12-08),
 [CLI options and artifacts](cli-and-artifacts.md#population-diversity-on-cuda)
 
+### Native chemistry score prototype (#115 C1)
+
+An opt-in [CPU direct score path](workstreams/29f-native-preparation-pipeline.md#c1-cpu-direct-prototype)
+prepares a narrow explicit-H 3D SDF and a rigid one-residue glycine PDB in
+memory. The synthetic fixture covers both analytic XS profiles. The next
+chemistry gate is independent toolkit comparison on the admitted state and
+qualification of complete standard-protein receptor templates.
+
 ### Recorded status (2026-12-02)
 
 | Items | Status | Evidence and limits |

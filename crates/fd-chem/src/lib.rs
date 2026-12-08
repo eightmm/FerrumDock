@@ -3,9 +3,10 @@
 //!
 //! [`parse_atom_record`] reads one record and the whole-file parsers read the
 //! declared record tree; neither establishes chemistry. A [`PreparedMolecule`]
-//! additionally requires an `fdmol-v1` manifest ([`manifest`]) supplying the
-//! authoritative covalent graph, hydrogen policy and preparation provenance.
-//! FerrumDock does not perceive bonds, aromaticity or protonation, and parsing
+//! from the PDBQT importer requires an `fdmol-v1` manifest ([`manifest`])
+//! supplying the authoritative covalent graph, hydrogen policy and provenance.
+//! The [native prototype](native_preparation) prepares a restricted explicit
+//! state for analytic XS scoring. Parsing
 //! an AD label alone does not determine its Vina XS type: use
 //! [`assign_xs_types`] with a declared graph. Atom names are not element
 //! identifiers. [`build_molecular_system`] derives scoring sites and
@@ -27,6 +28,7 @@ pub mod ferrum;
 pub mod gateway;
 pub mod manifest;
 pub mod molecule;
+pub mod native_preparation;
 pub mod prep_adapter;
 pub mod result_identity;
 pub mod roundtrip;
@@ -47,7 +49,7 @@ pub use manifest::{
 pub use molecule::{
     build_molecular_system, build_molecular_system_with_profile, load_prepared_molecule,
     prepare_molecule, Bond, BondOrder, BondSource, HydrogenPolicy, MoleculeRole, PrepareError,
-    PreparedAtom, PreparedMolecule,
+    PreparedAtom, PreparedAtomCoordinates, PreparedMolecule,
 };
 pub use sha256::sha256_hex;
 pub use typing::{assign_xs_types, TypingError, TYPING_POLICY};
