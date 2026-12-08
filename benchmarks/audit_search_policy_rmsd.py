@@ -12,21 +12,38 @@ parser.add_argument('--repo',type=Path,default=Path(__file__).resolve().parents[
 parser.add_argument('--output',type=Path)
 args=parser.parse_args()
 root=args.repo
-records=[json.loads(l) for l in args.input.open() if l.strip()]
-protocol=next(r for r in records if r['record']=='protocol')
-runs={r['run_id']:r for r in records if r['record']=='run'}
-fixtures={r['complex']:r for r in records if r['record']=='fixture'}
-assert len(runs)==protocol['expected_runs']==sum(r['record']=='run' for r in records)
+protocol = None
+runs = {}
+fixtures = {}
+groups = defaultdict(list)
+input_hash = hashlib.sha256()
+last_row = None
+with args.input.open('rb') as stream:
+ for raw in stream:
+  input_hash.update(raw)
+  if not raw.strip():
+   continue
+  row = json.loads(raw)
+  kind = row['record']
+  if kind == 'protocol':
+   assert protocol is None, 'duplicate protocol'
+   protocol = row
+  elif kind == 'fixture':
+   fixtures[row['complex']] = row
+  elif kind == 'run':
+   assert row['run_id'] not in runs, ('duplicate run', row['run_id'])
+   runs[row['run_id']] = row
+  elif kind == 'candidate':
+   groups[row['run_id'], row['selection']].append(row['candidate'])
+  last_row = row
+assert protocol is not None and len(runs) == protocol['expected_runs']
+assert last_row and last_row['record'] == 'completion' and last_row['completed']
 native_csa=protocol['schema']=='fd-search-policy-native-csa-v1'
 if native_csa:
  assert protocol['arms']==['csa-native-cuda-v1'] and protocol['success_metric']=='direct-atom-order-rmsd'
 selections={'native_bank_top_k':'native_output'} if native_csa else {'common':'common_output','native':'native_output'}
-assert records[-1]['record']=='completion' and records[-1]['completed']
-groups=defaultdict(list)
-for r in records:
- if r['record']=='candidate':
-  assert r['run_id'] in runs and r['selection'] in selections,('unknown candidate owner or selection',r['run_id'],r['selection'])
-  groups[(r['run_id'],r['selection'])].append(r['candidate'])
+for rid, selection in groups:
+ assert rid in runs and selection in selections, ('unknown candidate owner or selection', rid, selection)
 fixture_data={}
 fixture_certificates={}
 for name,f in fixtures.items():
@@ -91,7 +108,17 @@ for name,f in fixtures.items():
  assert set(permutations)==set(map(tuple,f['graph_automorphisms']))
  box=json.loads((d/'box.json').read_text()); center=np.array(box['center']); size=np.array(box['size'])
  assert np.array_equal(center,np.array(f['box_center_angstrom'])) and np.array_equal(size,np.array(f['box_size_angstrom']))
- fixture_data[name]=(heavy,ref,permutations,rawcoords,set(allbonds),center,size)
+ # All candidates share topology, reference geometry and box limits.
+ bonds = np.asarray(sorted(set(allbonds)), dtype=np.intp).reshape(-1, 2)
+ reference_lengths = np.array([np.linalg.norm(rawcoords[i] - rawcoords[j]) for i, j in bonds])
+ # A batched norm and a scalar dot can round differently at a strict cutoff.
+ bond_roundoff = 8 * np.finfo(float).eps * np.maximum(reference_lengths, 1.0)
+ nonbond_mask = np.triu(np.ones((len(serial), len(serial)), dtype=bool), k=1)
+ nonbond_mask[bonds[:, 0], bonds[:, 1]] = False
+ nonbond_i, nonbond_j = np.nonzero(nonbond_mask)
+ perm_indices = np.asarray(permutations, dtype=np.intp)
+ fixture_data[name] = (heavy, ref, perm_indices, ref[perm_indices], rawcoords.shape, bonds,
+                       reference_lengths, bond_roundoff, nonbond_i, nonbond_j, center-size*.5, center+size*.5)
  fixture_certificates[name]={'atom_count':len(serial),'heavy_atom_count':len(heavy),'exact_retained_graph_automorphism_count':len(permutations),'input_hashes_verified':True,'raw_prepared_crystal_serial_mappings_verified':True}
  print('fixture',name,'atoms',len(serial),'heavy',len(heavy),'independent_exact_automorphisms',len(permutations))
 max_direct=max_sym=max_geometry=0.0; checked=0; invalid=0; summary_checks=0; clustering_checks=0
@@ -102,7 +129,8 @@ def same(got,want,label):
   assert got is not None and abs(got-want)<=1e-10,(label,got,want)
  else: assert got==want,(label,got,want)
 for rid,run in runs.items():
- heavy,ref,perms,rawcoords,bonds,center,size=fixture_data[run['complex']]
+ (heavy, ref, perms, reference_permutations, coord_shape, bonds, reference_lengths, bond_roundoff,
+  nonbond_i, nonbond_j, lower, upper) = fixture_data[run['complex']]
  if native_csa:
   assert run['strategy']=='csa-native-cuda-v1'
   assert run['success_metric']==run['bank_rmsd_metric']=='direct-atom-order-rmsd'
@@ -113,7 +141,7 @@ for rid,run in runs.items():
   bank={c['candidate_id']:c for c in run['native_bank']}
   assert len(bank)==len(run['native_bank'])
  for selection,summary_key in selections.items():
-  cs=sorted(groups[(rid,selection)],key=lambda c:c['rank'])
+  cs=sorted(groups.pop((rid,selection), ()), key=lambda c: c['rank'])
   assert [c['rank'] for c in cs]==list(range(1,len(cs)+1))
   assert len(cs)<=protocol['top_k']
   assert len({c['candidate_id'] for c in cs})==len(cs)
@@ -127,18 +155,25 @@ for rid,run in runs.items():
     for field in ('chain_id', 'proposal_index', 'pose', 'search_objective_kcal_mol'):
      assert member[field] == c[field], (rid, c['candidate_id'], field)
    fullcoords=np.array(c['atom_coords_angstrom']); x=fullcoords[heavy]
-   assert fullcoords.shape==rawcoords.shape and np.isfinite(fullcoords).all()
+   assert fullcoords.shape==coord_shape and np.isfinite(fullcoords).all()
    d=float(np.sqrt(np.sum((x-ref)**2)/len(heavy)))
-   s=min(float(np.sqrt(np.sum((x-ref[list(p)])**2)/len(heavy))) for p in perms)
+   s = float(np.sqrt(np.min(np.sum((x-reference_permutations)**2, axis=(1, 2))) / len(heavy)))
    max_direct=max(max_direct,abs(d-c['direct_rmsd_angstrom'])); max_sym=max(max_sym,abs(s-c['retained_graph_rmsd_angstrom']))
    assert abs(d-c['direct_rmsd_angstrom'])<=1e-10
    assert abs(s-c['retained_graph_rmsd_angstrom'])<=1e-10
-   deviations=[abs(float(np.linalg.norm(fullcoords[i]-fullcoords[j]))-float(np.linalg.norm(rawcoords[i]-rawcoords[j]))) for i,j in bonds]
-   bd=max(deviations,default=0.0)
-   bv=float(np.max(np.linalg.norm(fullcoords-np.clip(fullcoords,center-size*.5,center+size*.5),axis=1)))
-   clashes=sum(float(np.linalg.norm(fullcoords[i]-fullcoords[j]))<.5 for i in range(len(fullcoords)) for j in range(i+1,len(fullcoords)) if (i,j) not in bonds)
+   bond_vectors = fullcoords[bonds[:, 0]] - fullcoords[bonds[:, 1]]
+   deviations = np.abs(np.linalg.norm(bond_vectors, axis=1) - reference_lengths)
+   for bond in np.flatnonzero(np.abs(deviations - 1e-4) <= bond_roundoff):
+    deviations[bond] = abs(np.linalg.norm(bond_vectors[bond]) - reference_lengths[bond])
+   bd = float(np.max(deviations, initial=0.0))
+   bv = float(np.max(np.linalg.norm(fullcoords - np.clip(fullcoords, lower, upper), axis=1)))
+   differences = fullcoords[nonbond_i] - fullcoords[nonbond_j]
+   distances = np.linalg.norm(differences, axis=1)
+   for pair in np.flatnonzero(np.abs(distances - .5) <= 8 * np.finfo(float).eps):
+    distances[pair] = np.linalg.norm(differences[pair])
+   clashes = int(np.count_nonzero(distances < .5))
    pose=c['pose']; q=pose['quaternion_wxyz']; pose_finite=all(math.isfinite(v) for field in pose.values() for v in field)
-   count=sum(v>1e-4 for v in deviations)+int(bv>1e-3)+clashes+int(abs(math.sqrt(sum(v*v for v in q))-1)>1e-12)
+   count=int(np.count_nonzero(deviations > 1e-4))+int(bv>1e-3)+clashes+int(abs(math.sqrt(sum(v*v for v in q))-1)>1e-12)
    ok=pose_finite and count==0
    assert ok==c['geometry_valid'] and count==c['geometry_violations'],(rid,selection,c['rank'],'geometry')
    assert abs(bd-c['max_bond_deviation_angstrom'])<=1e-10
@@ -150,7 +185,7 @@ for rid,run in runs.items():
     if native_csa:
      dist=float(np.sqrt(np.sum((x-y)**2)/len(heavy)))
     else:
-     dist=min(float(np.sqrt(np.sum((x-y[list(p)])**2)/len(heavy))) for p in perms)
+     dist = float(np.sqrt(np.min(np.sum((x-y[perms])**2, axis=(1, 2))) / len(heavy)))
     assert dist>=protocol['cluster_cutoff_angstrom']-1e-10
     clustering_checks+=1
   summary=run[summary_key]
@@ -181,7 +216,7 @@ certificate={
  'status':'pass',
  'audited_at_utc':datetime.datetime.now(datetime.timezone.utc).isoformat(),
  'input_path':str(args.input.resolve()),
- 'input_sha256':hashlib.sha256(args.input.read_bytes()).hexdigest(),
+ 'input_sha256':input_hash.hexdigest(),
  'script_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
  'source_revision':protocol['source_revision'],
  'harness_source_sha256':protocol['harness_source_sha256'],

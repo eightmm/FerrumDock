@@ -84,6 +84,42 @@ class NativeBankCoordinateAudit(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("top1_success_2a", result.stderr)
 
+    def test_strict_nonbonded_boundary_matches_scalar_geometry(self):
+        import numpy as np
+
+        records = native_records()
+        fixture, run, selected = records[1:4]
+        candidate = selected["candidate"]
+        coords = np.array(candidate["atom_coords_angstrom"])
+        # Only retained hydrogens move, so the heavy-atom RMSDs stay fixed.
+        # A length-three dot product can round differently from a batched
+        # reduction at precisely this contact threshold.
+        coords[3] = [0, 0, 0]
+        coords[4] = [0.34028640917228115, -0.1136791154568119, -0.34825596684276877]
+        candidate["atom_coords_angstrom"] = coords.tolist()
+        ref = np.array(fixture["prepared_atom_coords_angstrom"])
+        serial = fixture["atom_serials"]
+        bonds = set()
+        sidecar = BENCHMARKS.parent / "fixtures/pdb_complexes/3ptb/ligand.fdmol"
+        for line in sidecar.read_text().splitlines():
+            if line.startswith("bond "):
+                a, b = map(int, line.split()[1:3])
+                bonds.add(tuple(sorted((serial.index(a), serial.index(b)))))
+        drift = [abs(np.linalg.norm(coords[i] - coords[j]) - np.linalg.norm(ref[i] - ref[j]))
+                 for i, j in bonds]
+        clashes = sum(np.linalg.norm(coords[i] - coords[j]) < .5
+                      for i in range(len(coords)) for j in range(i + 1, len(coords)) if (i, j) not in bonds)
+        center = np.array(fixture["box_center_angstrom"])
+        half = np.array(fixture["box_size_angstrom"]) / 2
+        outside = np.max(np.linalg.norm(coords - np.clip(coords, center - half, center + half), axis=1))
+        violations = sum(d > 1e-4 for d in drift) + clashes + (outside > 1e-3)
+        candidate.update(geometry_valid=False, geometry_violations=int(violations),
+                         max_bond_deviation_angstrom=float(max(drift)),
+                         max_all_atom_box_violation_angstrom=float(outside))
+        run["native_output"].update(geometry_valid_count=0, top1_geometry_valid=False)
+        result = self.audit(records)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_selected_pose_must_belong_to_final_bank(self):
         records = native_records()
         records[2]["native_bank"][0]["candidate_id"] += 1
