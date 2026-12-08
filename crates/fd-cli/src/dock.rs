@@ -6088,6 +6088,7 @@ impl PreparedDock {
                 grid_nodes,
                 search_box: self.search_box,
                 box_source: self.box_source.clone(),
+                resolved_mc_steps: self.resolved_mc_steps,
                 local_max_evaluations: self.resolved_local_evals,
                 rmsd_cutoff_angstrom: DEFAULT_RMSD_CUTOFF_ANGSTROM,
                 mc_temperature_kcal_mol: DEFAULT_MC_TEMP_KCAL_MOL,
@@ -11991,6 +11992,7 @@ mod tests {
         assert!(manifest.contains("\"rmsd_metric_exact\": true"));
         assert!(manifest.contains("\"rmsd_automorphism_count\": 1"));
         assert!(!manifest.contains("\"rmsd_symmetry_fallback\""));
+        assert!(manifest.contains("\"mc_steps_per_chain\": 4,"));
         assert!(manifest.contains("\"mc_proposals_requested\": 8"));
         assert!(manifest.contains("\"exhaustiveness\": 2"));
         assert!(manifest.contains("\"requested_mc_steps\": 4"));
@@ -12017,6 +12019,7 @@ mod tests {
             )
             .unwrap();
         let manifest_1_8 = fs::read_to_string(out_1_8.join("manifest.json")).unwrap();
+        assert!(manifest_1_8.contains("\"mc_steps_per_chain\": 8,"));
         assert!(manifest_1_8.contains("\"mc_proposals_requested\": 16"));
         assert!(manifest_1_8.contains("\"exhaustiveness\": 1"));
         assert!(manifest_1_8.contains("\"requested_mc_steps\": 8"));

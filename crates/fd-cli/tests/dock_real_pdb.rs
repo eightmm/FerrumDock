@@ -1672,6 +1672,21 @@ fn dock_3ptb_multiseed_matches_solo_cpu() {
         "slurm-cpus-per-task",
     );
     let multi_explicit = assert_budget(&dir_num.join("seeds/seed_42/manifest.json"), 2, "explicit");
+    for artifact in [
+        &solo_default,
+        &solo_explicit,
+        &multi_default,
+        &multi_explicit,
+    ] {
+        assert!(
+            artifact.contains("\"mc_steps_per_chain\": 3,"),
+            "{artifact}"
+        );
+        assert!(
+            artifact.contains("\"mc_proposals_requested\": 6,"),
+            "{artifact}"
+        );
+    }
     assert_eq!(id(solo_default), id(multi_explicit));
     assert_eq!(id(solo_explicit), id(multi_default));
 
@@ -1912,6 +1927,10 @@ fn dock_3ptb_auto_budget_resolves_dof_scaled_effort() {
     assert!(stdout.contains("local_evals = 128"), "{stdout}");
 
     let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
+    assert!(
+        manifest.contains("\"mc_steps_per_chain\": 45,"),
+        "{manifest}"
+    );
     assert!(
         manifest.contains("\"mc_proposals_requested\": 90"),
         "{manifest}"

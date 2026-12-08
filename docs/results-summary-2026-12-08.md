@@ -39,9 +39,12 @@ The paired top-1 effect of enabling swaps was −0.20 percentage points on devel
 | S0 population pilot | Host MC, resident CSA and resident LGA each had 0/3 top-1 and 0/3 best-of-up-to-nine hits on 1STP at ≤2 Å. | Shared starts and 120 objective attempts per run. The pilot checked receipts and CPU FP64 replay. Timing boundaries differed, with cold JIT in the first MC run. | [Matched-budget pilot](workstreams/23-native-ferrumscore-cuda.md#matched-budget-1stp-pilot) |
 | Release capability matrix | Of 147 rows, 19 passed, one passed with a defect, 64 were blocked, 58 were not run and five were unsupported. | Artifact-specific snapshot at `d92e7c3`. Historical GPU receipts cannot qualify this binary. | [Matrix](../benchmarks/results/release-capability-evidence-d92e7c3.md) · [Smoke and exclusions](release-checklist.md) |
 
+## MC manifest accounting fix
+
+The `d92e7c3` CPU smoke recorded six total proposals in the effort ledger and incorrectly reported six per chain. The fixed release executable from `9a29dce` plus the MC manifest patch passed the same prepared 3PTB CPU smoke with `configuration.mc_steps_per_chain` equal to three and six total requested and completed proposals in the effort ledger. Both pose files and the score table matched the historical checksums. The prepared CPU smoke row is `passed` for the fixed executable. [Smoke receipts](release-checklist.md#release-capability-evidence)
+
 ## Open defects
 
-- **MC manifest accounting.** On the CPU smoke, two chains requested three proposals each. The effort ledger correctly recorded six, while `configuration.mc_steps_per_chain` incorrectly reported six per chain. Consumers can use the effort ledger for total work. [Release defect and receipt](release-checklist.md#release-capability-evidence)
 - **Intermittent journal-lock test.** The gate review for PR #134 recorded an intermittent failure in `journal_excludes_a_concurrent_coordinator` when the test dropped the first handle and immediately reopened the journal. The test passed on rerun. The suspected test-process lock race remains unconfirmed, and production impact is unverified. A separate NFS journal-header publication failure returned `EINVAL` on `renameat2(RENAME_NOREPLACE)`. [Journal test](https://github.com/eightmm/FerrumDock/blob/d92e7c385c710e1f1d38f4c9d021dbf23894b025/crates/fd-cli/src/journal.rs#L1400-L1410) · [PR gate](https://github.com/eightmm/FerrumDock/pull/134) · [NFS and node-local observations](output-worker.md)
 
 ## Unmeasured work and next gates

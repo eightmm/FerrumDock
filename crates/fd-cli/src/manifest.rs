@@ -326,6 +326,8 @@ pub struct RunManifestInput {
     pub grid_nodes: [usize; 3],
     pub search_box: SearchBox,
     pub box_source: String,
+    /// Resolved search budget setting, before accounting for chains or population work.
+    pub resolved_mc_steps: usize,
     pub local_max_evaluations: usize,
     pub rmsd_cutoff_angstrom: f64,
     pub mc_temperature_kcal_mol: f64,
@@ -921,7 +923,7 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
     let _ = writeln!(
         out,
         "    \"mc_steps_per_chain\": {},",
-        input.effort.mc_proposals_requested
+        input.resolved_mc_steps
     );
     if let Some(budget) = input.search_strategy_budget {
         match budget {
@@ -1557,6 +1559,7 @@ mod tests {
             grid_nodes: [16, 16, 16],
             search_box: SearchBox::new(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap(),
             box_source: "box.json".to_owned(),
+            resolved_mc_steps: 4,
             local_max_evaluations: 64,
             rmsd_cutoff_angstrom: 2.0,
             mc_temperature_kcal_mol: 1.2,
@@ -1596,6 +1599,8 @@ mod tests {
         assert!(host_json.contains("\"cuda_kernels\": \"rust\""));
         assert!(host_json.contains("\"search_execution\": \"host-mc\""));
         assert!(host_json.contains("\"rng_policy\": \"pcg64-host-v1\""));
+        assert!(host_json.contains("\"mc_steps_per_chain\": 4,"));
+        assert!(host_json.contains("\"mc_proposals_requested\": 16,"));
 
         base.search_execution = "resident-mc".to_owned();
         base.rng_policy = "pcg32-device-splitmix-v1".to_owned();
