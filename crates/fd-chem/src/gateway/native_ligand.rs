@@ -1,6 +1,6 @@
 use super::{
     parse_sdf_records, AtomId, BondStereo, ChemicalState, DeclaredBondOrder, Dimensionality,
-    Radical, SdfAtom, SdfError, SdfRecord, SdfVersion, StateError,
+    Radical, SdfAtom, SdfDocument, SdfError, SdfRecord, SdfVersion, StateError,
 };
 use std::fmt;
 
@@ -25,11 +25,18 @@ impl ValidatedChemicalState {
         ordinal: usize,
     ) -> Result<Self, NativeLigandError> {
         let document = parse_sdf_records(bytes, version).map_err(NativeLigandError::Parse)?;
+        Self::from_document(&document, ordinal)
+    }
+
+    pub(crate) fn from_document(
+        document: &SdfDocument,
+        ordinal: usize,
+    ) -> Result<Self, NativeLigandError> {
         let record = document
             .record(ordinal)
             .map_err(NativeLigandError::Selection)?;
         let bond_in_ring = validate(record)?;
-        let state = ChemicalState::from_sdf_record(&document, ordinal)
+        let state = ChemicalState::from_sdf_record(document, ordinal)
             .map_err(NativeLigandError::Selection)?;
         Ok(Self {
             state,
@@ -41,7 +48,7 @@ impl ValidatedChemicalState {
         &self.state
     }
 
-    pub(super) fn bond_in_ring(&self) -> &[bool] {
+    pub(crate) fn bond_in_ring(&self) -> &[bool] {
         &self.bond_in_ring
     }
 }

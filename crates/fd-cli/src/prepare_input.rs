@@ -1,7 +1,7 @@
 //! `ferrumdock prepare-input`: run an external preparation adapter through
 //! [`fd_chem::prep_adapter`] and keep its output only if it validates as an
-//! `fdmol-v1` manifest plus PDBQT of the requested role. FerrumDock never
-//! prepares, repairs or invents chemistry here.
+//! `fdmol-v1` manifest plus PDBQT of the requested role. The opt-in native
+//! score path shares this input module and prepares its pair in memory.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -11,15 +11,18 @@ use std::time::Duration;
 
 use fd_chem::gateway::{
     detect_input_format, parse_pdb_raw_records, parse_sdf_v2000, parse_sdf_v3000, parse_xyz,
-    InputFormat, PdbDialect,
+    InputFormat, PdbDialect, SdfVersion,
 };
 use fd_chem::manifest::parse_manifest;
+use fd_chem::native_preparation::{
+    prepare_native_ligand, prepare_native_receptor, NativeAtomRecord, MAX_NATIVE_SOURCE_BYTES,
+};
 use fd_chem::prep_adapter::{
     ExternalPrepAdapter, PrepAdapterConfig, PrepAdapterError, PrepRequest, OUTPUT_MANIFEST_NAME,
 };
-use fd_chem::MoleculeRole;
+use fd_chem::{MoleculeRole, PreparedMolecule};
 
-use crate::inspect_input::read_bounded_file;
+use crate::inspect_input::{read_bounded, read_bounded_file};
 use crate::manifest::json_escape;
 
 type CliResult = Result<(), (u8, String)>;
@@ -28,6 +31,52 @@ const DEFAULT_TIMEOUT_SECS: u64 = 600;
 
 fn usage_err(message: impl Into<String>) -> (u8, String) {
     (2, message.into())
+}
+
+type NativeMolecule = PreparedMolecule<NativeAtomRecord>;
+
+pub(crate) fn load_native_score_pair(
+    receptor_path: &str,
+    ligand_path: &str,
+) -> Result<(NativeMolecule, NativeMolecule), (u8, String)> {
+    let receptor = read_native_source(receptor_path)?;
+    let ligand = read_native_source(ligand_path)?;
+    let format = |path: &str, bytes: &[u8]| {
+        detect_input_format(Path::new(path), bytes)
+            .map(|detection| detection.format)
+            .map_err(|error| usage_err(format!("{path}: {error}")))
+    };
+    if format(receptor_path, &receptor)? != InputFormat::Pdb {
+        return Err(usage_err("--native requires a PDB receptor"));
+    }
+    let version = match format(ligand_path, &ligand)? {
+        InputFormat::SdfV2000 => SdfVersion::V2000,
+        InputFormat::SdfV3000 => SdfVersion::V3000,
+        _ => return Err(usage_err("--native requires an SDF ligand")),
+    };
+    let receptor = prepare_native_receptor(&receptor)
+        .map_err(|error| usage_err(format!("{receptor_path}: {error}")))?;
+    let ligand = prepare_native_ligand(&ligand, version)
+        .map_err(|error| usage_err(format!("{ligand_path}: {error}")))?;
+    Ok((receptor, ligand))
+}
+
+fn read_native_source(path: &str) -> Result<Vec<u8>, (u8, String)> {
+    let io_error = |error: std::io::Error| (1, format!("cannot read {path}: {error}"));
+    let canonical = Path::new(path).canonicalize().map_err(io_error)?;
+    let regular_file_required = || {
+        usage_err(format!(
+            "{path}: native preparation requires a regular file"
+        ))
+    };
+    if !canonical.metadata().map_err(io_error)?.is_file() {
+        return Err(regular_file_required());
+    }
+    let file = open_nofollow(&canonical).map_err(io_error)?;
+    if !file.metadata().map_err(io_error)?.is_file() {
+        return Err(regular_file_required());
+    }
+    read_bounded(file, MAX_NATIVE_SOURCE_BYTES, path)
 }
 
 struct Args {

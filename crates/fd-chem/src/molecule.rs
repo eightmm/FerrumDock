@@ -1,9 +1,8 @@
-//! Pairing of a parsed PDBQT document with its authoritative covalent graph.
+//! Prepared molecules and the validated PDBQT plus manifest importer.
 //!
 //! A [`PreparedMolecule`] is produced only after identity, graph, torsion tree,
-//! hydrogen and typing checks all pass. No bond, hydrogen, charge or
-//! aromaticity is inferred, and valence is not checked: the completeness of the
-//! declared graph (including `explicit-all` hydrogens) is the preparer's claim.
+//! hydrogen and typing checks all pass. For PDBQT plus manifest inputs the
+//! declared graph and hydrogen state are the external preparer's claim.
 
 use crate::document::{
     parse_ligand_pdbqt, parse_receptor_pdbqt, PdbqtBranch, RawPdbqtLigand, RawPdbqtReceptor,
@@ -64,8 +63,8 @@ pub struct Bond {
 
 /// One atom with retained input identity.
 #[derive(Clone, Debug, PartialEq)]
-pub struct PreparedAtom {
-    pub raw: RawPdbqtAtom,
+pub struct PreparedAtom<Record = RawPdbqtAtom> {
+    pub raw: Record,
     pub element: Element,
     pub formal_charge: Option<i8>,
     pub isotope: Option<u16>,
@@ -79,10 +78,10 @@ pub struct PreparedAtom {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct PreparedMolecule {
+pub struct PreparedMolecule<Record = RawPdbqtAtom> {
     pub provenance: PreparationProvenance,
-    /// Exact PDBQT input order.
-    pub atoms: Vec<PreparedAtom>,
+    /// Exact input atom order.
+    pub atoms: Vec<PreparedAtom<Record>>,
     pub serial_to_index: BTreeMap<u32, usize>,
     pub remarks: Vec<String>,
     pub bonds: Vec<Bond>,
@@ -90,7 +89,7 @@ pub struct PreparedMolecule {
     pub root_atom_indices: Vec<usize>,
     /// Number of pose torsions: `branches.len()`.
     pub active_torsion_count: usize,
-    /// The PDBQT `TORSDOF`; `None` for a rigid receptor, which has no record.
+    /// The PDBQT `TORSDOF`; `None` when the source has no such record.
     pub reported_torsdof: Option<usize>,
     /// `0.5 * sum atom_rotors(i)` over heavy atoms (specification section 6).
     pub vina_effective_torsions: f64,
@@ -100,7 +99,18 @@ pub struct PreparedMolecule {
     pub bonded_exclusions: BTreeMap<(usize, usize), u8>,
 }
 
-impl PreparedMolecule {
+/// Coordinates of a retained source atom in the prepared reference frame.
+pub trait PreparedAtomCoordinates {
+    fn position_angstrom(&self) -> Vec3;
+}
+
+impl PreparedAtomCoordinates for RawPdbqtAtom {
+    fn position_angstrom(&self) -> Vec3 {
+        self.position_angstrom
+    }
+}
+
+impl<Record: PreparedAtomCoordinates> PreparedMolecule<Record> {
     /// Ligand pose kinematics over all atoms in prepared order.
     ///
     /// The fixed anchor `c0` is the unweighted centroid of the **heavy** atoms
@@ -112,7 +122,11 @@ impl PreparedMolecule {
         if self.provenance.role == MoleculeRole::Receptor {
             return Err(PrepareError::ReceptorKinematics);
         }
-        let coords: Vec<_> = self.atoms.iter().map(|a| a.raw.position_angstrom).collect();
+        let coords: Vec<_> = self
+            .atoms
+            .iter()
+            .map(|a| a.raw.position_angstrom())
+            .collect();
         let pivot = self.root_heavy_centroid()?;
         let joints = self
             .branches
@@ -151,7 +165,7 @@ impl PreparedMolecule {
             .iter()
             .map(|&index| &self.atoms[index])
             .filter(|atom| atom.element != Element::H)
-            .map(|atom| atom.raw.position_angstrom)
+            .map(|atom| atom.raw.position_angstrom())
             .collect();
         if heavy.is_empty() {
             return Err(invalid("root fragment has no heavy atom"));
@@ -198,8 +212,8 @@ impl PreparedMolecule {
 /// their prepared chemistry under the Vina profile. Coordinates are the
 /// prepared input coordinates.
 pub fn build_molecular_system(
-    receptor: &PreparedMolecule,
-    ligand: &PreparedMolecule,
+    receptor: &PreparedMolecule<impl PreparedAtomCoordinates>,
+    ligand: &PreparedMolecule<impl PreparedAtomCoordinates>,
     search_box: SearchBox,
     scorer: VinaPairScorer,
 ) -> Result<MolecularSystem, PrepareError> {
@@ -217,17 +231,17 @@ pub fn build_molecular_system(
 /// [`VinaPairScorer::for_profile`]`(profile)`; other weights are rejected
 /// rather than mixed with that profile's radii and shapes.
 pub fn build_molecular_system_with_profile(
-    receptor: &PreparedMolecule,
-    ligand: &PreparedMolecule,
+    receptor: &PreparedMolecule<impl PreparedAtomCoordinates>,
+    ligand: &PreparedMolecule<impl PreparedAtomCoordinates>,
     search_box: SearchBox,
     scorer: VinaPairScorer,
     profile: ScoringProfileId,
 ) -> Result<MolecularSystem, PrepareError> {
-    for (molecule, expected) in [
-        (receptor, MoleculeRole::Receptor),
-        (ligand, MoleculeRole::Ligand),
+    for (actual, expected) in [
+        (receptor.provenance.role, MoleculeRole::Receptor),
+        (ligand.provenance.role, MoleculeRole::Ligand),
     ] {
-        if molecule.provenance.role != expected {
+        if actual != expected {
             return Err(PrepareError::RoleMismatch { expected });
         }
     }
@@ -242,7 +256,7 @@ pub fn build_molecular_system_with_profile(
         .into_iter()
         .map(|(index, kind)| {
             Ok((
-                receptor.atoms[index].raw.position_angstrom,
+                receptor.atoms[index].raw.position_angstrom(),
                 template((index, kind))?,
             ))
         })
@@ -859,7 +873,7 @@ fn prepare_from_bytes(
     )?;
 
     check_torsion_tree(
-        &raw_atoms,
+        |index| raw_atoms[index].serial,
         &adjacency,
         &bonds,
         &bond_by_pair,
@@ -901,7 +915,11 @@ fn prepare_from_bytes(
         }
     }
 
-    let vina_effective_torsions = effective_torsions(&raw_atoms, &adjacency, &bond_by_pair);
+    let vina_effective_torsions = effective_torsions(
+        |index| element(index) != Element::H,
+        &adjacency,
+        &bond_by_pair,
+    );
     let fragments = rigid_fragments(&adjacency, &bond_by_pair);
     let bonded_exclusions = bonded_exclusions(&adjacency, max_exclusions)?;
     let atoms = raw_atoms
@@ -945,7 +963,7 @@ fn prepare_from_bytes(
     })
 }
 
-fn ordered(a: usize, b: usize) -> (usize, usize) {
+pub(crate) fn ordered(a: usize, b: usize) -> (usize, usize) {
     (a.min(b), a.max(b))
 }
 
@@ -967,8 +985,8 @@ fn reachable(
     seen
 }
 
-fn check_torsion_tree(
-    atoms: &[RawPdbqtAtom],
+pub(crate) fn check_torsion_tree(
+    serial: impl Fn(usize) -> u32,
     adjacency: &[Vec<usize>],
     bonds: &[Bond],
     bond_by_pair: &BTreeMap<(usize, usize), bool>,
@@ -1002,15 +1020,15 @@ fn check_torsion_tree(
         .find(|bond| bond.rotatable && !axes.contains(&ordered(bond.atom_a, bond.atom_b)))
     {
         return Err(PrepareError::RotatableBondWithoutBranch(
-            atoms[bond.atom_a].serial,
-            atoms[bond.atom_b].serial,
+            serial(bond.atom_a),
+            serial(bond.atom_b),
         ));
     }
     if role == MoleculeRole::Ligand {
         let connected = reachable(adjacency, 0, |_, _| true);
-        if let Some(index) = (0..atoms.len()).find(|index| !connected.contains(index)) {
+        if let Some(index) = (0..adjacency.len()).find(|index| !connected.contains(index)) {
             return Err(PrepareError::DisconnectedLigand {
-                serial: atoms[index].serial,
+                serial: serial(index),
             });
         }
     }
@@ -1041,17 +1059,16 @@ fn check_torsion_tree(
     Ok(())
 }
 
-fn effective_torsions(
-    atoms: &[RawPdbqtAtom],
+pub(crate) fn effective_torsions(
+    heavy: impl Fn(usize) -> bool,
     adjacency: &[Vec<usize>],
     bond_by_pair: &BTreeMap<(usize, usize), bool>,
 ) -> f64 {
-    let heavy = |index: usize| atoms[index].ad_type.element() != Element::H;
     let heavy_degree: Vec<usize> = adjacency
         .iter()
         .map(|neighbors| neighbors.iter().filter(|&&next| heavy(next)).count())
         .collect();
-    let rotors: usize = (0..atoms.len())
+    let rotors: usize = (0..adjacency.len())
         .filter(|&i| heavy(i))
         .map(|i| {
             adjacency[i]
@@ -1067,7 +1084,7 @@ fn effective_torsions(
     0.5 * rotors as f64
 }
 
-fn rigid_fragments(
+pub(crate) fn rigid_fragments(
     adjacency: &[Vec<usize>],
     bond_by_pair: &BTreeMap<(usize, usize), bool>,
 ) -> Vec<usize> {
@@ -1087,7 +1104,7 @@ fn rigid_fragments(
     fragments.into_iter().flatten().collect()
 }
 
-fn bonded_exclusions(
+pub(crate) fn bonded_exclusions(
     adjacency: &[Vec<usize>],
     limit: Option<usize>,
 ) -> Result<BTreeMap<(usize, usize), u8>, PrepareError> {

@@ -54,49 +54,70 @@ pub fn assign_xs_types(
     if hydrogen_policy == HydrogenPolicy::Unknown {
         return Err(TypingError::NeedsHydrogenState);
     }
-    let mut has_hetero = vec![false; ad_types.len()];
-    let mut has_donor_hydrogen = vec![false; ad_types.len()];
+    let roles: Vec<_> = ad_types
+        .iter()
+        .map(|&ad_type| XsTypingRole {
+            element: ad_type.element(),
+            acceptor: matches!(ad_type, AdAtomType::NA | AdAtomType::OA),
+            donor_hydrogen: ad_type == AdAtomType::HD,
+        })
+        .collect();
+    assign_xs_from_roles(&roles, bonds)
+}
+
+pub(crate) struct XsTypingRole {
+    pub element: Element,
+    pub acceptor: bool,
+    pub donor_hydrogen: bool,
+}
+
+pub(crate) fn assign_xs_from_roles(
+    roles: &[XsTypingRole],
+    bonds: &[Bond],
+) -> Result<Vec<Option<XsAtomType>>, TypingError> {
+    let mut has_hetero = vec![false; roles.len()];
+    let mut has_donor_hydrogen = vec![false; roles.len()];
     for bond in bonds {
         let (a, b) = (bond.atom_a, bond.atom_b);
-        if a == b || a >= ad_types.len() || b >= ad_types.len() {
+        if a == b || a >= roles.len() || b >= roles.len() {
             return Err(TypingError::InvalidBond {
                 atom_a: a,
                 atom_b: b,
             });
         }
-        for (atom, neighbor) in [(a, ad_types[b]), (b, ad_types[a])] {
-            has_hetero[atom] |= !matches!(neighbor.element(), Element::C | Element::H);
-            has_donor_hydrogen[atom] |= neighbor == AdAtomType::HD;
+        for (atom, neighbor) in [(a, &roles[b]), (b, &roles[a])] {
+            has_hetero[atom] |= !matches!(neighbor.element, Element::C | Element::H);
+            has_donor_hydrogen[atom] |= neighbor.donor_hydrogen;
         }
     }
-    let assigned = ad_types.iter().enumerate().map(|(index, kind)| {
+    let assigned = roles.iter().enumerate().map(|(index, role)| {
         let donor = has_donor_hydrogen[index];
-        let pick = |with: XsAtomType, without: XsAtomType| if donor { with } else { without };
-        Some(match kind {
-            AdAtomType::C | AdAtomType::A => {
-                if has_hetero[index] {
-                    XsAtomType::CP
-                } else {
-                    XsAtomType::CH
-                }
-            }
-            AdAtomType::N => pick(XsAtomType::ND, XsAtomType::NP),
-            AdAtomType::NA => pick(XsAtomType::NDA, XsAtomType::NA),
-            AdAtomType::O => pick(XsAtomType::OD, XsAtomType::OP),
-            AdAtomType::OA => pick(XsAtomType::ODA, XsAtomType::OA),
-            AdAtomType::S | AdAtomType::SA => XsAtomType::SP,
-            AdAtomType::P => XsAtomType::PP,
-            AdAtomType::F => XsAtomType::FH,
-            AdAtomType::Cl => XsAtomType::ClH,
-            AdAtomType::Br => XsAtomType::BrH,
-            AdAtomType::I => XsAtomType::IH,
-            AdAtomType::Si => XsAtomType::Si,
-            AdAtomType::At => XsAtomType::At,
-            AdAtomType::Mg | AdAtomType::Mn | AdAtomType::Zn | AdAtomType::Ca | AdAtomType::Fe => {
-                XsAtomType::MetD
-            }
-            AdAtomType::H | AdAtomType::HD => return None,
+        let pick = |with, without| if donor { with } else { without };
+        Some(match role.element {
+            Element::C => pick_carbon(has_hetero[index]),
+            Element::N if role.acceptor => pick(XsAtomType::NDA, XsAtomType::NA),
+            Element::N => pick(XsAtomType::ND, XsAtomType::NP),
+            Element::O if role.acceptor => pick(XsAtomType::ODA, XsAtomType::OA),
+            Element::O => pick(XsAtomType::OD, XsAtomType::OP),
+            Element::S => XsAtomType::SP,
+            Element::P => XsAtomType::PP,
+            Element::F => XsAtomType::FH,
+            Element::Cl => XsAtomType::ClH,
+            Element::Br => XsAtomType::BrH,
+            Element::I => XsAtomType::IH,
+            Element::Si => XsAtomType::Si,
+            Element::At => XsAtomType::At,
+            Element::Mg | Element::Mn | Element::Zn | Element::Ca | Element::Fe => XsAtomType::MetD,
+            Element::H => return None,
         })
     });
     Ok(assigned.collect())
+}
+
+fn pick_carbon(has_hetero: bool) -> XsAtomType {
+    if has_hetero {
+        XsAtomType::CP
+    } else {
+        XsAtomType::CH
+    }
 }
