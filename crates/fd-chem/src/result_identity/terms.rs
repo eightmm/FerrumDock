@@ -151,14 +151,25 @@ const FERRUM_PHYSICAL: &[ScoreTermDefinition] = &[
     energy("reported_score"),
 ];
 
-const FERRUM_S1: &[ScoreTermDefinition] = &[
+const FERRUM_S1_COMMON: &[ScoreTermDefinition] = &[
     energy("interaction_hydrophobic"),
     energy("interaction_hydrogen_bond"),
     energy("interaction_screened_formal_charge"),
     energy("ferrum_interaction_score").optional(),
+];
+
+const FERRUM_S1_UNSUPPORTED: &[ScoreTermDefinition] = &[
     energy("pi_stacking").availability(Unsupported),
     energy("cation_pi").availability(Unsupported),
     energy("halogen_bond").availability(Unsupported),
+    energy("metal_coordination").availability(Unsupported),
+    energy("torsion_strain").availability(Unsupported),
+];
+
+const FERRUM_S2_EXTRA: &[ScoreTermDefinition] = &[
+    energy("pi_stacking"),
+    energy("cation_pi"),
+    energy("halogen_bond"),
     energy("metal_coordination").availability(Unsupported),
     energy("torsion_strain").availability(Unsupported),
 ];
@@ -170,11 +181,12 @@ pub fn score_term_registry(
     mode: EvaluationMode,
 ) -> Result<impl Iterator<Item = ScoreTermDefinition>, IdentityError> {
     use EvaluationMode::{Direct, Grid, ImportedAutoGrid};
-    let (base, extra) = match (profile, mode) {
-        ("vina" | "vinardo", Direct | Grid) => (VINA, &[][..]),
-        ("ad4", Direct | Grid | ImportedAutoGrid) => (AD4, AD4_INTER),
-        ("ferrum-s0", Direct) => (FERRUM_PHYSICAL, &[][..]),
-        ("ferrum-s1", Direct) => (FERRUM_PHYSICAL, FERRUM_S1),
+    let (base, extra, ferrum) = match (profile, mode) {
+        ("vina" | "vinardo", Direct | Grid) => (VINA, &[][..], &[][..]),
+        ("ad4", Direct | Grid | ImportedAutoGrid) => (AD4, AD4_INTER, &[][..]),
+        ("ferrum-s0", Direct) => (FERRUM_PHYSICAL, &[][..], &[][..]),
+        ("ferrum-s1", Direct) => (FERRUM_PHYSICAL, FERRUM_S1_COMMON, FERRUM_S1_UNSUPPORTED),
+        ("ferrum-s2", Direct) => (FERRUM_PHYSICAL, FERRUM_S1_COMMON, FERRUM_S2_EXTRA),
         _ => {
             return Err(IdentityError::Invalid(
                 "unregistered score profile or evaluation mode",
@@ -198,7 +210,7 @@ pub fn score_term_registry(
             term
         }
     });
-    Ok(base.chain(extra))
+    Ok(base.chain(extra).chain(ferrum.iter().copied()))
 }
 
 pub(super) fn validate_scale(

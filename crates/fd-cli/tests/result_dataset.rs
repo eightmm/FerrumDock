@@ -1,10 +1,15 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Arc;
 
-use arrow_array::{Array, BinaryArray, Float64Array, ListArray, UInt64Array};
+use arrow_array::{
+    Array, ArrayRef, BinaryArray, Float64Array, ListArray, RecordBatch, StringArray, UInt64Array,
+};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use parquet::arrow::ProjectionMask;
+use parquet::arrow::{ArrowWriter, ProjectionMask};
+use parquet::basic::{Compression, ZstdLevel};
+use parquet::file::properties::WriterProperties;
 
 fn invoke(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
@@ -51,6 +56,43 @@ fn open(path: &Path) -> ParquetRecordBatchReaderBuilder<fs::File> {
     ParquetRecordBatchReaderBuilder::try_new(fs::File::open(path).unwrap()).unwrap()
 }
 
+const PREVIEW_1: &str = "fd-single-dock-parquet-preview-1";
+const PREVIEW_2: &str = "fd-single-dock-parquet-preview-2";
+
+fn expected_fingerprint(version: &str, table: &str) -> String {
+    let signature = include_str!("../src/result_dataset/preview.schema")
+        .lines()
+        .chain(include_str!("../src/result_dataset/mixed.schema").lines())
+        .find(|line| line.split_once(' ').unwrap().0 == table)
+        .unwrap();
+    let framed: Vec<_> = ["fd-preview/schema", version, signature]
+        .into_iter()
+        .flat_map(|value| {
+            (value.len() as u64)
+                .to_le_bytes()
+                .into_iter()
+                .chain(value.bytes())
+        })
+        .collect();
+    fd_chem::sha256_hex(&framed)
+}
+
+fn preview_1_accepts_pose_metadata(schema: &arrow_schema::Schema) -> bool {
+    let meta = schema.metadata();
+    meta.get("fd.schema").map(String::as_str) == Some(PREVIEW_1)
+        && meta.get("fd.schema_sha256") == Some(&expected_fingerprint(PREVIEW_1, "poses"))
+}
+
+fn encode_table(batch: &RecordBatch) -> Vec<u8> {
+    let props = WriterProperties::builder()
+        .set_compression(Compression::ZSTD(ZstdLevel::try_new(3).unwrap()))
+        .set_dictionary_enabled(false)
+        .build();
+    let mut writer = ArrowWriter::try_new(Vec::new(), batch.schema(), Some(props)).unwrap();
+    writer.write(batch).unwrap();
+    writer.into_inner().unwrap()
+}
+
 #[test]
 fn native_parquet_preserves_geometry_sources_ranks_and_rejects_corruption() {
     let root = std::env::temp_dir().join(format!("fd-parquet-{}-success", std::process::id()));
@@ -64,6 +106,7 @@ fn native_parquet_preserves_geometry_sources_ranks_and_rejects_corruption() {
     );
     let chunk = preview.join("chunks/000000");
     let poses = open(&chunk.join("poses.parquet"));
+    assert!(preview_1_accepts_pose_metadata(poses.schema()));
     let projection = ProjectionMask::roots(
         poses.parquet_schema(),
         ["rank", "coordinates_xyz", "reported_score"]
@@ -131,7 +174,10 @@ fn native_parquet_preserves_geometry_sources_ranks_and_rejects_corruption() {
         }
     }
     let inspect = || invoke(&["inspect-results", preview.to_str().unwrap()]);
-    assert!(inspect().status.success());
+    let inspected = inspect();
+    assert!(inspected.status.success());
+    assert!(String::from_utf8_lossy(&inspected.stdout).contains("fd-single-dock-parquet-preview-1"));
+    assert!(!chunk.join("scientific.parquet").exists());
     let valid = invoke(&["validate-results", preview.to_str().unwrap()]);
     assert!(
         valid.status.success(),
@@ -237,5 +283,196 @@ fn no_pose_task_has_schema_correct_empty_pose_file() {
     let poses = open(&preview.join("chunks/000000/poses.parquet"));
     assert!(poses.schema().index_of("coordinates_xyz").is_ok());
     assert_eq!(poses.metadata().file_metadata().num_rows(), 0);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn mixed_parquet_rescore_replays_final_scores_and_validates_separate_search_ranks() {
+    let root = std::env::temp_dir().join(format!("fd-parquet-{}-mixed", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let preview = root.join("preview");
+    let native = root.join("legacy");
+    let fixture =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/pdb_complexes/1stp");
+    let args = [
+        "dock",
+        "--receptor",
+        fixture.join("receptor.fdmol").to_str().unwrap(),
+        "--ligand",
+        fixture.join("ligand.fdmol").to_str().unwrap(),
+        "--box-json",
+        fixture.join("box.json").to_str().unwrap(),
+        "--seed",
+        "2",
+        "--exhaustiveness",
+        "3",
+        "--mc-steps",
+        "2",
+        "--local-evals",
+        "48",
+        "--spacing",
+        "1",
+        "--cpu-threads",
+        "1",
+        "--num-modes",
+        "3",
+        "--out-dir",
+        native.to_str().unwrap(),
+        "--parquet-dir",
+        preview.to_str().unwrap(),
+        "--refine-direct",
+        "rescore",
+        "--refine-scoring",
+        "ferrum-s0",
+    ]
+    .map(str::to_owned);
+    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    let run = invoke(&args);
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let chunk = preview.join("chunks/000000");
+    for table in ["molecules", "conformers", "tasks", "poses", "scientific"] {
+        let builder = open(&chunk.join(format!("{table}.parquet")));
+        let metadata = builder.schema().metadata();
+        assert_eq!(metadata["fd.schema"], PREVIEW_2, "{table}");
+        assert_eq!(
+            metadata["fd.schema_sha256"],
+            expected_fingerprint(PREVIEW_2, table),
+            "{table}",
+        );
+    }
+    let pose_path = chunk.join("poses.parquet");
+    let pose_reader = open(&pose_path);
+    let pose_schema = pose_reader.schema().clone();
+    assert!(!preview_1_accepts_pose_metadata(&pose_schema));
+    let pose_batch = pose_reader.build().unwrap().next().unwrap().unwrap();
+    let path = chunk.join("scientific.parquet");
+    let builder = open(&path);
+    let schema = builder.schema().clone();
+    let batch = builder.build().unwrap().next().unwrap().unwrap();
+    assert_eq!(batch.num_rows(), 3);
+    let ranks = batch
+        .column_by_name("search_rank")
+        .unwrap()
+        .as_any()
+        .downcast_ref::<UInt64Array>()
+        .unwrap();
+    assert!(ranks.values().iter().copied().ne(1..=3));
+    let manifest_path = preview.join("manifest.json");
+    let manifest = fs::read_to_string(&manifest_path).unwrap();
+    assert!(manifest.contains("fd-single-dock-parquet-preview-2"));
+    let original = fs::read(&path).unwrap();
+    let validate = || invoke(&["validate-results", preview.to_str().unwrap()]);
+    let valid = validate();
+    assert!(
+        valid.status.success(),
+        "{}",
+        String::from_utf8_lossy(&valid.stderr)
+    );
+    assert_eq!(invoke(&args).status.code(), Some(2));
+    assert_eq!(fs::read(&path).unwrap(), original);
+    assert_eq!(fs::read_to_string(&manifest_path).unwrap(), manifest);
+
+    for suffix in ["tsv", "sdf", "pdbqt"] {
+        let out = root.join(format!("mixed.{suffix}"));
+        let exported = invoke(&[
+            "export",
+            preview.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ]);
+        assert!(
+            exported.status.success(),
+            "{}",
+            String::from_utf8_lossy(&exported.stderr)
+        );
+        let text = fs::read_to_string(&out).unwrap();
+        assert!(text.contains("ferrum-s0-eff-ff-2.2-v1"));
+        if suffix == "tsv" {
+            assert!(text.contains("grid_search_objective"));
+            assert!(text.contains("\tvina\t"));
+        }
+        assert!(!text.contains("REMARK VINA RESULT:"));
+    }
+
+    let descriptor = |bytes: &[u8]| {
+        format!(
+            r#""bytes":{},"sha256":"{}""#,
+            bytes.len(),
+            fd_chem::sha256_hex(bytes),
+        )
+    };
+    let original_poses = fs::read(&pose_path).unwrap();
+    for (key, legacy_value) in [
+        ("fd.schema", PREVIEW_1.to_owned()),
+        ("fd.schema_sha256", expected_fingerprint(PREVIEW_1, "poses")),
+    ] {
+        let mut metadata = pose_schema.metadata().clone();
+        metadata.insert(key.into(), legacy_value);
+        let changed = RecordBatch::try_new(
+            Arc::new(pose_schema.as_ref().clone().with_metadata(metadata)),
+            pose_batch.columns().to_vec(),
+        )
+        .unwrap();
+        let bytes = encode_table(&changed);
+        fs::write(&pose_path, &bytes).unwrap();
+        fs::write(
+            &manifest_path,
+            manifest.replace(&descriptor(&original_poses), &descriptor(&bytes)),
+        )
+        .unwrap();
+        let invalid = validate();
+        assert!(!invalid.status.success(), "{key}");
+        assert!(
+            String::from_utf8_lossy(&invalid.stderr)
+                .contains(&format!("poses metadata mismatch: {key}")),
+            "{}",
+            String::from_utf8_lossy(&invalid.stderr),
+        );
+    }
+    fs::write(&pose_path, &original_poses).unwrap();
+    for (field, changed, error) in [
+        (
+            "search_rank",
+            Arc::new(UInt64Array::from(vec![1, 1, 1])) as ArrayRef,
+            "inconsistent before or after rank",
+        ),
+        (
+            "search_geometry_id",
+            Arc::new(StringArray::from(vec!["wrong"; 3])) as ArrayRef,
+            "inconsistent search_geometry_id",
+        ),
+        (
+            "final_comparison_group_id",
+            Arc::new(StringArray::from(vec!["wrong"; 3])) as ArrayRef,
+            "inconsistent final_comparison_group_id",
+        ),
+        (
+            "inter_lj_repulsive",
+            Arc::new(Float64Array::from(vec![123.0; 3])) as ArrayRef,
+            "differs from independent CPU FP64 replay",
+        ),
+    ] {
+        let mut columns = batch.columns().to_vec();
+        columns[schema.index_of(field).unwrap()] = changed;
+        let changed = RecordBatch::try_new(schema.clone(), columns).unwrap();
+        let bytes = encode_table(&changed);
+        fs::write(&path, &bytes).unwrap();
+        fs::write(
+            &manifest_path,
+            manifest.replace(&descriptor(&original), &descriptor(&bytes)),
+        )
+        .unwrap();
+        let invalid = validate();
+        assert!(!invalid.status.success(), "{field}");
+        assert!(
+            String::from_utf8_lossy(&invalid.stderr).contains(error),
+            "{field}: {}",
+            String::from_utf8_lossy(&invalid.stderr)
+        );
+    }
     fs::remove_dir_all(root).unwrap();
 }

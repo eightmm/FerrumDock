@@ -63,6 +63,7 @@ pub(in crate::result_dataset) struct Table {
 }
 
 pub(in crate::result_dataset) struct Dataset {
+    pub schema: String,
     pub run_id: String,
     pub status: String,
     pub tables: Vec<Table>,
@@ -81,7 +82,8 @@ pub(in crate::result_dataset) fn open(path: &Path) -> Result<Dataset> {
         Parser::new(std::str::from_utf8(&bytes)?).parse_document()?,
         "manifest",
     )?;
-    if take_string(&mut fields, "schema")? != SCHEMA
+    let schema = take_string(&mut fields, "schema")?;
+    if !matches!(schema.as_str(), SCHEMA | MIXED_SCHEMA)
         || take_string(&mut fields, "chunk_id")? != CHUNK
     {
         return Err("unsupported result schema or chunk".into());
@@ -95,8 +97,9 @@ pub(in crate::result_dataset) fn open(path: &Path) -> Result<Dataset> {
         return Err("tables must be an array".into());
     };
     reject_unknown(&fields, "manifest")?;
-    if entries.len() != TABLES.len() {
-        return Err("expected four table descriptors".into());
+    let mixed = schema == MIXED_SCHEMA;
+    if entries.len() != TABLES.len() + usize::from(mixed) {
+        return Err("unexpected result table count".into());
     }
     let mut tables = Vec::new();
     let mut kinds = BTreeSet::new();
@@ -107,7 +110,7 @@ pub(in crate::result_dataset) fn open(path: &Path) -> Result<Dataset> {
         let length = u64::from(take_serial(&mut fields, "bytes")?);
         let hash = take_string(&mut fields, "sha256")?;
         reject_unknown(&fields, "table descriptor")?;
-        if !TABLES.contains(&kind.as_str())
+        if !(TABLES.contains(&kind.as_str()) || (mixed && kind == mixed::TABLE))
             || !kinds.insert(kind.clone())
             || !digest(&hash)
             || !(12..=MAX_FILE_BYTES).contains(&length)
@@ -117,7 +120,9 @@ pub(in crate::result_dataset) fn open(path: &Path) -> Result<Dataset> {
         let count_valid = match kind.as_str() {
             "molecules" | "conformers" => rows == 2,
             "tasks" => rows == 1,
-            "poses" => rows <= MAX_POSE_ATOMS && (rows == 0) == (status == "no_valid_pose"),
+            "poses" | mixed::TABLE => {
+                rows <= MAX_POSE_ATOMS && (rows == 0) == (status == "no_valid_pose")
+            }
             _ => false,
         };
         if !count_valid {
@@ -131,10 +136,10 @@ pub(in crate::result_dataset) fn open(path: &Path) -> Result<Dataset> {
         }
         limits::preflight(&bytes, rows)?;
         let reader = ParquetRecordBatchReaderBuilder::try_new(Bytes::from(bytes))?;
-        let fingerprint = schema::fingerprint(&kind, reader.schema().fields())?;
+        let fingerprint = schema::fingerprint(&schema, &kind, reader.schema().fields())?;
         let meta = reader.schema().metadata();
         for (key, value) in [
-            ("fd.schema", SCHEMA),
+            ("fd.schema", schema.as_str()),
             ("fd.schema_sha256", &fingerprint),
             ("fd.table", &kind),
             ("fd.run_id", &run_id),
@@ -149,6 +154,7 @@ pub(in crate::result_dataset) fn open(path: &Path) -> Result<Dataset> {
         tables.push(Table { kind, rows, reader });
     }
     Ok(Dataset {
+        schema,
         run_id,
         status,
         tables,
@@ -158,8 +164,8 @@ pub(in crate::result_dataset) fn open(path: &Path) -> Result<Dataset> {
 pub(crate) fn inspect(path: &Path) -> Result<String> {
     let d = open(path)?;
     let mut summary = format!(
-        "schema = {SCHEMA}\nrun_id = {}\nstatus = {}\nfile_integrity = verified",
-        d.run_id, d.status
+        "schema = {}\nrun_id = {}\nstatus = {}\nfile_integrity = verified",
+        d.schema, d.run_id, d.status
     );
     for table in d.tables {
         write!(

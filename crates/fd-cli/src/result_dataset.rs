@@ -3,6 +3,7 @@
 
 mod export;
 mod limits;
+mod mixed;
 mod publication;
 mod reader;
 mod schema;
@@ -34,6 +35,7 @@ use crate::manifest::{json_escape, PoseRefinementRecord, RunManifestInput};
 use crate::writer::{bond_source_label, hydrogen_policy_label, PoseOutputRecord};
 
 const SCHEMA: &str = "fd-single-dock-parquet-preview-1";
+const MIXED_SCHEMA: &str = "fd-single-dock-parquet-preview-2";
 const CHUNK: &str = "000000";
 const MAX_INPUT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_POSE_ATOMS: usize = 256 * 1024;
@@ -48,7 +50,12 @@ pub(super) fn check_size(
     r: &PreparedSnapshot,
     l: &PreparedSnapshot,
     modes: usize,
+    mixed_profile: bool,
 ) -> std::result::Result<(), (u8, String)> {
+    if mixed_profile {
+        mixed::check_capacity(&r.molecule, &l.molecule, modes)
+            .map_err(|error| (2, error.to_string()))?;
+    }
     let inputs = [
         r.manifest_bytes.len(),
         r.pdbqt_bytes.len(),
@@ -168,15 +175,15 @@ fn xyz(coords: impl Iterator<Item = Vec3>, lengths: Vec<usize>) -> Result<Column
     list("coordinates_xyz", Arc::new(values), lengths)
 }
 
-fn record(table: &str, run_id: &str, cols: Vec<Column>) -> Result<RecordBatch> {
+fn record(version: &str, table: &str, run_id: &str, cols: Vec<Column>) -> Result<RecordBatch> {
     let (fields, data): (Vec<_>, Vec<_>) = cols.into_iter().unzip();
     let schema = Schema::new(fields);
     let meta = HashMap::from([
         (
             "fd.schema_sha256".into(),
-            schema::fingerprint(table, schema.fields())?,
+            schema::fingerprint(version, table, schema.fields())?,
         ),
-        ("fd.schema".into(), SCHEMA.into()),
+        ("fd.schema".into(), version.into()),
         ("fd.table".into(), table.into()),
         ("fd.run_id".into(), run_id.into()),
         ("fd.chunk_id".into(), CHUNK.into()),
@@ -233,7 +240,7 @@ impl<'a> Catalog<'a> {
         }
     }
 
-    fn molecule(&self, run_id: &str) -> Result<RecordBatch> {
+    fn molecule(&self, version: &str, run_id: &str) -> Result<RecordBatch> {
         let m = self.mol;
         let atoms = &m.atoms;
         let strings = |name, vals: Vec<&str>| column(name, false, StringArray::from(vals));
@@ -316,6 +323,7 @@ impl<'a> Catalog<'a> {
         ]);
         let provenance = &m.provenance;
         record(
+            version,
             "molecules",
             run_id,
             vec![
@@ -343,9 +351,10 @@ impl<'a> Catalog<'a> {
         )
     }
 
-    fn geometry(&self, run_id: &str, frame: &str) -> Result<RecordBatch> {
+    fn geometry(&self, version: &str, run_id: &str, frame: &str) -> Result<RecordBatch> {
         let atoms = &self.mol.atoms;
         record(
+            version,
             "conformers",
             run_id,
             vec![
@@ -368,6 +377,7 @@ impl<'a> Catalog<'a> {
 }
 
 fn task(
+    version: &str,
     run: &RunManifestInput,
     manifest_text: &str,
     run_id: &str,
@@ -376,6 +386,7 @@ fn task(
 ) -> Result<RecordBatch> {
     let e = &run.effort;
     record(
+        version,
         "tasks",
         run_id,
         vec![
@@ -433,6 +444,7 @@ fn task(
 }
 
 fn poses(
+    version: &str,
     run: &RunManifestInput,
     run_id: &str,
     frame: &str,
@@ -492,7 +504,12 @@ fn poses(
             p.iter().flat_map(|v| v.coords.iter().copied()),
             vec![3 * n; p.len()],
         )?,
-        repeated("scoring_profile", &run.scoring_profile),
+        repeated(
+            "scoring_profile",
+            run.refine_profile
+                .as_ref()
+                .map_or(run.scoring_profile.as_str(), |p| p.profile_id),
+        ),
         repeated("score_direction", "lower-is-better"),
         column(
             "evaluation_mode",
@@ -534,7 +551,7 @@ fn poses(
         );
         columns.push(column(name, true, scores));
     }
-    record("poses", run_id, columns)
+    record(version, "poses", run_id, columns)
 }
 
 fn write_table(path: &Path, kind: &str, batches: &[RecordBatch]) -> Result<String> {
@@ -583,6 +600,7 @@ pub(super) fn write_dataset(
     legacy: &str,
     rec: Source<'_>,
     lig: Source<'_>,
+    searched: &[fd_optim::mc_search::CandidatePose],
 ) -> Result<()> {
     let run_id = publication::random_id()?;
     let frame = identity(
@@ -604,30 +622,56 @@ pub(super) fn write_dataset(
     let write = |kind: &str, batches: Vec<RecordBatch>| {
         write_table(&chunk.join(format!("{kind}.parquet")), kind, &batches)
     };
-    let tables = [
+    let dataset_schema = if run.refine_profile.is_some() {
+        MIXED_SCHEMA
+    } else {
+        SCHEMA
+    };
+    let mut tables = vec![
         write(
             "molecules",
-            vec![receptor.molecule(&run_id)?, ligand.molecule(&run_id)?],
+            vec![
+                receptor.molecule(dataset_schema, &run_id)?,
+                ligand.molecule(dataset_schema, &run_id)?,
+            ],
         )?,
         write(
             "conformers",
             vec![
-                receptor.geometry(&run_id, &frame)?,
-                ligand.geometry(&run_id, &frame)?,
+                receptor.geometry(dataset_schema, &run_id, &frame)?,
+                ligand.geometry(dataset_schema, &run_id, &frame)?,
             ],
         )?,
         write(
             "tasks",
-            vec![task(run, legacy, &run_id, &receptor, &ligand)?],
+            vec![task(
+                dataset_schema,
+                run,
+                legacy,
+                &run_id,
+                &receptor,
+                &ligand,
+            )?],
         )?,
         write(
             "poses",
-            vec![poses(run, &run_id, &frame, &receptor, &ligand)?],
+            vec![poses(
+                dataset_schema,
+                run,
+                &run_id,
+                &frame,
+                &receptor,
+                &ligand,
+            )?],
         )?,
     ];
+    if dataset_schema == MIXED_SCHEMA {
+        let batch = mixed::record(run, searched, &run_id, &frame, &receptor, &ligand)?;
+        tables.push(write(mixed::TABLE, vec![batch])?);
+    }
     File::open(&chunk)?.sync_all()?;
     File::open(&chunks)?.sync_all()?;
-    let manifest=format!("{{\"schema\":\"{SCHEMA}\",\"run_id\":\"{run_id}\",\"chunk_id\":\"{CHUNK}\",\"status\":{},\"tables\":[{}]}}\n",json_escape(run.status.as_str()),tables.join(","));
+    let manifest=format!("{{\"schema\":\"{dataset_schema}\",\"run_id\":\"{run_id}\",\"chunk_id\":\"{CHUNK}\",\"status\":{},\"tables\":[{}]}}\n",json_escape(run.status.as_str()),tables.join(","));
     let temp = staging.path.join("manifest.json");
     let mut marker = OpenOptions::new()
         .create_new(true)
@@ -636,6 +680,9 @@ pub(super) fn write_dataset(
     marker.write_all(manifest.as_bytes())?;
     marker.sync_all()?;
     File::open(&staging.path)?.sync_all()?;
+    if dataset_schema == MIXED_SCHEMA {
+        validate(&staging.path)?;
+    }
     staging.publish(path)?;
     Ok(())
 }

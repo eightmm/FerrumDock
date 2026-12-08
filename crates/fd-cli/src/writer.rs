@@ -190,6 +190,7 @@ pub(crate) fn format_pdbqt_atom_line(
 pub(crate) struct DatasetPoseTag<'a> {
     pub pose_id: &'a str,
     pub metric: &'a str,
+    pub scoring_profile: Option<&'a str>,
 }
 
 #[derive(Clone, Copy)]
@@ -308,6 +309,10 @@ fn format_pdbqt(
         } else if let Some(tag) = dataset {
             let pose_id = dataset_pdbqt_value(tag.pose_id)?;
             let metric = dataset_pdbqt_value(tag.metric)?;
+            if let Some(profile) = tag.scoring_profile {
+                let profile = dataset_pdbqt_value(profile)?;
+                let _ = writeln!(out, "REMARK FERRUMDOCK SCORING_PROFILE={profile}");
+            }
             let _ = writeln!(
                 out,
                 "REMARK FERRUMDOCK POSE_ID={pose_id} RANK_SCOPE=0/final RMSD_METRIC={metric} RMSD_FROM_BEST_ANGSTROM={}",
@@ -1409,6 +1414,7 @@ mod tests {
         let pdbqt_tag = DatasetPoseTag {
             pose_id: sdf_tag.pose_id,
             metric: sdf_tag.metric,
+            scoring_profile: None,
         };
 
         for unsafe_id in [
@@ -1561,6 +1567,7 @@ mod tests {
         let tag = DatasetPoseTag {
             pose_id: "pose-1",
             metric: "heavy-atom-rmsd",
+            scoring_profile: None,
         };
         metadata.molecule_id = "benzamidine ligand".to_owned();
         metadata.typing_policy = "vina-xs".to_owned();

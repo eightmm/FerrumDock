@@ -140,6 +140,8 @@ prepared-complex dock accepts --refine-scoring ferrum-s0, ferrum-s1, or ferrum-s
 S1 requires --ferrum-features (fd-ferrum-features-v1). S2 requires
 --ferrum-features (fd-ferrum-features-v2) and --ferrum-s2-parameters.
 Ferrum refinement uses CPU FP64 and ranks by its physical energy.
+--parquet-dir supports mixed-profile results for single-seed CPU grid search
+with Ferrum S0 rescore, without --refine-top-k or --restraints-json.
 --refine-top-k limits refinement to that many diverse poses.
 --restraints-json adds CPU search restraints. --init-sampler halton uses a
 seeded Halton cohort with one initialization attempt per start.
@@ -433,6 +435,8 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("SE(3)-torsion kinematics and LocalChart: available");
     println!("Molecular scoring / grids: available");
     println!("CPU grid MC + local molecular docking (opt00..opt03): available");
+    #[cfg(target_os = "linux")]
+    println!("Single-seed dock Parquet: preview-1 and CPU Vina/Vinardo search with --refine-direct rescore --refine-scoring ferrum-s0 (preview-2)");
     println!(
         "CUDA grid build and batched local solvers (--backend cuda): {} ({})",
         if cuda.implemented {

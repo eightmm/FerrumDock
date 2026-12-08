@@ -1059,6 +1059,11 @@ fn term_registry_validates_native_profiles_modes_and_availability() {
                 "torsion_strain",
             ][..],
         ),
+        (
+            "ferrum-s2",
+            Direct,
+            &["metal_coordination", "torsion_strain"][..],
+        ),
     ] {
         let mut row: Vec<_> = score_term_registry(profile, mode)
             .unwrap()
@@ -1103,7 +1108,7 @@ fn term_registry_validates_native_profiles_modes_and_availability() {
                 "missing {profile} {name}"
             );
         }
-        if profile == "ferrum-s1" {
+        if matches!(profile, "ferrum-s1" | "ferrum-s2") {
             for name in [
                 "interaction_hydrophobic",
                 "interaction_hydrogen_bond",
@@ -1112,6 +1117,17 @@ fn term_registry_validates_native_profiles_modes_and_availability() {
                 assert!(row.iter().any(
                     |term| term.name == name && matches!(term.value, Availability::Known(0.0))
                 ));
+            }
+        }
+
+        if profile == "ferrum-s2" {
+            for name in ["pi_stacking", "cation_pi", "halogen_bond"] {
+                let term = row.iter_mut().find(|term| term.name == name).unwrap();
+                assert!(matches!(term.value, Availability::Known(0.0)));
+                term.value = Availability::Unsupported;
+                assert!(validate(profile, mode, &row).is_err());
+                row.iter_mut().find(|term| term.name == name).unwrap().value =
+                    Availability::Known(0.0);
             }
         }
 

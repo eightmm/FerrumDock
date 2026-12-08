@@ -3634,7 +3634,12 @@ impl PreparedDock {
         let ligand = inputs(&cfg.ligand_path)?;
         let parquet_sources = match &cfg.opt_ins.parquet_dir {
             Some(_) => {
-                crate::result_dataset::check_size(&receptor, &ligand, cfg.num_modes)?;
+                crate::result_dataset::check_size(
+                    &receptor,
+                    &ligand,
+                    cfg.num_modes,
+                    cfg.opt_ins.ferrum_refine.is_some(),
+                )?;
                 Some([receptor.pdbqt_bytes, ligand.pdbqt_bytes])
             }
             None => None,
@@ -3825,7 +3830,12 @@ impl PreparedDock {
         })
     }
 
-    fn publish_manifest(&self, out: &Path, run: &RunManifestInput) -> Result<(), (u8, String)> {
+    fn publish_manifest(
+        &self,
+        out: &Path,
+        run: &RunManifestInput,
+        searched: &[CandidatePose],
+    ) -> Result<(), (u8, String)> {
         let text = format_manifest_json(run).map_err(exec_err)?;
         let manifest = write_atomic_artifact(out, "manifest.json", "json", text.as_bytes())
             .map_err(exec_err)?;
@@ -3838,6 +3848,7 @@ impl PreparedDock {
                 &text,
                 (&self.receptor, &self.receptor_bytes, rec),
                 (&self.ligand, &self.ligand_bytes, lig),
+                searched,
             )
             .map_err(|error| {
                 exec_err(format!(
@@ -6168,6 +6179,7 @@ impl PreparedDock {
                                 search.stop_reason
                             )),
                         ),
+                        &[],
                     )
                 },
             )?;
@@ -6380,7 +6392,7 @@ impl PreparedDock {
                     vec![art_pdbqt, art_sdf, art_tsv],
                     None,
                 );
-                self.publish_manifest(out_dir, &manifest)?;
+                self.publish_manifest(out_dir, &manifest, &search.candidates)?;
                 Ok::<_, (u8, String)>(manifest)
             },
         )?;
@@ -8093,6 +8105,16 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         crate::result_dataset::check_destination(path, Path::new(&out_dir)).map_err(usage_err)?;
     }
     opt_ins.ferrum_refine = ferrum_refine::Request::parse(&values, refine_direct)?;
+    if opt_ins.parquet_dir.is_some()
+        && opt_ins.ferrum_refine.is_some()
+        && (backend != BackendKind::Cpu
+            || refine_selection.is_some()
+            || opt_ins.restraints.is_some())
+    {
+        return Err(usage_err(
+            "mixed-profile --parquet-dir requires CPU search without --refine-top-k or --restraints-json",
+        ));
+    }
     let seed = seeds[0];
     let exhaustiveness = parse_pos_usize(
         values.get("--exhaustiveness"),

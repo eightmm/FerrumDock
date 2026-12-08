@@ -10,16 +10,16 @@ use fd_core::ScoreDirection;
 use fd_scoring::ReportedScore;
 use std::fmt::Write as _;
 
-struct Row<'a>(&'a RecordBatch, usize);
-impl Row<'_> {
-    fn array<T: Array + 'static>(&self, name: &str) -> Result<&T> {
+pub(super) struct Row<'a>(pub(super) &'a RecordBatch, pub(super) usize);
+impl<'a> Row<'a> {
+    pub(super) fn array<T: Array + 'static>(&self, name: &str) -> Result<&'a T> {
         self.0
             .column_by_name(name)
             .and_then(|c| c.as_any().downcast_ref::<T>())
             .ok_or_else(|| format!("missing or wrongly typed column {name}").into())
     }
 
-    fn required<T: Array + 'static>(&self, name: &str) -> Result<&T> {
+    pub(super) fn required<T: Array + 'static>(&self, name: &str) -> Result<&'a T> {
         let a = self.array::<T>(name)?;
         if a.is_null(self.1) {
             return Err(format!("null {name}").into());
@@ -27,7 +27,7 @@ impl Row<'_> {
         Ok(a)
     }
 
-    fn text(&self, name: &str) -> Result<&str> {
+    pub(super) fn text(&self, name: &str) -> Result<&'a str> {
         Ok(self.required::<StringArray>(name)?.value(self.1))
     }
     fn binary(&self, name: &str) -> Result<&[u8]> {
@@ -36,10 +36,10 @@ impl Row<'_> {
     fn unsigned(&self, name: &str) -> Result<u64> {
         Ok(self.required::<UInt64Array>(name)?.value(self.1))
     }
-    fn index(&self, name: &str) -> Result<usize> {
+    pub(super) fn index(&self, name: &str) -> Result<usize> {
         Ok(self.unsigned(name)?.try_into()?)
     }
-    fn number(&self, name: &str) -> Result<f64> {
+    pub(super) fn number(&self, name: &str) -> Result<f64> {
         let n = self.required::<Float64Array>(name)?.value(self.1);
         if n.is_finite() {
             Ok(n)
@@ -47,18 +47,15 @@ impl Row<'_> {
             Err(format!("non-finite {name}").into())
         }
     }
-    fn matches(&self, name: &str, expected: &str) -> Result<()> {
+    pub(super) fn matches(&self, name: &str, expected: &str) -> Result<()> {
         if self.text(name)? != expected {
             return Err(format!("inconsistent {name}").into());
         }
         Ok(())
     }
 
-    fn pose(&self, atoms: usize) -> Result<PoseOutputRecord> {
-        if self.index("atom_count")? != atoms {
-            return Err("incorrect ligand atom_count".into());
-        }
-        let values = self.required::<ListArray>("coordinates_xyz")?.value(self.1);
+    pub(super) fn coords(&self, name: &str, atoms: usize) -> Result<Vec<Vec3>> {
+        let values = self.required::<ListArray>(name)?.value(self.1);
         let coords = values
             .as_any()
             .downcast_ref::<Float64Array>()
@@ -69,17 +66,24 @@ impl Row<'_> {
         {
             return Err("invalid pose coordinates".into());
         }
+        Ok(coords
+            .values()
+            .chunks_exact(3)
+            .map(|v| Vec3::new(v[0], v[1], v[2]))
+            .collect())
+    }
+
+    fn pose(&self, atoms: usize) -> Result<PoseOutputRecord> {
+        if self.index("atom_count")? != atoms {
+            return Err("incorrect ligand atom_count".into());
+        }
         let torsdof = self.array::<UInt64Array>("reported_torsdof")?;
         let entry = PoseOutputRecord {
             rank: self.index("rank")?,
             candidate_id: self.index("candidate_id")?,
             chain_id: self.index("chain_id")?,
             proposal_index: self.index("proposal_index")?,
-            coords: coords
-                .values()
-                .chunks_exact(3)
-                .map(|v| Vec3::new(v[0], v[1], v[2]))
-                .collect(),
+            coords: self.coords("coordinates_xyz", atoms)?,
             rmsd_from_best: self.number("rmsd_from_best")?,
             max_box_violation: self.number("max_box_violation")?,
             feasible: self.required::<BooleanArray>("feasible")?.value(self.1),
@@ -201,8 +205,8 @@ fn visit(path: &Path, format: Option<&Format>, top: usize, out: &mut dyn Write) 
             })
             .ok_or("missing prepared topology")?;
         for (expected, stored) in [
-            (c.geometry(&d.run_id, &frame)?, row),
-            (c.molecule(&d.run_id)?, actual),
+            (c.geometry(&d.schema, &d.run_id, &frame)?, row),
+            (c.molecule(&d.schema, &d.run_id)?, actual),
         ] {
             // The batch reader removes file-level key/value metadata, already
             // verified by open(). Compare the scientific fields and arrays.
@@ -236,6 +240,23 @@ fn visit(path: &Path, format: Option<&Format>, top: usize, out: &mut dyn Write) 
         seed: task.unsigned("seed")?,
     };
     let p = d.take_table("poses")?;
+    let mut scientific = if d.schema == MIXED_SCHEMA {
+        Some(mixed::Validator::new(
+            d.take_table(mixed::TABLE)?,
+            (receptor, ligand),
+            &task,
+            Row(ligand_row, 0).text("prepared_id")?,
+            &d.run_id,
+            &frame,
+        )?)
+    } else {
+        None
+    };
+    let final_profile = if scientific.is_some() {
+        fd_scoring::ferrum::PROFILE_ID
+    } else {
+        task.text("scoring_profile")?
+    };
     if p.rows != task.index("retained_count")?
         || p.rows
             .checked_mul(ligand.atoms.len())
@@ -247,7 +268,14 @@ fn visit(path: &Path, format: Option<&Format>, top: usize, out: &mut dyn Write) 
     let mut seen = BTreeSet::new();
     let mut count = 0;
     if matches!(format, Some(Format::Tsv)) {
-        writeln!(out,"pose_id\ttask_id\trank_scope\trank\tcandidate_id\tscoring_profile\tevaluation_mode\treported_score\tintermolecular\tintramolecular\tintramolecular_reference\tbox_penalty\tconstraint_penalty\tsearch_objective\trmsd_from_best")?;
+        write!(out,"pose_id\ttask_id\trank_scope\trank\tcandidate_id\tscoring_profile\tevaluation_mode\treported_score\tintermolecular\tintramolecular\tintramolecular_reference\tbox_penalty\tconstraint_penalty\tsearch_objective\trmsd_from_best")?;
+        if scientific.is_some() {
+            write!(
+                out,
+                "\tsearch_scoring_profile\tsearch_reported_score\tgrid_search_objective"
+            )?;
+        }
+        writeln!(out)?;
     }
     for batch in p.reader.with_batch_size(16).build()? {
         let batch = batch?;
@@ -261,7 +289,7 @@ fn visit(path: &Path, format: Option<&Format>, top: usize, out: &mut dyn Write) 
                 ("role", "retained"),
                 ("frame_id", &frame),
                 ("score_direction", "lower-is-better"),
-                ("scoring_profile", task.text("scoring_profile")?),
+                ("scoring_profile", final_profile),
                 ("ligand_conformer_id", task.text("ligand_conformer_id")?),
                 ("receptor_conformer_id", task.text("receptor_conformer_id")?),
                 (
@@ -294,6 +322,9 @@ fn visit(path: &Path, format: Option<&Format>, top: usize, out: &mut dyn Write) 
             if pose.rank != count || !seen.insert(pose.candidate_id) || r.text("pose_id")? != id {
                 return Err("invalid final rank or pose identity".into());
             }
+            if let Some(scientific) = &mut scientific {
+                scientific.validate(&pose, &r)?;
+            }
             if count > top {
                 continue;
             }
@@ -302,6 +333,7 @@ fn visit(path: &Path, format: Option<&Format>, top: usize, out: &mut dyn Write) 
                     let tag = DatasetPoseTag {
                         pose_id: &id,
                         metric: task.text("rmsd_metric")?,
+                        scoring_profile: scientific.as_ref().map(|_| final_profile),
                     };
                     out.write_all(format_dataset_pdbqt(ligand, &pose, &meta, tag)?.as_bytes())?
                 }
@@ -351,11 +383,23 @@ fn visit(path: &Path, format: Option<&Format>, top: usize, out: &mut dyn Write) 
                     ] {
                         write!(line, "\t{}", r.number(name)?)?;
                     }
+                    if scientific.is_some() {
+                        write!(
+                            line,
+                            "\t{}\t{}\t{}",
+                            task.text("scoring_profile")?,
+                            r.number("grid_reported_score")?,
+                            r.number("search_score")?,
+                        )?;
+                    }
                     writeln!(out, "{line}")?;
                 }
                 None => (),
             }
         }
+    }
+    if let Some(scientific) = scientific {
+        scientific.finish()?;
     }
     if expected != count {
         return Err("pose row count mismatch".into());

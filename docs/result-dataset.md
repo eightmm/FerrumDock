@@ -1,11 +1,11 @@
 # Single-seed Parquet result preview
 
 The optional `dock --parquet-dir NEW_DIR` writer takes the finalized poses
-from a single-seed docking run, including CPU direct refinement when requested.
-It stores a completed or no-valid-pose task alongside the ordinary docking
-outputs. Use two separate output directories. Both native and PyArrow readers
-can read the four Parquet files. The published schema identifier is
-`fd-single-dock-parquet-preview-1`.
+from a single-seed docking run. It stores a completed or no-valid-pose task
+alongside the ordinary docking outputs. Use two separate output directories.
+Single-profile runs, including classical direct refinement, write the four
+Parquet files of `fd-single-dock-parquet-preview-1`. Both native and PyArrow
+readers can read these files.
 
 ```sh
 fd=./target/release/ferrumdock
@@ -22,7 +22,7 @@ fixture=fixtures/pdb_complexes/3ptb
 
 `inspect-results` checks file lengths, SHA-256 digests, footer row counts,
 schema fingerprint, units and run/chunk metadata. `validate-results` additionally
-decodes the four tables, reconstructs the prepared molecules from the embedded
+decodes the tables, reconstructs the prepared molecules from the embedded
 bytes, checks their typed catalogs and paired conformers, and checks pose
 identity, ranks, coordinate counts and finite score fields. Treat input
 directories as immutable during reads. The manifest checksums detect file
@@ -74,6 +74,52 @@ large-run memory and throughput qualification remain open. CPU reference tests
 exercise this writer and reader. CUDA numerical/hardware qualification remains
 a separate workstream.
 
+## Mixed-profile CPU rescore preview
+
+Single-seed CPU Vina or Vinardo grid search followed by
+`--refine-direct rescore --refine-scoring ferrum-s0` writes
+`fd-single-dock-parquet-preview-2`. This mode requires the full retained
+search archive and accepts neither `--refine-top-k` nor `--restraints-json`.
+Ferrum minimization, S1/S2, and CUDA search with Ferrum refinement are outside
+this preview. Existing single-profile runs continue to write preview-1.
+
+Preview-2 retains the four preview-1 table layouts and adds
+`scientific.parquet` under the same chunk. All five files declare preview-2
+and carry logical schema fingerprints bound to that version. The task profile
+identifies the grid search, and the retained pose profile identifies Ferrum S0.
+Each scientific row joins the final pose by candidate ID and records the source
+search pose ID, search rank, prepared-atom-order Float64 Cartesian search
+coordinates, separate search and final geometry IDs, and their comparison
+groups. The preview verifies that rescoring preserved geometry within
+`1e-10` Å per atom. Profile IDs identify frozen scorer implementations.
+Parameter IDs hash the classical weights, shapes, cutoff, radii and rotor
+weight or the S0 element table. S0's fixed mixing and scaling conventions
+follow its versioned implementation. Both CPU stages declare FP64. The
+S0 feature hash is null because it has no declared features.
+
+Search ranks use the grid objective. Final ranks use feasibility followed by
+the S0 reported score, which excludes the box penalty. The task accounts for
+search and rescore evaluations separately. Storage-side replay is additional
+validation work. Native validation rebuilds the S0 evaluator from the embedded
+prepared pair and evaluates the persisted Cartesian coordinates independently.
+It checks the five physical terms at exact Float64 bits, aggregate scores at
+`1e-12 × max(1, |expected|)`, and the box penalty, feasibility, rank and
+torsion accounting. The historical grid values are producer receipts.
+Validation checks their objective decomposition, Cartesian box penalty and
+reported-score projection using the rank-1 grid intramolecular reference.
+It does not rebuild the classical receptor grid or rerun the search. Exact
+term replay was exercised across debug and release builds of the pinned
+Linux Rust toolchain. Other platforms and compiler versions remain unqualified.
+
+The combined limit on search and final geometry is 262,144 pose atoms. The
+preview also bounds the conservative ligand pair upper bound to one million
+and total replay pair visits to 32 million using full prepared atom counts.
+The task is checked before dispatch, and native validation repeats the bounds
+before constructing the S0 evaluator. Publication validates staged data before
+no-replace rename. Inspect, validate and export also accept preview-1. Those
+legacy datasets lack complete search geometry and per-evaluation precision
+and cannot be upgraded to mixed-profile replay by assigning inferred values.
+
 ## Build and interoperability checks
 
 The native codec uses Apache Arrow/Parquet 59.3.3 (Apache-2.0), selected from
@@ -81,8 +127,10 @@ the Rust 1.85-compatible line. The reader checks compact-Thrift page headers
 through the bounded protocol in `parquet-format-safe` 0.2.4. Linux publication
 uses `rustix` 1.1.6 for atomic no-replace rename. Only the Arrow bridge and Zstandard features
 are enabled on the Parquet crate. The lockfile pins the transitive dependencies.
-The Zstandard build uses a C compiler. Python is optional for cross-reader
-testing. On Linux x86_64 use the following provisioning and verification steps.
+The Zstandard build uses a C compiler. The optional PyArrow check below
+covers preview-1. PyArrow interoperability for preview-2, including
+`scientific.parquet`, is unverified. On Linux x86_64 use the following
+provisioning and verification steps.
 
 ```sh
 cargo fetch --locked --target x86_64-unknown-linux-gnu
