@@ -1,0 +1,12 @@
+{
+  "archival_candidate_chains": 16,
+  "exploratory_steps": 30,
+  "selected_chains": 128,
+  "selection_rule": "Highest top-1 hit count within 2 \u00c5 over 240 planned attempts at 15 MC steps. Ties use fewer chains.",
+  "top1_hits_at_15_steps": {
+    "16": 78,
+    "32": 96,
+    "64": 103,
+    "128": 112
+  }
+}

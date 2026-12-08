@@ -1,0 +1,1970 @@
+{
+  "build": {
+    "allocated_cpus": 1,
+    "allocated_gpus": 0,
+    "allocated_memory": "8G",
+    "cargo": "cargo 1.85.1 (d73d2caf9 2024-12-31)",
+    "elapsed_seconds": 195,
+    "exit_code": "0:0",
+    "ferrumdock_sha256": "eaeda27d6acbb4206f6f5196be09e12e12f63356582fc36ee8f0fd2854dc7e36",
+    "historical_ferrumdock_sha256": "849a55d2d2c43525afd8877b63867ba2345b2418f3d3937dcc07dfe2de962a7f",
+    "job_id": "3074",
+    "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+    "runtime_revision": "e1854f4a6d9ddb5cd04c962f205b298aba2012f7",
+    "rustc": "rustc 1.85.1 (4eb161250 2025-03-15)\nbinary: rustc\ncommit-hash: 4eb161250e340c8f48f66e2b929ef4a5bed7c181\ncommit-date: 2025-03-15\nhost: x86_64-unknown-linux-gnu\nrelease: 1.85.1\nLLVM version: 19.1.7",
+    "slurm_job_id": "3074",
+    "state": "COMPLETED"
+  },
+  "chains": 128,
+  "dock": {
+    "array_job_ids": [
+      "3075",
+      "3124"
+    ],
+    "environments": [
+      {
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "gpu": {
+          "compute_capability": "12.0",
+          "driver": "595.99.02",
+          "memory_mib": 16303,
+          "name": "NVIDIA GeForce RTX 5070 Ti"
+        },
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_partition": "gpu",
+        "stage": "dock"
+      },
+      {
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "gpu": {
+          "binding_method": "physical-minor-and-cuda-uuid",
+          "compute_capability": "12.0",
+          "driver": "595.99.02",
+          "memory_mib": 16303,
+          "name": "NVIDIA GeForce RTX 5070 Ti"
+        },
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_partition": "gpu",
+        "stage": "dock"
+      }
+    ],
+    "failed_launches": [
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_1",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 1,
+        "exit_code": "1:0",
+        "job_id": "3075_2",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_3",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_4",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 1,
+        "exit_code": "1:0",
+        "job_id": "3075_5",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_6",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_7",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 1,
+        "exit_code": "1:0",
+        "job_id": "3075_8",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_9",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 1,
+        "exit_code": "1:0",
+        "job_id": "3075_10",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_11",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_12",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 1,
+        "exit_code": "1:0",
+        "job_id": "3075_13",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_14",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_15",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 1,
+        "exit_code": "1:0",
+        "job_id": "3075_16",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_17",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_18",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_19",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_20",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 1,
+        "exit_code": "1:0",
+        "job_id": "3075_21",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_22",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_23",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 1,
+        "exit_code": "1:0",
+        "job_id": "3075_24",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_25",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_26",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 1,
+        "exit_code": "1:0",
+        "job_id": "3075_27",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_28",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_29",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_30",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_31",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 1,
+        "exit_code": "1:0",
+        "job_id": "3075_32",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_33",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_34",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 1,
+        "exit_code": "1:0",
+        "job_id": "3075_35",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_36",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_37",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 1,
+        "exit_code": "1:0",
+        "job_id": "3075_38",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_39",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 1,
+        "exit_code": "1:0",
+        "job_id": "3075_40",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_41",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_42",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 1,
+        "exit_code": "1:0",
+        "job_id": "3075_43",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_44",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_45",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 1,
+        "exit_code": "1:0",
+        "job_id": "3075_46",
+        "state": "FAILED"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 0,
+        "exit_code": "1:0",
+        "job_id": "3075_47",
+        "state": "FAILED"
+      }
+    ],
+    "interleaved_chain_settings": [
+      32,
+      64,
+      128
+    ],
+    "shards": [
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 22,
+        "environment": 0,
+        "exit_code": "0:0",
+        "job_id": "3075_0",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "state": "COMPLETED",
+        "target": "3ptb"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 24,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_1",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "3ptb"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 28,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_2",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "state": "COMPLETED",
+        "target": "10gs"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 26,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_3",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "10gs"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 24,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_4",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "state": "COMPLETED",
+        "target": "1az8"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 25,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_5",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1az8"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 24,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_6",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "state": "COMPLETED",
+        "target": "1c83"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 24,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_7",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1c83"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 24,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_8",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "state": "COMPLETED",
+        "target": "1c86"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 24,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_9",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1c86"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 26,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_10",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "state": "COMPLETED",
+        "target": "1elb"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 25,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_11",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1elb"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 30,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_12",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "state": "COMPLETED",
+        "target": "1epr"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 30,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_13",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1epr"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 25,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_14",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "state": "COMPLETED",
+        "target": "1etr"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 26,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_15",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1etr"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 24,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_16",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "state": "COMPLETED",
+        "target": "1h1p"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 24,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_17",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1h1p"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 25,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_18",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "state": "COMPLETED",
+        "target": "1h1q"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 26,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_19",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1h1q"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 28,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_20",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "state": "COMPLETED",
+        "target": "1hpx"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 27,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_21",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1hpx"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 26,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_22",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "state": "COMPLETED",
+        "target": "1hsg"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 27,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_23",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1hsg"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 27,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_24",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "state": "COMPLETED",
+        "target": "1if7"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 27,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_25",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1if7"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 26,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_26",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "state": "COMPLETED",
+        "target": "1jla"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 27,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_27",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1jla"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 26,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_28",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "state": "COMPLETED",
+        "target": "1k1i"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 27,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_29",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1k1i"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 27,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_30",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "state": "COMPLETED",
+        "target": "1ppc"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 25,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_31",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1ppc"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 24,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_32",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "state": "COMPLETED",
+        "target": "1stp"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 23,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_33",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1stp"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 23,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_34",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "state": "COMPLETED",
+        "target": "1t5z"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 23,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_35",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1t5z"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 27,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_36",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "state": "COMPLETED",
+        "target": "1tlp"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 26,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_37",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1tlp"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 24,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_38",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "state": "COMPLETED",
+        "target": "1v0p"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 24,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_39",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1v0p"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 25,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_40",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "state": "COMPLETED",
+        "target": "1x7j"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 24,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_41",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1x7j"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 23,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_42",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "state": "COMPLETED",
+        "target": "1xow"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 23,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_43",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1xow"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 28,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_44",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "state": "COMPLETED",
+        "target": "2p16"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 26,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_45",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "2p16"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 41,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_46",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "state": "COMPLETED",
+        "target": "4er1"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 40,
+        "environment": 1,
+        "exit_code": "0:0",
+        "job_id": "3124_47",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "4er1"
+      }
+    ]
+  },
+  "frozen_panel_v2_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+  "initial_submit_source_sha256": {
+    "benchmarks/compare_engines.py": "f9f53309f013b82eb1963ae5fcac98fb23598642812e437f4a4a169b678a4daf",
+    "benchmarks/panel_v1/manifest.json": "1f40f4a923a8418e9337ab2abbcdd90924e592ce460b5fe0b0564187b2777c88",
+    "benchmarks/results/cuda_budget_sweep_2026-12-09/sweep.sbatch": "035943efc0c1f1ee5dc498de2c2588462df65d4f3c20e5e7d6e6a01dd0bd40c1",
+    "benchmarks/results/cuda_budget_sweep_2026-12-09/sweep_environment.py": "3073192bae2cf18f9dbb70942921e4193f20d8b305886dd08152184243965a0a",
+    "benchmarks/results/cuda_budget_sweep_2026-12-09/sweep_worker.py": "6d439ba6478dc0eb1649da04b9ff7a4e3b9553ef625e49ad323a150eb5a01f8d",
+    "benchmarks/results/external_comparator_2026-12-08/collect_stage1.py": "19ba36cf0bb90ac69aa810955a229738866d0bb9c6c0c873319e2112267054ef",
+    "benchmarks/results/external_comparator_2026-12-08/run_stage1.py": "303eb5747315cf4efc4661968454ec2108326b61ae791ab28c4ae0c352b34d1d",
+    "benchmarks/results/external_comparator_2026-12-08/targets.txt": "7df18916d31d05795b48e96efff536e79ba7d9f5a8ffdfabda445f442f377edf",
+    "benchmarks/results/search_vs_scoring_diagnostic_2026-12-09/measure.py": "9c41d43c65dbbc8f21d96dd56ca0f09121fa33a2dd291f404412d45a67a783db",
+    "benchmarks/results/search_vs_scoring_full_2026-12-09/measure.py": "139bd035e0b3c8a9fae2b0ee49cf47ab6d6478f4ab7852ce171db8a1ac339c2e",
+    "benchmarks/results/search_vs_scoring_full_2026-12-09/measure_four.py": "937c50f010d0e7a9bc6a76c9dd79d40a654cb14c64418f10e1ca30fa339fe463"
+  },
+  "mc_steps_per_chain": 15,
+  "placement": {
+    "cpu_bind": "threads",
+    "logical_cpus": 1,
+    "same_node_as_original": true
+  },
+  "private_evidence_bundle": {
+    "bytes": 4491352,
+    "name": "receipts-and-poses.tar.xz",
+    "sha256": "f0e40c73a9a60c53c2eec395a7401e0b3d5a23e15ff6b3e92bae2101eb79c376"
+  },
+  "probe": {
+    "array_job_ids": [
+      "3127"
+    ],
+    "environments": [
+      {
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_partition": "cpu",
+        "stage": "probe"
+      }
+    ],
+    "failed_launches": [],
+    "interleaved_chain_settings": [
+      32,
+      64,
+      128
+    ],
+    "shards": [
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 2,
+        "environment": 0,
+        "exit_code": "0:0",
+        "job_id": "3127_0",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "3ptb"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 11,
+        "environment": 0,
+        "exit_code": "0:0",
+        "job_id": "3127_1",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "10gs"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 2,
+        "environment": 0,
+        "exit_code": "0:0",
+        "job_id": "3127_2",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1az8"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 5,
+        "environment": 0,
+        "exit_code": "0:0",
+        "job_id": "3127_3",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1c83"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 4,
+        "environment": 0,
+        "exit_code": "0:0",
+        "job_id": "3127_4",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1c86"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 11,
+        "environment": 0,
+        "exit_code": "0:0",
+        "job_id": "3127_5",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1elb"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 15,
+        "environment": 0,
+        "exit_code": "0:0",
+        "job_id": "3127_6",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1epr"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 11,
+        "environment": 0,
+        "exit_code": "0:0",
+        "job_id": "3127_7",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1etr"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 9,
+        "environment": 0,
+        "exit_code": "0:0",
+        "job_id": "3127_8",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1h1p"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 11,
+        "environment": 0,
+        "exit_code": "0:0",
+        "job_id": "3127_9",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1h1q"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 12,
+        "environment": 0,
+        "exit_code": "0:0",
+        "job_id": "3127_10",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1hpx"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 10,
+        "environment": 0,
+        "exit_code": "0:0",
+        "job_id": "3127_11",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1hsg"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 10,
+        "environment": 0,
+        "exit_code": "0:0",
+        "job_id": "3127_12",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1if7"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 2,
+        "environment": 0,
+        "exit_code": "0:0",
+        "job_id": "3127_13",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1jla"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 10,
+        "environment": 0,
+        "exit_code": "0:0",
+        "job_id": "3127_14",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1k1i"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 8,
+        "environment": 0,
+        "exit_code": "0:0",
+        "job_id": "3127_15",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1ppc"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 2,
+        "environment": 0,
+        "exit_code": "0:0",
+        "job_id": "3127_16",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1stp"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 2,
+        "environment": 0,
+        "exit_code": "0:0",
+        "job_id": "3127_17",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1t5z"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 13,
+        "environment": 0,
+        "exit_code": "0:0",
+        "job_id": "3127_18",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1tlp"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 11,
+        "environment": 0,
+        "exit_code": "0:0",
+        "job_id": "3127_19",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1v0p"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 3,
+        "environment": 0,
+        "exit_code": "0:0",
+        "job_id": "3127_20",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1x7j"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 2,
+        "environment": 0,
+        "exit_code": "0:0",
+        "job_id": "3127_21",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "1xow"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 2,
+        "environment": 0,
+        "exit_code": "0:0",
+        "job_id": "3127_22",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "2p16"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 0,
+        "allocated_memory": "4G",
+        "elapsed_seconds": 15,
+        "environment": 0,
+        "exit_code": "0:0",
+        "job_id": "3127_23",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46,
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "state": "COMPLETED",
+        "target": "4er1"
+      }
+    ]
+  },
+  "schema": "fd-cuda-budget-sweep-environment-v1",
+  "submit_source_sha256": {
+    "benchmarks/compare_engines.py": "f9f53309f013b82eb1963ae5fcac98fb23598642812e437f4a4a169b678a4daf",
+    "benchmarks/panel_v1/manifest.json": "1f40f4a923a8418e9337ab2abbcdd90924e592ce460b5fe0b0564187b2777c88",
+    "benchmarks/results/cuda_budget_sweep_2026-12-09/assigned_gpu.py": "812923d5ec83367df2a897cbaca0bb8fd0b898bfe32dbd5de3233eabcd5e2ec7",
+    "benchmarks/results/cuda_budget_sweep_2026-12-09/sweep.sbatch": "035943efc0c1f1ee5dc498de2c2588462df65d4f3c20e5e7d6e6a01dd0bd40c1",
+    "benchmarks/results/cuda_budget_sweep_2026-12-09/sweep_environment.py": "a69cb3f1c16f9b53e871ed5dc569733a8c3ae4dbcdd08bb7606eff6b9405672b",
+    "benchmarks/results/cuda_budget_sweep_2026-12-09/sweep_worker.py": "b5a49d70c6a303bcf53351af0d2f4ca2da6ec0ae34107fa41bec6276b7d2bbf6",
+    "benchmarks/results/external_comparator_2026-12-08/collect_stage1.py": "19ba36cf0bb90ac69aa810955a229738866d0bb9c6c0c873319e2112267054ef",
+    "benchmarks/results/external_comparator_2026-12-08/run_stage1.py": "303eb5747315cf4efc4661968454ec2108326b61ae791ab28c4ae0c352b34d1d",
+    "benchmarks/results/external_comparator_2026-12-08/targets.txt": "7df18916d31d05795b48e96efff536e79ba7d9f5a8ffdfabda445f442f377edf",
+    "benchmarks/results/search_vs_scoring_diagnostic_2026-12-09/measure.py": "9c41d43c65dbbc8f21d96dd56ca0f09121fa33a2dd291f404412d45a67a783db",
+    "benchmarks/results/search_vs_scoring_full_2026-12-09/measure.py": "139bd035e0b3c8a9fae2b0ee49cf47ab6d6478f4ab7852ce171db8a1ac339c2e",
+    "benchmarks/results/search_vs_scoring_full_2026-12-09/measure_four.py": "937c50f010d0e7a9bc6a76c9dd79d40a654cb14c64418f10e1ca30fa339fe463"
+  }
+}

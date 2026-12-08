@@ -236,9 +236,9 @@ Every attempt counts toward the hit-rate denominator, including 21
 150-second timeouts at Vina exhaustiveness 8. Vina used one CPU thread.
 FerrumDock used one pinned host CPU per command and one GPU for each CUDA
 task. The engines used different search budgets, and the observed Vina
-settings had higher recovery and longer latency than all measured FerrumDock
-settings. The run does not establish a matched-time or matched-quality advantage over
-Vina. GNINA and Uni-Dock were not installed in the benchmark environment
+settings in the table had higher recovery and longer latency than the
+listed FerrumDock settings. This comparison leaves matched-time and
+matched-quality performance unresolved. GNINA and Uni-Dock were absent from the benchmark environment
 and were not compared. Broader external qualification remains open.
 [External benchmark results and protocol](benchmarks/results/external_comparator_2026-12-08/RESULTS.md) · [Historical four-complex Vina comparison](benchmarks/fd008_upstream_comparison.md)
 
@@ -252,6 +252,13 @@ can return at most four cluster representatives to the top-9 metric.
 Cross-engine pose quality uses RMSD only. The engine-specific budgets and
 timing boundaries leave matched-effort speedup against Vina or AutoDock-GPU
 unestablished. [AutoDock-GPU results](benchmarks/results/autodock_gpu_comparator_2026-12-08/RESULTS.md) · [Per-target grid geometry and map timings](benchmarks/results/autodock_gpu_comparator_2026-12-08/RESULTS.md#autogrid-geometry-and-preprocessing)
+
+A separate RTX 5070 Ti sweep on the same development targets measured
+120/240 top-1 and 147/240 top-9 hits at 128 resident MC chains with 30
+proposals per chain, with 0.9364 s median prepared-input command time.
+The archived Vina exhaustiveness-8 counts were 124/240 and 160/240.
+Timing includes uneven first-command JIT exposure across settings.
+[CUDA budget sweep and residual-miss analysis](benchmarks/results/cuda_budget_sweep_2026-12-09/RESULTS.md)
 
 ## Architecture
 
