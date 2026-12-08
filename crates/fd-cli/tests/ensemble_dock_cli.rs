@@ -1694,6 +1694,7 @@ fn check_pair_parity(backend: &str) {
     }
 
     if backend == "cpu" {
+        check_single_pair_matched_budget(&dir, &combined);
         let (reordered_receptor, reordered_ligand) = write_full_ensembles(&dir, true);
         let replay = dir.path("replay");
         let (replay_starts, replay_candidates) = run_ensemble(
@@ -1715,6 +1716,83 @@ fn check_pair_parity(backend: &str) {
         let retry = bin(&ensemble_args("cpu", &receptor, &ligand, &combined, 4));
         assert_exit(&retry, 2, "same output directory");
         assert_eq!(before, snapshot_outputs(&combined), "no-clobber replay");
+    }
+}
+
+fn check_single_pair_matched_budget(dir: &Scratch, combined: &Path) {
+    const STARTS: usize = RECEPTORS.len() * LIGANDS.len();
+    let out = dir.path("single-pair-matched-budget");
+    let mut args = ensemble_args(
+        "cpu",
+        &dir.path(&format!("solo-{}.ens", RECEPTORS[0])),
+        &dir.path(&format!("solo-{}.ens", LIGANDS[0])),
+        &out,
+        STARTS,
+    );
+    args.extend(["--ensemble-starts".into(), STARTS.to_string()]);
+    assert_exit(&bin(&args), 0, "single pair with matched total budget");
+
+    let singleton = read_manifest(&out);
+    let combined = read_manifest(combined);
+    let config = field(&singleton, "config");
+    let combined_config = field(&combined, "config");
+    assert_eq!(number(field(config, "starts_per_pair")), STARTS as f64);
+    for key in ["local_evals", "reserved_proposals", "reserved_evaluations"] {
+        assert_eq!(
+            number(field(config, key)),
+            number(field(combined_config, key))
+        );
+    }
+
+    let rows = array(field(&singleton, "starts"));
+    assert_eq!(rows.len(), STARTS);
+    assert_eq!(
+        number(field(field(&singleton, "summary"), "starts")),
+        STARTS as f64
+    );
+    let ledger = read_checked_ledger(&out, STARTS);
+    for event in &ledger[1..] {
+        if string(field(event, "event")) == "terminal" {
+            let terminal = field(event, "start");
+            let ordinal = number(field(terminal, "start_ordinal")) as usize;
+            let row = &rows[ordinal];
+            assert_eq!(start_identity(terminal), start_identity(row));
+            assert_eq!(number(field(row, "start_index")), ordinal as f64);
+            assert_eq!(string(field(row, "status")), "completed");
+            assert_eq!(string(field(terminal, "status")), "completed");
+            for key in ["proposals", "search_evaluations", "direct_evaluations"] {
+                assert_eq!(number(field(terminal, key)), number(field(row, key)));
+            }
+        }
+    }
+    let effort = field(&singleton, "actual_effort");
+    let sum = |key| rows.iter().map(|row| number(field(row, key))).sum::<f64>();
+    for key in ["proposals", "search_evaluations"] {
+        let recorded = field(effort, key);
+        assert_eq!(number(field(recorded, "known_subtotal")), sum(key));
+        assert_eq!(number(field(recorded, "unknown_starts")), 0.0);
+    }
+    assert_eq!(
+        number(field(effort, "direct_evaluations")),
+        sum("direct_evaluations")
+    );
+    assert!(sum("proposals") <= number(field(config, "reserved_proposals")));
+    assert!(
+        sum("search_evaluations") + sum("direct_evaluations")
+            <= number(field(config, "reserved_evaluations"))
+    );
+
+    let candidates = array(field(&singleton, "candidates"));
+    assert_eq!(candidates.len(), STARTS);
+    let mut previous_rank = f64::NEG_INFINITY;
+    for candidate in candidates {
+        let direct = field(candidate, "direct");
+        let rank = number(field(candidate, "rank_energy"));
+        let expected =
+            number(field(direct, "intermolecular")) + number(field(direct, "intramolecular"));
+        assert!((rank - expected).abs() < 1e-9);
+        assert!(rank >= previous_rank);
+        previous_rank = rank;
     }
 }
 
