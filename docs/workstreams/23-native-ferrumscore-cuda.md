@@ -42,7 +42,8 @@ CUDA work. [FerrumScore pose evaluation and verification](../ferrumscore-effdock
 | F05 CPU minimization | CPU direct opt00 supports S0/S1/S2. |
 | F05 CUDA S0 local optimization (#111 F1b, #134) | The device library implements direct opt00 for one prepared pose with separate output replay. Job 2719 passed the single-pose numerical and solver checks. Standalone CUDA S0 `minimize` CLI dispatch remains open. |
 | F05 CUDA S0 cohorts and docking (#111 F1c) | The device library solves ordered same-system cohorts. The CUDA S0 `dock` route runs single-seed host Monte Carlo with up to 32 equal-budget opt00 starts per cohort and separately counted CUDA output replay. Job 2736 passed cohort, host controller and CLI checks. |
-| Remaining F05 CUDA search integration | Multi-seed docking, device-resident S0 search including LGA/CSA, S1/S2 CUDA, FerrumScore screening and multi-GPU execution remain open. |
+| F05 CUDA S0 resident search (#111 F1d) | The Rust library supports explicit-start native CSA and LGA with direct S0. Job 2751 checked the device controllers against CPU FP64 scores on emitted fixture poses. |
+| Remaining F05 CUDA search integration | Multi-seed docking, S1/S2 CUDA, FerrumScore screening and multi-GPU execution remain open. |
 | S2 J10–J12 | CPU FP64 direct score and opt00 minimize with declared features and parameters. CUDA, validated default parameters and the independent J05 torsion term remain open. [Equations and parameter provenance](../ferrumscore-effdock.md#declared-s2-cpu-reference) |
 | Independent EFF reference values | open: no EFF fixture values exist, so parity is unverified. |
 | #40 | deferred |
@@ -64,11 +65,74 @@ device source and bundled PTX tested by each job.
 | F1a (#131) | 2705. Two live S0 tests checked terms, Cartesian gradients, intra scales, cutoffs, failure handling, and batched poses with box and chart gradients. | `9a1c809c1c8f939c9f91e63e4c4a2f51ae03d51f3db7c9d1b13d7abcc05aec35` | `4a877efab210f4ea84de1f8923fabb5bb4296168e56212b2b010a1d505af863c` |
 | F1b (#134) | 2719. 206 CUDA and 18 CLI live passes. Eight Ferrum tests covered CPU FP64 chart comparison, accepted steps, solver receipts, rejected and singular trials, hydrogen mapping, large translations and unwrapped torsions. | `b4ad424a50e3fef9ea4b115cdc689d8add5d850fde47babdc67181f0f7dd2160` | `8c2e539903934ca71d70304830b0788f640b5b6f3834fc9608bb4f69c81e8a3b` |
 | F1c | 2736. 209 CUDA and 20 CLI live passes. Tests compared cohorts with solo CUDA and CPU FP64, exercised independent anchors and singular lanes across two blocks, and checked emitted-pose FP64 replay and the CLI artifacts and work accounting. | `3035281007a807a168f8083a60f51a8368c8347867a9eb3be85201c9920d3c68` | `4fa829a214ba45857489efe74bb866fd0081a5d2945ed07a944b72a3c9c32728` |
+| F1d | Job 2751 on an RTX 5070 Ti (driver 595.99.02). Direct S0 CSA and LGA, grid-controller regressions, S0 pose and solver checks, and nine value-receipt routes passed. The LGA fixture exercised local-search rates 0, 0.5 and 1 with ten admitted calls per run. [Job 2756 profiling evidence](#f1d-profiling-evidence) · [1STP pilot results](#matched-budget-1stp-pilot) | `886074fe18a301022bb650fbc85cf297515a7eaa9b86457adc4a0c7109712b62` | `0911ebb03597ca79548753e6e55bc8c75596efe453862a3afef436aff95bdc9b` |
 
 The F1c CUDA-hidden probe exited with an initialization error and left the
 output directory absent. The live comparisons cover fixed-pose and local
 solver numerics and the tested docking outputs. End-to-end CPU search parity,
 broader device qualification and matched-quality performance remain unmeasured.
+
+Earlier F1d checks used driver 595.99.02 on both devices. On the
+RTX 4070 Ti SUPER, job 2747 checked grid-free CSA bank and LGA archive selection
+with S0 scores, and job 2748 checked per-row caps, skipped rows and failed
+initial evaluations. On the RTX 5070 Ti, job 2749 ran the native CSA seed and
+child loop under a three-call budget, and job 2750 checked S0 value-only
+receipts before the integrated LGA test in job 2751.
+
+### F1d profiling evidence
+
+Job 2756 passed the `fd_cuda` and `screen_cli` regression suites on an
+RTX 5070 Ti with driver 595.99.02. Its Nsight Systems trace records launches
+of `fd_ferrum_s0_population_lga_value_f32` in the mixed-generation LGA test.
+The local trace artifact is
+`target/p111-f1d-release-regressions/results/2756/lga-value-profile.nsys-rep`.
+Nsight Compute reported `ERR_NVGPUCTRPERM` because the job lacked GPU
+performance-counter access. Achieved occupancy and memory throughput remain
+unverified.
+
+### Direct S0 population API
+
+Call `fd_cuda::population::run_resident_s0_csa` or `run_resident_s0_lga`
+with a CUDA session, an `S0Opt00BatchRequest` containing ordered explicit
+starts, strategy options, and an optional cancellation flag. Set identical
+OPT-00 options in the batch and strategy. Supply feasibility bounds in
+receptor-frame angstroms and a device workspace limit in bytes. CSA runs a
+capped local solve per admitted row. LGA routes each row to a local solve or
+one value-only evaluation according to its seeded local-search policy.
+[CSA implementation](../../crates/fd-cuda/src/population/resident_csa.rs) ·
+[LGA implementation](../../crates/fd-cuda/src/population/lga.rs)
+
+Add the returned FP64 `translation_origin` to each candidate's emitted FP32
+offset to recover `Pose.translation`, the displacement of the kinematics
+pivot from its reference position. Use the candidate's
+`box_violation` for feasibility. The result's `search.work` records joint
+and value-only objective attempts, remaining budget and unresolved work. An
+admitted LGA value row whose geometry fails before scoring spends one attempt.
+Accepted-pose replay reconstructs coordinates for feasibility and diversity without another score
+call. Count any separate output rescoring independently. Failure results also
+carry a work receipt. [CSA live fixture](../../crates/fd-cuda/tests/native_csa_live.rs) ·
+[LGA live fixture](../../crates/fd-cuda/tests/native_lga_live.rs)
+
+### Matched-budget 1STP pilot
+
+Job 2753 compared host MC, resident CSA and resident LGA on one RTX 5070 Ti
+with driver 595.99.02. Each seed used the same four starting poses across all
+three controllers. All nine runs settled exactly 120 objective attempts, with
+zero remaining or unresolved work. Counts below follow seed order 42, 43, 44.
+
+| Controller | Joint attempts | Search value-only calls | Output replay calls | Top 1 ≤2 Å | Best of up to 9 ≤2 Å |
+| --- | --- | --- | --- | --- | --- |
+| Host MC | 80 each | 0 | 40 each | 0/3 | 0/3 |
+| Resident CSA | 120 each | 0 | 0 | 0/3 | 0/3 |
+| Resident LGA | 36, 32, 45 | 84, 88, 75 | 0 | 0/3 | 0/3 |
+
+The quality columns use direct receptor-frame RMSD and include every seed.
+Separate CPU FP64 checks passed for 15 CSA and 187 LGA candidate replays.
+Controller timings began after shared fixture setup. Native-arm timings
+excluded independent CPU replay and final selection. Host MC included its
+own selection. The arms shared a CUDA context with no warm-up, and the first MC
+run incurred cold PTX JIT compilation. Matched-quality end-to-end speedup
+remains unmeasured. [Pilot test](../../crates/fd-cli/src/dock/ferrum_search/matched_population.rs)
 
 ## F00 — Baseline and product identities
 

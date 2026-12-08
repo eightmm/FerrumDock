@@ -154,6 +154,29 @@ pub struct ResidentCsaResult {
     pub elapsed: Duration,
 }
 
+#[derive(Debug)]
+pub struct ResidentCsaSearch {
+    pub accounting: ResidentCsaAccounting,
+    pub timing: ResidentCsaTiming,
+    pub device_bytes: u64,
+    pub ptx_source: &'static str,
+    pub bank: Vec<ResidentCsaCandidate>,
+    pub best: Option<ResidentCsaCandidate>,
+    pub best_feasible: bool,
+    pub work: ResidentCsaWork,
+    pub rounds_completed: u64,
+    pub batches_executed: usize,
+    pub stop: ResidentCsaStop,
+    pub elapsed: Duration,
+}
+
+/// Direct S0 candidates carry translations relative to the first input translation.
+#[derive(Debug)]
+pub struct ResidentS0CsaResult {
+    pub translation_origin: fd_core::Vec3,
+    pub search: ResidentCsaSearch,
+}
+
 const INVALID_OPTIONS: CudaError = CudaError::InvalidInput("invalid resident CSA options");
 const BYTE_OVERFLOW: CudaError = CudaError::InvalidInput("resident CSA byte count overflow");
 const INVALID_RECEIPT: CudaError =
@@ -161,7 +184,8 @@ const INVALID_RECEIPT: CudaError =
 
 fn validate(
     options: &ResidentCsaOptions<'_>,
-    ligand: &LocalOptLigandDesc,
+    num_atoms: usize,
+    num_torsions: usize,
     starts: &[LocalOptPoseF32],
     heavy_indices: &[u32],
 ) -> Result<CsaRoundConfigF64, CudaError> {
@@ -202,14 +226,11 @@ fn validate(
     {
         return Err(INVALID_OPTIONS);
     }
-    ligand.validate()?;
     options.local_opt.validate()?;
-    crate::local_opt::validate_poses(starts, ligand.joints.len(), ligand.atoms.len())?;
+    crate::local_opt::validate_poses(starts, num_torsions, num_atoms)?;
     let mut sorted = heavy_indices.to_vec();
     sorted.sort_unstable();
-    if sorted
-        .iter()
-        .any(|&index| index as usize >= ligand.atoms.len())
+    if sorted.iter().any(|&index| index as usize >= num_atoms)
         || sorted.windows(2).any(|pair| pair[0] == pair[1])
     {
         return Err(CudaError::InvalidInput(
@@ -310,7 +331,21 @@ pub fn run_resident_csa(
     )
     .map(|mut result| {
         result.elapsed = start_time.elapsed();
-        result
+        ResidentCsaResult {
+            grid_id: grid.grid_id(),
+            accounting: result.accounting,
+            timing: result.timing,
+            device_bytes: result.device_bytes,
+            ptx_source: result.ptx_source,
+            bank: result.bank,
+            best: result.best,
+            best_feasible: result.best_feasible,
+            work: result.work,
+            rounds_completed: result.rounds_completed,
+            batches_executed: result.batches_executed,
+            stop: result.stop,
+            elapsed: result.elapsed,
+        }
     })
     .map_err(|error| ResidentCsaFailure {
         error,
@@ -330,29 +365,18 @@ fn run(
     cancel: Option<&AtomicBool>,
     work: &mut ResidentCsaWork,
     stage_status: &mut Option<u32>,
-) -> Result<ResidentCsaResult, CudaError> {
-    let config = validate(options, ligand, starts, heavy_indices)?;
-    let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
-    let mut result = ResidentCsaResult {
-        accounting: ResidentCsaAccounting::default(),
-        timing: ResidentCsaTiming::default(),
-        device_bytes: 0,
-        grid_id: grid.grid_id(),
-        ptx_source: grid.ptx_source(),
-        bank: Vec::new(),
-        best: None,
-        best_feasible: false,
-        work: *work,
-        rounds_completed: 0,
-        batches_executed: 0,
-        stop: ResidentCsaStop::Completed,
-        elapsed: Duration::ZERO,
-    };
-    if cancelled() {
-        result.stop = ResidentCsaStop::Cancelled;
-        return Ok(result);
+) -> Result<ResidentCsaSearch, CudaError> {
+    ligand.validate()?;
+    let config = validate(
+        options,
+        ligand.atoms.len(),
+        ligand.joints.len(),
+        starts,
+        heavy_indices,
+    )?;
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Ok(empty_search(*work, ResidentCsaStop::Cancelled));
     }
-
     let moving_atoms = ligand.joints.iter().try_fold(0usize, |sum, joint| {
         sum.checked_add(joint.moving_atoms.len())
             .ok_or(BYTE_OVERFLOW)
@@ -379,6 +403,156 @@ fn run(
         limits.max_grid_x.saturating_mul(128),
         options.max_device_bytes,
     )?;
+    run_protocol(
+        CsaObjective::Grid {
+            grid,
+            ligand,
+            weights,
+        },
+        context,
+        shape,
+        layout,
+        config,
+        ligand.pivot_ref,
+        starts,
+        heavy_indices,
+        options,
+        cancel,
+        work,
+        stage_status,
+    )
+}
+
+/// Run explicit-start native CSA with the direct S0 objective. Search-box
+/// feasibility bounds use receptor-frame coordinates. All emitted poses use
+/// one translated frame; add `translation_origin` to each emitted translation.
+pub fn run_resident_s0_csa(
+    session: &crate::CudaSession,
+    batch: &crate::ferrum::S0Opt00BatchRequest<'_>,
+    options: &ResidentCsaOptions<'_>,
+    cancel: Option<&AtomicBool>,
+) -> Result<ResidentS0CsaResult, ResidentCsaFailure> {
+    let timer = Instant::now();
+    let mut work = ResidentCsaWork {
+        remaining: options.total_evaluations,
+        ..Default::default()
+    };
+    let mut stage_status = None;
+    let result = (|| {
+        let frame = crate::ferrum::PopulationFrame::new(batch, options.local_opt)?;
+        let mut local = *options;
+        frame.translate_bounds(&mut local.search_min, &mut local.search_max);
+        let packed = &frame.packed;
+        let starts = &frame.starts;
+        let config = validate(
+            &local,
+            packed.atoms.len(),
+            packed.joints.len(),
+            starts,
+            &packed.heavy,
+        )?;
+        let shape = CsaResidentShape {
+            atoms: packed.atoms.len(),
+            heavy_atoms: packed.heavy.len(),
+            torsions: packed.joints.len(),
+            moving_atoms: packed.moving.len(),
+            intra_pairs: batch.pairs.len(),
+            bank_size: starts.len(),
+            seeds_per_round: options.seeds_per_round,
+            children_per_seed: options.children_per_seed,
+        };
+        let limits = session.device_info().launch_limits;
+        if limits.max_threads_per_block.min(limits.max_block_x) < 128 {
+            return Err(CudaError::LaunchLimit(
+                "resident CSA requires 128-thread blocks",
+            ));
+        }
+        let layout = CsaResidentLayout::checked_for_solver(
+            shape,
+            limits.max_grid_x.saturating_mul(32),
+            options.max_device_bytes,
+            |rows| crate::driver::S0PopulationWorkspace::bytes(packed, rows),
+        )?;
+        let pivot = [
+            packed.config.pivot_x,
+            packed.config.pivot_y,
+            packed.config.pivot_z,
+        ];
+        let mut search = run_protocol(
+            CsaObjective::Direct(packed),
+            &session.context,
+            shape,
+            layout,
+            config,
+            pivot,
+            starts,
+            &packed.heavy,
+            &local,
+            cancel,
+            &mut work,
+            &mut stage_status,
+        )?;
+        search.elapsed = timer.elapsed();
+        Ok(ResidentS0CsaResult {
+            translation_origin: frame.translation_origin,
+            search,
+        })
+    })();
+    result.map_err(|error| ResidentCsaFailure {
+        error,
+        work,
+        stage_status,
+    })
+}
+
+fn empty_search(work: ResidentCsaWork, stop: ResidentCsaStop) -> ResidentCsaSearch {
+    ResidentCsaSearch {
+        accounting: ResidentCsaAccounting::default(),
+        timing: ResidentCsaTiming::default(),
+        device_bytes: 0,
+        ptx_source: crate::RUST_PTX_SOURCE,
+        bank: Vec::new(),
+        best: None,
+        best_feasible: false,
+        work,
+        rounds_completed: 0,
+        batches_executed: 0,
+        stop,
+        elapsed: Duration::ZERO,
+    }
+}
+
+enum CsaObjective<'a> {
+    Grid {
+        grid: &'a GpuReceptorGrid,
+        ligand: &'a LocalOptLigandDesc,
+        weights: FdVinaWeightsF32,
+    },
+    Direct(&'a crate::ferrum::PackedOpt),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_protocol(
+    objective: CsaObjective<'_>,
+    context: &std::sync::Arc<crate::CudaContext>,
+    shape: CsaResidentShape,
+    layout: CsaResidentLayout,
+    config: CsaRoundConfigF64,
+    pivot_ref: [f32; 3],
+    starts: &[LocalOptPoseF32],
+    heavy_indices: &[u32],
+    options: &ResidentCsaOptions<'_>,
+    cancel: Option<&AtomicBool>,
+    work: &mut ResidentCsaWork,
+    stage_status: &mut Option<u32>,
+) -> Result<ResidentCsaSearch, CudaError> {
+    let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+    let mut result = empty_search(*work, ResidentCsaStop::Completed);
+    if cancelled() {
+        result.stop = ResidentCsaStop::Cancelled;
+        return Ok(result);
+    }
+
     let bytes = device_bytes(&layout, heavy_indices.len())?;
     result.device_bytes = bytes;
     if bytes > options.max_device_bytes || bytes > context.memory_info()?.free_bytes {
@@ -387,7 +561,6 @@ fn run(
         ));
     }
     let prepare = context.function(CudaFunction::CSA_PREPARE_ROUND_ENTRY)?;
-    let solve = context.function(CudaFunction::POPULATION_SOLVE_ENTRY)?;
     let settle = context.function(CudaFunction::CSA_SETTLE_OPT00_ENTRY)?;
     let accepted = context.function(CudaFunction::CSA_PREPARE_ACCEPTED_ENTRY)?;
     let bank = context.function(CudaFunction::CSA_BANK_UPDATE_ENTRY)?;
@@ -397,9 +570,34 @@ fn run(
     let torsions = shape.torsions as u32;
     let resident_rows = (layout.best_pose.offset + layout.best_pose.count) as usize;
     let resident_torsions = (layout.best_torsions.offset + layout.best_torsions.count) as usize;
-    let solver = GpuLocalOptWorkspace::new(grid, ligand, weights, rows as usize)?;
-    let cuda = solver.prepare_population(grid, options.local_opt, starts)?;
-    let stream = &cuda.stream;
+    let grid_solver;
+    let grid_entry;
+    let direct_solver;
+    let grid_launch;
+    let direct_launch;
+    type Launch<'a> = dyn Fn(&CudaBuffer<u32>) -> Result<(), CudaError> + 'a;
+    let (cuda, launch): (ProtocolBuffers<'_>, &Launch<'_>) = match objective {
+        CsaObjective::Grid {
+            grid,
+            ligand,
+            weights,
+        } => {
+            grid_solver = GpuLocalOptWorkspace::new(grid, ligand, weights, rows as usize)?;
+            grid_entry = context.function(CudaFunction::POPULATION_SOLVE_ENTRY)?;
+            let resources = grid_solver.prepare_population(grid, options.local_opt, starts)?;
+            grid_launch = |caps: &CudaBuffer<u32>| {
+                grid_solver.enqueue_population_solve(&grid_entry, grid, rows, caps)
+            };
+            (ProtocolBuffers::from(resources), &grid_launch)
+        }
+        CsaObjective::Direct(packed) => {
+            direct_solver =
+                crate::driver::S0PopulationWorkspace::new(context, packed, rows as usize)?;
+            direct_launch = |caps: &CudaBuffer<u32>| direct_solver.solve(caps);
+            (ProtocolBuffers::from(&direct_solver), &direct_launch)
+        }
+    };
+    let stream = cuda.stream;
     let storage = CudaBuffer::alloc(context.clone(), CSA_WORK_WORDS as usize)?;
     let slots = CudaBuffer::alloc(
         context.clone(),
@@ -409,7 +607,7 @@ fn run(
     let parents = CudaBuffer::alloc(context.clone(), capacity as usize)?;
     let config_buf = CudaBuffer::from_slice(context, &[config])?;
     let heavy = CudaBuffer::from_slice(context, heavy_indices)?;
-    let pivot = CudaBuffer::from_slice(context, &[vec3(ligand.pivot_ref)])?;
+    let pivot = CudaBuffer::from_slice(context, &[vec3(pivot_ref)])?;
     let box_buf = CudaBuffer::from_slice(
         context,
         &[CsaAcceptedBoxF64 {
@@ -483,10 +681,10 @@ fn run(
         violation: &bank_violation,
     };
     let round_pose = || CsaBankPoseBuffers {
-        trans: &cuda.out_trans,
-        quat: &cuda.out_quat,
-        torsions: &cuda.out_torsions,
-        summary: &cuda.out_summary,
+        trans: cuda.out_trans,
+        quat: cuda.out_quat,
+        torsions: cuda.out_torsions,
+        summary: cuda.out_summary,
         rank: &round_rank,
         violation: &round_violation,
     };
@@ -502,12 +700,12 @@ fn run(
         settled: &settle_receipt,
         accepted: &accepted_receipt,
         bank_update: &bank_receipt,
-        in_trans: &cuda.in_trans,
-        in_quat: &cuda.in_quat,
-        in_torsions: &cuda.in_torsions,
+        in_trans: cuda.in_trans,
+        in_quat: cuda.in_quat,
+        in_torsions: cuda.in_torsions,
         evaluation_caps: &caps,
         chain_ids: &chains,
-        solver_summary: &cuda.out_summary,
+        solver_summary: cuda.out_summary,
         receipt: &prepare_receipt,
     };
     let settle_buffers = CsaSettleBuffers {
@@ -515,13 +713,13 @@ fn run(
         slots_storage: &slots,
         prepared: &prepare_receipt,
         evaluation_caps: &caps,
-        summaries: &cuda.out_summary,
+        summaries: cuda.out_summary,
         receipt: &settle_receipt,
     };
     let accepted_buffers = CsaAcceptedBuffers {
-        atoms: &cuda.atoms,
-        joints: &cuda.joints,
-        moving_atoms: &cuda.moving_atoms,
+        atoms: cuda.atoms,
+        joints: cuda.joints,
+        moving_atoms: cuda.moving_atoms,
         heavy_indices: &heavy,
         pivot: &pivot,
         search_box: &box_buf,
@@ -529,7 +727,7 @@ fn run(
         chain_ids: &chains,
         settled: &settle_receipt,
         round: round_pose(),
-        coords: &cuda.work_coords,
+        coords: cuda.work_coords,
         xyz: &xyz,
         dispositions: &dispositions,
         next_candidate_id: &candidate_id,
@@ -588,7 +786,7 @@ fn run(
                 )?;
                 let eligible_rows = if round == 0 { capacity } else { round_rows };
                 let bound = u64::from(eligible_rows) * u64::from(config.local_cap);
-                let launch = solver.enqueue_population_solve(&solve, grid, round_rows, &caps);
+                let launch = launch(&caps);
                 // Driver launch errors can represent an asynchronous fault from
                 // earlier work. Validation failures precede submission.
                 if launch.is_ok() || matches!(launch, Err(CudaError::DriverCallFailed { .. })) {

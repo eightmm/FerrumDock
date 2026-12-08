@@ -8,9 +8,10 @@ pub(crate) mod resident_abi;
 pub(crate) mod lga;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub use lga::{
-    estimate_resident_lga_device_bytes, run_resident_lga, ResidentLgaAccounting,
-    ResidentLgaCandidate, ResidentLgaFailure, ResidentLgaOptions, ResidentLgaResult,
-    ResidentLgaStop, ResidentLgaTiming, ResidentLgaWork,
+    estimate_resident_lga_device_bytes, run_resident_lga, run_resident_s0_lga,
+    ResidentLgaAccounting, ResidentLgaCandidate, ResidentLgaFailure, ResidentLgaOptions,
+    ResidentLgaResult, ResidentLgaSearch, ResidentLgaStop, ResidentLgaTiming, ResidentLgaWork,
+    ResidentS0LgaResult,
 };
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -20,9 +21,9 @@ mod resident_layout;
 
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub use resident_csa::{
-    run_resident_csa, ResidentCsaAccounting, ResidentCsaCandidate, ResidentCsaFailure,
-    ResidentCsaOptions, ResidentCsaParentSelection, ResidentCsaResult, ResidentCsaStop,
-    ResidentCsaTiming, ResidentCsaWork,
+    run_resident_csa, run_resident_s0_csa, ResidentCsaAccounting, ResidentCsaCandidate,
+    ResidentCsaFailure, ResidentCsaOptions, ResidentCsaParentSelection, ResidentCsaResult,
+    ResidentCsaSearch, ResidentCsaStop, ResidentCsaTiming, ResidentCsaWork, ResidentS0CsaResult,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,13 +182,12 @@ pub struct GpuPopulationWorkspace {
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 impl GpuPopulationWorkspace {
     fn new(
-        grid: &GpuReceptorGrid,
+        ctx: &std::sync::Arc<crate::CudaContext>,
         plan: DiversityPlan,
         poses: usize,
         coords: usize,
     ) -> Result<Self, CudaError> {
         use crate::{CudaBuffer, CudaEvent, CudaStream};
-        let ctx = grid.context();
         Ok(Self {
             owner: ctx.clone(),
             atoms: plan.atoms,
@@ -211,7 +211,7 @@ impl GpuPopulationWorkspace {
         count: u32,
         xyz: &[f64],
         ranks: &[u32],
-        grid: &GpuReceptorGrid,
+        device: &crate::CudaDeviceInfo,
         start: std::time::Instant,
     ) -> Result<(Vec<Option<usize>>, PairBatchTiming), CudaError> {
         use std::time::Instant;
@@ -257,7 +257,6 @@ impl GpuPopulationWorkspace {
                 )),
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let device = grid.info();
         Ok((
             updates,
             PairBatchTiming {
@@ -295,42 +294,89 @@ impl GpuReceptorGrid {
         xyz: &[f64],
         ranks: &[u32],
     ) -> Result<(Vec<Option<usize>>, PairBatchTiming), CudaError> {
+        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        {
+            GpuPopulationWorkspace::select_cached(
+                workspace,
+                self.context(),
+                self.info(),
+                plan,
+                xyz,
+                ranks,
+            )
+        }
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        {
+            let _ = (plan.validate(ranks.len(), xyz.len())?, workspace);
+            if !xyz.iter().all(|x| x.is_finite()) {
+                return Err(CudaError::InvalidInput("nonfinite population coordinates"));
+            }
+            Err(CudaError::DriverLibraryUnavailable)
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+impl crate::CudaSession {
+    /// Apply native diversity decisions to receptor-frame coordinates from a direct scorer.
+    /// CSA processes rows in offer order and prefers lower rank labels. OrderedArchive
+    /// ignores rank labels and requires rows sorted by objective with ties ordered by the caller.
+    pub fn select_population_cached(
+        &self,
+        workspace: &mut Option<GpuPopulationWorkspace>,
+        plan: DiversityPlan,
+        xyz: &[f64],
+        ranks: &[u32],
+    ) -> Result<(Vec<Option<usize>>, PairBatchTiming), CudaError> {
+        GpuPopulationWorkspace::select_cached(
+            workspace,
+            &self.context,
+            self.device_info(),
+            plan,
+            xyz,
+            ranks,
+        )
+    }
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+impl GpuPopulationWorkspace {
+    fn select_cached(
+        workspace: &mut Option<Self>,
+        context: &std::sync::Arc<crate::CudaContext>,
+        device: &crate::CudaDeviceInfo,
+        plan: DiversityPlan,
+        xyz: &[f64],
+        ranks: &[u32],
+    ) -> Result<(Vec<Option<usize>>, PairBatchTiming), CudaError> {
         let count = plan.validate(ranks.len(), xyz.len())?;
         if !xyz.iter().all(|x| x.is_finite()) {
             return Err(CudaError::InvalidInput("nonfinite population coordinates"));
         }
-        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
-        {
-            let start = std::time::Instant::now();
-            if workspace.as_ref().is_none_or(|w| {
-                !std::sync::Arc::ptr_eq(&w.owner, self.context())
-                    || w.atoms != plan.atoms
-                    || w.order.len() < ranks.len()
-                    || w.slots.len() < plan.capacity as usize
-            }) {
-                // Release the old allocation before growth, within the scheduler's reservation.
-                *workspace = None;
-                *workspace = Some(GpuPopulationWorkspace::new(
-                    self,
-                    plan,
-                    ranks.len(),
-                    xyz.len(),
-                )?);
-            }
-            let result = workspace
-                .as_mut()
-                .expect("created above")
-                .select(plan, count, xyz, ranks, self, start);
-            if result.is_err() {
-                *workspace = None;
-            }
-            result
+        let start = std::time::Instant::now();
+        if workspace.as_ref().is_none_or(|w| {
+            !std::sync::Arc::ptr_eq(&w.owner, context)
+                || w.atoms != plan.atoms
+                || w.order.len() < ranks.len()
+                || w.slots.len() < plan.capacity as usize
+        }) {
+            // Release the old allocation before growth, within the scheduler's reservation.
+            *workspace = None;
+            *workspace = Some(GpuPopulationWorkspace::new(
+                context,
+                plan,
+                ranks.len(),
+                xyz.len(),
+            )?);
         }
-        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
-        {
-            let _ = (count, workspace);
-            Err(CudaError::DriverLibraryUnavailable)
+        let result = workspace
+            .as_mut()
+            .expect("created above")
+            .select(plan, count, xyz, ranks, device, start);
+        if result.is_err() {
+            *workspace = None;
         }
+        result
     }
 }
 

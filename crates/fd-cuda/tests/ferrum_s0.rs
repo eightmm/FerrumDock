@@ -939,3 +939,84 @@ fn live_ferrum_s0_opt00_batch_anchors_and_isolates_singular_lanes_across_blocks(
         }
     }
 }
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and bundled Rust PTX"]
+fn direct_s0_scores_drive_grid_free_csa_bank_and_lga_archive() {
+    use fd_cuda::population::{DiversityMode, DiversityPlan};
+    let gpu = CudaSession::new(0).unwrap();
+    let atom = |x| FerrumAtom {
+        atomic_number: 6,
+        position: Vec3::new(x, 0.0, 0.0),
+    };
+    let receptor = [atom(0.0)];
+    let ligand = [atom(2.0)];
+    let coordinates = [atom(2.0).position, atom(2.25).position, atom(6.0).position];
+    let values = ferrum::evaluate_s0_pose_values(
+        &gpu,
+        &S0PoseBatch {
+            receptor: &receptor,
+            ligand: &ligand,
+            pairs: &[],
+            coordinates: &coordinates,
+            pose_count: 3,
+            search_box: None,
+        },
+    )
+    .unwrap();
+    let mut order = [0, 1, 2];
+    let energies = values
+        .iter()
+        .map(|value| value.terms.total())
+        .collect::<Vec<_>>();
+    for (&position, &energy) in coordinates.iter().zip(&energies) {
+        let reference = evaluate_s0(
+            &receptor,
+            &[FerrumAtom {
+                position,
+                ..ligand[0]
+            }],
+            &[],
+        )
+        .unwrap();
+        let expected = reference.terms.total();
+        assert!((energy - expected).abs() <= 5e-5 + 3e-5 * expected.abs());
+    }
+    order.sort_by(|&a, &b| energies[a].total_cmp(&energies[b]));
+    assert_eq!(order, [2, 1, 0]);
+    let mut ranks = [0; 3];
+    for (rank, &row) in order.iter().enumerate() {
+        ranks[row] = rank as u32;
+    }
+    let mut workspace = None;
+    for (mode, rows, ranks, expected) in [
+        (
+            DiversityMode::CsaBank,
+            [0, 1, 2],
+            ranks,
+            [Some(0), Some(0), Some(1)],
+        ),
+        (
+            DiversityMode::OrderedArchive,
+            order,
+            [0, 1, 2],
+            [Some(0), Some(1), None],
+        ),
+    ] {
+        let xyz = rows
+            .into_iter()
+            .flat_map(|i| [coordinates[i].x, 0.0, 0.0])
+            .collect::<Vec<_>>();
+        let plan = DiversityPlan {
+            mode,
+            atoms: 1,
+            initial: 0,
+            capacity: 2,
+            cutoff: 0.5,
+        };
+        let (actual, _) = gpu
+            .select_population_cached(&mut workspace, plan, &xyz, &ranks)
+            .unwrap();
+        assert_eq!(actual, expected);
+    }
+}

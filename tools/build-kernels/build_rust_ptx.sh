@@ -81,6 +81,8 @@ ENTRY_POINTS=(
     "fd_ad4_direct_atoms_f32"
     "fd_ferrum_s0_opt00_f32"
     "fd_ferrum_s0_opt00_batch_f32"
+    "fd_ferrum_s0_population_solve_f32"
+    "fd_ferrum_s0_population_lga_value_f32"
     "fd_ferrum_s0_atoms_f32"
     "fd_ferrum_s0_pose_values_f32"
     "fd_ferrum_s0_pose_gradients_f32"

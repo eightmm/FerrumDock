@@ -121,6 +121,28 @@ pub struct ResidentLgaResult {
     pub elapsed: Duration,
 }
 
+#[derive(Debug)]
+pub struct ResidentLgaSearch {
+    pub accounting: ResidentLgaAccounting,
+    pub timing: ResidentLgaTiming,
+    pub device_bytes: u64,
+    pub ptx_source: &'static str,
+    pub archive: Vec<ResidentLgaCandidate>,
+    pub best: Option<ResidentLgaCandidate>,
+    pub work: ResidentLgaWork,
+    pub generations_completed: u64,
+    pub batches_executed: usize,
+    pub stop: ResidentLgaStop,
+    pub elapsed: Duration,
+}
+
+/// Direct S0 candidates carry translations relative to the first input translation.
+#[derive(Debug)]
+pub struct ResidentS0LgaResult {
+    pub translation_origin: fd_core::Vec3,
+    pub search: ResidentLgaSearch,
+}
+
 const INVALID_OPTIONS: CudaError = CudaError::InvalidInput("invalid resident LGA options");
 const INVALID_RECEIPT: CudaError =
     CudaError::InvalidInput("invalid resident LGA completion receipt");
@@ -294,8 +316,7 @@ pub(crate) struct LgaStagePlan {
 
 /// Each driver launch validates and leases only the arguments it consumes.
 pub(crate) struct LgaStageBuffers<'a> {
-    pub(crate) local: &'a crate::local_opt::LocalOptCudaResources,
-    pub(crate) grid: &'a GpuReceptorGrid,
+    pub(crate) local: super::resident_abi::ProtocolBuffers<'a>,
     pub(crate) config: &'a CudaBuffer<LgaPrepareConfigF64>,
     pub(crate) update_config: &'a CudaBuffer<LgaUpdateConfig>,
     pub(crate) state: &'a CudaBuffer<LgaPreparePopulation>,
@@ -333,7 +354,8 @@ pub(crate) struct LgaStageBuffers<'a> {
 
 fn validate(
     options: &ResidentLgaOptions,
-    ligand: &LocalOptLigandDesc,
+    atoms: usize,
+    torsions: usize,
     starts: &[LocalOptPoseF32],
     heavy_indices: &[u32],
 ) -> Result<LgaPrepareConfigF64, CudaError> {
@@ -371,14 +393,11 @@ fn validate(
     {
         return Err(INVALID_OPTIONS);
     }
-    ligand.validate()?;
     options.local_opt.validate()?;
-    crate::local_opt::validate_poses(starts, ligand.joints.len(), ligand.atoms.len())?;
+    crate::local_opt::validate_poses(starts, torsions, atoms)?;
     let mut sorted = heavy_indices.to_vec();
     sorted.sort_unstable();
-    if sorted
-        .last()
-        .is_some_and(|&index| index as usize >= ligand.atoms.len())
+    if sorted.last().is_some_and(|&index| index as usize >= atoms)
         || sorted.windows(2).any(|pair| pair[0] == pair[1])
     {
         return Err(CudaError::InvalidInput(
@@ -415,13 +434,6 @@ impl LgaStagePlan {
         heavy_atoms: usize,
         max_launch_rows: u32,
     ) -> Result<Self, CudaError> {
-        let rows = index_count(options.population_size)?;
-        let archive_capacity = index_count(options.archive_capacity)?;
-        if rows > max_launch_rows {
-            return Err(CudaError::LaunchLimit(
-                "resident LGA round exceeds CUDA launch row limit",
-            ));
-        }
         let atoms = index_count(ligand.atoms.len())?;
         let heavy_atoms = index_count(heavy_atoms)?;
         let torsions = index_count(ligand.joints.len())?;
@@ -431,6 +443,33 @@ impl LgaStagePlan {
                 .checked_add(index_count(joint.moving_atoms.len())?)
                 .ok_or(INVALID_SHAPE)
         })?;
+        Self::for_shape(
+            options,
+            atoms,
+            torsions,
+            moving_atoms,
+            pairs,
+            heavy_atoms,
+            max_launch_rows,
+        )
+    }
+
+    fn for_shape(
+        options: &ResidentLgaOptions,
+        atoms: u32,
+        torsions: u32,
+        moving_atoms: u32,
+        pairs: u32,
+        heavy_atoms: u32,
+        max_launch_rows: u32,
+    ) -> Result<Self, CudaError> {
+        let rows = index_count(options.population_size)?;
+        let archive_capacity = index_count(options.archive_capacity)?;
+        if rows > max_launch_rows {
+            return Err(CudaError::LaunchLimit(
+                "resident LGA round exceeds CUDA launch row limit",
+            ));
+        }
         let resident_rows = rows
             .checked_mul(2)
             .and_then(|n| n.checked_add(archive_capacity))
@@ -475,10 +514,6 @@ impl LgaStagePlan {
 }
 
 fn device_bytes(plan: LgaStagePlan) -> Result<u64, CudaError> {
-    let rows = u64::from(plan.rows);
-    let resident = u64::from(plan.resident_rows);
-    let heavy = u64::from(plan.heavy_atoms);
-    let torsions = u64::from(plan.torsions);
     let solver = GpuLocalOptWorkspace::estimate_workspace_device_bytes(
         plan.rows as usize,
         plan.atoms as usize,
@@ -487,6 +522,14 @@ fn device_bytes(plan: LgaStagePlan) -> Result<u64, CudaError> {
         plan.pairs as usize,
     )
     .ok_or(BYTE_OVERFLOW)?;
+    bytes_with_solver(plan, solver)
+}
+
+fn bytes_with_solver(plan: LgaStagePlan, solver: u64) -> Result<u64, CudaError> {
+    let rows = u64::from(plan.rows);
+    let resident = u64::from(plan.resident_rows);
+    let heavy = u64::from(plan.heavy_atoms);
+    let torsions = u64::from(plan.torsions);
     let buffers = [
         (
             rows,
@@ -579,9 +622,11 @@ pub fn run_resident_lga(
     };
     let mut stage_status = None;
     run(
-        grid,
-        ligand,
-        weights,
+        LgaObjective::Grid {
+            grid,
+            ligand,
+            weights,
+        },
         starts,
         heavy_indices,
         options,
@@ -591,7 +636,20 @@ pub fn run_resident_lga(
     )
     .map(|mut result| {
         result.elapsed = begin.elapsed();
-        result
+        ResidentLgaResult {
+            grid_id: grid.grid_id(),
+            accounting: result.accounting,
+            timing: result.timing,
+            device_bytes: result.device_bytes,
+            ptx_source: result.ptx_source,
+            archive: result.archive,
+            best: result.best,
+            work: result.work,
+            generations_completed: result.generations_completed,
+            batches_executed: result.batches_executed,
+            stop: result.stop,
+            elapsed: result.elapsed,
+        }
     })
     .map_err(|error| ResidentLgaFailure {
         error,
@@ -600,26 +658,102 @@ pub fn run_resident_lga(
     })
 }
 
+/// Run native explicit-start LGA with direct S0 value-only or capped OPT-00
+/// evaluations. Add `translation_origin` to archive/best pose translations.
+pub fn run_resident_s0_lga(
+    session: &crate::CudaSession,
+    batch: &crate::ferrum::S0Opt00BatchRequest<'_>,
+    options: &ResidentLgaOptions,
+    cancel: Option<&AtomicBool>,
+) -> Result<ResidentS0LgaResult, ResidentLgaFailure> {
+    let begin = Instant::now();
+    let mut work = ResidentLgaWork {
+        remaining: options.total_evaluations,
+        ..Default::default()
+    };
+    let mut stage_status = None;
+    let result = (|| {
+        let frame = crate::ferrum::PopulationFrame::new(batch, options.local_opt)?;
+        let mut local = *options;
+        frame.translate_bounds(&mut local.search_min, &mut local.search_max);
+        let mut search = run(
+            LgaObjective::Direct {
+                session,
+                packed: &frame.packed,
+            },
+            &frame.starts,
+            &frame.packed.heavy,
+            &local,
+            cancel,
+            &mut work,
+            &mut stage_status,
+        )?;
+        search.elapsed = begin.elapsed();
+        Ok(ResidentS0LgaResult {
+            translation_origin: frame.translation_origin,
+            search,
+        })
+    })();
+    result.map_err(|error| ResidentLgaFailure {
+        error,
+        work,
+        stage_status,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum LgaObjective<'a> {
+    Grid {
+        grid: &'a GpuReceptorGrid,
+        ligand: &'a LocalOptLigandDesc,
+        weights: FdVinaWeightsF32,
+    },
+    Direct {
+        session: &'a crate::CudaSession,
+        packed: &'a crate::ferrum::PackedOpt,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run(
-    grid: &GpuReceptorGrid,
-    ligand: &LocalOptLigandDesc,
-    weights: FdVinaWeightsF32,
+    objective: LgaObjective<'_>,
     starts: &[LocalOptPoseF32],
     heavy_indices: &[u32],
     options: &ResidentLgaOptions,
     cancel: Option<&AtomicBool>,
     work: &mut ResidentLgaWork,
     stage_status: &mut Option<u32>,
-) -> Result<ResidentLgaResult, CudaError> {
-    let config = validate(options, ligand, starts, heavy_indices)?;
+) -> Result<ResidentLgaSearch, CudaError> {
+    let (atoms, torsions, context, limits, pivot_ref) = match objective {
+        LgaObjective::Grid { grid, ligand, .. } => {
+            ligand.validate()?;
+            (
+                ligand.atoms.len(),
+                ligand.joints.len(),
+                grid.context(),
+                grid.info().launch_limits,
+                ligand.pivot_ref,
+            )
+        }
+        LgaObjective::Direct { session, packed } => (
+            packed.atoms.len(),
+            packed.joints.len(),
+            &session.context,
+            session.device_info().launch_limits,
+            [
+                packed.config.pivot_x,
+                packed.config.pivot_y,
+                packed.config.pivot_z,
+            ],
+        ),
+    };
+    let config = validate(options, atoms, torsions, starts, heavy_indices)?;
     let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
-    let mut result = ResidentLgaResult {
+    let mut result = ResidentLgaSearch {
         accounting: ResidentLgaAccounting::default(),
         timing: ResidentLgaTiming::default(),
         device_bytes: 0,
-        grid_id: grid.grid_id(),
-        ptx_source: grid.ptx_source(),
+        ptx_source: crate::RUST_PTX_SOURCE,
         archive: Vec::new(),
         best: None,
         work: *work,
@@ -637,20 +771,35 @@ fn run(
         return Ok(result);
     }
 
-    let limits = grid.info().launch_limits;
     if limits.max_threads_per_block.min(limits.max_block_x) < 128 || limits.max_grid_y == 0 {
         return Err(CudaError::LaunchLimit(
             "resident LGA requires 128-thread OPT-00 blocks",
         ));
     }
-    let plan = LgaStagePlan::new(
-        options,
-        ligand,
-        heavy_indices.len(),
-        limits.max_grid_x.saturating_mul(128),
-    )?;
-    let context = grid.context();
-    let bytes = device_bytes(plan)?;
+    let (plan, bytes) = match objective {
+        LgaObjective::Grid { ligand, .. } => {
+            let plan = LgaStagePlan::new(
+                options,
+                ligand,
+                heavy_indices.len(),
+                limits.max_grid_x.saturating_mul(128),
+            )?;
+            (plan, device_bytes(plan)?)
+        }
+        LgaObjective::Direct { packed, .. } => {
+            let plan = LgaStagePlan::for_shape(
+                options,
+                index_count(atoms)?,
+                index_count(torsions)?,
+                index_count(packed.moving.len())?,
+                0,
+                index_count(heavy_indices.len())?,
+                limits.max_grid_x.saturating_mul(32),
+            )?;
+            let solver = crate::driver::S0PopulationWorkspace::bytes(packed, plan.rows as usize)?;
+            (plan, bytes_with_solver(plan, solver)?)
+        }
+    };
     result.device_bytes = bytes;
     if bytes > options.max_device_bytes || bytes > context.memory_info()?.free_bytes {
         return Err(CudaError::InvalidInput(
@@ -659,8 +808,7 @@ fn run(
     }
     let prepare = context.function(CudaFunction::LGA_PREPARE_ENTRY)?;
     let materialize = context.function(CudaFunction::LGA_MATERIALIZE_ENTRY)?;
-    let score_value = context.function(CudaFunction::LGA_VALUE_ENTRY)?;
-    let solve = context.function(CudaFunction::POPULATION_SOLVE_ENTRY)?;
+
     let settle = context.function(CudaFunction::LGA_SETTLE_ENTRY)?;
     let replay = context.function(CudaFunction::LGA_REPLAY_ENTRY)?;
     let update = context.function(CudaFunction::LGA_UPDATE_ENTRY)?;
@@ -669,9 +817,55 @@ fn run(
     let resident = plan.resident_rows as usize;
     let torsions = plan.torsions as usize;
     let heavy = plan.heavy_atoms as usize;
-    let solver = GpuLocalOptWorkspace::new(grid, ligand, weights, rows)?;
-    let cuda = solver.prepare_population(grid, options.local_opt, starts)?;
-    let stream = &cuda.stream;
+    let grid_solver;
+    let direct_solver;
+    let grid_solve;
+    let value_entry;
+    let grid_value;
+    let direct_value;
+    let grid_local;
+    let direct_local;
+    type ValueLaunch<'a> = dyn Fn(&LgaStageBuffers<'_>, LgaStagePlan) -> Result<(), CudaError> + 'a;
+    type LocalLaunch<'a> = dyn Fn(&CudaBuffer<u32>) -> Result<(), CudaError> + 'a;
+    let (cuda, value_launch, local_launch): (
+        super::resident_abi::ProtocolBuffers<'_>,
+        &ValueLaunch<'_>,
+        &LocalLaunch<'_>,
+    ) = match objective {
+        LgaObjective::Grid {
+            grid,
+            ligand,
+            weights,
+        } => {
+            grid_solver = GpuLocalOptWorkspace::new(grid, ligand, weights, rows)?;
+            let local = grid_solver.prepare_population(grid, options.local_opt, starts)?;
+            grid_solve = context.function(CudaFunction::POPULATION_SOLVE_ENTRY)?;
+            value_entry = context.function(CudaFunction::LGA_VALUE_ENTRY)?;
+            grid_value = |b: &LgaStageBuffers<'_>, p| {
+                value_entry.launch_lga_value(&local.stream, b, grid, local, p)
+            };
+            grid_local = |caps: &CudaBuffer<u32>| {
+                grid_solver.enqueue_population_solve(&grid_solve, grid, plan.rows, caps)
+            };
+            (local.into(), &grid_value, &grid_local)
+        }
+        LgaObjective::Direct { packed, .. } => {
+            direct_solver = crate::driver::S0PopulationWorkspace::new(context, packed, rows)?;
+            value_entry = context.function("fd_ferrum_s0_population_lga_value_f32")?;
+            direct_value = |b: &LgaStageBuffers<'_>, _p| {
+                direct_solver.score_values(
+                    &value_entry,
+                    b.kinds,
+                    b.combined_caps,
+                    b.geometry_ready,
+                    b.value_receipts,
+                )
+            };
+            direct_local = |caps: &CudaBuffer<u32>| direct_solver.solve(caps);
+            ((&direct_solver).into(), &direct_value, &direct_local)
+        }
+    };
+    let stream = cuda.stream;
     let config_buffer = CudaBuffer::from_slice(context, &[config])?;
     let update_config = CudaBuffer::from_slice(
         context,
@@ -708,7 +902,7 @@ fn run(
     let value_receipts = CudaBuffer::alloc(context.clone(), rows)?;
     let geometry_ready = CudaBuffer::alloc(context.clone(), rows)?;
     let heavy_indices = CudaBuffer::from_slice(context, heavy_indices)?;
-    let pivot = CudaBuffer::from_slice(context, &[vec3(ligand.pivot_ref)])?;
+    let pivot = CudaBuffer::from_slice(context, &[vec3(pivot_ref)])?;
     let bounds = CudaBuffer::from_slice(
         context,
         &[CsaAcceptedBoxF64 {
@@ -726,7 +920,6 @@ fn run(
     let updated = CudaBuffer::from_slice(context, &[LgaUpdateReceipt::default()])?;
     let buffers = LgaStageBuffers {
         local: cuda,
-        grid,
         config: &config_buffer,
         update_config: &update_config,
         state: &state,
@@ -823,7 +1016,7 @@ fn run(
                 read.begin.record(stream)?;
                 prepare.launch_lga_prepare(stream, &buffers, round)?;
                 materialize.launch_lga_materialize(stream, &buffers, round)?;
-                let value_launch = score_value.launch_lga_value(stream, &buffers, round);
+                let value_launch = value_launch(&buffers, round);
                 // Once either objective launch can have executed, the whole
                 // admitted cohort is reserved until a verified receipt.
                 if value_launch.is_ok()
@@ -833,7 +1026,7 @@ fn run(
                     unsettled = round_bound;
                 }
                 value_launch?;
-                solver.enqueue_population_solve(&solve, grid, round.rows, buffers.local_caps)?;
+                local_launch(buffers.local_caps)?;
                 settle.launch_lga_settle(stream, &buffers, round)?;
                 unsettled = 0;
                 replay.launch_lga_replay(stream, &buffers, round)?;

@@ -509,3 +509,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(all(test, target_os = "linux", target_pointer_width = "64"))]
+mod matched_population;

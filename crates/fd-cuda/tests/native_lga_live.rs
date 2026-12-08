@@ -357,3 +357,133 @@ fn live_native_lga_matches_host_init_and_preserves_mixed_chunked_work() {
     assert_eq!(stopped.work, expected_work(options, 0));
     assert!(stopped.archive.is_empty() && stopped.best.is_none());
 }
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and bundled Rust PTX"]
+fn live_direct_s0_resident_lga_scores_and_settles_mixed_generations() {
+    use fd_core::MolecularKinematics;
+    use fd_cuda::{ferrum::S0Opt00BatchRequest, population::run_resident_s0_lga};
+    use fd_scoring::{
+        ferrum::{evaluate_s0, FerrumAtom, IntraPair, IntraScale},
+        SearchBox,
+    };
+    let session = CudaSession::new(0).unwrap();
+    let origin = Vec3::new(1e9, -1e9, 5e8);
+    let xyz = |v: Vec3| [v.x, v.y, v.z];
+    let site = |position| FerrumAtom {
+        atomic_number: 6,
+        position,
+    };
+    let ligand = [
+        site(Vec3::new(3.0, 0.0, 0.0)),
+        site(Vec3::new(4.0, 2.0, 0.0)),
+    ];
+    let receptor = [site(origin)];
+    let pairs = [IntraPair {
+        a: 0,
+        b: 1,
+        scale: IntraScale::OneFour,
+    }];
+    let mol = MolecularKinematics::new(
+        vec![ligand[1].position, ligand[0].position],
+        ligand[0].position,
+        vec![],
+    )
+    .unwrap();
+    let starts = [0.0, 0.25, 1.0, 2.0].map(|x| Pose {
+        translation: origin + Vec3::new(x, 0.0, 0.0),
+        ..Pose::identity(0)
+    });
+    let search_box = SearchBox::new(origin, Vec3::new(32.0, 32.0, 32.0)).unwrap();
+    let local = LocalOptOptions {
+        max_evaluations: 1,
+        ..Default::default()
+    };
+    let batch = S0Opt00BatchRequest {
+        receptor: &receptor,
+        ligand: &ligand,
+        heavy_atoms: &[1, 0],
+        pairs: &pairs,
+        kinematics: &mol,
+        poses: &starts,
+        search_box: Some(search_box),
+        options: local,
+    };
+    let options = ResidentLgaOptions {
+        task_id: 17,
+        attempt_id: 2,
+        seed: 46,
+        ligand_identity_hash: 0x3abc_78af,
+        local_opt: local,
+        total_evaluations: 10,
+        max_device_bytes: 1 << 20,
+        chunk_rounds: 2,
+        search_min: xyz(search_box.min_corner()),
+        search_max: xyz(search_box.max_corner()),
+        feasibility_tolerance: 1e-4,
+        population_size: 4,
+        generations: 2,
+        tournament_size: 3,
+        crossover_rate: 0.8,
+        mutation_rate: 0.3,
+        local_search_rate: 0.5,
+        elite_count: 1,
+        translation_sigma_angstrom: 0.15,
+        rotation_sigma_rad: 0.1,
+        torsion_sigma_rad: 0.15,
+        archive_capacity: 8,
+        rmsd_cutoff: 0.02,
+        energy_window: None,
+    };
+    for local_rate in [0.0, 0.5, 1.0] {
+        let options = ResidentLgaOptions {
+            local_search_rate: local_rate,
+            ..options
+        };
+        let result = run_resident_s0_lga(&session, &batch, &options, None).unwrap();
+        assert_eq!(result.translation_origin, origin);
+        let search = result.search;
+        assert_eq!(search.generations_completed, 2);
+        assert_eq!(search.accounting.init_attempts, 4);
+        assert_eq!(search.accounting.proposals_attempted, 6);
+        assert_eq!(search.accounting.proposals_scored, 6);
+        assert_eq!(search.work, expected_work(options, 10));
+        if local_rate == 0.5 {
+            assert!(search.work.joint_evaluations > 0 && search.work.energy_only_evaluations > 0);
+        }
+        assert!(search.best.is_some());
+        for candidate in search.archive.iter().chain(search.best.iter()) {
+            let mut pose = to_core_pose(&candidate.pose);
+            pose.translation = result.translation_origin + pose.translation;
+            let mut coords = [Vec3::ZERO; 2];
+            mol.apply_pose(&pose, &mut coords).unwrap();
+            let ligand = [site(coords[1]), site(coords[0])];
+            let expected = evaluate_s0(&receptor, &ligand, &pairs)
+                .unwrap()
+                .terms
+                .total()
+                + coords.iter().map(|&x| search_box.penalty(x).0).sum::<f64>();
+            assert!((candidate.search_objective - expected).abs() <= 5e-5 + 3e-5 * expected.abs());
+            if local_rate == 0.0 || local_rate == 1.0 {
+                assert_eq!(candidate.value_only, local_rate == 0.0);
+            }
+        }
+        let denied = run_resident_s0_lga(
+            &session,
+            &batch,
+            &ResidentLgaOptions {
+                max_device_bytes: search.device_bytes - 1,
+                ..options
+            },
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            denied.work,
+            ResidentLgaWork {
+                remaining: 10,
+                ..Default::default()
+            }
+        );
+    }
+}
