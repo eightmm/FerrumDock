@@ -828,3 +828,114 @@ fn live_ferrum_s0_opt00_keeps_large_base_translation_in_fp64() {
     };
     assert_eq!(solve(0.0), solve(100_000_000.0));
 }
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and bundled Rust PTX"]
+fn live_ferrum_s0_opt00_batch_matches_single_lanes() {
+    let gpu = CudaSession::new(0).unwrap();
+    let fixture = torsion_fixture();
+    let poses = [
+        Pose::identity(1),
+        LocalChart::new(Pose::identity(1))
+            .unwrap()
+            .pose_at(&[0.15, 0.08, -0.19, 0.11, -0.19, 0.23, 0.29])
+            .unwrap(),
+    ];
+    let mut r = torsion_opt00_request(&fixture, &poses[0]);
+    r.options.max_iterations = 2;
+    let results = ferrum::minimize_s0_opt00_batch(
+        &gpu,
+        &ferrum::S0Opt00BatchRequest {
+            receptor: r.receptor,
+            ligand: r.ligand,
+            heavy_atoms: r.heavy_atoms,
+            pairs: r.pairs,
+            kinematics: r.kinematics,
+            poses: &poses,
+            options: r.options,
+            search_box: r.search_box,
+        },
+    )
+    .unwrap();
+    assert_eq!(results.len(), poses.len());
+    for (actual, pose) in results.iter().zip(&poses) {
+        let request = S0Opt00Request { pose, ..r };
+        let expected = ferrum::minimize_s0_opt00(&gpu, &request).unwrap();
+        let (evaluator, _, cpu) = cpu_opt00(&request);
+        let reference = evaluator
+            .evaluate(&actual.pose, &mut FerrumScratch::new())
+            .unwrap();
+        let value = actual.value.unwrap();
+        for (device, reference) in terms(value.terms)
+            .into_iter()
+            .zip(terms(reference.terms.physical))
+            .chain([(value.box_penalty, reference.box_penalty)])
+        {
+            assert!((device - reference).abs() <= 5e-5 + 3e-5 * reference.abs());
+        }
+        assert!((f64::from(actual.gradient_norm) - cpu.gradient_norm).abs() <= 5e-4);
+        assert_eq!(actual.pose.translation, expected.pose.translation);
+        assert_eq!(actual.pose.orientation, expected.pose.orientation);
+        assert_eq!(actual.pose.torsions, expected.pose.torsions);
+        assert_eq!(actual.value, expected.value);
+        assert_eq!(actual.termination, expected.termination);
+        assert_eq!(actual.iterations, expected.iterations);
+        assert_eq!(actual.evaluations, expected.evaluations);
+        assert_eq!(actual.line_search_steps, expected.line_search_steps);
+        assert_eq!(actual.replay_evaluations, expected.replay_evaluations);
+        assert_eq!(actual.gradient_norm, expected.gradient_norm);
+    }
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and bundled Rust PTX"]
+fn live_ferrum_s0_opt00_batch_anchors_and_isolates_singular_lanes_across_blocks() {
+    let gpu = CudaSession::new(0).unwrap();
+    let ligand = [FerrumAtom {
+        atomic_number: 6,
+        position: Vec3::ZERO,
+    }];
+    let kin = MolecularKinematics::new(vec![Vec3::ZERO], Vec3::ZERO, vec![]).unwrap();
+    let receptor = [1.0, 100_000_001.0].map(|x| FerrumAtom {
+        position: Vec3::new(x, 0.0, 0.0),
+        ..ligand[0]
+    });
+    let poses: Vec<_> = (0..35)
+        .map(|i| Pose {
+            translation: Vec3::new([0.0, 100_000_000.0, 100_000_001.0][i % 3], 0.0, 0.0),
+            ..Pose::identity(0)
+        })
+        .collect();
+    let request = ferrum::S0Opt00BatchRequest {
+        receptor: &receptor,
+        ligand: &ligand,
+        heavy_atoms: &[0],
+        pairs: &[],
+        kinematics: &kin,
+        poses: &poses,
+        search_box: None,
+        options: LocalOptOptions {
+            max_evaluations: 1,
+            ..Default::default()
+        },
+    };
+    let results = ferrum::minimize_s0_opt00_batch(&gpu, &request).unwrap();
+    assert_eq!(results.len(), poses.len());
+    for (i, row) in results.iter().enumerate() {
+        assert_eq!(row.pose.translation, poses[i].translation);
+        assert_eq!(row.evaluations, 1);
+        assert_eq!(row.iterations, 0);
+        assert_eq!(row.line_search_steps, 0);
+        if i % 3 == 2 {
+            assert!(row.value.is_none());
+            assert_eq!(row.termination, LocalOptTermination::NumericalFailure);
+            assert_eq!(row.replay_evaluations, 0);
+        } else {
+            assert!(row.value.is_some());
+            assert_eq!(row.value, results[0].value);
+            assert_eq!(row.gradient_norm, results[0].gradient_norm);
+            assert_eq!(row.termination, LocalOptTermination::MaximumEvaluations);
+            assert_eq!(row.replay_evaluations, 1);
+        }
+    }
+}

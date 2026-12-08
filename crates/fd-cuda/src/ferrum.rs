@@ -146,31 +146,13 @@ fn pack_batch_translated(
     }
     let origin = batch.coordinates[0];
     let world_origin = origin + base_translation;
-    let mut config = abi::PoseConfig {
-        receptor_count: batch.receptor.len() as u32,
-        atoms: batch.ligand.len() as u32,
-        ..Default::default()
-    };
-    if let Some(bounds) = batch.search_box {
-        bounds
-            .validate()
-            .map_err(|_| CudaError::InvalidInput("invalid FerrumScore box"))?;
-        config.low = local_position(bounds.min_corner(), world_origin)?;
-        config.high = local_position(bounds.max_corner(), world_origin)?;
-        config.stiffness = bounds.penalty_stiffness as f32;
-        if (0..3).any(|k| config.low[k] >= config.high[k])
-            || !config.stiffness.is_finite()
-            || (bounds.penalty_stiffness > 0.0 && config.stiffness == 0.0)
-        {
-            return Err(CudaError::InvalidInput("box exceeds local FP32 range"));
-        }
-    }
+    let (receptor, config) = pack_frame(
+        batch.receptor,
+        batch.ligand.len(),
+        batch.search_box,
+        world_origin,
+    )?;
     let (offsets, edges) = adjacency(batch.ligand.len(), batch.pairs)?;
-    let receptor = batch
-        .receptor
-        .iter()
-        .map(|a| pack_site(a, local_position(a.position, world_origin)?))
-        .collect::<Result<_, _>>()?;
     let template = batch
         .ligand
         .iter()
@@ -199,6 +181,38 @@ fn pack_batch_translated(
         edges,
         config,
     })
+}
+
+pub(crate) fn pack_frame(
+    receptor: &[FerrumAtom],
+    ligand_count: usize,
+    search_box: Option<SearchBox>,
+    world_origin: Vec3,
+) -> Result<(Vec<Site>, abi::PoseConfig), CudaError> {
+    let mut config = abi::PoseConfig {
+        receptor_count: receptor.len() as u32,
+        atoms: ligand_count as u32,
+        ..Default::default()
+    };
+    if let Some(bounds) = search_box {
+        bounds
+            .validate()
+            .map_err(|_| CudaError::InvalidInput("invalid FerrumScore box"))?;
+        config.low = local_position(bounds.min_corner(), world_origin)?;
+        config.high = local_position(bounds.max_corner(), world_origin)?;
+        config.stiffness = bounds.penalty_stiffness as f32;
+        if (0..3).any(|k| config.low[k] >= config.high[k])
+            || !config.stiffness.is_finite()
+            || (bounds.penalty_stiffness > 0.0 && config.stiffness == 0.0)
+        {
+            return Err(CudaError::InvalidInput("box exceeds local FP32 range"));
+        }
+    }
+    let receptor = receptor
+        .iter()
+        .map(|a| pack_site(a, local_position(a.position, world_origin)?))
+        .collect::<Result<_, _>>()?;
+    Ok((receptor, config))
 }
 
 fn evaluate_rows(
@@ -298,6 +312,19 @@ pub struct S0Opt00Request<'a> {
     pub pairs: &'a [IntraPair],
     pub kinematics: &'a fd_core::MolecularKinematics,
     pub pose: &'a fd_core::Pose,
+    pub search_box: Option<SearchBox>,
+    pub options: crate::LocalOptOptions,
+}
+
+/// Same prepared system and search budget for every independent base pose.
+#[derive(Clone, Copy, Debug)]
+pub struct S0Opt00BatchRequest<'a> {
+    pub receptor: &'a [FerrumAtom],
+    pub ligand: &'a [FerrumAtom],
+    pub heavy_atoms: &'a [usize],
+    pub pairs: &'a [IntraPair],
+    pub kinematics: &'a fd_core::MolecularKinematics,
+    pub poses: &'a [fd_core::Pose],
     pub search_box: Option<SearchBox>,
     pub options: crate::LocalOptOptions,
 }
@@ -426,23 +453,7 @@ fn pack_opt(r: &S0Opt00Request<'_>) -> Result<PackedOpt, CudaError> {
         r.options,
     );
     let translation = crate::FdVec3F32::default();
-    let q = r.pose.orientation;
-    let orientation = crate::FdVec4F32 {
-        w: q.w() as f32,
-        x: q.x() as f32,
-        y: q.y() as f32,
-        z: q.z() as f32,
-    };
-    let torsions = r
-        .pose
-        .torsions
-        .iter()
-        .map(|&a| {
-            fd_core::wrap_angle_pi(a)
-                .map(|angle| angle as f32)
-                .map_err(|_| CudaError::InvalidInput("invalid S0 base torsion"))
-        })
-        .collect::<Result<_, _>>()?;
+    let (orientation, torsions) = pack_base(r.pose)?;
     Ok(PackedOpt {
         batch,
         heavy,
@@ -458,6 +469,26 @@ fn pack_opt(r: &S0Opt00Request<'_>) -> Result<PackedOpt, CudaError> {
     })
 }
 
+pub(crate) fn pack_base(pose: &fd_core::Pose) -> Result<(crate::FdVec4F32, Vec<f32>), CudaError> {
+    let q = pose.orientation;
+    let orientation = crate::FdVec4F32 {
+        w: q.w() as f32,
+        x: q.x() as f32,
+        y: q.y() as f32,
+        z: q.z() as f32,
+    };
+    let torsions = pose
+        .torsions
+        .iter()
+        .map(|&a| {
+            fd_core::wrap_angle_pi(a)
+                .map(|angle| angle as f32)
+                .map_err(|_| CudaError::InvalidInput("invalid S0 base torsion"))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((orientation, torsions))
+}
+
 /// Run scalar BFGS/Armijo on device and replay the emitted pose once when
 /// the initial evaluation succeeded. Chart-rejected trials count as search
 /// attempts and consume no scorer calls.
@@ -469,57 +500,114 @@ pub fn minimize_s0_opt00(
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     {
         let (summary, t, q, torsions) = crate::driver::ferrum_opt00(session, &packed)?;
-        let invalid = summary.status == abi::INVALID_INITIAL;
-        let termination = if invalid {
-            crate::LocalOptTermination::NumericalFailure
-        } else {
-            crate::LocalOptTermination::from_status(summary.status)?
-        };
-        let pose = fd_core::Pose {
-            translation: r.pose.translation + Vec3::new(t.x.into(), t.y.into(), t.z.into()),
-            orientation: fd_core::UnitQuaternion::new_normalized(
-                q.w.into(),
-                q.x.into(),
-                q.y.into(),
-                q.z.into(),
-            )
-            .map_err(|_| CudaError::InvalidInput("invalid emitted S0 quaternion"))?,
-            torsions: torsions.into_iter().map(f64::from).collect(),
-        };
-        pose.validate()
-            .map_err(|_| CudaError::InvalidInput("invalid emitted S0 pose"))?;
-        let value = if invalid {
-            None
-        } else {
-            let mut all = vec![Vec3::ZERO; packed.atoms.len()];
-            r.kinematics
-                .apply_pose(&pose, &mut all)
-                .map_err(|_| CudaError::InvalidInput("invalid S0 replay geometry"))?;
-            let coordinates: Vec<_> = r.heavy_atoms.iter().map(|&i| all[i]).collect();
-            Some(
-                evaluate_s0_pose_values(
+        finish_solve(session, r, summary, t, q, torsions)
+    }
+    #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+    {
+        let _ = (session, packed);
+        Err(CudaError::DriverLibraryUnavailable)
+    }
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn finish_solve(
+    session: &CudaSession,
+    r: &S0Opt00Request<'_>,
+    summary: crate::FdLocalOptSummaryF32,
+    t: crate::FdVec3F32,
+    q: crate::FdVec4F32,
+    torsions: Vec<f32>,
+) -> Result<S0Opt00Result, CudaError> {
+    let invalid = summary.status == abi::INVALID_INITIAL;
+    let termination = if invalid {
+        crate::LocalOptTermination::NumericalFailure
+    } else {
+        crate::LocalOptTermination::from_status(summary.status)?
+    };
+    let pose = fd_core::Pose {
+        translation: r.pose.translation + Vec3::new(t.x.into(), t.y.into(), t.z.into()),
+        orientation: fd_core::UnitQuaternion::new_normalized(
+            q.w.into(),
+            q.x.into(),
+            q.y.into(),
+            q.z.into(),
+        )
+        .map_err(|_| CudaError::InvalidInput("invalid emitted S0 quaternion"))?,
+        torsions: torsions.into_iter().map(f64::from).collect(),
+    };
+    pose.validate()
+        .map_err(|_| CudaError::InvalidInput("invalid emitted S0 pose"))?;
+    let value = if invalid {
+        None
+    } else {
+        let mut all = vec![Vec3::ZERO; r.kinematics.reference_coords().len()];
+        r.kinematics
+            .apply_pose(&pose, &mut all)
+            .map_err(|_| CudaError::InvalidInput("invalid S0 replay geometry"))?;
+        let coordinates: Vec<_> = r.heavy_atoms.iter().map(|&i| all[i]).collect();
+        Some(
+            evaluate_s0_pose_values(
+                session,
+                &S0PoseBatch {
+                    receptor: r.receptor,
+                    ligand: r.ligand,
+                    pairs: r.pairs,
+                    coordinates: &coordinates,
+                    pose_count: 1,
+                    search_box: r.search_box,
+                },
+            )?[0],
+        )
+    };
+    Ok(S0Opt00Result {
+        pose,
+        value,
+        termination,
+        iterations: summary.iterations,
+        evaluations: summary.evaluations,
+        line_search_steps: summary.line_search_steps,
+        replay_evaluations: u32::from(value.is_some()),
+        gradient_norm: summary.gradient_norm,
+    })
+}
+
+/// Minimize an ordered cohort with one CUDA solver launch and replay each valid emitted pose.
+pub fn minimize_s0_opt00_batch(
+    session: &CudaSession,
+    batch: &S0Opt00BatchRequest<'_>,
+) -> Result<Vec<S0Opt00Result>, CudaError> {
+    let first = batch
+        .poses
+        .first()
+        .ok_or(CudaError::InvalidInput("empty S0 optimizer cohort"))?;
+    let request = S0Opt00Request {
+        receptor: batch.receptor,
+        ligand: batch.ligand,
+        heavy_atoms: batch.heavy_atoms,
+        pairs: batch.pairs,
+        kinematics: batch.kinematics,
+        pose: first,
+        search_box: batch.search_box,
+        options: batch.options,
+    };
+    let packed = pack_opt(&request)?;
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    {
+        let results = crate::driver::ferrum_opt00_batch(session, &packed, batch)?;
+        results
+            .into_iter()
+            .zip(batch.poses)
+            .map(|((summary, t, q, angles), pose)| {
+                finish_solve(
                     session,
-                    &S0PoseBatch {
-                        receptor: r.receptor,
-                        ligand: r.ligand,
-                        pairs: r.pairs,
-                        coordinates: &coordinates,
-                        pose_count: 1,
-                        search_box: r.search_box,
-                    },
-                )?[0],
-            )
-        };
-        Ok(S0Opt00Result {
-            pose,
-            value,
-            termination,
-            iterations: summary.iterations,
-            evaluations: summary.evaluations,
-            line_search_steps: summary.line_search_steps,
-            replay_evaluations: u32::from(value.is_some()),
-            gradient_norm: summary.gradient_norm,
-        })
+                    &S0Opt00Request { pose, ..request },
+                    summary,
+                    t,
+                    q,
+                    angles,
+                )
+            })
+            .collect()
     }
     #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
     {

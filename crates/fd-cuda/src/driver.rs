@@ -839,6 +839,14 @@ mod linux {
     mod tests {
         use super::*;
 
+        #[test]
+        fn s0_cohort_spans_check_elements_and_bytes() {
+            assert_eq!(cohort_span::<f32>(0, 35).unwrap(), 0);
+            assert_eq!(cohort_span::<f32>(98, 35).unwrap(), 3430);
+            assert!(cohort_span::<f32>(usize::MAX, 2).is_err());
+            assert!(cohort_span::<f32>(isize::MAX as usize / 4 + 1, 1).is_err());
+        }
+
         thread_local! {
             static TEST_DRAIN_CODE: Cell<i32> = const { Cell::new(700) };
             static TEST_CONTEXT_DRAINS: Cell<usize> = const { Cell::new(0) };
@@ -2147,33 +2155,106 @@ mod linux {
         session: &crate::CudaSession,
         p: &crate::ferrum::PackedOpt,
     ) -> Result<FerrumSolveOutput, CudaError> {
+        ferrum_solve(session, p, None)?
+            .pop()
+            .ok_or(CudaError::InvalidInput("missing S0 solve output"))
+    }
+
+    pub(crate) fn ferrum_opt00_batch(
+        session: &crate::CudaSession,
+        p: &crate::ferrum::PackedOpt,
+        batch: &crate::ferrum::S0Opt00BatchRequest<'_>,
+    ) -> Result<Vec<FerrumSolveOutput>, CudaError> {
+        ferrum_solve(session, p, Some(batch))
+    }
+
+    fn cohort_span<T>(stride: usize, lanes: usize) -> Result<usize, CudaError> {
+        stride
+            .checked_mul(lanes)
+            .filter(|&n| n <= isize::MAX as usize / mem::size_of::<T>())
+            .ok_or(CudaError::InvalidInput("S0 optimizer cohort span overflow"))
+    }
+
+    fn ferrum_solve(
+        session: &crate::CudaSession,
+        p: &crate::ferrum::PackedOpt,
+        batch: Option<&crate::ferrum::S0Opt00BatchRequest<'_>>,
+    ) -> Result<Vec<FerrumSolveOutput>, CudaError> {
+        use crate::ferrum::abi::{PoseConfig, Site};
         let ctx = &session.context;
-        let stream = CudaStream::create(ctx.clone())?;
-        let function = ctx.function("fd_ferrum_s0_opt00_f32")?;
         let b = &p.batch;
-        let rec = CudaBuffer::from_slice(ctx, &b.receptor)?;
+        let n = batch.map_or(1, |b| b.poses.len());
+        let count = u32::try_from(n)
+            .map_err(|_| CudaError::InvalidInput("S0 optimizer cohort exceeds u32"))?;
+        let threads = if batch.is_some() { 32 } else { 1 };
+        ctx.launch_limits
+            .check(count.div_ceil(threads), 1, threads, 0)?;
+        let rec_len = cohort_span::<Site>(b.receptor.len(), n)?;
+        let atom_len = cohort_span::<crate::FdVec3F32>(p.atoms.len(), n)?;
+        let vector_len = cohort_span::<f32>(p.vectors, n)?;
+        let hessian_len = cohort_span::<f32>(p.hessian, n)?;
+        let angle_len = cohort_span::<f32>(p.torsions.len(), n)?;
+        cohort_span::<PoseConfig>(1, n)?;
+        cohort_span::<crate::FdLocalOptSummaryF32>(1, n)?;
+        cohort_span::<crate::FdVec4F32>(1, n)?;
+        let mut recs = Vec::with_capacity(rec_len);
+        recs.extend_from_slice(&b.receptor);
+        let mut configs = vec![b.config];
+        let mut orientations = vec![p.orientation];
+        let mut angles = p.torsions.clone();
+        let mut dims = vec![p.atoms.len() as u32, p.joints.len() as u32];
+        let entry = if let Some(batch) = batch {
+            dims.push(
+                u32::try_from(p.hessian)
+                    .map_err(|_| CudaError::InvalidInput("S0 Hessian stride exceeds u32"))?,
+            );
+            let origin = batch.kinematics.reference_coords()[batch.heavy_atoms[0]];
+            for pose in &batch.poses[1..] {
+                pose.validate()
+                    .map_err(|_| CudaError::InvalidInput("invalid S0 base pose"))?;
+                if pose.torsions.len() != p.joints.len() {
+                    return Err(CudaError::InvalidInput("invalid S0 base torsion count"));
+                }
+                let (receptor, config) = crate::ferrum::pack_frame(
+                    batch.receptor,
+                    batch.ligand.len(),
+                    batch.search_box,
+                    origin + pose.translation,
+                )?;
+                let (q, theta) = crate::ferrum::pack_base(pose)?;
+                recs.extend(receptor);
+                configs.push(config);
+                orientations.push(q);
+                angles.extend(theta);
+            }
+            "fd_ferrum_s0_opt00_batch_f32"
+        } else {
+            "fd_ferrum_s0_opt00_f32"
+        };
+        let stream = CudaStream::create(ctx.clone())?;
+        let function = ctx.function(entry)?;
+        let rec = CudaBuffer::from_slice(ctx, &recs)?;
         let lig = CudaBuffer::from_slice(ctx, &b.ligand)?;
         let heavy = CudaBuffer::from_slice(ctx, &p.heavy)?;
         let offsets = CudaBuffer::from_slice(ctx, &b.offsets)?;
         let neighbors = CudaBuffer::from_slice(ctx, &b.edges)?;
-        let score = CudaBuffer::from_slice(ctx, &[b.config])?;
+        let score = CudaBuffer::from_slice(ctx, &configs)?;
         let atoms = CudaBuffer::from_slice(ctx, &p.atoms)?;
         let joints = CudaBuffer::from_slice(ctx, &p.joints)?;
         let moving = CudaBuffer::from_slice(ctx, &p.moving)?;
         let config = CudaBuffer::from_slice(ctx, &[p.config])?;
-        let trans = CudaBuffer::from_slice(ctx, &[p.translation])?;
-        let quat = CudaBuffer::from_slice(ctx, &[p.orientation])?;
-        let torsions = CudaBuffer::from_slice(ctx, &p.torsions)?;
-        let dimensions =
-            CudaBuffer::from_slice(ctx, &[p.atoms.len() as u32, p.joints.len() as u32])?;
-        let out_trans = CudaBuffer::<crate::FdVec3F32>::alloc(ctx.clone(), 1)?;
-        let out_quat = CudaBuffer::<crate::FdVec4F32>::alloc(ctx.clone(), 1)?;
-        let out_torsions = CudaBuffer::<f32>::alloc(ctx.clone(), p.torsions.len().max(1))?;
-        let summary = CudaBuffer::<crate::FdLocalOptSummaryF32>::alloc(ctx.clone(), 1)?;
-        let coords = CudaBuffer::<crate::FdVec3F32>::alloc(ctx.clone(), p.atoms.len())?;
-        let grads = CudaBuffer::<crate::FdVec3F32>::alloc(ctx.clone(), p.atoms.len())?;
-        let vectors = CudaBuffer::<f32>::alloc(ctx.clone(), p.vectors)?;
-        let hessian = CudaBuffer::<f32>::alloc(ctx.clone(), p.hessian)?;
+        let trans = CudaBuffer::from_slice(ctx, &vec![p.translation; n])?;
+        let quat = CudaBuffer::from_slice(ctx, &orientations)?;
+        let torsions = CudaBuffer::from_slice(ctx, &angles)?;
+        let dimensions = CudaBuffer::from_slice(ctx, &dims)?;
+        let out_trans = CudaBuffer::<crate::FdVec3F32>::alloc(ctx.clone(), n)?;
+        let out_quat = CudaBuffer::<crate::FdVec4F32>::alloc(ctx.clone(), n)?;
+        let out_torsions = CudaBuffer::<f32>::alloc(ctx.clone(), angle_len.max(1))?;
+        let summary = CudaBuffer::<crate::FdLocalOptSummaryF32>::alloc(ctx.clone(), n)?;
+        let coords = CudaBuffer::<crate::FdVec3F32>::alloc(ctx.clone(), atom_len)?;
+        let grads = CudaBuffer::<crate::FdVec3F32>::alloc(ctx.clone(), atom_len)?;
+        let vectors = CudaBuffer::<f32>::alloc(ctx.clone(), vector_len)?;
+        let hessian = CudaBuffer::<f32>::alloc(ctx.clone(), hessian_len)?;
         function.launch_counted(
             &stream,
             [
@@ -2200,22 +2281,27 @@ mod linux {
                 hessian.kernel_argument(),
                 dimensions.kernel_argument(),
             ],
-            1,
-            1,
-            1,
+            count,
+            threads,
+            threads,
         )?;
         stream.synchronize()?;
-        let mut t = [crate::FdVec3F32::default()];
-        let mut q = [crate::FdVec4F32::default()];
-        let mut angles = vec![0.0; p.torsions.len()];
-        let mut result = [crate::FdLocalOptSummaryF32::default()];
+        let mut t = vec![crate::FdVec3F32::default(); n];
+        let mut q = vec![crate::FdVec4F32::default(); n];
+        let mut angles = vec![0.0; angle_len];
+        let mut result = vec![crate::FdLocalOptSummaryF32::default(); n];
         summary.copy_to_slice(&mut result)?;
         out_trans.copy_to_slice(&mut t)?;
         out_quat.copy_to_slice(&mut q)?;
         if !angles.is_empty() {
             out_torsions.copy_to_slice(&mut angles)?;
         }
-        Ok((result[0], t[0], q[0], angles))
+        Ok((0..n)
+            .map(|i| {
+                let nt = p.joints.len();
+                (result[i], t[i], q[i], angles[i * nt..(i + 1) * nt].to_vec())
+            })
+            .collect())
     }
 
     pub(crate) fn ferrum_pose_rows(
@@ -4565,8 +4651,8 @@ mod linux {
 pub use linux::CudaContext;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub(crate) use linux::{
-    evaluate_atom_rows, ferrum_opt00, ferrum_pose_rows, CudaBuffer, CudaDriver, CudaEvent,
-    CudaFunction, CudaHostPinned, CudaMcKernel, CudaStream,
+    evaluate_atom_rows, ferrum_opt00, ferrum_opt00_batch, ferrum_pose_rows, CudaBuffer, CudaDriver,
+    CudaEvent, CudaFunction, CudaHostPinned, CudaMcKernel, CudaStream,
 };
 
 /// Explicitly load the driver, initialize it and enumerate hardware.

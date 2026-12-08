@@ -3,6 +3,7 @@
 //! [`fd_optim::rmsd`], with atomic run-directory output.
 
 mod ferrum_refine;
+mod ferrum_search;
 mod pockets;
 mod population;
 mod ragged_mc;
@@ -6973,6 +6974,12 @@ impl DockGrid {
 
 /// Entry point for `ferrumdock dock`.
 pub fn run(args: &[String]) -> Result<(), (u8, String)> {
+    if args
+        .windows(2)
+        .any(|w| w[0] == "--scoring" && w[1] == "ferrum-s0")
+    {
+        return ferrum_search::run(args);
+    }
     if let Some(mode) = args
         .iter()
         .find(|arg| matches!(arg.as_str(), "--resident-csa" | "--resident-lga"))
@@ -9141,6 +9148,21 @@ mod tests {
         .collect();
         args.extend(extra.iter().map(|s| (*s).to_owned()));
         args
+    }
+
+    #[test]
+    fn ferrum_s0_dock_requires_cuda_host_mc_and_opt00() {
+        for (args, expected) in [
+            (vec![], "--backend cuda"),
+            (vec!["--backend", "cuda", "--optimizer", "opt01"], "opt00"),
+            (vec!["--backend", "cuda", "--resident-mc"], "host MC"),
+            (vec!["--backend", "cuda", "--spacing", "0.5"], "--spacing"),
+        ] {
+            let mut options = vec!["--scoring", "ferrum-s0"];
+            options.extend(args);
+            let (_, message) = run(&base_args(&options)).unwrap_err();
+            assert!(message.contains(expected), "{message}");
+        }
     }
 
     #[test]
