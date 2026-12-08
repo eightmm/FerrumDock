@@ -25,7 +25,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender, TryRecvError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use fd_core::Vec3;
 use fd_cuda::coop_dispatch::DeviceLaunchProfile;
@@ -46,10 +46,10 @@ use crate::dock::{
     checked_effort_for_backend, exec_err, failed_search_total_ms, parse_cpu_thread_budget,
     parse_pos_usize, remove_stale_artifacts, usage_err, validate_cuda_execution_options,
     validate_search_strategy_options, BackendKind, BoxSpec, BudgetValue, CudaMappingKind, DockArgs,
-    DockGrid, GridCharge, HomogeneousBatchKey, PreparedDock, RefineDirectMode, RefinementSpend,
-    ResidentGroupInput, RmsdMetricKind, ScoringKind, SearchFailure, SearchOptIns, SearchRun,
-    SearchStrategyKind, TotalClock, CUDA_KERNELS, CUDA_PTX_SOURCE, MAX_CONCURRENT_RESIDENT_STREAMS,
-    REFINE_RMSD_CUTOFF_ANGSTROM,
+    DockGrid, EnsemblePoses, FinishStageTimings, GridCharge, HomogeneousBatchKey, PreparedDock,
+    RefineDirectMode, RefinementSpend, ResidentGroupInput, RmsdMetricKind, ScoringKind,
+    SearchFailure, SearchOptIns, SearchRun, SearchStrategyKind, TotalClock, CUDA_KERNELS,
+    CUDA_PTX_SOURCE, MAX_CONCURRENT_RESIDENT_STREAMS, REFINE_RMSD_CUTOFF_ANGSTROM,
 };
 use crate::manifest::{
     check_output_dir_writable, json_escape, write_atomic_artifact, write_cpu_thread_budget,
@@ -394,6 +394,7 @@ struct ScreenArgs {
     grid_cache_entries: usize,
     prep_prefetch: bool,
     output_worker: bool,
+    profile_stages: bool,
     refine_direct: RefineDirectMode,
     refine_selection: Option<RefinementSelection>,
     host_budget_bytes: u64,
@@ -486,6 +487,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
     let mut resume = false;
     let mut prep_prefetch = false;
     let mut output_worker = false;
+    let mut profile_stages = false;
     let mut items = args.iter();
     while let Some(key) = items.next() {
         if (key == "--device-diversity" && device_diversity)
@@ -496,6 +498,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             || (key == "--resume" && resume)
             || (key == "--prep-prefetch" && prep_prefetch)
             || (key == "--output-worker" && output_worker)
+            || (key == "--profile-stages" && profile_stages)
         {
             return Err(usage_err(format!("duplicate option '{key}'")));
         }
@@ -513,6 +516,8 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             prep_prefetch = true;
         } else if key == "--output-worker" {
             output_worker = true;
+        } else if key == "--profile-stages" {
+            profile_stages = true;
         } else if valued.contains(&key.as_str()) {
             let value = items
                 .next()
@@ -780,6 +785,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         )?,
         prep_prefetch,
         output_worker,
+        profile_stages,
         refine_direct,
         refine_selection,
         host_budget_bytes: budget("--host-budget-mib", HOST_BUDGET_BYTES)?,
@@ -1259,6 +1265,8 @@ struct Stats {
     packed_tasks: usize,
     ragged_launches: usize,
     prep_backpressure_deferrals: usize,
+    stage_profile: BTreeMap<&'static str, Duration>,
+    managed_host_charge_peak_bytes: u64,
 }
 
 struct Outcome {
@@ -1372,7 +1380,7 @@ fn cuda_batch_groups<'a>(
     groups
 }
 
-fn task_spec(
+pub(super) fn task_spec(
     index: usize,
     prepared: &PreparedDock,
     key: &str,
@@ -1405,9 +1413,8 @@ fn task_spec(
             .ok_or_else(|| overflow("CUDA workspace size"))?,
     };
     let host_bytes = prepared
-        .population_host_bytes()
-        .and_then(|n| n.checked_add(prepared.receptor_input_bytes() as u64))
-        .and_then(|n| n.checked_add(prepared.ligand_input_bytes() as u64))
+        .prepared_host_payload_bytes()
+        .and_then(|n| n.checked_add(prepared.population_host_bytes()?))
         .and_then(|n| n.checked_add(65_536))
         .ok_or_else(|| overflow("host workspace size"))?;
     let output_bytes = (cfg.num_modes as u64)
@@ -1574,12 +1581,16 @@ struct WriteJob {
     ligand_bucket: String,
     refine_direct: RefineDirectMode,
     refine_selection: Option<RefinementSelection>,
+    profile_submitted: Option<Instant>,
 }
 
 struct WriteAck {
     attempt: TaskAttempt,
     record: TaskRecord,
     status: Result<(), Failure>,
+    profile: Option<FinishStageTimings>,
+    profile_queue: Option<Duration>,
+    profile_finished: Option<Instant>,
 }
 
 fn finish_job(job: WriteJob) -> WriteAck {
@@ -1596,14 +1607,19 @@ fn finish_job(job: WriteJob) -> WriteAck {
         ligand_bucket,
         refine_direct,
         refine_selection,
+        profile_submitted,
     } = job;
+    let profile_queue = profile_submitted.map(|submitted| submitted.elapsed());
     let evals_spent = run.total_evaluations();
     let prepare_ms = prepared.prepare_ms();
     let grid_build_ms = run.charge_build_ms();
     let search_ms = run.search_ms();
     let phase_ms = prepare_ms + grid_build_ms + search_ms;
     let finish_start = Instant::now();
-    let mut spend = RefinementSpend::default();
+    let mut spend = RefinementSpend {
+        profile: profile_submitted.map(|_| FinishStageTimings::default()),
+        ..RefinementSpend::default()
+    };
     let outcome = prepared.finish_nodes_with_refinement_spend(
         grid_nodes,
         run,
@@ -1611,6 +1627,7 @@ fn finish_job(job: WriteJob) -> WriteAck {
         TotalClock::Phases,
         refine_direct,
         refine_selection,
+        EnsemblePoses::Omit,
         &mut spend,
     );
     let (record, status) = match outcome {
@@ -1699,6 +1716,9 @@ fn finish_job(job: WriteJob) -> WriteAck {
         attempt,
         record,
         status,
+        profile: spend.profile,
+        profile_queue,
+        profile_finished: profile_submitted.map(|_| Instant::now()),
     }
 }
 
@@ -1708,6 +1728,7 @@ struct OutputQueue {
     worker: Option<(SyncSender<WriteJob>, Receiver<WriteAck>)>,
     outstanding: BTreeMap<TaskId, fd_optim::streaming::AttemptId>,
     inline: VecDeque<WriteAck>,
+    stage_profile: BTreeMap<&'static str, Duration>,
 }
 
 impl OutputQueue {
@@ -1716,6 +1737,7 @@ impl OutputQueue {
             worker,
             outstanding: BTreeMap::new(),
             inline: VecDeque::new(),
+            stage_profile: BTreeMap::new(),
         }
     }
 
@@ -1732,9 +1754,16 @@ impl OutputQueue {
             return Err(exec_err("duplicate output ticket"));
         }
         if let Some((sender, _)) = &self.worker {
+            let submitted = job.profile_submitted;
             sender
                 .send(job)
                 .map_err(|_| exec_err("output worker disconnected"))?;
+            if let Some(submitted) = submitted {
+                *self
+                    .stage_profile
+                    .entry("threaded_submit_call")
+                    .or_default() += submitted.elapsed();
+            }
         } else {
             self.inline.push_back(finish_job(job));
         }
@@ -1777,11 +1806,35 @@ impl OutputQueue {
                 return Err(exec_err("stale or duplicate output acknowledgement"));
             }
             let (cfg, tasks) = context;
+            let ack_started = ack.profile_finished.map(|_| Instant::now());
             let record =
                 screen_journal::commit(cfg, &tasks[index], ack.record, journal_device(cfg))?;
             pipeline
                 .finish_write(ack.attempt.id, ack.attempt.attempt, ack.status)
                 .map_err(|e| exec_err(format!("streaming pipeline finish_write: {e}")))?;
+            if let Some(profile) = ack.profile {
+                for (stage, elapsed) in [
+                    ("grid_pose_records", profile.grid_pose_records),
+                    ("artifact_format", profile.artifact_format),
+                    ("artifact_publish_hash", profile.artifact_publish_hash),
+                    ("run_manifest", profile.run_manifest),
+                    ("output_submit_to_writer_start", ack.profile_queue),
+                    (
+                        "writer_finish_to_ack",
+                        ack.profile_finished
+                            .zip(ack_started)
+                            .map(|(finish, start)| start.duration_since(finish)),
+                    ),
+                    (
+                        "writer_commit_ack",
+                        ack_started.map(|start| start.elapsed()),
+                    ),
+                ] {
+                    if let Some(elapsed) = elapsed {
+                        *self.stage_profile.entry(stage).or_default() += elapsed;
+                    }
+                }
+            }
             records[index] = Some(record);
             progressed = true;
         }
@@ -1842,6 +1895,13 @@ fn drive_loop(
 ) -> Result<Outcome, (u8, String)> {
     let count = tasks.len();
     let device = u32::try_from(cfg.device_ordinal).unwrap_or(0);
+    let observe_host_peak = |stats: &mut Stats, pipeline: &StreamingPipeline| {
+        if cfg.profile_stages {
+            stats.managed_host_charge_peak_bytes = stats
+                .managed_host_charge_peak_bytes
+                .max(pipeline.resources().host_bytes);
+        }
+    };
     let config = PipelineConfig {
         target_batch: cfg.max_inflight,
         max_wait: 0,
@@ -1937,6 +1997,7 @@ fn drive_loop(
                         }
                         return Err(pipe_err("admit", error));
                     }
+                    observe_host_peak(&mut stats, &pipeline);
                     pipeline
                         .finish_preparation(TaskId(index as u64), Err(Failure::Chemistry), now)
                         .map_err(|e| pipe_err("finish_preparation", e))?;
@@ -1951,13 +2012,17 @@ fn drive_loop(
                         journal_device(cfg),
                     )?);
                 }
-                Ok((prepared, key, grid_bytes, spec)) => {
+                Ok((mut prepared, key, grid_bytes, spec)) => {
                     let ligand_atoms = prepared.ligand_atom_count();
                     let torsions = prepared.torsion_count();
                     let ligand_bucket = ligand_bucket_name(ligand_atoms, torsions);
                     let prepare_ms = prepared.prepare_ms();
                     match pipeline.admit(spec.clone()) {
                         Ok(()) => {
+                            observe_host_peak(&mut stats, &pipeline);
+                            if cfg.profile_stages {
+                                prepared.enable_stage_profile();
+                            }
                             pipeline
                                 .finish_preparation(TaskId(index as u64), Ok(()), now)
                                 .map_err(|e| pipe_err("finish_preparation", e))?;
@@ -2054,6 +2119,7 @@ fn drive_loop(
             })
             .map_err(|e| pipe_err("dispatch", e))?
             {
+                observe_host_peak(&mut stats, &pipeline);
                 progress = true;
                 now += 1;
                 stats.batches += 1;
@@ -2499,6 +2565,17 @@ fn drive_loop(
                 .zip(per_ticket_runs)
                 .zip(per_ticket_acks)
             {
+                for attempt in ticket.tasks.iter().filter(|_| cfg.profile_stages) {
+                    if let Some(elapsed) = live[&(attempt.id.0 as usize)]
+                        .prepared
+                        .resident_candidate_time()
+                    {
+                        *stats
+                            .stage_profile
+                            .entry("resident_candidate_selection")
+                            .or_default() += elapsed;
+                    }
+                }
                 let writes = pipeline
                     .complete_batch(ticket.id, BatchOutcome::Finished(acks))
                     .map_err(|e| pipe_err("complete_batch", e))?;
@@ -2522,6 +2599,7 @@ fn drive_loop(
                         ligand_bucket: entry.ligand_bucket,
                         refine_direct: cfg.refine_direct,
                         refine_selection: cfg.refine_selection,
+                        profile_submitted: cfg.profile_stages.then(Instant::now),
                     })?;
                 }
                 progress |= writer.drain(&mut pipeline, &mut records, (cfg, tasks), false)?;
@@ -2703,6 +2781,9 @@ fn drive_loop(
         && usage.staging_bytes == 0
         && usage.output_items == 0
         && usage.output_bytes == 0;
+    for (&stage, &elapsed) in &writer.stage_profile {
+        *stats.stage_profile.entry(stage).or_default() += elapsed;
+    }
     Ok(Outcome {
         records: records.into_iter().flatten().collect(),
         assigned_devices: vec![
@@ -2764,6 +2845,9 @@ fn add_stats(total: &mut Stats, source: &Stats) {
     total.packed_tasks += source.packed_tasks;
     total.ragged_launches += source.ragged_launches;
     total.prep_backpressure_deferrals += source.prep_backpressure_deferrals;
+    for (&stage, &elapsed) in &source.stage_profile {
+        *total.stage_profile.entry(stage).or_default() += elapsed;
+    }
 }
 
 fn config_for_device(cfg: &ScreenArgs, ordinal: i32) -> ScreenArgs {
@@ -3446,6 +3530,25 @@ fn format_batch_json(
         s.batches, s.max_batch_tasks, s.packed_launches, s.packed_tasks, s.ragged_launches
     );
     let _ = writeln!(out, "  \"total_ms\": {:.3},", finite(total_ms));
+    if cfg.profile_stages {
+        if cfg.devices.len() <= 1 {
+            let _ = writeln!(
+                out,
+                "  \"managed_host_charge_peak_bytes\": {},",
+                s.managed_host_charge_peak_bytes
+            );
+        }
+        let _ = write!(out, "  \"stage_profile_ms\": {{");
+        for (index, (stage, elapsed)) in s.stage_profile.iter().enumerate() {
+            let separator = if index == 0 { "\n" } else { ",\n" };
+            let _ = write!(
+                out,
+                "{separator}    \"{stage}\": {:.6}",
+                elapsed.as_secs_f64() * 1000.0
+            );
+        }
+        let _ = writeln!(out, "\n  }},");
+    }
     let _ = writeln!(out, "  \"stage_timing_ms\": {{");
     let _ = writeln!(
         out,
@@ -4009,6 +4112,21 @@ mod tests {
     use super::*;
     use crate::dock::checked_effort;
 
+    #[test]
+    fn profile_stages_is_opt_in_and_rejects_duplicates() {
+        let args = ["--manifest", "unused", "--out-dir", "unused"].map(str::to_owned);
+        assert!(!parse_args(&args).unwrap().profile_stages);
+        let mut args = args.to_vec();
+        args.push("--profile-stages".to_owned());
+        assert!(parse_args(&args).unwrap().profile_stages);
+        args.push("--profile-stages".to_owned());
+        assert!(parse_args(&args)
+            .err()
+            .unwrap()
+            .1
+            .contains("duplicate option"));
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn interrupted_screen_reuses_a_durable_commit_and_retries_an_uncommitted_task() {
@@ -4232,6 +4350,7 @@ mod tests {
             "--host-budget-mib",
             "64",
             "--output-worker",
+            "--profile-stages",
         ]
         .iter()
         .map(|s| (*s).to_owned())
@@ -4306,6 +4425,20 @@ mod tests {
         assert_eq!(outcome.records.len(), 2);
         assert_eq!(outcome.records[0].status, "completed");
         assert_eq!(outcome.records[1].failure_kind, "preparation");
+        let profile = &outcome.stats.stage_profile;
+        for stage in [
+            "grid_pose_records",
+            "artifact_format",
+            "artifact_publish_hash",
+            "run_manifest",
+            "output_submit_to_writer_start",
+            "threaded_submit_call",
+            "writer_finish_to_ack",
+            "writer_commit_ack",
+        ] {
+            assert!(profile.contains_key(stage), "missing {stage}");
+        }
+        assert!(!profile.contains_key("resident_candidate_selection"));
     }
 
     #[test]
@@ -4939,8 +5072,16 @@ mod tests {
             ligand_bucket: ligand_bucket_name(19, 6),
             refine_direct: RefineDirectMode::Rescore,
             refine_selection: None,
+            profile_submitted: Some(Instant::now()),
         };
         let ack = finish_job(job);
+        let profile = ack.profile.unwrap();
+        assert!(profile.grid_pose_records.is_none());
+        assert!(profile.artifact_format.is_some());
+        assert!(profile.artifact_publish_hash.is_some());
+        assert!(profile.run_manifest.is_none());
+        assert!(ack.profile_queue.is_some());
+        assert!(ack.profile_finished.is_some());
         assert_eq!(ack.record.status, "failed");
         assert_eq!(ack.record.failure_kind, "write");
         assert!(ack.record.direct_refine_evaluations > 0);

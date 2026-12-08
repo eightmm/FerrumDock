@@ -120,7 +120,7 @@ const SCREEN_USAGE: &str = "  ferrumdock screen --manifest PATH --out-dir DIR [-
                   [--mc-steps N|auto] [--local-evals N|auto] [--cpu-threads N]
                   [--spacing ANGSTROM] [--refine-direct none|rescore|minimize] [--refine-top-k N]
                   [--device-ordinal N | --devices N[,N...]]
-                  [--host-budget-mib N] [--device-budget-mib N]
+                  [--host-budget-mib N] [--device-budget-mib N] [--profile-stages]
                   [--shard-index N --shard-count N] [--resume | --overwrite]
   ferrumdock screen --merge-shards ROOT[,ROOT...] --out-dir DIR
 ";
@@ -157,7 +157,15 @@ Ensemble --backend selects grid search. Matched direct ranking runs on CPU.
 const SCREEN_DESCRIPTION: &str =
     "Dock tasks from a prepared-input JSON manifest. Tasks reuse compatible receptor
 grids. CUDA groups compatible tasks within the available workspace. Per-task
-manifests record the actual execution path. Memory budgets are nominal MiB.
+manifests record the actual execution path. In the host budget, screen charges
+selected resident vector capacities (input, prepared atoms, scoring sites and
+geometry) plus estimated workspace and staging. Deferred and prefetched inputs,
+other allocations, and process RSS fall outside that accounting.
+--profile-stages adds summed intervals to batch_manifest.json for resident MC
+candidate reconstruction and selection, grid pose records, artifact formatting
+and publication (including hashes), run manifests, and output handoff. Fields
+appear for measured stages only. Handoff intervals can overlap. Single-device
+and CPU runs also report peak managed host charges in bytes.
 Find per-task outputs under tasks/<task_id>/ and batch results in
 batch_summary.tsv and batch_manifest.json. On Linux, use --resume to start a
 journaled run or recover a matching run. --merge-shards combines completed

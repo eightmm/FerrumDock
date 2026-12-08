@@ -13,8 +13,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use fd_chem::ensemble::EnsembleMember;
 #[cfg(test)]
@@ -3366,6 +3366,7 @@ pub(crate) struct PreparedDock {
     /// Internal packing preserves the solo configuration hash. Execution
     /// telemetry still records the actual ragged kernel.
     pub(crate) automatic_ragged_packing: bool,
+    resident_candidate_ns: Option<AtomicU64>,
     /// Wall time spent in `prepare` (file reads, parsing, system construction).
     prepare_ms: f64,
 }
@@ -3446,6 +3447,35 @@ pub(crate) struct SearchRun {
 pub(crate) struct RefinementSpend {
     pub(crate) direct_evaluations: usize,
     pub(crate) ms: f64,
+    pub(crate) profile: Option<FinishStageTimings>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct FinishStageTimings {
+    pub(crate) grid_pose_records: Option<Duration>,
+    pub(crate) artifact_format: Option<Duration>,
+    pub(crate) artifact_publish_hash: Option<Duration>,
+    pub(crate) run_manifest: Option<Duration>,
+}
+
+impl FinishStageTimings {
+    fn measure<T>(
+        profile: &mut Option<Self>,
+        stage: fn(&mut Self) -> &mut Option<Duration>,
+        work: impl FnOnce() -> T,
+    ) -> T {
+        let started = profile.as_ref().map(|_| Instant::now());
+        let result = work();
+        if let (Some(profile), Some(started)) = (profile, started) {
+            *stage(profile) = Some(started.elapsed());
+        }
+        result
+    }
+}
+
+pub(crate) enum EnsemblePoses {
+    Collect,
+    Omit,
 }
 
 /// Outcome of a completed run that wrote its artifacts.
@@ -3555,6 +3585,32 @@ pub(crate) struct ResidentGroupInput<'a> {
 pub(crate) const MAX_CONCURRENT_RESIDENT_STREAMS: usize = 16;
 
 impl PreparedDock {
+    pub(crate) fn enable_stage_profile(&mut self) {
+        self.resident_candidate_ns = Some(AtomicU64::new(0));
+    }
+
+    pub(crate) fn resident_candidate_time(&self) -> Option<Duration> {
+        self.resident_candidate_ns
+            .as_ref()
+            .map(|time| time.load(Ordering::Relaxed))
+            .filter(|&ns| ns > 0)
+            .map(Duration::from_nanos)
+    }
+
+    fn record_resident_candidates(&self, started: Option<Instant>) {
+        if let (Some(total), Some(started)) = (&self.resident_candidate_ns, started) {
+            let nanos = started.elapsed().as_nanos().clamp(1, u64::MAX as u128) as u64;
+            total.fetch_add(nanos, Ordering::Relaxed);
+        }
+    }
+
+    fn measure_resident_candidates<T>(&self, work: impl FnOnce() -> T) -> T {
+        let started = self.resident_candidate_ns.as_ref().map(|_| Instant::now());
+        let result = work();
+        self.record_resident_candidates(started);
+        result
+    }
+
     pub(crate) fn prepare_ms(&self) -> f64 {
         self.prepare_ms
     }
@@ -3763,6 +3819,7 @@ impl PreparedDock {
             restraint_set,
             rmsd_info,
             automatic_ragged_packing: false,
+            resident_candidate_ns: None,
             prepare_ms: prepare_start.elapsed().as_secs_f64() * 1000.0,
         })
     }
@@ -3823,6 +3880,7 @@ impl PreparedDock {
             restraint_set: self.restraint_set.clone(),
             rmsd_info: self.rmsd_info.clone(),
             automatic_ragged_packing: false,
+            resident_candidate_ns: None,
             prepare_ms: 0.0,
         }
     }
@@ -3839,12 +3897,48 @@ impl PreparedDock {
         self.ligand.atoms.len()
     }
 
-    pub(crate) fn receptor_input_bytes(&self) -> usize {
-        self.receptor_bytes.len()
-    }
+    /// Selected retained host allocations owned directly by this prepared task.
+    /// Counts vector storage, excluding nested strings and map nodes.
+    pub(crate) fn prepared_host_payload_bytes(&self) -> Option<u64> {
+        fn slab<T>(values: &Vec<T>) -> Option<u64> {
+            u64::try_from(values.capacity())
+                .ok()?
+                .checked_mul(std::mem::size_of::<T>() as u64)
+        }
 
-    pub(crate) fn ligand_input_bytes(&self) -> usize {
-        self.ligand_bytes.len()
+        let slabs = [
+            slab(&self.receptor_bytes),
+            slab(&self.ligand_bytes),
+            slab(&self.receptor.atoms),
+            slab(&self.ligand.atoms),
+            slab(&self.receptor.bonds),
+            slab(&self.ligand.bonds),
+            slab(&self.receptor.branches),
+            slab(&self.ligand.branches),
+            slab(&self.receptor.root_atom_indices),
+            slab(&self.ligand.root_atom_indices),
+            slab(&self.system.receptor_sites),
+            slab(&self.system.ligand_sites),
+            slab(&self.system.intra_pairs),
+            slab(&self.heavy_indices),
+        ];
+        slabs
+            .into_iter()
+            .chain(
+                self.receptor
+                    .branches
+                    .iter()
+                    .chain(&self.ligand.branches)
+                    .map(|branch| slab(&branch.subtree_atom_indices)),
+            )
+            .chain(
+                self.system
+                    .kinematics
+                    .joints()
+                    .iter()
+                    .map(|joint| slab(&joint.moving_atoms)),
+            )
+            .try_fold(0_u64, |total, bytes| total.checked_add(bytes?))
     }
 
     /// Device bytes the CUDA local-optimizer workspace allocates for this
@@ -5715,15 +5809,17 @@ impl PreparedDock {
                     let tcfg = task.config;
                     let slice = &final_result.chains[t_idx * num_chains..(t_idx + 1) * num_chains];
                     let accounting = resident_accounting(slice);
-                    let candidates = match cluster_top_k(
-                        &slot.pools[t_idx],
-                        &ClusteringConfig {
-                            rmsd_cutoff: tcfg.archive_rmsd_cutoff,
-                            max_modes: tcfg.num_modes,
-                            energy_window: tcfg.energy_window,
-                            metric: tcfg.rmsd_metric.clone(),
-                        },
-                    ) {
+                    let candidates = match task.prepared.measure_resident_candidates(|| {
+                        cluster_top_k(
+                            &slot.pools[t_idx],
+                            &ClusteringConfig {
+                                rmsd_cutoff: tcfg.archive_rmsd_cutoff,
+                                max_modes: tcfg.num_modes,
+                                energy_window: tcfg.energy_window,
+                                metric: tcfg.rmsd_metric.clone(),
+                            },
+                        )
+                    }) {
                         Ok(candidates) => candidates,
                         Err(e) => {
                             let (exit_code, message) = exec_err(e);
@@ -5833,6 +5929,7 @@ impl PreparedDock {
             clock,
             refine_direct,
             refine_selection,
+            EnsemblePoses::Collect,
             &mut RefinementSpend::default(),
         )
     }
@@ -5850,6 +5947,7 @@ impl PreparedDock {
         clock: TotalClock,
         refine_direct: RefineDirectMode,
         refine_selection: Option<RefinementSelection>,
+        ensemble_poses: EnsemblePoses,
         spend: &mut RefinementSpend,
     ) -> Result<DockSummary, (u8, String)> {
         let cfg = &self.cfg;
@@ -6009,15 +6107,25 @@ impl PreparedDock {
             let write_start = Instant::now();
             let empty_poses: Vec<PoseOutputRecord> = Vec::new();
             let empty_refs: &[PoseRefinementRecord] = &[];
-            let tsv = format_scores_tsv_profiled(
-                &empty_poses,
-                (refine_direct != RefineDirectMode::None).then_some(empty_refs),
-                profile_labels,
-                cfg.optimizer.as_str(),
+            let tsv = FinishStageTimings::measure(
+                &mut spend.profile,
+                |p| &mut p.artifact_format,
+                || {
+                    format_scores_tsv_profiled(
+                        &empty_poses,
+                        (refine_direct != RefineDirectMode::None).then_some(empty_refs),
+                        profile_labels,
+                        cfg.optimizer.as_str(),
+                    )
+                },
             )
             .map_err(exec_err)?;
-            let scores_art = write_atomic_artifact(out_dir, "scores.tsv", "tsv", tsv.as_bytes())
-                .map_err(exec_err)?;
+            let scores_art = FinishStageTimings::measure(
+                &mut spend.profile,
+                |p| &mut p.artifact_publish_hash,
+                || write_atomic_artifact(out_dir, "scores.tsv", "tsv", tsv.as_bytes()),
+            )
+            .map_err(exec_err)?;
             let write_ms = write_start.elapsed().as_secs_f64() * 1000.0;
             let effort = EffortSummary {
                 chains_requested: acc.chains_requested,
@@ -6038,23 +6146,29 @@ impl PreparedDock {
                 num_modes_requested: cfg.num_modes,
                 num_modes_written: 0,
             };
-            self.publish_manifest(
-                out_dir,
-                &manifest_input(
-                    RunStatus::NoValidPose,
-                    1,
-                    effort,
-                    0,
-                    0.0,
-                    write_ms,
-                    empty_poses,
-                    Vec::new(),
-                    vec![scores_art],
-                    Some(format!(
-                        "no feasible pose found inside the declared search box ({:?})",
-                        search.stop_reason
-                    )),
-                ),
+            FinishStageTimings::measure(
+                &mut spend.profile,
+                |p| &mut p.run_manifest,
+                || {
+                    self.publish_manifest(
+                        out_dir,
+                        &manifest_input(
+                            RunStatus::NoValidPose,
+                            1,
+                            effort,
+                            0,
+                            0.0,
+                            write_ms,
+                            empty_poses,
+                            Vec::new(),
+                            vec![scores_art],
+                            Some(format!(
+                                "no feasible pose found inside the declared search box ({:?})",
+                                search.stop_reason
+                            )),
+                        ),
+                    )
+                },
             )?;
             return Err(exec_err(
                 "no_valid_pose: search completed with zero feasible candidates inside the search box",
@@ -6076,11 +6190,17 @@ impl PreparedDock {
             best_grid_reported_score,
         ) = match refine_direct {
             RefineDirectMode::None => {
-                let pose_records = build_grid_pose_records(
-                    &search.candidates,
-                    torsion_acc,
-                    rotor_weight,
-                    &self.search_cfg.rmsd_metric,
+                let pose_records = FinishStageTimings::measure(
+                    &mut spend.profile,
+                    |p| &mut p.grid_pose_records,
+                    || {
+                        build_grid_pose_records(
+                            &search.candidates,
+                            torsion_acc,
+                            rotor_weight,
+                            &self.search_cfg.rmsd_metric,
+                        )
+                    },
                 )?;
                 (pose_records, Vec::new(), 0, 0.0, None)
             }
@@ -6160,36 +6280,56 @@ impl PreparedDock {
         };
 
         let write_start = Instant::now();
-        let (pdbqt_text, sdf_text) = if let Some(labels) = profile_labels {
-            crate::writer::ferrum_refined_structures(
-                &self.ligand,
-                &pose_records,
-                &out_meta,
-                labels,
-                &pose_refinements,
-            )
-            .map_err(exec_err)?
-        } else {
-            (
-                format_poses_pdbqt(&self.ligand, &pose_records, &out_meta).map_err(exec_err)?,
-                format_poses_sdf(&self.ligand, &pose_records, &out_meta).map_err(exec_err)?,
-            )
-        };
-        let tsv_text = format_scores_tsv_profiled(
-            &pose_records,
-            (refine_direct != RefineDirectMode::None).then_some(pose_refinements.as_slice()),
-            profile_labels,
-            cfg.optimizer.as_str(),
-        )
-        .map_err(exec_err)?;
-
-        let art_pdbqt =
-            write_atomic_artifact(out_dir, "poses.pdbqt", "pdbqt", pdbqt_text.as_bytes())
+        let (pdbqt_text, sdf_text, tsv_text) = FinishStageTimings::measure(
+            &mut spend.profile,
+            |p| &mut p.artifact_format,
+            || {
+                let (pdbqt_text, sdf_text) = if let Some(labels) = profile_labels {
+                    crate::writer::ferrum_refined_structures(
+                        &self.ligand,
+                        &pose_records,
+                        &out_meta,
+                        labels,
+                        &pose_refinements,
+                    )
+                    .map_err(exec_err)?
+                } else {
+                    (
+                        format_poses_pdbqt(&self.ligand, &pose_records, &out_meta)
+                            .map_err(exec_err)?,
+                        format_poses_sdf(&self.ligand, &pose_records, &out_meta)
+                            .map_err(exec_err)?,
+                    )
+                };
+                let tsv_text = format_scores_tsv_profiled(
+                    &pose_records,
+                    (refine_direct != RefineDirectMode::None)
+                        .then_some(pose_refinements.as_slice()),
+                    profile_labels,
+                    cfg.optimizer.as_str(),
+                )
                 .map_err(exec_err)?;
-        let art_sdf = write_atomic_artifact(out_dir, "poses.sdf", "sdf", sdf_text.as_bytes())
-            .map_err(exec_err)?;
-        let art_tsv = write_atomic_artifact(out_dir, "scores.tsv", "tsv", tsv_text.as_bytes())
-            .map_err(exec_err)?;
+
+                Ok::<_, (u8, String)>((pdbqt_text, sdf_text, tsv_text))
+            },
+        )?;
+
+        let (art_pdbqt, art_sdf, art_tsv) = FinishStageTimings::measure(
+            &mut spend.profile,
+            |p| &mut p.artifact_publish_hash,
+            || {
+                let art_pdbqt =
+                    write_atomic_artifact(out_dir, "poses.pdbqt", "pdbqt", pdbqt_text.as_bytes())
+                        .map_err(exec_err)?;
+                let art_sdf =
+                    write_atomic_artifact(out_dir, "poses.sdf", "sdf", sdf_text.as_bytes())
+                        .map_err(exec_err)?;
+                let art_tsv =
+                    write_atomic_artifact(out_dir, "scores.tsv", "tsv", tsv_text.as_bytes())
+                        .map_err(exec_err)?;
+                Ok::<_, (u8, String)>((art_pdbqt, art_sdf, art_tsv))
+            },
+        )?;
         let write_ms = write_start.elapsed().as_secs_f64() * 1000.0;
 
         let feasible_observed = if cfg.opt_ins.resident_lga {
@@ -6223,46 +6363,56 @@ impl PreparedDock {
             num_modes_requested: cfg.num_modes,
             num_modes_written: pose_records.len(),
         };
-        self.publish_manifest(
-            out_dir,
-            &manifest_input(
-                RunStatus::Completed,
-                0,
-                effort,
-                direct_refine_evaluations,
-                refine_direct_ms,
-                write_ms,
-                pose_records.clone(),
-                pose_refinements,
-                vec![art_pdbqt, art_sdf, art_tsv],
-                None,
-            ),
+        let manifest = FinishStageTimings::measure(
+            &mut spend.profile,
+            |p| &mut p.run_manifest,
+            || {
+                let manifest = manifest_input(
+                    RunStatus::Completed,
+                    0,
+                    effort,
+                    direct_refine_evaluations,
+                    refine_direct_ms,
+                    write_ms,
+                    pose_records,
+                    pose_refinements,
+                    vec![art_pdbqt, art_sdf, art_tsv],
+                    None,
+                );
+                self.publish_manifest(out_dir, &manifest)?;
+                Ok::<_, (u8, String)>(manifest)
+            },
         )?;
 
         Ok(DockSummary {
-            modes_written: pose_records.len(),
-            best_reported_score: pose_records[0].score.reported_score,
+            modes_written: manifest.poses.len(),
+            best_reported_score: manifest.poses[0].score.reported_score,
             best_grid_reported_score,
             refine_direct,
             refine_direct_ms,
             direct_refine_evaluations,
             total_evaluations: acc_total_evals,
             total_ms: total_ms(write_ms, refine_direct_ms),
-            ensemble_poses: pose_records
-                .iter()
-                .map(|record| EnsemblePose {
-                    rank: record.rank,
-                    reported_score: record.score.reported_score,
-                    interaction_energy: record.score.intermolecular + record.score.intramolecular,
-                    intramolecular: record.score.intramolecular,
-                    divisor: record.score.conformational_divisor,
-                    heavy_coords: self
-                        .heavy_indices
-                        .iter()
-                        .map(|&index| record.coords[index])
-                        .collect(),
-                })
-                .collect(),
+            ensemble_poses: match ensemble_poses {
+                EnsemblePoses::Omit => Vec::new(),
+                EnsemblePoses::Collect => manifest
+                    .poses
+                    .iter()
+                    .map(|record| EnsemblePose {
+                        rank: record.rank,
+                        reported_score: record.score.reported_score,
+                        interaction_energy: record.score.intermolecular
+                            + record.score.intramolecular,
+                        intramolecular: record.score.intramolecular,
+                        divisor: record.score.conformational_divisor,
+                        heavy_coords: self
+                            .heavy_indices
+                            .iter()
+                            .map(|&index| record.coords[index])
+                            .collect(),
+                    })
+                    .collect(),
+            },
             cuda: cuda_exec,
         })
     }
@@ -7067,6 +7217,7 @@ fn run_multiseed_dock(
                     TotalClock::Phases,
                     refine_direct,
                     refine_selection,
+                    EnsemblePoses::Collect,
                     &mut spend,
                 ) {
                     Ok(summary) => SeedRunOutcome::Completed(summary),
@@ -8204,6 +8355,11 @@ fn extract_resident_chunk_candidates(
 ) -> Result<(), SearchError> {
     let lead = tasks[0].prepared;
     for (t_idx, task) in tasks.iter().enumerate() {
+        let started = task
+            .prepared
+            .resident_candidate_ns
+            .as_ref()
+            .map(|_| Instant::now());
         let tcfg = task.config;
         let slice = &chains[t_idx * num_chains..(t_idx + 1) * num_chains];
         for (chain_id, snapshot) in slice.iter().enumerate() {
@@ -8330,7 +8486,7 @@ fn extract_resident_chunk_candidates(
             prev_accepts[t_idx][chain_id] = st.proposals_accepted_mc;
         }
         if pools[t_idx].len() > tcfg.archive_capacity {
-            pools[t_idx] = cluster_top_k(
+            let selected = cluster_top_k(
                 &pools[t_idx],
                 &ClusteringConfig {
                     rmsd_cutoff: tcfg.archive_rmsd_cutoff,
@@ -8338,7 +8494,11 @@ fn extract_resident_chunk_candidates(
                     energy_window: tcfg.energy_window,
                     metric: tcfg.rmsd_metric.clone(),
                 },
-            )?;
+            );
+            task.prepared.record_resident_candidates(started);
+            pools[t_idx] = selected?;
+        } else {
+            task.prepared.record_resident_candidates(started);
         }
     }
     Ok(())
@@ -8981,6 +9141,137 @@ mod tests {
         .collect();
         args.extend(extra.iter().map(|s| (*s).to_owned()));
         args
+    }
+
+    #[test]
+    fn screen_admission_charges_spare_prepared_capacity_without_changing_scientific_budget() {
+        let ligand = fixture("pdb_complexes/3ptb/ligand.fdmol");
+        let receptor = fixture("pdb_complexes/3ptb/receptor.fdmol");
+        let box_path = fixture("pdb_complexes/3ptb/box.json");
+        let cfg = parse_dock_args(
+            &[
+                "--backend",
+                "cpu",
+                "--receptor",
+                receptor.to_str().unwrap(),
+                "--ligand",
+                ligand.to_str().unwrap(),
+                "--box-json",
+                box_path.to_str().unwrap(),
+                "--out-dir",
+                "unused-screen-admission",
+                "--num-modes",
+                "3",
+            ]
+            .map(str::to_owned),
+        )
+        .unwrap();
+        let mut prepared = PreparedDock::prepare(&cfg).unwrap();
+        let original = crate::screen::task_spec(0, &prepared, "grid", false).unwrap();
+        fn grow<T: PartialEq + std::fmt::Debug + Clone>(slab: &mut Vec<T>) -> u64 {
+            let original = slab.clone();
+            let before = slab.capacity();
+            slab.reserve_exact(before + 37);
+            assert_eq!(*slab, original);
+            ((slab.capacity() - before) * std::mem::size_of::<T>()) as u64
+        }
+        let added = grow(&mut prepared.receptor_bytes)
+            + grow(&mut prepared.ligand_bytes)
+            + grow(&mut prepared.receptor.atoms)
+            + grow(&mut prepared.ligand.atoms)
+            + grow(&mut prepared.system.receptor_sites)
+            + grow(&mut prepared.system.ligand_sites)
+            + grow(&mut prepared.system.intra_pairs)
+            + grow(&mut prepared.heavy_indices);
+        let expanded = crate::screen::task_spec(0, &prepared, "grid", false).unwrap();
+        let mut expected_work = original.work;
+        expected_work.host_bytes += added;
+        assert!(added > 0);
+        assert_eq!(expanded.work, expected_work);
+        assert_eq!(expanded.budget, original.budget);
+    }
+
+    #[test]
+    fn screen_finish_omits_ensemble_poses_and_preserves_published_pose_artifacts() {
+        let output =
+            std::env::temp_dir().join(format!("ferrumdock-screen-finish-{}", std::process::id()));
+        let ligand = fixture("pdb_complexes/3ptb/ligand.fdmol");
+        let receptor = fixture("pdb_complexes/3ptb/receptor.fdmol");
+        let box_path = fixture("pdb_complexes/3ptb/box.json");
+        let cfg = parse_dock_args(
+            &[
+                "--backend",
+                "cpu",
+                "--receptor",
+                receptor.to_str().unwrap(),
+                "--ligand",
+                ligand.to_str().unwrap(),
+                "--box-json",
+                box_path.to_str().unwrap(),
+                "--out-dir",
+                output.to_str().unwrap(),
+                "--exhaustiveness",
+                "2",
+                "--mc-steps",
+                "3",
+                "--local-evals",
+                "32",
+                "--num-modes",
+                "3",
+                "--cpu-threads",
+                "1",
+                "--spacing",
+                "1.0",
+            ]
+            .map(str::to_owned),
+        )
+        .unwrap();
+        let prepared = PreparedDock::prepare(&cfg).unwrap();
+        let grid = DockGrid::build_for_dock(&prepared, None).unwrap();
+        let search = || prepared.search(&grid, None, grid.charge).unwrap();
+        let default = prepared
+            .finish_nodes(
+                grid.nodes(),
+                search(),
+                "miss",
+                TotalClock::Phases,
+                RefineDirectMode::None,
+            )
+            .unwrap();
+        assert_eq!(default.ensemble_poses.len(), default.modes_written);
+        assert!(default.modes_written > 0);
+        assert_eq!(
+            default.ensemble_poses[0].reported_score,
+            default.best_reported_score
+        );
+        assert_eq!(
+            default.ensemble_poses[0].heavy_coords.len(),
+            prepared.heavy_indices.len()
+        );
+        let artifacts = || {
+            ["poses.pdbqt", "poses.sdf", "scores.tsv"]
+                .map(|name| fs::read(output.join(name)).unwrap())
+        };
+        let expected = artifacts();
+
+        let compact = prepared
+            .finish_nodes_with_refinement_spend(
+                grid.nodes(),
+                search(),
+                "miss",
+                TotalClock::Phases,
+                RefineDirectMode::None,
+                None,
+                EnsemblePoses::Omit,
+                &mut RefinementSpend::default(),
+            )
+            .unwrap();
+        assert!(compact.ensemble_poses.is_empty());
+        assert_eq!(compact.modes_written, default.modes_written);
+        assert_eq!(compact.best_reported_score, default.best_reported_score);
+        assert_eq!(compact.total_evaluations, default.total_evaluations);
+        assert_eq!(artifacts(), expected);
+        fs::remove_dir_all(output).unwrap();
     }
 
     #[test]
