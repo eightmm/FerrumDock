@@ -341,6 +341,70 @@ pub struct S0Opt00Result {
     pub gradient_norm: f32,
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+pub(crate) struct PopulationFrame {
+    pub(crate) packed: PackedOpt,
+    pub(crate) starts: Vec<crate::LocalOptPoseF32>,
+    pub(crate) translation_origin: Vec3,
+    world_origin: Vec3,
+}
+
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+impl PopulationFrame {
+    pub(crate) fn new(
+        batch: &S0Opt00BatchRequest<'_>,
+        local_opt: crate::LocalOptOptions,
+    ) -> Result<Self, CudaError> {
+        const INVALID: CudaError =
+            CudaError::InvalidInput("invalid S0 population cohort or optimizer options");
+        let first = batch.poses.first().ok_or(INVALID)?;
+        if batch.options != local_opt {
+            return Err(INVALID);
+        }
+        let packed = pack_opt(&S0Opt00Request {
+            receptor: batch.receptor,
+            ligand: batch.ligand,
+            pairs: batch.pairs,
+            heavy_atoms: batch.heavy_atoms,
+            kinematics: batch.kinematics,
+            pose: first,
+            search_box: batch.search_box,
+            options: local_opt,
+        })?;
+        let world_origin =
+            batch.kinematics.reference_coords()[batch.heavy_atoms[0]] + first.translation;
+        let starts = batch
+            .poses
+            .iter()
+            .map(|pose| {
+                pose.validate().map_err(|_| INVALID)?;
+                let translation =
+                    crate::atom_rows::local_position(pose.translation, first.translation)?;
+                let (q, torsions) = pack_base(pose)?;
+                Ok(crate::LocalOptPoseF32 {
+                    translation,
+                    orientation: [q.w, q.x, q.y, q.z],
+                    torsions,
+                })
+            })
+            .collect::<Result<Vec<_>, CudaError>>()?;
+        Ok(Self {
+            packed,
+            starts,
+            translation_origin: first.translation,
+            world_origin,
+        })
+    }
+
+    pub(crate) fn translate_bounds(&self, min: &mut [f64; 3], max: &mut [f64; 3]) {
+        let origin = self.world_origin;
+        for (axis, offset) in [origin.x, origin.y, origin.z].into_iter().enumerate() {
+            min[axis] -= offset;
+            max[axis] -= offset;
+        }
+    }
+}
+
 pub(crate) struct PackedOpt {
     pub(crate) batch: PackedBatch,
     pub(crate) heavy: Vec<u32>,
@@ -369,7 +433,7 @@ fn opt_workspace(nt: usize) -> Result<(usize, usize), CudaError> {
     Ok((vectors, hessian))
 }
 
-fn pack_opt(r: &S0Opt00Request<'_>) -> Result<PackedOpt, CudaError> {
+pub(crate) fn pack_opt(r: &S0Opt00Request<'_>) -> Result<PackedOpt, CudaError> {
     let invalid = CudaError::InvalidInput("invalid S0 optimization dimensions");
     let count =
         |n| u32::try_from(n).map_err(|_| CudaError::InvalidInput("S0 dimension exceeds u32"));

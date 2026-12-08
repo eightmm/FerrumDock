@@ -90,6 +90,119 @@ pub unsafe fn fd_vina_population_lga_value_thread_f32(
     if row >= num_poses as usize {
         return;
     }
+    unsafe {
+        write_admitted_value(
+            row,
+            kinds,
+            evaluation_caps,
+            geometry_ready,
+            receipts,
+            || {
+                num_atoms != 0
+                    && num_poses.checked_mul(num_atoms).is_some()
+                    && matches!(profile_id, FD_PROFILE_VINA | FD_PROFILE_VINARDO)
+            },
+            || {
+                let atom_count = num_atoms as usize;
+                let coords = slice::from_raw_parts(coordinates.add(row * atom_count), atom_count);
+                let pairs = if num_pairs == 0 {
+                    &[]
+                } else {
+                    slice::from_raw_parts(pairs, num_pairs as usize)
+                };
+                score_materialized_value(
+                    grid,
+                    *header,
+                    slice::from_raw_parts(atoms, atom_count),
+                    pairs,
+                    *weights,
+                    coords,
+                    profile_id,
+                )
+            },
+        );
+    }
+}
+
+/// Score admitted value rows in the shared S0 controller frame without writing gradients.
+///
+/// # Safety
+/// The host validates the receptor, ligand, CSR, heavy-atom map and score config
+/// using S0 preparation. `coordinates` contains num_poses rows of num_atoms
+/// full-geometry sites. All row routing arrays cover num_poses entries. Keep
+/// allocations live on the owner stream through completion and settlement.
+#[kernel]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn fd_ferrum_s0_population_lga_value_f32(
+    receptor: *const crate::ferrum_abi::Site,
+    ligand: *const crate::ferrum_abi::Site,
+    heavy: *const u32,
+    offsets: *const u32,
+    neighbors: *const crate::ferrum_abi::Neighbor,
+    config: *const crate::ferrum_abi::PoseConfig,
+    coordinates: *const FdVec3F32,
+    kinds: *const u8,
+    evaluation_caps: *const u32,
+    geometry_ready: *const u32,
+    receipts: *mut LgaValueReceiptF32,
+    num_atoms: u32,
+    num_poses: u32,
+) {
+    let row = thread::index_1d().get();
+    if row >= num_poses as usize {
+        return;
+    }
+    unsafe {
+        write_admitted_value(
+            row,
+            kinds,
+            evaluation_caps,
+            geometry_ready,
+            receipts,
+            || num_atoms != 0 && num_poses.checked_mul(num_atoms).is_some(),
+            || {
+                let scorer = crate::ferrum::ScalarScorer {
+                    receptor,
+                    ligand,
+                    heavy,
+                    offsets,
+                    neighbors,
+                    config: *config,
+                };
+                let coords = coordinates.add(row * num_atoms as usize);
+                match scorer.evaluate::<false>(coords, core::ptr::null_mut(), num_atoms as usize) {
+                    Ok((inter, intra, penalty)) => {
+                        let total = inter + intra + penalty;
+                        if total.is_finite() {
+                            LgaValueReceiptF32 {
+                                inter_energy: inter,
+                                intra_energy: intra,
+                                box_penalty: penalty,
+                                total_energy: total,
+                                evaluations: 1,
+                                status: FD_PAIR_OK,
+                            }
+                        } else {
+                            LgaValueReceiptF32::failure(FD_PAIR_NONFINITE, 1)
+                        }
+                    }
+                    Err(status) => LgaValueReceiptF32::failure(status, 1),
+                }
+            },
+        );
+    }
+}
+
+#[inline(always)]
+unsafe fn write_admitted_value(
+    row: usize,
+    kinds: *const u8,
+    evaluation_caps: *const u32,
+    geometry_ready: *const u32,
+    receipts: *mut LgaValueReceiptF32,
+    valid: impl FnOnce() -> bool,
+    score: impl FnOnce() -> LgaValueReceiptF32,
+) {
     let cap = unsafe { *evaluation_caps.add(row) };
     if cap == 0 {
         return;
@@ -100,35 +213,12 @@ pub unsafe fn fd_vina_population_lga_value_thread_f32(
     }
     let result = if kind != FD_LGA_VALUE_KIND || cap != 1 {
         LgaValueReceiptF32::failure(FD_LGA_VALUE_INVALID_ADMISSION, 0)
-    } else if num_atoms == 0
-        || num_poses.checked_mul(num_atoms).is_none()
-        || !matches!(profile_id, FD_PROFILE_VINA | FD_PROFILE_VINARDO)
-    {
+    } else if !valid() {
         LgaValueReceiptF32::failure(FD_LGA_VALUE_PREOBJECTIVE_REFUSAL, 0)
     } else {
         match unsafe { *geometry_ready.add(row) } {
             0 => LgaValueReceiptF32::failure(FD_PAIR_NONFINITE, 1),
-            1 => {
-                let atom_count = num_atoms as usize;
-                let coords =
-                    unsafe { slice::from_raw_parts(coordinates.add(row * atom_count), atom_count) };
-                let pairs = if num_pairs == 0 {
-                    &[]
-                } else {
-                    unsafe { slice::from_raw_parts(pairs, num_pairs as usize) }
-                };
-                unsafe {
-                    score_materialized_value(
-                        grid,
-                        *header,
-                        slice::from_raw_parts(atoms, atom_count),
-                        pairs,
-                        *weights,
-                        coords,
-                        profile_id,
-                    )
-                }
-            }
+            1 => score(),
             _ => LgaValueReceiptF32::failure(FD_LGA_VALUE_PREOBJECTIVE_REFUSAL, 0),
         }
     };

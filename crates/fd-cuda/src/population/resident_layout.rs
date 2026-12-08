@@ -48,6 +48,24 @@ impl CsaResidentLayout {
         max_launch_rows: u32,
         max_device_bytes: u64,
     ) -> Result<Self, CudaError> {
+        Self::checked_for_solver(shape, max_launch_rows, max_device_bytes, |rows| {
+            GpuLocalOptWorkspace::estimate_workspace_device_bytes(
+                rows,
+                shape.atoms,
+                shape.torsions,
+                shape.moving_atoms,
+                shape.intra_pairs,
+            )
+            .ok_or(BYTE_OVERFLOW)
+        })
+    }
+
+    pub(super) fn checked_for_solver(
+        shape: CsaResidentShape,
+        max_launch_rows: u32,
+        max_device_bytes: u64,
+        solver_bytes: impl FnOnce(usize) -> Result<u64, CudaError>,
+    ) -> Result<Self, CudaError> {
         if shape.heavy_atoms == 0
             || shape.heavy_atoms > shape.atoms
             || shape.bank_size == 0
@@ -83,14 +101,7 @@ impl CsaResidentLayout {
             .ok_or(INDEX_OVERFLOW)?;
         let (bank_xyz, round_xyz) = adjacent_spans(bank, round, xyz_stride)?;
 
-        let solver_bytes = GpuLocalOptWorkspace::estimate_workspace_device_bytes(
-            round as usize,
-            shape.atoms,
-            shape.torsions,
-            shape.moving_atoms,
-            shape.intra_pairs,
-        )
-        .ok_or(BYTE_OVERFLOW)?;
+        let solver_bytes = solver_bytes(round as usize)?;
         let poses = best_pose.offset + best_pose.count;
         let pose_torsions = best_torsions.offset + best_torsions.count;
         let xyz = round_xyz.offset + round_xyz.count;

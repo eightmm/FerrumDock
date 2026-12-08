@@ -141,7 +141,9 @@ impl McChunkMode {
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 #[allow(clippy::arc_with_non_send_sync)] // Arc is required for resource ownership; handles remain thread-affine.
 mod linux {
+    mod s0_population;
     use super::*;
+    pub(crate) use s0_population::S0PopulationWorkspace;
 
     use crate::population::lga::{
         LgaAcceptedDetails, LgaCandidateRef, LgaPrepareConfigF64, LgaPreparePopulation,
@@ -845,6 +847,98 @@ mod linux {
             assert_eq!(cohort_span::<f32>(98, 35).unwrap(), 3430);
             assert!(cohort_span::<f32>(usize::MAX, 2).is_err());
             assert!(cohort_span::<f32>(isize::MAX as usize / 4 + 1, 1).is_err());
+        }
+
+        #[test]
+        #[ignore = "requires live NVIDIA GPU and bundled Rust PTX"]
+        fn live_s0_population_caps_common_frame_and_settle_summaries() {
+            use crate::ferrum::{pack_opt, S0Opt00Request};
+            use crate::{FdLocalOptSummaryF32, FdVec3F32, LocalOptOptions, LocalOptTermination};
+            use fd_core::{MolecularKinematics, Pose, Vec3};
+            use fd_scoring::ferrum::{evaluate_s0, FerrumAtom};
+            use fd_scoring::SearchBox;
+            let session = crate::CudaSession::new(0).unwrap();
+            let ctx = &session.context;
+            let origin = Vec3::new(1e9, -1e9, 5e8);
+            let atom = |position| FerrumAtom {
+                atomic_number: 6,
+                position,
+            };
+            let ligand = [atom(origin)];
+            let receptor = [atom(origin + Vec3::new(4.0, 0.0, 0.0))];
+            let mol = MolecularKinematics::new(vec![origin], origin, vec![]).unwrap();
+            let search_box = SearchBox::new(origin, Vec3::new(1.0, 2.0, 2.0)).unwrap();
+            let pose = Pose::identity(0);
+            let p = pack_opt(&S0Opt00Request {
+                receptor: &receptor,
+                ligand: &ligand,
+                pairs: &[],
+                heavy_atoms: &[0],
+                kinematics: &mol,
+                pose: &pose,
+                search_box: Some(search_box),
+                options: LocalOptOptions {
+                    max_evaluations: 4,
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+            let caps = [0_u32, 1, 3, 4, 5];
+            let xs = [2.0, 1.125, 0.875, 4.0, 2.0];
+            let n = caps.len();
+            let xyz = xs.map(|x| FdVec3F32 {
+                x,
+                ..Default::default()
+            });
+            let mut summaries = [FdLocalOptSummaryF32 {
+                status: u32::MAX,
+                ..Default::default()
+            }; 5];
+            let mut emitted = [FdVec3F32 {
+                x: -99.0,
+                ..Default::default()
+            }; 5];
+            let workspace = S0PopulationWorkspace::new(ctx, &p, n).unwrap();
+            workspace.in_trans.copy_from_slice(&xyz).unwrap();
+            workspace
+                .in_quat
+                .copy_from_slice(&[p.orientation; 5])
+                .unwrap();
+            workspace.out_trans.copy_from_slice(&emitted).unwrap();
+            workspace.out_summary.copy_from_slice(&summaries).unwrap();
+            let budgets = CudaBuffer::from_slice(ctx, &caps).unwrap();
+            workspace.solve(&budgets).unwrap();
+            workspace.stream.synchronize().unwrap();
+            workspace.out_summary.copy_to_slice(&mut summaries).unwrap();
+            workspace.out_trans.copy_to_slice(&mut emitted).unwrap();
+            assert_eq!(
+                (summaries[0].status, summaries[0].evaluations, emitted[0].x),
+                (u32::MAX, 0, -99.0)
+            );
+            assert_eq!(emitted[4].x, -99.0);
+            assert_eq!(emitted[1], xyz[1]);
+            for row in [1, 2] {
+                let s = summaries[row];
+                assert_eq!(
+                    LocalOptTermination::from_status(s.status).unwrap(),
+                    LocalOptTermination::MaximumEvaluations
+                );
+                assert_eq!(s.evaluations, caps[row]);
+                let t = emitted[row];
+                let position = origin + Vec3::new(t.x.into(), t.y.into(), t.z.into());
+                let reference = evaluate_s0(&receptor, &[atom(position)], &[]).unwrap();
+                let expected = reference.terms.total() + search_box.penalty(position).0;
+                assert!(
+                    (f64::from(s.total_energy) - expected).abs() < 5e-5 + 3e-5 * expected.abs()
+                );
+            }
+            for (row, calls) in [(3, 1), (4, 0)] {
+                assert_eq!(
+                    LocalOptTermination::from_status(summaries[row].status).unwrap(),
+                    LocalOptTermination::NumericalFailure
+                );
+                assert_eq!(summaries[row].evaluations, calls);
+            }
         }
 
         thread_local! {
@@ -2773,19 +2867,20 @@ mod linux {
             &self,
             stream: &CudaStream,
             b: &LgaStageBuffers<'_>,
+            grid: &crate::GpuReceptorGrid,
+            local: &crate::local_opt::LocalOptCudaResources,
             mut p: LgaStagePlan,
         ) -> Result<(), CudaError> {
             if self.name != Self::LGA_VALUE_ENTRY || p.rows == 0 || p.atoms == 0 {
                 return Err(CudaError::InvalidInput("invalid resident LGA value launch"));
             }
-            let local = b.local;
             let coords = lga_span(p.rows, p.atoms)?;
-            let grid_values = u32::try_from(b.grid.values().len()).map_err(|_| LGA_SPAN_ERROR)?;
-            let mut profile = b.grid.profile() as u32;
+            let grid_values = u32::try_from(grid.values().len()).map_err(|_| LGA_SPAN_ERROR)?;
+            let mut profile = grid.profile() as u32;
             const N: usize = 10;
             let device_args: [_; N] = [
-                b.grid.values().checked_kernel_argument(grid_values)?,
-                b.grid.header().checked_kernel_argument(1)?,
+                grid.values().checked_kernel_argument(grid_values)?,
+                grid.header().checked_kernel_argument(1)?,
                 local.atoms.checked_kernel_argument(p.atoms)?,
                 local.pairs.checked_kernel_argument(p.pairs)?,
                 local.weights.checked_kernel_argument(1)?,
@@ -4652,7 +4747,7 @@ pub use linux::CudaContext;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub(crate) use linux::{
     evaluate_atom_rows, ferrum_opt00, ferrum_opt00_batch, ferrum_pose_rows, CudaBuffer, CudaDriver,
-    CudaEvent, CudaFunction, CudaHostPinned, CudaMcKernel, CudaStream,
+    CudaEvent, CudaFunction, CudaHostPinned, CudaMcKernel, CudaStream, S0PopulationWorkspace,
 };
 
 /// Explicitly load the driver, initialize it and enumerate hardware.

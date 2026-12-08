@@ -300,3 +300,115 @@ fn live_native_csa_matches_host_init_and_preserves_chunked_work() {
     assert!(stopped.bank.is_empty() && stopped.best.is_none());
     assert_work(&stopped, full_options.total_evaluations, 0);
 }
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and bundled Rust PTX"]
+fn live_direct_s0_resident_csa_seed_child_and_budget() {
+    use fd_core::{MolecularKinematics, Pose};
+    use fd_cuda::ferrum::S0Opt00BatchRequest;
+    use fd_cuda::population::run_resident_s0_csa;
+    use fd_scoring::ferrum::{evaluate_s0, FerrumAtom};
+    use fd_scoring::SearchBox;
+    let session = CudaSession::new(0).unwrap();
+    let site = |position| FerrumAtom {
+        atomic_number: 6,
+        position,
+    };
+    let anchor = Vec3::new(1e9, -1e9, 5e8);
+    let ligand = [site(Vec3::new(3.0, 0.0, 0.0))];
+    let receptor = [site(anchor)];
+    let mol =
+        MolecularKinematics::new(vec![ligand[0].position], ligand[0].position, vec![]).unwrap();
+    let mut starts = [Pose::identity(0), Pose::identity(0)];
+    starts[0].translation = anchor;
+    starts[1].translation = anchor + Vec3::new(2.0, 0.0, 0.0);
+    let search_box =
+        SearchBox::new(anchor + Vec3::new(4.0, 0.0, 0.0), Vec3::new(8.0, 8.0, 8.0)).unwrap();
+    let local = LocalOptOptions {
+        max_evaluations: 1,
+        ..Default::default()
+    };
+    let batch = S0Opt00BatchRequest {
+        receptor: &receptor,
+        ligand: &ligand,
+        heavy_atoms: &[0],
+        pairs: &[],
+        kinematics: &mol,
+        poses: &starts,
+        search_box: Some(search_box),
+        options: local,
+    };
+    let xyz = |v: Vec3| [v.x, v.y, v.z];
+    let options = ResidentCsaOptions {
+        task_id: 17,
+        attempt_id: 0,
+        seed: 42,
+        ligand_identity_hash: 102,
+        local_opt: local,
+        total_evaluations: 3,
+        max_device_bytes: 1 << 20,
+        chunk_rounds: 1,
+        search_min: xyz(search_box.min_corner()),
+        search_max: xyz(search_box.max_corner()),
+        feasibility_tolerance: 1e-4,
+        rounds: 1,
+        initial_cutoff: 0.02,
+        cutoff_for_round: &|_| 0.02,
+        seeds_per_round: 1,
+        children_per_seed: 1,
+        parent_selection: ResidentCsaParentSelection::LowestEnergyUnused,
+        mutation_weight: 1.0,
+        crossover_weight: 0.0,
+        translation_probability: 1.0,
+        rotation_probability: 0.0,
+        torsion_probability: 0.0,
+        translation_step_angstrom: 0.25,
+        rotation_step_rad: 0.1,
+        torsion_step_rad: 0.1,
+    };
+    let result = run_resident_s0_csa(&session, &batch, &options, None).unwrap();
+    assert_eq!(result.translation_origin, anchor);
+    let search = result.search;
+    assert_eq!(search.rounds_completed, 1);
+    assert_eq!(search.accounting.init_attempts, 2);
+    assert_eq!(search.accounting.proposals_attempted, 1);
+    assert_eq!(search.accounting.accepted + search.accounting.rejected, 1);
+    assert_eq!(
+        search.work,
+        ResidentCsaWork {
+            joint_evaluations: 3,
+            ..Default::default()
+        }
+    );
+    assert!(search.best_feasible);
+    for row in search.bank.iter().chain(search.best.iter()) {
+        let t = row.pose.translation;
+        let position =
+            ligand[0].position + anchor + Vec3::new(t[0].into(), t[1].into(), t[2].into());
+        let expected = evaluate_s0(&receptor, &[site(position)], &[])
+            .unwrap()
+            .terms
+            .total()
+            + search_box.penalty(position).0;
+        assert!(
+            (f64::from(row.summary.total_energy) - expected).abs() <= 5e-5 + 3e-5 * expected.abs()
+        );
+    }
+    let failure = run_resident_s0_csa(
+        &session,
+        &batch,
+        &ResidentCsaOptions {
+            max_device_bytes: search.device_bytes - 1,
+            ..options
+        },
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(
+        failure.work,
+        ResidentCsaWork {
+            remaining: 3,
+            ..Default::default()
+        }
+    );
+}

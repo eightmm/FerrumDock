@@ -252,14 +252,16 @@ impl ScalarScorer {
     }
 
     #[inline(always)]
-    pub unsafe fn evaluate(
+    pub unsafe fn evaluate<const GRAD: bool>(
         &self,
         coords: *const super::abi::FdVec3F32,
         gradients: *mut super::abi::FdVec3F32,
         atoms: usize,
-    ) -> Option<(f32, f32, f32)> {
-        for i in 0..atoms {
-            unsafe { *gradients.add(i) = Default::default() };
+    ) -> Result<(f32, f32, f32), u32> {
+        if GRAD {
+            for i in 0..atoms {
+                unsafe { *gradients.add(i) = Default::default() };
+            }
         }
         let mut terms = [0.0; 5];
         let mut penalty = 0.0;
@@ -267,14 +269,14 @@ impl ScalarScorer {
             let a = unsafe { self.posed_site(i, coords) };
             let mut sum = AtomResult::default();
             for j in 0..self.config.receptor_count as usize {
-                add_pair::<true, true>(a, unsafe { *self.receptor.add(j) }, 1.0, true, &mut sum);
+                add_pair::<true, GRAD>(a, unsafe { *self.receptor.add(j) }, 1.0, true, &mut sum);
             }
             let start = unsafe { *self.offsets.add(i) };
             let end = unsafe { *self.offsets.add(i + 1) };
             for j in start..end {
                 let edge = unsafe { *self.neighbors.add(j as usize) };
                 let other = edge.atom as usize;
-                add_pair::<false, true>(
+                add_pair::<false, GRAD>(
                     a,
                     unsafe { self.posed_site(other, coords) },
                     edge.scale,
@@ -283,25 +285,31 @@ impl ScalarScorer {
                 );
             }
             if sum.status != 0 {
-                return None;
+                return Err(if sum.status & FD_PAIR_NONFINITE != 0 {
+                    FD_PAIR_NONFINITE
+                } else {
+                    FD_PAIR_SINGULAR
+                });
             }
-            let row = boxed_row::<true>(sum, self.config, a.position);
+            let row = boxed_row::<GRAD>(sum, self.config, a.position);
             penalty += row.penalty;
             for k in 0..5 {
                 terms[k] += sum.terms[k];
             }
-            let g = sum.gradient;
-            let b = row.box_gradient;
-            unsafe {
-                *gradients.add(*self.heavy.add(i) as usize) = super::abi::FdVec3F32 {
-                    x: g[0] + b[0],
-                    y: g[1] + b[1],
-                    z: g[2] + b[2],
-                    _pad: 0.0,
-                }
-            };
+            if GRAD {
+                let g = sum.gradient;
+                let b = row.box_gradient;
+                unsafe {
+                    *gradients.add(*self.heavy.add(i) as usize) = super::abi::FdVec3F32 {
+                        x: g[0] + b[0],
+                        y: g[1] + b[1],
+                        z: g[2] + b[2],
+                        _pad: 0.0,
+                    }
+                };
+            }
         }
-        Some((terms[0] + terms[1] + terms[2], terms[3] + terms[4], penalty))
+        Ok((terms[0] + terms[1] + terms[2], terms[3] + terms[4], penalty))
     }
 }
 

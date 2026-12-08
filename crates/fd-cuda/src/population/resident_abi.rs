@@ -216,6 +216,46 @@ pub(crate) struct CsaSettlePlan {
     pub(crate) attempt_id: u64,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ProtocolBuffers<'a> {
+    pub(crate) stream: &'a crate::CudaStream,
+    pub(crate) atoms: &'a CudaBuffer<crate::FdLocalOptAtomF32>,
+    pub(crate) joints: &'a CudaBuffer<crate::FdTorsionJointU32>,
+    pub(crate) moving_atoms: &'a CudaBuffer<u32>,
+    pub(crate) in_trans: &'a CudaBuffer<FdVec3F32>,
+    pub(crate) in_quat: &'a CudaBuffer<FdVec4F32>,
+    pub(crate) in_torsions: &'a CudaBuffer<f32>,
+    pub(crate) out_trans: &'a CudaBuffer<FdVec3F32>,
+    pub(crate) out_quat: &'a CudaBuffer<FdVec4F32>,
+    pub(crate) out_torsions: &'a CudaBuffer<f32>,
+    pub(crate) out_summary: &'a CudaBuffer<FdLocalOptSummaryF32>,
+    pub(crate) work_coords: &'a CudaBuffer<FdVec3F32>,
+}
+macro_rules! protocol_buffers {
+    ($resources:ty) => {
+        impl<'a> From<&'a $resources> for ProtocolBuffers<'a> {
+            fn from(cuda: &'a $resources) -> Self {
+                Self {
+                    stream: &cuda.stream,
+                    atoms: &cuda.atoms,
+                    joints: &cuda.joints,
+                    moving_atoms: &cuda.moving_atoms,
+                    in_trans: &cuda.in_trans,
+                    in_quat: &cuda.in_quat,
+                    in_torsions: &cuda.in_torsions,
+                    out_trans: &cuda.out_trans,
+                    out_quat: &cuda.out_quat,
+                    out_torsions: &cuda.out_torsions,
+                    out_summary: &cuda.out_summary,
+                    work_coords: &cuda.work_coords,
+                }
+            }
+        }
+    };
+}
+protocol_buffers!(crate::local_opt::LocalOptCudaResources);
+protocol_buffers!(crate::driver::S0PopulationWorkspace);
+
 #[cfg(test)]
 mod tests {
     use super::*;
