@@ -91,16 +91,28 @@ outcome is `passed-with-defect` and its verified output scope excludes
 `configuration.mc_steps_per_chain`.
 The exact command, prepared-input hashes, binary, PTX, result digests and
 effort appear in the [smoke receipt](../benchmarks/release_evidence.json).
-This run used the local host's Linux and libraries. The following items remain
-open.
 
-- **FD-117-MC-STEPS**. The manifest serializer writes the total requested MC
-  proposals into the per-chain field. The smoke command requested three per
-  chain for two chains. The separate effort ledger recorded six total
-  requested and completed proposals, and the configuration field incorrectly
-  reported six per chain. [Manifest writer, lines 923–924](https://github.com/eightmm/FerrumDock/blob/d92e7c385c710e1f1d38f4c9d021dbf23894b025/crates/fd-cli/src/manifest.rs#L923-L924)
-- Clean-machine package and minimum-OS validation, live qualification of the
-  same candidate, broader scientific validation and cross-generation NVIDIA checks.
+The historical receipt for **FD-117-MC-STEPS** records that the manifest
+writer reported six proposals per chain. The command requested three per
+chain across two chains, and the effort ledger recorded six total requested
+and completed proposals. [Historical manifest writer](https://github.com/eightmm/FerrumDock/blob/d92e7c385c710e1f1d38f4c9d021dbf23894b025/crates/fd-cli/src/manifest.rs#L923-L924)
+
+The fixed executable, built offline with Rust 1.85.1 from `9a29dce` plus the
+recorded code patch, passed the same 3PTB CPU smoke. The receipt records
+the base revision and the SHA-256 of `git diff --binary -- crates` at build time.
+The prepared-input digests matched. The manifest reported three proposals per
+chain, and the effort ledger recorded two completed chains, six requested and
+completed proposals, and 109 evaluations. The two pose files and score table matched the historical
+artifact digests. The scrubbed local run traced one executable launch, zero
+network calls and zero NVIDIA library or device accesses. The matrix row
+`dock / prepared-offline-smoke / cpu / grid / vina` is `passed` for that exact
+executable. The CPU-lane matrix recorded 20 passed, 64 blocked, 58 not run and
+five unsupported rows across 147 capabilities. Overall qualification remains
+incomplete. [Fixed executable receipt](../benchmarks/release_evidence.json)
+
+Clean-machine package and minimum-OS validation, live qualification of the
+same candidate, broader scientific validation and cross-generation NVIDIA checks
+remain open.
 
 ### Internal Linux artifact checks
 
