@@ -10,7 +10,7 @@ Eight required CPU rows and three live single-GPU CUDA rows passed `--run --requ
 | --- | --- |
 | C26-01 | Eleven stable IDs bind an operation, profile, mode, backend, optimizer, lane and absolute tolerance. The gate hashes the release executable and the bundled PTX independently, checks the PTX manifest, then checks each row against that provenance. |
 | C26-02 | Four `3ptb` CPU identity-pose rows cross Vina/Vinardo with direct/grid. They compare `score-complex` terms with the prepared fixed-chart objective used in local optimization, exercise a nonzero box penalty, and check the atom order, analytic gradients and the one-evaluation BFGS starting state. The rigid 1×1 case replays the ensemble's derived seed through singleton `dock` with the same effort. It checks candidate identity, original grid report and matched direct rank energy. The screen case checks two task IDs in manifest order, exact scores and evaluation counts at widths 1 and 2, with the wider CPU run using the prefetch and output workers. |
-| C26-03 | Invalid CUDA ordinal (exit 1), unsupported AD4/S0/S1 CUDA docking (exit 2), partial screen failure (exit 1) and no-clobber retry (exit 2) run in CPU CI. Successful task manifests are checked against the prepared-input and published artifact hashes. Live tests require bundled PTX provenance and positive device work for dock, packed screen and resident ensemble search. |
+| C26-03 | Invalid CUDA ordinal (exit 1), unsupported CUDA docking combinations at the O25 baseline (exit 2), partial screen failure (exit 1) and no-clobber retry (exit 2) run in CPU CI. Successful task manifests are checked against the prepared-input and published artifact hashes. Live tests require bundled PTX provenance and positive device work for dock, packed screen and resident ensemble search. |
 | C26-04 | Public status and dispatch checks cover build capability, the unprobed hardware state, the multi-device qualification gap, the removed external rescore command and unsupported scorer/backend combinations. The JSON and Markdown reports describe this tested subset. |
 
 ### Running the gate
@@ -66,7 +66,9 @@ and final score against independent execution of the CPU FP64 grid
 reference at the same pose. The prospective absolute tolerance is
 `1e-3` kcal/mol for this fixture, including for the separated
 intermolecular, intramolecular, box and torsional values. The CPU-only
-lane records this row as `not_run`. The imported maps and independent
+lane records this row as `not_run`. The current WS26 lane has 20 CPU
+cases and four required live CUDA cases. The original O25 count above is
+historical. [Expanded release evidence](../release-checklist.md#release-capability-evidence) The imported maps and independent
 AutoDock scorer evidence remain distinct.
 
 ### Numerical scope and outstanding work
@@ -80,7 +82,7 @@ AutoDock scorer evidence remain distinct.
 ## Existing evidence and gaps
 
 - O18 release checklist records 660 CPU release tests, 52 ignored, and real one-device Blackwell tests (118 CUDA, 9 real-PDB dock, 4 screen, 1 ensemble). The 2-device test was skipped. Main reference CI has a successful run; broader post-Rust-cutover numerical and hardware gates are still open.
-- The CLI advertises CPU AD4 direct/grid scoring and CPU direct FerrumScore S0, partial S1 and declared S2 scoring and minimization. Dock and screen accept Vina and Vinardo. Final direct refinement after CUDA search runs on CPU. Use the resolver and operation tests to verify current admission.
+- The CLI advertises CPU AD4 direct/grid scoring and CPU direct FerrumScore S0, partial S1 and declared S2 scoring and minimization. Prepared grid docking and screening accept Vina and Vinardo. Single-seed host MC docking also admits experimental direct CUDA FerrumScore S0 with opt00. Final direct refinement after CUDA search runs on CPU. Use the resolver and operation tests to verify current admission.
 - #21 numerical parity and #42/#25 lifetime safety, #22/#46 common capability/API, #23/#49 accounting, #26/#47 AD4, #28/#48 FerrumScore, #36 finalization, #44 ensemble and #31 representative science each own implementation. WS26 owns executable cross-operation acceptance rows and release eligibility records, not their internals.
 
 ## C26-01 — Machine-readable conformance cases

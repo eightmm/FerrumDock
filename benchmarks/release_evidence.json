@@ -1,0 +1,456 @@
+{
+  "historical": [
+    {
+      "id": "ws26-o25",
+      "scope": "Three live Vina rows in the original WS26 run; exact historical executable and PTX digests are absent from the merged summary.",
+      "identities": [
+        [
+          "dock",
+          "prepared",
+          "cuda",
+          "grid",
+          "vina"
+        ],
+        [
+          "screen",
+          "prepared",
+          "cuda",
+          "grid",
+          "vina"
+        ],
+        [
+          "ensemble",
+          "grid-with-cpu-direct-ranking",
+          "cuda",
+          "grid",
+          "vina"
+        ]
+      ],
+      "reference": "https://github.com/eightmm/FerrumDock/blob/d92e7c385c710e1f1d38f4c9d021dbf23894b025/docs/workstreams/26-native-conformance-gates.md#wave-o25-implementation-and-qualification",
+      "status": "passed",
+      "base_revision": "bdf0db6",
+      "exact_executable_sha256": null,
+      "ptx_sha256": null,
+      "device": {
+        "name": "NVIDIA RTX PRO 6000 Blackwell Max-Q",
+        "compute_capability": [
+          12,
+          0
+        ],
+        "driver_package": null,
+        "driver_api": 13000
+      }
+    },
+    {
+      "id": "slurm-2705",
+      "scope": "S0 fixed-pose device terms, Cartesian gradients, cutoffs and batched chart gradients at a staged source revision. The tested device API covers the evaluator used by the score CLI.",
+      "identities": [
+        [
+          "score-complex",
+          "prepared",
+          "cuda",
+          "direct",
+          "ferrum-s0"
+        ]
+      ],
+      "reference": "https://github.com/eightmm/FerrumDock/blob/d92e7c385c710e1f1d38f4c9d021dbf23894b025/docs/workstreams/23-native-ferrumscore-cuda.md#s0-cuda-evidence",
+      "status": "passed",
+      "base_revision": "e29f20b27e95ab73d8203cb573c9cc749f410a39",
+      "exact_executable_sha256": null,
+      "device": {
+        "name": "NVIDIA GeForce RTX 5070 Ti",
+        "compute_capability": [
+          12,
+          0
+        ],
+        "driver_package": "595.99.02",
+        "driver_api": 13020
+      },
+      "device_source_sha256": "9a1c809c1c8f939c9f91e63e4c4a2f51ae03d51f3db7c9d1b13d7abcc05aec35",
+      "ptx_sha256": "4a877efab210f4ea84de1f8923fabb5bb4296168e56212b2b010a1d505af863c"
+    },
+    {
+      "id": "slurm-2719",
+      "scope": "Rust S0 local-optimizer library checks against CPU FP64 with work, budget, accepted, rejected and singular-trial checks.",
+      "identities": [
+        [
+          "ferrum-s0",
+          "fd-cuda-library-local-opt00",
+          "cuda",
+          "direct",
+          "ferrum-s0"
+        ]
+      ],
+      "reference": "https://github.com/eightmm/FerrumDock/blob/d92e7c385c710e1f1d38f4c9d021dbf23894b025/docs/workstreams/23-native-ferrumscore-cuda.md#s0-cuda-evidence",
+      "status": "passed",
+      "base_revision": "21bb9c39f4c1a5844023c56df73b4c09bf5a969f",
+      "exact_executable_sha256": null,
+      "device": {
+        "name": "NVIDIA GeForce RTX 5070 Ti",
+        "compute_capability": [
+          12,
+          0
+        ],
+        "driver_package": "595.99.02",
+        "driver_api": 13020
+      },
+      "device_source_sha256": "b4ad424a50e3fef9ea4b115cdc689d8add5d850fde47babdc67181f0f7dd2160",
+      "ptx_sha256": "8c2e539903934ca71d70304830b0788f640b5b6f3834fc9608bb4f69c81e8a3b"
+    },
+    {
+      "id": "slurm-2736",
+      "scope": "Restricted S0 host MC opt00 CLI output and CPU FP64 pose replay, with solo versus batched local device checks. The same staged logs cover Vina/Vinardo 3PTB and 10GS grid docking, and Vina screening with host, resident, packed and ragged fixtures.",
+      "identities": [
+        [
+          "dock",
+          "host-mc-opt00",
+          "cuda",
+          "direct",
+          "ferrum-s0"
+        ],
+        [
+          "dock",
+          "prepared",
+          "cuda",
+          "grid",
+          "vina"
+        ],
+        [
+          "dock",
+          "prepared",
+          "cuda",
+          "grid",
+          "vinardo"
+        ],
+        [
+          "screen",
+          "prepared",
+          "cuda",
+          "grid",
+          "vina"
+        ]
+      ],
+      "reference": "https://github.com/eightmm/FerrumDock/blob/d92e7c385c710e1f1d38f4c9d021dbf23894b025/docs/workstreams/23-native-ferrumscore-cuda.md#s0-cuda-evidence",
+      "status": "passed",
+      "base_revision": "3c62a50fd2e1984d62dfead66fed609b05f055db",
+      "exact_executable_sha256": null,
+      "device": {
+        "name": "NVIDIA GeForce RTX 5070 Ti",
+        "compute_capability": [
+          12,
+          0
+        ],
+        "driver_package": "595.99.02",
+        "driver_api": 13020
+      },
+      "device_source_sha256": "3035281007a807a168f8083a60f51a8368c8347867a9eb3be85201c9920d3c68",
+      "ptx_sha256": "4fa829a214ba45857489efe74bb866fd0081a5d2945ed07a944b72a3c9c32728",
+      "local_receipts": {
+        "target/p111-f1c/results/2736/dock_real_pdb.log": "186e19c51115deee8a41bee49c362cfe75e37bf41b8ed04e34858c0378a6c7c6",
+        "target/p111-f1c/results/2736/screen_cli.log": "a3608e0a6c25fe4f15ff9d596b4cb9e422b94b0ccb6e6cf17fa8b2da69ec6adc",
+        "target/p111-f1c/results/2736/test-results.tsv": "a2670cb17d936796c55adc09906c9dc37ea046187697d89eab91de543dd456f9"
+      }
+    },
+    {
+      "id": "slurm-2751",
+      "scope": "Resident direct S0 CUDA Rust library seed, child, archive and budget checks; separate classical grid-controller regressions.",
+      "identities": [
+        [
+          "ferrum-s0",
+          "fd-cuda-library-resident-csa",
+          "cuda",
+          "direct",
+          "ferrum-s0"
+        ],
+        [
+          "ferrum-s0",
+          "fd-cuda-library-resident-lga",
+          "cuda",
+          "direct",
+          "ferrum-s0"
+        ]
+      ],
+      "reference": "https://github.com/eightmm/FerrumDock/blob/d92e7c385c710e1f1d38f4c9d021dbf23894b025/docs/workstreams/23-native-ferrumscore-cuda.md#s0-cuda-evidence",
+      "status": "passed",
+      "base_revision": "6660b9723b7f82622f0e4550436e2e5114e2c88b",
+      "exact_executable_sha256": null,
+      "device": {
+        "name": "NVIDIA GeForce RTX 5070 Ti",
+        "compute_capability": [
+          12,
+          0
+        ],
+        "driver_package": "595.99.02",
+        "driver_api": 13020
+      },
+      "device_source_sha256": "886074fe18a301022bb650fbc85cf297515a7eaa9b86457adc4a0c7109712b62",
+      "ptx_sha256": "0911ebb03597ca79548753e6e55bc8c75596efe453862a3afef436aff95bdc9b"
+    },
+    {
+      "id": "slurm-2759",
+      "scope": "One-call WS26 native AD4 grid CLI replay plus CLI output, map channels, boundary derivatives and a flexible native solve. The distinct imported-map oracle compares three rigid 1IEP intermolecular poses with AutoDock 4.2.6 and derivatives with CPU maps.",
+      "identities": [
+        [
+          "minimize",
+          "prepared",
+          "cuda",
+          "grid",
+          "ad4"
+        ],
+        [
+          "ad4",
+          "fd-cuda-library-imported-maps",
+          "cuda",
+          "grid",
+          "ad4"
+        ]
+      ],
+      "reference": "https://github.com/eightmm/FerrumDock/blob/d92e7c385c710e1f1d38f4c9d021dbf23894b025/docs/workstreams/22-native-ad4-cuda.md",
+      "status": "passed",
+      "base_revision": "895226df2004042a9bf1c471488e614170419c6f",
+      "exact_executable_sha256": null,
+      "device": {
+        "name": "NVIDIA GeForce RTX 5070 Ti",
+        "compute_capability": [
+          12,
+          0
+        ],
+        "driver_package": "595.99.02",
+        "driver_api": 13020
+      },
+      "staged_patch_sha256": "a60a67e79098eb0a5ff506205bc8832978c92c3fa3ae7791874cdf88892d32a8",
+      "device_source_sha256": "cbfd6e902e7d22d1e9c6c9447195e81c73b2c53446d2a34dd3910373b8fe37fd",
+      "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5"
+    },
+    {
+      "id": "s0-profile-2756",
+      "scope": "Single-device workspace and screening regression, 112 CUDA and 9 CLI tests. The Nsight Systems value-kernel launch was observed; hardware performance counters were unavailable.",
+      "identities": [
+        [
+          "ferrum-s0",
+          "fd-cuda-library-resident-lga",
+          "cuda",
+          "direct",
+          "ferrum-s0"
+        ]
+      ],
+      "reference": "https://github.com/eightmm/FerrumDock/blob/d92e7c385c710e1f1d38f4c9d021dbf23894b025/docs/workstreams/23-native-ferrumscore-cuda.md#f1d-profiling-evidence",
+      "status": "passed",
+      "device": {
+        "name": "NVIDIA GeForce RTX 5070 Ti",
+        "compute_capability": [
+          12,
+          0
+        ],
+        "driver_package": "595.99.02",
+        "driver_api": 13020
+      },
+      "base_revision": null,
+      "exact_executable_sha256": null,
+      "device_source_sha256": "886074fe18a301022bb650fbc85cf297515a7eaa9b86457adc4a0c7109712b62",
+      "ptx_sha256": "0911ebb03597ca79548753e6e55bc8c75596efe453862a3afef436aff95bdc9b"
+    },
+    {
+      "id": "ferrum-s2-cpu",
+      "scope": "CPU reference derivatives and four prepared complexes with declared test parameters: three complex score/minimize successes, one retained-calcium rejection.",
+      "identities": [
+        [
+          "score-complex",
+          "prepared",
+          "cpu",
+          "direct",
+          "ferrum-s2"
+        ],
+        [
+          "minimize",
+          "prepared",
+          "cpu",
+          "direct",
+          "ferrum-s2"
+        ]
+      ],
+      "reference": "https://github.com/eightmm/FerrumDock/blob/d92e7c385c710e1f1d38f4c9d021dbf23894b025/docs/workstreams/23-native-ferrumscore-cuda.md",
+      "status": "passed",
+      "source_revision": "999010ea157f18f81ca1dca6eb90d7ab7247a0a2",
+      "exact_executable_sha256": null,
+      "outcome_counts": {
+        "completed": 3,
+        "rejected": 1
+      }
+    },
+    {
+      "id": "native-preparation-c1",
+      "scope": "Restricted 1-butanol/GLY native prototype. Synthetic reference energies and Cartesian gradients use manually assigned types and the CLI checks both supported scalars with a cleared environment.",
+      "identities": [
+        [
+          "score-complex",
+          "native",
+          "cpu",
+          "direct",
+          "vina"
+        ],
+        [
+          "score-complex",
+          "native",
+          "cpu",
+          "direct",
+          "vinardo"
+        ]
+      ],
+      "reference": "https://github.com/eightmm/FerrumDock/blob/d92e7c385c710e1f1d38f4c9d021dbf23894b025/docs/workstreams/29f-native-preparation-pipeline.md#c1-cpu-direct-prototype",
+      "status": "passed",
+      "source_revision": "1c173a7ceb125351bad193d41ffc63d67d771575",
+      "exact_executable_sha256": null
+    },
+    {
+      "id": "slurm-2441",
+      "status": "passed",
+      "scope": "One historical debug Vina CLI test verified four 3PTB tasks and output identity across two physical devices. Four-device, scaling, and exact-candidate outcomes remain open.",
+      "identities": [
+        [
+          "screen",
+          "physical-multi-device",
+          "cuda",
+          "grid",
+          "vina"
+        ]
+      ],
+      "reference": "https://github.com/eightmm/FerrumDock/blob/fd7fed5e0071cce2c9dba4f98e644cae312e28f7/crates/fd-cli/tests/screen_cli.rs",
+      "source_revision": "fd7fed5e0071cce2c9dba4f98e644cae312e28f7",
+      "exact_executable_sha256": "626f3007f821efe8a57a3fb45be2248289cf4126b79eae93986a9261e031c53d",
+      "test_runner_sha256": "03b061d89875c2bf322f5b56347d918d2444a8d4cbad546b5dac1fea694923b8",
+      "device": {
+        "name": "NVIDIA GeForce RTX 5070 Ti",
+        "compute_capability": [
+          12,
+          0
+        ],
+        "driver_package": "595.99.02",
+        "driver_api": 13020,
+        "count": 2
+      },
+      "device_source_sha256": "37512d58c343036a7065ba0aac8080b27849a1b27a803fde0d9f513ea44dd2f7",
+      "ptx_sha256": "b03b3db684e27435196aa659b7bf74786d2a47c32f57dd4fb72531dc2192a971",
+      "local_receipts": {
+        "target/slurm-gpu-fd7fed5/results/dual-2441/completion.txt": "1c0d8cd233cb214acf97dffd53d21168dd51f11df7a420d87615c12649959411",
+        "target/slurm-gpu-fd7fed5/results/dual-2441/kernel-identity.json": "1cffc47a101bf892341581a6b188dd3a289e5f7dae99ca47d3f8d49eb1e87708",
+        "target/slurm-gpu-fd7fed5/results/dual-2441/fd-cli-screen_cli.log": "8edf18e1e378e552d17689047d792fb142c2e962509d8ca0aa1673ee1e6e4e52",
+        "target/slurm-gpu-fd7fed5/results/dual-2441/nvidia-smi-inventory.log": "60ff39e3352d44a11cf065e73ab17364b16b227cc2c766bbd87383ebab1b6fab"
+      }
+    }
+  ],
+  "executable_smoke": [
+    {
+      "id": "p117-prepared-3ptb-offline",
+      "status": "passed-with-defect",
+      "scope": "Prepared 3PTB CPU grid Vina host MC/opt00 under a scrubbed environment, with completion, artifact checksums, proposal ledger and syscall trace verified. The verified output scope excludes configuration.mc_steps_per_chain.",
+      "identity": [
+        "dock",
+        "prepared-offline-smoke",
+        "cpu",
+        "grid",
+        "vina"
+      ],
+      "source_revision": "d92e7c385c710e1f1d38f4c9d021dbf23894b025",
+      "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+      "inputs": {
+        "input/box.json": "651902b6cfa523b112b740b491f8c9e4f5aa81a56c57e595e45daa2ab49cc0fb",
+        "input/ligand.fdmol": "31f336a8d3458bc766e9d9b3e1a75fcbbe079f101c6022dd471ba308d1c53d86",
+        "input/ligand.pdbqt": "f267a051be815192071562817bb3e49659f96d3fed12a1be05e0b7601b7a91de",
+        "input/receptor.fdmol": "77a9a716ac5dec41c9d2bb6ba29c422c6188b33d282b1c3ee7afcf2cdb249a6b",
+        "input/receptor.pdbqt": "b9d4a18532748c5bf061fb6d01a33a10ece8416636f31a9df0b669d246f1b297"
+      },
+      "command": "./ferrumdock dock --backend cpu --scoring vina --optimizer opt00 --receptor input/receptor.fdmol --ligand input/ligand.fdmol --box-json input/box.json --exhaustiveness 2 --mc-steps 3 --local-evals 24 --spacing 0.5 --cpu-threads 1 --num-modes 3 --seed 42 --out-dir run",
+      "actual_backend": "cpu",
+      "defect": {
+        "id": "FD-117-MC-STEPS",
+        "status": "open",
+        "source": "crates/fd-cli/src/manifest.rs:923–924",
+        "field": "configuration.mc_steps_per_chain",
+        "detail": "The serializer writes the total requested MC proposals across chains into a per-chain field. It reported 6 for a command that requested 3 per chain over 2 chains. The separate effort ledger recorded 6 total requested and completed proposals."
+      },
+      "executable_sha256": "dab637fc804954ee7bb494d307ee16f67d579e4c8ef22e9a3fba416caaf8404f",
+      "manifest_sha256": "4465e9c59daa68a0cb668455f2432953ec97e1c10ff81d88c363245e3d810ee0",
+      "retained_poses": 2,
+      "execve_calls": 1,
+      "network_calls": 0,
+      "cuda_access_calls": 0,
+      "isolation": "empty environment; PATH unavailable; socket and connect would fail under strace; no network namespace",
+      "config": {
+        "config_sha256": "96ed6b70ac6c439c18c55f549b19c0691264a89217a28eb14791c8414facf997",
+        "seed": 42,
+        "backend": "cpu",
+        "cpu_threads": 1,
+        "cpu_threads_source": "explicit",
+        "search_execution": "host-mc",
+        "search_strategy": "mc-chains@1",
+        "rmsd_metric": "direct",
+        "rmsd_metric_name": "direct-atom-order-rmsd",
+        "rmsd_metric_exact": true,
+        "rmsd_automorphism_count": 1,
+        "rng_policy": "pcg64-host-v1",
+        "optimizer": "opt00",
+        "exhaustiveness": 2,
+        "mc_steps_per_chain": 6,
+        "local_max_evaluations": 24,
+        "num_modes": 3,
+        "rmsd_cutoff_angstrom": 2.0,
+        "mc_temperature_kcal_mol": 1.2
+      },
+      "objective": {
+        "scorer": "vina-pair-reference",
+        "unit": "kcal/mol",
+        "direction": "lower-is-better",
+        "cutoff_angstrom": 8.0,
+        "scoring_profile": "vina",
+        "grid_cache": "not-applicable",
+        "reporting_mode": "Docking",
+        "rotational_weight": 0.05846,
+        "grid_spacing_angstrom": 0.5,
+        "grid_nodes": [
+          41,
+          41,
+          41
+        ]
+      },
+      "eff": {
+        "chains_requested": 2,
+        "chains_completed": 2,
+        "mc_proposals_requested": 6,
+        "mc_proposals_completed": 6,
+        "total_evaluations": 109,
+        "energy_only_evaluations": 0,
+        "total_local_solves": 8,
+        "converged_local_solves": 0,
+        "truncated_local_solves": 8,
+        "failed_local_solves": 0,
+        "feasible_candidates_observed": 5,
+        "num_modes_requested": 3,
+        "num_modes_written": 2
+      },
+      "code_build": {
+        "package_version": "0.1.0",
+        "profile": "release",
+        "backend": "cpu",
+        "evaluation_mode": "grid"
+      },
+      "artifacts": [
+        {
+          "name": "poses.pdbqt",
+          "sha256": "69b83ce62875a7ebfb6e453a70c6786e153f935c94c7a512808fc9f1845ba5b1",
+          "bytes": 3124
+        },
+        {
+          "name": "poses.sdf",
+          "sha256": "5f854679520514be89f8015343d634ef98821ef8c0ce580d9a33a13ad7b0ae13",
+          "bytes": 3915
+        },
+        {
+          "name": "scores.tsv",
+          "sha256": "d6ab05b4cda3df78c8de75f596d5dae27101a35f5493db8bdeac7b00b6e81e36",
+          "bytes": 449
+        }
+      ]
+    }
+  ]
+}

@@ -13,11 +13,11 @@ CLI contract and compatibility report define the current support boundaries.
 | --- | --- |
 | Prepared molecular input | Strict `fdmol-v1` + PDBQT with an authoritative graph and explicit hydrogen policy. Bare-PDBQT bond inference, missing-charge defaults, flexible receptors, macrocycle closure and covalent docking are outside the profile |
 | Vina/Vinardo empirical scoring (FD-003.04, FD-014.02) | CPU FP64 analytic pairs, direct scoring and trilinear grids. Four crystal-pose comparisons against Vina/Vinardo 1.2.7 include versioned `vinardo_reference.json` fixtures and release Vinardo grid convergence at 0.375, 0.25 and 0.1875 A. The CUDA grid proof traced the 8 A cutoff residual to FP32 input quantization. Upstream Vina spline tables are unimplemented, and full Vina/GNINA parity remains unclaimed. [Crystal poses and convergence](compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison), [cutoff proof](compatibility-and-validation.md#93-gpu-grid-8-a-cutoff-residual-root-cause) |
-| Docking and final refinement (FD-008, Q-007) | Wave O12: CPU `dock`/`screen` use prepared evaluators (outputs byte-identical to `e7e27bd`; whole-process CPU wall time 3.5–15.7× lower, [addendum](../benchmarks/unidock_comparison_report.md)); `screen --refine-direct`/`--refine-top-k`; manifest `pose_geometry`; multi-seed `ensemble_poses`; experimental `score-complex --scoring ferrum-s0` (CPU, not in `dock`/`screen`). Experimental single-complex and multi-seed (`--seeds`/`--num-seeds`) CPU/CUDA grid MC + local search with `opt00`–`opt03`, Vina/Vinardo, default `dof-scaled-v1` budgets (`--mc-steps auto`, `--local-evals auto`), parallel active-type CPU grids/search (`--cpu-threads`), and PDBQT/SDF/TSV/JSON output. CUDA requires a real device and reports backend failure explicitly. `--refine-direct none\|rescore\|minimize` defaults to `none`. The optional CPU final stage reports grid and direct scores separately. `--refine-top-k N` selects a positive number of diverse candidates and requires `rescore` or `minimize`. FD-008.04 records 86 total CUDA and PyPI `vina 1.2.7` runs on four complexes with different search budgets. [Q-007](open-decisions.md#q-007-resolution), [report](../benchmarks/fd008_upstream_comparison.md) |
+| Docking and final refinement (FD-008, Q-007) | Wave O12: CPU `dock`/`screen` use prepared evaluators (outputs byte-identical to `e7e27bd`; whole-process CPU wall time 3.5–15.7× lower, [addendum](../benchmarks/unidock_comparison_report.md)); `screen --refine-direct`/`--refine-top-k`; manifest `pose_geometry`; multi-seed `ensemble_poses`; experimental FerrumScore S0 direct scoring and restricted single-seed CUDA host MC docking with opt00. [S0 evidence](workstreams/23-native-ferrumscore-cuda.md#s0-cuda-evidence) Experimental single-complex and multi-seed (`--seeds`/`--num-seeds`) CPU/CUDA grid MC + local search with `opt00`–`opt03`, Vina/Vinardo, default `dof-scaled-v1` budgets (`--mc-steps auto`, `--local-evals auto`), parallel active-type CPU grids/search (`--cpu-threads`), and PDBQT/SDF/TSV/JSON output. CUDA requires a real device and reports backend failure explicitly. `--refine-direct none\|rescore\|minimize` defaults to `none`. The optional CPU final stage reports grid and direct scores separately. `--refine-top-k N` selects a positive number of diverse candidates and requires `rescore` or `minimize`. FD-008.04 records 86 total CUDA and PyPI `vina 1.2.7` runs on four complexes with different search budgets. [Q-007](open-decisions.md#q-007-resolution), [report](../benchmarks/fd008_upstream_comparison.md) |
 | External double-ensemble docking (WS20, Wave O18 + E20-04/05) | Experimental external `fdensemble-v1` inputs with bounded Vina host MC and `opt00` on CPU/CUDA, common-reference pooling and `fd-dock-ensemble-v1` output. E20-04 supports prepared-member bundling and optional pinned RDKit/Meeko ETKDGv3/MMFF94 ligand conformers; E20-05 adds opt-in bounded adaptive staging with equal allocation default. Receptor conformer generation, E20-06–08 and #40 remain deferred. No scientific quality or throughput benefit is claimed; physical multi-GPU validation remains open. [CLI contract](cli-and-artifacts.md#external-double-ensemble-dock-experimental-wave-o18), [WS20 plan](workstreams/20-double-ensemble-docking.md) |
 | Optimizers (FD-009) | Blackwell comparison with four complexes, seeds 42–44, automorphism-corrected RMSD and `opt01` histories `m = 3, 5, 7`. CUDA rejects `m = 11` at `FD_LBFGS_MAX_HISTORY=7`. `opt00` remains the default. [Report](../benchmarks/fd009_optimizer_report.md), [manifest](../benchmarks/fd009_manifest.json) |
 | Screening (FD-010, PRs #7/#11, Wave N, `53b663e`) | `screen` caches receptor grids (keyed with grid kernel/PTX SHA-256 provenance), packs compatible identical-ligand CUDA tasks under `--max-inflight` with exact parity, supports `--mc-steps auto`/`--local-evals auto` (including `"auto"` in JSON manifests) and `--cpu-threads`, and reports size/torsion buckets, stage timings and terminal outcomes. `--resident-mc` opts into device-resident MC on Rust bundled PTX (`opt00`/`opt01`); host-controlled MC remains default; CUDA uses Rust bundled PTX. Opt-in `--prep-prefetch` and `--output-worker` overlap CPU work with search. `--host-budget-mib` and `--device-budget-mib` are nominal credits. [Report](../benchmarks/fd010_screening_report.md), [Prefetch](prepared-prefetch.md), [Output worker](output-worker.md) |
-| Device pool and CLI sharding (FD-011, PR #9) | The `multi_gpu` library has bounded device-local caches, one-live-ordinal tests and simulated 2/4-device fault coverage. `screen --devices` selects one device for one ordinal or static thread-owned shards for two or more visible ordinals. Manifest-order task records retain device assignment. Physical 2+ GPU execution and scaling remain unverified. [Runtime](multi-device-runtime.md), [CLI tests](../crates/fd-cli/tests/screen_cli.rs) |
+| Device pool and CLI sharding (FD-011, PR #9) | The `multi_gpu` library has bounded device-local caches, one-live-ordinal tests and simulated 2/4-device fault coverage. `screen --devices` selects one device for one ordinal or static thread-owned shards for two or more visible ordinals. Manifest-order task records retain device assignment. An older two-device test verified four Vina tasks across two RTX 5070 Ti devices. Exact-candidate multi-device execution and physical scaling remain open. [Runtime](multi-device-runtime.md), [CLI tests](../crates/fd-cli/tests/screen_cli.rs) |
 | Heterogeneous layout and geometry scaling (PRs #12/#13) | `fd-cuda::heterogeneous` validates host packing for distinct ligands. `fd-core::geometry_metric` supplies a fixed-chart CPU scaling reference. Wave H adds host-side heterogeneous dispatch planning, and Waves M–N wire opt-in `--resident-mc` into `dock` and `screen`. A single launch spanning distinct ligand layouts and molecular scaling remain open. [Device search](device-resident-search-next.md), [Geometry experiment](geometry-aware-optimizer.md) |
 | External AI rescoring (FD-012) | Removed from the supported product and source path. Native classical direct scoring/refinement is retained. |
 | AD4/custom scoring (FD-014.03/.04, Wave M) | `score-pair --ad4 --ad4-a TYPE --ad4-b TYPE --distance ANGSTROM` evaluates CPU AD4.2 pair energies and Cartesian gradients, `fd_scoring::Ad4ReceptorGrid` provides a CPU FP64 trilinear AD4.2 receptor grid (with `grid_binning` receptor cell lists), and `fd_scoring::ad4_map` parses AutoGrid `.map` files. `fd_scoring::custom` adds seven composable CPU terms plus `ElementRadialProfile` and `ElementFeatureProfile`. AD4 GPU grids/docking remain unimplemented. [AD4](../crates/fd-scoring/src/ad4.rs), [AD4 grid](../crates/fd-scoring/src/ad4_grid.rs), [AD4 maps](../crates/fd-scoring/src/ad4_map.rs), [custom terms](../crates/fd-scoring/src/custom.rs) |
@@ -34,7 +34,7 @@ host-controlled MC remains the default. O17 does not claim wider CUDA validation
 Compute Sanitizer was unavailable on that host. The
 [module inventory](../PROJECT.md#workspace-and-implementation-evidence)
 distinguishes Wave H–N library and tool work from CLI capabilities. Recorded
-GPU evidence is for one RTX PRO 6000 Blackwell Max-Q; physical 2+ GPU scaling
+GPU evidence includes RTX PRO 6000 Blackwell Max-Q and RTX 5070 Ti; physical 2+ GPU scaling
 remains open.
 
 Screen argument, manifest-content and output
@@ -44,6 +44,63 @@ adapter stdio, inode-checked preparation publication/rollback.
 [Command inventory](cli-and-artifacts.md#1-current-command-surface),
 [Screen device selection](cli-and-artifacts.md#screening-device-selection),
 [File and subprocess contracts](cli-and-artifacts.md#5-failure-cancellation-and-output-integrity)
+
+### Release capability evidence
+
+The [WS26 collector](../benchmarks/conformance_gate.py) can generate the
+expanded evidence inventory from the candidate's driver-independent
+`doctor --backend cpu --json` and top-level help. The prepared resolver rows
+include each operation, backend, objective and scorer. The inventory also
+covers auxiliary commands, restricted variants and the named Rust library
+surfaces. [Historical and exact-executable receipts](../benchmarks/release_evidence.json)
+[Recorded d92e7c3 matrix](../benchmarks/results/release-capability-evidence-d92e7c3.md)
+
+```sh
+cargo build --release --locked --offline -p fd-cli
+python3 benchmarks/conformance_gate.py --run --allow-gpu-not-run \
+  --release-matrix --out target/release-capability-evidence.json
+```
+
+Use a `.md` output path for the human-readable view. Use
+`--cuda-blocker 'No allocated CUDA device'` with the CPU lane when that is
+the observed constraint. Each row records build admission and a scoped
+execution outcome. `passed` requires a validated WS26 case or a smoke
+receipt for the exact binary. `passed-with-defect` records a successful scoped
+check and an open defect that excludes part of the output from verification.
+`not_run` marks absent current evidence, `skipped` preserves an explicit skip,
+`blocked` records the stated environment constraint, `unsupported` marks
+listed rejected combinations, and `failed` marks failed or rejected
+evidence. Historical receipts carry their own scope and provenance,
+including unknown artifact digests. They do not transfer qualification
+between binaries. A passing CPU command exits successfully while the report
+shows overall qualification as `incomplete`. With `--require-gpu`, an
+incomplete release matrix exits nonzero. The unmodified WS26 gate remains
+available without `--release-matrix` for its narrower CPU or live GPU suite.
+
+At source `d92e7c385c710e1f1d38f4c9d021dbf23894b025`, the locked offline
+Rust 1.85.1 release run passed 12 WS26 Rust tests and collected 20 passing
+CPU cases. Four required CUDA cases were unexecuted without an allocation.
+The matching release binary independently completed a prepared 3PTB CPU
+Vina grid/opt00 smoke under a scrubbed environment with `PATH=/nonexistent`.
+It completed two chains, six total MC proposals and 109 evaluations,
+retained two poses and wrote three checksum-verified artifacts. The syscall
+trace observed one executable launch, zero network calls and no NVIDIA
+driver library or device access. `strace` was configured to fail socket
+and connect calls. The host denied network namespace creation. The smoke
+outcome is `passed-with-defect` and its verified output scope excludes
+`configuration.mc_steps_per_chain`.
+The exact command, prepared-input hashes, binary, PTX, result digests and
+effort appear in the [smoke receipt](../benchmarks/release_evidence.json).
+This run used the local host's Linux and libraries. The following items remain
+open.
+
+- **FD-117-MC-STEPS**. The manifest serializer writes the total requested MC
+  proposals into the per-chain field. The smoke command requested three per
+  chain for two chains. The separate effort ledger recorded six total
+  requested and completed proposals, and the configuration field incorrectly
+  reported six per chain. [Manifest writer, lines 923–924](https://github.com/eightmm/FerrumDock/blob/d92e7c385c710e1f1d38f4c9d021dbf23894b025/crates/fd-cli/src/manifest.rs#L923-L924)
+- Clean-machine package and minimum-OS validation, live qualification of the
+  same candidate, broader scientific validation and cross-generation NVIDIA checks.
 
 ### Internal Linux artifact checks
 
@@ -130,7 +187,7 @@ cargo test --release --locked --offline -p fd-cli --test ws21_operations -- --ig
 | NVIDIA GPU hardware | NVIDIA RTX PRO 6000 Blackwell Max-Q Workstation Edition (CC 12.0, 188 SMs, 94.97 GiB) | Live GPU numerical agreement within declared tolerances vs FP64 CPU, OOM/capacity/error tests, warm-up & synchronized kernel/HtoD/DtoH timing, E2E docking smoke | Historical one-GPU evidence includes `fd-cuda` live tests, `fd005_profile`, `dock_real_pdb` GPU E2E and the four-complex `fd009_optimizer_bench`; it does not establish broader post-O17 CUDA validation |
 | CUDA toolkit & driver | Historical C++ PTX evidence: CUDA Driver API 13000 (driver 580.178.04 / CUDA 13.0), `sm_75` | Revalidate the Rust PTX manifest target, module load and non-mocked device execution for the declared matrix | Historical verification on Driver 580.178.04 / CUDA 13.0 is recorded in section 3; it does not establish O17 post-cutover coverage |
 | Rust device compiler | Isolated CUDA Rust toolchain for artifact generation; checked-in PTX used at runtime | Reproducible artifact generation and PTX manifest/hash checks | See CUDA Rust migration; not established by CPU CI |
-| Multi-GPU | 1..N visible CUDA device ordinals | Per-device context/stream isolation, deterministic work partitioning, failure isolation without fabricated success | CLI static sharding is implemented. FD-011 pool tested on one live ordinal and simulated 2/4-device configurations. Physical 2+ GPU validation and scaling remain open |
+| Multi-GPU | 1..N visible CUDA device ordinals | Per-device context/stream isolation, deterministic work partitioning, failure isolation without fabricated success | CLI static sharding is implemented. FD-011 pool tested on one live ordinal and simulated 2/4-device configurations. Exact-candidate physical 2+ GPU validation and scaling remain open |
 | Windows / macOS / non-NVIDIA | Out of initial release scope | Full platform-specific build, runtime, and numerical verification | Not supported; not implied by Rust portability |
 | Binary / container / crate publish | Clean-room artifact | Clean-machine qualification, reproducible build hashes, and verified notices and asset rights. Crate publishing requires a deliberate change to `publish = false` | Apache-2.0 adopted for FerrumDock-owned code. Public distribution awaits the remaining FD-013 gates |
 
