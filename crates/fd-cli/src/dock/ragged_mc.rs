@@ -468,16 +468,19 @@ fn ragged_resident(
             if let Some(error) = a.error {
                 return Err(fail(error));
             }
-            let candidates = cluster_top_k(
-                &a.pool,
-                &ClusteringConfig {
-                    rmsd_cutoff: cfg.archive_rmsd_cutoff,
-                    max_modes: cfg.num_modes,
-                    energy_window: cfg.energy_window,
-                    metric: cfg.rmsd_metric.clone(),
-                },
-            )
-            .map_err(|e| fail(e.to_string()))?;
+            let candidates = task
+                .measure_resident_candidates(|| {
+                    cluster_top_k(
+                        &a.pool,
+                        &ClusteringConfig {
+                            rmsd_cutoff: cfg.archive_rmsd_cutoff,
+                            max_modes: cfg.num_modes,
+                            energy_window: cfg.energy_window,
+                            metric: cfg.rmsd_metric.clone(),
+                        },
+                    )
+                })
+                .map_err(|e| fail(e.to_string()))?;
             let stop_reason = if candidates.is_empty() {
                 SearchStopReason::NoFeasiblePoses
             } else if a.chains.iter().any(|s| s.state.budget_exhausted != 0) {
