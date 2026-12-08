@@ -389,7 +389,7 @@ def render(archived, live, targets, digests):
     lines = [
         "# Candidate diversity at fixed resident-MC search work", "",
         f"The cohort has {n} planned attempts on 24 frozen development targets and seeds 42–51, "
-        "with 128 resident CUDA MC chains, 30 proposals per chain and an opt00 limit of 128 local evaluations. "
+        "with 128 resident CUDA MC chains, 30 proposals per chain and an opt00 cap of 128 local evaluations per minimization. "
         "One RTX 5070 Ti run per key recorded the native candidate stream. Offline comparisons reuse "
         "that stream and perform selection only. The archived result and the new audit keep "
         "their own denominators. [CUDA sweep](../cuda_budget_sweep_2026-12-09/RESULTS.md) · "
@@ -401,10 +401,15 @@ def render(archived, live, targets, digests):
         "returned geometry and aggregate work. Their rank and effort receipts leave preselection "
         "candidate identities and causes of loss unobserved.",
         "",
-        f"The new trace completed for {completed}/{n} attempts. "
+        f"The audit replayed {completed}/{n} attempts with the new hidden, unsupported "
+        "`--audit-resident-mc-candidates` diagnostic, which wrote a private stderr trace. "
         f"Ranked heavy-coordinate identity agreed with #152 for {parity['heavy_coordinates']}/{completed}, "
         f"direct RMSDs for {parity['rmsd']}/{completed}, and the full effort ledger for "
-        f"{parity['effort']}/{completed}. Default rolling and final IDs were independently "
+        f"{parity['effort']}/{completed}. Ingress and final trace serialization and stderr I/O "
+        "are inside the reported `resident_candidate_time` span when stage profiling is enabled. "
+        "Trace serialization and I/O also add command wall time. "
+        "Command and stage timing parity were outside the comparison. "
+        "Default rolling and final IDs were independently "
         "replayed and checked against every usable native trace. The final-only comparison "
         "uses one identical preselection bank. Other variants consume the same recorded ingress "
         "and effort while allowing their rolling banks to differ.",
@@ -546,7 +551,7 @@ def render(archived, live, targets, digests):
             "",
             f"Depth {last_needed} was the smallest common depth that recovered all "
             f"{lost['final_depth']} additional near-natives in the observed banks. "
-            "At 128 chains and 30 proposals, the existing opt-in --num-modes setting "
+            "At 128 chains and 30 proposals per chain, the existing opt-in --num-modes setting "
             "can expose these alternatives. Positive depths through 64 keep the rolling "
             "capacity at 64 and the snapshot schedule at [1, 1, 28]. The depth replay "
             "supports testing a deeper downstream pool at this setting while retaining "
@@ -573,8 +578,15 @@ def render(archived, live, targets, digests):
     lines.extend([
         "", "## Reproduction and evidence", "",
         "The opt-in build (3304) supplied audit array 3306. Run the candidate trace with "
-        "the verified frozen development panel and collect its private terminal receipts. The archived baseline and live scalar "
+        "the verified frozen development panel and collect its private terminal receipts. "
+        "The flag is diagnostic-only and may be removed without notice. Its CLI guard pins "
+        "single-seed CUDA resident MC with direct RMSD, Vina opt00, random starts, no direct "
+        "refinement, no preconditioning or restraints, and device diversity disabled. It "
+        "requires 128 chains, 30 proposals per chain, a cap of 128 local evaluations per minimization "
+        "and nine modes. "
+        "The archived baseline and live scalar "
         "artifacts carry the source and trace digests, selector outcomes and near-native lineage. "
+        "[CLI audit entry](../../../docs/cli-and-artifacts.md#private-resident-mc-audit) · "
         "[Build](build.sbatch) · [Audit](audit.sbatch) · [Measurement worker](measure.py) · "
         "[Archived scalars](archived_attempts.jsonl.xz) · [Live scalars](live_attempts.jsonl.xz) · "
         "[Environment](environment.json) · [Checksums](SHA256SUMS)",

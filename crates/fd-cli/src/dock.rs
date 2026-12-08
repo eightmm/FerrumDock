@@ -5832,11 +5832,12 @@ impl PreparedDock {
                                 energy_window: tcfg.energy_window,
                                 metric: tcfg.rmsd_metric.clone(),
                             },
-                        )?;
+                        )
+                        .map_err(|e| SearchError::from(e).to_string())?;
                         if task.prepared.cfg.opt_ins.audit_resident_candidates {
                             candidate_audit::finish(tcfg, &kept)?;
                         }
-                        Ok::<_, SearchError>(kept)
+                        Ok::<_, String>(kept)
                     }) {
                         Ok(candidates) => candidates,
                         Err(e) => {
@@ -8153,13 +8154,16 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
             && refine_direct == RefineDirectMode::None
             && optimizer == OptimizerVariant::Opt00Bfgs
             && init_sampler == InitSamplerKind::Random
+            && opt_ins.precondition == PreconditionKind::None
+            && opt_ins.restraints.is_none()
+            && !opt_ins.device_diversity
             && seeds.len() == 1
             && exhaustiveness == 128
             && mc_steps == BudgetValue::Explicit(30)
             && local_evals == BudgetValue::Explicit(128)
             && num_modes == 9)
     {
-        return Err(usage_err("--audit-resident-mc-candidates requires single-seed CUDA --resident-mc, direct RMSD, Vina opt00, random starts, no refinement, 128 chains, 30 steps, 128 local evaluations and 9 modes"));
+        return Err(usage_err("--audit-resident-mc-candidates requires single-seed CUDA --resident-mc, direct RMSD, Vina opt00, random starts, no refinement, preconditioning, restraints or device diversity, 128 chains, 30 steps, 128 local evaluations and 9 modes"));
     }
     let cpu_budget = parse_cpu_thread_budget(values.get("--cpu-threads"))?;
 
@@ -8414,7 +8418,7 @@ fn extract_resident_chunk_candidates(
     next_ids: &mut [u64],
     prev_accepts: &mut [Vec<u32>],
     prev_best_keys: &mut [Vec<Option<(u32, u32)>>],
-) -> Result<(), SearchError> {
+) -> Result<(), String> {
     let lead = tasks[0].prepared;
     for (t_idx, task) in tasks.iter().enumerate() {
         let started = task
@@ -8562,7 +8566,7 @@ fn extract_resident_chunk_candidates(
                 },
             );
             task.prepared.record_resident_candidates(started);
-            pools[t_idx] = selected?;
+            pools[t_idx] = selected.map_err(|e| SearchError::from(e).to_string())?;
         } else {
             task.prepared.record_resident_candidates(started);
         }
@@ -11857,11 +11861,23 @@ mod tests {
             ["--num-modes", "65"],
             ["--refine-direct", "rescore"],
             ["--scoring", "vinardo"],
+            ["--precondition", "diagonal"],
+            ["--restraints-json", "restrained.json"],
         ] {
             let mut invalid = args.clone();
             invalid.extend(extra.map(str::to_owned));
             assert_eq!(parse_dock_args(&invalid).err().unwrap().0, 2);
         }
+        let mut diverse = args.clone();
+        diverse.push("--device-diversity".to_owned());
+        assert_eq!(parse_dock_args(&diverse).err().unwrap().0, 2);
+        args.extend(["--precondition", "none"].map(str::to_owned));
+        assert!(
+            parse_dock_args(&args)
+                .unwrap()
+                .opt_ins
+                .audit_resident_candidates
+        );
         args.retain(|arg| arg != "--resident-mc");
         assert_eq!(parse_dock_args(&args).err().unwrap().0, 2);
     }

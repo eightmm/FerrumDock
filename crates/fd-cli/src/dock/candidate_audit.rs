@@ -1,12 +1,12 @@
 //! Opt-in private host archive trace. Coordinates use the selector's heavy-atom order.
 
-use super::{CandidatePose, DiversePoseCandidate, PreparedDock, SearchConfig, SearchError};
+use super::{CandidatePose, DiversePoseCandidate, PreparedDock, SearchConfig};
 use std::io::{self, Write};
 
 pub(super) const FLAG: &str = "--audit-resident-mc-candidates";
 const PREFIX: &str = "FD_RESIDENT_MC_AUDIT\t";
 
-pub(super) fn header(prepared: &PreparedDock) -> io::Result<()> {
+pub(super) fn header(prepared: &PreparedDock) -> Result<(), String> {
     let serials: Vec<_> = prepared
         .heavy_indices
         .iter()
@@ -16,6 +16,7 @@ pub(super) fn header(prepared: &PreparedDock) -> io::Result<()> {
         io::stderr().lock(),
         "{PREFIX}{{\"kind\":\"header\",\"version\":1,\"heavy_serials\":{serials:?}}}"
     )
+    .map_err(write_error)
 }
 
 pub(super) fn write_ingress(mut out: impl Write, candidates: &[CandidatePose]) -> io::Result<()> {
@@ -33,7 +34,7 @@ pub(super) fn write_ingress(mut out: impl Write, candidates: &[CandidatePose]) -
     out.flush()
 }
 
-pub(super) fn ingress(candidates: &[CandidatePose]) -> Result<(), SearchError> {
+pub(super) fn ingress(candidates: &[CandidatePose]) -> Result<(), String> {
     write_ingress(io::BufWriter::new(io::stderr().lock()), candidates).map_err(write_error)
 }
 
@@ -41,7 +42,7 @@ fn ids(candidates: &[CandidatePose]) -> Vec<u64> {
     candidates.iter().map(|c| c.candidate_id).collect()
 }
 
-pub(super) fn chunk(steps: usize, kept: &[CandidatePose]) -> Result<(), SearchError> {
+pub(super) fn chunk(steps: usize, kept: &[CandidatePose]) -> Result<(), String> {
     writeln!(
         io::stderr().lock(),
         "{PREFIX}{{\"kind\":\"chunk\",\"steps\":{steps},\"kept_ids\":{:?}}}",
@@ -50,7 +51,7 @@ pub(super) fn chunk(steps: usize, kept: &[CandidatePose]) -> Result<(), SearchEr
     .map_err(write_error)
 }
 
-pub(super) fn finish(config: &SearchConfig, kept: &[CandidatePose]) -> Result<(), SearchError> {
+pub(super) fn finish(config: &SearchConfig, kept: &[CandidatePose]) -> Result<(), String> {
     let window = config
         .energy_window
         .map_or_else(|| "null".to_owned(), |v| v.to_string());
@@ -59,6 +60,21 @@ pub(super) fn finish(config: &SearchConfig, kept: &[CandidatePose]) -> Result<()
         .map_err(write_error)
 }
 
-fn write_error(_: io::Error) -> SearchError {
-    SearchError::InvalidConfig("could not write resident MC candidate audit to stderr")
+fn write_error(source: io::Error) -> String {
+    format!("could not write resident MC candidate audit to stderr: {source}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidate_audit_write_failure_preserves_io_cause() {
+        let message = write_error(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "trace reader closed",
+        ));
+        assert!(message.contains("stderr"));
+        assert!(message.contains("trace reader closed"));
+    }
 }
