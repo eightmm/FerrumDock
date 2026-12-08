@@ -25,3 +25,5 @@ Each multi-pocket target defines `primary` (crystal pocket) plus `decoy_a` and `
 | `2p16` | 25.0% | 100.0% | 45.0% | 15.0% |
 | `1az8` | 30.0% | 95.0% | 60.0% | 25.0% |
 | `1v0p` | 5.0% | 100.0% | 20.0% | 5.0% |
+
+The [paired allocation and ranking audit](pocket_allocation_replay.md) reconciles all 600 archived rows and compares candidate pools under identical pocket-start trajectories on two 1stp seeds.
