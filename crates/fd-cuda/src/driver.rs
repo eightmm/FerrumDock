@@ -2136,6 +2136,88 @@ mod linux {
         )
     }
 
+    pub(crate) type FerrumSolveOutput = (
+        crate::FdLocalOptSummaryF32,
+        crate::FdVec3F32,
+        crate::FdVec4F32,
+        Vec<f32>,
+    );
+
+    pub(crate) fn ferrum_opt00(
+        session: &crate::CudaSession,
+        p: &crate::ferrum::PackedOpt,
+    ) -> Result<FerrumSolveOutput, CudaError> {
+        let ctx = &session.context;
+        let stream = CudaStream::create(ctx.clone())?;
+        let function = ctx.function("fd_ferrum_s0_opt00_f32")?;
+        let b = &p.batch;
+        let rec = CudaBuffer::from_slice(ctx, &b.receptor)?;
+        let lig = CudaBuffer::from_slice(ctx, &b.ligand)?;
+        let heavy = CudaBuffer::from_slice(ctx, &p.heavy)?;
+        let offsets = CudaBuffer::from_slice(ctx, &b.offsets)?;
+        let neighbors = CudaBuffer::from_slice(ctx, &b.edges)?;
+        let score = CudaBuffer::from_slice(ctx, &[b.config])?;
+        let atoms = CudaBuffer::from_slice(ctx, &p.atoms)?;
+        let joints = CudaBuffer::from_slice(ctx, &p.joints)?;
+        let moving = CudaBuffer::from_slice(ctx, &p.moving)?;
+        let config = CudaBuffer::from_slice(ctx, &[p.config])?;
+        let trans = CudaBuffer::from_slice(ctx, &[p.translation])?;
+        let quat = CudaBuffer::from_slice(ctx, &[p.orientation])?;
+        let torsions = CudaBuffer::from_slice(ctx, &p.torsions)?;
+        let dimensions =
+            CudaBuffer::from_slice(ctx, &[p.atoms.len() as u32, p.joints.len() as u32])?;
+        let out_trans = CudaBuffer::<crate::FdVec3F32>::alloc(ctx.clone(), 1)?;
+        let out_quat = CudaBuffer::<crate::FdVec4F32>::alloc(ctx.clone(), 1)?;
+        let out_torsions = CudaBuffer::<f32>::alloc(ctx.clone(), p.torsions.len().max(1))?;
+        let summary = CudaBuffer::<crate::FdLocalOptSummaryF32>::alloc(ctx.clone(), 1)?;
+        let coords = CudaBuffer::<crate::FdVec3F32>::alloc(ctx.clone(), p.atoms.len())?;
+        let grads = CudaBuffer::<crate::FdVec3F32>::alloc(ctx.clone(), p.atoms.len())?;
+        let vectors = CudaBuffer::<f32>::alloc(ctx.clone(), p.vectors)?;
+        let hessian = CudaBuffer::<f32>::alloc(ctx.clone(), p.hessian)?;
+        function.launch_counted(
+            &stream,
+            [
+                rec.kernel_argument(),
+                lig.kernel_argument(),
+                heavy.kernel_argument(),
+                offsets.kernel_argument(),
+                neighbors.kernel_argument(),
+                score.kernel_argument(),
+                atoms.kernel_argument(),
+                joints.kernel_argument(),
+                moving.kernel_argument(),
+                config.kernel_argument(),
+                trans.kernel_argument(),
+                quat.kernel_argument(),
+                torsions.kernel_argument(),
+                out_trans.kernel_argument(),
+                out_quat.kernel_argument(),
+                out_torsions.kernel_argument(),
+                summary.kernel_argument(),
+                coords.kernel_argument(),
+                grads.kernel_argument(),
+                vectors.kernel_argument(),
+                hessian.kernel_argument(),
+                dimensions.kernel_argument(),
+            ],
+            1,
+            1,
+            1,
+        )?;
+        stream.synchronize()?;
+        let mut t = [crate::FdVec3F32::default()];
+        let mut q = [crate::FdVec4F32::default()];
+        let mut angles = vec![0.0; p.torsions.len()];
+        let mut result = [crate::FdLocalOptSummaryF32::default()];
+        summary.copy_to_slice(&mut result)?;
+        out_trans.copy_to_slice(&mut t)?;
+        out_quat.copy_to_slice(&mut q)?;
+        if !angles.is_empty() {
+            out_torsions.copy_to_slice(&mut angles)?;
+        }
+        Ok((result[0], t[0], q[0], angles))
+    }
+
     pub(crate) fn ferrum_pose_rows(
         session: &crate::CudaSession,
         receptor: &[crate::ferrum::abi::Site],
@@ -4030,8 +4112,19 @@ mod linux {
             &self,
             stream: &CudaStream,
             device_args: [(u64, &Arc<CudaContext>, &ResourceUses); N],
+            count: u32,
+            items_per_block: u32,
+        ) -> Result<(), CudaError> {
+            self.launch_counted(stream, device_args, count, items_per_block, 128)
+        }
+
+        fn launch_counted<const N: usize>(
+            &self,
+            stream: &CudaStream,
+            device_args: [(u64, &Arc<CudaContext>, &ResourceUses); N],
             mut count: u32,
             items_per_block: u32,
+            threads: u32,
         ) -> Result<(), CudaError> {
             let context = &self.context;
             if !Arc::ptr_eq(context, &stream.context)
@@ -4047,13 +4140,12 @@ mod linux {
                 .map(|ptr| (ptr as *mut u64).cast())
                 .collect();
             args.push((&mut count as *mut u32).cast());
-            const THREADS: u32 = 128;
             let blocks = count.div_ceil(items_per_block);
             context.set_current()?;
             let uses: Vec<_> = std::iter::once(self.module_uses())
                 .chain(device_args.into_iter().map(|(_, _, resource)| resource))
                 .collect();
-            context.launch_limits.check(blocks, 1, THREADS, 0)?;
+            context.launch_limits.check(blocks, 1, threads, 0)?;
             stream.track_submission(&uses)?;
             // SAFETY: the named kernel takes the device pointers above followed
             // by a u32 pose count. The caller checks each span and the
@@ -4065,7 +4157,7 @@ mod linux {
                     blocks,
                     1,
                     1,
-                    THREADS,
+                    threads,
                     1,
                     1,
                     0,
@@ -4473,8 +4565,8 @@ mod linux {
 pub use linux::CudaContext;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub(crate) use linux::{
-    evaluate_atom_rows, ferrum_pose_rows, CudaBuffer, CudaDriver, CudaEvent, CudaFunction,
-    CudaHostPinned, CudaMcKernel, CudaStream,
+    evaluate_atom_rows, ferrum_opt00, ferrum_pose_rows, CudaBuffer, CudaDriver, CudaEvent,
+    CudaFunction, CudaHostPinned, CudaMcKernel, CudaStream,
 };
 
 /// Explicitly load the driver, initialize it and enumerate hardware.

@@ -1,4 +1,7 @@
 //! Layout shared by the host and the isolated device crate for FerrumScore S0.
+/// S0 solver receipt for an unevaluable base chart.
+pub const INVALID_INITIAL: u32 = 6;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Site {

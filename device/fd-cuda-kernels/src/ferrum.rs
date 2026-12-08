@@ -198,27 +198,110 @@ unsafe fn pose_row<const GRAD: bool>(
         )
     };
     if thread::threadIdx_x() == 0 {
-        let mut row = PoseRow {
-            physical,
-            penalty: 0.0,
-            box_gradient: [0.0; 3],
-        };
-        if config.stiffness > 0.0 {
-            let position = unsafe { (*ligand.add(q)).position };
-            let mut axis = 0;
-            while axis < 3 {
-                let x = position[axis];
-                let d = x - x.max(config.low[axis]).min(config.high[axis]);
-                row.penalty += 0.5 * config.stiffness * d * d;
-                if GRAD {
-                    row.box_gradient[axis] = config.stiffness * d;
-                }
-                axis += 1;
-            }
-        }
+        let row = boxed_row::<GRAD>(physical, config, unsafe { (*ligand.add(q)).position });
         unsafe {
             *outputs.add(q) = row;
         }
+    }
+}
+
+#[inline(always)]
+fn boxed_row<const GRAD: bool>(
+    physical: AtomResult,
+    config: PoseConfig,
+    position: [f32; 3],
+) -> PoseRow {
+    let mut row = PoseRow {
+        physical,
+        penalty: 0.0,
+        box_gradient: [0.0; 3],
+    };
+    if config.stiffness > 0.0 {
+        let mut axis = 0;
+        while axis < 3 {
+            let x = position[axis];
+            let d = x - x.max(config.low[axis]).min(config.high[axis]);
+            row.penalty += 0.5 * config.stiffness * d * d;
+            if GRAD {
+                row.box_gradient[axis] = config.stiffness * d;
+            }
+            axis += 1;
+        }
+    }
+    row
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ScalarScorer {
+    pub receptor: *const Site,
+    pub ligand: *const Site,
+    pub heavy: *const u32,
+    pub offsets: *const u32,
+    pub neighbors: *const Neighbor,
+    pub config: PoseConfig,
+}
+
+impl ScalarScorer {
+    #[inline(always)]
+    unsafe fn posed_site(&self, i: usize, coords: *const super::abi::FdVec3F32) -> Site {
+        let coord = unsafe { *coords.add(*self.heavy.add(i) as usize) };
+        Site {
+            position: [coord.x, coord.y, coord.z],
+            ..unsafe { *self.ligand.add(i) }
+        }
+    }
+
+    #[inline(always)]
+    pub unsafe fn evaluate(
+        &self,
+        coords: *const super::abi::FdVec3F32,
+        gradients: *mut super::abi::FdVec3F32,
+        atoms: usize,
+    ) -> Option<(f32, f32, f32)> {
+        for i in 0..atoms {
+            unsafe { *gradients.add(i) = Default::default() };
+        }
+        let mut terms = [0.0; 5];
+        let mut penalty = 0.0;
+        for i in 0..self.config.atoms as usize {
+            let a = unsafe { self.posed_site(i, coords) };
+            let mut sum = AtomResult::default();
+            for j in 0..self.config.receptor_count as usize {
+                add_pair::<true, true>(a, unsafe { *self.receptor.add(j) }, 1.0, true, &mut sum);
+            }
+            let start = unsafe { *self.offsets.add(i) };
+            let end = unsafe { *self.offsets.add(i + 1) };
+            for j in start..end {
+                let edge = unsafe { *self.neighbors.add(j as usize) };
+                let other = edge.atom as usize;
+                add_pair::<false, true>(
+                    a,
+                    unsafe { self.posed_site(other, coords) },
+                    edge.scale,
+                    i < other,
+                    &mut sum,
+                );
+            }
+            if sum.status != 0 {
+                return None;
+            }
+            let row = boxed_row::<true>(sum, self.config, a.position);
+            penalty += row.penalty;
+            for k in 0..5 {
+                terms[k] += sum.terms[k];
+            }
+            let g = sum.gradient;
+            let b = row.box_gradient;
+            unsafe {
+                *gradients.add(*self.heavy.add(i) as usize) = super::abi::FdVec3F32 {
+                    x: g[0] + b[0],
+                    y: g[1] + b[1],
+                    z: g[2] + b[2],
+                    _pad: 0.0,
+                }
+            };
+        }
+        Some((terms[0] + terms[1] + terms[2], terms[3] + terms[4], penalty))
     }
 }
 

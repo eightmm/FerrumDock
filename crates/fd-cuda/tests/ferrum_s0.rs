@@ -1,9 +1,11 @@
-use fd_core::{LocalChart, MolecularKinematics, Pose, TorsionJoint, Vec3};
+use fd_core::{EvalError, LocalChart, MolecularKinematics, Objective, Pose, TorsionJoint, Vec3};
 use fd_cuda::{
-    ferrum::{self, S0PoseBatch},
-    CudaSession,
+    ferrum::{self, S0Opt00Request, S0PoseBatch},
+    CudaError, CudaSession, LocalOptOptions, LocalOptTermination,
 };
+use fd_optim::{minimize, BfgsOptions, OptimizationResult, Termination};
 use fd_scoring::ferrum::{evaluate_s0, FerrumAtom, IntraPair, IntraScale, PhysicalTerms};
+use std::cell::RefCell;
 
 use fd_scoring::ferrum_pose::{FerrumPoseEvaluator, FerrumScratch};
 use fd_scoring::SearchBox;
@@ -160,10 +162,16 @@ fn live_ferrum_s0_terms_gradients_scales_cutoffs_and_failures() {
     assert!(ferrum::evaluate_s0_pose_gradients(&gpu, &singular).is_err());
 }
 
-#[test]
-#[ignore = "requires live NVIDIA GPU and bundled Rust PTX"]
-fn live_ferrum_s0_pose_batch_box_and_chart_gradients() {
-    let gpu = CudaSession::new(0).unwrap();
+struct TorsionFixture {
+    receptor: [FerrumAtom; 2],
+    ligand: [FerrumAtom; 4],
+    heavy: [usize; 4],
+    pairs: [IntraPair; 1],
+    kinematics: MolecularKinematics,
+    search_box: SearchBox,
+}
+
+fn torsion_fixture() -> TorsionFixture {
     let atom = |atomic_number, x, y, z| FerrumAtom {
         atomic_number,
         position: Vec3::new(x, y, z),
@@ -195,6 +203,28 @@ fn live_ferrum_s0_pose_batch_box_and_chart_gradients() {
     )
     .unwrap();
     let search_box = SearchBox::new(Vec3::new(2.5, 3.0, 0.0), Vec3::new(4.2, 5.0, 5.0)).unwrap();
+    TorsionFixture {
+        receptor,
+        ligand,
+        heavy,
+        pairs,
+        kinematics,
+        search_box,
+    }
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and bundled Rust PTX"]
+fn live_ferrum_s0_pose_batch_box_and_chart_gradients() {
+    let gpu = CudaSession::new(0).unwrap();
+    let TorsionFixture {
+        receptor,
+        ligand,
+        heavy,
+        pairs,
+        kinematics,
+        search_box,
+    } = torsion_fixture();
     let evaluator = FerrumPoseEvaluator::new(&receptor, &ligand, &heavy, &pairs, kinematics)
         .unwrap()
         .with_search_box(search_box)
@@ -332,4 +362,469 @@ fn live_ferrum_s0_pose_batch_box_and_chart_gradients() {
             projected(gpu_objective[dof], objective_fd);
         }
     }
+}
+
+struct ChartObjective<'a> {
+    evaluator: &'a FerrumPoseEvaluator,
+    chart: &'a LocalChart,
+    dimension: usize,
+    scratch: RefCell<(FerrumScratch, Vec<f64>)>,
+}
+
+impl Objective for ChartObjective<'_> {
+    fn dimension(&self) -> usize {
+        self.dimension
+    }
+
+    fn evaluate(&self, point: &[f64], gradient: &mut [f64]) -> Result<f64, EvalError> {
+        let (scratch, physical_gradient) = &mut *self.scratch.borrow_mut();
+        self.evaluator
+            .evaluate_chart(self.chart, point, scratch, physical_gradient, gradient)
+            .map(|value| value.search_objective())
+    }
+}
+
+fn cpu_opt00(
+    request: &S0Opt00Request<'_>,
+) -> (FerrumPoseEvaluator, LocalChart, OptimizationResult) {
+    let evaluator = FerrumPoseEvaluator::new(
+        request.receptor,
+        request.ligand,
+        request.heavy_atoms,
+        request.pairs,
+        request.kinematics.clone(),
+    )
+    .unwrap();
+    let evaluator = match request.search_box {
+        Some(search_box) => evaluator.with_search_box(search_box).unwrap(),
+        None => evaluator,
+    };
+    let chart = LocalChart::new(request.pose.clone()).unwrap();
+    let dimension = 6 + request.pose.torsions.len();
+    let objective = ChartObjective {
+        evaluator: &evaluator,
+        chart: &chart,
+        dimension,
+        scratch: RefCell::new((FerrumScratch::new(), vec![0.0; dimension])),
+    };
+    let opt = request.options;
+    let result = minimize(
+        &objective,
+        &vec![0.0; dimension],
+        &BfgsOptions {
+            max_iterations: opt.max_iterations as usize,
+            max_evaluations: opt.max_evaluations as usize,
+            max_line_search_steps: opt.max_line_search_steps as usize,
+            gradient_tolerance: f64::from(opt.gradient_tolerance),
+            initial_step: f64::from(opt.initial_step),
+            min_step: f64::from(opt.min_step),
+            armijo_c1: f64::from(opt.armijo_c1),
+            backtrack_factor: f64::from(opt.backtrack_factor),
+        },
+    )
+    .unwrap();
+    (evaluator, chart, result)
+}
+
+fn torsion_opt00_request<'a>(fixture: &'a TorsionFixture, pose: &'a Pose) -> S0Opt00Request<'a> {
+    S0Opt00Request {
+        receptor: &fixture.receptor,
+        ligand: &fixture.ligand,
+        heavy_atoms: &fixture.heavy,
+        pairs: &fixture.pairs,
+        kinematics: &fixture.kinematics,
+        pose,
+        search_box: Some(SearchBox {
+            penalty_stiffness: 4.0,
+            ..fixture.search_box
+        }),
+        options: LocalOptOptions {
+            initial_step: 0.02,
+            ..LocalOptOptions::default()
+        },
+    }
+}
+
+#[test]
+fn ferrum_s0_opt00_cpu_fixture_accepts_two_fixed_chart_steps() {
+    let fixture = torsion_fixture();
+    let pose = LocalChart::new(Pose::identity(1))
+        .unwrap()
+        .pose_at(&[0.15, 0.08, -0.19, 0.11, -0.19, 0.23, 0.29])
+        .unwrap();
+    let input = torsion_opt00_request(&fixture, &pose);
+    for iterations in [1, 2] {
+        let request = S0Opt00Request {
+            options: LocalOptOptions {
+                max_iterations: iterations,
+                ..input.options
+            },
+            ..input
+        };
+        let (evaluator, chart, cpu) = cpu_opt00(&request);
+        assert_eq!(cpu.termination, Termination::MaximumIterations);
+        assert_eq!(cpu.iterations, iterations as usize);
+        assert_eq!(cpu.evaluations, iterations as usize + 1);
+        assert!(cpu.point[3..6].iter().any(|v| v.abs() > 1e-3));
+        assert!(cpu.point[6].abs() > 1e-3);
+        assert!(cpu.gradient_norm > 0.01);
+        let value = evaluator
+            .evaluate(
+                &chart.pose_at(&cpu.point).unwrap(),
+                &mut FerrumScratch::new(),
+            )
+            .unwrap();
+        assert!(value.box_penalty > 0.01);
+    }
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and bundled Rust PTX"]
+fn live_ferrum_s0_opt00_fixed_chart_and_replay_match_cpu() {
+    let gpu = CudaSession::new(0).unwrap();
+    let fixture = torsion_fixture();
+    let pose = LocalChart::new(Pose::identity(1))
+        .unwrap()
+        .pose_at(&[0.15, 0.08, -0.19, 0.11, -0.19, 0.23, 0.29])
+        .unwrap();
+    let input = torsion_opt00_request(&fixture, &pose);
+    for iterations in [1, 2] {
+        let request = S0Opt00Request {
+            options: LocalOptOptions {
+                max_iterations: iterations,
+                ..input.options
+            },
+            ..input
+        };
+        let (evaluator, chart, cpu) = cpu_opt00(&request);
+        let device = ferrum::minimize_s0_opt00(&gpu, &request).unwrap();
+        assert_eq!(device.termination, LocalOptTermination::MaximumIterations);
+        assert_eq!(device.iterations, iterations);
+        assert_eq!(device.evaluations, iterations + 1);
+        assert_eq!(device.line_search_steps, iterations);
+        assert_eq!(device.replay_evaluations, 1);
+        let cpu_pose = chart.pose_at(&cpu.point).unwrap();
+        let mut scratch = FerrumScratch::new();
+        let mut cpu_coords = [Vec3::ZERO; 6];
+        let mut device_coords = [Vec3::ZERO; 6];
+        for (pose, coords) in [
+            (&cpu_pose, &mut cpu_coords),
+            (&device.pose, &mut device_coords),
+        ] {
+            fixture.kinematics.apply_pose(pose, coords).unwrap();
+        }
+        // Two updates combine FP32 projections, dense BFGS, and reconstruction.
+        // Compare all prepared coordinates, including the unscored hydrogens.
+        for (actual, expected) in device_coords.iter().zip(cpu_coords) {
+            assert!(
+                (*actual - expected).norm() <= 2e-4,
+                "{actual:?} {expected:?}"
+            );
+        }
+        let value = device.value.unwrap();
+        let emitted = evaluator.evaluate(&device.pose, &mut scratch).unwrap();
+        // Replay scores the actual emitted geometry, so direct S0 bounds apply.
+        for (actual, expected) in terms(value.terms)
+            .into_iter()
+            .zip(terms(emitted.terms.physical))
+            .chain([(value.box_penalty, emitted.box_penalty)])
+        {
+            assert!((actual - expected).abs() <= 5e-5 + 3e-5 * expected.abs());
+        }
+        assert!((value.terms.total() + value.box_penalty - cpu.energy).abs() <= 5e-4);
+        assert!((f64::from(device.gradient_norm) - cpu.gradient_norm).abs() <= 5e-4);
+        let heavy_coords = fixture.heavy.map(|i| device_coords[i]);
+        let independent = ferrum::evaluate_s0_pose_values(
+            &gpu,
+            &S0PoseBatch {
+                receptor: request.receptor,
+                ligand: request.ligand,
+                pairs: request.pairs,
+                coordinates: &heavy_coords,
+                pose_count: 1,
+                search_box: request.search_box,
+            },
+        )
+        .unwrap();
+        assert_eq!(terms(value.terms), terms(independent[0].terms));
+        assert_eq!(value.box_penalty, independent[0].box_penalty);
+    }
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and bundled Rust PTX"]
+fn live_ferrum_s0_opt00_budgets_and_rejected_trials_preserve_accepted_state() {
+    let gpu = CudaSession::new(0).unwrap();
+    let ligand = [FerrumAtom {
+        atomic_number: 6,
+        position: Vec3::ZERO,
+    }];
+    let far = [FerrumAtom {
+        position: Vec3::new(100.0, 0.0, 0.0),
+        ..ligand[0]
+    }];
+    let at_cutoff = [FerrumAtom {
+        position: Vec3::new(8.0, 0.0, 0.0),
+        ..ligand[0]
+    }];
+    let kinematics = MolecularKinematics::new(vec![Vec3::ZERO], Vec3::ZERO, vec![]).unwrap();
+    let pose = Pose::identity(0);
+    // Along x the box spans [4, 14.5]. Starting outside gives x=16 on the
+    // first step of length 4. The next dense BFGS trial overshoots to x<0.
+    let search_box = SearchBox {
+        center: Vec3::new(9.25, 0.0, 0.0),
+        size: Vec3::new(10.5, 4.0, 4.0),
+        penalty_stiffness: 1.0,
+    };
+    let base = S0Opt00Request {
+        receptor: &far,
+        ligand: &ligand,
+        heavy_atoms: &[0],
+        pairs: &[],
+        kinematics: &kinematics,
+        pose: &pose,
+        search_box: Some(search_box),
+        options: LocalOptOptions {
+            initial_step: 8.0,
+            max_line_search_steps: 1,
+            ..LocalOptOptions::default()
+        },
+    };
+    for (step, cap, expected_stop, receipts, accepted_x, expected_box, expected_norm) in [
+        (
+            8.0,
+            1,
+            LocalOptTermination::MaximumEvaluations,
+            (0, 1, 0),
+            0.0,
+            8.0,
+            4.0,
+        ),
+        (
+            8.0,
+            2,
+            LocalOptTermination::MaximumEvaluations,
+            (0, 2, 1),
+            0.0,
+            8.0,
+            4.0,
+        ),
+        (
+            8.0,
+            9,
+            LocalOptTermination::LineSearchFailed,
+            (0, 2, 1),
+            0.0,
+            8.0,
+            4.0,
+        ),
+        (
+            4.0,
+            9,
+            LocalOptTermination::LineSearchFailed,
+            (1, 3, 2),
+            16.0,
+            1.125,
+            1.5,
+        ),
+    ] {
+        let request = S0Opt00Request {
+            options: LocalOptOptions {
+                initial_step: step,
+                max_evaluations: cap,
+                ..base.options
+            },
+            ..base
+        };
+        let (_, _, cpu) = cpu_opt00(&request);
+        assert_eq!(cpu.iterations, receipts.0 as usize);
+        assert_eq!(cpu.evaluations, receipts.1 as usize);
+        assert_eq!(cpu.point[0], accepted_x);
+        let result = ferrum::minimize_s0_opt00(&gpu, &request).unwrap();
+        assert_eq!(result.termination, expected_stop);
+        assert_eq!(
+            (
+                result.iterations,
+                result.evaluations,
+                result.line_search_steps
+            ),
+            receipts
+        );
+        assert_eq!(result.replay_evaluations, 1);
+        assert_eq!(result.pose.translation, Vec3::new(accepted_x, 0.0, 0.0));
+        let value = result.value.unwrap();
+        assert_eq!(value.terms.total(), 0.0);
+        assert_eq!(value.box_penalty, expected_box);
+        assert_eq!(result.gradient_norm, expected_norm);
+    }
+
+    // The pair starts at the exact cutoff, so the box alone sends the first
+    // trial to x=8 where the pair is singular. This still spends a score call.
+    let singular_trial = S0Opt00Request {
+        receptor: &at_cutoff,
+        options: LocalOptOptions {
+            initial_step: 2.0,
+            ..base.options
+        },
+        ..base
+    };
+    let result = ferrum::minimize_s0_opt00(&gpu, &singular_trial).unwrap();
+    assert_eq!(result.termination, LocalOptTermination::LineSearchFailed);
+    assert_eq!(
+        (
+            result.iterations,
+            result.evaluations,
+            result.line_search_steps
+        ),
+        (0, 2, 1)
+    );
+    assert_eq!(result.pose.translation, Vec3::ZERO);
+    assert_eq!(result.value.unwrap().box_penalty, 8.0);
+    assert_eq!(result.replay_evaluations, 1);
+
+    let singular = S0Opt00Request {
+        receptor: &ligand,
+        ..base
+    };
+    let result = ferrum::minimize_s0_opt00(&gpu, &singular).unwrap();
+    assert_eq!(result.termination, LocalOptTermination::NumericalFailure);
+    assert_eq!(
+        (
+            result.iterations,
+            result.evaluations,
+            result.line_search_steps
+        ),
+        (0, 1, 0)
+    );
+    assert!(result.value.is_none());
+    assert_eq!(result.replay_evaluations, 0);
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and bundled Rust PTX"]
+fn live_ferrum_s0_opt00_chart_rejection_and_invalid_bounds() {
+    let gpu = CudaSession::new(0).unwrap();
+    let fixture = torsion_fixture();
+    let pose = Pose::identity(1);
+    let base = torsion_opt00_request(&fixture, &pose);
+    let restricted = S0Opt00Request {
+        options: LocalOptOptions {
+            max_chart_rotation_rad: 1e-6,
+            max_line_search_steps: 2,
+            ..base.options
+        },
+        ..base
+    };
+    let result = ferrum::minimize_s0_opt00(&gpu, &restricted).unwrap();
+    assert_eq!(result.termination, LocalOptTermination::LineSearchFailed);
+    // Both chart attempts are rejected before scoring, unlike finite CPU trials.
+    assert_eq!(
+        (
+            result.iterations,
+            result.evaluations,
+            result.line_search_steps
+        ),
+        (0, 1, 2)
+    );
+    assert_eq!(result.pose.translation, pose.translation);
+    assert_eq!(result.replay_evaluations, 1);
+    for malformed in [
+        S0Opt00Request {
+            heavy_atoms: &[0, 0, 4, 5],
+            ..base
+        },
+        S0Opt00Request {
+            heavy_atoms: &[0, 2, 4, usize::MAX],
+            ..base
+        },
+        S0Opt00Request {
+            options: LocalOptOptions {
+                max_chart_rotation_rad: std::f32::consts::PI,
+                ..base.options
+            },
+            ..base
+        },
+    ] {
+        assert!(matches!(
+            ferrum::minimize_s0_opt00(&gpu, &malformed),
+            Err(CudaError::InvalidInput(_))
+        ));
+    }
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and bundled Rust PTX"]
+fn live_ferrum_s0_opt00_wraps_large_base_torsion_before_fp32() {
+    let gpu = CudaSession::new(0).unwrap();
+    let fixture = torsion_fixture();
+    let mut pose = Pose::identity(1);
+    pose.torsions[0] = 100_000_000.5;
+    let mut request = torsion_opt00_request(&fixture, &pose);
+    request.options.max_evaluations = 1;
+    let (_, chart, cpu) = cpu_opt00(&request);
+    let expected = chart.pose_at(&cpu.point).unwrap();
+    let device = ferrum::minimize_s0_opt00(&gpu, &request).unwrap();
+    assert_eq!(device.termination, LocalOptTermination::MaximumEvaluations);
+    assert_eq!(
+        (
+            device.iterations,
+            device.evaluations,
+            device.replay_evaluations
+        ),
+        (0, 1, 1)
+    );
+    let delta = fd_core::wrap_angle_pi(device.pose.torsions[0] - expected.torsions[0]).unwrap();
+    assert!(delta.abs() <= 2e-7, "torsion error {delta}");
+    let value = device.value.unwrap();
+    assert!((value.terms.total() + value.box_penalty - cpu.energy).abs() <= 5e-4);
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and bundled Rust PTX"]
+fn live_ferrum_s0_opt00_keeps_large_base_translation_in_fp64() {
+    let gpu = CudaSession::new(0).unwrap();
+    let ligand = [FerrumAtom {
+        atomic_number: 6,
+        position: Vec3::ZERO,
+    }];
+    let kin = MolecularKinematics::new(vec![Vec3::ZERO], Vec3::ZERO, vec![]).unwrap();
+    let solve = |x| {
+        let shift = Vec3::new(x, 0.0, 0.0);
+        let pose = Pose {
+            translation: shift,
+            ..Pose::identity(0)
+        };
+        let receptor = [FerrumAtom {
+            position: shift + Vec3::new(1.0, 0.0, 0.0),
+            ..ligand[0]
+        }];
+        let request = S0Opt00Request {
+            receptor: &receptor,
+            ligand: &ligand,
+            heavy_atoms: &[0],
+            pairs: &[],
+            kinematics: &kin,
+            pose: &pose,
+            search_box: Some(
+                SearchBox::new(shift + Vec3::new(3.0, 0.0, 0.0), Vec3::new(4.0, 4.0, 4.0)).unwrap(),
+            ),
+            options: LocalOptOptions {
+                max_evaluations: 1,
+                ..Default::default()
+            },
+        };
+        let result = ferrum::minimize_s0_opt00(&gpu, &request).unwrap();
+        assert_eq!(result.termination, LocalOptTermination::MaximumEvaluations);
+        assert_eq!(
+            (
+                result.iterations,
+                result.evaluations,
+                result.replay_evaluations
+            ),
+            (0, 1, 1)
+        );
+        assert_eq!(result.pose.translation, shift);
+        (result.value.unwrap(), result.gradient_norm)
+    };
+    assert_eq!(solve(0.0), solve(100_000_000.0));
 }

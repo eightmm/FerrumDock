@@ -2161,14 +2161,19 @@ mod local_opt {
     }
 
     #[derive(Clone, Copy)]
-    struct OptCtx {
+    struct VinaScorer {
         grid: *const f32,
         hdr: FdGridHeaderF32,
+        pairs: *const FdIntraPairU32,
+        w: FdVinaWeightsF32,
+    }
+
+    #[derive(Clone, Copy)]
+    struct OptCtx<S = VinaScorer> {
+        scorer: S,
         atoms: *const FdLocalOptAtomF32,
         joints: *const FdTorsionJointU32,
         moving_atoms: *const u32,
-        pairs: *const FdIntraPairU32,
-        w: FdVinaWeightsF32,
         cfg: FdLocalOptConfigF32,
         t0: FdVec3F32,
         q0: FdVec4F32,
@@ -2331,10 +2336,105 @@ mod local_opt {
     }
 
     #[inline(always)]
+    unsafe fn vina_cartesian(c: &OptCtx) -> Option<OptEval> {
+        let na = c.num_atoms as usize;
+        let np = c.num_pairs as usize;
+        // 4. Grid lookup, box penalty, and intramolecular pairs.
+        let mut inter = 0.0_f32;
+        let mut intra = 0.0_f32;
+        let mut box_pen = 0.0_f32;
+        let mut max_viol = 0.0_f32;
+        let mut i = 0usize;
+        while i < na {
+            let a = unsafe { *c.atoms.add(i) };
+            if a.type_id == FD_NO_XS_TYPE {
+                unsafe { *c.atom_grads.add(i) = FdVec3F32::default() };
+            } else {
+                let coord = unsafe { *c.coords.add(i) };
+                let (e, p, viol, g) =
+                    unsafe { atom_eval::<true>(c.scorer.grid, c.scorer.hdr, a, coord) };
+                if !e.is_finite()
+                    || !p.is_finite()
+                    || !viol.is_finite()
+                    || !g.x.is_finite()
+                    || !g.y.is_finite()
+                    || !g.z.is_finite()
+                {
+                    return None;
+                }
+                inter += e;
+                box_pen += p;
+                if viol > max_viol {
+                    max_viol = viol;
+                }
+                unsafe { *c.atom_grads.add(i) = g };
+            }
+            i += 1;
+        }
+        let mut k = 0usize;
+        while k < np {
+            let pair = unsafe { *c.scorer.pairs.add(k) };
+            let a_idx = pair.atom_a as usize;
+            let b_idx = pair.atom_b as usize;
+            let v = unsafe {
+                pair_eval_profile::<true>(
+                    *c.atoms.add(a_idx),
+                    *c.atoms.add(b_idx),
+                    *c.coords.add(a_idx),
+                    *c.coords.add(b_idx),
+                    c.scorer.w,
+                    c.cfg.profile_id,
+                )
+            };
+            if v.status != FD_PAIR_OK
+                || !v.energy.is_finite()
+                || !v.grad_x.is_finite()
+                || !v.grad_y.is_finite()
+                || !v.grad_z.is_finite()
+            {
+                return None;
+            }
+            intra += v.energy;
+            unsafe {
+                let ga = c.atom_grads.add(a_idx);
+                let gb = c.atom_grads.add(b_idx);
+                (*ga).x += v.grad_x;
+                (*ga).y += v.grad_y;
+                (*ga).z += v.grad_z;
+                (*gb).x -= v.grad_x;
+                (*gb).y -= v.grad_y;
+                (*gb).z -= v.grad_z;
+            }
+            k += 1;
+        }
+        let total = inter + intra + box_pen;
+        if !inter.is_finite() || !intra.is_finite() || !box_pen.is_finite() || !total.is_finite() {
+            return None;
+        }
+
+        Some(OptEval {
+            inter,
+            intra,
+            box_pen,
+            total,
+            viol: max_viol,
+        })
+    }
+
+    #[inline(always)]
     unsafe fn eval_chart_pose(c: &OptCtx, z: *const f32, grad_z: *mut f32) -> Option<OptEval> {
+        unsafe { eval_chart(c, z, grad_z, |c| vina_cartesian(c)) }
+    }
+
+    #[inline(always)]
+    unsafe fn eval_chart<S>(
+        c: &OptCtx<S>,
+        z: *const f32,
+        grad_z: *mut f32,
+        score: impl FnOnce(&OptCtx<S>) -> Option<OptEval>,
+    ) -> Option<OptEval> {
         let na = c.num_atoms as usize;
         let nt = c.num_torsions as usize;
-        let np = c.num_pairs as usize;
 
         // 1–2. Reference coordinates and torsions in parent-before-child order.
         let angle_at = |j| unsafe { *c.theta0.add(j) + *z.add(6 + j) };
@@ -2378,78 +2478,7 @@ mod local_opt {
             ..
         } = unsafe { apply_rigid_transform(c.coords, na, pivot, translation, q) }?;
 
-        // 4. Grid lookup, box penalty, and intramolecular pairs.
-        let mut inter = 0.0_f32;
-        let mut intra = 0.0_f32;
-        let mut box_pen = 0.0_f32;
-        let mut max_viol = 0.0_f32;
-        let mut i = 0usize;
-        while i < na {
-            let a = unsafe { *c.atoms.add(i) };
-            if a.type_id == FD_NO_XS_TYPE {
-                unsafe { *c.atom_grads.add(i) = FdVec3F32::default() };
-            } else {
-                let coord = unsafe { *c.coords.add(i) };
-                let (e, p, viol, g) = unsafe { atom_eval::<true>(c.grid, c.hdr, a, coord) };
-                if !e.is_finite()
-                    || !p.is_finite()
-                    || !viol.is_finite()
-                    || !g.x.is_finite()
-                    || !g.y.is_finite()
-                    || !g.z.is_finite()
-                {
-                    return None;
-                }
-                inter += e;
-                box_pen += p;
-                if viol > max_viol {
-                    max_viol = viol;
-                }
-                unsafe { *c.atom_grads.add(i) = g };
-            }
-            i += 1;
-        }
-        let mut k = 0usize;
-        while k < np {
-            let pair = unsafe { *c.pairs.add(k) };
-            let a_idx = pair.atom_a as usize;
-            let b_idx = pair.atom_b as usize;
-            let v = unsafe {
-                pair_eval_profile::<true>(
-                    *c.atoms.add(a_idx),
-                    *c.atoms.add(b_idx),
-                    *c.coords.add(a_idx),
-                    *c.coords.add(b_idx),
-                    c.w,
-                    c.cfg.profile_id,
-                )
-            };
-            if v.status != FD_PAIR_OK
-                || !v.energy.is_finite()
-                || !v.grad_x.is_finite()
-                || !v.grad_y.is_finite()
-                || !v.grad_z.is_finite()
-            {
-                return None;
-            }
-            intra += v.energy;
-            unsafe {
-                let ga = c.atom_grads.add(a_idx);
-                let gb = c.atom_grads.add(b_idx);
-                (*ga).x += v.grad_x;
-                (*ga).y += v.grad_y;
-                (*ga).z += v.grad_z;
-                (*gb).x -= v.grad_x;
-                (*gb).y -= v.grad_y;
-                (*gb).z -= v.grad_z;
-            }
-            k += 1;
-        }
-        let total = inter + intra + box_pen;
-        if !inter.is_finite() || !intra.is_finite() || !box_pen.is_finite() || !total.is_finite() {
-            return None;
-        }
-
+        let value = score(c)?;
         // 5. Project Cartesian gradients into fixed local chart z = (delta_t, phi, eta).
         let (mut gtx, mut gty, mut gtz) = (0.0_f32, 0.0_f32, 0.0_f32);
         let (mut gwx, mut gwy, mut gwz) = (0.0_f32, 0.0_f32, 0.0_f32);
@@ -2522,18 +2551,12 @@ mod local_opt {
             k += 1;
         }
 
-        Some(OptEval {
-            inter,
-            intra,
-            box_pen,
-            total,
-            viol: max_viol,
-        })
+        Some(value)
     }
 
     #[inline(always)]
-    unsafe fn make_trial(
-        c: &OptCtx,
+    unsafe fn make_trial<S>(
+        c: &OptCtx<S>,
         z: *const f32,
         direction: *const f32,
         step: f32,
@@ -2564,8 +2587,8 @@ mod local_opt {
     }
 
     #[inline(always)]
-    unsafe fn write_failure(
-        c: &OptCtx,
+    unsafe fn write_failure<S>(
+        c: &OptCtx<S>,
         pose: usize,
         q_out: FdVec4F32,
         wrap: bool,
@@ -2601,8 +2624,8 @@ mod local_opt {
     }
 
     #[inline(always)]
-    unsafe fn write_result(
-        c: &OptCtx,
+    unsafe fn write_result<S>(
+        c: &OptCtx<S>,
         pose: usize,
         z: *const f32,
         e: OptEval,
@@ -2684,13 +2707,15 @@ mod local_opt {
         let mut q0 = unsafe { *in_quat.add(pose) };
         let t0 = unsafe { *in_trans.add(pose) };
         let c = OptCtx {
-            grid,
-            hdr: unsafe { *header },
+            scorer: VinaScorer {
+                grid,
+                hdr: unsafe { *header },
+                pairs,
+                w: unsafe { *weights },
+            },
             atoms,
             joints,
             moving_atoms,
-            pairs,
-            w: unsafe { *weights },
             cfg: unsafe { *config },
             t0,
             q0,
@@ -2750,6 +2775,131 @@ mod local_opt {
         Some((c, vecs, aux, e0))
     }
 
+    /// Single-thread fixed-chart S0 minimization. All spans are checked by the host.
+    #[cuda_device::kernel]
+    pub unsafe fn fd_ferrum_s0_opt00_f32(
+        receptor: *const crate::ferrum_abi::Site,
+        ligand: *const crate::ferrum_abi::Site,
+        heavy: *const u32,
+        offsets: *const u32,
+        neighbors: *const crate::ferrum_abi::Neighbor,
+        score_config: *const crate::ferrum_abi::PoseConfig,
+        atoms: *const FdLocalOptAtomF32,
+        joints: *const FdTorsionJointU32,
+        moving_atoms: *const u32,
+        config: *const FdLocalOptConfigF32,
+        trans: *const FdVec3F32,
+        quat: *const FdVec4F32,
+        torsions: *const f32,
+        out_trans: *mut FdVec3F32,
+        out_quat: *mut FdVec4F32,
+        out_torsions: *mut f32,
+        out_summary: *mut FdLocalOptSummaryF32,
+        coords: *mut FdVec3F32,
+        atom_grads: *mut FdVec3F32,
+        vecs: *mut f32,
+        hessian: *mut f32,
+        dimensions: *const u32,
+        pose_count: u32,
+    ) {
+        if pose_count != 1
+            || cuda_device::thread::blockIdx_x() != 0
+            || cuda_device::thread::threadIdx_x() != 0
+        {
+            return;
+        }
+        let (num_atoms, num_torsions) = unsafe { (*dimensions, *dimensions.add(1)) };
+        let dim = 6 + num_torsions;
+        unsafe {
+            let mut c = OptCtx {
+                scorer: crate::ferrum::ScalarScorer {
+                    receptor,
+                    ligand,
+                    heavy,
+                    offsets,
+                    neighbors,
+                    config: *score_config,
+                },
+                atoms,
+                joints,
+                moving_atoms,
+                cfg: *config,
+                t0: *trans,
+                q0: *quat,
+                theta0: torsions,
+                num_atoms,
+                num_torsions,
+                num_pairs: 0,
+                dim,
+                coords,
+                atom_grads,
+            };
+            if !quat_normalize(&mut c.q0) {
+                write_failure(
+                    &c,
+                    0,
+                    *quat,
+                    false,
+                    0,
+                    out_trans,
+                    out_quat,
+                    out_torsions,
+                    out_summary,
+                );
+                (*out_summary).status = crate::ferrum_abi::INVALID_INITIAL;
+                return;
+            }
+            let evaluate = |c: &OptCtx<crate::ferrum::ScalarScorer>, z, g| {
+                eval_chart(c, z, g, |c| {
+                    let (inter, intra, box_pen) =
+                        c.scorer
+                            .evaluate(c.coords, c.atom_grads, c.num_atoms as usize)?;
+                    let total = inter + intra + box_pen;
+                    if !total.is_finite() {
+                        return None;
+                    }
+                    Some(OptEval {
+                        inter,
+                        intra,
+                        box_pen,
+                        total,
+                        viol: 0.0,
+                    })
+                })
+            };
+            for i in 0..dim as usize {
+                *vecs.add(i) = 0.0;
+            }
+            let Some(cur) = evaluate(&c, vecs, vecs.add(2 * dim as usize)) else {
+                write_failure(
+                    &c,
+                    0,
+                    c.q0,
+                    true,
+                    1,
+                    out_trans,
+                    out_quat,
+                    out_torsions,
+                    out_summary,
+                );
+                (*out_summary).status = crate::ferrum_abi::INVALID_INITIAL;
+                return;
+            };
+            solve_bfgs(
+                c,
+                vecs,
+                hessian,
+                cur,
+                0,
+                out_trans,
+                out_quat,
+                out_torsions,
+                out_summary,
+                evaluate,
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn run_bfgs_thread(
         pose: usize,
@@ -2776,7 +2926,7 @@ mod local_opt {
         num_torsions: u32,
         num_pairs: u32,
     ) {
-        let Some((c, vecs, hessian, mut cur)) = (unsafe {
+        let Some((c, vecs, hessian, cur)) = (unsafe {
             opt_begin(
                 pose,
                 grid,
@@ -2806,6 +2956,35 @@ mod local_opt {
             return;
         };
 
+        unsafe {
+            solve_bfgs(
+                c,
+                vecs,
+                hessian,
+                cur,
+                pose,
+                out_trans,
+                out_quat,
+                out_torsions,
+                out_summary,
+                |c, z, g| eval_chart_pose(c, z, g),
+            )
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn solve_bfgs<S>(
+        c: OptCtx<S>,
+        vecs: *mut f32,
+        hessian: *mut f32,
+        mut cur: OptEval,
+        pose: usize,
+        out_trans: *mut FdVec3F32,
+        out_quat: *mut FdVec4F32,
+        out_torsions: *mut f32,
+        out_summary: *mut FdLocalOptSummaryF32,
+        evaluate: impl Fn(&OptCtx<S>, *const f32, *mut f32) -> Option<OptEval>,
+    ) {
         let cfg = c.cfg;
         let dim = c.dim;
         let dim_us = dim as usize;
@@ -2894,7 +3073,7 @@ mod local_opt {
                     unsafe { make_trial(&c, z, direction, step, z_trial) };
                 if chart_ok && any_changed {
                     evaluations += 1;
-                    if let Some(ev) = unsafe { eval_chart_pose(&c, z_trial, grad_trial) } {
+                    if let Some(ev) = evaluate(&c, z_trial, grad_trial) {
                         let armijo_bound = cur.total + cfg.armijo_c1 * step * dir_deriv;
                         if armijo_bound.is_finite() && ev.total <= armijo_bound {
                             trial = ev;
@@ -3856,7 +4035,8 @@ mod local_opt {
                 unsafe { *c.atom_grads.add(i) = FdVec3F32::default() };
             } else {
                 let coord = unsafe { *c.coords.add(i) };
-                let (e, p, viol, g) = unsafe { atom_eval::<true>(c.grid, c.hdr, a, coord) };
+                let (e, p, viol, g) =
+                    unsafe { atom_eval::<true>(c.scorer.grid, c.scorer.hdr, a, coord) };
                 if !e.is_finite()
                     || !p.is_finite()
                     || !viol.is_finite()
@@ -3884,7 +4064,7 @@ mod local_opt {
         let mut pair_ok = true;
         let mut k = l;
         while k < np {
-            let pair = unsafe { *c.pairs.add(k) };
+            let pair = unsafe { *c.scorer.pairs.add(k) };
             let a_idx = pair.atom_a as usize;
             let b_idx = pair.atom_b as usize;
             let v = unsafe {
@@ -3893,7 +4073,7 @@ mod local_opt {
                     *c.atoms.add(b_idx),
                     *c.coords.add(a_idx),
                     *c.coords.add(b_idx),
-                    c.w,
+                    c.scorer.w,
                     c.cfg.profile_id,
                 )
             };
@@ -4060,13 +4240,15 @@ mod local_opt {
         let mut q0 = unsafe { *in_quat.add(pose) };
         let t0 = unsafe { *in_trans.add(pose) };
         let mut c = OptCtx {
-            grid,
-            hdr: unsafe { *header },
+            scorer: VinaScorer {
+                grid,
+                hdr: unsafe { *header },
+                pairs,
+                w: unsafe { *weights },
+            },
             atoms,
             joints,
             moving_atoms,
-            pairs,
-            w: unsafe { *weights },
             cfg: cfg_val,
             t0,
             q0,
