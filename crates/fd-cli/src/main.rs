@@ -109,6 +109,7 @@ const DOCK_USAGE: &str = "  ferrumdock dock --receptor PATH --ligand PATH
                   [--exhaustiveness N] [--mc-steps N|auto] [--local-evals N|auto] [--num-modes N]
   ferrumdock dock --receptor PATH --ligand PATH --pocket-set PATH --out-dir NEW_DIR
                   --exhaustiveness TOTAL_STARTS --mc-steps N --local-evals N
+                  [--pocket-start-allocation equal|primary-weighted:ID]
                   [--seed N] [--num-modes N] [--spacing ANGSTROM] [--cpu-threads N]
   ferrumdock dock --receptor-ensemble PATH --ligand-ensemble PATH --out-dir DIR
                   --mc-steps N --local-evals N

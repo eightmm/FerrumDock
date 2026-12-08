@@ -47,8 +47,6 @@ fn pocket(
         ligand.to_str().unwrap(),
         "--out-dir",
         out.to_str().unwrap(),
-        "--exhaustiveness",
-        "3",
         "--mc-steps",
         "2",
         "--local-evals",
@@ -56,6 +54,9 @@ fn pocket(
         "--spacing",
         "1",
     ];
+    if !extra.contains(&"--exhaustiveness") {
+        args.extend(["--exhaustiveness", "3"]);
+    }
     args.extend(extra);
     let output = Command::new(env!("CARGO_BIN_EXE_ferrumdock"))
         .args(args)
@@ -135,6 +136,141 @@ fn overlapping_synthetic_boxes_pool_by_direct_score_and_survive_reordering() {
     let (r, _) = pocket(&root.0, "first", &format!("{a}\n{b}"), &rec, &lig, &[]);
     require_code(r, 2);
     assert_eq!(manifest, text(&first, "manifest.json"));
+}
+
+#[test]
+fn pocket_start_allocation_preserves_effort_and_shared_start_identity() {
+    let root = RunDir::new("start-allocation");
+    let ligand = one_atom(&root.0);
+    let receptor = fixtures().join("mini_receptor.fdmol");
+    let a = "pocket A 30,30,30 1,1,1";
+    let b = "pocket B 40,40,40 1,1,1";
+    let c = "pocket C 50,50,50 1,1,1";
+    let rows = format!("{c}\n{a}\n{b}");
+    let reordered = format!("{b}\n{c}\n{a}");
+
+    let run_allocation = |name, rows: &str, policy| {
+        let mut extra = vec!["--exhaustiveness", "18", "--seed", "42"];
+        if let Some(policy) = policy {
+            extra.extend(["--pocket-start-allocation", policy]);
+        }
+        let (result, out) = pocket(&root.0, name, rows, &receptor, &ligand, &extra);
+        require_code(result, 0);
+        out
+    };
+    let default = run_allocation("default", &rows, None);
+    let equal = run_allocation("equal", &rows, Some("equal"));
+    let weighted = run_allocation("weighted", &rows, Some("primary-weighted:B"));
+    let reordered = run_allocation("reordered", &reordered, Some("primary-weighted:B"));
+
+    let allocation = |out: &Path, policy, primary_id, starts| {
+        let plan = text(out, "plan.json");
+        let manifest = text(out, "manifest.json");
+        let expected_policy = format!(
+            r#""start_allocation":{{"policy":"{policy}","primary_pocket_id":{primary_id}}}"#
+        );
+        for artifact in [&plan, &manifest] {
+            assert!(artifact.contains(&expected_policy), "{artifact}");
+        }
+        for (id, starts) in ["A", "B", "C"].into_iter().zip(starts) {
+            let prefix = format!(r#""pocket_id":"{id}","#);
+            let (_, row) = plan.split_once(&prefix).unwrap();
+            let row = row.split_once('}').unwrap().0;
+            assert!(row.contains(&format!(r#""starts":{starts},"#)), "{row}");
+
+            let (_, receipt) = manifest.split_once(&prefix).unwrap();
+            let receipt = receipt.split(r#",{"pocket_id":"#).next().unwrap();
+            assert!(
+                receipt.contains(&format!(r#""work":{{"reserved_starts":{starts},"#)),
+                "{receipt}"
+            );
+        }
+        assert!(manifest.contains(
+            r#""work":{"reserved_starts":18,"reserved_proposals":36,"reserved_joint_evaluations":1008,"reserved_direct_rank":18,"#
+        ));
+    };
+    allocation(&default, "equal", "null", [6, 6, 6]);
+    allocation(&equal, "equal", "null", [6, 6, 6]);
+    allocation(&weighted, "primary-weighted", r#""B""#, [4, 11, 3]);
+    allocation(&reordered, "primary-weighted", r#""B""#, [4, 11, 3]);
+
+    assert_eq!(text(&default, "plan.json"), text(&equal, "plan.json"));
+    let weighted_plan = text(&weighted, "plan.json");
+    let reordered_plan = text(&reordered, "plan.json");
+    let plan_field_after_pocket_set_digest = r#","receptor_manifest_sha256":"#;
+    let (weighted_source_digest, weighted_science) = weighted_plan
+        .split_once(plan_field_after_pocket_set_digest)
+        .unwrap();
+    let (reordered_source_digest, reordered_science) = reordered_plan
+        .split_once(plan_field_after_pocket_set_digest)
+        .unwrap();
+    assert_ne!(weighted_source_digest, reordered_source_digest);
+    assert_eq!(weighted_science, reordered_science);
+    let equal_ledger = text(&equal, "work-ledger.jsonl");
+    let weighted_ledger = text(&weighted, "work-ledger.jsonl");
+    assert_eq!(text(&default, "work-ledger.jsonl"), equal_ledger);
+    let reordered_ledger = text(&reordered, "work-ledger.jsonl");
+    let (weighted_reservation, weighted_events) = weighted_ledger.split_once('\n').unwrap();
+    let (reordered_reservation, reordered_events) = reordered_ledger.split_once('\n').unwrap();
+    assert!(weighted_reservation.contains(r#""event":"reserved""#));
+    assert!(reordered_reservation.contains(r#""event":"reserved""#));
+    assert_eq!(weighted_events, reordered_events);
+    let equal_terminals = equal_ledger
+        .lines()
+        .filter(|row| row.contains(r#""event":"terminal""#))
+        .collect::<Vec<_>>();
+    let weighted_terminals = weighted_ledger
+        .lines()
+        .filter(|row| row.contains(r#""event":"terminal""#))
+        .collect::<Vec<_>>();
+    assert_eq!(equal_terminals.len(), 18);
+    assert_eq!(weighted_terminals.len(), 18);
+    for (id, shared_starts) in [("A", 4), ("B", 6), ("C", 3)] {
+        for ordinal in 0..shared_starts {
+            let identity = format!(r#""pocket_id":"{id}","start_ordinal":{ordinal},"#);
+            let equal_row = equal_terminals.iter().find(|row| row.contains(&identity));
+            let weighted_row = weighted_terminals
+                .iter()
+                .find(|row| row.contains(&identity));
+            assert_eq!(equal_row.unwrap(), weighted_row.unwrap(), "{identity}");
+        }
+    }
+}
+
+#[test]
+fn invalid_pocket_start_allocation_fails_before_creating_output() {
+    let root = RunDir::new("invalid-start-allocation");
+    let ligand = one_atom(&root.0);
+    let receptor = fixtures().join("mini_receptor.fdmol");
+    let rows = "pocket A 30,30,30 1,1,1\npocket B 40,40,40 1,1,1";
+    for (name, extra, diagnostic) in [
+        (
+            "missing-value",
+            &["--pocket-start-allocation"][..],
+            "missing value for '--pocket-start-allocation'",
+        ),
+        (
+            "missing-primary",
+            &["--pocket-start-allocation", "primary-weighted:"][..],
+            "--pocket-start-allocation",
+        ),
+        (
+            "malformed",
+            &["--pocket-start-allocation", "primary-weighted:A:B"][..],
+            "--pocket-start-allocation",
+        ),
+        (
+            "unknown",
+            &["--pocket-start-allocation", "primary-weighted:C"][..],
+            "unknown primary pocket ID",
+        ),
+    ] {
+        let (result, out) = pocket(&root.0, name, rows, &receptor, &ligand, extra);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(stderr.contains(diagnostic), "{stderr}");
+        require_code(result, 2);
+        assert!(!out.exists());
+    }
 }
 
 #[test]

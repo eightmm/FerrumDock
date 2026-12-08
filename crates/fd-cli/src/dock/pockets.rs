@@ -15,7 +15,60 @@ struct Pocket {
     starts: usize,
 }
 
-fn parse_pockets(bytes: &[u8], starts: usize) -> CliResult<Vec<Pocket>> {
+fn valid_pocket_id(id: &str) -> bool {
+    id.len() <= 64
+        && id
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+enum StartAllocation {
+    Equal,
+    PrimaryWeighted(String),
+}
+
+impl StartAllocation {
+    fn parse(value: &str) -> CliResult<Self> {
+        if value == "equal" {
+            return Ok(Self::Equal);
+        }
+        value
+            .strip_prefix("primary-weighted:")
+            .filter(|id| valid_pocket_id(id))
+            .map(|id| Self::PrimaryWeighted(id.to_owned()))
+            .ok_or_else(|| {
+                usage_err("expected --pocket-start-allocation equal|primary-weighted:ID")
+            })
+    }
+
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Equal => "equal",
+            Self::PrimaryWeighted(_) => "primary-weighted",
+        }
+    }
+
+    fn json(&self) -> String {
+        let primary = match self {
+            Self::Equal => "null".into(),
+            Self::PrimaryWeighted(id) => json_escape(id),
+        };
+        format!(
+            r#"{{"policy":"{}","primary_pocket_id":{primary}}}"#,
+            self.name()
+        )
+    }
+}
+
+fn parse_pockets(
+    bytes: &[u8],
+    starts: usize,
+    allocation: &StartAllocation,
+) -> CliResult<Vec<Pocket>> {
     if bytes.len() > 16 * 1024 || !bytes.is_ascii() {
         return Err(usage_err("pocket set must be ASCII, at most 16 KiB"));
     }
@@ -29,15 +82,7 @@ fn parse_pockets(bytes: &[u8], starts: usize) -> CliResult<Vec<Pocket>> {
         let ["pocket", id, center, size] = fields.as_slice() else {
             return Err(usage_err("expected pocket ID X,Y,Z SX,SY,SZ"));
         };
-        if !(id.len() <= 64
-            && id
-                .bytes()
-                .next()
-                .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
-            && id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')))
-        {
+        if !valid_pocket_id(id) {
             return Err(usage_err(format!("invalid pocket ID {id:?}")));
         }
         let region = SearchBox::new(
@@ -73,8 +118,31 @@ fn parse_pockets(bytes: &[u8], starts: usize) -> CliResult<Vec<Pocket>> {
         )));
     }
     pockets.sort_by(|a, b| a.id.cmp(&b.id));
-    for (i, p) in pockets.iter_mut().enumerate() {
-        p.starts = starts / count + usize::from(i < starts % count);
+    let primary = match allocation {
+        StartAllocation::Equal => None,
+        StartAllocation::PrimaryWeighted(id) => Some(
+            pockets
+                .iter()
+                .position(|p| &p.id == id)
+                .ok_or_else(|| usage_err(format!("unknown primary pocket ID {id:?}")))?,
+        ),
+    };
+    // Reserve one start each, then apportion the rest by largest remainder.
+    // Canonical pocket indices resolve equal remainders in ascending ID order.
+    let remaining = starts - count;
+    let weight_sum = count + if primary.is_some() { 3 } else { 0 };
+    let mut leftover = remaining;
+    let mut remainders = Vec::with_capacity(count);
+    for (i, pocket) in pockets.iter_mut().enumerate() {
+        let weight = if primary == Some(i) { 4 } else { 1 };
+        let numerator = remaining * weight;
+        pocket.starts = 1 + numerator / weight_sum;
+        leftover -= numerator / weight_sum;
+        remainders.push((std::cmp::Reverse(numerator % weight_sum), i));
+    }
+    remainders.sort_unstable();
+    for (_, i) in remainders.into_iter().take(leftover) {
+        pockets[i].starts += 1;
     }
     Ok(pockets)
 }
@@ -96,6 +164,7 @@ struct Request {
     cfg: DockArgs,
     pockets: Vec<Pocket>,
     digest: String,
+    allocation: StartAllocation,
 }
 
 fn input_location(path: &Path) -> CliResult<(PathBuf, &Path)> {
@@ -130,6 +199,7 @@ impl Request {
                 "--ligand",
                 "--out-dir",
                 "--pocket-set",
+                "--pocket-start-allocation",
                 "--backend",
                 "--scoring",
                 "--optimizer",
@@ -194,11 +264,12 @@ impl Request {
             required("--ligand")?.clone(),
             required("--out-dir")?.clone(),
         );
+        let allocation = StartAllocation::parse(opts.value("--pocket-start-allocation", "equal"))?;
         let path = required("--pocket-set")?;
         let (root, name) = input_location(Path::new(path))?;
         let bytes = fd_chem::molecule::read_snapshot_file(&root, name, 16 * 1024)
             .map_err(|e| usage_err(format!("pocket set {path}: {e}")))?;
-        let pockets = parse_pockets(&bytes, starts)?;
+        let pockets = parse_pockets(&bytes, starts, &allocation)?;
         let first = pockets[0].region;
         let cfg = DockArgs {
             receptor_path,
@@ -231,6 +302,7 @@ impl Request {
             cfg,
             pockets,
             digest: sha256_hex(&bytes),
+            allocation,
         })
     }
 }
@@ -777,7 +849,7 @@ fn plan_json(
     Ok(format!(
         concat!(
             r#"{{"schema":"fd-pocket-plan-v1","pocket_set_sha256":{},"receptor_manifest_sha256":{},"receptor_pdbqt_sha256":{},"ligand_manifest_sha256":{},"ligand_pdbqt_sha256":{},"#,
-            r#""backend":"cpu","precision":"f64","search":"mc","scoring":"vina","optimizer":"opt00","policy":"equal","rng_domain":"fd-pocket-start-v1","master_seed":{},"starts":{},"mc_steps":{},"local_evals":{},"max_init_attempts":{},"#,
+            r#""backend":"cpu","precision":"f64","search":"mc","scoring":"vina","optimizer":"opt00","policy":"{}","start_allocation":{},"rng_domain":"fd-pocket-start-v1","master_seed":{},"starts":{},"mc_steps":{},"local_evals":{},"max_init_attempts":{},"#,
             r#""spacing_angstrom":{},"feasibility_tolerance_angstrom":{},"box_penalty_stiffness":{},"rmsd_metric":{},"rmsd_cutoff_angstrom":{},"num_modes":{},{cpu_budget}"estimated_output_bytes":{},"overlap_pairs":[{}],"pockets":[{}]}}"#
         ),
         json_escape(&request.digest),
@@ -785,6 +857,8 @@ fn plan_json(
         json_escape(&task.receptor.provenance.input_sha256),
         json_escape(&sha256_hex(&task.ligand_bytes)),
         json_escape(&task.ligand.provenance.input_sha256),
+        request.allocation.name(),
+        request.allocation.json(),
         task.cfg.seed,
         task.cfg.exhaustiveness,
         task.resolved_mc_steps,
@@ -1132,8 +1206,9 @@ pub(super) fn run(args: &[String]) -> CliResult<()> {
     let mut cpu_budget = String::new();
     write_cpu_thread_budget(&mut cpu_budget, "", task.cfg.cpu_budget);
     let manifest = format!(
-        r#"{{"schema":"fd-dock-pockets-v1","status":{},"plan":{plan_ref},{cpu_budget}"ranking":"raw_direct_inter_plus_intra_kcal_mol","work_ledger":{{"path":"work-ledger.jsonl","sha256":{},"bytes":{}}},"work":{},"pockets":[{}],"poses":[{}],"artifact_errors":{}}}"#,
+        r#"{{"schema":"fd-dock-pockets-v1","status":{},"plan":{plan_ref},"start_allocation":{},{cpu_budget}"ranking":"raw_direct_inter_plus_intra_kcal_mol","work_ledger":{{"path":"work-ledger.jsonl","sha256":{},"bytes":{}}},"work":{},"pockets":[{}],"poses":[{}],"artifact_errors":{}}}"#,
         json_escape(status),
+        request.allocation.json(),
         json_escape(&sha256_hex(&ledger_bytes)),
         ledger_bytes.len(),
         totals.json(task.cfg.exhaustiveness, task.resolved_mc_steps, joint),
@@ -1157,9 +1232,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn weighted_starts_preserve_total_floor_and_canonical_ties() {
+        let lines = [
+            "pocket c 0,0,0 1,1,1",
+            "pocket a 1,0,0 1,1,1",
+            "pocket b 2,0,0 1,1,1",
+        ];
+        let set = format!("fd-pockets-v1\n{}", lines.join("\n"));
+        let reversed = format!(
+            "fd-pockets-v1\n{}",
+            [lines[2], lines[1], lines[0]].join("\n")
+        );
+        let policy = StartAllocation::parse("primary-weighted:c").unwrap();
+        let counts = |set: &str, starts| {
+            parse_pockets(set.as_bytes(), starts, &policy)
+                .unwrap()
+                .into_iter()
+                .map(|p| (p.id, p.starts))
+                .collect::<Vec<_>>()
+        };
+        for (starts, expected) in [(3, [1, 1, 1]), (4, [1, 1, 2]), (18, [4, 3, 11])] {
+            let plan = counts(&set, starts);
+            assert_eq!(plan, counts(&reversed, starts));
+            assert_eq!(plan, counts(&set, starts));
+            assert_eq!(
+                plan,
+                ["a", "b", "c"]
+                    .into_iter()
+                    .map(String::from)
+                    .zip(expected)
+                    .collect::<Vec<_>>()
+            );
+        }
+        for starts in [3, 4, 5, 6, 7, 18, 257, MAX_STARTS] {
+            let plan = counts(&set, starts);
+            assert!(plan.iter().all(|(_, count)| *count >= 1));
+            assert_eq!(plan.iter().map(|(_, count)| *count).sum::<usize>(), starts);
+        }
+    }
+
+    #[test]
     fn admission_and_seed_domains_are_canonical() {
         let set = b"fd-pockets-v1\npocket z 1,0,0 2,2,2\npocket A 0,0,0 2,2,2\n";
-        let plan = parse_pockets(set, 5).unwrap();
+        let plan = parse_pockets(set, 5, &StartAllocation::Equal).unwrap();
         assert_eq!(
             (plan[0].id.as_str(), plan[0].starts, plan[1].starts),
             ("A", 3, 2)
@@ -1167,7 +1282,7 @@ mod tests {
         assert!(overlap(plan[0].region, plan[1].region));
         assert_ne!(seed_for(3, "A", 0), seed_for(3, "a", 0));
         assert_ne!(seed_for(3, "A", 0), seed_for(3, "A", 1));
-        assert!(parse_pockets(set, 1).is_err());
+        assert!(parse_pockets(set, 1, &StartAllocation::Equal).is_err());
         let overflow = [
             "--exhaustiveness",
             "2",
@@ -1191,7 +1306,10 @@ mod tests {
             "pocket a 0,0,0 1,1,1 extra",
         ] {
             let text = format!("fd-pockets-v1\npocket z 1,0,0 2,2,2\n{line}");
-            assert!(parse_pockets(text.as_bytes(), 2).is_err(), "{line}");
+            assert!(
+                parse_pockets(text.as_bytes(), 2, &StartAllocation::Equal).is_err(),
+                "{line}"
+            );
         }
     }
 

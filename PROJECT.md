@@ -369,7 +369,7 @@ Documentation drafts track the following gates against the merged baseline.
 | [#113](https://github.com/eightmm/FerrumDock/pull/113) | Profile registers, occupancy and data movement under matched work, then qualify resident mixed-ligand dispatch and bounded completion. |
 | [#114](https://github.com/eightmm/FerrumDock/pull/114) | Extend mixed-profile Parquet beyond the CPU S0 rescore preview to screen and ensemble outputs and recovery. |
 | [#115](https://github.com/eightmm/FerrumDock/pull/115) | Broaden the restricted raw scoring prototype and qualify native conformer generation and docking with preserved atom identity. |
-| [#116](https://github.com/eightmm/FerrumDock/pull/116) | Compare pocket and ensemble allocation at fixed budgets before joint side-chain refinement, starting with the CPU gradient and common ranking reference. |
+| [#116](https://github.com/eightmm/FerrumDock/pull/116) | The [1STP CPU replay](benchmarks/results/pocket_start_allocation_2026-12-09/README.md) recovered 12/20 weighted and 10/20 equal top-1 hits under the same reserved effort. Qualify pocket allocation on additional targets and benchmark bounded ensemble allocation with common-reference ranking before joint side-chain refinement. |
 | [#117](https://github.com/eightmm/FerrumDock/pull/117) | Qualify representative docking, pinned external comparisons, capability evidence and clean-machine portable release gates. |
 
 ## Acceptance metrics and promotion
