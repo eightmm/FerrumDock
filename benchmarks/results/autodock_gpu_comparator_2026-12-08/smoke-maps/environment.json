@@ -1,0 +1,116 @@
+{
+  "collected_at_utc": "2026-12-08T14:35:20.625038+00:00",
+  "jobs": [
+    {
+      "accounting": [
+        {
+          "AllocCPUS": "1",
+          "AllocTRES": "billing=1,cpu=1,mem=4G,node=1",
+          "DerivedExitCode": "0:0",
+          "ElapsedRaw": "8",
+          "End": "2026-12-08T23:34:09",
+          "ExitCode": "0:0",
+          "JobIDRaw": "2813",
+          "JobName": "fd-adgpu-smoke-maps",
+          "MaxRSS": "",
+          "NodeList": "server3",
+          "Partition": "cpu",
+          "ReqMem": "4G",
+          "Start": "2026-12-08T23:34:01",
+          "State": "COMPLETED",
+          "Timelimit": "00:06:00",
+          "TotalCPU": "00:00.015"
+        },
+        {
+          "AllocCPUS": "1",
+          "AllocTRES": "cpu=1,mem=4G,node=1",
+          "DerivedExitCode": "",
+          "ElapsedRaw": "8",
+          "End": "2026-12-08T23:34:09",
+          "ExitCode": "0:0",
+          "JobIDRaw": "2813.batch",
+          "JobName": "batch",
+          "MaxRSS": "",
+          "NodeList": "server3",
+          "Partition": "",
+          "ReqMem": "",
+          "Start": "2026-12-08T23:34:01",
+          "State": "COMPLETED",
+          "Timelimit": "",
+          "TotalCPU": "00:00.015"
+        },
+        {
+          "AllocCPUS": "1",
+          "AllocTRES": "billing=1,cpu=1,mem=4G,node=1",
+          "DerivedExitCode": "",
+          "ElapsedRaw": "8",
+          "End": "2026-12-08T23:34:09",
+          "ExitCode": "0:0",
+          "JobIDRaw": "2813.extern",
+          "JobName": "extern",
+          "MaxRSS": "",
+          "NodeList": "server3",
+          "Partition": "",
+          "ReqMem": "",
+          "Start": "2026-12-08T23:34:01",
+          "State": "COMPLETED",
+          "Timelimit": "",
+          "TotalCPU": "00:00:00"
+        },
+        {
+          "AllocCPUS": "1",
+          "AllocTRES": "cpu=1,mem=4G,node=1",
+          "DerivedExitCode": "",
+          "ElapsedRaw": "7",
+          "End": "2026-12-08T23:34:09",
+          "ExitCode": "0:0",
+          "JobIDRaw": "2813.0",
+          "JobName": "bash",
+          "MaxRSS": "",
+          "NodeList": "server3",
+          "Partition": "",
+          "ReqMem": "",
+          "Start": "2026-12-08T23:34:02",
+          "State": "COMPLETED",
+          "Timelimit": "",
+          "TotalCPU": "00:00:00"
+        }
+      ],
+      "id": "2813",
+      "result_targets": [
+        "1c86"
+      ],
+      "system_receipts": [
+        {
+          "affinity": [
+            0
+          ],
+          "box_policy": "exact",
+          "cpu_models": [
+            "Intel(R) Core(TM) Ultra 7 265KF"
+          ],
+          "host": "server3",
+          "phase": "smoke",
+          "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+          "receipt_sha256": "d28c7acbccc52f4ad2acf84a0a378eb40a66228c9fd703395b3d89b4dc22898b",
+          "recorded_at_unix": 1796740442.255398,
+          "slurm": {
+            "SLURM_ARRAY_JOB_ID": "2813",
+            "SLURM_ARRAY_TASK_ID": "4",
+            "SLURM_CPUS_PER_TASK": "1",
+            "SLURM_CPU_BIND": "quiet,mask_cpu:0x00001",
+            "SLURM_JOB_ACCOUNT": "compute",
+            "SLURM_JOB_ID": "2813",
+            "SLURM_JOB_PARTITION": "cpu"
+          },
+          "source_seal": "65a8dd2d92215d48849fdf24ecf5dc16a3d7c889d763ee75b0e0a0fd3dfb6d2f",
+          "stage": "maps",
+          "target": "1c86"
+        }
+      ]
+    }
+  ],
+  "scalar_result_rows": 1,
+  "schema": "fd-adgpu-environment-v1",
+  "stage": "smoke-maps"
+}

@@ -51,7 +51,37 @@ longer median prepared-input command latency than FerrumDock at the
 measured settings. The measured settings and timeout-censored latency
 provide no basis for a matched-time or matched-quality comparison against
 Vina. Stage one covers command latency on the recorded host and CUDA
-device. [Six operating points](../README.md#external-vina-development-baseline) · [Run report and measured comparisons][external] · [Analysis JSON](../benchmarks/results/external_comparator_2026-12-08/analysis.json)
+device. [Operating points](../README.md#external-development-baselines) · [Run report and measured comparisons][external] · [Analysis JSON](../benchmarks/results/external_comparator_2026-12-08/analysis.json)
+
+## AutoDock-GPU AD4 development baseline
+
+AutoDock-GPU 1.6 ran four- and sixteen-run LGA presets on the same 24
+development targets and ten seeds per target as stage one. All 480
+attempts completed. With prebuilt maps, the four-run preset recovered
+56/240 top-1 and 68/240 top-9 hits at 0.4204 s median command latency. The
+sixteen-run preset recovered 78/240 and 104/240 at 0.4227 s. The earlier
+Vina and FerrumDock CPU/CUDA results were reused. Comparison uses direct
+receptor-frame heavy-atom RMSD at ≤2 Å. AutoDock-GPU ranks AD4 cluster
+representatives, so the four-run preset contributes at most four poses to
+top-9. Engine-specific scores and work counters have separate meanings.
+[Operating points](../README.md#external-development-baselines) · [AutoDock-GPU results][adgpu]
+
+AutoGrid used 0.25 Å spacing and covering grids that enclosed every
+original Vina box. Eighteen of 24 targets had at least one wider axis.
+The maximum absolute center shift per axis was 0.0005 Å and the maximum
+increase in full width was 0.50 Å. Full map preparation took a median of
+7.2064 s per target and the maps were reused for its 20 docking commands.
+Adding each command to its target's map preparation gives median
+component sums of 7.6523 s and 7.7028 s for the four- and sixteen-run
+settings. The different grids, search budgets and timing boundaries
+leave matched effort and comparative speedup unestablished.
+[Per-target geometry and map timings](../benchmarks/results/autodock_gpu_comparator_2026-12-08/RESULTS.md#autogrid-geometry-and-preprocessing)
+
+Both presets requested a 2,048-evaluation threshold per LGA run. The
+separate exact-box 1C86 smoke reported a floor mean of 14,292 realized
+evaluations per run. In the measured covering-grid cohort, medians of that
+reported floor mean were 11,712 for four runs and 12,091.5 for sixteen
+runs. [Smoke and measured distributions](../benchmarks/results/autodock_gpu_comparator_2026-12-08/RESULTS.md#autodock-gpu-timing-and-failures) · [Analysis JSON](../benchmarks/results/autodock_gpu_comparator_2026-12-08/analysis.json)
 
 ## MC manifest accounting fix
 
@@ -78,7 +108,7 @@ The draft workstreams below describe remaining gates. The implemented slices and
 
 ## Release and comparator gates
 
-FerrumDock's own code is Apache-2.0. FD-013 still requires a second-host clean-machine rehearsal, reproducibility CI evidence, candidate-matched GPU qualification, final bundled PTX/cuda-oxide notices and verified banner provenance. Preserve the Richardson Top8000 data's separate CC-BY-4.0 attribution and notices. Representative matched-quality Vina runs, GNINA with CNN disabled and Uni-Dock batch mode remain open. GNINA and Uni-Dock were unavailable for stage one. AutoDock-GPU awaits a separate validated AD4 map and docking comparison. [Stage-one protocol](../benchmarks/results/external_comparator_2026-12-08/PROTOCOL.md) · [Release checklist](release-checklist.md) · [Third-party notices](third-party-notices.md) · [Banner provenance](assets/PROVENANCE.md) · [Comparator protocol](external-benchmark-runner.md)
+FerrumDock's own code is Apache-2.0. FD-013 still requires a second-host clean-machine rehearsal, reproducibility CI evidence, candidate-matched GPU qualification, final bundled PTX/cuda-oxide notices and verified banner provenance. Preserve the Richardson Top8000 data's separate CC-BY-4.0 attribution and notices. Representative matched-quality Vina runs, GNINA with CNN disabled and Uni-Dock batch mode remain open. GNINA and Uni-Dock were unavailable for stage one. The AutoDock-GPU AD4 baseline covers development-set pose RMSD and command latency with separately timed AutoGrid preprocessing. [Stage-one protocol](../benchmarks/results/external_comparator_2026-12-08/PROTOCOL.md) · [Release checklist](release-checklist.md) · [Third-party notices](third-party-notices.md) · [Banner provenance](assets/PROVENANCE.md) · [Comparator protocol](external-benchmark-runner.md)
 
 [panel]: ../benchmarks/results/search_policy_rebh_2026-12-07/RESULTS_SUMMARY.md
 [dev]: ../benchmarks/results/search_policy_rebh_2026-12-07/stage_e_panel_v2_dev_analysis.md
@@ -87,3 +117,4 @@ FerrumDock's own code is Apache-2.0. FD-013 still requires a second-host clean-m
 [cpu]: ../benchmarks/results/search_policy_rebh_2026-12-07/stage_e_cpu_baseline_environment.md
 [pocket]: https://github.com/eightmm/FerrumDock/blob/ba2e11bac4f4b0f7a8eeafe93cf172842cfde2e9/benchmarks/results/search_policy_rebh_2026-12-07/pocket_allocation_replay.md
 [external]: ../benchmarks/results/external_comparator_2026-12-08/RESULTS.md
+[adgpu]: ../benchmarks/results/autodock_gpu_comparator_2026-12-08/RESULTS.md

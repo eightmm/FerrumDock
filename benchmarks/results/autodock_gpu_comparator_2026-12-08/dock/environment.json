@@ -1,0 +1,146 @@
+{
+  "collected_at_utc": "2026-12-08T14:48:29.926288+00:00",
+  "jobs": [
+    {
+      "accounting": [
+        {
+          "AllocCPUS": "1",
+          "AllocTRES": "billing=1,cpu=1,gres/gpu=1,mem=4G,node=1",
+          "DerivedExitCode": "0:0",
+          "ElapsedRaw": "228",
+          "End": "2026-12-08T23:47:45",
+          "ExitCode": "0:0",
+          "JobIDRaw": "2830",
+          "JobName": "fd-adgpu-measure-dock",
+          "MaxRSS": "",
+          "NodeList": "server3",
+          "Partition": "gpu",
+          "ReqMem": "4G",
+          "Start": "2026-12-08T23:43:57",
+          "State": "COMPLETED",
+          "Timelimit": "01:00:00",
+          "TotalCPU": "00:00.018"
+        },
+        {
+          "AllocCPUS": "1",
+          "AllocTRES": "cpu=1,gres/gpu=1,mem=4G,node=1",
+          "DerivedExitCode": "",
+          "ElapsedRaw": "228",
+          "End": "2026-12-08T23:47:45",
+          "ExitCode": "0:0",
+          "JobIDRaw": "2830.batch",
+          "JobName": "batch",
+          "MaxRSS": "",
+          "NodeList": "server3",
+          "Partition": "",
+          "ReqMem": "",
+          "Start": "2026-12-08T23:43:57",
+          "State": "COMPLETED",
+          "Timelimit": "",
+          "TotalCPU": "00:00.018"
+        },
+        {
+          "AllocCPUS": "1",
+          "AllocTRES": "billing=1,cpu=1,gres/gpu=1,mem=4G,node=1",
+          "DerivedExitCode": "",
+          "ElapsedRaw": "228",
+          "End": "2026-12-08T23:47:45",
+          "ExitCode": "0:0",
+          "JobIDRaw": "2830.extern",
+          "JobName": "extern",
+          "MaxRSS": "",
+          "NodeList": "server3",
+          "Partition": "",
+          "ReqMem": "",
+          "Start": "2026-12-08T23:43:57",
+          "State": "COMPLETED",
+          "Timelimit": "",
+          "TotalCPU": "00:00:00"
+        },
+        {
+          "AllocCPUS": "1",
+          "AllocTRES": "cpu=1,gres/gpu=1,mem=4G,node=1",
+          "DerivedExitCode": "",
+          "ElapsedRaw": "227",
+          "End": "2026-12-08T23:47:45",
+          "ExitCode": "0:0",
+          "JobIDRaw": "2830.0",
+          "JobName": "bash",
+          "MaxRSS": "",
+          "NodeList": "server3",
+          "Partition": "",
+          "ReqMem": "",
+          "Start": "2026-12-08T23:43:58",
+          "State": "COMPLETED",
+          "Timelimit": "",
+          "TotalCPU": "00:00:00"
+        }
+      ],
+      "id": "2830",
+      "result_targets": [
+        "10gs",
+        "1az8",
+        "1c83",
+        "1c86",
+        "1elb",
+        "1epr",
+        "1etr",
+        "1h1p",
+        "1h1q",
+        "1hpx",
+        "1hsg",
+        "1if7",
+        "1jla",
+        "1k1i",
+        "1ppc",
+        "1stp",
+        "1t5z",
+        "1tlp",
+        "1v0p",
+        "1x7j",
+        "1xow",
+        "2p16",
+        "3ptb",
+        "4er1"
+      ],
+      "system_receipts": [
+        {
+          "affinity": [
+            19
+          ],
+          "box_policy": "cover",
+          "cpu_models": [
+            "Intel(R) Core(TM) Ultra 7 265KF"
+          ],
+          "gpu": {
+            "compute_capability": "12.0",
+            "driver": "595.99.02",
+            "memory_mib": 16303,
+            "name": "NVIDIA GeForce RTX 5070 Ti",
+            "uuid_sha256": "64f22e92b2558d8a7b2c0da35103b68491f287194b05323888150b424889e128"
+          },
+          "host": "server3",
+          "phase": "measure",
+          "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+          "receipt_sha256": "16ca9ca72b9cd1bd976a4a60767b8bfc9be148ada9a013c1f62040ecffa307de",
+          "recorded_at_unix": 1796741038.1045697,
+          "slurm": {
+            "SLURM_ARRAY_JOB_ID": null,
+            "SLURM_ARRAY_TASK_ID": null,
+            "SLURM_CPUS_PER_TASK": "1",
+            "SLURM_CPU_BIND": "quiet,mask_cpu:0x80000",
+            "SLURM_JOB_ACCOUNT": "compute",
+            "SLURM_JOB_ID": "2830",
+            "SLURM_JOB_PARTITION": "gpu"
+          },
+          "source_seal": "65a8dd2d92215d48849fdf24ecf5dc16a3d7c889d763ee75b0e0a0fd3dfb6d2f",
+          "stage": "dock",
+          "target": null
+        }
+      ]
+    }
+  ],
+  "scalar_result_rows": 480,
+  "schema": "fd-adgpu-environment-v1",
+  "stage": "dock"
+}
