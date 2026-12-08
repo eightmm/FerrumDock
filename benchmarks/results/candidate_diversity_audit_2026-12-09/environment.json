@@ -1,0 +1,732 @@
+{
+  "build": {
+    "allocated_cpus": 1,
+    "allocated_gpus": 0,
+    "allocated_logical_cpus": 1,
+    "allocated_memory": "8G",
+    "cargo": "cargo 1.85.1 (d73d2caf9 2024-12-31)",
+    "elapsed_seconds": 198,
+    "exit_code": "0:0",
+    "ferrumdock_sha256": "21384014b14ac301c0778469ef3f8fc3a884c9d24800cc23356612578c04e3ae",
+    "job_id": "3304",
+    "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+    "runtime_base_revision": "cdaef3fbeb9fd1f9ec20d0d86bc0a232e8274083",
+    "runtime_uses_opt_in_host_audit": true,
+    "rustc": "rustc 1.85.1 (4eb161250 2025-03-15)\nbinary: rustc\ncommit-hash: 4eb161250e340c8f48f66e2b929ef4a5bed7c181\ncommit-date: 2025-03-15\nhost: x86_64-unknown-linux-gnu\nrelease: 1.85.1\nLLVM version: 19.1.7",
+    "slurm_job_id": "3304",
+    "source_manifest_sha256": "b04e0b8cf9959e214d96f79b7b243c84a4e901aa67d083a9278479c49828fbc0",
+    "state": "COMPLETED"
+  },
+  "frozen_panel_v2_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+  "gpu_audit": {
+    "active_worker_limit": 2,
+    "array_job_id": "3306",
+    "cpu_bind": "threads",
+    "shards": [
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_logical_cpus": 1,
+        "allocated_memory": "4G",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 21,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "21384014b14ac301c0778469ef3f8fc3a884c9d24800cc23356612578c04e3ae",
+        "gpu": {
+          "binding_method": "physical-minor-and-cuda-uuid",
+          "compute_capability": "12.0",
+          "driver": "595.99.02",
+          "memory_mib": 16303,
+          "name": "NVIDIA GeForce RTX 5070 Ti"
+        },
+        "job_id": "3306_0",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3306",
+        "slurm_array_task_id": "0",
+        "state": "COMPLETED",
+        "target": "3ptb"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_logical_cpus": 1,
+        "allocated_memory": "4G",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 25,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "21384014b14ac301c0778469ef3f8fc3a884c9d24800cc23356612578c04e3ae",
+        "gpu": {
+          "binding_method": "physical-minor-and-cuda-uuid",
+          "compute_capability": "12.0",
+          "driver": "595.99.02",
+          "memory_mib": 16303,
+          "name": "NVIDIA GeForce RTX 5070 Ti"
+        },
+        "job_id": "3306_1",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3306",
+        "slurm_array_task_id": "1",
+        "state": "COMPLETED",
+        "target": "10gs"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_logical_cpus": 1,
+        "allocated_memory": "4G",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 21,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "21384014b14ac301c0778469ef3f8fc3a884c9d24800cc23356612578c04e3ae",
+        "gpu": {
+          "binding_method": "physical-minor-and-cuda-uuid",
+          "compute_capability": "12.0",
+          "driver": "595.99.02",
+          "memory_mib": 16303,
+          "name": "NVIDIA GeForce RTX 5070 Ti"
+        },
+        "job_id": "3306_2",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3306",
+        "slurm_array_task_id": "2",
+        "state": "COMPLETED",
+        "target": "1az8"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_logical_cpus": 1,
+        "allocated_memory": "4G",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 22,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "21384014b14ac301c0778469ef3f8fc3a884c9d24800cc23356612578c04e3ae",
+        "gpu": {
+          "binding_method": "physical-minor-and-cuda-uuid",
+          "compute_capability": "12.0",
+          "driver": "595.99.02",
+          "memory_mib": 16303,
+          "name": "NVIDIA GeForce RTX 5070 Ti"
+        },
+        "job_id": "3306_3",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3306",
+        "slurm_array_task_id": "3",
+        "state": "COMPLETED",
+        "target": "1c83"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_logical_cpus": 1,
+        "allocated_memory": "4G",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 21,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "21384014b14ac301c0778469ef3f8fc3a884c9d24800cc23356612578c04e3ae",
+        "gpu": {
+          "binding_method": "physical-minor-and-cuda-uuid",
+          "compute_capability": "12.0",
+          "driver": "595.99.02",
+          "memory_mib": 16303,
+          "name": "NVIDIA GeForce RTX 5070 Ti"
+        },
+        "job_id": "3306_4",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3306",
+        "slurm_array_task_id": "4",
+        "state": "COMPLETED",
+        "target": "1c86"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_logical_cpus": 1,
+        "allocated_memory": "4G",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 23,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "21384014b14ac301c0778469ef3f8fc3a884c9d24800cc23356612578c04e3ae",
+        "gpu": {
+          "binding_method": "physical-minor-and-cuda-uuid",
+          "compute_capability": "12.0",
+          "driver": "595.99.02",
+          "memory_mib": 16303,
+          "name": "NVIDIA GeForce RTX 5070 Ti"
+        },
+        "job_id": "3306_5",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3306",
+        "slurm_array_task_id": "5",
+        "state": "COMPLETED",
+        "target": "1elb"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_logical_cpus": 1,
+        "allocated_memory": "4G",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 30,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "21384014b14ac301c0778469ef3f8fc3a884c9d24800cc23356612578c04e3ae",
+        "gpu": {
+          "binding_method": "physical-minor-and-cuda-uuid",
+          "compute_capability": "12.0",
+          "driver": "595.99.02",
+          "memory_mib": 16303,
+          "name": "NVIDIA GeForce RTX 5070 Ti"
+        },
+        "job_id": "3306_6",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3306",
+        "slurm_array_task_id": "6",
+        "state": "COMPLETED",
+        "target": "1epr"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_logical_cpus": 1,
+        "allocated_memory": "4G",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 24,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "21384014b14ac301c0778469ef3f8fc3a884c9d24800cc23356612578c04e3ae",
+        "gpu": {
+          "binding_method": "physical-minor-and-cuda-uuid",
+          "compute_capability": "12.0",
+          "driver": "595.99.02",
+          "memory_mib": 16303,
+          "name": "NVIDIA GeForce RTX 5070 Ti"
+        },
+        "job_id": "3306_7",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3306",
+        "slurm_array_task_id": "7",
+        "state": "COMPLETED",
+        "target": "1etr"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_logical_cpus": 1,
+        "allocated_memory": "4G",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 22,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "21384014b14ac301c0778469ef3f8fc3a884c9d24800cc23356612578c04e3ae",
+        "gpu": {
+          "binding_method": "physical-minor-and-cuda-uuid",
+          "compute_capability": "12.0",
+          "driver": "595.99.02",
+          "memory_mib": 16303,
+          "name": "NVIDIA GeForce RTX 5070 Ti"
+        },
+        "job_id": "3306_8",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3306",
+        "slurm_array_task_id": "8",
+        "state": "COMPLETED",
+        "target": "1h1p"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_logical_cpus": 1,
+        "allocated_memory": "4G",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 24,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "21384014b14ac301c0778469ef3f8fc3a884c9d24800cc23356612578c04e3ae",
+        "gpu": {
+          "binding_method": "physical-minor-and-cuda-uuid",
+          "compute_capability": "12.0",
+          "driver": "595.99.02",
+          "memory_mib": 16303,
+          "name": "NVIDIA GeForce RTX 5070 Ti"
+        },
+        "job_id": "3306_9",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3306",
+        "slurm_array_task_id": "9",
+        "state": "COMPLETED",
+        "target": "1h1q"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_logical_cpus": 1,
+        "allocated_memory": "4G",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 28,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "21384014b14ac301c0778469ef3f8fc3a884c9d24800cc23356612578c04e3ae",
+        "gpu": {
+          "binding_method": "physical-minor-and-cuda-uuid",
+          "compute_capability": "12.0",
+          "driver": "595.99.02",
+          "memory_mib": 16303,
+          "name": "NVIDIA GeForce RTX 5070 Ti"
+        },
+        "job_id": "3306_10",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3306",
+        "slurm_array_task_id": "10",
+        "state": "COMPLETED",
+        "target": "1hpx"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_logical_cpus": 1,
+        "allocated_memory": "4G",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 27,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "21384014b14ac301c0778469ef3f8fc3a884c9d24800cc23356612578c04e3ae",
+        "gpu": {
+          "binding_method": "physical-minor-and-cuda-uuid",
+          "compute_capability": "12.0",
+          "driver": "595.99.02",
+          "memory_mib": 16303,
+          "name": "NVIDIA GeForce RTX 5070 Ti"
+        },
+        "job_id": "3306_11",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3306",
+        "slurm_array_task_id": "11",
+        "state": "COMPLETED",
+        "target": "1hsg"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_logical_cpus": 1,
+        "allocated_memory": "4G",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 24,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "21384014b14ac301c0778469ef3f8fc3a884c9d24800cc23356612578c04e3ae",
+        "gpu": {
+          "binding_method": "physical-minor-and-cuda-uuid",
+          "compute_capability": "12.0",
+          "driver": "595.99.02",
+          "memory_mib": 16303,
+          "name": "NVIDIA GeForce RTX 5070 Ti"
+        },
+        "job_id": "3306_12",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3306",
+        "slurm_array_task_id": "12",
+        "state": "COMPLETED",
+        "target": "1if7"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_logical_cpus": 1,
+        "allocated_memory": "4G",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 26,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "21384014b14ac301c0778469ef3f8fc3a884c9d24800cc23356612578c04e3ae",
+        "gpu": {
+          "binding_method": "physical-minor-and-cuda-uuid",
+          "compute_capability": "12.0",
+          "driver": "595.99.02",
+          "memory_mib": 16303,
+          "name": "NVIDIA GeForce RTX 5070 Ti"
+        },
+        "job_id": "3306_13",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3306",
+        "slurm_array_task_id": "13",
+        "state": "COMPLETED",
+        "target": "1jla"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_logical_cpus": 1,
+        "allocated_memory": "4G",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 23,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "21384014b14ac301c0778469ef3f8fc3a884c9d24800cc23356612578c04e3ae",
+        "gpu": {
+          "binding_method": "physical-minor-and-cuda-uuid",
+          "compute_capability": "12.0",
+          "driver": "595.99.02",
+          "memory_mib": 16303,
+          "name": "NVIDIA GeForce RTX 5070 Ti"
+        },
+        "job_id": "3306_14",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3306",
+        "slurm_array_task_id": "14",
+        "state": "COMPLETED",
+        "target": "1k1i"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_logical_cpus": 1,
+        "allocated_memory": "4G",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 22,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "21384014b14ac301c0778469ef3f8fc3a884c9d24800cc23356612578c04e3ae",
+        "gpu": {
+          "binding_method": "physical-minor-and-cuda-uuid",
+          "compute_capability": "12.0",
+          "driver": "595.99.02",
+          "memory_mib": 16303,
+          "name": "NVIDIA GeForce RTX 5070 Ti"
+        },
+        "job_id": "3306_15",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3306",
+        "slurm_array_task_id": "15",
+        "state": "COMPLETED",
+        "target": "1ppc"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_logical_cpus": 1,
+        "allocated_memory": "4G",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 21,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "21384014b14ac301c0778469ef3f8fc3a884c9d24800cc23356612578c04e3ae",
+        "gpu": {
+          "binding_method": "physical-minor-and-cuda-uuid",
+          "compute_capability": "12.0",
+          "driver": "595.99.02",
+          "memory_mib": 16303,
+          "name": "NVIDIA GeForce RTX 5070 Ti"
+        },
+        "job_id": "3306_16",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3306",
+        "slurm_array_task_id": "16",
+        "state": "COMPLETED",
+        "target": "1stp"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_logical_cpus": 1,
+        "allocated_memory": "4G",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 20,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "21384014b14ac301c0778469ef3f8fc3a884c9d24800cc23356612578c04e3ae",
+        "gpu": {
+          "binding_method": "physical-minor-and-cuda-uuid",
+          "compute_capability": "12.0",
+          "driver": "595.99.02",
+          "memory_mib": 16303,
+          "name": "NVIDIA GeForce RTX 5070 Ti"
+        },
+        "job_id": "3306_17",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3306",
+        "slurm_array_task_id": "17",
+        "state": "COMPLETED",
+        "target": "1t5z"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_logical_cpus": 1,
+        "allocated_memory": "4G",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 25,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "21384014b14ac301c0778469ef3f8fc3a884c9d24800cc23356612578c04e3ae",
+        "gpu": {
+          "binding_method": "physical-minor-and-cuda-uuid",
+          "compute_capability": "12.0",
+          "driver": "595.99.02",
+          "memory_mib": 16303,
+          "name": "NVIDIA GeForce RTX 5070 Ti"
+        },
+        "job_id": "3306_18",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3306",
+        "slurm_array_task_id": "18",
+        "state": "COMPLETED",
+        "target": "1tlp"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_logical_cpus": 1,
+        "allocated_memory": "4G",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 22,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "21384014b14ac301c0778469ef3f8fc3a884c9d24800cc23356612578c04e3ae",
+        "gpu": {
+          "binding_method": "physical-minor-and-cuda-uuid",
+          "compute_capability": "12.0",
+          "driver": "595.99.02",
+          "memory_mib": 16303,
+          "name": "NVIDIA GeForce RTX 5070 Ti"
+        },
+        "job_id": "3306_19",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3306",
+        "slurm_array_task_id": "19",
+        "state": "COMPLETED",
+        "target": "1v0p"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_logical_cpus": 1,
+        "allocated_memory": "4G",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 23,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "21384014b14ac301c0778469ef3f8fc3a884c9d24800cc23356612578c04e3ae",
+        "gpu": {
+          "binding_method": "physical-minor-and-cuda-uuid",
+          "compute_capability": "12.0",
+          "driver": "595.99.02",
+          "memory_mib": 16303,
+          "name": "NVIDIA GeForce RTX 5070 Ti"
+        },
+        "job_id": "3306_20",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3306",
+        "slurm_array_task_id": "20",
+        "state": "COMPLETED",
+        "target": "1x7j"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_logical_cpus": 1,
+        "allocated_memory": "4G",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 21,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "21384014b14ac301c0778469ef3f8fc3a884c9d24800cc23356612578c04e3ae",
+        "gpu": {
+          "binding_method": "physical-minor-and-cuda-uuid",
+          "compute_capability": "12.0",
+          "driver": "595.99.02",
+          "memory_mib": 16303,
+          "name": "NVIDIA GeForce RTX 5070 Ti"
+        },
+        "job_id": "3306_21",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3306",
+        "slurm_array_task_id": "21",
+        "state": "COMPLETED",
+        "target": "1xow"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_logical_cpus": 1,
+        "allocated_memory": "4G",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 25,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "21384014b14ac301c0778469ef3f8fc3a884c9d24800cc23356612578c04e3ae",
+        "gpu": {
+          "binding_method": "physical-minor-and-cuda-uuid",
+          "compute_capability": "12.0",
+          "driver": "595.99.02",
+          "memory_mib": 16303,
+          "name": "NVIDIA GeForce RTX 5070 Ti"
+        },
+        "job_id": "3306_22",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3306",
+        "slurm_array_task_id": "22",
+        "state": "COMPLETED",
+        "target": "2p16"
+      },
+      {
+        "allocated_cpus": 1,
+        "allocated_gpus": 1,
+        "allocated_logical_cpus": 1,
+        "allocated_memory": "4G",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "elapsed_seconds": 43,
+        "exit_code": "0:0",
+        "ferrumdock_sha256": "21384014b14ac301c0778469ef3f8fc3a884c9d24800cc23356612578c04e3ae",
+        "gpu": {
+          "binding_method": "physical-minor-and-cuda-uuid",
+          "compute_capability": "12.0",
+          "driver": "595.99.02",
+          "memory_mib": 16303,
+          "name": "NVIDIA GeForce RTX 5070 Ti"
+        },
+        "job_id": "3306_23",
+        "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+        "python": "3.14.4",
+        "slurm_array_job_id": "3306",
+        "slurm_array_task_id": "23",
+        "state": "COMPLETED",
+        "target": "4er1"
+      }
+    ]
+  },
+  "initial_workspace_verification": {
+    "allocated_cpus": 1,
+    "allocated_gpus": 0,
+    "change_before_retry": "restored public CLI help text",
+    "cpu_bind": "threads",
+    "elapsed_seconds": 766,
+    "exit_code": "101:0",
+    "failure": "public_help_leaves_execution_tuning_to_the_runtime",
+    "job_id": "3305",
+    "state": "FAILED"
+  },
+  "private_evidence_bundle": {
+    "bytes": 78637582,
+    "name": "receipts-and-traces.tar.gz",
+    "sha256": "0483b851b8b900681f6a91cd8c64abf178b457291f3d5063e09eb7bcfec126df"
+  },
+  "schema": "fd-candidate-diversity-audit-environment-v1",
+  "source_paths_changed_after_capture": [
+    "benchmarks/results/candidate_diversity_audit_2026-12-09/verify.sbatch",
+    "crates/fd-cli/src/main.rs"
+  ],
+  "submit_source_sha256": {
+    "Cargo.lock": "9c0cfd5b1b28e2c8b8483072e7b0b732914bf971ecd4e6c7acc51f4d6319b0fd",
+    "Cargo.toml": "5e7e3178571a82a20e61de9458f47582f5f2caf190ba2414b0a92bac7038b3e7",
+    "benchmarks/compare_engines.py": "f9f53309f013b82eb1963ae5fcac98fb23598642812e437f4a4a169b678a4daf",
+    "benchmarks/panel_v1/manifest.json": "1f40f4a923a8418e9337ab2abbcdd90924e592ce460b5fe0b0564187b2777c88",
+    "benchmarks/results/candidate_diversity_audit_2026-12-09/audit.sbatch": "253b0f53e6948c4e85148a97f861930ef2cadb6ac7cf4df87a635cf5c3ca232d",
+    "benchmarks/results/candidate_diversity_audit_2026-12-09/build.sbatch": "87b40d281b0584f2276349511a1627e8daa756a416694f3586cae780c5468002",
+    "benchmarks/results/candidate_diversity_audit_2026-12-09/measure.py": "5ca01615ff08f4600bd751533f265e261bddac6ac04de8a2823c5b0c1f71d806",
+    "benchmarks/results/candidate_diversity_audit_2026-12-09/verify.sbatch": "4644fc1ae05bfa7ee177400a80191b7d0b89e898cfdf2b9ed4b17cf217d37a50",
+    "benchmarks/results/candidate_diversity_audit_2026-12-09/worker_environment.py": "d7fa802848d9f9e1146317a1166d1d4a4a2fb3cd4a728c5b21e3afe85c024e1b",
+    "benchmarks/results/cuda_budget_sweep_2026-12-09/assigned_gpu.py": "812923d5ec83367df2a897cbaca0bb8fd0b898bfe32dbd5de3233eabcd5e2ec7",
+    "benchmarks/results/cuda_budget_sweep_2026-12-09/attempts.jsonl.xz": "03871e9f70085e5ee874344a1b5ab1387434b21aabce415b1151bfd063ac3208",
+    "benchmarks/results/cuda_budget_sweep_2026-12-09/environment-c128-s30.json": "808f9b60b11608f4a4fa7f76738a791f02cd999bc20605e8e6df969745873a25",
+    "benchmarks/results/cuda_budget_sweep_2026-12-09/sweep_worker.py": "b5a49d70c6a303bcf53351af0d2f4ca2da6ec0ae34107fa41bec6276b7d2bbf6",
+    "benchmarks/results/external_comparator_2026-12-08/collect_stage1.py": "19ba36cf0bb90ac69aa810955a229738866d0bb9c6c0c873319e2112267054ef",
+    "benchmarks/results/external_comparator_2026-12-08/run_stage1.py": "303eb5747315cf4efc4661968454ec2108326b61ae791ab28c4ae0c352b34d1d",
+    "benchmarks/results/external_comparator_2026-12-08/targets.txt": "7df18916d31d05795b48e96efff536e79ba7d9f5a8ffdfabda445f442f377edf",
+    "benchmarks/results/search_vs_scoring_diagnostic_2026-12-09/measure.py": "9c41d43c65dbbc8f21d96dd56ca0f09121fa33a2dd291f404412d45a67a783db",
+    "benchmarks/results/search_vs_scoring_full_2026-12-09/measure.py": "139bd035e0b3c8a9fae2b0ee49cf47ab6d6478f4ab7852ce171db8a1ac339c2e",
+    "benchmarks/results/search_vs_scoring_full_2026-12-09/measure_four.py": "937c50f010d0e7a9bc6a76c9dd79d40a654cb14c64418f10e1ca30fa339fe463",
+    "crates/fd-cli/src/dock.rs": "8714fe2d490f9398a96ee8ba304b744f75000f98c2294b5acf90479b254f8511",
+    "crates/fd-cli/src/dock/candidate_audit.rs": "fe490706e5312db77404269b3557697472208b5c38bcb7bbc557285bf7ce6924",
+    "crates/fd-cli/src/main.rs": "8c84794e4c88097a221beca3d3747cd941ca43e4142f9fc7de1277153452437e",
+    "rust-toolchain.toml": "b323b19900e4b811af0a8facce5ec11249ed135ae5a46ff5c0be90067521e11f"
+  },
+  "verification_source_sha256": {
+    "Cargo.lock": "9c0cfd5b1b28e2c8b8483072e7b0b732914bf971ecd4e6c7acc51f4d6319b0fd",
+    "Cargo.toml": "5e7e3178571a82a20e61de9458f47582f5f2caf190ba2414b0a92bac7038b3e7",
+    "benchmarks/compare_engines.py": "f9f53309f013b82eb1963ae5fcac98fb23598642812e437f4a4a169b678a4daf",
+    "benchmarks/panel_v1/manifest.json": "1f40f4a923a8418e9337ab2abbcdd90924e592ce460b5fe0b0564187b2777c88",
+    "benchmarks/results/candidate_diversity_audit_2026-12-09/audit.sbatch": "253b0f53e6948c4e85148a97f861930ef2cadb6ac7cf4df87a635cf5c3ca232d",
+    "benchmarks/results/candidate_diversity_audit_2026-12-09/build.sbatch": "87b40d281b0584f2276349511a1627e8daa756a416694f3586cae780c5468002",
+    "benchmarks/results/candidate_diversity_audit_2026-12-09/measure.py": "5ca01615ff08f4600bd751533f265e261bddac6ac04de8a2823c5b0c1f71d806",
+    "benchmarks/results/candidate_diversity_audit_2026-12-09/verify.sbatch": "1bf9389fd787ac76f8e52761df2bc007bbe5e1f5d31417cb8f2c8cb85337e2c6",
+    "benchmarks/results/candidate_diversity_audit_2026-12-09/worker_environment.py": "d7fa802848d9f9e1146317a1166d1d4a4a2fb3cd4a728c5b21e3afe85c024e1b",
+    "benchmarks/results/cuda_budget_sweep_2026-12-09/assigned_gpu.py": "812923d5ec83367df2a897cbaca0bb8fd0b898bfe32dbd5de3233eabcd5e2ec7",
+    "benchmarks/results/cuda_budget_sweep_2026-12-09/attempts.jsonl.xz": "03871e9f70085e5ee874344a1b5ab1387434b21aabce415b1151bfd063ac3208",
+    "benchmarks/results/cuda_budget_sweep_2026-12-09/environment-c128-s30.json": "808f9b60b11608f4a4fa7f76738a791f02cd999bc20605e8e6df969745873a25",
+    "benchmarks/results/cuda_budget_sweep_2026-12-09/sweep_worker.py": "b5a49d70c6a303bcf53351af0d2f4ca2da6ec0ae34107fa41bec6276b7d2bbf6",
+    "benchmarks/results/external_comparator_2026-12-08/collect_stage1.py": "19ba36cf0bb90ac69aa810955a229738866d0bb9c6c0c873319e2112267054ef",
+    "benchmarks/results/external_comparator_2026-12-08/run_stage1.py": "303eb5747315cf4efc4661968454ec2108326b61ae791ab28c4ae0c352b34d1d",
+    "benchmarks/results/external_comparator_2026-12-08/targets.txt": "7df18916d31d05795b48e96efff536e79ba7d9f5a8ffdfabda445f442f377edf",
+    "benchmarks/results/search_vs_scoring_diagnostic_2026-12-09/measure.py": "9c41d43c65dbbc8f21d96dd56ca0f09121fa33a2dd291f404412d45a67a783db",
+    "benchmarks/results/search_vs_scoring_full_2026-12-09/measure.py": "139bd035e0b3c8a9fae2b0ee49cf47ab6d6478f4ab7852ce171db8a1ac339c2e",
+    "benchmarks/results/search_vs_scoring_full_2026-12-09/measure_four.py": "937c50f010d0e7a9bc6a76c9dd79d40a654cb14c64418f10e1ca30fa339fe463",
+    "crates/fd-cli/src/dock.rs": "8714fe2d490f9398a96ee8ba304b744f75000f98c2294b5acf90479b254f8511",
+    "crates/fd-cli/src/dock/candidate_audit.rs": "fe490706e5312db77404269b3557697472208b5c38bcb7bbc557285bf7ce6924",
+    "crates/fd-cli/src/main.rs": "eee000c7d25fba7e5b1446ae2c80dd8b6f61c371980d93bb2ff28b657f868794",
+    "rust-toolchain.toml": "b323b19900e4b811af0a8facce5ec11249ed135ae5a46ff5c0be90067521e11f"
+  },
+  "workspace_verification": {
+    "allocated_cpus": 4,
+    "allocated_gpus": 0,
+    "cpu_bind": "threads",
+    "elapsed_seconds": 222,
+    "exit_code": "0:0",
+    "job_id": "3334",
+    "state": "COMPLETED"
+  }
+}

@@ -204,6 +204,23 @@ candidate generation, parent selection and the search ledger.
   [Output worker](output-worker.md), [Device runtime](multi-device-runtime.md)
 - `prepare-input` publishes only to new paths.
 
+#### Private resident MC audit
+
+The diagnostic-only `dock` flag `--audit-resident-mc-candidates` is hidden from
+`--help` and outside the supported CLI. It may be removed without notice.
+The guard admits a single seed with `--backend cuda --resident-mc --search-strategy mc
+--rmsd-metric direct --scoring vina --optimizer opt00 --init-sampler random
+--refine-direct none --precondition none --exhaustiveness 128 --mc-steps 30
+--local-evals 128 --num-modes 9`, with `--restraints-json` and
+`--device-diversity` omitted. The budget is 128 chains with 30 proposals per
+chain and a cap of 128 local evaluations per minimization. The audit pins
+`opt00` even when the optimizer flag is omitted, so the normal device-fit checks reject ligands that would
+require an optimizer fallback. The trace writes private candidate coordinates
+and selector decisions to stderr. On successful runs of the admitted
+configuration it preserves ranked poses, RMSDs and scientific effort.
+Trace collection adds I/O to command wall time.
+[Candidate-diversity audit](../benchmarks/results/candidate_diversity_audit_2026-12-09/RESULTS.md)
+
 #### Direct CUDA FerrumScore S0 docking
 
 ```sh

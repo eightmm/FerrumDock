@@ -33,6 +33,14 @@ No measured FerrumDock speedup, docking accuracy, superiority over Uni-Dock, fou
 
 The repository is not committed to a full GNINA feature port, a general-purpose AI platform, or a broad collection of optimizers at the first release. Native module boundaries are useful even if only one scorer and optimizer are initially implemented.
 
+## Temporary resident MC audit diagnostic
+
+On 2026-12-09, the candidate-diversity audit added a hidden, unsupported
+`dock` flag to observe which CUDA resident MC candidates reached and survived
+the host selector. The flag is a temporary reproduction aid. Remove it once
+follow-up evidence supersedes the audit conclusions, and preserve the audit
+report and scalar evidence. [CLI audit entry](cli-and-artifacts.md#private-resident-mc-audit)
+
 ## Changing a decision
 
 Record the triggering evidence, alternative considered, implementation impact, and validation implications. Keep superseded entries traceable. An optimizer or precision change needs benchmark evidence; an input-contract change needs migration/compatibility notes. Configuration names alone do not demonstrate support.
