@@ -135,7 +135,7 @@ pub enum LocalOptTermination {
 }
 
 impl LocalOptTermination {
-    fn from_status(code: u32) -> Result<Self, CudaError> {
+    pub(crate) fn from_status(code: u32) -> Result<Self, CudaError> {
         match code {
             0 => Ok(Self::GradientConverged),
             1 => Ok(Self::MaximumIterations),
@@ -698,6 +698,20 @@ fn device_config(
     params: LocalOptVariantParams,
 ) -> FdLocalOptConfigF32 {
     FdLocalOptConfigF32 {
+        lbfgs_history: params.lbfgs_history,
+        profile_id: profile as u32,
+        cautious_eps: params.cautious_eps,
+        curvature_c2: params.curvature_c2,
+        max_step: params.max_step,
+        adadelta_rho: params.adadelta_rho,
+        adadelta_eps: params.adadelta_eps,
+        adadelta_max_step_norm: params.adadelta_max_step_norm,
+        ..chart_config(pivot_ref, options)
+    }
+}
+
+pub(crate) fn chart_config(pivot_ref: [f32; 3], options: LocalOptOptions) -> FdLocalOptConfigF32 {
+    FdLocalOptConfigF32 {
         pivot_x: pivot_ref[0],
         pivot_y: pivot_ref[1],
         pivot_z: pivot_ref[2],
@@ -710,14 +724,7 @@ fn device_config(
         max_iterations: options.max_iterations,
         max_evaluations: options.max_evaluations,
         max_line_search_steps: options.max_line_search_steps,
-        lbfgs_history: params.lbfgs_history,
-        profile_id: profile as u32,
-        cautious_eps: params.cautious_eps,
-        curvature_c2: params.curvature_c2,
-        max_step: params.max_step,
-        adadelta_rho: params.adadelta_rho,
-        adadelta_eps: params.adadelta_eps,
-        adadelta_max_step_norm: params.adadelta_max_step_norm,
+        ..Default::default()
     }
 }
 
