@@ -6,8 +6,9 @@
 
 FerrumDock docks flexible small molecules against rigid protein receptor
 structures. Its Rust CLI scores and minimizes prepared poses, docks individual
-complexes, and screens task manifests. Docking and screening use Vina or Vinardo
-search objectives. The CUDA backend uses bundled Rust-authored PTX. Run manifests
+complexes, and screens task manifests. Vina and Vinardo are the standard
+search objectives. CUDA also supports single-seed FerrumScore S0 docking.
+The CUDA backend uses bundled Rust-authored PTX. Run manifests
 record the resolved search path and, for CUDA, kernel provenance.
 [CLI and artifacts](docs/cli-and-artifacts.md)
 
@@ -23,8 +24,8 @@ driver and needs no CUDA Toolkit or Python for native workflows.
 [Install and package instructions](docs/install.md) · [Packaging workflow](.github/workflows/release.yml)
 
 FerrumDock-owned code is Apache-2.0. Public distribution is pending FD-013
-qualification, final notices for bundled PTX, banner redistribution provenance,
-and inclusion of the required attribution and supporting notices for the
+qualification, final notices for bundled PTX and cuda-oxide, banner
+redistribution provenance, and attribution and supporting notices for the
 embedded CC BY 4.0 Richardson Lab rotamer data.
 [License](LICENSE) · [Third-party notices](docs/third-party-notices.md) · [Release checklist](docs/release-checklist.md)
 
@@ -74,7 +75,11 @@ CUDA requires a compatible NVIDIA GPU and driver. The driver JIT-compiles
 the bundled `sm_75` PTX at runtime. An unavailable CUDA backend fails
 explicitly. On an assigned GPU, use `ferrumdock doctor --backend cuda --smoke`
 to check module loading and run a numerical smoke test. Single-seed docking
-can also write a Parquet dataset with `--parquet-dir NEW_DIR`.
+can also write a Parquet dataset with `--parquet-dir NEW_DIR`. On Linux,
+preview-2 covers CPU Vina or Vinardo grid search followed by full-archive
+`--refine-direct rescore --refine-scoring ferrum-s0`. It retains separate
+search and final score identities and independently replays S0 in FP64.
+Use the full retained archive without `--refine-top-k` or `--restraints-json`.
 [Result dataset](docs/result-dataset.md) · [CLI and artifacts](docs/cli-and-artifacts.md) · [CUDA kernels](kernels/README.md)
 
 ## CLI commands
@@ -84,7 +89,7 @@ can also write a Parquet dataset with `--parquet-dir NEW_DIR`.
 | `status`, `doctor` | List implemented capabilities or diagnose the runtime and optionally smoke-test CUDA. |
 | `inspect-input`, `inspect-pdbqt`, `inspect-prepared`, `atom-types` | Inspect raw records, validate the prepared molecule contract, or list atom types. |
 | `prepare-input`, `conformers`, `receptor-sidechains` | Validate preparation adapter outputs, sample prepared ligand torsions, or generate fixed-backbone receptor members. |
-| `score-complex`, `score-pair`, `minimize` | Score a prepared pose or typed atom pair, or run local minimization. |
+| `score-complex`, `score-pair`, `minimize` | Score a molecular pose or typed atom pair, or run local minimization. The opt-in `score-complex --native` prototype accepts a restricted raw input pair. |
 | `dock`, `screen` | Dock prepared complexes or screen a JSON task manifest. |
 | `inspect-results`, `validate-results`, `export` | Inspect, validate, or export single-seed Parquet results. |
 | `plan`, `demo` | Print a dry-run docking configuration or run a synthetic optimizer demonstration. |
@@ -101,6 +106,10 @@ Use `ferrumdock --help` and command help for the current options. Use
   `--backend cuda --init-sampler halton --rmsd-metric direct` with the matching
   `--search-strategy` and `--resident-csa` or `--resident-lga`. These two paths
   use Vina or Vinardo grids and the `opt00` local optimizer.
+  `dock --backend cuda --scoring ferrum-s0` uses direct S0 with a single-seed
+  host MC controller and CUDA opt00 cohorts. Explicit-start native S0 CSA and
+  LGA are opt-in Rust APIs.
+  [FerrumScore CUDA](docs/workstreams/23-native-ferrumscore-cuda.md) ·
   [CUDA population search](docs/cli-and-artifacts.md#population-diversity-on-cuda)
 - **Pockets and receptor members.** CPU `dock --pocket-set` distributes a
   declared start budget across explicit boxes, searches with Vina Monte Carlo,
@@ -108,29 +117,49 @@ Use `ferrumdock --help` and command help for the current options. Use
   `receptor-sidechains` generates
   fixed-backbone prepared receptor members from Richardson Lab rotamers
   (SC-0). Ensemble docking searches supplied receptor and ligand members.
-  [Multi-pocket docking](docs/cli-and-artifacts.md#multi-pocket-dock-on-prepared-inputs) · [Receptor members](crates/fd-cli/src/receptor_sidechains.rs)
+  In the matched-trajectory audit, reallocating starts to the primary
+  pocket recovered the missed hit for 1STP seed 45. The panel-wide contribution
+  of this mechanism remains unmeasured.
+  [Pocket allocation audit](https://github.com/eightmm/FerrumDock/pull/141) · [Multi-pocket docking](docs/cli-and-artifacts.md#multi-pocket-dock-on-prepared-inputs) · [Receptor members](crates/fd-cli/src/receptor_sidechains.rs)
 - **Scoring and refinement.** Fixed-pose Vina and Vinardo support direct and
-  grid evaluation on CPU and CUDA. AD4 supports direct evaluation on both
-  backends and reference AutoGrid maps on CPU. Experimental FerrumScore S0
-  supports direct CPU and CUDA scoring. S1 and S2 direct scoring use the CPU
+  grid evaluation on CPU and CUDA. AD4 supports direct scoring on both
+  backends, imported AutoGrid maps via a CPU scoring command and CUDA Rust
+  APIs, and native analytic-grid CUDA minimization with opt00. AD4 docking
+  and screening remain open. Experimental FerrumScore S0 supports direct
+  scoring on both backends. S0 minimization uses CPU direct mode in the CLI,
+  with direct CUDA opt00 available through Rust APIs. The CUDA pose values
+  and gradients were checked against CPU FP64. S1 and S2 direct scoring use the CPU
   and declared feature files. S2 adds pi stacking, cation–pi, and halogen
   bonding with an explicit parameter file. After Vina or Vinardo search,
   `--refine-direct rescore|minimize` runs CPU direct refinement.
   Prepared-complex `dock` also accepts `--refine-scoring ferrum-s0|ferrum-s1|ferrum-s2`
   for this stage. S2 evidence here uses synthetic, uncalibrated weights.
-  [FerrumScore](docs/ferrumscore-effdock.md) · [Ferrum refinement](docs/cli-and-artifacts.md#ferrum-refinement-artifacts)
+  [AD4 evidence](docs/workstreams/22-native-ad4-cuda.md) · [FerrumScore](docs/ferrumscore-effdock.md) · [Ferrum refinement](docs/cli-and-artifacts.md#ferrum-refinement-artifacts)
+- **Native preparation prototype.** `score-complex --native` prepares and
+  scores a restricted 3D SDF and explicit-H single-residue glycine PDB in
+  memory, using CPU direct Vina or Vinardo. Docking and screening use prepared
+  inputs. [Native preparation contract](docs/workstreams/29f-native-preparation-pipeline.md#c1-cpu-direct-prototype)
 - **Screening.** `screen` reuses receptor grids and groups compatible CUDA
-  tasks. Linux `screen --resume` starts a journaled run or recovers a matching
-  run at task boundaries. `--shard-index` and `--shard-count` select independent
+  tasks. Live resident MC checks covered mixed-width parity and preserved
+  terminal ledgers through device-budget splits and the final partial batch.
+  Admission accounts for measured retained ticket bytes. Eligible jobs can use two
+  bounded artifact writers in fresh single-device Linux CUDA runs.
+  On Linux, `screen --resume` starts a journaled run or recovers a matching run
+  at task boundaries. `--shard-index` and `--shard-count` select independent
   shards. `screen --merge-shards` verifies completed shards and publishes a
   manifest-ordered ledger.
-  [Resumable screening](docs/cli-and-artifacts.md#resumable-screening-and-independent-slurm-shards)
+  [Resident mixed-ligand checks](https://github.com/eightmm/FerrumDock/pull/130) ·
+  [Output workers](docs/output-worker.md) · [Resumable screening](docs/cli-and-artifacts.md#resumable-screening-and-independent-slurm-shards)
 - **Research search.** The CPU FP64 `search_policy_bench` example includes
   RE-BH R2 steric Hamiltonian exchange and a no-swap control, with a shared
   reference local-solve reserve. The Panel v2 results below predate R2.
   [R2 evaluation protocol](docs/cli-and-artifacts.md#steric-replica-exchange-benchmark)
 
 ## Measured search and pose recovery
+
+The consolidated results cover optimizer and batch performance, screening
+memory and publication, scorer parity and release qualification.
+[December 8 results](docs/results-summary-2026-12-08.md)
 
 Panel v2 measured CPU search on prepared holo self-redocking targets in
 native boxes at runtime revision `fd7fed5`. The protocol used a 32,768
@@ -162,13 +191,18 @@ evaluations versus 32,765 for CPU MC. Its 2.54× batch and 2.95× search ratios
 compare different amounts of work. The held-out split ran on CPU only.
 [CUDA timings and baseline caveats](benchmarks/results/search_policy_rebh_2026-12-07/RESULTS_SUMMARY.md#3-cuda-gpu-docking--direct-ferrum-s0)
 
+Paired CLI runs of small-cohort CUDA OPT02 reported exact output parity and
+1.71–1.86× and 1.82–1.83× speedups on two measured GPUs.
+[OPT02 measurements](https://github.com/eightmm/FerrumDock/pull/124)
+
 Panel v2 CUDA CSA and LGA used host controllers with batched CUDA local
 optimization. In a separate 24-target development test, native CUDA LGA was
 slower than host-controlled CUDA LGA on both devices and remains opt-in.
 Its paired direct top-1 difference was −1.88 percentage points (pointwise
-95% CI [−4.79, +0.63]). Matched-quality validation remains a gate for
-promoting the native path.
-[G04 verification](docs/workstreams/24-native-population-search-and-ensemble.md#g04-verification-2026-12-07)
+95% CI [−4.79, +0.63]). The subsequent four-target archive-update pilot
+reduced native LGA time on both tested GPUs. Host-controlled CUDA LGA
+remained faster. Matched-quality validation remains a promotion gate.
+[G04 verification](docs/workstreams/24-native-population-search-and-ensemble.md#g04-verification-2026-12-07) · [Archive-update pilot](docs/workstreams/24-native-population-search-and-ensemble.md#g04-archive-update-pilot-2026-12-08)
 
 Panel v2 compares FerrumDock search arms. Representative comparisons with
 GNINA, Vina, and Uni-Dock remain a qualification gate. A separate historical
@@ -195,5 +229,5 @@ Vina comparison covers four complexes.
 | --- | --- |
 | Run FerrumDock | [CLI and artifacts](docs/cli-and-artifacts.md) · [Prepared input](docs/prepared-input-spec.md) · [Raw preparation bridge](docs/raw-preparation-bridge.md) |
 | Understand the engine | [Architecture](docs/architecture.md) · [Pose and search](docs/search-and-pose-spec.md) · [CUDA backend](docs/cuda-backend-spec.md) |
-| Evaluate results | [Compatibility and validation](docs/compatibility-and-validation.md) · [Benchmark protocol](docs/benchmarks.md) · [Release checklist](docs/release-checklist.md) |
+| Evaluate results | [December 8 results](docs/results-summary-2026-12-08.md) · [Compatibility and validation](docs/compatibility-and-validation.md) · [Benchmark protocol](docs/benchmarks.md) · [Release checklist](docs/release-checklist.md) |
 | Follow development | [Project charter](PROJECT.md) · [Implementation backlog](docs/implementation-backlog.md) · [Full documentation index](docs/README.md) |

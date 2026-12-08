@@ -1,6 +1,7 @@
 # FerrumDock project charter and execution roadmap
 
-Updated 2026-12-08 against merged `main` at `b34c58d`. FerrumDock remains
+Updated 2026-12-08 against checkout `8969cd7` and the pocket audit merged
+on `main` at `ba2e11b`. FerrumDock remains
 experimental for prepared-input CPU and NVIDIA CUDA docking and screening.
 The December 3 CPU/CUDA verification below describes the earlier `53b663e`
 baseline. Wave O17 made Rust-authored bundled PTX the sole kernel backend, and
@@ -15,6 +16,49 @@ snapshot. [AGENTS.md](AGENTS.md), [Implementation plan](docs/implementation-plan
 
 ## Verified state — 2026-12-08
 
+- OPT02 uses an SM-count-based small-cohort block geometry. Paired CLI tests
+  reported exact output parity and 1.71–1.86× and 1.82–1.83× speedups on the
+  two measured devices. Compatible mixed-ligand resident MC gained live
+  parity and width-profile checks. The four-target LGA archive-update pilot
+  improved native search and selection on both measured devices while
+  host-controlled CUDA LGA remained faster.
+  [OPT02 evidence](https://github.com/eightmm/FerrumDock/pull/124) ·
+  [Resident mixed-ligand checks](https://github.com/eightmm/FerrumDock/pull/130) ·
+  [LGA archive update](docs/workstreams/24-native-population-search-and-ensemble.md#g04-archive-update-pilot-2026-12-08)
+- Screening admission now charges measured retained ticket bytes against an
+  operational host budget. Process RSS is measured separately. Eligible fresh
+  single-device Linux CUDA screens can overlap two artifact writers.
+  Single-seed CPU Vina/Vinardo grid search with full-archive S0 rescoring
+  writes Parquet preview-2, with separate rankings and independent CPU FP64
+  S0 replay.
+  [Measured-byte admission](https://github.com/eightmm/FerrumDock/pull/133) ·
+  [Output workers](docs/output-worker.md) · [Result dataset](docs/result-dataset.md#mixed-profile-cpu-rescore-preview)
+- FerrumScore S0 CUDA supports direct values and Cartesian gradients,
+  opt00 local solves through Rust APIs, and single-seed `dock --backend cuda --scoring ferrum-s0`
+  with host Monte Carlo and device opt00 cohorts. Explicit-start S0 CSA and
+  LGA are opt-in library APIs with CPU FP64 output replay. AD4 CUDA supports
+  native analytic grids and opt00 grid minimization. The separate imported-map
+  intermolecular comparison was within 4.30 × 10⁻⁵ kcal/mol of AutoDock 4.2.6
+  on three pinned poses. AD4 docking and screening remain open.
+  [FerrumScore CUDA](docs/workstreams/23-native-ferrumscore-cuda.md) ·
+  [AD4 CUDA](docs/workstreams/22-native-ad4-cuda.md)
+- The `score-complex --native` prototype covers CPU direct Vina/Vinardo
+  on restricted 3D SDF and explicit-H single-residue glycine PDB inputs.
+  For 1STP seed 45, the pocket audit recovered a hit by reallocating
+  starts to the primary pocket. The panel-wide contribution remains unmeasured.
+  [Native preparation](docs/workstreams/29f-native-preparation-pipeline.md#c1-cpu-direct-prototype) ·
+  [Merged pocket audit](https://github.com/eightmm/FerrumDock/pull/141)
+- The release capability matrix for candidate `d92e7c3` merged with 147 rows.
+  It records 19 passed,
+  one passed with the `mc_steps_per_chain` manifest defect, 64 blocked,
+  58 unrun and five unsupported. FD-013 qualification remains open.
+  [Release matrix](benchmarks/results/release-capability-evidence-d92e7c3.md) ·
+  [Release checklist](docs/release-checklist.md#release-capability-evidence) ·
+  [Consolidated results](docs/results-summary-2026-12-08.md)
+- The pinned Rust 1.85.1 build at `8969cd7` ran `status` and command help.
+  The capability rows list CUDA AD4 grid minimization and direct S0 docking.
+  The trailing `status` gaps text still lists both implementations as open.
+  [CLI capability output](crates/fd-cli/src/main.rs)
 - For prepared inputs, `dock --pocket-set` accepts explicit boxes with common
   reference ranking (MP-1), and `receptor-sidechains` generates fixed-backbone
   side-chain members (SC-0). `screen --resume` starts or recovers a matching
@@ -132,9 +176,9 @@ license, upstream README and input checksums.
 | Experimental baseline | Follow-up gates | Deferred |
 | --- | --- | --- |
 | Rigid protein receptor, ordinary flexible small molecule, explicit box and declared prepared graph | Validate selected raw preparation workflows, source mapping and chemistry profiles with pinned tools | Flexible receptor, covalent docking, generalized protein or pocket prediction |
-| CPU/CUDA Vina/Vinardo-form scoring, host MC and independent local optimizers, CPU AD4/custom pair references | Upstream per-term and derivative comparisons, validated AD4 grids/docking, measured optimizer and geometry-scaling experiments | Neural gradients and learned search |
-| Prepared single-complex docking, one/many-receptor screening, optional prefetch and output workers, static CUDA sharding | Physical multi-GPU evidence, CLI integration and validation of heterogeneous dispatch planning and candidate resident MC, bounded measured pipeline, supported packaging | UI, web service and cluster orchestration |
-| External preparation and native empirical final refinement, standalone Python preparation and comparison tools | Live chemistry bridge and engine comparator runs, versioned support and reproducible latency/throughput | Trained ML weights and model integration as separate work |
+| CPU/CUDA Vina/Vinardo-form scoring, host MC and independent local optimizers, AD4 direct and grid references, CUDA AD4 grid opt00 and CUDA direct S0 | Upstream per-term and derivative comparisons, AD4 docking and screening, measured optimizer and geometry-scaling experiments | Neural gradients and learned search |
+| Prepared single-complex docking, one/many-receptor screening, optional prefetch and output workers, measured-byte admission, mixed-ligand CUDA MC and static CUDA sharding | Physical multi-GPU evidence, broader heterogeneous resident MC and pipeline qualification, supported packaging | UI, web service and cluster orchestration |
+| External preparation, restricted native raw scoring and native empirical final refinement, standalone Python preparation and comparison tools | Live chemistry bridge and engine comparator runs, versioned support and reproducible latency/throughput | Trained ML weights and model integration as separate work |
 
 Formats describe the records the parser accepts. Chemistry profiles determine
 which molecules can be prepared, scored and docked. Metals, cofactors, waters,
@@ -187,17 +231,17 @@ execution loads the driver and JITs bundled PTX.
 [Workspace](Cargo.toml), [Lockfile](Cargo.lock), [Toolchain](rust-toolchain.toml),
 [CUDA crate](crates/fd-cuda/src/lib.rs), [Driver](crates/fd-cuda/src/driver.rs)
 
-The table records the earlier December integration evidence.
+The table records the earlier December integration evidence and historical performance figures.
 The 2026-12-08 entry above records later adoption.
 
 | Component | Integration evidence |
 | --- | --- |
 | `fd-core` | Pose, torsion kinematics and fixed chart; `apply_pose`/`project_gradient` use a stack-only fragment-tree pass (`apply_pose_reference`/`project_gradient_reference` remain the oracle and the fallback for non-finite intermediates or more than 64 torsions). PR #13 adds `geometry_metric` and a scaled-objective CPU reference. Molecular and CUDA optimizer integration remain open. [Geometry experiment](docs/geometry-aware-optimizer.md) |
 | `fd-chem` | Strict `fdmol-v1` + PDBQT import, contextual typing, provenance and `prep_adapter`. The inspection gateway accepts PDB, PDBQT, SDF V2000/V3000, mmCIF `_atom_site` and single-frame XYZ. XYZ reports `inspected-only`. [Input contract](docs/prepared-input-spec.md), [Adapter runner](crates/fd-chem/src/prep_adapter.rs) |
-| `fd-scoring` | Analytic Vina/Vinardo energy and derivatives, `grid_binning` `ReceptorCellList` accelerated, parallel/ligand-type-masked FP64 receptor grids (`grid`, `build_for_ligand_types`, `ad4_grid`), CPU AD4.2 pair scoring, CPU FP64 AD4.2 trilinear grid (`ad4_grid`, FD-014.03) and strict AutoGrid `.map` parser/evaluator (`ad4_map`, Wave M), composable CPU terms plus element radial (`ElementRadialProfile`) and feature (`ElementFeatureProfile`) profiles (`custom`), and fixed-parameter empirical scoring extensions. FD-003.04 records four crystal poses, Vinardo grid convergence and GPU 8 Å cutoff evidence. Library-only additions: experimental FerrumScore S0/S1 (`ferrum`, `ferrum_interactions`; CLI only via `score-complex --scoring ferrum-s0`, [FerrumScore](docs/ferrumscore-effdock.md)), opt-in distance `restraints` (`evaluate_*_restrained`, prepared-evaluator `with_restraints`, not exposed by the CLI) and `PreparedGridEvaluator`/`PreparedDirectEvaluator` with `GridEvalScratch`. Per-term and gradient parity, AD4 GPU grids/docking, and upstream Vina splines remain open. [Validation](docs/compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison), [Cutoff evidence](docs/compatibility-and-validation.md#93-gpu-grid-8-a-cutoff-residual-root-cause) |
+| `fd-scoring` | Analytic Vina/Vinardo energy and derivatives, `grid_binning` `ReceptorCellList` accelerated, parallel/ligand-type-masked FP64 receptor grids (`grid`, `build_for_ligand_types`, `ad4_grid`), CPU AD4.2 pair scoring, CPU FP64 AD4.2 trilinear grid (`ad4_grid`, FD-014.03) and strict AutoGrid `.map` parser/evaluator (`ad4_map`, Wave M), composable CPU terms plus element radial (`ElementRadialProfile`) and feature (`ElementFeatureProfile`) profiles (`custom`), and fixed-parameter empirical scoring extensions. FD-003.04 records four crystal poses, Vinardo grid convergence and GPU 8 Å cutoff evidence. Experimental FerrumScore S0/S1 (`ferrum`, `ferrum_interactions`), opt-in distance `restraints` (`evaluate_*_restrained`, prepared-evaluator `with_restraints`) and `PreparedGridEvaluator`/`PreparedDirectEvaluator` with `GridEvalScratch`. Per-term and gradient parity, AD4 docking and upstream Vina splines remain open. [FerrumScore](docs/ferrumscore-effdock.md), [Validation](docs/compatibility-and-validation.md#92-vinardo-127-crystal-pose-comparison), [Cutoff evidence](docs/compatibility-and-validation.md#93-gpu-grid-8-a-cutoff-residual-root-cause) |
 | `fd-optim` | CPU optimizer reference, host-controlled MC (`run_mc_search` and exact-parity batched `run_mc_search_batch`), experimental library `csa` and Wave N `lga` (`LgaConfig`, `run_lga_search`, `StrategyConfig::Lga`), candidate diversity, scheduling and streaming. FD-009 covers four complexes, seeds 42–44 and L-BFGS histories 3/5/7. BFGS+Armijo (`opt00`) remains the default. Opt-in library additions not wired into the CLI: `stratified_init` (Halton start poses), `geom_precond` (`minimize_preconditioned_bfgs`/`_lbfgs`, zero-allocation scaled objective) and an early-exit symmetry RMSD in `cluster_top_k` (`automorphism_rmsd_below`, identical greedy result). [Optimizer comparison](benchmarks/fd009_optimizer_report.md) |
 | `fd-cuda` and `kernels/` | Rust PTX CUDA driver, device grid build, `opt00`–`opt03` local solvers, shared-grid `cross_ligand` solver with identical-ligand packing, and `multi_gpu` library coverage with one live GPU and simulated 2/4-device tests. PR #12 `heterogeneous` adds checked host ranges for different ligands. Waves H–N+ add `coop_dispatch`, `resident_mc`, `mc` (`GpuMcWorkspace::init_chains_with_specs` + `ChainInitSpec` and `estimate_workspace_device_bytes`), `GridKey` kernel/PTX SHA-256 provenance (`grid_ptx_sha256`), host-only `hetero_dispatch` planning, `resource_mgr`, `async_exec`, and the historical 48-run CR-08 comparison ([report](benchmarks/cr08_rust_vs_cpp_report.md)); Wave O21 adds compatible same-grid launches spanning distinct ligand layouts. [Kernel notes](kernels/README.md), [Device search increment](docs/device-resident-search-next.md) |
-| `fd-cli` | 12 subcommands, including multi-threaded CPU/CUDA `dock` (default `dof-scaled-v1` `--mc-steps auto` / `--local-evals auto`, `--cpu-threads`, `--seeds`/`--num-seeds` with `fd-dock-multiseed-v1` and homogeneous GPU packing) and `screen` (compatible homogeneous and mixed-ligand GPU packing), `dock`/`screen --refine-direct` / `--refine-top-k`, prepared CPU evaluators in `dock`/`screen` (byte-identical outputs; whole-process CPU `dock` 3.5–15.7× faster on the four pinned complexes, [addendum](benchmarks/unidock_comparison_report.md)), manifest `pose_geometry`, multi-seed `ensemble_poses`, `score-complex --scoring ferrum-s0`, CUDA with sole Rust PTX and `rust-bundled` provenance, internal solver/kernel selection, equal and adaptive ensemble search with bounded CPU and multi-device CUDA workers, and automatic resident MC for CUDA Halton docking, explicit manifest provenance (`cuda_kernels`, `search_execution`, `rng_policy`), `prepare-input` and `score-pair --ad4`. PRs #7/#9/#11 add `--prep-prefetch`, nominal `--host-budget-mib`/`--device-budget-mib`, `--devices` and `--output-worker`. FD-008.04 records 86 CUDA and PyPI `vina 1.2.7` runs. FD-010 measurements cover the single-device per-ligand path. [CLI inventory](docs/cli-and-artifacts.md#1-current-command-surface), [Docking comparison](benchmarks/fd008_upstream_comparison.md), [Screening report](benchmarks/fd010_screening_report.md) |
+| `fd-cli` | Includes multi-threaded CPU/CUDA `dock` (default `dof-scaled-v1` `--mc-steps auto` / `--local-evals auto`, `--cpu-threads`, `--seeds`/`--num-seeds` with `fd-dock-multiseed-v1` and homogeneous GPU packing) and `screen` (compatible homogeneous and mixed-ligand GPU packing), `dock`/`screen --refine-direct` / `--refine-top-k`, prepared CPU evaluators in `dock`/`screen` (byte-identical outputs; whole-process CPU `dock` 3.5–15.7× faster on the four pinned complexes, [addendum](benchmarks/unidock_comparison_report.md)), manifest `pose_geometry`, multi-seed `ensemble_poses`, `score-complex --scoring ferrum-s0`, CUDA with sole Rust PTX and `rust-bundled` provenance, internal solver/kernel selection, equal and adaptive ensemble search with bounded CPU and multi-device CUDA workers, and automatic resident MC for CUDA Halton docking, explicit manifest provenance (`cuda_kernels`, `search_execution`, `rng_policy`), `prepare-input` and `score-pair --ad4`. PRs #7/#9/#11 introduced `--prep-prefetch`, scheduler memory budgets, `--devices` and `--output-worker`. FD-008.04 records 86 CUDA and PyPI `vina 1.2.7` runs. FD-010 measurements cover the single-device per-ligand path. [CLI inventory](docs/cli-and-artifacts.md#1-current-command-surface), [Docking comparison](benchmarks/fd008_upstream_comparison.md), [Screening report](benchmarks/fd010_screening_report.md) |
 | Optional Python tools | PR #8 `tools/prepare_input.py` uses pinned RDKit/Meeko for selected PDB, SDF and SMILES. Its standalone CLI differs from the Rust adapter protocol. PR #10 `benchmarks/compare_engines.py` records prepared single-complex latency against local FerrumDock and optional GNINA/Uni-Dock binaries. Policy tests run without external packages. Live pinned bridge and external comparator runs remain pending. [Preparation bridge](docs/raw-preparation-bridge.md), [Benchmark runner](docs/external-benchmark-runner.md) |
 
 Wave H–N also integrate tested library and tool components at this revision;
@@ -315,16 +359,16 @@ detailed backlog and preserve revision-specific benchmark reports.
 | FD-009 optimizer | Expand the L-BFGS budget study and integrate the geometry metric into the CPU molecular reference for an isolated ablation | Fixed-chart derivatives and budgets, matched-start and matched-quality comparisons before default changes |
 | FD-014/013 | Validate additional scorer/device combinations, package an approved subset and complete native empirical profiles | Profile-specific typing and derivatives, reproducible installation, license and notices, validated score IDs/units/direction; CUDA support matrix |
 
-Open documentation drafts track the following gates against the merged baseline.
+Documentation drafts track the following gates against the merged baseline.
 
 | Draft | Next gate |
 | --- | --- |
 | [#110](https://github.com/eightmm/FerrumDock/pull/110) | Complete the matched R2 exchange ablation with charged cross-objective evaluations and held-out evidence before search-policy promotion. |
-| [#111](https://github.com/eightmm/FerrumDock/pull/111) | Close the CUDA S0 pose-gradient, minimization and docking slice against CPU FP64, then qualify S1 and S2. |
-| [#112](https://github.com/eightmm/FerrumDock/pull/112) | Add AD4 CUDA grid pose gradients and opt00 minimization before docking, and extend pinned upstream classical scorer parity. |
+| [#111](https://github.com/eightmm/FerrumDock/pull/111) | Broaden CUDA S0 cohort and population qualification, then qualify S1 and S2. |
+| [#112](https://github.com/eightmm/FerrumDock/pull/112) | Extend AD4 CUDA from analytic-grid opt00 minimization to docking and broaden pinned classical scorer parity. |
 | [#113](https://github.com/eightmm/FerrumDock/pull/113) | Profile registers, occupancy and data movement under matched work, then qualify resident mixed-ligand dispatch and bounded completion. |
-| [#114](https://github.com/eightmm/FerrumDock/pull/114) | Preserve mixed-profile scientific identities, then extend the canonical Parquet sink and recovery to screen and ensemble outputs. |
-| [#115](https://github.com/eightmm/FerrumDock/pull/115) | Wire admitted native chemistry into docking with preserved atom identity, then qualify conformer generation and the path without an external bridge. |
+| [#114](https://github.com/eightmm/FerrumDock/pull/114) | Extend mixed-profile Parquet beyond the CPU S0 rescore preview to screen and ensemble outputs and recovery. |
+| [#115](https://github.com/eightmm/FerrumDock/pull/115) | Broaden the restricted raw scoring prototype and qualify native conformer generation and docking with preserved atom identity. |
 | [#116](https://github.com/eightmm/FerrumDock/pull/116) | Compare pocket and ensemble allocation at fixed budgets before joint side-chain refinement, starting with the CPU gradient and common ranking reference. |
 | [#117](https://github.com/eightmm/FerrumDock/pull/117) | Qualify representative docking, pinned external comparisons, capability evidence and clean-machine portable release gates. |
 
