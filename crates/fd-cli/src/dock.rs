@@ -2,6 +2,7 @@
 //! minimization docking wired directly to [`fd_optim::mc_search`] and
 //! [`fd_optim::rmsd`], with atomic run-directory output.
 
+mod candidate_audit;
 mod ferrum_refine;
 mod ferrum_search;
 mod pockets;
@@ -1959,6 +1960,7 @@ impl PreconditionKind {
 /// manifests, `config_sha256` and results identical to a run without them.
 #[derive(Clone, Default)]
 pub(crate) struct SearchOptIns {
+    pub(crate) audit_resident_candidates: bool,
     pub(crate) ferrum_refine: Option<ferrum_refine::Request>,
     pub(crate) parquet_dir: Option<PathBuf>,
     pub(crate) restraints: Option<std::sync::Arc<RestraintsFile>>,
@@ -5822,7 +5824,7 @@ impl PreparedDock {
                     let slice = &final_result.chains[t_idx * num_chains..(t_idx + 1) * num_chains];
                     let accounting = resident_accounting(slice);
                     let candidates = match task.prepared.measure_resident_candidates(|| {
-                        cluster_top_k(
+                        let kept = cluster_top_k(
                             &slot.pools[t_idx],
                             &ClusteringConfig {
                                 rmsd_cutoff: tcfg.archive_rmsd_cutoff,
@@ -5830,7 +5832,11 @@ impl PreparedDock {
                                 energy_window: tcfg.energy_window,
                                 metric: tcfg.rmsd_metric.clone(),
                             },
-                        )
+                        )?;
+                        if task.prepared.cfg.opt_ins.audit_resident_candidates {
+                            candidate_audit::finish(tcfg, &kept)?;
+                        }
+                        Ok::<_, SearchError>(kept)
                     }) {
                         Ok(candidates) => candidates,
                         Err(e) => {
@@ -6993,10 +6999,12 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     {
         return ferrum_search::run(args);
     }
-    if let Some(mode) = args
-        .iter()
-        .find(|arg| matches!(arg.as_str(), "--resident-csa" | "--resident-lga"))
-    {
+    if let Some(mode) = args.iter().find(|arg| {
+        matches!(
+            arg.as_str(),
+            "--resident-csa" | "--resident-lga" | candidate_audit::FLAG
+        )
+    }) {
         if args.iter().any(|arg| arg == "--pocket-set") || crate::ensemble_dock::requested(args) {
             return Err(usage_err(format!(
                 "{mode} requires one prepared receptor and ligand"
@@ -7036,6 +7044,9 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     }
 
     let prepared = PreparedDock::prepare(&cfg)?;
+    if cfg.opt_ins.audit_resident_candidates {
+        candidate_audit::header(&prepared).map_err(exec_err)?;
+    }
     let grid = DockGrid::build_for_dock(&prepared, session.as_ref())?;
     let run = prepared.search(&grid, session.as_ref(), grid.charge)?;
     let grid_cache = "not-applicable";
@@ -7754,6 +7765,7 @@ fn parse_search_opt_ins(
         None => None,
     };
     Ok(SearchOptIns {
+        audit_resident_candidates: false,
         ferrum_refine: None,
         parquet_dir: None,
         device_diversity: false,
@@ -7810,6 +7822,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         "--spacing",
     ];
     let switches = [
+        candidate_audit::FLAG,
         "--overwrite",
         "--resident-mc",
         "--resident-csa",
@@ -8130,6 +8143,24 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         "--local-evals",
         BudgetValue::Auto,
     )?;
+    opt_ins.audit_resident_candidates = flag_set.contains(candidate_audit::FLAG);
+    if opt_ins.audit_resident_candidates
+        && !(backend == BackendKind::Cuda
+            && flag_set.contains("--resident-mc")
+            && search_strategy == SearchStrategyKind::Mc
+            && rmsd_metric == RmsdMetricKind::Direct
+            && scoring == ScoringKind::Vina
+            && refine_direct == RefineDirectMode::None
+            && optimizer == OptimizerVariant::Opt00Bfgs
+            && init_sampler == InitSamplerKind::Random
+            && seeds.len() == 1
+            && exhaustiveness == 128
+            && mc_steps == BudgetValue::Explicit(30)
+            && local_evals == BudgetValue::Explicit(128)
+            && num_modes == 9)
+    {
+        return Err(usage_err("--audit-resident-mc-candidates requires single-seed CUDA --resident-mc, direct RMSD, Vina opt00, random starts, no refinement, 128 chains, 30 steps, 128 local evaluations and 9 modes"));
+    }
     let cpu_budget = parse_cpu_thread_budget(values.get("--cpu-threads"))?;
 
     let spacing = match values.get("--spacing") {
@@ -8183,7 +8214,8 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
             local_evals,
             cpu_budget,
             optimizer,
-            auto_optimizer: !values.contains_key("--optimizer"),
+            auto_optimizer: !values.contains_key("--optimizer")
+                && !opt_ins.audit_resident_candidates,
             scoring,
             spacing,
             overwrite: flag_set.contains("--overwrite"),
@@ -8391,6 +8423,7 @@ fn extract_resident_chunk_candidates(
             .as_ref()
             .map(|_| Instant::now());
         let tcfg = task.config;
+        let previous_len = pools[t_idx].len();
         let slice = &chains[t_idx * num_chains..(t_idx + 1) * num_chains];
         for (chain_id, snapshot) in slice.iter().enumerate() {
             let st = &snapshot.state;
@@ -8515,6 +8548,9 @@ fn extract_resident_chunk_candidates(
             }
             prev_accepts[t_idx][chain_id] = st.proposals_accepted_mc;
         }
+        if task.prepared.cfg.opt_ins.audit_resident_candidates {
+            candidate_audit::ingress(&pools[t_idx][previous_len..])?;
+        }
         if pools[t_idx].len() > tcfg.archive_capacity {
             let selected = cluster_top_k(
                 &pools[t_idx],
@@ -8529,6 +8565,9 @@ fn extract_resident_chunk_candidates(
             pools[t_idx] = selected?;
         } else {
             task.prepared.record_resident_candidates(started);
+        }
+        if task.prepared.cfg.opt_ins.audit_resident_candidates {
+            candidate_audit::chunk(chunk_steps, &pools[t_idx])?;
         }
     }
     Ok(())
@@ -11785,6 +11824,49 @@ mod tests {
     }
 
     #[test]
+    fn candidate_audit_requires_its_bounded_single_seed_resident_configuration() {
+        let mut args = base_args(&[
+            "--backend",
+            "cuda",
+            "--resident-mc",
+            "--exhaustiveness",
+            "128",
+            "--mc-steps",
+            "30",
+            "--local-evals",
+            "128",
+        ]);
+        assert!(
+            !parse_dock_args(&args)
+                .unwrap()
+                .opt_ins
+                .audit_resident_candidates
+        );
+        args.push(candidate_audit::FLAG.to_owned());
+        let audited = parse_dock_args(&args).unwrap();
+        assert!(audited.opt_ins.audit_resident_candidates);
+        let max_torsions = MAX_BFGS_DIMENSION - 6;
+        assert_eq!(
+            audited.optimizer_for_ligand(max_torsions).unwrap(),
+            OptimizerVariant::Opt00Bfgs
+        );
+        assert!(audited.optimizer_for_ligand(max_torsions + 1).is_err());
+        for extra in [
+            ["--num-seeds", "2"],
+            ["--rmsd-metric", "symmetry"],
+            ["--num-modes", "65"],
+            ["--refine-direct", "rescore"],
+            ["--scoring", "vinardo"],
+        ] {
+            let mut invalid = args.clone();
+            invalid.extend(extra.map(str::to_owned));
+            assert_eq!(parse_dock_args(&invalid).err().unwrap().0, 2);
+        }
+        args.retain(|arg| arg != "--resident-mc");
+        assert_eq!(parse_dock_args(&args).err().unwrap().0, 2);
+    }
+
+    #[test]
     fn extract_resident_chunk_candidates_dedups_best_and_bounds_pool() {
         let mut cfg = parse_dock_args(&[
             "--receptor".into(),
@@ -11871,6 +11953,51 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pools[0].len(), 2);
+        {
+            use crate::json_min::{
+                into_object, take, take_number, take_serial, take_string, Parser, Value,
+            };
+            let mut bytes = Vec::new();
+            candidate_audit::write_ingress(&mut bytes, &pools[0]).unwrap();
+            let text = String::from_utf8(bytes).unwrap();
+            assert_eq!(text.lines().count(), 2);
+            for (line, candidate) in text.lines().zip(&pools[0]) {
+                let json = line.strip_prefix("FD_RESIDENT_MC_AUDIT\t").unwrap();
+                let mut fields =
+                    into_object(Parser::new(json).parse_document().unwrap(), "ingress").unwrap();
+                assert_eq!(take_string(&mut fields, "kind").unwrap(), "candidate");
+                assert_eq!(
+                    u64::from(take_serial(&mut fields, "id").unwrap()),
+                    candidate.candidate_id
+                );
+                assert_eq!(
+                    take_serial(&mut fields, "chain_id").unwrap() as usize,
+                    candidate.chain_id
+                );
+                assert_eq!(
+                    take_serial(&mut fields, "proposal_index").unwrap() as usize,
+                    candidate.proposal_index
+                );
+                assert_eq!(
+                    take_number(&mut fields, "objective").unwrap(),
+                    candidate.sort_energy()
+                );
+                let Value::Array(coords) = take(&mut fields, "heavy_coords").unwrap() else {
+                    panic!("expected heavy coordinates");
+                };
+                assert_eq!(coords.len(), candidate.heavy_coords.len());
+                for (xyz, point) in coords.iter().zip(&candidate.heavy_coords) {
+                    let Value::Array(values) = xyz else {
+                        panic!("expected position");
+                    };
+                    let [Value::Number(x), Value::Number(y), Value::Number(z)] = values.as_slice()
+                    else {
+                        panic!("expected three coordinates");
+                    };
+                    assert_eq!([*x, *y, *z], [point.x, point.y, point.z]);
+                }
+            }
+        }
 
         // Chunk 2 (32 steps): unchanged best_key must NOT duplicate best_pose,
         // and multi-step chunk (> 1) must NOT push cur_pose even if accepted grew.
