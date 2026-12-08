@@ -25,9 +25,11 @@ use crate::mc_search::{
     SearchAccounting, SearchBoxBounds, SearchConfig, SearchError, SearchStopReason,
 };
 use crate::rmsd::{
-    cluster_top_k, compute_rmsd, ClusteringConfig, DiversePoseCandidate, RmsdMetric,
+    cluster_top_k, compute_rmsd, direct_rmsd, ordinary_rmsd_coords, ClusteringConfig,
+    DiversePoseCandidate, RmsdMetric, ValidatedAutomorphismGroup,
 };
 use fd_core::{wrap_angle_pi, EvalError, Pose, UnitQuaternion, Vec3};
+use std::borrow::Cow;
 use std::f64::consts::PI;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -168,7 +170,38 @@ pub struct CsaBank {
     members: Vec<CandidatePose>,
     used: Vec<bool>,
     capacity: usize,
-    metric: RmsdMetric,
+    distance: BankDistance,
+    // A false value conservatively disables energy-only rejection for the
+    // lifetime of the bank. Invalid/overflowing RMSD pairs must still error.
+    ordinary_members: bool,
+}
+
+#[derive(Clone, Debug)]
+enum BankDistance {
+    Direct,
+    Symmetric(ValidatedAutomorphismGroup),
+    // Preserve offer()'s original validation order, including the first
+    // insertion (which does not compare a pair).
+    Invalid(RmsdMetric),
+}
+
+impl BankDistance {
+    fn below(&self, a: &[Vec3], b: &[Vec3], cutoff: f64) -> Result<Option<f64>, SearchError> {
+        let r = match self {
+            Self::Direct => direct_rmsd(a, b)?,
+            Self::Symmetric(group) => return Ok(group.rmsd_below(a, b, cutoff)?),
+            Self::Invalid(metric) => compute_rmsd(a, b, metric)?.rmsd_angstrom,
+        };
+        Ok((r < cutoff).then_some(r))
+    }
+
+    fn accepts_length(&self, n: usize) -> bool {
+        match self {
+            Self::Direct => n > 0,
+            Self::Symmetric(group) => group.atom_count() == n,
+            Self::Invalid(_) => false,
+        }
+    }
 }
 
 pub(crate) fn energy_order(a: &CandidatePose, b: &CandidatePose) -> std::cmp::Ordering {
@@ -188,7 +221,14 @@ impl CsaBank {
             members: Vec::new(),
             used: Vec::new(),
             capacity,
-            metric,
+            distance: match metric {
+                RmsdMetric::DirectAtomOrder => BankDistance::Direct,
+                RmsdMetric::SymmetryAware(ref group) => match group.to_validated() {
+                    Ok(g) => BankDistance::Symmetric(g),
+                    Err(_) => BankDistance::Invalid(metric),
+                },
+            },
+            ordinary_members: true,
         })
     }
 
@@ -212,6 +252,22 @@ impl CsaBank {
         candidate: CandidatePose,
         d_cut: f64,
     ) -> Result<BankDecision, SearchError> {
+        self.offer_candidate(Cow::Owned(candidate), d_cut)
+    }
+
+    pub(crate) fn offer_borrowed(
+        &mut self,
+        candidate: &CandidatePose,
+        d_cut: f64,
+    ) -> Result<BankDecision, SearchError> {
+        self.offer_candidate(Cow::Borrowed(candidate), d_cut)
+    }
+
+    fn offer_candidate(
+        &mut self,
+        candidate: Cow<'_, CandidatePose>,
+        d_cut: f64,
+    ) -> Result<BankDecision, SearchError> {
         if !d_cut.is_finite() || d_cut <= 0.0 {
             return Err(SearchError::InvalidConfig(
                 "CSA d_cut must be finite and positive",
@@ -222,31 +278,62 @@ impl CsaBank {
                 "CSA candidate energy",
             )));
         }
-        if self.members.len() < self.capacity {
-            // While filling, a near-duplicate still goes through the nearest rule.
-            if let Some((idx, rmsd)) = self.nearest(&candidate)? {
-                if rmsd < d_cut {
-                    return Ok(self.replace_if_lower(idx, candidate, rmsd));
-                }
-            }
-            self.members.push(candidate);
-            self.used.push(false);
-            return Ok(BankDecision::Inserted);
+        let coords = &candidate.heavy_coords;
+        // This bound guarantees finite differences, squared norms and their
+        // sum even for usize::MAX atoms. For unusual inputs, run the original
+        // checked RMSD path so malformed or overflowing data keep their errors.
+        let ordinary = self.ordinary_members
+            && self.distance.accepts_length(coords.len())
+            && self
+                .members
+                .first()
+                .is_none_or(|m| m.heavy_coords.len() == coords.len())
+            && ordinary_rmsd_coords(coords);
+        let worst = (self.members.len() == self.capacity).then(|| {
+            (0..self.members.len())
+                .max_by(|&i, &j| energy_order(&self.members[i], &self.members[j]))
+                .expect("positive capacity")
+        });
+        if ordinary && worst.is_some_and(|i| !energy_order(&candidate, &self.members[i]).is_lt()) {
+            // The offer cannot beat the global worst, hence cannot replace
+            // its nearest member either.
+            return Ok(BankDecision::Rejected);
         }
-        if let Some((idx, rmsd)) = self.nearest(&candidate)? {
-            if rmsd < d_cut {
-                return Ok(self.replace_if_lower(idx, candidate, rmsd));
+
+        let mut threshold = d_cut;
+        let mut nearest = None;
+        for (slot, member) in self.members.iter().enumerate() {
+            if let Some(rmsd) = self
+                .distance
+                .below(&member.heavy_coords, coords, threshold)?
+            {
+                // Strict comparison keeps the lowest slot when distances tie.
+                threshold = rmsd;
+                nearest = Some(slot);
             }
         }
-        let worst = (0..self.members.len())
-            .max_by(|&i, &j| energy_order(&self.members[i], &self.members[j]))
-            .expect("bank is full and non-empty");
-        if energy_order(&candidate, &self.members[worst]).is_lt() {
-            self.members[worst] = candidate;
-            self.used[worst] = false;
-            Ok(BankDecision::ReplacedWorst)
+        let (replace, decision) = match nearest {
+            Some(slot) => (
+                Some(slot),
+                BankDecision::ReplacedNearest {
+                    rmsd_angstrom: threshold,
+                },
+            ),
+            None => (worst, BankDecision::ReplacedWorst),
+        };
+        if let Some(slot) = replace {
+            if !energy_order(&candidate, &self.members[slot]).is_lt() {
+                return Ok(BankDecision::Rejected);
+            }
+            self.members[slot] = candidate.into_owned();
+            self.used[slot] = false;
+            self.ordinary_members &= ordinary;
+            Ok(decision)
         } else {
-            Ok(BankDecision::Rejected)
+            self.members.push(candidate.into_owned());
+            self.used.push(false);
+            self.ordinary_members &= ordinary;
+            Ok(BankDecision::Inserted)
         }
     }
 
@@ -261,7 +348,7 @@ impl CsaBank {
         }
         let selector = evaluator
             .population_diversity()
-            .filter(|_| matches!(self.metric, RmsdMetric::DirectAtomOrder));
+            .filter(|_| matches!(self.distance, BankDistance::Direct));
         let Some(selector) = selector else {
             let mut accepted = 0;
             for candidate in offers {
@@ -283,6 +370,9 @@ impl CsaBank {
         let mut accepted = 0;
         for (candidate, update) in offers.into_iter().zip(decisions) {
             if let Some(slot) = update {
+                // Membership comes from a device selector; the host has not
+                // certified its coordinates for the energy-only shortcut.
+                self.ordinary_members = false;
                 if slot == self.members.len() && slot < self.capacity {
                     self.members.push(candidate);
                     self.used.push(false);
@@ -296,35 +386,6 @@ impl CsaBank {
             }
         }
         Ok(accepted)
-    }
-
-    fn replace_if_lower(
-        &mut self,
-        idx: usize,
-        candidate: CandidatePose,
-        rmsd: f64,
-    ) -> BankDecision {
-        if energy_order(&candidate, &self.members[idx]).is_lt() {
-            self.members[idx] = candidate;
-            self.used[idx] = false;
-            BankDecision::ReplacedNearest {
-                rmsd_angstrom: rmsd,
-            }
-        } else {
-            BankDecision::Rejected
-        }
-    }
-
-    fn nearest(&self, c: &CandidatePose) -> Result<Option<(usize, f64)>, SearchError> {
-        let mut best: Option<(usize, f64)> = None;
-        for (i, m) in self.members.iter().enumerate() {
-            let r = compute_rmsd(&m.heavy_coords, &c.heavy_coords, &self.metric)?.rmsd_angstrom;
-            // Strict `<` keeps the lowest index on ties: deterministic.
-            if best.is_none_or(|(_, br)| r < br) {
-                best = Some((i, r));
-            }
-        }
-        Ok(best)
     }
 
     /// Pick up to `count` unused members as seeds and mark them used. When no
