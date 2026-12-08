@@ -20,18 +20,23 @@ pub(crate) fn pack_molecules<T, U>(
         sites
             .iter()
             .map(|site| {
-                let d = position(site) - origin;
-                let xyz = [d.x as f32, d.y as f32, d.z as f32];
-                if !xyz.iter().all(|v| v.is_finite()) {
-                    return Err(CudaError::InvalidInput(
-                        "molecular coordinate exceeds finite local FP32 range",
-                    ));
-                }
+                let xyz = local_position(position(site), origin)?;
                 pack_site(site, xyz)
             })
             .collect::<Result<Vec<U>, _>>()
     };
     Ok((pack(receptor)?, pack(ligand)?))
+}
+
+pub(crate) fn local_position(position: Vec3, origin: Vec3) -> Result<[f32; 3], CudaError> {
+    let d = position - origin;
+    let xyz = [d.x as f32, d.y as f32, d.z as f32];
+    if !xyz.iter().all(|v| v.is_finite()) {
+        return Err(CudaError::InvalidInput(
+            "molecular coordinate exceeds finite local FP32 range",
+        ));
+    }
+    Ok(xyz)
 }
 
 /// Build two directed neighbor lists from each unique undirected input edge.

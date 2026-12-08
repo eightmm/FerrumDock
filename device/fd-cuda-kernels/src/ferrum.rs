@@ -1,6 +1,6 @@
 //! Fixed-parameter FerrumScore S0 physical terms and ligand Cartesian derivatives.
 use super::abi::{FD_PAIR_NONFINITE, FD_PAIR_SINGULAR};
-use super::ferrum_abi::{AtomResult, Neighbor, Site};
+use super::ferrum_abi::{AtomResult, Neighbor, PoseConfig, PoseRow, Site};
 use super::{exp_f32_ptx, local_opt};
 use cuda_device::{float, kernel, thread};
 
@@ -22,7 +22,7 @@ fn quintic(r: f32, on: f32, off: f32) -> (f32, f32) {
 }
 
 #[inline(always)]
-fn add_pair<const INTER: bool>(
+fn add_pair<const INTER: bool, const GRAD: bool>(
     a: Site,
     b: Site,
     scale: f32,
@@ -52,7 +52,10 @@ fn add_pair<const INTER: bool>(
     let rep = depth * ratio6 * ratio6;
     let att = -2.0 * depth * ratio6;
     let (s, ds) = quintic(r, 6.0, 8.0);
-    let mut derivative = ds * (rep + att) - s * r / softened * (12.0 * rep + 6.0 * att);
+    let mut derivative = 0.0;
+    if GRAD {
+        derivative = ds * (rep + att) - s * r / softened * (12.0 * rep + 6.0 * att);
+    }
     if owns_energy {
         let index = if INTER { 0 } else { 3 };
         sum.terms[index] += s * rep;
@@ -65,19 +68,24 @@ fn add_pair<const INTER: bool>(
             let e = exp_f32_ptx(-z.abs());
             let penetration =
                 0.1 * (z.max(0.0) + core::f32::consts::LN_2 * float::lg2_approx_f32(1.0 + e));
-            let sigmoid = if z >= 0.0 {
-                1.0 / (1.0 + e)
-            } else {
-                e / (1.0 + e)
-            };
             let (b, db) = quintic(r, safe, safe + 0.5);
             sum.terms[2] += 10.0 * penetration * penetration * b;
-            derivative += 10.0 * penetration * penetration * db - 20.0 * penetration * sigmoid * b;
+            if GRAD {
+                let sigmoid = if z >= 0.0 {
+                    1.0 / (1.0 + e)
+                } else {
+                    e / (1.0 + e)
+                };
+                derivative +=
+                    10.0 * penetration * penetration * db - 20.0 * penetration * sigmoid * b;
+            }
         }
     }
-    sum.gradient[0] += dx * (derivative / r);
-    sum.gradient[1] += dy * (derivative / r);
-    sum.gradient[2] += dz * (derivative / r);
+    if GRAD {
+        sum.gradient[0] += dx * (derivative / r);
+        sum.gradient[1] += dy * (derivative / r);
+        sum.gradient[2] += dz * (derivative / r);
+    }
 }
 
 /// One 128-thread block computes one ligand atom's energy contribution and
@@ -101,17 +109,35 @@ pub unsafe fn fd_ferrum_s0_atoms_f32(
     if i >= ligand_count as usize {
         return;
     }
+    let sum = unsafe {
+        physical_row::<true>(receptor, ligand, offsets, neighbors, *receptor_count, i, i)
+    };
+    if thread::threadIdx_x() == 0 {
+        unsafe { *outputs.add(i) = sum };
+    }
+}
+
+#[inline(always)]
+unsafe fn physical_row<const GRAD: bool>(
+    receptor: *const Site,
+    ligand: *const Site,
+    offsets: *const u32,
+    neighbors: *const Neighbor,
+    count: u32,
+    q: usize,
+    i: usize,
+) -> AtomResult {
     let lane = thread::threadIdx_x() as usize;
-    let a = unsafe { *ligand.add(i) };
+    let a = unsafe { *ligand.add(q) };
     let mut sum = AtomResult {
         terms: [0.0; 5],
         gradient: [0.0; 3],
         status: 0,
     };
     let mut j = lane;
-    let count = unsafe { *receptor_count } as usize;
+    let count = count as usize;
     while j < count {
-        add_pair::<true>(a, unsafe { *receptor.add(j) }, 1.0, true, &mut sum);
+        add_pair::<true, GRAD>(a, unsafe { *receptor.add(j) }, 1.0, true, &mut sum);
         j += 128;
     }
     let end = unsafe { *offsets.add(i + 1) } as usize;
@@ -119,9 +145,9 @@ pub unsafe fn fd_ferrum_s0_atoms_f32(
     while j < end {
         let edge = unsafe { *neighbors.add(j) };
         let other = edge.atom as usize;
-        add_pair::<false>(
+        add_pair::<false, GRAD>(
             a,
-            unsafe { *ligand.add(other) },
+            unsafe { *ligand.add(q - i + other) },
             edge.scale,
             i < other,
             &mut sum,
@@ -134,14 +160,96 @@ pub unsafe fn fd_ferrum_s0_atoms_f32(
         term += 1;
     }
     let mut axis = 0;
-    while axis < 3 {
+    while GRAD && axis < 3 {
         sum.gradient[axis] = local_opt::group_reduce::<true, false>(sum.gradient[axis]);
         axis += 1;
     }
     let singular = local_opt::group_any::<true>((sum.status & FD_PAIR_SINGULAR) != 0);
     let nonfinite = local_opt::group_any::<true>((sum.status & FD_PAIR_NONFINITE) != 0);
     sum.status = u32::from(singular) * FD_PAIR_SINGULAR | u32::from(nonfinite) * FD_PAIR_NONFINITE;
-    if lane == 0 {
-        unsafe { *outputs.add(i) = sum };
+    sum
+}
+
+#[inline(always)]
+unsafe fn pose_row<const GRAD: bool>(
+    receptor: *const Site,
+    ligand: *const Site,
+    offsets: *const u32,
+    neighbors: *const Neighbor,
+    config: *const PoseConfig,
+    outputs: *mut PoseRow,
+    rows: u32,
+) {
+    let q = thread::blockIdx_x() as usize;
+    if q >= rows as usize {
+        return;
     }
+    let config = unsafe { *config };
+    let i = q % config.atoms as usize;
+    let physical = unsafe {
+        physical_row::<GRAD>(
+            receptor,
+            ligand,
+            offsets,
+            neighbors,
+            config.receptor_count,
+            q,
+            i,
+        )
+    };
+    if thread::threadIdx_x() == 0 {
+        let mut row = PoseRow {
+            physical,
+            penalty: 0.0,
+            box_gradient: [0.0; 3],
+        };
+        if config.stiffness > 0.0 {
+            let position = unsafe { (*ligand.add(q)).position };
+            let mut axis = 0;
+            while axis < 3 {
+                let x = position[axis];
+                let d = x - x.max(config.low[axis]).min(config.high[axis]);
+                row.penalty += 0.5 * config.stiffness * d * d;
+                if GRAD {
+                    row.box_gradient[axis] = config.stiffness * d;
+                }
+                axis += 1;
+            }
+        }
+        unsafe {
+            *outputs.add(q) = row;
+        }
+    }
+}
+
+/// # Safety
+/// Host checks the pose-major spans, CSR, configuration and output capacity.
+/// All device buffers remain live through stream completion.
+#[kernel]
+pub unsafe fn fd_ferrum_s0_pose_values_f32(
+    receptor: *const Site,
+    ligand: *const Site,
+    offsets: *const u32,
+    neighbors: *const Neighbor,
+    config: *const PoseConfig,
+    outputs: *mut PoseRow,
+    rows: u32,
+) {
+    unsafe { pose_row::<false>(receptor, ligand, offsets, neighbors, config, outputs, rows) }
+}
+
+/// # Safety
+/// Host checks the pose-major spans, CSR, configuration and output capacity.
+/// All device buffers remain live through stream completion.
+#[kernel]
+pub unsafe fn fd_ferrum_s0_pose_gradients_f32(
+    receptor: *const Site,
+    ligand: *const Site,
+    offsets: *const u32,
+    neighbors: *const Neighbor,
+    config: *const PoseConfig,
+    outputs: *mut PoseRow,
+    rows: u32,
+) {
+    unsafe { pose_row::<true>(receptor, ligand, offsets, neighbors, config, outputs, rows) }
 }

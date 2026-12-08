@@ -2073,6 +2073,8 @@ mod linux {
         crate::ferrum::abi::Site,
         crate::ferrum::abi::Neighbor,
         crate::ferrum::abi::AtomResult,
+        crate::ferrum::abi::PoseConfig,
+        crate::ferrum::abi::PoseRow,
         crate::FdGridHeaderF32,
         crate::FdLigandAtomTemplateF32,
         crate::FdIntraPairU32,
@@ -2119,28 +2121,91 @@ mod linux {
         edges: &[crate::ferrum::abi::Neighbor],
         params: S::Parameters,
     ) -> Result<Vec<S::Row>, CudaError> {
+        if receptor.is_empty() || S::receptor_count(params) != receptor.len() {
+            return Err(CudaError::InvalidInput("invalid per-atom receptor count"));
+        }
+        score_rows(
+            session,
+            receptor,
+            ligand,
+            offsets,
+            edges,
+            params,
+            ligand.len(),
+            S::ENTRY,
+        )
+    }
+
+    pub(crate) fn ferrum_pose_rows(
+        session: &crate::CudaSession,
+        receptor: &[crate::ferrum::abi::Site],
+        ligand: &[crate::ferrum::abi::Site],
+        offsets: &[u32],
+        edges: &[crate::ferrum::abi::Neighbor],
+        params: crate::ferrum::abi::PoseConfig,
+        gradients: bool,
+    ) -> Result<Vec<crate::ferrum::abi::PoseRow>, CudaError> {
+        if receptor.is_empty() || receptor.len() != params.receptor_count as usize {
+            return Err(CudaError::InvalidInput("invalid pose receptor count"));
+        }
+        let entry = if gradients {
+            "fd_ferrum_s0_pose_gradients_f32"
+        } else {
+            "fd_ferrum_s0_pose_values_f32"
+        };
+        score_rows(
+            session,
+            receptor,
+            ligand,
+            offsets,
+            edges,
+            params,
+            params.atoms as usize,
+            entry,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score_rows<S: CudaValue, P: CudaValue, R: CudaValue + Default>(
+        session: &crate::CudaSession,
+        receptor: &[S],
+        ligand: &[S],
+        offsets: &[u32],
+        edges: &[crate::ferrum::abi::Neighbor],
+        params: P,
+        atoms: usize,
+        entry: &str,
+    ) -> Result<Vec<R>, CudaError> {
         let count = u32::try_from(ligand.len())
-            .map_err(|_| CudaError::InvalidInput("ligand length exceeds u32"))?;
+            .map_err(|_| CudaError::InvalidInput("row count exceeds u32"))?;
         if count == 0
-            || receptor.is_empty()
-            || S::receptor_count(params) != receptor.len()
-            || offsets.len() != ligand.len() + 1
+            || atoms == 0
+            || ligand.len() % atoms != 0
+            || atoms.checked_add(1) != Some(offsets.len())
             || offsets.first() != Some(&0)
             || offsets.last().map(|&v| v as usize) != Some(edges.len())
             || offsets.windows(2).any(|w| w[0] > w[1])
-            || edges.iter().any(|e| e.atom >= count)
+            || edges.iter().any(|e| e.atom as usize >= atoms)
         {
             return Err(CudaError::InvalidInput("invalid per-atom scoring spans"));
         }
         let ctx = &session.context;
+        ctx.launch_limits.check(count, 1, 128, 0)?;
+        ligand
+            .len()
+            .checked_mul(mem::size_of::<R>())
+            .filter(|&n| n <= isize::MAX as usize)
+            .ok_or(CudaError::InvalidInput(
+                "row output exceeds addressable bytes",
+            ))?;
         let stream = CudaStream::create(ctx.clone())?;
-        let function = ctx.function(S::ENTRY)?;
+        let function = ctx.function(entry)?;
         let rec = CudaBuffer::from_slice(ctx, receptor)?;
         let lig = CudaBuffer::from_slice(ctx, ligand)?;
         let starts = CudaBuffer::from_slice(ctx, offsets)?;
         let neighbors = CudaBuffer::from_slice(ctx, edges)?;
         let config = CudaBuffer::from_slice(ctx, &[params])?;
-        let output = CudaBuffer::<S::Row>::alloc(ctx.clone(), ligand.len())?;
+        let output = CudaBuffer::<R>::alloc(ctx.clone(), ligand.len())?;
         function.launch_pose_count(
             &stream,
             [
@@ -2155,7 +2220,7 @@ mod linux {
             1,
         )?;
         stream.synchronize()?;
-        let mut rows = vec![S::Row::default(); ligand.len()];
+        let mut rows = vec![R::default(); ligand.len()];
         output.copy_to_slice(&mut rows)?;
         Ok(rows)
     }
@@ -4408,8 +4473,8 @@ mod linux {
 pub use linux::CudaContext;
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 pub(crate) use linux::{
-    evaluate_atom_rows, CudaBuffer, CudaDriver, CudaEvent, CudaFunction, CudaHostPinned,
-    CudaMcKernel, CudaStream,
+    evaluate_atom_rows, ferrum_pose_rows, CudaBuffer, CudaDriver, CudaEvent, CudaFunction,
+    CudaHostPinned, CudaMcKernel, CudaStream,
 };
 
 /// Explicitly load the driver, initialize it and enumerate hardware.
