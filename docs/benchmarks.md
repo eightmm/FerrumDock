@@ -1,6 +1,6 @@
 # Correctness and performance protocol
 
-Status: protocol only; no FerrumDock CUDA or docking performance results exist. Updated 2026-12-01.
+Measured results and their scope are recorded in the [results summary](results-summary-2026-12-08.md).
 
 The component support matrix, fixture provenance and numerical gate proposals
 are in [compatibility-and-validation.md](compatibility-and-validation.md).
@@ -41,6 +41,10 @@ Do not compare default commands as if their effort and scientific behavior were 
 - **Matched quality:** time needed to reach a predeclared success criterion.
 
 A fixed-evaluation-budget experiment is useful for isolating search behavior, but it does not replace the wall-time comparison. CPU reference thread counts must always be shown. A GPU-to-single-CPU-core ratio and a GPU-to-multicore ratio are different claims.
+
+### Reproducing the development comparator stages
+
+Use the pinned workloads and executables in the [Vina/FerrumDock protocol](../benchmarks/results/external_comparator_2026-12-08/PROTOCOL.md) and [AutoDock-GPU/AutoGrid protocol](../benchmarks/results/autodock_gpu_comparator_2026-12-08/PROTOCOL.md). The former pairs `stage1.sbatch` with `run_stage1.py`. The latter uses `run_stage.sbatch`, `build_maps.py` and `run_adgpu.py`. Run `oms slurm-lint` on the relevant job scripts before submission. Check the per-stage `environment.json` receipts for execution and hardware evidence, including CPU affinity, GPU identity where applicable, and Slurm accounting. [Vina/FerrumDock Slurm script](../benchmarks/results/external_comparator_2026-12-08/stage1.sbatch) · [AutoDock-GPU Slurm script](../benchmarks/results/autodock_gpu_comparator_2026-12-08/run_stage.sbatch) · [Stage-one worker](../benchmarks/results/external_comparator_2026-12-08/run_stage1.py) · [Map builder](../benchmarks/results/autodock_gpu_comparator_2026-12-08/build_maps.py) · [AutoDock-GPU worker](../benchmarks/results/autodock_gpu_comparator_2026-12-08/run_adgpu.py)
 
 ## 4. Workload matrix
 

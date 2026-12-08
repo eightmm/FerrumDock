@@ -114,12 +114,19 @@ Use `ferrumdock --help` and command help for the current options. Use
 - **Pockets and receptor members.** CPU `dock --pocket-set` distributes a
   declared start budget across explicit boxes, searches with Vina Monte Carlo,
   and ranks retained poses using a common reference objective (MP-1).
+  Equal allocation remains the default. Opt in with
+  `--pocket-start-allocation primary-weighted:ID` to give a known pocket
+  more starts within the same total budget.
   `receptor-sidechains` generates
   fixed-backbone prepared receptor members from Richardson Lab rotamers
   (SC-0). Ensemble docking searches supplied receptor and ligand members.
   In the matched-trajectory audit, reallocating starts to the primary
   pocket recovered the missed hit for 1STP seed 45. The panel-wide contribution
-  of this mechanism remains unmeasured.
+  of this mechanism remains unmeasured. Across all 20 replay seeds on 1STP,
+  primary weighting recovered 12/20 top-1 hits within 2 Å versus 10/20
+  for equal allocation. The replay is inconclusive for a policy change
+  because it covers one target with a crystal-derived primary pocket and
+  realized evaluation counts differed. [20-seed replay](benchmarks/results/pocket_start_allocation_2026-12-09/README.md)
   [Pocket allocation audit](https://github.com/eightmm/FerrumDock/pull/141) · [Multi-pocket docking](docs/cli-and-artifacts.md#multi-pocket-dock-on-prepared-inputs) · [Receptor members](crates/fd-cli/src/receptor_sidechains.rs)
 - **Scoring and refinement.** Fixed-pose Vina and Vinardo support direct and
   grid evaluation on CPU and CUDA. AD4 supports direct scoring on both
@@ -158,8 +165,9 @@ Use `ferrumdock --help` and command help for the current options. Use
 ## Measured search and pose recovery
 
 The consolidated results cover optimizer and batch performance, screening
-memory and publication, scorer parity and release qualification.
-[December 8 results](docs/results-summary-2026-12-08.md)
+memory and publication, scorer parity and release qualification. They
+also record the MC manifest correction and the Linux journal-lock test fix.
+[Consolidated results](docs/results-summary-2026-12-08.md)
 
 Panel v2 measured CPU search on prepared holo self-redocking targets in
 native boxes at runtime revision `fd7fed5`. The protocol used a 32,768
@@ -230,7 +238,8 @@ FerrumDock used one pinned host CPU per command and one GPU for each CUDA
 task. The engines used different search budgets, and the observed Vina
 settings had higher recovery and longer latency than all measured FerrumDock
 settings. The run does not establish a matched-time or matched-quality advantage over
-Vina. Broader external qualification remains open.
+Vina. GNINA and Uni-Dock were not installed in the benchmark environment
+and were not compared. Broader external qualification remains open.
 [External benchmark results and protocol](benchmarks/results/external_comparator_2026-12-08/RESULTS.md) · [Historical four-complex Vina comparison](benchmarks/fd008_upstream_comparison.md)
 
 
@@ -241,7 +250,8 @@ prebuilt maps. Median map preparation took 7.2064 s per target, with one
 map build reused across both settings and ten seeds. The four-run setting
 can return at most four cluster representatives to the top-9 metric.
 Cross-engine pose quality uses RMSD only. The engine-specific budgets and
-timing boundaries leave matched-effort speedup unestablished. [AutoDock-GPU results](benchmarks/results/autodock_gpu_comparator_2026-12-08/RESULTS.md) · [Per-target grid geometry and map timings](benchmarks/results/autodock_gpu_comparator_2026-12-08/RESULTS.md#autogrid-geometry-and-preprocessing)
+timing boundaries leave matched-effort speedup against Vina or AutoDock-GPU
+unestablished. [AutoDock-GPU results](benchmarks/results/autodock_gpu_comparator_2026-12-08/RESULTS.md) · [Per-target grid geometry and map timings](benchmarks/results/autodock_gpu_comparator_2026-12-08/RESULTS.md#autogrid-geometry-and-preprocessing)
 
 ## Architecture
 
@@ -263,5 +273,5 @@ timing boundaries leave matched-effort speedup unestablished. [AutoDock-GPU resu
 | --- | --- |
 | Run FerrumDock | [CLI and artifacts](docs/cli-and-artifacts.md) · [Prepared input](docs/prepared-input-spec.md) · [Raw preparation bridge](docs/raw-preparation-bridge.md) |
 | Understand the engine | [Architecture](docs/architecture.md) · [Pose and search](docs/search-and-pose-spec.md) · [CUDA backend](docs/cuda-backend-spec.md) |
-| Evaluate results | [December 8 results](docs/results-summary-2026-12-08.md) · [Compatibility and validation](docs/compatibility-and-validation.md) · [Benchmark protocol](docs/benchmarks.md) · [Release checklist](docs/release-checklist.md) |
+| Evaluate results | [Consolidated results](docs/results-summary-2026-12-08.md) · [Compatibility and validation](docs/compatibility-and-validation.md) · [Benchmark protocol](docs/benchmarks.md) · [Release checklist](docs/release-checklist.md) |
 | Follow development | [Project charter](PROJECT.md) · [Implementation backlog](docs/implementation-backlog.md) · [Full documentation index](docs/README.md) |
