@@ -102,8 +102,11 @@ candidate generation, parent selection and the search ledger.
   refinement in direct atom order. All direct evaluations, including failed
   trials and the final pose check, count toward `direct_refine_evaluations`.
   Multi-seed docking pools the same Ferrum energy across seeds and records both
-  profile identities. Double-ensemble ranking and Parquet export require their
-  existing single-profile contracts. Metal-containing inputs are unsupported.
+  profile identities. Double-ensemble ranking uses its own comparison
+  contract. Single-seed CPU Vina or Vinardo grid search can publish mixed-profile
+  Parquet with Ferrum S0 rescore, without `--refine-top-k` or
+  `--restraints-json`. Metal-containing inputs are unsupported.
+  [Mixed-profile Parquet preview](result-dataset.md#mixed-profile-cpu-rescore-preview)
   [Direct refinement](open-decisions.md#q-007-resolution)
   CPU `dock` and `screen` evaluate through prepared evaluators that validate
   the system, grid and receptor fingerprint once (byte-identical artifacts).

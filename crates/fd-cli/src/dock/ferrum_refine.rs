@@ -49,8 +49,10 @@ impl Request {
                 "--refine-scoring requires --refine-direct rescore or minimize",
             ));
         }
-        if values.contains_key("--parquet-dir") {
-            return Err(usage_err("--refine-scoring cannot use --parquet-dir: the dataset records one scoring profile"));
+        if values.contains_key("--parquet-dir")
+            && (profile != "ferrum-s0" || mode != RefineDirectMode::Rescore)
+        {
+            return Err(usage_err("mixed-profile --parquet-dir supports only --refine-scoring ferrum-s0 with --refine-direct rescore"));
         }
         match profile.as_str() {
             "ferrum-s0" if features.is_none() => Ok(Some(Self::S0)),

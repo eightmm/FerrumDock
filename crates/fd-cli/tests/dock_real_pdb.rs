@@ -2901,13 +2901,13 @@ fn ferrum_refinement_rejects_unresolved_profiles_features_and_datasets() {
         (
             &[
                 "--refine-direct",
-                "rescore",
+                "minimize",
                 "--refine-scoring",
                 "ferrum-s0",
                 "--parquet-dir",
                 "unused",
             ],
-            "cannot use --parquet-dir",
+            "mixed-profile --parquet-dir supports only",
         ),
     ] {
         let o = dock_ferrum("1stp", &dir, args);

@@ -54,17 +54,19 @@ fn encode_type(t: &DataType, out: &mut String, depth: usize) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn fingerprint(table: &str, fields: &Fields) -> Result<String> {
+pub(super) fn fingerprint(version: &str, table: &str, fields: &Fields) -> Result<String> {
     let mut sig = format!("{table} ");
     encode_fields(fields, &mut sig, 0)?;
-    if !include_str!("preview.schema")
-        .lines()
-        .any(|expected| expected == sig)
-    {
+    let signature = match (version, table) {
+        (MIXED_SCHEMA, mixed::TABLE) => include_str!("mixed.schema"),
+        (SCHEMA | MIXED_SCHEMA, _) => include_str!("preview.schema"),
+        _ => return Err("unsupported result schema".into()),
+    };
+    if !signature.lines().any(|expected| expected == sig) {
         return Err(format!("unexpected logical schema for {table}").into());
     }
     Ok(identity(
         "fd-preview/schema",
-        &[SCHEMA.as_bytes(), sig.as_bytes()],
+        &[version.as_bytes(), sig.as_bytes()],
     ))
 }
