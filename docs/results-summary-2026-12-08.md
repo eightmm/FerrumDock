@@ -1,0 +1,71 @@
+# FerrumDock results through December 8, 2026
+
+## Implemented on main
+
+FerrumDock is an experimental Linux x86_64 CPU/NVIDIA CUDA docking engine. Prepared Vina and Vinardo workflows retain CPU reference scoring, host-controlled search and opt-in resident CUDA search. The runtime snapshot is `8969cd7`. The subsequent merge at `ba2e11b` adds the pocket replay and ensemble tests. Optimizer and device choices remain workload dependent. [CLI and artifacts](cli-and-artifacts.md) · [Release matrix PR](https://github.com/eightmm/FerrumDock/pull/142) · [Pocket replay PR](https://github.com/eightmm/FerrumDock/pull/141)
+
+- FerrumScore S0 supports direct CUDA values and Cartesian gradients, a standalone prepared-pose opt00 Rust API, and single-seed host MC docking with CUDA opt00 cohorts. Standalone CUDA S0 minimization through the CLI remains open. S0 resident CSA and LGA are opt-in APIs. S1 and S2 remain CPU-direct experiments. [FerrumScore implementation and pilot](workstreams/23-native-ferrumscore-cuda.md)
+- AD4 supports native CUDA grids, pose values and gradients, and CLI opt00 minimization via `minimize --scoring ad4 --mode grid --backend cuda`. Native raw-input chemistry is a separate CPU-direct Vina/Vinardo scoring lane for a restricted glycine receptor and neutral, acyclic, single-bonded 3D C/O/H ligands with explicit hydrogens. Broader native preparation and docking remain open. [AD4 CUDA scope](workstreams/22-native-ad4-cuda.md) · [Native preparation contract](workstreams/29f-native-preparation-pipeline.md)
+- Screening uses measured-byte ticket admission. Fresh non-journaled Linux single-device CUDA screens use two enabled writers when the run can claim a new task directory under lock, has at least two pending tasks and in-flight slots, and at least three available and configured CPU threads. Overwrite, prefetch and direct refinement must be disabled. Mixed-ligand resident parity and width checks landed. Parquet preview-2 retains search and rescore identities for single-seed CPU Vina/Vinardo grids followed by full-archive direct S0 rescoring. The native validator independently replays S0 in FP64 from stored coordinates. Inspect, validate and export also read preview-1. [Admission](https://github.com/eightmm/FerrumDock/pull/133) · [Publication](output-worker.md) · [Width checks](https://github.com/eightmm/FerrumDock/pull/130) · [Result dataset](result-dataset.md)
+
+## Direct top-1 on panel v2
+
+These CPU holo redocking runs used crystal-derived boxes, 16 starts, a 32,768-evaluation cap and 30 seeds per arm and target. Success means the top-ranked pose had direct receptor-frame RMSD ≤2 Å. Each target contributes its mean across seeds, including failures. Intervals are target-bootstrap 95% CIs. Development comprised 82 targets and 12,300 runs, followed by a frozen, one-shot held-out split of 39 targets and 5,850 runs. All runs completed. [Panel summary and split freezes][panel]
+
+| CPU search arm | Development, % [95% CI] | Held out, % [95% CI] | Measurements |
+| --- | ---: | ---: | --- |
+| MC | 32.89 [25.73, 40.20] | 33.59 [23.42, 44.70] | [Dev][dev] · [Held out][held] |
+| LGA | 31.75 [24.47, 39.39] | 36.92 [26.75, 47.78] | [Dev][dev] · [Held out][held] |
+| CSA | 33.58 [26.14, 41.18] | 36.58 [26.15, 47.61] | [Dev][dev] · [Held out][held] |
+| RE-BH without swaps | 31.99 [24.88, 39.23] | 33.93 [23.76, 45.13] | [Dev][dev] · [Held out][held] |
+| RE-BH with swaps | 31.79 [24.76, 38.98] | 34.53 [24.27, 45.81] | [Dev][dev] · [Held out][held] |
+
+The paired top-1 effect of enabling swaps was −0.20 percentage points on development and +0.60 on held-out targets. Both paired intervals span zero. CPU results do not establish a preferred search policy for general use. [Development contrasts][dev] · [Held-out contrasts][held]
+
+## Measured CUDA, screening and replay results
+
+| Comparison | Observed result | Controls and limits | Source |
+| --- | --- | --- | --- |
+| Panel v2 development, resident CUDA MC vs CPU MC | 10.79× batch and 29.86× post-grid search timing ratios. CUDA top-1 was 29.92%, 2.97 percentage points below CPU. | Mean evaluations were 31,865 vs 32,765. GPU jobs had four host CPUs for grid building, CPU jobs had one CPU and one grid thread. Nodes were shared, with actual affinity and contention effects unrecorded. Stage D CPU ratios were retracted. | [GPU timing][gpu] · [CPU baseline environment][cpu] · [Validity analysis][panel] |
+| Higher-budget CUDA MC | 54.39% direct top-1, about 54.4%. | The arm labelled 12× used 381,024 mean evaluations vs 32,765 for CPU MC. The success rate measures increased effort on development targets. Held-out CUDA was unmeasured. | [GPU arms][gpu] · [Budgets][panel] |
+| Native CSA | Resident controller and bank operations implemented for prepared Vina/Vinardo grid docking. | Panel v2 CSA used a host controller. The separate native and host pilot used different controller configurations. Its merged implementation PR gives no reproducible prepared-time ratio. | [CSA implementation](https://github.com/eightmm/FerrumDock/pull/121) · [Panel scope][panel] |
+| Native LGA archive update | Prior/updated prepared time was 2.95× on the RTX 4070 Ti SUPER and 4.98× on the RTX 5070 Ti. Updated native took 1.31× and 1.88× the respective host CUDA times. | Four-target pilot, warm search plus selection. Native builds matched ordered archive fingerprints. Host CUDA can follow a different trajectory. Native LGA remains opt-in. | [Matched archive pilot](workstreams/24-native-population-search-and-ensemble.md#g04-archive-update-pilot-2026-12-08) |
+| OPT02 small-cohort CTA geometry | Paired CLI speedup of 1.71–1.86× on the RTX 4070 Ti SUPER and 1.82–1.83× on the RTX 5070 Ti, with exact result parity in these runs. | Selection uses SM count. A grid-axis prefilter was 7.6–9.9% slower and was rejected. Results cover the measured workloads and devices. | [OPT02 measurements](https://github.com/eightmm/FerrumDock/pull/124) |
+| Screen admission | Peak process RSS fell from 502 to 327 MiB for 257 tasks under a 64 MiB scheduler budget. The merged report gives a 1.10× whole-run ratio with identical scientific outputs. | The scheduler budget covers admitted work. Process RSS includes memory outside this accounting. Artifact publication and hashing dominated. | [Admission measurement](https://github.com/eightmm/FerrumDock/pull/133) |
+| Screen publication | Artifact publication and hashing took 16.050 s on NFS4 vs 0.087 s on tmpfs. Two writers changed whole-run NFS times from 22.29 to 22.10 s and from 23.27 to 20.93 s. | Filesystem timing excludes run manifests. The two counterbalanced writer pairs matched scientific hashes and effort. Journaled/resumed runs retain their original publication policy. | [Publication profile and paired runs](output-worker.md) |
+| Mixed-ligand resident width | Live parity and width-profile tests merged. | The merge gate had no qualifying GPU. The merged PR gives no numerical whole-screen timing, occupancy or VRAM result. | [Width-profile scope and verification](https://github.com/eightmm/FerrumDock/pull/130) |
+| Pocket allocation | Three pockets × six starts trailed the known primary pocket × 18 starts by 19 percentage points. The multipocket winner was already in the correct pocket for 43 of 46 paired misses. | Decoy winners alone cannot explain the loss. On 1STP seed 45, common direct ranking missed with six primary starts, including when decoys were admitted. Reallocating 12 starts to the primary recovered a 0.798 Å hit. Different RNG paths and missing archived losers leave the panel-wide share due to allocation unmeasured. | [Matched-start replay and paired counts][pocket] |
+| AD4 imported-map parity | Maximum CUDA FP32 intermolecular-energy difference from AutoDock 4.2.6 was 4.30 × 10⁻⁵ kcal/mol on three pinned 1IEP poses. | The upstream comparison covers imported-map intermolecular values. Gradients used the CPU map evaluator. Full docking parity remains open. | [AD4 fixture and component comparison](workstreams/22-native-ad4-cuda.md) |
+| S0 population pilot | Host MC, resident CSA and resident LGA each had 0/3 top-1 and 0/3 best-of-up-to-nine hits on 1STP at ≤2 Å. | Shared starts and 120 objective attempts per run. The pilot checked receipts and CPU FP64 replay. Timing boundaries differed, with cold JIT in the first MC run. | [Matched-budget pilot](workstreams/23-native-ferrumscore-cuda.md#matched-budget-1stp-pilot) |
+| Release capability matrix | Of 147 rows, 19 passed, one passed with a defect, 64 were blocked, 58 were not run and five were unsupported. | Artifact-specific snapshot at `d92e7c3`. Historical GPU receipts cannot qualify this binary. | [Matrix](../benchmarks/results/release-capability-evidence-d92e7c3.md) · [Smoke and exclusions](release-checklist.md) |
+
+## Open defects
+
+- **MC manifest accounting.** On the CPU smoke, two chains requested three proposals each. The effort ledger correctly recorded six, while `configuration.mc_steps_per_chain` incorrectly reported six per chain. Consumers can use the effort ledger for total work. [Release defect and receipt](release-checklist.md#release-capability-evidence)
+- **Intermittent journal-lock test.** The gate review for PR #134 recorded an intermittent failure in `journal_excludes_a_concurrent_coordinator` when the test dropped the first handle and immediately reopened the journal. The test passed on rerun. The suspected test-process lock race remains unconfirmed, and production impact is unverified. A separate NFS journal-header publication failure returned `EINVAL` on `renameat2(RENAME_NOREPLACE)`. [Journal test](https://github.com/eightmm/FerrumDock/blob/d92e7c385c710e1f1d38f4c9d021dbf23894b025/crates/fd-cli/src/journal.rs#L1400-L1410) · [PR gate](https://github.com/eightmm/FerrumDock/pull/134) · [NFS and node-local observations](output-worker.md)
+
+## Unmeasured work and next gates
+
+The draft workstreams below describe remaining gates. The implemented slices and their measured limits appear above. [Implementation backlog](implementation-backlog.md)
+
+| Draft | Next gate |
+| --- | --- |
+| [#110](https://github.com/eightmm/FerrumDock/pull/110) | Compare search policies at matched quality and fixed wall time, with recorded CPU affinity and a held-out CUDA cohort. |
+| [#111](https://github.com/eightmm/FerrumDock/pull/111) | Extend FerrumScore CUDA conformance and integration beyond the measured S0 operations. |
+| [#112](https://github.com/eightmm/FerrumDock/pull/112) | Validate AD4 docking and classical upstream parity beyond imported-map intermolecular energies. |
+| [#113](https://github.com/eightmm/FerrumDock/pull/113) | Measure heterogeneous screen throughput, latency, occupancy and memory across widths and assigned devices. |
+| [#114](https://github.com/eightmm/FerrumDock/pull/114) | Validate preview-2 interoperability and extend mixed-profile result coverage. |
+| [#115](https://github.com/eightmm/FerrumDock/pull/115) | Qualify native preparation and conformer generation against independently prepared chemistry before extending docking admission. |
+| [#116](https://github.com/eightmm/FerrumDock/pull/116) | Qualify pocket allocation and cross-member ranking beyond the fixed-start replay and evaluate gated side-chain refinement. |
+| [#117](https://github.com/eightmm/FerrumDock/pull/117) | Complete representative comparator runs and qualify the same release artifact across declared capabilities and environments. |
+
+## Release and comparator gates
+
+FerrumDock's own code is Apache-2.0. FD-013 still requires a second-host clean-machine rehearsal, reproducibility CI evidence, candidate-matched GPU qualification, final bundled PTX/cuda-oxide notices and verified banner provenance. Preserve the Richardson Top8000 data's separate CC-BY-4.0 attribution and notices. A representative matched-quality external comparison with GNINA (CNN disabled), Vina and Uni-Dock batch mode is open. Existing small-fixture comparisons and the imported-map AD4 check have narrower scope. [Release checklist](release-checklist.md) · [Third-party notices](third-party-notices.md) · [Banner provenance](assets/PROVENANCE.md) · [Comparator protocol](external-benchmark-runner.md)
+
+[panel]: ../benchmarks/results/search_policy_rebh_2026-12-07/RESULTS_SUMMARY.md
+[dev]: ../benchmarks/results/search_policy_rebh_2026-12-07/stage_e_panel_v2_dev_analysis.md
+[held]: ../benchmarks/results/search_policy_rebh_2026-12-07/stage_e_panel_v2_heldout_confirmatory.md
+[gpu]: ../benchmarks/results/search_policy_rebh_2026-12-07/stage_e_panel_v2_gpu.md
+[cpu]: ../benchmarks/results/search_policy_rebh_2026-12-07/stage_e_cpu_baseline_environment.md
+[pocket]: https://github.com/eightmm/FerrumDock/blob/ba2e11bac4f4b0f7a8eeafe93cf172842cfde2e9/benchmarks/results/search_policy_rebh_2026-12-07/pocket_allocation_replay.md
