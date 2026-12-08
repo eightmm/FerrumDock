@@ -1,0 +1,226 @@
+{
+  "collected_at_utc": "2026-12-08T12:51:51.821655+00:00",
+  "jobs": [
+    {
+      "accounting": [
+        {
+          "AllocCPUS": "1",
+          "AllocTRES": "billing=1,cpu=1,mem=4G,node=1",
+          "DerivedExitCode": "1:0",
+          "ElapsedRaw": "1",
+          "End": "2026-12-08T21:37:33",
+          "ExitCode": "1:0",
+          "JobIDRaw": "2761",
+          "JobName": "fd-ext-smoke-cpu",
+          "MaxRSS": "",
+          "NodeList": "server3",
+          "Partition": "cpu",
+          "ReqMem": "4G",
+          "Start": "2026-12-08T21:37:32",
+          "State": "FAILED",
+          "Timelimit": "00:10:00",
+          "TotalCPU": "00:00.018"
+        },
+        {
+          "AllocCPUS": "1",
+          "AllocTRES": "cpu=1,mem=4G,node=1",
+          "DerivedExitCode": "",
+          "ElapsedRaw": "1",
+          "End": "2026-12-08T21:37:33",
+          "ExitCode": "1:0",
+          "JobIDRaw": "2761.batch",
+          "JobName": "batch",
+          "MaxRSS": "",
+          "NodeList": "server3",
+          "Partition": "",
+          "ReqMem": "",
+          "Start": "2026-12-08T21:37:32",
+          "State": "FAILED",
+          "Timelimit": "",
+          "TotalCPU": "00:00.018"
+        },
+        {
+          "AllocCPUS": "1",
+          "AllocTRES": "billing=1,cpu=1,mem=4G,node=1",
+          "DerivedExitCode": "",
+          "ElapsedRaw": "1",
+          "End": "2026-12-08T21:37:33",
+          "ExitCode": "0:0",
+          "JobIDRaw": "2761.extern",
+          "JobName": "extern",
+          "MaxRSS": "",
+          "NodeList": "server3",
+          "Partition": "",
+          "ReqMem": "",
+          "Start": "2026-12-08T21:37:32",
+          "State": "COMPLETED",
+          "Timelimit": "",
+          "TotalCPU": "00:00:00"
+        },
+        {
+          "AllocCPUS": "1",
+          "AllocTRES": "cpu=1,mem=4G,node=1",
+          "DerivedExitCode": "",
+          "ElapsedRaw": "1",
+          "End": "2026-12-08T21:37:33",
+          "ExitCode": "1:0",
+          "JobIDRaw": "2761.0",
+          "JobName": "bash",
+          "MaxRSS": "",
+          "NodeList": "server3",
+          "Partition": "",
+          "ReqMem": "",
+          "Start": "2026-12-08T21:37:32",
+          "State": "FAILED",
+          "Timelimit": "",
+          "TotalCPU": "00:00:00"
+        }
+      ],
+      "id": "2761",
+      "result_shards": [
+        "3ptb"
+      ],
+      "system_receipts": [
+        {
+          "affinity": [
+            0
+          ],
+          "arm": "cpu",
+          "cpu_models": [
+            "Intel(R) Core(TM) Ultra 7 265KF"
+          ],
+          "host": "server3",
+          "phase": "smoke",
+          "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+          "python": "3.14.4 (main, Aug 20 2026, 10:41:58) [GCC 15.2.0]",
+          "recorded_at_unix": 1796733452.705295,
+          "slurm": {
+            "CUDA_VISIBLE_DEVICES": null,
+            "SLURM_ARRAY_JOB_ID": "2761",
+            "SLURM_ARRAY_TASK_ID": "0",
+            "SLURM_CPUS_PER_TASK": "1",
+            "SLURM_CPU_BIND": "quiet,mask_cpu:0x00001",
+            "SLURM_JOB_ACCOUNT": "compute",
+            "SLURM_JOB_GPUS": null,
+            "SLURM_JOB_ID": "2761",
+            "SLURM_JOB_PARTITION": "cpu"
+          },
+          "source_seal": "3a01a763fac7cf92cc96e341dab448bbe98780113487b65a46ef94ec06c815ae",
+          "target": "3ptb"
+        }
+      ]
+    },
+    {
+      "accounting": [
+        {
+          "AllocCPUS": "1",
+          "AllocTRES": "billing=1,cpu=1,mem=4G,node=1",
+          "DerivedExitCode": "0:0",
+          "ElapsedRaw": "2",
+          "End": "2026-12-08T21:39:49",
+          "ExitCode": "0:0",
+          "JobIDRaw": "2764",
+          "JobName": "fd-ext-smoke-cpu",
+          "MaxRSS": "",
+          "NodeList": "server3",
+          "Partition": "cpu",
+          "ReqMem": "4G",
+          "Start": "2026-12-08T21:39:47",
+          "State": "COMPLETED",
+          "Timelimit": "00:10:00",
+          "TotalCPU": "00:00.018"
+        },
+        {
+          "AllocCPUS": "1",
+          "AllocTRES": "cpu=1,mem=4G,node=1",
+          "DerivedExitCode": "",
+          "ElapsedRaw": "2",
+          "End": "2026-12-08T21:39:49",
+          "ExitCode": "0:0",
+          "JobIDRaw": "2764.batch",
+          "JobName": "batch",
+          "MaxRSS": "",
+          "NodeList": "server3",
+          "Partition": "",
+          "ReqMem": "",
+          "Start": "2026-12-08T21:39:47",
+          "State": "COMPLETED",
+          "Timelimit": "",
+          "TotalCPU": "00:00.018"
+        },
+        {
+          "AllocCPUS": "1",
+          "AllocTRES": "billing=1,cpu=1,mem=4G,node=1",
+          "DerivedExitCode": "",
+          "ElapsedRaw": "2",
+          "End": "2026-12-08T21:39:49",
+          "ExitCode": "0:0",
+          "JobIDRaw": "2764.extern",
+          "JobName": "extern",
+          "MaxRSS": "",
+          "NodeList": "server3",
+          "Partition": "",
+          "ReqMem": "",
+          "Start": "2026-12-08T21:39:47",
+          "State": "COMPLETED",
+          "Timelimit": "",
+          "TotalCPU": "00:00:00"
+        },
+        {
+          "AllocCPUS": "1",
+          "AllocTRES": "cpu=1,mem=4G,node=1",
+          "DerivedExitCode": "",
+          "ElapsedRaw": "1",
+          "End": "2026-12-08T21:39:49",
+          "ExitCode": "0:0",
+          "JobIDRaw": "2764.0",
+          "JobName": "bash",
+          "MaxRSS": "",
+          "NodeList": "server3",
+          "Partition": "",
+          "ReqMem": "",
+          "Start": "2026-12-08T21:39:48",
+          "State": "COMPLETED",
+          "Timelimit": "",
+          "TotalCPU": "00:00:00"
+        }
+      ],
+      "id": "2764",
+      "result_shards": [
+        "3ptb"
+      ],
+      "system_receipts": [
+        {
+          "affinity": [
+            0
+          ],
+          "arm": "cpu",
+          "cpu_models": [
+            "Intel(R) Core(TM) Ultra 7 265KF"
+          ],
+          "host": "server3",
+          "phase": "smoke",
+          "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+          "python": "3.14.4 (main, Aug 20 2026, 10:41:58) [GCC 15.2.0]",
+          "recorded_at_unix": 1796733588.200156,
+          "slurm": {
+            "CUDA_VISIBLE_DEVICES": null,
+            "SLURM_ARRAY_JOB_ID": "2764",
+            "SLURM_ARRAY_TASK_ID": "0",
+            "SLURM_CPUS_PER_TASK": "1",
+            "SLURM_CPU_BIND": "quiet,mask_cpu:0x00001",
+            "SLURM_JOB_ACCOUNT": "compute",
+            "SLURM_JOB_GPUS": null,
+            "SLURM_JOB_ID": "2764",
+            "SLURM_JOB_PARTITION": "cpu"
+          },
+          "source_seal": "b795385abb98af0f5421352c3d9565c338f815ddbfd3ca0f1df66d4a7bf8fc6b",
+          "target": "3ptb"
+        }
+      ]
+    }
+  ],
+  "scalar_result_rows": 4,
+  "schema": "fd-external-stage1-environment-v1",
+  "stage": "smoke-cpu"
+}

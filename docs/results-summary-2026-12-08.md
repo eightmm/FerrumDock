@@ -39,6 +39,20 @@ The paired top-1 effect of enabling swaps was −0.20 percentage points on devel
 | S0 population pilot | Host MC, resident CSA and resident LGA each had 0/3 top-1 and 0/3 best-of-up-to-nine hits on 1STP at ≤2 Å. | Shared starts and 120 objective attempts per run. The pilot checked receipts and CPU FP64 replay. Timing boundaries differed, with cold JIT in the first MC run. | [Matched-budget pilot](workstreams/23-native-ferrumscore-cuda.md#matched-budget-1stp-pilot) |
 | Release capability matrix | Of 147 rows, 19 passed, one passed with a defect, 64 were blocked, 58 were not run and five were unsupported. | Artifact-specific snapshot at `d92e7c3`. Historical GPU receipts cannot qualify this binary. | [Matrix](../benchmarks/results/release-capability-evidence-d92e7c3.md) · [Smoke and exclusions](release-checklist.md) |
 
+## External Vina development baseline
+
+Stage one measured Vina 1.2.7 CPU, FerrumDock CPU MC and FerrumDock
+resident CUDA MC at two engine-specific settings on 24 frozen development
+targets with ten shared seeds per setting. The analysis includes all 1,440
+attempts and independently verifies coordinates for all 1,419 completions.
+The 21 failures were timeouts at Vina exhaustiveness 8 and count as misses
+for direct heavy-atom top-1 and top-9 at ≤ 2 Å. Vina recorded more hits and
+longer median prepared-input command latency than FerrumDock at the
+measured settings. The measured settings and timeout-censored latency
+provide no basis for a matched-time or matched-quality comparison against
+Vina. Stage one covers command latency on the recorded host and CUDA
+device. [Six operating points](../README.md#external-vina-development-baseline) · [Run report and measured comparisons][external] · [Analysis JSON](../benchmarks/results/external_comparator_2026-12-08/analysis.json)
+
 ## MC manifest accounting fix
 
 The `d92e7c3` CPU smoke recorded six total proposals in the effort ledger and incorrectly reported six per chain. The fixed release executable from `9a29dce` plus the MC manifest patch passed the same prepared 3PTB CPU smoke with `configuration.mc_steps_per_chain` equal to three and six total requested and completed proposals in the effort ledger. Both pose files and the score table matched the historical checksums. The prepared CPU smoke row is `passed` for the fixed executable. [Smoke receipts](release-checklist.md#release-capability-evidence)
@@ -60,11 +74,11 @@ The draft workstreams below describe remaining gates. The implemented slices and
 | [#114](https://github.com/eightmm/FerrumDock/pull/114) | Validate preview-2 interoperability and extend mixed-profile result coverage. |
 | [#115](https://github.com/eightmm/FerrumDock/pull/115) | Qualify native preparation and conformer generation against independently prepared chemistry before extending docking admission. |
 | [#116](https://github.com/eightmm/FerrumDock/pull/116) | Qualify pocket allocation and cross-member ranking beyond the fixed-start replay and evaluate gated side-chain refinement. |
-| [#117](https://github.com/eightmm/FerrumDock/pull/117) | Complete representative comparator runs and qualify the same release artifact across declared capabilities and environments. |
+| [#117](https://github.com/eightmm/FerrumDock/pull/117) | Extend the development comparator baseline to representative matched-quality runs and qualify the same release artifact across declared capabilities and environments. |
 
 ## Release and comparator gates
 
-FerrumDock's own code is Apache-2.0. FD-013 still requires a second-host clean-machine rehearsal, reproducibility CI evidence, candidate-matched GPU qualification, final bundled PTX/cuda-oxide notices and verified banner provenance. Preserve the Richardson Top8000 data's separate CC-BY-4.0 attribution and notices. A representative matched-quality external comparison with GNINA (CNN disabled), Vina and Uni-Dock batch mode is open. Existing small-fixture comparisons and the imported-map AD4 check have narrower scope. [Release checklist](release-checklist.md) · [Third-party notices](third-party-notices.md) · [Banner provenance](assets/PROVENANCE.md) · [Comparator protocol](external-benchmark-runner.md)
+FerrumDock's own code is Apache-2.0. FD-013 still requires a second-host clean-machine rehearsal, reproducibility CI evidence, candidate-matched GPU qualification, final bundled PTX/cuda-oxide notices and verified banner provenance. Preserve the Richardson Top8000 data's separate CC-BY-4.0 attribution and notices. Representative matched-quality Vina runs, GNINA with CNN disabled and Uni-Dock batch mode remain open. GNINA and Uni-Dock were unavailable for stage one. AutoDock-GPU awaits a separate validated AD4 map and docking comparison. [Stage-one protocol](../benchmarks/results/external_comparator_2026-12-08/PROTOCOL.md) · [Release checklist](release-checklist.md) · [Third-party notices](third-party-notices.md) · [Banner provenance](assets/PROVENANCE.md) · [Comparator protocol](external-benchmark-runner.md)
 
 [panel]: ../benchmarks/results/search_policy_rebh_2026-12-07/RESULTS_SUMMARY.md
 [dev]: ../benchmarks/results/search_policy_rebh_2026-12-07/stage_e_panel_v2_dev_analysis.md
@@ -72,3 +86,4 @@ FerrumDock's own code is Apache-2.0. FD-013 still requires a second-host clean-m
 [gpu]: ../benchmarks/results/search_policy_rebh_2026-12-07/stage_e_panel_v2_gpu.md
 [cpu]: ../benchmarks/results/search_policy_rebh_2026-12-07/stage_e_cpu_baseline_environment.md
 [pocket]: https://github.com/eightmm/FerrumDock/blob/ba2e11bac4f4b0f7a8eeafe93cf172842cfde2e9/benchmarks/results/search_policy_rebh_2026-12-07/pocket_allocation_replay.md
+[external]: ../benchmarks/results/external_comparator_2026-12-08/RESULTS.md
