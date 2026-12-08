@@ -204,11 +204,12 @@ reduced native LGA time on both tested GPUs. Host-controlled CUDA LGA
 remained faster. Matched-quality validation remains a promotion gate.
 [G04 verification](docs/workstreams/24-native-population-search-and-ensemble.md#g04-verification-2026-12-07) · [Archive-update pilot](docs/workstreams/24-native-population-search-and-ensemble.md#g04-archive-update-pilot-2026-12-08)
 
-### External Vina development baseline
+### External development baselines
 
-A separate run used the same prepared structures and receptor-frame boxes
-across engines on 24 frozen development targets, with ten shared seeds per
-target and setting. A hit is direct receptor-frame heavy-atom RMSD ≤ 2 Å
+Vina and FerrumDock were measured on the same prepared structures and
+receptor-frame boxes. The AutoDock-GPU stage reused those results and ran
+on the same 24 frozen development targets with ten shared seeds per target
+and setting, using covering AD4 grids. A hit is direct receptor-frame heavy-atom RMSD ≤ 2 Å
 for the first pose or any of up to nine returned poses. Median end-to-end
 time covers each prepared-input command from launch to exit.
 
@@ -220,6 +221,8 @@ time covers each prepared-input command from launch to exit.
 | FerrumDock CPU MC | 16 chains | 79/240 | 94/240 | 0 | 1.1165 s |
 | FerrumDock CUDA resident MC | 4 chains | 43/240 | 43/240 | 0 | 0.7713 s |
 | FerrumDock CUDA resident MC | 16 chains | 78/240 | 86/240 | 0 | 0.7239 s |
+| AutoDock-GPU 1.6 (AD4) | 4 LGA runs | 56/240 | 68/240 | 0 | 0.4204 s |
+| AutoDock-GPU 1.6 (AD4) | 16 LGA runs | 78/240 | 104/240 | 0 | 0.4227 s |
 
 Every attempt counts toward the hit-rate denominator, including 21
 150-second timeouts at Vina exhaustiveness 8. Vina used one CPU thread.
@@ -229,6 +232,16 @@ settings had higher recovery and longer latency than all measured FerrumDock
 settings. The run does not establish a matched-time or matched-quality advantage over
 Vina. Broader external qualification remains open.
 [External benchmark results and protocol](benchmarks/results/external_comparator_2026-12-08/RESULTS.md) · [Historical four-complex Vina comparison](benchmarks/fd008_upstream_comparison.md)
+
+
+AutoGrid enclosed the Vina box on every axis. It expanded at least one
+axis for 18 of 24 targets, with center shifts ≤ 0.0005 Å per axis and
+full-width increases ≤ 0.50 Å per axis. AutoDock-GPU command times use
+prebuilt maps. Median map preparation took 7.2064 s per target, with one
+map build reused across both settings and ten seeds. The four-run setting
+can return at most four cluster representatives to the top-9 metric.
+Cross-engine pose quality uses RMSD only. The engine-specific budgets and
+timing boundaries leave matched-effort speedup unestablished. [AutoDock-GPU results](benchmarks/results/autodock_gpu_comparator_2026-12-08/RESULTS.md) · [Per-target grid geometry and map timings](benchmarks/results/autodock_gpu_comparator_2026-12-08/RESULTS.md#autogrid-geometry-and-preprocessing)
 
 ## Architecture
 
