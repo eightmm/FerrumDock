@@ -2920,3 +2920,72 @@ fn ferrum_refinement_rejects_unresolved_profiles_features_and_datasets() {
         assert!(!dir.exists());
     }
 }
+
+#[test]
+#[ignore = "requires an authorized CUDA device"]
+fn live_ferrum_s0_dock_writes_direct_host_mc_results() {
+    let dir = temp_dir("ferrum-s0-cuda");
+    let receptor = complex_file("1stp", "receptor.fdmol");
+    let ligand = complex_file("1stp", "ligand.fdmol");
+    let bounds = complex_file("1stp", "box.json");
+    let output = bin(&[
+        "dock",
+        "--backend",
+        "cuda",
+        "--scoring",
+        "ferrum-s0",
+        "--receptor",
+        receptor.to_str().unwrap(),
+        "--ligand",
+        ligand.to_str().unwrap(),
+        "--box-json",
+        bounds.to_str().unwrap(),
+        "--out-dir",
+        dir.to_str().unwrap(),
+        "--seed",
+        "42",
+        "--exhaustiveness",
+        "4",
+        "--mc-steps",
+        "2",
+        "--local-evals",
+        "32",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let manifest = fs::read_to_string(dir.join("manifest.json")).unwrap();
+    assert_manifest_artifacts_match_disk(&dir, &manifest);
+    let mut fields =
+        into_object(Parser::new(&manifest).parse_document().unwrap(), "manifest").unwrap();
+    for (key, expected) in [
+        ("backend", "cuda"),
+        ("scoring", "ferrum-s0"),
+        ("mode", "direct"),
+        ("execution", "host-mc"),
+        ("optimizer", "opt00"),
+    ] {
+        assert_eq!(take_string(&mut fields, key).unwrap(), expected);
+    }
+    assert_eq!(take_number(&mut fields, "chains").unwrap(), 4.);
+    assert_eq!(take_number(&mut fields, "mc_steps").unwrap(), 2.);
+    assert!(take_number(&mut fields, "joint_evaluations").unwrap() > 0.);
+    assert!(take_number(&mut fields, "replay_evaluations").unwrap() >= 4.);
+    let scores = fs::read_to_string(dir.join("scores.tsv")).unwrap();
+    let mut count = 0;
+    for row in scores.lines().skip(1) {
+        let fields: Vec<_> = row.split('\t').collect();
+        let energy: Vec<f64> = fields[4..]
+            .iter()
+            .map(|v| v.parse::<f64>().unwrap())
+            .collect();
+        assert!((energy[0] + energy[1] - energy[2]).abs() < 1e-8);
+        count += 1;
+    }
+    assert!(count > 0);
+    let sdf = fs::read_to_string(dir.join("poses.sdf")).unwrap();
+    assert_eq!(sdf.matches("$$$$").count(), count);
+    fs::remove_dir_all(dir).unwrap();
+}

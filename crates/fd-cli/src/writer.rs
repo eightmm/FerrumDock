@@ -929,6 +929,26 @@ pub(crate) fn minimized_structures(
     profile: &str,
     score: f64,
 ) -> Result<(String, String), WriterError> {
+    profile_structures(ligand, coords, profile, score, None)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct DockPoseTags {
+    pub rank: usize,
+    pub candidate_id: u64,
+    pub chain_id: usize,
+    pub proposal_index: usize,
+    pub box_penalty: f64,
+    pub search_objective: f64,
+}
+
+pub(crate) fn profile_structures(
+    ligand: &PreparedMolecule,
+    coords: &[Vec3],
+    profile: &str,
+    score: f64,
+    dock: Option<DockPoseTags>,
+) -> Result<(String, String), WriterError> {
     if ligand.provenance.bond_source != BondSource::AuthoritativeGraph {
         return Err(WriterError::MissingAuthoritativeGraph);
     }
@@ -946,9 +966,13 @@ pub(crate) fn minimized_structures(
             "invalid minimized coordinates or score".to_owned(),
         ));
     }
+    let rank = dock.map_or(1, |pose| pose.rank);
     let mut pdbqt = format!(
-        "MODEL    1\nREMARK FERRUMDOCK PROFILE={profile} REPORTED_SCORE_KCAL_MOL={score:.8}\n"
+        "MODEL    {rank}\nREMARK FERRUMDOCK PROFILE={profile} REPORTED_SCORE_KCAL_MOL={score:.8}\n"
     );
+    if let Some(pose) = dock {
+        writeln!(pdbqt, "REMARK FERRUMDOCK RANK={rank} CANDIDATE_ID={} CHAIN_ID={} PROPOSAL_INDEX={} BOX_PENALTY={:.8} SEARCH_OBJECTIVE={:.8}",pose.candidate_id,pose.chain_id,pose.proposal_index,pose.box_penalty,pose.search_objective).unwrap();
+    }
     for remark in &ligand.remarks {
         if !is_score_remark(remark) {
             let _ = writeln!(pdbqt, "{remark}");
@@ -979,6 +1003,29 @@ pub(crate) fn minimized_structures(
         .collect();
     let _ = writeln!(sdf, ">  <FERRUMDOCK_PROFILE>\n{profile}\n");
     let _ = writeln!(sdf, ">  <FERRUMDOCK_REPORTED_SCORE_KCAL_MOL>\n{score:.8}\n");
+    if let Some(pose) = dock {
+        writeln!(sdf, ">  <FERRUMDOCK_RANK>\n{rank}\n").unwrap();
+        writeln!(sdf, ">  <FERRUMDOCK_CANDIDATE_ID>\n{}\n", pose.candidate_id).unwrap();
+        writeln!(sdf, ">  <FERRUMDOCK_CHAIN_ID>\n{}\n", pose.chain_id).unwrap();
+        writeln!(
+            sdf,
+            ">  <FERRUMDOCK_PROPOSAL_INDEX>\n{}\n",
+            pose.proposal_index
+        )
+        .unwrap();
+        writeln!(
+            sdf,
+            ">  <FERRUMDOCK_BOX_PENALTY>\n{:.8}\n",
+            pose.box_penalty
+        )
+        .unwrap();
+        writeln!(
+            sdf,
+            ">  <FERRUMDOCK_SEARCH_OBJECTIVE>\n{:.8}\n",
+            pose.search_objective
+        )
+        .unwrap();
+    }
     let _ = writeln!(
         sdf,
         ">  <FERRUMDOCK_ATOM_SERIAL_MAP>\n{}\n\n$$$$",
@@ -1029,6 +1076,43 @@ mod tests {
             backend: "cpu".to_owned(),
             optimizer: "opt00".to_owned(),
             seed: 0,
+        }
+    }
+
+    #[test]
+    fn ferrum_docked_modes_match_candidate_identity_and_objective() {
+        let ligand = load_prepared_molecule(&fixture("pdb_complexes/1stp/ligand.fdmol")).unwrap();
+        let coords: Vec<_> = ligand
+            .atoms
+            .iter()
+            .map(|atom| atom.raw.position_angstrom)
+            .collect();
+        for (rank, candidate_id) in [(1, 41), (2, 15)] {
+            let tags = DockPoseTags {
+                rank,
+                candidate_id,
+                chain_id: rank + 2,
+                proposal_index: 7,
+                box_penalty: 0.25,
+                search_objective: -6.25,
+            };
+            let (model, sdf) =
+                profile_structures(&ligand, &coords, "ferrum-s0", -6.5, Some(tags)).unwrap();
+            assert!(model.starts_with(&format!("MODEL    {rank}\n")));
+            assert!(model.contains(&format!(
+                "RANK={rank} CANDIDATE_ID={candidate_id} CHAIN_ID={} PROPOSAL_INDEX=7",
+                rank + 2
+            )));
+            assert!(sdf.contains(&format!(">  <FERRUMDOCK_RANK>\n{rank}\n")));
+            assert!(sdf.contains(&format!(">  <FERRUMDOCK_CANDIDATE_ID>\n{candidate_id}\n")));
+            for (key, value) in [
+                ("REPORTED_SCORE_KCAL_MOL", "-6.50000000"),
+                ("BOX_PENALTY", "0.25000000"),
+                ("SEARCH_OBJECTIVE", "-6.25000000"),
+            ] {
+                assert!(model.contains(&format!("{key}={value}")));
+                assert!(sdf.contains(&format!(">  <FERRUMDOCK_{key}>\n{value}\n")));
+            }
         }
     }
 

@@ -8,14 +8,15 @@ The existing preparation determines element parameters, exclusions and 1–4
 scales. The device uses FP32 with one block per ligand atom. The host sums
 the returned component values in FP64. The live numerical test covers mixed
 elements, the barrier and cutoff, both intra scales, all gradient components
-and coincident-atom rejection. A passing physical-device run is still needed.
-S1/S2 CUDA scoring, CUDA FerrumScore minimization and FerrumScore search remain open.
-
+and coincident-atom rejection. Job 2705 passed these checks on a physical
+device.
 
 Wave O22 implemented the F01–F03 CPU FP64 reference. The current routes
-include CUDA direct S0 scoring and CPU direct S0/S1/S2 scoring and opt00
-minimization. This contract originated on main 6d4ee052 and extends #28 WS09,
-#39 and the existing FerrumScore work. [Implementation status](#implementation-status),
+include CPU direct S0/S1/S2 scoring and opt00 minimization, CUDA direct S0
+scoring, and single-seed CUDA S0 docking. This contract originated on main
+6d4ee052 and extends #28 WS09, #39 and the existing FerrumScore work.
+[Single-seed CUDA S0 docking](../cli-and-artifacts.md#direct-cuda-ferrumscore-s0-docking),
+[Implementation status](#implementation-status),
 [FerrumScore specification](../ferrumscore-effdock.md)
 
 Empirical calibration, training corpora, bulk decoys, parameter fitting, neural
@@ -35,9 +36,13 @@ CUDA work. [FerrumScore pose evaluation and verification](../ferrumscore-effdock
 | F01 prepared feature contract | `fd_chem::ferrum::FerrumFeaturePlan`: canonical, bounded, graph-checked, `Unknown` kept apart from confirmed absence, bound to the heavy-atom map, hashed. A validated SMARTS/receptor-template producer is not implemented. |
 | F02 S0 pose evaluator | `fd_scoring::ferrum_pose::FerrumPoseEvaluator` with `PreparedPhysical`; heavy-atom scatter, projection through `MolecularKinematics`/`LocalChart`; separate box penalty. |
 | F03 S1 pose evaluator | Hydrophobic, screened formal-charge and H-bond cone terms over actual pose coordinates (`PreparedInteractions`), with Cartesian, tangent and chart gradients finite-difference verified (worst 3.5e-8). Old partial-S1 identity is preserved: `evaluate_s0`/`evaluate_s1` are bit-identical on random complexes. |
-| F02b/F03b CUDA entries | S0 direct scoring is implemented. Live S0 numerical qualification and S1 CUDA scoring remain open. |
+| F02b S0 CUDA pose evaluation (#111 F1a, #131) | Direct five-term scoring and Cartesian gradients, plus batched pose values and projected gradients. Live component, cutoff, singularity and chart checks passed in job 2705. |
+| F03b CUDA interaction terms | S1 and S2 CUDA scoring and gradients remain open. |
 | F04 solvent profile, nucleic acids | open |
-| F05 search/minimize/dock integration | CPU direct opt00 minimization supports S0/S1/S2. CUDA minimization and FerrumScore docking and screening remain open. |
+| F05 CPU minimization | CPU direct opt00 supports S0/S1/S2. |
+| F05 CUDA S0 local optimization (#111 F1b, #134) | The device library implements direct opt00 for one prepared pose with separate output replay. Job 2719 passed the single-pose numerical and solver checks. Standalone CUDA S0 `minimize` CLI dispatch remains open. |
+| F05 CUDA S0 cohorts and docking (#111 F1c) | The device library solves ordered same-system cohorts. The CUDA S0 `dock` route runs single-seed host Monte Carlo with up to 32 equal-budget opt00 starts per cohort and separately counted CUDA output replay. Job 2736 passed cohort, host controller and CLI checks. |
+| Remaining F05 CUDA search integration | Multi-seed docking, device-resident S0 search including LGA/CSA, S1/S2 CUDA, FerrumScore screening and multi-GPU execution remain open. |
 | S2 J10–J12 | CPU FP64 direct score and opt00 minimize with declared features and parameters. CUDA, validated default parameters and the independent J05 torsion term remain open. [Equations and parameter provenance](../ferrumscore-effdock.md#declared-s2-cpu-reference) |
 | Independent EFF reference values | open: no EFF fixture values exist, so parity is unverified. |
 | #40 | deferred |
@@ -47,6 +52,23 @@ ligand coordinates and a nonzero SE(3)/torsion chart, fused-ring saturation,
 and directed cation–π/halogen symmetry checks. On four checked-in complexes,
 three completed score and minimize with test parameters and one (3PTB)
 rejected its retained calcium. This evidence covers CPU execution.
+
+### S0 CUDA evidence
+
+Each Slurm job below exited 0 on one NVIDIA GeForce RTX 5070 Ti (CC 12.0,
+driver 595.99.02, CUDA Driver API 13.2). The hashes identify the aggregate
+device source and bundled PTX tested by each job.
+
+| Increment | Job and observed checks | Device source SHA-256 | PTX SHA-256 |
+| --- | --- | --- | --- |
+| F1a (#131) | 2705. Two live S0 tests checked terms, Cartesian gradients, intra scales, cutoffs, failure handling, and batched poses with box and chart gradients. | `9a1c809c1c8f939c9f91e63e4c4a2f51ae03d51f3db7c9d1b13d7abcc05aec35` | `4a877efab210f4ea84de1f8923fabb5bb4296168e56212b2b010a1d505af863c` |
+| F1b (#134) | 2719. 206 CUDA and 18 CLI live passes. Eight Ferrum tests covered CPU FP64 chart comparison, accepted steps, solver receipts, rejected and singular trials, hydrogen mapping, large translations and unwrapped torsions. | `b4ad424a50e3fef9ea4b115cdc689d8add5d850fde47babdc67181f0f7dd2160` | `8c2e539903934ca71d70304830b0788f640b5b6f3834fc9608bb4f69c81e8a3b` |
+| F1c | 2736. 209 CUDA and 20 CLI live passes. Tests compared cohorts with solo CUDA and CPU FP64, exercised independent anchors and singular lanes across two blocks, and checked emitted-pose FP64 replay and the CLI artifacts and work accounting. | `3035281007a807a168f8083a60f51a8368c8347867a9eb3be85201c9920d3c68` | `4fa829a214ba45857489efe74bb866fd0081a5d2945ed07a944b72a3c9c32728` |
+
+The F1c CUDA-hidden probe exited with an initialization error and left the
+output directory absent. The live comparisons cover fixed-pose and local
+solver numerics and the tested docking outputs. End-to-end CPU search parity,
+broader device qualification and matched-quality performance remain unmeasured.
 
 ## F00 — Baseline and product identities
 
@@ -217,6 +239,6 @@ CPU FP64 scoring remains a reference.
   verification. F01-F03 now have a CPU FP64 reference implementation with
   finite-difference verification (see implementation status); it has no
   parameter fitting and no independent EFF reference values. J10–J12 have
-  a caller-parameterized CPU implementation. S0 CUDA qualification, S1/S2
-  CUDA scoring, F04 and the remaining F05 integration are open.
+  a caller-parameterized CPU implementation. Broader S0 CUDA qualification,
+  S1/S2 CUDA scoring, F04 and the remaining F05 integration are open.
   No external AI adapter; #40 remains deferred.

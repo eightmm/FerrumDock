@@ -51,6 +51,13 @@ fn admission_rows_are_unique_and_match_every_resolver_combination() {
                         profile,
                     };
                     let resolved = capability::resolve(request);
+                    if operation == Operation::Dock && profile == Profile::FerrumS0 {
+                        assert_eq!(
+                            resolved.as_ref().ok().map(|r| r.scope),
+                            (backend == Backend::Cuda && mode == ObjectiveMode::Direct)
+                                .then_some(Scope::HostMcOpt00)
+                        );
+                    }
                     if profile == Profile::FerrumS2 {
                         let expected = matches!(
                             (operation, mode, backend),
@@ -159,6 +166,9 @@ fn parse_build_operation(line: &str) -> Vec<Resolved> {
     let (description, scope) = line
         .strip_suffix(" (grid search with declared CPU direct ranking)")
         .map_or((line, Scope::Full), |body| (body, Scope::HostDirectRanking));
+    let (description, scope) = description
+        .strip_suffix(" (single-seed host MC with opt00)")
+        .map_or((description, scope), |body| (body, Scope::HostMcOpt00));
     let (identity, profiles) = description
         .split_once(" — ")
         .expect("build operation contains separator");
@@ -181,7 +191,7 @@ fn parse_build_operation(line: &str) -> Vec<Resolved> {
         .collect()
 }
 
-fn keys(rows: &[Resolved]) -> BTreeSet<(String, String, String, String, bool)> {
+fn keys(rows: &[Resolved]) -> BTreeSet<(String, String, String, String, Scope)> {
     rows.iter()
         .map(|row| {
             (
@@ -189,7 +199,7 @@ fn keys(rows: &[Resolved]) -> BTreeSet<(String, String, String, String, bool)> {
                 row.request.mode.label().to_owned(),
                 row.request.backend.label().to_owned(),
                 row.request.profile.label().to_owned(),
-                row.scope == Scope::HostDirectRanking,
+                row.scope,
             )
         })
         .collect()

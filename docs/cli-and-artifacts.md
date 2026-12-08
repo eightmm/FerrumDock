@@ -3,10 +3,10 @@
 Use `ferrumdock dock --help` for a complex or conformer ensemble and
 `ferrumdock screen --help` for a task manifest. Select the backend, scoring,
 search effort and resource limits. FerrumDock chooses the local solver, CUDA
-mapping and compatible batch layout internally. Per-run manifests record the
-resolved choices, including `cuda_kernels: "rust"` and
-`ptx_source: "rust-bundled"` on CUDA. Explicit tuning flags remain available
-for replaying older command lines and running controlled benchmarks.
+mapping and compatible batch layout for grid docking. Run manifests record the
+resolved choices. CUDA grid docking manifests include `cuda_kernels: "rust"`
+and `ptx_source: "rust-bundled"`. Explicit tuning flags remain available for
+replaying older command lines and running controlled benchmarks.
 
 CUDA LGA and CSA with the existing `--device-diversity` option retain direct-RMSD
 heavy-atom coordinates on the GPU across bank and archive updates. Each update
@@ -29,7 +29,7 @@ candidate generation, parent selection and the search ledger.
 | `plan` | Validates a design-only docking configuration as a dry run. | Plan on stdout. |
 | `score-pair` | Evaluates one CPU reference pair using manual radii/features, explicit XS types, or explicit AD4 types with `--ad4`. | Pair energy and derivatives on stdout. |
 | `demo` | Runs CPU BFGS on a synthetic quadratic. | Solution, evaluation counts and termination on stdout. |
-| `dock` | Runs single- or multi-seed Monte Carlo search (`--seeds`/`--num-seeds`) with local optimization on prepared inputs using the CPU or CUDA backend; experimental external double-ensemble mode accepts receptor and ligand `fdensemble-v1` manifests. | Singleton and multi-seed artifacts as described above, or `manifest.json` (`fd-dock-ensemble-v1`) plus selected ligand poses and matched receptor snapshots for double-ensemble runs. |
+| `dock` | Runs single- or multi-seed Monte Carlo grid search on CPU or CUDA. Also supports [direct CUDA FerrumScore S0 docking](#direct-cuda-ferrumscore-s0-docking) with one seed and opt00. Experimental external double-ensemble mode accepts receptor and ligand `fdensemble-v1` manifests. | Pose files, score table and versioned manifest for prepared-complex runs. Double-ensemble runs write `fd-dock-ensemble-v1` with selected ligand poses and matched receptor snapshots. |
 | `screen` | Streams a JSON task manifest (`fd-screen-manifest-v1`) through CPU or CUDA docking with receptor-grid caching and optional CUDA sharding. `--resume` enables durable task commits. | Docking artifacts under `--out-dir/tasks/<task_id>/` as available, plus `batch_summary.tsv` and `batch_manifest.json` (`fd-screen-batch-v1`) in `--out-dir`. |
 
 ### Inputs, execution and exit codes
@@ -46,15 +46,15 @@ candidate generation, parent selection and the search ledger.
   its results with `inspect-prepared`. [Standalone bridge](raw-preparation-bridge.md)
 - `dock` takes prepared receptor and ligand `.fdmol` paths and an explicit box
   supplied with `--box-json` or with `--center` and `--size`.
-  Optional `--seeds S1,S2,...` (unique list, mutually exclusive with `--seed`
+  For grid docking, optional `--seeds S1,S2,...` (unique list, mutually exclusive with `--seed`
   and `--num-seeds`) or `--num-seeds N` runs multiple seeds with a single
   receptor grid build and bounded homogeneous CUDA batch packing (512 MiB
-  workspace budget cap per launch, shared consistently with single-seed CUDA `dock`), writing per-seed
+  workspace budget cap per launch, shared with single-seed CUDA grid docking), writing per-seed
   runs under `<out-dir>/seeds/seed_<S>/` alongside `multi_seed_summary.tsv` and
   `multi_seed_manifest.json` (`fd-dock-multiseed-v1`, reporting `status`,
   `seeds_completed`, `seeds_failed`, and per-seed `error` details when any seed
   yields `no_valid_pose` or fails before returning non-zero).
-  For ordinary `dock` and `screen` tasks the default local solver is BFGS
+  For grid `dock` and `screen` tasks the default local solver is BFGS
   (`opt00`) through 256 degrees of freedom (six rigid-body coordinates plus
   active torsions). Larger ligands use L-BFGS (`opt01`). A supplied
   `--optimizer` pins that solver and its existing size limits. Search effort defaults to `--mc-steps auto` (`dof-scaled-v1`:
@@ -70,7 +70,7 @@ candidate generation, parent selection and the search ledger.
   each process can resolve the same node-wide budget.
   [Slurm srun reference](https://slurm.schedmd.com/srun.html#SECTION_OUTPUT-ENVIRONMENT-VARIABLES)
 
-  Single- and multi-seed CPU `dock` build only the XS probe types present in
+  Single- and multi-seed CPU grid `dock` build only the XS probe types present in
   the ligand (`build_for_ligand_types`).
   CPU run manifests record the resolved number and limiting source in
   `configuration.cpu_threads` and `configuration.cpu_threads_source`. The
@@ -87,7 +87,8 @@ candidate generation, parent selection and the search ledger.
   evaluation on the retained search poses. S0 uses its fixed physical terms.
   S1 requires `--ferrum-features PATH` with a `fd-ferrum-features-v1` declaration.
   S2 requires graph-bound `fd-ferrum-features-v2` features and an explicit
-  `--ferrum-s2-parameters PATH` file. The search scorer remains Vina or Vinardo.
+  `--ferrum-s2-parameters PATH` file. These refinement options apply to Vina
+  or Vinardo grid search.
   [S2 feature and parameter contracts](ferrumscore-effdock.md#declared-s2-cpu-reference)
   Feasible refined poses rank by their Ferrum physical energy
   (`intermolecular + intramolecular`). The direct optimization objective
@@ -192,6 +193,32 @@ candidate generation, parent selection and the search ledger.
   [Prefetch](prepared-prefetch.md),
   [Output worker](output-worker.md), [Device runtime](multi-device-runtime.md)
 - `prepare-input` publishes only to new paths.
+
+#### Direct CUDA FerrumScore S0 docking
+
+```sh
+ferrumdock dock --backend cuda --scoring ferrum-s0 \
+  --receptor receptor.fdmol --ligand ligand.fdmol --box-json box.json \
+  --out-dir ferrum-docked --seed 42
+```
+
+Use an explicit box with `--box-json PATH` or both `--center X,Y,Z` and
+`--size X,Y,Z`. The host runs Monte Carlo from one seed (default `0`) and
+sends same-system cohorts of up to 32 equal-budget poses to CUDA for native
+opt00 (BFGS/Armijo) local optimization. The selected device defaults to
+ordinal `0`. Optional effort controls are `--exhaustiveness` (chains, default
+`8`), `--mc-steps N|auto`, `--local-evals N|auto` and `--num-modes` (default
+`9`). The auto budgets use the formulas above. The route also accepts
+`--search-strategy mc` and `--optimizer opt00`. Other search strategies,
+multi-seed flags, resident MC and refinement options are rejected with exit
+`2`. An unavailable CUDA driver or device fails with exit `1` and leaves a
+new output directory uncreated.
+
+Each native solve counts its joint value and gradient evaluations against
+`--local-evals`. A separate value-only CUDA replay of the emitted pose, when
+an initial score is available, has its own reserved evaluation and counter.
+[FerrumScore S0 CUDA artifacts](#ferrumscore-s0-cuda-docking-artifacts),
+[CUDA implementation and live checks](workstreams/23-native-ferrumscore-cuda.md#s0-cuda-evidence)
 
 #### Standalone scoring and minimization
 
@@ -748,6 +775,34 @@ ligand internal contribution, internal reference, box/constraint penalties,
 conformational correction and reported score. Ranking direction and units travel
 with each score.
 
+### FerrumScore S0 CUDA docking artifacts
+
+The `fd-ferrum-s0-dock-v1` manifest is published last. It records
+`backend: "cuda"`, `execution: "host-mc"`, `mode: "direct"`,
+`optimizer: "opt00"`, `precision: "fp32"` and
+`rank_by: "search_objective"`. It includes the scoring profile and units,
+device and driver identity, PTX SHA-256, prepared molecule digests, box and
+effective effort settings, initialized chains, attempted proposals,
+`joint_evaluations`, `replay_evaluations`, `search_seconds`, `stop_reason`
+and artifact byte counts and SHA-256 hashes.
+
+The `scores.tsv` columns in order are `rank`, `candidate_id`, `chain_id`,
+`proposal_index`, `physical_kcal_mol`, `box_penalty` and
+`search_objective`. The reported physical score sums intermolecular and
+intramolecular S0 energy in kcal/mol. Ranking uses the search objective,
+which adds the box penalty to the physical score. Lower is better.
+
+Each `poses.pdbqt` MODEL carries `REMARK FERRUMDOCK` fields `PROFILE`,
+`REPORTED_SCORE_KCAL_MOL`, `RANK`, `CANDIDATE_ID`, `CHAIN_ID`,
+`PROPOSAL_INDEX`, `BOX_PENALTY` and `SEARCH_OBJECTIVE`.
+`poses.sdf` uses the corresponding `FERRUMDOCK_`-prefixed tags and
+`FERRUMDOCK_ATOM_SERIAL_MAP`. If search returns no feasible candidate, the
+command publishes a header-only score table, empty pose files and a manifest
+with the search `stop_reason`, then exits `1`. The S0 schema reports the
+stop reason without the grid docking `status` field.
+[Manifest and table writer](../crates/fd-cli/src/dock/ferrum_search.rs),
+[Pose writer](../crates/fd-cli/src/writer.rs)
+
 ### Ferrum refinement artifacts
 
 With `dock --refine-scoring ferrum-s0|ferrum-s1|ferrum-s2`, each pose in
@@ -800,8 +855,8 @@ automatic and explicit paths against independent runs on CUDA hardware.
 
 ### Docking and screening output layout
 
-A completed `dock` run writes its pose files and score table before publishing
-`manifest.json` with status `completed`. When the search produces no feasible
+A completed grid `dock` run writes its pose files and score table before
+publishing `manifest.json` with status `completed`. When the search produces no feasible
 pose, it writes a header-only `scores.tsv` and a `no_valid_pose` manifest, then
 exits 1. `screen` uses the same run layout for completed tasks and records all
 terminal task outcomes in the batch summary and manifest. A task with

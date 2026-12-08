@@ -100,6 +100,10 @@ const DOCK_USAGE: &str = "  ferrumdock dock --receptor PATH --ligand PATH
                   [--refine-scoring ferrum-s0|ferrum-s1|ferrum-s2] [--ferrum-features PATH]
                   [--ferrum-s2-parameters PATH]
                   [--restraints-json PATH] [--init-sampler random|halton] [--overwrite]
+  ferrumdock dock --backend cuda --scoring ferrum-s0 --receptor PATH --ligand PATH
+                  (--box-json PATH | --center X,Y,Z --size X,Y,Z) --out-dir PATH
+                  [--seed N] [--device-ordinal N]
+                  [--exhaustiveness N] [--mc-steps N|auto] [--local-evals N|auto] [--num-modes N]
   ferrumdock dock --receptor PATH --ligand PATH --pocket-set PATH --out-dir NEW_DIR
                   --exhaustiveness TOTAL_STARTS --mc-steps N --local-evals N
                   [--seed N] [--num-modes N] [--spacing ANGSTROM] [--cpu-threads N]

@@ -2808,6 +2808,122 @@ mod local_opt {
         {
             return;
         }
+        unsafe {
+            run_s0_opt00_lane(
+                receptor,
+                ligand,
+                heavy,
+                offsets,
+                neighbors,
+                score_config,
+                atoms,
+                joints,
+                moving_atoms,
+                config,
+                trans,
+                quat,
+                torsions,
+                out_trans,
+                out_quat,
+                out_torsions,
+                out_summary,
+                coords,
+                atom_grads,
+                vecs,
+                hessian,
+                dimensions,
+            );
+        }
+    }
+
+    /// One independent fixed-chart solve per thread. Receptor and box use each lane's FP64 origin.
+    #[cuda_device::kernel]
+    pub unsafe fn fd_ferrum_s0_opt00_batch_f32(
+        receptor: *const crate::ferrum_abi::Site,
+        ligand: *const crate::ferrum_abi::Site,
+        heavy: *const u32,
+        offsets: *const u32,
+        neighbors: *const crate::ferrum_abi::Neighbor,
+        score_config: *const crate::ferrum_abi::PoseConfig,
+        atoms: *const FdLocalOptAtomF32,
+        joints: *const FdTorsionJointU32,
+        moving_atoms: *const u32,
+        config: *const FdLocalOptConfigF32,
+        trans: *const FdVec3F32,
+        quat: *const FdVec4F32,
+        torsions: *const f32,
+        out_trans: *mut FdVec3F32,
+        out_quat: *mut FdVec4F32,
+        out_torsions: *mut f32,
+        out_summary: *mut FdLocalOptSummaryF32,
+        coords: *mut FdVec3F32,
+        atom_grads: *mut FdVec3F32,
+        vecs: *mut f32,
+        hessian: *mut f32,
+        dimensions: *const u32,
+        pose_count: u32,
+    ) {
+        let lane = cuda_device::thread::blockIdx_x() as usize
+            * cuda_device::thread::blockDim_x() as usize
+            + cuda_device::thread::threadIdx_x() as usize;
+        if lane >= pose_count as usize {
+            return;
+        }
+        unsafe {
+            let na = *dimensions as usize;
+            let nt = *dimensions.add(1) as usize;
+            run_s0_opt00_lane(
+                receptor.add(lane * (*score_config).receptor_count as usize),
+                ligand,
+                heavy,
+                offsets,
+                neighbors,
+                score_config.add(lane),
+                atoms,
+                joints,
+                moving_atoms,
+                config,
+                trans.add(lane),
+                quat.add(lane),
+                torsions.add(lane * nt),
+                out_trans.add(lane),
+                out_quat.add(lane),
+                out_torsions.add(lane * nt),
+                out_summary.add(lane),
+                coords.add(lane * na),
+                atom_grads.add(lane * na),
+                vecs.add(lane * (6 + nt) * 8),
+                hessian.add(lane * (*dimensions.add(2) as usize)),
+                dimensions,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_s0_opt00_lane(
+        receptor: *const crate::ferrum_abi::Site,
+        ligand: *const crate::ferrum_abi::Site,
+        heavy: *const u32,
+        offsets: *const u32,
+        neighbors: *const crate::ferrum_abi::Neighbor,
+        score_config: *const crate::ferrum_abi::PoseConfig,
+        atoms: *const FdLocalOptAtomF32,
+        joints: *const FdTorsionJointU32,
+        moving_atoms: *const u32,
+        config: *const FdLocalOptConfigF32,
+        trans: *const FdVec3F32,
+        quat: *const FdVec4F32,
+        torsions: *const f32,
+        out_trans: *mut FdVec3F32,
+        out_quat: *mut FdVec4F32,
+        out_torsions: *mut f32,
+        out_summary: *mut FdLocalOptSummaryF32,
+        coords: *mut FdVec3F32,
+        atom_grads: *mut FdVec3F32,
+        vecs: *mut f32,
+        hessian: *mut f32,
+        dimensions: *const u32,
+    ) {
         let (num_atoms, num_torsions) = unsafe { (*dimensions, *dimensions.add(1)) };
         let dim = 6 + num_torsions;
         unsafe {

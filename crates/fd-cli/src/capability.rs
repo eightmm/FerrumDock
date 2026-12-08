@@ -94,10 +94,11 @@ pub struct Request {
     pub profile: Profile,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Scope {
     Full,
     HostDirectRanking,
+    HostMcOpt00,
 }
 
 struct Row {
@@ -161,6 +162,13 @@ const TABLE: &[Row] = &[
         backend: Cuda,
         profiles: ANALYTIC,
         scope: Full,
+    },
+    Row {
+        operations: &[Dock],
+        mode: Direct,
+        backend: Cuda,
+        profiles: &[FerrumS0],
+        scope: HostMcOpt00,
     },
     Row {
         operations: SEARCH,
@@ -280,6 +288,7 @@ pub fn descriptions(operations: &[Operation]) -> impl Iterator<Item = String> + 
                 .join(", ");
             let details = match row.scope {
                 Full => "",
+                HostMcOpt00 => " (single-seed host MC with opt00)",
                 HostDirectRanking => " (grid search with declared CPU direct ranking)",
             };
             Some(format!(
