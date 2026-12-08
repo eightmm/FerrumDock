@@ -25,6 +25,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender, TryRecvError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fd_core::Vec3;
@@ -394,6 +395,7 @@ struct ScreenArgs {
     grid_cache_entries: usize,
     prep_prefetch: bool,
     output_worker: bool,
+    parallel_output: bool,
     profile_stages: bool,
     refine_direct: RefineDirectMode,
     refine_selection: Option<RefinementSelection>,
@@ -424,6 +426,28 @@ impl ScreenArgs {
             && tasks > 1
             && self.max_inflight > 1
             && cores.min(self.cpu_budget.threads) > 1 + usize::from(self.prep_prefetch);
+    }
+
+    fn configure_parallel_output(&mut self, tasks: usize, cores: usize) {
+        // The root lock excludes other screen runs. Only a newly created task
+        // parent and exclusive task mkdirs allow concurrent per-file writes.
+        // Budget a host thread for the CUDA owner and one for each writer.
+        self.parallel_output = cfg!(target_os = "linux")
+            && self.output_worker
+            && self.backend == BackendKind::Cuda
+            && self.devices.len() == 1
+            && !self.resume
+            && !self.overwrite
+            && !self.prep_prefetch
+            && self.refine_direct == RefineDirectMode::None
+            && tasks > 1
+            && self.max_inflight > 1
+            && cores.min(self.cpu_budget.threads) >= 3
+            && fs::create_dir(Path::new(&self.out_dir).join("tasks")).is_ok();
+    }
+
+    fn output_worker_count(&self) -> usize {
+        usize::from(self.output_worker) + usize::from(self.parallel_output)
     }
 }
 
@@ -785,6 +809,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         )?,
         prep_prefetch,
         output_worker,
+        parallel_output: false,
         profile_stages,
         refine_direct,
         refine_selection,
@@ -1582,6 +1607,7 @@ struct WriteJob {
     refine_direct: RefineDirectMode,
     refine_selection: Option<RefinementSelection>,
     profile_submitted: Option<Instant>,
+    claim_output_dir: bool,
 }
 
 struct WriteAck {
@@ -1591,6 +1617,7 @@ struct WriteAck {
     profile: Option<FinishStageTimings>,
     profile_queue: Option<Duration>,
     profile_finished: Option<Instant>,
+    profile_output_claim: Option<Duration>,
 }
 
 fn finish_job(job: WriteJob) -> WriteAck {
@@ -1608,6 +1635,7 @@ fn finish_job(job: WriteJob) -> WriteAck {
         refine_direct,
         refine_selection,
         profile_submitted,
+        claim_output_dir,
     } = job;
     let profile_queue = profile_submitted.map(|submitted| submitted.elapsed());
     let evals_spent = run.total_evaluations();
@@ -1620,20 +1648,34 @@ fn finish_job(job: WriteJob) -> WriteAck {
         profile: profile_submitted.map(|_| FinishStageTimings::default()),
         ..RefinementSpend::default()
     };
-    let outcome = prepared.finish_nodes_with_refinement_spend(
-        grid_nodes,
-        run,
-        cache.as_str(),
-        TotalClock::Phases,
-        refine_direct,
-        refine_selection,
-        EnsemblePoses::Omit,
-        &mut spend,
-    );
+    let mut claim_elapsed = None;
+    let claim = if claim_output_dir {
+        let claim_start = Instant::now();
+        let result = fs::create_dir(&prepared.cfg.out_dir)
+            .map_err(|error| exec_err(format!("cannot claim task output directory: {error}")));
+        claim_elapsed = Some(claim_start.elapsed());
+        result
+    } else {
+        Ok(())
+    };
+    let outcome = claim.and_then(|()| {
+        prepared.finish_nodes_with_refinement_spend(
+            grid_nodes,
+            run,
+            cache.as_str(),
+            TotalClock::Phases,
+            refine_direct,
+            refine_selection,
+            EnsemblePoses::Omit,
+            &mut spend,
+        )
+    });
     let (record, status) = match outcome {
         Ok(summary) => {
             let refine_direct_ms = summary.refine_direct_ms;
-            let write_ms = (summary.total_ms - phase_ms - refine_direct_ms).max(0.0);
+            let total_ms =
+                summary.total_ms + claim_elapsed.unwrap_or_default().as_secs_f64() * 1000.0;
+            let write_ms = (total_ms - phase_ms - refine_direct_ms).max(0.0);
             let cuda_timings = if backend == BackendKind::Cuda {
                 summary.cuda_summary().map(|c| CudaTaskTimings {
                     kernel_ms: c.kernel_ms,
@@ -1665,7 +1707,7 @@ fn finish_job(job: WriteJob) -> WriteAck {
                     write_ms,
                     refine_direct_ms,
                     cuda_timings,
-                    total_ms: summary.total_ms,
+                    total_ms,
                     attempts: 1,
                 },
                 Ok(()),
@@ -1719,20 +1761,23 @@ fn finish_job(job: WriteJob) -> WriteAck {
         profile: spend.profile,
         profile_queue,
         profile_finished: profile_submitted.map(|_| Instant::now()),
+        profile_output_claim: profile_submitted.and(claim_elapsed),
     }
 }
+
+type WorkerReply = Result<WriteAck, (u8, String)>;
 
 /// Jobs carry only owned CPU data. The one-slot queue bounds waiting output;
 /// acknowledgements are bounded by the scheduler's admitted item credits.
 struct OutputQueue {
-    worker: Option<(SyncSender<WriteJob>, Receiver<WriteAck>)>,
+    worker: Option<(SyncSender<WriteJob>, Receiver<WorkerReply>)>,
     outstanding: BTreeMap<TaskId, fd_optim::streaming::AttemptId>,
     inline: VecDeque<WriteAck>,
     stage_profile: BTreeMap<&'static str, Duration>,
 }
 
 impl OutputQueue {
-    fn new(worker: Option<(SyncSender<WriteJob>, Receiver<WriteAck>)>) -> Self {
+    fn new(worker: Option<(SyncSender<WriteJob>, Receiver<WorkerReply>)>) -> Self {
         Self {
             worker,
             outstanding: BTreeMap::new(),
@@ -1783,10 +1828,10 @@ impl OutputQueue {
                 if wait && !progressed {
                     receiver
                         .recv()
-                        .map_err(|_| exec_err("output worker disconnected"))?
+                        .map_err(|_| exec_err("output worker disconnected"))??
                 } else {
                     match receiver.try_recv() {
-                        Ok(ack) => ack,
+                        Ok(ack) => ack?,
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => {
                             return Err(exec_err("output worker disconnected"));
@@ -1818,6 +1863,7 @@ impl OutputQueue {
                     ("artifact_format", profile.artifact_format),
                     ("artifact_publish_hash", profile.artifact_publish_hash),
                     ("run_manifest", profile.run_manifest),
+                    ("task_output_claim", ack.profile_output_claim),
                     ("output_submit_to_writer_start", ack.profile_queue),
                     (
                         "writer_finish_to_ack",
@@ -1861,22 +1907,42 @@ fn drive_with_preparer(
     }
     std::thread::scope(|scope| {
         let (jobs_tx, jobs_rx) = sync_channel::<WriteJob>(1);
-        let (acks_tx, acks_rx) = channel::<WriteAck>();
-        let worker = scope.spawn(move || {
-            while let Ok(job) = jobs_rx.recv() {
-                if acks_tx.send(finish_job(job)).is_err() {
-                    break;
-                }
-            }
-        });
+        let (acks_tx, acks_rx) = channel::<WorkerReply>();
+        let jobs_rx = Arc::new(Mutex::new(jobs_rx));
+        let workers: Vec<_> = (0..cfg.output_worker_count())
+            .map(|_| {
+                let jobs_rx = Arc::clone(&jobs_rx);
+                let acks_tx = acks_tx.clone();
+                scope.spawn(move || loop {
+                    // Never hold this lock while finishing a job.
+                    let job = jobs_rx.lock().expect("output receiver mutex").recv();
+                    let Ok(job) = job else { break };
+                    // With two senders, a surviving writer keeps the ACK channel
+                    // open even if a sibling panics before acknowledging a job.
+                    let reply =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| finish_job(job)))
+                            .map_err(|_| exec_err("output worker panicked"));
+                    let failed = reply.is_err();
+                    if acks_tx.send(reply).is_err() || failed {
+                        break;
+                    }
+                })
+            })
+            .collect();
+        drop(jobs_rx);
+        drop(acks_tx);
         let mut queue = OutputQueue::new(Some((jobs_tx, acks_rx)));
         let result = drive_loop(cfg, tasks, session, cache, prepare_next, &mut queue);
         // Fatal runtime errors withhold the batch completion marker. Closing
         // endpoints and joining prevents a writer surviving the command.
         drop(queue);
-        worker
-            .join()
-            .map_err(|_| exec_err("output worker panicked"))?;
+        let mut panicked = false;
+        for worker in workers {
+            panicked |= worker.join().is_err();
+        }
+        if panicked {
+            return Err(exec_err("output worker panicked"));
+        }
         result
     })
 }
@@ -2600,6 +2666,7 @@ fn drive_loop(
                         refine_direct: cfg.refine_direct,
                         refine_selection: cfg.refine_selection,
                         profile_submitted: cfg.profile_stages.then(Instant::now),
+                        claim_output_dir: cfg.parallel_output,
                     })?;
                 }
                 progress |= writer.drain(&mut pipeline, &mut records, (cfg, tasks), false)?;
@@ -3452,6 +3519,13 @@ fn format_batch_json(
     );
     let _ = writeln!(out, "    \"prep_prefetch\": {},", cfg.prep_prefetch);
     let _ = writeln!(out, "    \"output_worker\": {},", cfg.output_worker);
+    if cfg.parallel_output {
+        let _ = writeln!(
+            out,
+            "    \"output_worker_count\": {},",
+            cfg.output_worker_count()
+        );
+    }
     if cfg.device_diversity {
         let _ = writeln!(out, "    \"population_diversity\": \"cuda-direct-f64\",");
     }
@@ -3820,10 +3894,8 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         .filter(|p| !p.as_os_str().is_empty())
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let mut tasks = parse_manifest(&text, &base, &cfg)?;
-    cfg.configure_output_worker(
-        tasks.len(),
-        std::thread::available_parallelism().map_or(1, usize::from),
-    );
+    let available_cores = std::thread::available_parallelism().map_or(1, usize::from);
+    cfg.configure_output_worker(tasks.len(), available_cores);
 
     if cfg.devices.len() > 1 && cfg.host_budget_bytes / (cfg.devices.len() as u64) < 1024 * 1024 {
         return Err(usage_err(
@@ -3922,6 +3994,7 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         }
     }
 
+    cfg.configure_parallel_output(pending.len(), available_cores);
     let mut outcome = if pending.is_empty() {
         Outcome {
             records: Vec::new(),
@@ -4376,13 +4449,13 @@ mod tests {
         };
         let outcome = std::thread::scope(|scope| {
             let (jobs_tx, jobs_rx) = sync_channel::<WriteJob>(1);
-            let (acks_tx, acks_rx) = channel::<WriteAck>();
+            let (acks_tx, acks_rx) = channel::<WorkerReply>();
             let (started, delivered) = (write_started.clone(), prep_delivered.clone());
             let worker = scope.spawn(move || {
                 while let Ok(job) = jobs_rx.recv() {
                     started.store(true, SeqCst);
                     wait_for(&delivered);
-                    if acks_tx.send(finish_job(job)).is_err() {
+                    if acks_tx.send(Ok(finish_job(job))).is_err() {
                         break;
                     }
                 }
@@ -4786,6 +4859,147 @@ mod tests {
     }
 
     #[test]
+    fn two_output_workers_drain_with_identical_scientific_outputs() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+        let root =
+            std::env::temp_dir().join(format!("fd-screen-parallel-writers-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let rows = ["a", "b", "raced", "c"].map(|id| {
+            format!(r#"{{"task_id":"{id}","ligand":"rigid_ligand.fdmol","receptor":"mini_receptor.fdmol","box":{{"center":[0,0,0],"size":[24,24,24]}}}}"#)
+        }).join(",");
+        let manifest = format!(r#"{{"tasks":[{rows}]}}"#);
+        let runs = [("serial", false), ("parallel", true)].map(|(label, parallel)| {
+            let out = root.join(label);
+            fs::create_dir_all(out.join("tasks")).unwrap();
+            let args = [
+                "--manifest",
+                "unused",
+                "--out-dir",
+                out.to_str().unwrap(),
+                "--backend",
+                "cpu",
+                "--cpu-threads",
+                "1",
+                "--output-worker",
+                "--max-inflight",
+                "3",
+                "--exhaustiveness",
+                "2",
+                "--mc-steps",
+                "2",
+                "--local-evals",
+                "32",
+                "--spacing",
+                "1.0",
+            ]
+            .map(str::to_owned);
+            let mut cfg = parse_args(&args).unwrap();
+            cfg.parallel_output = parallel;
+            let tasks = parse_manifest(&manifest, &fixtures, &cfg).unwrap();
+            if parallel {
+                fs::create_dir(out.join("tasks/raced")).unwrap();
+                fs::write(out.join("tasks/raced/keep"), b"unrelated").unwrap();
+            }
+            let outcome = drive(&cfg, &tasks, None).unwrap();
+            assert!(outcome.drained && outcome.credits_released);
+            assert_eq!(
+                outcome
+                    .records
+                    .iter()
+                    .map(|row| row.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["a", "b", "raced", "c"]
+            );
+            if parallel {
+                assert_eq!(outcome.records[2].failure_kind, "write");
+                assert_eq!(
+                    fs::read(out.join("tasks/raced/keep")).unwrap(),
+                    b"unrelated"
+                );
+                assert!(!out.join("tasks/raced/manifest.json").exists());
+            }
+            (out, outcome)
+        });
+        for index in [0, 1, 3] {
+            let [(a_path, a_outcome), (b_path, b_outcome)] = &runs;
+            let left = &a_outcome.records[index];
+            let right = &b_outcome.records[index];
+            assert_eq!(left.status, "completed", "{}", left.message);
+            assert_eq!(right.status, "completed", "{}", right.message);
+            assert_eq!(left.total_evaluations, right.total_evaluations);
+            assert_eq!(left.best_score, right.best_score);
+            let left_dir = a_path.join("tasks").join(&left.id);
+            let right_dir = b_path.join("tasks").join(&right.id);
+            let left_manifest = fs::read_to_string(left_dir.join("manifest.json")).unwrap();
+            let right_manifest = fs::read_to_string(right_dir.join("manifest.json")).unwrap();
+            for name in ["poses.pdbqt", "poses.sdf", "scores.tsv"] {
+                let artifact = fs::read(left_dir.join(name)).unwrap();
+                assert_eq!(artifact, fs::read(right_dir.join(name)).unwrap());
+                let hash = fd_chem::sha256_hex(&artifact);
+                assert!(left_manifest.contains(&hash));
+                assert!(right_manifest.contains(&hash));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn two_output_workers_require_a_fresh_legacy_cuda_task_root() {
+        let root =
+            std::env::temp_dir().join(format!("fd-screen-fresh-writers-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let base = [
+            "--manifest",
+            "m",
+            "--out-dir",
+            root.to_str().unwrap(),
+            "--backend",
+            "cuda",
+            "--cpu-threads",
+            "3",
+            "--output-worker",
+        ];
+        for options in [
+            &["--resume"][..],
+            &["--overwrite"],
+            &["--device-ordinal", "0", "--prep-prefetch"],
+            &["--refine-direct", "rescore"],
+            &["--devices", "0,1"],
+            &["--max-inflight", "1"],
+        ] {
+            let args = base
+                .iter()
+                .chain(options)
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>();
+            let mut cfg = parse_args(&args).unwrap();
+            cfg.configure_parallel_output(3, 3);
+            assert_eq!(cfg.output_worker_count(), 1, "{options:?}");
+            assert!(!root.join("tasks").exists());
+        }
+        let mut cfg = parse_args(&base.map(str::to_owned)).unwrap();
+        for cores in [1, 2] {
+            cfg.configure_parallel_output(3, cores);
+            assert_eq!(cfg.output_worker_count(), 1);
+            assert!(!root.join("tasks").exists());
+        }
+        let mut two_thread_args = base.map(str::to_owned);
+        two_thread_args[7] = "2".to_owned();
+        let mut two_thread_cfg = parse_args(&two_thread_args).unwrap();
+        two_thread_cfg.configure_parallel_output(3, 3);
+        assert_eq!(two_thread_cfg.output_worker_count(), 1);
+        assert!(!root.join("tasks").exists());
+        cfg.configure_parallel_output(3, 3);
+        assert_eq!(cfg.output_worker_count(), 2);
+        fs::write(root.join("tasks/unrelated"), b"keep").unwrap();
+        cfg.configure_parallel_output(3, 3);
+        assert_eq!(cfg.output_worker_count(), 1);
+        assert_eq!(fs::read(root.join("tasks/unrelated")).unwrap(), b"keep");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn auto_packing_dispatch_uses_real_batch_mapping_budget_and_shape() {
         let base = [
             "--manifest",
@@ -5073,6 +5287,7 @@ mod tests {
             refine_direct: RefineDirectMode::Rescore,
             refine_selection: None,
             profile_submitted: Some(Instant::now()),
+            claim_output_dir: false,
         };
         let ack = finish_job(job);
         let profile = ack.profile.unwrap();
