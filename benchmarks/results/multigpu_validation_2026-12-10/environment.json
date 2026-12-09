@@ -1,0 +1,119 @@
+{
+  "rtx4070tisuper": {
+    "assigned_visibility": [
+      "0",
+      "1"
+    ],
+    "binary_sha256": "bad107fe092f563969cc6781acbd7d193aef6c5e161724613ae8f4f5d60aadd8",
+    "bundled_ptx": {
+      "cuda_rust_commit": "32b93c104dc6e6445a9884f8e16f4862f2da951f",
+      "ptx_version": "7.0",
+      "rustc_version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+      "source_sha256": "bac63b995c370d84ae6b0a5cdff3819dfb36c1528ad32472a325b3eea0d79ab7",
+      "target": "sm_75"
+    },
+    "cargo": "cargo 1.85.1 (d73d2caf9 2024-12-31)",
+    "cuda_device_order": "PCI_BUS_ID",
+    "cuda_driver_api_version": 13020,
+    "device_mapping_method": "CUDA ordinal to nvidia-smi index matched by PCI bus ID",
+    "devices": [
+      {
+        "cuda_ordinal": 0,
+        "driver": "595.99.02",
+        "memory_total_mib": 16376,
+        "name": "NVIDIA GeForce RTX 4070 Ti SUPER",
+        "nvidia_smi_index": 0
+      },
+      {
+        "cuda_ordinal": 1,
+        "driver": "595.99.02",
+        "memory_total_mib": 16376,
+        "name": "NVIDIA GeForce RTX 4070 Ti SUPER",
+        "nvidia_smi_index": 1
+      }
+    ],
+    "gate_exit_codes": {
+      "resident": 0,
+      "single-cli": 0,
+      "single-cuda": 101,
+      "two-device": 0
+    },
+    "host_target": "x86_64-unknown-linux-gnu",
+    "job_id": 3720,
+    "nvidia_smi_cuda_version": "13.2",
+    "ptx_manifest_sha256": "42c9ac29e4be4b2acbdc8bee951a0d4b52b04d298330e56ed9ca0d80f96fda11",
+    "ptx_sha256": "91731f27ee41807330e94443b37986b00a11270c359793f5616691bc69c228de",
+    "rustc": "rustc 1.85.1 (4eb161250 2025-03-15)",
+    "sampling_timezone": "UTC",
+    "single_cuda_recheck": {
+      "assigned_visibility": [
+        "0"
+      ],
+      "cuda_ordinal": 0,
+      "gate_exit_codes": {
+        "doc-tests": 0,
+        "remaining": 0,
+        "reproduce": 101
+      },
+      "job_id": 3721,
+      "prior_cuda_ordinal": 0,
+      "same_hardware_host": true,
+      "source_commit": "3ff0aa7b8580817a15b820693cf26e9a2f3a7147"
+    },
+    "single_gpu_control_visibility": [
+      "0"
+    ],
+    "source_commit": "3ff0aa7b8580817a15b820693cf26e9a2f3a7147"
+  },
+  "rtx5070ti": {
+    "assigned_visibility": [
+      "0",
+      "1"
+    ],
+    "binary_sha256": "bad107fe092f563969cc6781acbd7d193aef6c5e161724613ae8f4f5d60aadd8",
+    "bundled_ptx": {
+      "cuda_rust_commit": "32b93c104dc6e6445a9884f8e16f4862f2da951f",
+      "ptx_version": "7.0",
+      "rustc_version": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+      "source_sha256": "bac63b995c370d84ae6b0a5cdff3819dfb36c1528ad32472a325b3eea0d79ab7",
+      "target": "sm_75"
+    },
+    "cargo": "cargo 1.85.1 (d73d2caf9 2024-12-31)",
+    "cuda_device_order": "PCI_BUS_ID",
+    "cuda_driver_api_version": 13020,
+    "device_mapping_method": "CUDA ordinal to nvidia-smi index matched by PCI bus ID",
+    "devices": [
+      {
+        "cuda_ordinal": 0,
+        "driver": "595.99.02",
+        "memory_total_mib": 16303,
+        "name": "NVIDIA GeForce RTX 5070 Ti",
+        "nvidia_smi_index": 0
+      },
+      {
+        "cuda_ordinal": 1,
+        "driver": "595.99.02",
+        "memory_total_mib": 16303,
+        "name": "NVIDIA GeForce RTX 5070 Ti",
+        "nvidia_smi_index": 1
+      }
+    ],
+    "gate_exit_codes": {
+      "resident": 0,
+      "single-cli": 0,
+      "single-cuda": 0,
+      "two-device": 0
+    },
+    "host_target": "x86_64-unknown-linux-gnu",
+    "job_id": 3719,
+    "nvidia_smi_cuda_version": "13.2",
+    "ptx_manifest_sha256": "42c9ac29e4be4b2acbdc8bee951a0d4b52b04d298330e56ed9ca0d80f96fda11",
+    "ptx_sha256": "91731f27ee41807330e94443b37986b00a11270c359793f5616691bc69c228de",
+    "rustc": "rustc 1.85.1 (4eb161250 2025-03-15)",
+    "sampling_timezone": "UTC",
+    "single_gpu_control_visibility": [
+      "0"
+    ],
+    "source_commit": "3ff0aa7b8580817a15b820693cf26e9a2f3a7147"
+  }
+}
