@@ -193,6 +193,7 @@ impl PreparedLigandSystem {
     pub fn atoms(&self) -> &[NativeAtom] {
         &self.atoms
     }
+    /// Prepared bond orders use the perceived aromatic representation.
     pub fn bonds(&self) -> &[Bond] {
         &self.bonds
     }

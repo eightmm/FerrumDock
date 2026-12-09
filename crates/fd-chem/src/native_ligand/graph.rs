@@ -14,7 +14,7 @@ pub(super) struct Graph {
     pub adj: Vec<Vec<(usize, usize)>>,
     pub missing_hydrogens: Vec<u8>,
     pub hybrid: Vec<Hybrid>,
-    pub amide_nitrogen: Vec<bool>,
+    pub delocalized_nitrogen: Vec<bool>,
     pub aromatic_donor: Vec<bool>,
     pub declared_valence: Vec<u8>,
 }
@@ -80,7 +80,7 @@ impl Graph {
             declared_valence,
             missing_hydrogens: vec![0; n],
             hybrid: vec![Hybrid::Tetrahedral; n],
-            amide_nitrogen: vec![false; n],
+            delocalized_nitrogen: vec![false; n],
             aromatic_donor: vec![false; n],
         })
     }
@@ -107,6 +107,19 @@ impl Graph {
             }
         }
         let aromatic = self.aromaticity(ring)?;
+        // Source declarations stay in the SDF record and ChemicalState. Use
+        // the perceived order for every downstream decision on the working graph.
+        for (bond, &is_aromatic) in self.bonds.iter_mut().zip(&aromatic) {
+            if is_aromatic {
+                bond.order = BondOrder::Aromatic;
+                bond.aromatic = true;
+            }
+        }
+        let aromatic_atoms: Vec<_> = self
+            .adj
+            .iter()
+            .map(|edges| edges.iter().any(|&(_, e)| aromatic[e]))
+            .collect();
         let mut perception = Vec::with_capacity(self.bonds.len());
         let pi: Vec<_> = self
             .adj
@@ -114,7 +127,7 @@ impl Graph {
             .map(|edges| {
                 edges
                     .iter()
-                    .any(|&(_, e)| aromatic[e] || self.bonds[e].order != BondOrder::Single)
+                    .any(|&(_, e)| self.bonds[e].order != BondOrder::Single)
             })
             .collect();
         let heavy_degree: Vec<_> = self
@@ -146,18 +159,10 @@ impl Graph {
                     && matches!(self.atoms[i].element, Element::N | Element::O | Element::S)
             };
             let conjugated_single = bond.order == BondOrder::Single
-                && !aromatic[edge]
                 && ((pi[a] && (pi[b] || lone_pair(b))) || (pi[b] && lone_pair(a)));
             if !ring[edge] && bond.order == BondOrder::Single && self.hindered_axis(a, b, &aromatic)
             {
                 return Err(self.bond_error(bond, "potential axial stereochemistry"));
-            }
-            if amide {
-                self.amide_nitrogen[if self.atoms[a].element == Element::N {
-                    a
-                } else {
-                    b
-                }] = true;
             }
             perception.push(SourceBondPerception {
                 ring: ring[edge],
@@ -168,7 +173,6 @@ impl Graph {
         }
         for (bond, perceived) in self.bonds.iter_mut().zip(&perception) {
             let (a, b) = (bond.atom_a, bond.atom_b);
-            bond.aromatic = perceived.aromatic;
             bond.rotatable = bond.order == BondOrder::Single
                 && !perceived.ring
                 && !perceived.amide
@@ -177,13 +181,20 @@ impl Graph {
                 && heavy_degree[b] > 1;
         }
         for (i, (source, &valence)) in record.atoms.iter().zip(valences).enumerate() {
-            let aromatic = self.adj[i].iter().any(|&(_, e)| self.bonds[e].aromatic);
+            let aromatic = aromatic_atoms[i];
+            // A neutral amine lone pair can conjugate across an amide bond
+            // or directly into an aromatic system (e.g. 2-aminopyridine).
+            self.delocalized_nitrogen[i] = self.atoms[i].element == Element::N
+                && self.atoms[i].formal_charge == 0
+                && !pi[i]
+                && self.adj[i]
+                    .iter()
+                    .any(|&(j, e)| perception[e].amide || aromatic_atoms[j]);
             let multiple: Vec<_> = self.adj[i]
                 .iter()
                 .filter_map(|&(_, e)| {
-                    let b = self.bonds[e];
-                    (!b.aromatic && matches!(b.order, BondOrder::Double | BondOrder::Triple))
-                        .then_some(b.order)
+                    let order = self.bonds[e].order;
+                    matches!(order, BondOrder::Double | BondOrder::Triple).then_some(order)
                 })
                 .collect();
             if multiple.len() > 1 || (aromatic && !multiple.is_empty()) {
@@ -195,24 +206,15 @@ impl Graph {
             self.hybrid[i] = match multiple.as_slice() {
                 [BondOrder::Triple] => Hybrid::Linear,
                 [BondOrder::Double] => Hybrid::Planar,
-                _ if aromatic || (self.amide_nitrogen[i] && self.atoms[i].formal_charge <= 0) => {
-                    Hybrid::Planar
-                }
+                _ if aromatic || self.delocalized_nitrogen[i] => Hybrid::Planar,
                 _ => Hybrid::Tetrahedral,
             };
             let used: u8 = self.adj[i]
                 .iter()
-                .map(|&(_, e)| {
-                    let b = self.bonds[e];
-                    if b.aromatic {
-                        1
-                    } else {
-                        match b.order {
-                            BondOrder::Single | BondOrder::Aromatic => 1,
-                            BondOrder::Double => 2,
-                            BondOrder::Triple => 3,
-                        }
-                    }
+                .map(|&(_, e)| match self.bonds[e].order {
+                    BondOrder::Single | BondOrder::Aromatic => 1,
+                    BondOrder::Double => 2,
+                    BondOrder::Triple => 3,
                 })
                 .sum::<u8>()
                 + u8::from(aromatic && !self.aromatic_donor[i]);

@@ -1,6 +1,6 @@
 use fd_chem::gateway::{
-    AtomId, Dimensionality, Isotope, NativeLigandError as AdmissionError, NativeLigandRejection,
-    SdfVersion, ValidatedChemicalState,
+    AtomId, DeclaredBondOrder, Dimensionality, Isotope, NativeLigandError as AdmissionError,
+    NativeLigandRejection, SdfVersion, ValidatedChemicalState,
 };
 use fd_chem::native_ligand::{
     prepare_sdf_ligand, HydrogenAddition, NativeAtomId, NativeLigandError, NativeLigandOptions,
@@ -279,6 +279,202 @@ fn fused_cycles_agree_across_kekule_and_aromatic_encodings() {
     assert_eq!(
         kekule.prepared().ad4_sites(),
         declared.prepared().ad4_sites()
+    );
+}
+
+const HEXAGON_EDGES: [(usize, usize); 6] = [(1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 1)];
+const HEXAGON_DOUBLE_EDGES: [&[usize]; 2] = [&[0, 2, 4], &[1, 3, 5]];
+
+fn hexagon(symbols: [&str; 6]) -> [Atom<'_>; 6] {
+    std::array::from_fn(|i| {
+        let (sin, cos) = (i as f64 * std::f64::consts::TAU / 6.).sin_cos();
+        atom(symbols[i], 1.4 * cos, 1.4 * sin, 0.)
+    })
+}
+
+fn check_heteroaromatic_encodings(
+    atoms: &[Atom<'_>],
+    ring_edges: &[(usize, usize)],
+    kekule_doubles: [&[usize]; 2],
+    extra_bonds: &[Connection],
+    acceptors: &[usize],
+    nonaccepting_donors: &[(usize, usize)],
+    hydrogen_count: usize,
+) {
+    for profile in [
+        NativeProfile::Ad4,
+        NativeProfile::Vina,
+        NativeProfile::Vinardo,
+    ] {
+        let mut reference: Option<NativeLigandPreparation> = None;
+        for (index, double_edges) in [None, Some(kekule_doubles[0]), Some(kekule_doubles[1])]
+            .into_iter()
+            .enumerate()
+        {
+            let bonds: Vec<_> = ring_edges
+                .iter()
+                .enumerate()
+                .map(|(i, &(a, b))| {
+                    let order =
+                        double_edges.map_or(4, |doubles| 1 + u8::from(doubles.contains(&i)));
+                    (a, b, order)
+                })
+                .chain(extra_bonds.iter().copied())
+                .collect();
+            let case = format!("{profile:?} encoding {index}");
+            let sdf = v3000(atoms, &bonds, false);
+            let prep = prepare_sdf_ligand(
+                sdf.as_bytes(),
+                SdfVersion::V3000,
+                options(profile, HydrogenAddition::CompleteValence),
+            )
+            .unwrap_or_else(|err| panic!("{case}: {err}"));
+            let prepared = prep.prepared();
+            assert_eq!(prep.source().bonds.len(), bonds.len(), "{case}");
+            for (source, &(a, b, order)) in prep.source().bonds.iter().zip(&bonds) {
+                let expected = match order {
+                    1 => DeclaredBondOrder::Single,
+                    2 => DeclaredBondOrder::Double,
+                    4 => DeclaredBondOrder::Aromatic,
+                    _ => unreachable!("fixture bond order"),
+                };
+                assert_eq!(
+                    (source.first, source.second, source.order),
+                    (a, b, expected)
+                );
+            }
+            exact_source_coords(&prep);
+            assert!(prep.perception()[..ring_edges.len()]
+                .iter()
+                .all(|b| b.ring && b.aromatic && !b.amide));
+            assert_eq!(prep.hydrogens().len(), hydrogen_count);
+            assert_eq!(prep.charges().formal_total_e, 0);
+            assert_eq!(prepared.torsions().active, 0);
+            assert!(prepared.bonds().iter().all(|bond| !bond.rotatable));
+            for &(i, expected_count) in nonaccepting_donors {
+                let bound_hydrogens: Vec<_> = prep
+                    .hydrogens()
+                    .iter()
+                    .filter(|h| h.parent == AtomId(i + 1))
+                    .collect();
+                assert_eq!(bound_hydrogens.len(), expected_count, "{case}, atom {i}");
+                assert!(
+                    bound_hydrogens
+                        .iter()
+                        .all(|h| h.position_angstrom.z.abs() < 1e-12),
+                    "{case}, atom {i}: donor hydrogens must lie in the ring plane"
+                );
+            }
+            if profile == NativeProfile::Ad4 {
+                let sites = prepared.ad4_sites().unwrap();
+                for &i in acceptors {
+                    assert_eq!(sites[i].atom_type, Ad4AtomType::NA, "{case}, atom {i}");
+                }
+                for &(i, _) in nonaccepting_donors {
+                    assert_eq!(sites[i].atom_type, Ad4AtomType::N, "{case}, atom {i}");
+                }
+            } else {
+                let (_, types) = prepared.xs_types().unwrap();
+                for &i in acceptors {
+                    assert_eq!(types[i], Some(XsAtomType::NA), "{case}, atom {i}");
+                }
+                for &(i, _) in nonaccepting_donors {
+                    assert_eq!(types[i], Some(XsAtomType::ND), "{case}, atom {i}");
+                }
+            }
+            if let Some(declared) = &reference {
+                assert_eq!(prep.perception(), declared.perception(), "{case}");
+                assert_eq!(prep.hydrogens(), declared.hydrogens(), "{case}");
+                assert_eq!(prep.charges(), declared.charges(), "{case}");
+                let declared = declared.prepared();
+                assert_eq!(prepared.atoms(), declared.atoms(), "{case}");
+                assert_eq!(prepared.bonds(), declared.bonds(), "{case}");
+                assert_eq!(prepared.torsions(), declared.torsions(), "{case}");
+                assert_eq!(prepared.ad4_sites(), declared.ad4_sites(), "{case}");
+                assert_eq!(prepared.xs_types(), declared.xs_types(), "{case}");
+            } else {
+                reference = Some(prep);
+            }
+        }
+    }
+}
+
+#[test]
+fn pyrimidine_preparation_is_independent_of_bond_encoding() {
+    check_heteroaromatic_encodings(
+        &hexagon(["N", "C", "N", "C", "C", "C"]),
+        &HEXAGON_EDGES,
+        HEXAGON_DOUBLE_EDGES,
+        &[],
+        &[0, 2],
+        &[],
+        4,
+    );
+}
+
+#[test]
+fn one_three_five_triazine_preparation_is_independent_of_bond_encoding() {
+    check_heteroaromatic_encodings(
+        &hexagon(["N", "C", "N", "C", "N", "C"]),
+        &HEXAGON_EDGES,
+        HEXAGON_DOUBLE_EDGES,
+        &[],
+        &[0, 2, 4],
+        &[],
+        3,
+    );
+}
+
+#[test]
+fn purine_preparation_is_independent_of_bond_encoding() {
+    let atoms = [
+        atom("C", 0., 0.7, 0.),
+        atom("C", 0., -0.7, 0.),
+        atom("N", -1.21, -1.4, 0.),
+        atom("C", -2.42, -0.7, 0.),
+        atom("N", -2.42, 0.7, 0.),
+        atom("C", -1.21, 1.4, 0.),
+        atom("N", 1.33, -1.13, 0.),
+        atom("C", 2.15, 0., 0.),
+        atom("N", 1.33, 1.13, 0.),
+        // Keep the tautomer fixed by explicitly bonding H to N9 (atom 7).
+        atom("H", 2.25, -1.43, 0.),
+    ];
+    let ring_edges = [
+        (1, 2),
+        (2, 3),
+        (3, 4),
+        (4, 5),
+        (5, 6),
+        (6, 1),
+        (2, 7),
+        (7, 8),
+        (8, 9),
+        (9, 1),
+    ];
+    check_heteroaromatic_encodings(
+        &atoms,
+        &ring_edges,
+        [&[0, 2, 4, 8], &[1, 3, 5, 8]],
+        &[(7, 10, 1)],
+        &[2, 4, 8],
+        &[(6, 1)],
+        4,
+    );
+}
+
+#[test]
+fn two_aminopyridine_preparation_is_independent_of_bond_encoding() {
+    let mut atoms = hexagon(["N", "C", "C", "C", "C", "C"]).to_vec();
+    atoms.push(atom("N", 1.375, 2.382, 0.));
+    check_heteroaromatic_encodings(
+        &atoms,
+        &HEXAGON_EDGES,
+        HEXAGON_DOUBLE_EDGES,
+        &[(2, 7, 1)],
+        &[0],
+        &[(6, 2)],
+        6,
     );
 }
 

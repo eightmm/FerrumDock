@@ -49,7 +49,7 @@ fn ad_labels(graph: &Graph, profile: NativeProfile) -> Vec<AdAtomType> {
                 Element::C => AdAtomType::C,
                 Element::N
                     if atom.formal_charge <= 0
-                        && !graph.amide_nitrogen[i]
+                        && !graph.delocalized_nitrogen[i]
                         && !graph.aromatic_donor[i] =>
                 {
                     AdAtomType::NA

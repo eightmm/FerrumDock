@@ -132,8 +132,15 @@ detected ortho-substituted axial cases are rejected.
 For a neutral unconjugated aliphatic amine, native AD typing uses `NA`,
 consistent with the nitrogen default and its overrides in Meeko 0.8.0.
 With a retained donor H, contextual Vina/Vinardo typing gives `N_DA`.
-The methylamine fixture checks this case. Broader independent typing and
-charge comparisons remain A05 work.
+The methylamine fixture checks this case. Once aromatic circuits are
+validated, preparation uses aromatic bond order on those edges. The
+source record and source state retain their declared bond orders.
+Pyridine-like ring N is an acceptor. A pyrrolic ring N with H and a neutral
+amine N bonded directly to an aromatic atom both use AD `N` and XS `N_D`
+when they carry a donor H. For the exocyclic amine, this local conjugation
+also selects planar H geometry and the planar N charge parameters. These
+are native model assignments. Independent comparisons across a broader
+range of nitrogen environments remain an A05 gate.
 [Meeko 0.8.0 AD4 typing rules](https://github.com/forlilab/Meeko/blob/v0.8.0/meeko/data/params/ad4_types.json#L7-L24) ·
 [XS typing](../../crates/fd-chem/src/typing.rs)
 

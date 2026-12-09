@@ -39,7 +39,7 @@ pub(super) fn complete(graph: &mut Graph) -> Result<(), Error> {
                 rotatable: false,
             });
             graph.hybrid.push(Hybrid::Tetrahedral);
-            graph.amide_nitrogen.push(false);
+            graph.delocalized_nitrogen.push(false);
             graph.aromatic_donor.push(false);
         }
     }
@@ -337,7 +337,7 @@ pub(super) fn apply_profile(
     retain_rows(&mut graph.atoms, &kept);
     retain_rows(&mut graph.missing_hydrogens, &kept);
     retain_rows(&mut graph.hybrid, &kept);
-    retain_rows(&mut graph.amide_nitrogen, &kept);
+    retain_rows(&mut graph.delocalized_nitrogen, &kept);
     retain_rows(&mut graph.aromatic_donor, &kept);
     retain_rows(&mut graph.declared_valence, &kept);
     graph.adj = adjacency(&graph.atoms, &graph.bonds);
