@@ -69,6 +69,16 @@ pub(in crate::result_dataset) struct Dataset {
     pub tables: Vec<Table>,
 }
 
+impl Dataset {
+    pub(super) fn is_screen(&self) -> bool {
+        matches!(self.schema.as_str(), SCREEN_SCHEMA | MIXED_SCREEN_SCHEMA)
+    }
+
+    pub(super) fn is_mixed(&self) -> bool {
+        matches!(self.schema.as_str(), MIXED_SCHEMA | MIXED_SCREEN_SCHEMA)
+    }
+}
+
 pub(in crate::result_dataset) fn open(path: &Path) -> Result<Dataset> {
     let chunks = path.join("chunks");
     let chunk = chunks.join(CHUNK);
@@ -83,21 +93,25 @@ pub(in crate::result_dataset) fn open(path: &Path) -> Result<Dataset> {
         "manifest",
     )?;
     let schema = take_string(&mut fields, "schema")?;
-    if !matches!(schema.as_str(), SCHEMA | MIXED_SCHEMA)
-        || take_string(&mut fields, "chunk_id")? != CHUNK
+    if !matches!(
+        schema.as_str(),
+        SCHEMA | MIXED_SCHEMA | SCREEN_SCHEMA | MIXED_SCREEN_SCHEMA
+    ) || take_string(&mut fields, "chunk_id")? != CHUNK
     {
         return Err("unsupported result schema or chunk".into());
     }
     let run_id = take_string(&mut fields, "run_id")?;
     let status = take_string(&mut fields, "status")?;
-    if !digest(&run_id) || !matches!(status.as_str(), "completed" | "no_valid_pose") {
+    let screen = matches!(schema.as_str(), SCREEN_SCHEMA | MIXED_SCREEN_SCHEMA);
+    let alternate_status = if screen { "failed" } else { "no_valid_pose" };
+    if !digest(&run_id) || (status != "completed" && status != alternate_status) {
         return Err("invalid run ID or terminal status".into());
     }
     let Value::Array(entries) = take(&mut fields, "tables")? else {
         return Err("tables must be an array".into());
     };
     reject_unknown(&fields, "manifest")?;
-    let mixed = schema == MIXED_SCHEMA;
+    let mixed = matches!(schema.as_str(), MIXED_SCHEMA | MIXED_SCREEN_SCHEMA);
     if entries.len() != TABLES.len() + usize::from(mixed) {
         return Err("unexpected result table count".into());
     }
@@ -117,10 +131,13 @@ pub(in crate::result_dataset) fn open(path: &Path) -> Result<Dataset> {
         {
             return Err("invalid or duplicate table descriptor".into());
         }
-        let count_valid = match kind.as_str() {
-            "molecules" | "conformers" => rows == 2,
-            "tasks" => rows == 1,
-            "poses" | mixed::TABLE => {
+        let count_valid = match (screen, kind.as_str()) {
+            (true, "molecules" | "conformers") => rows <= 2 * screen::MAX_TASKS,
+            (true, "tasks") => (1..=screen::MAX_TASKS).contains(&rows),
+            (true, "poses" | mixed::TABLE) => rows <= screen::MAX_POSES,
+            (false, "molecules" | "conformers") => rows == 2,
+            (false, "tasks") => rows == 1,
+            (false, "poses" | mixed::TABLE) => {
                 rows <= MAX_POSE_ATOMS && (rows == 0) == (status == "no_valid_pose")
             }
             _ => false,

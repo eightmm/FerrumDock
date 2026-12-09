@@ -67,12 +67,11 @@ codec, decompression size and a 128 MiB decoded-table cap are checked against
 the verified immutable file bytes. Each input permits up to two million
 derived bonded exclusions and torsion subtree memberships.
 
-The preview currently covers single-seed dock, including no-valid-pose.
-Canonical cutover, screen/multi-seed/ensemble/score/minimize/failed-preparation
-adapters, a normalized topology identity, cross-chunk journal/recovery and
-large-run memory and throughput qualification remain open. CPU reference tests
-exercise this writer and reader. CUDA numerical/hardware qualification remains
-a separate workstream.
+Single-seed dock includes no-valid-pose runs. Multi-task CPU screen has its own
+preview described below. Canonical cutover, multi-seed dock, ensemble, score
+and minimize adapters, normalized topology identity, cross-chunk recovery and
+large-run memory and throughput qualification remain open. CUDA
+numerical and hardware qualification remains a separate workstream.
 
 ## Mixed-profile CPU rescore preview
 
@@ -120,6 +119,59 @@ no-replace rename. Inspect, validate and export also accept preview-1. Those
 legacy datasets lack complete search geometry and per-evaluation precision
 and cannot be upgraded to mixed-profile replay by assigning inferred values.
 
+## Multi-task CPU screen preview
+
+On Linux, use `screen --parquet-dir NEW_DIR` with a manifest of prepared
+Vina or Vinardo tasks. The dataset destination must be new and separate
+from `--out-dir`. The normal per-task and batch artifacts are written first.
+After the batch ledger is complete, the validated dataset is published atomically
+with Linux no-replace semantics, including when individual tasks fail.
+
+```sh
+"$fd" screen --manifest tasks.json --out-dir screen-run --parquet-dir screen-results
+"$fd" inspect-results screen-results
+"$fd" validate-results screen-results
+"$fd" export screen-results --out best-per-task.sdf --top-k 1
+"$fd" export screen-results --out screen-poses.pdbqt
+"$fd" export screen-results --out screen-scores.tsv
+```
+
+Single-profile screen writes `fd-screen-parquet-preview-1`. For
+`fd-screen-parquet-preview-2`, add
+`--refine-direct rescore --refine-scoring ferrum-s0` and retain the full
+archive. The mixed preview joins scientific rows by `task_id` and
+`candidate_id` and uses the same independent S0 replay as single-seed dock.
+The preview rejects CUDA, resume, shards and shard merging. Mixed-preview
+refinement accepts S0 rescoring and the full archive.
+
+The `tasks` table has one row per manifest entry with its original
+`task_id` and zero-based `logical_ordinal`. Each task has its own final
+ranking scope. A no-valid-pose row keeps its input catalog and docking
+receipt. Failed and cancelled rows store the failure kind, message and known
+effort, with a flag for incomplete evaluation accounting. They omit conformer
+references and docking receipts. Each of these terminal outcomes has zero
+pose rows. The screen command returns its usual exit code 1 when any
+task fails or has no valid pose. The dataset can still be inspected and
+validated after that exit. An all-failed batch can have empty catalog and
+pose tables.
+
+The catalog deduplicates exact prepared artifacts and frame-qualified
+conformers. Exports iterate in manifest order with `--top-k` applied to
+each task's original final ranks. A task with zero retained poses contributes
+no structures or score rows to pose exports. TSV is header-only if the
+entire dataset has no poses.
+
+Before any grid or search, the writer checks the aggregate requested capacity
+for usable input pairs. A single chunk supports up to 1,024 tasks, 16,384
+requested poses, 16 MiB of embedded sources and 100,000 catalog conformer
+atoms. The 262,144 pose-atom bound includes both search and final coordinates
+in mixed preview-2. The 32-million FP64 replay pair-visit bound also applies
+across the batch. Catalog bond and derived graph budgets, a 32 MiB task receipt
+budget and the common file and page limits bound the collected output.
+Screen preparation failures remain terminal task records. Dataset restart,
+merging, multi-chunk streaming, large-run qualification and PyArrow
+interoperability for screen preview remain open.
+
 ## Build and interoperability checks
 
 The native codec uses Apache Arrow/Parquet 59.3.3 (Apache-2.0), selected from
@@ -135,7 +187,7 @@ provisioning and verification steps.
 ```sh
 cargo fetch --locked --target x86_64-unknown-linux-gnu
 cargo tree --locked --offline --target x86_64-unknown-linux-gnu -p fd-cli
-cargo test --locked --offline -p fd-cli --test result_dataset
+cargo test --locked --offline -p fd-cli --test result_dataset --test screen_parquet
 python3 -m venv /tmp/fd-parquet-test
 /tmp/fd-parquet-test/bin/pip install pyarrow==19.0.1
 /tmp/fd-parquet-test/bin/python tools/check_result_dataset.py ./target/debug/ferrumdock

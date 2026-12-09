@@ -56,6 +56,7 @@ use crate::manifest::{
     check_output_dir_writable, json_escape, write_atomic_artifact, write_cpu_thread_budget,
     RefinementSelection,
 };
+use crate::result_dataset::{self, screen as parquet};
 
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_TASKS: usize = 1_000_000;
@@ -369,6 +370,9 @@ const DEFAULT_SCREEN_SCIENCE: &ScreenScientificDefaults = &LEGACY_V1_SCIENCE;
 struct ScreenArgs {
     manifest: String,
     out_dir: String,
+    parquet_dir: Option<PathBuf>,
+    parquet_preview: Option<parquet::Shared>,
+    ferrum_s0_rescore: bool,
     preset: Option<&'static str>,
     backend: BackendKind,
     cuda_mapping: CudaMappingKind,
@@ -479,6 +483,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         "--shard-index",
         "--shard-count",
         "--out-dir",
+        "--parquet-dir",
         "--preset",
         "--backend",
         "--cuda-mapping",
@@ -499,6 +504,7 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
         "--max-inflight",
         "--grid-cache-entries",
         "--refine-direct",
+        "--refine-scoring",
         "--refine-top-k",
         "--host-budget-mib",
         "--device-budget-mib",
@@ -755,15 +761,37 @@ fn parse_args(args: &[String]) -> Result<ScreenArgs, (u8, String)> {
             "--overwrite and resumable screening are mutually exclusive",
         ));
     }
+    let out_dir = values
+        .get("--out-dir")
+        .cloned()
+        .ok_or_else(|| usage_err("screen requires --out-dir DIR"))?;
+    let parquet_dir = values.get("--parquet-dir").map(PathBuf::from);
+    if let Some(path) = &parquet_dir {
+        if backend != BackendKind::Cpu || resume {
+            return Err(usage_err(
+                "screen --parquet-dir requires CPU and does not support resume or shards",
+            ));
+        }
+        result_dataset::check_destination(path, Path::new(&out_dir)).map_err(usage_err)?;
+    }
+    let ferrum_s0_rescore = match values.get("--refine-scoring").map(String::as_str) {
+        None => false,
+        Some("ferrum-s0")
+            if parquet_dir.is_some() && refine_direct == RefineDirectMode::Rescore
+                && refine_selection.is_none() => true,
+        Some(_) => return Err(usage_err(
+            "screen --refine-scoring requires --parquet-dir and supports only ferrum-s0 with --refine-direct rescore and the full archive (no --refine-top-k)",
+        )),
+    };
     Ok(ScreenArgs {
         manifest: values
             .get("--manifest")
             .cloned()
             .ok_or_else(|| usage_err("screen requires --manifest PATH"))?,
-        out_dir: values
-            .get("--out-dir")
-            .cloned()
-            .ok_or_else(|| usage_err("screen requires --out-dir DIR"))?,
+        out_dir,
+        parquet_dir,
+        parquet_preview: None,
+        ferrum_s0_rescore,
         preset,
         backend,
         cuda_mapping,
@@ -1018,9 +1046,13 @@ fn parse_manifest(text: &str, base: &Path, cfg: &ScreenArgs) -> Result<Vec<TaskD
             overwrite: cfg.overwrite,
             opt_ins: SearchOptIns {
                 device_diversity: cfg.device_diversity,
+                parquet_dir: cfg.parquet_dir.clone(),
                 ..SearchOptIns::default()
             },
         };
+        if cfg.ferrum_s0_rescore {
+            dock.opt_ins.enable_screen_s0_rescore();
+        }
         for (key, value) in fields {
             let text_field = |value: &Json| match value {
                 Json::Str(s) => Ok(s.clone()),
@@ -1594,6 +1626,7 @@ fn drive_cached(
 }
 
 struct WriteJob {
+    parquet: Option<(parquet::Shared, usize)>,
     attempt: TaskAttempt,
     id: String,
     prepared: PreparedDock,
@@ -1622,6 +1655,7 @@ struct WriteAck {
 
 fn finish_job(job: WriteJob) -> WriteAck {
     let WriteJob {
+        parquet,
         attempt,
         id,
         prepared,
@@ -1658,7 +1692,7 @@ fn finish_job(job: WriteJob) -> WriteAck {
     } else {
         Ok(())
     };
-    let outcome = claim.and_then(|()| {
+    let finish = || {
         prepared.finish_nodes_with_refinement_spend(
             grid_nodes,
             run,
@@ -1669,6 +1703,10 @@ fn finish_job(job: WriteJob) -> WriteAck {
             EnsemblePoses::Omit,
             &mut spend,
         )
+    };
+    let outcome = claim.and_then(|()| match &parquet {
+        Some((preview, ordinal)) => parquet::with_task(preview, &id, *ordinal, finish),
+        None => finish(),
     });
     let (record, status) = match outcome {
         Ok(summary) => {
@@ -2653,6 +2691,10 @@ fn drive_loop(
                         .ok_or_else(|| exec_err("missing prepared payload for output ticket"))?;
                     screen_journal::observe(cfg, &tasks[index], run.total_evaluations())?;
                     writer.submit(WriteJob {
+                        parquet: cfg
+                            .parquet_preview
+                            .as_ref()
+                            .map(|preview| (Arc::clone(preview), tasks[index].ordinal)),
                         attempt,
                         id: tasks[index].id.clone(),
                         prepared: entry.prepared,
@@ -3534,6 +3576,9 @@ fn format_batch_json(
         "    \"refine_direct\": {},",
         json_escape(cfg.refine_direct.as_str())
     );
+    if cfg.ferrum_s0_rescore {
+        let _ = writeln!(out, "    \"refine_scoring\": \"ferrum-s0\",");
+    }
     match cfg.refine_selection {
         Some(selection) => {
             let _ = writeln!(out, "    \"refine_top_k\": {},", selection.top_k);
@@ -3871,6 +3916,85 @@ fn recovered_result(failed: usize, total: usize) -> Result<(), (u8, String)> {
     Ok(())
 }
 
+fn parquet_preflight(tasks: &[TaskDef], mixed: bool) -> Result<(), (u8, String)> {
+    if tasks.len() > parquet::MAX_TASKS {
+        return Err(usage_err(format!(
+            "screen --parquet-dir supports at most {} tasks",
+            parquet::MAX_TASKS
+        )));
+    }
+
+    let mut inputs = BTreeMap::new();
+    let mut capacity = parquet::Capacity::default();
+    for task in tasks {
+        let dock = &task.dock;
+        for path in [&dock.receptor_path, &dock.ligand_path] {
+            inputs.entry(path).or_insert_with(|| {
+                // The usual screen preparation reports unreadable or invalid
+                // inputs as terminal task failures.
+                fd_chem::molecule::load_prepared_files(Path::new(path))
+                    .ok()
+                    .as_ref()
+                    .map(parquet::InputSize::from_snapshot)
+            });
+        }
+        if let (Some(receptor), Some(ligand)) =
+            (&inputs[&dock.receptor_path], &inputs[&dock.ligand_path])
+        {
+            capacity
+                .add_pair(receptor, ligand, dock.num_modes, mixed)
+                .map_err(|err| usage_err(format!("task '{}': {err}", task.id)))?;
+        }
+    }
+    Ok(())
+}
+
+fn publish_parquet(
+    preview: parquet::Shared,
+    cfg: &ScreenArgs,
+    tasks: &[TaskDef],
+    records: &[TaskRecord],
+    all_completed: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut preview = Arc::into_inner(preview)
+        .ok_or("screen Parquet collector still has active writers")?
+        .into_inner()
+        .map_err(|_| "screen Parquet collector failed")?;
+    for (task, record) in tasks.iter().zip(records) {
+        if task.id != record.id {
+            return Err("screen terminal record does not match its manifest task".into());
+        }
+        if record.has_artifacts() {
+            continue;
+        }
+        let dock = &task.dock;
+        parquet::FailedTask {
+            id: &task.id,
+            ordinal: task.ordinal,
+            status: record.status,
+            scoring: dock.scoring.as_str(),
+            optimizer: cfg.requested_optimizer(),
+            strategy: dock.search_strategy.strategy_id_str(),
+            refine_direct: cfg.refine_direct.as_str(),
+            rmsd_metric: dock.rmsd_metric.as_str(),
+            seed: dock.seed,
+            spacing: dock.spacing,
+            modes: dock.num_modes,
+            chains: dock.exhaustiveness,
+            search_evaluations: record.total_evaluations,
+            evaluations_complete: record.evaluations_complete,
+            refine_evaluations: record.direct_refine_evaluations,
+            grid_ms: record.grid_build_ms,
+            search_ms: record.search_ms,
+            refine_ms: record.refine_direct_ms,
+            kind: record.failure_kind,
+            message: &record.message,
+        }
+        .record(&mut preview)?;
+    }
+    preview.publish(tasks.len(), all_completed)
+}
+
 pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     let started = Instant::now();
     if args.iter().any(|arg| arg == "--merge-shards") {
@@ -3894,6 +4018,11 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         .filter(|p| !p.as_os_str().is_empty())
         .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let mut tasks = parse_manifest(&text, &base, &cfg)?;
+    if let Some(path) = &cfg.parquet_dir {
+        parquet_preflight(&tasks, cfg.ferrum_s0_rescore)?;
+        cfg.parquet_preview =
+            Some(parquet::Preview::new(path.clone(), cfg.ferrum_s0_rescore).map_err(exec_err)?);
+    }
     let available_cores = std::thread::available_parallelism().map_or(1, usize::from);
     cfg.configure_output_worker(tasks.len(), available_cores);
 
@@ -4091,6 +4220,14 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
         .filter(|r| r.status == "completed")
         .count();
     let not_completed = outcome.records.len() - completed;
+    if let Some(preview) = cfg.parquet_preview.take() {
+        publish_parquet(preview, &cfg, &tasks, &outcome.records, not_completed == 0)
+            .map_err(|error| exec_err(format!(
+                "native screen batch manifest published at {}. Could not complete Parquet dataset publication at {} ({error})",
+                out_dir.join("batch_manifest.json").display(),
+                cfg.parquet_dir.as_deref().expect("preview destination").display(),
+            )))?;
+    }
     let s = &outcome.stats;
     println!(
         "FerrumDock {} screening finished (experimental device-local screening; analytic {} pair terms)",
@@ -5267,6 +5404,7 @@ mod tests {
         let grid = DockGrid::build_for_dock(&prepared, None).unwrap();
         let run = prepared.search(&grid, None, grid.charge).unwrap();
         let job = WriteJob {
+            parquet: None,
             attempt: TaskAttempt {
                 id: TaskId(0),
                 attempt: AttemptId(0),
