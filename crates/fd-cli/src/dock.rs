@@ -1986,6 +1986,7 @@ impl PreconditionKind {
 pub(crate) struct SearchOptIns {
     pub(crate) audit_resident_candidates: bool,
     pub(crate) audit_every_step: bool,
+    pub(crate) admit_final_current: bool,
     pub(crate) ferrum_refine: Option<ferrum_refine::Request>,
     pub(crate) parquet_dir: Option<PathBuf>,
     pub(crate) restraints: Option<std::sync::Arc<RestraintsFile>>,
@@ -1999,6 +2000,7 @@ pub(crate) struct SearchOptIns {
 impl SearchOptIns {
     pub(crate) fn summary(&self) -> SearchOptInSummary {
         SearchOptInSummary {
+            admit_final_current: self.admit_final_current,
             device_diversity: self.device_diversity,
             restraint_count: self.restraints.as_ref().map_or(0, |r| r.count()),
             restraints_sha256: self.restraints.as_ref().map(|r| r.sha256.clone()),
@@ -5862,6 +5864,17 @@ impl PreparedDock {
                     let slice = &final_result.chains[t_idx * num_chains..(t_idx + 1) * num_chains];
                     let accounting = resident_accounting(slice);
                     let candidates = match task.prepared.measure_resident_candidates(|| {
+                        let first_id = slot.next_ids[t_idx];
+                        let additional = task.prepared.cfg.opt_ins.admit_final_current.then(|| {
+                            admit_final_currents(
+                                task,
+                                slice,
+                                slot.sc.pivot,
+                                slot.sc.options.feasibility_tolerance,
+                                first_id,
+                                &mut slot.pools[t_idx],
+                            )
+                        });
                         let kept = cluster_top_k(
                             &slot.pools[t_idx],
                             &ClusteringConfig {
@@ -5874,6 +5887,9 @@ impl PreparedDock {
                         .map_err(|e| SearchError::from(e).to_string())?;
                         if task.prepared.cfg.opt_ins.audit_resident_candidates {
                             candidate_audit::finish(tcfg, &kept)?;
+                        }
+                        if let Some(added) = additional {
+                            candidate_audit::final_bank(first_id, added, &kept)?;
                         }
                         Ok::<_, String>(kept)
                     }) {
@@ -7041,7 +7057,10 @@ pub fn run(args: &[String]) -> Result<(), (u8, String)> {
     if let Some(mode) = args.iter().find(|arg| {
         matches!(
             arg.as_str(),
-            "--resident-csa" | "--resident-lga" | candidate_audit::FLAG
+            "--resident-csa"
+                | "--resident-lga"
+                | candidate_audit::FLAG
+                | candidate_audit::FINAL_BANK_FLAG
         )
     }) {
         if args.iter().any(|arg| arg == "--pocket-set") || crate::ensemble_dock::requested(args) {
@@ -7806,6 +7825,7 @@ fn parse_search_opt_ins(
     Ok(SearchOptIns {
         audit_resident_candidates: false,
         audit_every_step: false,
+        admit_final_current: false,
         ferrum_refine: None,
         parquet_dir: None,
         device_diversity: false,
@@ -7864,6 +7884,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
     let switches = [
         candidate_audit::FLAG,
         candidate_audit::EVERY_STEP_FLAG,
+        candidate_audit::FINAL_BANK_FLAG,
         "--overwrite",
         "--resident-mc",
         "--resident-csa",
@@ -8186,12 +8207,18 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
     )?;
     opt_ins.audit_resident_candidates = flag_set.contains(candidate_audit::FLAG);
     opt_ins.audit_every_step = flag_set.contains(candidate_audit::EVERY_STEP_FLAG);
+    opt_ins.admit_final_current = flag_set.contains(candidate_audit::FINAL_BANK_FLAG);
+    if opt_ins.admit_final_current
+        && (opt_ins.audit_resident_candidates || opt_ins.audit_every_step)
+    {
+        return Err(usage_err("--audit-resident-mc-admit-final-current cannot be combined with resident candidate tracing"));
+    }
     if opt_ins.audit_every_step && !opt_ins.audit_resident_candidates {
         return Err(usage_err(
             "--audit-resident-mc-every-step requires --audit-resident-mc-candidates",
         ));
     }
-    if opt_ins.audit_resident_candidates
+    if (opt_ins.audit_resident_candidates || opt_ins.admit_final_current)
         && !(backend == BackendKind::Cuda
             && flag_set.contains("--resident-mc")
             && search_strategy == SearchStrategyKind::Mc
@@ -8209,7 +8236,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
             && local_evals == BudgetValue::Explicit(128)
             && num_modes == 9)
     {
-        return Err(usage_err("--audit-resident-mc-candidates requires single-seed CUDA --resident-mc, direct RMSD, Vina opt00, random starts, no refinement, preconditioning, restraints or device diversity, 128 chains, 30 steps, 128 local evaluations and 9 modes"));
+        return Err(usage_err("resident MC candidate diagnostics require single-seed CUDA --resident-mc, direct RMSD, Vina opt00, random starts, no refinement, preconditioning, restraints or device diversity, 128 chains, 30 steps, 128 local evaluations and 9 modes"));
     }
     let cpu_budget = parse_cpu_thread_budget(values.get("--cpu-threads"))?;
 
@@ -8265,7 +8292,8 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
             cpu_budget,
             optimizer,
             auto_optimizer: !values.contains_key("--optimizer")
-                && !opt_ins.audit_resident_candidates,
+                && !opt_ins.audit_resident_candidates
+                && !opt_ins.admit_final_current,
             scoring,
             spacing,
             overwrite: flag_set.contains("--overwrite"),
@@ -8478,6 +8506,107 @@ fn resident_pose_geometry(
     Some((pose, coords, heavy))
 }
 
+#[derive(Clone, Copy)]
+enum SnapshotPose {
+    Best,
+    Current,
+}
+
+fn resident_snapshot_candidate(
+    task: ResidentTask<'_>,
+    snapshot: &fd_cuda::McChainSnapshot,
+    source: SnapshotPose,
+    pivot: Vec3,
+    tolerance: f32,
+    candidate_id: u64,
+    chain_id: usize,
+) -> Option<CandidatePose> {
+    let st = &snapshot.state;
+    let (raw, inter, intra, box_penalty, total, index, device_feasible) = match source {
+        SnapshotPose::Best => (
+            &snapshot.best_pose,
+            st.best_inter_energy,
+            st.best_intra_energy,
+            st.best_box_penalty,
+            st.best_total_energy,
+            st.best_step,
+            st.best_feasible != 0,
+        ),
+        // The current snapshot carries the last attempted proposal index, including rejections.
+        SnapshotPose::Current => (
+            &snapshot.cur_pose,
+            st.cur_inter_energy,
+            st.cur_intra_energy,
+            st.cur_box_penalty,
+            st.cur_total_energy,
+            st.proposal_index,
+            st.cur_max_box_violation <= tolerance,
+        ),
+    };
+    let (pose, atom_coords, heavy_coords) = resident_pose_geometry(task.prepared, raw)?;
+    let energy = PoseEnergy {
+        intermolecular: f64::from(inter),
+        intramolecular: f64::from(intra),
+        box_penalty: f64::from(box_penalty),
+        constraint_penalty: 0.,
+        search_objective: f64::from(total),
+    };
+    if !energy.is_finite() {
+        return None;
+    }
+    let bounds = &task.config.search_box;
+    let violation = bounds.max_violation(&heavy_coords);
+    Some(CandidatePose {
+        candidate_id,
+        chain_id,
+        proposal_index: index as usize,
+        pose: Pose {
+            translation: pose.translation + pivot,
+            ..pose
+        },
+        energy,
+        heavy_coords,
+        atom_coords,
+        local_termination: LocalTermination::BestStateNotConverged,
+        local_truncated: false,
+        local_evaluations: st.total_evaluations as usize,
+        local_iterations: st.total_iterations as usize,
+        max_box_violation_angstrom: violation,
+        feasible: device_feasible && violation <= bounds.feasibility_tolerance_angstrom,
+    })
+}
+
+fn admit_final_currents(
+    task: ResidentTask<'_>,
+    chains: &[fd_cuda::McChainSnapshot],
+    pivot: Vec3,
+    tolerance: f32,
+    first_id: u64,
+    pool: &mut Vec<CandidatePose>,
+) -> usize {
+    let original_len = pool.len();
+    for (chain_id, snapshot) in chains.iter().enumerate() {
+        if snapshot.state.initialized != 1 {
+            continue;
+        }
+        let id = first_id + (pool.len() - original_len) as u64;
+        if let Some(c) = resident_snapshot_candidate(
+            task,
+            snapshot,
+            SnapshotPose::Current,
+            pivot,
+            tolerance,
+            id,
+            chain_id,
+        )
+        .filter(|c| c.feasible)
+        {
+            pool.push(c);
+        }
+    }
+    pool.len() - original_len
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_resident_chunk_candidates(
     tasks: &[ResidentTask<'_>],
@@ -8504,46 +8633,20 @@ fn extract_resident_chunk_candidates(
         let slice = &chains[t_idx * num_chains..(t_idx + 1) * num_chains];
         for (chain_id, snapshot) in slice.iter().enumerate() {
             let st = &snapshot.state;
-            let mut push_pose = |raw_pose: &LocalOptPoseF32,
-                                 inter: f32,
-                                 intra: f32,
-                                 box_pen: f32,
-                                 total: f32,
-                                 proposal_index: usize,
-                                 device_feasible: bool| {
-                let Some((pose, coords, heavy_coords)) = resident_pose_geometry(lead, raw_pose)
-                else {
-                    return;
-                };
-                let violation = tcfg.search_box.max_violation(&heavy_coords);
-                let energy = PoseEnergy {
-                    intermolecular: inter as f64,
-                    intramolecular: intra as f64,
-                    box_penalty: box_pen as f64,
-                    constraint_penalty: 0.0,
-                    search_objective: total as f64,
-                };
-                if !energy.is_finite() {
-                    return;
-                }
-                let candidate = CandidatePose {
-                    candidate_id: next_ids[t_idx],
-                    chain_id,
-                    proposal_index,
-                    pose: Pose {
-                        translation: pose.translation + pivot,
-                        ..pose
+            let mut push_pose = |source| {
+                let Some(candidate) = resident_snapshot_candidate(
+                    ResidentTask {
+                        prepared: lead,
+                        config: tcfg,
                     },
-                    energy,
-                    heavy_coords,
-                    atom_coords: coords,
-                    local_termination: LocalTermination::BestStateNotConverged,
-                    local_truncated: false,
-                    local_evaluations: st.total_evaluations as usize,
-                    local_iterations: st.total_iterations as usize,
-                    max_box_violation_angstrom: violation,
-                    feasible: device_feasible
-                        && violation <= tcfg.search_box.feasibility_tolerance_angstrom,
+                    snapshot,
+                    source,
+                    pivot,
+                    feasibility_tolerance,
+                    next_ids[t_idx],
+                    chain_id,
+                ) else {
+                    return;
                 };
                 next_ids[t_idx] += 1;
                 if bests[t_idx]
@@ -8561,15 +8664,7 @@ fn extract_resident_chunk_candidates(
                 let best_key = (st.best_step, st.best_total_energy.to_bits());
                 if prev_best_keys[t_idx][chain_id] != Some(best_key) {
                     prev_best_keys[t_idx][chain_id] = Some(best_key);
-                    push_pose(
-                        &snapshot.best_pose,
-                        st.best_inter_energy,
-                        st.best_intra_energy,
-                        st.best_box_penalty,
-                        st.best_total_energy,
-                        st.best_step as usize,
-                        st.best_feasible != 0,
-                    );
+                    push_pose(SnapshotPose::Best);
                 }
             }
             let exact_cur_accept = chunk_steps == 1
@@ -8577,16 +8672,7 @@ fn extract_resident_chunk_candidates(
                 && st.proposals_accepted_mc > prev_accepts[t_idx][chain_id];
             let exact_cur_init = chunk_steps == 0 && st.initialized == 1;
             if exact_cur_accept || exact_cur_init {
-                let cur_device_feasible = st.cur_max_box_violation <= feasibility_tolerance;
-                push_pose(
-                    &snapshot.cur_pose,
-                    st.cur_inter_energy,
-                    st.cur_intra_energy,
-                    st.cur_box_penalty,
-                    st.cur_total_energy,
-                    st.proposal_index as usize,
-                    cur_device_feasible,
-                );
+                push_pose(SnapshotPose::Current);
             }
             prev_accepts[t_idx][chain_id] = st.proposals_accepted_mc;
         }
@@ -11906,6 +11992,20 @@ mod tests {
                 .opt_ins
                 .audit_resident_candidates
         );
+        let mut bank_args = args.clone();
+        bank_args.push(candidate_audit::FINAL_BANK_FLAG.to_owned());
+        let bank = parse_dock_args(&bank_args).unwrap();
+        assert!(bank.opt_ins.admit_final_current && !bank.opt_ins.audit_resident_candidates);
+        assert!(!bank.auto_optimizer);
+        bank_args.push(candidate_audit::FLAG.to_owned());
+        assert_eq!(parse_dock_args(&bank_args).err().unwrap().0, 2);
+        assert_eq!(
+            parse_dock_args(&base_args(&[candidate_audit::FINAL_BANK_FLAG]))
+                .err()
+                .unwrap()
+                .0,
+            2
+        );
         args.push(candidate_audit::EVERY_STEP_FLAG.to_owned());
         assert_eq!(parse_dock_args(&args).err().unwrap().0, 2);
         args.push(candidate_audit::FLAG.to_owned());
@@ -12076,6 +12176,27 @@ mod tests {
                 }
             }
         }
+
+        // Final-only admission reads current positions without changing ordinary IDs or accounting.
+        let mut merged = pools[0].clone();
+        let ordinary = merged.clone();
+        let mut finals = vec![c1.chains[0].clone(); 5];
+        finals[1].state.initialized = 2;
+        finals[2].state.cur_max_box_violation = 1.;
+        finals[3].cur_pose.translation[0] = 1000.;
+        finals[4].cur_pose.translation[0] = -3.5;
+        let first_id = next_ids[0];
+        let added = admit_final_currents(tasks[0], &finals, pivot, 1e-4, first_id, &mut merged);
+        assert_eq!(added, 2);
+        assert_eq!(&merged[..ordinary.len()], &ordinary);
+        assert_eq!(merged[2].candidate_id, first_id);
+        assert_eq!(merged[3].candidate_id, first_id + 1);
+        assert_eq!(merged[3].chain_id, 4);
+        assert_eq!(merged[3].proposal_index, 5);
+        let kept = cluster_top_k(&merged, &ClusteringConfig::default()).unwrap();
+        let ids: Vec<_> = kept.iter().map(|c| c.candidate_id).collect();
+        // The duplicate of the ordinary current loses its exact tie, the separated current survives.
+        assert!(!ids.contains(&first_id) && ids.contains(&(first_id + 1)));
 
         // Chunk 2 (32 steps): unchanged best_key must NOT duplicate best_pose,
         // and multi-step chunk (> 1) must NOT push cur_pose even if accepted grew.

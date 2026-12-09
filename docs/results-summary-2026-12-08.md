@@ -224,10 +224,20 @@ while all 146 case and control runs preserved ranked poses, effort ledgers
 and the original candidate stream. The other 52 misses had no observed
 fine hit. Rejected non-best trials and local minimizer intermediates remain
 unobserved. Of the 21, nine exposed a near-native current state at the original
-final boundary. The next experiment is to admit those current states to an
-opt-in bank using the existing final snapshot, with no extra kernel launch.
-Its effect on top-1 recovery is unmeasured.
+final boundary.
 [Snapshot coverage](../benchmarks/results/snapshot_coverage_fixed_time_2026-12-09/RESULTS.md#snapshot-coverage)
+
+The opt-in final-snapshot experiment retained the same top-ranked pose in
+all 240 paired development runs at 128 chains × 30 proposals. Top-1 remained
+120/240. Top-3 rose from 132 to 133 and top-9 from 147 to 153. The paired
+top-9 change was +2.50 percentage points with a target-clustered 95%
+interval of [0.00, +5.83]. Ranked coordinates changed in 99 pairs and no
+admitted pose ranked first. All 480 commands completed, and all pairs ran
+three CUDA batches with identical effort ledgers. The median paired
+command-time change was about +0.05 ms, with an interval spanning zero.
+Keep admission diagnostic. Any follow-up on deeper candidate recovery
+needs frozen held-out validation.
+[Final-snapshot bank experiment](../benchmarks/results/final_snapshot_bank_2026-12-09/RESULTS.md)
 
 ## Release and comparator gates
 

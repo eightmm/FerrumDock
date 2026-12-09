@@ -232,6 +232,19 @@ admission and selection still use the original 1, 1 and 28 proposal chunks.
 The default launch cadence is unchanged. Extra device-to-host copies and
 trace serialization affect timings, which are outside parity comparisons.
 
+The hidden, unsupported `--audit-resident-mc-admit-final-current` flag uses
+the same bounded search configuration. Run it on its own. The coordinate
+trace flags are mutually exclusive with this experiment. After the ordinary
+archive update at the final snapshot, it submits feasible current poses
+from that snapshot to the existing final clustering and ranking code. New
+candidate IDs follow the ordinary archive IDs. The device does the same
+search work and launches the same kernels. The diagnostic can change the
+returned poses, and records its setting in the run configuration. A single
+scalar stderr receipt identifies how many current-state candidates entered
+the final selector and which returned ranks came from them. It may be
+removed without notice.
+[Final-snapshot bank experiment](../benchmarks/results/final_snapshot_bank_2026-12-09/RESULTS.md)
+
 #### Direct CUDA FerrumScore S0 docking
 
 ```sh

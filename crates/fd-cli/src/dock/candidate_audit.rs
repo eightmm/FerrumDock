@@ -7,6 +7,7 @@ use std::io::{self, Write};
 
 pub(super) const FLAG: &str = "--audit-resident-mc-candidates";
 pub(super) const EVERY_STEP_FLAG: &str = "--audit-resident-mc-every-step";
+pub(super) const FINAL_BANK_FLAG: &str = "--audit-resident-mc-admit-final-current";
 const PREFIX: &str = "FD_RESIDENT_MC_AUDIT\t";
 
 pub(super) fn header(prepared: &PreparedDock) -> Result<(), String> {
@@ -135,6 +136,16 @@ pub(super) fn finish(config: &SearchConfig, kept: &[CandidatePose]) -> Result<()
     writeln!(io::stderr().lock(), "{PREFIX}{{\"kind\":\"final\",\"kept_ids\":{:?},\"cutoff\":{:?},\"capacity\":{},\"energy_window\":{window},\"max_modes\":{}}}",
         ids(kept), config.archive_rmsd_cutoff, config.archive_capacity, config.num_modes)
         .map_err(write_error)
+}
+
+pub(super) fn final_bank(
+    first_id: u64,
+    added: usize,
+    kept: &[CandidatePose],
+) -> Result<(), String> {
+    let ranked_ids = ids(kept);
+    let admitted: Vec<bool> = ranked_ids.iter().map(|&id| id >= first_id).collect();
+    writeln!(io::stderr().lock(), "FD_RESIDENT_MC_FINAL_BANK\t{{\"added_candidates\":{added},\"first_admitted_id\":{first_id},\"ranked_candidate_ids\":{ranked_ids:?},\"ranked_admitted\":{admitted:?}}}").map_err(write_error)
 }
 
 fn write_error(source: io::Error) -> String {
