@@ -60,6 +60,7 @@ checklist records the measured hardware and software boundaries.
 | --- | --- |
 | [Implementation plan](implementation-plan.md) | Milestone order and coarse implementation status |
 | [Implementation backlog](implementation-backlog.md) | Canonical detailed task IDs, dependencies, status and acceptance evidence |
+| [Draft PR status, 2026-12-09](draft-pr-status-2026-12-09.md) | Merged coverage, branch applicability and owner decisions for the open drafts |
 | [Project charter](../PROJECT.md) | Current integration baseline and execution roadmap |
 | [Decisions](decisions.md) | Founding scope and accepted direction |
 | [Open decisions](open-decisions.md) | Draft defaults, choices still to settle and when evidence is needed |
