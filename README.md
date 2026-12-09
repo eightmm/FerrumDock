@@ -219,7 +219,8 @@ receptor-frame boxes. The AutoDock-GPU stage reused those results and ran
 on the same 24 frozen development targets with ten shared seeds per target
 and setting, using covering AD4 grids. A hit is direct receptor-frame heavy-atom RMSD ≤ 2 Å
 for the first pose or any of up to nine returned poses. Median end-to-end
-time covers each prepared-input command from launch to exit.
+time covers each prepared-input command from launch to exit. CUDA sweep
+settings give the number of proposals per chain.
 
 | Engine | Setting | Top-1 hits | Top-9 hits | Failures | Median command time |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -229,17 +230,22 @@ time covers each prepared-input command from launch to exit.
 | FerrumDock CPU MC | 16 chains | 79/240 | 94/240 | 0 | 1.1165 s |
 | FerrumDock CUDA resident MC | 4 chains | 43/240 | 43/240 | 0 | 0.7713 s |
 | FerrumDock CUDA resident MC | 16 chains | 78/240 | 86/240 | 0 | 0.7239 s |
+| FerrumDock CUDA resident MC | 32 chains × 15 proposals | 96/240 | 100/240 | 0 | 0.6766 s |
+| FerrumDock CUDA resident MC | 64 chains × 15 proposals | 103/240 | 117/240 | 0 | 0.6796 s |
+| FerrumDock CUDA resident MC | 128 chains × 15 proposals | 112/240 | 133/240 | 0 | 0.6985 s |
+| FerrumDock CUDA resident MC | 128 chains × 30 proposals | 120/240 | 147/240 | 0 | 0.9364 s |
 | AutoDock-GPU 1.6 (AD4) | 4 LGA runs | 56/240 | 68/240 | 0 | 0.4204 s |
 | AutoDock-GPU 1.6 (AD4) | 16 LGA runs | 78/240 | 104/240 | 0 | 0.4227 s |
 
 Every attempt counts toward the hit-rate denominator, including 21
 150-second timeouts at Vina exhaustiveness 8. Vina used one CPU thread.
 FerrumDock used one pinned host CPU per command and one GPU for each CUDA
-task. The engines used different search budgets, and the observed Vina
-settings in the table had higher recovery and longer latency than the
-listed FerrumDock settings. This comparison leaves matched-time and
-matched-quality performance unresolved. GNINA and Uni-Dock were absent from the benchmark environment
-and were not compared. Broader external qualification remains open.
+task. The fresh RTX 5070 Ti sweep ran with memory instrumentation, up to two
+concurrent GPU slots, and uneven first-command JIT exposure across settings.
+The engines used different search budgets. The command latencies describe
+the measured settings, leaving matched-time performance unresolved.
+GNINA and Uni-Dock were absent from the benchmark environment.
+Broader external qualification remains open.
 [External benchmark results and protocol](benchmarks/results/external_comparator_2026-12-08/RESULTS.md) · [Historical four-complex Vina comparison](benchmarks/fd008_upstream_comparison.md)
 
 
@@ -253,12 +259,34 @@ Cross-engine pose quality uses RMSD only. The engine-specific budgets and
 timing boundaries leave matched-effort speedup against Vina or AutoDock-GPU
 unestablished. [AutoDock-GPU results](benchmarks/results/autodock_gpu_comparator_2026-12-08/RESULTS.md) · [Per-target grid geometry and map timings](benchmarks/results/autodock_gpu_comparator_2026-12-08/RESULTS.md#autogrid-geometry-and-preprocessing)
 
-A separate RTX 5070 Ti sweep on the same development targets measured
-120/240 top-1 and 147/240 top-9 hits at 128 resident MC chains with 30
-proposals per chain, with 0.9364 s median prepared-input command time.
-The archived Vina exhaustiveness-8 counts were 124/240 and 160/240.
-Timing includes uneven first-command JIT exposure across settings.
-[CUDA budget sweep and residual-miss analysis](benchmarks/results/cuda_budget_sweep_2026-12-09/RESULTS.md)
+At 128 chains and 30 proposals per chain, the separate medians were
+0.441 s for search and 0.936 s for the full command. The exploratory setting
+reused the development cohort used to select its chain count. Doubling proposals at 128 chains added
+eight top-1 hits (+3.3 percentage points, paired target-cluster 95% CI
+−0.8 to +8.7) and 14 top-9 hits (+5.8 points, +2.5 to +9.6).
+The Vina exhaustiveness-8 hit counts remained above all tested CUDA settings,
+so time at that quality remains unmeasured.
+[CUDA budget sweep](benchmarks/results/cuda_budget_sweep_2026-12-09/RESULTS.md)
+
+#### Why top-1 is below Vina
+
+A shared finite local probe classified more FerrumDock misses as search-consistent
+than scoring/ranking-consistent at 16 chains, while scoring/ranking-consistent
+misses predominated for Vina exhaustiveness 8. At 128 chains × 30 proposals,
+the CUDA counts were 23 and 83 of 120 misses, respectively. These labels
+describe returned poses under the shared CPU FP64 direct Vina-form objective.
+Minimizing those poses under that objective and reranking by its
+intermolecular term moved top-1 from 120 to 119 hits. An RMSD oracle on the
+native list found 132 top-3 and 147 top-9 hits.
+[Full diagnosis](benchmarks/results/search_vs_scoring_full_2026-12-09/RESULTS.md) · [Frozen reranking](benchmarks/results/frozen_candidate_rerank_2026-12-09/RESULTS.md)
+
+Of 93 top-9 misses, 73 lacked a near-native among the exposed feasible host
+snapshots. A smaller final-only cutoff or larger rolling cap left hit counts
+unchanged. Tightening both cutoffs left top-1 unchanged, moved top-3 to
+130/240 and top-9 to 148/240. Retaining depth 16 or 22 gives same-bank oracle
+bounds of 157/240 and 162/240, respectively. Next steps are to audit snapshot
+coverage for the 73 misses and compare search controls at fixed wall time.
+[Candidate-diversity audit](benchmarks/results/candidate_diversity_audit_2026-12-09/RESULTS.md)
 
 ## Architecture
 

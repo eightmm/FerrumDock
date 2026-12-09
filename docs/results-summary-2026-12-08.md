@@ -116,13 +116,65 @@ The draft workstreams below describe remaining gates. The implemented slices and
 
 On five paired development cases, six FerrumDock CPU misses were consistent with search error and four with scoring or ranking under the shared objective. The development-set gap and effort needed to match Vina remain unresolved. [Search versus scoring diagnostic](../benchmarks/results/search_vs_scoring_diagnostic_2026-12-09/RESULTS.md)
 
-The full follow-up replayed 1,200 development attempts. FerrumDock's paired four-to-sixteen-start comparison added 33 CPU and 35 CUDA top-1 hits. Under the shared direct objective, search-consistent misses outnumbered scoring/ranking-consistent misses in each FerrumDock setting. Vina's primary replays retained all timeouts. The results support a fixed-wall-time search-budget sweep and a separate reranking check. The budget needed to match Vina remains unmeasured. [Full search versus scoring diagnosis](../benchmarks/results/search_vs_scoring_full_2026-12-09/RESULTS.md)
+## CUDA budget and the remaining top-1 gap
 
-A subsequent RTX 5070 Ti sweep increased direct top-1 recovery from the archived CUDA16 result of 78/240 to 112/240 at 128 chains and 15 proposals, then to 120/240 at the exploratory 30-proposal setting. The latter gave 147/240 top-9 hits and 0.9364 s median command time. The archived Vina exhaustiveness-8 thresholds of 124 top-1 and 160 top-9 hits remained above the measured CUDA settings. The shared probe at the largest budget classified 23 misses as search-consistent and 83 as scoring/ranking-consistent. Evaluate reranking on frozen candidates alongside a fixed-time search control. [CUDA budget sweep](../benchmarks/results/cuda_budget_sweep_2026-12-09/RESULTS.md)
+The RTX 5070 Ti sweep used the same 24 development targets and ten seeds.
+Fresh settings used one GPU and one pinned host CPU per shard, with up to two
+concurrent GPU slots. Vina exhaustiveness 8 used one CPU thread. All planned
+attempts count, including Vina's 21 timeouts. Search time comes from the
+native CUDA manifest. CUDA settings give proposals per chain. Fresh command
+times include uneven first-command JIT exposure and memory instrumentation.
+[CUDA budget sweep and environments](../benchmarks/results/cuda_budget_sweep_2026-12-09/RESULTS.md)
 
-The frozen-candidate follow-up at 128 chains and 30 proposals found 27 additional top-1 hits available in the original returned list under an RMSD oracle. Minimized-intermolecular reranking on the same coordinates moved top-1 from 120/240 to 119/240, with four gains and five losses. Evaluate candidate generation and diversity at fixed search work, with a separate frozen-pose scoring check. [Frozen-candidate reranking](../benchmarks/results/frozen_candidate_rerank_2026-12-09/RESULTS.md)
+| Setting | Top-1 hits | Top-9 hits | Median command | Median search |
+| --- | ---: | ---: | ---: | ---: |
+| CUDA resident MC, 32 chains × 15 proposals | 96/240 | 100/240 | 0.677 s | 0.232 s |
+| CUDA resident MC, 64 chains × 15 proposals | 103/240 | 117/240 | 0.680 s | 0.237 s |
+| CUDA resident MC, 128 chains × 15 proposals | 112/240 | 133/240 | 0.699 s | 0.239 s |
+| CUDA resident MC, 128 chains × 30 proposals | 120/240 | 147/240 | 0.936 s | 0.441 s |
+| Vina 1.2.7 CPU, exhaustiveness 8 (archived) | 124/240 | 160/240 | 22.774 s | Unavailable |
 
-At fixed 128-chain, 30-proposal resident CUDA MC work, the candidate-diversity audit used the new hidden, unsupported `--audit-resident-mc-candidates` diagnostic to replay all 240 archived runs. Ranked heavy-atom coordinates, direct RMSDs and effort ledgers agreed in all 240. The diagnostic writes a private stderr trace, and timing parity was outside the comparison. Of 93 attempts without a top-9 near-native, 73 lacked one among the exposed feasible snapshots, five lost all near-natives to rolling merges, and 15 had a qualifying pose beyond rank nine. Final-only cutoff and rolling-cap changes gave no aggregate top-9 gain. The same-bank oracle reached 162/240 at depth 22, compared with 147/240 at depth nine. This supports testing deeper opt-in output for downstream ranking while examining candidate generation and snapshot coverage at fixed search work. [Candidate diversity audit](../benchmarks/results/candidate_diversity_audit_2026-12-09/RESULTS.md)
+The exploratory 30-proposal arm used the best-performing chain count at
+15 proposals and reused the development seeds. At 128 chains, doubling
+proposals added eight top-1 hits (+3.3 percentage points, paired target-cluster
+95% CI −0.8 to +8.7) and 14 top-9 hits (+5.8 points, +2.5 to +9.6).
+No tested CUDA setting reached the archived Vina hit counts, leaving time at
+that quality unmeasured.
+[Selection and paired intervals](../benchmarks/results/cuda_budget_sweep_2026-12-09/RESULTS.md)
+
+### Why top-1 is below Vina
+
+The full diagnosis replayed 1,200 development attempts. Paired four-to-sixteen-start
+comparisons added 33 CPU and 35 CUDA top-1 hits. At 16 chains, FerrumDock
+misses were more often search-consistent than scoring/ranking-consistent.
+Vina exhaustiveness 8 showed the opposite pattern on primary replays, with
+timeouts retained. At the largest CUDA budget, the shared probe classified
+23 of 120 misses as search-consistent and 83 as scoring/ranking-consistent.
+These proxy labels describe returned candidates and finite local minima under
+the shared CPU FP64 direct Vina-form objective.
+[Full search versus scoring diagnosis](../benchmarks/results/search_vs_scoring_full_2026-12-09/RESULTS.md) · [Largest-budget probe](../benchmarks/results/cuda_budget_sweep_2026-12-09/RESULTS.md)
+
+Minimizing the retained candidates under the same objective and reranking by
+minimized intermolecular energy moved top-1 from 120/240 to 119/240 on the
+original geometries, with four gains and five losses. The original list gave
+RMSD oracle bounds of 132/240 at top-3 and 147/240 at top-9.
+[Frozen-candidate reranking](../benchmarks/results/frozen_candidate_rerank_2026-12-09/RESULTS.md)
+
+The hidden, unsupported `--audit-resident-mc-candidates` diagnostic
+reproduced ranked heavy-atom coordinates, direct RMSDs and effort in all
+240 attempts. It writes a private trace to stderr. Trace I/O affects timing,
+which was outside the parity comparison. Among 93 top-9 misses, 73
+lacked a near-native in the exposed feasible host snapshots, five lost all
+near-natives in rolling merges and 15 retained one beyond rank nine.
+Final-only cutoff and rolling-cap changes left counts unchanged. Tightening
+both cutoffs left top-1 unchanged and moved top-3 from 132 to 130 and top-9
+from 147 to 148. At depths 16 and 22 the same-bank oracle reached 157/240 and
+162/240. These are candidate-availability bounds.
+[Candidate-diversity audit](../benchmarks/results/candidate_diversity_audit_2026-12-09/RESULTS.md)
+
+Audit snapshot coverage for the 73 misses and evaluate search controls at
+fixed wall time. Deeper opt-in output gives a larger candidate pool for a
+future ranking test.
 
 ## Release and comparator gates
 
