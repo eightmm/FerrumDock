@@ -295,6 +295,25 @@ direction of the update, all-invalid window, short/cancelled runs,
 logical RNG determinism, and finite state. Report acceptance by move type,
 scale trajectory, basin diversity, invalid fraction and total effort.
 
+### Deferred T09 staged budget allocation
+
+T09 is a separate WS19 experiment on reallocating a declared search budget
+across logical MC chains. The prototype uses energy, stagnation, and basin
+novelty under the configured candidate RMSD metric. It remains test-only,
+and the benchmark rejects `--arms mc_adaptive` during argument parsing.
+The default benchmark continues to use the existing static MC arm. The
+reporter can still read historical `mc-adaptive-v1` records. Those records
+describe the pilot's allocation settings and direct-order novelty rule.
+
+Before enabling T09, qualify and freeze one initialization policy with
+isolated development and holdout evidence against random starts. The
+[existing Halton checks](release-checklist.md) establish deterministic opt-in
+behavior. The initialization comparison is still open. A staged comparison
+must pin the initial exploration quota, reserve the follow-up quota, cap
+work per chain, count failed and truncated evaluations, and report total
+work. Verify bitwise static MC replay with adaptation disabled. T09 does
+not change the separate D08 move-amplitude experiment above.
+
 ## Evidence plan and promotion
 
 1. Smoke: existing four prepared complexes, 3 paired seeds, current FD-009

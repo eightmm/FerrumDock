@@ -109,6 +109,10 @@ impl Arm {
             "rebh_swap" => Ok(Self::RebhSwap),
             "rebh_r2_noswap" => Ok(Self::RebhR2NoSwap),
             "rebh_r2_swap" => Ok(Self::RebhR2Swap),
+            "mc_adaptive" => Err(
+                "T09 budget allocation is deferred until WS19 qualifies and freezes an initialization policy"
+                    .into(),
+            ),
             "csa_indep4" => Ok(Self::CsaIndep4),
             "csa_short_mc4" => Ok(Self::CsaShortMc4),
             _ => Err(format!("unknown search arm {value:?}").into()),
@@ -3054,6 +3058,13 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn t09_budget_allocation_is_deferred() {
+        let message = Arm::from_arg("mc_adaptive").unwrap_err().to_string();
+        assert!(message.contains("WS19 qualifies and freezes an initialization policy"));
+        assert_eq!(Arm::from_arg("mc").unwrap(), LEGACY_ARMS[0]);
+    }
 
     fn tiny_fixture() -> Fixture {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
