@@ -660,6 +660,7 @@ pub mod ad4;
 mod atom_rows;
 pub mod direct;
 pub mod ferrum;
+pub mod ferrum_mc;
 mod grid;
 #[path = "../../../device/fd-cuda-kernels/src/neighbor_abi.rs"]
 mod neighbor_abi;

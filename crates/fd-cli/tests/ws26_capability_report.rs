@@ -55,7 +55,7 @@ fn admission_rows_are_unique_and_match_every_resolver_combination() {
                         assert_eq!(
                             resolved.as_ref().ok().map(|r| r.scope),
                             (backend == Backend::Cuda && mode == ObjectiveMode::Direct)
-                                .then_some(Scope::HostMcOpt00)
+                                .then_some(Scope::SingleSeedMcOpt00)
                         );
                     }
                     if operation == Operation::Minimize && profile == Profile::Ad4 {
@@ -182,7 +182,9 @@ fn parse_build_operation(line: &str) -> Vec<Resolved> {
         .map_or((line, Scope::Full), |body| (body, Scope::HostDirectRanking));
     let (description, scope) = description
         .strip_suffix(" (single-seed host MC with opt00)")
-        .map_or((description, scope), |body| (body, Scope::HostMcOpt00));
+        .map_or((description, scope), |body| {
+            (body, Scope::SingleSeedMcOpt00)
+        });
     let (identity, profiles) = description
         .split_once(" — ")
         .expect("build operation contains separator");
