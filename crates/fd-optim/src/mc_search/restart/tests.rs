@@ -296,3 +296,141 @@ fn initialization_that_spends_the_cap_does_not_open_a_restart_round() {
     assert_eq!(d.fresh_attempts, 0);
     assert_eq!(d.eligible_candidates, 16);
 }
+
+#[test]
+fn multi_epoch_config_validation_rejects_out_of_bounds_parameters() {
+    let valid = MultiEpochConfig::default();
+    assert!(valid.validate().is_ok());
+
+    for bad in [
+        MultiEpochConfig {
+            num_epochs: 0,
+            ..valid.clone()
+        },
+        MultiEpochConfig {
+            num_epochs: 9,
+            ..valid.clone()
+        },
+        MultiEpochConfig {
+            bank_capacity: 0,
+            ..valid.clone()
+        },
+        MultiEpochConfig {
+            bank_rmsd_cutoff_angstrom: 0.0,
+            ..valid.clone()
+        },
+        MultiEpochConfig {
+            bank_rmsd_cutoff_angstrom: f64::NAN,
+            ..valid.clone()
+        },
+        MultiEpochConfig {
+            bank_restart_slots: 12,
+            fresh_restart_slots: 5,
+            ..valid
+        },
+    ] {
+        assert!(bad.validate().is_err());
+    }
+
+    let mut bad_cfg = config(3);
+    bad_cfg.num_chains = 15;
+    let eval = Recorder::default();
+    let (res, _) = run_multi_epoch_mc(
+        &eval,
+        &bad_cfg,
+        &MultiEpochConfig::default(),
+        &|_| true,
+        None,
+    );
+    assert!(res.is_err());
+}
+
+#[test]
+fn multi_epoch_e3_and_e4_trigger_exact_boundaries_rotate_parents_and_account_work() {
+    let cfg = config(11); // cap = 12 * 16 = 192
+    let e3_cfg = MultiEpochConfig {
+        num_epochs: 3, // boundaries: 64 (after init+3 rounds), 128 (after init+7 rounds)
+        ..Default::default()
+    };
+    let eval_e3 = Recorder::default();
+    let (res_e3, diag_e3) = run_multi_epoch_mc(&eval_e3, &cfg, &e3_cfg, &|_| true, None);
+    let counted_e3 = res_e3.unwrap();
+    assert_eq!(counted_e3.result.accounting.total_joint_evaluations, 192);
+    assert_eq!(counted_e3.work.joint_evaluations, 192);
+    assert_eq!(diag_e3.config_num_epochs, 3);
+    assert_eq!(diag_e3.triggered_epochs.len(), 2);
+    assert_eq!(diag_e3.triggered_epochs[0].epoch_index, 1);
+    assert_eq!(
+        diag_e3.triggered_epochs[0]
+            .work_at_checkpoint
+            .joint_evaluations,
+        64
+    );
+    assert_eq!(diag_e3.triggered_epochs[0].bank_installed, 2);
+    assert_eq!(diag_e3.triggered_epochs[0].fresh_attempts, 2);
+    assert_eq!(diag_e3.triggered_epochs[0].fresh_installed, 2);
+    assert_eq!(diag_e3.triggered_epochs[1].epoch_index, 2);
+    assert_eq!(
+        diag_e3.triggered_epochs[1]
+            .work_at_checkpoint
+            .joint_evaluations,
+        128
+    );
+    assert_eq!(diag_e3.triggered_epochs[1].bank_installed, 2);
+    assert_eq!(diag_e3.triggered_epochs[1].fresh_attempts, 2);
+    assert_eq!(diag_e3.total_bank_installed, 4);
+    assert_eq!(diag_e3.total_fresh_attempts, 4);
+    assert_eq!(diag_e3.total_fresh_installed, 4);
+    assert!(diag_e3.final_bank_size >= diag_e3.triggered_epochs[1].bank_size);
+
+    // Deterministic replay produces identical epoch events and output energy.
+    let eval_replay = Recorder::default();
+    let (res_replay, diag_replay) =
+        run_multi_epoch_mc(&eval_replay, &cfg, &e3_cfg, &|_| true, None);
+    assert_eq!(diag_e3, diag_replay);
+    assert_eq!(
+        counted_e3.result.best_search_pose.as_ref().unwrap().pose,
+        res_replay
+            .unwrap()
+            .result
+            .best_search_pose
+            .as_ref()
+            .unwrap()
+            .pose
+    );
+
+    // e4 (3 boundaries: 48, 96, 144) triggers 3 epochs and rotates away from already-used parents when novel ones exist.
+    let e4_cfg = MultiEpochConfig {
+        num_epochs: 4,
+        ..Default::default()
+    };
+    let eval_e4 = Recorder::default();
+    let (res_e4, diag_e4) = run_multi_epoch_mc(&eval_e4, &cfg, &e4_cfg, &|_| true, None);
+    assert_eq!(res_e4.unwrap().work.joint_evaluations, 192);
+    assert_eq!(diag_e4.triggered_epochs.len(), 3);
+    assert_eq!(diag_e4.total_fresh_attempts, 6);
+    assert_ne!(
+        diag_e4.triggered_epochs[0].parent_ids,
+        diag_e4.triggered_epochs[1].parent_ids
+    );
+}
+
+#[test]
+fn multi_epoch_empty_bank_preserves_walkers_and_counts_underfill() {
+    let cfg = config(5); // cap = 96, boundary at 48
+    let e2_cfg = MultiEpochConfig {
+        num_epochs: 2,
+        ..Default::default()
+    };
+    let eval = Recorder::default();
+    let (res, diag) = run_multi_epoch_mc(&eval, &cfg, &e2_cfg, &|_| false, None);
+    assert_eq!(res.unwrap().work.joint_evaluations, 96);
+    assert_eq!(diag.triggered_epochs.len(), 1);
+    assert_eq!(diag.triggered_epochs[0].bank_size, 0);
+    assert_eq!(diag.triggered_epochs[0].bank_installed, 0);
+    assert_eq!(diag.triggered_epochs[0].skipped_slots, 2);
+    assert_eq!(diag.triggered_epochs[0].fresh_attempts, 2);
+    assert_eq!(diag.triggered_epochs[0].fresh_installed, 0);
+    assert_eq!(diag.total_skipped_slots, 2);
+    assert_eq!(diag.final_bank_size, 0);
+}

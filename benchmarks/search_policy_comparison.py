@@ -38,10 +38,22 @@ REPLICA_ARMS = ("rebh_noswap", "rebh_swap")
 ARM_NAMES.update(zip(REPLICA_ARMS, ("RE-BH no swap", "RE-BH swap")))
 STERIC_ARMS = ("rebh_r2_noswap", "rebh_r2_swap")
 CSA_TRAJECTORY_ARMS = ("csa-indep4-v1", "csa-short-mc4-v1")
-CUSTOM_ARMS = CSA_TRAJECTORY_ARMS + ("mc-adaptive-v1",)
+MULTI_EPOCH_ARMS = ("mc-multi-epoch-e3-csa", "mc-multi-epoch-e4-csa")
+CUSTOM_ARMS = CSA_TRAJECTORY_ARMS + ("mc-adaptive-v1",) + MULTI_EPOCH_ARMS
 ALL_REPLICA_ARMS = REPLICA_ARMS + STERIC_ARMS
 ARM_NAMES.update(zip(STERIC_ARMS, ("Steric RE-BH no swap", "Steric RE-BH swap")))
-ARM_NAMES.update(zip(CUSTOM_ARMS, ("CSA indep4", "CSA short-MC4", "MC adaptive")))
+ARM_NAMES.update(
+    zip(
+        CUSTOM_ARMS,
+        (
+            "CSA indep4",
+            "CSA short-MC4",
+            "MC adaptive",
+            "MC multi-epoch E3",
+            "MC multi-epoch E4",
+        ),
+    )
+)
 CHECKPOINT_ARMS = tuple("mc_checkpoint_" + policy for policy in ("continue", "fresh", "energy", "csa"))
 ARM_NAMES.update(zip(CHECKPOINT_ARMS, ("Continue MC", "Fresh starts", "Energy bank", "CSA bank")))
 CHECKPOINT_SCHEMA = "fd-search-policy-cpu-checkpoint-v1"
@@ -1015,7 +1027,7 @@ def aggregate(audit):
     paired = []
     index = {(u["complex"], u["seed"], u["budget_value"], u["strategy"]): u for u in unit_records}
     references = [(arm, ARMS[0]) for arm in arms if arm != ARMS[0]] if ARMS[0] in arms else []
-    for no_swap, swap in (REPLICA_ARMS, STERIC_ARMS, CSA_TRAJECTORY_ARMS):
+    for no_swap, swap in (REPLICA_ARMS, STERIC_ARMS, CSA_TRAJECTORY_ARMS, MULTI_EPOCH_ARMS):
         if no_swap in arms and swap in arms:
             references.append((swap, no_swap))
     if p["schema"] == CHECKPOINT_SCHEMA:
