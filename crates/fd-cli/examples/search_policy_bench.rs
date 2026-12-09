@@ -33,7 +33,6 @@ use fd_optim::csa::{
 };
 use fd_optim::lga::LgaConfig;
 use fd_optim::mc_search::{
-    adaptive::{run_mc_search_adaptive_counted, AdaptiveMcConfig},
     derive_stream_rng, optimize_pose_local_counted, CandidatePose, CountedLocalOptResult,
     LocalOptConfig, LocalOptOutcome, LocalOptWork, OptimizerVariant, PoseEnergy, PoseEvaluation,
     PoseSearchEvaluator, RngPhase, SearchBoxBounds, SearchConfig, SearchError,
@@ -81,7 +80,6 @@ enum Arm {
     RebhSwap,
     RebhR2NoSwap,
     RebhR2Swap,
-    McAdaptive,
     CsaIndep4,
     CsaShortMc4,
 }
@@ -99,7 +97,10 @@ impl Arm {
             "rebh_swap" => Ok(Self::RebhSwap),
             "rebh_r2_noswap" => Ok(Self::RebhR2NoSwap),
             "rebh_r2_swap" => Ok(Self::RebhR2Swap),
-            "mc_adaptive" => Ok(Self::McAdaptive),
+            "mc_adaptive" => Err(
+                "T09 budget allocation is deferred until WS19 qualifies and freezes an initialization policy"
+                    .into(),
+            ),
             "csa_indep4" => Ok(Self::CsaIndep4),
             "csa_short_mc4" => Ok(Self::CsaShortMc4),
             _ => Err(format!("unknown search arm {value:?}").into()),
@@ -116,7 +117,6 @@ impl Arm {
             Self::RebhSwap => "rebh_swap",
             Self::RebhR2NoSwap => "rebh_r2_noswap",
             Self::RebhR2Swap => "rebh_r2_swap",
-            Self::McAdaptive => "mc-adaptive-v1",
             Self::CsaIndep4 => "csa-indep4-v1",
             Self::CsaShortMc4 => "csa-short-mc4-v1",
         }
@@ -280,7 +280,7 @@ impl Options {
             }
         } else if o.cuda_device_ordinal.is_some() {
             return Err("--cuda-device-ordinal requires --arms native_csa or --matched-lga".into());
-        } else if !o.has_replica_arms() && !o.has_adaptive_arms() && !o.has_csa_trajectory_arms() {
+        } else if !o.has_replica_arms() && !o.has_csa_trajectory_arms() {
             if arms != BTreeSet::from(LEGACY_ARMS) {
                 return Err(
                     "the legacy panel uses mc,lga,csa. A custom panel must include a replica arm."
@@ -353,10 +353,6 @@ impl Options {
 
     fn has_steric_arms(&self) -> bool {
         self.arms.iter().any(|arm| arm.is_steric())
-    }
-
-    fn has_adaptive_arms(&self) -> bool {
-        self.arms.contains(&Arm::McAdaptive)
     }
 
     fn has_csa_trajectory_arms(&self) -> bool {
@@ -1341,7 +1337,6 @@ fn legacy_strategy(arm: Arm, budget: usize) -> Option<StrategyConfig> {
         | Arm::RebhSwap
         | Arm::RebhR2NoSwap
         | Arm::RebhR2Swap
-        | Arm::McAdaptive
         | Arm::CsaIndep4
         | Arm::CsaShortMc4 => None,
     }
@@ -1916,27 +1911,16 @@ fn run_one(
     }
     let start = Instant::now();
     eval.begin_search(start, spec.time_budget_ms)?;
-    let mut custom_label: Option<&'static str> = None;
+    let mut csa_traj_label: Option<&'static str> = None;
     let (mut result, mut replica) = if let Some(policy) = &policy {
         (run_strategy(&eval, &cfg, policy, Some(&cancel)), None)
-    } else if spec.arm == Arm::McAdaptive {
-        custom_label = Some("mc-adaptive-v1");
-        match run_mc_search_adaptive_counted(
-            &eval,
-            &cfg,
-            &AdaptiveMcConfig::default(),
-            Some(&cancel),
-        ) {
-            Ok((counted, _diag)) => (Ok(counted.result), None),
-            Err(failed) => (Err(failed.error), None),
-        }
     } else if matches!(spec.arm, Arm::CsaIndep4 | Arm::CsaShortMc4) {
         let mode = match spec.arm {
             Arm::CsaIndep4 => CsaChildTrajectoryMode::IndependentChildren,
             Arm::CsaShortMc4 => CsaChildTrajectoryMode::ShortMcTrajectory,
             _ => unreachable!(),
         };
-        custom_label = Some(match mode {
+        csa_traj_label = Some(match mode {
             CsaChildTrajectoryMode::IndependentChildren => "csa-indep4-v1",
             CsaChildTrajectoryMode::ShortMcTrajectory => "csa-short-mc4-v1",
         });
@@ -2212,7 +2196,7 @@ fn run_one(
     j.string("timing_scope", "CPU search includes initialization, native selection and capture; common selection separate; prepared totals are stage-sum estimates excluding raw preparation, process startup, cohort/config construction and output IO");
     if let Some(policy) = &policy {
         j.string("resolved_native_policy", &format!("{policy:?}"));
-    } else if let Some(label) = custom_label {
+    } else if let Some(label) = csa_traj_label {
         j.string("resolved_native_policy", label);
     } else if let Some(r) = &replica {
         j.string(
@@ -2478,7 +2462,7 @@ fn run(options: Options) -> AnyResult<()> {
     if cuda.is_none() {
         header.string("mc_config", "temperature=1.2 kcal/mol; translation_step=2A; rotation_step=1rad; torsion_step=pi; mutation probabilities=0.35/0.35/0.30; horizon=global cap per chain; native archive=64");
     }
-    if options.has_replica_arms() || options.has_adaptive_arms() || options.has_csa_trajectory_arms() {
+    if options.has_replica_arms() || options.has_csa_trajectory_arms() {
         header.raw(
             "arms",
             array(options.arms.iter().map(|arm| quote(arm.name()))),
@@ -2711,6 +2695,13 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn t09_budget_allocation_is_deferred() {
+        let message = Arm::from_arg("mc_adaptive").unwrap_err().to_string();
+        assert!(message.contains("WS19 qualifies and freezes an initialization policy"));
+        assert_eq!(Arm::from_arg("mc").unwrap(), LEGACY_ARMS[0]);
+    }
 
     fn tiny_fixture() -> Fixture {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");

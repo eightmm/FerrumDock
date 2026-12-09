@@ -115,9 +115,10 @@ fn is_novel_basin(
     known_basins: &[Vec<Vec3>],
     coords: &[Vec3],
     cutoff: f64,
+    metric: &RmsdMetric,
 ) -> Result<bool, SearchError> {
     for prev in known_basins {
-        let rmsd = compute_rmsd(prev, coords, &RmsdMetric::DirectAtomOrder)?.rmsd_angstrom;
+        let rmsd = compute_rmsd(prev, coords, metric)?.rmsd_angstrom;
         if rmsd <= cutoff {
             return Ok(false);
         }
@@ -274,6 +275,7 @@ fn dispatch_chain_step<E: PoseSearchEvaluator + ?Sized>(
                 known_basins,
                 &candidate.heavy_coords,
                 adaptive.novel_basin_rmsd_cutoff,
+                &search.rmsd_metric,
             )?
         {
             if known_basins.len() < MAX_TRACKED_BASINS {
@@ -439,6 +441,7 @@ fn run_mc_search_adaptive<E: PoseSearchEvaluator + ?Sized>(
                     &known_basins,
                     &candidate.heavy_coords,
                     adaptive.novel_basin_rmsd_cutoff,
+                    &search.rmsd_metric,
                 )? && known_basins.len() < MAX_TRACKED_BASINS
                 {
                     known_basins.push(candidate.heavy_coords.clone());
@@ -711,6 +714,25 @@ mod tests {
         let mut p = Pose::identity(0);
         p.translation = translation;
         p
+    }
+
+    #[test]
+    fn novelty_respects_configured_graph_symmetry() {
+        use crate::rmsd::{AutomorphismGroup, GraphNodeLabel};
+
+        let carbon = GraphNodeLabel {
+            element_key: 6,
+            formal_charge: None,
+            isotope: None,
+            aromatic: false,
+            xs_type_id: Some(0),
+        };
+        let group = AutomorphismGroup::compute(&[carbon; 2], &[(0, 1, 1)], 64).unwrap();
+        let a = Vec3::new(-1.5, 0.0, 0.0);
+        let b = Vec3::new(1.5, 0.0, 0.0);
+        let known = [vec![a, b]];
+        assert!(is_novel_basin(&known, &[b, a], 2.0, &RmsdMetric::DirectAtomOrder).unwrap());
+        assert!(!is_novel_basin(&known, &[b, a], 2.0, &RmsdMetric::SymmetryAware(group)).unwrap());
     }
 
     #[test]

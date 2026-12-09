@@ -286,6 +286,11 @@ canonical task IDs or implemented capabilities.
 | FD-009.03 | .02 | Separate line-search/cautious-update comparison | Pin the reproduced method; do not label a partial implementation RILC-BFGS without its full contract. **Partial:** `opt02` measured as one combined variant, not separated |
 | FD-009.04 | .01 | ADADELTA comparison and promotion decision | Same prepared starts/profile; equal-time/equal-quality outcomes; retain baseline when no measured advantage exists. **Done at default parameters:** baseline retained, no re-tuning performed |
 
+**T09 staged MC allocation (WS19)** is deferred. Qualify a single initialization
+policy on development and holdout data, then evaluate one bounded allocation
+policy with matched work and static MC parity. The prototype is test-only.
+[Experiment protocol](focused-search-optimizer-experiments.md#deferred-t09-staged-budget-allocation)
+
 ### FD-010 — One-receptor batch screening
 
 | ID | Depends on | Work | Completion evidence |
