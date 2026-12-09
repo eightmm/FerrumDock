@@ -181,7 +181,7 @@ fn parse_build_operation(line: &str) -> Vec<Resolved> {
         .strip_suffix(" (grid search with declared CPU direct ranking)")
         .map_or((line, Scope::Full), |body| (body, Scope::HostDirectRanking));
     let (description, scope) = description
-        .strip_suffix(" (single-seed opt00 MC, host by default or --resident-mc)")
+        .strip_suffix(" (single-seed host MC with opt00)")
         .map_or((description, scope), |body| {
             (body, Scope::SingleSeedMcOpt00)
         });

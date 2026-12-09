@@ -288,7 +288,7 @@ pub fn descriptions(operations: &[Operation]) -> impl Iterator<Item = String> + 
                 .join(", ");
             let details = match row.scope {
                 Full => "",
-                SingleSeedMcOpt00 => " (single-seed opt00 MC, host by default or --resident-mc)",
+                SingleSeedMcOpt00 => " (single-seed host MC with opt00)",
                 HostDirectRanking => " (grid search with declared CPU direct ranking)",
             };
             Some(format!(
