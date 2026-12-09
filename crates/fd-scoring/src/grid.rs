@@ -302,7 +302,6 @@ impl ReceptorGrid {
         let profile = profile_for(scoring_profile);
         let cutoff = profile.cutoff_angstrom();
         let cutoff2_pad = cutoff * cutoff + 1e-9;
-        let shapes = profile.shapes();
         let key = Self::cache_key_for_types(
             system,
             receptor_sha256,
@@ -329,28 +328,38 @@ impl ReceptorGrid {
             receptor.site_at(Vec3::ZERO).validate_radius()?;
         }
 
-        // Probe types with the same radius and pair features against a given
-        // receptor type have identical node contributions, including rounding.
+        // Gaussian and overlap terms depend only on probe radius. Feature
+        // masks select the two remaining terms for each active probe.
         struct ProbeGroup {
             radius: f64,
-            features: (bool, bool),
             active_indices: u32,
+            hydrophobic: u32,
+            hbond: u32,
         }
         let groups: [Vec<ProbeGroup>; XS_TYPE_COUNT] = std::array::from_fn(|right_type| {
             let mut groups: Vec<ProbeGroup> = Vec::new();
             for (i, probe) in active_probes.iter().enumerate() {
-                let features = probe.pair_features(right_type);
-                if let Some(group) = groups
-                    .iter_mut()
-                    .find(|g| g.radius == probe.radius_angstrom && g.features == features)
-                {
-                    group.active_indices |= 1 << i;
-                } else {
-                    groups.push(ProbeGroup {
-                        radius: probe.radius_angstrom,
-                        features,
-                        active_indices: 1 << i,
+                let index = groups
+                    .iter()
+                    .position(|g| g.radius == probe.radius_angstrom)
+                    .unwrap_or_else(|| {
+                        groups.push(ProbeGroup {
+                            radius: probe.radius_angstrom,
+                            active_indices: 0,
+                            hydrophobic: 0,
+                            hbond: 0,
+                        });
+                        groups.len() - 1
                     });
+                let group = &mut groups[index];
+                let (hydrophobic, hbond) = probe.pair_features(right_type);
+                let bit = 1 << i;
+                group.active_indices |= bit;
+                if hydrophobic {
+                    group.hydrophobic |= bit;
+                }
+                if hbond {
+                    group.hbond |= bit;
                 }
             }
             groups
@@ -366,7 +375,7 @@ impl ReceptorGrid {
 
         struct GridEvalCtx<'a> {
             scorer: &'a VinaPairScorer,
-            shapes: &'a crate::TermShapes,
+            profile: ScoringProfileId,
             cells: &'a Option<ReceptorCellList>,
             receptor_sites: &'a [(Vec3, XsSiteTemplate)],
             groups: &'a [Vec<ProbeGroup>; XS_TYPE_COUNT],
@@ -381,8 +390,31 @@ impl ReceptorGrid {
             ctx: &GridEvalCtx<'_>,
             start: usize,
             end: usize,
+            add: impl FnMut(usize, usize, f64),
+        ) -> Result<(), EvalError> {
+            match ctx.profile {
+                ScoringProfileId::Vina => {
+                    eval_profile::<REPULSION_ONLY, false>(ctx, start, end, add)
+                }
+                ScoringProfileId::Vinardo => {
+                    eval_profile::<REPULSION_ONLY, true>(ctx, start, end, add)
+                }
+            }
+        }
+
+        fn eval_profile<const REPULSION_ONLY: bool, const VINARDO: bool>(
+            ctx: &GridEvalCtx<'_>,
+            start: usize,
+            end: usize,
             mut add: impl FnMut(usize, usize, f64),
         ) -> Result<(), EvalError> {
+            let profile = if VINARDO {
+                ScoringProfileId::Vinardo
+            } else {
+                ScoringProfileId::Vina
+            };
+            let shapes = profile_for(profile).shapes();
+            let w = ctx.scorer.weights;
             let [nx, ny, _] = ctx.nodes;
             let mut near = Vec::new();
             let mut previous_cell = None;
@@ -416,23 +448,42 @@ impl ReceptorGrid {
                         continue;
                     }
                     for group in &ctx.groups[rec.xs_type_id as usize] {
-                        let (hydrophobic, hbond) = group.features;
-                        let e = if REPULSION_ONLY {
-                            let d = r - group.radius - rec.radius_angstrom;
-                            crate::repulsion_terms(ctx.shapes, d).0 * ctx.scorer.weights.repulsion
+                        let d = r - group.radius - rec.radius_angstrom;
+                        let (radial, hydro, hbond) = if REPULSION_ONLY {
+                            (crate::repulsion_terms(&shapes, d).0 * w.repulsion, 0.0, 0.0)
                         } else {
-                            ctx.scorer.evaluate_profile_energy_unchecked(
-                                ctx.shapes,
-                                r,
-                                group.radius,
-                                rec.radius_angstrom,
-                                hydrophobic,
-                                hbond,
+                            let terms = crate::pair_energy_terms_at_surface_distance(
+                                &shapes,
+                                d,
+                                group.hydrophobic != 0,
+                                group.hbond != 0,
+                            );
+                            (
+                                terms.radial_weighted_sum(w),
+                                terms.hydrophobic * w.hydrophobic,
+                                terms.hydrogen_bond * w.hydrogen_bond,
                             )
                         };
                         let mut indices = group.active_indices;
                         while indices != 0 {
-                            add(indices.trailing_zeros() as usize, local_node, e);
+                            let index = indices.trailing_zeros();
+                            let bit = 1 << index;
+                            let e = if REPULSION_ONLY {
+                                radial
+                            } else {
+                                radial
+                                    + if group.hydrophobic & bit != 0 {
+                                        hydro
+                                    } else {
+                                        0.0 * w.hydrophobic
+                                    }
+                                    + if group.hbond & bit != 0 {
+                                        hbond
+                                    } else {
+                                        0.0 * w.hydrogen_bond
+                                    }
+                            };
+                            add(index as usize, local_node, e);
                             indices &= indices - 1;
                         }
                     }
@@ -443,7 +494,7 @@ impl ReceptorGrid {
 
         let ctx = GridEvalCtx {
             scorer: &system.scorer,
-            shapes: &shapes,
+            profile: scoring_profile,
             cells: &cells,
             receptor_sites: &system.receptor_sites,
             groups: &groups,
@@ -1011,19 +1062,20 @@ mod binning_tests {
         }
     }
 
-    fn brute(system: &MolecularSystem, spacing: f64) -> Vec<f64> {
+    fn brute_grids(system: &MolecularSystem, spacing: f64) -> (Vec<f64>, Vec<f64>) {
         let profile = profile_for(system.scoring_profile());
         let nodes = node_counts(&system.search_box, spacing).unwrap();
         let n = nodes[0] * nodes[1] * nodes[2];
         let origin = system.search_box.min_corner();
         let probes: Vec<_> = (0..XS_TYPE_COUNT as u8)
             .map(|t| {
-                XsSiteTemplate::from_type_id(0, t)
+                XsSiteTemplate::from_type_id_with_profile(0, t, system.scoring_profile())
                     .unwrap()
                     .site_at(Vec3::ZERO)
             })
             .collect();
         let mut values = vec![0.0; XS_TYPE_COUNT * n];
+        let mut repulsion = vec![0.0; XS_TYPE_COUNT * n];
         let mut node = 0;
         for k in 0..nodes[2] {
             for j in 0..nodes[1] {
@@ -1035,6 +1087,10 @@ mod binning_tests {
                             continue;
                         }
                         for (t, probe) in probes.iter().enumerate() {
+                            let d = r - probe.radius_angstrom - rec.radius_angstrom;
+                            let overlap = (d - profile.shapes().repulsion_offset).min(0.0);
+                            repulsion[t * n + node] +=
+                                (overlap * overlap) * system.scorer.weights.repulsion;
                             values[t * n + node] += system
                                 .scorer
                                 .evaluate_profile_energy_at_distance(
@@ -1050,7 +1106,123 @@ mod binning_tests {
                 }
             }
         }
-        values
+        (values, repulsion)
+    }
+
+    fn brute(system: &MolecularSystem, spacing: f64) -> Vec<f64> {
+        brute_grids(system, spacing).0
+    }
+
+    #[test]
+    fn shared_radius_terms_match_individual_pairs_in_both_profiles_and_repulsion_grids() {
+        let defaults = VinaWeights::default();
+        let varied = VinaWeights {
+            gauss1: 0.125,
+            gauss2: -0.0,
+            repulsion: 2.0,
+            hydrophobic: -3.125,
+            hydrogen_bond: 0.625,
+        };
+        let signed_zero = VinaWeights {
+            gauss1: -0.0,
+            gauss2: 0.0,
+            repulsion: -0.0,
+            hydrophobic: 0.0,
+            hydrogen_bond: -0.0,
+        };
+        for (profile, weights) in [
+            (ScoringProfileId::Vina, defaults),
+            (ScoringProfileId::Vina, varied),
+            (ScoringProfileId::Vina, signed_zero),
+            (
+                ScoringProfileId::Vinardo,
+                profile_for(ScoringProfileId::Vinardo).weights().into(),
+            ),
+        ] {
+            let mut sys = system(vec![]);
+            sys.scorer = VinaPairScorer::for_profile(profile);
+            sys.scorer.weights = weights;
+            sys.ligand_sites[0] = XsSiteTemplate::from_type_id_with_profile(0, 3, profile).unwrap();
+            // Exercise every receptor feature combination and shared probe radius.
+            for id in 0..XS_TYPE_COUNT {
+                let p = Vec3::new(id as f64 * 0.39 - 1.3, (id % 3) as f64, 0.7);
+                let template =
+                    XsSiteTemplate::from_type_id_with_profile(id, id as u8, profile).unwrap();
+                sys.receptor_sites.push((p, template));
+            }
+            let (reference, overlap) = brute_grids(&sys, 0.75);
+            for mask in [0x2b, ALL_XS_TYPES_MASK] {
+                for threads in [1, 4] {
+                    let grid = ReceptorGrid::build_with_profile_and_types(
+                        &sys, "hash", "policy", 0.75, profile, mask, threads,
+                    )
+                    .unwrap();
+                    let rep = RepulsionGrid::build(&sys, &grid, threads).unwrap();
+                    let n = grid.nodes.iter().product::<usize>();
+                    for (i, (&got, &rep_got)) in grid.values.iter().zip(&rep.0.values).enumerate() {
+                        let active = mask & (1 << (i / n)) != 0;
+                        let e = if active { reference[i] } else { 0.0 };
+                        let r = if active { overlap[i] } else { 0.0 };
+                        assert_eq!(
+                            got.to_bits(),
+                            e.to_bits(),
+                            "reference {profile:?} {mask:x} {i}"
+                        );
+                        assert_eq!(
+                            rep_got.to_bits(),
+                            r.to_bits(),
+                            "repulsion {profile:?} {mask:x} {i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_weights_and_profile_mismatch_fail_before_grid_construction() {
+        let mut sys = system(vec![Vec3::ZERO]);
+        sys.scorer.weights.repulsion = -1.0;
+        let grid = ReceptorGrid::build_for_ligand_types(
+            &sys,
+            "hash",
+            "policy",
+            0.75,
+            ScoringProfileId::Vina,
+            1,
+        )
+        .unwrap();
+        assert!(matches!(
+            RepulsionGrid::build(&sys, &grid, 1),
+            Err(EvalError::InvalidInput(
+                "steric exchange requires a finite nonnegative repulsion weight"
+            ))
+        ));
+        assert!(matches!(
+            ReceptorGrid::build_for_ligand_types(
+                &sys,
+                "hash",
+                "policy",
+                0.75,
+                ScoringProfileId::Vinardo,
+                1
+            ),
+            Err(EvalError::InvalidInput(
+                "grid and molecular system scoring profiles differ"
+            ))
+        ));
+        sys.scorer.weights.repulsion = f64::NAN;
+        assert!(matches!(
+            ReceptorGrid::build_for_ligand_types(
+                &sys,
+                "hash",
+                "policy",
+                0.75,
+                ScoringProfileId::Vina,
+                1
+            ),
+            Err(EvalError::NonFinite("pair weights"))
+        ));
     }
 
     #[test]
