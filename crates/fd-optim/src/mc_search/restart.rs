@@ -42,7 +42,7 @@ pub struct CheckpointDiagnostics {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MultiEpochConfig {
     pub policy: CheckpointPolicy,
-    /// Number of equal-work epochs (`1..=8`, triggering `num_epochs - 1` checkpoints).
+    /// Number of work epochs (`1..=8`), with up to `num_epochs - 1` checkpoints.
     pub num_epochs: usize,
     pub bank_capacity: usize,
     pub bank_rmsd_cutoff_angstrom: f64,
@@ -183,9 +183,11 @@ pub fn run_checkpoint_mc<E: PoseSearchEvaluator + ?Sized>(
     (run, diagnostics)
 }
 
-/// Run multi-epoch cooperative 16-slot MC with periodic bank + fresh restarts across equal
-/// fractions of the configured evaluation cap (`1/E .. (E-1)/E`). Preserves exact counted
-/// work and leaves output clustering decoupled from the sampling bank.
+/// Run cooperative 16-slot MC with bank and fresh restarts at whole-batch boundaries.
+/// More than one epoch requires a positive `SearchConfig::max_total_evaluations`.
+/// The restart thresholds are fractions of that cap (`1/E .. (E-1)/E`) in counted
+/// joint evaluations. If a batch crosses multiple thresholds, only the latest is used.
+/// Counted work stays exact and output clustering is independent of the sampling bank.
 pub fn run_multi_epoch_mc<E: PoseSearchEvaluator + ?Sized>(
     evaluator: &E,
     config: &SearchConfig,
@@ -215,12 +217,24 @@ pub fn run_multi_epoch_mc<E: PoseSearchEvaluator + ?Sized>(
             base_diag,
         );
     }
-    let total_budget = config
-        .max_total_evaluations
-        .unwrap_or_else(|| (config.proposals_per_chain + 1) * config.num_chains);
-    let boundaries = (1..multi_cfg.num_epochs)
-        .map(|k| total_budget.saturating_mul(k) / multi_cfg.num_epochs)
-        .collect();
+    let boundaries = if multi_cfg.num_epochs == 1 {
+        Vec::new()
+    } else {
+        let Some(cap) = config.max_total_evaluations.filter(|&cap| cap > 0) else {
+            return (
+                Err(CountedBatchSearchError::before_dispatch(
+                    SearchError::InvalidConfig(
+                        "multi-epoch MC requires a positive joint-evaluation cap",
+                    ),
+                    1,
+                )),
+                base_diag,
+            );
+        };
+        (1..multi_cfg.num_epochs)
+            .map(|k| (cap as u128 * k as u128 / multi_cfg.num_epochs as u128) as usize)
+            .collect()
+    };
     let mut controller = RestartController {
         rule: match multi_cfg.policy {
             CheckpointPolicy::Continue => RestartRule::Continue,

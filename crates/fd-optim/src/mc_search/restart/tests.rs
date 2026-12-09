@@ -346,6 +346,55 @@ fn multi_epoch_config_validation_rejects_out_of_bounds_parameters() {
 }
 
 #[test]
+fn multi_epoch_rejects_missing_or_zero_evaluation_cap_before_dispatch() {
+    let multi_cfg = MultiEpochConfig::default();
+    for cap in [None, Some(0)] {
+        let mut cfg = config(3);
+        cfg.max_total_evaluations = cap;
+        let eval = Recorder::default();
+        let (run, diagnostics) = run_multi_epoch_mc(&eval, &cfg, &multi_cfg, &|_| true, None);
+        assert_eq!(
+            run.unwrap_err(),
+            CountedBatchSearchError::before_dispatch(
+                SearchError::InvalidConfig(
+                    "multi-epoch MC requires a positive joint-evaluation cap"
+                ),
+                1,
+            ),
+        );
+        assert!(eval.starts.borrow().is_empty());
+        assert_eq!(
+            diagnostics,
+            MultiEpochDiagnostics {
+                config_num_epochs: multi_cfg.num_epochs,
+                ..Default::default()
+            },
+        );
+    }
+}
+
+#[test]
+fn single_epoch_without_evaluation_cap_replays_uncut_mc() {
+    let mut cfg = config(3);
+    cfg.max_total_evaluations = None;
+    let multi_cfg = MultiEpochConfig {
+        num_epochs: 1,
+        ..Default::default()
+    };
+    let reference = Recorder::default();
+    let ordinary = run_mc_search_batch_counted(&reference, std::slice::from_ref(&cfg), None)
+        .unwrap()
+        .pop()
+        .unwrap();
+    let eval = Recorder::default();
+    let (run, diagnostics) = run_multi_epoch_mc(&eval, &cfg, &multi_cfg, &|_| true, None);
+    assert_eq!(run.unwrap(), ordinary);
+    assert_eq!(eval.starts, reference.starts);
+    assert_eq!(diagnostics.config_num_epochs, 1);
+    assert!(diagnostics.triggered_epochs.is_empty());
+}
+
+#[test]
 fn multi_epoch_e3_and_e4_trigger_exact_boundaries_rotate_parents_and_account_work() {
     let cfg = config(11); // cap = 12 * 16 = 192
     let e3_cfg = MultiEpochConfig {
