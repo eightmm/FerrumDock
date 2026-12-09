@@ -8,6 +8,7 @@ use crate::writer::{
 use fd_chem::molecule::prepare_molecule_bounded;
 use fd_core::ScoreDirection;
 use fd_scoring::ReportedScore;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 pub(super) struct Row<'a>(pub(super) &'a RecordBatch, pub(super) usize);
@@ -148,88 +149,320 @@ enum Format {
     Tsv,
 }
 
-fn visit(path: &Path, format: Option<&Format>, top: usize, out: &mut dyn Write) -> Result<usize> {
-    let mut d = reader::open(path)?;
-    let raw = d.catalog_rows("conformers")?;
-    let molecules = d.catalog_rows("molecules")?;
-    let tasks = d.catalog_rows("tasks")?;
-    let task = Row(&tasks[0], 0);
-    task.matches("operation", "dock")?;
-    task.matches("chunk_id", CHUNK)?;
-    task.matches("task_id", "0")?;
-    task.matches("attempt_id", "0/0")?;
-    task.matches("rank_scope", "0/final")?;
-    task.matches("status", &d.status)?;
-    if task.index("logical_ordinal")? != 0 {
-        return Err("invalid task ordinal".into());
-    }
-    let original = |row: &RecordBatch| -> Result<PreparedMolecule> {
-        let r = Row(row, 0);
-        let m = std::str::from_utf8(r.binary("fdmol")?)?;
-        let p = std::str::from_utf8(r.binary("pdbqt")?)?;
-        limits::archived_source(m, p)?;
-        Ok(prepare_molecule_bounded(m, p, MAX_GRAPH_ENTRIES)?)
-    };
-    // Physical order has no identity semantics. Match geometry by the task's
-    // foreign key, and typed topology by its prepared artifact key.
-    let mut paired = Vec::new();
-    for key in ["receptor_conformer_id", "ligand_conformer_id"] {
-        let id = task.text(key)?;
-        let row = raw
-            .iter()
-            .find(|r| Row(r, 0).text("conformer_id").is_ok_and(|c| c == id))
-            .ok_or("missing referenced conformer")?;
-        paired.push((row, original(row)?));
-    }
-    let [(receptor_row, receptor), (ligand_row, ligand)] = paired.as_slice() else {
-        return Err("incomplete input pair".into());
-    };
-    if receptor.provenance.role != MoleculeRole::Receptor
-        || ligand.provenance.role != MoleculeRole::Ligand
-    {
-        return Err("invalid roles in paired conformers".into());
-    }
-    let frame = identity(
-        "fd-preview/frame",
-        &[receptor.provenance.input_sha256.as_bytes()],
-    );
-    for (row, mol) in [(*receptor_row, receptor), (*ligand_row, ligand)] {
-        let r = Row(row, 0);
-        let c = Catalog::new((mol, r.binary("fdmol")?, r.binary("pdbqt")?), &frame);
-        let actual = molecules
-            .iter()
-            .find(|b| {
-                Row(b, 0)
-                    .text("prepared_id")
-                    .is_ok_and(|id| id == c.prepared)
-            })
-            .ok_or("missing prepared topology")?;
-        for (expected, stored) in [
-            (c.geometry(&d.schema, &d.run_id, &frame)?, row),
-            (c.molecule(&d.schema, &d.run_id)?, actual),
-        ] {
-            // The batch reader removes file-level key/value metadata, already
-            // verified by open(). Compare the scientific fields and arrays.
-            if expected.schema().fields() != stored.schema().fields() {
-                return Err("typed catalog schema differs from the expected fields".into());
-            }
-            for ((field, a), b) in expected
-                .schema()
-                .fields()
-                .iter()
-                .zip(expected.columns())
-                .zip(stored.columns())
-            {
-                if a.as_ref() != b.as_ref() {
-                    return Err(format!(
-                        "typed catalog column {} differs from embedded source bytes",
-                        field.name()
-                    )
-                    .into());
-                }
-            }
+type IndexedRow = (RecordBatch, usize);
+
+fn rows_by_task(
+    table: reader::Table,
+    task_column: bool,
+) -> Result<BTreeMap<String, Vec<IndexedRow>>> {
+    let mut tasks: BTreeMap<String, Vec<_>> = BTreeMap::new();
+    let mut rows = 0;
+    for batch in table.reader.with_batch_size(16).build()? {
+        let batch = batch?;
+        for index in 0..batch.num_rows() {
+            let key = if task_column {
+                Row(&batch, index).text("task_id")?
+            } else {
+                "0"
+            };
+            tasks
+                .entry(key.into())
+                .or_default()
+                .push((batch.clone(), index));
+            rows += 1;
         }
     }
+    if rows != table.rows {
+        return Err(format!("readback row count differs for {}", table.kind).into());
+    }
+    Ok(tasks)
+}
+
+fn catalog_index(rows: Vec<RecordBatch>, key: &str) -> Result<BTreeMap<String, RecordBatch>> {
+    let mut index = BTreeMap::new();
+    for batch in rows {
+        let id = Row(&batch, 0).text(key)?.to_owned();
+        if index.insert(id, batch).is_some() {
+            return Err(format!("duplicate catalog {key}").into());
+        }
+    }
+    Ok(index)
+}
+
+fn verify_catalog_row(expected: RecordBatch, stored: &RecordBatch) -> Result<()> {
+    // File-level metadata was verified by open().
+    if expected.schema().fields() != stored.schema().fields() {
+        return Err("typed catalog schema differs from the expected fields".into());
+    }
+    for ((field, a), b) in expected
+        .schema()
+        .fields()
+        .iter()
+        .zip(expected.columns())
+        .zip(stored.columns())
+    {
+        if a.as_ref() != b.as_ref() {
+            return Err(format!(
+                "typed catalog column {} differs from embedded source bytes",
+                field.name()
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+struct ArchivedMolecule {
+    molecule: PreparedMolecule,
+    size: screen::InputSize,
+}
+
+fn restore_catalog(
+    d: &Dataset,
+    conformers: &BTreeMap<String, RecordBatch>,
+    mut molecules: BTreeMap<String, RecordBatch>,
+    capacity: &mut screen::Capacity,
+) -> Result<BTreeMap<String, ArchivedMolecule>> {
+    let mut prepared: BTreeMap<String, ArchivedMolecule> = BTreeMap::new();
+    let mut bytes = 0usize;
+    let mut atoms = 0usize;
+    for batch in conformers.values() {
+        let row = Row(batch, 0);
+        let fdmol = row.binary("fdmol")?;
+        let pdbqt = row.binary("pdbqt")?;
+        bytes = bytes
+            .saturating_add(fdmol.len())
+            .saturating_add(pdbqt.len());
+        atoms = atoms.saturating_add(row.index("atom_count")?);
+        if bytes > MAX_INPUT_BYTES || atoms > MAX_CATALOG_ATOMS {
+            return Err("embedded catalog exceeds the Parquet preview capacity".into());
+        }
+        let id = identity("fd-preview/prepared", &[fdmol, pdbqt]);
+        row.matches("prepared_id", &id)?;
+        let frame = row.text("frame_id")?;
+        if !prepared.contains_key(&id) {
+            let manifest = std::str::from_utf8(fdmol)?;
+            let template = std::str::from_utf8(pdbqt)?;
+            limits::archived_source(manifest, template)?;
+            let molecule = prepare_molecule_bounded(manifest, template, MAX_GRAPH_ENTRIES)?;
+            let source = (&molecule, fdmol, pdbqt);
+            let size = screen::InputSize::new(source);
+            if d.is_screen() {
+                capacity.add_source(&size, frame)?;
+            }
+            let catalog = Catalog::with_id(source, id.clone(), frame);
+            let stored = molecules.remove(&id).ok_or("missing prepared topology")?;
+            verify_catalog_row(catalog.molecule(&d.schema, &d.run_id)?, &stored)?;
+            prepared.insert(id.clone(), ArchivedMolecule { molecule, size });
+        }
+        let archive = &prepared[&id];
+        if d.is_screen() {
+            capacity.add_source(&archive.size, frame)?;
+        }
+        let source = (&archive.molecule, fdmol, pdbqt);
+        let catalog = Catalog::with_id(source, id, frame);
+        verify_catalog_row(catalog.geometry(&d.schema, &d.run_id, frame)?, batch)?;
+    }
+    if !molecules.is_empty() {
+        return Err("unreferenced prepared topology".into());
+    }
+    Ok(prepared)
+}
+
+fn valid_task_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && !matches!(id, "." | "..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn visit(path: &Path, format: Option<&Format>, top: usize, out: &mut dyn Write) -> Result<usize> {
+    let mut d = reader::open(path)?;
+    let topology = catalog_index(d.catalog_rows("molecules")?, "prepared_id")?;
+    let conformers = catalog_index(d.catalog_rows("conformers")?, "conformer_id")?;
+    let mut capacity = screen::Capacity::default();
+    let prepared = restore_catalog(&d, &conformers, topology, &mut capacity)?;
+    let tasks = d.catalog_rows("tasks")?;
+    let mut ordinals = BTreeMap::new();
+    let mut task_ids = BTreeSet::new();
+    for batch in &tasks {
+        let task = Row(batch, 0);
+        let id = task.text("task_id")?;
+        if !valid_task_id(id)
+            || !task_ids.insert(id)
+            || ordinals
+                .insert(task.index("logical_ordinal")?, task)
+                .is_some()
+        {
+            return Err("invalid or duplicate task identity".into());
+        }
+    }
+    if !ordinals.keys().copied().eq(0..tasks.len()) {
+        return Err("invalid task ordinals".into());
+    }
+    let screen = d.is_screen();
+    let mixed = d.is_mixed();
+    let mut poses = rows_by_task(d.take_table("poses")?, true)?;
+    let mut scientific = if mixed {
+        rows_by_task(d.take_table(mixed::TABLE)?, screen)?
+    } else {
+        BTreeMap::new()
+    };
+    if matches!(format, Some(Format::Tsv)) {
+        write!(out,"pose_id\ttask_id\trank_scope\trank\tcandidate_id\tscoring_profile\tevaluation_mode\treported_score\tintermolecular\tintramolecular\tintramolecular_reference\tbox_penalty\tconstraint_penalty\tsearch_objective\trmsd_from_best")?;
+        if mixed {
+            write!(
+                out,
+                "\tsearch_scoring_profile\tsearch_reported_score\tgrid_search_objective"
+            )?;
+        }
+        writeln!(out)?;
+    }
+    let mut count = 0;
+    let mut all_completed = true;
+    let mut used_conformers = BTreeSet::new();
+    for (ordinal, task) in ordinals {
+        let id = task.text("task_id")?;
+        let key = TaskKey::new(id, ordinal, if screen { "screen" } else { "dock" });
+        task.matches("operation", key.operation)?;
+        task.matches("chunk_id", CHUNK)?;
+        task.matches("attempt_id", &key.attempt)?;
+        task.matches("rank_scope", &key.rank_scope)?;
+        let status = task.text("status")?;
+        if !screen {
+            task.matches("task_id", "0")?;
+            task.matches("status", &d.status)?;
+        }
+        let pose_rows = poses.remove(id).unwrap_or_default();
+        let scientific_rows = scientific.remove(id).unwrap_or_default();
+        let retained = task.index("retained_count")?;
+        let requested = task.index("requested_modes")?;
+        if pose_rows.len() != retained
+            || retained > requested
+            || (retained != 0) != (status == "completed")
+        {
+            return Err("task status or effort disagrees with retained pose rows".into());
+        }
+        all_completed &= status == "completed";
+        if screen {
+            task.matches("backend", "cpu")?;
+            if !matches!(task.text("scoring_profile")?, "vina" | "vinardo") {
+                return Err("unsupported screen scoring profile".into());
+            }
+            if mixed {
+                task.matches("refine_direct", "rescore")?;
+            }
+            if matches!(status, "failed" | "cancelled") {
+                if !scientific_rows.is_empty() || task.text("failure_kind")?.is_empty() {
+                    return Err("invalid failed task receipt".into());
+                }
+                task.text("failure_message")?;
+                for name in [
+                    "receptor_conformer_id",
+                    "ligand_conformer_id",
+                    "legacy_run_manifest",
+                ] {
+                    if !task.array::<StringArray>(name)?.is_null(0) {
+                        return Err("failed task contains a docking receipt".into());
+                    }
+                }
+                continue;
+            }
+            if !matches!(status, "completed" | "no_valid_pose")
+                || !task
+                    .required::<BooleanArray>("evaluations_complete")?
+                    .value(0)
+                || ["failure_kind", "failure_message"].into_iter().any(|name| {
+                    task.array::<StringArray>(name)
+                        .map_or(true, |a| a.is_valid(0))
+                })
+            {
+                return Err("invalid screen terminal task receipt".into());
+            }
+            task.text("legacy_run_manifest")?;
+        }
+        let find_conformer = |name| -> Result<_> {
+            let id = task.text(name)?;
+            let stored = conformers.get(id).ok_or("missing referenced conformer")?;
+            let row = Row(stored, 0);
+            Ok((id, row.text("prepared_id")?, row.text("frame_id")?))
+        };
+        let (receptor_id, rec_prepared, rec_frame) = find_conformer("receptor_conformer_id")?;
+        let (ligand_id, lig_prepared, lig_frame) = find_conformer("ligand_conformer_id")?;
+        let rec = &prepared[rec_prepared];
+        let lig = &prepared[lig_prepared];
+        let frame = identity(
+            "fd-preview/frame",
+            &[rec.molecule.provenance.input_sha256.as_bytes()],
+        );
+        if rec.molecule.provenance.role != MoleculeRole::Receptor
+            || lig.molecule.provenance.role != MoleculeRole::Ligand
+            || rec_frame != frame
+            || lig_frame != frame
+        {
+            return Err("invalid roles or frames in paired conformers".into());
+        }
+        used_conformers.extend([receptor_id, ligand_id]);
+        if screen {
+            capacity.add_poses(&rec.size, &lig.size, requested, mixed)?;
+        }
+        let scientific = if mixed {
+            let mut by_candidate = BTreeMap::new();
+            for (batch, index) in scientific_rows {
+                let candidate = Row(&batch, index).index("candidate_id")?;
+                if by_candidate.insert(candidate, (batch, index)).is_some() {
+                    return Err("duplicate scientific candidate ID".into());
+                }
+            }
+            Some(mixed::Validator::new(
+                by_candidate,
+                (&rec.molecule, &lig.molecule),
+                &task,
+                lig_prepared,
+                &d.run_id,
+                &frame,
+            )?)
+        } else {
+            if retained
+                .checked_mul(lig.molecule.atoms.len())
+                .is_none_or(|n| n > MAX_POSE_ATOMS)
+            {
+                return Err("pose atom limit exceeded".into());
+            }
+            None
+        };
+        count += visit_poses(
+            &d,
+            &task,
+            &key,
+            (&lig.molecule, lig_prepared, &frame),
+            pose_rows,
+            scientific,
+            (format, top, out),
+        )?;
+    }
+    if !poses.is_empty() || !scientific.is_empty() || used_conformers.len() != conformers.len() {
+        return Err("unreferenced pose, scientific or conformer rows".into());
+    }
+    if screen && (d.status == "completed") != all_completed {
+        return Err("screen manifest disagrees with terminal task statuses".into());
+    }
+    if count == 0 && matches!(format, Some(Format::Sdf | Format::Pdbqt)) {
+        return Err("no retained structures to export".into());
+    }
+    Ok(count)
+}
+
+fn visit_poses(
+    d: &Dataset,
+    task: &Row<'_>,
+    key: &TaskKey<'_>,
+    (ligand, ligand_prepared, frame): (&PreparedMolecule, &str, &str),
+    rows: Vec<IndexedRow>,
+    mut scientific: Option<mixed::Validator<'_>>,
+    (format, top, out): (Option<&Format>, usize, &mut dyn Write),
+) -> Result<usize> {
     let meta = OutputMetadata {
         molecule_id: ligand.provenance.molecule_id.clone(),
         hydrogen_policy: ligand.provenance.hydrogen_policy,
@@ -239,173 +472,143 @@ fn visit(path: &Path, format: Option<&Format>, top: usize, out: &mut dyn Write) 
         optimizer: task.text("optimizer")?.into(),
         seed: task.unsigned("seed")?,
     };
-    let p = d.take_table("poses")?;
-    let mut scientific = if d.schema == MIXED_SCHEMA {
-        Some(mixed::Validator::new(
-            d.take_table(mixed::TABLE)?,
-            (receptor, ligand),
-            &task,
-            Row(ligand_row, 0).text("prepared_id")?,
-            &d.run_id,
-            &frame,
-        )?)
-    } else {
-        None
-    };
     let final_profile = if scientific.is_some() {
         fd_scoring::ferrum::PROFILE_ID
     } else {
         task.text("scoring_profile")?
     };
-    if p.rows != task.index("retained_count")?
-        || p.rows
-            .checked_mul(ligand.atoms.len())
-            .is_none_or(|n| n > MAX_POSE_ATOMS)
-    {
-        return Err("retained count mismatch or pose atom limit exceeded".into());
-    }
-    let expected = p.rows;
     let mut seen = BTreeSet::new();
     let mut count = 0;
-    if matches!(format, Some(Format::Tsv)) {
-        write!(out,"pose_id\ttask_id\trank_scope\trank\tcandidate_id\tscoring_profile\tevaluation_mode\treported_score\tintermolecular\tintramolecular\tintramolecular_reference\tbox_penalty\tconstraint_penalty\tsearch_objective\trmsd_from_best")?;
-        if scientific.is_some() {
-            write!(
-                out,
-                "\tsearch_scoring_profile\tsearch_reported_score\tgrid_search_objective"
-            )?;
+    for (batch, i) in rows {
+        let r = Row(&batch, i);
+        for (name, expected) in [
+            ("chunk_id", CHUNK),
+            ("task_id", key.id),
+            ("attempt_id", &key.attempt),
+            ("rank_scope", &key.rank_scope),
+            ("role", "retained"),
+            ("frame_id", frame),
+            ("score_direction", "lower-is-better"),
+            ("scoring_profile", final_profile),
+            ("ligand_conformer_id", task.text("ligand_conformer_id")?),
+            ("receptor_conformer_id", task.text("receptor_conformer_id")?),
+            ("ligand_prepared_id", ligand_prepared),
+        ] {
+            r.matches(name, expected)?;
         }
-        writeln!(out)?;
-    }
-    for batch in p.reader.with_batch_size(16).build()? {
-        let batch = batch?;
-        for i in 0..batch.num_rows() {
-            let r = Row(&batch, i);
-            for (name, expected) in [
-                ("chunk_id", CHUNK),
-                ("task_id", "0"),
-                ("attempt_id", "0/0"),
-                ("rank_scope", "0/final"),
-                ("role", "retained"),
-                ("frame_id", &frame),
-                ("score_direction", "lower-is-better"),
-                ("scoring_profile", final_profile),
-                ("ligand_conformer_id", task.text("ligand_conformer_id")?),
-                ("receptor_conformer_id", task.text("receptor_conformer_id")?),
-                (
-                    "ligand_prepared_id",
-                    Row(ligand_row, 0).text("prepared_id")?,
-                ),
-            ] {
-                r.matches(name, expected)?;
+        for name in PoseRefinementRecord::COLUMNS {
+            let values = r.array::<Float64Array>(name)?;
+            if values.is_null(i) != (task.text("refine_direct")? == "none") {
+                return Err("refinement fields disagree with the declared stage".into());
             }
-            for name in PoseRefinementRecord::COLUMNS {
-                let values = r.array::<Float64Array>(name)?;
-                if values.is_null(i) != (task.text("refine_direct")? == "none") {
-                    return Err("refinement fields disagree with the declared stage".into());
-                }
-                if values.is_valid(i) {
-                    r.number(name)?;
-                }
+            if values.is_valid(i) {
+                r.number(name)?;
             }
-            let pose = r.pose(ligand.atoms.len())?;
-            count += 1;
-            let id = identity(
-                "fd-preview/pose",
-                &[
-                    d.run_id.as_bytes(),
-                    b"0/0",
-                    &(pose.candidate_id as u64).to_le_bytes(),
-                    task.text("refine_direct")?.as_bytes(),
-                ],
-            );
-            if pose.rank != count || !seen.insert(pose.candidate_id) || r.text("pose_id")? != id {
-                return Err("invalid final rank or pose identity".into());
-            }
-            if let Some(scientific) = &mut scientific {
-                scientific.validate(&pose, &r)?;
-            }
-            if count > top {
-                continue;
-            }
-            match format {
-                Some(Format::Pdbqt) => {
-                    let tag = DatasetPoseTag {
-                        pose_id: &id,
-                        metric: task.text("rmsd_metric")?,
-                        scoring_profile: scientific.as_ref().map(|_| final_profile),
-                    };
-                    out.write_all(format_dataset_pdbqt(ligand, &pose, &meta, tag)?.as_bytes())?
-                }
-                Some(Format::Sdf) => {
-                    let mut refinement = Vec::new();
-                    if task.text("refine_direct")? != "none" {
-                        for name in PoseRefinementRecord::COLUMNS.iter().copied() {
-                            refinement.push((name.to_owned(), optional_number(&r, name, i)?));
-                        }
-                    }
-                    let tag = DatasetSdfTag {
-                        pose_id: &id,
-                        run_id: &d.run_id,
-                        metric: task.text("rmsd_metric")?,
-                        task_id: r.text("task_id")?,
-                        attempt_id: r.text("attempt_id")?,
-                        rank_scope: r.text("rank_scope")?,
-                        receptor_conformer_id: r.text("receptor_conformer_id")?,
-                        ligand_conformer_id: r.text("ligand_conformer_id")?,
-                        ligand_prepared_id: r.text("ligand_prepared_id")?,
-                        frame_id: r.text("frame_id")?,
-                        scoring_profile: r.text("scoring_profile")?,
-                        score_direction: r.text("score_direction")?,
-                        evaluation_mode: r.text("evaluation_mode")?,
-                        refinement: &refinement,
-                    };
-                    out.write_all(format_dataset_sdf(ligand, &pose, &meta, tag)?.as_bytes())?
-                }
-                Some(Format::Tsv) => {
-                    let mut line = format!(
-                        "{}\t0\t0/final\t{}\t{}\t{}\t{}",
-                        id,
-                        pose.rank,
-                        pose.candidate_id,
-                        r.text("scoring_profile")?,
-                        r.text("evaluation_mode")?
+        }
+        let pose = r.pose(ligand.atoms.len())?;
+        count += 1;
+        let id = identity(
+            "fd-preview/pose",
+            &[
+                d.run_id.as_bytes(),
+                key.attempt.as_bytes(),
+                &(pose.candidate_id as u64).to_le_bytes(),
+                task.text("refine_direct")?.as_bytes(),
+            ],
+        );
+        if pose.rank != count || !seen.insert(pose.candidate_id) || r.text("pose_id")? != id {
+            return Err("invalid final rank or pose identity".into());
+        }
+        if let Some(scientific) = &mut scientific {
+            scientific.validate(&pose, &r)?;
+        }
+        if count > top {
+            continue;
+        }
+        match format {
+            Some(Format::Pdbqt) => {
+                let tag = DatasetPoseTag {
+                    pose_id: &id,
+                    metric: task.text("rmsd_metric")?,
+                    scoring_profile: scientific.as_ref().map(|_| final_profile),
+                };
+                let model = format_dataset_pdbqt(ligand, &pose, &meta, tag)?;
+                if d.is_screen() {
+                    // The single-dock formatter emits a fixed scope in its pose remark.
+                    let dock_remark = format!("REMARK FERRUMDOCK POSE_ID={id} RANK_SCOPE=0/final ");
+                    let task_remark = format!(
+                        "REMARK FERRUMDOCK POSE_ID={id} RANK_SCOPE={} ",
+                        key.rank_scope
                     );
-                    for name in [
-                        "reported_score",
-                        "intermolecular",
-                        "intramolecular",
-                        "intramolecular_reference",
-                        "box_penalty",
-                        "constraint_penalty",
-                        "search_objective",
-                        "rmsd_from_best",
-                    ] {
-                        write!(line, "\t{}", r.number(name)?)?;
-                    }
-                    if scientific.is_some() {
-                        write!(
-                            line,
-                            "\t{}\t{}\t{}",
-                            task.text("scoring_profile")?,
-                            r.number("grid_reported_score")?,
-                            r.number("search_score")?,
-                        )?;
-                    }
-                    writeln!(out, "{line}")?;
+                    out.write_all(model.replacen(&dock_remark, &task_remark, 1).as_bytes())?;
+                } else {
+                    out.write_all(model.as_bytes())?;
                 }
-                None => (),
             }
+            Some(Format::Sdf) => {
+                let mut refinement = Vec::new();
+                if task.text("refine_direct")? != "none" {
+                    for name in PoseRefinementRecord::COLUMNS.iter().copied() {
+                        refinement.push((name.to_owned(), optional_number(&r, name, i)?));
+                    }
+                }
+                let tag = DatasetSdfTag {
+                    pose_id: &id,
+                    run_id: &d.run_id,
+                    metric: task.text("rmsd_metric")?,
+                    task_id: r.text("task_id")?,
+                    attempt_id: r.text("attempt_id")?,
+                    rank_scope: r.text("rank_scope")?,
+                    receptor_conformer_id: r.text("receptor_conformer_id")?,
+                    ligand_conformer_id: r.text("ligand_conformer_id")?,
+                    ligand_prepared_id: r.text("ligand_prepared_id")?,
+                    frame_id: r.text("frame_id")?,
+                    scoring_profile: r.text("scoring_profile")?,
+                    score_direction: r.text("score_direction")?,
+                    evaluation_mode: r.text("evaluation_mode")?,
+                    refinement: &refinement,
+                };
+                out.write_all(format_dataset_sdf(ligand, &pose, &meta, tag)?.as_bytes())?
+            }
+            Some(Format::Tsv) => {
+                let mut line = format!(
+                    "{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                    id,
+                    key.id,
+                    key.rank_scope,
+                    pose.rank,
+                    pose.candidate_id,
+                    r.text("scoring_profile")?,
+                    r.text("evaluation_mode")?
+                );
+                for name in [
+                    "reported_score",
+                    "intermolecular",
+                    "intramolecular",
+                    "intramolecular_reference",
+                    "box_penalty",
+                    "constraint_penalty",
+                    "search_objective",
+                    "rmsd_from_best",
+                ] {
+                    write!(line, "\t{}", r.number(name)?)?;
+                }
+                if scientific.is_some() {
+                    write!(
+                        line,
+                        "\t{}\t{}\t{}",
+                        task.text("scoring_profile")?,
+                        r.number("grid_reported_score")?,
+                        r.number("search_score")?,
+                    )?;
+                }
+                writeln!(out, "{line}")?;
+            }
+            None => (),
         }
     }
     if let Some(scientific) = scientific {
         scientific.finish()?;
-    }
-    if expected != count {
-        return Err("pose row count mismatch".into());
-    }
-    if count == 0 && matches!(format, Some(Format::Sdf | Format::Pdbqt)) {
-        return Err("no retained structures to export".into());
     }
     Ok(count)
 }

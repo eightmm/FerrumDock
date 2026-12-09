@@ -130,6 +130,7 @@ const SCREEN_USAGE: &str = "  ferrumdock screen --manifest PATH --out-dir DIR [-
                   [--device-ordinal N | --devices N[,N...]]
                   [--host-budget-mib N] [--device-budget-mib N] [--profile-stages]
                   [--shard-index N --shard-count N] [--resume | --overwrite]
+                  [--parquet-dir NEW_DIR] [--refine-scoring ferrum-s0]
   ferrumdock screen --merge-shards ROOT[,ROOT...] --out-dir DIR
 ";
 
@@ -179,7 +180,10 @@ and CPU runs also report peak managed host charges in bytes.
 Find per-task outputs under tasks/<task_id>/ and batch results in
 batch_summary.tsv and batch_manifest.json. On Linux, use --resume to start a
 journaled run or recover a matching run. --merge-shards combines completed
-journaled shards in manifest order. Exit 0 means all tasks completed,
+journaled shards in manifest order. On Linux, --parquet-dir writes a bounded
+CPU result preview to a separate new directory. Use --refine-direct rescore
+--refine-scoring ferrum-s0 for mixed-profile preview-2 with the full archive.
+Parquet preview is available for fresh, unsharded runs. Exit 0 means all tasks completed,
 exit 1 indicates an execution failure and exit 2 indicates a usage error.
 ";
 

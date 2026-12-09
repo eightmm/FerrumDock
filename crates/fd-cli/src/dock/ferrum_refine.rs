@@ -1,5 +1,5 @@
 //! Explicit CPU direct FerrumScore refinement of retained world-frame search poses.
-use super::{usage_err, RefineDirectMode};
+use super::{usage_err, RefineDirectMode, SearchOptIns};
 use crate::{ferrum_cmd::load_s2_evaluator, ferrum_features::load_features_file};
 use fd_chem::ferrum::{FerrumFeaturePlan, PreparedFerrum, SideFeatures};
 use fd_chem::PreparedMolecule;
@@ -19,6 +19,12 @@ pub(crate) enum Request {
         features: String,
         parameters: String,
     },
+}
+
+impl SearchOptIns {
+    pub(crate) fn enable_screen_s0_rescore(&mut self) {
+        self.ferrum_refine = Some(Request::S0);
+    }
 }
 
 impl Request {
