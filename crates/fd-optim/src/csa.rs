@@ -599,6 +599,213 @@ pub fn run_csa_search_counted<E: PoseSearchEvaluator + ?Sized>(
     work.finish(result)
 }
 
+fn track_best(best: &mut Option<CandidatePose>, candidate: &CandidatePose) {
+    if best
+        .as_ref()
+        .is_none_or(|b| energy_order(candidate, b).is_lt())
+    {
+        *best = Some(candidate.clone());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_batch_aligned<E: PoseSearchEvaluator + ?Sized>(
+    evaluator: &E,
+    search: &SearchConfig,
+    heavy: &[usize],
+    starts: &[Pose],
+    slots: &[usize],
+    proposal_index: usize,
+    is_cancelled: &dyn Fn() -> bool,
+    work: &mut PopulationWork,
+    acct: &mut SearchAccounting,
+    next_id: &mut u64,
+) -> Result<(Vec<Option<CandidatePose>>, usize), SearchError> {
+    let mut plan = work.remaining();
+    let mut budgets = Vec::with_capacity(starts.len());
+    for _ in starts {
+        let b = search.local_opt.max_evaluations.min(plan);
+        plan -= b;
+        budgets.push(b);
+    }
+    let run = budgets.iter().take_while(|&&b| b > 0).count();
+    let (starts, budgets, slots) = (&starts[..run], &budgets[..run], &slots[..run]);
+    if run == 0 {
+        return Ok((Vec::new(), 0));
+    }
+    let outcomes = work.optimize_batch(budgets, || {
+        evaluator.optimize_batch_counted(starts, &search.local_opt, budgets)
+    })?;
+    acct.cancelled |= is_cancelled()
+        && outcomes
+            .iter()
+            .any(CountedLocalOptResult::evaluation_denied);
+    let mut out = Vec::with_capacity(run);
+    for (slot, receipt) in slots.iter().zip(outcomes) {
+        match receipt.result {
+            Ok(o) => {
+                acct.total_local_iterations += o.iterations;
+                let Some(hc) = heavy_coords(&o.atom_coords, heavy) else {
+                    acct.proposals_rejected_local_failure += 1;
+                    out.push(None);
+                    continue;
+                };
+                if !o.termination.is_eligible() || !o.energy.is_finite() {
+                    acct.proposals_rejected_local_failure += 1;
+                    out.push(None);
+                    continue;
+                }
+                if o.termination.is_truncated() {
+                    acct.proposals_truncated_local += 1;
+                }
+                let violation = search.search_box.max_violation(&hc);
+                let feasible = violation <= search.search_box.feasibility_tolerance_angstrom;
+                let cand = CandidatePose {
+                    candidate_id: *next_id,
+                    chain_id: *slot,
+                    proposal_index,
+                    pose: o.pose,
+                    energy: o.energy,
+                    heavy_coords: hc,
+                    atom_coords: o.atom_coords,
+                    local_termination: o.termination,
+                    local_truncated: o.termination.is_truncated(),
+                    local_evaluations: o.evaluations,
+                    local_iterations: o.iterations,
+                    max_box_violation_angstrom: violation,
+                    feasible,
+                };
+                *next_id += 1;
+                out.push(Some(cand));
+            }
+            Err(_) => {
+                acct.proposals_rejected_local_failure += 1;
+                out.push(None);
+            }
+        }
+    }
+    Ok((out, run))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn initialize_bank<E: PoseSearchEvaluator + ?Sized>(
+    evaluator: &E,
+    search: &SearchConfig,
+    csa: &CsaConfig,
+    torsions: usize,
+    heavy: &[usize],
+    id_hash: u64,
+    is_cancelled: &dyn Fn() -> bool,
+    work: &mut PopulationWork,
+    acct: &mut SearchAccounting,
+    bank: &mut CsaBank,
+    best: &mut Option<CandidatePose>,
+    next_id: &mut u64,
+) -> Result<(), SearchError> {
+    let d_init = csa.initial_cutoff_angstrom;
+    for retry in 0..=search.max_init_retries_per_chain {
+        if acct.cancelled || is_cancelled() {
+            acct.cancelled = true;
+            break;
+        }
+        let needed = csa.bank_size.saturating_sub(bank.len());
+        if needed == 0 || work.remaining() == 0 {
+            break;
+        }
+        let mut starts = Vec::new();
+        let mut slots = Vec::new();
+        for slot in 0..needed {
+            let mut rng = derive_stream_rng(
+                search.seed,
+                id_hash,
+                slot,
+                RngPhase::Initialization,
+                retry,
+                bank.len(),
+            );
+            starts.push(match &search.initial_poses {
+                Some(poses) => poses[slot].clone(),
+                None => sample_initial_pose(&mut rng, &search.search_box, torsions)?,
+            });
+            slots.push(slot);
+        }
+        let (aligned, ran) = run_batch_aligned(
+            evaluator,
+            search,
+            heavy,
+            &starts,
+            &slots,
+            0,
+            is_cancelled,
+            work,
+            acct,
+            next_id,
+        )?;
+        acct.init_attempts += ran;
+        let offers = aligned
+            .into_iter()
+            .flatten()
+            .filter(|c| {
+                track_best(best, c);
+                if !c.feasible {
+                    acct.proposals_infeasible += 1;
+                }
+                c.feasible
+            })
+            .collect();
+        bank.offer_batch(evaluator, offers, d_init)?;
+        if bank.len() >= csa.bank_size {
+            break;
+        }
+    }
+    acct.chains_initialized = bank.len();
+    acct.chains_failed_initialization = csa.bank_size.saturating_sub(bank.len());
+    Ok(())
+}
+
+fn finalize_csa_result(
+    search: &SearchConfig,
+    bank: &CsaBank,
+    best: Option<CandidatePose>,
+    acct: SearchAccounting,
+    budget_exhausted: bool,
+) -> Result<McSearchResult, SearchError> {
+    if bank.is_empty() {
+        return Ok(McSearchResult {
+            candidates: Vec::new(),
+            best_search_pose: best,
+            stop_reason: if acct.cancelled {
+                SearchStopReason::Cancelled
+            } else {
+                SearchStopReason::AllChainsFailedInitialization
+            },
+            accounting: acct,
+        });
+    }
+    let final_cfg = ClusteringConfig {
+        rmsd_cutoff: search.archive_rmsd_cutoff,
+        max_modes: search.num_modes,
+        energy_window: search.energy_window,
+        metric: search.rmsd_metric.clone(),
+    };
+    let candidates = cluster_top_k(bank.members(), &final_cfg)?;
+    let stop_reason = if acct.cancelled {
+        SearchStopReason::Cancelled
+    } else if candidates.is_empty() {
+        SearchStopReason::NoFeasiblePoses
+    } else if budget_exhausted {
+        SearchStopReason::EvaluationBudgetExhausted
+    } else {
+        SearchStopReason::Completed
+    };
+    Ok(McSearchResult {
+        candidates,
+        best_search_pose: best,
+        stop_reason,
+        accounting: acct,
+    })
+}
+
 fn run_csa<E: PoseSearchEvaluator + ?Sized>(
     evaluator: &E,
     search: &SearchConfig,
@@ -626,145 +833,24 @@ fn run_csa<E: PoseSearchEvaluator + ?Sized>(
     let mut best: Option<CandidatePose> = None;
     let mut next_id: u64 = 1;
     let mut budget_exhausted = false;
-    let d_init = csa.initial_cutoff_angstrom;
 
-    // One local-optimization batch, converted to candidates in input order.
-    // Budgets are planned sequentially from the shared pool so the sum of
-    // allotments never exceeds it; starts that would get zero are not run.
-    // Returns the usable candidates and the number of starts actually run.
-    let run_batch = |starts: Vec<Pose>,
-                     slots: &[usize],
-                     proposal_index: usize,
-                     work: &mut PopulationWork,
-                     acct: &mut SearchAccounting,
-                     next_id: &mut u64|
-     -> Result<(Vec<CandidatePose>, usize), SearchError> {
-        let mut plan = work.remaining();
-        let mut budgets = Vec::with_capacity(starts.len());
-        for _ in &starts {
-            let b = search.local_opt.max_evaluations.min(plan);
-            plan -= b;
-            budgets.push(b);
-        }
-        let run = budgets.iter().take_while(|&&b| b > 0).count();
-        let (starts, budgets, slots) = (&starts[..run], &budgets[..run], &slots[..run]);
-        if run == 0 {
-            return Ok((Vec::new(), 0));
-        }
-        let outcomes = work.optimize_batch(budgets, || {
-            evaluator.optimize_batch_counted(starts, &search.local_opt, budgets)
-        })?;
-        acct.cancelled |= is_cancelled()
-            && outcomes
-                .iter()
-                .any(CountedLocalOptResult::evaluation_denied);
-        let mut out = Vec::new();
-        for (slot, receipt) in slots.iter().zip(outcomes) {
-            match receipt.result {
-                Ok(o) => {
-                    acct.total_local_iterations += o.iterations;
-                    let Some(hc) = heavy_coords(&o.atom_coords, heavy) else {
-                        acct.proposals_rejected_local_failure += 1;
-                        continue;
-                    };
-                    if !o.termination.is_eligible() || !o.energy.is_finite() {
-                        acct.proposals_rejected_local_failure += 1;
-                        continue;
-                    }
-                    if o.termination.is_truncated() {
-                        acct.proposals_truncated_local += 1;
-                    }
-                    let violation = search.search_box.max_violation(&hc);
-                    let feasible = violation <= search.search_box.feasibility_tolerance_angstrom;
-                    out.push(CandidatePose {
-                        candidate_id: *next_id,
-                        chain_id: *slot,
-                        proposal_index,
-                        pose: o.pose,
-                        energy: o.energy,
-                        heavy_coords: hc,
-                        atom_coords: o.atom_coords,
-                        local_termination: o.termination,
-                        local_truncated: o.termination.is_truncated(),
-                        local_evaluations: o.evaluations,
-                        local_iterations: o.iterations,
-                        max_box_violation_angstrom: violation,
-                        feasible,
-                    });
-                    *next_id += 1;
-                }
-                Err(_) => {
-                    acct.proposals_rejected_local_failure += 1;
-                }
-            }
-        }
-        Ok((out, run))
-    };
-
-    let track_best = |best: &mut Option<CandidatePose>, c: &CandidatePose| {
-        if best.as_ref().is_none_or(|b| energy_order(c, b).is_lt()) {
-            *best = Some(c.clone());
-        }
-    };
-
-    // Stage 1: random seeds, retried per slot up to the configured retries.
-    for retry in 0..=search.max_init_retries_per_chain {
-        if acct.cancelled || is_cancelled() {
-            acct.cancelled = true;
-            break;
-        }
-        let needed = csa.bank_size.saturating_sub(bank.len());
-        if needed == 0 || work.remaining() == 0 {
-            break;
-        }
-        let mut starts = Vec::new();
-        let mut slots = Vec::new();
-        for slot in 0..needed {
-            let mut rng = derive_stream_rng(
-                search.seed,
-                id_hash,
-                slot,
-                RngPhase::Initialization,
-                retry,
-                bank.len(),
-            );
-            starts.push(match &search.initial_poses {
-                Some(poses) => poses[slot].clone(),
-                None => sample_initial_pose(&mut rng, &search.search_box, torsions)?,
-            });
-            slots.push(slot);
-        }
-        let (cands, ran) = run_batch(starts, &slots, 0, work, &mut acct, &mut next_id)?;
-        acct.init_attempts += ran;
-        let offers = cands
-            .into_iter()
-            .filter(|c| {
-                track_best(&mut best, c);
-                if !c.feasible {
-                    acct.proposals_infeasible += 1;
-                }
-                c.feasible
-            })
-            .collect();
-        bank.offer_batch(evaluator, offers, d_init)?;
-        if bank.len() >= csa.bank_size {
-            break;
-        }
-    }
-    acct.chains_initialized = bank.len();
-    acct.chains_failed_initialization = csa.bank_size.saturating_sub(bank.len());
+    initialize_bank(
+        evaluator,
+        search,
+        csa,
+        torsions,
+        heavy,
+        id_hash,
+        &is_cancelled,
+        work,
+        &mut acct,
+        &mut bank,
+        &mut best,
+        &mut next_id,
+    )?;
 
     if bank.is_empty() {
-        return Ok(McSearchResult {
-            candidates: Vec::new(),
-            best_search_pose: best,
-            stop_reason: if acct.cancelled {
-                SearchStopReason::Cancelled
-            } else {
-                SearchStopReason::AllChainsFailedInitialization
-            },
-            accounting: acct,
-        });
+        return finalize_csa_result(search, &bank, best, acct, false);
     }
 
     // Stage 2: rounds.
@@ -818,10 +904,22 @@ fn run_csa<E: PoseSearchEvaluator + ?Sized>(
                 slots.push(p);
             }
         }
-        let (cands, ran) = run_batch(starts, &slots, round, work, &mut acct, &mut next_id)?;
+        let (aligned, ran) = run_batch_aligned(
+            evaluator,
+            search,
+            heavy,
+            &starts,
+            &slots,
+            round,
+            &is_cancelled,
+            work,
+            &mut acct,
+            &mut next_id,
+        )?;
         acct.proposals_attempted += ran;
-        let offers: Vec<_> = cands
+        let offers: Vec<_> = aligned
             .into_iter()
+            .flatten()
             .filter(|c| {
                 track_best(&mut best, c);
                 if !c.feasible {
@@ -839,26 +937,533 @@ fn run_csa<E: PoseSearchEvaluator + ?Sized>(
         budget_exhausted = true;
     }
 
-    let final_cfg = ClusteringConfig {
-        rmsd_cutoff: search.archive_rmsd_cutoff,
-        max_modes: search.num_modes,
-        energy_window: search.energy_window,
-        metric: search.rmsd_metric.clone(),
+    finalize_csa_result(search, &bank, best, acct, budget_exhausted)
+}
+
+/// Child-generation mode for comparing independent CSA children against short
+/// Metropolis-coupled trajectories started from the same frozen CSA parent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CsaChildTrajectoryMode {
+    IndependentChildren,
+    ShortMcTrajectory,
+}
+
+/// Configuration for the CSA short-MC vs independent-children controller.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CsaChildTrajectoryConfig {
+    pub csa: CsaConfig,
+    pub mode: CsaChildTrajectoryMode,
+    pub temperature_kcal_mol: f64,
+}
+
+impl Default for CsaChildTrajectoryConfig {
+    fn default() -> Self {
+        Self {
+            csa: CsaConfig {
+                children_per_seed: 4,
+                operator_weights: OperatorWeights {
+                    mutation: 1.0,
+                    crossover: 0.0,
+                },
+                ..CsaConfig::default()
+            },
+            mode: CsaChildTrajectoryMode::ShortMcTrajectory,
+            temperature_kcal_mol: 1.2,
+        }
+    }
+}
+
+impl CsaChildTrajectoryConfig {
+    pub fn validate(&self) -> Result<(), SearchError> {
+        self.csa.validate()?;
+        if !self.temperature_kcal_mol.is_finite() || self.temperature_kcal_mol <= 0.0 {
+            return Err(SearchError::InvalidConfig(
+                "CSA short-MC temperature_kcal_mol must be finite and positive",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Accounting and trajectory diagnostics from `run_csa_child_trajectory_counted`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CsaChildTrajectoryDiagnostics {
+    pub blocks_completed: usize,
+    pub proposals_missed_due_to_cap: usize,
+    pub trajectory_uphill_accepted: usize,
+    pub trajectory_rejected: usize,
+    pub bank_accepted: usize,
+    pub bank_rejected: usize,
+}
+
+/// Run counted CSA child-trajectory comparison (T07: independent mutations vs
+/// short MC walk per frozen parent) while freezing bank membership during each
+/// parent block and offering all eligible feasible local minima at block end.
+pub fn run_csa_child_trajectory_counted<E: PoseSearchEvaluator + ?Sized>(
+    evaluator: &E,
+    search: &SearchConfig,
+    cfg: &CsaChildTrajectoryConfig,
+    cancel: Option<&AtomicBool>,
+) -> Result<(CountedMcSearchResult, CsaChildTrajectoryDiagnostics), CountedBatchSearchError> {
+    let mut work = PopulationWork::new(search);
+    let mut diag = CsaChildTrajectoryDiagnostics::default();
+    let result = run_csa_child_trajectory(evaluator, search, cfg, cancel, &mut work, &mut diag);
+    work.finish(result).map(|counted| (counted, diag))
+}
+
+fn run_csa_child_trajectory<E: PoseSearchEvaluator + ?Sized>(
+    evaluator: &E,
+    search: &SearchConfig,
+    cfg: &CsaChildTrajectoryConfig,
+    cancel: Option<&AtomicBool>,
+    work: &mut PopulationWork,
+    diag: &mut CsaChildTrajectoryDiagnostics,
+) -> Result<McSearchResult, SearchError> {
+    search.validate()?;
+    cfg.validate()?;
+    let torsions = evaluator.active_torsions();
+    search.validate_initial_poses(cfg.csa.bank_size, torsions)?;
+    let heavy = evaluator.heavy_atom_indices();
+    if heavy.is_empty() {
+        return Err(SearchError::EvaluatorMismatch(
+            "evaluator must expose at least one heavy atom",
+        ));
+    }
+    let id_hash = search.ligand_identity_hash ^ CSA_STREAM_DOMAIN;
+    let is_cancelled = || cancel.is_some_and(|f| f.load(Ordering::Relaxed));
+    let mut acct = SearchAccounting {
+        chains_requested: cfg.csa.bank_size,
+        ..SearchAccounting::default()
     };
-    let candidates = cluster_top_k(bank.members(), &final_cfg)?;
-    let stop_reason = if acct.cancelled {
-        SearchStopReason::Cancelled
-    } else if candidates.is_empty() {
-        SearchStopReason::NoFeasiblePoses
-    } else if budget_exhausted {
-        SearchStopReason::EvaluationBudgetExhausted
-    } else {
-        SearchStopReason::Completed
-    };
-    Ok(McSearchResult {
-        candidates,
-        best_search_pose: best,
-        stop_reason,
-        accounting: acct,
-    })
+    let mut bank = CsaBank::new(cfg.csa.bank_size, search.rmsd_metric.clone())?;
+    let mut best: Option<CandidatePose> = None;
+    let mut next_id: u64 = 1;
+    let mut budget_exhausted = false;
+
+    initialize_bank(
+        evaluator,
+        search,
+        &cfg.csa,
+        torsions,
+        heavy,
+        id_hash,
+        &is_cancelled,
+        work,
+        &mut acct,
+        &mut bank,
+        &mut best,
+        &mut next_id,
+    )?;
+
+    if bank.is_empty() {
+        return finalize_csa_result(search, &bank, best, acct, false);
+    }
+
+    for round in 1..=cfg.csa.rounds {
+        if acct.cancelled || is_cancelled() {
+            acct.cancelled = true;
+            break;
+        }
+        if work.remaining() == 0 {
+            budget_exhausted = true;
+            break;
+        }
+        let d_cut = cfg.csa.cutoff_for_round(round);
+        let mut sel_rng =
+            derive_stream_rng(search.seed, id_hash, 0, RngPhase::MoveSelection, round, 0);
+        let parents = bank.select_parents(
+            cfg.csa.seeds_per_round,
+            &mut sel_rng,
+            cfg.csa.parent_selection,
+        );
+
+        let origin_poses: Vec<Pose> = parents
+            .iter()
+            .map(|&p| bank.members()[p].pose.clone())
+            .collect();
+        let mut current_poses = origin_poses.clone();
+        let mut current_energies: Vec<f64> = parents
+            .iter()
+            .map(|&p| bank.members()[p].energy.search_objective)
+            .collect();
+        let lineage_ids: Vec<usize> = parents
+            .iter()
+            .map(|&p| bank.members()[p].candidate_id as usize)
+            .collect();
+        let mut pending_per_parent: Vec<Vec<CandidatePose>> = vec![Vec::new(); parents.len()];
+        let mut completed_full_block = true;
+
+        for step in 0..cfg.csa.children_per_seed {
+            if acct.cancelled || is_cancelled() {
+                acct.cancelled = true;
+                completed_full_block = false;
+                break;
+            }
+            if work.remaining() == 0 {
+                budget_exhausted = true;
+                completed_full_block = false;
+                diag.proposals_missed_due_to_cap +=
+                    (cfg.csa.children_per_seed - step) * parents.len();
+                break;
+            }
+            let mut starts = Vec::with_capacity(parents.len());
+            for idx in 0..parents.len() {
+                let mut op_rng = derive_stream_rng(
+                    search.seed,
+                    id_hash,
+                    lineage_ids[idx],
+                    RngPhase::MoveSelection,
+                    round,
+                    step + 1,
+                );
+                let mut val_rng = derive_stream_rng(
+                    search.seed,
+                    id_hash,
+                    lineage_ids[idx],
+                    RngPhase::MoveValue,
+                    round,
+                    step + 1,
+                );
+                let source_pose = match cfg.mode {
+                    CsaChildTrajectoryMode::IndependentChildren => &origin_poses[idx],
+                    CsaChildTrajectoryMode::ShortMcTrajectory => &current_poses[idx],
+                };
+                starts.push(mutate(source_pose, &mut op_rng, &mut val_rng, search)?);
+            }
+            let (aligned, ran) = run_batch_aligned(
+                evaluator,
+                search,
+                heavy,
+                &starts,
+                &parents,
+                round * cfg.csa.children_per_seed + step,
+                &is_cancelled,
+                work,
+                &mut acct,
+                &mut next_id,
+            )?;
+            acct.proposals_attempted += ran;
+            if ran < parents.len() {
+                budget_exhausted = true;
+                completed_full_block = false;
+                diag.proposals_missed_due_to_cap +=
+                    (parents.len() - ran) + (cfg.csa.children_per_seed - 1 - step) * parents.len();
+            }
+
+            for (idx, maybe_cand) in aligned.into_iter().enumerate() {
+                let Some(cand) = maybe_cand else {
+                    continue;
+                };
+                track_best(&mut best, &cand);
+                if !cand.feasible {
+                    acct.proposals_infeasible += 1;
+                    continue;
+                }
+                pending_per_parent[idx].push(cand.clone());
+                if matches!(cfg.mode, CsaChildTrajectoryMode::ShortMcTrajectory) {
+                    let mut acc_rng = derive_stream_rng(
+                        search.seed,
+                        id_hash,
+                        lineage_ids[idx],
+                        RngPhase::Acceptance,
+                        round,
+                        step + 1,
+                    );
+                    let delta = cand.energy.search_objective - current_energies[idx];
+                    let accepted = delta <= 0.0
+                        || acc_rng.next_f64_unit() < (-delta / cfg.temperature_kcal_mol).exp();
+                    if accepted {
+                        if delta > 0.0 {
+                            diag.trajectory_uphill_accepted += 1;
+                        }
+                        current_poses[idx] = cand.pose;
+                        current_energies[idx] = cand.energy.search_objective;
+                    } else {
+                        diag.trajectory_rejected += 1;
+                    }
+                }
+            }
+
+            if !completed_full_block || acct.cancelled {
+                break;
+            }
+        }
+
+        let offers: Vec<CandidatePose> = pending_per_parent.into_iter().flatten().collect();
+        let offered = offers.len();
+        let accepted = bank.offer_batch(evaluator, offers, d_cut)?;
+        acct.proposals_accepted_mc += accepted;
+        acct.proposals_rejected_mc += offered - accepted;
+        diag.bank_accepted += accepted;
+        diag.bank_rejected += offered - accepted;
+        if completed_full_block && !acct.cancelled {
+            diag.blocks_completed += 1;
+        }
+    }
+
+    if search.max_total_evaluations.is_some() && work.remaining() == 0 {
+        budget_exhausted = true;
+    }
+
+    finalize_csa_result(search, &bank, best, acct, budget_exhausted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mc_search::{PoseEnergy, PoseEvaluation};
+    use fd_core::EvalError;
+    use std::sync::Mutex;
+
+    fn rigid_pose(translation: Vec3) -> Pose {
+        let mut pose = Pose::identity(0);
+        pose.translation = translation;
+        pose
+    }
+
+    struct ConvexTrapEval {
+        calls: Mutex<usize>,
+        reject_outside_box: bool,
+    }
+
+    impl ConvexTrapEval {
+        fn new(reject_outside_box: bool) -> Self {
+            Self {
+                calls: Mutex::new(0),
+                reject_outside_box,
+            }
+        }
+    }
+
+    impl PoseSearchEvaluator for ConvexTrapEval {
+        fn active_torsions(&self) -> usize {
+            0
+        }
+
+        fn heavy_atom_indices(&self) -> &[usize] {
+            &[0]
+        }
+
+        fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+            *self.calls.lock().unwrap() += 1;
+            let p = pose.translation;
+            if self.reject_outside_box && p.x > 10.0 {
+                return Ok(PoseEvaluation {
+                    energy: PoseEnergy {
+                        intermolecular: -999.0,
+                        search_objective: -999.0,
+                        ..PoseEnergy::default()
+                    },
+                    atom_coords: vec![p],
+                    param_gradient: vec![0.0; 6],
+                });
+            }
+            // Smooth basin + shifted well so moves change energy smoothly.
+            let dx = p.x - 1.5;
+            let dy = p.y + 0.5;
+            let dz = p.z - 0.25;
+            let e = -5.0 + 0.25 * (dx * dx + dy * dy + dz * dz) + 0.4 * (p.x * 1.7).cos();
+            let gx = 0.5 * dx - 0.68 * (p.x * 1.7).sin();
+            let gy = 0.5 * dy;
+            let gz = 0.5 * dz;
+            Ok(PoseEvaluation {
+                energy: PoseEnergy {
+                    intermolecular: e,
+                    search_objective: e,
+                    ..PoseEnergy::default()
+                },
+                atom_coords: vec![p],
+                param_gradient: vec![gx, gy, gz, 0.0, 0.0, 0.0],
+            })
+        }
+    }
+
+    /// Evaluator whose minimum equals its start position modulo small fixed shift
+    /// so we can precisely script uphill / downhill outcomes per proposal.
+    struct FixedPointEval;
+
+    impl PoseSearchEvaluator for FixedPointEval {
+        fn active_torsions(&self) -> usize {
+            0
+        }
+
+        fn heavy_atom_indices(&self) -> &[usize] {
+            &[0]
+        }
+
+        fn evaluate_pose(&self, pose: &Pose) -> Result<PoseEvaluation, EvalError> {
+            let p = pose.translation;
+            // Energy depends monotonically on |x|: uphill as x moves away from 0,
+            // small gradient so line search settles quickly within a couple calls.
+            let e = -10.0 + 0.35 * p.x.abs() + 0.05 * (p.y * p.y + p.z * p.z);
+            Ok(PoseEvaluation {
+                energy: PoseEnergy {
+                    intermolecular: e,
+                    search_objective: e,
+                    ..PoseEnergy::default()
+                },
+                atom_coords: vec![p],
+                param_gradient: vec![0.0, 0.1 * p.y, 0.1 * p.z, 0.0, 0.0, 0.0],
+            })
+        }
+    }
+
+    fn base_search(seed: u64, budget: Option<usize>) -> SearchConfig {
+        let mut s = SearchConfig::new(
+            SearchBoxBounds::new(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap(),
+        );
+        s.seed = seed;
+        s.max_total_evaluations = budget;
+        s.max_init_retries_per_chain = 0;
+        s.local_opt.max_evaluations = 8;
+        s.local_opt.max_iterations = 8;
+        s.translation_step_angstrom = 1.5;
+        s.num_modes = 8;
+        s
+    }
+
+    #[test]
+    fn csa_child_trajectory_one_step_matches_independent_bit_for_bit() {
+        let eval = ConvexTrapEval::new(false);
+        let mut search = base_search(77, Some(256));
+        search.initial_poses = Some(
+            (0..6)
+                .map(|i| rigid_pose(Vec3::new(-3.0 + i as f64, 0.5, -0.5)))
+                .collect(),
+        );
+        let csa = CsaConfig {
+            bank_size: 6,
+            rounds: 4,
+            seeds_per_round: 3,
+            children_per_seed: 1,
+            operator_weights: OperatorWeights {
+                mutation: 1.0,
+                crossover: 0.0,
+            },
+            ..CsaConfig::default()
+        };
+        let (indep, d_indep) = run_csa_child_trajectory_counted(
+            &eval,
+            &search,
+            &CsaChildTrajectoryConfig {
+                csa: csa.clone(),
+                mode: CsaChildTrajectoryMode::IndependentChildren,
+                temperature_kcal_mol: 1.2,
+            },
+            None,
+        )
+        .unwrap();
+        let (short, d_short) = run_csa_child_trajectory_counted(
+            &eval,
+            &search,
+            &CsaChildTrajectoryConfig {
+                csa,
+                mode: CsaChildTrajectoryMode::ShortMcTrajectory,
+                temperature_kcal_mol: 1.2,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(indep.result.candidates, short.result.candidates);
+        assert_eq!(indep.result.accounting, short.result.accounting);
+        assert_eq!(indep.work, short.work);
+        assert_eq!(d_indep.blocks_completed, d_short.blocks_completed);
+        assert_eq!(d_indep.bank_accepted, d_short.bank_accepted);
+        assert_eq!(d_indep.bank_rejected, d_short.bank_rejected);
+    }
+
+    #[test]
+    fn csa_short_mc_handles_uphill_acceptance_rejection_and_offers_rejected_minima() {
+        let eval = FixedPointEval;
+        let mut search = base_search(101, Some(512));
+        search.initial_poses = Some(vec![rigid_pose(Vec3::new(0.0, 0.0, 0.0))]);
+        let mut cfg = CsaChildTrajectoryConfig::default();
+        cfg.csa.bank_size = 1;
+        cfg.csa.rounds = 12;
+        cfg.csa.seeds_per_round = 1;
+        cfg.csa.children_per_seed = 4;
+        cfg.mode = CsaChildTrajectoryMode::ShortMcTrajectory;
+        // High enough temperature to produce occasional uphill accepts and low-T enough for rejects,
+        // or moderate T=0.5 kcal/mol with step=1.5A -> ~0.525 kcal/mol energy swings.
+        cfg.temperature_kcal_mol = 0.5;
+        let (short, diag) = run_csa_child_trajectory_counted(&eval, &search, &cfg, None).unwrap();
+        assert_eq!(diag.blocks_completed, 12);
+        assert!(
+            diag.trajectory_uphill_accepted > 0 && diag.trajectory_rejected > 0,
+            "expected both uphill acceptance and rejection: {diag:?}"
+        );
+        // Every feasible child in each 4-step block (12 * 4 = 48) must be offered to CSA bank.
+        assert_eq!(diag.bank_accepted + diag.bank_rejected, 48);
+        assert_eq!(
+            short.result.accounting.proposals_accepted_mc
+                + short.result.accounting.proposals_rejected_mc,
+            48
+        );
+    }
+
+    #[test]
+    fn csa_child_trajectory_cap_truncation_settles_prefix_and_counts_missed() {
+        let eval = FixedPointEval;
+        // 2 initial poses use 2 evaluations; budget=7 allows at most 5 more
+        // evaluations (stopping cleanly mid-block before 4 steps complete).
+        let mut search = base_search(202, Some(7));
+        search.local_opt.max_evaluations = 2;
+        search.initial_poses = Some(vec![
+            rigid_pose(Vec3::new(0.1, 0.0, 0.0)),
+            rigid_pose(Vec3::new(-0.1, 0.0, 0.0)),
+        ]);
+        let mut cfg = CsaChildTrajectoryConfig::default();
+        cfg.csa.bank_size = 2;
+        cfg.csa.rounds = 3;
+        cfg.csa.seeds_per_round = 2;
+        cfg.csa.children_per_seed = 4;
+        let (res, diag) = run_csa_child_trajectory_counted(&eval, &search, &cfg, None).unwrap();
+        assert_eq!(
+            res.result.stop_reason,
+            SearchStopReason::EvaluationBudgetExhausted
+        );
+        assert!(res.work.joint_evaluations <= 7);
+        assert!(
+            diag.proposals_missed_due_to_cap > 0,
+            "expected missed proposals due to cap: {diag:?}"
+        );
+        assert_eq!(
+            diag.bank_accepted + diag.bank_rejected + res.result.accounting.proposals_infeasible,
+            res.result.accounting.proposals_attempted
+                - res.result.accounting.proposals_rejected_local_failure
+        );
+    }
+
+    #[test]
+    fn csa_child_trajectory_underfilled_bank_at_four_steps() {
+        let eval = ConvexTrapEval::new(true);
+        let mut search = base_search(303, Some(256));
+        search.search_box =
+            SearchBoxBounds::new(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        // 2 valid starts separated by > d_init inside the box, and 2 invalid starts outside box
+        // (max_init_retries = 0 -> underfilled bank of size 2 < 4).
+        search.local_opt.max_evaluations = 2;
+        search.initial_poses = Some(vec![
+            rigid_pose(Vec3::new(-4.0, 0.0, 0.0)),
+            rigid_pose(Vec3::new(4.0, 0.0, 0.0)),
+            rigid_pose(Vec3::new(20.0, 0.0, 0.0)),
+            rigid_pose(Vec3::new(25.0, 0.0, 0.0)),
+        ]);
+        let mut cfg = CsaChildTrajectoryConfig::default();
+        cfg.csa.bank_size = 4;
+        cfg.csa.rounds = 2;
+        cfg.csa.seeds_per_round = 4;
+        cfg.csa.children_per_seed = 4;
+        cfg.csa.initial_cutoff_angstrom = 1.0;
+        cfg.csa.final_cutoff_angstrom = 0.5;
+        let (res, diag) = run_csa_child_trajectory_counted(&eval, &search, &cfg, None).unwrap();
+        assert_eq!(res.result.accounting.chains_initialized, 2);
+        assert_eq!(res.result.accounting.chains_failed_initialization, 2);
+        assert_eq!(diag.blocks_completed, 2);
+        assert!(
+            (16..=24).contains(&res.result.accounting.proposals_attempted),
+            "unexpected proposals_attempted={}",
+            res.result.accounting.proposals_attempted
+        );
+    }
 }

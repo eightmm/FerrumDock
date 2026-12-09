@@ -12,6 +12,10 @@ pub mod cache;
 pub mod checkpoint;
 pub mod conformer;
 pub mod csa;
+pub use csa::{
+    run_csa_child_trajectory_counted, CsaChildTrajectoryConfig, CsaChildTrajectoryDiagnostics,
+    CsaChildTrajectoryMode,
+};
 pub mod decoy_dataset;
 pub mod geom_precond;
 pub mod lga;
