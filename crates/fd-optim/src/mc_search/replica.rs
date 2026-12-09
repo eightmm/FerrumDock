@@ -84,6 +84,7 @@ pub fn run_replica_bh_v1<E: PoseSearchEvaluator + ?Sized>(
         &[layout],
         cancel,
         Some(&mut controller),
+        None,
         |_, starts, budgets| evaluator.optimize_batch_counted(starts, &search.local_opt, budgets),
     ) {
         Ok(mut results) => Ok((results.pop().expect("one task"), controller.diagnostics)),

@@ -1,0 +1,993 @@
+{
+  "revisions": {
+    "before": "bfea5e9853643ba33374bad9975637c1e10cddc3",
+    "after": "62d8d2cf7d8b2dda766f69ff92d7a435119ae605"
+  },
+  "environment": {
+    "cpu": "AMD EPYC 9V74 (shared Linux host)",
+    "rust": "1.85.1",
+    "rust_profile": "cargo build --release --locked --offline",
+    "cpu_affinity_serial_bench": [
+      7
+    ],
+    "cpu_affinity_panel": [
+      2,
+      3,
+      4,
+      5
+    ],
+    "cpu_affinity_dock": [
+      6
+    ],
+    "seed": 42,
+    "grid_threads": 1,
+    "local_evals": 128,
+    "worker_grid_and_search_threads": 1
+  },
+  "binary_sha256": {
+    "before": "163c00db0e8ae81f8f733d8b7378a414e640c08bd347a58bcf14b2bfdf611e3c",
+    "after": "b84c4aecd7dcbe99526c877f679dd6eb3dd2ce0d8cea32d57acfa41bf9e9bb80",
+    "dock-before": "b3a43cf97f3e7b8519c13d4e0ca69aa3e09c03b5edbfa5d578fc52213cb7b67d",
+    "dock-after": "b10b9e4f6624f1aaa44fb175d6e0ee78f35776cbb6da3bda8639422065f5b824"
+  },
+  "parameters": {
+    "fixtures": {
+      "targets": [
+        "1hsg",
+        "10gs",
+        "1stp",
+        "3ptb"
+      ],
+      "budget": 32768
+    },
+    "long": {
+      "targets": [
+        "3ptb"
+      ],
+      "budget": 393216
+    },
+    "dock": {
+      "targets": [
+        "3ptb",
+        "1hsg"
+      ],
+      "strategies": [
+        "mc",
+        "csa"
+      ],
+      "exhaustiveness": 8,
+      "mc_steps": 32,
+      "rmsd_metric": "symmetry",
+      "backend": "cpu",
+      "cpu_threads": 1
+    }
+  },
+  "run_order": [
+    [
+      "before",
+      "after"
+    ],
+    [
+      "after",
+      "before"
+    ],
+    [
+      "before",
+      "after"
+    ]
+  ],
+  "timed_fields_ms": [
+    "search_ms",
+    "common_selection_ms",
+    "metric_and_candidate_serialization_ms"
+  ],
+  "serial_bench": {
+    "fixtures": [
+      {
+        "scientific_signature_sha256": "e138bd0b0a48930a188921b47302867c2cf9cf0f92741ca8b42310451feed144",
+        "before": {
+          "1hsg": {
+            "mc_checkpoint_continue": [
+              1725.118,
+              0.341,
+              8.664
+            ],
+            "mc_checkpoint_fresh": [
+              1852.229,
+              0.203,
+              8.604
+            ],
+            "mc_checkpoint_energy": [
+              1786.707,
+              0.238,
+              8.225
+            ],
+            "mc_checkpoint_csa": [
+              1757.512,
+              0.252,
+              8.398
+            ]
+          },
+          "10gs": {
+            "mc_checkpoint_continue": [
+              1201.751,
+              0.106,
+              8.709
+            ],
+            "mc_checkpoint_fresh": [
+              1050.717,
+              0.088,
+              8.942
+            ],
+            "mc_checkpoint_energy": [
+              1181.571,
+              0.096,
+              8.459
+            ],
+            "mc_checkpoint_csa": [
+              1049.525,
+              0.092,
+              8.804
+            ]
+          },
+          "1stp": {
+            "mc_checkpoint_continue": [
+              229.726,
+              0.054,
+              2.192
+            ],
+            "mc_checkpoint_fresh": [
+              230.097,
+              0.054,
+              2.243
+            ],
+            "mc_checkpoint_energy": [
+              227.79,
+              0.058,
+              2.127
+            ],
+            "mc_checkpoint_csa": [
+              252.328,
+              0.15,
+              2.718
+            ]
+          },
+          "3ptb": {
+            "mc_checkpoint_continue": [
+              65.638,
+              0.06,
+              1.275
+            ],
+            "mc_checkpoint_fresh": [
+              66.508,
+              0.056,
+              1.351
+            ],
+            "mc_checkpoint_energy": [
+              64.568,
+              0.07,
+              1.205
+            ],
+            "mc_checkpoint_csa": [
+              64.289,
+              0.056,
+              1.237
+            ]
+          }
+        },
+        "after": {
+          "1hsg": {
+            "mc_checkpoint_continue": [
+              1616.887,
+              0.173,
+              7.214
+            ],
+            "mc_checkpoint_fresh": [
+              1608.427,
+              0.152,
+              7.555
+            ],
+            "mc_checkpoint_energy": [
+              1680.714,
+              0.171,
+              7.397
+            ],
+            "mc_checkpoint_csa": [
+              1702.639,
+              0.17,
+              7.579
+            ]
+          },
+          "10gs": {
+            "mc_checkpoint_continue": [
+              1113.965,
+              0.066,
+              2.371
+            ],
+            "mc_checkpoint_fresh": [
+              1050.737,
+              0.073,
+              2.542
+            ],
+            "mc_checkpoint_energy": [
+              1089.137,
+              0.064,
+              2.398
+            ],
+            "mc_checkpoint_csa": [
+              1038.509,
+              0.07,
+              2.501
+            ]
+          },
+          "1stp": {
+            "mc_checkpoint_continue": [
+              220.421,
+              0.033,
+              0.76
+            ],
+            "mc_checkpoint_fresh": [
+              219.303,
+              0.034,
+              0.751
+            ],
+            "mc_checkpoint_energy": [
+              217.597,
+              0.048,
+              0.757
+            ],
+            "mc_checkpoint_csa": [
+              219.235,
+              0.033,
+              0.765
+            ]
+          },
+          "3ptb": {
+            "mc_checkpoint_continue": [
+              61.128,
+              0.026,
+              0.524
+            ],
+            "mc_checkpoint_fresh": [
+              60.944,
+              0.024,
+              0.558
+            ],
+            "mc_checkpoint_energy": [
+              60.648,
+              0.025,
+              0.517
+            ],
+            "mc_checkpoint_csa": [
+              61.055,
+              0.026,
+              0.54
+            ]
+          }
+        },
+        "wall_s": {
+          "before": 18.517,
+          "after": 17.5624
+        }
+      },
+      {
+        "scientific_signature_sha256": "e138bd0b0a48930a188921b47302867c2cf9cf0f92741ca8b42310451feed144",
+        "before": {
+          "1hsg": {
+            "mc_checkpoint_continue": [
+              1694.613,
+              0.268,
+              8.011
+            ],
+            "mc_checkpoint_fresh": [
+              1692.147,
+              0.198,
+              8.616
+            ],
+            "mc_checkpoint_energy": [
+              1727.816,
+              0.828,
+              8.49
+            ],
+            "mc_checkpoint_csa": [
+              1687.108,
+              0.242,
+              8.543
+            ]
+          },
+          "10gs": {
+            "mc_checkpoint_continue": [
+              1083.202,
+              0.09,
+              9.745
+            ],
+            "mc_checkpoint_fresh": [
+              1072.289,
+              0.087,
+              9.249
+            ],
+            "mc_checkpoint_energy": [
+              1098.747,
+              0.087,
+              8.388
+            ],
+            "mc_checkpoint_csa": [
+              1041.826,
+              0.089,
+              8.357
+            ]
+          },
+          "1stp": {
+            "mc_checkpoint_continue": [
+              228.771,
+              0.058,
+              2.212
+            ],
+            "mc_checkpoint_fresh": [
+              226.844,
+              0.056,
+              2.229
+            ],
+            "mc_checkpoint_energy": [
+              225.796,
+              0.059,
+              2.122
+            ],
+            "mc_checkpoint_csa": [
+              267.394,
+              0.07,
+              2.414
+            ]
+          },
+          "3ptb": {
+            "mc_checkpoint_continue": [
+              65.175,
+              0.059,
+              1.238
+            ],
+            "mc_checkpoint_fresh": [
+              65.394,
+              0.07,
+              1.28
+            ],
+            "mc_checkpoint_energy": [
+              64.685,
+              0.057,
+              1.243
+            ],
+            "mc_checkpoint_csa": [
+              65.167,
+              0.06,
+              1.203
+            ]
+          }
+        },
+        "after": {
+          "1hsg": {
+            "mc_checkpoint_continue": [
+              1623.239,
+              0.179,
+              8.168
+            ],
+            "mc_checkpoint_fresh": [
+              1624.363,
+              0.164,
+              8.726
+            ],
+            "mc_checkpoint_energy": [
+              1674.169,
+              0.172,
+              7.442
+            ],
+            "mc_checkpoint_csa": [
+              1662.633,
+              0.194,
+              8.117
+            ]
+          },
+          "10gs": {
+            "mc_checkpoint_continue": [
+              1023.544,
+              0.06,
+              2.555
+            ],
+            "mc_checkpoint_fresh": [
+              1098.662,
+              0.066,
+              2.716
+            ],
+            "mc_checkpoint_energy": [
+              1042.817,
+              0.066,
+              2.45
+            ],
+            "mc_checkpoint_csa": [
+              1103.661,
+              0.074,
+              2.735
+            ]
+          },
+          "1stp": {
+            "mc_checkpoint_continue": [
+              221.243,
+              0.035,
+              0.735
+            ],
+            "mc_checkpoint_fresh": [
+              222.765,
+              0.033,
+              8.694
+            ],
+            "mc_checkpoint_energy": [
+              259.96,
+              0.047,
+              0.815
+            ],
+            "mc_checkpoint_csa": [
+              221.057,
+              0.034,
+              0.751
+            ]
+          },
+          "3ptb": {
+            "mc_checkpoint_continue": [
+              62.478,
+              0.03,
+              0.707
+            ],
+            "mc_checkpoint_fresh": [
+              61.142,
+              0.026,
+              0.548
+            ],
+            "mc_checkpoint_energy": [
+              60.935,
+              0.027,
+              0.541
+            ],
+            "mc_checkpoint_csa": [
+              61.305,
+              0.027,
+              0.51
+            ]
+          }
+        },
+        "wall_s": {
+          "after": 17.5448,
+          "before": 17.8701
+        }
+      },
+      {
+        "scientific_signature_sha256": "e138bd0b0a48930a188921b47302867c2cf9cf0f92741ca8b42310451feed144",
+        "before": {
+          "1hsg": {
+            "mc_checkpoint_continue": [
+              1683.956,
+              0.244,
+              8.051
+            ],
+            "mc_checkpoint_fresh": [
+              1698.564,
+              0.317,
+              8.38
+            ],
+            "mc_checkpoint_energy": [
+              1646.635,
+              0.236,
+              8.117
+            ],
+            "mc_checkpoint_csa": [
+              1658.402,
+              0.236,
+              8.354
+            ]
+          },
+          "10gs": {
+            "mc_checkpoint_continue": [
+              1033.719,
+              0.083,
+              9.099
+            ],
+            "mc_checkpoint_fresh": [
+              1052.596,
+              0.085,
+              10.087
+            ],
+            "mc_checkpoint_energy": [
+              1045.785,
+              0.087,
+              8.343
+            ],
+            "mc_checkpoint_csa": [
+              1038.024,
+              0.088,
+              8.357
+            ]
+          },
+          "1stp": {
+            "mc_checkpoint_continue": [
+              223.569,
+              0.053,
+              2.213
+            ],
+            "mc_checkpoint_fresh": [
+              226.649,
+              0.053,
+              2.229
+            ],
+            "mc_checkpoint_energy": [
+              221.961,
+              0.058,
+              2.14
+            ],
+            "mc_checkpoint_csa": [
+              222.943,
+              0.062,
+              2.167
+            ]
+          },
+          "3ptb": {
+            "mc_checkpoint_continue": [
+              63.98,
+              0.058,
+              1.246
+            ],
+            "mc_checkpoint_fresh": [
+              64.23,
+              0.057,
+              1.314
+            ],
+            "mc_checkpoint_energy": [
+              64.039,
+              0.056,
+              1.203
+            ],
+            "mc_checkpoint_csa": [
+              64.195,
+              0.058,
+              1.207
+            ]
+          }
+        },
+        "after": {
+          "1hsg": {
+            "mc_checkpoint_continue": [
+              1587.901,
+              0.202,
+              7.157
+            ],
+            "mc_checkpoint_fresh": [
+              1629.602,
+              0.166,
+              7.513
+            ],
+            "mc_checkpoint_energy": [
+              1617.71,
+              0.161,
+              7.352
+            ],
+            "mc_checkpoint_csa": [
+              1595.722,
+              0.167,
+              7.936
+            ]
+          },
+          "10gs": {
+            "mc_checkpoint_continue": [
+              1018.921,
+              0.099,
+              3.051
+            ],
+            "mc_checkpoint_fresh": [
+              1047.268,
+              0.075,
+              2.456
+            ],
+            "mc_checkpoint_energy": [
+              1030.42,
+              0.133,
+              2.848
+            ],
+            "mc_checkpoint_csa": [
+              1024.954,
+              0.068,
+              2.428
+            ]
+          },
+          "1stp": {
+            "mc_checkpoint_continue": [
+              217.735,
+              0.031,
+              0.758
+            ],
+            "mc_checkpoint_fresh": [
+              216.267,
+              0.036,
+              0.751
+            ],
+            "mc_checkpoint_energy": [
+              217.924,
+              0.05,
+              0.76
+            ],
+            "mc_checkpoint_csa": [
+              220.931,
+              0.046,
+              0.743
+            ]
+          },
+          "3ptb": {
+            "mc_checkpoint_continue": [
+              61.599,
+              0.028,
+              0.564
+            ],
+            "mc_checkpoint_fresh": [
+              61.319,
+              0.024,
+              0.547
+            ],
+            "mc_checkpoint_energy": [
+              61.617,
+              0.026,
+              0.517
+            ],
+            "mc_checkpoint_csa": [
+              61.617,
+              0.026,
+              0.589
+            ]
+          }
+        },
+        "wall_s": {
+          "before": 17.5671,
+          "after": 17.1458
+        }
+      }
+    ],
+    "long": [
+      {
+        "scientific_signature_sha256": "f549c78ecc8825eed2764c3063afb5450fc28b6c807bd2169aa7c70900fe57fd",
+        "before": {
+          "3ptb": {
+            "mc_checkpoint_continue": [
+              754.564,
+              0.822,
+              12.375
+            ],
+            "mc_checkpoint_fresh": [
+              760.413,
+              0.784,
+              12.394
+            ],
+            "mc_checkpoint_energy": [
+              797.942,
+              0.879,
+              11.788
+            ],
+            "mc_checkpoint_csa": [
+              766.579,
+              0.847,
+              12.197
+            ]
+          }
+        },
+        "after": {
+          "3ptb": {
+            "mc_checkpoint_continue": [
+              744.292,
+              0.502,
+              2.559
+            ],
+            "mc_checkpoint_fresh": [
+              738.917,
+              0.474,
+              2.421
+            ],
+            "mc_checkpoint_energy": [
+              726.798,
+              0.448,
+              2.341
+            ],
+            "mc_checkpoint_csa": [
+              723.815,
+              0.447,
+              2.413
+            ]
+          }
+        },
+        "wall_s": {
+          "before": 4.3038,
+          "after": 4.1397
+        }
+      },
+      {
+        "scientific_signature_sha256": "f549c78ecc8825eed2764c3063afb5450fc28b6c807bd2169aa7c70900fe57fd",
+        "before": {
+          "3ptb": {
+            "mc_checkpoint_continue": [
+              777.385,
+              0.803,
+              12.676
+            ],
+            "mc_checkpoint_fresh": [
+              782.735,
+              0.801,
+              12.393
+            ],
+            "mc_checkpoint_energy": [
+              828.823,
+              0.903,
+              11.904
+            ],
+            "mc_checkpoint_csa": [
+              802.507,
+              0.838,
+              12.171
+            ]
+          }
+        },
+        "after": {
+          "3ptb": {
+            "mc_checkpoint_continue": [
+              731.86,
+              0.444,
+              2.255
+            ],
+            "mc_checkpoint_fresh": [
+              729.191,
+              0.477,
+              2.382
+            ],
+            "mc_checkpoint_energy": [
+              743.064,
+              0.461,
+              2.338
+            ],
+            "mc_checkpoint_csa": [
+              730.292,
+              0.469,
+              2.379
+            ]
+          }
+        },
+        "wall_s": {
+          "after": 4.1241,
+          "before": 4.4573
+        }
+      },
+      {
+        "scientific_signature_sha256": "f549c78ecc8825eed2764c3063afb5450fc28b6c807bd2169aa7c70900fe57fd",
+        "before": {
+          "3ptb": {
+            "mc_checkpoint_continue": [
+              806.822,
+              0.841,
+              12.655
+            ],
+            "mc_checkpoint_fresh": [
+              770.83,
+              0.776,
+              13.281
+            ],
+            "mc_checkpoint_energy": [
+              766.9,
+              1.751,
+              23.718
+            ],
+            "mc_checkpoint_csa": [
+              777.116,
+              0.836,
+              12.45
+            ]
+          }
+        },
+        "after": {
+          "3ptb": {
+            "mc_checkpoint_continue": [
+              756.398,
+              0.491,
+              2.456
+            ],
+            "mc_checkpoint_fresh": [
+              743.345,
+              0.47,
+              2.398
+            ],
+            "mc_checkpoint_energy": [
+              757.862,
+              1.231,
+              2.547
+            ],
+            "mc_checkpoint_csa": [
+              736.678,
+              0.902,
+              3.982
+            ]
+          }
+        },
+        "wall_s": {
+          "before": 4.35,
+          "after": 4.17
+        }
+      }
+    ]
+  },
+  "panel_wall_s": {
+    "1": [
+      19.2415,
+      18.3252,
+      17.8453
+    ],
+    "4": [
+      8.472,
+      8.2448,
+      8.1968
+    ]
+  },
+  "production_dock_wall_s": {
+    "3ptb": {
+      "mc": {
+        "before": [
+          1.3441,
+          1.2626,
+          1.2406
+        ],
+        "after": [
+          1.3082,
+          1.2698,
+          1.2345
+        ]
+      },
+      "csa": {
+        "before": [
+          1.2217,
+          1.2499,
+          1.2251
+        ],
+        "after": [
+          1.2934,
+          1.2418,
+          1.2921
+        ]
+      }
+    },
+    "1hsg": {
+      "mc": {
+        "before": [
+          2.7525,
+          2.7014,
+          2.6911
+        ],
+        "after": [
+          2.7434,
+          2.6897,
+          2.6532
+        ]
+      },
+      "csa": {
+        "before": [
+          2.7852,
+          2.6864,
+          2.7024
+        ],
+        "after": [
+          2.683,
+          2.7785,
+          2.6318
+        ]
+      }
+    }
+  },
+  "production_dock_stages_ms": {
+    "3ptb": {
+      "mc": {
+        "before": {
+          "search_ms": [
+            55.113,
+            56.295,
+            55.179
+          ],
+          "grid_build_ms": [
+            1272.393,
+            1191.063,
+            1171.89
+          ]
+        },
+        "after": {
+          "search_ms": [
+            56.411,
+            61.589,
+            56.417
+          ],
+          "grid_build_ms": [
+            1231.5,
+            1196.607,
+            1165.246
+          ]
+        }
+      },
+      "csa": {
+        "before": {
+          "search_ms": [
+            57.581,
+            57.213,
+            58.284
+          ],
+          "grid_build_ms": [
+            1151.821,
+            1176.783,
+            1157.158
+          ]
+        },
+        "after": {
+          "search_ms": [
+            58.394,
+            71.726,
+            58.597
+          ],
+          "grid_build_ms": [
+            1220.196,
+            1156.032,
+            1223.981
+          ]
+        }
+      }
+    },
+    "1hsg": {
+      "mc": {
+        "before": {
+          "search_ms": [
+            1334.91,
+            1264.905,
+            1225.886
+          ],
+          "grid_build_ms": [
+            1399.377,
+            1421.735,
+            1449.64
+          ]
+        },
+        "after": {
+          "search_ms": [
+            1246.94,
+            1235.207,
+            1245.673
+          ],
+          "grid_build_ms": [
+            1479.665,
+            1442.706,
+            1394.315
+          ]
+        }
+      },
+      "csa": {
+        "before": {
+          "search_ms": [
+            1268.276,
+            1209.061,
+            1297.404
+          ],
+          "grid_build_ms": [
+            1496.141,
+            1460.859,
+            1391.542
+          ]
+        },
+        "after": {
+          "search_ms": [
+            1236.04,
+            1285.64,
+            1217.37
+          ],
+          "grid_build_ms": [
+            1424.932,
+            1473.276,
+            1401.608
+          ]
+        }
+      }
+    }
+  },
+  "cli_parity": "The twelve pairs had identical PDBQT, SDF and score TSV bytes and identical manifest JSON after omitting timing_ms."
+}

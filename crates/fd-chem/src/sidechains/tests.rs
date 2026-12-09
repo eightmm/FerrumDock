@@ -40,6 +40,78 @@ fn mini(pdbqt: &str, extra_bond: &str) -> PreparedMolecule {
     manifest.push_str(extra_bond);
     crate::prepare_molecule(&manifest, pdbqt).unwrap()
 }
+#[test]
+fn prepared_serine_excludes_one_four_strain_and_scores_allowed_one_five_pair() {
+    use fd_scoring::profiles::TypedSite;
+    use fd_scoring::sidechain::{RotamerMode, SidechainInput, SidechainOracle};
+    let mol = mini(MINI, "");
+    // OG, N, CA, CB, C, O in site order; input also contains hydrogens.
+    let sites = [107, 101, 103, 106, 104, 105].map(|serial| {
+        let atom_index = mol.serial_to_index[&serial];
+        let atom = &mol.atoms[atom_index];
+        TypedSite {
+            atom_index,
+            site_type: atom.xs_type.unwrap().scorer_site_type(),
+            position: atom.raw.position_angstrom,
+        }
+    });
+    let bonds = [(1, 2), (2, 3), (3, 0), (2, 4), (4, 5)];
+    for sites_len in [5, 6] {
+        let sites = &sites[..sites_len];
+        let pairs = sidechain_strain_pairs(&mol, sites, &[0]).unwrap();
+        assert_eq!(
+            pairs.as_slice(),
+            if sites_len == 5 {
+                &[][..]
+            } else {
+                &[(0, 5)][..]
+            }
+        );
+        for profile in ["vina", "vinardo"] {
+            let oracle = SidechainOracle::new(
+                profile,
+                SidechainInput {
+                    receptor: sites,
+                    mobile_atoms: &[0],
+                    strain_pairs: &pairs,
+                    bonds: &bonds[..sites_len - 1],
+                    chi_path: &[1, 2, 3, 0],
+                    environment: &[],
+                },
+                &[RotamerMode {
+                    frequency: 1.0,
+                    center_radians: vec![0.1],
+                }],
+                0.596,
+            )
+            .unwrap();
+            let chi = 0.54;
+            let step = 1e-6;
+            let row = oracle.evaluate(&[chi]).unwrap();
+            let strain = |chi| oracle.evaluate(&[chi]).unwrap().energy.strain;
+            let derivative = (strain(chi + step) - strain(chi - step)) / (2.0 * step);
+            if sites_len == 5 {
+                assert_eq!(
+                    (row.energy.strain, row.d_energy_d_chi[0].strain, derivative),
+                    (0.0, 0.0, 0.0)
+                );
+            } else {
+                assert!(
+                    row.energy.strain.abs() > 1e-8 && row.d_energy_d_chi[0].strain.abs() > 1e-8
+                );
+                assert!((derivative - row.d_energy_d_chi[0].strain).abs() < 3e-8);
+            }
+            assert!(row.energy.rotamer_prior > 0.0);
+        }
+    }
+    for invalid in [&[0, 0][..], &[sites.len()][..]] {
+        assert!(sidechain_strain_pairs(&mol, &sites, invalid).is_err());
+    }
+    let mut duplicated = sites;
+    duplicated[1] = duplicated[0];
+    assert!(sidechain_strain_pairs(&mol, &duplicated, &[0]).is_err());
+}
+
 fn box_size() -> Vec3 {
     Vec3::new(6., 6., 6.)
 }

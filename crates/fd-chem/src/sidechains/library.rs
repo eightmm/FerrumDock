@@ -96,6 +96,49 @@ pub(super) fn load() -> Result<BTreeMap<&'static str, Vec<Rotamer<'static>>>, St
         .collect()
 }
 
+/// Frequency-weighted absolute chi centers from the pinned Top8000 table for
+/// one residue, in the named-atom convention used by the SC-0 generator.
+///
+/// Residues with C2-symmetric terminal groups (`ASP` chi2, `GLU` chi3,
+/// `PHE` chi2, `TYR` chi2) have folded mod-180° centers in Top8000, so each
+/// row is expanded into two half-weight modes (`center` and `wrap(center + π)`)
+/// to preserve exact π-periodicity under named-atom coordinates.
+pub fn rotamer_modes(residue: &str) -> Result<Vec<fd_scoring::sidechain::RotamerMode>, String> {
+    let &(name, count, csv) = TABLES
+        .iter()
+        .find(|&&(name, _, _)| name == residue)
+        .ok_or_else(|| format!("no embedded rotamer table for {residue}"))?;
+    let symmetric_terminal = matches!(residue, "ASP" | "GLU" | "PHE" | "TYR");
+    let rows = parse(name, count, csv)?;
+    let mut modes = Vec::with_capacity(if symmetric_terminal {
+        rows.len() * 2
+    } else {
+        rows.len()
+    });
+    for row in rows {
+        if symmetric_terminal {
+            let mut flipped = row.chis.clone();
+            if let Some(last) = flipped.last_mut() {
+                *last = super::wrap(*last + std::f64::consts::PI);
+            }
+            modes.push(fd_scoring::sidechain::RotamerMode {
+                frequency: 0.5 * row.frequency,
+                center_radians: row.chis,
+            });
+            modes.push(fd_scoring::sidechain::RotamerMode {
+                frequency: 0.5 * row.frequency,
+                center_radians: flipped,
+            });
+        } else {
+            modes.push(fd_scoring::sidechain::RotamerMode {
+                frequency: row.frequency,
+                center_radians: row.chis,
+            });
+        }
+    }
+    Ok(modes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -123,6 +166,11 @@ mod tests {
         assert_eq!(library.len(), 18);
         assert_eq!(library["SER"][0].chis.len(), 1);
         assert!((library["SER"][0].chis[0].to_degrees() - 66.).abs() < 1e-12);
+        let modes = rotamer_modes("SER").unwrap();
+        assert_eq!(modes.len(), 3);
+        assert_eq!(modes[0].frequency, 48.44);
+        assert_eq!(modes[0].center_radians, library["SER"][0].chis);
+        assert!(rotamer_modes("UNK").is_err());
         let head = "res_type,rotamer,n,frequency%,chi1_mean,chi1_esd";
         for bad in [
             "SER,p,1,0,1,1",
@@ -134,6 +182,52 @@ mod tests {
             "SER,p,1,2,4",
         ] {
             assert!(parse("SER", 1, &format!("{head}\n{bad}")).is_err());
+        }
+    }
+
+    #[test]
+    fn symmetric_terminal_chis_preserve_pi_periodicity() {
+        const KAPPA: f64 = 8.0;
+        const KT: f64 = 0.596;
+        for residue in ["ASP", "GLU", "PHE", "TYR"] {
+            let modes = rotamer_modes(residue).unwrap();
+            let sum: f64 = modes.iter().map(|m| m.frequency).sum();
+            assert!(sum > 0.0);
+            let n = modes[0].center_radians.len();
+            let eval_prior = |chis: &[f64]| -> (f64, Vec<f64>) {
+                let mut p = 0.0_f64;
+                let mut grad = vec![0.0_f64; n];
+                for m in &modes {
+                    let mut lk = 0.0_f64;
+                    let mut slope = vec![0.0_f64; n];
+                    for (k, (&a, &c)) in chis.iter().zip(&m.center_radians).enumerate() {
+                        let (s, co) = (a - c).sin_cos();
+                        lk += KAPPA * (co - 1.0);
+                        slope[k] = KAPPA * s;
+                    }
+                    let w = (m.frequency / sum) * lk.exp();
+                    p += w;
+                    for (g, sl) in grad.iter_mut().zip(slope) {
+                        *g += w * sl;
+                    }
+                }
+                (-KT * p.ln(), grad.into_iter().map(|g| KT * g / p).collect())
+            };
+            let mut a = vec![-1.05_f64; n];
+            let mut b = a.clone();
+            b[n - 1] += std::f64::consts::PI;
+            let (ea, ga) = eval_prior(&a);
+            let (eb, gb) = eval_prior(&b);
+            assert!((ea - eb).abs() < 1e-13, "{residue}: {ea} vs {eb}");
+            for (x, y) in ga.iter().zip(&gb) {
+                assert!((x - y).abs() < 1e-13, "{residue}: {x} vs {y}");
+            }
+            a[0] = 0.72;
+            b = a.clone();
+            b[n - 1] += std::f64::consts::PI;
+            let (ea2, _) = eval_prior(&a);
+            let (eb2, _) = eval_prior(&b);
+            assert!((ea2 - eb2).abs() < 1e-13, "{residue}: {ea2} vs {eb2}");
         }
     }
 }
