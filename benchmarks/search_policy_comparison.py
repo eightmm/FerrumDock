@@ -44,10 +44,11 @@ FACTORIAL_ARMS = (
     "factorial-s0-steric-fresh",
     "factorial-s1-steric-bank",
 )
-CUSTOM_ARMS = CSA_TRAJECTORY_ARMS + FACTORIAL_ARMS
+CUSTOM_ARMS = CSA_TRAJECTORY_ARMS + ("mc-adaptive-v1",) + FACTORIAL_ARMS
 ALL_REPLICA_ARMS = REPLICA_ARMS + STERIC_ARMS
 ARM_NAMES.update(zip(STERIC_ARMS, ("Steric RE-BH no swap", "Steric RE-BH swap")))
 ARM_NAMES.update(zip(CSA_TRAJECTORY_ARMS, ("CSA indep4", "CSA short-MC4")))
+ARM_NAMES["mc-adaptive-v1"] = "MC adaptive"
 ARM_NAMES.update(
     zip(
         FACTORIAL_ARMS,

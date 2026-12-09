@@ -3,6 +3,8 @@
 //! molecular local optimization (`Opt00Bfgs`, `Opt01Lbfgs`, `Opt02CautiousLbfgs`,
 //! `Opt03Adadelta`).
 
+#[cfg(test)]
+mod adaptive;
 pub(crate) mod replica;
 pub mod restart;
 pub mod steric_bank;
