@@ -848,3 +848,107 @@ fn csa_search_behaviour_and_operators() {
     crossover_only_weights_without_torsions_fall_back_to_mutation();
     csa_parent_selection_modes_are_both_valid_and_differ();
 }
+
+#[test]
+fn bank_matches_exhaustive_nearest_search_with_identity_and_symmetries() {
+    use fd_optim::rmsd::{compute_rmsd, AutomorphismGroup};
+
+    let metric = RmsdMetric::SymmetryAware(AutomorphismGroup {
+        atom_count: 2,
+        permutations: vec![vec![0, 1], vec![1, 0]],
+        exact: true,
+    });
+    for metric in [RmsdMetric::DirectAtomOrder, metric] {
+        let mut bank = CsaBank::new(4, metric.clone()).unwrap();
+        let mut reference: Vec<CandidatePose> = Vec::new();
+        let mut rng = derive_stream_rng(10, 2, 3, RngPhase::MoveValue, 4, 5);
+        for id in 0..500 {
+            let x = (rng.uniform_range(0.0, 16.0)).floor() * 0.5;
+            let mut c = cand(id, x, rng.uniform_range(-5.0, 5.0).floor());
+            c.heavy_coords.push(Vec3::new(x, 3.0, 0.0));
+            if id % 2 == 0 {
+                c.heavy_coords.reverse();
+            }
+            let cutoff = if id % 3 == 0 { 1.0 } else { 2.0 };
+            let nearest = reference
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    (
+                        i,
+                        compute_rmsd(&m.heavy_coords, &c.heavy_coords, &metric)
+                            .unwrap()
+                            .rmsd_angstrom,
+                    )
+                })
+                .min_by(|(_, a), (_, b)| a.total_cmp(b));
+            // IDs are strictly increasing and encode the energy tie-break.
+            let replace = if let Some((i, d)) = nearest.filter(|(_, d)| *d < cutoff) {
+                Some((i, BankDecision::ReplacedNearest { rmsd_angstrom: d }))
+            } else if reference.len() == 4 {
+                let i = (0..4)
+                    .max_by(|&i, &j| {
+                        reference[i]
+                            .energy
+                            .search_objective
+                            .total_cmp(&reference[j].energy.search_objective)
+                            .then_with(|| reference[i].candidate_id.cmp(&reference[j].candidate_id))
+                    })
+                    .unwrap();
+                Some((i, BankDecision::ReplacedWorst))
+            } else {
+                None
+            };
+            let expected = match replace {
+                Some((i, decision))
+                    if c.energy.search_objective < reference[i].energy.search_objective =>
+                {
+                    reference[i] = c.clone();
+                    decision
+                }
+                Some(_) => BankDecision::Rejected,
+                None => {
+                    reference.push(c.clone());
+                    BankDecision::Inserted
+                }
+            };
+            assert_eq!(bank.offer(c, cutoff).unwrap(), expected);
+            assert_eq!(bank.members(), reference.as_slice());
+        }
+    }
+}
+
+#[test]
+fn uncompetitive_offers_preserve_rmsd_errors_even_with_a_full_bank() {
+    use fd_optim::rmsd::{AutomorphismGroup, RmsdError};
+    for metric in [
+        RmsdMetric::DirectAtomOrder,
+        RmsdMetric::SymmetryAware(AutomorphismGroup::identity(1).unwrap()),
+    ] {
+        let mut bank = CsaBank::new(1, metric).unwrap();
+        bank.offer(cand(1, 0.0, -1.0), 2.0).unwrap();
+        for x in [f64::NAN, f64::INFINITY, f64::MAX] {
+            assert_eq!(
+                bank.offer(cand(2, x, 9.0), 2.0),
+                Err(SearchError::Rmsd(RmsdError::NonFiniteCoordinates))
+            );
+        }
+        let mut mismatch = cand(3, 1.0, 9.0);
+        mismatch.heavy_coords.clear();
+        assert!(bank.offer(mismatch, 2.0).is_err());
+    }
+    let malformed = RmsdMetric::SymmetryAware(AutomorphismGroup {
+        atom_count: 1,
+        permutations: vec![vec![1]],
+        exact: true,
+    });
+    let mut bank = CsaBank::new(1, malformed).unwrap();
+    assert_eq!(
+        bank.offer(cand(1, 0.0, -1.0), 2.0),
+        Ok(BankDecision::Inserted)
+    );
+    assert!(matches!(
+        bank.offer(cand(2, 1.0, 9.0), 2.0),
+        Err(SearchError::Rmsd(RmsdError::InvalidAutomorphism(_)))
+    ));
+}

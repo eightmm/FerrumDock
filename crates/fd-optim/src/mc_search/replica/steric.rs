@@ -79,6 +79,7 @@ pub fn run_replica_bh_v2(
         &[layout],
         cancel,
         Some(&mut controller),
+        None,
         |owners, starts, budgets| {
             let mut results = Vec::with_capacity(owners.len());
             for ((&(_, slot), start), budget) in owners.iter().zip(starts).zip(budgets) {

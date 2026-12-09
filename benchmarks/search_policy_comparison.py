@@ -14,6 +14,7 @@ repetitions can differ and remain explicitly labelled repeated observations.
 from __future__ import annotations
 
 import argparse
+from array import array
 import collections
 import copy
 import gzip
@@ -22,7 +23,9 @@ import itertools
 import json
 import lzma
 import math
+import random
 from pathlib import Path
+from operator import itemgetter
 import statistics
 import struct
 import sys
@@ -38,6 +41,9 @@ CUSTOM_ARMS = ("csa-indep4-v1", "csa-short-mc4-v1")
 ALL_REPLICA_ARMS = REPLICA_ARMS + STERIC_ARMS
 ARM_NAMES.update(zip(STERIC_ARMS, ("Steric RE-BH no swap", "Steric RE-BH swap")))
 ARM_NAMES.update(zip(CUSTOM_ARMS, ("CSA indep4", "CSA short-MC4")))
+CHECKPOINT_ARMS = tuple("mc_checkpoint_" + policy for policy in ("continue", "fresh", "energy", "csa"))
+ARM_NAMES.update(zip(CHECKPOINT_ARMS, ("Continue MC", "Fresh starts", "Energy bank", "CSA bank")))
+CHECKPOINT_SCHEMA = "fd-search-policy-cpu-checkpoint-v1"
 SELECTIONS = ("common", "native")
 SCHEMA = "fd-search-policy-cpu-v1"
 REPLICA_SCHEMA = "fd-search-policy-cpu-v2"
@@ -446,6 +452,8 @@ def outcome_signature(run, selections):
         "proposals_infeasible", "common_output", "native_output", "resolved_native_policy",
     )
     signature = {"run": {k: run.get(k) for k in fields}, "candidates": selections}
+    if "checkpoint_mc" in run:
+        signature["checkpoint_mc"] = {k: v for k, v in run["checkpoint_mc"].items() if k != "elapsed_ms_at_checkpoint"}
     if "reference_stage" in run:
         signature["reference_stage"] = {k: v for k, v in run["reference_stage"].items() if not k.endswith("_ms")}
     if "replica_bh" in run:
@@ -463,6 +471,96 @@ def outcome_signature(run, selections):
     return signature
 
 
+def validate_checkpoint(run):
+    label = run["run_id"] + ".checkpoint_mc"
+    d = run.get("checkpoint_mc")
+    require(isinstance(d, dict), label + ": missing checkpoint receipt")
+    fields = ("checkpoint_before_proposal", "joint_evaluations_at_checkpoint", "measured_joint_evaluations_at_checkpoint",
+              "elapsed_ms_at_checkpoint",
+              "joint_evaluations_after_checkpoint", "observer_candidates_at_checkpoint", "observer_prefix_sha256")
+    require(all(k in d for k in fields), label + ": incomplete boundary receipt")
+    known = integer(d.get("known_joint_evaluations"), label + ".known_joint")
+    other = [integer(d.get(k), label + "." + k) for k in (
+        "known_energy_only_evaluations", "known_other_evaluations", "unresolved_evaluations")]
+    indeterminate = boolean(d.get("indeterminate"), label + ".indeterminate")
+    require(known <= run["measured_joint_evaluations"], label + ": claimed work exceeds actual calls")
+    if run["status"] in COMPLETE_STATUSES:
+        require(known == run["measured_joint_evaluations"] and not any(other) and not indeterminate,
+                label + ": completed run lacks exact work")
+    strategy = run["strategy"]
+    max_parents = 2 if strategy in CHECKPOINT_ARMS[2:] else 0
+    max_fresh = {CHECKPOINT_ARMS[0]: 0, CHECKPOINT_ARMS[1]: 4}.get(strategy, 2)
+    eligible = integer(d.get("eligible_candidates"), label + ".eligible")
+    size = integer(d.get("bank_size"), label + ".bank_size")
+    require(size <= min(16, eligible) and (max_parents or size == 0), label + ": invalid bank size")
+    parents = d.get("parent_ids")
+    require(isinstance(parents, list), label + ": missing parent IDs")
+    for parent in parents:
+        integer(parent, label + ".parent")
+    installed = integer(d.get("bank_installed"), label + ".bank_installed")
+    require(len(set(parents)) == len(parents) == installed <= min(max_parents, size),
+            label + ": inconsistent bank restart count")
+    attempts = integer(d.get("fresh_attempts"), label + ".fresh_attempts")
+    accepted = integer(d.get("fresh_installed"), label + ".fresh_installed")
+    skipped = integer(d.get("skipped_slots"), label + ".skipped_slots")
+    require(accepted <= attempts <= max_fresh and attempts + installed + skipped <= max_fresh + max_parents,
+            label + ": inconsistent restart slot counts")
+    if d["joint_evaluations_at_checkpoint"] is None:
+        require(attempts == installed == skipped == 0, label + ": intervention without checkpoint")
+        require(all(d[k] is None for k in fields), label + ": partial checkpoint boundary")
+        return
+    before = integer(d["joint_evaluations_at_checkpoint"], label + ".before")
+    require(before == integer(d["measured_joint_evaluations_at_checkpoint"], label + ".measured_before"),
+            label + ": controller disagrees with measured prefix")
+    after = integer(d["joint_evaluations_after_checkpoint"], label + ".after")
+    elapsed = number(d["elapsed_ms_at_checkpoint"], label + ".elapsed", 0)
+    integer(d["checkpoint_before_proposal"], label + ".proposal")
+    require(before + after == run["measured_joint_evaluations"] and elapsed <= run["search_ms"],
+            label + ": inconsistent work or time split")
+    if run["budget_mode"] == "evaluations":
+        require(3 * before >= 2 * run["evaluation_cap"], label + ": early evaluation checkpoint")
+    else:
+        require(3 * elapsed + 1e-6 >= 2 * run["time_budget_ms"], label + ": early time checkpoint")
+    captured = integer(d["observer_candidates_at_checkpoint"], label + ".captured")
+    require(eligible == captured <= run["common_pool_count"], label + ": invalid eligible prefix count")
+    digest(d["observer_prefix_sha256"], label + ".prefix")
+
+
+def checkpoint_target_differences(contrasts):
+    """Average within targets and use the same paired resamples for every contrast."""
+    metrics = ("direct_top1_success", "direct_topk_success", "graph_top1_success", "graph_topk_success")
+    results = []
+    columns = []
+    for pairs in contrasts:
+        effects = {}
+        for metric in metrics:
+            by_target = collections.defaultdict(list)
+            for control, treatment in pairs:
+                a = control["quality"]["common"]["success"][metric]["rate"]
+                b = treatment["quality"]["common"]["success"][metric]["rate"]
+                by_target[control["complex"]].append(b - a)
+            targets = {key: statistics.mean(values) for key, values in sorted(by_target.items())}
+            values = list(targets.values())
+            effect = {"by_target": targets, "mean": statistics.mean(values), "ci95": None}
+            effects[metric] = effect
+            if len(values) > 1:
+                columns.append((values, array("d"), effect))
+        results.append(effects)
+    if columns:
+        # All contrasts belong to one validated budget and identical ordered targets.
+        count = len(columns[0][0])
+        population = range(count)
+        rng = random.Random(42)
+        for _ in range(10000):
+            draw = itemgetter(*rng.choices(population, k=count))
+            for values, samples, _effect in columns:
+                samples.append(sum(draw(values)))
+        for _values, samples, effect in columns:
+            ordered = sorted(samples)
+            effect["ci95"] = [ordered[249] / count, ordered[9749] / count]
+    return results
+
+
 def validate_records(records):
     require(len(records) >= 2, "empty or truncated artifact")
     require(records[0].get("record") == "protocol", "protocol must be first")
@@ -472,11 +570,16 @@ def validate_records(records):
     require(set(counts) <= {"protocol", "fixture", "cohort", "run", "candidate", "completion"}, "unknown record type")
     require(counts["protocol"] == counts["completion"] == 1, "duplicate protocol or completion")
     p = records[0]
-    require(p.get("schema") in (SCHEMA, REPLICA_SCHEMA, STERIC_SCHEMA), "unsupported schema")
-    replica_protocol = p["schema"] != SCHEMA
+    require(p.get("schema") in (SCHEMA, REPLICA_SCHEMA, STERIC_SCHEMA, CHECKPOINT_SCHEMA), "unsupported schema")
+    replica_protocol = p["schema"] in (REPLICA_SCHEMA, STERIC_SCHEMA)
     steric_protocol = p["schema"] == STERIC_SCHEMA
     arms = ARMS
-    if replica_protocol:
+    if p["schema"] == CHECKPOINT_SCHEMA:
+        arms = tuple(unique(p.get("arms"), "protocol.arms"))
+        require(set(arms) <= set(CHECKPOINT_ARMS), "unknown checkpoint arm")
+        require(p.get("starts") == 16 and p.get("backend") == "single_thread_cpu_fp64_vina_grid",
+                "unexpected checkpoint cohort or objective")
+    elif replica_protocol:
         arms = tuple(unique(p.get("arms"), "protocol.arms"))
         selectable = ALL_REPLICA_ARMS if steric_protocol else REPLICA_ARMS
         require(all(arm in ARMS + selectable for arm in arms) and any(arm in selectable for arm in arms),
@@ -687,8 +790,24 @@ def validate_records(records):
                 validate_replica_diagnostics(run)
             else:
                 require("replica_bh" not in run, run_id + ": unexpected replica diagnostics on a legacy arm")
+        if p["schema"] == CHECKPOINT_SCHEMA:
+            validate_reference_diagnostics(run, p)
+            require(run["status"] not in COMPLETE_STATUSES or run["controller_matches_measured"],
+                    run_id + ": checkpoint controller disagrees with independent evaluation count")
+            validate_checkpoint(run)
         units[name, seed, value, arm].append(run)
     require(actual == expected, f"missing planned runs: {len(expected - actual)} (present {len(actual)}/{len(expected)})")
+    if p["schema"] == CHECKPOINT_SCHEMA and mode == "evaluations":
+        # At fixed work, every variant follows identical trajectories up to the intervention.
+        prefixes = {}
+        for run in runs.values():
+            if run["status"] not in COMPLETE_STATUSES:
+                continue
+            d = run["checkpoint_mc"]
+            key = (run["complex"], run["seed"], run["evaluation_cap"], run["repeat"])
+            prefix = tuple(d[k] for k in ("checkpoint_before_proposal", "joint_evaluations_at_checkpoint",
+                                          "observer_candidates_at_checkpoint", "observer_prefix_sha256"))
+            require(prefix == prefixes.setdefault(key, prefix), run["run_id"] + ": unmatched pre-checkpoint prefix")
     for key, repeats in units.items():
         repeats.sort(key=lambda r: r["repeat"])
         require(len(repeats) == p["repeats"], f"{key}: missing timing repetitions")
@@ -813,7 +932,7 @@ def summarize_replica(runs):
 def aggregate(audit):
     p, mode = audit["protocol"], audit["mode"]
     arms = audit["arms"]
-    replica_protocol = p["schema"] != SCHEMA
+    replica_protocol = p["schema"] in (REPLICA_SCHEMA, STERIC_SCHEMA)
     unit_records, groups = [], []
     for (name, seed, budget, arm), repeats in sorted(audit["units"].items()):
         observations = repeats[:1] if mode == "evaluations" else repeats
@@ -857,6 +976,17 @@ def aggregate(audit):
                 group["reference_diagnostics"] = summarize_reference(all_runs)
                 if arm in ALL_REPLICA_ARMS:
                     group["replica_bh"] = summarize_replica(observations)
+            if p["schema"] == CHECKPOINT_SCHEMA:
+                receipts = [row["checkpoint_mc"] for row in observations]
+                reached = [r for r in receipts if r["checkpoint_before_proposal"] is not None]
+                group["checkpoint_mc"] = {
+                    "quality_observations": len(receipts), "reached": len(reached),
+                    "post_checkpoint_joint_evaluations": stats(r["joint_evaluations_after_checkpoint"] for r in reached),
+                    "bank_installed": sum(r["bank_installed"] for r in receipts),
+                    "fresh_installed": sum(r["fresh_installed"] for r in receipts),
+                    "fresh_attempts": sum(r["fresh_attempts"] for r in receipts),
+                    "skipped_slots": sum(r["skipped_slots"] for r in receipts),
+                }
             if p["schema"] == STERIC_SCHEMA:
                 group["reference_stage"] = {
                     key: stats(r["reference_stage"][key] for r in all_runs)
@@ -887,10 +1017,16 @@ def aggregate(audit):
     for no_swap, swap in (REPLICA_ARMS, STERIC_ARMS, CUSTOM_ARMS):
         if no_swap in arms and swap in arms:
             references.append((swap, no_swap))
+    if p["schema"] == CHECKPOINT_SCHEMA:
+        # A is continuation, B random-only, C energy-only, D CSA-diverse.
+        a, b, c, d = CHECKPOINT_ARMS
+        references = [(x, y) for x, y in ((b, a), (c, b), (d, a), (d, b), (d, c)) if x in arms and y in arms]
     for budget in audit["budgets"]:
-        for arm, reference in references:
-            pairs = [(index[c, s, budget, reference], index[c, s, budget, arm])
-                     for c in p["complexes"] for s in p["seeds"]]
+        contrasts = [[(index[c, s, budget, reference], index[c, s, budget, arm])
+                      for c in p["complexes"] for s in p["seeds"]]
+                     for arm, reference in references]
+        effects = checkpoint_target_differences(contrasts) if p["schema"] == CHECKPOINT_SCHEMA else None
+        for i, ((arm, reference), pairs) in enumerate(zip(references, contrasts)):
             ratios = [b["time_ms"]["search_plus_selection_ms"]["median"] / a["time_ms"]["search_plus_selection_ms"]["median"]
                       for a, b in pairs if a["time_ms"]["search_plus_selection_ms"]["median"] > 0]
             ratio_key = "search_plus_selection_time_ratio_to_mc" if reference == ARMS[0] else "search_plus_selection_time_ratio"
@@ -903,7 +1039,15 @@ def aggregate(audit):
                 "pairs_with_any_noncomplete_quality_observation": sum(
                     any(status not in COMPLETE_STATUSES for u in (a, b) for status in u["status_counts"]) for a, b in pairs),
             })
+            if effects is not None:
+                paired[-1]["target_paired_common_success"] = effects[i]
     limitations = LIMITATIONS
+    if p["schema"] == CHECKPOINT_SCHEMA:
+        limitations = [note for note in LIMITATIONS if not note.startswith("Common selection uses")]
+        limitations.append(
+            "All checkpoint arms share geometry-qualified hard output selection. The two-thirds rule is checked "
+            "at batch boundaries. Compare the actual remaining work and number of installed restarts."
+        )
     if replica_protocol:
         refinement_scope = (
             "The steric comparison reserves 15% of the joint-call cap for hard refinement on every arm. The optional time deadline covers both stages and can leave reserved work unused."
@@ -917,7 +1061,8 @@ def aggregate(audit):
             "Exchange counters collected before a fatal error remain available in a separate subtotal. The failed run remains in the quality denominator.",
         ]
     return {
-        "summary_schema": "fd-search-policy-comparison-v2" if replica_protocol else "fd-search-policy-comparison-v1",
+        "summary_schema": ("fd-search-policy-checkpoint-comparison-v1" if p["schema"] == CHECKPOINT_SCHEMA else
+                           "fd-search-policy-comparison-v2" if replica_protocol else "fd-search-policy-comparison-v1"),
         "protocol": p,
         "validation": {"complete": True, "record_counts": audit["record_counts"],
                        "expected_runs": p["expected_runs"], "validated_runs": len(audit["runs"]),
@@ -939,8 +1084,8 @@ def format_rate(value):
 def markdown(summary):
     p = summary["protocol"]
     mode = p.get("budget_mode", "evaluations")
-    replica_protocol = p["schema"] != SCHEMA
-    title = " / ".join(ARM_NAMES[arm] for arm in p["arms"]) if (replica_protocol or "arms" in p) else "MC / LGA / CSA"
+    replica_protocol = p["schema"] in (REPLICA_SCHEMA, STERIC_SCHEMA)
+    title = " / ".join(ARM_NAMES[arm] for arm in p["arms"]) if "arms" in p else "MC / LGA / CSA"
     lines = [f"# {title} CPU search comparison", "",
              f"Validated **{p['expected_runs']} / {p['expected_runs']} planned runs**, "
              f"{len(p['complexes'])} structures, {len(p['seeds'])} seeds, {p['repeats']} repetitions.", "",
@@ -1009,6 +1154,29 @@ def markdown(summary):
                              f"{cross:.1f} | {d['reference_joint_evaluations']['mean']:.1f} | "
                              f"{d.get('qualified_promotions', 0)} | {d['search_and_controller_ms']['median']:.3f} | "
                              f"{d['reference_local_stage_ms']['median']:.3f} |")
+        if p["schema"] == CHECKPOINT_SCHEMA:
+            lines += ["", "| Arm | Reached checkpoint | Parents installed | Fresh installed / attempted | Median calls after checkpoint |",
+                      "| --- | ---: | ---: | ---: | ---: |"]
+            for group in selected:
+                d = group["checkpoint_mc"]
+                work = d["post_checkpoint_joint_evaluations"]["median"]
+                lines.append(f"| {ARM_NAMES[group['strategy']]} | {d['reached']}/{d['quality_observations']} | "
+                             f"{d['bank_installed']} | {d['fresh_installed']}/{d['fresh_attempts']} | "
+                             f"{work if work is not None else '—'} |")
+            lines += ["", "| Paired comparison | Targets | Direct Top-1 difference (95% target bootstrap) | Direct Top-9 difference |",
+                      "| --- | ---: | ---: | ---: |"]
+            for contrast in summary["paired_comparisons"]:
+                if contrast["budget_value"] != budget:
+                    continue
+                effects = contrast["target_paired_common_success"]
+                def effect(metric):
+                    item = effects[metric]
+                    estimate = 100 * item["mean"]
+                    ci = item["ci95"]
+                    return f"{estimate:+.2f} pp" if ci is None else f"{estimate:+.2f} pp [{100 * ci[0]:+.2f}, {100 * ci[1]:+.2f}]"
+                lines.append(f"| {ARM_NAMES[contrast['strategy']]} − {ARM_NAMES[contrast['reference_strategy']]} | "
+                             f"{len(effects['direct_top1_success']['by_target'])} | "
+                             f"{effect('direct_top1_success')} | {effect('direct_topk_success')} |")
         lines.append("")
     lines += ["## Interpretation limits", ""] + [f"- {note}" for note in summary["limitations"]]
     return "\n".join(lines) + "\n"
@@ -1079,6 +1247,60 @@ def self_test():
                     r["search_plus_selection_ms"] = 2.0
                     self.rows.append(r)
             self.rows.append({"record": "completion", "completed": True})
+
+        def test_checkpoint_work_and_parent_audit(self):
+            receipt = dict(checkpoint_before_proposal=5, joint_evaluations_at_checkpoint=70,
+                           measured_joint_evaluations_at_checkpoint=70, elapsed_ms_at_checkpoint=1,
+                           joint_evaluations_after_checkpoint=29, observer_candidates_at_checkpoint=17,
+                           observer_prefix_sha256="a" * 64, eligible_candidates=17, bank_size=12,
+                           parent_ids=[2, 3], bank_installed=2, fresh_attempts=2, fresh_installed=1, skipped_slots=0,
+                           known_joint_evaluations=99, known_energy_only_evaluations=0, known_other_evaluations=0,
+                           unresolved_evaluations=0, indeterminate=False)
+            row = dict(run_id="test", status="ok", strategy=CHECKPOINT_ARMS[3], checkpoint_mc=receipt, evaluation_cap=100,
+                       budget_mode="evaluations", measured_joint_evaluations=99, search_ms=2, common_pool_count=20)
+            validate_checkpoint(row)
+            for key, bad in (("measured_joint_evaluations_at_checkpoint", 69), ("parent_ids", [2, 2]),
+                             ("bank_size", 17), ("joint_evaluations_after_checkpoint", 30)):
+                with self.subTest(key=key), self.assertRaises(ValidationError):
+                    validate_checkpoint(dict(row, checkpoint_mc=dict(receipt, **{key: bad})))
+
+        def test_checkpoint_target_is_unit_of_inference(self):
+            def observation(target, success):
+                rates = {m: {"rate": success} for m in ("direct_top1_success", "direct_topk_success",
+                                                        "graph_top1_success", "graph_topk_success")}
+                return {"complex": target, "quality": {"common": {"success": rates}}}
+            win = observation("x", 0), observation("x", 1)
+            loss = observation("y", 1), observation("y", 0)
+            metric = checkpoint_target_differences([[win, win, loss]])[0]["direct_top1_success"]
+            self.assertEqual(metric["by_target"], {"x": 1, "y": -1})
+            self.assertEqual(metric["mean"], 0)
+            self.assertEqual(metric["ci95"], [-1, 1])
+            self.assertIsNone(checkpoint_target_differences([[win]])[0]["direct_top1_success"]["ci95"])
+
+        def test_shared_bootstrap_matches_seeded_scalar_draws(self):
+            rng = random.Random(71)
+            metrics = ("direct_top1_success", "direct_topk_success", "graph_top1_success", "graph_topk_success")
+            def observation(target):
+                success = {metric: {"rate": rng.randrange(4) / 3} for metric in metrics}
+                return {"complex": target, "quality": {"common": {"success": success}}}
+            # Vary seed counts and target order, and make the two contrasts distinct.
+            contrasts = [[(observation(target), observation(target))
+                          for target in (3, 0, 6, 2, 5, 4, 1) for _ in range(1 + target % 3)]
+                         for _ in range(2)]
+            for pairs, result in zip(contrasts, checkpoint_target_differences(contrasts)):
+                for metric in metrics:
+                    differences = collections.defaultdict(list)
+                    for a, b in pairs:
+                        differences[a["complex"]].append(b["quality"]["common"]["success"][metric]["rate"]
+                                                        - a["quality"]["common"]["success"][metric]["rate"])
+                    means = {key: statistics.mean(differences[key]) for key in sorted(differences)}
+                    values = list(means.values())
+                    draws = random.Random(42)
+                    samples = sorted(sum(draws.choices(values, k=len(values))) / len(values)
+                                     for _ in range(10000))
+                    self.assertEqual(result[metric], {"by_target": means, "mean": statistics.mean(values),
+                                                      "ci95": [samples[249], samples[9749]]})
+            self.assertEqual(checkpoint_target_differences([]), [])
 
         def test_all_failures_remain_in_denominator(self):
             summary = aggregate(validate_records(self.rows))

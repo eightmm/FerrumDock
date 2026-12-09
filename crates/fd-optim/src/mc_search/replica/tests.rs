@@ -60,6 +60,7 @@ fn simulate(
         &[layout],
         None,
         controller,
+        None,
         |owners, starts, budgets| {
             let mut outcomes = Vec::new();
             for ((slots, poses), caps) in owners
@@ -301,6 +302,7 @@ fn cancellation_after_full_dispatch_settles_cost_before_exchange() {
         &[layout],
         Some(&cancel),
         Some(&mut policy),
+        None,
         |_, starts, _| {
             if round == 8 {
                 cancel.store(true, std::sync::atomic::Ordering::Relaxed);

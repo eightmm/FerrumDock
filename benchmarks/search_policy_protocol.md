@@ -257,3 +257,6 @@ recorded accepted swaps with zero round trips. Extending 3ptb to cap
 262,144 at the same seed and local cap yielded one round trip. Use edge
 attempts, skips and accepts alongside round trips when comparing short
 runs.
+
+The [one-checkpoint MC restart protocol](mc_checkpoint_protocol.md) specifies
+the separate hard-MC continuation, fresh, energy-bank and CSA-bank experiment.
