@@ -24,10 +24,44 @@ impl Default for EmbedOptions {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub struct Conformer {
+    source_state_id: String,
     pub member_id: u64,
     pub member_seed: u64,
     pub coordinates: Vec<Vec3>,
     pub refinement_steps: usize,
+}
+impl Conformer {
+    pub fn source_state_id(&self) -> &str {
+        &self.source_state_id
+    }
+
+    /// Bind this member to its source and check the current coordinates, including
+    /// stereo, before applying native hydrogen, charge, torsion and typing policies.
+    pub fn prepare(
+        &self,
+        graph: &Graph,
+        profile: crate::native_ligand::NativeProfile,
+    ) -> Result<crate::native_ligand::NativeConformerPreparation, Error> {
+        if self.source_state_id != graph.source().state_id() {
+            return Err(Error::Input("conformer and graph source identities differ"));
+        }
+        if self.coordinates.len() != graph.atoms().len() {
+            return Err(Error::Geometry("conformer and explicit atom counts differ"));
+        }
+        let bounds = distance_bounds(graph)?;
+        if !valid(&self.coordinates, graph, &bounds, &restraints(graph)) {
+            return Err(Error::Geometry(
+                "conformer violates source geometry or stereochemistry",
+            ));
+        }
+        crate::native_ligand::prepare_embedded(
+            &graph.topology,
+            graph.perception(),
+            &self.coordinates,
+            profile,
+        )
+        .map_err(Error::chemistry)
+    }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rejections {
@@ -67,8 +101,8 @@ fn restraints(g: &Graph) -> Vec<Volume> {
             plane([edges[0].0, edges[1].0, edges[2].0, i]);
         }
     }
-    for e in &g.bonds {
-        if !g.planar_link(e.a, e.b, e.order) {
+    for (edge, e) in g.bonds.iter().enumerate() {
+        if !g.planar_link(edge) {
             continue;
         }
         for &(i, _) in &g.adj[e.a] {
@@ -315,6 +349,7 @@ pub fn embed(g: &Graph, options: EmbedOptions) -> Result<Ensemble, Error> {
         }
         retained.push(heavy);
         result.conformers.push(Conformer {
+            source_state_id: g.source().state_id().to_owned(),
             member_id,
             member_seed,
             coordinates: coords,

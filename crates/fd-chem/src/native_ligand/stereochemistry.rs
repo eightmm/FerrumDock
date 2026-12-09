@@ -275,6 +275,27 @@ fn isotope_key(element: Element, isotope: Isotope) -> i32 {
 }
 
 fn refine_labels(graph: &Graph) -> Vec<usize> {
+    let atoms = graph
+        .atoms
+        .iter()
+        .map(|a| (a.element, a.isotope, a.formal_charge));
+    constitutional_classes(atoms, |i| {
+        graph.adj[i]
+            .iter()
+            .map(|&(j, e)| {
+                let bond = graph.bonds[e];
+                (j, if bond.aromatic { 4 } else { bond.order as u8 })
+            })
+            .collect()
+    })
+}
+
+/// Deterministic constitutional classes on the explicit-H graph. Configuration
+/// on otherwise tied substituents is checked separately by the source reader.
+pub(crate) fn constitutional_classes(
+    atoms: impl Iterator<Item = (Element, Isotope, i8)>,
+    neighbors: impl Fn(usize) -> Vec<(usize, u8)>,
+) -> Vec<usize> {
     fn ranks<T: Ord>(rows: &[T]) -> Vec<usize> {
         let mut keys: Vec<_> = rows.iter().collect();
         keys.sort_unstable();
@@ -283,30 +304,25 @@ fn refine_labels(graph: &Graph) -> Vec<usize> {
             .map(|row| keys.binary_search(&row).expect("rank for every row"))
             .collect()
     }
-    let atoms: Vec<_> = graph
-        .atoms
-        .iter()
-        .map(|a| {
+    let keys: Vec<_> = atoms
+        .map(|(element, isotope, charge)| {
             (
-                super::scoring::atomic_number(a.element),
-                isotope_key(a.element, a.isotope),
-                a.formal_charge,
+                super::scoring::atomic_number(element),
+                isotope_key(element, isotope),
+                charge,
             )
         })
         .collect();
-    let mut current = ranks(&atoms);
+    let mut current = ranks(&keys);
+    let adj: Vec<_> = (0..keys.len()).map(neighbors).collect();
     loop {
-        let rows: Vec<_> = graph
-            .adj
+        let rows: Vec<_> = adj
             .iter()
             .enumerate()
             .map(|(i, edges)| {
                 let mut neighbors: Vec<_> = edges
                     .iter()
-                    .map(|&(j, e)| {
-                        let b = graph.bonds[e];
-                        (if b.aromatic { 4 } else { b.order as u8 }, current[j])
-                    })
+                    .map(|&(j, order)| (order, current[j]))
                     .collect();
                 neighbors.sort_unstable();
                 (current[i], neighbors)

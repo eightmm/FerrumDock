@@ -1,7 +1,8 @@
 use super::{Error, MAX_DG_ATOMS};
-use crate::gateway::DeclaredBondOrder as Order;
+use crate::gateway::{ChemicalState, DeclaredBondOrder as Order, Isotope};
+use crate::native_ligand::{HydrogenAddition, NativeGraph, SourceBondPerception, TopologyAtom};
 use crate::stereo::{ChiralParity, DoubleBondStereo, StereoMetadata, TetrahedralCenter};
-use std::collections::BTreeMap;
+use crate::BondOrder;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Origin {
@@ -25,8 +26,31 @@ pub struct Edge {
     pub order: Order,
 }
 
+/// The ordered declarations supplied to embedding. SMILES has no source positions.
+#[derive(Clone, Debug)]
+pub enum EmbeddingSource {
+    Sdf(ChemicalState),
+    Smiles {
+        text: String,
+        state: ChemicalState<()>,
+    },
+}
+
+impl EmbeddingSource {
+    pub fn state_id(&self) -> &str {
+        match self {
+            Self::Sdf(state) => &state.state_id,
+            Self::Smiles { state, .. } => &state.state_id,
+        }
+    }
+}
+
+/// Explicit-H geometry view derived from the admitted native ligand topology.
 #[derive(Clone, Debug)]
 pub struct Graph {
+    source: EmbeddingSource,
+    pub(super) topology: NativeGraph<TopologyAtom>,
+    perception: Vec<SourceBondPerception>,
     pub(super) atoms: Vec<Atom>,
     pub(super) bonds: Vec<Edge>,
     pub(super) adj: Vec<Vec<(usize, Order)>>,
@@ -44,33 +68,99 @@ impl Graph {
         &self.stereo
     }
 
-    pub(super) fn new() -> Self {
-        Self {
-            atoms: vec![],
-            bonds: vec![],
-            adj: vec![],
-            stereo: StereoMetadata::default(),
-        }
+    pub fn source(&self) -> &EmbeddingSource {
+        &self.source
     }
-    pub(super) fn add_atom(&mut self, atom: Atom) -> Result<usize, Error> {
-        if self.atoms.len() == MAX_DG_ATOMS {
+    pub fn perception(&self) -> &[SourceBondPerception] {
+        &self.perception
+    }
+
+    pub(super) fn from_source(source: EmbeddingSource) -> Result<Self, Error> {
+        let (topology, perception) = match &source {
+            EmbeddingSource::Sdf(state) => {
+                NativeGraph::from_state(state, HydrogenAddition::CompleteValence, None)
+            }
+            EmbeddingSource::Smiles { state, .. } => {
+                NativeGraph::from_state(state, HydrogenAddition::CompleteValence, None)
+            }
+        }
+        .map_err(Error::chemistry)?;
+        let count = topology.atoms.len()
+            + topology
+                .missing_hydrogens
+                .iter()
+                .map(|&n| usize::from(n))
+                .sum::<usize>();
+        if count > MAX_DG_ATOMS {
             return Err(Error::AtomLimit);
         }
-        self.atoms.push(atom);
-        self.adj.push(vec![]);
-        Ok(self.atoms.len() - 1)
-    }
-    pub(super) fn connect(&mut self, a: usize, b: usize, order: Order) -> Result<(), Error> {
-        if a == b || self.adj[a].iter().any(|e| e.0 == b) {
-            return Err(Error::Input("self bond or duplicate bond"));
+        let mut atoms = Vec::with_capacity(count);
+        for (i, atom) in topology.atoms.iter().enumerate() {
+            atoms.push(Atom {
+                element: atom.element.symbol(),
+                isotope: match atom.isotope {
+                    Isotope::Default => None,
+                    Isotope::MassNumber(m) => Some(m),
+                    Isotope::MassDifference(_) => {
+                        return Err(Error::Input("relative isotope mass unsupported"))
+                    }
+                },
+                formal_charge: atom.formal_charge,
+                aromatic: topology.adj[i].iter().any(|&(_, e)| perception[e].aromatic),
+                origin: Origin::Source(i),
+            });
         }
-        if self.adj[a].len() >= 4 || self.adj[b].len() >= 4 {
-            return Err(Error::Input("unsupported coordination above four"));
+        let mut bonds: Vec<_> = topology
+            .bonds
+            .iter()
+            .map(|b| Edge {
+                a: b.atom_a,
+                b: b.atom_b,
+                order: match b.order {
+                    BondOrder::Single => Order::Single,
+                    BondOrder::Double => Order::Double,
+                    BondOrder::Triple => Order::Triple,
+                    BondOrder::Aromatic => Order::Aromatic,
+                },
+            })
+            .collect();
+        for (parent, &deficit) in topology.missing_hydrogens.iter().enumerate() {
+            for _ in 0..deficit {
+                bonds.push(Edge {
+                    a: parent,
+                    b: atoms.len(),
+                    order: Order::Single,
+                });
+                atoms.push(Atom {
+                    element: "H",
+                    isotope: None,
+                    formal_charge: 0,
+                    aromatic: false,
+                    origin: Origin::AddedHydrogen { parent },
+                });
+            }
         }
-        self.adj[a].push((b, order));
-        self.adj[b].push((a, order));
-        self.bonds.push(Edge { a, b, order });
-        Ok(())
+        let mut adj = vec![Vec::new(); count];
+        for edge in &bonds {
+            adj[edge.a].push((edge.b, edge.order));
+            adj[edge.b].push((edge.a, edge.order));
+        }
+        let stereo = StereoMetadata {
+            atom_count: count,
+            formal_charges: atoms.iter().map(|a| Some(a.formal_charge)).collect(),
+            aromatic_atoms: atoms.iter().map(|a| a.aromatic).collect(),
+            isotopes: atoms.iter().map(|a| a.isotope).collect(),
+            ..StereoMetadata::default()
+        };
+        Ok(Self {
+            source,
+            topology,
+            perception,
+            atoms,
+            bonds,
+            adj,
+            stereo,
+        })
     }
 
     // Distances with one excluded atom or bond also distinguish short ring
@@ -129,108 +219,27 @@ impl Graph {
         Some((left, right, distance[b] + 1))
     }
 
-    pub(super) fn expand(&mut self, h_counts: &[Option<usize>]) -> Result<(), Error> {
-        if self.atoms.is_empty() || self.hops(0, None, None, false).contains(&usize::MAX) {
-            return Err(Error::Input("expected one connected component"));
-        }
-        for &Edge { a, b, order } in &self.bonds {
-            if order == Order::Aromatic
-                && (!self.atoms[a].aromatic
-                    || !self.atoms[b].aromatic
-                    || self.hops(a, None, Some((a, b)), true)[b] == usize::MAX)
-            {
-                return Err(Error::Input(
-                    "aromatic bond outside declared aromatic cycle",
-                ));
-            }
-        }
-        let mut needs_pi = Vec::new();
-        for (i, &declared) in h_counts.iter().enumerate() {
-            let a = &self.atoms[i];
-            let bonds = &self.adj[i];
-            let degree = bonds.len();
-            let used: usize = bonds.iter().map(|e| order_value(e.1)).sum();
-            let (count, pi) = if a.aromatic {
-                let ring_degree = bonds.iter().filter(|e| e.1 == Order::Aromatic).count();
-                if !(2..=3).contains(&ring_degree) || used != degree {
-                    return Err(Error::Input("unsupported aromatic coordination"));
-                }
-                let (target, pi) = match (a.element, a.formal_charge) {
-                    ("C", 0) => (3, true),
-                    ("N", 0) if declared == Some(1) || degree == 3 => (3, false),
-                    ("N", 0) => (2, true),
-                    ("N", 1) => (3, true),
-                    ("N", -1) | ("O" | "S", 0) => (2, false),
-                    _ => return Err(Error::Input("unsupported aromatic atom state")),
-                };
-                (target as isize - degree as isize, pi)
-            } else {
-                let target = match (a.element, a.formal_charge) {
-                    ("H" | "F" | "Cl" | "Br" | "I", 0) | ("O", -1) => 1,
-                    ("O" | "S", 0) | ("N", -1) => 2,
-                    ("B" | "N" | "P", 0) | ("C", -1 | 1) | ("O", 1) => 3,
-                    ("C", 0) | ("N", 1) | ("B", -1) => 4,
-                    ("F" | "Cl" | "Br" | "I", -1) => 0,
-                    _ => return Err(Error::Input("unsupported charge or valence")),
-                };
-                (target as isize - used as isize, false)
-            };
-            if count < 0
-                || declared.is_some_and(|h| h != count as usize)
-                || (a.element == "H" && count != 0)
-            {
-                return Err(Error::Input(
-                    "inconsistent valence, radical or hydrogen count",
-                ));
-            }
-            needs_pi.push(pi);
-            for _ in 0..count {
-                let h = self.add_atom(Atom {
-                    element: "H",
-                    formal_charge: 0,
-                    isotope: None,
-                    aromatic: false,
-                    origin: Origin::AddedHydrogen { parent: i },
-                })?;
-                self.connect(i, h, Order::Single)?;
-            }
-        }
-        if !match_aromatic(self, &mut needs_pi, &mut 20000) {
-            return Err(Error::Input(
-                "no validated aromatic valence assignment within budget",
-            ));
-        }
-        self.stereo.atom_count = self.atoms.len();
-        Ok(())
-    }
-
     // Refine atom environments until the partition stabilizes. Equal labels
     // cannot establish that two substituents are distinguishable.
     pub(super) fn classes(&self) -> Vec<usize> {
-        fn label<K: Ord>(keys: impl Iterator<Item = K>) -> Vec<usize> {
-            let mut map = BTreeMap::new();
-            keys.map(|key| {
-                let id = map.len();
-                *map.entry(key).or_insert(id)
-            })
-            .collect()
-        }
-        let mut ids = label(
-            self.atoms
+        let atoms = self.atoms.iter().enumerate().map(|(i, a)| {
+            let element = self
+                .topology
+                .atoms
+                .get(i)
+                .map_or(crate::Element::H, |atom| atom.element);
+            (
+                element,
+                a.isotope.map_or(Isotope::Default, Isotope::MassNumber),
+                a.formal_charge,
+            )
+        });
+        crate::native_ligand::constitutional_classes(atoms, |i| {
+            self.adj[i]
                 .iter()
-                .map(|a| (a.element, a.formal_charge, a.isotope, a.aromatic)),
-        );
-        loop {
-            let next = label(self.adj.iter().enumerate().map(|(i, neighbors)| {
-                let mut env: Vec<_> = neighbors.iter().map(|&(j, o)| (ids[j], o as u8)).collect();
-                env.sort_unstable();
-                (ids[i], env)
-            }));
-            if next == ids {
-                return ids;
-            }
-            ids = next;
-        }
+                .map(|&(j, order)| (j, order as u8))
+                .collect()
+        })
     }
     fn check_tetrahedral_sites(&self, classes: &[usize]) -> Result<(), Error> {
         let mut ring_edges = vec![vec![]; self.atoms.len()];
@@ -350,6 +359,7 @@ impl Graph {
                 return Err(Error::Input("unspecified alkene stereo"));
             }
         }
+        super::stereo_guard::reject_unresolved_stereo(self, &classes)?;
         self.stereo
             .validate()
             .map_err(|_| Error::Input("inconsistent stereo references"))
@@ -404,41 +414,4 @@ impl Graph {
             },
         });
     }
-}
-
-pub(super) fn order_value(order: Order) -> usize {
-    match order {
-        Order::Single | Order::Aromatic => 1,
-        Order::Double => 2,
-        Order::Triple => 3,
-    }
-}
-
-fn match_aromatic(graph: &Graph, pending: &mut [bool], budget: &mut usize) -> bool {
-    let Some(i) = pending.iter().position(|&v| v) else {
-        return true;
-    };
-    if *budget == 0 {
-        return false;
-    }
-    *budget -= 1;
-    pending[i] = false;
-    for &(j, order) in &graph.adj[i] {
-        if order == Order::Aromatic && pending[j] {
-            pending[j] = false;
-            if match_aromatic(graph, pending, budget) {
-                return true;
-            }
-            pending[j] = true;
-        }
-    }
-    pending[i] = true;
-    false
-}
-
-pub(super) fn symbol(s: &str) -> Result<&'static str, Error> {
-    ["H", "B", "C", "N", "O", "P", "S", "F", "Cl", "Br", "I"]
-        .into_iter()
-        .find(|&e| e == s)
-        .ok_or(Error::Input("unsupported element"))
 }

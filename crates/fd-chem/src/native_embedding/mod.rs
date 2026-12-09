@@ -8,10 +8,11 @@ mod graph;
 mod metric;
 mod sdf;
 mod smiles;
+mod stereo_guard;
 
 pub use bounds::{distance_bounds, DistanceBounds};
 pub use embed::{embed, Conformer, EmbedOptions, Ensemble, Rejections};
-pub use graph::{Atom, Edge, Graph, Origin};
+pub use graph::{Atom, Edge, EmbeddingSource, Graph, Origin};
 pub use metric::aligned_rmsd;
 pub use sdf::parse_sdf_2d;
 pub use smiles::parse_smiles;
@@ -25,6 +26,7 @@ pub const MAX_DG_ATOMS: usize = 256;
 pub enum Error {
     Input(&'static str),
     Sdf(crate::gateway::SdfError),
+    Chemistry(String),
     AtomLimit,
     Bounds(&'static str),
     Geometry(&'static str),
@@ -39,6 +41,7 @@ impl std::fmt::Display for Error {
         match self {
             Self::Input(s) | Self::Bounds(s) | Self::Geometry(s) => f.write_str(s),
             Self::Sdf(e) => e.fmt(f),
+            Self::Chemistry(reason) => f.write_str(reason),
             Self::AtomLimit => write!(f, "expanded graph exceeds {MAX_DG_ATOMS} atoms"),
             Self::NoConformers {
                 attempted,
@@ -48,3 +51,9 @@ impl std::fmt::Display for Error {
     }
 }
 impl std::error::Error for Error {}
+
+impl Error {
+    fn chemistry(error: crate::native_ligand::NativeLigandError) -> Self {
+        Self::Chemistry(error.to_string())
+    }
+}

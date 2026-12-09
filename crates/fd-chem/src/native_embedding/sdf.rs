@@ -1,7 +1,5 @@
-use super::{graph::symbol, Atom, Error, Graph, Origin, MAX_DG_ATOMS};
-use crate::gateway::{
-    self, BondStereo, DeclaredBondOrder as Order, Dimensionality, Isotope, Radical,
-};
+use super::{EmbeddingSource, Error, Graph, MAX_DG_ATOMS};
+use crate::gateway::{self, BondStereo, DeclaredBondOrder as Order, Dimensionality, Radical};
 use crate::stereo::ChiralParity;
 use fd_core::Vec3;
 
@@ -36,35 +34,17 @@ pub fn parse_sdf_2d(input: &[u8]) -> Result<Graph, Error> {
     if record.atoms.len() > MAX_DG_ATOMS {
         return Err(Error::AtomLimit);
     }
-    let mut g = Graph::new();
     for a in &record.atoms {
-        if a.radical != Radical::Absent || a.stereo_parity > 2 || a.declared_valence != 0 {
-            return Err(Error::Input(
-                "unsupported SDF radical, atom parity or valence override",
-            ));
+        if a.radical != Radical::Absent || a.stereo_parity > 2 {
+            return Err(Error::Input("unsupported SDF radical or atom parity"));
         }
-        g.add_atom(Atom {
-            element: symbol(&a.symbol)?,
-            isotope: match a.isotope {
-                Isotope::Default => None,
-                Isotope::MassNumber(m) => Some(m),
-                Isotope::MassDifference(_) => {
-                    return Err(Error::Input("relative isotope mass unsupported"))
-                }
-            },
-            formal_charge: a.formal_charge,
-            aromatic: false,
-            origin: Origin::Source(a.number - 1),
-        })?;
     }
-    let mut wedges = vec![None; g.atoms.len()];
+    let state = gateway::ChemicalState::from_sdf_record(&doc, record.ordinal)
+        .map_err(|_| Error::Input("invalid SDF record selection"))?;
+    let mut g = Graph::from_source(EmbeddingSource::Sdf(state))?;
+    let mut wedges = vec![None; record.atoms.len()];
     for e in &record.bonds {
         let (a, b) = (e.first - 1, e.second - 1);
-        g.connect(a, b, e.order)?;
-        if e.order == Order::Aromatic {
-            g.atoms[a].aromatic = true;
-            g.atoms[b].aromatic = true;
-        }
         match e.stereo {
             BondStereo::None => {}
             BondStereo::Up | BondStereo::Down => {
@@ -85,7 +65,6 @@ pub fn parse_sdf_2d(input: &[u8]) -> Result<Graph, Error> {
             _ => return Err(Error::Input("ambiguous SDF bond stereo")),
         }
     }
-    g.expand(&vec![None; record.atoms.len()])?;
     for (i, wedge) in wedges.into_iter().enumerate() {
         let atom_parity = record.atoms[i].stereo_parity;
         let Some((tip, z)) = wedge else {
@@ -95,8 +74,12 @@ pub fn parse_sdf_2d(input: &[u8]) -> Result<Graph, Error> {
             continue;
         };
         let mut frame: Vec<_> = g.adj[i].iter().map(|e| e.0).collect();
-        // CTfile atom parity uses increasing atom numbers, with H last.
-        frame.sort_unstable_by_key(|&j| (g.atoms[j].element == "H", j));
+        // Use the native CTfile atom-block frame; generated H follow source rows.
+        let bond_order = frame.clone();
+        frame.sort_unstable();
+        if atom_parity != 0 && doc.version == gateway::SdfVersion::V3000 && bond_order != frame {
+            return Err(Error::Input("unsupported V3000 CFG neighbor ordering"));
+        }
         if frame.len() != 4 {
             return Err(Error::Input("wedge on non-tetrahedral atom"));
         }

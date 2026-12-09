@@ -1,5 +1,8 @@
-use super::{Atom, Error, Graph, Origin, MAX_DG_ATOMS};
-use crate::gateway::DeclaredBondOrder as Order;
+use super::{EmbeddingSource, Error, Graph, MAX_DG_ATOMS};
+use crate::gateway::{
+    self, AtomId, AtomOrigin, BondOrigin, ChemicalState, Declared, DeclaredBondOrder as Order,
+    SourceReader, SourceSelection, StateAtom, StateBond, StateProvenance,
+};
 use crate::stereo::ChiralParity;
 use std::collections::BTreeMap;
 
@@ -7,12 +10,6 @@ use std::collections::BTreeMap;
 struct Link {
     order: Order,
     direction: i8,
-}
-
-struct AtomToken {
-    atom: Atom,
-    hydrogens: Option<usize>,
-    parity: Option<ChiralParity>,
 }
 
 fn consume(bytes: &mut &[u8], token: u8) -> bool {
@@ -39,7 +36,7 @@ fn number(bytes: &mut &[u8]) -> Result<Option<u16>, Error> {
     Ok(value)
 }
 
-fn atom(bytes: &mut &[u8], index: usize) -> Result<AtomToken, Error> {
+fn atom(bytes: &mut &[u8], index: usize) -> Result<StateAtom<()>, Error> {
     let bracket = consume(bytes, b'[');
     let isotope = if bracket { number(bytes)? } else { None };
     if isotope == Some(0) {
@@ -77,7 +74,7 @@ fn atom(bytes: &mut &[u8], index: usize) -> Result<AtomToken, Error> {
             match bytes.first() {
                 Some(&b @ b'0'..=b'9') => {
                     *bytes = &bytes[1..];
-                    (b - b'0') as usize
+                    b - b'0'
                 }
                 _ => 1,
             }
@@ -100,26 +97,31 @@ fn atom(bytes: &mut &[u8], index: usize) -> Result<AtomToken, Error> {
             return Err(Error::Input("unclosed or unsupported bracket expression"));
         }
     }
-    Ok(AtomToken {
-        atom: Atom {
-            element,
+    Ok(StateAtom {
+        id: AtomId(index + 1),
+        source_line: 1,
+        element: Declared::Known(element.to_owned()),
+        formal_charge: Declared::Known(formal_charge),
+        radical: Declared::Known(gateway::Radical::Absent),
+        isotope: Declared::Known(
+            isotope.map_or(gateway::Isotope::Default, gateway::Isotope::MassNumber),
+        ),
+        position: (),
+        origin: AtomOrigin::Smiles {
             aromatic,
-            formal_charge,
-            isotope,
-            origin: Origin::Source(index),
+            bracket_hydrogens: hydrogens,
+            parity,
         },
-        hydrogens,
-        parity,
     })
 }
 
 struct Parser {
-    graph: Graph,
+    atoms: Vec<StateAtom<()>>,
+    bonds: Vec<StateBond>,
     // A closure's reference slot is fixed at its digit, including at its opening.
     visits: Vec<Vec<(usize, usize)>>,
     directions: Vec<(usize, usize, i8)>,
-    counts: Vec<Option<usize>>,
-    parities: Vec<Option<ChiralParity>>,
+    tetrahedral: Vec<(usize, ChiralParity, bool)>,
 }
 
 impl Parser {
@@ -130,15 +132,47 @@ impl Parser {
         link: Option<Link>,
         slots: [usize; 2],
     ) -> Result<(), Error> {
+        let aromatic = |i: usize| {
+            matches!(
+                self.atoms[i].origin,
+                AtomOrigin::Smiles { aromatic: true, .. }
+            )
+        };
+        let aromatic_ends = aromatic(a) && aromatic(b);
         let link = link.unwrap_or(Link {
-            order: if self.graph.atoms[a].aromatic && self.graph.atoms[b].aromatic {
+            order: if aromatic_ends {
                 Order::Aromatic
             } else {
                 Order::Single
             },
             direction: 0,
         });
-        self.graph.connect(a, b, link.order)?;
+        if a == b || self.visits[a].iter().any(|&(_, j)| j == b) {
+            return Err(Error::Input("self bond or duplicate bond"));
+        }
+        if self.visits[a].len() >= 4 || self.visits[b].len() >= 4 {
+            return Err(Error::Input("unsupported coordination above four"));
+        }
+        if link.order == Order::Aromatic && !aromatic_ends {
+            return Err(Error::Input(
+                "aromatic SMILES bond requires declared aromatic endpoints",
+            ));
+        }
+        self.bonds.push(StateBond {
+            first: AtomId(a + 1),
+            second: AtomId(b + 1),
+            order: Declared::Known(link.order),
+            aromatic: if link.order == Order::Aromatic {
+                Declared::Known(true)
+            } else {
+                Declared::Unknown
+            },
+            stereo: Declared::Unknown,
+            source_line: 1,
+            origin: BondOrigin::Smiles {
+                direction: link.direction,
+            },
+        });
         self.visits[a].push((slots[0], b));
         self.visits[b].push((slots[1], a));
         if link.direction != 0 {
@@ -146,29 +180,48 @@ impl Parser {
         }
         Ok(())
     }
-    fn finish(mut self) -> Result<Graph, Error> {
-        self.graph.expand(&self.counts)?;
-        for (i, &parity) in self.parities.iter().enumerate() {
-            let Some(parity) = parity else { continue };
+    fn finish(mut self, input: &str) -> Result<Graph, Error> {
+        let hash = crate::sha256_hex(input.as_bytes());
+        let reader = SourceReader::Smiles;
+        let selection = SourceSelection::WholeInput;
+        let state = ChemicalState {
+            state_id: gateway::raw_state_id(&hash, reader, selection),
+            provenance: StateProvenance {
+                source_sha256: hash,
+                reader,
+                selection,
+                notes: vec![],
+                decisions: vec![],
+            },
+            dimensionality: gateway::Dimensionality::Undeclared,
+            connectivity: gateway::Connectivity::CompleteDeclared,
+            atoms: self.atoms,
+            bonds: self.bonds,
+            declarations: vec![],
+            lineage: None,
+        };
+        let mut graph = Graph::from_source(EmbeddingSource::Smiles {
+            text: input.to_owned(),
+            state,
+        })?;
+        for (i, parity, implicit_h) in self.tetrahedral {
             self.visits[i].sort_unstable();
             let mut frame: Vec<_> = self.visits[i].iter().map(|e| e.1).collect();
-            if self.counts[i] == Some(1) {
-                let h = self.graph.adj[i].last().unwrap().0;
+            if implicit_h {
+                let h = graph.adj[i].last().unwrap().0;
                 frame.insert(if i == 0 { 0 } else { 1 }, h);
             }
-            self.graph.tetra(i, frame, parity)?;
+            graph.tetra(i, frame, parity)?;
         }
-        let classes = self.graph.classes();
+        let classes = graph.classes();
         let mut used = vec![false; self.directions.len()];
-        for edge in self
-            .graph
+        for edge in graph
             .bonds
             .clone()
             .into_iter()
             .filter(|e| e.order == Order::Double)
         {
-            if self
-                .graph
+            if graph
                 .alkene_substituents(edge.a, edge.b, &classes)
                 .is_none()
             {
@@ -197,7 +250,7 @@ impl Parser {
             };
             match (side(edge.a)?, side(edge.b)?) {
                 (Some((left, l)), Some((right, r))) => {
-                    self.graph.alkene(edge.a, edge.b, left, right, l != r)
+                    graph.alkene(edge.a, edge.b, left, right, l != r)
                 }
                 (None, None) => {}
                 _ => return Err(Error::Input("incomplete alkene direction")),
@@ -206,8 +259,8 @@ impl Parser {
         if used.contains(&false) {
             return Err(Error::Input("direction without double bond"));
         }
-        self.graph.finish()?;
-        Ok(self.graph)
+        graph.finish()?;
+        Ok(graph)
     }
 }
 
@@ -218,11 +271,11 @@ pub fn parse_smiles(input: &str) -> Result<Graph, Error> {
         return Err(Error::Input("oversized or non-ASCII SMILES"));
     }
     let mut p = Parser {
-        graph: Graph::new(),
+        atoms: vec![],
+        bonds: vec![],
         visits: vec![],
         directions: vec![],
-        counts: vec![],
-        parities: vec![],
+        tetrahedral: vec![],
     };
     let mut bytes = input.as_bytes();
     let mut current = None;
@@ -297,10 +350,21 @@ pub fn parse_smiles(input: &str) -> Result<Graph, Error> {
                 }
             }
             _ => {
-                let t = atom(&mut bytes, p.graph.atoms.len())?;
-                let b = p.graph.add_atom(t.atom)?;
-                p.counts.push(t.hydrogens);
-                p.parities.push(t.parity);
+                let b = p.atoms.len();
+                if b == MAX_DG_ATOMS {
+                    return Err(Error::AtomLimit);
+                }
+                let t = atom(&mut bytes, b)?;
+                if let AtomOrigin::Smiles {
+                    parity: Some(parity),
+                    bracket_hydrogens,
+                    ..
+                } = t.origin
+                {
+                    p.tetrahedral
+                        .push((b, parity, bracket_hydrogens == Some(1)));
+                }
+                p.atoms.push(t);
                 p.visits.push(vec![]);
                 if let Some(a) = current {
                     p.connect(a, b, pending.take(), [at, at])?;
@@ -315,5 +379,5 @@ pub fn parse_smiles(input: &str) -> Result<Graph, Error> {
     if !branches.is_empty() || !rings.is_empty() || pending.is_some() {
         return Err(Error::Input("incomplete SMILES"));
     }
-    p.finish()
+    p.finish(input)
 }

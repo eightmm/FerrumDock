@@ -2,108 +2,261 @@ use super::{
     scoring, HydrogenAddition, NativeAtom, NativeAtomId, NativeLigandError as Error, NativeProfile,
     PreparedLigandSystem, SourceBondPerception, TorsionCounts,
 };
-use crate::gateway::{touches_triple_bond, AtomId, AtomValence, DeclaredBondOrder, SdfRecord};
+use crate::gateway::{
+    self, touches_triple_bond, AtomId, AtomOrigin, ChemicalState, DeclaredBondOrder, Isotope,
+    SourceSelection,
+};
 use crate::molecule::{bonded_exclusions, effective_torsions, ordered, rigid_fragments};
 use crate::{Bond, BondOrder, Element};
 use fd_core::{MolecularKinematics, TorsionJoint, Vec3};
 use std::collections::{BTreeMap, VecDeque};
 
-pub(super) struct Graph {
-    pub atoms: Vec<NativeAtom>,
+#[derive(Clone, Debug)]
+pub(crate) struct Graph<A = NativeAtom> {
+    pub atoms: Vec<A>,
     pub bonds: Vec<Bond>,
     pub adj: Vec<Vec<(usize, usize)>>,
     pub missing_hydrogens: Vec<u8>,
     pub hybrid: Vec<Hybrid>,
     pub delocalized_nitrogen: Vec<bool>,
     pub aromatic_donor: Vec<bool>,
-    pub declared_valence: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum Hybrid {
+pub(crate) enum Hybrid {
     Linear,
     Planar,
     Tetrahedral,
 }
 
-impl Graph {
-    pub(super) fn from_record(record: &SdfRecord, valences: &[AtomValence]) -> Result<Self, Error> {
-        let mut atoms = Vec::with_capacity(record.atoms.len());
-        let mut declared_valence = Vec::with_capacity(record.atoms.len());
-        for (atom, valence) in record.atoms.iter().zip(valences) {
-            let id = AtomId(atom.number);
-            if !atom.position.is_finite() || atom.position.norm_sq() > 1.0e12 {
+#[derive(Clone, Debug)]
+pub(crate) struct TopologyAtom {
+    pub id: AtomId,
+    pub element: Element,
+    pub formal_charge: i8,
+    pub isotope: Isotope,
+    declared_valence: u8,
+    bracket_hydrogens: Option<u8>,
+}
+
+impl Graph<TopologyAtom> {
+    pub(crate) fn from_state<P>(
+        state: &ChemicalState<P>,
+        addition: HydrogenAddition,
+        ring: Option<&[bool]>,
+    ) -> Result<(Self, Vec<SourceBondPerception>), Error> {
+        if state.atoms.is_empty()
+            || state.atoms.len() > super::MAX_SOURCE_ATOMS
+            || state.bonds.len() > super::MAX_SOURCE_BONDS
+        {
+            return Err(Error::Limit(
+                "native source atom or bond count outside bounds",
+            ));
+        }
+        let rejected = |line, reason| match state.provenance.selection {
+            SourceSelection::SdfRecord(record) => {
+                Error::Admission(gateway::NativeLigandError::Rejected {
+                    record,
+                    line,
+                    reason,
+                })
+            }
+            _ => Error::Source(reason),
+        };
+        let mut atoms = Vec::with_capacity(state.atoms.len());
+        let mut valences = Vec::with_capacity(state.atoms.len());
+        for (i, atom) in state.atoms.iter().enumerate() {
+            if atom.id != AtomId(i + 1) {
+                return Err(Error::Limit(
+                    "source atom IDs must be contiguous in source order",
+                ));
+            }
+            let (declared_valence, bracket_hydrogens) = match atom.origin {
+                AtomOrigin::Sdf {
+                    declared_valence, ..
+                } => (declared_valence, None),
+                AtomOrigin::Smiles {
+                    bracket_hydrogens, ..
+                } => (0, bracket_hydrogens),
+                _ => return Err(Error::Limit("expected complete ligand source declarations")),
+            };
+            let formal_charge = *atom
+                .formal_charge
+                .known()
+                .ok_or(Error::Atom(atom.id, "unknown formal charge"))?;
+            let symbol = atom
+                .element
+                .known()
+                .ok_or(Error::Atom(atom.id, "unknown element"))?;
+            if atom.radical.known() != Some(&gateway::Radical::Absent) {
                 return Err(Error::Atom(
-                    id,
+                    atom.id,
+                    "unsupported or undeclared radical state",
+                ));
+            }
+            let valence = gateway::atom_valence(atom.id, symbol, formal_charge)
+                .map_err(|reason| rejected(atom.source_line, reason))?;
+            atoms.push(TopologyAtom {
+                id: atom.id,
+                element: valence.element,
+                formal_charge,
+                isotope: *atom
+                    .isotope
+                    .known()
+                    .ok_or(Error::Atom(atom.id, "unknown isotope state"))?,
+                bracket_hydrogens,
+                declared_valence,
+            });
+            valences.push(valence);
+        }
+        let n = atoms.len();
+        let mut bonds = Vec::with_capacity(state.bonds.len());
+        let mut adj = vec![Vec::new(); n];
+        let mut orders = Vec::with_capacity(state.bonds.len());
+        for (e, bond) in state.bonds.iter().enumerate() {
+            let (a, b) = (bond.first.0, bond.second.0);
+            if a == 0 || b == 0 || a > n || b > n || a == b {
+                return Err(Error::Limit("invalid ligand source bond endpoints"));
+            }
+            let (a, b) = (a - 1, b - 1);
+            if adj[a].iter().any(|&(j, _)| j == b) {
+                return Err(Error::Limit("duplicate ligand source bond"));
+            }
+            let order = *bond.order.known().ok_or(Error::Bond(
+                bond.first,
+                bond.second,
+                "unknown bond order",
+            ))?;
+            orders.push(order);
+            bonds.push(Bond {
+                atom_a: a,
+                atom_b: b,
+                order: match order {
+                    DeclaredBondOrder::Single => BondOrder::Single,
+                    DeclaredBondOrder::Double => BondOrder::Double,
+                    DeclaredBondOrder::Triple => BondOrder::Triple,
+                    DeclaredBondOrder::Aromatic => BondOrder::Aromatic,
+                },
+                aromatic: false,
+                rotatable: false,
+            });
+            adj[a].push((b, e));
+            adj[b].push((a, e));
+        }
+        for row in &mut adj {
+            row.sort_unstable();
+        }
+        let classified;
+        let ring = match ring {
+            Some(ring) => ring,
+            None => {
+                classified = gateway::classify(&adj, bonds.len());
+                if classified.components != 1 {
+                    return Err(Error::Limit("expected one connected ligand component"));
+                }
+                &classified.bond_in_ring
+            }
+        };
+        let mut g = Self {
+            atoms,
+            bonds,
+            adj,
+            missing_hydrogens: vec![0; n],
+            hybrid: vec![Hybrid::Tetrahedral; n],
+            delocalized_nitrogen: vec![false; n],
+            aromatic_donor: vec![false; n],
+        };
+        let perception = g.perceive(ring, &orders)?;
+        for (i, (source, valence)) in state.atoms.iter().zip(valences).enumerate() {
+            let aromatic = g.adj[i].iter().any(|&(_, e)| perception[e].aromatic);
+            let used: usize = g.adj[i]
+                .iter()
+                .map(|&(_, e)| match g.bonds[e].order {
+                    BondOrder::Single | BondOrder::Aromatic => 1,
+                    BondOrder::Double => 2,
+                    BondOrder::Triple => 3,
+                })
+                .sum::<usize>()
+                + usize::from(aromatic && !g.aromatic_donor[i]);
+            let atom = &g.atoms[i];
+            let deficit = valence
+                .hydrogen_deficit(
+                    atom.id,
+                    atom.declared_valence,
+                    used,
+                    addition == HydrogenAddition::CompleteValence,
+                )
+                .map_err(|reason| rejected(source.source_line, reason))?;
+            if atom.bracket_hydrogens.is_some_and(|h| h != deficit) {
+                return Err(Error::Atom(
+                    atom.id,
+                    "bracket hydrogen count conflicts with closed-shell valence",
+                ));
+            }
+            if matches!(source.origin, AtomOrigin::Smiles { aromatic: true, .. }) && !aromatic {
+                return Err(Error::Atom(
+                    atom.id,
+                    "aromatic atom outside a supported aromatic circuit",
+                ));
+            }
+            g.missing_hydrogens[i] = deficit;
+        }
+        Ok((g, perception))
+    }
+
+    pub(crate) fn with_positions(&self, positions: &[Vec3]) -> Result<Graph, Error> {
+        if positions.len() != self.atoms.len() {
+            return Err(Error::Limit("coordinates and source atom counts differ"));
+        }
+        let mut atoms = Vec::with_capacity(self.atoms.len());
+        for (atom, &position) in self.atoms.iter().zip(positions) {
+            if !position.is_finite() || position.norm_sq() > 1.0e12 {
+                return Err(Error::Atom(
+                    atom.id,
                     "coordinates outside the native finite-coordinate domain",
                 ));
             }
             atoms.push(NativeAtom {
-                id: NativeAtomId::Source(id),
-                element: valence.element,
-                position_angstrom: atom.position,
+                id: NativeAtomId::Source(atom.id),
+                element: atom.element,
+                position_angstrom: position,
                 formal_charge: atom.formal_charge,
                 isotope: atom.isotope,
                 partial_charge_e: f64::NAN,
                 rigid_fragment: 0,
             });
-            declared_valence.push(atom.declared_valence);
         }
-        let mut bonds = Vec::with_capacity(record.bonds.len());
-        for source in &record.bonds {
-            let error = |detail| Error::Bond(AtomId(source.first), AtomId(source.second), detail);
-            let order = match source.order {
-                DeclaredBondOrder::Single => BondOrder::Single,
-                DeclaredBondOrder::Double => BondOrder::Double,
-                DeclaredBondOrder::Triple => BondOrder::Triple,
-                DeclaredBondOrder::Aromatic => BondOrder::Aromatic,
-            };
-            let (a, b) = (source.first - 1, source.second - 1);
-            let distance = (atoms[a].position_angstrom - atoms[b].position_angstrom).norm();
+        for bond in &self.bonds {
+            let distance = (positions[bond.atom_a] - positions[bond.atom_b]).norm();
             if !(0.5..=3.0).contains(&distance) {
-                return Err(error("bond distance outside the native 3D domain"));
+                return Err(self.bond_error(bond, "bond distance outside the native 3D domain"));
             }
-            bonds.push(Bond {
-                atom_a: a,
-                atom_b: b,
-                order,
-                aromatic: false,
-                rotatable: false,
-            });
         }
-        let adj = adjacency(&atoms, &bonds);
-        let n = atoms.len();
-        Ok(Self {
+        Ok(Graph {
             atoms,
-            bonds,
-            adj,
-            declared_valence,
-            missing_hydrogens: vec![0; n],
-            hybrid: vec![Hybrid::Tetrahedral; n],
-            delocalized_nitrogen: vec![false; n],
-            aromatic_donor: vec![false; n],
+            bonds: self.bonds.clone(),
+            adj: self.adj.clone(),
+            missing_hydrogens: self.missing_hydrogens.clone(),
+            hybrid: self.hybrid.clone(),
+            delocalized_nitrogen: self.delocalized_nitrogen.clone(),
+            aromatic_donor: self.aromatic_donor.clone(),
         })
     }
 
-    pub(super) fn perceive(
+    fn perceive(
         &mut self,
-        record: &SdfRecord,
         ring: &[bool],
-        valences: &[AtomValence],
-        addition: HydrogenAddition,
+        orders: &[DeclaredBondOrder],
     ) -> Result<Vec<SourceBondPerception>, Error> {
         if self.atoms.iter().all(|atom| atom.element != Element::C) {
             return Err(Error::Atom(
-                source_id(&self.atoms[0]),
+                self.atoms[0].id,
                 "native ligand must contain carbon",
             ));
         }
         for (i, atom) in self.atoms.iter().enumerate() {
             if self.adj[i].len() > 4 {
-                return Err(Error::Atom(
-                    source_id(atom),
-                    "unsupported coordination number",
-                ));
+                return Err(Error::Atom(atom.id, "unsupported coordination number"));
             }
         }
         let aromatic = self.aromaticity(ring)?;
@@ -171,7 +324,7 @@ impl Graph {
                 conjugated_single,
             });
         }
-        let incident_orders = |i: usize| self.adj[i].iter().map(|&(_, e)| record.bonds[e].order);
+        let incident_orders = |i: usize| self.adj[i].iter().map(|&(_, e)| orders[e]);
         for (bond, perceived) in self.bonds.iter_mut().zip(&perception) {
             let (a, b) = (bond.atom_a, bond.atom_b);
             bond.rotatable = bond.order == BondOrder::Single
@@ -182,8 +335,7 @@ impl Graph {
                 && heavy_degree[b] > 1
                 && !touches_triple_bond(incident_orders(a).chain(incident_orders(b)));
         }
-        for (i, (source, &valence)) in record.atoms.iter().zip(valences).enumerate() {
-            let aromatic = aromatic_atoms[i];
+        for (i, &aromatic) in aromatic_atoms.iter().enumerate() {
             // A neutral amine lone pair can conjugate across an amide bond
             // or directly into an aromatic system (e.g. 2-aminopyridine).
             self.delocalized_nitrogen[i] = self.atoms[i].element == Element::N
@@ -201,7 +353,7 @@ impl Graph {
                 .collect();
             if multiple.len() > 1 || (aromatic && !multiple.is_empty()) {
                 return Err(Error::Atom(
-                    source_id(&self.atoms[i]),
+                    self.atoms[i].id,
                     "unsupported cumulated or exocyclic aromatic multiple bond",
                 ));
             }
@@ -211,38 +363,12 @@ impl Graph {
                 _ if aromatic || self.delocalized_nitrogen[i] => Hybrid::Planar,
                 _ => Hybrid::Tetrahedral,
             };
-            let used: u8 = self.adj[i]
-                .iter()
-                .map(|&(_, e)| match self.bonds[e].order {
-                    BondOrder::Single | BondOrder::Aromatic => 1,
-                    BondOrder::Double => 2,
-                    BondOrder::Triple => 3,
-                })
-                .sum::<u8>()
-                + u8::from(aromatic && !self.aromatic_donor[i]);
-            self.missing_hydrogens[i] = valence
-                .hydrogen_deficit(
-                    source,
-                    usize::from(used),
-                    addition == HydrogenAddition::CompleteValence,
-                )
-                .map_err(|reason| {
-                    Error::Admission(crate::gateway::NativeLigandError::Rejected {
-                        record: record.ordinal,
-                        line: source.line,
-                        reason,
-                    })
-                })?;
         }
         Ok(perception)
     }
 
     fn bond_error(&self, bond: &Bond, why: &'static str) -> Error {
-        Error::Bond(
-            source_id(&self.atoms[bond.atom_a]),
-            source_id(&self.atoms[bond.atom_b]),
-            why,
-        )
+        Error::Bond(self.atoms[bond.atom_a].id, self.atoms[bond.atom_b].id, why)
     }
 
     fn hindered_axis(&self, a: usize, b: usize, aromatic: &[bool]) -> bool {
@@ -283,7 +409,10 @@ impl Graph {
                 (Element::C, 0) | (Element::N, 1) if cyclic_pi => 1,
                 (Element::N, 0) if doubles == 1 => 1,
                 (Element::N, 0)
-                    if aromatic && edges.len() == 2 && self.declared_valence[i] != 3 =>
+                    if aromatic
+                        && edges.len() == 2
+                        && atom.declared_valence != 3
+                        && atom.bracket_hydrogens != Some(1) =>
                 {
                     1
                 }
@@ -323,7 +452,7 @@ impl Graph {
             needed[i] = electrons[i] == 1 && double_count == 0;
             if double_count > 1 || (double_count > 0 && self.aromatic_donor[i]) {
                 return Err(Error::Atom(
-                    source_id(&self.atoms[i]),
+                    self.atoms[i].id,
                     "inconsistent aromatic valence",
                 ));
             }
@@ -364,7 +493,9 @@ impl Graph {
         needed[i] = true;
         false
     }
+}
 
+impl Graph {
     pub(super) fn into_prepared(
         mut self,
         profile: NativeProfile,
@@ -467,7 +598,7 @@ impl Graph {
 }
 
 struct RingCircuits<'g> {
-    graph: &'g Graph,
+    graph: &'g Graph<TopologyAtom>,
     ring: &'g [bool],
     electrons: &'g [u8],
     aromatic: &'g mut [bool],

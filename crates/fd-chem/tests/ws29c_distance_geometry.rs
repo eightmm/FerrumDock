@@ -38,14 +38,12 @@ fn source_order_expanded_hydrogens_and_valence() {
         );
     }
     for (s, n) in [
-        ("B", 4),
-        ("P", 4),
-        ("S", 3),
-        ("I", 2),
+        ("CS", 6),
+        ("CI", 5),
         ("C#N", 3),
-        ("[OH-]", 2),
-        ("[NH4+]", 5),
-        ("[2H]O[2H]", 3),
+        ("C[O-]", 5),
+        ("C[NH3+]", 8),
+        ("[2H]OC", 6),
     ] {
         assert_eq!(parse_smiles(s).unwrap().atoms().len(), n, "{s}");
     }
@@ -88,6 +86,17 @@ fn rejects_unsupported_state_and_malformed_grammar() {
         "*",
         "[C;H3]",
         "[Fe]",
+        "CB",
+        "CP",
+        "S",
+        "I",
+        "[Cl-]",
+        "[OH-]",
+        "[NH4+]",
+        "[2H]O[2H]",
+        "[CH2-]C",
+        "C[OH2+]",
+        "C[NH-]",
         "[C",
         "[CH3]",
         "C1CC",
@@ -400,18 +409,19 @@ fn budgets_report_shortfall_duplicates_and_zero_success() {
         ),
         Err(Error::NoConformers { attempted: 0, .. })
     ));
-    let g = parse_smiles("[Cl-]").unwrap();
+    let g = parse_smiles("C1CCCCCCC1").unwrap();
     assert!(matches!(
         embed(
             &g,
             EmbedOptions {
-                max_attempts: 2,
+                seed: 2,
+                max_attempts: 1,
                 ..Default::default()
             }
         ),
         Err(Error::NoConformers {
-            attempted: 2,
-            rejected: Rejections { metric: 2, .. }
+            attempted: 1,
+            rejected: Rejections { geometry: 1, .. }
         })
     ));
     assert!(embed(
@@ -485,4 +495,249 @@ fn conjugated_carbonyl_and_terminal_alkene_keep_stereogenic_ez_labels() {
     let cis = parse_smiles(r"C\C=C/C(=O)O").unwrap();
     assert_eq!(cis.stereo().double_bonds[0].stereo, BondStereo::Cis);
     assert!(parse_smiles("C/C=C").is_err());
+}
+
+#[test]
+fn unassigned_tetrahedron_with_stereo_distinct_branches_is_rejected() {
+    // The configurations at C2 and C4 leave C3 unresolved between xylitol
+    // and ribitol. Its two CH(OH)CH2OH arms have identical connectivity.
+    let cases = [
+        "OC[C@H](O)C(O)[C@H](O)CO",
+        "F[C@H](Cl)CC(O)C[C@H](Cl)F",
+        r"C/C=C/C(O)/C=C\C",
+    ];
+    for smiles in cases {
+        assert_eq!(
+            parse_smiles(smiles).unwrap_err(),
+            Error::Input("unresolved tetrahedral substituent stereochemistry"),
+            "{smiles}"
+        );
+    }
+}
+
+#[test]
+fn achiral_branches_and_symmetry_outside_stereo_are_preserved() {
+    for smiles in ["CC(C)O", "F[C@H](Cl)CCO", "F[C@H](Cl)CC(C)C", r"C/C=C/CC"] {
+        assert!(parse_smiles(smiles).is_ok(), "{smiles}");
+    }
+}
+
+#[test]
+fn central_double_bond_with_stereo_distinct_arms_fails_closed() {
+    let unspecified = r"C/C=C/C(=C(F)Cl)/C=C\C";
+    assert_eq!(
+        parse_smiles(unspecified).unwrap_err(),
+        Error::Input("unresolved alkene substituent stereochemistry")
+    );
+    let terminal = parse_smiles(r"C/C=C/C(=C)/C=C\C").unwrap();
+    assert_eq!(terminal.stereo().double_bonds.len(), 2);
+}
+
+#[test]
+fn early_explicit_hydrogen_keeps_its_ctfile_parity_slot() {
+    let early_h = "halomethane
+     FerrumDock     2D
+
+  0  0  0  0  0  0            999 V3000
+M  V30 BEGIN CTAB
+M  V30 COUNTS 5 4 0 0 1
+M  V30 BEGIN ATOM
+M  V30 1 H 0 -1 0 0
+M  V30 2 F 1 0 0 0
+M  V30 3 C 0 0 0 0 CFG=1
+M  V30 4 Cl 0 1 0 0
+M  V30 5 Br -1 0 0 0
+M  V30 END ATOM
+M  V30 BEGIN BOND
+M  V30 1 1 3 1
+M  V30 2 1 3 2 CFG=1
+M  V30 3 1 3 4
+M  V30 4 1 3 5
+M  V30 END BOND
+M  V30 END CTAB
+M  END
+$$$$
+";
+    let graph = parse_sdf_2d(early_h.as_bytes()).unwrap();
+    let center = &graph.stereo().tetrahedral_centers[0];
+    assert_eq!(center.neighbors, [0, 1, 3, 4]);
+    assert_eq!(center.parity, ChiralParity::Cw);
+    let e = embed(&graph, EmbedOptions::default()).unwrap();
+    assert!(determinant(&e.conformers[0].coordinates, [0, 1, 3, 4]) < 0.);
+    for bad in [
+        early_h.replace("0 0 CFG=1", "0 0 CFG=2"),
+        early_h.replace(
+            "1 1 3 1\nM  V30 2 1 3 2 CFG=1",
+            "1 1 3 2 CFG=1\nM  V30 2 1 3 1",
+        ),
+    ] {
+        assert!(parse_sdf_2d(bad.as_bytes()).is_err());
+    }
+}
+
+#[test]
+fn benzene_declarations_share_perceived_geometry_and_preparation() {
+    use fd_chem::gateway::Declared;
+    use fd_chem::native_ligand::NativeProfile;
+    use fd_scoring::ad4::Ad4AtomType;
+
+    let base = parse_smiles("c1ccccc1").unwrap();
+    let kekule = parse_smiles("C1=CC=CC=C1").unwrap();
+    let bounds = distance_bounds(&base).unwrap();
+    let sdf = "benzene
+     FerrumDock     2D
+
+  0  0  0  0  0  0            999 V3000
+M  V30 BEGIN CTAB
+M  V30 COUNTS 6 6 0 0 0
+M  V30 BEGIN ATOM
+M  V30 1 C 1 0 0 0
+M  V30 2 C 0.5 0.866 0 0
+M  V30 3 C -0.5 0.866 0 0
+M  V30 4 C -1 0 0 0
+M  V30 5 C -0.5 -0.866 0 0
+M  V30 6 C 0.5 -0.866 0 0
+M  V30 END ATOM
+M  V30 BEGIN BOND
+M  V30 1 4 1 2
+M  V30 2 4 2 3
+M  V30 3 4 3 4
+M  V30 4 4 4 5
+M  V30 5 4 5 6
+M  V30 6 4 6 1
+M  V30 END BOND
+M  V30 END CTAB
+M  END
+$$$$
+";
+    let type4 = parse_sdf_2d(sdf.as_bytes()).unwrap();
+    let EmbeddingSource::Sdf(state) = type4.source() else {
+        panic!("lost CTfile source")
+    };
+    assert!(state
+        .bonds
+        .iter()
+        .all(|b| b.order == Declared::Known(Order::Aromatic)));
+    let EmbeddingSource::Smiles { state, .. } = kekule.source() else {
+        panic!("lost SMILES source")
+    };
+    assert_eq!(
+        state
+            .bonds
+            .iter()
+            .filter(|b| b.order == Declared::Known(Order::Double))
+            .count(),
+        3
+    );
+    for graph in [&base, &kekule, &type4] {
+        assert_eq!(graph.atoms(), base.atoms());
+        assert!(graph.stereo().double_bonds.is_empty());
+        assert_eq!(graph.perception().len(), 6);
+        assert!(graph.perception().iter().all(|b| b.aromatic && b.ring));
+        let current = distance_bounds(graph).unwrap();
+        for i in 0..graph.atoms().len() {
+            for j in 0..i {
+                assert_eq!(current.interval(i, j), bounds.interval(i, j));
+            }
+        }
+        let ensemble = embed(graph, EmbedOptions::default()).unwrap();
+        let prep = ensemble.conformers[0]
+            .prepare(graph, NativeProfile::Ad4)
+            .unwrap();
+        let sites = prep.prepared.ad4_sites().unwrap();
+        assert_eq!(sites.len(), 6);
+        assert!(sites
+            .iter()
+            .all(|s| s.atom_type == Ad4AtomType::A && s.charge.abs() < 1e-12));
+        assert_eq!(prep.prepared.torsions().active, 0);
+    }
+}
+
+#[test]
+fn nitrile_and_alkyne_conformers_retain_native_ad4_sites_and_rotors() {
+    use fd_chem::native_ligand::{NativeProfile, PartialChargeModel};
+    use fd_scoring::ad4::Ad4AtomType::{C, NA};
+
+    // United-atom references from RDKit 2026.09.3 / Meeko 0.8.0, source order.
+    let nitrile = [
+        0.020009353931264,
+        0.116514811597309,
+        0.061834240590865,
+        -0.198358406119438,
+    ];
+    let alkyne = [
+        0.004731850751379,
+        0.009558407223066,
+        0.089043508342666,
+        -0.103333766317111,
+        -0.103333766317111,
+        0.089043508342666,
+        0.009558407223066,
+        0.004731850751379,
+    ];
+    for (smiles, types, charges, axes) in [
+        ("CCC#N", &[C, C, C, NA][..], &nitrile[..], &[][..]),
+        ("CCCC#CCCC", &[C; 8][..], &alkyne[..], &[[1, 2], [5, 6]][..]),
+    ] {
+        let graph = parse_smiles(smiles).unwrap();
+        let ensemble = embed(&graph, EmbedOptions::default()).unwrap();
+        let prep = ensemble.conformers[0]
+            .prepare(&graph, NativeProfile::Ad4)
+            .unwrap();
+        assert_eq!(prep.charges.model, PartialChargeModel::RdkitGasteiger12V1);
+        let sites = prep.prepared.ad4_sites().unwrap();
+        assert_eq!(sites.len(), types.len());
+        for ((site, ty), q) in sites.iter().zip(types).zip(charges) {
+            assert_eq!(site.atom_type, *ty);
+            assert!((site.charge - q).abs() < 1e-12, "{smiles}: {site:?} vs {q}");
+        }
+        let mut joints: Vec<_> = prep
+            .prepared
+            .kinematics()
+            .joints()
+            .iter()
+            .map(|j| {
+                let mut ends = [j.parent_atom, j.child_atom];
+                ends.sort_unstable();
+                ends
+            })
+            .collect();
+        joints.sort_unstable();
+        assert_eq!(joints, axes);
+        let torsions = prep.prepared.torsions();
+        assert_eq!(
+            (torsions.active, torsions.torsdof),
+            (axes.len(), axes.len())
+        );
+    }
+}
+
+#[test]
+fn handoff_validates_graph_identity_and_conformer_coordinates() {
+    use fd_chem::native_ligand::NativeProfile;
+    let original = parse_smiles("F[C@H](Cl)Br").unwrap();
+    let opposite = parse_smiles("F[C@@H](Cl)Br").unwrap();
+    assert_eq!(original.atoms(), opposite.atoms());
+    let mut ensemble = embed(&original, EmbedOptions::default()).unwrap();
+    let conformer = &mut ensemble.conformers[0];
+    assert!(matches!(
+        conformer.prepare(&opposite, NativeProfile::Vina),
+        Err(Error::Input(_))
+    ));
+    for atom in &mut conformer.coordinates {
+        atom.x = -atom.x;
+    }
+    assert!(matches!(
+        conformer.prepare(&original, NativeProfile::Vina),
+        Err(Error::Geometry(_))
+    ));
+}
+
+#[test]
+fn isotope_stereo_uses_native_default_mass_equivalence() {
+    assert!(parse_smiles("[1H][C@H](F)Cl").is_err());
+    let graph = parse_smiles("[2H][C@H](F)Cl").unwrap();
+    assert_eq!(graph.atoms()[0].isotope, Some(2));
+    assert_eq!(graph.stereo().tetrahedral_centers.len(), 1);
+    assert!(parse_smiles("[2H]C(F)Cl").is_err());
 }

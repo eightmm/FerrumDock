@@ -1,5 +1,6 @@
 use super::{Error, Graph, MAX_DG_ATOMS};
 use crate::gateway::DeclaredBondOrder as Order;
+use crate::native_ligand::Hybrid;
 use crate::stereo::BondStereo;
 
 /// Symmetric pair-distance intervals in angstroms, including a zero diagonal.
@@ -90,12 +91,10 @@ impl DistanceBounds {
 fn radii(element: &str) -> (f64, f64) {
     match element {
         "H" => (0.31, 1.20),
-        "B" => (0.84, 1.92),
         "C" => (0.76, 1.70),
         "N" => (0.71, 1.55),
         "O" => (0.66, 1.52),
         "F" => (0.57, 1.47),
-        "P" => (1.07, 1.80),
         "S" => (1.05, 1.80),
         "Cl" => (1.02, 1.75),
         "Br" => (1.20, 1.85),
@@ -117,41 +116,33 @@ fn length(g: &Graph, a: usize, b: usize, order: Order) -> f64 {
 }
 
 impl Graph {
-    fn unsaturated(&self, i: usize) -> bool {
-        self.adj[i].iter().any(|e| e.1 != Order::Single)
+    fn hybrid(&self, i: usize) -> Hybrid {
+        self.topology
+            .hybrid
+            .get(i)
+            .copied()
+            .unwrap_or(Hybrid::Tetrahedral)
     }
-    fn amide(&self, a: usize, b: usize) -> bool {
-        self.atoms[a].element == "N"
-            && self.atoms[b].element == "C"
-            && self.adj[b]
-                .iter()
-                .any(|&(j, o)| o == Order::Double && self.atoms[j].element == "O")
-    }
-    pub(super) fn planar_link(&self, a: usize, b: usize, o: Order) -> bool {
+
+    pub(super) fn planar_link(&self, edge: usize) -> bool {
+        let super::Edge { a, b, order } = self.bonds[edge];
         let alkene_end = |i: usize| {
             self.atoms[i].element == "C"
                 && self.adj[i]
                     .iter()
                     .any(|&(j, order)| order == Order::Double && self.atoms[j].element == "C")
         };
-        matches!(o, Order::Aromatic | Order::Double)
-            || self.amide(a, b)
-            || self.amide(b, a)
-            || (o == Order::Single && alkene_end(a) && alkene_end(b))
+        matches!(order, Order::Aromatic | Order::Double)
+            || self.perception().get(edge).is_some_and(|p| p.amide)
+            || (order == Order::Single && alkene_end(a) && alkene_end(b))
     }
     pub(super) fn trigonal(&self, i: usize) -> bool {
-        self.adj[i].len() == 3
-            && (self.unsaturated(i)
-                || self.atoms[i].element == "B"
-                || (self.atoms[i].element == "C" && self.atoms[i].formal_charge == 1)
-                || self.adj[i].iter().any(|e| self.amide(i, e.0)))
+        self.adj[i].len() == 3 && self.hybrid(i) == Hybrid::Planar
     }
     fn angle(&self, i: usize) -> f64 {
-        if self.adj[i].iter().any(|e| e.1 == Order::Triple)
-            || self.adj[i].iter().filter(|e| e.1 == Order::Double).count() == 2
-        {
+        if self.hybrid(i) == Hybrid::Linear {
             180.0
-        } else if self.trigonal(i) || self.atoms[i].aromatic {
+        } else if self.hybrid(i) == Hybrid::Planar {
             120.0
         } else {
             match self.atoms[i].element {
@@ -219,7 +210,7 @@ pub fn distance_bounds(g: &Graph) -> Result<DistanceBounds, Error> {
             }
         }
     }
-    for e in &g.bonds {
+    for (edge, e) in g.bonds.iter().enumerate() {
         let (a, b) = (e.a, e.b);
         let stereo = g
             .stereo
@@ -238,7 +229,7 @@ pub fn distance_bounds(g: &Graph) -> Result<DistanceBounds, Error> {
         } else {
             None
         };
-        let ring = g.hops(a, None, Some((a, b)), false)[b] != usize::MAX;
+        let ring = g.perception().get(edge).is_some_and(|p| p.ring);
         for &(i, oi) in &g.adj[a] {
             for &(j, oj) in &g.adj[b] {
                 if i == b || j == a || hops[i][j] != 3 {
@@ -263,8 +254,8 @@ pub fn distance_bounds(g: &Graph) -> Result<DistanceBounds, Error> {
                     }
                 } else if !ring
                     && e.order == Order::Single
-                    && !g.unsaturated(a)
-                    && !g.unsaturated(b)
+                    && g.hybrid(a) == Hybrid::Tetrahedral
+                    && g.hybrid(b) == Hybrid::Tetrahedral
                 {
                     (-1.0, 0.85) // allow staggered minima, exclude close syn-eclipsed contacts
                 } else {
