@@ -24,6 +24,7 @@ struct Fixture {
     mobile: Vec<usize>,
     environment: Vec<TypedSite>,
     bonds: Vec<(usize, usize)>,
+    strain_pairs: Vec<(usize, usize)>,
     path: Vec<usize>,
     modes: Vec<RotamerMode>,
 }
@@ -35,6 +36,7 @@ impl Fixture {
             mobile_atoms: &self.mobile,
             environment: &self.environment,
             bonds: &self.bonds,
+            strain_pairs: &self.strain_pairs,
             chi_path: &self.path,
         }
     }
@@ -116,9 +118,28 @@ fn fixture(residue: &str) -> Fixture {
     }
     let c = attach(1, CP, -0.59, -1.28, -0.55);
     attach(c, OA, -1.76, -1.50, -0.81);
+    // Distances from CB for this synthetic fixture; the fixed sites are
+    // N, CA, CB, backbone C and O. All mobile/fixed paths pass through CB.
+    let depths: &[usize] = match residue {
+        "SER" => &[1],
+        "VAL" => &[1, 1],
+        "ASP" => &[1, 2, 2],
+        "GLU" => &[1, 2, 3, 3],
+        "LYS" => &[1, 2, 3, 4],
+        _ => unreachable!(),
+    };
+    let mut strain_pairs = Vec::new();
+    for (i, depth) in (3..c).zip(depths) {
+        for (j, fixed_depth) in [(0, 2), (1, 1), (2, 0), (c, 2), (c + 1, 3)] {
+            if depth + fixed_depth > 3 {
+                strain_pairs.push((i, j));
+            }
+        }
+    }
     Fixture {
         receptor,
         mobile: (3..c).collect(),
+        strain_pairs,
         path,
         bonds,
         modes,
@@ -233,6 +254,7 @@ fn absolute_chi_pair_membership_and_statistical_energy_have_independent_referenc
         let input = SidechainInput {
             receptor: &receptor,
             mobile_atoms: &[3, 4],
+            strain_pairs: &[(4, 0)],
             environment: &ligand,
             bonds: &[(0, 1), (1, 2), (2, 3), (3, 4)],
             chi_path: &[0, 1, 2, 3],
@@ -246,9 +268,10 @@ fn absolute_chi_pair_membership_and_statistical_energy_have_independent_referenc
             mobile.position.z = 0.;
             let profile = profile_for(id);
             interaction += profile.evaluate_pair(&mobile, &ligand[0]).unwrap().energy;
-            // Only 3–0 (variable 1–4) and 4–0 (1–5) survive. 4–1 is a rigid
-            // 1–4, and 3–1, 3–2, 4–2 are within two bonds.
-            strain += profile.evaluate_pair(&mobile, &receptor[0]).unwrap().energy;
+            // Only the 1–5 pair survives chemistry's exclusions.
+            if mobile.atom_index == 4 {
+                strain += profile.evaluate_pair(&mobile, &receptor[0]).unwrap().energy;
+            }
         }
         close(result.energy.interaction, interaction, 5e-14, name);
         close(result.energy.strain, strain, 5e-14, name);
@@ -336,6 +359,17 @@ fn invalid_inputs_fail_closed() {
     f.receptor.push(site(80, ScorerSiteType::SP, 2.8, 1.2, 2.5));
     f.bonds.push((3, anchor));
     assert!(f.oracle("vina").is_err());
+    for pairs in [
+        vec![(0, 3)],
+        vec![(3, 3)],
+        vec![(3, usize::MAX)],
+        vec![(usize::MAX, 0)],
+        vec![(3, 0), (3, 0)],
+    ] {
+        let mut f = fixture("SER");
+        f.strain_pairs = pairs;
+        assert!(f.oracle("vina").is_err());
+    }
     for bad_bond in [(1, 0), (2, 2), (3, usize::MAX)] {
         let mut f = fixture("VAL");
         f.bonds.push(bad_bond);

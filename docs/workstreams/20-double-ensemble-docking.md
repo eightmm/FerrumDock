@@ -180,6 +180,12 @@ Use integer quotas/caps, minimum viable starts, all work ledger and deterministi
 
 ## 8. E20-06 — Selective flexible refinement and fixed-parameter physics
 
+The CPU FP64 sidechain oracle evaluates Vina/Vinardo strain on the prepared
+mobile–fixed receptor pairs. Chemistry excludes every 1–2, 1–3 and 1–4 pair
+using the full prepared bond graph. The remaining nonbonded energies vary
+with χ as the distances change. The explicitly scaled rotamer prior supplies
+the only periodic χ potential.
+
 Only after rigid-member baseline and output/validity gates: optional joint optimization of ligand SE(3)/torsions and selected receptor chi, with backbone fixed. Define a new molecular kinematics adapter for receptor side chains (existing receptor `to_kinematics` rejects this); validate residue torsion graph, moving sets, shared atom mapping, exclusions, constraints and gradients, including all receptor intra and inter effects. Use direct evaluation for changed receptor atoms; cached fields only for proven fixed additive interactions. Reset quasi-Newton history across chart/objective changes. Compare against ligand-only direct refinement with equal budget, preserve original if candidate becomes invalid, report failed/refined status, exact pose and receptor identity. Non-additive solvation and moving receptor terms require declared capable evaluator; report unsupported otherwise. Start CPU FP64 oracle/finite differences, then device parity if useful. No silent joint-flex capability, backbone optimization or trained rescoring.
 
 ## 9. E20-07 — GPU grid optimization (profile-driven)

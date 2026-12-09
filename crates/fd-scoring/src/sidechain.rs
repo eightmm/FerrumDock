@@ -27,6 +27,9 @@ pub struct SidechainInput<'a> {
     /// Prepared offsets authorized to move, including off-path side branches
     /// and excluding the stationary CB hinge. Every other receptor site is fixed.
     pub mobile_atoms: &'a [usize],
+    /// Allowed (mobile, fixed) offsets into receptor, supplied by chemistry
+    /// after excluding every prepared 1–2, 1–3 and 1–4 covalent neighbor.
+    pub strain_pairs: &'a [(usize, usize)],
     pub bonds: &'a [(usize, usize)],
     /// Ordered, distinct atoms N, CA, CB, ... . Each sliding quartet defines
     /// one absolute chi, matching the named terminal atom in the rotamer table.
@@ -74,7 +77,7 @@ pub struct SidechainOracle<'a> {
     environment: &'a [TypedSite],
     geometry: MolecularKinematics,
     reference_chis: Vec<f64>,
-    strain_pairs: Vec<(usize, usize)>,
+    strain_pairs: &'a [(usize, usize)],
     modes: Vec<RotamerMode>,
     kt: f64,
 }
@@ -127,49 +130,10 @@ fn absolute_chi(x: &[Vec3], q: &[usize]) -> Result<f64, EvalError> {
     Ok(axis.dot(left.cross(right)).atan2(left.dot(right)))
 }
 
-fn strain_pairs(neighbors: &[Vec<usize>], joints: &[TorsionJoint]) -> Vec<(usize, usize)> {
-    let mobile = &joints[0].moving_atoms;
-    let mut pairs = Vec::new();
-    for &i in mobile {
-        let mut distance = vec![usize::MAX; neighbors.len()];
-        distance[i] = 0;
-        let mut queue = std::collections::VecDeque::from([i]);
-        while let Some(a) = queue.pop_front() {
-            if distance[a] == 3 {
-                break;
-            }
-            for &b in &neighbors[a] {
-                if distance[b] == usize::MAX {
-                    distance[b] = distance[a] + 1;
-                    queue.push_back(b);
-                }
-            }
-        }
-        for (j, depth) in distance.into_iter().enumerate() {
-            if depth <= 2 || mobile.binary_search(&j).is_ok() {
-                continue;
-            }
-            // j is fixed. A chi can change this distance only if it moves i
-            // and j is off that chi's axis. This is topological rigidity.
-            if depth == 3
-                && !joints.iter().any(|chi| {
-                    chi.moving_atoms.binary_search(&i).is_ok()
-                        && j != chi.parent_atom
-                        && j != chi.child_atom
-                })
-            {
-                continue;
-            }
-            pairs.push((i, j));
-        }
-    }
-    pairs
-}
-
 impl<'a> SidechainOracle<'a> {
-    /// Builds the immutable pair list and anchored chi chart for `vina` or
+    /// Validates the prepared pair list and builds the anchored chi chart for `vina` or
     /// `vinardo`. Strain scores mobile sidechain × fixed receptor atom pairs,
-    /// omitting 1–2, 1–3 and rigid 1–4 pairs (variable mobile–mobile pairs
+    /// omitting all 1–2, 1–3 and 1–4 pairs (variable mobile–mobile pairs
     /// within the sidechain are excluded in this baseline).
     ///
     /// The prior uses P = Σ_m w_m exp(8 Σ_k (cos(chi_k - center_mk) - 1)),
@@ -199,6 +163,7 @@ impl<'a> SidechainOracle<'a> {
         let SidechainInput {
             receptor,
             mobile_atoms,
+            strain_pairs,
             environment,
             bonds,
             chi_path,
@@ -242,7 +207,18 @@ impl<'a> SidechainOracle<'a> {
         }
         let pivot = coordinates[chi_path[1]];
         let geometry = MolecularKinematics::new(coordinates, pivot, joints)?;
-        let strain_pairs = strain_pairs(&neighbors, geometry.joints());
+        let mut seen = BTreeSet::new();
+        for &(mobile, fixed) in strain_pairs {
+            if fixed >= receptor.len()
+                || selected.binary_search(&mobile).is_err()
+                || selected.binary_search(&fixed).is_ok()
+                || !seen.insert((mobile, fixed))
+            {
+                return Err(EvalError::InvalidInput(
+                    "invalid or duplicate mobile–fixed strain pair",
+                ));
+            }
+        }
         let sum: f64 = modes.iter().map(|m| m.frequency).sum();
         if !kt.is_finite() || kt < 0.0 || !sum.is_finite() || sum <= 0.0 {
             return Err(EvalError::InvalidInput(
@@ -331,7 +307,7 @@ impl<'a> SidechainOracle<'a> {
                 interaction_grad[i] = interaction_grad[i] + pair.gradient_left;
             }
         }
-        for &(i, j) in &self.strain_pairs {
+        for &(i, j) in self.strain_pairs {
             let pair = self.profile.evaluate_pair(&site(i), &site(j))?;
             strain += pair.energy;
             strain_grad[i] = strain_grad[i] + pair.gradient_left;
