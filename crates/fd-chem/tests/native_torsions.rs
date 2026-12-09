@@ -2,7 +2,11 @@ use fd_chem::gateway::{
     AtomId, NativeLigandError, NativeLigandRejection, NativeTorsionError, NativeTorsions,
     SdfVersion, ValidatedChemicalState, NATIVE_TORSION_POLICY_ID,
 };
-use fd_core::{EvalError, Pose, Vec3};
+use fd_chem::native_ligand::{
+    prepare_sdf_ligand, HydrogenAddition, NativeAtomId, NativeLigandOptions,
+    NativeLigandPreparation, NativeProfile,
+};
+use fd_core::{EvalError, MolecularKinematics, Pose, Vec3};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 
@@ -46,7 +50,7 @@ fn explicit_h(mut atoms: Vec<Atom>, mut bonds: Vec<Edge>) -> (Vec<Atom>, Vec<Edg
             let index = atoms.len();
             atoms.push(Atom {
                 symbol: "H",
-                pos: atoms[parent].pos + Vec3::new(-0.034, h as f64 * 0.29 - 0.2, 1.04),
+                pos: atoms[parent].pos + Vec3::new(-0.034, h as f64 * 0.52 - 0.48, 1.04),
                 charge: 0,
                 valence: 1,
             });
@@ -96,6 +100,43 @@ fn admit(atoms: &[Atom], bonds: &[Edge]) -> Result<ValidatedChemicalState, Nativ
 
 fn geometry(atoms: &[Atom], bonds: &[Edge]) -> NativeTorsions {
     NativeTorsions::from_state(&admit(atoms, bonds).unwrap()).unwrap()
+}
+
+fn prepare_explicit(atoms: &[Atom], bonds: &[Edge]) -> NativeLigandPreparation {
+    prepare_sdf_ligand(
+        sdf(atoms, bonds).as_bytes(),
+        SdfVersion::V3000,
+        NativeLigandOptions {
+            profile: NativeProfile::FerrumS0,
+            hydrogen_addition: HydrogenAddition::ExplicitOnly,
+        },
+    )
+    .unwrap()
+}
+
+fn joint_bonds(
+    kinematics: &MolecularKinematics,
+    atom_id: impl Fn(usize) -> AtomId,
+) -> BTreeSet<[AtomId; 2]> {
+    kinematics
+        .joints()
+        .iter()
+        .map(|joint| {
+            let mut endpoints = [atom_id(joint.parent_atom), atom_id(joint.child_atom)];
+            endpoints.sort_unstable();
+            endpoints
+        })
+        .collect()
+}
+
+fn prepared_joint_bonds(preparation: &NativeLigandPreparation) -> BTreeSet<[AtomId; 2]> {
+    let prepared = preparation.prepared();
+    joint_bonds(prepared.kinematics(), |index| {
+        let NativeAtomId::Source(id) = prepared.atoms()[index].id else {
+            panic!("the explicit fixture supplies every atom");
+        };
+        id
+    })
 }
 
 fn rotors(geometry: &NativeTorsions) -> Vec<(usize, usize)> {
@@ -186,6 +227,90 @@ fn triple_bond_neighbors_and_terminal_polar_hydrogens_stay_rigid() {
             rotors(&geometry(&atoms, &bonds)),
             [(1, 2)],
             "terminal {terminal}"
+        );
+    }
+}
+
+#[test]
+fn prepared_propionitrile_has_zero_torsions() {
+    let mut atoms = vec![heavy("C", 0), heavy("C", 1), heavy("C", 2), heavy("N", 3)];
+    for (atom, position) in atoms.iter_mut().zip([
+        Vec3::new(0.0, 1.4, 0.0),
+        Vec3::new(0.5, 0.0, 0.0),
+        Vec3::new(1.96, 0.0, 0.0),
+        Vec3::new(3.12, 0.0, 0.0),
+    ]) {
+        atom.pos = position;
+    }
+    let (atoms, bonds) = explicit_h(atoms, vec![(0, 1, 1), (1, 2, 1), (2, 3, 3)]);
+    let preparation = prepare_explicit(&atoms, &bonds);
+    let torsions = preparation.prepared().torsions();
+    assert_eq!(torsions.active, 0);
+    assert_eq!(torsions.torsdof, 0);
+    assert_eq!(torsions.vina_effective, 0.0);
+    assert!(prepared_joint_bonds(&preparation).is_empty());
+}
+
+fn oct_4_yne() -> (Vec<Atom>, Vec<Edge>) {
+    let mut atoms: Vec<_> = (0..8).map(|i| heavy("C", i)).collect();
+    for atom in &mut atoms[2..=5] {
+        atom.pos.y = 0.0;
+    }
+    explicit_h(
+        atoms,
+        (0..7)
+            .map(|i| (i, i + 1, if i == 3 { 3 } else { 1 }))
+            .collect(),
+    )
+}
+
+#[test]
+fn prepared_alkyne_excludes_the_bonds_next_to_the_triple_bond() {
+    let (atoms, bonds) = oct_4_yne();
+    assert_eq!(
+        prepared_joint_bonds(&prepare_explicit(&atoms, &bonds)),
+        BTreeSet::from([[AtomId(2), AtomId(3)], [AtomId(6), AtomId(7)]])
+    );
+}
+
+#[test]
+fn prepared_and_a04_joint_bonds_agree_on_shared_cases() {
+    let cyclohexane = (0..6)
+        .map(|i| {
+            let mut atom = heavy("C", i);
+            let angle = i as f64 * std::f64::consts::FRAC_PI_3;
+            atom.pos = Vec3::new(1.5 * angle.cos(), 1.5 * angle.sin(), 0.0);
+            atom
+        })
+        .collect();
+    let mut amide: Vec<_> = ["C", "C", "C", "C", "O", "N"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, symbol)| heavy(symbol, i))
+        .collect();
+    amide[5].pos = amide[3].pos + Vec3::new(-0.35, 1.33, 0.3);
+    let cases = [
+        ("pentane", alkane(5)),
+        (
+            "cyclohexane",
+            explicit_h(cyclohexane, (0..6).map(|i| (i, (i + 1) % 6, 1)).collect()),
+        ),
+        (
+            "butanamide",
+            explicit_h(
+                amide,
+                vec![(0, 1, 1), (1, 2, 1), (2, 3, 1), (3, 4, 2), (3, 5, 1)],
+            ),
+        ),
+        ("oct-4-yne", oct_4_yne()),
+    ];
+    for (name, (atoms, bonds)) in cases {
+        let a04 = geometry(&atoms, &bonds);
+        let preparation = prepare_explicit(&atoms, &bonds);
+        assert_eq!(
+            prepared_joint_bonds(&preparation),
+            joint_bonds(a04.kinematics(), |index| a04.atom_ids()[index]),
+            "{name}"
         );
     }
 }
