@@ -1,0 +1,1583 @@
+{
+  "arms": [
+    "c256-s15",
+    "c64-s60",
+    "c128-s30"
+  ],
+  "bootstrap_draws": 10000,
+  "bootstrap_seed": 20261209,
+  "candidate_audit_archive_sha256": "42bf8b5847fade205b777ec1e9895f7e62fbc85dacea59f8d3c0aa95098d1010",
+  "cohort_sha256": "94c9f756eb41a0fca55cce5b2db9580a8b3b3626b64a6134b027a3a0192df868",
+  "cuda_sweep_archive_sha256": "03871e9f70085e5ee874344a1b5ab1387434b21aabce415b1151bfd063ac3208",
+  "deadline_seconds": 22.773971110989805,
+  "fixed_deadline": {
+    "binary_seal_sha256": [
+      "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366"
+    ],
+    "binding_method": [
+      "physical-minor-and-cuda-uuid"
+    ],
+    "compute_capability": [
+      "12.0"
+    ],
+    "driver": [
+      "595.99.02"
+    ],
+    "ferrumdock_sha256": [
+      "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352"
+    ],
+    "gpu_name": [
+      "NVIDIA GeForce RTX 5070 Ti"
+    ],
+    "invalid_environment_receipts": 0,
+    "memory_mib": [
+      16303
+    ],
+    "panel_manifest_sha256": [
+      "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950"
+    ],
+    "ptx_sha256": [
+      "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5"
+    ],
+    "python": [
+      "3.14.4"
+    ],
+    "shards": [
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "shard": 0,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "3ptb"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "shard": 1,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "3ptb"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "shard": 2,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "10gs"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "shard": 3,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "10gs"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "shard": 4,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1az8"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "shard": 5,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1az8"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "shard": 6,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1c83"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "shard": 7,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1c83"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "shard": 8,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1c86"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "shard": 9,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1c86"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "shard": 10,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1elb"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "shard": 11,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1elb"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "shard": 12,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1epr"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "shard": 13,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1epr"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "shard": 14,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1etr"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "shard": 15,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1etr"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "shard": 16,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1h1p"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "shard": 17,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1h1p"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "shard": 18,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1h1q"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "shard": 19,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1h1q"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "shard": 20,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1hpx"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "shard": 21,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1hpx"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "shard": 22,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1hsg"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "shard": 23,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1hsg"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "shard": 24,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1if7"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "shard": 25,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1if7"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "shard": 26,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1jla"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "shard": 27,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1jla"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "shard": 28,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1k1i"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "shard": 29,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1k1i"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "shard": 30,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1ppc"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "shard": 31,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1ppc"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "shard": 32,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1stp"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "shard": 33,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1stp"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "shard": 34,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1t5z"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "shard": 35,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1t5z"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "shard": 36,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1tlp"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "shard": 37,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1tlp"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "shard": 38,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1v0p"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "shard": 39,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1v0p"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "shard": 40,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1x7j"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "shard": 41,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1x7j"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "shard": 42,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1xow"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "shard": 43,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "1xow"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "shard": 44,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "2p16"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "shard": 45,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "2p16"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          42,
+          43,
+          44,
+          45,
+          46
+        ],
+        "shard": 46,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "4er1"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binary_seal_sha256": "ceaf3a0aa6187240e9a54fb99ec283c39e84928be4092e92514f4c57db136366",
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "panel_manifest_sha256": "ee982275d180db98dace89fe76393a5e2d7a34e430f78e081c46ad9603575950",
+        "ptx_sha256": "6848831bd0997ba315d9e66baedcc7e4654c9c6bf4d42a6e388c73d96d6f03f5",
+        "python": "3.14.4",
+        "seeds": [
+          47,
+          48,
+          49,
+          50,
+          51
+        ],
+        "shard": 47,
+        "source_seal_sha256": "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b",
+        "target": "4er1"
+      }
+    ],
+    "source_seal_sha256": [
+      "16c394d71e9e9e6f2ee9573830c36353b87f88b0a19cdbcf371cf91f98732a0b"
+    ],
+    "valid_environment_receipts": 48
+  },
+  "schema": "fd-snapshot-and-deadline-v1",
+  "seeds": [
+    42,
+    43,
+    44,
+    45,
+    46,
+    47,
+    48,
+    49,
+    50,
+    51
+  ],
+  "snapshot": {
+    "binding_method": [
+      "physical-minor-and-cuda-uuid"
+    ],
+    "compute_capability": [
+      "12.0"
+    ],
+    "driver": [
+      "595.99.02"
+    ],
+    "ferrumdock_sha256": [
+      "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352"
+    ],
+    "gpu_name": [
+      "NVIDIA GeForce RTX 5070 Ti"
+    ],
+    "invalid_environment_receipts": 0,
+    "memory_mib": [
+      16303
+    ],
+    "python": [
+      "3.14.4"
+    ],
+    "shards": [
+      {
+        "allocated_logical_cpus": 1,
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "python": "3.14.4",
+        "shard": 0,
+        "target": "3ptb"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "python": "3.14.4",
+        "shard": 1,
+        "target": "10gs"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "python": "3.14.4",
+        "shard": 2,
+        "target": "1az8"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "python": "3.14.4",
+        "shard": 3,
+        "target": "1c83"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "python": "3.14.4",
+        "shard": 4,
+        "target": "1c86"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "python": "3.14.4",
+        "shard": 5,
+        "target": "1elb"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "python": "3.14.4",
+        "shard": 6,
+        "target": "1epr"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "python": "3.14.4",
+        "shard": 7,
+        "target": "1etr"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "python": "3.14.4",
+        "shard": 8,
+        "target": "1h1p"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "python": "3.14.4",
+        "shard": 9,
+        "target": "1h1q"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "python": "3.14.4",
+        "shard": 10,
+        "target": "1hpx"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "python": "3.14.4",
+        "shard": 11,
+        "target": "1hsg"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "python": "3.14.4",
+        "shard": 12,
+        "target": "1if7"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "python": "3.14.4",
+        "shard": 13,
+        "target": "1jla"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "python": "3.14.4",
+        "shard": 14,
+        "target": "1k1i"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "python": "3.14.4",
+        "shard": 15,
+        "target": "1ppc"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "python": "3.14.4",
+        "shard": 16,
+        "target": "1stp"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "python": "3.14.4",
+        "shard": 17,
+        "target": "1t5z"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "python": "3.14.4",
+        "shard": 18,
+        "target": "1tlp"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "python": "3.14.4",
+        "shard": 19,
+        "target": "1v0p"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "python": "3.14.4",
+        "shard": 20,
+        "target": "1x7j"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "python": "3.14.4",
+        "shard": 21,
+        "target": "1xow"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "python": "3.14.4",
+        "shard": 22,
+        "target": "2p16"
+      },
+      {
+        "allocated_logical_cpus": 1,
+        "binding_method": "physical-minor-and-cuda-uuid",
+        "compute_capability": "12.0",
+        "cpu_models": [
+          "Intel(R) Core(TM) Ultra 7 265KF"
+        ],
+        "driver": "595.99.02",
+        "ferrumdock_sha256": "f0d3ace1f4d51943865ba81b5f854a758fb42a59f26547edce16089ef98f7352",
+        "gpu_name": "NVIDIA GeForce RTX 5070 Ti",
+        "memory_mib": 16303,
+        "python": "3.14.4",
+        "shard": 23,
+        "target": "4er1"
+      }
+    ],
+    "valid_environment_receipts": 24
+  },
+  "targets": [
+    "3ptb",
+    "10gs",
+    "1az8",
+    "1c83",
+    "1c86",
+    "1elb",
+    "1epr",
+    "1etr",
+    "1h1p",
+    "1h1q",
+    "1hpx",
+    "1hsg",
+    "1if7",
+    "1jla",
+    "1k1i",
+    "1ppc",
+    "1stp",
+    "1t5z",
+    "1tlp",
+    "1v0p",
+    "1x7j",
+    "1xow",
+    "2p16",
+    "4er1"
+  ],
+  "vina_archive_sha256": "80788a0d54b360b19327e7273037eb94a2e28db2766d1ce140174ccd2ef947a7"
+}

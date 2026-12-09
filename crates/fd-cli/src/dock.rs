@@ -340,6 +340,7 @@ const RESIDENT_SUFFIX_CHUNK_MAX_STEPS: usize = 32;
 /// diversity snapshots followed by bounded suffix chunks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ResidentChunkSchedule {
+    observe_every_step: bool,
     proposals_per_chain: usize,
     single_chunks: usize,
     suffix_steps: usize,
@@ -350,6 +351,7 @@ impl ResidentChunkSchedule {
     fn new(num_modes: usize, num_chains: usize, proposals_per_chain: usize) -> Self {
         if proposals_per_chain == 0 {
             return Self {
+                observe_every_step: false,
                 proposals_per_chain: 0,
                 single_chunks: 0,
                 suffix_steps: 0,
@@ -361,6 +363,7 @@ impl ResidentChunkSchedule {
         let suffix_steps = proposals_per_chain - single_chunks;
         let suffix_chunks = suffix_steps.div_ceil(RESIDENT_SUFFIX_CHUNK_MAX_STEPS);
         Self {
+            observe_every_step: false,
             proposals_per_chain,
             single_chunks,
             suffix_steps,
@@ -369,7 +372,9 @@ impl ResidentChunkSchedule {
     }
 
     fn len(self) -> usize {
-        if self.proposals_per_chain == 0 {
+        if self.observe_every_step {
+            self.proposals_per_chain + 1
+        } else if self.proposals_per_chain == 0 {
             1
         } else {
             self.single_chunks + self.suffix_chunks
@@ -379,6 +384,9 @@ impl ResidentChunkSchedule {
     fn steps_at(self, round: usize) -> Option<usize> {
         if round >= self.len() {
             return None;
+        }
+        if self.observe_every_step {
+            return Some(usize::from(round > 0));
         }
         if self.proposals_per_chain == 0 {
             return Some(0);
@@ -390,6 +398,22 @@ impl ResidentChunkSchedule {
             let done = suffix_idx * RESIDENT_SUFFIX_CHUNK_MAX_STEPS;
             Some((self.suffix_steps - done).min(RESIDENT_SUFFIX_CHUNK_MAX_STEPS))
         }
+    }
+    /// Original archive admission boundaries, independent of diagnostic launch cadence.
+    fn archive_steps_at(self, round: usize) -> Option<usize> {
+        if !self.observe_every_step {
+            return self.steps_at(round);
+        }
+        if round > self.proposals_per_chain || round == 0 {
+            return None;
+        }
+        if round <= self.single_chunks {
+            return Some(1);
+        }
+        let suffix = round - self.single_chunks;
+        let width = (suffix - 1) % RESIDENT_SUFFIX_CHUNK_MAX_STEPS + 1;
+        (width == RESIDENT_SUFFIX_CHUNK_MAX_STEPS || round == self.proposals_per_chain)
+            .then_some(width)
     }
 }
 
@@ -1961,6 +1985,7 @@ impl PreconditionKind {
 #[derive(Clone, Default)]
 pub(crate) struct SearchOptIns {
     pub(crate) audit_resident_candidates: bool,
+    pub(crate) audit_every_step: bool,
     pub(crate) ferrum_refine: Option<ferrum_refine::Request>,
     pub(crate) parquet_dir: Option<PathBuf>,
     pub(crate) restraints: Option<std::sync::Arc<RestraintsFile>>,
@@ -5473,11 +5498,12 @@ impl PreparedDock {
                 }
             };
 
-            let chunk_schedule = ResidentChunkSchedule::new(
+            let mut chunk_schedule = ResidentChunkSchedule::new(
                 config.num_modes,
                 num_chains,
                 config.proposals_per_chain,
             );
+            chunk_schedule.observe_every_step = lead.cfg.opt_ins.audit_every_step;
             let pivot = lead.system.kinematics.pivot_ref();
 
             let mut task_offset = 0usize;
@@ -5721,24 +5747,36 @@ impl PreparedDock {
                             slot.total_htod_ms += result.htod_ms;
                             slot.total_kernel_ms += result.kernel_ms;
                             slot.total_dtoh_ms += result.dtoh_ms;
-                            let chunk_steps = slot
-                                .sc
-                                .chunk_schedule
-                                .steps_at(round)
-                                .expect("launched round exists in schedule");
-                            let extract_res = extract_resident_chunk_candidates(
-                                slot.sc.tasks,
-                                slot.sc.num_chains,
-                                slot.sc.pivot,
-                                slot.sc.options.feasibility_tolerance,
-                                chunk_steps,
-                                &result.chains,
-                                &mut slot.pools,
-                                &mut slot.bests,
-                                &mut slot.next_ids,
-                                &mut slot.prev_accepts,
-                                &mut slot.prev_best_keys,
-                            );
+                            let schedule = slot.sc.chunk_schedule;
+                            let extract_res = (|| {
+                                if schedule.observe_every_step {
+                                    candidate_audit::observe(
+                                        slot.sc.tasks[0],
+                                        round,
+                                        &result.chains,
+                                        slot.last_result
+                                            .as_ref()
+                                            .map(|last| last.chains.as_slice()),
+                                        slot.sc.options.feasibility_tolerance,
+                                    )?;
+                                }
+                                let Some(chunk_steps) = schedule.archive_steps_at(round) else {
+                                    return Ok(());
+                                };
+                                extract_resident_chunk_candidates(
+                                    slot.sc.tasks,
+                                    slot.sc.num_chains,
+                                    slot.sc.pivot,
+                                    slot.sc.options.feasibility_tolerance,
+                                    chunk_steps,
+                                    &result.chains,
+                                    &mut slot.pools,
+                                    &mut slot.bests,
+                                    &mut slot.next_ids,
+                                    &mut slot.prev_accepts,
+                                    &mut slot.prev_best_keys,
+                                )
+                            })();
                             slot.last_result = Some(result);
                             if let Err(e) = extract_res {
                                 slot.exec_err = Some(exec_err(e));
@@ -7767,6 +7805,7 @@ fn parse_search_opt_ins(
     };
     Ok(SearchOptIns {
         audit_resident_candidates: false,
+        audit_every_step: false,
         ferrum_refine: None,
         parquet_dir: None,
         device_diversity: false,
@@ -7824,6 +7863,7 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
     ];
     let switches = [
         candidate_audit::FLAG,
+        candidate_audit::EVERY_STEP_FLAG,
         "--overwrite",
         "--resident-mc",
         "--resident-csa",
@@ -8145,6 +8185,12 @@ fn parse_dock_args_full(args: &[String]) -> Result<ParsedDockArgs, (u8, String)>
         BudgetValue::Auto,
     )?;
     opt_ins.audit_resident_candidates = flag_set.contains(candidate_audit::FLAG);
+    opt_ins.audit_every_step = flag_set.contains(candidate_audit::EVERY_STEP_FLAG);
+    if opt_ins.audit_every_step && !opt_ins.audit_resident_candidates {
+        return Err(usage_err(
+            "--audit-resident-mc-every-step requires --audit-resident-mc-candidates",
+        ));
+    }
     if opt_ins.audit_resident_candidates
         && !(backend == BackendKind::Cuda
             && flag_set.contains("--resident-mc")
@@ -8405,6 +8451,33 @@ fn build_resident_chunk_options(config: &SearchConfig) -> Result<McChunkOptions,
     })
 }
 
+fn resident_pose_geometry(
+    lead: &PreparedDock,
+    raw: &LocalOptPoseF32,
+) -> Option<(Pose, Vec<Vec3>, Vec<Vec3>)> {
+    let [x, y, z] = raw.translation.map(f64::from);
+    let [w, qx, qy, qz] = raw.orientation.map(f64::from);
+    let pose = Pose {
+        translation: Vec3::new(x, y, z),
+        orientation: UnitQuaternion::new_normalized(w, qx, qy, qz)
+            .ok()?
+            .canonicalize(),
+        torsions: raw
+            .torsions
+            .iter()
+            .map(|&v| wrap_angle_pi(f64::from(v)))
+            .collect::<Result<_, _>>()
+            .ok()?,
+    };
+    let mut coords = vec![Vec3::ZERO; lead.system.kinematics.reference_coords().len()];
+    lead.system.kinematics.apply_pose(&pose, &mut coords).ok()?;
+    if !pose.translation.is_finite() || coords.iter().any(|p| !p.is_finite()) {
+        return None;
+    }
+    let heavy = lead.heavy_indices.iter().map(|&i| coords[i]).collect();
+    Some((pose, coords, heavy))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_resident_chunk_candidates(
     tasks: &[ResidentTask<'_>],
@@ -8438,42 +8511,10 @@ fn extract_resident_chunk_candidates(
                                  total: f32,
                                  proposal_index: usize,
                                  device_feasible: bool| {
-                let offset = Vec3::new(
-                    raw_pose.translation[0] as f64,
-                    raw_pose.translation[1] as f64,
-                    raw_pose.translation[2] as f64,
-                );
-                let Ok(orientation) = UnitQuaternion::new_normalized(
-                    raw_pose.orientation[0] as f64,
-                    raw_pose.orientation[1] as f64,
-                    raw_pose.orientation[2] as f64,
-                    raw_pose.orientation[3] as f64,
-                ) else {
-                    return;
-                };
-                let Ok(torsions) = raw_pose
-                    .torsions
-                    .iter()
-                    .map(|&v| wrap_angle_pi(v as f64))
-                    .collect::<Result<Vec<_>, _>>()
+                let Some((pose, coords, heavy_coords)) = resident_pose_geometry(lead, raw_pose)
                 else {
                     return;
                 };
-                let pose = Pose {
-                    translation: offset,
-                    orientation: orientation.canonicalize(),
-                    torsions,
-                };
-                let mut coords = vec![Vec3::ZERO; lead.system.kinematics.reference_coords().len()];
-                if lead
-                    .system
-                    .kinematics
-                    .apply_pose(&pose, &mut coords)
-                    .is_err()
-                {
-                    return;
-                }
-                let heavy_coords: Vec<_> = lead.heavy_indices.iter().map(|&i| coords[i]).collect();
                 let violation = tcfg.search_box.max_violation(&heavy_coords);
                 let energy = PoseEnergy {
                     intermolecular: inter as f64,
@@ -8482,10 +8523,7 @@ fn extract_resident_chunk_candidates(
                     constraint_penalty: 0.0,
                     search_objective: total as f64,
                 };
-                if !energy.is_finite()
-                    || !offset.is_finite()
-                    || coords.iter().any(|p| !p.is_finite())
-                {
+                if !energy.is_finite() {
                     return;
                 }
                 let candidate = CandidatePose {
@@ -8493,7 +8531,7 @@ fn extract_resident_chunk_candidates(
                     chain_id,
                     proposal_index,
                     pose: Pose {
-                        translation: offset + pivot,
+                        translation: pose.translation + pivot,
                         ..pose
                     },
                     energy,
@@ -11828,6 +11866,28 @@ mod tests {
     }
 
     #[test]
+    fn fine_observation_preserves_coarse_archive_steps() {
+        let mut s = ResidentChunkSchedule::new(9, 128, 30);
+        assert_eq!(
+            (0..s.len())
+                .filter_map(|i| s.archive_steps_at(i))
+                .collect::<Vec<_>>(),
+            vec![1, 1, 28]
+        );
+        s.observe_every_step = true;
+        assert_eq!(s.len(), 31);
+        assert_eq!(s.steps_at(0), Some(0));
+        assert!((1..31).all(|i| s.steps_at(i) == Some(1)));
+        assert_eq!(s.steps_at(31), None);
+        assert_eq!(
+            (0..31)
+                .filter_map(|i| s.archive_steps_at(i).map(|width| (i, width)))
+                .collect::<Vec<_>>(),
+            vec![(1, 1), (2, 1), (30, 28)]
+        );
+    }
+
+    #[test]
     fn candidate_audit_requires_its_bounded_single_seed_resident_configuration() {
         let mut args = base_args(&[
             "--backend",
@@ -11846,9 +11906,11 @@ mod tests {
                 .opt_ins
                 .audit_resident_candidates
         );
+        args.push(candidate_audit::EVERY_STEP_FLAG.to_owned());
+        assert_eq!(parse_dock_args(&args).err().unwrap().0, 2);
         args.push(candidate_audit::FLAG.to_owned());
         let audited = parse_dock_args(&args).unwrap();
-        assert!(audited.opt_ins.audit_resident_candidates);
+        assert!(audited.opt_ins.audit_resident_candidates && audited.opt_ins.audit_every_step);
         let max_torsions = MAX_BFGS_DIMENSION - 6;
         assert_eq!(
             audited.optimizer_for_ligand(max_torsions).unwrap(),
