@@ -448,6 +448,8 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("CPU grid MC + local molecular docking (opt00..opt03): available");
     #[cfg(target_os = "linux")]
     println!("Single-seed dock Parquet: preview-1 and CPU Vina/Vinardo search with --refine-direct rescore --refine-scoring ferrum-s0 (preview-2)");
+    #[cfg(target_os = "linux")]
+    println!("Multi-task screen Parquet preview (screen --parquet-dir): available");
     println!(
         "CUDA grid build and batched local solvers (--backend cuda): {} ({})",
         if cuda.implemented {
@@ -465,6 +467,10 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("Vinardo scoring profile (--scoring vinardo): available");
     println!(
         "FerrumScore S0 (score-complex --scoring ferrum-s0): experimental CPU direct reference and CUDA direct evaluator"
+    );
+    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    println!(
+        "Resident CUDA FerrumScore S0 MC (dock --backend cuda --scoring ferrum-s0 --resident-mc): experimental direct docking"
     );
     println!(
         "FerrumScore S1 partial (score-complex --scoring ferrum-s1 --ferrum-features PATH): experimental CPU direct reference; declared features only, no pi/halogen/metal/torsion terms"
@@ -488,6 +494,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("Resident CUDA LGA (dock --resident-lga): experimental Vina/Vinardo opt00 with seeded Halton starts and direct RMSD");
     println!("CPU dock/screen evaluators reuse validated systems and receptor grids (prepared evaluators): available");
     println!("AutoDock 4.2 pair scoring (score-pair --ad4): available (CPU pair reference only)");
+    println!("CUDA AD4 analytic grids and opt00 grid minimization (minimize --backend cuda --mode grid --scoring ad4): experimental");
     println!(
         "Device list validation and multi-device shard runtime (screen --devices): available (one thread-owned CUDA session per ordinal; live 2+ GPU execution unverified)"
     );
@@ -511,7 +518,7 @@ fn status(args: &[String]) -> Result<(), CliError> {
     println!("CUDA hardware probed by status: {}", cuda.hardware_probed);
     println!("Project license (D-015): {}", env!("CARGO_PKG_LICENSE"));
     println!(
-        "Open gaps: physical 2+ GPU hardware validation and measured scaling; upstream Vina spline tables; AD4 docking and CUDA AD4 grids; FerrumScore CUDA docking; release qualification (FD-013)"
+        "Open gaps: physical 2+ GPU hardware validation and measured scaling; upstream Vina spline tables; AD4 docking and screening; FerrumScore S1/S2 CUDA and S0 screening; release qualification (FD-013)"
     );
     println!(
         "Analytic pair potential (not upstream spline tables); full Vina/GNINA parity not claimed"
