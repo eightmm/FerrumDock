@@ -1,6 +1,6 @@
 # WS29-D [P0/P1] — Native receptor preparation
 
-Parent [#60](https://github.com/eightmm/FerrumDock/pull/60); design-only.
+Parent [#60](https://github.com/eightmm/FerrumDock/pull/60); design-only contract below, extended 2026-12-09 with initial library implementation in [native_receptor](../../crates/fd-chem/src/native_receptor/mod.rs) and [ws29d_native_receptor_prep](../../crates/fd-chem/tests/ws29d_native_receptor_prep.rs) (`<= 2.60 Å` undeclared free-CYS SG–SG close contacts rejected alongside declared `1.70–2.35 Å` disulfides; full CLI/screening wiring remains in follow-up [#115](https://github.com/eightmm/FerrumDock/pull/115) work).
 Baseline 1b5f07a9. Extends #30 L04–L08/L11, not a second receptor schema.
 Existing gateway inspects structures, tools/prepare_input.py uses Meeko
 Polymer and residue templates. Reuse graph/state/atom-map validator

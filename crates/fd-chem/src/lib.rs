@@ -29,6 +29,7 @@ pub mod gateway;
 pub mod manifest;
 pub mod molecule;
 pub mod native_preparation;
+pub mod native_receptor;
 pub mod prep_adapter;
 pub mod result_identity;
 pub mod roundtrip;
