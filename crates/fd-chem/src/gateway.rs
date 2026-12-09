@@ -34,8 +34,11 @@
 mod native_ligand;
 mod native_torsions;
 mod rings;
+pub(crate) use native_ligand::atom_valence;
 pub use native_ligand::{NativeLigandError, NativeLigandRejection, ValidatedChemicalState};
+pub(crate) use native_torsions::touches_triple_bond;
 pub use native_torsions::{NativeTorsionError, NativeTorsions, NATIVE_TORSION_POLICY_ID};
+pub(crate) use rings::classify;
 pub use rings::SdfRingTopology;
 
 use crate::{sha256_hex, MoleculeRole};
@@ -3422,6 +3425,7 @@ pub struct AtomId(pub usize);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceReader {
+    Smiles,
     SdfV2000,
     SdfV3000,
     Pdb(PdbDialect),
@@ -3430,7 +3434,7 @@ pub enum SourceReader {
 /// Which part of a source file a state or adapter request refers to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SourceSelection {
-    /// Adapter requests only: the whole input file.
+    /// The entire SMILES input or an adapter request for a whole file.
     WholeInput,
     /// 1-based SDF record ordinal.
     SdfRecord(usize),
@@ -3447,6 +3451,11 @@ pub enum PdbModelSelection {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum AtomOrigin {
+    Smiles {
+        aromatic: bool,
+        bracket_hydrogens: Option<u8>,
+        parity: Option<crate::stereo::ChiralParity>,
+    },
     Sdf {
         stereo_parity: u8,
         declared_valence: u8,
@@ -3455,19 +3464,22 @@ pub enum AtomOrigin {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct StateAtom {
+pub struct StateAtom<P = Vec3> {
     pub id: AtomId,
     pub source_line: usize,
     pub element: Declared<String>,
     pub formal_charge: Declared<i8>,
     pub radical: Declared<Radical>,
     pub isotope: Declared<Isotope>,
-    pub position: Vec3,
+    pub position: P,
     pub origin: AtomOrigin,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BondOrigin {
+    Smiles {
+        direction: i8,
+    },
     SdfBondBlock,
     /// Collapsed from every CONECT mention of the pair. Repeated mentions are
     /// not bond orders.
@@ -3553,16 +3565,17 @@ pub struct StateLineage {
 
 /// A validated view of one selected source record. It contains exactly the
 /// declared atoms in source order; implicit hydrogens, protonation, charges,
-/// bond orders and stereo are never inferred.
+/// bond orders and stereo are never inferred. SDF and PDB states carry
+/// supplied positions. SMILES uses `ChemicalState<()>` for coordinate-free input.
 #[derive(Clone, Debug, PartialEq)]
-pub struct ChemicalState {
+pub struct ChemicalState<P = Vec3> {
     /// Digest over the source hash, reader, selection and, for derived states,
     /// parent state and policy.
     pub state_id: String,
     pub provenance: StateProvenance,
     pub dimensionality: Dimensionality,
     pub connectivity: Connectivity,
-    pub atoms: Vec<StateAtom>,
+    pub atoms: Vec<StateAtom<P>>,
     pub bonds: Vec<StateBond>,
     /// PDB chemistry declarations (SSBOND, LINK, ...) retained, not applied.
     pub declarations: Vec<PdbOtherRecord>,
@@ -3589,7 +3602,11 @@ impl fmt::Display for StateError {
 
 impl std::error::Error for StateError {}
 
-fn raw_state_id(source_sha256: &str, reader: SourceReader, selection: SourceSelection) -> String {
+pub(crate) fn raw_state_id(
+    source_sha256: &str,
+    reader: SourceReader,
+    selection: SourceSelection,
+) -> String {
     let mut encoder = KeyEncoder::new("fd-chem/gateway/raw-state/v1");
     encoder.text("source_sha256", source_sha256);
     encode_reader(&mut encoder, reader);
@@ -4028,7 +4045,7 @@ impl PolicyRun {
 fn pdb_info(atom: &StateAtom) -> Option<&PdbAtomInfo> {
     match &atom.origin {
         AtomOrigin::Pdb(info) => Some(info),
-        AtomOrigin::Sdf { .. } => None,
+        AtomOrigin::Sdf { .. } | AtomOrigin::Smiles { .. } => None,
     }
 }
 
@@ -4526,6 +4543,7 @@ impl KeyEncoder {
 
 fn encode_reader(encoder: &mut KeyEncoder, reader: SourceReader) {
     let tag = match reader {
+        SourceReader::Smiles => "smiles",
         SourceReader::SdfV2000 => "sdf-v2000",
         SourceReader::SdfV3000 => "sdf-v3000",
         SourceReader::Pdb(PdbDialect::Pdb) => "pdb",
