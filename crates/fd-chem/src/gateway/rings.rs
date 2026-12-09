@@ -43,7 +43,7 @@ impl SdfRecord {
     }
 }
 
-fn classify(adjacent: &[Vec<(usize, usize)>], edges: usize) -> SdfRingTopology {
+pub(crate) fn classify(adjacent: &[Vec<(usize, usize)>], edges: usize) -> SdfRingTopology {
     let n = adjacent.len();
     let mut discovery = vec![0; n];
     let mut low = vec![0; n];

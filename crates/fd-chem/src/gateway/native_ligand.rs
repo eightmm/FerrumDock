@@ -60,15 +60,15 @@ impl ValidatedChemicalState {
         }
         let checks = validate_source(record, AdmissionPolicy::Perceive3d)
             .map_err(native_ligand::NativeLigandError::Admission)?;
+        let state = Self::bind(document, record.ordinal, checks.bond_in_ring)
+            .map_err(native_ligand::NativeLigandError::Admission)?;
         let geometry = native_ligand::admit_geometry(
+            state.as_state(),
             record,
             document.version,
             addition,
-            &checks.bond_in_ring,
-            &checks.atoms,
+            state.bond_in_ring(),
         )?;
-        let state = Self::bind(document, record.ordinal, checks.bond_in_ring)
-            .map_err(native_ligand::NativeLigandError::Admission)?;
         Ok((state, geometry))
     }
 
@@ -206,7 +206,6 @@ enum AdmissionPolicy {
 
 struct SourceChecks {
     bond_in_ring: Vec<bool>,
-    atoms: Vec<AtomValence>,
 }
 
 #[derive(Clone, Copy)]
@@ -218,7 +217,8 @@ pub(crate) struct AtomValence {
 impl AtomValence {
     pub(crate) fn hydrogen_deficit(
         self,
-        atom: &SdfAtom,
+        id: AtomId,
+        declared_valence: u8,
         used: usize,
         complete: bool,
     ) -> Result<u8, NativeLigandRejection> {
@@ -232,16 +232,16 @@ impl AtomValence {
                     )))
         {
             return Err(NativeLigandRejection::UnsatisfiedValence {
-                atom: AtomId(atom.number),
+                atom: id,
                 bond_order_sum: used,
                 expected,
             });
         }
-        if atom.declared_valence != 0 && atom.declared_valence != self.expected {
+        if declared_valence != 0 && declared_valence != self.expected {
             return Err(NativeLigandRejection::ConflictingValence {
-                atom: AtomId(atom.number),
+                atom: id,
                 bond_order_sum: used,
-                declared: atom.declared_valence,
+                declared: declared_valence,
             });
         }
         Ok((expected - used) as u8)
@@ -318,7 +318,6 @@ fn validate_source(
         adjacency[b].push(Neighbor { index: a, order });
     }
 
-    let mut atoms = Vec::with_capacity(record.atoms.len());
     for (atom, neighbors) in record.atoms.iter().zip(&adjacency) {
         if atom.radical != Radical::Absent {
             return Err(reject(
@@ -338,11 +337,12 @@ fn validate_source(
                 },
             ));
         }
-        let valence = atom_valence(atom).map_err(|reason| reject(atom.line, reason))?;
         if policy == AdmissionPolicy::Explicit {
+            let valence = atom_valence(AtomId(atom.number), &atom.symbol, atom.formal_charge)
+                .map_err(|reason| reject(atom.line, reason))?;
             let used = neighbors.iter().map(|neighbor| neighbor.order).sum();
             valence
-                .hydrogen_deficit(atom, used, false)
+                .hydrogen_deficit(AtomId(atom.number), atom.declared_valence, used, false)
                 .map_err(|reason| reject(atom.line, reason))?;
         }
         if neighbors
@@ -358,14 +358,12 @@ fn validate_source(
                 },
             ));
         }
-        atoms.push(valence);
     }
     if policy == AdmissionPolicy::Explicit {
         validate_explicit_stereo(record, &adjacency)?;
     }
     Ok(SourceChecks {
         bond_in_ring: topology.bond_in_ring,
-        atoms,
     })
 }
 
@@ -419,10 +417,13 @@ fn validate_explicit_stereo(
     Ok(())
 }
 
-fn atom_valence(atom: &SdfAtom) -> Result<AtomValence, NativeLigandRejection> {
+pub(crate) fn atom_valence(
+    id: AtomId,
+    symbol: &str,
+    formal_charge: i8,
+) -> Result<AtomValence, NativeLigandRejection> {
     use NativeLigandRejection as Reject;
-    let id = AtomId(atom.number);
-    let (element, neutral) = match atom.symbol.as_str() {
+    let (element, neutral) = match symbol {
         "H" => (Element::H, 1),
         "F" => (Element::F, 1),
         "Cl" => (Element::Cl, 1),
@@ -435,11 +436,11 @@ fn atom_valence(atom: &SdfAtom) -> Result<AtomValence, NativeLigandRejection> {
         _ => {
             return Err(Reject::UnsupportedElement {
                 atom: id,
-                symbol: atom.symbol.clone(),
+                symbol: symbol.to_owned(),
             })
         }
     };
-    let expected = match (element, atom.formal_charge) {
+    let expected = match (element, formal_charge) {
         (_, 0) => neutral,
         (Element::N, 1) => 4,
         (Element::O, -1) => 1,
