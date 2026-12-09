@@ -580,6 +580,74 @@ fn live_gpu_dock_3ptb_rust_kernels_reports_rust_bundled_provenance() {
 
 #[test]
 #[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
+fn live_gpu_final_snapshot_bank_3ptb_reports_published_ranks() {
+    let run_dir = temp_dir("gpu-final-snapshot-bank");
+    let receptor = complex_file("3ptb", "receptor.fdmol");
+    let ligand = complex_file("3ptb", "ligand.fdmol");
+    let search_box = complex_file("3ptb", "box.json");
+    let result = bin(&[
+        "dock",
+        "--receptor",
+        receptor.to_str().unwrap(),
+        "--ligand",
+        ligand.to_str().unwrap(),
+        "--box-json",
+        search_box.to_str().unwrap(),
+        "--out-dir",
+        run_dir.to_str().unwrap(),
+        "--backend",
+        "cuda",
+        "--resident-mc",
+        "--seed",
+        "42",
+        "--exhaustiveness",
+        "128",
+        "--mc-steps",
+        "30",
+        "--local-evals",
+        "128",
+        "--audit-resident-mc-admit-final-current",
+    ]);
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    assert!(result.status.success(), "{stderr}");
+    assert!(!stderr.contains("FD_RESIDENT_MC_AUDIT\t"));
+    let mut receipts = stderr
+        .lines()
+        .filter_map(|s| s.strip_prefix("FD_RESIDENT_MC_FINAL_BANK\t"));
+    let mut fields = into_object(
+        Parser::new(receipts.next().unwrap())
+            .parse_document()
+            .unwrap(),
+        "final bank",
+    )
+    .unwrap();
+    assert!(receipts.next().is_none());
+    let first = take_number(&mut fields, "first_admitted_id").unwrap() as u64;
+    let count = take_number(&mut fields, "added_candidates").unwrap() as u64;
+    assert!((1..=128).contains(&count));
+    let Value::Array(ids) = take(&mut fields, "ranked_candidate_ids").unwrap() else {
+        panic!("expected rank IDs")
+    };
+    let rows = tsv_rows(&run_dir);
+    let published: Vec<_> = rows
+        .iter()
+        .map(|r| r["candidate_id"].parse::<u64>().unwrap())
+        .collect();
+    assert_eq!(ids.len(), published.len());
+    for (id, expected) in ids.iter().zip(&published) {
+        assert!(matches!(id, Value::Number(n) if *n == *expected as f64));
+        assert!(*expected < first + count);
+    }
+    let admitted: Vec<_> = published.iter().map(|&id| id >= first).collect();
+    assert!(stderr.contains(&format!("\"ranked_admitted\":{admitted:?}")));
+    let manifest = fs::read_to_string(run_dir.join("manifest.json")).unwrap();
+    assert!(manifest.contains("\"resident_mc_admit_final_current\": true"));
+    assert!(manifest.contains("\"batches_executed\": 3"));
+    fs::remove_dir_all(run_dir).unwrap();
+}
+
+#[test]
+#[ignore = "requires live NVIDIA GPU and libcuda.so.1"]
 fn live_gpu_dock_3ptb_resident_mc_produces_feasible_poses() {
     let dir = temp_dir("gpu-3ptb-resident");
     let output = bin(&[

@@ -44,6 +44,12 @@ policy. It keeps the original archive admission schedule and adds a private
 trace for the snapshot-coverage investigation. Remove it once follow-up
 evidence supersedes those conclusions. [CLI audit entry](cli-and-artifacts.md#private-resident-mc-audit)
 
+The final-snapshot bank experiment also uses a hidden diagnostic. It tests
+whether the feasible current states observed in #156 improve recovery when
+they enter the existing final selector. Ordinary runs retain their current
+archive policy. Preserve the paired evidence and remove the flag once
+follow-up results supersede it. [Final-snapshot bank experiment](../benchmarks/results/final_snapshot_bank_2026-12-09/RESULTS.md)
+
 ## Changing a decision
 
 Record the triggering evidence, alternative considered, implementation impact, and validation implications. Keep superseded entries traceable. An optimizer or precision change needs benchmark evidence; an input-contract change needs migration/compatibility notes. Configuration names alone do not demonstrate support.

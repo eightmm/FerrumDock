@@ -257,6 +257,7 @@ pub struct RefinementSelection {
 /// nothing and leave `config_sha256` unchanged.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchOptInSummary {
+    pub admit_final_current: bool,
     pub device_diversity: bool,
     pub restraint_count: usize,
     pub restraints_sha256: Option<String>,
@@ -269,6 +270,7 @@ pub struct SearchOptInSummary {
 impl Default for SearchOptInSummary {
     fn default() -> Self {
         Self {
+            admit_final_current: false,
             device_diversity: false,
             restraint_count: 0,
             restraints_sha256: None,
@@ -689,6 +691,9 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
             input.opt_ins.precondition
         );
     }
+    if input.opt_ins.admit_final_current {
+        config_canonical.push_str("|resident_mc_admit_final_current=true");
+    }
     if input.opt_ins.device_diversity {
         config_canonical.push_str("|population_diversity=cuda-direct-f64");
     }
@@ -992,6 +997,9 @@ pub fn format_manifest_json(input: &RunManifestInput) -> Result<String, Manifest
         let _ = write!(out, "    \"refine_rmsd_cutoff_angstrom\": {cutoff:.6}");
     }
     if !input.opt_ins.is_default() {
+        if input.opt_ins.admit_final_current {
+            let _ = write!(out, ",\n    \"resident_mc_admit_final_current\": true");
+        }
         if input.opt_ins.device_diversity {
             let _ = write!(out, ",\n    \"population_diversity\": \"cuda-direct-f64\"");
         }
