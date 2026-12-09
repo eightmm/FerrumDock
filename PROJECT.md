@@ -205,6 +205,14 @@ license, upstream README and input checksums.
 [Third-party notices](THIRD_PARTY_NOTICES) ·
 [Release checklist](docs/release-checklist.md#5-license-provenance-and-dependency-notices)
 
+**2026-12-10 — Amber ff14SB receptor templates, license review PENDING (D-015/FD-013).**
+The native receptor table derives from the AmberTools 22.5 residue libraries
+`amino12.lib`, `aminont12.lib` and `aminoct12.lib`. This gate stays open
+after maintainer integration. Before public distribution, the owner must
+determine whether the table may ship as source or embedded in binaries and
+record the attribution and notices required for each form.
+[WS29-D provenance and hashes](docs/workstreams/29d-native-receptor-preparation.md#embedded-residue-template-provenance)
+
 ## Product scope
 
 | Experimental baseline | Follow-up gates | Deferred |

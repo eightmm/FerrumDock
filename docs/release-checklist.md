@@ -490,6 +490,14 @@ at fixed wall time and time at matched pose quality against pinned baselines.
   CC BY 4.0 and are excluded from FerrumDock's Apache-2.0 grant. Carry the
   attribution, upstream license, upstream README and input checksums in
   release archives. [Third-party notices](third-party-notices.md)
+- **Amber ff14SB receptor templates — license review PENDING (D-015/FD-013).**
+  Before public distribution of `ff14sb.txt` or a binary embedding it,
+  the owner must record whether redistribution is permitted for each form
+  under the terms covering the AmberTools 22.5 `amino12.lib`, `aminont12.lib`
+  and `aminoct12.lib` data, including reference coordinates and connectivity.
+  Verify that each approved artifact carries the required attribution and notices.
+  [WS29-D provenance and hashes](workstreams/29d-native-receptor-preparation.md#embedded-residue-template-provenance) ·
+  [Canonical notices](../THIRD_PARTY_NOTICES)
 - **Artwork.** Confirm authorship and redistribution rights for the repository
   banner before including it in a public source distribution.
   [Asset provenance](assets/PROVENANCE.md)
