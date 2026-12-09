@@ -34,10 +34,23 @@ ARM_NAMES = dict(zip(ARMS, ("MC", "LGA", "CSA")))
 REPLICA_ARMS = ("rebh_noswap", "rebh_swap")
 ARM_NAMES.update(zip(REPLICA_ARMS, ("RE-BH no swap", "RE-BH swap")))
 STERIC_ARMS = ("rebh_r2_noswap", "rebh_r2_swap")
-CUSTOM_ARMS = ("csa-indep4-v1", "csa-short-mc4-v1")
+CSA_TRAJECTORY_ARMS = ("csa-indep4-v1", "csa-short-mc4-v1")
+FACTORIAL_ARMS = (
+    "factorial-h0-hard-fresh",
+    "factorial-h1-hard-bank",
+    "factorial-s0-steric-fresh",
+    "factorial-s1-steric-bank",
+)
+CUSTOM_ARMS = CSA_TRAJECTORY_ARMS + FACTORIAL_ARMS
 ALL_REPLICA_ARMS = REPLICA_ARMS + STERIC_ARMS
 ARM_NAMES.update(zip(STERIC_ARMS, ("Steric RE-BH no swap", "Steric RE-BH swap")))
-ARM_NAMES.update(zip(CUSTOM_ARMS, ("CSA indep4", "CSA short-MC4")))
+ARM_NAMES.update(zip(CSA_TRAJECTORY_ARMS, ("CSA indep4", "CSA short-MC4")))
+ARM_NAMES.update(
+    zip(
+        FACTORIAL_ARMS,
+        ("H0 Hard/Fresh", "H1 Hard/Bank", "S0 Steric/Fresh", "S1 Steric/Bank"),
+    )
+)
 SELECTIONS = ("common", "native")
 SCHEMA = "fd-search-policy-cpu-v1"
 REPLICA_SCHEMA = "fd-search-policy-cpu-v2"
@@ -884,9 +897,13 @@ def aggregate(audit):
     paired = []
     index = {(u["complex"], u["seed"], u["budget_value"], u["strategy"]): u for u in unit_records}
     references = [(arm, ARMS[0]) for arm in arms if arm != ARMS[0]] if ARMS[0] in arms else []
-    for no_swap, swap in (REPLICA_ARMS, STERIC_ARMS, CUSTOM_ARMS):
+    for no_swap, swap in (REPLICA_ARMS, STERIC_ARMS, CSA_TRAJECTORY_ARMS):
         if no_swap in arms and swap in arms:
             references.append((swap, no_swap))
+    h0, h1, s0, s1 = FACTORIAL_ARMS
+    for arm_a, arm_b in ((h1, h0), (s1, s0), (s0, h0), (s1, h1)):
+        if arm_a in arms and arm_b in arms:
+            references.append((arm_a, arm_b))
     for budget in audit["budgets"]:
         for arm, reference in references:
             pairs = [(index[c, s, budget, reference], index[c, s, budget, arm])

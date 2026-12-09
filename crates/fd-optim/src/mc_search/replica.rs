@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub const REPLICA_TEMPERATURES_V1: [f64; 4] = [0.6, 1.2, 2.4, 4.8];
 pub const REPLICA_LADDERS_V1: usize = 4;
 pub const REPLICA_EXCHANGE_INTERVAL_V1: usize = 8;
-const WIDTH: usize = REPLICA_TEMPERATURES_V1.len();
-const SLOTS: usize = WIDTH * REPLICA_LADDERS_V1;
+pub(super) const WIDTH: usize = REPLICA_TEMPERATURES_V1.len();
+pub(super) const SLOTS: usize = WIDTH * REPLICA_LADDERS_V1;
 const EXCHANGE_DOMAIN: u64 = u64::from_be_bytes(*b"REBHEx01");
 
 /// Edge counts are indexed by ladder, then by its colder slot. Each scheduled pair

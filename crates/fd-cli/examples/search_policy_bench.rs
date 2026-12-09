@@ -32,6 +32,7 @@ use fd_optim::csa::{
     OperatorWeights,
 };
 use fd_optim::lga::LgaConfig;
+use fd_optim::mc_search::steric_bank::{run_steric_bank_factorial, StericBankCell};
 use fd_optim::mc_search::{
     derive_stream_rng, optimize_pose_local_counted, CandidatePose, CountedLocalOptResult,
     LocalOptConfig, LocalOptOutcome, LocalOptWork, OptimizerVariant, PoseEnergy, PoseEvaluation,
@@ -82,6 +83,10 @@ enum Arm {
     RebhR2Swap,
     CsaIndep4,
     CsaShortMc4,
+    FactorialH0,
+    FactorialH1,
+    FactorialS0,
+    FactorialS1,
 }
 
 const LEGACY_ARMS: [Arm; 3] = [Arm::Mc, Arm::Lga, Arm::Csa];
@@ -99,6 +104,10 @@ impl Arm {
             "rebh_r2_swap" => Ok(Self::RebhR2Swap),
             "csa_indep4" => Ok(Self::CsaIndep4),
             "csa_short_mc4" => Ok(Self::CsaShortMc4),
+            "factorial_h0" => Ok(Self::FactorialH0),
+            "factorial_h1" => Ok(Self::FactorialH1),
+            "factorial_s0" => Ok(Self::FactorialS0),
+            "factorial_s1" => Ok(Self::FactorialS1),
             _ => Err(format!("unknown search arm {value:?}").into()),
         }
     }
@@ -115,6 +124,10 @@ impl Arm {
             Self::RebhR2Swap => "rebh_r2_swap",
             Self::CsaIndep4 => "csa-indep4-v1",
             Self::CsaShortMc4 => "csa-short-mc4-v1",
+            Self::FactorialH0 => StericBankCell::HardFresh.name(),
+            Self::FactorialH1 => StericBankCell::HardBank.name(),
+            Self::FactorialS0 => StericBankCell::StericFresh.name(),
+            Self::FactorialS1 => StericBankCell::StericBank.name(),
         }
     }
 
@@ -127,7 +140,20 @@ impl Arm {
     }
 
     fn is_steric(self) -> bool {
-        matches!(self, Self::RebhR2NoSwap | Self::RebhR2Swap)
+        matches!(
+            self,
+            Self::RebhR2NoSwap | Self::RebhR2Swap | Self::FactorialS0 | Self::FactorialS1
+        )
+    }
+
+    fn factorial_cell(self) -> Option<StericBankCell> {
+        match self {
+            Self::FactorialH0 => Some(StericBankCell::HardFresh),
+            Self::FactorialH1 => Some(StericBankCell::HardBank),
+            Self::FactorialS0 => Some(StericBankCell::StericFresh),
+            Self::FactorialS1 => Some(StericBankCell::StericBank),
+            _ => None,
+        }
     }
 }
 
@@ -276,7 +302,7 @@ impl Options {
             }
         } else if o.cuda_device_ordinal.is_some() {
             return Err("--cuda-device-ordinal requires --arms native_csa or --matched-lga".into());
-        } else if !o.has_replica_arms() && !o.has_csa_trajectory_arms() {
+        } else if !o.has_replica_arms() && !o.has_csa_trajectory_arms() && !o.has_factorial_arms() {
             if arms != BTreeSet::from(LEGACY_ARMS) {
                 return Err(
                     "the legacy panel uses mc,lga,csa. A custom panel must include a replica arm."
@@ -355,6 +381,10 @@ impl Options {
         self.arms
             .iter()
             .any(|arm| matches!(arm, Arm::CsaIndep4 | Arm::CsaShortMc4))
+    }
+
+    fn has_factorial_arms(&self) -> bool {
+        self.arms.iter().any(|arm| arm.factorial_cell().is_some())
     }
 
     fn native_csa(&self) -> bool {
@@ -1334,7 +1364,11 @@ fn legacy_strategy(arm: Arm, budget: usize) -> Option<StrategyConfig> {
         | Arm::RebhR2NoSwap
         | Arm::RebhR2Swap
         | Arm::CsaIndep4
-        | Arm::CsaShortMc4 => None,
+        | Arm::CsaShortMc4
+        | Arm::FactorialH0
+        | Arm::FactorialH1
+        | Arm::FactorialS0
+        | Arm::FactorialS1 => None,
     }
 }
 
@@ -1868,7 +1902,7 @@ fn run_one(
         return Err("native_csa requires 64-bit Linux with NVIDIA CUDA".into());
     }
     let name = spec.arm.name();
-    let reserve = if options.has_steric_arms() {
+    let reserve = if options.has_replica_arms() && options.has_steric_arms() {
         reference_reserve_v2(spec.budget)
     } else {
         0
@@ -1878,7 +1912,7 @@ fn run_one(
         f,
         spec.cohort,
         spec.seed,
-        if spec.arm.is_steric() {
+        if spec.arm.is_steric() || spec.arm.factorial_cell().is_some() {
             spec.budget
         } else {
             spec.budget - reserve
@@ -1895,7 +1929,8 @@ fn run_one(
     );
     let cancel = AtomicBool::new(false);
     let mut eval = MeasuredEvaluator::new(f, spec.budget, &cancel)?;
-    eval.refined_protocol = options.has_steric_arms();
+    eval.refined_protocol =
+        (options.has_replica_arms() && options.has_steric_arms()) || options.has_factorial_arms();
     if spec.arm.is_steric() {
         eval.steric = Some(PreparedStericGridEvaluator::new(
             eval.prepared,
@@ -1908,8 +1943,36 @@ fn run_one(
     let start = Instant::now();
     eval.begin_search(start, spec.time_budget_ms)?;
     let mut csa_traj_label: Option<&'static str> = None;
+    let mut factorial_diag = None;
     let (mut result, mut replica) = if let Some(policy) = &policy {
         (run_strategy(&eval, &cfg, policy, Some(&cancel)), None)
+    } else if let Some(cell) = spec.arm.factorial_cell() {
+        csa_traj_label = Some(cell.name());
+        let conditions = REPLICA_LAMBDAS_V2.map(|lambda| ConditionEvaluator {
+            measured: &eval,
+            lambda,
+            promotion: false,
+        });
+        let handles = std::array::from_fn(|i| &conditions[i] as &dyn PoseSearchEvaluator);
+        let promotion = ConditionEvaluator {
+            measured: &eval,
+            lambda: 1.0,
+            promotion: true,
+        };
+        match run_steric_bank_factorial(
+            handles,
+            &promotion,
+            &cfg,
+            cell,
+            &|c| fixture_geometry_valid(f, &c.pose, &c.atom_coords),
+            Some(&cancel),
+        ) {
+            Ok((counted, diag)) => {
+                factorial_diag = Some(diag);
+                (Ok(counted.result), None)
+            }
+            Err(failed) => (Err(failed.error), None),
+        }
     } else if matches!(spec.arm, Arm::CsaIndep4 | Arm::CsaShortMc4) {
         let mode = match spec.arm {
             Arm::CsaIndep4 => CsaChildTrajectoryMode::IndependentChildren,
@@ -2012,7 +2075,7 @@ fn run_one(
         }
     }
     let search_ms = elapsed_ms(start);
-    let extra_grid_ms = if spec.arm.is_steric() {
+    let extra_grid_ms = if options.has_replica_arms() && spec.arm.is_steric() {
         f.repulsion_grid_ms
     } else {
         0.0
@@ -2082,7 +2145,7 @@ fn run_one(
             .unwrap_or_else(|| "null".into()),
     );
     j.number("measured_joint_evaluations", eval.calls.get());
-    if options.has_steric_arms() {
+    if options.has_replica_arms() && options.has_steric_arms() {
         let mut stage = Json::new();
         stage.number("reference_evaluation_reserve", reserve);
         stage.number("reference_joint_evaluations", promotion_used);
@@ -2214,6 +2277,29 @@ fn run_one(
     if let Some(replica_json) = replica_json {
         j.raw("replica_bh", replica_json);
     }
+    if let Some(diag) = factorial_diag {
+        let mut fb = Json::new();
+        fb.string("cell", diag.cell.name());
+        fb.number("checkpoint_evals", diag.checkpoint_evals);
+        fb.number("bank_size_at_checkpoint", diag.bank_size_at_checkpoint);
+        fb.number("bank_restarts_applied", diag.bank_restarts_applied);
+        fb.number("bank_underfill", diag.bank_underfill);
+        fb.number("fresh_restarts_applied", diag.fresh_restarts_applied);
+        fb.number("soft_promotions_attempted", diag.soft_promotions_attempted);
+        fb.number("soft_promotions_qualified", diag.soft_promotions_qualified);
+        fb.number("exchange_attempts", diag.exchange_attempts);
+        fb.number("exchange_accepts", diag.exchange_accepts);
+        fb.number("promotion_budget", diag.promotion_budget);
+        fb.number(
+            "search_joint_evaluations",
+            diag.search_work.joint_evaluations,
+        );
+        fb.number(
+            "promotion_joint_evaluations",
+            diag.promotion_work.joint_evaluations,
+        );
+        j.raw("factorial_bank", fb.finish());
+    }
     j.raw("common_output", common_quality.summary);
     j.raw("native_output", native_quality.summary);
     match &result {
@@ -2334,7 +2420,7 @@ fn run(options: Options) -> AnyResult<()> {
         "schema",
         if cuda.is_some() {
             "fd-search-policy-native-csa-v1"
-        } else if options.has_steric_arms() {
+        } else if options.has_replica_arms() && options.has_steric_arms() {
             "fd-search-policy-cpu-v3"
         } else if options.has_replica_arms() {
             "fd-search-policy-cpu-v2"
@@ -2458,7 +2544,10 @@ fn run(options: Options) -> AnyResult<()> {
     if cuda.is_none() {
         header.string("mc_config", "temperature=1.2 kcal/mol; translation_step=2A; rotation_step=1rad; torsion_step=pi; mutation probabilities=0.35/0.35/0.30; horizon=global cap per chain; native archive=64");
     }
-    if options.has_replica_arms() || options.has_csa_trajectory_arms() {
+    if options.has_replica_arms()
+        || options.has_csa_trajectory_arms()
+        || options.has_factorial_arms()
+    {
         header.raw(
             "arms",
             array(options.arms.iter().map(|arm| quote(arm.name()))),
