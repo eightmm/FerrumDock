@@ -1,4 +1,7 @@
-use fd_chem::gateway::{AtomId, Dimensionality, Isotope, SdfVersion};
+use fd_chem::gateway::{
+    AtomId, Dimensionality, Isotope, NativeLigandError as AdmissionError, NativeLigandRejection,
+    SdfVersion, ValidatedChemicalState,
+};
 use fd_chem::native_ligand::{
     prepare_sdf_ligand, HydrogenAddition, NativeAtomId, NativeLigandError, NativeLigandOptions,
     NativeLigandPreparation, NativeProfile, PartialChargeModel, MAX_SDF_BYTES, MAX_SOURCE_ATOMS,
@@ -204,14 +207,24 @@ fn native_conformer_coordinates_are_exact_and_hydrogen_transfer_is_auditable() {
         close((h.position_angstrom - parent).norm(), 1.09, 1e-14);
     }
     close(united.charges().partial_total_e, 0., 1e-12);
+    let explicit_error =
+        ValidatedChemicalState::from_sdf(text.as_bytes(), SdfVersion::V3000, 1).unwrap_err();
     assert!(matches!(
-        prepare_sdf_ligand(
-            text.as_bytes(),
-            SdfVersion::V3000,
-            options(NativeProfile::Ad4, HydrogenAddition::ExplicitOnly)
-        ),
-        Err(NativeLigandError::Atom(_, _))
+        &explicit_error,
+        AdmissionError::Rejected {
+            reason: NativeLigandRejection::UnsatisfiedValence {
+                atom: AtomId(1),
+                ..
+            },
+            ..
+        }
     ));
+    assert!(
+        matches!(prepare_sdf_ligand(text.as_bytes(), SdfVersion::V3000, options(NativeProfile::Ad4, HydrogenAddition::ExplicitOnly)),
+        Err(NativeLigandError::Admission(actual)) if actual == explicit_error)
+    );
+    assert_eq!(united.hydrogen_geometry_policy(), "native-local-h-v1");
+    assert_eq!(united.torsion_policy(), "native-acyclic-heavy-rotors-v1");
     let (atoms, bonds) = butanol();
     let v2 = prepare_sdf_ligand(
         v2000(&atoms, &bonds, false).as_bytes(),
@@ -310,6 +323,29 @@ fn an_exocyclic_biaryl_bond_is_a_bridge_and_hindered_axes_are_rejected() {
 
 #[test]
 fn heterocycle_amide_and_zwitterion_types_are_chemical_state_dependent() {
+    let methylamine = v3000(
+        &[atom("N", 0., 0., 0.), atom("C", 1.45, 0., 0.)],
+        &[(1, 2, 1)],
+        false,
+    );
+    assert_eq!(
+        prepare(&methylamine, NativeProfile::Ad4)
+            .prepared()
+            .ad4_sites()
+            .unwrap()[0]
+            .atom_type,
+        Ad4AtomType::NA
+    );
+    for profile in [NativeProfile::Vina, NativeProfile::Vinardo] {
+        assert_eq!(
+            prepare(&methylamine, profile)
+                .prepared()
+                .xs_types()
+                .unwrap()
+                .1[0],
+            Some(XsAtomType::NDA)
+        );
+    }
     let ring = std::array::from_fn::<_, 6, _>(|i| {
         let (sin, cos) = (i as f64 * std::f64::consts::TAU / 6.).sin_cos();
         atom(if i == 0 { "N" } else { "C" }, 1.4 * cos, 1.4 * sin, 0.)
@@ -480,6 +516,65 @@ fn sdf_alkene_geometry_supplies_e_z_and_is_invariant_to_reversing_endpoints() {
     let z = prepare(&v3000(&atoms, &bonds, false), NativeProfile::Vina);
     assert_eq!(z.stereo().double_bonds[0].stereo, BondStereo::Z);
     assert_eq!(z.prepared().torsions().active, 0);
+}
+
+#[test]
+fn shared_explicit_admission_preserves_the_same_source_graph_in_preparation() {
+    let (mut atoms, bonds) = tetrahedron();
+    atoms[0].options = "";
+    atoms[0].parity = 0;
+    atoms[2].symbol = "F";
+    for (text, version) in [
+        (v2000(&atoms, &bonds, false), SdfVersion::V2000),
+        (v3000(&atoms, &bonds, false), SdfVersion::V3000),
+    ] {
+        let source = ValidatedChemicalState::from_sdf(text.as_bytes(), version, 1).unwrap();
+        let prep = prepare_sdf_ligand(
+            text.as_bytes(),
+            version,
+            options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly),
+        )
+        .unwrap();
+        assert_eq!(source.as_state().atoms, prep.state().atoms);
+        assert_eq!(source.as_state().bonds, prep.state().bonds);
+        assert_eq!(
+            source.as_state().state_id,
+            prep.state().lineage.as_ref().unwrap().parent_state_id
+        );
+        assert!(prep.stereo().tetrahedral_centers.is_empty());
+    }
+}
+
+#[test]
+fn source_admission_preserves_the_shared_charge_boundary() {
+    // Three single bonds satisfy oxonium valence, but the shared charge policy
+    // only supports neutral oxygen and O−.
+    let mut atoms = [
+        atom("O", 0., 0., 0.),
+        atom("C", 1.43, 0., 0.),
+        atom("H", -0.4, 0.9, 0.),
+        atom("H", -0.4, -0.45, 0.8),
+    ];
+    atoms[0].options = " CHG=1";
+    let text = v3000(&atoms, &[(1, 2, 1), (1, 3, 1), (1, 4, 1)], false);
+    let error =
+        ValidatedChemicalState::from_sdf(text.as_bytes(), SdfVersion::V3000, 1).unwrap_err();
+    assert!(matches!(
+        error,
+        AdmissionError::Rejected {
+            reason: NativeLigandRejection::UnsupportedCharge {
+                atom: AtomId(1),
+                charge: 1
+            },
+            ..
+        }
+    ));
+    let result = prepare_sdf_ligand(
+        text.as_bytes(),
+        SdfVersion::V3000,
+        options(NativeProfile::Vina, HydrogenAddition::CompleteValence),
+    );
+    assert!(matches!(result, Err(NativeLigandError::Admission(actual)) if actual == error));
 }
 
 #[test]

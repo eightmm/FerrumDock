@@ -8,9 +8,10 @@ mod scoring;
 mod stereochemistry;
 
 use crate::gateway::{
-    apply_preparation_policy, parse_sdf_v2000, parse_sdf_v3000, AtomId, ChemicalState,
+    apply_preparation_policy, parse_sdf_v2000, parse_sdf_v3000, AtomId, AtomValence, ChemicalState,
     ComponentPolicy, CoordinatePolicy, FormalChargePolicy, Isotope, PolicyError, PreparationMode,
     PreparationPolicy, ProtonationPolicy, SdfError, SdfRecord, SdfVersion, StateError,
+    ValidatedChemicalState,
 };
 use crate::stereo::{StereoError, StereoMetadata};
 use crate::{Bond, Element, HydrogenPolicy, TypingError};
@@ -134,6 +135,8 @@ pub struct NativeLigandPreparation {
     charges: ChargeProvenance,
     prepared: PreparedLigandSystem,
     options: NativeLigandOptions,
+    hydrogen_geometry_policy: &'static str,
+    torsion_policy: &'static str,
 }
 
 impl NativeLigandPreparation {
@@ -162,6 +165,12 @@ impl NativeLigandPreparation {
     }
     pub fn prepared(&self) -> &PreparedLigandSystem {
         &self.prepared
+    }
+    pub fn hydrogen_geometry_policy(&self) -> &'static str {
+        self.hydrogen_geometry_policy
+    }
+    pub fn torsion_policy(&self) -> &'static str {
+        self.torsion_policy
     }
     pub fn options(&self) -> NativeLigandOptions {
         self.options
@@ -206,6 +215,7 @@ pub enum NativeLigandError {
     Limit(&'static str),
     Sdf(SdfError),
     State(StateError),
+    Admission(crate::gateway::NativeLigandError),
     Policy(PolicyError),
     Atom(AtomId, &'static str),
     Bond(AtomId, AtomId, &'static str),
@@ -221,6 +231,7 @@ impl fmt::Display for NativeLigandError {
             Self::Limit(detail) => f.write_str(detail),
             Self::Sdf(err) => err.fmt(f),
             Self::State(err) => err.fmt(f),
+            Self::Admission(err) => err.fmt(f),
             Self::Policy(err) => err.fmt(f),
             Self::Atom(id, detail) => write!(f, "SDF atom {}: {detail}", id.0),
             Self::Bond(a, b, detail) => write!(f, "SDF bond {}–{}: {detail}", a.0, b.0),
@@ -237,6 +248,7 @@ impl std::error::Error for NativeLigandError {
         match self {
             Self::Sdf(err) => Some(err),
             Self::State(err) => Some(err),
+            Self::Admission(err) => Some(err),
             Self::Policy(err) => Some(err),
             Self::Stereo(err) => Some(err),
             Self::Typing(err) => Some(err),
@@ -262,26 +274,22 @@ pub fn prepare_sdf_ligand(
         SdfVersion::V3000 => parse_sdf_v3000(bytes),
     }
     .map_err(NativeLigandError::Sdf)?;
-    let record = document.single().map_err(NativeLigandError::State)?;
-    if record.atoms.len() > MAX_SOURCE_ATOMS || record.bonds.len() > MAX_SOURCE_BONDS {
-        return Err(NativeLigandError::Limit(
-            "native SDF atom or bond limit exceeded",
-        ));
-    }
-    let source_state =
-        ChemicalState::from_sdf_record(&document, 1).map_err(NativeLigandError::State)?;
+    let (
+        admitted,
+        AdmittedGeometry {
+            mut graph,
+            perception,
+            stereo,
+        },
+    ) = ValidatedChemicalState::from_preparation_document(&document, options.hydrogen_addition)?;
     let source = document.records.remove(0);
     let mut policy = PreparationPolicy::unspecified(PreparationMode::Strict, GRAPH_POLICY);
     policy.coordinates = CoordinatePolicy::Require3d;
     policy.protonation = ProtonationPolicy::RetainSupplied;
     policy.formal_charges = FormalChargePolicy::RetainSupplied;
     policy.components = ComponentPolicy::RequireSingle;
-    let state =
-        apply_preparation_policy(&source_state, &policy).map_err(NativeLigandError::Policy)?;
-    let mut graph = graph::Graph::from_state(&state)?;
-    let perception = graph.perceive()?;
-    hydrogens::complete(&mut graph, options.hydrogen_addition)?;
-    let stereo = stereochemistry::validate(&graph, &source, version)?;
+    let state = apply_preparation_policy(admitted.as_state(), &policy)
+        .map_err(NativeLigandError::Policy)?;
     let stereo_atom_ids = graph.atoms.iter().map(|atom| atom.id).collect();
     let mut charges = hydrogens::assign_charges(&mut graph)?;
     let hydrogens = hydrogens::apply_profile(&mut graph, options.profile, &mut charges)?;
@@ -296,5 +304,31 @@ pub fn prepare_sdf_ligand(
         charges,
         prepared,
         options,
+        hydrogen_geometry_policy: HYDROGEN_GEOMETRY,
+        torsion_policy: TORSION_POLICY,
+    })
+}
+
+pub(crate) struct AdmittedGeometry {
+    graph: graph::Graph,
+    perception: Vec<SourceBondPerception>,
+    stereo: StereoMetadata,
+}
+
+pub(crate) fn admit_geometry(
+    record: &SdfRecord,
+    version: SdfVersion,
+    addition: HydrogenAddition,
+    ring: &[bool],
+    valences: &[AtomValence],
+) -> Result<AdmittedGeometry, NativeLigandError> {
+    let mut graph = graph::Graph::from_record(record, valences)?;
+    let perception = graph.perceive(record, ring, valences, addition)?;
+    hydrogens::complete(&mut graph)?;
+    let stereo = stereochemistry::validate(&graph, record, version)?;
+    Ok(AdmittedGeometry {
+        graph,
+        perception,
+        stereo,
     })
 }

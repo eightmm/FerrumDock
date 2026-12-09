@@ -34,6 +34,7 @@
 mod native_ligand;
 mod native_torsions;
 mod rings;
+pub(crate) use native_ligand::AtomValence;
 pub use native_ligand::{NativeLigandError, NativeLigandRejection, ValidatedChemicalState};
 pub use native_torsions::{NativeTorsionError, NativeTorsions, NATIVE_TORSION_POLICY_ID};
 pub use rings::SdfRingTopology;

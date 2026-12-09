@@ -1,8 +1,9 @@
 use super::{
-    scoring, NativeAtom, NativeAtomId, NativeLigandError as Error, NativeProfile,
+    scoring, HydrogenAddition, NativeAtom, NativeAtomId, NativeLigandError as Error, NativeProfile,
     PreparedLigandSystem, SourceBondPerception, TorsionCounts,
 };
-use crate::gateway::{AtomId, AtomOrigin, ChemicalState, Declared, DeclaredBondOrder, Radical};
+use crate::gateway::{AtomId, AtomValence, DeclaredBondOrder, SdfRecord};
+use crate::molecule::{bonded_exclusions, effective_torsions, ordered, rigid_fragments};
 use crate::{Bond, BondOrder, Element};
 use fd_core::{MolecularKinematics, TorsionJoint, Vec3};
 use std::collections::{BTreeMap, VecDeque};
@@ -26,76 +27,38 @@ pub(super) enum Hybrid {
 }
 
 impl Graph {
-    pub(super) fn from_state(state: &ChemicalState) -> Result<Self, Error> {
-        let mut atoms = Vec::with_capacity(state.atoms.len());
-        let mut declared_valence = Vec::with_capacity(state.atoms.len());
-        let mut indices = BTreeMap::new();
-        for atom in &state.atoms {
-            let error = |detail| Error::Atom(atom.id, detail);
-            let Declared::Known(symbol) = &atom.element else {
-                return Err(error("missing element"));
-            };
-            let element = match symbol.as_str() {
-                "H" => Element::H,
-                "C" => Element::C,
-                "N" => Element::N,
-                "O" => Element::O,
-                "S" => Element::S,
-                "F" => Element::F,
-                "Cl" => Element::Cl,
-                "Br" => Element::Br,
-                "I" => Element::I,
-                _ => return Err(error("unsupported element")),
-            };
+    pub(super) fn from_record(record: &SdfRecord, valences: &[AtomValence]) -> Result<Self, Error> {
+        let mut atoms = Vec::with_capacity(record.atoms.len());
+        let mut declared_valence = Vec::with_capacity(record.atoms.len());
+        for (atom, valence) in record.atoms.iter().zip(valences) {
+            let id = AtomId(atom.number);
             if !atom.position.is_finite() || atom.position.norm_sq() > 1.0e12 {
-                return Err(error(
+                return Err(Error::Atom(
+                    id,
                     "coordinates outside the native finite-coordinate domain",
                 ));
             }
-            if atom.radical != Declared::Known(Radical::Absent) {
-                return Err(error("radical or undeclared spin state"));
-            }
-            let (
-                Declared::Known(formal_charge),
-                Declared::Known(isotope),
-                AtomOrigin::Sdf {
-                    declared_valence: valence,
-                    ..
-                },
-            ) = (&atom.formal_charge, &atom.isotope, &atom.origin)
-            else {
-                return Err(error("missing SDF chemical state"));
-            };
-            if indices.insert(atom.id, atoms.len()).is_some() {
-                return Err(error("duplicate atom identifier"));
-            }
             atoms.push(NativeAtom {
-                id: NativeAtomId::Source(atom.id),
-                element,
+                id: NativeAtomId::Source(id),
+                element: valence.element,
                 position_angstrom: atom.position,
-                formal_charge: *formal_charge,
-                isotope: *isotope,
+                formal_charge: atom.formal_charge,
+                isotope: atom.isotope,
                 partial_charge_e: f64::NAN,
                 rigid_fragment: 0,
             });
-            declared_valence.push(*valence);
+            declared_valence.push(atom.declared_valence);
         }
-        let mut bonds = Vec::with_capacity(state.bonds.len());
-        for source in &state.bonds {
-            let error = |detail| Error::Bond(source.first, source.second, detail);
+        let mut bonds = Vec::with_capacity(record.bonds.len());
+        for source in &record.bonds {
+            let error = |detail| Error::Bond(AtomId(source.first), AtomId(source.second), detail);
             let order = match source.order {
-                Declared::Known(DeclaredBondOrder::Single) => BondOrder::Single,
-                Declared::Known(DeclaredBondOrder::Double) => BondOrder::Double,
-                Declared::Known(DeclaredBondOrder::Triple) => BondOrder::Triple,
-                Declared::Known(DeclaredBondOrder::Aromatic) => BondOrder::Aromatic,
-                Declared::Unknown => return Err(error("missing bond order")),
+                DeclaredBondOrder::Single => BondOrder::Single,
+                DeclaredBondOrder::Double => BondOrder::Double,
+                DeclaredBondOrder::Triple => BondOrder::Triple,
+                DeclaredBondOrder::Aromatic => BondOrder::Aromatic,
             };
-            let a = *indices
-                .get(&source.first)
-                .ok_or_else(|| error("bond endpoint missing from atom table"))?;
-            let b = *indices
-                .get(&source.second)
-                .ok_or_else(|| error("bond endpoint missing from atom table"))?;
+            let (a, b) = (source.first - 1, source.second - 1);
             let distance = (atoms[a].position_angstrom - atoms[b].position_angstrom).norm();
             if !(0.5..=3.0).contains(&distance) {
                 return Err(error("bond distance outside the native 3D domain"));
@@ -122,7 +85,13 @@ impl Graph {
         })
     }
 
-    pub(super) fn perceive(&mut self) -> Result<Vec<SourceBondPerception>, Error> {
+    pub(super) fn perceive(
+        &mut self,
+        record: &SdfRecord,
+        ring: &[bool],
+        valences: &[AtomValence],
+        addition: HydrogenAddition,
+    ) -> Result<Vec<SourceBondPerception>, Error> {
         if self.atoms.iter().all(|atom| atom.element != Element::C) {
             return Err(Error::Atom(
                 source_id(&self.atoms[0]),
@@ -137,15 +106,7 @@ impl Graph {
                 ));
             }
         }
-        let ring: Vec<_> = self
-            .bonds
-            .iter()
-            .enumerate()
-            .map(|(edge, bond)| {
-                reachable(&self.adj, bond.atom_a, |e| e != edge).contains(&bond.atom_b)
-            })
-            .collect();
-        let aromatic = self.aromaticity(&ring)?;
+        let aromatic = self.aromaticity(ring)?;
         let mut perception = Vec::with_capacity(self.bonds.len());
         let pi: Vec<_> = self
             .adj
@@ -215,7 +176,7 @@ impl Graph {
                 && heavy_degree[a] > 1
                 && heavy_degree[b] > 1;
         }
-        for i in 0..self.atoms.len() {
+        for (i, (source, &valence)) in record.atoms.iter().zip(valences).enumerate() {
             let aromatic = self.adj[i].iter().any(|&(_, e)| self.bonds[e].aromatic);
             let multiple: Vec<_> = self.adj[i]
                 .iter()
@@ -255,7 +216,19 @@ impl Graph {
                 })
                 .sum::<u8>()
                 + u8::from(aromatic && !self.aromatic_donor[i]);
-            self.missing_hydrogens[i] = self.target_valence(i, used)? - used;
+            self.missing_hydrogens[i] = valence
+                .hydrogen_deficit(
+                    source,
+                    usize::from(used),
+                    addition == HydrogenAddition::CompleteValence,
+                )
+                .map_err(|reason| {
+                    Error::Admission(crate::gateway::NativeLigandError::Rejected {
+                        record: record.ordinal,
+                        line: source.line,
+                        reason,
+                    })
+                })?;
         }
         Ok(perception)
     }
@@ -266,40 +239,6 @@ impl Graph {
             source_id(&self.atoms[bond.atom_b]),
             why,
         )
-    }
-
-    fn target_valence(&self, i: usize, used: u8) -> Result<u8, Error> {
-        let atom = &self.atoms[i];
-        let error = |reason| Error::Atom(source_id(atom), reason);
-        let target = match (atom.element, atom.formal_charge) {
-            (Element::H | Element::F | Element::Cl | Element::Br | Element::I, 0)
-                if used == 1
-                    && self.adj[i].len() == 1
-                    && self.bonds[self.adj[i][0].1].order == BondOrder::Single
-                    && self.atoms[self.adj[i][0].0].element != Element::H =>
-            {
-                1
-            }
-            (Element::C | Element::N, 0) => {
-                if atom.element == Element::C {
-                    4
-                } else {
-                    3
-                }
-            }
-            (Element::N, 1) => 4,
-            (Element::N, -1) | (Element::O | Element::S, 0) => 2,
-            (Element::O, -1) => 1,
-            (Element::O, 1) => 3,
-            _ => return Err(error("unsupported element, charge or valence combination")),
-        };
-        if used > target
-            || (self.declared_valence[i] != 0 && self.declared_valence[i] != target)
-            || self.adj[i].len() + usize::from(target - used) > 4
-        {
-            return Err(error("inconsistent or unresolved valence"));
-        }
-        Ok(target)
     }
 
     fn hindered_axis(&self, a: usize, b: usize, aromatic: &[bool]) -> bool {
@@ -426,24 +365,25 @@ impl Graph {
         mut self,
         profile: NativeProfile,
     ) -> Result<PreparedLigandSystem, Error> {
-        let mut fragments = vec![usize::MAX; self.atoms.len()];
-        let mut roots: Vec<(NativeAtomId, Vec<usize>)> = Vec::new();
-        for start in 0..self.atoms.len() {
-            if fragments[start] != usize::MAX {
-                continue;
-            }
-            let mut fragment = reachable(&self.adj, start, |e| !self.bonds[e].rotatable);
-            fragment.sort_unstable();
-            for &i in &fragment {
-                fragments[i] = roots.len();
-                self.atoms[i].rigid_fragment = roots.len();
-            }
-            let id = fragment.iter().map(|&i| self.atoms[i].id).min().unwrap();
-            roots.push((id, fragment));
+        let neighbors: Vec<Vec<usize>> = self
+            .adj
+            .iter()
+            .map(|edges| edges.iter().map(|&(next, _)| next).collect())
+            .collect();
+        let rotatable: BTreeMap<_, _> = self
+            .bonds
+            .iter()
+            .map(|b| (ordered(b.atom_a, b.atom_b), b.rotatable))
+            .collect();
+        let fragments = rigid_fragments(&neighbors, &rotatable);
+        let mut roots = vec![Vec::new(); fragments.iter().max().copied().unwrap_or(0) + 1];
+        for (i, &fragment) in fragments.iter().enumerate() {
+            self.atoms[i].rigid_fragment = fragment;
+            roots[fragment].push(i);
         }
         let root = roots
             .iter()
-            .min_by_key(|(id, atoms)| {
+            .min_by_key(|atoms| {
                 (
                     std::cmp::Reverse(
                         atoms
@@ -451,11 +391,10 @@ impl Graph {
                             .filter(|&&i| self.atoms[i].element != Element::H)
                             .count(),
                     ),
-                    *id,
+                    atoms.iter().map(|&i| self.atoms[i].id).min(),
                 )
             })
             .expect("graph has heavy atoms")
-            .1
             .clone();
         let mut pending = VecDeque::from([fragments[root[0]]]);
         let mut seen = vec![false; roots.len()];
@@ -463,7 +402,7 @@ impl Graph {
         let mut joints = Vec::new();
         while let Some(fragment) = pending.pop_front() {
             let mut branches = Vec::new();
-            for &i in &roots[fragment].1 {
+            for &i in &roots[fragment] {
                 for &(j, edge) in &self.adj[i] {
                     if self.bonds[edge].rotatable && !seen[fragments[j]] {
                         branches.push((self.atoms[i].id, self.atoms[j].id, i, j, edge));
@@ -492,11 +431,14 @@ impl Graph {
             }
         }
         let active = joints.len();
-        // Each selected heavy-heavy rotor has >1 heavy neighbor at both ends.
         let torsions = TorsionCounts {
             active,
             torsdof: active,
-            vina_effective: active as f64,
+            vina_effective: effective_torsions(
+                |i| self.atoms[i].element != Element::H,
+                &neighbors,
+                &rotatable,
+            ),
         };
         let kinematics = MolecularKinematics::new(
             self.atoms.iter().map(|a| a.position_angstrom).collect(),
@@ -504,7 +446,8 @@ impl Graph {
             joints,
         )
         .map_err(Error::Evaluation)?;
-        let bonded_exclusions = bonded_exclusions(&self.adj);
+        let bonded_exclusions = bonded_exclusions(&neighbors, None)
+            .expect("unbounded exclusion construction has no count limit");
         let typing = scoring::type_graph(&self, profile)?;
         Ok(PreparedLigandSystem {
             atoms: self.atoms,
@@ -586,30 +529,4 @@ fn reachable(
         cursor += 1;
     }
     atoms
-}
-
-fn bonded_exclusions(adj: &[Vec<(usize, usize)>]) -> BTreeMap<(usize, usize), u8> {
-    let mut pairs = BTreeMap::new();
-    for start in 0..adj.len() {
-        let mut depths = vec![u8::MAX; adj.len()];
-        depths[start] = 0;
-        let mut pending = VecDeque::from([start]);
-        while let Some(i) = pending.pop_front() {
-            if depths[i] == 3 {
-                continue;
-            }
-            for &(j, _) in &adj[i] {
-                if depths[j] != u8::MAX {
-                    continue;
-                }
-                let depth = depths[i] + 1;
-                depths[j] = depth;
-                pending.push_back(j);
-                if start < j {
-                    pairs.insert((start, j), depth);
-                }
-            }
-        }
-    }
-    pairs
 }

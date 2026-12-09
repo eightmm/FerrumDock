@@ -1,13 +1,13 @@
 use super::graph::{adjacency, source_id, Graph, Hybrid};
 use super::{
-    ChargeProvenance, HydrogenAddition, HydrogenProvenance, NativeAtom, NativeAtomId,
-    NativeLigandError as Error, NativeProfile, PartialChargeModel,
+    ChargeProvenance, HydrogenProvenance, NativeAtom, NativeAtomId, NativeLigandError as Error,
+    NativeProfile, PartialChargeModel,
 };
 use crate::gateway::Isotope;
 use crate::{Bond, BondOrder, Element, HydrogenPolicy};
 use fd_core::Vec3;
 
-pub(super) fn complete(graph: &mut Graph, addition: HydrogenAddition) -> Result<(), Error> {
+pub(super) fn complete(graph: &mut Graph) -> Result<(), Error> {
     let source_atoms = graph.atoms.len();
     for i in 0..source_atoms {
         let missing = graph.missing_hydrogens[i];
@@ -16,12 +16,6 @@ pub(super) fn complete(graph: &mut Graph, addition: HydrogenAddition) -> Result<
         }
         let atom = &graph.atoms[i];
         let parent = source_id(atom);
-        if addition == HydrogenAddition::ExplicitOnly {
-            return Err(Error::Atom(
-                parent,
-                "valence requires hydrogen addition under an explicit-only policy",
-            ));
-        }
         let positions = local_hydrogen_positions(graph, i, missing).ok_or(Error::Atom(
             parent,
             "cannot construct a nondegenerate local hydrogen geometry",

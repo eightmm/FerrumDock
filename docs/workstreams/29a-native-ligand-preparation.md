@@ -1,6 +1,11 @@
 # WS29-A [P0] — Native ligand chemistry and in-memory preparation
 
-> **Implementation note (2026-12-09)**: `fd_chem::native_ligand` and [ws29a_native_ligand_prep](../../crates/fd-chem/tests/ws29a_native_ligand_prep.rs) extend the landed `A01/A02` gateway admission on `origin/main` with in-memory 3D SDF graph, hydrogen-policy transfer, absolute stereo validation, and Vina/Vinardo/AD4/Ferrum S0 scoring preparation without synthetic PDBQT.
+The explicit-state scoring prototype and the in-memory ligand library share
+the WS29-A source validator. The prototype uses conservative explicit-state
+admission. The ligand library also supports bounded 3D perception and optional
+hydrogen completion for Vina, Vinardo, AD4 and FerrumScore S0.
+[Source admission](../../crates/fd-chem/src/gateway/native_ligand.rs) ·
+[In-memory preparation](../../crates/fd-chem/src/native_ligand/mod.rs)
 
 Parent [#60 / WS29](https://github.com/eightmm/FerrumDock/pull/60).
 Baseline 1b5f07a9; coordinate #30 L03–L07/L09/L11, #26/#47 AD/XS/AD4
@@ -32,7 +37,7 @@ tautomerization, protonation or stereoisomer enumeration. Extend SDF
 parser only where tests prove semantics, not based on permissive sniffing.
 SMILES parser and 2D embedding are C; share graph/state and validation.
 
-### Implemented A01/A02 admission
+### A01/A02 source admission
 
 `fd_chem::gateway::ValidatedChemicalState::from_sdf` accepts source bytes, an
 explicit V2000 or V3000 dialect, and a one-based record ordinal. It uses the
@@ -44,18 +49,18 @@ formal charges, isotope encodings and source atom/bond declarations. Declared
 3D includes planar coordinates. The raw inspection and `fdmol-v1` import
 surfaces remain available through their existing entry points.
 
-The admitted subset requires a connected, radical-free graph with a heavy
+Both admission policies require a connected, radical-free graph with a heavy
 atom and distinct positions at each bond's endpoints. Neutral H, F, Cl, Br
 and I require bond-order sum 1, O and S require 2, N requires 3 and C
 requires 4. N with charge +1 requires 4 and O with charge −1 requires 1.
-Sums count only explicit single, double and triple bonds, including bonds to
-explicit H. A nonzero source valence must agree with the sum. The strict reader
-rejects query bonds and the admission step rejects aromatic type 4. Aromaticity
+The public `from_sdf` entry point checks those sums using explicit single,
+double and triple bonds, including bonds to explicit H. A nonzero source valence must agree with the sum. The strict reader
+rejects query bonds and the explicit-state policy rejects aromatic type 4. Aromaticity
 of explicit single/double representations remains unknown. The isotope value
 retains its source encoding, including an unspecified default or raw V2000
 mass difference.
 
-The stereo gate rejects the chiral flag, nonzero atom parity, nonzero bond
+The explicit-state stereo gate rejects the chiral flag, nonzero atom parity, nonzero bond
 stereo codes and cumulated double bonds. An all-single center with three or
 more neighbors requires two identical terminal substituents. A double bond
 requires an endpoint with no other covalent neighbor, as in a carbonyl oxygen,
@@ -64,8 +69,8 @@ substituted neutral imine nitrogen can contribute E/Z stereochemistry because
 of its lone pair. The equivalence check compares element, exact isotope
 encoding, formal charge and incident bond order. This conservative test can
 reject compounds whose equivalent substituents require broader graph
-analysis. Absolute configurations and other stereochemistry perception
-remain later work, including validation of axial stereochemistry.
+analysis. The in-memory preparation policy below validates a bounded subset of absolute
+configurations.
 
 The [synthetic admission tests](../../crates/fd-chem/tests/native_ligand.rs)
 check bitwise V2000/V3000 geometry preservation, record and atom identity,
@@ -92,6 +97,45 @@ correction. AD4/Gasteiger and MMFF partial charges are not interchangeable.
 Vina/XS/Ferrum typing and directional features use authoritative graph and
 profile-owned rules (#26/#28/#47/#48), not one universal type mapping.
 Validate exact raw AD/XS labels where claiming Meeko parity.
+
+### Implemented 3D perception and preparation
+
+`native_ligand::prepare_sdf_ligand` selects a second policy on
+`ValidatedChemicalState`. Both constructors use the same element/charge
+table, valence checks, connected-component and ring classification, and
+rejections of radicals, coincident bond endpoints, nonzero bond stereo
+and cumulated double bonds. This policy requires a carbon-containing
+single record of at most 256 atoms, 512 bonds and 256 KiB. Source bond
+lengths must be 0.5–3.0 Å. It handles supported Kekulé and type-4 aromatic
+graphs by checking 5–7-member six-electron circuits and a bounded Kekulé
+matching. It accepts a valence deficit on C, N, O or S only under
+`CompleteValence` and only when local geometry can place the missing H.
+`ExplicitOnly` requires valence to be satisfied by supplied atoms. Source
+IDs, bond orders, formal charges, isotope encodings and heavy coordinates
+are preserved. Generated H have a parent and ordinal. The artifact records
+the local geometry and torsion policy versions, merged-H charge transfers
+and partial charges under the native Gasteiger–Marsili sigma model.
+[Preparation tests](../../crates/fd-chem/tests/ws29a_native_ligand_prep.rs)
+
+For supported tetrahedral C and N⁺ centers, absolute atom parity and the
+3D conformer must agree. The parity frame uses atom-block order for every
+source neighbor, including explicit H. A generated H occupies the last
+slot. V3000 also requires the incident bond order in the file to agree with
+the atom-block reference order. This follows the explicit-neighbor convention
+in the pinned RDKit implementation. For supported C=C bonds, projected
+substituent geometry must resolve the configuration. Wedge/either codes,
+unresolved substituent equivalence, enhanced stereo collections and the
+detected ortho-substituted axial cases are rejected.
+[RDKit 2026.09.3 atom parity](https://github.com/rdkit/rdkit/blob/Release_2026_09_3/Code/GraphMol/Chirality.cpp#L3351-L3409) ·
+[Native stereo checks](../../crates/fd-chem/src/native_ligand/stereochemistry.rs)
+
+For a neutral unconjugated aliphatic amine, native AD typing uses `NA`,
+consistent with the nitrogen default and its overrides in Meeko 0.8.0.
+With a retained donor H, contextual Vina/Vinardo typing gives `N_DA`.
+The methylamine fixture checks this case. Broader independent typing and
+charge comparisons remain A05 work.
+[Meeko 0.8.0 AD4 typing rules](https://github.com/forlilab/Meeko/blob/v0.8.0/meeko/data/params/ad4_types.json#L7-L24) ·
+[XS typing](../../crates/fd-chem/src/typing.rs)
 
 ## A04: Torsion tree
 Choose chemically allowed acyclic rotatable bonds with versioned policy;
@@ -140,8 +184,17 @@ by multiple bonds, admitted hex-3-yne with its alkyne-adjacent bonds frozen,
 unrelated internal rotors, explicit terminal polar-hydrogen freezes, an admitted
 ring, root and nesting invariants, and the stereo admission boundary for selected
 fused, bridged and spiro rings.
-Scorer-owned pair exclusions, parameterization, runtime integration and
-independent preparation comparison in A05 remain pending.
+The separate in-memory preparation artifact uses
+`native-acyclic-heavy-rotors-v1`. It selects acyclic single bonds whose
+endpoints each have another heavy neighbor, and freezes amides and all
+recognized conjugated singles, including biphenyl links and bridges between
+a π system and an eligible heteroatom lone pair. This conservative rule can
+exclude physically accessible rotations. The largest rigid fragment by
+heavy-atom count is the root, with ties resolved by the lowest atom ID.
+The artifact reports active joints, native assigned TORSDOF and effective
+Vina torsions. It uses the shared prepared-molecule fragment, graph-distance
+exclusion and effective-torsion routines. Independent comparison against
+prepared ligands remains an A05 gate.
 
 ## A05: Acceptance
 Independent pinned RDKit/Meeko reference (tools/prepare_input.py) with

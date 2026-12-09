@@ -2,8 +2,7 @@ use super::graph::{source_id, Graph, Hybrid};
 use super::{NativeAtomId, NativeLigandError as Error};
 use crate::gateway::{BondStereo as SdfBondStereo, Isotope, SdfRecord, SdfVersion};
 use crate::stereo::{
-    induced_permutation_sign, BondStereo, ChiralParity, DoubleBondStereo, StereoMetadata,
-    TetrahedralCenter,
+    BondStereo, ChiralParity, DoubleBondStereo, StereoMetadata, TetrahedralCenter,
 };
 use crate::{BondOrder, Element};
 use fd_core::Vec3;
@@ -46,7 +45,8 @@ pub(super) fn validate(
             .iter()
             .zip(&source.atoms)
             .any(|(g, s)| {
-                !matches!(g.id, NativeAtomId::Source(_)) || g.position_angstrom != s.position
+                g.id != NativeAtomId::Source(crate::gateway::AtomId(s.number))
+                    || g.position_angstrom != s.position
             })
     {
         return Err(Error::Limit("source and prepared atom ordering differ"));
@@ -76,17 +76,14 @@ pub(super) fn validate(
         } else {
             ChiralParity::Ccw
         };
-        // V2000 uses atom order, with the unique H in the last reference
-        // slot. V3000 atom CFG is accepted when bond and atom orders agree
-        // in that reference frame. The generated H is the implicit slot.
-        let mut reference = neighbors.clone();
-        reference
-            .sort_unstable_by_key(|&j| (graph.atoms[j].element == Element::H, graph.atoms[j].id));
+        // Use the RDKit-compatible atom-block reference frame. Graph indices
+        // follow the source rows, with generated atoms appended for implicit H.
+        neighbors.sort_unstable();
         if version == SdfVersion::V3000 {
+            // Only accept CFG when bond order agrees with the atom-block frame.
             let mut bond_order = graph.adj[i].clone();
-            bond_order
-                .sort_unstable_by_key(|&(j, edge)| (graph.atoms[j].element == Element::H, edge));
-            if !reference
+            bond_order.sort_unstable_by_key(|&(_, edge)| edge);
+            if !neighbors
                 .iter()
                 .copied()
                 .eq(bond_order.iter().map(|&(j, _)| j))
@@ -94,15 +91,13 @@ pub(super) fn validate(
                 return Err(error("unsupported V3000 CFG neighbor ordering"));
             }
         }
-        if tetrahedral_parity(graph, i, &reference) != Some(parity) {
+        if tetrahedral_parity(graph, i, &neighbors) != Some(parity) {
             return Err(error("tetrahedral parity disagrees with the 3D conformer"));
         }
-        neighbors.sort_unstable();
-        let sign = induced_permutation_sign(&reference, &neighbors).expect("same neighbor set");
         stereo.tetrahedral_centers.push(TetrahedralCenter {
             center_atom: i,
             neighbors,
-            parity: if sign < 0 { parity.flipped() } else { parity },
+            parity,
             implicit_hydrogen: false,
         });
     }
@@ -322,5 +317,142 @@ fn refine_labels(graph: &Graph) -> Vec<usize> {
             return current;
         }
         current = next;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gateway::AtomId;
+    use crate::native_ligand::{
+        prepare_sdf_ligand, HydrogenAddition, NativeLigandOptions, NativeProfile,
+    };
+
+    #[test]
+    fn explicit_hydrogen_uses_its_atom_block_position_for_parity() {
+        // F, Cl, H, Br are clockwise when sighting toward Br. Moving H to
+        // the last slot would swap H and Br and incorrectly flip the parity.
+        let v2000 = "explicit H before Br
+FerrumDock          3D
+
+  5  4  0  0  1  0            999 V2000
+    0.0000    0.0000    0.0000 C   0  0  1
+    0.8000    0.8000    0.8000 F   0  0  0
+    1.0000   -1.0000   -1.0000 Cl  0  0  0
+   -0.6300   -0.6300    0.6300 H   0  0  0
+   -1.1000    1.1000   -1.1000 Br  0  0  0
+  1  2  1  0
+  1  3  1  0
+  1  4  1  0
+  1  5  1  0
+M  END
+";
+        let v3000 = "explicit H before Br
+FerrumDock          3D
+
+  0  0  0  0  0  0            999 V3000
+M  V30 BEGIN CTAB
+M  V30 COUNTS 5 4 0 0 1
+M  V30 BEGIN ATOM
+M  V30 1 C 0 0 0 0 CFG=1
+M  V30 2 F 0.8 0.8 0.8 0
+M  V30 3 Cl 1 -1 -1 0
+M  V30 4 H -0.63 -0.63 0.63 0
+M  V30 5 Br -1.1 1.1 -1.1 0
+M  V30 END ATOM
+M  V30 BEGIN BOND
+M  V30 1 1 1 2
+M  V30 2 1 1 3
+M  V30 3 1 1 4
+M  V30 4 1 1 5
+M  V30 END BOND
+M  V30 END CTAB
+M  END
+";
+        let options = NativeLigandOptions {
+            profile: NativeProfile::Vina,
+            hydrogen_addition: HydrogenAddition::ExplicitOnly,
+        };
+        for (sdf, version) in [(v2000, SdfVersion::V2000), (v3000, SdfVersion::V3000)] {
+            let preparation = prepare_sdf_ligand(sdf.as_bytes(), version, options).unwrap();
+            assert_eq!(
+                preparation.stereo().tetrahedral_centers,
+                [TetrahedralCenter {
+                    center_atom: 0,
+                    neighbors: vec![1, 2, 3, 4],
+                    parity: ChiralParity::Cw,
+                    implicit_hydrogen: false,
+                }]
+            );
+        }
+        let wrong_parity = v3000.replace("CFG=1", "CFG=2");
+        assert!(matches!(
+            prepare_sdf_ligand(wrong_parity.as_bytes(), SdfVersion::V3000, options),
+            Err(Error::Atom(
+                AtomId(1),
+                "tetrahedral parity disagrees with the 3D conformer"
+            ))
+        ));
+
+        let reordered_bonds = v3000.replace(
+            "M  V30 3 1 1 4\nM  V30 4 1 1 5",
+            "M  V30 3 1 1 5\nM  V30 4 1 1 4",
+        );
+        assert!(matches!(
+            prepare_sdf_ligand(reordered_bonds.as_bytes(), SdfVersion::V3000, options),
+            Err(Error::Atom(
+                AtomId(1),
+                "unsupported V3000 CFG neighbor ordering"
+            ))
+        ));
+    }
+
+    #[test]
+    fn generated_hydrogen_uses_the_last_parity_slot() {
+        let sdf = "implicit H
+FerrumDock          3D
+
+  0  0  0  0  0  0            999 V3000
+M  V30 BEGIN CTAB
+M  V30 COUNTS 4 3 0 0 1
+M  V30 BEGIN ATOM
+M  V30 1 C 0 0 0 0 CFG=2
+M  V30 2 F 0.8 0.8 0.8 0
+M  V30 3 Cl 1 -1 -1 0
+M  V30 4 Br -1.1 1.1 -1.1 0
+M  V30 END ATOM
+M  V30 BEGIN BOND
+M  V30 1 1 1 2
+M  V30 2 1 1 3
+M  V30 3 1 1 4
+M  V30 END BOND
+M  V30 END CTAB
+M  END
+";
+        let preparation = prepare_sdf_ligand(
+            sdf.as_bytes(),
+            SdfVersion::V3000,
+            NativeLigandOptions {
+                profile: NativeProfile::Vina,
+                hydrogen_addition: HydrogenAddition::CompleteValence,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            preparation.stereo().tetrahedral_centers,
+            [TetrahedralCenter {
+                center_atom: 0,
+                neighbors: vec![1, 2, 3, 4],
+                parity: ChiralParity::Ccw,
+                implicit_hydrogen: false,
+            }]
+        );
+        assert_eq!(
+            preparation.stereo_atom_ids()[4],
+            NativeAtomId::GeneratedHydrogen {
+                parent: AtomId(1),
+                ordinal: 1,
+            }
+        );
     }
 }
