@@ -1,0 +1,335 @@
+use super::{aligned_rmsd, distance_bounds, metric, DistanceBounds, Error, Graph};
+use crate::stereo::{BondStereo, ChiralParity};
+use fd_core::Vec3;
+
+#[derive(Clone, Copy, Debug)]
+pub struct EmbedOptions {
+    pub seed: u64,
+    /// First logical candidate ID, independent of batch width and retention.
+    pub first_member: u64,
+    pub requested: usize,
+    pub max_attempts: usize,
+    pub rmsd_cutoff: f64,
+}
+impl Default for EmbedOptions {
+    fn default() -> Self {
+        Self {
+            seed: 0,
+            first_member: 0,
+            requested: 1,
+            max_attempts: 8,
+            rmsd_cutoff: 0.35,
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Conformer {
+    pub member_id: u64,
+    pub member_seed: u64,
+    pub coordinates: Vec<Vec3>,
+    pub refinement_steps: usize,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rejections {
+    pub metric: usize,
+    pub geometry: usize,
+    pub duplicate: usize,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ensemble {
+    pub conformers: Vec<Conformer>,
+    pub attempted: usize,
+    pub rejected: Rejections,
+    pub shortfall: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Volume {
+    atoms: [usize; 4],
+    // 0 = planar, +/-1 = minimum signed tetrahedral determinant.
+    sign: f64,
+}
+
+impl Volume {
+    fn evaluate(self, p: &[Vec3]) -> (f64, [Vec3; 4]) {
+        let [a, b, c, d] = self.atoms.map(|i| p[i]);
+        let (a, b, c) = (a - d, b - d, c - d);
+        let (ga, gb, gc) = (b.cross(c), c.cross(a), a.cross(b));
+        (a.dot(ga), [ga, gb, gc, -(ga + gb + gc)])
+    }
+}
+
+fn restraints(g: &Graph) -> Vec<Volume> {
+    let mut terms = Vec::new();
+    let mut plane = |atoms| terms.push(Volume { atoms, sign: 0.0 });
+    for (i, edges) in g.adj.iter().enumerate() {
+        if g.trigonal(i) {
+            plane([edges[0].0, edges[1].0, edges[2].0, i]);
+        }
+    }
+    for e in &g.bonds {
+        if !g.planar_link(e.a, e.b, e.order) {
+            continue;
+        }
+        for &(i, _) in &g.adj[e.a] {
+            for &(j, _) in &g.adj[e.b] {
+                if i != e.b && j != e.a && i != j {
+                    plane([i, e.a, e.b, j]);
+                }
+            }
+        }
+    }
+    // Each connected declared aromatic system shares one plane, including
+    // fused rings. Local planes alone allow a long ring to warp gradually.
+    let mut seen = vec![false; g.atoms.len()];
+    for (i, atom) in g.atoms.iter().enumerate() {
+        if !atom.aromatic || seen[i] {
+            continue;
+        }
+        let neighbors: Vec<_> = g.adj[i]
+            .iter()
+            .filter(|e| e.1 == crate::gateway::DeclaredBondOrder::Aromatic)
+            .map(|e| e.0)
+            .collect();
+        for (j, d) in g.hops(i, None, None, true).into_iter().enumerate() {
+            if d == usize::MAX {
+                continue;
+            }
+            seen[j] = true;
+            if j != i && j != neighbors[0] && j != neighbors[1] {
+                plane([j, neighbors[0], neighbors[1], i]);
+            }
+        }
+    }
+    for c in &g.stereo.tetrahedral_centers {
+        let frame = &c.neighbors;
+        terms.push(Volume {
+            atoms: [frame[0], frame[1], frame[2], frame[3]],
+            sign: if c.parity == ChiralParity::Ccw {
+                1.0
+            } else {
+                -1.0
+            },
+        });
+    }
+    terms
+}
+
+fn objective(p: &[Vec3], b: &DistanceBounds, terms: &[Volume], grad: &mut [Vec3]) -> f64 {
+    grad.fill(Vec3::ZERO);
+    let mut sum = 0.0;
+    for i in 0..b.n {
+        for j in 0..i {
+            let k = i * b.n + j;
+            let delta = p[i] - p[j];
+            let d = delta.norm_sq().sqrt();
+            if !d.is_finite() || d < 1e-12 {
+                return f64::INFINITY;
+            }
+            // Optimize slightly inside each interval so that the acceptance pass
+            // can check the original bounds without loosening them.
+            let inset = 0.008_f64.min(0.25 * (b.upper[k] - b.lower[k]));
+            let err = d - d.clamp(b.lower[k] + inset, b.upper[k] - inset);
+            sum += 0.5 * err * err;
+            let v = delta * (err / d);
+            grad[i] = grad[i] + v;
+            grad[j] = grad[j] - v;
+        }
+    }
+    for &term in terms {
+        let (v, jac) = term.evaluate(p);
+        let err = if term.sign == 0.0 {
+            v
+        } else {
+            term.sign * (term.sign * v - 1.0).min(0.0)
+        };
+        let weight = 0.2;
+        sum += 0.5 * weight * err * err;
+        for (&i, j) in term.atoms.iter().zip(jac) {
+            grad[i] = grad[i] + j * (weight * err);
+        }
+    }
+    sum
+}
+
+fn valid(p: &[Vec3], g: &Graph, b: &DistanceBounds, terms: &[Volume]) -> bool {
+    if p.iter().any(|v| !v.is_finite()) {
+        return false;
+    }
+    for i in 0..p.len() {
+        for j in 0..i {
+            let d = (p[i] - p[j]).norm_sq().sqrt();
+            let k = i * b.n + j;
+            if d < b.lower[k] || d > b.upper[k] {
+                return false;
+            }
+        }
+    }
+    for &term in terms {
+        let [a, b, c, d] = term.atoms.map(|i| p[i]);
+        let normal = (b - d).cross(c - d);
+        let det = (a - d).dot(normal);
+        if term.sign == 0.0 {
+            if normal.norm_sq() < 1e-10 || det.abs() > 0.04 * normal.norm() {
+                return false;
+            }
+        } else if term.sign * det < 0.5 {
+            return false;
+        }
+    }
+    g.stereo.double_bonds.iter().all(|s| {
+        let axis = p[s.atom_b] - p[s.atom_a];
+        let l = axis.cross(p[s.ref_a.unwrap()] - p[s.atom_a]);
+        let r = axis.cross(p[s.ref_b.unwrap()] - p[s.atom_b]);
+        let scale = l.norm() * r.norm();
+        scale > 1e-10
+            && l.dot(r)
+                * (if s.stereo == BondStereo::Trans {
+                    -1.0
+                } else {
+                    1.0
+                })
+                >= 0.97 * scale
+    })
+}
+
+fn refine(p: &mut Vec<Vec3>, g: &Graph, b: &DistanceBounds, terms: &[Volume]) -> Option<usize> {
+    let signs: i32 = terms
+        .iter()
+        .filter(|t| t.sign != 0.0)
+        .map(|&t| {
+            if t.sign * t.evaluate(p).0 < 0.0 {
+                -1
+            } else {
+                1
+            }
+        })
+        .sum();
+    if signs < 0 {
+        for v in p.iter_mut() {
+            v.z = -v.z;
+        }
+    }
+    let mut grad = vec![Vec3::ZERO; p.len()];
+    let mut next_grad = grad.clone();
+    let mut trial = p.clone();
+    let mut score = objective(p, b, terms, &mut grad);
+    let mut step = 0.2_f64;
+    for iter in 0..=1200 {
+        if iter % 4 == 0 && valid(p, g, b, terms) {
+            return Some(iter);
+        }
+        if iter == 1200 || !score.is_finite() {
+            break;
+        }
+        let g2 = grad.iter().map(|v| v.norm_sq()).sum::<f64>();
+        if g2 < 1e-22 {
+            break;
+        }
+        let mut accepted = None;
+        for _ in 0..16 {
+            for ((out, &x), &dx) in trial.iter_mut().zip(p.iter()).zip(&grad) {
+                *out = x - dx * step;
+            }
+            let value = objective(&trial, b, terms, &mut next_grad);
+            if value <= score - 0.0001 * step * g2 {
+                accepted = Some(value);
+                break;
+            }
+            step *= 0.5;
+        }
+        score = accepted?;
+        let curvature: f64 = grad
+            .iter()
+            .zip(&next_grad)
+            .map(|(&v, &w)| v.dot(v - w))
+            .sum();
+        if curvature > 0.0 {
+            step = (step * g2 / curvature).clamp(1e-6, 5.0);
+        } else {
+            step = (2.0 * step).min(5.0);
+        }
+        std::mem::swap(p, &mut trial);
+        std::mem::swap(&mut grad, &mut next_grad);
+    }
+    None
+}
+
+/// Generate at most 64 logical candidates, retaining validated members in
+/// ascending ID order. Heavy-atom RMSD uses fixed atom correspondence.
+pub fn embed(g: &Graph, options: EmbedOptions) -> Result<Ensemble, Error> {
+    if options.requested == 0
+        || options.requested > 64
+        || options.max_attempts > 64
+        || !options.rmsd_cutoff.is_finite()
+        || options.rmsd_cutoff <= 0.0
+        || options
+            .first_member
+            .checked_add(options.max_attempts.saturating_sub(1) as u64)
+            .is_none()
+    {
+        return Err(Error::Input(
+            "invalid embedding budget, member range or RMSD cutoff",
+        ));
+    }
+    let bounds = distance_bounds(g)?;
+    let terms = restraints(g);
+    let mut result = Ensemble {
+        conformers: vec![],
+        attempted: 0,
+        rejected: Rejections::default(),
+        shortfall: options.requested,
+    };
+    let mut retained: Vec<Vec<Vec3>> = Vec::new();
+    for k in 0..options.max_attempts {
+        let member_id = options.first_member + k as u64;
+        let member_seed = metric::mix(options.seed ^ metric::mix(member_id));
+        result.attempted += 1;
+        let Ok(mut coords) = metric::initial(&bounds, member_seed) else {
+            result.rejected.metric += 1;
+            continue;
+        };
+        let Some(refinement_steps) = refine(&mut coords, g, &bounds, &terms) else {
+            result.rejected.geometry += 1;
+            continue;
+        };
+        let mut heavy: Vec<_> = coords
+            .iter()
+            .zip(&g.atoms)
+            .filter(|(_, a)| a.element != "H")
+            .map(|(&p, _)| p)
+            .collect();
+        if heavy.is_empty() {
+            heavy.clone_from(&coords);
+        }
+        let mut duplicate = false;
+        for prior in &retained {
+            if aligned_rmsd(&heavy, prior)? < options.rmsd_cutoff {
+                duplicate = true;
+                break;
+            }
+        }
+        if duplicate {
+            result.rejected.duplicate += 1;
+            continue;
+        }
+        retained.push(heavy);
+        result.conformers.push(Conformer {
+            member_id,
+            member_seed,
+            coordinates: coords,
+            refinement_steps,
+        });
+        result.shortfall -= 1;
+        if result.shortfall == 0 {
+            break;
+        }
+    }
+    if result.conformers.is_empty() {
+        return Err(Error::NoConformers {
+            attempted: result.attempted,
+            rejected: result.rejected,
+        });
+    }
+    Ok(result)
+}

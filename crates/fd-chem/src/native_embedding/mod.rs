@@ -1,0 +1,50 @@
+//! Bounded host-only distance geometry for a restricted, explicit chemical state.
+//! All graph and coordinate indices are zero-based. Source atoms retain their
+//! order and generated hydrogens follow in parent order. Coordinates are in Å.
+
+mod bounds;
+mod embed;
+mod graph;
+mod metric;
+mod sdf;
+mod smiles;
+
+pub use bounds::{distance_bounds, DistanceBounds};
+pub use embed::{embed, Conformer, EmbedOptions, Ensemble, Rejections};
+pub use graph::{Atom, Edge, Graph, Origin};
+pub use metric::aligned_rmsd;
+pub use sdf::parse_sdf_2d;
+pub use smiles::parse_smiles;
+
+/// Identifies the geometry constraints, sampling and retention rules in this foundation.
+pub const PROFILE_ID: &str = "fd-dg-v1";
+
+pub const MAX_DG_ATOMS: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    Input(&'static str),
+    Sdf(crate::gateway::SdfError),
+    AtomLimit,
+    Bounds(&'static str),
+    Geometry(&'static str),
+    NoConformers {
+        attempted: usize,
+        rejected: Rejections,
+    },
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Input(s) | Self::Bounds(s) | Self::Geometry(s) => f.write_str(s),
+            Self::Sdf(e) => e.fmt(f),
+            Self::AtomLimit => write!(f, "expanded graph exceeds {MAX_DG_ATOMS} atoms"),
+            Self::NoConformers {
+                attempted,
+                rejected,
+            } => write!(f, "zero conformers in {attempted} attempts ({rejected:?})"),
+        }
+    }
+}
+impl std::error::Error for Error {}

@@ -28,6 +28,7 @@ pub mod ferrum;
 pub mod gateway;
 pub mod manifest;
 pub mod molecule;
+pub mod native_embedding;
 pub mod native_preparation;
 pub mod prep_adapter;
 pub mod result_identity;
