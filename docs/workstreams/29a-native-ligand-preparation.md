@@ -1,5 +1,7 @@
 # WS29-A [P0] — Native ligand chemistry and in-memory preparation
 
+> **Implementation note (2026-12-09)**: `fd_chem::native_ligand` and [ws29a_native_ligand_prep](../../crates/fd-chem/tests/ws29a_native_ligand_prep.rs) extend the landed `A01/A02` gateway admission on `origin/main` with in-memory 3D SDF graph, hydrogen-policy transfer, absolute stereo validation, and Vina/Vinardo/AD4/Ferrum S0 scoring preparation without synthetic PDBQT.
+
 Parent [#60 / WS29](https://github.com/eightmm/FerrumDock/pull/60).
 Baseline 1b5f07a9; coordinate #30 L03–L07/L09/L11, #26/#47 AD/XS/AD4
 parity, #28/#48 Ferrum features, #22 shared prepared runtime, #55 schema.

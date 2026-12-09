@@ -1,0 +1,709 @@
+use fd_chem::gateway::{AtomId, Dimensionality, Isotope, SdfVersion};
+use fd_chem::native_ligand::{
+    prepare_sdf_ligand, HydrogenAddition, NativeAtomId, NativeLigandError, NativeLigandOptions,
+    NativeLigandPreparation, NativeProfile, PartialChargeModel, MAX_SDF_BYTES, MAX_SOURCE_ATOMS,
+};
+use fd_chem::stereo::{BondStereo, ChiralParity};
+use fd_chem::{
+    build_molecular_system, build_molecular_system_with_profile, load_prepared_molecule, XsAtomType,
+};
+use fd_core::{LocalChart, Pose, Vec3};
+use fd_scoring::ad4::{Ad4AtomType, Ad4Profile};
+use fd_scoring::ad4_pose::Ad4Scratch;
+use fd_scoring::ferrum_pose::FerrumScratch;
+use fd_scoring::{ScoringProfileId, SearchBox, VinaPairScorer};
+use std::fmt::Write;
+use std::path::PathBuf;
+
+#[derive(Clone, Copy)]
+struct Atom<'a> {
+    symbol: &'a str,
+    position: [f64; 3],
+    options: &'a str,
+    parity: u8,
+}
+
+type Connection = (usize, usize, u8);
+
+fn atom(symbol: &str, x: f64, y: f64, z: f64) -> Atom<'_> {
+    Atom {
+        symbol,
+        position: [x, y, z],
+        options: "",
+        parity: 0,
+    }
+}
+
+fn v3000(atoms: &[Atom<'_>], bonds: &[Connection], chiral: bool) -> String {
+    let mut text = format!("WS29-A fixture\n{:20}3D\n\n  0  0  0  0  0  0            999 V3000\nM  V30 BEGIN CTAB\nM  V30 COUNTS {} {} 0 0 {}\nM  V30 BEGIN ATOM\n", "FerrumDock", atoms.len(), bonds.len(), u8::from(chiral));
+    for (i, atom) in atoms.iter().enumerate() {
+        let [x, y, z] = atom.position;
+        writeln!(
+            text,
+            "M  V30 {} {} {x} {y} {z} 0{}",
+            i + 1,
+            atom.symbol,
+            atom.options
+        )
+        .unwrap();
+    }
+    text.push_str("M  V30 END ATOM\nM  V30 BEGIN BOND\n");
+    for (i, &(a, b, order)) in bonds.iter().enumerate() {
+        writeln!(text, "M  V30 {} {order} {a} {b}", i + 1).unwrap();
+    }
+    text.push_str("M  V30 END BOND\nM  V30 END CTAB\nM  END\n$$$$\n");
+    text
+}
+
+fn v2000(atoms: &[Atom<'_>], bonds: &[Connection], chiral: bool) -> String {
+    let mut text = format!(
+        "WS29-A fixture\n{:20}3D\n\n{:>3}{:>3}  0  0{:>3}  0            999 V2000\n",
+        "FerrumDock",
+        atoms.len(),
+        bonds.len(),
+        u8::from(chiral)
+    );
+    for atom in atoms {
+        let [x, y, z] = atom.position;
+        writeln!(
+            text,
+            "{x:10.4}{y:10.4}{z:10.4} {:3} 0  0{:3}  0  0  0  0  0  0  0  0  0",
+            atom.symbol, atom.parity
+        )
+        .unwrap();
+    }
+    for &(a, b, order) in bonds {
+        writeln!(text, "{a:3}{b:3}{order:3}  0  0  0  0").unwrap();
+    }
+    text.push_str("M  END\n$$$$\n");
+    text
+}
+
+fn options(profile: NativeProfile, hydrogen_addition: HydrogenAddition) -> NativeLigandOptions {
+    NativeLigandOptions {
+        profile,
+        hydrogen_addition,
+    }
+}
+
+fn prepare(text: &str, profile: NativeProfile) -> NativeLigandPreparation {
+    prepare_sdf_ligand(
+        text.as_bytes(),
+        SdfVersion::V3000,
+        options(profile, HydrogenAddition::CompleteValence),
+    )
+    .unwrap()
+}
+
+fn close(a: f64, b: f64, tolerance: f64) {
+    assert!(
+        (a - b).abs() <= tolerance,
+        "{a} differs from {b} by more than {tolerance}"
+    );
+}
+
+fn exact_source_coords(prep: &NativeLigandPreparation) {
+    for (source, state) in prep.source().atoms.iter().zip(&prep.state().atoms) {
+        assert_eq!(source.number, state.id.0);
+        let Some(atom) = prep
+            .prepared()
+            .atoms()
+            .iter()
+            .find(|a| a.id == NativeAtomId::Source(state.id))
+        else {
+            assert_eq!(source.symbol, "H");
+            continue;
+        };
+        let bits = |p: Vec3| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
+        assert_eq!(bits(source.position), bits(state.position));
+        assert_eq!(bits(source.position), bits(atom.position_angstrom));
+    }
+}
+
+fn butanol() -> ([Atom<'static>; 5], [Connection; 4]) {
+    // Same declared heavy geometry and retained polar H as the pinned
+    // hand-authored one_torsion_ligand fixture.
+    (
+        [
+            atom("C", 0., 0., 0.),
+            atom("C", 1.53, 0., 0.),
+            atom("C", 2.04, 1.44, 0.),
+            atom("O", 3.47, 1.43, 0.),
+            atom("H", 3.79, 2.34, 0.),
+        ],
+        [(1, 2, 1), (2, 3, 1), (3, 4, 1), (4, 5, 1)],
+    )
+}
+
+#[test]
+fn native_conformer_coordinates_are_exact_and_hydrogen_transfer_is_auditable() {
+    let (mut atoms, bonds) = butanol();
+    atoms[0].position = [-0.0, 0.123456789012345, 0.];
+    atoms[0].options = " MASS=13";
+    atoms[4].options = " MASS=2";
+    let text = v3000(&atoms, &bonds, false);
+    let united = prepare(&text, NativeProfile::Ad4);
+    let explicit = prepare(&text, NativeProfile::FerrumS0);
+    assert_eq!(united.state().dimensionality, Dimensionality::Declared3d);
+    assert_eq!(
+        united.state().provenance.source_sha256,
+        fd_chem::sha256_hex(text.as_bytes())
+    );
+    exact_source_coords(&united);
+    exact_source_coords(&explicit);
+    assert_eq!(
+        united.prepared().atoms()[0].isotope,
+        Isotope::MassNumber(13)
+    );
+    assert_eq!(united.prepared().atoms()[4].isotope, Isotope::MassNumber(2));
+    assert_eq!(
+        united.prepared().atoms()[0].position_angstrom.x.to_bits(),
+        (-0.0_f64).to_bits()
+    );
+    assert_eq!(
+        united.charges().model,
+        PartialChargeModel::GasteigerMarsiliSigmaV1
+    );
+    assert_eq!(
+        united.charges().unmerged_charges_e,
+        explicit.charges().unmerged_charges_e
+    );
+    assert_eq!(
+        united
+            .hydrogens()
+            .iter()
+            .filter(|h| h.prepared_index.is_none())
+            .count(),
+        7
+    );
+    assert!(explicit
+        .hydrogens()
+        .iter()
+        .all(|h| h.prepared_index.is_some()));
+    assert_eq!(united.hydrogens()[0].parent, AtomId(4));
+    assert_eq!(united.hydrogens()[0].prepared_index, Some(4));
+    assert_eq!(united.hydrogens()[0].transferred_charge_e, 0.);
+    for atom in united.prepared().atoms() {
+        let before = explicit
+            .prepared()
+            .atoms()
+            .iter()
+            .find(|a| a.id == atom.id)
+            .unwrap()
+            .partial_charge_e;
+        let transfer: f64 = united
+            .hydrogens()
+            .iter()
+            .filter(|h| NativeAtomId::Source(h.parent) == atom.id)
+            .map(|h| h.transferred_charge_e)
+            .sum();
+        close(atom.partial_charge_e, before + transfer, 2e-16);
+    }
+    for h in &united.hydrogens()[1..] {
+        let parent = united.state().atoms[h.parent.0 - 1].position;
+        close((h.position_angstrom - parent).norm(), 1.09, 1e-14);
+    }
+    close(united.charges().partial_total_e, 0., 1e-12);
+    assert!(matches!(
+        prepare_sdf_ligand(
+            text.as_bytes(),
+            SdfVersion::V3000,
+            options(NativeProfile::Ad4, HydrogenAddition::ExplicitOnly)
+        ),
+        Err(NativeLigandError::Atom(_, _))
+    ));
+    let (atoms, bonds) = butanol();
+    let v2 = prepare_sdf_ligand(
+        v2000(&atoms, &bonds, false).as_bytes(),
+        SdfVersion::V2000,
+        options(NativeProfile::Vina, HydrogenAddition::CompleteValence),
+    )
+    .unwrap();
+    exact_source_coords(&v2);
+}
+
+#[test]
+fn fused_cycles_agree_across_kekule_and_aromatic_encodings() {
+    let atoms = [
+        (0., 0.7),
+        (0., -0.7),
+        (-1.21, -1.4),
+        (-2.42, -0.7),
+        (-2.42, 0.7),
+        (-1.21, 1.4),
+        (1.21, -1.4),
+        (2.42, -0.7),
+        (2.42, 0.7),
+        (1.21, 1.4),
+    ]
+    .map(|(x, y)| atom("C", x, y, 0.));
+    let bonds = [
+        (1, 2, 2),
+        (2, 3, 1),
+        (3, 4, 2),
+        (4, 5, 1),
+        (5, 6, 2),
+        (6, 1, 1),
+        (2, 7, 1),
+        (7, 8, 2),
+        (8, 9, 1),
+        (9, 10, 2),
+        (10, 1, 1),
+    ];
+    let aromatic = bonds.map(|(a, b, _)| (a, b, 4));
+    let kekule = prepare(&v3000(&atoms, &bonds, false), NativeProfile::Ad4);
+    let declared = prepare(&v3000(&atoms, &aromatic, false), NativeProfile::Ad4);
+    assert_eq!(kekule.perception(), declared.perception());
+    assert!(declared.perception().iter().all(|b| b.ring && b.aromatic));
+    assert_eq!(declared.prepared().torsions().active, 0);
+    assert_eq!(declared.hydrogens().len(), 8);
+    assert!(declared
+        .prepared()
+        .ad4_sites()
+        .unwrap()
+        .iter()
+        .all(|s| s.atom_type == Ad4AtomType::A));
+    assert_eq!(
+        kekule.prepared().ad4_sites(),
+        declared.prepared().ad4_sites()
+    );
+}
+
+#[test]
+fn an_exocyclic_biaryl_bond_is_a_bridge_and_hindered_axes_are_rejected() {
+    let mut atoms = Vec::new();
+    let mut bonds = Vec::new();
+    for ring in 0..2 {
+        let direction = if ring == 0 { 1. } else { -1. };
+        for i in 0..6 {
+            let (sin, cos) = (i as f64 * std::f64::consts::TAU / 6.).sin_cos();
+            atoms.push(atom("C", direction * (-2.1 + 1.4 * cos), 1.4 * sin, 0.));
+            bonds.push((ring * 6 + i + 1, ring * 6 + (i + 1) % 6 + 1, 4));
+        }
+    }
+    bonds.push((1, 7, 1));
+    let biphenyl = prepare(&v3000(&atoms, &bonds, false), NativeProfile::Vina);
+    assert!(biphenyl.perception()[..12]
+        .iter()
+        .all(|b| b.ring && b.aromatic));
+    let bridge = biphenyl.perception()[12];
+    assert!(!bridge.ring && !bridge.aromatic && bridge.conjugated_single);
+    assert_eq!(biphenyl.prepared().torsions().active, 0);
+
+    atoms.push(atom("F", -0.735, 2.364, 0.));
+    atoms.push(atom("F", 0.735, 2.364, 0.));
+    bonds.extend([(2, 13, 1), (8, 14, 1)]);
+    let hindered = v3000(&atoms, &bonds, false);
+    assert!(matches!(
+        prepare_sdf_ligand(
+            hindered.as_bytes(),
+            SdfVersion::V3000,
+            options(NativeProfile::Vina, HydrogenAddition::CompleteValence)
+        ),
+        Err(NativeLigandError::Bond(
+            AtomId(1),
+            AtomId(7),
+            "potential axial stereochemistry"
+        ))
+    ));
+}
+
+#[test]
+fn heterocycle_amide_and_zwitterion_types_are_chemical_state_dependent() {
+    let ring = std::array::from_fn::<_, 6, _>(|i| {
+        let (sin, cos) = (i as f64 * std::f64::consts::TAU / 6.).sin_cos();
+        atom(if i == 0 { "N" } else { "C" }, 1.4 * cos, 1.4 * sin, 0.)
+    });
+    let bonds = std::array::from_fn::<_, 6, _>(|i| (i + 1, (i + 1) % 6 + 1, 4));
+    let pyridine = prepare(&v3000(&ring, &bonds, false), NativeProfile::Vina);
+    assert_eq!(
+        pyridine.prepared().xs_types().unwrap().1[0],
+        Some(XsAtomType::NA)
+    );
+    let mut salt_free = ring;
+    salt_free[0].options = " CHG=1";
+    let pyridinium = prepare(&v3000(&salt_free, &bonds, false), NativeProfile::Vina);
+    assert_eq!(
+        pyridinium.prepared().xs_types().unwrap().1[0],
+        Some(XsAtomType::ND)
+    );
+    close(pyridinium.charges().partial_total_e, 1., 1e-12);
+
+    let mut pyrrole: Vec<_> = (0..5)
+        .map(|i| {
+            let (sin, cos) = (f64::from(i) * std::f64::consts::TAU / 5.).sin_cos();
+            atom(if i == 0 { "N" } else { "C" }, 1.18 * cos, 1.18 * sin, 0.)
+        })
+        .collect();
+    pyrrole.push(atom("H", 2.19, 0., 0.));
+    let pyrrole_bonds = [
+        (1, 2, 4),
+        (2, 3, 4),
+        (3, 4, 4),
+        (4, 5, 4),
+        (5, 1, 4),
+        (1, 6, 1),
+    ];
+    let pyrrole = prepare(&v3000(&pyrrole, &pyrrole_bonds, false), NativeProfile::Vina);
+    assert_eq!(
+        pyrrole.prepared().xs_types().unwrap().1[0],
+        Some(XsAtomType::ND)
+    );
+    assert!(pyrrole.perception()[..5].iter().all(|b| b.aromatic));
+    assert!(!pyrrole.perception()[5].ring);
+
+    let amide = [
+        atom("C", -1.5, 0., 0.),
+        atom("C", 0., 0., 0.),
+        atom("O", 0.65, 1.1, 0.),
+        atom("N", 0.65, -1.17, 0.),
+        atom("C", 2.1, -1.17, 0.),
+    ];
+    let amide = prepare(
+        &v3000(&amide, &[(1, 2, 1), (2, 3, 2), (2, 4, 1), (4, 5, 1)], false),
+        NativeProfile::Vina,
+    );
+    assert!(amide.perception()[2].amide && amide.perception()[2].conjugated_single);
+    assert_eq!(
+        amide.prepared().xs_types().unwrap().1[3],
+        Some(XsAtomType::ND)
+    );
+    assert_eq!(amide.prepared().torsions().active, 0);
+
+    let mut glycine = [
+        atom("N", -1.2, 0.8, 0.1),
+        atom("C", 0., 0., 0.),
+        atom("C", 1.45, 0.2, 0.),
+        atom("O", 2., 1.25, 0.),
+        atom("O", 2., -1., 0.),
+    ];
+    glycine[0].options = " CHG=1";
+    glycine[4].options = " CHG=-1";
+    let glycine = prepare(
+        &v3000(
+            &glycine,
+            &[(1, 2, 1), (2, 3, 1), (3, 4, 2), (3, 5, 1)],
+            false,
+        ),
+        NativeProfile::Ad4,
+    );
+    let rows = glycine.prepared().atoms();
+    assert_eq!((rows[0].formal_charge, rows[4].formal_charge), (1, -1));
+    assert_eq!(glycine.charges().formal_total_e, 0);
+    close(glycine.charges().partial_total_e, 0., 1e-12);
+    close(rows[3].partial_charge_e, rows[4].partial_charge_e, 1e-14);
+    assert!(rows[3].partial_charge_e < -0.4);
+    assert_eq!(
+        glycine.prepared().ad4_sites().unwrap()[0].atom_type,
+        Ad4AtomType::N
+    );
+}
+
+fn tetrahedron() -> ([Atom<'static>; 5], [Connection; 4]) {
+    let mut atoms = [
+        atom("C", 0., 0., 0.),
+        atom("F", 0.8, 0.8, 0.8),
+        atom("Cl", 1., -1., -1.),
+        atom("Br", -1.1, 1.1, -1.1),
+        atom("H", -0.63, -0.63, 0.63),
+    ];
+    atoms[0].parity = 2;
+    atoms[0].options = " CFG=2";
+    (atoms, [(1, 2, 1), (1, 3, 1), (1, 4, 1), (1, 5, 1)])
+}
+
+#[test]
+fn absolute_tetrahedral_parity_tracks_atom_permutation_and_checks_3d() {
+    let (mut atoms, bonds) = tetrahedron();
+    let original = prepare(&v3000(&atoms, &bonds, true), NativeProfile::Vina);
+    assert_eq!(
+        original.stereo().tetrahedral_centers[0].parity,
+        ChiralParity::Ccw
+    );
+    assert_eq!(
+        original.stereo().tetrahedral_centers[0].neighbors,
+        vec![1, 2, 3, 4]
+    );
+    atoms.swap(1, 2);
+    atoms[0].parity = 1;
+    let swapped = prepare_sdf_ligand(
+        v2000(&atoms, &bonds, true).as_bytes(),
+        SdfVersion::V2000,
+        options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly),
+    )
+    .unwrap();
+    assert_eq!(
+        swapped.stereo().tetrahedral_centers[0].parity,
+        ChiralParity::Cw
+    );
+    let types = |p: &NativeLigandPreparation| p.prepared().xs_types().unwrap().1.to_vec();
+    assert_eq!(types(&original)[1], types(&swapped)[2]);
+    assert_eq!(types(&original)[2], types(&swapped)[1]);
+    for (a, b) in [(0, 0), (1, 2), (2, 1), (3, 3)] {
+        close(
+            original.prepared().atoms()[a].partial_charge_e,
+            swapped.prepared().atoms()[b].partial_charge_e,
+            1e-14,
+        );
+    }
+    atoms[0].parity = 2;
+    assert!(matches!(
+        prepare_sdf_ligand(
+            v2000(&atoms, &bonds, true).as_bytes(),
+            SdfVersion::V2000,
+            options(NativeProfile::Vina, HydrogenAddition::ExplicitOnly)
+        ),
+        Err(NativeLigandError::Atom(_, _))
+    ));
+    assert!(!original
+        .stereo()
+        .preserves_permutation(&[0, 2, 1, 3, 4])
+        .unwrap());
+}
+
+#[test]
+fn sdf_alkene_geometry_supplies_e_z_and_is_invariant_to_reversing_endpoints() {
+    let mut atoms = [
+        atom("F", -1.37, 1.15, 0.),
+        atom("C", -0.67, 0., 0.),
+        atom("C", 0.67, 0., 0.),
+        atom("Cl", 1.53, -1.44, 0.),
+    ];
+    let bonds = [(1, 2, 1), (2, 3, 2), (3, 4, 1)];
+    let e = prepare(&v3000(&atoms, &bonds, false), NativeProfile::Vina);
+    assert_eq!(e.stereo().double_bonds[0].stereo, BondStereo::E);
+    atoms.reverse();
+    let reversed = prepare(&v3000(&atoms, &bonds, false), NativeProfile::Vina);
+    assert_eq!(reversed.stereo().double_bonds[0].stereo, BondStereo::E);
+    assert_eq!(reversed.stereo().double_bonds[0].ref_a, Some(0));
+    atoms[0].position[1] *= -1.;
+    let z = prepare(&v3000(&atoms, &bonds, false), NativeProfile::Vina);
+    assert_eq!(z.stereo().double_bonds[0].stereo, BondStereo::Z);
+    assert_eq!(z.prepared().torsions().active, 0);
+}
+
+#[test]
+fn invalid_or_ambiguous_source_records_fail_closed() {
+    let (atoms, bonds) = butanol();
+    let valid = v3000(&atoms, &bonds, false);
+    let attempt = |input: &str| {
+        prepare_sdf_ligand(
+            input.as_bytes(),
+            SdfVersion::V3000,
+            options(NativeProfile::Vina, HydrogenAddition::CompleteValence),
+        )
+    };
+    let (stereo_atoms, stereo_bonds) = tetrahedron();
+    let stereo = v3000(&stereo_atoms, &stereo_bonds, true);
+    for (name, input) in [
+        ("salt", v3000(&[atoms[0], Atom { options: " CHG=1", ..atom("Na", 4., 0., 0.) }], &[], false)),
+        ("disconnected ordinary fragments", v3000(&atoms, &bonds[..2], false)),
+        ("2D", valid.replacen("3D", "2D", 1)),
+        ("undeclared dimensions", valid.replacen("3D", "  ", 1)),
+        ("radical", valid.replace("C 0 0 0 0", "C 0 0 0 0 RAD=2")),
+        ("metal", valid.replace("O 3.47", "Zn 3.47")),
+        ("nonfinite", valid.replace("C 1.53", "C NaN")),
+        ("missing atom", valid.replace("M  V30 2 C 1.53 0 0 0\n", "")),
+        ("duplicate atom ID", valid.replace("M  V30 2 C", "M  V30 1 C")),
+        ("duplicate bond ID", valid.replace("M  V30 2 1 2 3", "M  V30 1 1 2 3")),
+        ("duplicate bond pair", valid.replace("M  V30 2 1 2 3", "M  V30 2 1 2 1")),
+        ("missing terminator", valid.replace("M  END\n", "")),
+        ("extra record", valid.repeat(2)),
+        ("empty", String::new()),
+        ("query bond", valid.replace("M  V30 1 1 1 2", "M  V30 1 5 1 2")),
+        ("unresolved valence", valid.replace("O 3.47 1.43 0 0", "O 3.47 1.43 0 0 VAL=3")),
+        ("overvalence", valid.replace("M  V30 3 1 3 4", "M  V30 3 3 3 4")),
+        ("disallowed aromatic bridge", valid.replace("M  V30 1 1 1 2", "M  V30 1 4 1 2")),
+        ("ambiguous tetrahedral parity", stereo.replace("CFG=2", "CFG=3")),
+        ("unmarked tetrahedral parity", stereo.replace(" CFG=2", "")),
+        ("relative tetrahedral parity", stereo.replace("COUNTS 5 4 0 0 1", "COUNTS 5 4 0 0 0")),
+        ("ambiguous bond stereo", valid.replace("M  V30 1 1 1 2", "M  V30 1 1 1 2 CFG=2")),
+        ("enhanced stereo", stereo.replace("M  V30 END CTAB", "M  V30 BEGIN COLLECTION\nM  V30 MDLV30/STEREL1 ATOMS=(1 1)\nM  V30 END COLLECTION\nM  V30 END CTAB")),
+        ("cumulated axial stereochemistry", v3000(&[atom("C", -1.3, 0., 0.), atom("C", 0., 0., 0.), atom("C", 1.3, 0., 0.)], &[(1, 2, 2), (2, 3, 2)], false)),
+    ] {
+        assert!(attempt(&input).is_err(), "unexpectedly accepted {name}");
+    }
+    assert!(matches!(
+        attempt(&"x".repeat(MAX_SDF_BYTES + 1)),
+        Err(NativeLigandError::Limit(_))
+    ));
+    let oversized = vec![atoms[0]; MAX_SOURCE_ATOMS + 1];
+    assert!(matches!(
+        attempt(&v3000(&oversized, &[], false)),
+        Err(NativeLigandError::Limit(_))
+    ));
+}
+
+fn fixture(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures")
+        .join(name)
+}
+
+fn finite_difference(z: &[f64], analytic: &[f64], mut evaluation: impl FnMut(&[f64]) -> f64) {
+    let eps = 1e-6;
+    for (i, &gradient) in analytic.iter().enumerate() {
+        let mut point = z.to_vec();
+        point[i] += eps;
+        let upper = evaluation(&point);
+        point[i] -= 2. * eps;
+        let lower = evaluation(&point);
+        close(
+            (upper - lower) / (2. * eps),
+            gradient,
+            1e-5 * (1. + gradient.abs()),
+        );
+    }
+    assert!(analytic[6].abs() > 1e-4, "torsion column was not exercised");
+}
+
+#[test]
+fn scoring_kinematics_and_fixed_chart_gradients_match_legacy_on_pinned_geometry() {
+    let (atoms, bonds) = butanol();
+    let text = v3000(&atoms, &bonds, false);
+    let receptor = load_prepared_molecule(&fixture("mini_receptor.fdmol")).unwrap();
+    let ligand = load_prepared_molecule(&fixture("one_torsion_ligand.fdmol")).unwrap();
+    let search = SearchBox::new(Vec3::ZERO, Vec3::new(30., 30., 30.)).unwrap();
+    let chart = LocalChart::new(Pose::identity(1)).unwrap();
+    let z = [0.2, -0.14, 3.7, 0.12, -0.08, 0.11, 0.31];
+    let pose = chart.pose_at(&z).unwrap();
+    for (native, profile) in [
+        (NativeProfile::Vina, ScoringProfileId::Vina),
+        (NativeProfile::Vinardo, ScoringProfileId::Vinardo),
+    ] {
+        let prepared = prepare(&text, native);
+        let native = prepared.prepared();
+        let scorer = VinaPairScorer::for_profile(profile);
+        let reference = if profile == ScoringProfileId::Vina {
+            build_molecular_system(&receptor, &ligand, search, scorer).unwrap()
+        } else {
+            build_molecular_system_with_profile(&receptor, &ligand, search, scorer, profile)
+                .unwrap()
+        };
+        assert_eq!(native.kinematics(), &reference.kinematics);
+        assert_eq!(native.root_atoms(), ligand.root_atom_indices);
+        assert_eq!(native.bonded_exclusions(), &ligand.bonded_exclusions);
+        assert_eq!(native.torsions().active, ligand.active_torsion_count);
+        assert_eq!(native.torsions().torsdof, ligand.reported_torsdof.unwrap());
+        assert_eq!(
+            native.torsions().vina_effective,
+            ligand.vina_effective_torsions
+        );
+        let model = native.xs_system(&receptor, search).unwrap();
+        let result = model.evaluate_direct(&pose).unwrap();
+        assert_eq!(result, reference.evaluate_direct(&pose).unwrap());
+        let mut gradient = vec![0.; z.len()];
+        chart
+            .pullback_gradient(&z, &result.param_gradient, &mut gradient)
+            .unwrap();
+        finite_difference(&z, &gradient, |point| {
+            model
+                .evaluate_direct(&chart.pose_at(point).unwrap())
+                .unwrap()
+                .breakdown
+                .search_objective
+        });
+    }
+
+    let prepared = prepare(&text, NativeProfile::Ad4);
+    let native = prepared.prepared();
+    // The fixture's hand-set charges are independent of Gasteiger. Match the
+    // derived charges explicitly to isolate site, score and kinematic parity.
+    let mut charged_ligand = ligand.clone();
+    for (atom, site) in charged_ligand
+        .atoms
+        .iter_mut()
+        .zip(native.ad4_sites().unwrap())
+    {
+        atom.raw.partial_charge = site.charge;
+    }
+    let reference = fd_chem::ad4::PreparedAd4::new(&receptor, &charged_ligand).unwrap();
+    assert_eq!(reference.ligand_sites, native.ad4_sites().unwrap());
+    let profile = Ad4Profile::default();
+    let ad4 = native
+        .ad4_evaluator(reference.receptor_sites.clone(), profile, search)
+        .unwrap();
+    let ad4_ref = reference
+        .direct_evaluator(&charged_ligand, profile, search)
+        .unwrap();
+    let mut scratch = Ad4Scratch::new();
+    let mut analytic = vec![0.; z.len()];
+    let mut objective = vec![0.; z.len()];
+    let scored = ad4
+        .evaluate_chart(&chart, &z, &mut scratch, &mut analytic, &mut objective)
+        .unwrap();
+    assert_eq!(
+        scored,
+        ad4_ref.evaluate(&pose, &mut Ad4Scratch::new()).unwrap()
+    );
+    finite_difference(&z, &objective, |point| {
+        ad4.evaluate(&chart.pose_at(point).unwrap(), &mut scratch)
+            .unwrap()
+            .search_objective()
+    });
+
+    let prepared = prepare(&text, NativeProfile::FerrumS0);
+    let native = prepared.prepared();
+    let receptor = load_prepared_molecule(&fixture("pdb_complexes/1hsg/receptor.fdmol")).unwrap();
+    let reference = fd_chem::ferrum::PreparedFerrum::new(&receptor, &ligand).unwrap();
+    let ferrum = native.ferrum_s0_evaluator(&reference.receptor).unwrap();
+    let ferrum_ref = reference.pose_evaluator_s0(&ligand).unwrap();
+    let z = [26.8, 34.3, 3.7, 0.12, -0.08, 0.11, 0.31];
+    let pose = chart.pose_at(&z).unwrap();
+    let mut scratch = FerrumScratch::new();
+    let scored = ferrum
+        .evaluate_chart(&chart, &z, &mut scratch, &mut analytic, &mut objective)
+        .unwrap();
+    close(
+        scored.energy(),
+        ferrum_ref
+            .evaluate(&pose, &mut FerrumScratch::new())
+            .unwrap()
+            .energy(),
+        1e-12,
+    );
+    finite_difference(&z, &objective, |point| {
+        ferrum
+            .evaluate(&chart.pose_at(point).unwrap(), &mut scratch)
+            .unwrap()
+            .search_objective()
+    });
+}
+
+#[test]
+fn nested_acyclic_torsions_keep_rigid_bonds_and_exclude_exact_graph_distances() {
+    let atoms = [
+        atom("C", 0., 0., 0.),
+        atom("C", 1.5, 0., 0.),
+        atom("C", 2., 1.42, 0.),
+        atom("C", 3.5, 1.5, 0.25),
+        atom("C", 4.0, 2.9, 0.4),
+    ];
+    let bonds = [(1, 2, 1), (2, 3, 1), (3, 4, 1), (4, 5, 1)];
+    let native = prepare(&v3000(&atoms, &bonds, false), NativeProfile::Vina);
+    let prepared = native.prepared();
+    assert_eq!(prepared.torsions().active, 2);
+    assert_eq!(prepared.root_atoms(), &[0, 1]);
+    assert_eq!(
+        prepared.kinematics().joints()[0].moving_atoms,
+        vec![2, 3, 4]
+    );
+    assert_eq!(prepared.kinematics().joints()[1].moving_atoms, vec![3, 4]);
+    assert_eq!(prepared.bonded_exclusions().get(&(0, 3)), Some(&3));
+    assert_eq!(prepared.bonded_exclusions().get(&(0, 4)), None);
+    let mut coords = vec![Vec3::ZERO; atoms.len()];
+    let mut pose = Pose::identity(2);
+    pose.torsions.copy_from_slice(&[0.37, -0.51]);
+    prepared
+        .kinematics()
+        .apply_pose(&pose, &mut coords)
+        .unwrap();
+    for bond in prepared.bonds() {
+        let reference = prepared.kinematics().reference_coords();
+        close(
+            (coords[bond.atom_a] - coords[bond.atom_b]).norm(),
+            (reference[bond.atom_a] - reference[bond.atom_b]).norm(),
+            1e-12,
+        );
+    }
+}
